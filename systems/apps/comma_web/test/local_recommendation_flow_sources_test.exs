@@ -40,7 +40,7 @@ defmodule CommaWeb.LocalRecommendationFlowSourcesTest do
   defmodule OutlookPreviewClient do
     def get(_tenant), do: {:ok, %{}}
 
-    def get_connected_account(_settings, id) do
+    def get_connected_account(_settings, id, _opts \\ []) do
       fixture = SystemsRuntime.fetch_env!(:comma_web, :outlook_preview_fixture)
       state = if fixture[:rebind], do: "INACTIVE", else: "ACTIVE"
 
@@ -99,7 +99,7 @@ defmodule CommaWeb.LocalRecommendationFlowSourcesTest do
   defmodule MultiMailPreviewClient do
     def get(_tenant), do: {:ok, %{}}
 
-    def get_connected_account(_settings, id) do
+    def get_connected_account(_settings, id, _opts \\ []) do
       fixture = SystemsRuntime.fetch_env!(:comma_web, :multi_mail_preview_fixture)
       account = Map.fetch!(fixture.accounts, id)
 
@@ -2613,5 +2613,868 @@ defmodule CommaWeb.LocalRecommendationFlowSourcesTest do
     assert Enum.any?(SalixIM.MailInteraction.entries(conv), fn {_k, v} ->
              v["pool"] == "code" and get_in(v, ["decision", "decision"]) == "notify"
            end)
+  end
+
+  defmodule SignalRetryComposioStub do
+    def get(_tenant), do: {:ok, %{}}
+
+    def get_connected_account(_settings, id, opts) do
+      fixture = SystemsRuntime.fetch_env!(:comma_web, :signal_retry_fixture)
+
+      if counter = fixture[:calls_agent] do
+        Agent.update(counter, fn
+          n when is_integer(n) ->
+            n + 1
+
+          %{active: active, peak: peak, calls: calls} = stats ->
+            next_active = active + 1
+            %{stats | active: next_active, peak: max(peak, next_active), calls: calls + 1}
+        end)
+      end
+
+      if barrier_pid = fixture[:winner_barrier_pid] do
+        send(barrier_pid, {:winner_entered, self()})
+
+        SystemsRuntime.Proc.receive do
+          :release_winner -> :ok
+        end
+      end
+
+      try do
+        case fixture.mode do
+          :rate_limited ->
+            if opts[:error_mode] == :structured,
+              do: {:error, {:http, 429}},
+              else: {:error, "Composio API 429"}
+
+          :reauth ->
+            {:ok,
+             %{
+               "id" => id,
+               "user_id" => fixture.group,
+               "toolkit" => %{"slug" => "gmail"},
+               "status" => "EXPIRED"
+             }}
+
+          :boom ->
+            SystemsRuntime.Proc.exit(SystemsRuntime.Proc.self(), :boom)
+
+          :timeout ->
+            SystemsClock.sleep(200)
+            {:error, :member_read_deadline}
+
+          mode when mode in [:mixed_otp_429, :mixed_otp_recovered] ->
+            {:ok,
+             %{
+               "id" => id,
+               "user_id" => fixture.group,
+               "toolkit" => %{"slug" => "gmail"},
+               "status" => "ACTIVE"
+             }}
+        end
+      after
+        if counter = fixture[:calls_agent] do
+          Agent.update(counter, fn
+            %{active: active} = stats -> %{stats | active: active - 1}
+            n -> n
+          end)
+        end
+      end
+    end
+
+    def create_proxy_session(_settings, _group, _id, "gmail", _opts), do: {:ok, "sess-signal"}
+    def delete_proxy_session(_settings, _session), do: :ok
+    def upsert_trigger(_settings, _group, _id, _slug, _cfg), do: {:ok, %{"trigger_id" => "ti_1"}}
+
+    def proxy_execute(_settings, "sess-signal", %{"endpoint" => endpoint}, _opts) do
+      fixture = SystemsRuntime.fetch_env!(:comma_web, :signal_retry_fixture)
+
+      mail_a_ts_ms =
+        fixture[:mail_a_ts_ms] || DateTime.to_unix(SystemsClock.utc_now(), :millisecond) - 30_000
+
+      mail_b_ts_ms = fixture[:mail_b_ts_ms] || mail_a_ts_ms + 20_000
+
+      cond do
+        String.ends_with?(endpoint, "/profile") ->
+          {:ok, %{"status" => 200, "data" => %{"emailAddress" => "alex@example.com"}}}
+
+        String.contains?(endpoint, "/threads?") ->
+          q = URI.decode_query(URI.parse(endpoint).query || "")["q"] || ""
+
+          threads =
+            if q =~ "in:inbox" and not String.contains?(q, " category:promotions ") do
+              [%{"id" => "t_normal"}, %{"id" => "t_otp"}]
+            else
+              []
+            end
+
+          {:ok, %{"status" => 200, "data" => %{"threads" => threads}}}
+
+        String.contains?(endpoint, "/threads/t_normal") ->
+          {:ok,
+           %{
+             "status" => 200,
+             "data" => %{
+               "id" => "t_normal",
+               "messages" => [
+                 %{
+                   "id" => "m_normal",
+                   "threadId" => "t_normal",
+                   "labelIds" => ["INBOX", "IMPORTANT"],
+                   "internalDate" => Integer.to_string(mail_a_ts_ms),
+                   "payload" => %{
+                     "headers" => [
+                       %{"name" => "From", "value" => "Sam <sam@example.com>"},
+                       %{"name" => "To", "value" => "alex@example.com"},
+                       %{"name" => "Subject", "value" => "Project sync"}
+                     ],
+                     "mimeType" => "text/plain",
+                     "body" => %{
+                       "data" => Base.url_encode64("Can we sync at 3pm?", padding: false)
+                     }
+                   }
+                 }
+               ]
+             }
+           }}
+
+        String.contains?(endpoint, "/threads/t_otp") and fixture.mode == :mixed_otp_429 ->
+          {:ok, %{"status" => 429}}
+
+        String.contains?(endpoint, "/threads/t_otp") and fixture.mode == :mixed_otp_recovered ->
+          {:ok,
+           %{
+             "status" => 200,
+             "data" => %{
+               "id" => "t_otp",
+               "messages" => [
+                 %{
+                   "id" => "m_otp",
+                   "threadId" => "t_otp",
+                   "labelIds" => ["INBOX", "IMPORTANT"],
+                   "internalDate" => Integer.to_string(mail_b_ts_ms),
+                   "payload" => %{
+                     "headers" => [
+                       %{"name" => "From", "value" => "Auth <no-reply@example.com>"},
+                       %{"name" => "To", "value" => "alex@example.com"},
+                       %{"name" => "Subject", "value" => "Your login code"}
+                     ],
+                     "mimeType" => "text/plain",
+                     "body" => %{
+                       "data" =>
+                         Base.url_encode64("Your verification code is 849201.", padding: false)
+                     }
+                   }
+                 }
+               ]
+             }
+           }}
+
+        true ->
+          {:ok, %{"status" => 200, "data" => %{}}}
+      end
+    end
+  end
+
+  defp pending_signal_jobs(profile_id, source_id) do
+    args = %{"profile_id" => profile_id, "source_id" => source_id}
+
+    from(j in Oban.Job,
+      where:
+        j.worker == "CommaWeb.MemberSourceIngest" and
+          j.state in ["available", "scheduled", "retryable"] and
+          fragment("? = ?", j.args, ^args),
+      order_by: [asc: j.id]
+    )
+    |> Comma.Repo.all()
+  end
+
+  test "signal ingest schedules bounded retries on transient 429 and mixed partial 429 without re-notifying handled mail, and never retries permanent errors" do
+    {user, workspace, profile, _token} = generation_fixture!()
+    source = Enum.find(profile.sources, &(&1["toolkit"] == "gmail"))
+    account = source["connectionId"]
+    group = workspace["default_group_id"]
+    now = SystemsClock.utc_now()
+    mail_a_ts_ms = DateTime.to_unix(now, :millisecond) - 30_000
+    mail_b_ts_ms = mail_a_ts_ms + 20_000
+
+    previous =
+      for key <- [:composio_client_mod, :composio_settings_mod],
+          do: {key, SystemsRuntime.get_env(:salix_web, key)}
+
+    on_exit(fn ->
+      for {key, value} <- previous, do: restore_env(:salix_web, key, value)
+      SystemsRuntime.delete_env(:comma_web, :signal_retry_fixture)
+      SystemsRuntime.delete_env(:comma_web, :member_gmail_test)
+    end)
+
+    {:ok, _} = Recommendations.reconcile_discovered_sources(profile.id, [source])
+    {:ok, _} = Recommendations.set_relevance_mode(user, %{}, workspace["id"], "member")
+    {:ok, :ok} = Comma.MemberSourceConsents.record(user, %{}, workspace["id"], "gmail", account)
+
+    signal_args = %{"profile_id" => profile.id, "source_id" => account}
+
+    # 1. Whole-source 429 schedules bounded retries (10s / 25s / 45s) via meta["signal_retry_count"]
+    #    even when job.attempt is already 3 (e.g. after earlier snoozes), and stops at 3 retries.
+    for {key, _} <- previous, do: SystemsRuntime.put_env(:salix_web, key, SignalRetryComposioStub)
+
+    SystemsRuntime.put_env(:comma_web, :signal_retry_fixture, %{
+      mode: :rate_limited,
+      group: group
+    })
+
+    before_r1 = SystemsClock.utc_now()
+
+    assert :ok =
+             CommaWeb.MemberSourceIngest.perform(%Oban.Job{
+               args: signal_args,
+               attempt: 3,
+               meta: %{}
+             })
+
+    assert [retry_1] = pending_signal_jobs(profile.id, account)
+    assert retry_1.state == "scheduled"
+    assert retry_1.meta["signal_retry_count"] == 1
+    assert DateTime.diff(retry_1.scheduled_at, before_r1, :second) in 10..11
+
+    Comma.Repo.delete!(retry_1)
+
+    before_r2 = SystemsClock.utc_now()
+
+    assert :ok =
+             CommaWeb.MemberSourceIngest.perform(%Oban.Job{
+               args: signal_args,
+               meta: %{"signal_retry_count" => 1}
+             })
+
+    assert [retry_2] = pending_signal_jobs(profile.id, account)
+    assert retry_2.meta["signal_retry_count"] == 2
+    assert DateTime.diff(retry_2.scheduled_at, before_r2, :second) in 25..26
+
+    Comma.Repo.delete!(retry_2)
+
+    before_r3 = SystemsClock.utc_now()
+
+    assert :ok =
+             CommaWeb.MemberSourceIngest.perform(%Oban.Job{
+               args: signal_args,
+               meta: %{"signal_retry_count" => 2}
+             })
+
+    assert [retry_3] = pending_signal_jobs(profile.id, account)
+    assert retry_3.meta["signal_retry_count"] == 3
+    assert DateTime.diff(retry_3.scheduled_at, before_r3, :second) in 45..46
+
+    Comma.Repo.delete!(retry_3)
+
+    # 4th failure (signal_retry_count == 3) exhausts retries and inserts no further job.
+    assert :ok =
+             CommaWeb.MemberSourceIngest.perform(%Oban.Job{
+               args: signal_args,
+               meta: %{"signal_retry_count" => 3}
+             })
+
+    assert pending_signal_jobs(profile.id, account) == []
+
+    # 2. Permanent :reauthorization_required returns :ok and schedules 0 retries.
+    SystemsRuntime.put_env(:comma_web, :signal_retry_fixture, %{
+      mode: :reauth,
+      group: group
+    })
+
+    assert :ok = CommaWeb.MemberSourceIngest.perform(%Oban.Job{args: signal_args})
+    assert pending_signal_jobs(profile.id, account) == []
+
+    # 3. Permanent blank body (:member_source_context_unavailable) returns :ok and schedules 0 retries.
+    for {key, _} <- previous, do: SystemsRuntime.put_env(:salix_web, key, MemberGmail)
+
+    SystemsRuntime.put_env(:comma_web, :member_gmail_test, %{
+      workspace: workspace,
+      account: account
+    })
+
+    assert {:ok, %{new: 0, changed: 0}} =
+             CommaWeb.MemberSourceIngest.ingest(workspace, user["id"], source_ids: [account])
+
+    assert :ok = CommaWeb.MemberSourceIngest.perform(%Oban.Job{args: signal_args})
+    assert pending_signal_jobs(profile.id, account) == []
+
+    # 4. Mixed result with fixed timestamps: ordinary mail A succeeds while OTP mail B hits 429 ->
+    #    round 1 persists A and schedules 1 retry; marking A handled preserves its fingerprint
+    #    and handled status on round 2 when B recovers 200 (only B is newly pending).
+    for {key, _} <- previous, do: SystemsRuntime.put_env(:salix_web, key, SignalRetryComposioStub)
+
+    SystemsRuntime.put_env(:comma_web, :signal_retry_fixture, %{
+      mode: :mixed_otp_429,
+      group: group,
+      mail_a_ts_ms: mail_a_ts_ms,
+      mail_b_ts_ms: mail_b_ts_ms
+    })
+
+    assert :ok = CommaWeb.MemberSourceIngest.perform(%Oban.Job{args: signal_args})
+    assert [mixed_retry] = pending_signal_jobs(profile.id, account)
+    assert mixed_retry.meta["signal_retry_count"] == 1
+
+    [item_a] =
+      Comma.Repo.all(
+        from(i in Comma.Data.MemberSourceItem,
+          where: i.profile_id == ^profile.id and i.source_id == ^account and not i.baseline
+        )
+      )
+
+    assert item_a.provider_ids["messageId"] == "m_normal"
+    orig_fingerprint = item_a.fingerprint
+    handled_attention = %{"outcome" => "routed", "pool" => "ordinary"}
+
+    item_a
+    |> Ecto.Changeset.change(attention: handled_attention)
+    |> Comma.Repo.update!()
+
+    SystemsRuntime.put_env(:comma_web, :signal_retry_fixture, %{
+      mode: :mixed_otp_recovered,
+      group: group,
+      mail_a_ts_ms: mail_a_ts_ms,
+      mail_b_ts_ms: mail_b_ts_ms
+    })
+
+    Comma.Repo.delete!(mixed_retry)
+
+    assert :ok =
+             CommaWeb.MemberSourceIngest.perform(%Oban.Job{
+               args: signal_args,
+               meta: mixed_retry.meta
+             })
+
+    assert pending_signal_jobs(profile.id, account) == []
+
+    items_after_r2 =
+      Comma.Repo.all(
+        from(i in Comma.Data.MemberSourceItem,
+          where: i.profile_id == ^profile.id and i.source_id == ^account and not i.baseline,
+          order_by: [asc: i.id]
+        )
+      )
+
+    by_mid = Map.new(items_after_r2, &{&1.provider_ids["messageId"], &1})
+    assert Map.keys(by_mid) |> Enum.sort() == ["m_normal", "m_otp"]
+    assert by_mid["m_normal"].fingerprint == orig_fingerprint
+    assert by_mid["m_normal"].attention == handled_attention
+    assert by_mid["m_otp"].attention == nil
+
+    # 5. Default timeout and saturation classify as transient, while unknown crashes do not.
+    assert RecommendationSourceCollector.transient_failure?(:dependency_saturated)
+    assert RecommendationSourceCollector.transient_failure?({:collector_exit, :timeout})
+
+    assert RecommendationSourceCollector.transient_failure?(
+             {:collector_exit, {:dependency_timeout, :tool}}
+           )
+
+    refute RecommendationSourceCollector.transient_failure?({:collector_exit, :boom})
+    refute RecommendationSourceCollector.transient_failure?(:member_source_context_unavailable)
+
+    SystemsRuntime.put_env(:comma_web, :signal_retry_fixture, %{mode: :boom, group: group})
+    assert :ok = CommaWeb.MemberSourceIngest.perform(%Oban.Job{args: signal_args})
+    assert pending_signal_jobs(profile.id, account) == []
+
+    SystemsRuntime.put_env(:comma_web, :signal_retry_fixture, %{mode: :timeout, group: group})
+
+    assert {:ok, %{failures: [timeout_failure]}} =
+             RecommendationSourceCollector.collect(workspace, [source],
+               member_user_id: user["id"],
+               source_timeout_ms: 20,
+               collection_timeout_ms: 1_000
+             )
+
+    assert timeout_failure["transient"] == true
+    assert CommaWeb.MemberSourceIngest.backoff(%Oban.Job{args: %{"group_id" => group}}) == 60
+  end
+
+  test "signal ingest coalesces busy executions without snooze, guards backoff against grabbed jobs, and enforces attempt ownership and retryable dedup" do
+    {user, workspace, profile, _token} = generation_fixture!()
+    source = Enum.find(profile.sources, &(&1["toolkit"] == "gmail"))
+    account = source["connectionId"]
+    group = workspace["default_group_id"]
+    now = SystemsClock.utc_now()
+    args = %{"profile_id" => profile.id, "source_id" => account}
+    {:ok, calls_agent} = Agent.start_link(fn -> 0 end)
+
+    previous =
+      for key <- [:composio_client_mod, :composio_settings_mod],
+          do: {key, SystemsRuntime.get_env(:salix_web, key)}
+
+    on_exit(fn ->
+      for {key, value} <- previous, do: restore_env(:salix_web, key, value)
+      SystemsRuntime.delete_env(:comma_web, :signal_retry_fixture)
+    end)
+
+    for {key, _} <- previous, do: SystemsRuntime.put_env(:salix_web, key, SignalRetryComposioStub)
+
+    SystemsRuntime.put_env(:comma_web, :signal_retry_fixture, %{
+      mode: :rate_limited,
+      group: group,
+      calls_agent: calls_agent
+    })
+
+    {:ok, _} = Recommendations.reconcile_discovered_sources(profile.id, [source])
+    {:ok, _} = Recommendations.set_relevance_mode(user, %{}, workspace["id"], "member")
+    {:ok, :ok} = Comma.MemberSourceConsents.record(user, %{}, workspace["id"], "gmail", account)
+
+    # 1. Busy coalescing without snooze duplicates (R3 P1 #1):
+    #    A holds active lease; B is executing; B's perform returns :ok (never {:snooze, _})
+    #    and creates single scheduled C; before B is marked completed, A finishes with 429
+    #    and a webhook calls enqueue_source -> DB still has exactly 1 pending job C (retry=1).
+    {:ok, %Oban.Job{} = job_a} =
+      CommaWeb.MemberSourceIngest.new(args, scheduled_at: now, unique: false)
+      |> then(&Oban.insert(Comma.Oban, &1))
+
+    {1, _} =
+      from(j in Oban.Job, where: j.id == ^job_a.id)
+      |> Comma.Repo.update_all(
+        set: [state: "executing", attempt: 1, attempted_at: now, meta: %{}]
+      )
+
+    assert {:ok, token_a, 0} =
+             CommaWeb.MemberSourceIngest.claim_signal_execution(
+               Comma.Repo.get!(Oban.Job, job_a.id),
+               profile.id,
+               account
+             )
+
+    {:ok, %Oban.Job{} = job_b} =
+      CommaWeb.MemberSourceIngest.new(args, scheduled_at: now, unique: false)
+      |> then(&Oban.insert(Comma.Oban, &1))
+
+    {1, _} =
+      from(j in Oban.Job, where: j.id == ^job_b.id)
+      |> Comma.Repo.update_all(
+        set: [state: "executing", attempt: 1, attempted_at: now, meta: %{}]
+      )
+
+    Agent.update(calls_agent, fn _ -> 0 end)
+    assert :ok = CommaWeb.MemberSourceIngest.perform(Comma.Repo.get!(Oban.Job, job_b.id))
+    assert Agent.get(calls_agent, & &1) == 0
+    assert [job_c] = pending_signal_jobs(profile.id, account)
+    assert job_c.state == "scheduled"
+    assert Comma.Repo.get!(Oban.Job, job_b.id).meta["signal_lock_until_ms"] == 0
+
+    assert :ok =
+             CommaWeb.MemberSourceIngest.finish_signal_execution(
+               Comma.Repo.get!(Oban.Job, job_a.id),
+               profile.id,
+               account,
+               token_a,
+               0,
+               "{:http, 429}"
+             )
+
+    assert {:ok, %Oban.Job{conflict?: true, id: conflict_id}} =
+             CommaWeb.MemberSourceIngest.enqueue_source(profile.id, account, now)
+
+    assert conflict_id == job_c.id
+    assert [merged_c] = pending_signal_jobs(profile.id, account)
+    assert merged_c.id == job_c.id
+    assert merged_c.meta["signal_retry_count"] == 1
+    assert Comma.Repo.get!(Oban.Job, job_a.id).meta["signal_lock_until_ms"] == 0
+
+    Comma.Repo.delete!(merged_c)
+    Comma.Repo.delete!(job_b)
+    Comma.Repo.delete!(job_a)
+
+    # 2. Oban grabs B as executing before A finishes with 429 (R3 P1 #2 scenario 1):
+    #    A finishes with 429 -> cannot see B as pending -> inserts C (T+10s, retry=1).
+    #    B then enters perform -> 0 provider calls, returns :ok, C stays unique with T+10s & retry=1.
+    now2 = SystemsClock.utc_now()
+
+    {:ok, %Oban.Job{} = a2} =
+      CommaWeb.MemberSourceIngest.new(args, scheduled_at: now2, unique: false)
+      |> then(&Oban.insert(Comma.Oban, &1))
+
+    {1, _} =
+      from(j in Oban.Job, where: j.id == ^a2.id)
+      |> Comma.Repo.update_all(
+        set: [state: "executing", attempt: 1, attempted_at: now2, meta: %{}]
+      )
+
+    assert {:ok, token_a2, 0} =
+             CommaWeb.MemberSourceIngest.claim_signal_execution(
+               Comma.Repo.get!(Oban.Job, a2.id),
+               profile.id,
+               account
+             )
+
+    {:ok, %Oban.Job{} = b2} =
+      CommaWeb.MemberSourceIngest.new(args, scheduled_at: now2, unique: false)
+      |> then(&Oban.insert(Comma.Oban, &1))
+
+    {1, _} =
+      from(j in Oban.Job, where: j.id == ^b2.id)
+      |> Comma.Repo.update_all(
+        set: [state: "executing", attempt: 1, attempted_at: now2, meta: %{}]
+      )
+
+    assert :ok =
+             CommaWeb.MemberSourceIngest.finish_signal_execution(
+               Comma.Repo.get!(Oban.Job, a2.id),
+               profile.id,
+               account,
+               token_a2,
+               0,
+               "{:http, 429}"
+             )
+
+    assert [c2] = pending_signal_jobs(profile.id, account)
+    assert c2.meta["signal_retry_count"] == 1
+    assert DateTime.diff(c2.scheduled_at, now2, :second) in 10..11
+
+    Agent.update(calls_agent, fn _ -> 0 end)
+    assert :ok = CommaWeb.MemberSourceIngest.perform(Comma.Repo.get!(Oban.Job, b2.id))
+    assert Agent.get(calls_agent, & &1) == 0
+    assert [c2_after] = pending_signal_jobs(profile.id, account)
+    assert c2_after.id == c2.id
+    assert c2_after.meta["signal_retry_count"] == 1
+    assert c2_after.scheduled_at == c2.scheduled_at
+
+    Comma.Repo.delete!(c2_after)
+    Comma.Repo.delete!(b2)
+    Comma.Repo.delete!(a2)
+
+    # 3. Ownership loss (attempt changed) refuses to schedule retries; retryable jobs coalesce.
+    now3 = SystemsClock.utc_now()
+
+    {:ok, %Oban.Job{} = a3} =
+      CommaWeb.MemberSourceIngest.new(args, scheduled_at: now3, unique: false)
+      |> then(&Oban.insert(Comma.Oban, &1))
+
+    {1, _} =
+      from(j in Oban.Job, where: j.id == ^a3.id)
+      |> Comma.Repo.update_all(
+        set: [state: "executing", attempt: 1, attempted_at: now3, meta: %{}]
+      )
+
+    claimed_a3 = Comma.Repo.get!(Oban.Job, a3.id)
+
+    assert {:ok, token_a3, 0} =
+             CommaWeb.MemberSourceIngest.claim_signal_execution(claimed_a3, profile.id, account)
+
+    # Attempt increments in DB -> old worker lost ownership -> finish_signal_execution writes no retry.
+    {1, _} =
+      from(j in Oban.Job, where: j.id == ^a3.id)
+      |> Comma.Repo.update_all(set: [attempt: 2])
+
+    assert :ok =
+             CommaWeb.MemberSourceIngest.finish_signal_execution(
+               claimed_a3,
+               profile.id,
+               account,
+               token_a3,
+               0,
+               "{:http, 429}"
+             )
+
+    assert pending_signal_jobs(profile.id, account) == []
+
+    # Existing retryable job is deduplicated by enqueue_source and coalesced by 429 retry.
+    {:ok, %Oban.Job{} = retryable_job} =
+      CommaWeb.MemberSourceIngest.new(args, scheduled_at: now3, unique: false)
+      |> then(&Oban.insert(Comma.Oban, &1))
+
+    {1, _} =
+      from(j in Oban.Job, where: j.id == ^retryable_job.id)
+      |> Comma.Repo.update_all(set: [state: "retryable", meta: %{"signal_retry_count" => 1}])
+
+    assert {:ok, %Oban.Job{conflict?: true, id: dup_retryable_id}} =
+             CommaWeb.MemberSourceIngest.enqueue_source(profile.id, account, now3)
+
+    assert dup_retryable_id == retryable_job.id
+
+    {1, _} =
+      from(j in Oban.Job, where: j.id == ^a3.id)
+      |> Comma.Repo.update_all(
+        set: [state: "executing", attempt: 2, attempted_at: now3, meta: %{}]
+      )
+
+    assert :ok =
+             CommaWeb.MemberSourceIngest.finish_signal_execution(
+               %Oban.Job{args: args, state: "available"},
+               profile.id,
+               account,
+               nil,
+               1,
+               "{:http, 429}"
+             )
+
+    assert [coalesced_retryable] = pending_signal_jobs(profile.id, account)
+    assert coalesced_retryable.id == retryable_job.id
+    assert coalesced_retryable.state == "scheduled"
+    assert coalesced_retryable.meta["signal_retry_count"] == 2
+
+    # Exhausted retry (effective_retry_count == 3) preserves a newly arrived follow-up webhook.
+    {1, _} =
+      from(j in Oban.Job, where: j.id == ^retryable_job.id)
+      |> Comma.Repo.update_all(set: [meta: %{"signal_retry_count" => 0}])
+
+    assert :ok =
+             CommaWeb.MemberSourceIngest.finish_signal_execution(
+               %Oban.Job{args: args, state: "available"},
+               profile.id,
+               account,
+               nil,
+               3,
+               "{:http, 429}"
+             )
+
+    assert [preserved] = pending_signal_jobs(profile.id, account)
+    assert preserved.id == retryable_job.id
+    assert preserved.meta["signal_retry_count"] == 0
+
+    Comma.Repo.delete!(preserved)
+    Comma.Repo.delete!(a3)
+
+    # 4. Stager snapshot race (Oban Basic.stage_jobs stages a coalesced future-scheduled job B
+    #    into available -> executing while no other pending rows exist): B's own future
+    #    scheduled_at is respected -> 0 provider calls, returns :ok, and re-schedules 1 job.
+    now4 = SystemsClock.utc_now()
+    future_at = DateTime.add(now4, 10, :second)
+
+    {:ok, %Oban.Job{} = staged_future} =
+      CommaWeb.MemberSourceIngest.new(args, scheduled_at: future_at, unique: false)
+      |> then(&Oban.insert(Comma.Oban, &1))
+
+    {1, _} =
+      from(j in Oban.Job, where: j.id == ^staged_future.id)
+      |> Comma.Repo.update_all(
+        set: [
+          state: "executing",
+          attempt: 1,
+          attempted_at: now4,
+          scheduled_at: future_at,
+          meta: %{"signal_retry_count" => 1}
+        ]
+      )
+
+    Agent.update(calls_agent, fn _ -> 0 end)
+    assert :ok = CommaWeb.MemberSourceIngest.perform(Comma.Repo.get!(Oban.Job, staged_future.id))
+    assert Agent.get(calls_agent, & &1) == 0
+
+    assert [rescheduled] = pending_signal_jobs(profile.id, account)
+    assert rescheduled.id != staged_future.id
+    assert rescheduled.state == "scheduled"
+    assert DateTime.compare(rescheduled.scheduled_at, future_at) == :eq
+    assert rescheduled.meta["signal_retry_count"] == 1
+  end
+
+  test "two independent Postgres connections serialize concurrent executing signal jobs with peak concurrency 1 and FOR UPDATE blocks SKIP LOCKED" do
+    alias Ecto.Adapters.SQL.Sandbox
+
+    {profile_id, workspace_id, user_id, account, group, args, exec_a_id, exec_b_id, now} =
+      Sandbox.unboxed_run(Comma.Repo, fn ->
+        {user, workspace, profile, _token} = generation_fixture!()
+        source = Enum.find(profile.sources, &(&1["toolkit"] == "gmail"))
+        account = source["connectionId"]
+        group = workspace["default_group_id"]
+        now = SystemsClock.utc_now()
+        args = %{"profile_id" => profile.id, "source_id" => account}
+
+        {:ok, _} = Recommendations.reconcile_discovered_sources(profile.id, [source])
+        {:ok, _} = Recommendations.set_relevance_mode(user, %{}, workspace["id"], "member")
+
+        {:ok, :ok} =
+          Comma.MemberSourceConsents.record(user, %{}, workspace["id"], "gmail", account)
+
+        {:ok, %Oban.Job{} = exec_a} =
+          CommaWeb.MemberSourceIngest.new(args, scheduled_at: now, unique: false)
+          |> then(&Oban.insert(Comma.Oban, &1))
+
+        {1, _} =
+          from(j in Oban.Job, where: j.id == ^exec_a.id)
+          |> Comma.Repo.update_all(
+            set: [state: "executing", attempt: 1, attempted_at: now, meta: %{}]
+          )
+
+        {:ok, %Oban.Job{} = exec_b} =
+          CommaWeb.MemberSourceIngest.new(args, scheduled_at: now, unique: false)
+          |> then(&Oban.insert(Comma.Oban, &1))
+
+        {1, _} =
+          from(j in Oban.Job, where: j.id == ^exec_b.id)
+          |> Comma.Repo.update_all(
+            set: [state: "executing", attempt: 1, attempted_at: now, meta: %{}]
+          )
+
+        {profile.id, workspace["id"], user["id"], account, group, args, exec_a.id, exec_b.id, now}
+      end)
+
+    lock_key = "member_source_ingest_signal:" <> profile_id <> ":" <> account
+    test_pid = self()
+
+    {:ok, stats_agent} = Agent.start_link(fn -> %{active: 0, peak: 0, calls: 0} end)
+    {:ok, done_agent} = Agent.start_link(fn -> [] end)
+
+    previous =
+      for key <- [:composio_client_mod, :composio_settings_mod],
+          do: {key, SystemsRuntime.get_env(:salix_web, key)}
+
+    on_exit(fn ->
+      for {key, value} <- previous, do: restore_env(:salix_web, key, value)
+      SystemsRuntime.delete_env(:comma_web, :signal_retry_fixture)
+
+      Sandbox.unboxed_run(Comma.Repo, fn ->
+        from(j in Oban.Job,
+          where:
+            fragment("?->>'profile_id' = ?", j.args, ^profile_id) or
+              fragment("?->>'workspace_id' = ?", j.args, ^workspace_id) or
+              fragment("?->>'user_id' = ?", j.args, ^user_id)
+        )
+        |> Comma.Repo.delete_all()
+
+        from(i in Comma.Data.MemberSourceItem, where: i.profile_id == ^profile_id)
+        |> Comma.Repo.delete_all()
+
+        from(s in Comma.Data.MemberSourceState, where: s.profile_id == ^profile_id)
+        |> Comma.Repo.delete_all()
+
+        from(c in Comma.Data.MemberSourceConsent, where: c.workspace_id == ^workspace_id)
+        |> Comma.Repo.delete_all()
+
+        from(p in Comma.Data.RecommendationProfile, where: p.id == ^profile_id)
+        |> Comma.Repo.delete_all()
+
+        from(m in Comma.Data.WorkspaceMembership, where: m.workspace_id == ^workspace_id)
+        |> Comma.Repo.delete_all()
+
+        from(w in Comma.Data.Workspace, where: w.id == ^workspace_id)
+        |> Comma.Repo.delete_all()
+
+        from(u in Comma.Data.User, where: u.id == ^user_id)
+        |> Comma.Repo.delete_all()
+      end)
+    end)
+
+    for {key, _} <- previous, do: SystemsRuntime.put_env(:salix_web, key, SignalRetryComposioStub)
+
+    SystemsRuntime.put_env(:comma_web, :signal_retry_fixture, %{
+      mode: :reauth,
+      group: group,
+      calls_agent: stats_agent,
+      winner_barrier_pid: test_pid
+    })
+
+    {job_a, job_b} =
+      Sandbox.unboxed_run(Comma.Repo, fn ->
+        {Comma.Repo.get!(Oban.Job, exec_a_id), Comma.Repo.get!(Oban.Job, exec_b_id)}
+      end)
+
+    # 1. Hold advisory lock until both independent Postgres connections queue on it, then release.
+    {:ok, tasks} =
+      Sandbox.unboxed_run(Comma.Repo, fn ->
+        Comma.Repo.transaction(fn ->
+          Ecto.Adapters.SQL.query!(
+            Comma.Repo,
+            "SELECT pg_advisory_xact_lock(hashtextextended($1, 0))",
+            [lock_key]
+          )
+
+          tasks =
+            for job <- [job_a, job_b] do
+              SystemsRuntime.Task.async(fn ->
+                Sandbox.unboxed_run(Comma.Repo, fn ->
+                  res = CommaWeb.MemberSourceIngest.perform(job)
+                  Agent.update(done_agent, &[%{id: job.id, res: res} | &1])
+                  res
+                end)
+              end)
+            end
+
+          settle_until(fn ->
+            Ecto.Adapters.SQL.query!(
+              Comma.Repo,
+              """
+              SELECT count(*) FROM pg_locks
+              WHERE locktype = 'advisory' AND NOT granted AND objsubid = 1
+                AND (classid::bigint << 32 | objid::bigint) = hashtextextended($1, 0)
+              """,
+              [lock_key]
+            ).rows == [[2]]
+          end)
+
+          tasks
+        end)
+      end)
+
+    # Winner enters Composio stub and blocks until loser finishes and returns :ok.
+    winner_pid =
+      SystemsRuntime.Proc.receive do
+        {:winner_entered, pid} -> pid
+      end
+
+    settle_until(fn -> length(Agent.get(done_agent, & &1)) == 1 end)
+    send(winner_pid, :release_winner)
+
+    assert Enum.map(tasks, &settled_await/1) == [:ok, :ok]
+    assert %{active: 0, peak: 1, calls: 1} = Agent.get(stats_agent, & &1)
+
+    Sandbox.unboxed_run(Comma.Repo, fn ->
+      assert [deferred_job] = pending_signal_jobs(profile_id, account)
+      assert deferred_job.state == "scheduled"
+      Comma.Repo.delete!(deferred_job)
+    end)
+
+    # 2. FOR UPDATE inside coalesce_pending_signal_job makes a peer FOR UPDATE SKIP LOCKED skip the row.
+    avail_job =
+      Sandbox.unboxed_run(Comma.Repo, fn ->
+        {:ok, %Oban.Job{} = j} =
+          CommaWeb.MemberSourceIngest.new(args, scheduled_at: now, unique: false)
+          |> then(&Oban.insert(Comma.Oban, &1))
+
+        j
+      end)
+
+    lock_holder =
+      SystemsRuntime.Task.async(fn ->
+        Sandbox.unboxed_run(Comma.Repo, fn ->
+          Comma.Repo.transaction(fn ->
+            assert {:ok, id} =
+                     CommaWeb.MemberSourceIngest.coalesce_pending_signal_job(
+                       args,
+                       DateTime.add(now, 10, :second),
+                       1,
+                       nil
+                     )
+
+            assert id == avail_job.id
+            send(test_pid, {:for_update_held, self()})
+
+            SystemsRuntime.Proc.receive do
+              :commit_for_update -> :ok
+            end
+          end)
+        end)
+      end)
+
+    holder_pid =
+      SystemsRuntime.Proc.receive do
+        {:for_update_held, pid} -> pid
+      end
+
+    # On a separate connection, FOR UPDATE SKIP LOCKED skips the locked row.
+    assert %{rows: []} =
+             Sandbox.unboxed_run(Comma.Repo, fn ->
+               Ecto.Adapters.SQL.query!(
+                 Comma.Repo,
+                 "SELECT id FROM oban_jobs WHERE id = $1 AND state IN ('available', 'scheduled', 'retryable') FOR UPDATE SKIP LOCKED",
+                 [avail_job.id]
+               )
+             end)
+
+    send(holder_pid, :commit_for_update)
+    assert {:ok, :ok} = settled_await(lock_holder)
+
+    reloaded =
+      Sandbox.unboxed_run(Comma.Repo, fn ->
+        Comma.Repo.get!(Oban.Job, avail_job.id)
+      end)
+
+    assert reloaded.state == "scheduled"
+    assert reloaded.meta["signal_retry_count"] == 1
   end
 end

@@ -6,7 +6,7 @@ defmodule SalixIM.Provider.Slack.MessageSearch do
   input narrows that scope; no query authorizes through personal Slack identity
   or per-channel/file provider requests. Current connect owners are checked
   after canonical source and PG publication observations.
-  Modeled in tla/salix/MessageSearchGroupScope.tla.
+  See `docs/storage-search.md`.
   """
   alias SalixIM.{GroupDirectory, ProviderConnects}
   alias SalixIM.SlackMessageMirror.Row
@@ -82,6 +82,10 @@ defmodule SalixIM.Provider.Slack.MessageSearch do
         {:error,
          "This search window expired or is unavailable in this group; start a new search."}
 
+      {:error, :invalid_search_cursor} ->
+        {:error,
+         "Invalid cursor; pass the exact next_cursor returned by the previous page, or omit cursor and start a new search with query."}
+
       {:error, message} when is_binary(message) ->
         {:error, message}
 
@@ -154,55 +158,108 @@ defmodule SalixIM.Provider.Slack.MessageSearch do
     end
   end
 
-  defp arguments(params, connect_id, default_mode) when is_map(params) do
-    count = params["count"] || 10
-    query = params["query"]
-    mode = params["mode"] || default_mode
-    channel = params["channel"] || ""
-    workspace = params["workspace"] || ""
-    sender = params["sender"] || ""
-    kind = params["kind"] || ""
+  @search_params ~w(query mode count limit channel workspace sender kind oldest latest)
 
-    with true <-
-           Map.keys(params) -- ~w(query mode count channel workspace sender kind oldest latest) ==
-             [],
-         true <- is_binary(query) and byte_size(query) in 1..4096 and String.trim(query) != "",
-         true <- mode in ~w(keyword semantic hybrid),
-         true <- is_integer(count) and count in 1..20,
-         true <-
-           is_binary(channel) and
-             (channel == "" or Regex.match?(~r/\A[CGD][A-Za-z0-9]{1,64}\z/, channel)),
-         true <- is_binary(workspace) and byte_size(workspace) <= 128,
-         true <- is_binary(sender) and byte_size(sender) <= 128,
-         true <- kind == "" or kind in @kinds,
-         {:ok, oldest} <- bound(params["oldest"], 0),
-         {:ok, latest} <- bound(params["latest"], SystemsClock.system_time(:microsecond)),
-         true <- oldest >= 0 and oldest < latest do
-      {:ok,
-       %{
-         "query" => query,
-         "mode" => mode,
-         "count" => count,
-         "connect_id" => connect_id,
-         "channel" => channel,
-         "workspace" => workspace,
-         "sender" => sender,
-         "kind" => kind,
-         "oldest" => oldest,
-         "latest" => latest
-       }}
-    else
-      _ ->
-        {:error,
-         "Require query (1–4096 UTF-8 bytes); mode keyword/semantic/hybrid; count 1–20. " <>
-           "Channel, workspace, kind and oldest/latest Slack timestamps are optional narrowing filters."}
+  defp arguments(params, connect_id, default_mode) when is_map(params) do
+    with :ok <- reject_unknown_params(params),
+         {:ok, count} <- search_count(params) do
+      query = Map.get(params, "query")
+      mode = Map.get(params, "mode", default_mode)
+      channel = Map.get(params, "channel", "")
+      workspace = Map.get(params, "workspace", "")
+      sender = Map.get(params, "sender", "")
+      kind = Map.get(params, "kind", "")
+
+      with true <- is_binary(query) and byte_size(query) in 1..4096 and String.trim(query) != "",
+           true <- mode in ~w(keyword semantic hybrid),
+           true <-
+             is_binary(channel) and
+               (channel == "" or Regex.match?(~r/\A[CGD][A-Za-z0-9]{1,64}\z/, channel)),
+           true <- is_binary(workspace) and byte_size(workspace) <= 128,
+           true <- is_binary(sender) and byte_size(sender) <= 128,
+           true <- kind == "" or kind in @kinds,
+           {:ok, oldest} <- optional_bound(params, "oldest", 0),
+           {:ok, latest} <-
+             optional_bound(params, "latest", SystemsClock.system_time(:microsecond)),
+           true <- oldest >= 0 and oldest < latest do
+        {:ok,
+         %{
+           "query" => query,
+           "mode" => mode,
+           "count" => count,
+           "connect_id" => connect_id,
+           "channel" => channel,
+           "workspace" => workspace,
+           "sender" => sender,
+           "kind" => kind,
+           "oldest" => oldest,
+           "latest" => latest
+         }}
+      else
+        _ ->
+          {:error,
+           "Require query (1–4096 UTF-8 bytes); mode keyword/semantic/hybrid; count (or limit) 1–20. " <>
+             "Channel, workspace, sender, kind and oldest/latest Slack timestamps are optional narrowing filters."}
+      end
     end
   end
 
   defp arguments(_, _, _), do: {:error, "Message search parameters must be an object."}
-  defp bound(nil, default), do: {:ok, default}
-  defp bound(value, _) when is_binary(value), do: Row.slack_ts_micros(value)
-  defp bound(_, _), do: :error
+
+  defp reject_unknown_params(params) do
+    extra =
+      params
+      |> Map.keys()
+      |> Enum.map(&to_string/1)
+      |> Enum.reject(&(&1 in @search_params))
+      |> Enum.sort()
+
+    if extra == [],
+      do: :ok,
+      else:
+        {:error,
+         "unknown parameter(s): #{Enum.join(extra, ", ")}; supported: query, mode, count (or limit), channel, workspace, sender, kind, oldest, latest, cursor"}
+  end
+
+  defp search_count(params) do
+    has_count = Map.has_key?(params, "count")
+    has_limit = Map.has_key?(params, "limit")
+
+    case {has_count, has_limit} do
+      {false, false} ->
+        {:ok, 10}
+
+      {true, false} ->
+        validate_count(params["count"], "count")
+
+      {false, true} ->
+        validate_count(params["limit"], "limit")
+
+      {true, true} ->
+        with {:ok, count} <- validate_count(params["count"], "count"),
+             {:ok, limit} <- validate_count(params["limit"], "limit") do
+          if count == limit,
+            do: {:ok, count},
+            else: {:error, "pass either count or limit, not conflicting values"}
+        end
+    end
+  end
+
+  defp validate_count(value, _field) when is_integer(value) and value in 1..20, do: {:ok, value}
+
+  defp validate_count(_value, field),
+    do: {:error, "#{field} must be an integer between 1 and 20"}
+
+  defp optional_bound(params, key, default) do
+    if Map.has_key?(params, key) do
+      bound(params[key])
+    else
+      {:ok, default}
+    end
+  end
+
+  defp bound(value) when is_binary(value), do: Row.slack_ts_micros(value)
+  defp bound(_), do: :error
 
   defp timestamp(us),
     do:

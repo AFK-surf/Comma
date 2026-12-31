@@ -4,6 +4,7 @@
 
 import "comma_app_state"
 import "comma_tokens"
+import "comma_i18n"
 import "comma_ui"
 import "signals"
 import "ui"
@@ -210,7 +211,7 @@ test "declarative UI expression evaluator handles arithmetic, div-by-zero, escap
 }
 
 test "declarative UI renders natively with zero WebView, updates expressions on button press, and proposes follow-up" {
-  let payload = "{\"version\":4,\"state\":{\"servings\":3,\"showTip\":false},\"view\":{\"type\":\"surface\",\"title\":\"Bagel Scaler\",\"children\":[{\"type\":\"metric\",\"label\":\"Flour\",\"value\":\"{servings * 75}\",\"unit\":\"g\"},{\"type\":\"text\",\"when\":\"showTip\",\"text\":\"Boil 60s per side\"},{\"type\":\"row\",\"children\":[{\"type\":\"button\",\"label\":\"+1 bagel\",\"action\":{\"inc\":\"servings\",\"by\":1,\"max\":12}},{\"type\":\"button\",\"label\":\"Toggle tip\",\"action\":{\"toggle\":\"showTip\"}},{\"type\":\"button\",\"label\":\"Order\",\"variant\":\"primary\",\"action\":{\"request\":\"Buy flour for {servings} bagels\"}}]}]},\"summary\":\"Bagel recipe\"}"
+  let payload = "{\"version\":4,\"state\":{\"servings\":3,\"showTip\":false},\"view\":{\"type\":\"surface\",\"title\":\"Bagel Scaler\",\"children\":[{\"type\":\"metric\",\"label\":\"Flour\",\"value\":\"{servings * 75}\",\"unit\":\"g\"},{\"type\":\"text\",\"when\":\"showTip\",\"text\":\"Boil 60s per side\"},{\"type\":\"row\",\"children\":[{\"type\":\"button\",\"label\":\"+1 bagel\",\"action\":{\"inc\":\"servings\",\"by\":1,\"max\":12}},{\"type\":\"button\",\"label\":\"Toggle tip\",\"action\":{\"toggle\":\"showTip\"}},{\"type\":\"button\",\"label\":\"Order\",\"variant\":\"primary\",\"action\":{\"request\":\"Buy flour for {servings} bagels\"}},{\"type\":\"button\",\"label\":\"Get salt\",\"action\":{\"request\":\"Buy salt\"}}]}]},\"summary\":\"Bagel recipe\"}"
   let w = comma_app_state::UiWidget::{ ..du_widget, payload_json: payload, summary: "Bagel recipe" }
   let (m, t, seen, _) = du_open(true, widget=w)
   debug_assert(seen.length() == 0, "native declarative view mounts zero WebViews")
@@ -222,8 +223,15 @@ test "declarative UI renders natively with zero WebView, updates expressions on 
   debug_assert(du_press(t, "Toggle tip"), "press Toggle tip")
   debug_assert(ux_word_rect(t, "Boil 60s per side") is Some(_), "when=showTip shown after toggle")
   debug_assert(du_press(t, "Order"), "press Order")
-  debug_assert(du_press(t, msg("chat_ui_add_to_chat")), "Add to chat")
-  debug_assert(m.draft_for("t-q4") == "Buy flour for 4 bagels\n\n> Bagel recipe", "proposal interpolated with live state")
+  debug_assert(t.query(view::Role::Button, label=msg("chat_ui_add_to_chat")) is None, "a person's press is asked for once")
+  debug_assert(m.draft_for("t-q4") == "Buy flour for 4 bagels\n\n> Bagel recipe", "in the composer, with live state")
+  debug_assert(du_press(t, "Get salt"), "press Get salt")
+  debug_assert(du_press(t, "+1 bagel") && du_press(t, "Order"), "another answer")
+  debug_assert(m.draft_for("t-q4") == "Buy flour for 5 bagels\n\n> Bagel recipe\n\nBuy salt\n\n> Bagel recipe", "in place of its last, the other button's kept: \{m.draft_for("t-q4")}")
+  let _ = m.dispatch(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::SetDraft("t-q4", "By Friday"))))
+  t.run_for(100.0)
+  debug_assert(du_press(t, "Order"), "asked once more")
+  debug_assert(m.draft_for("t-q4") == "By Friday\n\nBuy flour for 5 bagels\n\n> Bagel recipe", "a person's own words stay")
   t.dispose()
   set_web_views(None)
 }
@@ -1121,4 +1129,22 @@ test "v5 refresh button hides without refresh callback and invokes refresh callb
   t1.draw()
   debug_assert(hits.v == 1, "clicking v5 Update now invokes refresh callback once")
   t1.dispose()
+}
+
+test "generated UI: the same running page reads the current language in both directions" {
+  set_locale(comma_i18n::Locale::En)
+  let (_, t, seen, _) = du_open(true)
+  debug_assert(seen.length() == 1 && (seen[0].locale)() == "en", "mounted in English")
+  (seen[0].told)(DynamicUiTold::UiReady)
+  for pair in [(comma_i18n::Locale::ZhCn, "zh-CN"), (comma_i18n::Locale::En, "en")] {
+    let (language, tag) = pair
+    set_locale(language)
+    t.run_for(100.0)
+    debug_assert(seen.length() == 1 && (seen[0].locale)() == tag, "same mount reads the new locale")
+    (seen[0].told)(DynamicUiTold::UiHeight(280.0))
+    t.run_for(100.0)
+    debug_assert(du_height(t) == 280.0, "the original page is still live")
+  }
+  t.dispose()
+  set_web_views(None)
 }

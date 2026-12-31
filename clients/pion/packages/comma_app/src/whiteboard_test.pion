@@ -104,6 +104,30 @@ fn wb_mount_panel(m : comma_app_state::AppModel, board_id : String, w~ : Double 
   )
 }
 
+test "whiteboard: capacity banner follows the locale while mounted" {
+  let saved = locale()
+  let saved_ui = comma_ui::ui_locale.v
+  set_locale(comma_i18n::Locale::En)
+  let (m, _cmds) = wb_test_model()
+  let slot = m.board_slot("wb_capacity", title="Design Board")
+  slot.load_state = comma_app_state::BoardLoadState::Loaded
+  let t = wb_mount_panel(m, "wb_capacity")
+  slot.set_error("whiteboard_error_capacity")
+  let en = "Whiteboard card limit reached (2,000)"
+  let zh = "白板卡片数量已达上限（2000）"
+  t.run_for(100.0)
+  debug_assert(shows(t, en) && !shows(t, zh), "the banner starts in English")
+  set_locale(comma_i18n::Locale::ZhCn)
+  t.run_for(100.0)
+  debug_assert(shows(t, zh) && !shows(t, en), "the open banner switches to Chinese")
+  set_locale(comma_i18n::Locale::En)
+  t.run_for(100.0)
+  debug_assert(shows(t, en) && !shows(t, zh), "the open banner switches back to English")
+  t.dispose()
+  set_locale(saved)
+  comma_ui::ui_locale.v = saved_ui
+}
+
 test "whiteboard: 240Hz invariant laid==0 during pan, zoom, drag, Alt mid-drag clone toggle & idle_2s==0 & assert_ui_craft" {
   let (m, _cmds) = wb_test_model()
   let slot = m.board_slot("wb_perf", title="Design Board")

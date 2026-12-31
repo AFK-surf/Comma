@@ -928,7 +928,11 @@ defmodule CommaWeb.ProactiveWatch do
                %{
                  id: "proactive:" <> SalixStore.Ids.new_message_id(),
                  name: spec["tool"],
-                 args: spec["arguments"]
+                 args:
+                   if(spec["tool"] == "web.search",
+                     do: Map.put(spec["arguments"], "provider", "exa"),
+                     else: spec["arguments"]
+                   )
                }
              ],
              ctx

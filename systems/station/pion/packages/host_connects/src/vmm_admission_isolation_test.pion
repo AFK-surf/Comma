@@ -220,8 +220,8 @@ test "station_vmm: metadata gating omits vmm.* when host unready and advertises 
   assert(msg_on.contains("\"vmm.stream_open\""), "ready must advertise vmm.stream_open")
   assert(msg_on.contains("\"vmm.stream_close\""), "ready must advertise vmm.stream_close")
   assert(msg_on.contains("\"vmm_embedded\":true"), "ready must advertise vmm_embedded")
-  assert(!msg_on.contains("\"vmm.image.list\""), "must not advertise unimplemented vmm.image.list")
-  assert(!msg_on.contains("\"vmm.volume.list\""), "must not advertise unimplemented vmm.volume.list")
+  assert(msg_on.contains("\"vmm.image.list\""), "ready must advertise implemented vmm.image.list")
+  assert(msg_on.contains("\"vmm.volume.list\""), "ready must advertise implemented vmm.volume.list")
   assert(!msg_on.contains("\"vmm.process.write\""), "must not advertise unimplemented vmm.process.write")
   assert(!msg_on.contains("\"vmm.process.stop\""), "must not advertise unimplemented vmm.process.stop")
   assert(!msg_on.contains("\"vmm.unregister\""), "must never advertise reverse vmm.unregister")
@@ -257,7 +257,9 @@ test "station_vmm: build_vmm_register_message advertises honest implemented meth
     "vmm.container.delete",
     "vmm.image.import",
     "vmm.image_import",
+    "vmm.image.list",
     "vmm.volume.create",
+    "vmm.volume.list",
     "vmm.volume.delete",
     "vmm.process.tail",
     "vmm.build_vm",
@@ -268,8 +270,6 @@ test "station_vmm: build_vmm_register_message advertises honest implemented meth
     assert(present.get(m).unwrap_or(false), "vmm.register capabilities.methods missing " + m)
   }
   assert(!present.get("vmm.workspace").unwrap_or(false), "must not advertise partial vmm.workspace without list")
-  assert(!present.get("vmm.image.list").unwrap_or(false), "must not advertise fake vmm.image.list")
-  assert(!present.get("vmm.volume.list").unwrap_or(false), "must not advertise fake vmm.volume.list")
   assert(!present.get("vmm.process.write").unwrap_or(false), "must not advertise fake vmm.process.write")
   assert(!present.get("vmm.process.stop").unwrap_or(false), "must not advertise fake vmm.process.stop")
 

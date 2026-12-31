@@ -49,7 +49,7 @@ defmodule CommaWeb.CommaApiTest do
        }}
     end
 
-    def get_connected_account(_settings, id) do
+    def get_connected_account(_settings, id, _opts \\ []) do
       case Enum.find(
              SystemsRuntime.get_env(:comma_web, :comma_api_plugin_install_accounts, []),
              &(&1["id"] == id)

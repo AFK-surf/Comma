@@ -14,12 +14,13 @@ import "hostapi"
 import "ui"
 
 ///|
-/// What a read of the clipboard found: its words, its picture as PNG (empty: none), the files on it, and why there is
-/// no picture where one was there but could not be read ("" none).
+/// What a read of the clipboard found: its words, its picture as PNG (empty: none), the files on it, the folders on
+/// it by path (macOS Finder), and why there is no picture where one was there but could not be read ("" none).
 pub struct ClipSaid {
   pub text : String
   pub png : Bytes
   pub files : Array[(String, Bytes)]
+  pub folders : Array[String]
   pub picture_problem : String
 }
 
@@ -65,7 +66,7 @@ pub fn native_clip_port() -> ClipPort {
             ""
           }
           let png = if got.picture == hostapi::clip_png { got.png } else { Bytes::new(0) }
-          Some(ClipSaid::{ text: got.text, png, files: got.files, picture_problem: problem })
+          Some(ClipSaid::{ text: got.text, png, files: got.files, folders: got.folders, picture_problem: problem })
         }
       }
     },
@@ -123,6 +124,9 @@ pub fn picture_kind(data : Bytes) -> String {
 pub fn clip_files(said : ClipSaid) -> Array[(String, Bytes)] {
   if said.files.length() > 0 {
     return said.files
+  }
+  if said.folders.length() > 0 {
+    return []
   }
   if said.png.length() > 0 {
     return [("Pasted image.png", said.png)]
@@ -217,7 +221,10 @@ pub fn ClipboardHost::take_for(self : ClipboardHost, thread : String, said : Cli
   if !signals::untracked(fn() { self.bridge.model.takes_files(thread) }) {
     return
   }
-  if said.picture_problem == "too_large" && said.files.length() == 0 {
+  if said.folders.length() > 0 && takes_folder_paths(thread) {
+    write_folder_paths(self.bridge, thread, said.folders)
+  }
+  if said.picture_problem == "too_large" && said.files.length() == 0 && said.folders.length() == 0 {
     self.refused = self.refused + 1
     notify(self.bridge, comma_app::msg("clipboard_image_too_large"), comma_app_state::NoticeTone::NoticeFailed)
     return

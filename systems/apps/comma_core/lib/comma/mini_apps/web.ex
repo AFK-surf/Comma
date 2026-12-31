@@ -8,16 +8,29 @@ defmodule Comma.MiniApps.Web do
   alias Comma.MiniApps
   alias SalixAgent.Tools.Web
 
-  def search(rt, query) do
+  def search(rt, query, provider \\ nil) do
     with :ok <- access(rt),
          :ok <- validate_query(query),
-         :ok <- MiniApps.owner_available(rt.app, "web_search") do
-      case Web.search(query, receive_timeout: 15_000, retry: false, redirect: false) do
+         :ok <- MiniApps.owner_available(rt.app, "web_search"),
+         :ok <- check_provider(provider) do
+      case Web.search(query,
+             provider: :exa,
+             receive_timeout: 15_000,
+             retry: false,
+             redirect: false
+           ) do
         {:ok, results} -> {:ok, Enum.map(results, &Map.take(&1, ~w(title url text)))}
         {:error, :invalid} -> {:error, :invalid}
         {:error, _reason} -> {:error, :unavailable}
       end
     end
+  end
+
+  defp check_provider(provider) do
+    if provider in [nil, :exa, "exa"] and
+         SystemsRuntime.get_env(:comma_core, :mini_app_web_search_provider, :exa) == :exa,
+       do: :ok,
+       else: {:error, :unsupported}
   end
 
   defp validate_query(query) when is_binary(query) do

@@ -1391,7 +1391,9 @@ defmodule CommaWeb.IMessageGroupReplyTest do
                    send(test_pid, :ssrf_escaped)
                    {:ok, []}
                  end,
-                 web_search: fn query, _opts ->
+                 web_search: fn query, opts ->
+                   send(test_pid, {:search_provider, query, opts[:provider]})
+
                    {:ok,
                     [%{"title" => "Result", "url" => "https://example.com", "text" => query}]}
                  end,
@@ -1455,6 +1457,7 @@ defmodule CommaWeb.IMessageGroupReplyTest do
       refute_received :ssrf_escaped
       assert_received {:group_reply_outcome, "replied"}
       assert_received {:ssrf_and_cap_results, [r1, r2, r3, r4, r5]}
+      for query <- ~w(q1 q2 q3), do: assert_received({:search_provider, ^query, :exa})
       assert r1 == %{"error" => "invalid_or_private_url"}
       assert r2["ok"] == true
       assert r3["ok"] == true
@@ -1475,7 +1478,10 @@ defmodule CommaWeb.IMessageGroupReplyTest do
                    :ok
                  end,
                  list_space_messages: fn _, _, _ -> {:ok, []} end,
-                 web_search: fn _, _ -> {:ok, []} end,
+                 web_search: fn _, opts ->
+                   send(test_pid, {:loop_search_provider, opts[:provider]})
+                   {:ok, []}
+                 end,
                  llm_complete: fn _, _, _, _ ->
                    {:assistant, "", [%{id: "loop", name: "web_search", args: %{"query" => "x"}}]}
                  end,
@@ -1486,6 +1492,7 @@ defmodule CommaWeb.IMessageGroupReplyTest do
                )
 
       assert_received {:group_reply_outcome, "model_failed"}
+      assert_received {:loop_search_provider, :exa}
       assert_received {:loop_typing, true}
       assert_received {:loop_typing, false}
       refute_received :unexpected_loop_send

@@ -48,6 +48,7 @@ pub struct TaskEngine {
   clock : () -> Int64
   world : Option[World]
   archive_dir : String
+  on_thread_entries : Option[(Int64, Option[String], Int64, Int64) -> Unit]
 }
 
 /// Opens the SQLite-backed TaskEngine in standby mode without touching live running turns.
@@ -60,6 +61,7 @@ pub fn TaskEngine::open(
   max_pending : Int = DEFAULT_MAX_PENDING,
   busy_timeout_ms : Int = DEFAULT_BUSY_TIMEOUT_MS,
   owner_guard : Option[OwnerGuard] = None,
+  on_thread_entries : Option[(Int64, Option[String], Int64, Int64) -> Unit] = None,
 ) -> Result[TaskEngine, String] {
   let db = TaskDb::open(w, data_dir, busy_timeout_ms=busy_timeout_ms, owner_guard=owner_guard)?
   let archive_dir = fs::join(data_dir, "archive")
@@ -72,7 +74,7 @@ pub fn TaskEngine::open(
     }
   }
   let hub = SessionHub::new(db, clock, executor, max_pending=max_pending, index_session_in_tx=Some(idx_fn))
-  Ok(TaskEngine::{ db, hub, clock, world: Some(w), archive_dir })
+  Ok(TaskEngine::{ db, hub, clock, world: Some(w), archive_dir, on_thread_entries })
 }
 
 pub fn TaskEngine::open_with_db(
@@ -80,9 +82,10 @@ pub fn TaskEngine::open_with_db(
   clock : () -> Int64,
   executor : TurnExecutor,
   max_pending : Int = DEFAULT_MAX_PENDING,
+  on_thread_entries : Option[(Int64, Option[String], Int64, Int64) -> Unit] = None,
 ) -> Result[TaskEngine, String] {
   let hub = SessionHub::new(db, clock, executor, max_pending=max_pending)
-  Ok(TaskEngine::{ db, hub, clock, world: None, archive_dir: "" })
+  Ok(TaskEngine::{ db, hub, clock, world: None, archive_dir: "", on_thread_entries })
 }
 
 pub fn TaskEngine::open_memory(
@@ -90,9 +93,84 @@ pub fn TaskEngine::open_memory(
   executor : TurnExecutor,
   max_pending : Int = DEFAULT_MAX_PENDING,
   owner_guard : Option[OwnerGuard] = None,
+  on_thread_entries : Option[(Int64, Option[String], Int64, Int64) -> Unit] = None,
 ) -> Result[TaskEngine, String] {
   let db = TaskDb::open_memory(owner_guard=owner_guard)?
-  TaskEngine::open_with_db(db, clock, executor, max_pending=max_pending)
+  TaskEngine::open_with_db(db, clock, executor, max_pending=max_pending, on_thread_entries=on_thread_entries)
+}
+
+fn TaskEngine::emit_thread_entries(
+  self : TaskEngine,
+  thread_id : Int64,
+  host : Option[String],
+  first_n : Int64,
+  last_n : Int64,
+) -> Unit {
+  if thread_id <= 0L || first_n <= 0L || last_n < first_n {
+    return
+  }
+  match self.on_thread_entries {
+    Some(cb) => cb(thread_id, host, first_n, last_n)
+    None => ()
+  }
+}
+
+/// Resolves the authoritative workspace host (`salix:<id>`) owning `thread_id` inside an active
+/// SQLite transaction. SQL semantics match `station_store/src/reads.pion:Store::thread_host_of` 1:1:
+/// 1. Missing thread -> `Ok(None)`.
+/// 2. Non-empty `threads.home` -> `sessions.host` of that home session ONLY (never falls back).
+/// 3. NULL/empty `threads.home` -> first `thread_sessions` row with `s.host IS NOT NULL` ordered by
+///    `ts.joined_at ASC, ts.rowid ASC LIMIT 1`.
+fn db_thread_host_of(d : sql_db::Db, thread_id : Int64) -> Result[Option[String], String] {
+  let mut found = false
+  let mut home : Option[String] = None
+  match d.each_row_args(
+    "SELECT home FROM threads WHERE id = ?",
+    [sql_db::SqlArg::I64(thread_id)],
+    fn(cur : sql_db::RowCursor) {
+      found = true
+      home = cur.opt_str(0)
+    },
+  ) {
+    Ok(_) => ()
+    Err(e) => return Err(e.message)
+  }
+  if !found {
+    return Ok(None)
+  }
+  match home {
+    Some(h) if h.length() > 0 => {
+      let mut s_host : Option[String] = None
+      match d.each_row_args(
+        "SELECT host FROM sessions WHERE key = ?",
+        [sql_db::SqlArg::Str(h)],
+        fn(cur : sql_db::RowCursor) {
+          match cur.opt_str(0) {
+            Some(v) if v.length() > 0 => s_host = Some(v)
+            _ => ()
+          }
+        },
+      ) {
+        Ok(_) => return Ok(s_host)
+        Err(e) => return Err(e.message)
+      }
+    }
+    _ => ()
+  }
+  let mut host : Option[String] = None
+  match d.each_row_args(
+    "SELECT s.host FROM thread_sessions ts JOIN sessions s ON s.key = ts.session WHERE ts.thread = ? AND s.host IS NOT NULL ORDER BY ts.joined_at ASC, ts.rowid ASC LIMIT 1",
+    [sql_db::SqlArg::I64(thread_id)],
+    fn(cur : sql_db::RowCursor) {
+      match cur.opt_str(0) {
+        Some(v) if v.length() > 0 => host = Some(v)
+        _ => ()
+      }
+    },
+  ) {
+    Ok(_) => Ok(host)
+    Err(e) => Err(e.message)
+  }
 }
 
 pub fn TaskEngine::hub(self : TaskEngine) -> SessionHub {
@@ -1159,11 +1237,11 @@ pub fn TaskEngine::task_put(
   let msgs = parse_put_messages(params, now)?
   let accepted : Array[base_codec::Json] = []
   let committed : Array[base_codec::Json] = []
-  let (call_through, sessions_to_run, is_unknown, is_gone, present_slots) = self.db.tx_task(
-    fn(d : sql_db::Db) -> Result[(Int64, Array[String], Bool, Bool, Array[(String, String)]), TaskError] {
+  let (call_through, sessions_to_run, is_unknown, is_gone, present_slots, put_tid, put_first_n, put_last_n, put_host) = self.db.tx_task(
+    fn(d : sql_db::Db) -> Result[(Int64, Array[String], Bool, Bool, Array[(String, String)], Int64, Int64, Int64, Option[String]), TaskError] {
       let (thread_id, old_through, old_answered) = match find_task_thread(d, peer, task)? {
         Some(row) => row
-        None => return Ok((0L, [], true, true, []))
+        None => return Ok((0L, [], true, true, [], 0L, 0L, 0L, None))
       }
       confirm_claims(d, thread_id, params, accepted)?
       let slots = load_task_slots(d, thread_id)?
@@ -1226,13 +1304,15 @@ pub fn TaskEngine::task_put(
       }
       if present.length() == 0 {
         if arrival is Some(_) { drop_arrivals(d, thread_id)? }
-        return Ok((0L, [], false, true, []))
+        return Ok((0L, [], false, true, [], 0L, 0L, 0L, None))
       }
 
       // 3. Deliver messages in ascending host_seq order, intersecting `target ∩ visible_to_slots`
       //    across live (non-stopped) slots only.
       let mut db_through = old_through
       let touched_sessions : Array[String] = []
+      let mut inserted_first = 0L
+      let mut inserted_last = 0L
       let mut waiting = task_row_exists(d,"SELECT 1 FROM task_arrivals WHERE thread=? LIMIT 1",[sql_db::SqlArg::I64(thread_id)])?
       for m in msgs {
         match arrival {
@@ -1406,6 +1486,12 @@ pub fn TaskEngine::task_put(
               Ok(_) => ()
               Err(e) => return Err(task_err("storage_error", e.message))
             }
+            if inserted_first == 0L || seq < inserted_first {
+              inserted_first = seq
+            }
+            if seq > inserted_last {
+              inserted_last = seq
+            }
             seq
           }
         }
@@ -1487,7 +1573,15 @@ pub fn TaskEngine::task_put(
         Ok(_) => ()
         Err(e) => return Err(task_err("storage_error", e.message))
       }
-      Ok((db_through, touched_sessions, false, false, present))
+      let thread_host = if inserted_first > 0L {
+        match db_thread_host_of(d, thread_id) {
+          Ok(h) => h
+          Err(e) => return Err(task_err("storage_error", e))
+        }
+      } else {
+        None
+      }
+      Ok((db_through, touched_sessions, false, false, present, thread_id, inserted_first, inserted_last, thread_host))
     },
   )?
   if is_unknown {
@@ -1498,6 +1592,9 @@ pub fn TaskEngine::task_put(
   }
   if is_gone {
     return Ok(base_codec::json_obj([("gone", base_codec::json_bool(true))]))
+  }
+  if put_first_n > 0L {
+    self.emit_thread_entries(put_tid, put_host, put_first_n, put_last_n)
   }
 
   if inline_drain {
@@ -1583,7 +1680,7 @@ pub fn TaskEngine::task_say(
   let now = (self.clock)()
   let cap = self.hub.max_pending()
 
-  let (seq, _is_dup, run_sessions) = self.db.tx_task(fn(d : sql_db::Db) -> Result[(Int64, Bool, Array[String]), TaskError] {
+  let (say_tid, seq, is_dup, run_sessions, say_host) = self.db.tx_task(fn(d : sql_db::Db) -> Result[(Int64, Int64, Bool, Array[String], Option[String]), TaskError] {
     let thread_id = match find_task_thread(d, peer, task)? {
       Some((tid, _, _)) => tid
       None => return Err(task_err("unknown_task", "no Task " + task + " of this station"))
@@ -1692,7 +1789,7 @@ pub fn TaskEngine::task_say(
                 None => ()
               }
             }
-            return Ok((existing_seq, true, dup_skeys))
+            return Ok((thread_id, existing_seq, true, dup_skeys, None))
           }
           None => ()
         }
@@ -1803,8 +1900,16 @@ pub fn TaskEngine::task_say(
       }
       skeys.push(sl.session_key)
     }
-    Ok((assigned_seq, false, skeys))
+    let say_host = match db_thread_host_of(d, thread_id) {
+      Ok(h) => h
+      Err(e) => return Err(task_err("storage_error", e))
+    }
+    Ok((thread_id, assigned_seq, false, skeys, say_host))
   })?
+
+  if !is_dup {
+    self.emit_thread_entries(say_tid, say_host, seq, seq)
+  }
 
   if auto_run {
     for skey in run_sessions {
@@ -1831,7 +1936,7 @@ fn TaskEngine::commit_assistant_reply_in_tx(
   remote_seq : Option[Int64] = None,
   attachments : Option[String] = None,
   answered : Option[Int64] = None,
-) -> Result[(Int64, Int64, String), String] {
+) -> Result[(Int64, Int64, String, Bool), String] {
   let mut active = false
   match d.each_row_args(
     "SELECT state, generation FROM pion_turn_sessions WHERE session_key = ?",
@@ -1906,7 +2011,7 @@ fn TaskEngine::commit_assistant_reply_in_tx(
           [sql_opt_i64(remote_seq), sql_db::SqlArg::Str(req.session_key), sql_db::SqlArg::I64(thread_id), sql_db::SqlArg::Str(ts)],
         ) {
           Err(e) => return Err(e.message)
-          Ok(_) => return Ok((thread_id, seq, ts))
+          Ok(_) => return Ok((thread_id, seq, ts, false))
         }
       }
       Err(e) => return Err(e.message)
@@ -1946,7 +2051,7 @@ fn TaskEngine::commit_assistant_reply_in_tx(
     "INSERT INTO pion_turn_entry_meta (thread, n, host_seq, author_session) VALUES (?, ?, NULL, ?)",
     [sql_db::SqlArg::I64(thread_id), sql_db::SqlArg::I64(seq), sql_db::SqlArg::Str(req.session_key)],
   ) {
-    Ok(_) => Ok((thread_id, seq, ts))
+    Ok(_) => Ok((thread_id, seq, ts, true))
     Err(e) => Err(e.message)
   }
 }
@@ -1962,8 +2067,8 @@ fn TaskEngine::commit_assistant_reply(
   answered : Option[Int64] = None,
 ) -> Result[(Int64, String), String] {
   let now = (self.clock)()
-  self.db.tx(fn(d : sql_db::Db) -> Result[(Int64, String), String] {
-    let (thread_id, seq, ts) = self.commit_assistant_reply_in_tx(
+  let (thread_id, seq, ts, inserted, thread_host) = self.db.tx(fn(d : sql_db::Db) -> Result[(Int64, Int64, String, Bool, Option[String]), String] {
+    let (thread_id, seq, ts, inserted) = self.commit_assistant_reply_in_tx(
       d,
       now,
       req,
@@ -1975,13 +2080,18 @@ fn TaskEngine::commit_assistant_reply(
       answered = answered,
     )?
     self.index_task_in_tx(d, thread_id)?
-    Ok((seq, ts))
-  })
+    let thread_host = if inserted { db_thread_host_of(d, thread_id)? } else { None }
+    Ok((thread_id, seq, ts, inserted, thread_host))
+  })?
+  if inserted {
+    self.emit_thread_entries(thread_id, thread_host, seq, seq)
+  }
+  Ok((seq, ts))
 }
 
 fn TaskEngine::commit_milestone(self : TaskEngine, req : TurnRequest, milestone : String) -> Result[Unit, String] {
   let now = (self.clock)()
-  self.db.tx(fn(d : sql_db::Db) -> Result[Unit, String] {
+  let (thread_id, seq, thread_host) = self.db.tx(fn(d : sql_db::Db) -> Result[(Int64, Int64, Option[String]), String] {
     let mut active = false
     match d.each_row_args(
       "SELECT state, generation FROM pion_turn_sessions WHERE session_key = ?",
@@ -2040,10 +2150,14 @@ fn TaskEngine::commit_milestone(self : TaskEngine, req : TurnRequest, milestone 
       "INSERT INTO pion_turn_entry_meta (thread, n, host_seq, author_session) VALUES (?, ?, NULL, ?)",
       [sql_db::SqlArg::I64(thread_id), sql_db::SqlArg::I64(seq), sql_db::SqlArg::Str(req.session_key)],
     ) {
-      Ok(_) => Ok(())
-      Err(e) => Err(e.message)
+      Ok(_) => ()
+      Err(e) => return Err(e.message)
     }
-  })
+    let thread_host = db_thread_host_of(d, thread_id)?
+    Ok((thread_id, seq, thread_host))
+  })?
+  self.emit_thread_entries(thread_id, thread_host, seq, seq)
+  Ok(())
 }
 
 /// Drains pending work for `session_key` (verifying `session_key` belongs to `task`),
@@ -2694,7 +2808,7 @@ pub fn TaskEngine::deliver_station_notice(
     return Ok(false)
   }
   let now = (self.clock)()
-  self.db.tx_task(fn(d : sql_db::Db) -> Result[Bool, TaskError] {
+  let committed = self.db.tx_task(fn(d : sql_db::Db) -> Result[Option[(Int64, Int64, Option[String])], TaskError] {
     let mut thread_id = 0L
     match d.each_row_args(
       "SELECT ts.thread FROM thread_sessions ts JOIN sessions s ON s.key = ts.session LEFT JOIN pion_turn_sessions ps ON ps.session_key = ts.session WHERE ts.session = ? AND IFNULL(ps.state, 'idle') != 'stopped' ORDER BY ts.joined_at ASC, ts.rowid ASC LIMIT 1",
@@ -2707,7 +2821,7 @@ pub fn TaskEngine::deliver_station_notice(
       Err(e) => return Err(task_err("storage_error", e.message))
     }
     if thread_id <= 0L {
-      return Ok(false)
+      return Ok(None)
     }
     let assigned_seq = next_entry_n(d, thread_id)?
     match d.run_args(
@@ -2745,10 +2859,22 @@ pub fn TaskEngine::deliver_station_notice(
       Err(e) => return Err(task_err("storage_error", e.message))
     }
     match self.index_task_in_tx(d, thread_id) {
-      Ok(()) => Ok(true)
-      Err(e) => Err(task_err("storage_error", e))
+      Ok(()) => ()
+      Err(e) => return Err(task_err("storage_error", e))
     }
-  })
+    let thread_host = match db_thread_host_of(d, thread_id) {
+      Ok(h) => h
+      Err(e) => return Err(task_err("storage_error", e))
+    }
+    Ok(Some((thread_id, assigned_seq, thread_host)))
+  })?
+  match committed {
+    Some((tid, seq, host_opt)) => {
+      self.emit_thread_entries(tid, host_opt, seq, seq)
+      Ok(true)
+    }
+    None => Ok(false)
+  }
 }
 
 /// Lists distinct session keys bound to `peer` in `tasks_elsewhere` / `thread_sessions` / `task_sessions`.

@@ -24,6 +24,10 @@ import type {
   ChatAttachmentIntakeOutcome,
 } from "../chat/coordinator/hostContract.ts";
 import { INTAKE_FAILURE_PREFIX, type PickRoom } from "../chat/views.ts";
+import {
+  attachmentUploadFailure,
+  type AttachmentError,
+} from "../chat/model/attachmentFailure.ts";
 import type { StationAttachment } from "../contract.ts";
 import type { Ctx } from "../ctx.ts";
 import type { ChatAt } from "./chat.ts";
@@ -46,7 +50,7 @@ export type ComposerFile = {
   size: number;
   image: boolean;
   done: StationAttachment | null;
-  error: string | null;
+  error: AttachmentError | null;
   local?: true | undefined;
 };
 
@@ -404,7 +408,7 @@ export class StationComposer {
         size,
         image: IMAGE.test(name),
         done: null,
-        error: size > MAX_FILE ? "The file is larger than the machine takes." : null,
+        error: size > MAX_FILE ? { code: "too_large", limit: MAX_FILE } : null,
       },
     ];
     if (size <= MAX_FILE) draft.sources.set(id, source);
@@ -424,7 +428,7 @@ export class StationComposer {
         size: 0,
         image: error?.isImage ?? false,
         done: null,
-        error: error?.message ?? "The selected file could not be attached.",
+        error: error?.message ?? { code: "admission" },
       };
     });
     draft.files = [...draft.files, ...failed];
@@ -458,7 +462,7 @@ export class StationComposer {
           onSuccess: (done) => this.#settle(at, draft, next.id, { done }),
           onFailure: (e) =>
             this.#settle(at, draft, next.id, {
-              error: e.message || "The file could not go up to the machine.",
+              error: attachmentUploadFailure(e, MAX_FILE),
             }),
         }),
         Effect.ensuring(
@@ -523,7 +527,7 @@ export class StationComposer {
     at: DraftAt,
     draft: Draft,
     id: string,
-    outcome: { done: StationAttachment } | { error: string }
+    outcome: { done: StationAttachment } | { error: AttachmentError }
   ): void {
     if (this.#drafts.get(keyOf(at)) !== draft || !draft.files.some((f) => f.id === id))
       return;

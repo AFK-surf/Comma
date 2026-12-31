@@ -1,5 +1,5 @@
 /* oxlint-disable jsx-a11y/prefer-tag-over-role -- The poster preview must remain a canvas for deterministic PNG export. */
-import { useCommaLocale, useCommaMessages } from "@comma/i18n/react";
+import { useCommaMessages } from "@comma/i18n/react";
 import { uiClock, type CancelUiTimer } from "@comma/ui/clock";
 import { Button, CloseButton } from "@comma/ui/components/Button";
 import { CheckIcon, CopyIcon, DownloadIcon } from "@comma/ui/components/icons";
@@ -90,7 +90,6 @@ export function WidgetShareImageDialog({
   iosStoreUrl = COMMA_IOS_STORE_URL,
   androidStoreUrl = COMMA_ANDROID_STORE_URL,
 }: WidgetShareImageDialogProps) {
-  const locale = useCommaLocale();
   const messages = useCommaMessages();
   const titleId = useId();
 
@@ -405,13 +404,10 @@ export function WidgetShareImageDialog({
     try {
       const blob = await encodePosterBlob();
       if (gen !== saveGenRef.current) return;
-      await downloadFile(
-        {
-          fileName: widgetShareFileName(dateLabel),
-          resolve: async () => blob,
-        },
-        { locale }
-      );
+      await downloadFile({
+        fileName: widgetShareFileName(dateLabel),
+        resolve: async () => blob,
+      });
     } catch {
       if (gen !== saveGenRef.current) return;
       toast.error(messages.chat_share_image_save_failed(), {
@@ -421,7 +417,7 @@ export function WidgetShareImageDialog({
     } finally {
       if (gen === saveGenRef.current) setSaving(false);
     }
-  }, [dateLabel, encodePosterBlob, locale, messages, saving]);
+  }, [dateLabel, encodePosterBlob, messages, saving]);
 
   if (!activePoster) return null;
 

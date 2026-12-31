@@ -424,13 +424,15 @@ defmodule CommaWeb.AdminHostedModelEndpoints do
   # ── rows ─────────────────────────────────────────────────────────────
 
   defp read_rows(keys) do
-    Enum.reduce_while(keys, {:ok, []}, fn key, {:ok, acc} ->
-      case read_row(key) do
-        {:ok, nil} -> {:cont, {:ok, acc ++ [%{"key" => key, "policy" => nil, "revision" => nil}]}}
-        {:ok, row} -> {:cont, {:ok, acc ++ [row]}}
-        {:error, _reason} = error -> {:halt, error}
-      end
-    end)
+    with {:ok, rows} <- HostedModels.get_many(keys) do
+      {:ok,
+       Enum.map(keys, fn key ->
+         case Map.fetch(rows, key) do
+           {:ok, row} -> public_row(row)
+           :error -> %{"key" => key, "policy" => nil, "revision" => nil}
+         end
+       end)}
+    end
   end
 
   defp read_row(key) do

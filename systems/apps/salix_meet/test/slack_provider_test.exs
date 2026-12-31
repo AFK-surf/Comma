@@ -44,7 +44,16 @@ defmodule SalixMeet.SlackProviderTest do
     use Agent
 
     def start_link(_ \\ []), do: Agent.start_link(fn -> [] end, name: __MODULE__)
-    def join(doc), do: Agent.update(__MODULE__, &[doc | &1])
+
+    def join(doc) do
+      Agent.update(__MODULE__, &[doc | &1])
+
+      case SystemsRuntime.get_env(:salix_meet, :slack_test_join_result, :ok) do
+        fun when is_function(fun, 1) -> fun.(doc)
+        other -> other
+      end
+    end
+
     def calls, do: Agent.get(__MODULE__, &Enum.reverse/1)
     def reset, do: Agent.update(__MODULE__, fn _ -> [] end)
   end
@@ -1127,6 +1136,23 @@ defmodule SalixMeet.SlackProviderTest do
         assert opts[:limit] == 30
       end
 
+      assert {:ok, result} =
+               SalixMeet.PreparationSources.read(plan, %{
+                 "operation" => "search",
+                 "channel" => "CPUBLIC01",
+                 "query" => "commitment",
+                 "count" => 999,
+                 "cursor" => nil
+               })
+
+      assert result["source_label"] == ["scope|meeting-public-sources|CPUBLIC01"]
+      assert result["request_cursor"] == nil
+      assert_received {:preparation_search, scope, opts}
+      assert scope == %{"tenant_id" => tenant_id, "workspace_id" => "TPUBLIC"}
+      assert opts[:channel_id] == "CPUBLIC01"
+      assert opts[:limit] == 30
+      assert opts[:cursor] == nil
+
       assert {:error, :invalid_meeting_shared_source} =
                SalixMeet.PreparationSources.read(plan, %{
                  "operation" => "search",
@@ -1350,6 +1376,7 @@ defmodule SalixMeet.SlackProviderTest do
 
     assert eventually(fn -> length(meeting_ids()) == 1 end)
     [meeting_id] = meeting_ids()
+    assert eventually(fn -> length(RuntimeDriver.calls()) == 1 end)
     assert [%{"id" => ^meeting_id, "state" => join_state}] = RuntimeDriver.calls()
     assert join_state["meet_url"] == "https://meet.google.com/abc-defg-hij?authuser=0"
   end
@@ -1435,6 +1462,7 @@ defmodule SalixMeet.SlackProviderTest do
     assert {:ok, %{"meeting_id" => meeting_id, "status" => "joining"}} =
              SalixMeet.SlackProvider.join_from_router(connect, source, %{})
 
+    assert eventually(fn -> length(RuntimeDriver.calls()) == 1 end)
     assert [join_call] = RuntimeDriver.calls()
     assert get_in(join_call, ["state", "meeting_id"]) == meeting_id
     assert get_in(join_call, ["state", "meet_url"]) == "https://meet.google.com/abc-defg-hij"
@@ -1490,6 +1518,7 @@ defmodule SalixMeet.SlackProviderTest do
                "meet_url" => "https://meet.google.com/abc-defg-hij"
              })
 
+    assert eventually(fn -> length(RuntimeDriver.calls()) == 1 end)
     assert [join_call] = RuntimeDriver.calls()
     assert get_in(join_call, ["state", "meet_url"]) == "https://meet.google.com/abc-defg-hij"
   end
@@ -1513,6 +1542,7 @@ defmodule SalixMeet.SlackProviderTest do
                )
              )
 
+    assert eventually(fn -> length(RuntimeDriver.calls()) == 1 end)
     assert [join_call] = RuntimeDriver.calls()
     assert get_in(join_call, ["state", "meet_url"]) == "https://meet.google.com/abc-defg-hij"
 
@@ -1558,6 +1588,7 @@ defmodule SalixMeet.SlackProviderTest do
     assert {:ok, %{"meeting_id" => meeting_id, "status" => "joining"}} =
              SalixMeet.FeishuProvider.join_from_router(connect, source, %{})
 
+    assert eventually(fn -> length(RuntimeDriver.calls()) == 1 end)
     assert [join_call] = RuntimeDriver.calls()
     assert get_in(join_call, ["state", "meeting_id"]) == meeting_id
     assert get_in(join_call, ["state", "meet_url"]) == "https://meet.google.com/abc-defg-hij"
@@ -1740,6 +1771,88 @@ defmodule SalixMeet.SlackProviderTest do
     assert length(MockSlack.requests("chat.postMessage")) == posted
   end
 
+  test "Round 3 #2c & #5a: SlackProvider.notify_status propagates send error and rejected different-URL join does not pollute pending_triggers",
+       %{tenant_id: tenant_id, group_id: group_id} do
+    connect =
+      seed_slack_connect(group_id, %{
+        "tenant_id" => tenant_id,
+        "connect_id" => "slack-r3-checks",
+        "app_id" => "A-r3",
+        "signing_secret" => "slack-secret",
+        "workspace_id" => "T-r3",
+        "bot_token" => "xoxb-r3",
+        "oauth_completed_at" => 1
+      })
+
+    # #2c: notify_status returns {:error, _} instead of swallowing API failure.
+    MockSlack.respond("chat.postMessage", %{"ok" => false, "error" => "channel_not_found"})
+
+    err_state = %{
+      "tenant_id" => tenant_id,
+      "group_id" => group_id,
+      "provider" => "slack",
+      "connect_id" => connect["connect_id"],
+      "slack_ref" => %{"channel_id" => "C-r3", "thread_ts" => "800.000"}
+    }
+
+    assert {:error, _reason} =
+             SalixMeet.SlackProvider.notify_status("mtg-r3-err", err_state, %{
+               "type" => "status",
+               "status" => "already_in_meeting"
+             })
+
+    # #5a: Same thread with a different Meet URL is rejected without polluting existing meeting's pending_triggers.
+    source_1 = %{
+      "connect_id" => connect["connect_id"],
+      "source_message_id" => "ev-r3-1",
+      "text" => "join https://meet.google.com/aaa-bbbb-ccc",
+      "metadata" => %{
+        "event_id" => "ev-r3-1",
+        "event_type" => "message",
+        "channel_id" => "C-r3-thread",
+        "thread_ts" => "900.000",
+        "message_ts" => "900.001",
+        "event_ts" => "900.001",
+        "user_id" => "U1"
+      }
+    }
+
+    assert {:ok, %{"meeting_id" => meeting_id, "status" => "joining"}} =
+             SalixMeet.SlackProvider.join_from_router(connect, source_1, %{})
+
+    assert eventually(fn ->
+             case Store.get(meeting_id) do
+               {:ok, %{"state" => state}, _} ->
+                 get_in(state, ["join_dispatch", "status"]) == "dispatched" and
+                   SalixMeet.Meeting.pending_triggers(state) == []
+
+               _ ->
+                 false
+             end
+           end)
+
+    source_diff = %{
+      "connect_id" => connect["connect_id"],
+      "source_message_id" => "ev-r3-diff",
+      "text" => "join https://meet.google.com/ddd-eeee-fff",
+      "metadata" => %{
+        "event_id" => "ev-r3-diff",
+        "event_type" => "message",
+        "channel_id" => "C-r3-thread",
+        "thread_ts" => "900.000",
+        "message_ts" => "900.002",
+        "event_ts" => "900.002",
+        "user_id" => "U1"
+      }
+    }
+
+    assert {:error, :meeting_thread_has_different_meeting} =
+             SalixMeet.SlackProvider.join_from_router(connect, source_diff, %{})
+
+    assert {:ok, %{"state" => after_reject}, _} = Store.get(meeting_id)
+    assert SalixMeet.Meeting.pending_triggers(after_reject) == []
+  end
+
   test "Feishu terminal publication checkpoints summary and unavailable artifacts independently",
        %{tenant_id: tenant_id, group_id: group_id} do
     connect =
@@ -1853,6 +1966,11 @@ defmodule SalixMeet.SlackProviderTest do
 
     assert {:ok, %{"meeting_id" => meeting_id, "status" => "joining", "provider" => "lark"}} =
              SalixMeet.ProviderDispatcher.join_from_router(connect, source, %{})
+
+    assert eventually(fn ->
+             length(RuntimeDriver.calls()) == 1 and
+               length(RecordingLarkDirectDelivery.records()) == 1
+           end)
 
     assert [join_call] = RuntimeDriver.calls()
     assert get_in(join_call, ["state", "meeting_id"]) == meeting_id
@@ -1989,7 +2107,497 @@ defmodule SalixMeet.SlackProviderTest do
              )
 
     refute other_connect_meeting in [meeting_id, other_thread_meeting]
+    assert eventually(fn -> length(RuntimeDriver.calls()) == 3 end)
     assert length(RuntimeDriver.calls()) == 3
+  end
+
+  test "Slack, Feishu, and Lark join_from_router return immediately while RuntimeDriver.join is blocked on a barrier",
+       %{tenant_id: tenant_id, group_id: group_id} do
+    test_pid = SystemsRuntime.Proc.self()
+
+    SystemsRuntime.put_env(:salix_meet, :slack_test_join_result, fn doc ->
+      SystemsRuntime.Proc.send(test_pid, {:join_blocked, SystemsRuntime.Proc.self(), doc["id"]})
+
+      SystemsRuntime.Proc.receive do
+        :release -> :ok
+      end
+    end)
+
+    on_exit(fn -> SystemsRuntime.delete_env(:salix_meet, :slack_test_join_result) end)
+
+    slack =
+      seed_slack_connect(group_id, %{
+        "tenant_id" => tenant_id,
+        "connect_id" => "slack-async-barrier",
+        "app_id" => "A-async-barrier",
+        "workspace_id" => "T-async-barrier",
+        "bot_token" => "xoxb-async-barrier",
+        "oauth_completed_at" => 1
+      })
+
+    feishu =
+      seed_feishu_connect(group_id, %{
+        "tenant_id" => tenant_id,
+        "connect_id" => "feishu-async-barrier",
+        "app_id" => "cli_feishu_async_barrier",
+        "bot_open_id" => "ou_bot"
+      })
+
+    lark =
+      seed_lark_connect(group_id, %{
+        "tenant_id" => tenant_id,
+        "connect_id" => "lark-async-barrier"
+      })
+
+    slack_source = %{
+      "provider" => "slack",
+      "connect_id" => slack["connect_id"],
+      "source_message_id" => "im_provider:slack:async-barrier",
+      "text" => "join https://meet.google.com/sla-ckba-rrr",
+      "metadata" => %{
+        "channel_id" => "C-async-barrier",
+        "thread_ts" => "600.001",
+        "message_ts" => "600.002",
+        "event_ts" => "600.002",
+        "event_id" => "Ev-async-barrier",
+        "event_type" => "message",
+        "user_id" => "U-async-human"
+      }
+    }
+
+    feishu_source = %{
+      "provider" => "feishu",
+      "connect_id" => feishu["connect_id"],
+      "source_message_id" => "im_provider:feishu:async-barrier",
+      "text" => "join https://meet.google.com/fei-shub-arr",
+      "metadata" => %{
+        "chat_id" => "oc_feishu_async_barrier",
+        "chat_type" => "group",
+        "message_id" => "om_feishu_async_barrier",
+        "sender_open_id" => "ou_feishu_async",
+        "tenant_key" => "tenant-async"
+      }
+    }
+
+    lark_source = %{
+      "provider" => "lark",
+      "connect_id" => lark["connect_id"],
+      "source_message_id" => "im_provider:lark:async-barrier",
+      "text" => "join https://meet.google.com/lar-kbar-rrr",
+      "metadata" => %{
+        "chat_id" => "oc_lark_async_barrier",
+        "chat_type" => "group",
+        "message_id" => "om_lark_async_barrier",
+        "sender_open_id" => "ou_lark_async",
+        "tenant_key" => "tenant-async"
+      }
+    }
+
+    assert {:ok, %{"meeting_id" => slack_id, "status" => "joining", "provider" => "slack"}} =
+             SalixMeet.SlackProvider.join_from_router(slack, slack_source, %{})
+
+    assert {:ok, %{"meeting_id" => feishu_id, "status" => "joining", "provider" => "feishu"}} =
+             SalixMeet.FeishuProvider.join_from_router(feishu, feishu_source, %{})
+
+    assert {:ok, %{"meeting_id" => lark_id, "status" => "joining", "provider" => "lark"}} =
+             SalixMeet.LarkProvider.join_from_router(lark, lark_source, %{})
+
+    for expected_id <- [slack_id, feishu_id, lark_id] do
+      settle_receive({:join_blocked, worker_pid, ^expected_id})
+      SystemsRuntime.Proc.send(worker_pid, :release)
+    end
+
+    for meeting_id <- [slack_id, feishu_id, lark_id] do
+      assert eventually(fn ->
+               case Store.get(meeting_id) do
+                 {:ok, %{"state" => state}, _} ->
+                   get_in(state, ["join_dispatch", "status"]) == "dispatched" and
+                     not Map.has_key?(state, "pending_trigger") and
+                     not Map.has_key?(state, "pending_immediate_join")
+
+                 _ ->
+                   false
+               end
+             end)
+    end
+
+    assert Enum.any?(
+             RecordingFeishuDirectDelivery.records(),
+             &(&1["operation_ref"] == "meeting:#{feishu_id}:joining")
+           )
+
+    assert Enum.any?(
+             RecordingLarkDirectDelivery.records(),
+             &(&1["operation_ref"] == "meeting:#{lark_id}:joining")
+           )
+  end
+
+  defmodule UnavailableLivenessDispatch do
+    @behaviour SalixMeet.Ports.MeetingDispatch
+
+    @impl true
+    def join(_payload), do: :ok
+
+    @impl true
+    def leave(_payload), do: :ok
+
+    @impl true
+    def send_chat(_payload), do: :ok
+
+    @impl true
+    def session_status(_payload), do: {:ok, :unavailable}
+  end
+
+  test "Slack, Feishu, and Lark return reconciling instead of already_in_meeting when runtime_liveness is unavailable",
+       %{tenant_id: tenant_id, group_id: group_id} do
+    meet_url = "https://meet.google.com/rec-onci-tri"
+    existing_id = "meet-reconciling-#{SystemsRuntime.Proc.unique_integer([:positive])}"
+
+    assert {:ok, _doc, _etag} =
+             Store.create_once(existing_id,
+               state: %{
+                 "provider" => "comma",
+                 "tenant_id" => tenant_id,
+                 "group_id" => group_id,
+                 "status" => "active",
+                 "meet_url" => meet_url,
+                 "runtime_liveness" => "unavailable"
+               }
+             )
+
+    slack =
+      seed_slack_connect(group_id, %{
+        "tenant_id" => tenant_id,
+        "connect_id" => "slack-reconciling",
+        "app_id" => "A-reconciling",
+        "workspace_id" => "T-reconciling",
+        "bot_token" => "xoxb-reconciling",
+        "oauth_completed_at" => 1
+      })
+
+    feishu =
+      seed_feishu_connect(group_id, %{
+        "tenant_id" => tenant_id,
+        "connect_id" => "feishu-reconciling",
+        "app_id" => "cli_feishu_reconciling",
+        "bot_open_id" => "ou_bot"
+      })
+
+    lark =
+      seed_lark_connect(group_id, %{
+        "tenant_id" => tenant_id,
+        "connect_id" => "lark-reconciling"
+      })
+
+    slack_source = %{
+      "provider" => "slack",
+      "connect_id" => slack["connect_id"],
+      "source_message_id" => "im_provider:slack:reconciling",
+      "text" => "join #{meet_url}",
+      "metadata" => %{
+        "channel_id" => "C-reconciling",
+        "thread_ts" => "700.001",
+        "message_ts" => "700.002",
+        "event_ts" => "700.002",
+        "event_id" => "Ev-reconciling",
+        "event_type" => "message",
+        "user_id" => "U-reconciling"
+      }
+    }
+
+    feishu_source = %{
+      "provider" => "feishu",
+      "connect_id" => feishu["connect_id"],
+      "source_message_id" => "im_provider:feishu:reconciling",
+      "text" => "join #{meet_url}",
+      "metadata" => %{
+        "chat_id" => "oc_feishu_reconciling",
+        "chat_type" => "group",
+        "message_id" => "om_feishu_reconciling",
+        "sender_open_id" => "ou_feishu_reconciling",
+        "tenant_key" => "tenant-reconciling"
+      }
+    }
+
+    lark_source = %{
+      "provider" => "lark",
+      "connect_id" => lark["connect_id"],
+      "source_message_id" => "im_provider:lark:reconciling",
+      "text" => "join #{meet_url}",
+      "metadata" => %{
+        "chat_id" => "oc_lark_reconciling",
+        "chat_type" => "group",
+        "message_id" => "om_lark_reconciling",
+        "sender_open_id" => "ou_lark_reconciling",
+        "tenant_key" => "tenant-reconciling"
+      }
+    }
+
+    assert {:ok,
+            %{
+              "meeting_id" => ^existing_id,
+              "status" => "reconciling",
+              "runtime_liveness" => "unavailable",
+              "provider" => "slack"
+            }} = SalixMeet.SlackProvider.join_from_router(slack, slack_source, %{})
+
+    assert {:ok,
+            %{
+              "meeting_id" => ^existing_id,
+              "status" => "reconciling",
+              "runtime_liveness" => "unavailable",
+              "provider" => "feishu"
+            }} = SalixMeet.FeishuProvider.join_from_router(feishu, feishu_source, %{})
+
+    assert {:ok,
+            %{
+              "meeting_id" => ^existing_id,
+              "status" => "reconciling",
+              "runtime_liveness" => "unavailable",
+              "provider" => "lark"
+            }} = SalixMeet.LarkProvider.join_from_router(lark, lark_source, %{})
+
+    # Same-thread reuse with a new event_id when runtime_liveness is injected in memory as
+    # "unavailable" (not persisted in S3) must preserve reconciling and not append a trigger.
+    prev_dispatch = SystemsRuntime.get_env(:salix_meet, :meeting_dispatch_mod)
+
+    on_exit(fn ->
+      if is_nil(prev_dispatch),
+        do: SystemsRuntime.delete_env(:salix_meet, :meeting_dispatch_mod),
+        else: SystemsRuntime.put_env(:salix_meet, :meeting_dispatch_mod, prev_dispatch)
+    end)
+
+    for {provider, mod, connect, url, make_source} <- [
+          {"slack", SalixMeet.SlackProvider, slack, "https://meet.google.com/sam-ethr-slk",
+           fn suffix ->
+             %{
+               "provider" => "slack",
+               "connect_id" => slack["connect_id"],
+               "source_message_id" => "im_provider:slack:same:#{suffix}",
+               "text" => "join https://meet.google.com/sam-ethr-slk",
+               "metadata" => %{
+                 "channel_id" => "C-same-reconciling",
+                 "thread_ts" => "701.001",
+                 "message_ts" => "701.00#{suffix}",
+                 "event_ts" => "701.00#{suffix}",
+                 "event_id" => "Ev-same-reconciling-#{suffix}",
+                 "event_type" => "message",
+                 "user_id" => "U-reconciling"
+               }
+             }
+           end},
+          {"feishu", SalixMeet.FeishuProvider, feishu, "https://meet.google.com/sam-ethr-fsh",
+           fn suffix ->
+             %{
+               "provider" => "feishu",
+               "connect_id" => feishu["connect_id"],
+               "source_message_id" => "im_provider:feishu:same:#{suffix}",
+               "text" => "join https://meet.google.com/sam-ethr-fsh",
+               "metadata" => %{
+                 "chat_id" => "oc_feishu_same_rec",
+                 "chat_type" => "group",
+                 "root_message_id" => "om_feishu_same_root",
+                 "message_id" => "om_feishu_same_#{suffix}",
+                 "sender_open_id" => "ou_feishu_reconciling",
+                 "tenant_key" => "tenant-reconciling"
+               }
+             }
+           end},
+          {"lark", SalixMeet.LarkProvider, lark, "https://meet.google.com/sam-ethr-lrk",
+           fn suffix ->
+             %{
+               "provider" => "lark",
+               "connect_id" => lark["connect_id"],
+               "source_message_id" => "im_provider:lark:same:#{suffix}",
+               "text" => "join https://meet.google.com/sam-ethr-lrk",
+               "metadata" => %{
+                 "chat_id" => "oc_lark_same_rec",
+                 "chat_type" => "group",
+                 "root_message_id" => "om_lark_same_root",
+                 "message_id" => "om_lark_same_#{suffix}",
+                 "sender_open_id" => "ou_lark_reconciling",
+                 "tenant_key" => "tenant-reconciling"
+               }
+             }
+           end}
+        ] do
+      assert {:ok, %{"meeting_id" => mid, "status" => "joining"}} =
+               mod.join_from_router(connect, make_source.("1"), %{})
+
+      assert {:ok, _doc, _etag} =
+               Store.update_state_retrying(mid, fn st ->
+                 st
+                 |> Map.put("status", "active")
+                 |> Map.put("meet_url", url)
+                 |> Map.put("runtime_source", "native_runtime")
+                 |> Map.put("native_node", "native@reconciling-node")
+                 |> Map.put("join_dispatch", %{"status" => "dispatched", "generation" => "g-rec"})
+                 |> Map.delete("pending_immediate_join")
+                 |> Map.delete("pending_triggers")
+               end)
+
+      SystemsRuntime.put_env(:salix_meet, :meeting_dispatch_mod, UnavailableLivenessDispatch)
+
+      assert {:ok,
+              %{
+                "meeting_id" => ^mid,
+                "status" => "reconciling",
+                "runtime_liveness" => "unavailable",
+                "provider" => ^provider
+              }} = mod.join_from_router(connect, make_source.("2"), %{})
+
+      assert {:ok, %{"state" => persisted_after}, _} = Store.get(mid)
+      assert SalixMeet.Meeting.pending_triggers(persisted_after) == []
+
+      if is_nil(prev_dispatch),
+        do: SystemsRuntime.delete_env(:salix_meet, :meeting_dispatch_mod),
+        else: SystemsRuntime.put_env(:salix_meet, :meeting_dispatch_mod, prev_dispatch)
+    end
+
+    # Undispatched provisioning meeting returns already_joining (not already_in_meeting) across Slack/Feishu/Lark.
+    pending_url = "https://meet.google.com/pen-ding-joi"
+    pending_id = "meet-pending-#{SystemsRuntime.Proc.unique_integer([:positive])}"
+
+    assert {:ok, _doc, _etag} =
+             Store.create_once(pending_id,
+               state: %{
+                 "provider" => "comma",
+                 "tenant_id" => tenant_id,
+                 "group_id" => group_id,
+                 "status" => "provisioning",
+                 "pending_immediate_join" => true,
+                 "meet_url" => pending_url
+               }
+             )
+
+    assert {:ok,
+            %{
+              "meeting_id" => ^pending_id,
+              "status" => "already_joining",
+              "existing_status" => "provisioning",
+              "provider" => "slack"
+            }} =
+             SalixMeet.SlackProvider.join_from_router(
+               slack,
+               Map.put(slack_source, "text", "join #{pending_url}"),
+               %{}
+             )
+
+    assert {:ok,
+            %{
+              "meeting_id" => ^pending_id,
+              "status" => "already_joining",
+              "existing_status" => "provisioning",
+              "provider" => "feishu"
+            }} =
+             SalixMeet.FeishuProvider.join_from_router(
+               feishu,
+               Map.put(feishu_source, "text", "join #{pending_url}"),
+               %{}
+             )
+
+    assert {:ok,
+            %{
+              "meeting_id" => ^pending_id,
+              "status" => "already_joining",
+              "existing_status" => "provisioning",
+              "provider" => "lark"
+            }} =
+             SalixMeet.LarkProvider.join_from_router(
+               lark,
+               Map.put(lark_source, "text", "join #{pending_url}"),
+               %{}
+             )
+
+    # Processing / left_at meeting returns processing (not already_in_meeting or already_active)
+    # across Slack, Feishu, and Lark for both cross-thread dedupe and same-thread reuse.
+    proc_url = "https://meet.google.com/pro-cess-tri"
+    proc_id = "meet-processing-#{SystemsRuntime.Proc.unique_integer([:positive])}"
+
+    assert {:ok, _doc, _etag} =
+             Store.create_once(proc_id,
+               state: %{
+                 "provider" => "comma",
+                 "tenant_id" => tenant_id,
+                 "group_id" => group_id,
+                 "status" => "processing",
+                 "left_at" => 1_700_000_000,
+                 "meet_url" => proc_url
+               }
+             )
+
+    assert {:ok,
+            %{
+              "meeting_id" => ^proc_id,
+              "status" => "processing",
+              "existing_status" => "processing",
+              "provider" => "slack"
+            }} =
+             SalixMeet.SlackProvider.join_from_router(
+               slack,
+               Map.put(slack_source, "text", "join #{proc_url}"),
+               %{}
+             )
+
+    assert {:ok,
+            %{
+              "meeting_id" => ^proc_id,
+              "status" => "processing",
+              "existing_status" => "processing",
+              "provider" => "feishu"
+            }} =
+             SalixMeet.FeishuProvider.join_from_router(
+               feishu,
+               Map.put(feishu_source, "text", "join #{proc_url}"),
+               %{}
+             )
+
+    assert {:ok,
+            %{
+              "meeting_id" => ^proc_id,
+              "status" => "processing",
+              "existing_status" => "processing",
+              "provider" => "lark"
+            }} =
+             SalixMeet.LarkProvider.join_from_router(
+               lark,
+               Map.put(lark_source, "text", "join #{proc_url}"),
+               %{}
+             )
+
+    # Same-thread reuse on processing + left_at across Slack, Feishu, and Lark.
+    same_url = "https://meet.google.com/pro-same-thr"
+
+    for {mod, conn, base_src, provider, url} <- [
+          {SalixMeet.SlackProvider, slack, slack_source, "slack", same_url},
+          {SalixMeet.FeishuProvider, feishu, feishu_source, "feishu",
+           "https://meet.google.com/pro-same-fei"},
+          {SalixMeet.LarkProvider, lark, lark_source, "lark",
+           "https://meet.google.com/pro-same-lar"}
+        ] do
+      src1 =
+        base_src
+        |> Map.put("source_message_id", "im_provider:#{provider}:proc-same-1")
+        |> Map.put("text", "join #{url}")
+
+      assert {:ok, %{"meeting_id" => mid, "status" => "joining", "provider" => ^provider}} =
+               mod.join_from_router(conn, src1, %{})
+
+      assert {:ok, _doc, _etag} =
+               Store.update_state_retrying(mid, fn state ->
+                 state
+                 |> Map.put("status", "processing")
+                 |> Map.put("left_at", 1_700_000_000)
+               end)
+
+      src2 =
+        base_src
+        |> Map.put("source_message_id", "im_provider:#{provider}:proc-same-2")
+        |> Map.put("text", "join #{url}")
+
+      assert {:ok, %{"meeting_id" => ^mid, "status" => "processing", "provider" => ^provider}} =
+               mod.join_from_router(conn, src2, %{})
+    end
   end
 
   test "joining a Google Meet already active in another thread of the Group returns already_in_meeting across Slack, Feishu, and Lark",
@@ -2103,6 +2711,7 @@ defmodule SalixMeet.SlackProviderTest do
              SalixMeet.ProviderDispatcher.join_from_router(slack_connect, slack_source, %{})
 
     refute new_id == cal_id
+    assert eventually(fn -> length(RuntimeDriver.calls()) == 1 end)
     assert length(RuntimeDriver.calls()) == 1
   end
 
@@ -2660,6 +3269,17 @@ defmodule SalixMeet.SlackProviderTest do
     second_meeting_id = Enum.find(ids, &(&1 != first_meeting_id))
 
     {:ok, first_doc, _} = Store.get(first_meeting_id)
+
+    assert eventually(fn ->
+             case Store.get(second_meeting_id) do
+               {:ok, %{"state" => %{"status" => "joining"}}, _} ->
+                 length(RuntimeDriver.calls()) == 2
+
+               _ ->
+                 false
+             end
+           end)
+
     {:ok, second_doc, _} = Store.get(second_meeting_id)
 
     assert first_doc["state"]["status"] == "done"
@@ -2748,6 +3368,7 @@ defmodule SalixMeet.SlackProviderTest do
                raw
              )
 
+    assert eventually(fn -> length(RuntimeDriver.calls()) == 1 end)
     assert [%{"state" => join_state}] = RuntimeDriver.calls()
     assert join_state["meet_url"] == "https://meet.google.com/abc-defg-hij"
     assert join_state["runtime_source"] == "automatic"

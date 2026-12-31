@@ -137,7 +137,9 @@ export function HomeWidgetPanel({
               size="expanded"
               stateId={id}
               workspaceId={workspaceId}
-              {...(canRefresh ? { onRefresh: () => void handleRefresh() } : {})}
+              {...(canRefresh
+                ? { onRefresh: () => void handleRefresh(), refreshing }
+                : {})}
             />
           </DynamicUiLinkContext.Provider>
         </div>

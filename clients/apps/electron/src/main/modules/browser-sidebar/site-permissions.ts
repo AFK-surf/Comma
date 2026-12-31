@@ -1,4 +1,7 @@
-import type { BrowserPageMenuItem } from "@comma/native-bridge";
+import type {
+  BrowserPageMenuItem,
+  BrowserSitePermissionsResult,
+} from "@comma/native-bridge";
 import type { SitePermissionMenuProvider } from "../../site-permission-menu-window";
 import type { Session } from "electron";
 import { mkdirSync, readFileSync, renameSync, statSync, writeFileSync } from "node:fs";
@@ -30,6 +33,8 @@ export interface SitePermissionContents {
   on(event: "destroyed", listener: () => void): unknown;
   on(event: "did-start-navigation", listener: (...args: unknown[]) => void): unknown;
 }
+class PermissionStorageFullError extends Error {}
+
 export interface SitePermissionPlatform {
   menu?: SitePermissionMenuProvider;
   prepare?(owner: unknown): void;
@@ -57,7 +62,10 @@ export interface SitePermissionPlatform {
   }): Promise<BrowserPageMenuItem | undefined>;
   hasSystemAccess(media: SiteMediaPermission): boolean;
   ensureSystemAccess(owner: unknown, media: SiteMediaPermission[]): Promise<boolean>;
-  reportError(owner: unknown, message: string): void;
+  reportError(
+    owner: unknown,
+    code: "permissions_unreadable" | "storage_full" | "request_failed"
+  ): void;
 }
 interface Tab {
   contents: SitePermissionContents;
@@ -225,7 +233,9 @@ export class BrowserSitePermissions {
           answer(false);
           this.platform.reportError(
             tab.owner,
-            error instanceof Error ? error.message : "Website permission failed."
+            error instanceof PermissionStorageFullError
+              ? "storage_full"
+              : "request_failed"
           );
         }
       );
@@ -234,19 +244,21 @@ export class BrowserSitePermissions {
   async showSettings(
     contents: SitePermissionContents,
     anchor?: { x: number; y: number; width: number; height: number }
-  ): Promise<{
-    status: "opened" | "unavailable";
-    reason?: string;
-    picked?: BrowserPageMenuItem;
-  }> {
+  ): Promise<BrowserSitePermissionsResult> {
     const tab = this.#tabs.get(contents.id);
     if (!tab || !this.#valid(tab))
       return {
-        status: "unavailable" as const,
+        status: "unavailable",
+        code: "tab_unavailable",
         reason: "The page menu is unavailable for this tab.",
       };
     const origin = sitePermissionOrigin(contents.getURL());
-    if (origin && this.#storageError) throw new Error(this.#storageError);
+    if (origin && this.#storageError)
+      return {
+        status: "unavailable",
+        code: "permissions_unreadable",
+        reason: this.#storageError,
+      };
     const signal = tab.document.signal;
     const current = () =>
       !signal.aborted &&
@@ -279,6 +291,12 @@ export class BrowserSitePermissions {
       return picked
         ? { status: "opened" as const, picked }
         : { status: "opened" as const };
+    } catch {
+      return {
+        status: "unavailable",
+        code: "menu_unavailable",
+        reason: "Website permission menu is unavailable.",
+      };
     } finally {
       this.#settingsOpen = false;
     }
@@ -297,7 +315,10 @@ export class BrowserSitePermissions {
       this.#valid(tab) &&
       sitePermissionOrigin(tab.contents.getURL()) === origin;
     if (!current()) return false;
-    if (this.#storageError) throw new Error(this.#storageError);
+    if (this.#storageError) {
+      this.platform.reportError(tab.owner, "permissions_unreadable");
+      return false;
+    }
     const choices = this.choices(origin);
     if (media.some((type) => choices[type] === "block")) return false;
     const requested = media.filter((type) => choices[type] === "ask");
@@ -328,7 +349,7 @@ export class BrowserSitePermissions {
     if (choices.microphone === "ask" && choices.camera === "ask") next.delete(origin);
     else next.set(origin, choices);
     if (next.size > 256)
-      throw new Error(
+      throw new PermissionStorageFullError(
         "Website permission storage is full. Reset an unused site's permissions first."
       );
     if (this.filePath) {

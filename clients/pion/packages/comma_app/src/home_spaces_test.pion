@@ -60,6 +60,20 @@ fn hsp_rect(t : ui::Tester, name : String) -> (Double, Double, Double, Double) {
   t.get(view::Role::Group, label=name).rect
 }
 
+test "home spaces: Tasks loaded after the layout add and remove a Loop without moving the other cards" {
+  let m = hsp_model()
+  let t = hsp_app(m)
+  let before = hsp_rect(t, "Rate")
+  let task = tbp_task("t-report", "Daily report", comma_app_state::TaskState::Loops)
+  m.act(comma_app_state::AppAction::TasksLoaded([task]))
+  t.run_for(500.0)
+  assert(hsp_rect(t, task.title).2 > 0.0 && hsp_rect(t, "Rate") == before)
+  m.act(comma_app_state::AppAction::TasksLoaded([]))
+  t.run_for(500.0)
+  assert(t.all(view::Role::Group, label=task.title).length() == 0 && hsp_rect(t, "Rate") == before)
+  t.dispose()
+}
+
 test "home spaces: a page across the grid is as tall as what it says, from one cell to two" {
   let m = hsp_model()
   let t = hsp_app(m)
@@ -75,6 +89,15 @@ fn hsp_middle(r : (Double, Double, Double, Double)) -> (Double, Double) {
 
 fn hsp_place(m : comma_app_state::AppModel, id : String) -> Option[(String, comma_app_state::WidgetSize)] {
   match m.home_widget(id) { Some(w) => Some((w.space, w.size)); None => None }
+}
+
+// (what is over the whole window: the corner a card is pulled by is glass too, no wider than the card's own round)
+fn hsp_veils(t : ui::Tester) -> Int {
+  let mut n = 0
+  for one in t.drawn_glass() {
+    if one.2 > grip_side * 2.0 { n += 1 }
+  }
+  n
 }
 
 // (the menu of the card named `name`, by a press of the second button in it)
@@ -456,7 +479,7 @@ test "home spaces: /New widget turns the composer into the widget's own, Escape 
 test "home spaces: a new widget offers an idea at a time, taken with Tab; a press beside it gives up the asking and not the words" {
   let m = hsp_model()
   let t = hsp_app(m)
-  let veiled = fn() { t.drawn_glass().length() }
+  let veiled = fn() { hsp_veils(t) }
   let none = veiled()
   let there = m.home_widgets("home").length()
   t.click(view::Role::Button, label=msg("home_space_add"))
@@ -704,7 +727,7 @@ test "home spaces: what the menu of a widget offers is what the widget has" {
 test "home spaces: the window steps back behind a widget's menu, laying nothing out, and nothing of that stays" {
   let m = hsp_model()
   let t = hsp_app(m)
-  let veiled = fn() { t.drawn_glass().length() }
+  let veiled = fn() { hsp_veils(t) }
   let none = veiled()
   let was = hsp_rect(t, "Rate")
   let (x, y) = hsp_middle(was)
@@ -1492,14 +1515,14 @@ test "home spaces: with less motion asked for, the window steps back and comes b
   let left = fn(reduced : Bool) -> Int {
     t.set_reduce_motion(reduced)
     t.run_for(100.0)
-    let none = t.drawn_glass().length()
+    let none = hsp_veils(t)
     hsp_menu(t, "Rate")
-    debug_assert(t.drawn_glass().length() == none + 1, "stepped back")
+    debug_assert(hsp_veils(t) == none + 1, "stepped back")
     t.key(ui::key_escape)
     let mut n = 0
     while n < 60 {
       t.frame()
-      if t.drawn_glass().length() == none {
+      if hsp_veils(t) == none {
         break
       }
       n += 1
@@ -1614,6 +1637,45 @@ test "home spaces: Meetings card proactively requests people on mount and resolv
   }))))
   debug_assert(colleague_avatar(m, "bob@example.com") == "team-avatar:u_bob:r2", "matches team members case-insensitively")
   t.dispose()
+}
+
+test "home spaces: a web page's proposal: its Add to input stands in one row with Add to Home, as tall, and folds over it where narrow" {
+  let page = comma_app_state::UiWidget::{ id: "ui:m-9:0", message_id: "m-9", thread: "home", title: "Access", summary: "Access", content_id: "c-access", state_key: "k", payload_json: "{}", origin_task_id: "" }
+  for w in [440.0, 180.0] {
+    let told : signals::Ref[Option[(DynamicUiTold) -> Unit]] = signals::ref_new(None)
+    set_web_views(Some(fn(_slot : view::View, what : WebSlot) -> Bool {
+      match what { WebSlot::DynamicUiSlot(ui) => { told.v = Some(ui.told); true }; _ => false }
+    }))
+    let m = hsp_model()
+    let t = ui::Tester::tree(fn(root : view::View) {
+      let _ = root.box(fn(col : view::View) -> Unit {
+        let _ = col.width(view::Live::Is(Some(w)))
+        let _ = ui_widget_card(col, m, page)
+      })
+    }, w=600.0, h=600.0, theme=comma_ui::ui_theme, platform=0)
+    t.run_for(300.0)
+    let home = fn() { t.get(view::Role::Button, label=msg("home_widget_add_to_home")).rect }
+    let before = home()
+    match told.v {
+      Some(tell) => { tell(DynamicUiTold::UiReady); tell(DynamicUiTold::UiRequest("Limit access to the listed repositories")) }
+      None => abort("not mounted")
+    }
+    t.run_for(300.0)
+    let add = t.get(view::Role::Button, label=msg("chat_ui_add_to_chat")).rect
+    let to_home = home()
+    debug_assert(add.3 == to_home.3, "one height: \{add.3} \{to_home.3}")
+    if w > 400.0 {
+      debug_assert(add.1 == to_home.1 && add.0 + add.2 < to_home.0, "one row, Add to input first")
+    } else {
+      debug_assert(add.1 + add.3 < to_home.1 && add.0 <= to_home.0, "over it where both do not fit")
+    }
+    t.click(view::Role::Button, label=msg("chat_ui_add_to_chat"))
+    t.run_for(300.0)
+    debug_assert(m.draft_for("home").starts_with("Limit access to the listed repositories"), "in the composer")
+    debug_assert(home() == before, "and Add to Home back where it stood")
+    t.dispose()
+    set_web_views(None)
+  }
 }
 
 test "home spaces: Add to Home split pill shows target Space name directly without redundant In Home text" {
@@ -2578,7 +2640,6 @@ test "home spaces R2: DeclarativeUiView prompt action in Home widget opens widge
   t.dispose()
 }
 
-
 test "home spaces R3: ready_widgets deduplicates cross-Space custom widget by page.origin_task_id" {
   let m = hsp_model()
   let cur = m.spaces_home.layout.get()
@@ -2728,7 +2789,6 @@ test "home spaces: New widget Space picker renders Space icon and updates live o
   t.dispose()
 }
 
-
 test "home spaces: a widget's Refresh triggers silent in-place refresh with zero chat messages and laid == 0" {
   let m = hsp_model()
   let t = hsp_app(m)
@@ -2866,5 +2926,646 @@ test "home spaces: widget open panel refresh button refreshes, spins without dup
   let _ = hsp_moves(t, 20, fn() { 0.0 })
   debug_assert(t.query(view::Role::Button, label=msg("home_widget_refresh")) is None, "builtin widget must not show refresh button")
   debug_assert(t.query(view::Role::Button, label=msg("chat_share_image_dialog_title")) is Some(_), "builtin widget still shows share button")
+  t.dispose()
+}
+
+test "home spaces: in-card refresh button disables immediately with zero-reflow spinner while keeping sibling buttons interactive" {
+  let m = hsp_model()
+  let starter_json = "{\"version\":5,\"summary\":\"Feishu starter\",\"view\":{\"type\":\"surface\",\"title\":\"Feishu\",\"children\":[{\"type\":\"text\",\"text\":\"Tap Update now\"},{\"type\":\"row\",\"children\":[{\"type\":\"button\",\"label\":\"Update now\",\"variant\":\"secondary\",\"action\":{\"refresh\":true}},{\"type\":\"button\",\"label\":\"Open docs\",\"variant\":\"secondary\",\"action\":{\"openUrl\":\"https://example.com/docs\"}}]}]}}"
+  let starter_page = comma_app_state::UiWidget::{ id: "ui:feishu", message_id: "m-feishu", thread: "home", title: "Feishu", summary: "Feishu starter", content_id: "c-feishu", state_key: "feishu", payload_json: starter_json, origin_task_id: "" }
+  let starter_widget = comma_app_state::HomeWidget::{ ..hsp_widget("feishu", comma_app_state::HomeWidgetKind::HomePage, true, false, "Feishu"), page: Some(starter_page), page_ms: comma_app_state::fixture_now_ms }
+  let layout = comma_app_state::HomeLayout::{
+    key: "w",
+    dismissed: [],
+    dismissed_loops: [],
+    spaces: [comma_app_state::HomeSpace::new("home", "", is_default=true)],
+    widgets: [starter_widget],
+  }
+  let _ = m.dispatch(comma_app_state::AppAction::Spaces(comma_app_state::SpacesAct::SpacesRows(layout, true, 0, "0f3c9a77")))
+  let t = hsp_app(m)
+  let mut refresh_count = 0
+  let _ = m.on_effect(fn(e) {
+    match e {
+      comma_app_state::Effect::Spaces(comma_app_state::SpacesFx::SpacesRefreshWidget("feishu")) => refresh_count += 1
+      _ => ()
+    }
+  })
+  let before_rect = match t.query(view::Role::Button, label="Update now") {
+    Some(b) => {
+      debug_assert(!b.disabled, "in-card Update now enabled at rest")
+      b.rect
+    }
+    None => abort("missing in-card Update now button")
+  }
+  t.click(view::Role::Button, label="Update now")
+  debug_assert(refresh_count == 1, "first click dispatches single SpacesRefreshWidget")
+  debug_assert(m.home_widget_refreshing("feishu"), "widget marked refreshing on click")
+  let _ = hsp_moves(t, 12, fn() { 0.0 })
+  match t.query(view::Role::Button, label="Update now") {
+    Some(b) => {
+      debug_assert(b.disabled, "in-card Update now disabled while refreshing")
+      debug_assert((b.rect.2 - before_rect.2).abs() <= 0.5 && (b.rect.3 - before_rect.3).abs() <= 0.5, "button preserves exact (w, h) while refreshing")
+    }
+    None => abort("Update now button must remain mounted while refreshing")
+  }
+  match t.query(view::Role::Button, label="Open docs") {
+    Some(b) => debug_assert(!b.disabled, "sibling non-refresh button stays enabled while refreshing")
+    None => abort("missing sibling Open docs button")
+  }
+  t.click(view::Role::Button, label="Update now", disabled=true)
+  debug_assert(refresh_count == 1, "duplicate click on disabled in-card button must be ignored")
+  let (laid_spin, _) = hsp_moves(t, 16, fn() { 0.0 })
+  debug_assert(laid_spin == 0, "spinning in-card refresh button must cause zero relayouts, got " + laid_spin.to_string())
+  m.act(comma_app_state::AppAction::Spaces(comma_app_state::SpacesAct::SpacesRefreshing([], 0)))
+  let _ = hsp_moves(t, 12, fn() { 0.0 })
+  match t.query(view::Role::Button, label="Update now") {
+    Some(b) => debug_assert(!b.disabled, "in-card Update now re-enabled after refresh settles")
+    None => abort("Update now button missing after refresh settles")
+  }
+  t.dispose()
+}
+
+// (the corner the card named `name` is pulled by: its middle)
+fn hsp_corner(t : ui::Tester, name : String) -> (Double, Double) {
+  let r = hsp_rect(t, name)
+  (r.0 + r.2 - 6.0, r.1 + r.3 - 6.0)
+}
+
+test "home spaces: a small widget pulled by its corner grows under the hand, the others giving way at the turn, and is kept across the grid as it is let go" {
+  let m = hsp_model()
+  let t = hsp_app(m)
+  let whole = hsp_rect(t, "Standup").2
+  let rate = hsp_rect(t, "Rate")
+  let book = hsp_rect(t, "Reading")
+  let (x, y) = hsp_corner(t, "Rate")
+  t.move_to(x, y)
+  t.run_for(300.0)
+  debug_assert(t.cursor() == view::Cursor::ResizeNWSE, "the hand on the corner says what it does")
+  t.press_at(x, y)
+  t.frame()
+  // (up to the turn, only drawn)
+  let mut laid = 0
+  for i in 1..<17 {
+    t.hold_move(x + (whole - rate.2) * 0.45 * i.to_double() / 16.0, y)
+    t.frame(ms=1000.0 / 240.0)
+    if i > 1 {
+      laid += t.frame_perf().tree_laid
+    }
+  }
+  debug_assert(laid == 0, "\{laid} laid while the hand has it")
+  debug_assert((hsp_rect(t, "Reading").1 - book.1).abs() < 0.5, "the other one stays")
+  t.hold_move(x + (whole - rate.2) * 0.7, y)
+  t.run_for(700.0)
+  debug_assert(hsp_rect(t, "Reading").1 > book.1 + 50.0, "the other one gives way")
+  debug_assert(hsp_place(m, "rate") == Some(("home", comma_app_state::WidgetSize::Small)), "nothing kept yet")
+  t.release(x + (whole - rate.2) * 0.7, y)
+  t.run_shown(900.0)
+  debug_assert(hsp_place(m, "rate") == Some(("home", comma_app_state::WidgetSize::Medium)), "kept medium")
+  debug_assert((hsp_rect(t, "Rate").2 - whole).abs() < 0.5, "across the grid")
+  hsp_still(t)
+  // (and back, from what it is now)
+  let (x, y) = hsp_corner(t, "Rate")
+  t.move_to(x, y)
+  t.run_for(300.0)
+  t.press_at(x, y)
+  t.frame()
+  for i in 1..<13 {
+    t.hold_move(x - (whole - rate.2) * i.to_double() / 12.0, y)
+    t.frame()
+  }
+  t.release(x - (whole - rate.2), y)
+  t.run_for(900.0)
+  debug_assert(hsp_place(m, "rate") == Some(("home", comma_app_state::WidgetSize::Small)), "small again")
+  debug_assert((hsp_rect(t, "Rate").2 - rate.2).abs() < 0.5, "a square again")
+  hsp_still(t)
+  t.dispose()
+}
+
+test "home spaces: Escape lets a widget pulled larger go back, and a press of its corner alone changes nothing" {
+  let m = hsp_model()
+  let t = hsp_app(m)
+  let whole = hsp_rect(t, "Standup").2
+  let names = ["Meetings", "Rate", "Reading", "Standup"]
+  let before : Array[(Double, Double, Double, Double)] = []
+  for n in names {
+    before.push(hsp_rect(t, n))
+  }
+  let as_before = fn(why : String) {
+    for i, n in names {
+      let (a, b) = (before[i], hsp_rect(t, n))
+      debug_assert((a.0 - b.0).abs() < 0.5 && (a.1 - b.1).abs() < 0.5 && (a.2 - b.2).abs() < 0.5 && (a.3 - b.3).abs() < 0.5, "\{why}: \{n} where it was")
+    }
+  }
+  // (at the grid's far edge it grows the other way)
+  let (x, y) = hsp_corner(t, "Reading")
+  t.move_to(x, y)
+  t.run_for(300.0)
+  t.press_at(x, y)
+  t.release(x, y)
+  t.run_for(900.0)
+  as_before("pressed")
+  t.press_at(x, y)
+  t.frame()
+  t.hold_move(x + whole * 0.4, y)
+  t.run_for(700.0)
+  debug_assert(hsp_rect(t, "Rate").1 != before[1].1 || hsp_rect(t, "Reading").2 > whole / 2.0, "it has turned")
+  t.key(ui::key_escape)
+  t.hold_move(x + whole * 0.5, y)
+  t.release(x + whole * 0.5, y)
+  t.run_for(900.0)
+  as_before("called off")
+  debug_assert(hsp_place(m, "book") == Some(("home", comma_app_state::WidgetSize::Small)), "as it was")
+  hsp_still(t)
+  t.dispose()
+}
+
+test "home spaces: with less motion a widget let go by its corner stands in its size at once" {
+  let m = hsp_model()
+  let t = hsp_app(m)
+  ui::set_reduced_motion(Some(true))
+  let whole = hsp_rect(t, "Standup").2
+  let (x, y) = hsp_corner(t, "Rate")
+  t.move_to(x, y)
+  t.run_for(300.0)
+  t.press_at(x, y)
+  t.frame()
+  t.hold_move(x + whole * 0.4, y)
+  t.frame()
+  t.release(x + whole * 0.4, y)
+  t.frame()
+  t.frame()
+  debug_assert((hsp_rect(t, "Rate").2 - whole).abs() < 0.5, "across the grid")
+  ui::set_reduced_motion(None)
+  t.dispose()
+}
+
+test "home spaces: the keys on a widget's corner cycle its size" {
+  let m = hsp_model()
+  let t = hsp_app(m)
+  t.act(view::Role::Group, view::Action::Focus, label="Rate")
+  let mut there = false
+  for _i in 0..<12 {
+    t.key(ui::key_tab)
+    match t.focused() {
+      Some(n) if n.label == msg("home_widget_size") => { there = true; break }
+      _ => ()
+    }
+  }
+  debug_assert(there, "reached by Tab")
+  t.key(ui::key_enter)
+  t.run_for(900.0)
+  debug_assert(hsp_place(m, "rate") == Some(("home", comma_app_state::WidgetSize::Medium)), "medium")
+  t.key(ui::key_enter)
+  t.run_for(900.0)
+  debug_assert(hsp_place(m, "rate") == Some(("home", comma_app_state::WidgetSize::Large)), "large")
+  t.dispose()
+}
+
+test "home spaces: a widget's whole corner is there to be taken, over the sidebar's own edge too" {
+  let m = hsp_model()
+  let t = hsp_app(m)
+  hsp_menu(t, "Meetings")
+  t.key(ui::key_escape)
+  t.run_for(500.0)
+  let r = hsp_rect(t, "Meetings")
+  let at = fn(dx : Double, dy : Double) -> view::Cursor {
+    t.move_to(r.0 + r.2 / 2.0, r.1 + r.3 / 2.0)
+    t.run_for(200.0)
+    t.move_to(r.0 + r.2 + dx, r.1 + r.3 + dy)
+    t.run_for(200.0)
+    t.cursor()
+  }
+  for dy in [-14.0, -2.0, 3.0] {
+    for dx in [-14.0, -2.0, 3.0] {
+      debug_assert(at(dx, dy) == view::Cursor::ResizeNWSE, "the corner at \{dx}, \{dy}: \{at(dx, dy).to_string()}")
+    }
+  }
+  debug_assert(at(3.0, -60.0) == view::Cursor::ResizeX, "the sidebar's edge above it: \{at(3.0, -60.0).to_string()}")
+  // (away from the card, its corner is gone and the edge is whole)
+  t.move_to(r.0 + r.2 + 300.0, r.1)
+  t.run_for(500.0)
+  t.move_to(r.0 + r.2 + 3.0, r.1 + r.3 - 2.0)
+  t.run_for(200.0)
+  debug_assert(t.cursor() == view::Cursor::ResizeX, "the edge whole again: \{t.cursor().to_string()}")
+  t.dispose()
+}
+
+test "home spaces: 1pt sidebar seam resize preserves measured Large heights and never flashes offscreen virtualized Small cards" {
+  let tall_page = fn(id : String, title : String) -> comma_app_state::HomeWidget {
+    let json = "{\"version\":5,\"summary\":\"Ten metrics tracked.\",\"view\":{\"type\":\"surface\",\"icon\":\"calendar\",\"title\":\"\{title}\",\"source\":\"Live\",\"children\":[{\"type\":\"text\",\"text\":\"Daily breakdown across regions.\"},{\"type\":\"list\",\"items\":[{\"title\":\"Region North\",\"subtitle\":\"Active accounts\",\"badge\":\"128\"},{\"title\":\"Region South\",\"subtitle\":\"Active accounts\",\"badge\":\"94\"},{\"title\":\"Region East\",\"subtitle\":\"Active accounts\",\"badge\":\"215\"},{\"title\":\"Region West\",\"subtitle\":\"Active accounts\",\"badge\":\"163\"},{\"title\":\"Region Central\",\"subtitle\":\"Active accounts\",\"badge\":\"87\"},{\"title\":\"Region Coastal\",\"subtitle\":\"Active accounts\",\"badge\":\"142\"},{\"title\":\"Region Alpine\",\"subtitle\":\"Active accounts\",\"badge\":\"76\"},{\"title\":\"Region Metro\",\"subtitle\":\"Active accounts\",\"badge\":\"309\"},{\"title\":\"Region Harbor\",\"subtitle\":\"Active accounts\",\"badge\":\"184\"},{\"title\":\"Region Valley\",\"subtitle\":\"Active accounts\",\"badge\":\"251\"}]}]}}"
+    let p = comma_app_state::UiWidget::{ id: "ui:" + id, message_id: "m-" + id, thread: "home", title, summary: "", content_id: "c-" + id, state_key: id, payload_json: json, origin_task_id: "" }
+    comma_app_state::HomeWidget::{ ..hsp_widget(id, comma_app_state::HomeWidgetKind::HomePage, true, false, title), page: Some(p), page_ms: comma_app_state::fixture_now_ms }
+  }
+  let small_page = fn(id : String, beside : Bool, title : String, metric : String) -> comma_app_state::HomeWidget {
+    let json = "{\"version\":5,\"summary\":\"Snapshot\",\"view\":{\"type\":\"surface\",\"icon\":\"calendar\",\"title\":\"\{title}\",\"source\":\"Live\",\"children\":[{\"type\":\"metric\",\"label\":\"Count\",\"value\":\"\{metric}\"}]}}"
+    let p = comma_app_state::UiWidget::{ id: "ui:" + id, message_id: "m-" + id, thread: "home", title, summary: "", content_id: "c-" + id, state_key: id, payload_json: json, origin_task_id: "" }
+    comma_app_state::HomeWidget::{ ..hsp_widget(id, comma_app_state::HomeWidgetKind::HomePage, false, beside, title), page: Some(p), page_ms: comma_app_state::fixture_now_ms }
+  }
+  let m = hsp_model(w=1440.0, h=860.0)
+  let layout = comma_app_state::HomeLayout::{
+    key: "w",
+    dismissed: [],
+    dismissed_loops: [],
+    spaces: [comma_app_state::HomeSpace::new("home", "", is_default=true)],
+    widgets: [
+      tall_page("l1", "Revenue Summary"),
+      tall_page("l2", "Downloads Summary"),
+      tall_page("l3", "Orders Summary"),
+      tall_page("l4", "Retention Summary"),
+      small_page("s1", false, "Offscreen Stars", "1,480"),
+      small_page("s2", true, "Offscreen Sales", "3,750"),
+    ],
+  }
+  let _ = m.dispatch(comma_app_state::AppAction::Spaces(comma_app_state::SpacesAct::SpacesRows(layout, true, 0, "0f3c9a77")))
+  let t = hsp_app(m, w=1440.0, h=860.0)
+
+  let effective_alpha = fn(d : view::Drawn) -> Double {
+    let mut opacity = d.alpha
+    if ui::view_tree() is Some(tree) {
+      tree.group_alpha_bound_each(fn(id, ga) {
+        if id == d.id || tree.holds(id, d.id) {
+          opacity = opacity * ga
+        }
+      })
+    }
+    opacity
+  }
+  let is_offscreen_word = fn(w : String) -> Bool {
+    w == "OFFSCREEN STARS" || w == "Offscreen Stars" || w == "1,480" || w == "OFFSCREEN SALES" || w == "Offscreen Sales" || w == "3,750"
+  }
+  let offscreen_visible = fn() -> Bool {
+    if t.query(view::Role::Group, label="Offscreen Stars") is Some(_) || t.query(view::Role::Group, label="Offscreen Sales") is Some(_) {
+      return true
+    }
+    for d in t.drawn() {
+      if is_offscreen_word(d.words) && effective_alpha(d) > 0.01 {
+        return true
+      }
+    }
+    false
+  }
+
+  // Widen sidebar to ~420pt and scroll past the greeting header (matching real usage where 3 Large cards fill viewport
+  // while the 4th Large card + bottom Small row sit below overscan)
+  let seam0 = seam_rect(t, msg("home_greet_panel"))
+  let sx0 = seam0.0 + seam0.2 / 2.0
+  t.press_at(sx0, 420.0)
+  t.hold_move(sx0 + 84.0, 420.0)
+  t.release(sx0 + 84.0, 420.0)
+  t.run_for(350.0)
+  let grid_x = hsp_rect(t, "Revenue Summary").0 + 60.0
+  t.wheel(grid_x, 420.0, 395.0)
+  t.run_for(350.0)
+
+  let l1_before = hsp_rect(t, "Revenue Summary")
+  let l3_before = hsp_rect(t, "Orders Summary")
+  debug_assert(l1_before.3 >= 330.0, "tall Large card measured at widened Large height: h=\{l1_before.3}")
+  debug_assert(!offscreen_visible(), "bottom Small row is initially virtualized out below overscan")
+
+  // Drag the Home sidebar resize seam in 1pt increments and sample every 16ms across the full 100ms (`ms_state_swap_exit`) leave window
+  let seam = seam_rect(t, msg("home_greet_panel"))
+  let sx = seam.0 + seam.2 / 2.0
+  let sy = 420.0
+  t.press_at(sx, sy)
+  for step in [4.0, 5.0, 6.0, 7.0, 8.0, 7.0, 6.0] {
+    t.hold_move(sx + step, sy)
+    for _f in 0..<7 {
+      t.frame(ms=16.0)
+      let l1_now = hsp_rect(t, "Revenue Summary")
+      let l3_now = hsp_rect(t, "Orders Summary")
+      debug_assert(!offscreen_visible(), "step \{step}: offscreen Small cards must never mount or flash during 1pt seam resize")
+      debug_assert((l1_now.2 - l1_before.2).abs() >= 2.0, "step \{step}: sidebar seam drag must actually resize Home column width: \{l1_before.2} -> \{l1_now.2}")
+      debug_assert((l1_now.3 - l1_before.3).abs() <= 24.0, "step \{step}: Large height must not collapse to Medium cap: \{l1_before.3} -> \{l1_now.3}")
+      debug_assert((l3_now.1 - l3_before.1).abs() <= 48.0, "step \{step}: 3rd Large card y must stay continuous: \{l3_before.1} -> \{l3_now.1}")
+    }
+  }
+  t.release(sx + 6.0, sy)
+  t.run_for(300.0)
+  debug_assert(!offscreen_visible(), "offscreen Small cards stay virtualized out after releasing seam")
+
+  // Place `s1` at the top of `HomeGrid` (`y = 0`, smack in the visible viewport), then push `s1` past `y1` (>1200pt
+  // overscan) inside a caused transition (`m.act` opens `view::transition` so `grid.each(leave=100ms)` holds `s1` in
+  // its 100ms leave slot right over the viewport), reverse within <100ms to revive the exact same `NodeId` via
+  // `on_back_while`, and finally genuinely delete both `s1` and `l1` to verify 100ms exit fades still play and unmount.
+  t.wheel(grid_x, 420.0, -600.0)
+  t.run_for(120.0)
+  let l1_widget = tall_page("l1", "Revenue Summary")
+  let s1_widget = small_page("s1", false, "Offscreen Stars", "1,480")
+  let s2_widget = small_page("s2", true, "Offscreen Sales", "3,750")
+  let compact_layout = comma_app_state::HomeLayout::{
+    ..layout,
+    widgets: [s1_widget, s2_widget, l1_widget],
+  }
+  let pushed_layout = comma_app_state::HomeLayout::{
+    ..layout,
+    widgets: [
+      l1_widget,
+      tall_page("l2", "Downloads Summary"),
+      tall_page("l3", "Orders Summary"),
+      tall_page("l4", "Retention Summary"),
+      small_page("p1", false, "Spacer One", "11"),
+      small_page("p2", false, "Spacer Two", "22"),
+      small_page("p3", false, "Spacer Three", "33"),
+      small_page("p4", false, "Spacer Four", "44"),
+      small_page("p5", false, "Spacer Five", "55"),
+      small_page("p6", false, "Spacer Six", "66"),
+      s1_widget,
+      s2_widget,
+    ],
+  }
+  let is_s1_word = fn(w : String) -> Bool {
+    w == "OFFSCREEN STARS" || w == "Offscreen Stars" || w == "1,480"
+  }
+  m.act(comma_app_state::AppAction::Spaces(comma_app_state::SpacesAct::SpacesRows(compact_layout, true, 0, "0f3c9a77")))
+  t.run_for(250.0)
+  let s1_mounted_id = t.get(view::Role::Group, label="Offscreen Stars").id
+  let mut s1_drawn_id : Option[view::NodeId] = None
+  for d in t.drawn() {
+    if is_s1_word(d.words) {
+      s1_drawn_id = Some(d.id)
+    }
+  }
+  debug_assert(s1_drawn_id is Some(_), "mounted Offscreen Stars card draws text node in viewport before virtualizing out")
+  m.act(comma_app_state::AppAction::Spaces(comma_app_state::SpacesAct::SpacesRows(pushed_layout, true, 0, "0f3c9a77")))
+  t.frame(ms=16.0)
+  let mut s1_leave_bound = false
+  let mut s1_leave_ga = 1.0
+  if (ui::view_tree(), s1_drawn_id) is (Some(tree), Some(did)) {
+    tree.group_alpha_bound_each(fn(id, ga) {
+      if id == did || tree.holds(id, did) {
+        s1_leave_bound = true
+        s1_leave_ga = s1_leave_ga * ga
+      }
+    })
+  }
+  debug_assert(s1_leave_bound && s1_leave_ga <= 0.001, "virtualized-out card stays in its 100ms leave slot at 16ms with 0 group_alpha: bound=\{s1_leave_bound}, ga=\{s1_leave_ga}")
+  for d in t.drawn() {
+    if is_offscreen_word(d.words) {
+      debug_assert(effective_alpha(d) <= 0.001, "virtualized-out card must never draw with >0 group_alpha, got \{effective_alpha(d)} on \{d.words}")
+    }
+  }
+
+  // Reverse within the 100ms leave window so `s1` revives via `on_back_while` on the same NodeId, then genuinely delete `s1`
+  m.act(comma_app_state::AppAction::Spaces(comma_app_state::SpacesAct::SpacesRows(compact_layout, true, 0, "0f3c9a77")))
+  t.frame(ms=24.0)
+  let s1_revived = t.get(view::Role::Group, label="Offscreen Stars")
+  debug_assert(s1_revived.id == s1_mounted_id, "re-entering within 100ms leave window revives the same card NodeId via on_back_while")
+  let mut revived_alpha = 0.0
+  for d in t.drawn() {
+    if is_s1_word(d.words) {
+      let a = effective_alpha(d)
+      if a > revived_alpha { revived_alpha = a }
+    }
+  }
+  debug_assert(revived_alpha >= 0.99, "revived virtualized card restores full opacity immediately: alpha=\{revived_alpha}")
+
+  m.act(comma_app_state::AppAction::Spaces(comma_app_state::SpacesAct::SpacesRemove("s1", "Offscreen Stars")))
+  t.frame(ms=24.0)
+  let mut revived_remove_alpha = 0.0
+  for d in t.drawn() {
+    if is_s1_word(d.words) {
+      let a = effective_alpha(d)
+      if a > revived_remove_alpha { revived_remove_alpha = a }
+    }
+  }
+  debug_assert(revived_remove_alpha > 0.05 && revived_remove_alpha < 0.99, "revived card still plays 100ms exit fade when genuinely deleted: alpha=\{revived_remove_alpha}")
+  t.run_for(160.0)
+  debug_assert(t.query(view::Role::Group, label="Offscreen Stars") is None, "genuinely deleted revived card unmounts after 100ms exit fade")
+
+  // Genuine deletion of a visible Large widget also plays its 100ms exit fade rather than vanishing in 0ms
+  m.act(comma_app_state::AppAction::Spaces(comma_app_state::SpacesAct::SpacesRemove("l1", "Revenue Summary")))
+  t.frame(ms=24.0)
+  let mut remove_alpha = 0.0
+  for d in t.drawn() {
+    if d.words == "Revenue Summary" {
+      let a = effective_alpha(d)
+      if a > remove_alpha { remove_alpha = a }
+    }
+  }
+  debug_assert(remove_alpha > 0.05 && remove_alpha < 0.99, "genuinely removed widget still fades out over 100ms: alpha=\{remove_alpha}")
+  t.run_for(160.0)
+  debug_assert(t.query(view::Role::Group, label="Revenue Summary") is None, "removed widget unmounts after 100ms exit fade")
+  t.dispose()
+}
+
+test "home spaces: live seam wrap snaps visible below-Large Small card on frame 1, preserves Large pull-resize baseline, and restores revived New widget fade" {
+  let wrap_json = fn(extra : Bool) -> String {
+    // Explicit `"lines":6` avoids `duv_text_lines` 3-line Large default cap so narrowing from 430pt -> 300pt wraps 3 -> 5 lines
+    // while staying well under `grid_max_height(Large, width)` (280..380pt).
+    let prose = "Regional demand across coastal, alpine, harbor, and metro corridors expanded steadily throughout the quarter across every partner segment."
+    let tail = if extra {
+      ",{\"type\":\"list\",\"items\":[{\"title\":\"Region North\",\"subtitle\":\"Active accounts\",\"badge\":\"128\"},{\"title\":\"Region South\",\"subtitle\":\"Active accounts\",\"badge\":\"94\"},{\"title\":\"Region East\",\"subtitle\":\"Active accounts\",\"badge\":\"215\"},{\"title\":\"Region West\",\"subtitle\":\"Active accounts\",\"badge\":\"163\"},{\"title\":\"Region Central\",\"subtitle\":\"Active accounts\",\"badge\":\"87\"},{\"title\":\"Region Coastal\",\"subtitle\":\"Active accounts\",\"badge\":\"142\"}]}"
+    } else {
+      ",{\"type\":\"list\",\"items\":[{\"title\":\"Region North\",\"subtitle\":\"Active accounts\",\"badge\":\"128\"}]}"
+    }
+    "{\"version\":5,\"summary\":\"Quarterly demand overview.\",\"view\":{\"type\":\"surface\",\"icon\":\"calendar\",\"title\":\"Wrap Summary\",\"source\":\"Live\",\"children\":[{\"type\":\"text\",\"lines\":6,\"text\":\"" + prose + "\"}" + tail + "]}}"
+  }
+  let wrap_widget = fn(sk : String, extra : Bool) -> comma_app_state::HomeWidget {
+    let p = comma_app_state::UiWidget::{ id: "ui:wrap", message_id: "m-wrap", thread: "home", title: "Wrap Summary", summary: "", content_id: "c-" + sk, state_key: sk, payload_json: wrap_json(extra), origin_task_id: "" }
+    comma_app_state::HomeWidget::{ ..hsp_widget("wrap", comma_app_state::HomeWidgetKind::HomePage, true, false, "Wrap Summary"), page: Some(p), page_ms: comma_app_state::fixture_now_ms }
+  }
+  let follow_json = "{\"version\":5,\"summary\":\"Snapshot\",\"view\":{\"type\":\"surface\",\"icon\":\"calendar\",\"title\":\"Visible Follow\",\"source\":\"Live\",\"children\":[{\"type\":\"metric\",\"label\":\"Count\",\"value\":\"640\"}]}}"
+  let follow_p = comma_app_state::UiWidget::{ id: "ui:follow", message_id: "m-follow", thread: "home", title: "Visible Follow", summary: "", content_id: "c-follow", state_key: "follow", payload_json: follow_json, origin_task_id: "" }
+  let follow_widget = comma_app_state::HomeWidget::{ ..hsp_widget("follow", comma_app_state::HomeWidgetKind::HomePage, false, false, "Visible Follow"), page: Some(follow_p), page_ms: comma_app_state::fixture_now_ms }
+
+  let m = hsp_model(w=1440.0, h=920.0)
+  let mk_layout = fn(sk : String, extra : Bool) -> comma_app_state::HomeLayout {
+    comma_app_state::HomeLayout::{
+      key: "w",
+      dismissed: [],
+      dismissed_loops: [],
+      spaces: [comma_app_state::HomeSpace::new("home", "", is_default=true)],
+      widgets: [wrap_widget(sk, extra), follow_widget],
+    }
+  }
+  let _ = m.dispatch(comma_app_state::AppAction::Spaces(comma_app_state::SpacesAct::SpacesRows(mk_layout("wrap-v1", false), true, 0, "1a2b3c4d")))
+  let t = hsp_app(m, w=1440.0, h=920.0)
+
+  // Widen sidebar to 430pt first so narrowing to 300pt forces real multi-line prose wrapping inside `Wrap Summary`
+  // while both `Wrap Summary` and `Visible Follow` remain simultaneously mounted and visible in the viewport.
+  let seam0 = seam_rect(t, msg("home_greet_panel"))
+  let sx0 = seam0.0 + seam0.2 / 2.0
+  t.press_at(sx0, 420.0)
+  t.hold_move(sx0 + 94.0, 420.0)
+  t.release(sx0 + 94.0, 420.0)
+  t.run_for(350.0)
+
+  let wrap_wide = hsp_rect(t, "Wrap Summary")
+  let follow_wide = hsp_rect(t, "Visible Follow")
+  let row_gap = follow_wide.1 - (wrap_wide.1 + wrap_wide.3)
+  debug_assert(row_gap >= 8.0 && row_gap <= 24.0, "Visible Follow stands one grid row gap below Wrap Summary: gap=\{row_gap}")
+
+  // 1) Narrow sidebar in one live drag step so `Wrap Summary` wraps onto extra text lines inside `after_layout` (`signals::batch`).
+  // `Tester::hold_move` runs `frame_at` immediately; if `after_layout`'s `tall_rev` dirties placement for the next pass, step at most 1ms
+  // (during 1ms an unsnapped `place_spring` moves <0.5pt, so any spring bounce would still lag by >16pt).
+  let seam1 = seam_rect(t, msg("home_greet_panel"))
+  let sx1 = seam1.0 + seam1.2 / 2.0
+  t.press_at(sx1, 420.0)
+  t.hold_move(sx1 - 130.0, 420.0)
+  if (hsp_rect(t, "Wrap Summary").3 - wrap_wide.3).abs() < 1.0 {
+    t.frame(ms=1.0)
+  }
+  let wrap_frame1 = hsp_rect(t, "Wrap Summary")
+  let follow_frame1 = hsp_rect(t, "Visible Follow")
+  debug_assert(wrap_frame1.3 >= wrap_wide.3 + 16.0, "narrowing sidebar genuinely wrapped Large prose taller: \{wrap_wide.3} -> \{wrap_frame1.3}")
+  let gap_frame1 = follow_frame1.1 - (wrap_frame1.1 + wrap_frame1.3)
+  t.run_for(400.0)
+  let follow_settled = hsp_rect(t, "Visible Follow")
+  debug_assert((follow_frame1.1 - follow_settled.1).abs() <= 0.5 && (gap_frame1 - row_gap).abs() <= 1.0, "below-Large visible Small card snaps synchronously on frame 1 without y spring bounce: frame1_y=\{follow_frame1.1}, settled_y=\{follow_settled.1}, gap=\{gap_frame1}")
+
+  // Widen back to 430pt (`grid_max_height(Large) ~ 380pt`) before testing fixed-width content growth and Large -> Medium corner pull
+  t.hold_move(sx1, 420.0)
+  t.release(sx1, 420.0)
+  t.run_for(300.0)
+  let follow_wide_again = hsp_rect(t, "Visible Follow")
+
+  // 2) Subsequent non-width content growth (`plan_epoch` advances while `snap_epoch` stays behind) self-clears `width_snapping`
+  // so normal live content height updates still animate via `place_spring` (mid-flight `y` strictly between start and settled).
+  m.act(comma_app_state::AppAction::Spaces(comma_app_state::SpacesAct::SpacesRows(mk_layout("wrap-v2", true), true, 1, "2b3c4d5e")))
+  t.frame(ms=16.0)
+  t.frame(ms=16.0)
+  let follow_mid = hsp_rect(t, "Visible Follow")
+  t.run_for(500.0)
+  let follow_grown = hsp_rect(t, "Visible Follow")
+  debug_assert(follow_grown.1 >= follow_wide_again.1 + 60.0, "extra rows grew Large widget height at fixed width: \{follow_wide_again.1} -> \{follow_grown.1}")
+  debug_assert(follow_mid.1 > follow_wide_again.1 + 1.0 && follow_mid.1 < follow_grown.1 - 4.0, "non-width content growth animates smoothly via place_spring between start and end: start=\{follow_wide_again.1}, mid=\{follow_mid.1}, settled=\{follow_grown.1}")
+
+  // 3) Corner pull-resize of a tall `Large` widget (`tall > h_medium + 32`) upward into `Medium` in TWO `DragIs::Moved` steps:
+  // step 1 previews `Medium` (updating `tall_map` to `Medium`), and step 2 MUST remain `Medium` rather than oscillating back to `Large`.
+  let wrap_tall = hsp_rect(t, "Wrap Summary").3
+  debug_assert(wrap_tall >= 300.0, "Wrap Summary starts as tall Large (>=300pt) before corner pull: h=\{wrap_tall}")
+  let (cx, cy) = hsp_corner(t, "Wrap Summary")
+  t.move_to(cx, cy)
+  t.run_for(250.0)
+  t.press_at(cx, cy)
+  t.frame(ms=16.0)
+  t.hold_move(cx, cy - 170.0)
+  t.frame(ms=32.0)
+  t.hold_move(cx, cy - 174.0)
+  t.frame(ms=32.0)
+  t.release(cx, cy - 174.0)
+  t.move_to(24.0, 24.0)
+  t.run_for(900.0)
+  debug_assert(hsp_place(m, "wrap") == Some(("home", comma_app_state::WidgetSize::Medium)) && hsp_rect(t, "Wrap Summary").3 <= 200.0, "2-step upward corner pull commits Medium without tall_map oscillation: h=\{hsp_rect(t, "Wrap Summary").3}")
+
+  // 4) Toggling editing mode on and cancelling via Escape within `< ms_state_swap_exit` (100ms) revives the same `New widget`
+  // button NodeId via `on_back_while` and restores its group opacity to 1.0 instead of leaving a 0-alpha clickable ghost.
+  let effective_alpha = fn(d : view::Drawn) -> Double {
+    let mut opacity = d.alpha
+    if ui::view_tree() is Some(tree) {
+      tree.group_alpha_bound_each(fn(id, ga) {
+        if id == d.id || tree.holds(id, d.id) {
+          opacity = opacity * ga
+        }
+      })
+    }
+    opacity
+  }
+  let new_lbl = msg("home_widget_new")
+  let new_before_id = t.get(view::Role::Button, label=new_lbl).id
+  m.act(comma_app_state::AppAction::Spaces(comma_app_state::SpacesAct::SpacesEditing(true)))
+  t.frame(ms=32.0)
+  t.key(ui::key_escape)
+  t.frame(ms=24.0)
+  let new_revived = t.get(view::Role::Button, label=new_lbl)
+  debug_assert(new_revived.id == new_before_id, "toggling editing <100ms revives the same New widget button NodeId")
+  t.run_for(500.0)
+  let mut new_alpha = 0.0
+  for d in t.drawn() {
+    if d.words == new_lbl {
+      let a = effective_alpha(d)
+      if a > new_alpha { new_alpha = a }
+    }
+  }
+  debug_assert(new_alpha >= 0.99, "revived New widget button restores full opacity: alpha=\{new_alpha}")
+  t.dispose()
+}
+
+test "home spaces: offscreen virtualized Large card remounting after sidebar resize anchors visible cards without jump" {
+  let prose = "Regional demand across coastal, alpine, harbor, and metro corridors expanded steadily throughout the quarter across every partner segment."
+  let wrap_json = "{\"version\":5,\"summary\":\"Quarterly demand overview.\",\"view\":{\"type\":\"surface\",\"icon\":\"calendar\",\"title\":\"Wrap Summary\",\"source\":\"Live\",\"children\":[{\"type\":\"text\",\"lines\":6,\"text\":\"" + prose + "\"},{\"type\":\"list\",\"items\":[{\"title\":\"Region North\",\"subtitle\":\"Active accounts\",\"badge\":\"128\"}]}]}}"
+  let wrap_p = comma_app_state::UiWidget::{ id: "ui:wrap", message_id: "m-wrap", thread: "home", title: "Wrap Summary", summary: "", content_id: "c-wrap", state_key: "wrap-anchor", payload_json: wrap_json, origin_task_id: "" }
+  let widgets : Array[comma_app_state::HomeWidget] = [
+    comma_app_state::HomeWidget::{ ..hsp_widget("wrap", comma_app_state::HomeWidgetKind::HomePage, true, false, "Wrap Summary"), page: Some(wrap_p), page_ms: comma_app_state::fixture_now_ms },
+  ]
+  for i in 0..<18 {
+    let id = "sm-\{i}"
+    let title = "Anchor Tile \{i}"
+    let sj = "{\"version\":5,\"summary\":\"Snapshot\",\"view\":{\"type\":\"surface\",\"icon\":\"calendar\",\"title\":\"" + title + "\",\"source\":\"Live\",\"children\":[{\"type\":\"metric\",\"label\":\"Count\",\"value\":\"\{100 + i}\"}]}}"
+    let sp = comma_app_state::UiWidget::{ id: "ui:" + id, message_id: "m-" + id, thread: "home", title, summary: "", content_id: "c-" + id, state_key: id, payload_json: sj, origin_task_id: "" }
+    widgets.push(comma_app_state::HomeWidget::{ ..hsp_widget(id, comma_app_state::HomeWidgetKind::HomePage, false, i % 2 == 1, title), page: Some(sp), page_ms: comma_app_state::fixture_now_ms })
+  }
+  let m = hsp_model(w=1440.0, h=760.0)
+  let layout = comma_app_state::HomeLayout::{
+    key: "w",
+    dismissed: [],
+    dismissed_loops: [],
+    spaces: [comma_app_state::HomeSpace::new("home", "", is_default=true)],
+    widgets,
+  }
+  let _ = m.dispatch(comma_app_state::AppAction::Spaces(comma_app_state::SpacesAct::SpacesRows(layout, true, 0, "3c4d5e6f")))
+  let t = hsp_app(m, w=1440.0, h=760.0)
+
+  // 1) Measure `Wrap Summary` at wide 430pt sidebar width.
+  let seam0 = seam_rect(t, msg("home_greet_panel"))
+  let sx0 = seam0.0 + seam0.2 / 2.0
+  t.press_at(sx0, 420.0)
+  t.hold_move(sx0 + 94.0, 420.0)
+  t.release(sx0 + 94.0, 420.0)
+  t.move_to(24.0, 24.0)
+  t.run_for(350.0)
+  let wrap_top_y = hsp_rect(t, "Wrap Summary").1
+  let h_wide = hsp_rect(t, "Wrap Summary").3
+
+  // 2) Scroll deep past `Wrap Summary` + 240pt overscan and wait > 100ms (`ms_state_swap_exit`) so it fully unmounts.
+  for _ in 0..<26 {
+    t.wheel(220.0, 420.0, 30.0)
+    t.frame(ms=16.0)
+  }
+  t.run_for(300.0)
+  debug_assert(t.query(view::Role::Group, label="Wrap Summary") is None, "Wrap Summary unmounted after scrolling deep + >100ms")
+
+  // 3) Narrow sidebar by 130pt (430pt -> 300pt) and release while `Wrap Summary` remains unmounted (`tall_map` still holds 430pt height).
+  let seam1 = seam_rect(t, msg("home_greet_panel"))
+  let sx1 = seam1.0 + seam1.2 / 2.0
+  t.press_at(sx1, 420.0)
+  t.hold_move(sx1 - 130.0, 420.0)
+  t.release(sx1 - 130.0, 420.0)
+  t.move_to(24.0, 24.0)
+  t.run_for(350.0)
+  debug_assert(t.query(view::Role::Group, label="Wrap Summary") is None, "Wrap Summary stays unmounted after narrowing sidebar")
+
+  // 4) Slowly scroll back up in -20pt increments across the 100pt scroll_bucket / 240pt overscan boundary until `Wrap Summary`
+  // remounts completely above the viewport (`rect.1 + rect.3 <= wrap_top_y`) and wraps taller by >= 16pt.
+  // Visible cards must move by only the 20pt user scroll (`error < 1pt`), never jumping by the extra wrapped height delta.
+  let mut remounted = false
+  for _ in 0..<32 {
+    if !remounted {
+      let mut vis_lbl = ""
+      let mut y_before = 0.0
+      for i in 0..<18 {
+        let lbl = "Anchor Tile \{i}"
+        if t.query(view::Role::Group, label=lbl) is Some(el) && el.rect.1 >= 220.0 && el.rect.1 <= 520.0 {
+          vis_lbl = lbl
+          y_before = el.rect.1
+          break
+        }
+      }
+      debug_assert(vis_lbl != "", "found visible anchor tile in viewport")
+      t.wheel(220.0, 420.0, -20.0)
+      t.frame(ms=16.0)
+      let y_mid = hsp_rect(t, vis_lbl).1
+      t.run_for(220.0)
+      let y_after = hsp_rect(t, vis_lbl).1
+      if t.query(view::Role::Group, label="Wrap Summary") is Some(wrap_el) {
+        remounted = true
+        debug_assert(wrap_el.rect.1 + wrap_el.rect.3 <= wrap_top_y + 0.5, "Wrap Summary remounted while still completely above viewport: bottom=\{wrap_el.rect.1 + wrap_el.rect.3}, view_top=\{wrap_top_y}")
+        debug_assert(wrap_el.rect.3 >= h_wide + 16.0, "remounted Wrap Summary wrapped taller at narrow width: \{h_wide} -> \{wrap_el.rect.3}")
+        let step_err = ((y_after - y_before) - 20.0).abs()
+        debug_assert(y_mid >= y_before - 1.0 && y_mid <= y_before + 21.0 && step_err < 1.0, "visible card anchored cleanly across offscreen cross-width remount (<1pt drift): before=\{y_before}, mid=\{y_mid}, after=\{y_after}, err=\{step_err}")
+      }
+    }
+  }
+  debug_assert(remounted, "Wrap Summary crossed overscan boundary and remounted during upward scroll")
   t.dispose()
 }

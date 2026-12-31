@@ -203,7 +203,7 @@ it("lets the importer or host remove a snapshot after asking, a closed Task's to
   await user().click(within(mine!).getByTestId("task-panel-doc-snapshot-menu"));
   menu = await screen.findByRole("menu");
   await user().click(within(menu).getByRole("menuitem", { name: "Remove" }));
-  expect(await screen.findByText("Remove snapshot?")).toBeTruthy();
+  expect(await screen.findByText("Remove “Q4 Launch Spec”?")).toBeTruthy();
   expect(core.sentTo("collaborations.deleteDocSnapshot")).toEqual([]);
   await user().click(screen.getByRole("button", { name: /^Remove/ }));
   await flush();

@@ -1027,3 +1027,817 @@ test "station_mesh_marks: poll_ms=0 GET /events SSE wakes on PUT title, read, st
   hub.close_mesh_bridge()
   let _ = fs::remove_all(w, tmp)
 }
+
+fn mm_insert_closeable_card(
+  w : World,
+  data_dir : String,
+  tid : Int64,
+  skey : String,
+  n : Int64,
+  ts : String,
+  at : Int64,
+) -> Unit {
+  let st = match station_store::Store::open(w, fs::join(data_dir, "station.db"), Some(fs::join(data_dir, "archive")), fn() { at }) {
+    Ok(s) => s
+    Err(e) => panic("open store for closeable card: " + e.message)
+  }
+  let card_val = base_codec::json_obj([
+    ("type", base_codec::json_str("options")),
+    (
+      "options",
+      base_codec::json_arr([
+        base_codec::json_obj([
+          ("label", base_codec::json_str("Keep going")),
+          ("action", base_codec::json_str("reply")),
+        ]),
+        base_codec::json_obj([
+          ("label", base_codec::json_str("No deploy")),
+          ("action", base_codec::json_str("close")),
+        ]),
+      ]),
+    ),
+  ])
+  let entry = station_store::EntryRow::{
+    agent_identity: None,
+    thread: tid,
+    n,
+    kind: "message",
+    target: None,
+    ts: Some(ts),
+    author_kind: "agent",
+    author: skey,
+    text: Some("Need deploy?"),
+    attachments: [],
+    quotes: [],
+    declared: Some("need_human"),
+    client: None,
+    profile: None,
+    options: None,
+    card: Some(card_val),
+    at,
+    milestones: None,
+    deliver_to_slots: None,
+    visible_to_slots: None,
+  }
+  assert(station_store::db_insert_entry_in_tx(st.db(), entry) is Ok(()), "insert closeable card entry")
+  st.close(w)
+}
+
+fn mm_count_rows(w : World, data_dir : String, sql : String, args : Array[sql_db::SqlArg]) -> Int64 {
+  let ro = match station_store::Store::open_readonly(w, fs::join(data_dir, "station.db"), fs::join(data_dir, "archive")) {
+    Ok(s) => s
+    Err(e) => panic("open_readonly: " + e.message)
+  }
+  let mut c = 0L
+  match ro.db().each_row_args(sql, args, fn(cur : sql_db::RowCursor) { c = cur.raw_i64(0) }) {
+    Ok(_) => ()
+    Err(e) => {
+      ro.close(w)
+      panic("count query: " + e.message)
+    }
+  }
+  ro.close(w)
+  c
+}
+
+fn mm_find_chat_row(body : String, tid : Int64) -> json::JsonValue {
+  let doc = match json::parse(body) {
+    Ok(json::JsonValue::JArr(rows)) => rows
+    Ok(_) => panic("expected /chats array: " + body)
+    Err(e) => panic("parse /chats: " + e)
+  }
+  for r in doc {
+    if mw_json_i64_field(r, "thread") == Some(tid) {
+      return r
+    }
+  }
+  panic("thread " + tid.to_string() + " not found in /chats: " + body)
+}
+
+test "station_mesh_marks: PUT /threads/:id/dismissed & /closed-card (viewer isolation, restart persistence, 409/404/400/413, read_only, idem replay, zero new turn)" (w : World) {
+  let tmp = mw_setup_dir(w, "card_marks_e2e")
+  let hub = acquire_station_data_hub(tmp)
+  let hub_guard = match start_station_tasks_hub(w, tmp) {
+    Ok(g) => g
+    Err(e) => panic("start_station_tasks_hub: " + e)
+  }
+  let ctx = station_mesh_http_context_for_hub(hub)
+  let host_a = Some("salix:inst-a")
+  let host_b = Some("salix:inst-b")
+
+  // Create thread on host A.
+  let (st_c, body_c, _) = mw_reply_status_body(dispatch_station_mesh_http(
+    w,
+    ctx,
+    mw_make_req(1L, "POST", "/sessions", host_a, "owner", "{\"runtime\":\"codex\",\"title\":\"Card Marks\"}"),
+  ))
+  assert(st_c == 200, "POST /sessions expected 200: " + body_c)
+  let made = mw_decode_made(body_c)
+  let tid_s = made.thread.to_string()
+
+  // Seed card n=1 (superseded by n=2) and n=2 (active closeable card), plus a waiting turn.
+  mm_insert_closeable_card(w, tmp, made.thread, made.key, 1L, "1700000011.000000", 1700000011000L)
+  mm_insert_closeable_card(w, tmp, made.thread, made.key, 2L, "1700000012.000000", 1700000012000L)
+  {
+    let st = match station_store::Store::open(w, fs::join(tmp, "station.db"), Some(fs::join(tmp, "archive")), fn() { 1700000012500L }) {
+      Ok(s) => s
+      Err(e) => panic(e.message)
+    }
+    assert(
+      st.db().run_args(
+        "INSERT INTO turns (id, session_key, kind, started_at, ended_at, outcome, declared, about_thread, about_n) VALUES ('turn-card-1', ?, 'input', 1700000010000, NULL, NULL, NULL, ?, 2)",
+        [sql_db::SqlArg::Str(made.key), sql_db::SqlArg::I64(made.thread)],
+      ) is Ok(_),
+      "insert running turn",
+    )
+    st.close(w)
+  }
+
+  // --- 1. PUT /threads/:id/dismissed ---
+  // Validation: n=0 / -1 / missing -> 400; missing entry -> 404; cross-host -> 404; >1 MiB -> 413.
+  for bad_n in ["{\"n\":0}", "{\"n\":-1}", "{\"n\":1.5}", "{}", "{bad"] {
+    let (st_b, _, _) = mw_reply_status_body(dispatch_station_mesh_http(
+      w,
+      ctx,
+      mw_make_req(2L, "PUT", "/threads/" + tid_s + "/dismissed", host_a, "owner", bad_n),
+    ))
+    assert(st_b == 400, "dismissed bad body " + bad_n + " must return 400, got " + st_b.to_string())
+  }
+  let (st_d404, _, _) = mw_reply_status_body(dispatch_station_mesh_http(
+    w,
+    ctx,
+    mw_make_req(3L, "PUT", "/threads/" + tid_s + "/dismissed", host_a, "owner", "{\"n\":99}"),
+  ))
+  assert(st_d404 == 404, "dismissed missing entry must return 404, got " + st_d404.to_string())
+  let (st_dxh, _, _) = mw_reply_status_body(dispatch_station_mesh_http(
+    w,
+    ctx,
+    mw_make_req(4L, "PUT", "/threads/" + tid_s + "/dismissed", host_b, "owner", "{\"n\":2}"),
+  ))
+  assert(st_dxh == 404, "dismissed cross-host must return 404, got " + st_dxh.to_string())
+
+  // Valid dismiss by read_only viewer lin@example.com with Idempotency-Key.
+  let (st_d1, body_d1, hdr_d1) = mw_reply_status_body(dispatch_station_mesh_http(
+    w,
+    ctx,
+    mw_make_req(
+      5L,
+      "PUT",
+      "/threads/" + tid_s + "/dismissed",
+      host_a,
+      "viewer",
+      "{\"n\":2}",
+      headers=[("Idempotency-Key", "idem-dismiss-1")],
+      email="lin@example.com",
+    ),
+  ))
+  assert(st_d1 == 200 && mw_has_idem_headers(hdr_d1), "dismissed read_only viewer expected 200: " + body_d1)
+  assert(body_d1 == "{\"dismissed\":{\"thread\":" + tid_s + ",\"n\":2}}", "dismissed payload mismatch: " + body_d1)
+
+  // Same-key idempotent replay returns 200 and does not add entries/turns.
+  let (st_d_rep, body_d_rep, _) = mw_reply_status_body(dispatch_station_mesh_http(
+    w,
+    ctx,
+    mw_make_req(
+      6L,
+      "PUT",
+      "/threads/" + tid_s + "/dismissed",
+      host_a,
+      "viewer",
+      "{\"n\":2}",
+      headers=[("Idempotency-Key", "idem-dismiss-1")],
+      email="lin@example.com",
+    ),
+  ))
+  assert(st_d_rep == 200 && body_d_rep == body_d1, "dismissed idem replay mismatch: " + body_d_rep)
+
+  // Viewer isolation on GET /chats: lin sees dismissed:true, bob does NOT.
+  let (st_cl, body_cl, _) = mw_reply_status_body(dispatch_station_mesh_http(
+    w,
+    ctx,
+    mw_make_req(7L, "GET", "/chats", host_a, "viewer", "", email="lin@example.com"),
+  ))
+  assert(st_cl == 200, "GET /chats lin expected 200")
+  let row_lin = mm_find_chat_row(body_cl, made.thread)
+  match json_get_field(row_lin, "card") {
+    Some(co) => assert(json_get_bool(co, "dismissed") == Some(true), "lin must see card.dismissed=true")
+    None => panic("expected pending card for lin")
+  }
+  let (st_cb, body_cb, _) = mw_reply_status_body(dispatch_station_mesh_http(
+    w,
+    ctx,
+    mw_make_req(8L, "GET", "/chats", host_a, "viewer", "", email="bob@example.com"),
+  ))
+  assert(st_cb == 200, "GET /chats bob expected 200")
+  let row_bob = mm_find_chat_row(body_cb, made.thread)
+  match json_get_field(row_bob, "card") {
+    Some(co) => assert(json_get_field(co, "dismissed") is None, "bob must NOT see lin's dismissed")
+    None => panic("expected pending card for bob")
+  }
+
+  // Restart hub and verify dismissed persists in SQLite for lin and stays absent for bob.
+  hub_guard.stop_and_join()
+  let hub_guard2 = match start_station_tasks_hub(w, tmp) {
+    Ok(g) => g
+    Err(e) => panic("restart hub: " + e)
+  }
+  let (st_cl2, body_cl2, _) = mw_reply_status_body(dispatch_station_mesh_http(
+    w,
+    ctx,
+    mw_make_req(9L, "GET", "/chats", host_a, "viewer", "", email="lin@example.com"),
+  ))
+  assert(st_cl2 == 200, "GET /chats after restart expected 200")
+  match json_get_field(mm_find_chat_row(body_cl2, made.thread), "card") {
+    Some(co) => assert(json_get_bool(co, "dismissed") == Some(true), "dismissed must persist after restart")
+    None => panic("expected pending card after restart")
+  }
+  let (st_cb2, body_cb2, _) = mw_reply_status_body(dispatch_station_mesh_http(
+    w,
+    ctx,
+    mw_make_req(10L, "GET", "/chats", host_a, "viewer", "", email="bob@example.com"),
+  ))
+  assert(st_cb2 == 200, "GET /chats bob after restart expected 200")
+  match json_get_field(mm_find_chat_row(body_cb2, made.thread), "card") {
+    Some(co) => assert(json_get_field(co, "dismissed") is None, "bob must still NOT see dismissed after restart")
+    None => panic("expected pending card for bob after restart")
+  }
+
+  // --- 2. PUT /threads/:id/closed-card ---
+  // Validation: bad n / blank option -> 400; cross-host -> 404.
+  for bad_cc in ["{\"n\":0,\"option\":\"No deploy\"}", "{\"n\":2,\"option\":\"   \"}", "{\"n\":2}", "{bad"] {
+    let (st_b, _, _) = mw_reply_status_body(dispatch_station_mesh_http(
+      w,
+      ctx,
+      mw_make_req(11L, "PUT", "/threads/" + tid_s + "/closed-card", host_a, "owner", bad_cc),
+    ))
+    assert(st_b == 400, "closed-card bad body " + bad_cc + " must return 400, got " + st_b.to_string())
+  }
+  let (st_cxh, _, _) = mw_reply_status_body(dispatch_station_mesh_http(
+    w,
+    ctx,
+    mw_make_req(12L, "PUT", "/threads/" + tid_s + "/closed-card", host_b, "owner", "{\"n\":2,\"option\":\"No deploy\"}"),
+  ))
+  assert(st_cxh == 404, "closed-card cross-host must return 404, got " + st_cxh.to_string())
+
+  // Stale card (n=1 superseded by n=2) -> 409.
+  let (st_stale, _, _) = mw_reply_status_body(dispatch_station_mesh_http(
+    w,
+    ctx,
+    mw_make_req(13L, "PUT", "/threads/" + tid_s + "/closed-card", host_a, "owner", "{\"n\":1,\"option\":\"No deploy\"}"),
+  ))
+  assert(st_stale == 409, "stale card must return 409, got " + st_stale.to_string())
+
+  // Agent still composing (running turn ended_at IS NULL) -> 409.
+  let (st_comp, _, _) = mw_reply_status_body(dispatch_station_mesh_http(
+    w,
+    ctx,
+    mw_make_req(14L, "PUT", "/threads/" + tid_s + "/closed-card", host_a, "owner", "{\"n\":2,\"option\":\"No deploy\"}"),
+  ))
+  assert(st_comp == 409, "composing agent must return 409, got " + st_comp.to_string())
+
+  // End agent turn in need_human waiting state.
+  {
+    let st = match station_store::Store::open(w, fs::join(tmp, "station.db"), Some(fs::join(tmp, "archive")), fn() { 1700000013000L }) {
+      Ok(s) => s
+      Err(e) => panic(e.message)
+    }
+    assert(
+      st.db().run_args(
+        "UPDATE turns SET ended_at = 1700000012800, outcome = 'completed', declared = 'need_human' WHERE id = 'turn-card-1'",
+        [],
+      ) is Ok(_),
+      "end waiting turn",
+    )
+    st.close(w)
+  }
+
+  // Non-close ("reply") option and unknown option -> 409.
+  let (st_rep_opt, _, _) = mw_reply_status_body(dispatch_station_mesh_http(
+    w,
+    ctx,
+    mw_make_req(15L, "PUT", "/threads/" + tid_s + "/closed-card", host_a, "owner", "{\"n\":2,\"option\":\"Keep going\"}"),
+  ))
+  assert(st_rep_opt == 409, "reply option must return 409, got " + st_rep_opt.to_string())
+  let (st_unk_opt, _, _) = mw_reply_status_body(dispatch_station_mesh_http(
+    w,
+    ctx,
+    mw_make_req(16L, "PUT", "/threads/" + tid_s + "/closed-card", host_a, "owner", "{\"n\":2,\"option\":\"Unknown\"}"),
+  ))
+  assert(st_unk_opt == 409, "unknown option must return 409, got " + st_unk_opt.to_string())
+
+  let entries_before = mm_count_rows(w, tmp, "SELECT COUNT(*) FROM entries WHERE thread = ?", [sql_db::SqlArg::I64(made.thread)])
+  let deliv_before = mm_count_rows(w, tmp, "SELECT COUNT(*) FROM deliveries WHERE thread = ?", [sql_db::SqlArg::I64(made.thread)])
+  let turns_before = mm_count_rows(w, tmp, "SELECT COUNT(*) FROM turns WHERE session_key = ?", [sql_db::SqlArg::Str(made.key)])
+
+  // Valid close by read_only viewer with Idempotency-Key + comma-station-lang: en.
+  let (st_cc, body_cc, hdr_cc) = mw_reply_status_body(dispatch_station_mesh_http(
+    w,
+    ctx,
+    mw_make_req(
+      17L,
+      "PUT",
+      "/threads/" + tid_s + "/closed-card",
+      host_a,
+      "viewer",
+      "{\"n\":2,\"option\":\"  No deploy  \"}",
+      headers=[("Idempotency-Key", "idem-close-1"), ("comma-station-lang", "en")],
+      email="bob@example.com",
+    ),
+  ))
+  assert(st_cc == 200 && mw_has_idem_headers(hdr_cc), "valid closed-card expected 200: " + body_cc)
+  assert(body_cc == "{\"closedCard\":{\"thread\":" + tid_s + ",\"n\":2}}", "closedCard payload mismatch: " + body_cc)
+
+  // Verify zero new entries, zero new deliveries, zero new turns.
+  assert(mm_count_rows(w, tmp, "SELECT COUNT(*) FROM entries WHERE thread = ?", [sql_db::SqlArg::I64(made.thread)]) == entries_before, "closed-card must not insert entries")
+  assert(mm_count_rows(w, tmp, "SELECT COUNT(*) FROM deliveries WHERE thread = ?", [sql_db::SqlArg::I64(made.thread)]) == deliv_before, "closed-card must not insert deliveries")
+  assert(mm_count_rows(w, tmp, "SELECT COUNT(*) FROM turns WHERE session_key = ?", [sql_db::SqlArg::Str(made.key)]) == turns_before, "closed-card must not start a new turn")
+
+  // Duplicate close (no key / different key) must return 409!
+  let (st_dup, _, _) = mw_reply_status_body(dispatch_station_mesh_http(
+    w,
+    ctx,
+    mw_make_req(
+      18L,
+      "PUT",
+      "/threads/" + tid_s + "/closed-card",
+      host_a,
+      "viewer",
+      "{\"n\":2,\"option\":\"No deploy\"}",
+      headers=[("Idempotency-Key", "idem-close-2")],
+      email="bob@example.com",
+    ),
+  ))
+  assert(st_dup == 409, "duplicate close with new key must return 409, got " + st_dup.to_string())
+
+  // Same-key idempotent replay must return cached 200 with zero extra entries/turns.
+  let (st_cc_rep, body_cc_rep, _) = mw_reply_status_body(dispatch_station_mesh_http(
+    w,
+    ctx,
+    mw_make_req(
+      19L,
+      "PUT",
+      "/threads/" + tid_s + "/closed-card",
+      host_a,
+      "viewer",
+      "{\"n\":2,\"option\":\"No deploy\"}",
+      headers=[("Idempotency-Key", "idem-close-1")],
+      email="bob@example.com",
+    ),
+  ))
+  assert(st_cc_rep == 200 && body_cc_rep == body_cc, "closed-card idem replay must return 200: " + body_cc_rep)
+  assert(mm_count_rows(w, tmp, "SELECT COUNT(*) FROM entries WHERE thread = ?", [sql_db::SqlArg::I64(made.thread)]) == entries_before, "idem replay must not insert entries")
+
+  // Verify read mark updated for bob (unread:false, card cleared) and survives restart.
+  hub_guard2.stop_and_join()
+  let hub_guard3 = match start_station_tasks_hub(w, tmp) {
+    Ok(g) => g
+    Err(e) => panic("restart hub 3: " + e)
+  }
+  let (st_ch3, body_ch3, _) = mw_reply_status_body(dispatch_station_mesh_http(
+    w,
+    ctx,
+    mw_make_req(20L, "GET", "/chats", host_a, "viewer", "", email="bob@example.com"),
+  ))
+  assert(st_ch3 == 200, "GET /chats after close restart expected 200")
+  let row_after = mm_find_chat_row(body_ch3, made.thread)
+  assert(json_get_field(row_after, "card") is None, "closed card must not appear in GET /chats after restart")
+  assert(json_get_bool(row_after, "unread") == Some(false), "closed-card must mark thread read for viewer")
+
+  let (st_th3, body_th3, _) = mw_reply_status_body(dispatch_station_mesh_http(
+    w,
+    ctx,
+    mw_make_req(21L, "GET", "/threads/" + tid_s, host_a, "viewer", "", email="bob@example.com"),
+  ))
+  assert(st_th3 == 200, "GET /threads/:id expected 200")
+  let th_doc = match json::parse(body_th3) { Ok(v) => v; Err(e) => panic(e) }
+  assert(mw_json_i64_field(th_doc, "read") == Some(2L), "GET /threads/:id read must be 2: " + body_th3)
+
+  // Verify waiting turn updated to declared='final' and localized need="Chose “No deploy”".
+  let mut turn_declared = ""
+  let mut turn_need = ""
+  {
+    let ro = match station_store::Store::open_readonly(w, fs::join(tmp, "station.db"), fs::join(tmp, "archive")) {
+      Ok(s) => s
+      Err(e) => panic("open_readonly for turn check: " + e.message)
+    }
+    assert(
+      ro.db().each_row_args(
+        "SELECT declared, need FROM turns WHERE id = 'turn-card-1'",
+        [],
+        fn(cur : sql_db::RowCursor) {
+          turn_declared = cur.str(0)
+          turn_need = cur.str(1)
+        },
+      ) is Ok(_),
+      "query updated turn",
+    )
+    ro.close(w)
+  }
+  assert(turn_declared == "final", "turn declared must become final, got " + turn_declared)
+  assert(turn_need == "Chose “No deploy”", "turn need must be localized, got " + turn_need)
+
+  // Verify idempotent replay enforces host ownership re-check (404 after thread host moves).
+  {
+    let st = match station_store::Store::open(w, fs::join(tmp, "station.db"), Some(fs::join(tmp, "archive")), fn() { 1700000014000L }) {
+      Ok(s) => s
+      Err(e) => panic(e.message)
+    }
+    assert(
+      st.db().run_args("UPDATE sessions SET host = 'salix:inst-b' WHERE key = ?", [sql_db::SqlArg::Str(made.key)]) is Ok(_),
+      "move session to host_b",
+    )
+    st.close(w)
+  }
+  let (st_rep_moved, _, _) = mw_reply_status_body(dispatch_station_mesh_http(
+    w,
+    ctx,
+    mw_make_req(
+      22L,
+      "PUT",
+      "/threads/" + tid_s + "/closed-card",
+      host_a,
+      "viewer",
+      "{\"n\":2,\"option\":\"No deploy\"}",
+      headers=[("Idempotency-Key", "idem-close-1")],
+      email="bob@example.com",
+    ),
+  ))
+  assert(st_rep_moved == 404, "idem replay after host change must return 404, got " + st_rep_moved.to_string())
+
+  hub_guard3.stop_and_join()
+  hub.close_mesh_bridge()
+  let _ = fs::remove_all(w, tmp)
+}
+
+test "station_mesh_marks: dismissed & closed-card release inbound byte budget across 200/409/replay" (w : World) {
+  let tmp = mw_setup_dir(w, "card_marks_budget")
+  let skey = bridge_test_key(181)
+  let sign_seed = bridge_test_seed(182)
+  let cli_seed = bridge_test_seed(183)
+  let cli_key = match station_key_from_seed(cli_seed) { Ok(k) => k; Err(e) => panic("cli_key: " + e) }
+  let gk = match station_mesh::grant_key_from_seed(sign_seed, Some("k-marks-budget")) { Ok(k) => k; Err(e) => panic(e) }
+  let cred = match station_mesh::sign_member_credential(
+    sign_seed,
+    Some("k-marks-budget"),
+    "comma-member+jwt",
+    base_codec::json_obj([
+      ("iss", base_codec::json_str("comma")),
+      ("ws", base_codec::json_str("ws-a")),
+      ("device", base_codec::json_str(cli_key.endpoint_id)),
+      ("sub", base_codec::json_str("u_owner")),
+      ("email", base_codec::json_str("lin@example.com")),
+      ("name", base_codec::json_str("Lin")),
+      ("role", base_codec::json_str("owner")),
+      ("sid", base_codec::json_str("sid_marks_budget")),
+      ("iat", base_codec::json_int64(1700000000L)),
+      ("exp", base_codec::json_int64(4102444800L)),
+    ]),
+  ) {
+    Ok(t) => t
+    Err(e) => panic("sign_member_credential: " + e)
+  }
+  let facts = base_codec::json_obj([
+    ("workspace", base_codec::json_str("ws-a")),
+    ("owner", base_codec::json_str("u_owner")),
+    (
+      "grant_keys",
+      base_codec::json_obj([
+        (
+          "keys",
+          base_codec::json_arr([
+            base_codec::json_obj([
+              ("kid", base_codec::json_str("k-marks-budget")),
+              ("kty", base_codec::json_str(gk.kty)),
+              ("crv", base_codec::json_str(gk.crv)),
+              ("x", base_codec::json_str(gk.x)),
+            ]),
+          ]),
+        ),
+      ]),
+    ),
+    ("relay_urls", base_codec::json_arr([])),
+  ])
+  let parsed_facts = match station_mesh::parse_device_mesh_facts(facts) {
+    Some(f) => f
+    None => panic("parse_device_mesh_facts failed")
+  }
+
+  let hub = acquire_station_data_hub(tmp)
+  let hub_guard = match start_station_tasks_hub(w, tmp) {
+    Ok(g) => g
+    Err(e) => panic("start_station_tasks_hub: " + e)
+  }
+
+  scope(w, fn(s : Scope) -> Unit {
+    let cfg = station_mesh::TransportConfig::{
+      ..station_mesh::TransportConfig::for_device_mesh(skey.seed.to_bytes()),
+      initial_facts: [station_mesh::TransportFactsEntry::{ run_id: 1L, facts: Some(parsed_facts), host: Some("salix:inst-a") }],
+      max_inbound_bytes: 200L,
+    }
+    let tr = match station_mesh::StationMeshTransport::start(w, s, cfg) {
+      Ok(t) => t
+      Err(e) => panic("transport start: " + e.message)
+    }
+    spawn(s, fn() -> Unit {
+      run_station_mesh_http_loop(w, tr, station_mesh_http_context_for_hub(hub))
+    })
+
+    let (st_c, _, body_c) = match tr.loopback_request(
+      cli_seed,
+      cred,
+      "POST",
+      "/sessions",
+      "{\"runtime\":\"codex\",\"title\":\"Budget\"}".to_bytes(),
+      timeout_ms=5000L,
+    ) {
+      Ok(v) => v
+      Err(e) => panic(e)
+    }
+    assert(st_c == 200, "POST /sessions expected 200")
+    let made = mw_decode_made(body_c.to_string())
+    let tid_s = made.thread.to_string()
+    mm_insert_closeable_card(w, tmp, made.thread, made.key, 1L, "1700000020.000000", 1700000020000L)
+
+    // Phase 1: 4x dismissed (200) + 1x closed-card (200), ~220B > max_inbound_bytes=200L.
+    let pad = "                         "
+    for i in 0..<4 {
+      let (st_d, _, _) = match tr.loopback_request(
+        cli_seed,
+        cred,
+        "PUT",
+        "/threads/" + tid_s + "/dismissed",
+        ("{\"n\":1" + pad + "}").to_bytes(),
+        timeout_ms=5000L,
+      ) {
+        Ok(v) => v
+        Err(e) => panic("dismissed budget iter " + i.to_string() + ": " + e)
+      }
+      assert(st_d == 200, "dismissed budget iter expected 200, got " + st_d.to_string())
+    }
+    let (st_cc1, _, _) = match tr.loopback_request(
+      cli_seed,
+      cred,
+      "PUT",
+      "/threads/" + tid_s + "/closed-card",
+      ("{\"n\":1,\"option\":\"No deploy\"" + pad + "}").to_bytes(),
+      headers=[("Idempotency-Key", "budget-replay-cc-1")],
+      timeout_ms=5000L,
+    ) {
+      Ok(v) => v
+      Err(e) => panic("closed-card budget 1: " + e)
+    }
+    assert(st_cc1 == 200, "closed-card budget 1 expected 200, got " + st_cc1.to_string())
+
+    // Phase 2: 5x duplicate closed-card (409, ~54B each = ~270B > 200L) must release budget so a
+    // subsequent normal 200 request succeeds.
+    for i in 0..<5 {
+      let (st_cc_dup, _, _) = match tr.loopback_request(
+        cli_seed,
+        cred,
+        "PUT",
+        "/threads/" + tid_s + "/closed-card",
+        ("{\"n\":1,\"option\":\"No deploy\"" + pad + "}").to_bytes(),
+        timeout_ms=5000L,
+      ) {
+        Ok(v) => v
+        Err(e) => panic("closed-card budget dup " + i.to_string() + ": " + e)
+      }
+      assert(st_cc_dup == 409, "closed-card budget dup expected 409, got " + st_cc_dup.to_string())
+    }
+    let (st_after_409, _, _) = match tr.loopback_request(
+      cli_seed,
+      cred,
+      "PUT",
+      "/threads/" + tid_s + "/dismissed",
+      ("{\"n\":1" + pad + "}").to_bytes(),
+      timeout_ms=5000L,
+    ) {
+      Ok(v) => v
+      Err(e) => panic("post-409 200 probe: " + e)
+    }
+    assert(st_after_409 == 200, "post-409 normal 200 probe must succeed, got " + st_after_409.to_string())
+
+    // Phase 3: 5x same-key idempotent replay (~54B each = ~270B > 200L) must release budget so a
+    // subsequent normal 200 request succeeds.
+    for i in 0..<5 {
+      let (st_cc_rep, _, _) = match tr.loopback_request(
+        cli_seed,
+        cred,
+        "PUT",
+        "/threads/" + tid_s + "/closed-card",
+        ("{\"n\":1,\"option\":\"No deploy\"" + pad + "}").to_bytes(),
+        headers=[("Idempotency-Key", "budget-replay-cc-1")],
+        timeout_ms=5000L,
+      ) {
+        Ok(v) => v
+        Err(e) => panic("closed-card budget replay " + i.to_string() + ": " + e)
+      }
+      assert(st_cc_rep == 200, "closed-card budget replay expected 200, got " + st_cc_rep.to_string())
+    }
+    let (st_after_rep, _, _) = match tr.loopback_request(
+      cli_seed,
+      cred,
+      "PUT",
+      "/threads/" + tid_s + "/dismissed",
+      ("{\"n\":1" + pad + "}").to_bytes(),
+      timeout_ms=5000L,
+    ) {
+      Ok(v) => v
+      Err(e) => panic("post-replay 200 probe: " + e)
+    }
+    assert(st_after_rep == 200, "post-replay normal 200 probe must succeed, got " + st_after_rep.to_string())
+    tr.stop()
+  })
+
+  hub_guard.stop_and_join()
+  hub.close_mesh_bridge()
+  let _ = fs::remove_all(w, tmp)
+}
+
+test "station_mesh_marks: R2 P1 mixed-host card author isolation (404 zero writes) & author-only host move replay 404" (w : World) {
+  let tmp = mw_setup_dir(w, "card_marks_mixed_host")
+  let hub = acquire_station_data_hub(tmp)
+  let hub_guard = match start_station_tasks_hub(w, tmp) {
+    Ok(g) => g
+    Err(e) => panic("start_station_tasks_hub: " + e)
+  }
+  let ctx = station_mesh_http_context_for_hub(hub)
+  let host_a = Some("salix:inst-a")
+
+  // Create a Comma thread owned by host A (home = made.key on host A).
+  let (st_c, body_c, _) = mw_reply_status_body(dispatch_station_mesh_http(
+    w,
+    ctx,
+    mw_make_req(1L, "POST", "/sessions", host_a, "owner", "{\"runtime\":\"codex\",\"title\":\"Mixed Host\"}"),
+  ))
+  assert(st_c == 200, "POST /sessions expected 200: " + body_c)
+  let made = mw_decode_made(body_c)
+  let tid_s = made.thread.to_string()
+
+  // Case 1: Session B belongs to host B, joins host-A thread, posts latest closeable card (n=1)
+  // with an ended `need_human` turn pointing to (made.thread, 1).
+  let skey_b = "ember:c-foreign-b"
+  {
+    let st = match station_store::Store::open(w, fs::join(tmp, "station.db"), Some(fs::join(tmp, "archive")), fn() { 1700000030000L }) {
+      Ok(s) => s
+      Err(e) => panic(e.message)
+    }
+    assert(
+      st.insert_session(station_store::NewSession::{
+        key: skey_b,
+        connect: "ember",
+        session_scope: Some("thread"),
+        title: None,
+        created_by: Some("lin@example.com"),
+        runtime: "codex",
+        profile: "p-codex-a",
+        profile_pinned: false,
+        model: Some("gpt-5"),
+        effort: None,
+        fast: None,
+        workspace: fs::join(tmp, "ws-b"),
+        cwd: None,
+        runtime_session_id: None,
+        token: "tok-foreign-b",
+        created_at: 1700000030000L,
+        last_active_at: 1700000030000L,
+        host: Some("salix:inst-b"),
+      }) is Ok(()),
+      "insert foreign host-B session",
+    )
+    assert(st.join_thread(made.thread, skey_b, "ember") is Ok(_), "join foreign session to host-A thread")
+    assert(
+      st.db().run_args(
+        "INSERT INTO turns (id, session_key, kind, started_at, ended_at, outcome, declared, need, about_thread, about_n) VALUES ('turn-foreign-b', ?, 'input', 1700000030100, 1700000030500, 'completed', 'need_human', NULL, ?, 1)",
+        [sql_db::SqlArg::Str(skey_b), sql_db::SqlArg::I64(made.thread)],
+      ) is Ok(_),
+      "insert foreign need_human turn",
+    )
+    st.close(w)
+  }
+  mm_insert_closeable_card(w, tmp, made.thread, skey_b, 1L, "1700000030.200000", 1700000030200L)
+  let ti_before = mm_read_task_index_json(w, tmp, made.thread)
+
+  // Host A calling PUT /closed-card on host-B's card MUST return 404 with ZERO writes.
+  let (st_xauthor, _, _) = mw_reply_status_body(dispatch_station_mesh_http(
+    w,
+    ctx,
+    mw_make_req(
+      2L,
+      "PUT",
+      "/threads/" + tid_s + "/closed-card",
+      host_a,
+      "owner",
+      "{\"n\":1,\"option\":\"No deploy\"}",
+      headers=[("Idempotency-Key", "idem-xauthor-1")],
+    ),
+  ))
+  assert(st_xauthor == 404, "host A closing host B card must return 404, got " + st_xauthor.to_string())
+  assert(mm_count_rows(w, tmp, "SELECT COUNT(*) FROM closed_cards WHERE thread = ?", [sql_db::SqlArg::I64(made.thread)]) == 0L, "closed_cards must remain empty")
+  assert(mm_count_rows(w, tmp, "SELECT COUNT(*) FROM reads WHERE thread = ?", [sql_db::SqlArg::I64(made.thread)]) == 0L, "reads must remain untouched")
+  assert(mm_read_task_index_json(w, tmp, made.thread) == ti_before, "task_index must remain untouched")
+  {
+    let ro = match station_store::Store::open_readonly(w, fs::join(tmp, "station.db"), fs::join(tmp, "archive")) {
+      Ok(s) => s
+      Err(e) => panic(e.message)
+    }
+    let mut dec = ""
+    let mut need_null = false
+    assert(
+      ro.db().each_row_args(
+        "SELECT declared, need IS NULL FROM turns WHERE id = 'turn-foreign-b'",
+        [],
+        fn(cur : sql_db::RowCursor) {
+          dec = cur.str(0)
+          need_null = cur.is_one(1)
+        },
+      ) is Ok(_),
+      "check foreign turn untouched",
+    )
+    ro.close(w)
+    assert(dec == "need_human" && need_null, "foreign turn must remain need_human with NULL need, got " + dec)
+  }
+
+  // Case 2: Second session A2 belongs to host A, joins host-A thread, posts card n=2.
+  // Host A closes n=2 with Idempotency-Key -> 200. Then ONLY A2 moves to host B (thread home
+  // remains made.key on host A so thread_host_of == host A) -> same-key replay MUST return 404.
+  let skey_a2 = "ember:c-member-a2"
+  {
+    let st = match station_store::Store::open(w, fs::join(tmp, "station.db"), Some(fs::join(tmp, "archive")), fn() { 1700000031000L }) {
+      Ok(s) => s
+      Err(e) => panic(e.message)
+    }
+    assert(
+      st.insert_session(station_store::NewSession::{
+        key: skey_a2,
+        connect: "ember",
+        session_scope: Some("thread"),
+        title: None,
+        created_by: Some("lin@example.com"),
+        runtime: "codex",
+        profile: "p-codex-a",
+        profile_pinned: false,
+        model: Some("gpt-5"),
+        effort: None,
+        fast: None,
+        workspace: fs::join(tmp, "ws-a2"),
+        cwd: None,
+        runtime_session_id: None,
+        token: "tok-member-a2",
+        created_at: 1700000031000L,
+        last_active_at: 1700000031000L,
+        host: Some("salix:inst-a"),
+      }) is Ok(()),
+      "insert host-A member session a2",
+    )
+    assert(st.join_thread(made.thread, skey_a2, "ember") is Ok(_), "join a2 to host-A thread")
+    st.close(w)
+  }
+  mm_insert_closeable_card(w, tmp, made.thread, skey_a2, 2L, "1700000031.200000", 1700000031200L)
+
+  let (st_a2_ok, body_a2_ok, _) = mw_reply_status_body(dispatch_station_mesh_http(
+    w,
+    ctx,
+    mw_make_req(
+      3L,
+      "PUT",
+      "/threads/" + tid_s + "/closed-card",
+      host_a,
+      "owner",
+      "{\"n\":2,\"option\":\"No deploy\"}",
+      headers=[("Idempotency-Key", "idem-a2-move-1")],
+    ),
+  ))
+  assert(st_a2_ok == 200, "host A closing own a2 card expected 200: " + body_a2_ok)
+
+  // Move ONLY skey_a2 to host B; thread home (`made.key`) remains on host A.
+  {
+    let st = match station_store::Store::open(w, fs::join(tmp, "station.db"), Some(fs::join(tmp, "archive")), fn() { 1700000032000L }) {
+      Ok(s) => s
+      Err(e) => panic(e.message)
+    }
+    assert(
+      st.db().run_args("UPDATE sessions SET host = 'salix:inst-b' WHERE key = ?", [sql_db::SqlArg::Str(skey_a2)]) is Ok(_),
+      "move only card author a2 to host B",
+    )
+    st.close(w)
+  }
+  let (st_a2_rep, _, _) = mw_reply_status_body(dispatch_station_mesh_http(
+    w,
+    ctx,
+    mw_make_req(
+      4L,
+      "PUT",
+      "/threads/" + tid_s + "/closed-card",
+      host_a,
+      "owner",
+      "{\"n\":2,\"option\":\"No deploy\"}",
+      headers=[("Idempotency-Key", "idem-a2-move-1")],
+    ),
+  ))
+  assert(st_a2_rep == 404, "replay after moving ONLY card author session to host B must return 404, got " + st_a2_rep.to_string())
+
+  hub_guard.stop_and_join()
+  hub.close_mesh_bridge()
+  let _ = fs::remove_all(w, tmp)
+}

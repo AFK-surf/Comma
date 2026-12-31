@@ -5,7 +5,7 @@
 // - Settings › Channels: iMessage and LINE (a code the person sends; read every 3 s while it waits and has not
 //   expired), WeChat (a QR code, sometimes a pairing code; the attempt checked every 3 s until it connects, stops or
 //   expires), Signal (a code sent from a Signal chat, many chats; read every 3 s while a code is unused), Telegram and Linear (a sign-in page the host opens; read every 1.5 s until it links, at most 200 reads,
-//   Linear failing after 3 failed reads in a row), Tailscale (read every 3 s while the node waits, its peers once it
+//   both stopping after 3 failed reads in a row), Tailscale (read every 3 s while the node waits, its peers once it
 //   runs) and the Inbound API's Router keys (a new key's secret shown once).
 //
 // Bounds: one read in flight per channel; one change at a time per channel, a read it overtook never applied; one poll
@@ -119,6 +119,10 @@ struct ConnLogin {
   mut checks : Int
   mut failed_reads : Int
   mut following : Bool
+  // Only while waiting between checks, never while a GET is in flight.
+  mut timer : Option[Int]
+  // One new Telegram attempt can wait for this attempt's DELETE.
+  mut retry : String
 }
 
 pub struct ConnectorsView {
@@ -572,6 +576,13 @@ fn Core::conn_fresh(self : Core, ch : String) -> Unit {
   s.counts.remove(ch)
   // (a sign-in given up is let go: the server lets its state expire)
   match s.login_of(ch) {
+    Some(l) if l.following && ch == "telegram" => {
+      // A browser return advances the one scheduled check. A GET already on the wire suffices.
+      if l.timer is Some(id) {
+        self.cancel_timer(id)
+        self.on_conn_timer(ConnTimer::Follow(ch, s.epoch, l.seq))
+      }
+    }
     Some(l) => if !l.following && !s.busy.contains(ch) { s.drop_login(ch) }
     None => ()
   }
@@ -594,6 +605,10 @@ fn Core::on_conn_cmd(self : Core, cmd : ConnectorCmd) -> Unit {
     ConnectorCmd::Close(ch) => {
       let s = self.conn
       drop_from(s.shown, ch)
+      // No owner remains to open a replacement browser page after the pending DELETE.
+      if ch == "telegram" && s.login_of(ch) is Some(l) {
+        l.retry = ""
+      }
       self.stop_poll(ch)
       s.overtake(ch)
       if ch == "signal" {
@@ -698,7 +713,12 @@ fn Core::on_conn_ws_cmd(self : Core, ws : String, cmd : ConnectorCmd) -> Unit {
         Some(l) => {
           // (kept until the server lets it go: a cancel that failed can be asked again)
           if !l.following && self.conn.busy.contains("telegram") {
+            l.retry = ""
             return
+          }
+          if l.timer is Some(id) {
+            self.cancel_timer(id)
+            l.timer = None
           }
           l.following = false
           self.conn.drop_page("telegram")
@@ -796,6 +816,10 @@ fn Core::start_login(self : Core, ch : String, ws : String, env : String) -> Uni
   }
   let s = self.conn
   if s.busy.contains(ch) {
+    if ch == "telegram" && s.login_of(ch) is Some(l) && !l.following {
+      l.retry = env
+      return
+    }
     s.failed = Some((ch, "busy"))
     return self.bump_conn()
   }
@@ -825,7 +849,10 @@ fn Core::on_conn_timer(self : Core, t : ConnTimer) -> Unit {
     ConnTimer::Follow(ch, e, seq) =>
       if e == s.epoch && s.workspace != "" {
         match s.login_of(ch) {
-          Some(l) => if l.following && l.seq == seq { let _ = self.conn_request("GET", channel_path(s.workspace, ch), None, ConnReq::Follow(ch, e, seq)) }
+          Some(l) => if l.following && l.seq == seq {
+            l.timer = None
+            let _ = self.conn_request("GET", channel_path(s.workspace, ch), None, ConnReq::Follow(ch, e, seq))
+          }
           None => ()
         }
       }
@@ -1146,6 +1173,10 @@ fn Core::on_conn_answer(self : Core, req : ConnReq, r : Result[json::Json, Strin
     // (a login whose window closed is a failure whatever the server answers; a cancel it refused can be asked again)
     ConnReq::CancelLogin(closed, _) => {
       drop_from(s.busy, "telegram")
+      // The old state expires server-side even if DELETE failed. Serialize the two writes.
+      if s.login_of("telegram") is Some(l) && l.retry != "" {
+        return self.start_login("telegram", s.workspace, l.retry)
+      }
       let ok = match r { Ok(_) => true; Err(_) => false }
       if ok {
         s.drop_login("telegram")
@@ -1188,7 +1219,7 @@ fn Core::on_conn_answer(self : Core, req : ConnReq, r : Result[json::Json, Strin
             Some(state) => {
               s.login_seq = s.login_seq + 1
               let seq = s.login_seq
-              s.logins.push(ConnLogin::{ channel: ch, state, seq, checks: 0, failed_reads: 0, following: true })
+              s.logins.push(ConnLogin::{ channel: ch, state, seq, checks: 0, failed_reads: 0, following: true, timer: None, retry: "" })
               s.authorization = Some((ch, u))
               s.checks = 0
               // (it stays busy until the link lands, fails or is cancelled)
@@ -1248,26 +1279,14 @@ fn Core::on_conn_answer(self : Core, req : ConnReq, r : Result[json::Json, Strin
             }
           }
       }
-      match linked {
-        Some(true) => stop(false)
-        None =>
-          if ch == "telegram" {
-            stop(true)
-          } else {
-            l.failed_reads = l.failed_reads + 1
-            if l.failed_reads >= comma_protocol::LINEAR_MAX_FAILED_CHECKS || l.checks >= comma_protocol::LOGIN_MAX_CHECKS {
-              stop(true)
-            } else {
-              let _ = self.set_timer(Timer::Conn(ConnTimer::Follow(ch, e, seq)), comma_protocol::LOGIN_CHECK_MS)
-            }
-          }
-        Some(false) => {
-          l.failed_reads = 0
-          if l.checks >= comma_protocol::LOGIN_MAX_CHECKS {
-            stop(true)
-          } else {
-            let _ = self.set_timer(Timer::Conn(ConnTimer::Follow(ch, e, seq)), comma_protocol::LOGIN_CHECK_MS)
-          }
+      if linked == Some(true) {
+        stop(false)
+      } else {
+        l.failed_reads = if linked is None { l.failed_reads + 1 } else { 0 }
+        if l.failed_reads >= comma_protocol::LINEAR_MAX_FAILED_CHECKS || l.checks >= comma_protocol::LOGIN_MAX_CHECKS {
+          stop(true)
+        } else {
+          l.timer = Some(self.set_timer(Timer::Conn(ConnTimer::Follow(ch, e, seq)), comma_protocol::LOGIN_CHECK_MS))
         }
       }
     }

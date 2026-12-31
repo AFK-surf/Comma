@@ -42,7 +42,7 @@ defmodule Salix.Bindings.AgentAudioTranscriber do
              size,
              Path.basename(path),
              prompt,
-             with_billing(transcribe_opts, billing_ctx, cfg)
+             with_billing(transcribe_opts, billing_ctx, cfg, &attach_media_job/3)
            ) do
       {:ok, correct_transcript(result, corrections)}
     end
@@ -54,35 +54,28 @@ defmodule Salix.Bindings.AgentAudioTranscriber do
     if MediaBilling.tenant_funded?(cfg), do: cfg, else: Map.delete(cfg, "fallback_model")
   end
 
-  defp with_billing(opts, nil, _cfg), do: opts
+  defp with_billing(opts, nil, _cfg, _finish), do: opts
 
-  defp with_billing(opts, ctx, cfg) do
+  defp with_billing(opts, ctx, cfg, finish) do
     Keyword.put(opts, :around_transcription, fn duration, transcribe ->
-      with {:ok, job} <-
-             MediaBilling.acquire(
-               ctx,
-               cfg,
-               "audio",
-               "model_seconds",
-               "second",
-               duration,
-               615_000
-             ) do
-        transcribe_with_hold(job, transcribe)
+      with {:ok, job} <- acquire_transcription(ctx, cfg, duration) do
+        transcribe_with_hold(job, transcribe, fn result -> finish.(job, result, duration) end)
       else
         {:error, reason} -> {:error, {:asr_billing, reason}}
       end
     end)
   end
 
-  defp transcribe_with_hold(%{idempotent: true}, _transcribe),
+  defp acquire_transcription(ctx, cfg, duration),
+    do: MediaBilling.acquire(ctx, cfg, "audio", "model_seconds", "second", duration, 615_000)
+
+  defp transcribe_with_hold(%{idempotent: true}, _transcribe, _finish),
     do: {:error, {:asr_billing, :already_started}}
 
-  defp transcribe_with_hold(job, transcribe) do
-    case transcribe.() do
-      {:ok, result} ->
-        {:ok, Map.put(result, :media_job, job)}
-
+  defp transcribe_with_hold(job, transcribe, finish) do
+    with {:ok, result} <- transcribe.() do
+      finish.(result)
+    else
       {:error, _} = error ->
         MediaBilling.fail(job)
         error
@@ -190,17 +183,32 @@ defmodule Salix.Bindings.AgentAudioTranscriber do
         ])
       )
 
+    billing_ctx = if purpose == :recording, do: opts[:media_billing_context]
+
     with {:ok, cfg} <- config_fun.(),
          :ok <- validate_audio_stream_size(size) do
+      cfg = cfg |> Map.merge(cfg_overrides) |> billing_config(billing_ctx)
+
       transcriber.transcribe_audio_stream_with_metadata(
-        Map.merge(cfg, cfg_overrides),
+        cfg,
         stream,
         size,
         filename,
         asr_prompt(purpose),
-        transcribe_opts
+        upload_admission(transcribe_opts, billing_ctx, cfg, opts[:admit_media])
       )
     end
+  end
+
+  defp attach_media_job(job, result, _duration), do: {:ok, Map.put(result, :media_job, job)}
+
+  defp upload_admission(opts, nil, _cfg, _admit), do: opts
+
+  defp upload_admission(opts, ctx, cfg, admit) do
+    Keyword.put(opts, :around_transcription, fn duration, transcribe ->
+      :ok = admit.(duration, fn -> acquire_transcription(ctx, cfg, duration) end)
+      transcribe.()
+    end)
   end
 
   @doc """

@@ -1430,11 +1430,15 @@ defmodule SalixIM.ConversationThreads do
 
   defp silent_question_answer?(_, _root), do: false
 
-  defp independent_question_target?(%{"message_id" => root_id} = root, %{
-         "question_message_id" => root_id
-       }) do
+  defp independent_question_target?(
+         %{"message_id" => root_id} = root,
+         %{
+           "question_message_id" => root_id
+         } = answer
+       ) do
     case ConversationQuestion.question_block(root["content"]) do
       %{"independent" => true} -> true
+      %{} = question -> ConversationQuestion.dismiss_answer?(answer, question)
       _ -> false
     end
   end

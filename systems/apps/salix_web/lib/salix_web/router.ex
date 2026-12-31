@@ -198,87 +198,22 @@ defmodule SalixWeb.Router do
     end
   end
 
-  # Secret-free stage 1 of the copied Compute Host install command. It posts the
-  # command token and the machine's platform in a body to the stage 2 route below.
   get "/v1/compute/agent-vmm/install.sh" do
-    script =
-      case SalixStore.AgentVMMRegistrations.Headless.bootstrap(
-             SystemsRuntime.get_env(:salix_web, :public_base_url) || request_url(conn)
-           ) do
-        {:ok, script} -> script
-        {:error, _} -> SalixStore.AgentVMMRegistrations.Headless.error_script()
-      end
-
     conn
-    |> put_resp_content_type("text/x-shellscript", "utf-8")
     |> put_resp_header("cache-control", "no-store")
-    |> put_resp_header("x-content-type-options", "nosniff")
-    |> send_resp(200, script)
+    |> send_json(410, %{error: %{code: "client_upgrade_required"}})
   end
 
   post "/v1/compute/agent-vmm/registrations/install.sh" do
-    alias SalixStore.AgentVMMRegistrations.Headless
-
-    script =
-      with %{"registration_id" => registration_id, "ticket" => secret, "platform" => platform} <-
-             conn.body_params,
-           true <- exact_keys?(conn.body_params, ["registration_id", "ticket", "platform"]),
-           {:ok, target} <- Headless.target(platform),
-           {:ok, handoff} <-
-             SalixStore.AgentVMMRegistrations.headless_handoff(registration_id, secret),
-           {:ok, script} <-
-             Headless.script(
-               handoff,
-               secret,
-               platform,
-               target,
-               SystemsRuntime.get_env(:salix_web, :public_base_url) || request_url(conn)
-             ) do
-        script
-      else
-        _ -> Headless.error_script()
-      end
-
     conn
-    |> put_resp_content_type("text/x-shellscript", "utf-8")
     |> put_resp_header("cache-control", "no-store")
-    |> put_resp_header("x-content-type-options", "nosniff")
-    |> send_resp(200, script)
+    |> send_json(410, %{error: %{code: "client_upgrade_required"}})
   end
 
   post "/v1/compute/agent-vmm/registrations/claim" do
-    params = conn.body_params
-
-    with %{
-           "version" => 1,
-           "registration_id" => id,
-           "device_id" => device,
-           "root_public_key" => key,
-           "root_key_revision" => revision,
-           "candidate_credential" => credential
-         } <- params,
-         true <-
-           exact_keys?(
-             params,
-             ~w(version registration_id device_id root_public_key root_key_revision candidate_credential)
-           ),
-         true <- is_binary(id) and byte_size(id) in 1..200,
-         true <- is_binary(key) and byte_size(key) <= 684,
-         true <- is_binary(credential) and byte_size(credential) == 60,
-         {:ok, key} <- Base.decode64(key),
-         {:ok, credential} <- Base.decode64(credential),
-         {:ok, result} <-
-           SalixStore.AgentVMMRegistrations.claim(
-             id,
-             conn.assigns.registration_ticket,
-             %{device_id: device, root_public_key: key, root_key_revision: revision},
-             credential
-           ) do
-      send_json(conn, 200, result)
-    else
-      {:error, reason} -> send_registration_claim_error(conn, reason)
-      _ -> send_registration_claim_error(conn, :invalid_request)
-    end
+    conn
+    |> put_resp_header("cache-control", "no-store")
+    |> send_json(410, %{error: %{code: "client_upgrade_required"}})
   end
 
   # The platform model a Workload's station is lent (SalixWeb.StationLLM); SalixWeb.Auth admitted the station.
@@ -4114,38 +4049,6 @@ defmodule SalixWeb.Router do
       _other ->
         conn
     end
-  end
-
-  defp exact_keys?(value, keys) when is_map(value),
-    do: value |> Map.keys() |> Enum.sort() == Enum.sort(keys)
-
-  defp send_registration_claim_error(conn, reason) do
-    status =
-      cond do
-        reason in [:invalid_ticket, :not_found] ->
-          401
-
-        reason in [:ticket_expired] ->
-          410
-
-        reason in [:registration_revoked, :authorization_expired, :authorization_changed] ->
-          403
-
-        reason in [
-          :host_identity_mismatch,
-          :credential_reauthorization_required,
-          :scope_host_bound
-        ] ->
-          409
-
-        reason in [:unavailable, :connection_config_unavailable] ->
-          503
-
-        true ->
-          400
-      end
-
-    send_json(conn, status, %{error: Atom.to_string(reason)})
   end
 
   defp message_json(m) do

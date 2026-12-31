@@ -396,9 +396,13 @@ defmodule CommaWeb.TelegramIntegrationTest do
       id = create_card_task(c, "Draft the release post")
       set_task(c, id, %{"status" => "failed"})
 
-      settle_receive({:telegram_card, "42001", message_id, _text, rows})
-      clear = Enum.find(List.flatten(rows), &String.ends_with?(&1["callback_data"] || "", ":d"))
-      assert clear["text"] == "Clear"
+      settle_receive({:telegram_card, "42001", message_id, failed_text, rows})
+      assert failed_text =~ "Task failed · Open in Comma to see why"
+      buttons = List.flatten(rows)
+      clear = Enum.find(buttons, &String.ends_with?(&1["callback_data"] || "", ":d"))
+      open = Enum.find(buttons, &Map.has_key?(&1, "web_app"))
+      assert clear["text"] == "Dismiss"
+      assert open["text"] == "Open task"
 
       # A different Telegram user cannot clear the owner's Task.
       card_click(clear["callback_data"], message_id, 999) |> expect_json(200)
@@ -407,7 +411,7 @@ defmodule CommaWeb.TelegramIntegrationTest do
 
       card_click(clear["callback_data"], message_id) |> expect_json(200)
       settle_receive({:telegram_card_edit, "42001", ^message_id, cleared, []})
-      assert cleared =~ "Cleared from your Task list"
+      assert cleared =~ "Dismissed from your task list"
 
       {:ok, task} =
         SalixIM.Conversations.get_group_conversation(c.workspace["default_group_id"], id)
@@ -459,13 +463,13 @@ defmodule CommaWeb.TelegramIntegrationTest do
         200
       )
 
-      settle_receive({:telegram_message, "42001", "Sent to the Task."})
+      settle_receive({:telegram_message, "42001", "Sent to the task."})
       # A second reply to the same prompt is a new message, not a duplicate.
       webhook_request(reply_update(974, prompt_id, "Also add a title"), @webhook_secret)
       |> expect_json(200)
 
       settle_receive({:interaction_input, ^worker_id, %{content: "Also add a title"}, _})
-      settle_receive({:telegram_message, "42001", "Sent to the Task."})
+      settle_receive({:telegram_message, "42001", "Sent to the task."})
       # A reply to an unrelated message stays an ordinary Router message.
       webhook_request(reply_update(972, 123_456, "What else is due?"), @webhook_secret)
       |> expect_json(200)

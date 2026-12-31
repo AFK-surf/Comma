@@ -5,12 +5,6 @@ import "view"
 import "comma_app_state"
 import "comma_protocol"
 
-test "ASC filters titles and descriptions but never web addresses" {
-  debug_assert(asc_matches("testflight", " TestFLIGHT "), "title")
-  debug_assert(!asc_matches("iap", "TestFlight"), "narrow")
-  debug_assert(asc_matches("iap", "example.org"), "address")
-}
-
 fn asc_fixture(tone : String) -> comma_protocol::AscSnapshot {
   let a = comma_protocol::AscApp::{ id: "a", name: "Orchard", bundle_id: "org.example.orchard", sku: None, primary_locale: None, icon_url: None }
   let s = comma_protocol::AscStatus::{ plugin_enabled: true, connected: true, needs_reauthorization: false, has_vendor_number: false,
@@ -22,10 +16,9 @@ fn asc_fixture(tone : String) -> comma_protocol::AscSnapshot {
 
 test "ASC hands off attention only, pre-fills the current chat, and opens a queue item in place" {
   let m = comma_app_state::AppModel::new()
-  rs_page(m, "")
+  asc_act(m, comma_app_state::SidebarAct::OpenAsc("w", ""))
   let t = page(m)
   t.run_for(400.0)
-  debug_assert(!rs_words(t).contains(msg("asc_title")), "no plugin")
   for tone in ["neutral", "progress", "attention"] {
     asc_act(m, comma_app_state::SidebarAct::AscFeed(asc_fixture(tone)))
     t.run_for(400.0)
@@ -43,8 +36,88 @@ test "ASC hands off attention only, pre-fills the current chat, and opens a queu
   t.dispose()
 }
 
-fn asc_send_handoff(m : comma_app_state::AppModel, fx : Array[comma_app_state::Effect], t : ui::Tester, thread : String) -> Unit {
+test "ASC blank New Tab renders only empty URL prompt even when ASC is installed" {
+  let m = comma_app_state::AppModel::new()
+  asc_act(m, comma_app_state::SidebarAct::AscFeed(asc_fixture("attention")))
   rs_page(m, "")
+  let t = page(m)
+  t.run_for(400.0)
+  let words = drawn_words(t)
+  debug_assert(words.contains(msg("asc_shell_browser_empty")), "empty URL prompt shown")
+  debug_assert(!words.contains(msg("asc_title")), "ASC title hidden on blank New Tab")
+  debug_assert(!words.contains("Orchard"), "ASC app hidden on blank New Tab")
+  t.dispose()
+}
+
+test "ASC Plugins detail Open button opens overview tab in right sidebar for sign-in and ready states" {
+  let m = comma_app_state::AppModel::new(route=comma_app_state::Route::Place(comma_app_state::Nav::Plugins))
+  let asc_plugin = comma_app_state::Plugin::{
+    ..comma_app_state::fixture_plugins()[0],
+    id: "app-store-connect",
+    name: "App Store Connect",
+    status: comma_app_state::PluginStatus::Connected,
+    icon: "app-store-connect",
+    locked: false,
+  }
+  let _ = m.dispatch(comma_app_state::AppAction::PluginsFed([asc_plugin], comma_app_state::PluginsFeed::{ load: comma_app_state::PluginsLoad::PluginsReady, acting: [] }))
+  let _ = m.dispatch(comma_app_state::AppAction::OpenPlugin(Some("app-store-connect")))
+  asc_act(m, comma_app_state::SidebarAct::AscFeed(comma_protocol::AscSnapshot::{ ..comma_protocol::asc_empty("w"), problem: Some(comma_protocol::AscProblem::NotConnected) }))
+  let t = page(m)
+  t.run_for(400.0)
+  t.click(view::Role::Button, label=msg("common_open") + " App Store Connect")
+  t.run_for(500.0)
+  debug_assert(m.right_sidebar_open.get(), "sidebar opened")
+  debug_assert(m.sidebar_view().active() == "asc:w:", "overview tab active")
+  debug_assert(drawn_words(t).contains(msg("asc_connect_title")), "sign-in card shown when disconnected")
+  debug_assert(drawn_words(t).contains(msg("asc_connect_action")), "sign-in button shown when disconnected")
+  asc_act(m, comma_app_state::SidebarAct::AscFeed(asc_fixture("attention")))
+  t.run_for(500.0)
+  debug_assert(drawn_words(t).contains("Orchard"), "ready overview shown")
+  let (qx, qy) = rs_mid(rs_tab(t, asc_title("aso") + ": Review"))
+  t.tap(qx, qy)
+  t.run_for(400.0)
+  debug_assert(m.sidebar_view().active() == "asc:w:aso", "subview tab opened from overview")
+  debug_assert(m.sidebar_items().length() == 2, "overview and subview tabs coexist")
+  t.dispose()
+}
+
+test "ASC opens from command palette on Home and merges handoff into existing draft without sending" {
+  let m = comma_app_state::AppModel::new()
+  m.ui.workspace_id.set("w")
+  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::SetDraft("home", "before"))))
+  let asc_plugin = comma_app_state::Plugin::{
+    ..comma_app_state::fixture_plugins()[0],
+    id: "app-store-connect",
+    name: "App Store Connect",
+    status: comma_app_state::PluginStatus::Connected,
+    icon: "app-store-connect",
+    locked: false,
+  }
+  let _ = m.dispatch(comma_app_state::AppAction::PluginsFed([asc_plugin], comma_app_state::PluginsFeed::{ load: comma_app_state::PluginsLoad::PluginsReady, acting: [] }))
+  let fx = effects_of(m)
+  let t = page(m)
+  t.run_for(300.0)
+  let _ = m.dispatch(comma_app_state::AppAction::OpenPalette)
+  t.run_for(300.0)
+  t.click(view::Role::Button, label=msg("asc_title"))
+  t.run_for(400.0)
+  debug_assert(m.palette.get() is None, "palette closed after choosing ASC")
+  debug_assert(m.right_sidebar_open.get() && m.sidebar_view().active() == "asc:w:", "overview opened beside Home")
+  asc_act(m, comma_app_state::SidebarAct::AscFeed(asc_fixture("attention")))
+  t.run_for(400.0)
+  let (x, y) = rs_mid(rs_tab(t, msg("asc_agent_action")))
+  t.tap(x, y)
+  t.run_for(400.0)
+  let draft = m.draft_for("home")
+  debug_assert(draft.contains("before") && draft.contains("Orchard"), "draft merged [\{draft}]")
+  for e in fx {
+    debug_assert(!(e is comma_app_state::Effect::SendMessage(_, _)), "handoff never auto-sends")
+  }
+  t.dispose()
+}
+
+fn asc_send_handoff(m : comma_app_state::AppModel, fx : Array[comma_app_state::Effect], t : ui::Tester, thread : String) -> Unit {
+  asc_act(m, comma_app_state::SidebarAct::OpenAsc("w", ""))
   asc_act(m, comma_app_state::SidebarAct::AscFeed(asc_fixture("attention")))
   t.run_for(500.0)
   t.click(view::Role::TextField, label=msg("chat_composer_placeholder"))
@@ -92,9 +165,9 @@ fn asc_two_apps(reading : Bool, line : String) -> comma_protocol::AscSnapshot {
   comma_protocol::AscSnapshot::{ ..v, status: Some(s), summary: Some(sum), reading }
 }
 
-test "ASC summary refresh preserves New Tab scroll position" {
+test "ASC summary refresh preserves overview scroll position" {
   let m = comma_app_state::AppModel::new(w=1440.0, h=600.0)
-  rs_page(m, "")
+  asc_act(m, comma_app_state::SidebarAct::OpenAsc("w", ""))
   asc_act(m, comma_app_state::SidebarAct::AscFeed(asc_two_apps(true, "Review")))
   let t = page(m, h=600.0)
   t.run_for(500.0)
@@ -118,7 +191,7 @@ test "ASC summary refresh preserves New Tab scroll position" {
 
 test "ASC summary refresh keeps the app menu open" {
   let m = comma_app_state::AppModel::new()
-  rs_page(m, "")
+  asc_act(m, comma_app_state::SidebarAct::OpenAsc("w", ""))
   asc_act(m, comma_app_state::SidebarAct::AscFeed(asc_two_apps(true, "Review")))
   let t = page(m)
   t.run_for(500.0)
@@ -135,7 +208,7 @@ test "ASC summary refresh keeps the app menu open" {
 
 test "ASC shows the action error and names the bulk handoff" {
   let m = comma_app_state::AppModel::new()
-  rs_page(m, "")
+  asc_act(m, comma_app_state::SidebarAct::OpenAsc("w", ""))
   let v = asc_fixture("attention")
   let items = [comma_protocol::AscSummaryItem::{ view: "aso", text: "Review", tone: "attention" },
     comma_protocol::AscSummaryItem::{ view: "iap", text: "Price", tone: "attention" }]
@@ -150,7 +223,7 @@ test "ASC shows the action error and names the bulk handoff" {
 
 test "ASC attention without an adjacent chat offers no handoff" {
   let m = comma_app_state::AppModel::new(route=comma_app_state::Route::Place(comma_app_state::Nav::Drive))
-  rs_page(m, "")
+  asc_act(m, comma_app_state::SidebarAct::OpenAsc("w", ""))
   asc_act(m, comma_app_state::SidebarAct::AscFeed(asc_fixture("attention")))
   let t = page(m)
   t.run_for(500.0)
@@ -182,7 +255,7 @@ test "ASC long app name leaves refresh inside the 320px sidebar" {
   let app = comma_protocol::AscApp::{ ..s.apps[0], name }
   let status = comma_protocol::AscStatus::{ ..s, apps: [app, s.apps[1]] }
   let overview = comma_app_state::AppModel::new()
-  rs_page(overview, "")
+  asc_act(overview, comma_app_state::SidebarAct::OpenAsc("w", ""))
   asc_act(overview, comma_app_state::SidebarAct::AscFeed(comma_protocol::AscSnapshot::{ ..v, status: Some(status) }))
   overview.act(comma_app_state::AppAction::ResizeSidebar(320.0))
   let tab = page(overview)

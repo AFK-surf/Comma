@@ -170,10 +170,6 @@ config :salix_store,
   ecto_repos: [SalixStore.Repo],
   start_repo: true
 
-# Who is told that a Host session committed (SalixStore.AgentVMMGatewayControl):
-# the reconciler wakes the exact Workload. It belongs to an app above the store.
-config :salix_store, agent_vmm_session_notifier: SalixEnv.ComputeReconciler
-
 config :salix_store, SalixStore.Repo,
   username: "postgres",
   password: "postgres",

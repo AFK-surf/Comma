@@ -61,7 +61,7 @@ fn wb_error_text(code : String) -> String {
     "whiteboard_error_crop" => msg("whiteboard_error_crop")
     "whiteboard_error_no_image" => msg("whiteboard_error_no_image")
     "whiteboard_error_unsupported_format" => msg("whiteboard_error_unsupported_format")
-    "whiteboard_error_capacity" => "Whiteboard card limit reached (2,000)"
+    "whiteboard_error_capacity" => msg("whiteboard_error_capacity")
     "whiteboard_video_error_extract" => msg("whiteboard_video_error_extract")
     "whiteboard_video_error_decode" => msg("whiteboard_video_error_decode")
     "whiteboard_video_error_export" => msg("whiteboard_video_error_export")

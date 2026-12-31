@@ -26,6 +26,7 @@
       ]
     }
   },
+  "files": ["../../../.github/agent-vmm-host.json"],
   "include": [
     "src/main.ts",
     "src/main/**/*.ts",

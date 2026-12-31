@@ -47,13 +47,17 @@ pub fn turn_gap(prev_mine : Bool, mine : Bool) -> Double {
 /// The person's bubble in `parent` (MessageBubbles, `isUser`): brandSolid, white `.body` words, 20 rounded, 10 by 13, its
 /// tail at the trailing foot; at the end of the row, 42 clear of its start. The row's node.
 pub fn mine_bubble(parent : view::View, words : String) -> view::View {
+  mine_bubble_live(parent, fn() { words })
+}
+
+fn mine_bubble_live(parent : view::View, words : () -> String) -> view::View {
   parent.box(fn(row : view::View) -> Unit {
     let _ = row.row(view::Live::Is(true)).lies_along(view::Live::Is(view::Lies::End)).padding(view::Live::Is((bubble_clear, 0.0, 0.0, 0.0)))
     let _ = row.box(fn(b : view::View) -> Unit {
       let _ = b.shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0))).radius(view::Live::Is(bubble_radius)).ground(view::Live::By(brand)).padding(view::Live::Is((13.0, 10.0, 13.0, 10.0)))
       let _ = comma_ui::bubble_tail_node(b, comma_ui::BubbleSide::Mine, brand)
       let _ = b.box(fn(w : view::View) -> Unit {
-        let _ = w.shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0))).words(view::Live::Is(words), look=look(type_person, wrap=true)).ink(view::Live::By(fn() { comma_ui::colors().text_white }))
+        let _ = w.shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0))).words(view::Live::By(words), look=look(type_person, wrap=true)).ink(view::Live::By(fn() { comma_ui::colors().text_white }))
       })
     })
   })
@@ -208,6 +212,7 @@ pub fn agent_message(parent : view::View, msg : comma_app_state::Message, model 
               None => ()
             }
           })
+        comma_app_state::Part::MeetingNotice(kind) => { let _ = agent_bubble(col, fn(b : view::View) { let _ = comma_app::words_node(b, fn() { comma_app::meeting_notice_text(kind) }, md_role(), ink_primary, wrap=true) }) }
         comma_app_state::Part::Said(words) => { let _ = agent_bubble(col, fn(b : view::View) { let _ = comma_app::words_node(b, fn() { words }, md_role(), ink_primary, wrap=true) }) }
         comma_app_state::Part::Quote(q) => { let _ = agent_bubble(col, fn(b : view::View) { let _ = comma_app::words_node(b, fn() { q }, md_role(), ink_tertiary, wrap=true) }) }
         comma_app_state::Part::AttachedText(_src, txt) => { let _ = agent_bubble(col, fn(b : view::View) { let _ = comma_app::words_node(b, fn() { txt }, md_role(), ink_primary, wrap=true) }) }
@@ -334,6 +339,8 @@ fn transcript_row(slot : view::View, m : comma_app_state::Message, top : Double,
     let _ = slot.gap(view::Live::Is(comma_tokens::space_sm))
     for p in m.parts {
       match p {
+        comma_app_state::Part::MeetingNotice("recording_attachment") => ()
+        comma_app_state::Part::MeetingNotice(kind) => { let _ = mine_bubble_live(slot, fn() { comma_app::meeting_notice_text(kind) }) }
         comma_app_state::Part::Said(w) => { let _ = mine_bubble(slot, w) }
         comma_app_state::Part::Quote(q) => {
           let _ = slot.box(fn(row : view::View) -> Unit {
@@ -726,7 +733,7 @@ pub fn task_actions(m : comma_app_state::AppModel, nav : MobileNav, id : String)
     None => false
   }
   if review {
-    out.push(menu_item(comma_app::en_zh("Mark review done", "标记为已审阅"), fn() {
+    out.push(menu_item(comma_app::en_zh("Mark as reviewed", "标记为已审阅"), fn() {
       m.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::MarkReviewDone(id)))
       m.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::Notify(comma_app::en_zh("Marked as reviewed", "已标记为已审阅"), "", comma_app_state::NoticeTone::NoticeDone)))
     }, icon=Some(comma_icons::outlined_circle_check)))

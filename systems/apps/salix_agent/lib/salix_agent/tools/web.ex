@@ -16,8 +16,7 @@ defmodule SalixAgent.Tools.Web do
 
     * `web.read_pages` — POST
       `{urls, text: {maxCharacters: 10000}}` to `<base>/contents` with the
-      `x-api-key` header. API key resolution matches `web.search` in
-      `SalixAgent.Tools` (`:salix_agent, :exa_api_key`).
+      `x-api-key` header. Without `:salix_agent, :exa_api_key`, the reader uses direct GET requests.
       Base URL is configurable via `:salix_agent, :exa_base_url` (default
       `https://api.exa.ai`, trailing slashes trimmed) so tests can mock the
       endpoint. Accepts `urls` as a JSON array **or** a comma-separated
@@ -56,8 +55,9 @@ defmodule SalixAgent.Tools.Web do
 
   alias SalixAgent.Egress.Destination
   alias SalixAgent.FileBackend
-  alias SalixAgent.Tools.{HttpRequest, WebPage}
+  alias SalixAgent.Tools.{HttpRequest, WebPage, WebSearchGrounding}
 
+  @exa_search_timeout 30_000
   @exa_default_base_url "https://api.exa.ai"
   @exa_max_urls_per_request 10
   @exa_max_error_body 2048
@@ -84,6 +84,7 @@ defmodule SalixAgent.Tools.Web do
          %URI{scheme: scheme, host: host, userinfo: nil} <- URI.parse(url),
          true <- scheme in ~w(http https),
          true <- is_binary(host) and host != "",
+         false <- WebSearchGrounding.citation_host?(host),
          false <- Destination.blocked_name?(host),
          false <- private_ip_literal?(host) do
       true
@@ -213,7 +214,8 @@ defmodule SalixAgent.Tools.Web do
       with true <- trimmed != "" and byte_size(trimmed) <= 2_048,
            {:ok, %URI{scheme: scheme, host: host, userinfo: nil}} <- URI.new(trimmed),
            true <- scheme in ~w(http https),
-           true <- is_binary(host) and host != "" do
+           true <- is_binary(host) and host != "",
+           false <- WebSearchGrounding.citation_host?(host) do
         true
       else
         _ -> false
@@ -373,7 +375,7 @@ defmodule SalixAgent.Tools.Web do
     end
   end
 
-  @doc "The shared Exa search used by agent tools and Mini Apps."
+  @doc "Search with one provider. An explicit provider overrides the deployment default."
   def search(query, opts \\ [])
 
   def search(query, opts) when is_binary(query) and is_list(opts) do
@@ -401,14 +403,59 @@ defmodule SalixAgent.Tools.Web do
         {:error, :invalid_start_published_date}
 
       true ->
-        case SystemsRuntime.get_env(:salix_agent, :exa_api_key) do
-          key when is_binary(key) and key != "" -> search_request(query, key, limit, opts)
-          _ -> {:error, :not_configured}
+        case search_provider(opts) do
+          {:ok, :vertex_grounding} -> WebSearchGrounding.search(query, limit, opts)
+          {:ok, :exa} -> exa_search(query, limit, opts)
+          error -> error
         end
     end
   end
 
   def search(_query, _opts), do: {:error, :invalid}
+
+  @doc false
+  def search_provider(opts) do
+    provider =
+      Keyword.get_lazy(opts, :provider, fn ->
+        SystemsRuntime.get_env(:salix_agent, :web_search_provider, :exa)
+      end)
+
+    cond do
+      provider in [:vertex_grounding, "google"] ->
+        if Enum.any?([:type, :include_text, :max_age_hours], &Keyword.has_key?(opts, &1)),
+          do: {:error, :exa_only_options},
+          else: {:ok, :vertex_grounding}
+
+      provider not in [:exa, "exa"] ->
+        {:error, :invalid_provider}
+
+      Keyword.has_key?(opts, :type) and opts[:type] not in ~w(auto deep deep-lite fast) ->
+        {:error, :invalid_search_type}
+
+      Keyword.has_key?(opts, :include_text) and not valid_include_text?(opts[:include_text]) ->
+        {:error, :invalid_include_text}
+
+      Keyword.has_key?(opts, :max_age_hours) and opts[:max_age_hours] not in -1..8760 ->
+        {:error, :invalid_max_age_hours}
+
+      true ->
+        {:ok, :exa}
+    end
+  end
+
+  defp valid_include_text?([term]) when is_binary(term) do
+    text = String.trim(term)
+    byte_size(text) in 1..100 and String.valid?(text) and not Regex.match?(~r/\p{Cc}/u, text)
+  end
+
+  defp valid_include_text?(_), do: false
+
+  defp exa_search(query, limit, opts) do
+    case SystemsRuntime.get_env(:salix_agent, :exa_api_key) do
+      key when is_binary(key) and key != "" -> search_request(query, key, limit, opts)
+      _ -> {:error, :not_configured}
+    end
+  end
 
   @domain ~r/\A(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z](?:[a-z0-9-]{0,61}[a-z0-9])?\z/i
 
@@ -431,12 +478,17 @@ defmodule SalixAgent.Tools.Web do
   defp search_request(query, key, limit, opts) do
     req_opts = Keyword.take(opts, [:receive_timeout, :retry, :redirect, :plug])
 
+    contents = maybe_put(%{text: %{maxCharacters: 1500}}, :maxAgeHours, opts[:max_age_hours])
+    include_text = opts[:include_text] && Enum.map(opts[:include_text], &String.trim/1)
+
     body =
       %{
         query: String.trim(query),
         numResults: limit,
-        contents: %{text: %{maxCharacters: 1500}}
+        contents: contents
       }
+      |> maybe_put(:type, opts[:type])
+      |> maybe_put(:includeText, include_text)
       |> maybe_put(:startPublishedDate, opts[:start_published_date])
       |> maybe_put(:includeDomains, opts[:include_domains])
       |> maybe_put(:excludeDomains, opts[:exclude_domains])
@@ -445,12 +497,12 @@ defmodule SalixAgent.Tools.Web do
       [
         json: body,
         headers: [{"x-api-key", key}],
-        receive_timeout: 30_000,
+        receive_timeout: @exa_search_timeout,
         retry: :transient
       ]
       |> Keyword.merge(req_opts)
 
-    case Req.post(exa_base_url() <> "/search", options) do
+    case post_search(exa_base_url() <> "/search", options, opts[:deadline_ms]) do
       {:ok, %{status: 200, body: %{"results" => results}}} when is_list(results) ->
         results
         |> Enum.take(limit)
@@ -500,6 +552,43 @@ defmodule SalixAgent.Tools.Web do
     end
   end
 
+  defp post_search(url, options, deadline) do
+    timeout = min(options[:receive_timeout] || @exa_search_timeout, @exa_search_timeout)
+    now = SystemsClock.monotonic_time(:millisecond)
+    stop = if is_integer(deadline), do: min(deadline, now + timeout), else: now + timeout
+
+    if stop <= now do
+      {:error, :timeout}
+    else
+      # A receive timeout alone does not bound connection setup or retries.
+      task = SystemsRuntime.Task.async(fn -> post_before_deadline(url, options, stop) end)
+
+      case SystemsClock.yield(task, max(stop - SystemsClock.monotonic_time(:millisecond), 0)) do
+        {:ok, result} ->
+          result
+
+        {:exit, reason} ->
+          {:error, reason}
+
+        nil ->
+          SystemsRuntime.Task.shutdown(task, :brutal_kill)
+          {:error, :timeout}
+      end
+    end
+  end
+
+  defp post_before_deadline(url, options, stop) do
+    remaining = stop - SystemsClock.monotonic_time(:millisecond)
+
+    if remaining > 0 do
+      Req.post(url, Keyword.put(options, :receive_timeout, remaining))
+    else
+      {:error, :timeout}
+    end
+  catch
+    _, _ -> {:error, :unavailable}
+  end
+
   @doc "Tool defs in stable registration order (willow registry order)."
   @spec defs() ::
           [
@@ -509,11 +598,8 @@ defmodule SalixAgent.Tools.Web do
   def defs do
     [
       {"web.read_pages",
-       "Fetch full page contents and metadata for a list of URLs using Exa AI. " <>
-         "Use this tool when you need to read the actual content of web pages, " <>
-         "for example after using web.search to find relevant URLs. " <>
-         "Returns the full contents payload inline.", &__MODULE__.exa_contents/2,
-       @normal_auto_wait_seconds},
+       "Read public pages from original URLs. Google Search citation links are display-only.",
+       &__MODULE__.exa_contents/2, @normal_auto_wait_seconds},
       {"script.run_file",
        "Run a C source file from the VFS once through spinfoam, exactly like script.run (read its description and script.sdk for the API). " <>
          "env entries [{name, value}] are readable by the program as config.env strings.",
@@ -539,13 +625,32 @@ defmodule SalixAgent.Tools.Web do
   def exa_contents(args, ctx) do
     urls = parse_urls(args)
     if urls == [], do: raise("web.read_pages: urls array cannot be empty")
-    urls = Enum.take(urls, @exa_max_urls_per_request)
 
-    api_key =
-      SystemsRuntime.get_env(:salix_agent, :exa_api_key) ||
-        raise "web.read_pages is not configured: set :salix_agent, :exa_api_key"
+    urls =
+      urls
+      |> Enum.take(@exa_max_urls_per_request)
+      |> Enum.reject(&WebSearchGrounding.citation_host?(URI.parse(&1).host))
+
+    if urls == [], do: raise("web.read_pages: Google Search citation links are display-only")
 
     opts = [deadline_ms: ctx[:tool_deadline_ms]]
+
+    case SystemsRuntime.get_env(:salix_agent, :exa_api_key) do
+      key when is_binary(key) and key != "" ->
+        read_with_exa(urls, key, opts, ctx)
+
+      _ ->
+        safe = urls |> Enum.filter(&allowed_contents_url?/1) |> Enum.uniq()
+        if safe == [], do: raise("web.read_pages: no public URL")
+
+        case direct_fetch_contents(safe, @exa_text_max_characters, opts) do
+          [] -> raise "web.read_pages: direct_fetch_failed"
+          items -> format_contents(%{"results" => items})
+        end
+    end
+  end
+
+  defp read_with_exa(urls, api_key, opts, ctx) do
     body = %{urls: urls, text: %{maxCharacters: @exa_text_max_characters}}
 
     case Req.post(exa_base_url() <> "/contents",

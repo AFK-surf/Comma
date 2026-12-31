@@ -73,41 +73,10 @@ defmodule SalixStore.AgentVMMConnectionTest do
     assert disconnect_cost.max_written <= 1
   end
 
-  test "command wakeups reach the registration's gateway only after commit", context do
-    assert {:ok, :ok} = hello("1")
-    registration_id = context.registration.id
-    scope = AgentVMM.Worker.pg_scope()
-    group = {:agent_vmm_worker, "gateway"}
-    :ok = :pg.join(scope, group, self())
-
-    assert {:error, :aborted} =
-             SalixStore.AgentVMMCommandWakeups.transaction(fn ->
-               SalixStore.AgentVMMCommandWakeups.pending(registration_id)
-               Repo.rollback(:aborted)
-             end)
-
-    refute_received {:command_pending, ^registration_id}
-
-    assert {:ok, {:ok, :ok}} =
-             SalixStore.AgentVMMCommandWakeups.transaction(fn ->
-               result =
-                 SalixStore.AgentVMMCommandWakeups.transaction(fn ->
-                   SalixStore.AgentVMMCommandWakeups.pending(registration_id)
-                 end)
-
-               refute_received {:command_pending, ^registration_id}
-               result
-             end)
-
-    assert_received {:command_pending, ^registration_id}
-  end
-
-  test "an admin drain wakes the gateway after the release and receipt commit", context do
+  test "an admin drain commits the release obligation and receipt", context do
     {allocation, _workload} = workload!(context.pool)
     environment = Repo.get!(Compute.Environment, allocation.environment_id)
     registration_id = context.registration.id
-    scope = AgentVMM.Worker.pg_scope()
-    :ok = :pg.join(scope, {:agent_vmm_worker, "gateway"}, self())
 
     command_id = SystemsRuntime.Proc.uuid()
 
@@ -121,10 +90,7 @@ defmodule SalixStore.AgentVMMConnectionTest do
     assert {:error, :not_found} =
              AgentVMMAdminCommands.execute(command_id, %{command | tenant_id: "bystander"})
 
-    refute_received {:command_pending, ^registration_id}
-
     assert {:ok, _receipt} = AgentVMMAdminCommands.execute(command_id, command)
-    assert_received {:command_pending, ^registration_id}
 
     assert {:ok, %{kind: "allocation.release", allocation_id: allocation_id}} =
              AgentVMM.claim_registration_command(registration_id, "gateway", "1")

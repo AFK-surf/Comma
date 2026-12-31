@@ -14,6 +14,6 @@ export function refusedWithWhy(failure: CoreError, locale: CommaLocale): CoreErr
   }
   const why = (refusal.detail as { message?: unknown } | undefined)?.message;
   return refusal.code === "refused" && typeof why === "string"
-    ? new CoreError(refusal.code, why, refusal.status)
+    ? new CoreError(refusal.code, why, refusal.status, { message: why })
     : failure;
 }

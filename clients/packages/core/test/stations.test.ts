@@ -543,6 +543,50 @@ describe("Stations", () => {
     ]);
   });
 
+  it("keeps This computer with 50 devices and orphan station_* rows", async () => {
+    const t = setup({ ownComputers: true });
+    const thisComputer = "11".repeat(32);
+    const orphanCli = "22".repeat(32);
+    const otherDevices = Array.from({ length: 49 }, (_, idx) => ({
+      station_id: `${(idx + 10).toString(16).padStart(2, "0")}`.repeat(32),
+      device_id: `dev_hist_${idx}`,
+      name: `Old Mac ${idx}`,
+      status: "disconnected",
+    }));
+    t.api
+      .on("GET", listPath(WS), {
+        stations: [station(orphanCli, { name: "Legacy CLI" })],
+      })
+      .on("GET", `/v1/comma/workspaces/${WS}/devices`, {
+        devices: [
+          {
+            station_id: thisComputer,
+            device_id: "dev_local",
+            name: "This MacBook",
+            status: "connected",
+          },
+          ...otherDevices,
+          {
+            station_id: orphanCli,
+            device_id: `station_${orphanCli}`,
+            name: "Legacy CLI",
+            status: "disconnected",
+          },
+        ],
+      });
+    t.stations.station(thisComputer, WS);
+    const value = t.watch<StationsValue>({ topic: "stations", workspace: WS });
+    await t.time.pass(100);
+    expect(
+      value()!.ownComputers?.some(
+        (c) => c.id === thisComputer && c.deviceId === "dev_local"
+      )
+    ).toBe(true);
+    expect(value()!.ownComputers?.some((c) => c.deviceId?.startsWith("station_"))).toBe(
+      false
+    );
+  });
+
   it("keeps a station in two workspaces apart: a link and a credential for each", async () => {
     const t = setup({ ownComputers: true });
     const computer = "ab".repeat(32);

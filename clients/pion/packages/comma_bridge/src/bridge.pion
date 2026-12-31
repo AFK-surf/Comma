@@ -273,6 +273,7 @@ pub fn Bridge::new(ports : BridgePorts, w~ : Double = 1280.0, h~ : Double = 820.
     people=[],
     local_drive=false,
   )
+  m.spaces_home.seed = ports.core.uuid_v4()
   let b = Bridge::{
     model: m,
     // Every effect, including SurfaceFx::OpenUrl, goes through this port.
@@ -443,7 +444,6 @@ pub fn Bridge::new(ports : BridgePorts, w~ : Double = 1280.0, h~ : Double = 820.
 
 // What a person did, with the effects the model returns carried out.
 pub fn Bridge::act(self : Bridge, a : comma_app_state::AppAction) -> Unit {
-  self.mini_note(a)
   self.model.act(a)
   self.sync()
 }
@@ -484,7 +484,9 @@ pub fn Bridge::effect(self : Bridge, e : comma_app_state::Effect) -> Unit {
     }
     comma_app_state::Effect::RetrySession => send(comma_core::CoreCmd::RetrySession)
     comma_app_state::Effect::RenameAssistant(req_id, name) => send(comma_core::CoreCmd::RenameRouter(req_id, name))
-    comma_app_state::Effect::RequestHostPermission(_) | comma_app_state::Effect::ReadHostPermissions => (self.shell)(e)
+    comma_app_state::Effect::RequestHostPermission(_) |
+    comma_app_state::Effect::OpenHostPermissionSettings(_) |
+    comma_app_state::Effect::ReadHostPermissions => (self.shell)(e)
     comma_app_state::Effect::SetLocationSharing(on) =>
     if !on {
       let (acct, ws) = self.location_context()
@@ -620,8 +622,12 @@ pub fn Bridge::effect(self : Bridge, e : comma_app_state::Effect) -> Unit {
     comma_app_state::Effect::Ask(fx) => self.ask_effect(fx)
     comma_app_state::Effect::InstallPlugin(id, origin, ws) => self.install_plugin(id, origin, ws)
     comma_app_state::Effect::UninstallPlugin(id, ws) => self.uninstall_plugin(id, ws)
-    // (the app the model runs is opened in `from_model`, where every way to it ends: a run, a close, a link)
-    comma_app_state::Effect::RunApp(_) => ()
+    // (the app the model runs is opened in `from_model`, where every way to it ends: a run, a close, a link;
+    // when returning to a live unpinned app or switching its collaboration scope, reconcile the session idempotently)
+    comma_app_state::Effect::RunApp(id) => self.mini_ensure_spec(comma_app_state::MiniAppSpec::auto(id))
+    comma_app_state::Effect::RunAppSpec(spec) => self.mini_ensure_spec(spec)
+    comma_app_state::Effect::CloseAppTab(id) => self.mini_close_tab(id)
+    comma_app_state::Effect::SelectRunningApp(id) => self.mini_select_running(id)
     comma_app_state::Effect::OpenDocument(_) => ()
     comma_app_state::Effect::OpenAppLink(token) => self.mini_open_link(token)
     comma_app_state::Effect::LaunchAtLogin(_) | comma_app_state::Effect::MenuBarIcon(_) | comma_app_state::Effect::CheckUpdates | comma_app_state::Effect::ApplyUpdate | comma_app_state::Effect::NotifyRouter(_) | comma_app_state::Effect::RequestsArrived(_) =>
@@ -637,7 +643,9 @@ pub fn Bridge::effect(self : Bridge, e : comma_app_state::Effect) -> Unit {
     comma_app_state::Effect::RefreshChannels => self.followups_effect(e)
     comma_app_state::Effect::More(c) => self.more_effect(c)
     comma_app_state::Effect::RunMiniAppVersion(app_id, version, _conv, collab_group, collab_task) =>
-      self.mini_open_version(app_id, version, collab_group, collab_task)
+      self.mini_ensure_spec(comma_app_state::MiniAppSpec::versioned(app_id, version, collab_group, collab_task))
+    comma_app_state::Effect::RunMiniAppVersionIn(app_id, version, _conv, collab_group, collab_task, bg) =>
+      self.mini_ensure_spec(comma_app_state::MiniAppSpec::versioned(app_id, version, collab_group, collab_task), background=bg)
     comma_app_state::Effect::ProbeMiniAppCard(app_id, version, collab_group, collab_task) =>
       self.mini_probe_card(app_id, version, collab_group, collab_task)
     comma_app_state::Effect::PublishMiniAppVersion(app_id, group_id, conv_id, review_ver, version, visibility) =>
@@ -839,6 +847,7 @@ fn Bridge::forget_session(self : Bridge) -> Unit {
   self.title_seen = ("", "")
   self.home_opened = false
   self.home_link.forget()
+  self.model.spaces_home.seed = self.ports.core.uuid_v4()
   self.model_do(comma_app_state::AppAction::Spaces(comma_app_state::SpacesAct::SpacesNone))
   self.home_seen = []
   self.home_unread_seen = 0L
@@ -908,6 +917,30 @@ fn Bridge::forget_session(self : Bridge) -> Unit {
 
 // --- Core → model ------------------------------------------------------------------------------------------------------
 
+fn Bridge::sync_account_from_session(self : Bridge, s : comma_core::CoreSignals, session : comma_protocol::SessionSnapshot) -> Unit {
+  let m = self.model
+  // The account signed in (its name and address; the workspace keeps the model's until the core names one). Its name
+  // is the profile's, else the session's (AuthGate.tsx `profile?.name || principal.displayName`), told again when
+  // the profile is read after the session opened.
+  match session.phase {
+    comma_protocol::SessionPhase::SignedIn(p, _) => {
+      let profile_name = match s.profile.get() {
+        Some(pr) => pr.name.unwrap_or("").trim(" ").to_string()
+        None => ""
+      }
+      let session_name = p.display_name.unwrap_or("").trim(" ").to_string()
+      let name = if profile_name != "" { profile_name } else if session_name != "" { session_name } else { name_of_email(p.email) }
+      if p.email + "\n" + name != self.account_seen {
+        self.account_seen = p.email + "\n" + name
+        let a = m.account.get()
+        let ws = if a.workspace == comma_app_state::fixture_account.workspace && self.workspace_seen == "" { "" } else { a.workspace }
+        self.model_do(comma_app_state::AppAction::AccountLoaded(comma_app_state::Account::{ ..a, email: p.email, name, workspace: ws }))
+      }
+    }
+    _ => ()
+  }
+}
+
 fn Bridge::from_core(self : Bridge) -> Unit {
   let s = self.ports.signals
   let m = self.model
@@ -939,11 +972,15 @@ fn Bridge::from_core(self : Bridge) -> Unit {
     if on {
       self.verified = ""
       self.forget_session()
-      self.model_do(comma_app_state::AppAction::SignedIn)
-      if active_uid != "" {
-        self.user_id_seen = active_uid
-        self.model_do(comma_app_state::AppAction::AccountSwitched(active_uid))
-      }
+      // Publish both identifiers together. Older completion records use the session email.
+      signals::batch(fn() {
+        self.model_do(comma_app_state::AppAction::SignedIn)
+        if active_uid != "" {
+          self.user_id_seen = active_uid
+          self.model_do(comma_app_state::AppAction::AccountSwitched(active_uid))
+        }
+        self.sync_account_from_session(s, session)
+      })
       // (the model filters the board itself: the core holds every bucket)
       (self.ports.dispatch)(comma_core::CoreCmd::SetTaskFilter(None))
       self.filter_seen = None
@@ -957,7 +994,10 @@ fn Bridge::from_core(self : Bridge) -> Unit {
     // P1-5: Direct SignedIn(A) -> SignedIn(B) account switch resets onboarding & assistant state for B.
     self.user_id_seen = active_uid
     self.forget_session()
-    self.model_do(comma_app_state::AppAction::AccountSwitched(active_uid))
+    signals::batch(fn() {
+      self.model_do(comma_app_state::AppAction::AccountSwitched(active_uid))
+      self.sync_account_from_session(s, session)
+    })
     (self.ports.dispatch)(comma_core::CoreCmd::SetTaskFilter(None))
     self.filter_seen = None
   } else if on && self.session_gen_seen > 0 && session.generation != self.session_gen_seen {
@@ -1052,7 +1092,7 @@ fn Bridge::from_core(self : Bridge) -> Unit {
       Some(o) => o.desktop && o.phase == comma_app_state::OnboardingPhase::Conversation && o.card == Some("apps")
       None => false
     }
-    if ob_apps {
+    if ob_apps || m.more.onboarding_v2_show.untracked() != 0 {
       self.plugins_opened = true
       (self.ports.dispatch)(comma_core::CoreCmd::OpenPlugins)
     }
@@ -1155,26 +1195,7 @@ fn Bridge::from_core(self : Bridge) -> Unit {
       self.trouble_seen = m.trouble.get()
     }
   }
-  // The account signed in (its name and address; the workspace keeps the model's until the core names one). Its name
-  // is the profile's, else the session's (AuthGate.tsx `profile?.name || principal.displayName`), told again when
-  // the profile is read after the session opened.
-  match session.phase {
-    comma_protocol::SessionPhase::SignedIn(p, _) => {
-      let profile_name = match s.profile.get() {
-        Some(pr) => pr.name.unwrap_or("").trim(" ").to_string()
-        None => ""
-      }
-      let session_name = p.display_name.unwrap_or("").trim(" ").to_string()
-      let name = if profile_name != "" { profile_name } else if session_name != "" { session_name } else { name_of_email(p.email) }
-      if p.email + "\n" + name != self.account_seen {
-        self.account_seen = p.email + "\n" + name
-        let a = m.account.get()
-        let ws = if a.workspace == comma_app_state::fixture_account.workspace && self.workspace_seen == "" { "" } else { a.workspace }
-        self.model_do(comma_app_state::AppAction::AccountLoaded(comma_app_state::Account::{ ..a, email: p.email, name, workspace: ws }))
-      }
-    }
-    _ => ()
-  }
+  self.sync_account_from_session(s, session)
   // (the workspace known, or switched: on a real switch ws_a -> ws_b, close old sessions and clear workspace-scoped model state first)
   if on {
     let ws = self.ports.core.current_workspace().unwrap_or("")
@@ -1992,6 +2013,7 @@ fn thread_rows_of(
           }
           None => ()
         }
+        let notice = comma_protocol::meeting_message_kind(msg)
         if msg.is_effective_user() {
           let raw_text = msg.visible_text()
           let has_platform = match msg.raw.get("platform_message") {
@@ -1999,7 +2021,11 @@ fn thread_rows_of(
             Some(_) => true
           }
           let stripped = if has_platform { raw_text } else { comma_protocol::strip_comma_protocol_markers(raw_text) }
-          let (parts, decoded_files) = if has_platform {
+          let (parts, decoded_files) = if notice == Some("recording_instructions") {
+            ([comma_app_state::Part::MeetingNotice(if has_attachment_block(msg) { "recording_attachment" } else { "recording_saved" })], false)
+          } else if notice == Some("recording_saved_summary_off") {
+            ([comma_app_state::Part::MeetingNotice("recording_saved_summary_off")], false)
+          } else if has_platform {
             (if stripped.trim().to_string() != "" { [comma_app_state::Part::Said(stripped)] } else { [] }, false)
           } else {
             let decoded = comma_protocol::decode_user_message(stripped)
@@ -2012,7 +2038,10 @@ fn thread_rows_of(
             out.push(comma_app_state::Message::{ id: msg.message_id, from: "", at_ms: at, parts })
           }
         } else {
-          let parts = assistant_parts_of(msg, conv_id~, group_id~, review_version~, collab_group~, collab_task~, offers~, seen~)
+          let parts = match notice {
+            Some(kind) => [comma_app_state::Part::MeetingNotice(kind)]
+            None => assistant_parts_of(msg, conv_id~, group_id~, review_version~, collab_group~, collab_task~, offers~, seen~)
+          }
           let shows = parts.length() > 1 || (parts.length() == 1 && !(parts[0] is comma_app_state::Part::Proactive(_)))
           if shows || has_attachment_block(msg) {
             // (the Router is never "delegator" to the reader (AssistantResponseRow `actorSourceLabel`): its name, Comma's)

@@ -16,7 +16,8 @@ type Scenario =
   /** A refresh is refused: the next read is the canonical empty state. */
   | { name: "rejected-refresh" }
   /** A refresh starts; every read says the Routine credits are exhausted. */
-  | { name: "no-credits" }
+  | { name: "no-credits"; refuseRefresh?: boolean }
+  | { name: "recovered-credits" }
   /** The first refresh fails, the second cannot be read, the third is refused. */
   | { name: "fallback" }
   /** Reads answer the empty state; the app's queries are kept. */
@@ -119,9 +120,18 @@ export function recommendationsRoutes() {
             : envelopeWithCustomProviderLogo
         );
         return true;
+      case "recovered-credits":
+        if (method !== "GET") return false;
+        calls.reads += 1;
+        json(response, envelopeWithCustomProviderLogo);
+        return true;
       case "no-credits":
-        if (method === "POST") {
+        if (refresh) {
           calls.refreshes += 1;
+          if (scenario.refuseRefresh) {
+            json(response, { error: "rate_limited" }, 429);
+            return true;
+          }
           json(
             response,
             {
@@ -138,7 +148,12 @@ export function recommendationsRoutes() {
           );
           return true;
         }
+        if (method !== "GET") return false;
         calls.reads += 1;
+        if (scenario.refuseRefresh && calls.refreshes === 0) {
+          json(response, envelopeWithCustomProviderLogo);
+          return true;
+        }
         json(response, {
           settings,
           snapshot: null,

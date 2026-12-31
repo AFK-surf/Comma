@@ -7,6 +7,8 @@ import type {
 import type { CoreClient } from "@comma/core-client";
 import type { ChatViewValue } from "@comma/core/contract";
 import {
+  attachmentUploadFailure,
+  MAX_ATTACHMENT_BYTES,
   STALE_WARNING_BACKOFF_MS,
   idleConversationChannelState,
   isImageAttachment,
@@ -17,7 +19,6 @@ import {
   type ConversationChannelState,
   type DraftAttachment,
 } from "@comma/core/chat";
-import { messages, type CommaLocale } from "@comma/i18n";
 import type { CommaNativeBridge } from "@comma/native-bridge";
 import type { SessionProductLease } from "@comma/session-contract";
 import type {
@@ -54,7 +55,6 @@ const loadingConversationChannelState: ConversationChannelState = {
 export class CoreConversationChannel implements ChatChannel {
   readonly #client: CoreClient;
   readonly #bridge: CommaNativeBridge;
-  readonly #locale: CommaLocale;
   readonly #session: SessionProductLease;
   #topic: {
     topic: "chatView";
@@ -97,7 +97,6 @@ export class CoreConversationChannel implements ChatChannel {
     conversationId,
     groupId,
     initialState,
-    locale,
     scope,
     session,
     workspaceId,
@@ -111,7 +110,6 @@ export class CoreConversationChannel implements ChatChannel {
      * Display only: no draft, attachments or sends.
      */
     initialState?: ConversationChannelState;
-    locale: CommaLocale;
     /**
      * How a Router chat shows its thread replies (`main` folds them behind their roots). The core applies it only to
      * a `user_chat`; a Task keeps every message.
@@ -122,7 +120,6 @@ export class CoreConversationChannel implements ChatChannel {
   }) {
     this.#client = client;
     this.#bridge = bridge;
-    this.#locale = locale;
     this.#session = session;
     this.#topic = {
       topic: "chatView",
@@ -544,10 +541,7 @@ export class CoreConversationChannel implements ChatChannel {
       row: {
         ...local.row,
         status: "failed",
-        error:
-          error instanceof Error && error.message
-            ? error.message
-            : messages.chat_attachment_admission_failed({}, { locale: this.#locale }),
+        error: attachmentUploadFailure(error, MAX_ATTACHMENT_BYTES, "admission"),
       },
       files,
     };

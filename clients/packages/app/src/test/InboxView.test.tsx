@@ -21,7 +21,9 @@ import { InboxFiltersProvider } from "../components/inbox/filters/InboxFiltersSt
 import { TaskSequenceNavigator } from "../components/tasks/TaskSequenceNavigator";
 import { TaskSequenceSourceProvider } from "../components/tasks/taskSequence";
 import type { MarkKind } from "@comma/core/contract";
-import { flush } from "@comma/test-utils/fake-clock";
+import { useInboxSyncToasts } from "../components/inbox/useInboxSyncToasts";
+import { renderWithLocale } from "./renderWithLocale";
+import { advance, flush } from "@comma/test-utils/fake-clock";
 import { createScriptedCore } from "@comma/test-utils/scripted-core";
 
 const item = (over: Partial<ProductInboxItem> = {}): ProductInboxItem => ({
@@ -139,6 +141,42 @@ describe("InboxView", () => {
     }
   });
 
+  it("updates live inbox errors and keeps dismissed ones closed on a locale change", async () => {
+    const retry = vi.fn();
+    const failure = { code: "network_unavailable", status: undefined };
+    function Notices() {
+      useInboxSyncToasts(
+        { source: "error", errorCode: "network_unavailable", items: [] },
+        failure,
+        retry
+      );
+      return null;
+    }
+    const { switchLocale } = renderWithLocale(
+      <>
+        <Toaster />
+        <Notices />
+      </>
+    );
+    await flush();
+    const sync = screen.getByTestId("inbox-banner");
+    const more = screen.getByTestId("inbox-load-more-error");
+    expect(sync).toHaveTextContent("Sync failed");
+    expect(more).toHaveTextContent("Can't reach Comma");
+    switchLocale("zh-CN");
+    await flush();
+    expect(sync).toHaveTextContent("同步失败");
+    expect(sync).toHaveTextContent("暂时连不上 Comma");
+    expect(more).toHaveTextContent("暂时连不上 Comma");
+    await user.click(within(more).getByRole("button", { name: "重试" }));
+    expect(retry).toHaveBeenCalledOnce();
+    await user.click(within(sync).getByRole("button"));
+    switchLocale("en");
+    await advance(300);
+    await advance(300);
+    expect(screen.queryByTestId("inbox-banner")).toBeNull();
+  });
+
   it("reports sync failure once while keeping cached rows readable", async () => {
     renderInbox(
       {
@@ -220,7 +258,7 @@ describe("InboxView", () => {
 
     const banner = screen.getByTestId("inbox-banner");
     expect(banner).toHaveTextContent("Showing local cache");
-    expect(banner).toHaveTextContent("Couldn't refresh the list (error 503).");
+    expect(banner).toHaveTextContent("Couldn’t load tasks (error 503). Try again.");
   });
 
   it("surfaces the error on the error state", async () => {
@@ -238,7 +276,7 @@ describe("InboxView", () => {
 
     expect(screen.getByTestId("inbox-banner")).toHaveTextContent("Sync failed");
     expect(screen.getByTestId("inbox-banner")).toHaveTextContent(
-      "The Main ProductInbox scheduler is unavailable."
+      "Couldn’t load tasks. Try again, or restart Comma if this keeps happening."
     );
   });
 

@@ -765,7 +765,7 @@ fn sandbox_rows(sec : view::View, f : Frame, id : String, s : comma_app_state::S
 // --- In the Task's details: its changes -------------------------------------------------------------------------------
 
 fn open_changes(m : comma_app_state::AppModel, task : String, file : String) -> Unit {
-  m.act(comma_app_state::AppAction::Sidebar(comma_app_state::SidebarAct::OpenChanges(task, file)))
+  m.act(comma_app_state::AppAction::Sidebar(comma_app_state::SidebarAct::OpenChangesIn(task, file, wants_primary_mod(m))))
 }
 
 // (the checks by outcome, as the chip's card lists them: failed, running, passed, skipped, those there are any of)

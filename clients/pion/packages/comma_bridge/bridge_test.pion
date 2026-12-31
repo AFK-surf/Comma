@@ -48,6 +48,8 @@ fn cmd_name(c : comma_core::CoreCmd) -> String {
     comma_core::CoreCmd::ReadDriveFile(_) => "ReadDriveFile"
     comma_core::CoreCmd::OpenPlugins => "OpenPlugins"
     comma_core::CoreCmd::InstallPlugin(_) => "InstallPlugin"
+    comma_core::CoreCmd::Connector(comma_core::ConnectorCmd::Open(ch)) => "OpenChannel:" + ch
+    comma_core::CoreCmd::Connector(comma_core::ConnectorCmd::Close(ch)) => "CloseChannel:" + ch
     comma_core::CoreCmd::Connector(comma_core::ConnectorCmd::DisconnectWeChat) => "DisconnectWeChat"
     comma_core::CoreCmd::OpenTask(_) => "OpenTask"
     comma_core::CoreCmd::OpenTaskIn(_, _) => "OpenTaskIn"

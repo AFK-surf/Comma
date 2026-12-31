@@ -77,6 +77,17 @@ fn Bridge::router_onboarding_follow(self : Bridge) -> Unit {
 /// The desktop's computer context for `workspace` (`onboarding.reportComputerContext`): put by the core, the
 /// workspace's shown onboarding tasks read again once the server took it.
 pub fn Bridge::report_computer_context(self : Bridge, workspace : String, c : comma_protocol::ComputerContext) -> Unit {
+  // The sheet can be open before the Router thread ever reads its tasks. Keep only the
+  // recognized local app ids for ranking. This feed cannot mark a plugin connected.
+  if workspace != "" && workspace == self.onboarding_workspace() {
+    let apps : Array[String] = []
+    for id in c.installed_apps {
+      if comma_app_state::ob_tool_ids.contains(id) && !apps.contains(id) {
+        apps.push(id)
+      }
+    }
+    self.fed(comma_app_state::MoreFeed::OnboardingApps(workspace, apps))
+  }
   (self.ports.dispatch)(comma_core::CoreCmd::ReportComputerContext(workspace, c))
 }
 

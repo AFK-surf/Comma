@@ -580,6 +580,16 @@ test("a part whose update fails shows a note in its place and the rest stays", a
   await expect(frame.locator("#conversion").getByRole("note")).toHaveText(
     "这部分无法显示"
   );
+  await page.evaluate(() =>
+    (window as unknown as Host).uiPort.postMessage({
+      type: "locale",
+      locale: "en",
+      copy: { partFailed: "This part couldn’t be shown" },
+    })
+  );
+  await expect(frame.locator("#conversion").getByRole("note")).toHaveText(
+    "This part couldn’t be shown"
+  );
   const reported = await messages();
   expect(reported.filter((item) => item.type === "error")).toEqual([]);
   expect(reported.filter((item) => item.type === "part-error")).toEqual([
@@ -1733,9 +1743,28 @@ test("renders Agent data through a card template with host tokens, logos and sav
   );
   await expect(frame.locator('[data-logo="linear"]')).toBeVisible();
 
+  await page.evaluate(() =>
+    (window as unknown as Host).uiPort.postMessage({
+      type: "locale",
+      locale: "zh-CN",
+      copy: { checklistProgress: "已完成 {done}/{total}" },
+    })
+  );
+  await expect(frame.getByText("已完成 1/2")).toBeVisible();
+  await expect(frame.locator("progress")).toHaveAttribute("aria-label", "已完成 1/2");
   await frame.getByText("Update changelog").click();
   await expect(frame.getByRole("checkbox", { name: "Update changelog" })).toBeChecked();
+  await expect(frame.getByText("已完成 2/2")).toBeVisible();
+  await page.evaluate(() =>
+    (window as unknown as Host).uiPort.postMessage({
+      type: "locale",
+      locale: "en",
+      copy: { checklistProgress: "{done}/{total} checked" },
+    })
+  );
   await expect(frame.getByText("2/2 checked")).toBeVisible();
+  await expect(frame.locator("progress")).toHaveAttribute("aria-label", "2/2 checked");
+  await expect(frame.getByRole("checkbox", { name: "Update changelog" })).toBeChecked();
   expect(
     (await messages()).filter((m) => m.type === "card-state").at(-1)?.value
   ).toEqual({

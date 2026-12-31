@@ -445,7 +445,7 @@ defmodule CommaWeb.RecommendationComposioMemberSource do
     [account, session] =
       RecommendationMemberRead.map(
         [
-          fn -> client().get_connected_account(settings, id) end,
+          fn -> client().get_connected_account(settings, id, error_mode: :structured) end,
           fn ->
             client().create_proxy_session(settings, workspace["default_group_id"], id, toolkit,
               error_mode: :structured
@@ -472,7 +472,9 @@ defmodule CommaWeb.RecommendationComposioMemberSource do
 
             if verify_after? do
               with {:ok, ^account} <-
-                     call.(fn -> client().get_connected_account(settings, id) end) do
+                     call.(fn ->
+                       client().get_connected_account(settings, id, error_mode: :structured)
+                     end) do
                 result
               else
                 _ -> {:error, :member_identity_or_source_unavailable}

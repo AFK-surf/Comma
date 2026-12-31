@@ -1,7 +1,7 @@
 defmodule SalixAnalytics.SlackSemanticUpload do
   @moduledoc """
   Ephemeral, sequential media transport over Req/Finch. No resume or part retry.
-  See tla/salix/SemanticUpload.tla and the transport architecture review.
+  See `docs/storage-search.md`.
   """
   @part_bytes 4 * 1024 * 1024
 

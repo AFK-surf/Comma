@@ -426,4 +426,66 @@ defmodule SalixMeetTest do
     state = Map.put(state, "group_id", group_id)
     {:ok, _doc, _etag} = Store.create_once(id, state: state)
   end
+
+  test "get_group_meeting_bounded reports fresh runtime_liveness for dispatched native_runtime meetings" do
+    prev_dispatch = SystemsRuntime.get_env(:salix_meet, :meeting_dispatch_mod)
+
+    defmodule LivenessProbeDispatch do
+      @behaviour SalixMeet.Ports.MeetingDispatch
+      @impl true
+      def join(_), do: {:error, :unused}
+      @impl true
+      def send_chat(_), do: {:error, :unused}
+      @impl true
+      def session_status(payload) do
+        if pid = SystemsRuntime.get_env(:salix_meet, :salix_meet_test_liveness_pid) do
+          send(pid, {:session_status_payload, payload})
+        end
+
+        SystemsRuntime.get_env(:salix_meet, :salix_meet_test_liveness, {:ok, :live})
+      end
+    end
+
+    SystemsRuntime.put_env(:salix_meet, :meeting_dispatch_mod, LivenessProbeDispatch)
+    SystemsRuntime.put_env(:salix_meet, :salix_meet_test_liveness_pid, self())
+
+    on_exit(fn ->
+      if is_nil(prev_dispatch),
+        do: SystemsRuntime.delete_env(:salix_meet, :meeting_dispatch_mod),
+        else: SystemsRuntime.put_env(:salix_meet, :meeting_dispatch_mod, prev_dispatch)
+
+      SystemsRuntime.delete_env(:salix_meet, :salix_meet_test_liveness)
+      SystemsRuntime.delete_env(:salix_meet, :salix_meet_test_liveness_pid)
+    end)
+
+    group_id = "group-liveness-#{SystemsRuntime.Proc.unique_integer([:positive])}"
+    meeting_id = "mtg-liveness-#{SystemsRuntime.Proc.unique_integer([:positive])}"
+
+    create_meeting!(meeting_id, group_id, %{
+      "status" => "active",
+      "runtime_source" => "native_runtime",
+      "native_node" => "pod-1@10.0.0.1",
+      "join_dispatch" => %{"status" => "dispatched"}
+    })
+
+    SystemsRuntime.put_env(:salix_meet, :salix_meet_test_liveness, {:ok, :live})
+
+    assert {:ok, live_view} =
+             SalixMeet.get_group_meeting_bounded(group_id, meeting_id, deadline_ms: 1_000)
+
+    assert live_view["runtime_liveness"] == "live"
+
+    assert_received {:session_status_payload,
+                     %{"timeout_ms" => 250, "native_node" => "pod-1@10.0.0.1"}}
+
+    SystemsRuntime.put_env(:salix_meet, :salix_meet_test_liveness, {:ok, :none})
+
+    assert {:ok, dead_view} =
+             SalixMeet.get_group_meeting_bounded(group_id, meeting_id, deadline_ms: 400)
+
+    assert dead_view["runtime_liveness"] == "none"
+
+    assert_received {:session_status_payload,
+                     %{"timeout_ms" => 100, "native_node" => "pod-1@10.0.0.1"}}
+  end
 end

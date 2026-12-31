@@ -1,4 +1,7 @@
-import { initializeCommaI18n } from "@comma/i18n";
+import type { PluginsValue } from "@comma/core/contract";
+import { createScriptedCore } from "@comma/test-utils/scripted-core";
+import { initializeCommaI18n, messages, type CommaLocale } from "@comma/i18n";
+import { CommaI18nProvider } from "@comma/i18n/react";
 import userEvent from "@testing-library/user-event";
 import {
   Outlet,
@@ -25,6 +28,8 @@ import {
 import {
   maxBrowserSidebarSessionsPerOwner,
   type BrowserSidebarState,
+  type BrowserSidebarInspectUnavailableCode,
+  type BrowserSidebarPageMenuUnavailableCode,
   type CommaNativeBridge,
 } from "@comma/native-bridge";
 import { StrictMode, act, useEffect, useState } from "react";
@@ -45,16 +50,18 @@ import {
   chatSidebarBrowserPageSessionId,
   chatSidebarHostKey,
   peopleSidebarHost,
+  pluginsSidebarHost,
   useChatSidebar,
   useRegisterChatSidebarHost,
   type ChatSidebarHost,
 } from "../ChatSidebarContext";
 import { stubProperty } from "@comma/test-utils/stub-property";
 import { runApplicationMenuCommand } from "../../application-menu/useApplicationMenu";
+import { AppCommandPalette } from "../../search/AppCommandPalette";
 
 type BrowserSidebarBridge = CommaNativeBridge["browserSidebar"];
 
-const { nativeBridge, noop, sendMessage } = vi.hoisted(() => ({
+const { nativeBridge, noop, prefillDraft, sendMessage } = vi.hoisted(() => ({
   nativeBridge: {
     applicationMenu: {
       onCommand: vi.fn<CommaNativeBridge["applicationMenu"]["onCommand"]>(
@@ -69,6 +76,9 @@ const { nativeBridge, noop, sendMessage } = vi.hoisted(() => ({
       close: vi.fn<BrowserSidebarBridge["close"]>(async () => ({
         active: false,
         available: true,
+      })),
+      showPermissions: vi.fn<BrowserSidebarBridge["showPermissions"]>(async () => ({
+        status: "opened",
       })),
       inspect: vi.fn<BrowserSidebarBridge["inspect"]>(async () => ({
         status: "cancelled",
@@ -120,6 +130,7 @@ const { nativeBridge, noop, sendMessage } = vi.hoisted(() => ({
     platform: "web",
   },
   noop: () => {},
+  prefillDraft: vi.fn(),
   sendMessage: vi.fn(),
 }));
 
@@ -130,7 +141,18 @@ vi.mock("@comma/native-bridge", async (importOriginal) => ({
 
 vi.mock("../../chat/ChatProvider", () => ({
   useChatApi: () => ({}),
-  useChatRegistry: () => ({ beginAttempt: vi.fn() }),
+  useChatRegistry: () => ({
+    beginAttempt: () => ({
+      run: <T,>(fn: () => T) => fn(),
+      retain: (workspaceId: string, groupId: string, conversationId: string) => ({
+        channel: {
+          prefillDraft: (text: string) =>
+            prefillDraft({ workspaceId, groupId, conversationId, text }),
+        },
+      }),
+      release: noop,
+    }),
+  }),
 }));
 
 vi.mock("../../chat/useWorkspaceSkills", () => ({
@@ -235,6 +257,12 @@ const commaCenterHost: ChatSidebarHost = {
   workspaceId: "workspace-1",
 };
 const commaCenterSessionId = JSON.stringify(["grp_test", "comma-center"]);
+const browserToaster = (locale: CommaLocale) => (
+  <CommaI18nProvider locale={locale}>
+    <Toaster />
+  </CommaI18nProvider>
+);
+
 // No Toaster is mounted here; the body stands in as the registered reader.
 const toastObstruction = () =>
   document.body.style.getPropertyValue(toastObstructionRightProperty);
@@ -875,29 +903,32 @@ describe("ChatSidebar", () => {
     }
   });
 
-  it("shows the localized fallback when a browser open fails without a reason", async () => {
-    resetBrowserSidebarMocks();
-    nativeBridge.platform = "electron";
-    const bounds = mockBrowserSidebarBounds();
-    nativeBridge.browserSidebar.open.mockRejectedValueOnce(undefined);
-    try {
-      const { router } = renderSidebarRouter();
-      await act(() => router.navigate({ to: "/plugins" }));
-      fireEvent.click(await screen.findByTestId("chat-sidebar-toggle"));
-      fireEvent.change(screen.getByRole("textbox", { name: "Address" }), {
-        target: { value: "example.com/first" },
-      });
-      fireEvent.submit(screen.getByRole("form", { name: "Browser navigation" }));
-      expect(
-        await screen.findByText(
-          "The embedded browser is unavailable here. Open the link in your browser instead."
-        )
-      ).toBeVisible();
-    } finally {
-      bounds.mockRestore();
+  it.each([undefined, new Error("Internal open error")])(
+    "shows the localized fallback on browser open failure (%s)",
+    async (failure) => {
       resetBrowserSidebarMocks();
+      nativeBridge.platform = "electron";
+      const bounds = mockBrowserSidebarBounds();
+      nativeBridge.browserSidebar.open.mockRejectedValueOnce(failure);
+      try {
+        const { router } = renderSidebarRouter();
+        await act(() => router.navigate({ to: "/plugins" }));
+        fireEvent.click(await screen.findByTestId("chat-sidebar-toggle"));
+        fireEvent.change(screen.getByRole("textbox", { name: "Address" }), {
+          target: { value: "example.com/first" },
+        });
+        fireEvent.submit(screen.getByRole("form", { name: "Browser navigation" }));
+        expect(
+          await screen.findByText(
+            "The embedded browser is unavailable here. Open the link in your browser instead."
+          )
+        ).toBeVisible();
+      } finally {
+        bounds.mockRestore();
+        resetBrowserSidebarMocks();
+      }
     }
-  });
+  );
 
   it("does not hide the first navigation during a StrictMode remount", async () => {
     resetBrowserSidebarMocks();
@@ -938,6 +969,141 @@ describe("ChatSidebar", () => {
       resetBrowserSidebarMocks();
     }
   });
+
+  it.each(["capacity", "load", "reject"] as const)(
+    "hides native diagnostics in a persistent %s error",
+    async (failure) => {
+      resetBrowserSidebarMocks();
+      nativeBridge.platform = "electron";
+      const bounds = mockBrowserSidebarBounds();
+      const toaster = render(browserToaster("en"));
+      const view = renderSidebarRouter();
+      const reason = "Internal navigation error";
+      const message =
+        failure === "capacity"
+          ? messages.browser_waiting_for_tab
+          : messages.browser_load_failed;
+      if (failure !== "reject") {
+        const state = async ({ sessionId }: { sessionId: string }) =>
+          browserSidebarState(sessionId, {
+            active: failure !== "capacity",
+            visible: failure !== "capacity",
+            reason,
+            ...(failure === "capacity" ? { reasonCode: "capacity" } : {}),
+          });
+        nativeBridge.browserSidebar.open.mockImplementation(state);
+        nativeBridge.browserSidebar.update.mockImplementation(state);
+      }
+      try {
+        fireEvent.click(await screen.findByRole("button", { name: "Open browser" }));
+        if (failure === "reject") {
+          const address = await screen.findByRole("textbox", { name: "Address" });
+          await waitFor(() => expect(address).toBeEnabled());
+          nativeBridge.browserSidebar.update.mockRejectedValueOnce(new Error(reason));
+          fireEvent.change(address, {
+            target: { value: "https://example.com/failed" },
+          });
+          fireEvent.submit(screen.getByRole("form", { name: "Browser navigation" }));
+        }
+        const notice = await screen.findByTestId("browser-error");
+        for (const locale of ["en", "zh-CN", "en"] as const) {
+          toaster.rerender(browserToaster(locale));
+          expect(notice).toHaveTextContent(message({}, { locale }));
+          expect(document.body).not.toHaveTextContent(reason);
+        }
+      } finally {
+        view.unmount();
+        act(() => toast.dismissAll());
+        toaster.unmount();
+        bounds.mockRestore();
+        resetBrowserSidebarMocks();
+      }
+    }
+  );
+
+  it.each([
+    ["inspect", "page_unavailable", messages.browser_inspect_page_unavailable],
+    ["inspect", "page_changed", messages.browser_inspect_page_changed],
+    ["inspect", "composer_unavailable", messages.browser_inspect_composer_unavailable],
+    [
+      "inspect",
+      "composer_activation_failed",
+      messages.browser_inspect_composer_activation_failed,
+    ],
+    ["inspect", "composer_closed", messages.browser_inspect_composer_closed],
+    ["inspect", "runtime_unavailable", messages.browser_inspect_runtime_unavailable],
+    ["inspect", undefined, messages.browser_selection_failed],
+    ["inspect", "future_code", messages.browser_selection_failed],
+    ["inspect", "reject", messages.browser_selection_failed],
+    ["showPermissions", "tab_unavailable", messages.browser_menu_unavailable],
+    ["showPermissions", "menu_unavailable", messages.browser_menu_unavailable],
+    [
+      "showPermissions",
+      "permissions_unreadable",
+      messages.browser_permissions_unreadable,
+    ],
+    [
+      "showPermissions",
+      "runtime_unavailable",
+      messages.browser_menu_runtime_unavailable,
+    ],
+    ["showPermissions", undefined, messages.browser_menu_unavailable],
+    ["showPermissions", "future_code", messages.browser_menu_unavailable],
+    ["showPermissions", "reject", messages.browser_menu_unavailable],
+  ] as const)(
+    "localizes %s failures (%s) only while the toast is live",
+    async (method, code, message) => {
+      resetBrowserSidebarMocks();
+      nativeBridge.platform = "electron";
+      const bounds = mockBrowserSidebarBounds();
+      const reason = "Internal browser error from Main";
+      const failure = { status: "unavailable", reason } as const;
+      if (code === "reject")
+        nativeBridge.browserSidebar[method].mockRejectedValueOnce(new Error(reason));
+      // A newer host may send a code the current client does not know.
+      else if (method === "inspect")
+        nativeBridge.browserSidebar.inspect.mockResolvedValueOnce({
+          ...failure,
+          code: code as BrowserSidebarInspectUnavailableCode | undefined,
+        });
+      else
+        nativeBridge.browserSidebar.showPermissions.mockResolvedValueOnce({
+          ...failure,
+          code: code as BrowserSidebarPageMenuUnavailableCode | undefined,
+        });
+      const toaster = render(browserToaster("en"));
+      const view = renderSidebarRouter();
+      try {
+        fireEvent.click(await screen.findByRole("button", { name: "Open browser" }));
+        const button = await screen.findByRole("button", {
+          name: method === "inspect" ? "Select element" : "More actions",
+        });
+        await waitFor(() => expect(button).toBeEnabled());
+        fireEvent.click(button);
+        const notice = await screen.findByText(message({}, { locale: "en" }));
+        for (const locale of ["zh-CN", "en"] as const) {
+          toaster.rerender(browserToaster(locale));
+          expect(screen.getByText(message({}, { locale }))).toBe(notice);
+          expect(document.body).not.toHaveTextContent(reason);
+        }
+        fireEvent.click(screen.getByRole("button", { name: "Dismiss notification" }));
+        await advance(300);
+        await advance(300);
+        for (const locale of ["zh-CN", "en"] as const) {
+          toaster.rerender(browserToaster(locale));
+          await flush();
+          expect(screen.queryByText(message({}, { locale }))).toBeNull();
+          expect(notice).not.toBeInTheDocument();
+        }
+      } finally {
+        view.unmount();
+        act(() => toast.dismissAll());
+        toaster.unmount();
+        bounds.mockRestore();
+        resetBrowserSidebarMocks();
+      }
+    }
+  );
 
   it("stages each picked element for the chat's next message, and picks on until the person leaves the mode", async () => {
     resetBrowserSidebarMocks();
@@ -3591,6 +3757,7 @@ function resetBrowserSidebarMocks() {
     loading: false,
     url,
   }));
+  nativeBridge.browserSidebar.showPermissions.mockReset();
   nativeBridge.browserSidebar.inspect.mockReset();
   nativeBridge.browserSidebar.inspect.mockImplementation(async () => ({
     status: "cancelled",
@@ -3737,3 +3904,522 @@ it.each(["en", "zh-CN"] as const)(
     ).toHaveAttribute("href", "https://example.com/first");
   }
 );
+
+it.each(["en", "zh-CN"] as const)(
+  "names the mail panel while loading, on failure and after the subject arrives in %s",
+  async (locale) => {
+    onTestFinished(() => {
+      initializeCommaI18n(["en"]);
+    });
+    initializeCommaI18n([locale]);
+    resetBrowserSidebarMocks();
+    const zh = locale === "zh-CN";
+    const name = zh ? "邮件" : "Mail";
+    const core = createScriptedCore({
+      values: (topic) =>
+        topic.topic === "linkPreview" ? { status: "loading" } : undefined,
+    });
+    let sidebar!: ReturnType<typeof useChatSidebar>;
+    function MailHost() {
+      sidebar = useChatSidebar();
+      useRegisterChatSidebarHost(commaCenterHost);
+      return <ChatSidebar />;
+    }
+    const router = createRouter({
+      history: createMemoryHistory({ initialEntries: ["/"] }),
+      routeTree: createRootRoute({ component: MailHost }),
+    });
+    render(
+      core.wrap(
+        <CommaWebClientSettingsProvider>
+          <CommaAppShortcutsProvider>
+            <ChatSidebarProvider>
+              <DraftSelectionsProvider>
+                <RouterProvider router={router} />
+              </DraftSelectionsProvider>
+            </ChatSidebarProvider>
+          </CommaAppShortcutsProvider>
+        </CommaWebClientSettingsProvider>
+      )
+    );
+    await waitFor(() => expect(sidebar).toBeDefined());
+    const href = "https://mail.google.com/mail/u/0/#inbox/example";
+    const preview = { id: href, href, workspaceId: commaCenterHost.workspaceId };
+    act(() => sidebar.openMailPreview(commaCenterHost, preview));
+    expect(await screen.findByRole("status", { name: "Gmail" })).toHaveAttribute(
+      "aria-busy",
+      "true"
+    );
+    expect(screen.getByRole("tabpanel", { name })).toBeVisible();
+    act(() => core.emit("linkPreview", { status: "missing" }));
+    expect(
+      await screen.findByText(
+        zh ? "暂时无法加载这封邮件，重试。" : "Couldn’t load this email. Try again."
+      )
+    ).toBeVisible();
+    expect(screen.getByRole("tabpanel", { name })).toBeVisible();
+    act(() => sidebar.openMailPreview(commaCenterHost, { ...preview, title: "   " }));
+    expect(screen.getByRole("tabpanel", { name })).toBeVisible();
+    const title = "Design review · 第三稿";
+    act(() =>
+      core.emit("linkPreview", {
+        status: "ready",
+        preview: { kind: "gmail_message", href, title, sender: null, excerpt: "Notes" },
+      })
+    );
+    expect(await screen.findByRole("tabpanel", { name: title })).toBeVisible();
+    expect(screen.getByRole("heading", { name: title })).toBeVisible();
+  }
+);
+
+it("keeps blank New Tab empty without subscribing to ASC, renders sign-in/ready/disabled states, and unsubscribes on uninstall", async () => {
+  resetBrowserSidebarMocks();
+  const ws = "ws-asc-blank";
+  const workspaceHost: ChatSidebarHost = {
+    conversationId: "conv-asc-blank",
+    groupId: "group-asc-blank",
+    workspaceId: ws,
+  };
+  let pluginsActive = 0;
+  let ascStatusActive = 0;
+  let ascSummaryActive = 0;
+  let ascViewActive = 0;
+  let pluginsSubscribedTotal = 0;
+  let ascStatusSubscribedTotal = 0;
+  let ascViewSubscribedTotal = 0;
+  let ascRefreshCalls = 0;
+  const ascPluginRow = {
+    id: "app-store-connect",
+    name: "App Store Connect",
+    brand: "app-store-connect",
+    category: "Developer",
+    summary: "App Store Connect",
+    installed: true,
+    locked: false,
+    activity: "idle" as const,
+    mcps: [],
+    skills: [],
+  };
+  const pluginsInstalled = {
+    status: "ready",
+    workspace: ws,
+    installed: ["app-store-connect"],
+    plugins: [ascPluginRow],
+    categories: [],
+  } satisfies PluginsValue;
+  let initialPluginsValue: PluginsValue | undefined = pluginsInstalled;
+  const ascDisconnected = {
+    status: "ready",
+    data: {
+      plugin_enabled: true,
+      connected: false,
+      needs_reauthorization: false,
+      has_vendor_number: false,
+      default_app_id: null,
+      default_app_name: null,
+      default_bundle_id: null,
+      apps: [],
+    },
+  };
+  const ascConnected = {
+    status: "ready",
+    data: {
+      plugin_enabled: true,
+      connected: true,
+      needs_reauthorization: false,
+      has_vendor_number: true,
+      default_app_id: "app-1",
+      default_app_name: "Orchard",
+      default_bundle_id: "org.example.orchard",
+      apps: [{ id: "app-1", name: "Orchard", bundle_id: "org.example.orchard" }],
+    },
+  };
+  const ascSummaryReady = {
+    status: "ready",
+    reading: false,
+    data: {
+      app_id: "app-1",
+      cached: false,
+      items: [
+        { view: "xcode-cloud", text: "Latest build failed", tone: "attention" },
+        { view: "testflight", text: "Latest #23, 3 active", tone: "neutral" },
+      ],
+    },
+  };
+  const core = createScriptedCore({
+    values: (topic) => {
+      if (topic.topic === "plugins") return initialPluginsValue;
+      if (topic.topic === "ascStatus") return ascDisconnected;
+      if (topic.topic === "ascSummary") return ascSummaryReady;
+      if (topic.topic === "ascView") return { status: "loading" };
+      return undefined;
+    },
+    calls: (name) => {
+      if (name === "asc.refresh") ascRefreshCalls += 1;
+      return null;
+    },
+    onSubscribe: (topic) => {
+      if (topic.topic === "plugins") {
+        pluginsActive += 1;
+        pluginsSubscribedTotal += 1;
+      } else if (topic.topic === "ascStatus") {
+        ascStatusActive += 1;
+        ascStatusSubscribedTotal += 1;
+      } else if (topic.topic === "ascSummary") {
+        ascSummaryActive += 1;
+      } else if (topic.topic === "ascView") {
+        ascViewActive += 1;
+        ascViewSubscribedTotal += 1;
+      }
+    },
+    onUnsubscribe: (topic) => {
+      if (topic.topic === "plugins") pluginsActive -= 1;
+      else if (topic.topic === "ascStatus") ascStatusActive -= 1;
+      else if (topic.topic === "ascSummary") ascSummaryActive -= 1;
+      else if (topic.topic === "ascView") ascViewActive -= 1;
+    },
+  });
+  let sidebar!: ReturnType<typeof useChatSidebar>;
+  function AscHost() {
+    sidebar = useChatSidebar();
+    useRegisterChatSidebarHost(workspaceHost);
+    return <ChatSidebar />;
+  }
+  const router = createRouter({
+    history: createMemoryHistory({ initialEntries: ["/"] }),
+    routeTree: createRootRoute({ component: AscHost }),
+  });
+  render(
+    core.wrap(
+      <CommaWebClientSettingsProvider>
+        <CommaAppShortcutsProvider>
+          <ChatSidebarProvider>
+            <DraftSelectionsProvider>
+              <RouterProvider router={router} />
+            </DraftSelectionsProvider>
+          </ChatSidebarProvider>
+        </CommaAppShortcutsProvider>
+      </CommaWebClientSettingsProvider>
+    )
+  );
+  await waitFor(() => expect(sidebar).toBeDefined());
+  act(() => sidebar.addBrowserTab(workspaceHost));
+  expect(
+    await screen.findByText("Search or enter a URL to open a page.")
+  ).toBeVisible();
+  expect(screen.queryByText("App Store Connect")).toBeNull();
+  expect(pluginsSubscribedTotal).toBe(0);
+  expect(ascStatusSubscribedTotal).toBe(0);
+
+  act(() => sidebar.openAscPage(workspaceHost, { workspaceId: ws }));
+  expect(
+    await screen.findByRole("tabpanel", { name: "App Store Connect" })
+  ).toBeVisible();
+  expect(await screen.findByText("Sign in to App Store Connect")).toBeVisible();
+  expect(ascStatusActive).toBeGreaterThan(0);
+
+  act(() => core.emit("ascStatus", ascConnected));
+  expect(await screen.findByRole("region", { name: "Launch readiness" })).toBeVisible();
+  expect(ascSummaryActive).toBeGreaterThan(0);
+
+  // Switching back to the blank New Tab still shows only the empty URL prompt.
+  const blankTab = screen.getByRole("tab", { name: "New tab" });
+  fireEvent.click(blankTab);
+  expect(
+    await screen.findByText("Search or enter a URL to open a page.")
+  ).toBeVisible();
+
+  // Switch back to ASC overview, then uninstall the plugin -> disabled state & zero ascStatus/ascSummary subscriptions.
+  fireEvent.click(screen.getByRole("tab", { name: "App Store Connect" }));
+  expect(await screen.findByRole("region", { name: "Launch readiness" })).toBeVisible();
+  act(() =>
+    core.emit("plugins", {
+      ...pluginsInstalled,
+      installed: [],
+      plugins: [{ ...ascPluginRow, installed: false }],
+    } satisfies PluginsValue)
+  );
+  expect(await screen.findByText("App Store Connect is off")).toBeVisible();
+  await advance(1);
+  expect(ascStatusActive).toBe(0);
+  expect(ascSummaryActive).toBe(0);
+
+  // Re-install and open an ASC subview (ASO), then uninstall -> subview also shows disabled state and unsubscribes immediately.
+  act(() => core.emit("plugins", pluginsInstalled));
+  act(() => sidebar.openAscPage(workspaceHost, { workspaceId: ws, view: "aso" }));
+  expect(await screen.findByRole("tabpanel", { name: "ASO" })).toBeVisible();
+  expect(ascStatusActive).toBeGreaterThan(0);
+  expect(ascViewActive).toBeGreaterThan(0);
+  act(() =>
+    core.emit("plugins", {
+      ...pluginsInstalled,
+      installed: [],
+      plugins: [{ ...ascPluginRow, installed: false }],
+    } satisfies PluginsValue)
+  );
+  expect(await screen.findByText("App Store Connect is off")).toBeVisible();
+  await advance(1);
+  expect(ascStatusActive).toBe(0);
+  expect(ascViewActive).toBe(0);
+
+  // Returning to the disabled ASO tab from New tab never re-subscribes or calls asc.refresh.
+  const statusSubsBeforeReturn = ascStatusSubscribedTotal;
+  const viewSubsBeforeReturn = ascViewSubscribedTotal;
+  const refreshCallsBeforeReturn = ascRefreshCalls;
+  fireEvent.click(screen.getByRole("tab", { name: "New tab" }));
+  expect(
+    await screen.findByText("Search or enter a URL to open a page.")
+  ).toBeVisible();
+  fireEvent.click(screen.getByRole("tab", { name: "ASO" }));
+  expect(await screen.findByText("App Store Connect is off")).toBeVisible();
+  expect(ascStatusSubscribedTotal).toBe(statusSubsBeforeReturn);
+  expect(ascViewSubscribedTotal).toBe(viewSubsBeforeReturn);
+  expect(ascRefreshCalls).toBe(refreshCallsBeforeReturn);
+
+  // While the plugins catalog cache has expired (>30s -> initial value undefined), returning to ASO waits before subscribing;
+  // once the catalog snapshot arrives uninstalled, disabled state renders with 0 ASC subscriptions.
+  const uninstalledCatalog = {
+    ...pluginsInstalled,
+    installed: [],
+    plugins: [{ ...ascPluginRow, installed: false }],
+  } satisfies PluginsValue;
+  initialPluginsValue = undefined;
+  fireEvent.click(screen.getByRole("tab", { name: "New tab" }));
+  await advance(30_001);
+  fireEvent.click(screen.getByRole("tab", { name: "ASO" }));
+  await advance(1);
+  expect(ascStatusSubscribedTotal).toBe(statusSubsBeforeReturn);
+  expect(ascViewSubscribedTotal).toBe(viewSubsBeforeReturn);
+  expect(ascStatusActive).toBe(0);
+  expect(ascViewActive).toBe(0);
+  act(() => core.emit("plugins", uninstalledCatalog));
+  expect(await screen.findByText("App Store Connect is off")).toBeVisible();
+  expect(ascStatusSubscribedTotal).toBe(statusSubsBeforeReturn);
+  expect(ascViewSubscribedTotal).toBe(viewSubsBeforeReturn);
+  expect(ascStatusActive).toBe(0);
+  expect(ascViewActive).toBe(0);
+});
+
+it("isolates pluginsSidebarHost per workspace and allows handoff only for the same workspace", async () => {
+  resetBrowserSidebarMocks();
+  prefillDraft.mockClear();
+  const ascConnected = {
+    status: "ready",
+    data: {
+      plugin_enabled: true,
+      connected: true,
+      needs_reauthorization: false,
+      has_vendor_number: true,
+      default_app_id: "app-b",
+      default_app_name: "Orchard B",
+      default_bundle_id: "org.example.orchardb",
+      apps: [{ id: "app-b", name: "Orchard B", bundle_id: "org.example.orchardb" }],
+    },
+  };
+  const ascSummary = {
+    status: "ready",
+    reading: false,
+    data: {
+      app_id: "app-b",
+      cached: false,
+      items: [{ view: "aso", text: "Review needs reply", tone: "attention" }],
+    },
+  };
+  const core = createScriptedCore({
+    values: (topic) => {
+      if (topic.topic === "plugins") {
+        return {
+          status: "ready",
+          workspace: String(topic.workspace ?? ""),
+          installed: ["app-store-connect"],
+          plugins: [],
+          categories: [],
+        } satisfies PluginsValue;
+      }
+      if (topic.topic === "ascStatus") return ascConnected;
+      if (topic.topic === "ascSummary") return ascSummary;
+      return undefined;
+    },
+  });
+  let sidebar!: ReturnType<typeof useChatSidebar>;
+  let setActiveHost!: (nextHost: ChatSidebarHost) => void;
+  function PluginsSwitchHost() {
+    sidebar = useChatSidebar();
+    const [host, setHost] = useState<ChatSidebarHost>(() => pluginsSidebarHost("ws-a"));
+    setActiveHost = setHost;
+    useRegisterChatSidebarHost(host);
+    return <ChatSidebar />;
+  }
+  const router = createRouter({
+    history: createMemoryHistory({ initialEntries: ["/"] }),
+    routeTree: createRootRoute({ component: PluginsSwitchHost }),
+  });
+  render(
+    core.wrap(
+      <CommaWebClientSettingsProvider>
+        <CommaAppShortcutsProvider>
+          <ChatSidebarProvider>
+            <DraftSelectionsProvider>
+              <RouterProvider router={router} />
+            </DraftSelectionsProvider>
+          </ChatSidebarProvider>
+        </CommaAppShortcutsProvider>
+      </CommaWebClientSettingsProvider>
+    )
+  );
+  await waitFor(() => expect(sidebar).toBeDefined());
+
+  // Workspace A opens a sign-in Task on its own pluginsSidebarHost("ws-a").
+  act(() =>
+    sidebar.openChat(pluginsSidebarHost("ws-a"), {
+      conversationId: "conv-signin-a",
+      groupId: "group-a",
+      kind: "agent_task",
+      title: "Sign in A",
+      workspaceId: "ws-a",
+    })
+  );
+  // Switch to Workspace B's pluginsSidebarHost("ws-b") and open connected ASC overview for ws-b.
+  act(() => setActiveHost(pluginsSidebarHost("ws-b")));
+  act(() => sidebar.openAscPage(pluginsSidebarHost("ws-b"), { workspaceId: "ws-b" }));
+  expect(await screen.findByRole("region", { name: "Launch readiness" })).toBeVisible();
+  expect(screen.queryByRole("button", { name: /Comma$/ })).toBeNull();
+  expect(prefillDraft).not.toHaveBeenCalled();
+
+  // Switch activeHost to conversation host in ws-a and open ASC overview for ws-b (cross-workspace negative case).
+  const convHostA: ChatSidebarHost = {
+    conversationId: "conv-a",
+    groupId: "group-a",
+    workspaceId: "ws-a",
+  };
+  act(() => setActiveHost(convHostA));
+  act(() => sidebar.openAscPage(convHostA, { workspaceId: "ws-b" }));
+  expect(await screen.findByRole("region", { name: "Launch readiness" })).toBeVisible();
+  expect(screen.queryByRole("button", { name: /Comma$/ })).toBeNull();
+  expect(prefillDraft).not.toHaveBeenCalled();
+
+  // On the same convHostA, open ASC overview for ws-a (same-workspace positive case) -> handoff appears & prefills convHostA.
+  act(() => sidebar.openAscPage(convHostA, { workspaceId: "ws-a" }));
+  const handOffButton = await screen.findByRole("button", { name: /Comma$/ });
+  expect(handOffButton).toBeVisible();
+  fireEvent.click(handOffButton);
+  await flush();
+  expect(prefillDraft).toHaveBeenCalledOnce();
+  expect(prefillDraft).toHaveBeenCalledWith(
+    expect.objectContaining({
+      workspaceId: "ws-a",
+      groupId: "group-a",
+      conversationId: "conv-a",
+    })
+  );
+});
+
+it("opens App Store Connect beside Home from the command palette and merges handoff into existing draft without sending", async () => {
+  resetBrowserSidebarMocks();
+  prefillDraft.mockClear();
+  sendMessage.mockClear();
+  const ws = "ws-home-palette";
+  const homeHost: ChatSidebarHost = {
+    conversationId: "conv-home",
+    groupId: "group-home",
+    workspaceId: ws,
+  };
+  let draft = "before";
+  prefillDraft.mockImplementation(({ text }: { text: string }) => {
+    draft = draft ? `${draft}\n\n${text}` : text;
+  });
+  const core = createScriptedCore({
+    values: (topic) => {
+      if (topic.topic === "plugins") {
+        return {
+          status: "ready",
+          workspace: ws,
+          installed: ["app-store-connect"],
+          plugins: [],
+          categories: [],
+        } satisfies PluginsValue;
+      }
+      if (topic.topic === "ascStatus") {
+        return {
+          status: "ready",
+          data: {
+            plugin_enabled: true,
+            connected: true,
+            needs_reauthorization: false,
+            has_vendor_number: true,
+            default_app_id: "app-1",
+            default_app_name: "Orchard",
+            default_bundle_id: "org.example.orchard",
+            apps: [{ id: "app-1", name: "Orchard", bundle_id: "org.example.orchard" }],
+          },
+        };
+      }
+      if (topic.topic === "ascSummary") {
+        return {
+          status: "ready",
+          reading: false,
+          data: {
+            app_id: "app-1",
+            cached: false,
+            items: [
+              { view: "xcode-cloud", text: "Latest build failed", tone: "attention" },
+            ],
+          },
+        };
+      }
+      return undefined;
+    },
+  });
+  let sidebar!: ReturnType<typeof useChatSidebar>;
+  function HomeWithPalette() {
+    sidebar = useChatSidebar();
+    const [paletteOpen, setPaletteOpen] = useState(true);
+    useRegisterChatSidebarHost(homeHost);
+    return (
+      <>
+        <ChatSidebar />
+        <AppCommandPalette
+          onActionClose={() => setPaletteOpen(false)}
+          onOpenChange={setPaletteOpen}
+          open={paletteOpen}
+          openAsc={(workspaceId) => sidebar.openAscInActiveHost({ workspaceId })}
+        />
+      </>
+    );
+  }
+  const router = createRouter({
+    history: createMemoryHistory({ initialEntries: ["/"] }),
+    routeTree: createRootRoute({ component: HomeWithPalette }),
+  });
+  render(
+    core.wrap(
+      <CommaWebClientSettingsProvider>
+        <CommaAppShortcutsProvider>
+          <ChatSidebarProvider>
+            <DraftSelectionsProvider>
+              <RouterProvider router={router} />
+            </DraftSelectionsProvider>
+          </ChatSidebarProvider>
+        </CommaAppShortcutsProvider>
+      </CommaWebClientSettingsProvider>
+    )
+  );
+  const ascOption = await screen.findByRole("option", { name: "App Store Connect" });
+  fireEvent.click(ascOption);
+  expect(await screen.findByRole("region", { name: "Launch readiness" })).toBeVisible();
+  const handOffButton = screen.getByRole("button", { name: /Comma$/ });
+  fireEvent.click(handOffButton);
+  await flush();
+  expect(prefillDraft).toHaveBeenCalledOnce();
+  expect(prefillDraft).toHaveBeenCalledWith(
+    expect.objectContaining({
+      workspaceId: ws,
+      groupId: "group-home",
+      conversationId: "conv-home",
+    })
+  );
+  expect(draft).toContain("before");
+  expect(draft).toContain("Orchard");
+  expect(draft).toContain("Latest build failed");
+  expect(sendMessage).not.toHaveBeenCalled();
+});

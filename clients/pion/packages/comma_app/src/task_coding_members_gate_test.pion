@@ -123,7 +123,7 @@ test "Task together P1-171: its people as faces and a count; the host removes on
   j.run_for(400.0)
   j.click(view::Role::Button, label=msg("people_member_leave"))
   j.run_for(400.0)
-  debug_assert(shows(j, msg("people_member_leave_title")) && !fx2.contains(comma_app_state::Effect::More(comma_app_state::MoreCmd::Work(comma_app_state::WorkCmd::LeaveTask("t-q4", "mem-1")))), "asked first")
+  debug_assert(shows(j, msg("people_member_leave_title_named", args=[("title", "整理 Q4 季度报告")])) && !fx2.contains(comma_app_state::Effect::More(comma_app_state::MoreCmd::Work(comma_app_state::WorkCmd::LeaveTask("t-q4", "mem-1")))), "asked first")
   j.click(view::Role::Button, label=msg("people_member_leave_confirm"))
   j.run_for(400.0)
   debug_assert(tcm_asked(fx2, comma_app_state::WorkCmd::LeaveTask("t-q4", "mem-1")), "left")

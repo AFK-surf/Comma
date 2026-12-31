@@ -63,8 +63,8 @@ pub struct SandboxRunsView {
 ///|
 /// The version of what the New task window reads: it moves with each answer.
 pub fn Core::version_new_task_reads(self : Core) -> Int {
-  // (the window's enrolled stations are the held list: it moves with them)
-  self.devices.ver + self.stations.ver
+  // (the window's enrolled stations are the held list: it moves with them, and with `sdev.local`)
+  self.devices.ver + self.stations.ver + self.sdev.ver
 }
 
 ///|
@@ -88,6 +88,12 @@ pub fn Core::coding_branches(self : Core, owner : String, name : String) -> Opti
 }
 
 ///|
+/// This computer's Connector device id in the current workspace ("" when none).
+pub fn Core::local_device_id(self : Core) -> String {
+  self.sdev.local
+}
+
+///|
 /// The account's machines in the current workspace.
 pub fn Core::task_machines(self : Core) -> TaskMachinesView {
   let d = self.devices
@@ -99,7 +105,7 @@ pub fn Core::task_machines(self : Core) -> TaskMachinesView {
     Some(v) => v.stations
     None => []
   }
-  let (stations, installs) = comma_protocol::task_machines(enrolled, d.computers.unwrap_or([]))
+  let (stations, installs) = comma_protocol::task_machines(enrolled, d.computers.unwrap_or([]), local_device_id=self.sdev.local)
   let known = (match listed { Some(v) => !v.loading; None => false }) && d.computers is Some(_)
   // (a list held now that its server answered, followed or refused, counts as read)
   let (read, following, refused) = match self.stations.lists.get(d.machines_ws) {

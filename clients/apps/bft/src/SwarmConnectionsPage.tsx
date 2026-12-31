@@ -473,9 +473,10 @@ function ConnectMenu({
           destructive: true,
           onAction: () =>
             onAsk({
-              title: t.deleteTitle,
+              title: t.deleteTitle(name ?? id),
               description: t.deleteBody(name ?? id),
-              confirmLabel: t.delete,
+              cancelLabel: t.keepConnection,
+              confirmLabel: t.deleteConfirm,
               action: () =>
                 api
                   .deleteImConnect(org, project, id)
@@ -2916,9 +2917,10 @@ function SignalSection({ signal, writes }: { signal: Data["signal"]; writes: Wri
                         hierarchy="tertiary-gray"
                         onPress={() =>
                           confirm.ask({
-                            title: t.disconnectChatTitle,
+                            title: t.disconnectChatTitle(name),
                             description: t.disconnectChatBody(name),
-                            confirmLabel: t.disconnect,
+                            cancelLabel: t.keepConnected,
+                            confirmLabel: t.disconnectChatConfirm,
                             action: () =>
                               api
                                 .removeSignalBinding(org, project, binding.binding_id)
@@ -3011,7 +3013,8 @@ function TailnetSection({
                   confirm.ask({
                     title: t.tailnetDisconnectTitle,
                     description: t.tailnetDisconnectBody,
-                    confirmLabel: t.disconnect,
+                    cancelLabel: t.keepConnected,
+                    confirmLabel: t.tailnetDisconnectConfirm,
                     action: () =>
                       api
                         .disconnectTailnet(org, project)
@@ -3265,9 +3268,10 @@ function AccountsSection({
                           destructive: true,
                           onAction: () =>
                             confirm.ask({
-                              title: t.disconnectAccountTitle,
+                              title: t.disconnectAccountTitle(name),
                               description: t.disconnectAccountBody(name),
-                              confirmLabel: t.disconnect,
+                              cancelLabel: t.keepConnected,
+                              confirmLabel: t.disconnectAccountConfirm,
                               action: () =>
                                 api
                                   .disconnectAccount(org, project, account.binding_id)
@@ -3446,9 +3450,10 @@ function ComposioSection({
                   hierarchy="tertiary-gray"
                   onPress={() =>
                     confirm.ask({
-                      title: t.disconnectAccountTitle,
+                      title: t.disconnectAccountTitle(label),
                       description: t.disconnectAccountBody(label),
-                      confirmLabel: t.disconnect,
+                      cancelLabel: t.keepConnected,
+                      confirmLabel: t.disconnectAccountConfirm,
                       action: () =>
                         api
                           .disconnectComposio(org, project, accountId)

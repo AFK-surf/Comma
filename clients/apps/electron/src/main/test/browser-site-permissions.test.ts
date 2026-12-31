@@ -1,5 +1,5 @@
 import { EventEmitter } from "node:events";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { Session, WebContents } from "electron";
@@ -91,6 +91,63 @@ function harness(filePath?: string) {
 }
 
 describe("website microphone and camera permissions", () => {
+  it("distinguishes closed tabs from failed menu opens and allows retry", async () => {
+    const h = harness();
+    const { contents } = h.tab();
+    vi.mocked(h.platform.settings).mockRejectedValueOnce(new Error("Menu failed"));
+    await expect(h.service.showSettings(contents)).resolves.toMatchObject({
+      status: "unavailable",
+      code: "menu_unavailable",
+    });
+    await expect(h.service.showSettings(contents)).resolves.toEqual({
+      status: "opened",
+    });
+    contents.destroy();
+    await expect(h.service.showSettings(contents)).resolves.toMatchObject({
+      status: "unavailable",
+      code: "tab_unavailable",
+    });
+  });
+
+  it("denies requests and reports unreadable permissions without opening the menu", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "comma-site-permissions-"));
+    roots.push(dir);
+    const path = join(dir, "permissions.json");
+    writeFileSync(path, "{");
+    const h = harness(path);
+    const tab = h.tab();
+    await expect(h.service.showSettings(tab.contents)).resolves.toMatchObject({
+      status: "unavailable",
+      code: "permissions_unreadable",
+    });
+    expect(h.platform.settings).not.toHaveBeenCalled();
+    expect(await tab.ask()).toBe(false);
+    expect(h.platform.reportError).toHaveBeenCalledWith({}, "permissions_unreadable");
+  });
+
+  it("reports full storage separately from unexpected permission failures", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "comma-site-permissions-"));
+    roots.push(dir);
+    const path = join(dir, "permissions.json");
+    writeFileSync(
+      path,
+      JSON.stringify(
+        Array.from({ length: 256 }, (_, i) => ({
+          origin: `https://site${i}.example.com`,
+          microphone: "allow",
+          camera: "ask",
+        }))
+      )
+    );
+    const h = harness(path);
+    const tab = h.tab();
+    expect(await tab.ask()).toBe(false);
+    expect(h.platform.reportError).toHaveBeenLastCalledWith({}, "storage_full");
+    vi.mocked(h.platform.prompt).mockRejectedValueOnce(new Error("Native error"));
+    expect(await tab.ask()).toBe(false);
+    expect(h.platform.reportError).toHaveBeenLastCalledWith({}, "request_failed");
+  });
+
   it("asks before allowing and persists independent choices for the exact origin", async () => {
     const dir = mkdtempSync(join(tmpdir(), "comma-site-permissions-"));
     roots.push(dir);

@@ -17,4 +17,34 @@ defmodule SalixIM.Provider.Slack.SearchQueryTest do
     assert parsed.clauses == [["api gateway", "deploy"]]
     assert parsed.exclude_terms == []
   end
+
+  test "rejects unquoted colon tokens with actionable quote guidance and accepts quoted literals" do
+    assert {:error, err} = SearchQuery.parse("backlog: 32")
+    assert err =~ ~s(unsupported modifier "backlog:")
+    assert err =~ "double quotes"
+
+    assert {:error, url_err} = SearchQuery.parse("https://example.com")
+    assert url_err =~ ~s(unsupported modifier "https://example.com")
+    assert url_err =~ "double quotes"
+
+    assert {:error, on_err} = SearchQuery.parse("on:2026-01-01 deploy")
+    assert on_err =~ ~s(unsupported modifier "on:2026-01-01")
+    assert on_err =~ "after:YYYY-MM-DD"
+
+    assert {:error, has_err} = SearchQuery.parse("has:link deploy")
+    assert has_err =~ ~s(unsupported modifier "has:link")
+    assert has_err =~ "has:file"
+
+    assert {:error, neg_err} = SearchQuery.parse("-from:U12345678 deploy")
+    assert neg_err =~ ~s(unsupported modifier "-from:U12345678")
+    assert neg_err =~ "double quotes"
+
+    assert {:ok, quoted} = SearchQuery.parse(~s("backlog: 32" "https://example.com"))
+    assert quoted.clauses == [["backlog: 32", "https://example.com"]]
+  end
+
+  test "rejects more than 8 search terms with an explicit error" do
+    assert {:error, "too many search terms (max 8)"} =
+             SearchQuery.parse("t1 t2 t3 t4 t5 t6 t7 t8 t9")
+  end
 end

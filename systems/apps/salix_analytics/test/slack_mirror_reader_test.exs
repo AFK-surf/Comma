@@ -596,7 +596,7 @@ defmodule SalixAnalytics.SlackMirror.ReaderTest do
   end
 
   test "history returns channel-visible Slack objects newest first" do
-    root = thread_row()
+    root = serve_row()
 
     payload =
       Jason.encode!(%{
@@ -626,7 +626,7 @@ defmodule SalixAnalytics.SlackMirror.ReaderTest do
   end
 
   test "history accepts whole-second time bounds for neighboring messages" do
-    row = thread_row()
+    row = serve_row()
     Mock.respond_with_many([Jason.encode!(row), "", "", "", ""])
 
     assert {:ok, %{messages: [_]}} =
@@ -638,7 +638,7 @@ defmodule SalixAnalytics.SlackMirror.ReaderTest do
   end
 
   test "replies returns one thread oldest first and overlays reactions" do
-    root = thread_row()
+    root = serve_row()
 
     payload =
       Jason.encode!(%{
@@ -673,7 +673,7 @@ defmodule SalixAnalytics.SlackMirror.ReaderTest do
   end
 
   test "history prefers the payload side table over an empty message row" do
-    root = thread_row()
+    root = serve_row()
 
     stored =
       Jason.encode!(%{
@@ -699,7 +699,7 @@ defmodule SalixAnalytics.SlackMirror.ReaderTest do
   end
 
   test "a reaction tombstone clears reactions still sitting on the payload" do
-    root = thread_row()
+    root = serve_row()
 
     payload =
       Jason.encode!(%{
@@ -730,7 +730,7 @@ defmodule SalixAnalytics.SlackMirror.ReaderTest do
   end
 
   test "a history reaction snapshot plus one live add keeps the snapshot count" do
-    root = thread_row()
+    root = serve_row()
 
     payload =
       Jason.encode!(%{
@@ -766,7 +766,7 @@ defmodule SalixAnalytics.SlackMirror.ReaderTest do
   end
 
   test "a reaction tombstone does not drop other snapshot reactors" do
-    root = thread_row()
+    root = serve_row()
 
     payload =
       Jason.encode!(%{
@@ -802,7 +802,7 @@ defmodule SalixAnalytics.SlackMirror.ReaderTest do
   end
 
   test "a reaction logged after the history request starts is applied" do
-    root = thread_row()
+    root = serve_row()
 
     payload =
       Jason.encode!(%{
@@ -840,7 +840,7 @@ defmodule SalixAnalytics.SlackMirror.ReaderTest do
   end
 
   test "a live reaction before the snapshot cut is not applied twice" do
-    root = thread_row()
+    root = serve_row()
 
     payload =
       Jason.encode!(%{
@@ -878,7 +878,7 @@ defmodule SalixAnalytics.SlackMirror.ReaderTest do
   end
 
   test "a hidden snapshot reactor is removed by a post-cut tombstone" do
-    root = thread_row()
+    root = serve_row()
 
     payload =
       Jason.encode!(%{
@@ -916,7 +916,7 @@ defmodule SalixAnalytics.SlackMirror.ReaderTest do
   end
 
   test "a hidden tombstone does not drop listed snapshot reactors" do
-    root = thread_row()
+    root = serve_row()
 
     payload =
       Jason.encode!(%{
@@ -954,7 +954,7 @@ defmodule SalixAnalytics.SlackMirror.ReaderTest do
   end
 
   test "add then remove after the snapshot cut nets zero" do
-    root = thread_row()
+    root = serve_row()
 
     payload =
       Jason.encode!(%{
@@ -1000,7 +1000,7 @@ defmodule SalixAnalytics.SlackMirror.ReaderTest do
   end
 
   test "replies overlay a live pin onto the Slack object" do
-    root = thread_row()
+    root = serve_row()
     payload = Jason.encode!(%{"type" => "message", "ts" => root["message_ts"], "text" => "root"})
     root = Map.put(root, "payload", payload)
 
@@ -1027,7 +1027,7 @@ defmodule SalixAnalytics.SlackMirror.ReaderTest do
   end
 
   test "a pin overlay falls back to the event version when pinned_ts is empty" do
-    root = thread_row()
+    root = serve_row()
     payload = Jason.encode!(%{"type" => "message", "ts" => root["message_ts"], "text" => "root"})
     root = Map.put(root, "payload", payload)
 
@@ -1071,7 +1071,7 @@ defmodule SalixAnalytics.SlackMirror.ReaderTest do
 
   test "search uses ILIKE binds, includes thread replies, and paginates by ts+channel" do
     root =
-      Map.put(thread_row(), "payload", Jason.encode!(%{"type" => "message", "text" => "deploy"}))
+      Map.put(serve_row(), "payload", Jason.encode!(%{"type" => "message", "text" => "deploy"}))
 
     Mock.respond_with_many([
       Jason.encode!(root),
@@ -1088,12 +1088,19 @@ defmodule SalixAnalytics.SlackMirror.ReaderTest do
              )
 
     assert message["text"] == "deploy"
-    sql = Mock.requests() |> hd() |> Map.get("__body")
-    assert sql =~ "m.text ILIKE {term_0:String} OR m.body_text ILIKE {term_0:String}"
-    assert sql =~ "p.text ILIKE {term_0:String} OR p.body_text ILIKE {term_0:String}"
-    assert sql =~ "JSONExtractString(p.payload, 'text') ILIKE {term_0:String}"
-    assert sql =~ "JSONExtractRaw(p.payload, 'blocks') ILIKE {term_0:String}"
-    assert sql =~ "slack_message_payloads AS p FINAL"
+    first_request = Mock.requests() |> hd()
+    sql = Map.get(first_request, "__body")
+    assert first_request["do_not_merge_across_partitions_select_final"] == "1"
+    assert sql =~ "FROM test.slack_messages AS m FINAL"
+    assert sql =~ "PREWHERE m.tenant_id = {tenant_id:String}"
+    assert sql =~ "concat(lowerUTF8(m.text), lowerUTF8(m.body_text)) LIKE {term_0:String}"
+
+    assert sql =~
+             "lowerUTF8(m.text) LIKE {term_0:String} OR lowerUTF8(m.body_text) LIKE {term_0:String}"
+
+    refute sql =~ "slack_message_payloads"
+    refute sql =~ "JSONExtractRaw"
+    refute sql =~ "JSONExtractString"
     refute sql =~ "thread_ts = ''"
     refute sql =~ "deploy"
     assert sql =~ "ORDER BY m.message_ts_us DESC, m.channel_id DESC"
@@ -1130,17 +1137,46 @@ defmodule SalixAnalytics.SlackMirror.ReaderTest do
              )
 
     sql = Mock.last_request()["__body"]
-    assert sql =~ "ILIKE {term_0:String}"
+    assert sql =~ "concat(lowerUTF8(m.text), lowerUTF8(m.body_text)) LIKE {term_0:String}"
     assert sql =~ ") OR ("
-    assert sql =~ "ILIKE {term_1:String}"
-    assert sql =~ "JSONExtractRaw(p.payload, 'blocks') ILIKE {term_0:String}"
-    assert sql =~ "JSONExtractRaw(p.payload, 'blocks') ILIKE {term_1:String}"
-    refute sql =~ "JSONExtractRaw(p.payload, 'blocks') ILIKE {term_2:String}"
-    assert sql =~ "NOT (m.text ILIKE {term_2:String}"
-    assert sql =~ "extractAll("
-    assert sql =~ "JSONExtractString(concat('{\"v\":\"', x, '\"}'), 'v')"
-    refute sql =~ ~S{":"([^"]*)"}
-    assert sql =~ "ILIKE {term_2:String}"
+    assert sql =~ "concat(lowerUTF8(m.text), lowerUTF8(m.body_text)) LIKE {term_1:String}"
+
+    assert sql =~
+             "NOT (lowerUTF8(m.text) LIKE {term_2:String} OR lowerUTF8(m.body_text) LIKE {term_2:String})"
+
+    refute sql =~ "slack_message_payloads"
+    refute sql =~ "JSONExtractRaw"
+    refute sql =~ "extractAll("
+  end
+
+  test "search falls back to single-column OR for anchored or escaped-trailing patterns" do
+    Mock.respond_with("")
+
+    assert {:ok, %{messages: []}} =
+             Reader.search(workspace_scope(),
+               patterns: ["deploy%"],
+               limit: 20
+             )
+
+    sql = Mock.last_request()["__body"]
+    refute sql =~ "concat(lowerUTF8(m.text), lowerUTF8(m.body_text))"
+
+    assert sql =~
+             "(lowerUTF8(m.text) LIKE {term_0:String} OR lowerUTF8(m.body_text) LIKE {term_0:String})"
+
+    Mock.respond_with("")
+
+    assert {:ok, %{messages: []}} =
+             Reader.search(workspace_scope(),
+               patterns: ["%foo\\%"],
+               limit: 20
+             )
+
+    escaped_sql = Mock.last_request()["__body"]
+    refute escaped_sql =~ "concat(lowerUTF8(m.text), lowerUTF8(m.body_text))"
+
+    assert escaped_sql =~
+             "(lowerUTF8(m.text) LIKE {term_0:String} OR lowerUTF8(m.body_text) LIKE {term_0:String})"
   end
 
   test "search rejects a workspace-wide scan with no selective predicate" do
@@ -1148,11 +1184,160 @@ defmodule SalixAnalytics.SlackMirror.ReaderTest do
   end
 
   test "search isolates tenants" do
-    foreign = thread_row() |> Map.put("tenant_id", "other") |> Map.put("payload", "")
+    foreign = serve_row() |> Map.put("tenant_id", "other") |> Map.put("payload", "")
     Mock.respond_with(Jason.encode!(foreign))
 
     assert {:error, :invalid_slack_mirror_row} =
              Reader.search(workspace_scope(), patterns: ["%review%"])
+  end
+
+  test "history and search reject rows with invalid observed_ts_us" do
+    for bad <- [-1, "bad"] do
+      Mock.respond_with(Jason.encode!(Map.put(serve_row(), "observed_ts_us", bad)))
+      assert {:error, :invalid_slack_mirror_row} = Reader.history(scope(), limit: 20)
+
+      Mock.respond_with(Jason.encode!(Map.put(serve_row(), "observed_ts_us", bad)))
+
+      assert {:error, :invalid_slack_mirror_row} =
+               Reader.search(workspace_scope(), patterns: ["%review%"])
+    end
+  end
+
+  test "history, replies, and search accept legacy 15-key rows without observed_ts_us while rejecting invalid present values" do
+    legacy_row = Map.delete(serve_row(), "observed_ts_us")
+
+    reaction_row =
+      Jason.encode!(%{
+        "message_ts_us" => legacy_row["message_ts_us"],
+        "user_id" => "U_REACTOR",
+        "reaction" => "rocket",
+        "version" => 2,
+        "deleted" => false
+      })
+
+    pair_reaction_row =
+      Jason.encode!(%{
+        "channel_id" => legacy_row["channel_id"],
+        "message_ts_us" => legacy_row["message_ts_us"],
+        "user_id" => "U_REACTOR",
+        "reaction" => "rocket",
+        "version" => 2,
+        "deleted" => false
+      })
+
+    Mock.respond_with_many([Jason.encode!(legacy_row), "", reaction_row, "", ""])
+    assert {:ok, %{messages: [history_msg]}} = Reader.history(scope(), limit: 20)
+    assert history_msg["ts"] == legacy_row["message_ts"]
+
+    assert history_msg["reactions"] == [
+             %{"name" => "rocket", "count" => 1, "users" => ["U_REACTOR"]}
+           ]
+
+    Mock.respond_with_many([Jason.encode!(legacy_row), "", reaction_row, "", ""])
+
+    assert {:ok, %{messages: [reply_msg]}} =
+             Reader.replies(scope(), legacy_row["message_ts"], limit: 20)
+
+    assert reply_msg["ts"] == legacy_row["message_ts"]
+
+    assert reply_msg["reactions"] == [
+             %{"name" => "rocket", "count" => 1, "users" => ["U_REACTOR"]}
+           ]
+
+    Mock.respond_with_many([Jason.encode!(legacy_row), "", pair_reaction_row, "", ""])
+
+    assert {:ok, %{messages: [search_msg]}} =
+             Reader.search(workspace_scope(), patterns: ["%review%"], limit: 20)
+
+    assert search_msg["ts"] == legacy_row["message_ts"]
+
+    assert search_msg["reactions"] == [
+             %{"name" => "rocket", "count" => 1, "users" => ["U_REACTOR"]}
+           ]
+
+    for bad <- [nil, -1, "bad"] do
+      bad_row = Jason.encode!(Map.put(serve_row(), "observed_ts_us", bad))
+
+      Mock.respond_with(bad_row)
+      assert {:error, :invalid_slack_mirror_row} = Reader.history(scope(), limit: 20)
+
+      Mock.respond_with(bad_row)
+
+      assert {:error, :invalid_slack_mirror_row} =
+               Reader.replies(scope(), legacy_row["message_ts"], limit: 20)
+
+      Mock.respond_with(bad_row)
+
+      assert {:error, :invalid_slack_mirror_row} =
+               Reader.search(workspace_scope(), patterns: ["%review%"], limit: 20)
+    end
+  end
+
+  test "history and search use main row observed_ts_us when falling back from stale lower-version side-table payload" do
+    main_row =
+      serve_row()
+      |> Map.put("version", 4)
+      |> Map.put("observed_ts_us", 100)
+      |> Map.put(
+        "payload",
+        Jason.encode!(%{
+          "type" => "message",
+          "text" => "please review this update",
+          "reactions" => [%{"name" => "eyes", "count" => 2, "users" => ["U1"]}]
+        })
+      )
+
+    stale_side = %{
+      "message_ts_us" => main_row["message_ts_us"],
+      "version" => 2,
+      "payload" => Jason.encode!(%{"type" => "message", "text" => "stale v2"}),
+      "observed_ts_us" => 50
+    }
+
+    stale_pair_side = Map.put(stale_side, "channel_id", main_row["channel_id"])
+
+    old_delta = %{
+      "message_ts_us" => main_row["message_ts_us"],
+      "user_id" => "U2",
+      "reaction" => "eyes",
+      "version" => 160,
+      "deleted" => false
+    }
+
+    new_delta = %{
+      "message_ts_us" => main_row["message_ts_us"],
+      "user_id" => "U3",
+      "reaction" => "eyes",
+      "version" => 240,
+      "deleted" => false
+    }
+
+    Mock.respond_with_many([
+      Jason.encode!(main_row),
+      Jason.encode!(stale_side),
+      Enum.map_join([old_delta, new_delta], "\n", &Jason.encode!/1),
+      "",
+      ""
+    ])
+
+    assert {:ok, %{messages: [hist_msg]}} = Reader.history(scope(), limit: 20)
+    assert [%{"name" => "eyes", "count" => 3, "users" => ["U1", "U3"]}] = hist_msg["reactions"]
+
+    old_pair_delta = Map.put(old_delta, "channel_id", main_row["channel_id"])
+    new_pair_delta = Map.put(new_delta, "channel_id", main_row["channel_id"])
+
+    Mock.respond_with_many([
+      Jason.encode!(main_row),
+      Jason.encode!(stale_pair_side),
+      Enum.map_join([old_pair_delta, new_pair_delta], "\n", &Jason.encode!/1),
+      "",
+      ""
+    ])
+
+    assert {:ok, %{messages: [search_msg]}} =
+             Reader.search(workspace_scope(), patterns: ["%review%"])
+
+    assert [%{"name" => "eyes", "count" => 3, "users" => ["U1", "U3"]}] = search_msg["reactions"]
   end
 
   defp workspace_scope do
@@ -1187,6 +1372,8 @@ defmodule SalixAnalytics.SlackMirror.ReaderTest do
   end
 
   defp thread_row, do: Map.put(row(), "payload", "")
+
+  defp serve_row, do: Map.put(thread_row(), "observed_ts_us", 0)
 
   defp index_row(row) do
     %{

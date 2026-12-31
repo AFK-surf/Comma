@@ -215,12 +215,19 @@ describe("MembersPage team workspace contract A", () => {
     expect(screen.getAllByRole("button", { name: "Rebind" })).toHaveLength(1);
 
     await user.click(screen.getByRole("button", { name: "Resend" }));
-    const resend = screen.getByRole("dialog", { name: "Resend invitation" });
+    const resend = screen.getByRole("dialog", {
+      name: "Resend invitation to Priya Raman?",
+    });
     await user.click(within(resend).getByRole("button", { name: "Resend invitation" }));
     expect(resendCommaInvite).toHaveBeenCalledWith("usr_pending");
 
     await user.click(screen.getByRole("button", { name: "Withdraw" }));
-    const revoke = screen.getByRole("dialog", { name: "Withdraw invitation" });
+    const revoke = screen.getByRole("dialog", {
+      name: "Withdraw invitation for Priya Raman?",
+    });
+    expect(
+      within(revoke).getByRole("button", { name: "Keep invitation" })
+    ).toBeInTheDocument();
     await user.click(
       within(revoke).getByRole("button", { name: "Withdraw invitation" })
     );

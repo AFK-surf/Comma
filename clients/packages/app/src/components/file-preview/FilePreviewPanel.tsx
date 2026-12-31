@@ -34,6 +34,7 @@ import { Tooltip } from "@comma/ui/components/tooltip";
 import { cx } from "@comma/ui/components/utils";
 import { uiClock } from "@comma/ui/clock";
 import { getNativeBridge } from "@comma/native-bridge";
+import { messages as liveMessages } from "@comma/i18n";
 import { useCommaMessages } from "@comma/i18n/react";
 import {
   useContext,
@@ -647,6 +648,12 @@ function FilePreviewToolbar({
   );
 }
 
+function useFileOpenFailure(failed: boolean) {
+  useEffect(() => {
+    if (failed) toast.error(liveMessages.ui_file_open_failed());
+  }, [failed]);
+}
+
 /**
  * Where the desktop opens files in other apps, the download button holds every way out of the preview: the file
  * itself, the apps that open it, and its place on disk.
@@ -675,10 +682,7 @@ function FileActionsMenu({
   useEffect(() => setOpen(false), [action]);
   const openIn = useChatPanelFileOpenIn(action, open);
   const pending = openIn.operation === "pending";
-  const failed = openIn.operation === "error";
-  useEffect(() => {
-    if (failed) toast.error(messages.ui_file_open_failed());
-  }, [failed, messages]);
+  useFileOpenFailure(openIn.operation === "error");
   // The download names the file's format, as a save panel's Format does.
   const extension = /\.([^./]+)$/u.exec(fileName)?.[1];
   // A heading sits in the column of the rows below it.
@@ -753,10 +757,7 @@ function DocumentOpenMenu({
   useEffect(() => setOpen(false), [action]);
   const openIn = useChatPanelFileOpenIn(action, open);
   const pending = openIn.operation === "pending";
-  const failed = openIn.operation === "error";
-  useEffect(() => {
-    if (failed) toast.error(messages.ui_file_open_failed());
-  }, [failed, messages]);
+  useFileOpenFailure(openIn.operation === "error");
   return (
     <MenuTrigger isOpen={open} onOpenChange={setOpen}>
       <Button

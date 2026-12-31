@@ -62,8 +62,8 @@ it("shows key metadata and revokes only after confirmation", async () => {
     { workspace: "team" },
     expect.any(AbortSignal)
   );
-  await user.click(screen.getByRole("button", { name: "Details" }));
-  const detail = await screen.findByRole("dialog", { name: "Details" });
+  await user.click(screen.getByRole("button", { name: "View key details" }));
+  const detail = await screen.findByRole("dialog", { name: "View key details" });
   expect(within(detail).getByText("Created")).toBeTruthy();
   expect(within(detail).getByText("Never expires")).toBeTruthy();
   await user.click(within(detail).getByRole("button", { name: "Done" }));

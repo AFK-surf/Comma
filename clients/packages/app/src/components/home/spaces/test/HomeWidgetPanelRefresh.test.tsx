@@ -228,6 +228,12 @@ describe("HomeWidgetPanel refresh button", () => {
                 variant: "secondary",
                 action: { refresh: true },
               },
+              {
+                type: "button",
+                label: "Open docs",
+                variant: "secondary",
+                action: { openUrl: "https://example.com/docs" },
+              },
             ],
           },
           state: {},
@@ -235,16 +241,43 @@ describe("HomeWidgetPanel refresh button", () => {
       },
     });
     const refreshWidget = vi.fn(async () => {});
-    const { adapter } = makeAdapter(starterWidget, { refreshWidget });
+    const { adapter, setRefreshing } = makeAdapter(starterWidget, { refreshWidget });
     mockLayoutState.layout = adapter;
 
     renderPanel(starterWidget);
 
     const updateBtn = screen.getByRole("button", { name: "Update now" });
+    const otherBtn = screen.getByRole("button", { name: "Open docs" });
+    expect(updateBtn).not.toBeDisabled();
+    expect(otherBtn).not.toBeDisabled();
+
     await act(async () => {
       await user.click(updateBtn);
     });
     expect(refreshWidget).toHaveBeenCalledTimes(1);
     expect(refreshWidget).toHaveBeenCalledWith(starterWidget.id);
+
+    // While refreshing: in-card refresh button is disabled + busy, blocks duplicate clicks,
+    // while sibling non-refresh buttons remain enabled.
+    act(() => {
+      setRefreshing([starterWidget.id]);
+    });
+    expect(updateBtn).toBeDisabled();
+    expect(updateBtn.getAttribute("data-pending")).toBe("true");
+    expect(updateBtn.getAttribute("data-refreshing")).toBe("true");
+    expect(updateBtn.querySelector('[aria-busy="true"]')).not.toBeNull();
+    expect(otherBtn).not.toBeDisabled();
+
+    await act(async () => {
+      await user.click(updateBtn);
+    });
+    expect(refreshWidget).toHaveBeenCalledTimes(1);
+
+    // When refreshing settles, button re-enables cleanly.
+    act(() => {
+      setRefreshing([]);
+    });
+    expect(updateBtn).not.toBeDisabled();
+    expect(updateBtn.getAttribute("data-refreshing")).toBeNull();
   });
 });

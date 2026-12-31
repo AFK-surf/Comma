@@ -1113,7 +1113,10 @@ defmodule SalixEnv.ConnectorTokens do
   Permanently remove one stable device: revoke every credential it holds
   (`revoke_device_credentials/1`), then delete its record and current run.
   Settings device removal, device expiry and the one-time duplicate cleanup
-  all take this path.
+  all take this path. When the device was minted for an enrolled Comma station,
+  also removes that exact enrollment generation from `SalixStore.Stations` so
+  its presence socket closes (`4004 station_removed`) instead of remaining
+  online without a Connector.
   """
   @spec remove_device(map()) :: :ok | {:error, term()}
   def remove_device(device) when is_map(device) do
@@ -1124,9 +1127,125 @@ defmodule SalixEnv.ConnectorTokens do
       if get_in(device, ["meta", "device_kind"]) == "stillfail",
         do: SalixStore.StillfailStations.remove(device["device_id"])
 
+      _ =
+        remove_enrolled_station_for_device(
+          device["tenant_id"],
+          device["group_id"],
+          device["meta"]
+        )
+
       :ok
     end
   end
+
+  @doc """
+  Self-heals an already-orphaned `SalixStore.Stations` row when an enrolled
+  station's rejected Connector credential dials Salix after its `Registry`
+  device record was already deleted (for example, before device removal also
+  removed the station row). Only acts when `Registry.get_device/3` confirms
+  `:not_found` and fences on `enrolled_station_at` so a rotated or re-enrolled
+  station is never touched.
+  """
+  @spec reconcile_deleted_device_station(String.t(), String.t(), map()) :: :ok
+  def reconcile_deleted_device_station(tenant_id, group_id, meta)
+      when is_binary(tenant_id) and is_binary(group_id) and is_map(meta) do
+    device_id = trim(meta["device_id"])
+
+    with {:ok, _station_id, _expected_enrolled_at_us} <- enrolled_station_removal_target(meta),
+         true <- device_id != "",
+         {:error, :not_found} <- Registry.get_device(tenant_id, group_id, device_id) do
+      _ = remove_enrolled_station_for_device(tenant_id, group_id, meta)
+      :ok
+    else
+      _ -> :ok
+    end
+  rescue
+    _ -> :ok
+  end
+
+  def reconcile_deleted_device_station(_, _, _), do: :ok
+
+  defp remove_enrolled_station_for_device(tenant_id, group_id, meta)
+       when is_binary(tenant_id) and is_binary(group_id) and is_map(meta) do
+    case enrolled_station_removal_target(meta) do
+      {:ok, station_id, expected_enrolled_at_us} ->
+        maybe_merge_station_window(station_id)
+
+        case SalixStore.Stations.remove_returning_enrolled_at(
+               tenant_id,
+               group_id,
+               station_id,
+               expected_enrolled_at_us
+             ) do
+          {:ok, removed_enrolled_at_us} ->
+            maybe_unregister_cmft_station(station_id, removed_enrolled_at_us)
+            SalixStore.Stations.Events.station_removed(station_id)
+            maybe_tell_station_window_removed(station_id)
+            SalixStore.Stations.Events.roster_changed(group_id)
+            {:ok, station_id, removed_enrolled_at_us}
+
+          _ ->
+            :noop
+        end
+
+      :none ->
+        :noop
+    end
+  rescue
+    _ -> :noop
+  end
+
+  defp remove_enrolled_station_for_device(_, _, _), do: :noop
+
+  defp enrolled_station_removal_target(meta) when is_map(meta) do
+    station_id = trim(meta["enrolled_station_id"])
+    enrolled_at = Map.get(meta, "enrolled_station_at")
+
+    if station_id != "" and is_integer(enrolled_at) and enrolled_at > 0 do
+      {:ok, station_id, enrolled_at}
+    else
+      :none
+    end
+  end
+
+  defp maybe_merge_station_window(station_id) do
+    mod = :"Elixir.Comma.Stations.Window"
+
+    if Code.ensure_loaded?(mod) and function_exported?(mod, :station, 1) do
+      _ = apply(mod, :station, [station_id])
+    end
+
+    :ok
+  rescue
+    _ -> :ok
+  end
+
+  defp maybe_tell_station_window_removed(station_id) do
+    mod = :"Elixir.Comma.Stations.Window"
+
+    if Code.ensure_loaded?(mod) and function_exported?(mod, :tell_removed, 1) do
+      _ = apply(mod, :tell_removed, [station_id])
+    end
+
+    :ok
+  rescue
+    _ -> :ok
+  end
+
+  defp maybe_unregister_cmft_station(station_id, removed_enrolled_at_us)
+       when is_integer(removed_enrolled_at_us) and removed_enrolled_at_us > 0 do
+    mod = :"Elixir.Comma.Ports.CmftControl"
+
+    if Code.ensure_loaded?(mod) and function_exported?(mod, :unregister_managed_station, 2) do
+      _ = apply(mod, :unregister_managed_station, [station_id, removed_enrolled_at_us])
+    end
+
+    :ok
+  rescue
+    _ -> :ok
+  end
+
+  defp maybe_unregister_cmft_station(_, _), do: :ok
 
   @doc """
   One-time cleanup of a group's duplicate devices: remove each offline device

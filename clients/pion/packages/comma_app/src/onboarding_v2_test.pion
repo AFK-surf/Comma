@@ -1,0 +1,1159 @@
+// The onboarding (onboarding_v2.pion) for someone who does not go straight through it: a grant picked out of its turn, one
+// given already told again, channels and tools told of late or not at all, a Space left without a name or refused, Comma
+// restarted in the middle; and its one button, whatever it says. Over the real app, as onboarding_v2_perf_test.pion has it.
+
+import "comma_app_state"
+import "comma_i18n"
+import "comma_tokens"
+import "comma_ui"
+import "ui"
+import "view"
+
+// (on to `step`, the ones before it passed over)
+fn ObPerf::goes_to(self : ObPerf, step : comma_app_state::ObStep) -> Unit {
+  if self.flow.untracked().phase == comma_app_state::ObPhase::ObEntering {
+    self.enters()
+  }
+  while self.flow.untracked().step() != step {
+    self.tell(comma_app_state::ObEvent::ObPass)
+    self.t.run_for(1500.0)
+  }
+}
+
+// (how much of the words `s` is seen, with what holds them: the most of any that say just this)
+fn ObPerf::seen(self : ObPerf, s : String) -> Double {
+  let mut most = 0.0
+  for d in self.t.drawn() {
+    if d.words == s {
+      let a = dof_seen(d)
+      if a > most {
+        most = a
+      }
+    }
+  }
+  most
+}
+
+// (whose part of the story is on the stage, told by the last of what each puts there; "" none, or not to its end yet)
+fn ObPerf::tells(self : ObPerf) -> String {
+  if self.seen("Your reply is ready") + self.seen("The rooftop is yours") == 1.0 {
+    "Notifications"
+  } else if self.seen("Send") == 1.0 {
+    "Accessibility"
+  } else if self.seen("Am I free then?") == 1.0 {
+    "Screen Recording"
+  } else {
+    ""
+  }
+}
+
+// (how much of the system's word is on the banner: the round it stands on, like nothing else that is drawn)
+fn ObPerf::word(self : ObPerf) -> Double {
+  let mut most = 0.0
+  for d in self.t.drawn() {
+    if d.ground == comma_ui::colors().bg_popup_primary && d.radius == comma_tokens::space_xl / 2.0 + 1.5 {
+      let a = dof_seen(d)
+      if a > most {
+        most = a
+      }
+    }
+  }
+  most
+}
+
+// (the rows lit, by their names)
+fn ObPerf::lit(self : ObPerf) -> String {
+  let out : Array[String] = []
+  for b in self.t.all(view::Role::Button) {
+    if b.pressed == Some(true) {
+      out.push(b.label)
+    }
+  }
+  out.join(", ")
+}
+
+// (a row pressed, and the one frame after it)
+fn ObPerf::row(self : ObPerf, name : String) -> Unit {
+  let (x, y, w, h) = self.t.get(view::Role::Button, label=name).rect
+  self.t.tap_once(x + w / 2.0, y + h / 2.0)
+}
+
+// (a row's words: how far down they stand, and how much of them is seen)
+fn ObPerf::row_at(self : ObPerf, name : String) -> (Double, Double) {
+  for d in self.t.drawn() {
+    if d.words == name && d.x < ob_column {
+      return (d.y, dof_seen(d))
+    }
+  }
+  debug_assert(false, "no row says \{name}")
+  (0.0, 0.0)
+}
+
+// (how a row of a list says that it stands: in words, "" none, and by what is at its end)
+fn ObPerf::row_is(self : ObPerf, name : String) -> (String, String) {
+  let (x, y, w, h) = self.t.get(view::Role::Button, label=name).rect
+  let c = comma_ui::colors()
+  let mut note = ""
+  let mut end = ""
+  for d in self.t.drawn() {
+    if d.x < x || d.x + d.w > x + w + 0.5 || d.y < y - 0.5 || d.y + d.h > y + h + 0.5 || dof_seen(d) <= 0.0 {
+      continue
+    }
+    if d.words != "" && d.words != name {
+      note = d.words
+    }
+    if d.image is Some(_) && d.x > x + w / 2.0 {
+      end = if d.tint == c.fg_success_primary { "there" } else if d.tint == c.fg_warning_primary { "short" } else if d.tint == c.text_tertiary { "turns" } else { "add" }
+    }
+  }
+  (note, end)
+}
+
+// (what the host was asked for since this was last looked at, each in a few words)
+fn ObPerf::asked(self : ObPerf) -> String {
+  let out : Array[String] = []
+  for x in self.did {
+    out.push(match x {
+      comma_app_state::ObFx::FxConnect(a) => "connect \{a.id} #\{a.attempt}"
+      comma_app_state::ObFx::FxLink(a, account) => "link \{a.id} #\{a.attempt}" + (if account != "" { " as " + account } else { "" })
+      comma_app_state::ObFx::FxAllow(a) => "allow \{a.id} #\{a.attempt}"
+      comma_app_state::ObFx::FxSettings(id) => "settings \{id}"
+      comma_app_state::ObFx::FxRead(id) => "read \{id}"
+      comma_app_state::ObFx::FxMake(space, a, d) => "make \{space} #\{a.attempt} \{d.name}"
+      comma_app_state::ObFx::FxHome => "home"
+    })
+  }
+  self.did.clear()
+  out.join(", ")
+}
+
+// (the attempt under way for `id`; and the host's answer to it)
+fn ObPerf::ask(self : ObPerf, id : String) -> comma_app_state::ObAsk {
+  match self.flow.untracked().waits(id) {
+    Some(ask) => ask
+    None => { debug_assert(false, "\{id}: nothing is waited for"); comma_app_state::ObAsk::{ show: 0, id: "", attempt: 0 } }
+  }
+}
+
+fn ObPerf::answers(self : ObPerf, id : String, ok : Bool) -> Unit {
+  self.tell(comma_app_state::ObEvent::ObAnswered(self.ask(id), ok))
+}
+
+// (what the button says to link `channel`)
+fn ob_perf_link(channel : String) -> String {
+  msg("onboarding_v2_link_named", args=[("channel", channel)])
+}
+
+fn ob_perf_allow(grant : String) -> String {
+  msg("onboarding_permissions_allow_named", args=[("permission", grant)])
+}
+
+// (the one button: what it says; whether it takes a press, and where; the room at its words' left and at their right, to
+// its own ends; and from them to its keys, where it shows any)
+struct ObPerfMain {
+  says : String
+  at : (Double, Double)
+  takes : Bool
+  keys : Bool
+  left : Double
+  right : Double
+  clear : Double
+}
+
+fn ObPerf::main(self : ObPerf) -> ObPerfMain {
+  for b in self.t.all(view::Role::Button) {
+    let (x, y, w, h) = b.rect
+    if w != ob_main_w || h != ob_main_h {
+      continue
+    }
+    let mut from = 0.0
+    let mut to = 0.0
+    let mut keys = -1.0
+    for s in self.t.words() {
+      let inside = s.1 >= x && s.1 + s.3 <= x + w && s.2 >= y && s.2 + s.4 <= y + h
+      if !inside || s.5 <= 0.0 {
+        continue
+      }
+      if s.0 == b.label {
+        from = s.1
+        to = s.1 + s.3
+      } else {
+        keys = s.1
+      }
+    }
+    return ObPerfMain::{ says: b.label, at: (x + w / 2.0, y + h / 2.0), takes: !b.disabled, keys: keys >= 0.0, left: from - x, right: x + w - to, clear: (if keys >= 0.0 { keys } else { x + w }) - to }
+  }
+  debug_assert(false, "no button")
+  ObPerfMain::{ says: "", at: (0.0, 0.0), takes: false, keys: false, left: 0.0, right: 0.0, clear: 0.0 }
+}
+
+// (the one button pressed, whatever it says, and the one frame after it)
+fn ObPerf::press(self : ObPerf) -> Unit {
+  let at = self.main().at
+  self.t.tap_once(at.0, at.1)
+}
+
+// (the grants of a Mac as given or not, in their order; and all three of them as `s`)
+fn ObPerf::given(self : ObPerf, screen : Bool, hand : Bool, word : Bool) -> Unit {
+  let as_is = fn(on : Bool) -> comma_app_state::PermStatus { if on { comma_app_state::PermStatus::PermGranted } else { comma_app_state::PermStatus::PermUnknown } }
+  self.mac(fn(p) { comma_app_state::HostPermissions::{ ..p, screen_recording: as_is(screen), accessibility: as_is(hand), notifications: as_is(word) } })
+}
+
+fn ob_perf_all(s : comma_app_state::PermStatus) -> (comma_app_state::HostPermissions) -> comma_app_state::HostPermissions {
+  fn(p : comma_app_state::HostPermissions) -> comma_app_state::HostPermissions { comma_app_state::HostPermissions::{ ..p, screen_recording: s, accessibility: s, notifications: s } }
+}
+
+test "onboarding v2: the grant picked is the one lit, the one the button asks for and the one the stage tells of" (world : World) {
+  let p = ob_perf_start()
+  p.goes_to(comma_app_state::ObStep::ObMac)
+  p.t.run_for(ob_work_parts[0].1)
+  let stands = fn(id : String, when : String) {
+    let (lit, says, tells) = (p.lit(), p.main().says, p.tells())
+    debug_assert(lit == id && says == "Allow " + id && tells == id, "\{when}: lit \{lit}, the button says \{says}, the stage tells of \{tells}")
+  }
+  stands("Screen Recording", "as the step comes")
+  for id in ["Notifications", "Accessibility", "Notifications", "Screen Recording", "Accessibility"] {
+    p.row(id)
+    let (lit, says) = (p.lit(), p.main().says)
+    debug_assert(lit == id && says == "Allow " + id, "\{id}, at once: lit \{lit}, the button says \{says}")
+    p.moves(world, "\{id} picked", 3800.0)
+    stands(id, "picked")
+  }
+  // (one after another, faster than any is told)
+  for id in ["Notifications", "Screen Recording", "Notifications"] {
+    p.row(id)
+    p.t.run_for(90.0)
+  }
+  p.t.run_for(3800.0)
+  stands("Notifications", "picked in haste")
+  // (asked for, and waited for till that is said; another picked meanwhile; come back to, the wait is said at once)
+  p.clicks("Allow Notifications")
+  p.t.run_for(ob_wait_shows_ms + 50.0)
+  debug_assert(p.main().says == "Continue without it", "the wait is said")
+  p.row("Accessibility")
+  debug_assert(p.lit() == "Accessibility" && p.main().says == "Allow Accessibility", "another meanwhile: the button says \{p.main().says}")
+  p.t.run_for(600.0)
+  p.row("Notifications")
+  debug_assert(p.lit() == "Notifications" && p.main().says == "Continue without it", "back to it: the button says \{p.main().says}")
+  p.over()
+}
+
+test "onboarding v2: Send is pressed where Accessibility is given and nowhere else, and a grant is seen to be given" (world : World) {
+  let p = ob_perf_start()
+  p.goes_to(comma_app_state::ObStep::ObMac)
+  let unsent = fn() {
+    if p.seen("Sent") > 0.0 || p.seen("The rooftop is yours") > 0.0 {
+      p.wrong.push("sent by a hand that may not")
+    }
+  }
+  p.row("Notifications")
+  p.moves(world, "the end of the story, nothing given", 3800.0, sees=unsent)
+  debug_assert(p.tells() == "Notifications" && p.word() == 0.0, "the reply is ready, and no more")
+  // (what is told of, given: its word is looked at, then the stage goes on to what is asked for next)
+  p.given(false, false, true)
+  p.moves(world, "Notifications given", ob_word_seen_ms - 40.0, sees=unsent)
+  debug_assert(p.lit() == "Screen Recording" && p.main().says == "Allow Screen Recording", "the next one asked for")
+  debug_assert(p.tells() == "Notifications" && p.word() > 0.95, "its word on the banner: \{p.word()}")
+  p.moves(world, "the next one told", 3800.0, sees=unsent)
+  debug_assert(p.tells() == "Screen Recording", "the stage tells of \{p.tells()}")
+  // (one given told again: nothing else changes for that, and the stage comes back)
+  let (from, to) = ob_work_parts[2]
+  p.row("Notifications")
+  p.moves(world, "one given told again", to - from + 600.0, sees=fn() {
+    unsent()
+    if p.lit() != "Screen Recording" || p.main().says != "Allow Screen Recording" {
+      p.wrong.push("it took the button")
+    }
+  })
+  debug_assert(p.tells() == "Notifications" && p.word() == 1.0, "told again, as given")
+  // (the hand given meanwhile, as it is on the stage: it is sent, and said to be)
+  p.given(false, true, true)
+  p.moves(world, "Accessibility given", 500.0)
+  debug_assert(p.seen("Sent") == 1.0 && p.seen("The rooftop is yours") == 1.0 && p.seen("Your reply is ready") == 0.0, "sent, and told of")
+  p.moves(world, "and back", ob_told_again_ms + 3600.0)
+  debug_assert(p.tells() == "Screen Recording" && p.lit() == "Screen Recording", "back on what is asked for: \{p.tells()}")
+  // (all given: the story to its end; then any is told as it is picked, and stays)
+  p.given(true, true, true)
+  p.t.run_for(3800.0)
+  debug_assert(p.main().says == "Continue" && p.lit() == "Notifications" && p.seen("Sent") == 1.0, "all given: \{p.main().says}, \{p.lit()} lit")
+  p.rests(world, "all given")
+  p.row("Screen Recording")
+  p.t.run_for(ob_work_parts[0].1 + ob_told_again_ms + 1500.0)
+  debug_assert(p.main().says == "Continue" && p.lit() == "Screen Recording" && p.tells() == "Screen Recording", "told, and left there")
+  p.rests(world, "one of them told again")
+  p.over()
+}
+
+test "onboarding v2: channels and tools told of late come in where they stand, and those there only move over" (world : World) {
+  let p = ob_perf_start()
+  let offers = fn(ids : Array[String]) {
+    let all : Array[comma_app_state::ObChannel] = []
+    for id in ids {
+      all.push(comma_app_state::ObChannel::new(id))
+    }
+    fn(f : comma_app_state::ObFacts) -> comma_app_state::ObFacts { comma_app_state::ObFacts::{ ..f, channels: if all.length() > 0 { comma_app_state::ObFact::FactKnown(all) } else { comma_app_state::ObFact::FactUnavailable } } }
+  }
+  let brings = fn(ids : Array[String]) { fn(f : comma_app_state::ObFacts) -> comma_app_state::ObFacts { comma_app_state::ObFacts::{ ..f, tools: comma_app_state::ObFact::FactKnown(ids) } } }
+  // (the list is `rows` once `change` is told; `had` of them it has already)
+  let comes = fn(name : String, change : (comma_app_state::ObFacts) -> comma_app_state::ObFacts, had : Array[String], rows : Array[String]) {
+    let at : Array[Double] = []
+    for s in had {
+      at.push(p.row_at(s).0)
+    }
+    p.knows(change)
+    p.moves(world, name, 600.0, sees=fn() {
+      for i, s in had {
+        let (y, seen) = p.row_at(s)
+        if seen < 1.0 || y < at[i] {
+          p.wrong.push("\{name}: \{s} at \{y} after \{at[i]}, \{seen} of it seen")
+        }
+        at[i] = y
+      }
+    })
+    for i, s in rows {
+      let (y, seen) = p.row_at(s)
+      let stands = p.row_at(rows[0]).0 + i.to_double() * ob_frame(1440.0, 900.0).row_h()
+      debug_assert(seen == 1.0 && (y - stands).abs() < 0.01, "\{name}: \{s} at \{y}, not \{stands}, \{seen} of it seen")
+    }
+  }
+  p.knows(offers([]))
+  p.goes_to(comma_app_state::ObStep::ObRouter)
+  p.t.run_for(ob_talk_ms)
+  debug_assert(p.lit() == "" && p.main().says == "Continue", "no channel offered: nothing to link")
+  comes("channels told of late", offers(["telegram", "signal"]), ["This Mac"], ["Telegram", "Signal", "This Mac"])
+  debug_assert(p.lit() == "Telegram" && p.main().says == "Link Telegram", "the first there is: \{p.lit()} lit, \{p.main().says}")
+  p.row("Signal")
+  p.t.run_for(500.0)
+  comes("one more, before them", offers(comma_app_state::ob_channel_ids), ["Telegram", "Signal", "This Mac"], ["iMessage", "Telegram", "Signal", "This Mac"])
+  debug_assert(p.lit() == "Signal" && p.main().says == "Link Signal", "the one picked stays: \{p.lit()} lit, \{p.main().says}")
+  p.goes_to(comma_app_state::ObStep::ObSpace)
+  p.t.run_for(1500.0)
+  comes("a tool connected late", brings(["google"]), ["Weather"], ["Meetings", "To answer", "Weather"])
+  comes("another", brings(["google", "github"]), ["Meetings", "To answer", "Weather"], ["Meetings", "To answer", "Reviews", "Weather"])
+  p.over()
+}
+
+test "onboarding v2: a Space without a name is not made, by no key and no press" (world : World) {
+  let p = ob_perf_start()
+  p.goes_to(comma_app_state::ObStep::ObSpace)
+  let writes = fn(name : String) {
+    p.t.click(view::Role::TextField, label="Space name")
+    p.t.clear()
+    p.t.type_text(name)
+    p.t.run_for(400.0)
+  }
+  let phase = fn() { p.flow.untracked().phase }
+  let presses = fn() {
+    for mods in [0, ui::mod_cmd] {
+      p.t.key(ui::key_enter, mods~)
+      p.t.key_release(ui::key_enter, mods~)
+      p.t.run_for(400.0)
+    }
+    p.clicks("Open Home")
+    p.t.run_for(400.0)
+  }
+  for name in ["", "   "] {
+    writes(name)
+    let b = p.main()
+    debug_assert(p.flow.untracked().draft.name == name && b.says == "Open Home" && !b.takes && !b.keys, "\{name.length()} blanks: it takes no press, and shows no keys")
+    presses()
+    debug_assert(phase() == comma_app_state::ObPhase::ObAsking && p.asked() == "", "\{name.length()} blanks: nothing was asked for")
+    // (Home shows it all the same, under a name that says it is new)
+    debug_assert(p.previewed() == Some(msg("onboarding_v2_space_unnamed")), "shown as \{p.previewed().unwrap_or("nothing")}")
+  }
+  writes("Trip")
+  let b = p.main()
+  debug_assert(b.takes && b.keys && p.previewed() == Some("Trip"), "named: it takes a press again")
+  // (as the name goes the button's keys fade, and come again as one is written; its words stand where they stood, in its
+  // middle, and nothing is laid out for it)
+  let draft = p.flow.untracked().draft
+  let stood = b.left
+  for name in ["", "Trip"] {
+    let mut faded = 0
+    p.tell(comma_app_state::ObEvent::ObDraws(comma_app_state::ObDraft::{ ..draft, name }))
+    p.moves(world, if name == "" { "the name cleared" } else { "the name written" }, 400.0, sees=fn() {
+      let (b, keys) = (p.main(), p.seen("⌘↵"))
+      if b.left != stood || (b.left - b.right).abs() > 0.5 {
+        p.wrong.push("\{b.says}: \{b.left} at the left, \{b.right} at the right, \{stood} before")
+      }
+      if keys > 0.0 && keys < 1.0 {
+        faded += 1
+      }
+    })
+    debug_assert(faded >= 3 && p.main().keys == (name != ""), "\{faded} looks at its keys on their way")
+  }
+  p.t.key(ui::key_enter, mods=ui::mod_cmd)
+  let asked = p.asked()
+  debug_assert(asked == "make space-1 #1 Trip" && phase() == comma_app_state::ObPhase::ObAsking, "and is asked for, once: \{asked}")
+  p.over()
+}
+
+test "onboarding v2: the code to link by comes and goes as one picture: no white without what stands on it" (world : World) {
+  let p = ob_perf_start()
+  p.goes_to(comma_app_state::ObStep::ObRouter)
+  p.tell(comma_app_state::ObEvent::ObMain)
+  let side = comma_ui::tw(29.0) + 2.0 * comma_tokens::space_lg
+  let mut between = 0
+  // (its tile, all that stands on it and the words beside it: faded by what holds them all, and none of them on its own)
+  let looks = fn() {
+    let all = p.t.drawn()
+    for tile in all {
+      if tile.ground != comma_tokens::palette_alpha_white100 || tile.w != side || tile.h != side || tile.x > ob_column {
+        continue
+      }
+      let seen = dof_seen(tile)
+      if seen > 0.0 && seen < 1.0 {
+        between += 1
+      }
+      let mut on = 0
+      for d in all {
+        if d.x >= tile.x && d.y >= tile.y && d.x + d.w <= tile.x + side && d.y + d.h <= tile.y + side {
+          on += 1
+          if d.alpha != 1.0 {
+            p.wrong.push("\{d.alpha} of one part on its own, \{seen} of all")
+          }
+        }
+      }
+      if on < 2 || (p.seen("Scan with iPhone") - seen).abs() > 0.000001 {
+        p.wrong.push("\{on} parts, \{seen} of the code seen, \{p.seen("Scan with iPhone")} of its words")
+      }
+    }
+  }
+  p.channel(ob_perf_code)
+  p.moves(world, "the code comes", 700.0, goes=ob_wait_said, sees=looks)
+  let came = between
+  p.channel(ob_perf_live("imessage", ""))
+  p.moves(world, "the code goes", 700.0, goes=[comma_tokens::ms_state_change, ob_part_ms], sees=looks)
+  io_println("CODE seen partly in \{came} looks as it comes, in \{between - came} as it goes")
+  debug_assert(p.seen("Scan with iPhone") == 0.0, "gone")
+  debug_assert(came >= 5 && between - came >= 5, "it fades, both ways: \{came}, \{between - came}")
+  p.over()
+}
+
+test "onboarding v2: whatever the button says, its words stand in the middle of all of it, and clear of its keys" (world : World) {
+  let wrong : Array[String] = []
+  let mut looks = 0
+  let mut least = 1000.0
+  let mut tightest = ""
+  for platform in [comma_app_state::Platform::MacOS, comma_app_state::Platform::Windows] {
+    for zh in [false, true] {
+      for zoom in [1.0, 1.3] {
+        let p = ob_perf_start(reduced=true, platform~, zh~, screen=((1440.0 / zoom).floor(), (900.0 / zoom).floor()))
+        // (as wide as the app's own face sets them)
+        p.t.use_inter_advances()
+        let reads = fn() {
+          p.t.run_for(600.0)
+          let b = p.main()
+          looks += 1
+          let what = "\{b.says} (\{if platform == comma_app_state::Platform::MacOS { "macOS" } else { "Windows" }}, \{if zh { "zh" } else { "en" }}, \{zoom})"
+          if (b.left - b.right).abs() > 0.5 || b.clear < comma_tokens::space_lg {
+            wrong.push("\{what}: \{b.left} at the left, \{b.right} at the right, \{b.clear} to its keys")
+          }
+          if b.keys && b.clear < least {
+            least = b.clear
+            tightest = what
+          }
+          b
+        }
+        p.row(msg("onboarding_intro_start"))
+        p.t.run_for(700.0)
+        p.tools(["google"])
+        let _ = reads()
+        p.tools([])
+        let _ = reads()
+        p.knows(fn(f) { comma_app_state::ObFacts::{ ..f, tools: comma_app_state::ObFact::FactFailed } })
+        let _ = reads()
+        p.tell(comma_app_state::ObEvent::ObPass)
+        for id in comma_app_state::ob_channel_ids {
+          p.tell(comma_app_state::ObEvent::ObLooked(id))
+          for state in [comma_app_state::ObLinkState::LinkRepair, comma_app_state::ObLinkState::LinkExpired, comma_app_state::ObLinkState::LinkOpen] {
+            p.channel(comma_app_state::ObChannel::new(id, state~))
+            let _ = reads()
+          }
+        }
+        p.tell(comma_app_state::ObEvent::ObMain)
+        p.t.run_for(ob_wait_shows_ms)
+        let _ = reads()
+        p.tell(comma_app_state::ObEvent::ObPass)
+        if platform == comma_app_state::Platform::MacOS {
+          for id in comma_app_state::ob_mac_grants {
+            p.row(ob_grant_name(id))
+            let _ = reads()
+          }
+          for how in [comma_app_state::PermStatus::PermDenied, comma_app_state::PermStatus::PermUnreadable] {
+            p.mac(ob_perf_all(how))
+            let _ = reads()
+          }
+          p.mac(ob_perf_all(comma_app_state::PermStatus::PermChecking))
+          let checking = reads()
+          debug_assert(!checking.takes && !checking.keys, "being looked up: nothing to press yet")
+          p.t.run_for(ob_checks_ms)
+          let long = reads()
+          debug_assert(long.takes && long.keys, "nor for longer than that usually takes")
+          p.tell(comma_app_state::ObEvent::ObPass)
+        }
+        let _ = reads()
+        let draft = p.flow.untracked().draft
+        p.tell(comma_app_state::ObEvent::ObDraws(comma_app_state::ObDraft::{ ..draft, name: "" }))
+        let blank = reads()
+        debug_assert(!blank.takes && !blank.keys, "without a name: nothing to press")
+        p.tell(comma_app_state::ObEvent::ObDraws(draft))
+        p.tell(comma_app_state::ObEvent::ObMain)
+        let _ = reads()
+        p.t.run_for(ob_makes_ms)
+        let _ = reads()
+        p.tell(comma_app_state::ObEvent::ObSaved("space-1", false, p.ask(comma_app_state::ob_space_ask), ""))
+        let _ = reads()
+        p.over()
+      }
+    }
+  }
+  set_locale(comma_i18n::Locale::En)
+  io_println("BUTTON \{looks} looks of it, its words in its middle, the least room from them to its keys \{least} at \{tightest}")
+  debug_assert(wrong.length() == 0, wrong.join("\n"))
+}
+
+test "onboarding v2: a channel linked over there is linked here, as whom, whatever is looked at and with nothing pressed" (world : World) {
+  let p = ob_perf_start(at=Some(comma_app_state::ObStep::ObRouter))
+  p.t.run_for(700.0)
+  let telegram = fn(state : comma_app_state::ObLinkState, ms : Double) -> (String, String) {
+    p.channel(comma_app_state::ObChannel::{ ..comma_app_state::ObChannel::new("telegram", state~), who: "@lin_park" })
+    p.t.run_for(ms)
+    p.row_is("Telegram")
+  }
+  debug_assert(p.lit() == "iMessage" && p.main().says == ob_perf_link("iMessage"), "iMessage is looked at: \{p.lit()}, \{p.main().says}")
+  // (it was linked once, and the app still has the name of that: only while the link works is it said to be)
+  for way in [
+    (comma_app_state::ObLinkState::LinkReading, "", "turns"),
+    (comma_app_state::ObLinkState::LinkWaiting, "", "turns"),
+    (comma_app_state::ObLinkState::LinkExpired, msg("onboarding_v2_timed_out"), "short"),
+    (comma_app_state::ObLinkState::LinkRepair, msg("onboarding_v2_repair"), "short"),
+    (comma_app_state::ObLinkState::LinkRefused, msg("onboarding_v2_not_linked"), "short"),
+    (comma_app_state::ObLinkState::LinkUnread, msg("onboarding_v2_unread"), "short"),
+    (comma_app_state::ObLinkState::LinkOpen, "", ""),
+  ] {
+    let (state, note, end) = way
+    let stands = telegram(state, 600.0)
+    debug_assert(stands.0 == note && stands.1 == end, "not linked, and why: \{stands.0}, \{stands.1}; not \{note}, \{end}")
+    debug_assert(p.main().says == ob_perf_link("iMessage"), "the button is still about the one looked at: \{p.main().says}")
+  }
+  let stands = telegram(comma_app_state::ObLinkState::LinkLive, 600.0)
+  debug_assert(stands.0 == "@lin_park" && stands.1 == "there", "linked, and as whom: \{stands.0}, \{stands.1}")
+  debug_assert(p.lit() == "iMessage" && p.main().says == msg("onboarding_continue"), "with iMessage still looked at, the way on: \{p.main().says}")
+  // (one whose name nobody told is linked all the same)
+  p.channel(ob_perf_live("telegram", ""))
+  p.t.run_for(600.0)
+  debug_assert(p.row_is("Telegram").0 == msg("onboarding_apps_connected"), "linked: \{p.row_is("Telegram").0}")
+  // (and it breaks: no longer)
+  let stands = telegram(comma_app_state::ObLinkState::LinkRepair, 600.0)
+  debug_assert(stands.1 == "short" && p.main().says == ob_perf_link("iMessage"), "broken: \{stands.0}, \{p.main().says}")
+  let _ = telegram(comma_app_state::ObLinkState::LinkLive, 1000.0)
+  p.rests(world, "linked over there")
+  let asked = p.asked()
+  debug_assert(asked == "", "nothing of it was asked for here: \{asked}")
+  p.press()
+  debug_assert(p.flow.untracked().step() == comma_app_state::ObStep::ObMac, "and on")
+  p.over()
+}
+
+test "onboarding v2: looking at a channel asks for nothing, its button once, and a code whose time is over is said to be" (world : World) {
+  let p = ob_perf_start(at=Some(comma_app_state::ObStep::ObRouter))
+  p.t.run_for(700.0)
+  for name in ["Telegram", "Signal", "iMessage", "Signal"] {
+    p.row(name)
+    p.t.run_for(2000.0)
+    let asked = p.asked()
+    debug_assert(p.lit() == name && asked == "", "\{name} looked at: \{asked}")
+  }
+  p.press()
+  p.t.run_for(ob_wait_shows_ms + 500.0)
+  let asked = p.asked()
+  debug_assert(asked == "link signal #1" && p.main().says == msg("onboarding_v2_go_on_without"), "asked for once: \{asked}")
+  // (answered: its line is there to be sent for four seconds. Looked away from and back to, it is that same one)
+  p.channel(comma_app_state::ObChannel::{ ..comma_app_state::ObChannel::new("signal", state=comma_app_state::ObLinkState::LinkWaiting), to: "+15550100", say: "LINK-4821", ends_ms: ob_perf_now + p.t.time().to_int64() + 4000L })
+  p.answers("signal", true)
+  p.t.run_for(600.0)
+  p.row("Telegram")
+  p.t.run_for(600.0)
+  debug_assert(p.seen("LINK-4821") == 0.0 && p.main().says == ob_perf_link("Telegram"), "another looked at: \{p.main().says}")
+  p.row("Signal")
+  p.t.run_for(600.0)
+  debug_assert(p.seen("LINK-4821") == 1.0 && p.row_is("Signal").1 == "turns", "there still")
+  p.t.run_for(3000.0)
+  // (nobody tells of its end: the time does)
+  let stands = p.row_is("Signal")
+  debug_assert(stands.0 == msg("onboarding_v2_timed_out") && stands.1 == "short" && p.seen("LINK-4821") == 0.0, "over: \{stands.0}, \{stands.1}")
+  let asked = p.asked()
+  debug_assert(p.main().says == msg("onboarding_v2_try_again") && asked == "", "to be asked for again, by the person alone: \{asked}")
+  p.rests(world, "a code over")
+  p.press()
+  let asked = p.asked()
+  debug_assert(asked == "link signal #2", "a new one: \{asked}")
+  p.over()
+}
+
+test "onboarding v2: while the Mac says how a grant stands nothing is asked for, and it is not waited for long" (world : World) {
+  let checking = fn(f : comma_app_state::ObFacts) -> comma_app_state::ObFacts { ob_perf_allowed(f, ob_perf_all(comma_app_state::PermStatus::PermChecking)) }
+  let p = ob_perf_start(at=Some(comma_app_state::ObStep::ObMac), knows=checking)
+  // (nor is anyone sent to the system's settings for one nobody has refused)
+  let sent = fn() {
+    if p.seen(msg("settings_permission_open_settings")) > 0.0 {
+      p.wrong.push("told to open the system's settings")
+    }
+  }
+  let soon = ob_checks_ms - 100.0
+  p.moves(world, "being looked up", soon, sees=sent)
+  let b = p.main()
+  debug_assert(b.says == msg("onboarding_v2_checking") && !b.takes && p.row_is("Accessibility").1 == "turns", "being looked up: \{b.says}")
+  p.press()
+  // (then it is said: the quiet button comes, the one beside it goes, and the look it had)
+  let said = ob_checks_ms - p.age()
+  p.moves(world, "looked up for long", 1000.0, goes=[said, said + comma_tokens::ms_state_change, said + ob_part_ms], built_from=Some(-p.age()), sees=sent)
+  let b = p.main()
+  let asked = p.asked()
+  debug_assert(b.says == msg("onboarding_v2_go_on_without") && b.takes && asked == "", "not waited for longer: \{b.says}, asked for \{asked}")
+  p.press()
+  debug_assert(p.flow.untracked().step() == comma_app_state::ObStep::ObSpace, "on without")
+  // (what comes of it then takes nobody back)
+  p.t.run_for(1200.0)
+  p.mac(ob_perf_all(comma_app_state::PermStatus::PermDenied))
+  p.t.run_for(600.0)
+  let asked = p.asked()
+  debug_assert(p.flow.untracked().step() == comma_app_state::ObStep::ObSpace && asked == "", "and there: \{asked}")
+  p.over()
+  // (told in time, it is what the button is about)
+  let p = ob_perf_start(at=Some(comma_app_state::ObStep::ObMac), knows=checking)
+  p.t.run_for(500.0)
+  p.given(true, false, false)
+  p.t.run_for(500.0)
+  debug_assert(p.main().says == ob_perf_allow("Accessibility") && p.row_is("Screen Recording").1 == "there", "known: \{p.main().says}")
+  p.over()
+}
+
+test "onboarding v2: Accessibility given for some apps alone is said to be too little, and never shown as given" (world : World) {
+  let given = comma_app_state::PermStatus::PermGranted
+  let some = fn(on : Bool) { fn(p : comma_app_state::HostPermissions) -> comma_app_state::HostPermissions { comma_app_state::HostPermissions::{ ..p, screen_recording: given, accessibility: given, chosen_apps_only: on } } }
+  let p = ob_perf_start(at=Some(comma_app_state::ObStep::ObMac), knows=fn(f) { ob_perf_allowed(f, some(true)) })
+  let says = msg("onboarding_v2_chosen_apps_only")
+  p.moves(world, "some apps only", 4400.0, built_from=Some(0.0), sees=fn() {
+    if p.seen("Sent") > 0.0 {
+      p.wrong.push("sent by a hand that may not")
+    }
+  })
+  let (b, stands) = (p.main(), p.row_is("Accessibility"))
+  debug_assert(p.lit() == "Accessibility" && b.says == msg("settings_permission_open_settings") && b.takes, "to be changed in the settings: \{p.lit()}, \{b.says}")
+  debug_assert(p.seen(says) == 1.0 && stands.1 == "short", "and why: \{p.seen(says)}, \{stands.1}")
+  p.press()
+  let asked = p.asked()
+  debug_assert(asked == "settings accessibility", "there: \{asked}")
+  // (another looked at: said in its row)
+  p.row("Notifications")
+  p.t.run_for(600.0)
+  let stands = p.row_is("Accessibility")
+  debug_assert(p.seen(says) == 0.0 && stands.0 == msg("onboarding_v2_some_apps") && stands.1 == "short", "still too little: \{stands.0}, \{stands.1}")
+  // (changed there, it is given here)
+  p.mac(some(false))
+  p.t.run_for(600.0)
+  let stands = p.row_is("Accessibility")
+  debug_assert(stands.0 == "" && stands.1 == "there", "given: \{stands.0}, \{stands.1}")
+  p.over()
+}
+
+test "onboarding v2: what could not be read is read again by the button, and passed over beside it" (world : World) {
+  let unread = fn(p : comma_app_state::HostPermissions) -> comma_app_state::HostPermissions { comma_app_state::HostPermissions::{ ..p, screen_recording: comma_app_state::PermStatus::PermGranted, accessibility: comma_app_state::PermStatus::PermUnreadable, notifications: comma_app_state::PermStatus::PermGranted } }
+  for way in [
+    (comma_app_state::ObStep::ObTools, comma_app_state::ob_tools_ask, msg("onboarding_v2_tools_unread"), fn(f : comma_app_state::ObFacts) -> comma_app_state::ObFacts { comma_app_state::ObFacts::{ ..f, tools: comma_app_state::ObFact::FactFailed } }),
+    (comma_app_state::ObStep::ObRouter, comma_app_state::ob_channels_ask, msg("onboarding_v2_channels_unread"), fn(f : comma_app_state::ObFacts) -> comma_app_state::ObFacts { comma_app_state::ObFacts::{ ..f, channels: comma_app_state::ObFact::FactFailed } }),
+    (comma_app_state::ObStep::ObMac, "accessibility", msg("onboarding_v2_unread"), fn(f : comma_app_state::ObFacts) -> comma_app_state::ObFacts { ob_perf_allowed(f, unread) }),
+  ] {
+    let (step, what, says, knows) = way
+    let p = ob_perf_start(at=Some(step), knows~)
+    p.t.run_for(1500.0)
+    let b = p.main()
+    debug_assert(b.says == msg("onboarding_v2_try_again") && b.takes && p.seen(says) == 1.0, "\{what}: \{b.says}, \{p.seen(says)} of why")
+    p.press()
+    p.t.run_for(400.0)
+    p.press()
+    let asked = p.asked()
+    debug_assert(asked == "read \{what}, read \{what}", "\{what}: read again, each time: \{asked}")
+    p.row(msg("onboarding_v2_not_now"))
+    let asked = p.asked()
+    debug_assert(p.flow.untracked().step() != step && asked == "", "\{what}: or passed over: \{asked}")
+    p.over()
+  }
+}
+
+test "onboarding v2: a tool is asked for once by a double click, and again whenever its browser was given up" (world : World) {
+  let p = ob_perf_start(at=Some(comma_app_state::ObStep::ObTools))
+  p.t.run_for(700.0)
+  p.row("GitHub")
+  p.t.run_for(120.0)
+  p.row("GitHub")
+  p.t.run_for(600.0)
+  let asked = p.asked()
+  debug_assert(asked == "connect github #1" && p.row_is("GitHub").0 == msg("onboarding_v2_in_browser") && p.row_is("GitHub").1 == "turns", "once: \{asked}")
+  // (Comma in front again, and nothing came of it: it is as it was, and may be tried again; refused, that is said)
+  let first = p.ask("github")
+  p.tell(comma_app_state::ObEvent::ObCalledOff(first))
+  p.t.run_for(600.0)
+  debug_assert(p.row_is("GitHub").0 == "" && p.row_is("GitHub").1 == "add", "as it was: \{p.row_is("GitHub").0}")
+  p.row("GitHub")
+  p.t.run_for(600.0)
+  p.tell(comma_app_state::ObEvent::ObAnswered(first, false))
+  debug_assert(p.flow.untracked().waits("github") is Some(_), "the first one's answer is nobody's")
+  p.answers("github", false)
+  p.t.run_for(600.0)
+  debug_assert(p.row_is("GitHub").0 == msg("onboarding_v2_not_connected"), "refused: \{p.row_is("GitHub").0}")
+  p.row("GitHub")
+  let asked = p.asked()
+  debug_assert(asked == "connect github #2, connect github #3", "again: \{asked}")
+  // (it is the tool's own word that connects it, not the browser's)
+  p.tools(["github"])
+  p.t.run_for(1200.0)
+  debug_assert(p.row_is("GitHub").1 == "there" && p.main().says == msg("onboarding_continue"), "connected: \{p.main().says}")
+  p.over()
+}
+
+test "onboarding v2: with everything asked for and nothing answered, on, back and out are each a press away" (world : World) {
+  for step in comma_app_state::ob_all_steps {
+    for out in ["on", "back", "skip"] {
+      let p = ob_perf_start(at=Some(step))
+      p.t.run_for(700.0)
+      let at = p.flow.untracked().at
+      if step == comma_app_state::ObStep::ObTools { p.row("Google") } else { p.press() }
+      p.t.run_for(if step == comma_app_state::ObStep::ObSpace { ob_makes_ms + 100.0 } else { ob_wait_shows_ms + 500.0 })
+      let asks = p.flow.untracked().asks.copy()
+      debug_assert(asks.length() == 1, "one thing waited for")
+      let _ = p.asked()
+      match out {
+        "on" => p.press()
+        "back" => if at > 0 { p.row(msg("shell_back")) }
+        _ => p.row(msg("onboarding_name_skip"))
+      }
+      let now = p.flow.untracked()
+      let left = match out {
+        "on" => if step == comma_app_state::ObStep::ObSpace { now.phase == comma_app_state::ObPhase::ObLeaving } else { now.at == at + 1 }
+        "back" => at == 0 || now.at == at - 1
+        _ => now.phase == comma_app_state::ObPhase::ObLeaving
+      }
+      debug_assert(left, "\{asks[0].id} waited for, \{out}: at \{now.at}")
+      // (its answer then: nobody goes anywhere for it, and nothing that was not made is said to be)
+      p.t.run_for(300.0)
+      let stands = p.flow.untracked()
+      p.tell(if step == comma_app_state::ObStep::ObSpace { comma_app_state::ObEvent::ObSaved("space-1", true, asks[0], "") } else { comma_app_state::ObEvent::ObAnswered(asks[0], true) })
+      let after = p.flow.untracked()
+      debug_assert(after.at == stands.at && after.phase == stands.phase && !after.made(), "\{asks[0].id}, \{out}: answered late, it stands where it did")
+      p.over()
+    }
+  }
+}
+
+test "onboarding v2: Home waits for the server's word on the Space, or for the person, and for nothing else" (world : World) {
+  let p = ob_perf_start(at=Some(comma_app_state::ObStep::ObSpace))
+  p.t.run_for(700.0)
+  let phase = fn() { p.flow.untracked().phase }
+  let ask = fn() -> comma_app_state::ObAsk { p.ask(comma_app_state::ob_space_ask) }
+  // (Enter where its name is written, held on: one press)
+  p.t.click(view::Role::TextField, label=msg("home_space_name"))
+  p.t.key(ui::key_enter)
+  for _ in 0..<80 {
+    p.t.run_for(50.0)
+    p.t.key(ui::key_enter, repeat=true)
+  }
+  p.t.key_release(ui::key_enter)
+  let asked = p.asked()
+  debug_assert(asked == "make space-1 #1 Launch" && phase() == comma_app_state::ObPhase::ObAsking, "asked for once, and not in Home by that: \{asked}")
+  // (what is on its way is what was sent)
+  p.t.type_text(" two")
+  debug_assert(p.flow.untracked().draft.name == "Launch", "and is not written in meanwhile: \{p.flow.untracked().draft.name}")
+  debug_assert(p.main().says == msg("onboarding_v2_home_now") && p.main().takes, "four seconds on, Home need not wait for it: \{p.main().says}")
+  // A stale attempt or an empty Space id cannot confirm a retry.
+  let first = ask()
+  p.tell(comma_app_state::ObEvent::ObSaved("space-1", false, first, "Three Spaces are all this plan has."))
+  p.t.run_for(500.0)
+  debug_assert(p.seen("Three Spaces are all this plan has.") == 1.0 && p.main().says == msg("onboarding_v2_try_again"), "refused: \{p.main().says}")
+  p.press()
+  p.t.run_for(100.0)
+  let asked = p.asked()
+  debug_assert(asked == "make space-1 #2 Launch", "the same Space again: \{asked}")
+  p.tell(comma_app_state::ObEvent::ObSaved("space-1", true, first, ""))
+  p.tell(comma_app_state::ObEvent::ObSaved("", true, ask(), ""))
+  p.tell(comma_app_state::ObEvent::ObAnswered(ask(), true))
+  let asked = p.asked()
+  debug_assert(phase() == comma_app_state::ObPhase::ObAsking && !p.flow.untracked().made() && asked == "", "none of these is the server's word on it: \{asked}")
+  // (the connection gone before that word: said, and the same one again)
+  p.tell(comma_app_state::ObEvent::ObCalledOff(ask()))
+  p.t.run_for(500.0)
+  debug_assert(p.seen(msg("onboarding_v2_save_unknown")) == 1.0 && p.main().says == msg("onboarding_v2_try_again"), "nobody can say: \{p.main().says}")
+  p.press()
+  debug_assert(p.previewed() == Some("Launch"), "seen in Home meanwhile")
+  // Another device created the Space first. Open the id the server confirms.
+  p.tell(comma_app_state::ObEvent::ObSaved("space-2", true, ask(), ""))
+  debug_assert(p.flow.untracked().space_id == "space-2")
+  let asked = p.asked()
+  debug_assert(asked == "make space-1 #3 Launch, home" && p.flow.untracked().made() && p.previewed() is None, "made, and Home is as it is: \{asked}")
+  p.over()
+}
+
+test "onboarding v2: Home is told to show it as it is, however the Space being made is left" (world : World) {
+  let ways : Array[(String, (ObPerf) -> Unit)] = [
+    ("gone back from", fn(p : ObPerf) {
+      p.tell(comma_app_state::ObEvent::ObBack)
+      p.t.run_for(1200.0)
+      p.tell(comma_app_state::ObEvent::ObBack)
+    }),
+    ("skipped", fn(p : ObPerf) { p.row(msg("onboarding_name_skip")) }),
+    ("not waited for", fn(p : ObPerf) {
+      p.press()
+      p.t.run_for(ob_makes_ms + 100.0)
+      p.press()
+    }),
+    ("made", fn(p : ObPerf) {
+      p.press()
+      p.saves()
+    }),
+    ("taken away with its account", fn(p : ObPerf) { p.there.set(false) }),
+  ]
+  for way in ways {
+    let p = ob_perf_start(at=Some(comma_app_state::ObStep::ObSpace))
+    p.t.run_for(700.0)
+    debug_assert(p.previewed() == Some("Launch"), "it is seen in Home as it is drawn")
+    (way.1)(p)
+    p.t.run_for(100.0)
+    debug_assert(p.previewed() is None, "\{way.0}: Home still shows \{p.previewed().unwrap_or("nothing")}")
+    // (and nothing of it goes on: the Router's own story, come back to, is told to its end)
+    p.t.run_for(ob_camera_ms * 0.5 + ob_talk_ms)
+    let told = p.shown.length()
+    p.rests(world, "the Space \{way.0}")
+    debug_assert(p.shown.length() == told && p.previewed() is None, "\{way.0}: told again")
+    p.over()
+  }
+}
+
+test "onboarding v2: come back to after a restart, it is at its step with what was drafted, and no welcome" (world : World) {
+  let start = msg("onboarding_intro_start")
+  let p = ob_perf_start(at=Some(comma_app_state::ObStep::ObMac), knows=fn(f) { ob_perf_grants(f, 1) })
+  let hello = fn() {
+    if p.seen(msg("onboarding_intro_title")) > 0.0 || p.seen(start) > 0.0 || p.t.query(view::Role::Button, label=start) is Some(_) {
+      p.wrong.push("the welcome is there")
+    }
+  }
+  p.t.frame(ms=p.dt)
+  hello()
+  p.moves(world, "come back to at the Mac's step", 4400.0, built_from=Some(0.0), sees=hello)
+  let of = msg("onboarding_v2_step_of", args=[("at", "3"), ("count", "4")])
+  debug_assert(p.lit() == "Accessibility" && p.main().says == ob_perf_allow("Accessibility") && p.tells() == "Accessibility", "the grant that is left: \{p.lit()}, \{p.main().says}, \{p.tells()}")
+  debug_assert(p.row_is("Screen Recording").1 == "there" && p.t.query(view::Role::Group, label=of) is Some(_), "in the row of steps it had")
+  p.rests(world, "come back to at the Mac's step")
+  let asked = p.asked()
+  debug_assert(asked == "" && p.flow.untracked().draft == ob_perf_draft, "nothing is asked for by that, and the draft is as it was: \{asked}")
+  // (the last two given, it goes on to the Space, drawn as it was)
+  p.knows(fn(f) { ob_perf_grants(f, 3) })
+  p.t.run_for(600.0)
+  p.press()
+  p.moves(world, "on from there", 1800.0)
+  debug_assert(p.flow.untracked().step() == comma_app_state::ObStep::ObSpace && p.previewed() == Some("Launch"), "as it was drafted")
+  p.over()
+  // (at every step: there as it stands, at rest)
+  for step in comma_app_state::ob_all_steps {
+    let p = ob_perf_start(at=Some(step))
+    p.moves(world, "come back to at step \{p.flow.untracked().at + 1}", 6200.0, built_from=Some(0.0))
+    debug_assert(p.main().takes, "its button is there")
+    p.rests(world, "come back to at step \{p.flow.untracked().at + 1}")
+    p.over()
+  }
+}
+
+test "onboarding v2: come back to before the app can say what is left, it goes on by itself, unless someone acts" (world : World) {
+  let untold = fn(f : comma_app_state::ObFacts) -> comma_app_state::ObFacts { comma_app_state::ObFacts::{ ..f, permissions: comma_app_state::ObFact::FactUnknown } }
+  let all = fn(f : comma_app_state::ObFacts) -> comma_app_state::ObFacts { comma_app_state::ObFacts::{ ..f, permissions: ob_perf_grants(ob_perf_facts(comma_app_state::Platform::MacOS), 3).permissions } }
+  for acts in [false, true] {
+    let p = ob_perf_start(at=Some(comma_app_state::ObStep::ObMac), knows=untold)
+    let since = 600.0
+    p.t.run_for(since)
+    debug_assert(p.flow.untracked().step() == comma_app_state::ObStep::ObMac && p.main().says == msg("onboarding_v2_checking"), "not known yet: \{p.main().says}")
+    if acts {
+      p.tell(comma_app_state::ObEvent::ObPicked("notifications"))
+    }
+    p.knows(all)
+    p.moves(world, if acts { "all given, someone at it" } else { "all given, on by itself" }, 1800.0, goes=[comma_tokens::ms_state_change], built_from=Some(-since))
+    let step = p.flow.untracked().step()
+    debug_assert(step == (if acts { comma_app_state::ObStep::ObMac } else { comma_app_state::ObStep::ObSpace }), "acted: \{acts}")
+    p.over()
+  }
+}
+
+test "onboarding v2: the button's looks go over into each other when time alone changes them" (world : World) {
+  let p = ob_perf_start(at=Some(comma_app_state::ObStep::ObRouter))
+  p.t.run_for(700.0)
+  let cut = p.t.leaves_cut().length()
+  p.press()
+  p.t.run_for(ob_wait_shows_ms + ob_part_ms / 2.0)
+  // (halfway: the brand's under the quiet one, that one not all there yet)
+  let mut brand = 0.0
+  let mut quiet = 0.0
+  for d in p.t.drawn() {
+    if d.w == ob_main_w && d.h == ob_main_h && d.ground != 0L {
+      let seen = dof_seen(d)
+      if d.ground == comma_ui::colors().button_primary_bg { brand = seen } else { quiet = seen }
+    }
+  }
+  p.t.run_for(ob_part_ms)
+  let after = p.t.leaves_cut().length()
+  io_println("LOOKS halfway: the brand's \{brand}, the quiet one \{quiet}; \{after - cut} cut")
+  debug_assert(brand == 1.0 && quiet > 0.0 && quiet < 1.0 && after == cut, "one over the other: \{brand}, \{quiet}, \{after - cut} cut")
+  p.over()
+}
+
+test "onboarding v2: over a line several people share, iMessage's account is asked for, and said where it is none" (world : World) {
+  let shared = fn(why : String) -> comma_app_state::ObChannel { comma_app_state::ObChannel::{ ..comma_app_state::ObChannel::new("imessage", state=comma_app_state::ObLinkState::LinkAccount), why } }
+  let p = ob_perf_start(at=Some(comma_app_state::ObStep::ObRouter), knows=fn(f) { ob_perf_channel(f, shared("")) })
+  p.t.run_for(700.0)
+  let (none, refused) = (msg("settings_imessage_handle_invalid"), msg("settings_imessage_invalid_account"))
+  let b = p.main()
+  debug_assert(b.says == ob_perf_link("iMessage") && !b.takes, "whose it is to be is asked for first: \{b.says}")
+  p.t.click(view::Role::TextField, label=msg("settings_imessage_handle_label"))
+  p.t.type_text("lin@")
+  p.t.run_for(ob_typed_ms - 200.0)
+  debug_assert(p.seen(none) == 0.0, "not said while it is being written")
+  p.t.run_for(600.0)
+  debug_assert(p.seen(none) == 1.0 && !p.main().takes, "left so, it is none")
+  p.t.clear()
+  p.t.type_text("Lin@Example.com")
+  p.t.run_for(400.0)
+  debug_assert(p.seen(none) == 0.0 && p.main().takes, "one now")
+  p.t.key(ui::key_enter)
+  p.t.key_release(ui::key_enter)
+  p.t.run_for(700.0)
+  let asked = p.asked()
+  debug_assert(asked == "link imessage #1 as lin@example.com", "asked for with it: \{asked}")
+  p.answers("imessage", false)
+  p.channel(shared("invalid_imessage_handle"))
+  p.t.run_for(500.0)
+  debug_assert(p.seen(refused) == 1.0, "refused, by the server: \{p.seen(refused)}")
+  p.t.type_text("m")
+  p.t.run_for(400.0)
+  debug_assert(p.seen(refused) == 0.0 && p.main().takes, "another is another one")
+  // (refused for another reason, that is said over the button)
+  p.channel(comma_app_state::ObChannel::{ ..comma_app_state::ObChannel::new("imessage", state=comma_app_state::ObLinkState::LinkRefused), why: "imessage_capacity_reached" })
+  p.t.run_for(500.0)
+  debug_assert(p.seen(msg("settings_imessage_no_lines")) == 1.0 && p.main().says == msg("onboarding_v2_try_again"), "why: \{p.main().says}")
+  p.over()
+}
+
+// (the least room between what stands in the column over the button, and the button)
+fn ObPerf::room(self : ObPerf, f : ObFrame) -> Double {
+  let (left, right) = (f.pad - comma_tokens::space_lg, f.pad + f.column + comma_tokens::space_lg)
+  let foot = f.foot_at()
+  let mut least = foot
+  for d in self.t.drawn() {
+    let there = d.words != "" || d.image is Some(_) || d.ground != 0L
+    if there && d.x >= left && d.x + d.w <= right && d.y > f.words_at() && d.y < foot && foot - d.y - d.h < least && dof_seen(d) > 0.0 {
+      least = foot - d.y - d.h
+    }
+  }
+  least
+}
+
+test "onboarding v2: whatever stands under the channels, on any screen it is clear of the button" (world : World) {
+  let waits = fn(id : String, to : String, say : String) -> comma_app_state::ObChannel { comma_app_state::ObChannel::{ ..comma_app_state::ObChannel::new(id, state=comma_app_state::ObLinkState::LinkWaiting), to, say } }
+  let shared = comma_app_state::ObChannel::new("imessage", state=comma_app_state::ObLinkState::LinkAccount)
+  let refused = comma_app_state::ObChannel::{ ..comma_app_state::ObChannel::new("imessage", state=comma_app_state::ObLinkState::LinkRefused), why: "imessage_capacity_reached" }
+  let wrong : Array[String] = []
+  let mut least = 1000.0
+  for zh in [false, true] {
+    for h in [692.0, 760.0, 819.0, 820.0, 900.0, 1080.0] {
+      let screen = (1180.0, h)
+      let p = ob_perf_start(at=Some(comma_app_state::ObStep::ObRouter), screen~, zh~)
+      p.t.use_inter_advances()
+      let f = ob_frame(screen.0, screen.1)
+      let looks = fn(what : String) {
+        p.t.run_for(900.0)
+        let room = p.room(f)
+        if room < comma_tokens::space_lg - 0.5 {
+          wrong.push("\{what} at \{h.to_int()}, \{if zh { "zh" } else { "en" }}: \{room}")
+        }
+        if room < least {
+          least = room
+        }
+      }
+      looks("the list")
+      p.channel(waits("imessage", "+15550100", "LINK-4821"))
+      looks("a code to scan")
+      p.channel(shared)
+      looks("whose account")
+      p.t.click(view::Role::TextField, label=msg("settings_imessage_handle_label"))
+      p.t.type_text("lin@")
+      p.t.run_for(ob_typed_ms)
+      looks("no account")
+      p.channel(refused)
+      looks("refused")
+      p.tell(comma_app_state::ObEvent::ObLooked("telegram"))
+      p.channel(waits("telegram", "@comma_bot", ""))
+      looks("in the browser")
+      p.tell(comma_app_state::ObEvent::ObLooked("signal"))
+      p.channel(waits("signal", "+15550100", "LINK-4821"))
+      looks("a line to send")
+      p.channel(ob_perf_live("telegram", "@lin_park"))
+      p.channel(comma_app_state::ObChannel::new("signal"))
+      looks("this one too")
+      p.over()
+    }
+  }
+  set_locale(comma_i18n::Locale::En)
+  io_println("ROOM over the button: \{least} at the least")
+  debug_assert(wrong.length() == 0, wrong.join("\n"))
+}
+
+test "v2 return settings does not request permission again" {
+  let m = comma_app_state::AppModel::new(platform=comma_app_state::Platform::MacOS)
+  let fx : Array[comma_app_state::Effect] = []
+  m.on_effect(fn(e) { fx.push(e) })
+  let reply = fn(_e : comma_app_state::ObEvent) { () }
+  let ask = comma_app_state::ObAsk::{ id: "screenRecording", show: 1, attempt: 1 }
+  ob_perform(m, comma_app_state::ObFx::FxAllow(ask), fn() { comma_app_state::ObFacts::untold() }, reply)
+  debug_assert(fx == [comma_app_state::Effect::RequestHostPermission(ask.id)], "Allow requests the helper")
+  for id in ["accessibility", "screenRecording", "notifications"] {
+    fx.clear()
+    ob_perform(m, comma_app_state::ObFx::FxSettings(id), fn() { comma_app_state::ObFacts::untold() }, reply)
+    debug_assert(fx == [comma_app_state::Effect::OpenHostPermissionSettings(id)], "Settings opens the pane")
+  }
+}
+
+test "v2 return Router practices the current shortcut without leaving the channel" {
+  for platform in [comma_app_state::Platform::Windows, comma_app_state::Platform::MacOS] {
+    let p = ob_perf_start(platform~, at=Some(comma_app_state::ObStep::ObRouter))
+    let mac = platform == comma_app_state::Platform::MacOS
+    let name = if mac { msg("onboarding_v2_this_mac") } else { msg("onboarding_v2_this_computer") }
+    let done = fn() { p.t.query(view::Role::Status, label=msg("onboarding_shortcut_done_title")).is_some() }
+    p.t.run_for(1600.0)
+    let channel = p.lit()
+    debug_assert(p.seen(name) > 0.0 && p.seen(if mac { "⌥" } else { "Alt" }) > 0.0 && p.seen(",") > 0.0, "default keys")
+    let cap_x = fn() -> Double {
+      for d in p.t.drawn() {
+        if d.words == (if mac { "⌥" } else { "Alt" }) && dof_seen(d) > 0.0 { return d.x }
+      }
+      return -1.0
+    }
+    let before = cap_x()
+    p.chord(1000 + 44, ui::mod_ctrl | ui::mod_alt)
+    debug_assert(!done(), "AltGr")
+    p.chord(1000 + 44, ui::mod_alt)
+    debug_assert(done() && before >= 0.0 && cap_x() == before, "default shortcut verified in place")
+    p.bind_shortcut("Alt+0")
+    p.chord(48, ui::mod_alt)
+    debug_assert(!done() && p.seen("0") > 0.0, "F7 is not zero")
+    p.bind_shortcut("Alt+A")
+    p.chord(ui::key_code_select_all, ui::mod_ctrl)
+    debug_assert(!done(), "Ctrl+A is not Alt+A")
+    p.bind_shortcut("Alt+Shift+K")
+    debug_assert(p.seen("K") > 0.0 && p.seen(if mac { "⇧" } else { "Shift" }) > 0.0, "rebound keys")
+    p.chord(1000 + 75, ui::mod_alt)
+    debug_assert(!done(), "missing Shift")
+    p.chord(1000 + 75, ui::mod_alt | ui::mod_shift_key)
+    debug_assert(done() && p.lit() == channel && p.flow.untracked().step() == comma_app_state::ObStep::ObRouter, "channel unchanged")
+    p.bind_shortcut("")
+    debug_assert(!done() && p.seen(name) == 0.0, "cleared")
+    p.over()
+  }
+}
+
+test "v2 return Router leaves the iMessage account field in control" {
+  let account = comma_app_state::ObChannel::new("imessage", state=comma_app_state::ObLinkState::LinkAccount)
+  let p = ob_perf_start(at=Some(comma_app_state::ObStep::ObRouter), knows=fn(f) { ob_perf_channel(f, account) })
+  p.t.run_for(700.0)
+  p.bind_shortcut("Cmd+V")
+  debug_assert(p.t.key_catching(), "before editing")
+  p.t.click(view::Role::TextField, label=msg("settings_imessage_handle_label"))
+  debug_assert(!p.t.key_catching(), "field has the keys")
+  p.t.type_text("lin")
+  p.bind_shortcut("Alt+,")
+  p.t.key(1000 + 44, mods=ui::mod_alt)
+  p.t.key_release(1000 + 44, mods=0)
+  p.t.type_text("@example.com")
+  p.t.run_for(400.0)
+  debug_assert(p.t.query(view::Role::Status, label=msg("onboarding_shortcut_done_title")).is_none(), "no practice while typing")
+  p.t.key(ui::key_enter)
+  p.t.key_release(ui::key_enter)
+  p.t.run_for(700.0)
+  debug_assert(p.asked() == "link imessage #1 as lin@example.com", "submitted the account")
+  p.over()
+}
+
+fn ObPerf::bind_shortcut(self : ObPerf, accel : String) -> Unit {
+  self.m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::SetPref(comma_app_state::open_comma_pref, accel))))
+  self.t.run_for(600.0)
+}
+
+fn ObPerf::chord(self : ObPerf, code : Int, mods : Int) -> Unit {
+  self.t.key(code, mods~)
+  self.t.key_release(code, mods=0)
+  self.t.run_for(400.0)
+}
+
+test "v2 return Router recognizes native edit commands only with the configured modifiers" {
+  for platform in [comma_app_state::Platform::MacOS, comma_app_state::Platform::Windows] {
+    let p = ob_perf_start(platform~, at=Some(comma_app_state::ObStep::ObRouter))
+    let main = if platform == comma_app_state::Platform::MacOS { ui::mod_cmd } else { ui::mod_ctrl }
+    for item in [("Shift+CmdOrCtrl+A", ui::key_code_select_all, ui::mod_shift_key), ("Alt+CmdOrCtrl+C", ui::key_code_copy, ui::mod_alt), ("Shift+CmdOrCtrl+X", ui::key_code_cut, ui::mod_shift_key)] {
+      let (binding, code, extra) = item
+      p.bind_shortcut(binding)
+      debug_assert(!p.t.key_catching())
+      p.chord(code, main)
+      debug_assert(p.t.query(view::Role::Status, label=msg("onboarding_shortcut_done_title")) is None)
+      p.chord(code, main | extra)
+      debug_assert(p.t.query(view::Role::Status, label=msg("onboarding_shortcut_done_title")) is Some(_), binding)
+    }
+    p.over()
+  }
+}
+
+test "v2 return Router catches paste and system shortcuts while keeping mute and navigation" {
+  for platform in [comma_app_state::Platform::MacOS, comma_app_state::Platform::Windows] {
+    let p = ob_perf_start(platform~, at=Some(comma_app_state::ObStep::ObRouter))
+    let main = if platform == comma_app_state::Platform::MacOS { ui::mod_cmd } else { ui::mod_ctrl }
+    let done = fn() { p.t.query(view::Role::Status, label=msg("onboarding_shortcut_done_title")).is_some() }
+    p.t.run_for(700.0)
+    debug_assert(!p.t.key_catching(), "ordinary shortcut")
+    p.bind_shortcut("Shift+CmdOrCtrl+V")
+    debug_assert(p.t.key_catching(), "intercept paste")
+    let muted = fn() { p.t.query(view::Role::Button, label=msg("onboarding_sound_unmute")).is_some() }
+    let was = muted()
+    p.chord(1000 + 109, 0)
+    debug_assert(muted() != was && !done(), "M still toggles sound")
+    p.chord(1000 + 86, main | ui::mod_shift_key)
+    debug_assert(done() && !p.t.key_catching(), "release after practice")
+    if platform == comma_app_state::Platform::Windows {
+      p.bind_shortcut("Alt+Space")
+      debug_assert(p.t.key_catching())
+      p.chord(ui::key_space, ui::mod_alt)
+      debug_assert(done() && !p.t.key_catching(), "system menu")
+      p.bind_shortcut("Cmd+K")
+      debug_assert(p.t.key_catching())
+      p.chord(ui::key_tab, 0)
+      debug_assert(!p.t.key_catching(), "Tab leaves the catcher")
+      p.bind_shortcut("Alt+,")
+    }
+    p.bind_shortcut("CmdOrCtrl+V")
+    debug_assert(p.t.key_catching())
+    p.chord(ui::key_enter, main)
+    debug_assert(p.asked().contains("link "), "main action")
+    p.chord(ui::key_escape, 0)
+    debug_assert(!p.t.key_catching() && p.flow.untracked().step() != comma_app_state::ObStep::ObRouter, "back releases focus")
+    p.over()
+  }
+}
+
+test "v2 return Router takes and releases the paste shortcut without layout during motion" (world : World) {
+  let p = ob_perf_start(at=Some(comma_app_state::ObStep::ObTools))
+  p.bind_shortcut("Cmd+V")
+  p.t.run_for(3000.0)
+  debug_assert(!p.t.key_catching())
+  p.tell(comma_app_state::ObEvent::ObPass)
+  p.moves(world, "catch on Router", 6200.0, whole=ob_camera_ms)
+  debug_assert(p.t.key_catching())
+  p.tell(comma_app_state::ObEvent::ObPass)
+  p.moves(world, "release on Mac", 4000.0, goes=[ob_camera_ms], whole=ob_camera_ms)
+  debug_assert(!p.t.key_catching())
+  p.over()
+}

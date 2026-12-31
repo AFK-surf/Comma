@@ -221,7 +221,9 @@ defmodule CommaWeb.RecommendationOAuthSource do
          # Each request ends by the source deadline, so a slow one cannot
          # consume the read that the others completed.
          http = fn kind, spec ->
-           RecommendationMemberRead.request(deadline, fn -> request(kind, token, spec) end)
+           RecommendationMemberRead.request(deadline, fn ->
+             request_with_refresh(kind, workspace, identity, provider, token, spec)
+           end)
          end,
          {:ok, selected} <-
            member_request(
@@ -323,7 +325,14 @@ defmodule CommaWeb.RecommendationOAuthSource do
         RecommendationMemberRead.call(
           deadline,
           fn ->
-            request(provider, token, {:get, lark_url(provider, req_path), [params: req_params]})
+            request_with_refresh(
+              provider,
+              workspace,
+              identity,
+              provider,
+              token,
+              {:get, lark_url(provider, req_path), [params: req_params]}
+            )
           end,
           retry?
         )
@@ -798,7 +807,14 @@ defmodule CommaWeb.RecommendationOAuthSource do
              provider,
              fn method, path, options ->
                RecommendationMemberRead.request(deadline, fn ->
-                 request(provider, token, {method, lark_url(provider, path), options})
+                 request_with_refresh(
+                   provider,
+                   workspace,
+                   identity,
+                   provider,
+                   token,
+                   {method, lark_url(provider, path), options}
+                 )
                end)
              end,
              SystemsClock.utc_now(),
@@ -1897,13 +1913,43 @@ defmodule CommaWeb.RecommendationOAuthSource do
 
   defp recent_open_work?(_timestamp), do: false
 
-  # Slack refusing the grant itself, or a 401 from a provider, marks the
-  # connection for reauthorization so Plugins asks the member to reconnect.
-  # A 401 is left to the next refresh for a connection that can refresh.
+  # Slack refusing the grant itself marks the connection for reauthorization so
+  # Plugins asks the member to reconnect. Expired-access-token codes (`99991677`
+  # on Feishu/Lark, `token_expired`) expire local `expires_at` via CAS when a
+  # refresh token is present so the next resolution refreshes instead of
+  # poisoning the grant; bare 401s keep `refreshable: :keep`.
   @refused_codes ~w(
-    token_revoked invalid_auth account_inactive not_authed token_expired
-    99991663 99991668 99991677
+    token_revoked invalid_auth account_inactive not_authed
+    99991663 99991668
   )
+  @refreshable_refused_codes ~w(token_expired 99991677)
+
+  defp request_with_refresh(
+         kind,
+         workspace,
+         identity,
+         provider,
+         {token, _conn_id} = token_ref,
+         spec
+       ) do
+    case request(kind, token_ref, spec) do
+      {:error, {:member_provider_error, code}} = err
+      when code in @refreshable_refused_codes and elem(spec, 0) == :get ->
+        case member_token(workspace, identity, provider) do
+          {:ok, {fresh_token, _} = fresh_ref} when fresh_token != token ->
+            request(kind, fresh_ref, spec)
+
+          {:error, :reauthorization_required} = reauth_err ->
+            reauth_err
+
+          _ ->
+            err
+        end
+
+      other ->
+        other
+    end
+  end
 
   defp request(provider, {token, connection_id}, spec) do
     result = request(provider, token, spec)
@@ -1965,6 +2011,10 @@ defmodule CommaWeb.RecommendationOAuthSource do
   defp note_refused({:error, {:member_provider_error, code}}, connection_id, token)
        when code in @refused_codes and is_binary(connection_id),
        do: SalixStore.OAuth.mark_token_refused(connection_id, token)
+
+  defp note_refused({:error, {:member_provider_error, code}}, connection_id, token)
+       when code in @refreshable_refused_codes and is_binary(connection_id),
+       do: SalixStore.OAuth.mark_token_expired(connection_id, token)
 
   defp note_refused({:error, {:oauth_provider_http, 401}}, connection_id, token)
        when is_binary(connection_id),

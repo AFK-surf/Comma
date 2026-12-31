@@ -16,19 +16,14 @@ defmodule SalixMeetNative do
 
         case :global.whereis_name(key(meeting_id)) do
           pid when is_pid(pid) ->
-            {:ok, pid, :reused}
+            case Runtime.phase(pid) do
+              :active -> {:ok, pid, :reused}
+              phase when phase in [:draining, :busy] -> {:error, :runtime_draining}
+              :dead -> start_new(request, meeting_id, opts)
+            end
 
           :undefined ->
-            code = meeting_code(request["meet_url"])
-            keys = claim_keys(request, code, opts)
-
-            case existing_claim_owner(keys) do
-              owner when is_pid(owner) ->
-                reused(owner, meeting_id)
-
-              nil ->
-                start_checked(request, meeting_id, keys, opts)
-            end
+            start_new(request, meeting_id, opts)
         end
     end
   end
@@ -55,6 +50,21 @@ defmodule SalixMeetNative do
     end
   end
 
+  @spec join_status(String.t()) :: {:ok, :active | :draining | :none}
+  def join_status(meeting_id) do
+    case :global.whereis_name(key(meeting_id)) do
+      pid when is_pid(pid) ->
+        case Runtime.phase(pid) do
+          :active -> {:ok, :active}
+          phase when phase in [:draining, :busy] -> {:ok, :draining}
+          :dead -> {:ok, :none}
+        end
+
+      :undefined ->
+        {:ok, :none}
+    end
+  end
+
   @spec local_status(String.t()) :: :live | :none
   def local_status(meeting_id) do
     case :global.whereis_name(key(meeting_id)) do
@@ -68,6 +78,19 @@ defmodule SalixMeetNative do
     for {__MODULE__, meeting_id} <- :global.registered_names(),
         is_binary(meeting_id),
         do: meeting_id
+  end
+
+  defp start_new(request, meeting_id, opts) do
+    code = meeting_code(request["meet_url"])
+    keys = claim_keys(request, code, opts)
+
+    case existing_claim_owner(keys) do
+      owner when is_pid(owner) ->
+        reused(owner, meeting_id)
+
+      nil ->
+        start_checked(request, meeting_id, keys, opts)
+    end
   end
 
   defp start_checked(request, meeting_id, claim_keys, opts) do
@@ -84,9 +107,14 @@ defmodule SalixMeetNative do
   # One bot per group+Meet code (and per authenticated Google profile+Meet code).
   # Guest bots of different groups may join the same Google Meet concurrently.
   defp reused(pid, meeting_id) do
-    if :global.whereis_name(key(meeting_id)) == pid,
-      do: {:ok, pid, :reused},
-      else: {:error, :meet_in_use}
+    if :global.whereis_name(key(meeting_id)) == pid do
+      case Runtime.phase(pid) do
+        :active -> {:ok, pid, :reused}
+        _ -> {:error, :runtime_draining}
+      end
+    else
+      {:error, :meet_in_use}
+    end
   end
 
   defp existing_claim_owner(keys) do

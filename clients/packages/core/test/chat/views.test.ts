@@ -416,7 +416,7 @@ describe("a window's view of a conversation", () => {
       {
         id: localFileRef,
         status: "failed",
-        error: "The file exceeds the 512 MB limit",
+        error: { code: "too_large", limit: 512 * 1024 * 1024 },
         refused: true,
       },
     ]);

@@ -413,25 +413,40 @@ import XCTest
     }
 
     func testMatchLegacyRegularFallbackOnMediumAndRenderBudgetCap() {
-        // Exact Web/Pion Match priority across all 5 sizes (with and without default)
+        // Exact MATCH_CASE_FALLBACK contract from chat-contract viewTree.ts across all 5 sizes:
+        // small: ["small", "regular", "default"]
+        // medium: ["medium", "regular", "small", "default", "large"]
+        // large: ["large", "default"]
+        // expanded: ["expanded", "default", "large"]
+        // chat: ["chat", "default", "expanded", "large"]
         let legacyRegular = ["regular": [1]]
         XCTAssertEqual(CirMatchResolver.resolve(cases: legacyRegular, size: .small), [1])
-        XCTAssertNil(CirMatchResolver.resolve(cases: legacyRegular, size: .medium))
+        XCTAssertEqual(CirMatchResolver.resolve(cases: legacyRegular, size: .medium), [1])
         XCTAssertNil(CirMatchResolver.resolve(cases: legacyRegular, size: .large))
         XCTAssertNil(CirMatchResolver.resolve(cases: legacyRegular, size: .chat))
         XCTAssertNil(CirMatchResolver.resolve(cases: legacyRegular, size: .expanded))
 
         let withDefault = ["small": [1], "large": [3], "expanded": [4], "default": [9]]
         XCTAssertEqual(CirMatchResolver.resolve(cases: withDefault, size: .small), [1])
-        XCTAssertEqual(CirMatchResolver.resolve(cases: withDefault, size: .medium), [9])
+        XCTAssertEqual(CirMatchResolver.resolve(cases: withDefault, size: .medium), [1])
         XCTAssertEqual(CirMatchResolver.resolve(cases: withDefault, size: .large), [3])
         XCTAssertEqual(CirMatchResolver.resolve(cases: withDefault, size: .chat), [9])
         XCTAssertEqual(CirMatchResolver.resolve(cases: withDefault, size: .expanded), [4])
 
         let withoutDefault = ["small": [1], "large": [3], "expanded": [4]]
-        XCTAssertEqual(CirMatchResolver.resolve(cases: withoutDefault, size: .medium), [3])
-        XCTAssertNil(CirMatchResolver.resolve(cases: withoutDefault, size: .chat))
-        XCTAssertNil(CirMatchResolver.resolve(cases: ["small": [1]], size: .medium))
+        XCTAssertEqual(CirMatchResolver.resolve(cases: withoutDefault, size: .medium), [1])
+        XCTAssertEqual(CirMatchResolver.resolve(cases: withoutDefault, size: .chat), [4])
+        XCTAssertEqual(CirMatchResolver.resolve(cases: ["small": [1]], size: .medium), [1])
+
+        // Full Medium priority chain: medium > regular > small > default > large
+        XCTAssertEqual(CirMatchResolver.resolve(cases: ["medium": [2], "regular": [1], "small": [5], "default": [9], "large": [3]], size: .medium), [2])
+        XCTAssertEqual(CirMatchResolver.resolve(cases: ["regular": [1], "small": [5], "default": [9], "large": [3]], size: .medium), [1])
+        XCTAssertEqual(CirMatchResolver.resolve(cases: ["small": [5], "default": [9], "large": [3]], size: .medium), [5])
+        XCTAssertEqual(CirMatchResolver.resolve(cases: ["default": [9], "large": [3]], size: .medium), [9])
+        XCTAssertEqual(CirMatchResolver.resolve(cases: ["large": [3]], size: .medium), [3])
+        // Expanded & Chat fallback to large
+        XCTAssertEqual(CirMatchResolver.resolve(cases: ["large": [3]], size: .expanded), [3])
+        XCTAssertEqual(CirMatchResolver.resolve(cases: ["large": [3]], size: .chat), [3])
 
         // Unknown node kind must fail closed (nil), never crash
         let unknownNode: [String: Any] = [
@@ -1141,5 +1156,258 @@ import XCTest
         let tileFitted = tileHost.sizeThatFits(in: CGSize(width: 361, height: 1400))
         XCTAssertGreaterThan(tileFitted.height, 60)
         XCTAssertLessThan(tileFitted.height, 260, "marker=bar in Large Tile must not expand row height to 1400pt (got \(tileFitted.height))")
+    }
+
+    // MARK: - Metric Real-Width Uniform Grid Autoshrink & Narrow Column Folding
+
+    func testMetricGridAutoshrinkUniformFontAndNarrowColumnFolding() throws {
+        func makeMetricGridPayload(cols: Int, metrics: [(label: String, value: String, unit: String?)], wrappedInInset: Bool = false) throws -> CirPayload {
+            var nodes: [[String: Any]] = []
+            // 0: Surface, 1: Grid
+            var gridChildren: [Int] = []
+            nodes.append(["type": "Surface", "props": ["title": "Daily Metrics"], "children": [1]])
+            nodes.append(["type": "Grid", "props": ["cols": cols, "gap": "sm"], "children": []])
+            for m in metrics {
+                var props: [String: Any] = ["label": m.label, "value": m.value]
+                if let u = m.unit { props["unit"] = u }
+                let metricIdx = nodes.count
+                nodes.append(["type": "Metric", "props": props])
+                if wrappedInInset {
+                    let insetIdx = nodes.count
+                    nodes.append(["type": "Inset", "props": ["gap": "sm"], "children": [metricIdx]])
+                    gridChildren.append(insetIdx)
+                } else {
+                    gridChildren.append(metricIdx)
+                }
+            }
+            nodes[1]["children"] = gridChildren
+            let raw: [String: Any] = [
+                "version": 6, "format": "cir/1", "summary": "Metric Grid Stress",
+                "consts": [], "data": [:], "state": [:], "exprs": [], "handlers": [],
+                "nodes": nodes, "root": 0,
+            ]
+            return try XCTUnwrap(CirPayloadDecoder.decode(raw: raw))
+        }
+
+        let envMedium = CirEnv(size: .medium, nowMs: Self.fixedNowMs, state: [:])
+        let envLarge = CirEnv(size: .large, nowMs: Self.fixedNowMs, state: [:])
+        let gap: CGFloat = 6 // "sm"
+
+        // 1. 3-col narrow card (295pt & 310pt outer -> content ~267pt / 282pt) with 12,580 / $2,280 / -$48,920
+        let threeColPayload = try makeMetricGridPayload(cols: 3, metrics: [
+            ("Orders", "12,580", nil),
+            ("Revenue", "$2,280", nil),
+            ("Delta", "-$48,920", nil),
+        ])
+        for cardW in [CGFloat(295), CGFloat(310)] {
+            let contentRoom = cardW - 28 // Medium Surface pad 14 * 2
+            let plan = CirMetricLayout.planGrid(
+                payload: threeColPayload,
+                gridNode: threeColPayload.nodes[1],
+                env: envMedium,
+                outerRoom: contentRoom,
+                gap: gap
+            )
+            let fontSize = try XCTUnwrap(plan.sharedFontSize)
+            XCTAssertTrue(CirMetricLayout.fontSteps.contains(fontSize), "Shared font size must come from token ladder")
+            XCTAssertGreaterThanOrEqual(fontSize, CirMetricLayout.minFontSize)
+            XCTAssertTrue(plan.fitsAll, "3-col metrics at \(cardW)pt must fit cleanly without overflow")
+            for val in ["12,580", "$2,280", "-$48,920"] {
+                let measured = CirMetricLayout.measureValue(val, fontSize: fontSize)
+                XCTAssertLessThanOrEqual(measured, plan.colRoom - CirMetricLayout.safetyMargin, "\(val) at \(fontSize)pt must fit colRoom \(plan.colRoom)")
+            }
+        }
+
+        // 2. 4-col with long currency $123,456.78 and $1,234,567 across width sweep 240..420pt
+        let fourColMetrics: [(label: String, value: String, unit: String?)] = [
+            ("Volume", "12,580", "ops"),
+            ("Avg", "$2,280", nil),
+            ("Gross", "$123,456.78", nil),
+            ("Annual", "$1,234,567", "USD"),
+        ]
+        let fourColLongPayload = try makeMetricGridPayload(cols: 4, metrics: fourColMetrics)
+        for cardW in stride(from: CGFloat(240), through: CGFloat(420), by: 15) {
+            let contentRoom = cardW - 28
+            let plan = CirMetricLayout.planGrid(
+                payload: fourColLongPayload,
+                gridNode: fourColLongPayload.nodes[1],
+                env: envLarge,
+                outerRoom: contentRoom,
+                gap: gap
+            )
+            let fontSize = try XCTUnwrap(plan.sharedFontSize)
+            XCTAssertTrue(CirMetricLayout.fontSteps.contains(fontSize) || fontSize >= CirMetricLayout.emergencyMinFontSize)
+            XCTAssertTrue(plan.effectiveCols == 1 || plan.effectiveCols == 2 || plan.effectiveCols == 4)
+            if cardW <= 295 {
+                XCTAssertEqual(plan.effectiveCols, 2, "4-col long currency at \(cardW)pt must auto-fold to 2 cols")
+            }
+            for item in fourColMetrics {
+                var measured = CirMetricLayout.measureValue(item.value, fontSize: fontSize)
+                if !plan.hideInlineUnit, let unit = item.unit {
+                    measured += CirMetricLayout.unitSpacing + CirMetricLayout.measureUnit(unit)
+                }
+                XCTAssertLessThanOrEqual(measured, plan.colRoom - CirMetricLayout.safetyMargin, "\(item.value) (unit=\(item.unit ?? "nil"), hide=\(plan.hideInlineUnit)) must not overflow colRoom \(plan.colRoom) at cardW=\(cardW)")
+            }
+        }
+
+        // 2b. Inline unit hiding stage (fits without dropping columns once long unit is hidden)
+        let unitHidePayload = try makeMetricGridPayload(cols: 3, metrics: [
+            ("A", "12,580", "units/mo"),
+            ("B", "$2,280", "USD/mo"),
+            ("C", "9,410", "req/sec"),
+        ])
+        let unitHidePlan = CirMetricLayout.planGrid(
+            payload: unitHidePayload,
+            gridNode: unitHidePayload.nodes[1],
+            env: envMedium,
+            outerRoom: 220,
+            gap: gap
+        )
+        XCTAssertTrue(unitHidePlan.hideInlineUnit, "Long inline units in narrow 3-col Grid must hide inline unit to preserve full digits")
+        XCTAssertTrue(unitHidePlan.fitsAll)
+
+        // 2c. Mixed Grid (Metric + Text) folds to 2 cols when narrow; extreme long currency folds to 1 col + proportional shrink
+        let mixedRaw: [String: Any] = [
+            "version": 6, "format": "cir/1", "summary": "Mixed Grid",
+            "consts": [], "data": [:], "state": [:], "exprs": [], "handlers": [],
+            "nodes": [
+                ["type": "Grid", "props": ["cols": 4, "gap": "sm"], "children": [1, 2, 3, 4]],
+                ["type": "Metric", "props": ["label": "Gross", "value": "$123,456.78"]],
+                ["type": "Metric", "props": ["label": "Net", "value": "$1,234,567"]],
+                ["type": "Text", "props": ["text": "Updated"]],
+                ["type": "Metric", "props": ["label": "Avg", "value": "$2,280"]],
+            ],
+            "root": 0,
+        ]
+        let mixedPayload = try XCTUnwrap(CirPayloadDecoder.decode(raw: mixedRaw))
+        let mixedPlan = CirMetricLayout.planGrid(payload: mixedPayload, gridNode: mixedPayload.nodes[0], env: envMedium, outerRoom: 240, gap: gap)
+        XCTAssertFalse(mixedPlan.isPureMetricGrid)
+        XCTAssertEqual(mixedPlan.effectiveCols, 2, "Mixed Grid with overflowing Metrics must also fold to 2 cols")
+        XCTAssertTrue(mixedPlan.fitsAll)
+
+        let extremePayload = try makeMetricGridPayload(cols: 3, metrics: [
+            ("Extreme", "-$123,456,789,012.34", "USD"),
+            ("Short", "980", nil),
+            ("Mid", "$2,280", nil),
+        ])
+        let extremePlan = CirMetricLayout.planGrid(payload: extremePayload, gridNode: extremePayload.nodes[1], env: envMedium, outerRoom: 150, gap: gap)
+        let extremeFont = try XCTUnwrap(extremePlan.sharedFontSize)
+        XCTAssertEqual(extremePlan.effectiveCols, 1, "Extreme long currency at 150pt must fold down to 1 col")
+        XCTAssertGreaterThanOrEqual(extremeFont, CirMetricLayout.emergencyMinFontSize)
+        XCTAssertLessThanOrEqual(CirMetricLayout.measureValue("-$123,456,789,012.34", fontSize: extremeFont), extremePlan.colRoom - CirMetricLayout.safetyMargin)
+
+        // 2d. Row sibling Metric shared font size + bold legibility trait cache
+        let rowRaw: [String: Any] = [
+            "version": 6, "format": "cir/1", "summary": "Row Sibling Metrics",
+            "consts": [], "data": [:], "state": [:], "exprs": [], "handlers": [],
+            "nodes": [
+                ["type": "Row", "props": ["gap": "sm", "justify": "between"], "children": [1, 2]],
+                ["type": "Metric", "props": ["label": "Count", "value": "980"]],
+                ["type": "Metric", "props": ["label": "Total", "value": "$1,234,567.89", "delta": ["value": "+12.4%", "direction": "up"]]],
+            ],
+            "root": 0,
+        ]
+        let rowPayload = try XCTUnwrap(CirPayloadDecoder.decode(raw: rowRaw))
+        let rowPlan = try XCTUnwrap(CirMetricLayout.planRow(payload: rowPayload, rowNode: rowPayload.nodes[0], env: envMedium, childRoom: 120))
+        XCTAssertLessThanOrEqual(rowPlan.fontSize, 24, "Row sibling Metrics must share font size capped at 24pt")
+        XCTAssertTrue(rowPlan.fitsAll)
+        let regularTraits = UITraitCollection(legibilityWeight: .regular)
+        let boldTraits = UITraitCollection(legibilityWeight: .bold)
+        XCTAssertGreaterThanOrEqual(
+            CirMetricLayout.measureValue("$123,456.78", fontSize: 18, traits: boldTraits),
+            CirMetricLayout.measureValue("$123,456.78", fontSize: 18, traits: regularTraits)
+        )
+
+        // 3. Penetrate Inset / Stack / active Match, and stop at nested Grid / Row / Tabs
+        let nestedRaw: [String: Any] = [
+            "version": 6, "format": "cir/1", "summary": "Nested Metric Collection",
+            "consts": [], "data": [:], "state": [:], "exprs": [], "handlers": [],
+            "nodes": [
+                ["type": "Grid", "props": ["cols": 3, "gap": "sm"], "children": [1, 2, 3]],
+                ["type": "Inset", "props": [:], "children": [4]],
+                ["type": "Stack", "props": [:], "children": [5]],
+                ["type": "Match", "cases": ["medium": [6], "large": [7]]],
+                ["type": "Metric", "props": ["label": "A", "value": "12,580"]],
+                ["type": "Metric", "props": ["label": "B", "value": "$123,456.78"]],
+                ["type": "Metric", "props": ["label": "C", "value": "-$9,840", "unit": "USD"]],
+                ["type": "Metric", "props": ["label": "C-Large", "value": "999,999,999,999"]],
+            ],
+            "root": 0,
+        ]
+        let nestedPayload = try XCTUnwrap(CirPayloadDecoder.decode(raw: nestedRaw))
+        let collected = CirMetricLayout.collectGridMetrics(payload: nestedPayload, gridNode: nestedPayload.nodes[0], env: envMedium)
+        XCTAssertEqual(collected.metrics.count, 3, "Must collect Metrics through Inset, Stack, and active Match only")
+        XCTAssertTrue(collected.isPureMetricGrid)
+        XCTAssertEqual(collected.metrics[0].insetPadding, CirMetricLayout.insetHorizontalPadding)
+        XCTAssertEqual(collected.metrics[2].value, "-$9,840", "Active Medium Match branch must be collected, not Large")
+
+        // Nested Row stops collection and marks grid non-pure
+        let stopRaw: [String: Any] = [
+            "version": 6, "format": "cir/1", "summary": "Stop Boundary",
+            "consts": [], "data": [:], "state": [:], "exprs": [], "handlers": [],
+            "nodes": [
+                ["type": "Grid", "props": ["cols": 3, "gap": "sm"], "children": [1, 2]],
+                ["type": "Metric", "props": ["label": "A", "value": "$2,280"]],
+                ["type": "Row", "props": [:], "children": [3]],
+                ["type": "Metric", "props": ["label": "Inner", "value": "$999,999,999"]],
+            ],
+            "root": 0,
+        ]
+        let stopPayload = try XCTUnwrap(CirPayloadDecoder.decode(raw: stopRaw))
+        let stopCollected = CirMetricLayout.collectGridMetrics(payload: stopPayload, gridNode: stopPayload.nodes[0], env: envMedium)
+        XCTAssertEqual(stopCollected.metrics.count, 1, "Nested Row must stop Metric collection")
+        XCTAssertFalse(stopCollected.isPureMetricGrid)
+
+        // 4. SwiftUI host render with containerWidth (295pt / 310pt), delta, Match -> Surface, Stack center, Row end/between, Tabs/Collapse reset
+        let complexHostRaw: [String: Any] = [
+            "version": 6, "format": "cir/1", "summary": "Complex Host",
+            "consts": [], "data": [:], "state": [:], "exprs": [], "handlers": [],
+            "nodes": [
+                ["type": "Match", "cases": ["medium": [1], "default": [1]]],
+                ["type": "Surface", "props": ["title": "Metrics & Alignment"], "children": [2, 3, 4]],
+                ["type": "Stack", "props": ["align": "center"], "children": [5]],
+                ["type": "Row", "props": ["justify": "end", "gap": "sm"], "children": [6, 7]],
+                ["type": "Collapse", "props": ["title": "More", "open": true], "children": [8]],
+                ["type": "Metric", "props": ["label": "Centered", "value": "$123,456.78", "delta": ["value": "+14.2%", "direction": "up"]]],
+                ["type": "Metric", "props": ["label": "Left", "value": "980"]],
+                ["type": "Metric", "props": ["label": "Right", "value": "-$123,456,789,012.34"]],
+                ["type": "Metric", "props": ["label": "Inside Collapse", "value": "42"]],
+            ],
+            "root": 0,
+        ]
+        let complexPayload = try XCTUnwrap(CirPayloadDecoder.decode(raw: complexHostRaw))
+        for width in [CGFloat(295), CGFloat(310)] {
+            let host1 = UIHostingController(rootView: CirCardView(payload: fourColLongPayload, size: .medium, nowOverrideMs: Self.fixedNowMs, containerWidth: width))
+            let fitted1 = host1.sizeThatFits(in: CGSize(width: width, height: 600))
+            XCTAssertGreaterThan(fitted1.height, 40)
+            XCTAssertLessThanOrEqual(fitted1.width, width + 1, "CirCardView must not overflow containerWidth \(width)pt")
+
+            let host2 = UIHostingController(rootView: CirCardView(payload: complexPayload, size: .medium, nowOverrideMs: Self.fixedNowMs, containerWidth: width))
+            let fitted2 = host2.sizeThatFits(in: CGSize(width: width, height: 800))
+            XCTAssertGreaterThan(fitted2.height, 60)
+            XCTAssertLessThanOrEqual(fitted2.width, width + 1, "Complex Match->Surface/Row/Collapse card must not overflow \(width)pt")
+        }
+
+        // 5. iOS Row with wrap: true still shares divided childRoom & font size (HStack does not wrap)
+        let wrapRowRaw: [String: Any] = [
+            "version": 6, "format": "cir/1", "summary": "Wrap Row 3 Metrics",
+            "consts": [], "data": [:], "state": [:], "exprs": [], "handlers": [],
+            "nodes": [
+                ["type": "Surface", "props": ["title": "Wrap Row"], "children": [1]],
+                ["type": "Row", "props": ["wrap": true, "gap": "sm"], "children": [2, 3, 4]],
+                ["type": "Metric", "props": ["label": "Q1", "value": "$1,234,567.89"]],
+                ["type": "Metric", "props": ["label": "Q2", "value": "$1,234,567.89"]],
+                ["type": "Metric", "props": ["label": "Q3", "value": "$1,234,567.89"]],
+            ],
+            "root": 0,
+        ]
+        let wrapRowPayload = try XCTUnwrap(CirPayloadDecoder.decode(raw: wrapRowRaw))
+        let wrapRowChildRoom = floor((267.0 - 6.0 * 2.0) / 3.0)
+        let wrapRowPlan = try XCTUnwrap(CirMetricLayout.planRow(payload: wrapRowPayload, rowNode: wrapRowPayload.nodes[1], env: envMedium, childRoom: wrapRowChildRoom))
+        XCTAssertLessThanOrEqual(wrapRowPlan.fontSize, 12, "3 long values in 295pt wrap=true Row must shrink via divided childRoom")
+        XCTAssertTrue(wrapRowPlan.fitsAll)
+        let wrapHost = UIHostingController(rootView: CirCardView(payload: wrapRowPayload, size: .medium, nowOverrideMs: Self.fixedNowMs, containerWidth: 295))
+        let wrapFitted = wrapHost.sizeThatFits(in: CGSize(width: 295, height: 600))
+        XCTAssertLessThanOrEqual(wrapFitted.width, 296, "wrap=true Row with 3 long metrics must not overflow 295pt")
     }
 }

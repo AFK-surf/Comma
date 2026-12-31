@@ -1,0 +1,381 @@
+// The desktop host. A show belongs to one account and one view. A worker answer cannot outlive either.
+import "comma_app_state"
+import "hostapi"
+import "signals"
+import "ui"
+import "view"
+
+let ob_shows : signals::Ref[Int] = signals::ref_new(0)
+
+fn ob_resume_pref_key(acct : String) -> String {
+  "onboardingResume:" + acct
+}
+
+fn ob_load_resume(m : comma_app_state::AppModel, acct : String, email : String) -> Option[comma_app_state::ObResume] {
+  let raw = m.pref(ob_resume_pref_key(acct), "")
+  comma_app_state::parse_ob_resume(if raw == "" && email != "" && email != acct { m.pref(ob_resume_pref_key(email), "") } else { raw })
+}
+
+fn ob_keep(m : comma_app_state::AppModel, acct : String, email : String, raw : String) -> Unit {
+  let put = fn(id : String, value : String) {
+    let key = ob_resume_pref_key(id)
+    if id != "" && signals::untracked(fn() { m.pref(key, "") }) != value {
+      m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::SetPref(key, value))))
+    }
+  }
+  put(acct, raw)
+  if email != "" && email != acct && signals::untracked(fn() { intro_account_id(m) }) == acct {
+    put(email, "")
+  }
+}
+
+fn ob_preview_card(layout : comma_app_state::HomeLayout, space : String, id : String) -> Option[comma_app_state::HomeWidget] {
+  let seed = match id {
+    "meetings" => "builtin:meetings"
+    "weather" => "default:weather"
+    _ => "app:" + id
+  }
+  if layout.dismissed.contains(seed) {
+    return None
+  }
+  let mut existing : Option[comma_app_state::HomeWidget] = None
+  for w in layout.widgets {
+    if w.removed_ms == 0L && w.phase != "archived" && (w.seed_key == seed || (id == "meetings" && w.kind == comma_app_state::HomeWidgetKind::HomeBuiltin(id))) {
+      if w.phase == "done" || (w.space != layout.home().id && w.space != space) {
+        return None
+      }
+      existing = Some(w)
+    }
+  }
+  if existing is Some(_) { return existing }
+  if id == "meetings" {
+    return Some(comma_app_state::home_builtin_widget(layout.key, id, space))
+  }
+  let size = match id {
+    "gmail" | "github" | "slack" | "linear" | "notion" | "feishu" | "lark" => comma_app_state::WidgetSize::Large
+    "monoid" => comma_app_state::WidgetSize::Medium
+    _ => comma_app_state::WidgetSize::Small
+  }
+  let key = comma_app_state::deterministic_home_widget_id(layout.key, "seed", seed)
+  let card = comma_app_state::HomeWidget::new(key, space, comma_app_state::HomeWidgetKind::HomePage, size, title=ob_widget_look(id).1)
+  Some(comma_app_state::HomeWidget::{ ..card, seed_key: seed })
+}
+
+fn ob_preview(layout : comma_app_state::HomeLayout, space : String, d : comma_app_state::ObDraft, facts : comma_app_state::ObFacts) -> (comma_app_state::HomeSpace, Array[comma_app_state::HomeWidget]) {
+  let name = if d.named() == "" { msg("onboarding_v2_space_unnamed") } else { d.named() }
+  let widgets : Array[comma_app_state::HomeWidget] = []
+  let mut small = 0
+  for id in d.widgets(facts) {
+    if ob_preview_card(layout, space, id) is Some(card) {
+      let pair = card.size == comma_app_state::WidgetSize::Small
+      widgets.push(comma_app_state::HomeWidget::{ ..card, space, beside: pair && small % 2 == 1 })
+      if pair { small += 1 } else { small = 0 }
+    }
+  }
+  (comma_app_state::HomeSpace::{ ..comma_app_state::HomeSpace::new(space, name, icon=d.icon), theme: d.theme }, widgets)
+}
+
+// Snapshot the installed plugins so accepting an authorization never moves its row.
+fn ob_installed(m : comma_app_state::AppModel) -> Array[String] {
+  let found : Array[String] = []
+  for p in m.plugins.untracked() {
+    let id = ascii_lower(p.id)
+    if (p.installed || p.status == comma_app_state::PluginStatus::Connected) && comma_app_state::ob_tool_ids.contains(id) && !found.contains(id) {
+      found.push(id)
+    }
+  }
+  found
+}
+
+// Desktop discovery may finish after the sheet opens. Use its hints only in the
+// workspace that owns the report, without waiting for a server round trip.
+fn ob_found(m : comma_app_state::AppModel) -> Array[String] {
+  let (ws, apps) = m.more.onboarding_apps.get()
+  if ws != "" && ws == m.ui.workspace_id.get() { apps } else { [] }
+}
+
+fn ob_target(main : (Double, Double), window : Bool, w : Double, h : Double, band : (Int, Double)) -> (Double, Double, Double, Double) {
+  if !window {
+    return (0.0, 0.0, w, h)
+  }
+  let (side, dock) = band
+  let width = if side == 2 || side == 3 { w - dock } else { w }
+  let height = if side == 1 { h - dock } else { h }
+  let (mw, mh) = main
+  let ww = if mw > width { width } else { mw }
+  let wh = if mh > height { height } else { mh }
+  ((width - ww) / 2.0 + (if side == 2 { dock } else { 0.0 }), (height - wh) / 2.0, ww, wh)
+}
+
+///|
+/// Scoped to this window. Return true to take an effect and answer its exact attempt.
+/// For FxMake publish the server layout before returning ObSaved. The host opens the Space.
+pub struct ObHostHooks {
+  pub carry : (comma_app_state::ObFx, (comma_app_state::ObEvent) -> Unit) -> Bool
+  pub online : () -> Bool
+}
+
+///|
+/// The worker adapters, where available.
+pub let onboarding_v2_hooks : ui::Context[Option[ObHostHooks]] = ui::Context::new(fn() { None })
+
+// The existing host actions start the operations. The model owns their results, including after a return
+// from the browser. Do not leave the button waiting for a worker callback these actions do not provide.
+fn ob_perform(m : comma_app_state::AppModel, fx : comma_app_state::ObFx, facts : () -> comma_app_state::ObFacts, reply : (comma_app_state::ObEvent) -> Unit) -> Unit {
+  let more = fn(cmd : comma_app_state::MoreCmd) { m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(cmd))) }
+  match fx {
+    comma_app_state::ObFx::FxConnect(ask) => {
+      for p in m.plugins.untracked() {
+        if ascii_lower(p.id) == ask.id {
+          m.act(comma_app_state::AppAction::InstallPlugin(p.id, "onboarding", m.ui.workspace_id.untracked()))
+          reply(comma_app_state::ObEvent::ObAnswered(ask, true))
+          return
+        }
+      }
+      reply(comma_app_state::ObEvent::ObCalledOff(ask))
+    }
+    comma_app_state::ObFx::FxAllow(ask) => {
+      m.act(comma_app_state::AppAction::RequestHostPermission(ask.id))
+      reply(comma_app_state::ObEvent::ObCalledOff(ask))
+    }
+    comma_app_state::ObFx::FxSettings(id) => m.act(comma_app_state::AppAction::OpenHostPermissionSettings(id))
+    comma_app_state::ObFx::FxRead(id) => {
+      if comma_app_state::ob_mac_grants.contains(id) {
+        m.act(comma_app_state::AppAction::ReadHostPermissions)
+      } else if comma_app_state::ob_channel_ids.contains(id) {
+        more(comma_app_state::MoreCmd::RefreshChannel(id))
+      } else {
+        m.act(comma_app_state::AppAction::ReloadPlugins)
+      }
+    }
+    comma_app_state::ObFx::FxLink(ask, account) => {
+      match ask.id {
+        "telegram" => {
+          more(comma_app_state::MoreCmd::CancelTelegram)
+          more(comma_app_state::MoreCmd::ConnectTelegram)
+        }
+        "signal" => more(comma_app_state::MoreCmd::NewSignalCode)
+        "imessage" => more(comma_app_state::MoreCmd::StartIMessage(account))
+        _ => { reply(comma_app_state::ObEvent::ObCalledOff(ask)); return }
+      }
+      reply(comma_app_state::ObEvent::ObAnswered(ask, true))
+    }
+    comma_app_state::ObFx::FxMake(id, ask, draft) => {
+      let known = signals::untracked(facts)
+      let layout = m.spaces_home.layout.untracked()
+      let (space, preview) = ob_preview(layout, id, draft, known)
+      let make = comma_app_state::OnboardingSpace::{ workspace: layout.key, space, ask, preview, slugs: draft.plugin_slugs(known) }
+      m.act(comma_app_state::AppAction::Spaces(comma_app_state::SpacesAct::SpacesMake(make)))
+    }
+    comma_app_state::ObFx::FxHome => ()
+  }
+}
+
+// The signal belongs to a single mount. Only the owner can publish an answer or bring Home forward.
+fn desktop_onboarding_v2_stage(overlay : view::View, m : comma_app_state::AppModel, window : Bool, dock : () -> (Int, Double), start_recs_once : () -> Unit,
+  attached~ : (signals::Signal[comma_app_state::ObFlow], ObHost) -> Unit = fn(_, _) { () },
+) -> Unit {
+  let hooks = onboarding_v2_hooks.untracked(overlay)
+  let previous = signals::ref_new("")
+  let _ = overlay.over(.Is(true))
+  // An auxiliary window has no size during tree construction. Wait for its own first layout,
+  // never the dimensions of Window 0 or a zero-width column.
+  let size = signals::signal((0.0, 0.0))
+  let _ = overlay.owns(overlay.on_layout(fn(_, _, w, h) {
+    if w > 0.0 && h > 0.0 && size.untracked() != (w, h) {
+      size.set((w, h))
+    }
+  }))
+  overlay.switch_by(fn() {
+    if size.get().0 <= 0.0 || m.route.get() == comma_app_state::Route::Login { "" } else { intro_account_id(m) }
+  }, fn(slot : view::View, owner : String) {
+    if owner == "" {
+      return
+    }
+    // An explicit replay can start for an already completed account. A switch is never a replay.
+    let switched = previous.v != "" && previous.v != owner
+    previous.v = owner
+    let replayed = !switched && (m.more.onboarding.untracked() is Some(o) && o.replay)
+    if !replayed && signals::untracked(fn() { onboarding_completed(m) }) {
+      m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::OnboardingClose))
+      return
+    }
+    ob_shows.v = ob_shows.v + 1
+    let show = ob_shows.v
+    let live = signals::ref_new(true)
+    let current = fn() {
+      if m.more.onboarding.untracked() is Some(o) && o.phase == comma_app_state::OnboardingPhase::Exit {
+        return false
+      }
+      live.v && m.route.untracked() != comma_app_state::Route::Login && signals::untracked(fn() { intro_account_id(m) }) == owner
+    }
+    let resume = signals::untracked(fn() { ob_load_resume(m, owner, intro_account(m)) })
+    let epoch = m.clock.untracked()
+    let start = ui::clock_now()
+    let now_ms = fn() { epoch + (ui::clock_now() - start).to_int64() }
+    let mac = m.platform == comma_app_state::Platform::MacOS
+    let facts = fn() {
+      let online = match hooks { Some(h) => (h.online)(); None => true }
+      m.onboarding_facts(mac, now_ms(), online~)
+    }
+    let space = match resume { Some(r) => r.space_id; None => m.spaces_home.onboarding_space_id(owner, m.ui.workspace_id.untracked(), now_ms(), show) }
+    let draft = comma_app_state::ObDraft::{ name: "", icon: "zap", theme: ob_theme("plain"), without: [] }
+    let first = comma_app_state::ob_start(m.platform, signals::untracked(facts), draft, space, show~, resume~)
+    let flow = signals::signal(first)
+    let active = fn(phase : comma_app_state::ObPhase) {
+      phase == comma_app_state::ObPhase::ObEntering || phase == comma_app_state::ObPhase::ObAsking
+    }
+    let _ = slot.over(.Is(true)).clips(.Is(true))
+      .modal(.By(fn() { active(flow.get().phase) }))
+      .focusable(.Is(true), keys=0, tab=false)
+      .says(.Is(Some(view::said(view::Role::Dialog, label=msg("onboarding_dialog_label")))))
+    // A starter may arrive while the draft is on screen. Use its server identity as soon as it does.
+    let drawing : signals::Signal[Option[comma_app_state::ObDraft]] = signals::signal(None)
+    let being = signals::computed(fn(_) {
+      match drawing.get() {
+        Some(drawn) => Some(ob_preview(m.spaces_home.layout.get(), flow.get().space_id, drawn, facts()))
+        None => None
+      }
+    })
+    let done = fn() {
+      start_recs_once()
+      record_intro_done(m)
+      m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::OnboardingV2Leaving))
+    }
+    let finish = fn() { m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::OnboardingFinish)) }
+    if first.phase == comma_app_state::ObPhase::ObGone {
+      done()
+      finish()
+      return
+    }
+    let send = signals::ref_new(fn(_e : comma_app_state::ObEvent) { () })
+    let mounted_show = fn(id : Int) {
+      m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::OnboardingV2Shown(id)))
+    }
+    mounted_show(show)
+    let _ = slot.owns(fn() {
+      live.v = false
+      if m.more.onboarding_v2_show.untracked() == show { mounted_show(0) }
+      send.v = fn(_) { () }
+      drawing.set(None)
+    })
+    let reply = fn(e : comma_app_state::ObEvent) {
+      if !current() {
+        return
+      }
+      match e {
+        comma_app_state::ObEvent::ObSaved(id, true, ask, _) => {
+          let s = flow.untracked()
+          if id == "" || s.waits(comma_app_state::ob_space_ask) != Some(ask) {
+            return
+          }
+          if m.spaces_home.layout.untracked().space(id) is Some(_) {
+            m.act(comma_app_state::AppAction::Spaces(comma_app_state::SpacesAct::SpacesOpen(id)))
+          }
+          if m.spaces_home.active.untracked() != id || m.spaces_home.layout.untracked().space(id) is None {
+            (send.v)(comma_app_state::ObEvent::ObSaved(s.space_id, false, ask, ""))
+            return
+          }
+        }
+        comma_app_state::ObEvent::ObAnswered(_, _) | comma_app_state::ObEvent::ObCalledOff(_) | comma_app_state::ObEvent::ObSaved(_, false, _, _) => ()
+        _ => return
+      }
+      (send.v)(e)
+    }
+    slot.reacts(fn() { m.spaces_home.saved.get() }, fn(answer) {
+      if answer is Some((ask, id, ok)) && flow.untracked().waits(comma_app_state::ob_space_ask) == Some(ask) {
+        reply(comma_app_state::ObEvent::ObSaved(id, ok, ask, if ok { "" } else { msg("onboarding_v2_not_saved") }))
+      }
+    }, at_start=false)
+    let carry = fn(fx : comma_app_state::ObFx) {
+      if !current() {
+        return
+      }
+      match fx {
+        comma_app_state::ObFx::FxHome => { done(); return }
+        comma_app_state::ObFx::FxConnect(_) => start_recs_once()
+        _ => ()
+      }
+      if hooks is Some(h) && (h.carry)(fx, reply) {
+        return
+      }
+      ob_perform(m, fx, facts, reply)
+    }
+    let sound = OnboardingSound::new(slot, play=first.phase == comma_app_state::ObPhase::ObEntering)
+    // AccountLoaded can follow the first frame. Only replace a welcome, never edits already made.
+    slot.reacts(fn() { (intro_account(m), onboarding_completed(m)) }, fn(identity : (String, Bool)) {
+      let phase = flow.untracked().phase
+      if !current() || !active(phase) { return }
+      let (email, completed) = identity
+      if !replayed && completed {
+        m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::OnboardingClose))
+        return
+      }
+      if email == "" || email == owner || phase != comma_app_state::ObPhase::ObEntering { return }
+      let legacy = signals::untracked(fn() {
+        if m.pref(ob_resume_pref_key(owner), "") == "" { ob_load_resume(m, owner, email) } else { None }
+      })
+      if legacy is Some(r) {
+        ob_keep(m, owner, email, r.to_json())
+        sound.end()
+        let next = comma_app_state::ob_start(m.platform, signals::untracked(facts), draft, r.space_id, show~, resume=Some(r))
+        flow.set(next)
+        if next.phase == comma_app_state::ObPhase::ObGone {
+          done()
+        }
+      }
+    }, at_start=false)
+    slot.reacts(fn() { (flow.get().resume(), intro_account(m)) }, fn(saved : (Option[comma_app_state::ObResume], String)) {
+      if current() && saved.0 is Some(r) {
+        ob_keep(m, owner, saved.1, r.to_json())
+      }
+    })
+    slot.reacts(fn() { flow.get().phase }, fn(phase : comma_app_state::ObPhase) {
+      if current() && phase == comma_app_state::ObPhase::ObGone {
+        finish()
+      }
+    }, at_start=false)
+    // One catalog refresh and at most the three personal channels per return. Only the
+    // server can settle the pending attempt, even when focus returns before authorization.
+    slot.reacts(fn() { ui::app_focused() }, fn(focused : Bool) {
+      if focused && current() && m.more.onboarding_v2_show.untracked() == show && active(flow.untracked().phase) {
+        check_plugin_authorization(m)
+        m.act(comma_app_state::AppAction::ReloadPlugins)
+      }
+    }, at_start=false)
+    if mac {
+      read_grants_while_shown(slot, m)
+    }
+    // Keep the flow and sound on the account. Only the stage depends on window geometry.
+    // Once leaving starts, its own ObLeft must run even if the Dock moves.
+    let geometry = fn() {
+      let (w, h) = size.get()
+      (w, h, ob_target(m.window.get(), window, w, h, dock()))
+    }
+    let geom = signals::signal(signals::untracked(geometry))
+    slot.reacts(geometry, fn(next) {
+      if active(flow.untracked().phase) {
+        geom.set(next)
+      }
+    }, at_start=false)
+    let mounted = signals::ref_new(false)
+    slot.switch_by(fn() { geom.get() }, fn(stage : view::View, frame) {
+      let _ = stage.over(.Is(true))
+      let (w, h, target) = frame
+      let keys = if mac {
+        if hostapi::full_screen() { ObKeys::KeysNone } else { ObKeys::KeysSystem }
+      } else if ui::window_keys_own_now() { ObKeys::KeysOwn } else { ObKeys::KeysNone }
+      let host = ObHost::{
+        facts, now_ms, carry, keys, dock, found: ob_installed(m),
+        window: target,
+        home: fn(v : view::View) { onboarding_home_preview_node(v, m, traffic_lights=keys == ObKeys::KeysSystem, draws=fn() { being.get() }) },
+        preview: fn(d) { drawing.set(d) },
+      }
+      send.v = fn(e) { onboarding_v2_tell(flow, host, e) }
+      let elapsed = if mounted.v { Some(ui::clock_now() - start) } else { None }
+      mounted.v = true
+      onboarding_v2_node(stage, m, w, h, flow, host, sound=Some(sound), elapsed~)
+      attached(flow, host)
+    })
+  })
+}

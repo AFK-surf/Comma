@@ -482,16 +482,20 @@ defmodule CommaWeb.DeviceSetupOffers do
   end
 
   # The card under the text names the device.
-  defp text("zh-CN"), do: "附近发现一台新的 Comma，要现在设置吗？"
-  defp text(_locale), do: "Found a new Comma nearby. Want to set it up?"
+  defp text(locale) do
+    if Comma.Locale.zh?(locale),
+      do: "附近发现一台新的 Comma，要现在设置吗？",
+      else: "Found a new Comma nearby. Want to set it up?"
+  end
 
-  defp connected_text(offer, "zh-CN"),
-    do: "#{offer.name} 已连接。点一下它就能打电话。要让我通过它控制家里的设备，请在 设置 › 设备 里把它的「访问权限」设为「完全」。"
-
-  defp connected_text(offer, _locale),
-    do:
+  defp connected_text(offer, locale) do
+    if Comma.Locale.zh?(locale) do
+      "#{offer.name} 已连接。点一下它就能打电话。要让我通过它控制家里的设备，请在 设置 › 设备 里把它的「访问权限」设为「完全」。"
+    else
       "#{offer.name} is connected. Tap it to start a call. To let me control devices on your " <>
         "network through it, set its Access to Full in Settings › Devices."
+    end
+  end
 
   defp router_context(offer) do
     "Comma posted this in Home for the user: a phone found an unprovisioned Comma device nearby " <>

@@ -1,0 +1,114 @@
+// File preview loading & error layout parity with FilePreviewPanel.tsx + FilePreviewLoading.tsx (PageLoading.tsx):
+// - Unread non-Markdown previews (images, Office, code) center the 32pt animated Comma mark in the `flex-1` preview
+//   room above the metadata footer, with no `h-56` gray box or visible "Loading preview..." text.
+// - Unread Markdown & System File Markdown previews (`FilePreviewPanel.tsx` `paged && !page`) center `<FilePreviewLoading />`
+//   across the entire panel below the toolbar without reserving metadata room underneath, then show metadata right
+//   under short prose once loaded (or at the panel foot when a read fails).
+
+import "comma_app_state"
+import "ui"
+import "view"
+
+test "Drive preview loading: unread image centers Comma mark above metadata; unread Markdown centers Comma mark across the whole panel until bytes or error arrive" {
+  let pic = dpt_png("p-pic-wait", "wait.png")
+  let pic_bad = dpt_png("p-pic-bad", "bad.png")
+  let md_wait = dpt_md("p-md-wait", "wait.md", 1200L, "")
+  let bytes : Map[String, Result[Bytes, String]] = Map::new()
+  bytes.set("p-pic-bad", Err("http_500"))
+  set_file_reader(Some(fn(id : String) -> Option[Result[Bytes, String]] { bytes.get(id) }))
+  let (m, fx, t) = dpt_drive([pic, pic_bad, md_wait], rows_most=10)
+
+  // 1. Unread image preview: PageLoading 32x32 Comma mark centered in flex-1 room above metadata footer
+  m.act(comma_app_state::AppAction::PreviewFile(Some("p-pic-wait")))
+  t.run_for(500.0)
+  debug_assert(!shows(t, msg("file_preview_loading")) && shows(t, msg("drive_preview_meta_space")), "image keeps metadata while loading, no visible Loading preview... words")
+  let area_img = t.get(view::Role::ScrollArea, label=msg("drive_preview_sidebar")).rect
+  let st_img = t.get(view::Role::Status, label=msg("file_preview_loading")).rect
+  let logo_img = t.get(view::Role::Image, label=msg("ui_animated_comma_logo")).rect
+  debug_assert(st_img.3 > 450.0 && st_img.3 < area_img.3 - 80.0, "image loading room fills flex-1 height above metadata: \{st_img.3} in \{area_img.3}")
+  debug_assert((logo_img.2 - 32.0).abs() <= 0.5 && (logo_img.3 - 32.0).abs() <= 0.5, "32pt Comma mark: \{logo_img.2}x\{logo_img.3}")
+  debug_assert(((logo_img.0 + logo_img.2 / 2.0) - (st_img.0 + st_img.2 / 2.0)).abs() <= 2.0, "Comma mark centered horizontally")
+  debug_assert(((logo_img.1 + logo_img.3 / 2.0) - (st_img.1 + st_img.3 / 2.0)).abs() <= 2.0, "Comma mark centered vertically")
+
+  // 2. Failed image preview: read_failed_node with Retry centered in the room
+  m.act(comma_app_state::AppAction::PreviewFile(Some("p-pic-bad")))
+  t.run_for(500.0)
+  let err_img = t.get(view::Role::Group, label="file-preview-error").rect
+  debug_assert(shows(t, msg("file_preview_failed")) && shows(t, msg("drive_preview_meta_space")) && err_img.1 > area_img.1 + 120.0, "image read error centered vertically: y=\{err_img.1}")
+  let before_fx = fx.length()
+  t.click(view::Role::Button, label=msg("common_retry"))
+  t.run_for(100.0)
+  let mut retried = false
+  for i, e in fx {
+    if i >= before_fx && e == comma_app_state::Effect::Surface(comma_app_state::SurfaceFx::ReadFile("p-pic-bad")) {
+      retried = true
+    }
+  }
+  debug_assert(retried, "Retry asks to read the failed image again")
+
+  // 3. Unread Markdown preview (`paged && !page`): Comma mark centered across the entire panel, metadata withheld till bytes or error
+  m.act(comma_app_state::AppAction::PreviewFile(Some("p-md-wait")))
+  t.run_for(500.0)
+  let area_md = t.get(view::Role::ScrollArea, label=msg("drive_preview_sidebar")).rect
+  let st_md = t.get(view::Role::Status, label=msg("file_preview_loading")).rect
+  let logo_md = t.get(view::Role::Image, label=msg("ui_animated_comma_logo")).rect
+  debug_assert(!shows(t, msg("drive_preview_meta_space")), "unread Markdown hides metadata until page arrives")
+  debug_assert((st_md.3 - area_md.3).abs() <= 2.0, "unread Markdown loading room spans whole panel height: \{st_md.3} vs \{area_md.3}")
+  debug_assert(((logo_md.1 + logo_md.3 / 2.0) - (area_md.1 + area_md.3 / 2.0)).abs() <= 2.0, "Markdown Comma mark centered on whole panel")
+
+  // Failed Markdown read: error and metadata both appear
+  bytes.set("p-md-wait", Err("http_500"))
+  m.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::FilesRead))
+  t.run_for(400.0)
+  debug_assert(t.query(view::Role::Group, label="file-preview-error") is Some(_) && shows(t, msg("drive_preview_meta_space")), "failed Markdown shows error and metadata")
+
+  // Loaded short Markdown: prose starts at top, metadata sits right underneath
+  bytes.set("p-md-wait", Ok("# Brief\n\nOne short line.".to_bytes()))
+  m.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::FilesRead))
+  t.run_for(400.0)
+  let heading = t.get(view::Role::Heading, label="Brief").rect
+  debug_assert(heading.1 < area_md.1 + 80.0 && shows(t, msg("drive_preview_meta_space")) && t.query(view::Role::Status, label=msg("file_preview_loading")) is None, "loaded short Markdown shows prose and metadata")
+
+  set_file_reader(None)
+  t.dispose()
+}
+
+test "System File preview loading: directory listing arriving mid-read does not shift the panel-centered Comma mark; prose or error reveals metadata" {
+  let (m, _fx, t) = sfp_tab("/release-notes.md")
+  let area0 = t.get(view::Role::ScrollArea, label=msg("drive_preview_sidebar")).rect
+  let logo0 = t.get(view::Role::Image, label=msg("ui_animated_comma_logo")).rect
+  debug_assert(!shows(t, msg("drive_preview_meta_space")) && ((logo0.1 + logo0.3 / 2.0) - (area0.1 + area0.3 / 2.0)).abs() <= 2.0, "centered on whole panel before listing")
+
+  // Directory listing arrives with 0 B entry while file content is still in flight
+  sfp_feed(m, comma_app_state::SystemFilesFeed::{
+    ..comma_app_state::system_files_none,
+    files: [sfp_row("/release-notes.md", 0L, 0L)],
+    open: None,
+  })
+  t.run_for(400.0)
+  let area1 = t.get(view::Role::ScrollArea, label=msg("drive_preview_sidebar")).rect
+  let st1 = t.get(view::Role::Status, label=msg("file_preview_loading")).rect
+  let logo1 = t.get(view::Role::Image, label=msg("ui_animated_comma_logo")).rect
+  debug_assert(!shows(t, msg("file_preview_loading")) && !shows(t, msg("drive_preview_meta_space")), "metadata still withheld while Markdown System File is reading")
+  debug_assert((st1.3 - area1.3).abs() <= 2.0 && (logo1.1 - logo0.1).abs() <= 0.5, "Comma mark does not jump when listing arrives: \{logo0.1} -> \{logo1.1}")
+
+  // Read fails: error and metadata appear
+  sfp_feed(m, comma_app_state::SystemFilesFeed::{
+    ..comma_app_state::system_files_none,
+    files: [sfp_row("/release-notes.md", 0L, 0L)],
+    open: None,
+    read_failed: "internal_error",
+  })
+  t.run_for(300.0)
+  debug_assert(shows(t, msg("file_preview_failed")) && shows(t, msg("drive_preview_meta_space")), "failed System File read shows error and metadata")
+
+  // Text arrives: loading mark gone, prose and metadata shown
+  sfp_feed(m, comma_app_state::SystemFilesFeed::{
+    ..comma_app_state::system_files_none,
+    files: [sfp_row("/release-notes.md", 18L, 0L)],
+    open: Some(("/release-notes.md", "# Release\n\nReady.", "h1")),
+  })
+  t.run_for(300.0)
+  debug_assert(t.query(view::Role::Heading, label="Release") is Some(_) && shows(t, msg("drive_preview_meta_space")) && t.query(view::Role::Status, label=msg("file_preview_loading")) is None, "loaded System File shows prose and metadata")
+  t.dispose()
+}

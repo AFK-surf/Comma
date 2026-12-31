@@ -1,5 +1,5 @@
 {
-  "batch_version": 2,
+  "batch_version": 3,
   "llm_models": {
     "claude-fable-5": {"vendor": "anthropic"},
     "claude-fable-5-1": {"vendor": "anthropic"},
@@ -5662,6 +5662,13 @@
     {"resource_kind": "llm", "provider": "catalog", "sku": "kimi-k2.7-code-highspeed", "component": "cache_read", "meter_unit": "token", "usd_micros_per_unit": "0.38", "effective_at": "2026-06-17T00:00:00Z"},
     {"resource_kind": "llm", "provider": "catalog", "sku": "kimi-k2.7-code-highspeed", "component": "cache_write", "meter_unit": "token", "usd_micros_per_unit": "1.9", "effective_at": "2026-06-17T00:00:00Z"},
     {"resource_kind": "llm", "provider": "catalog", "sku": "kimi-k2.7-code-highspeed", "component": "input", "meter_unit": "token", "usd_micros_per_unit": "1.9", "effective_at": "2026-06-17T00:00:00Z"},
-    {"resource_kind": "llm", "provider": "catalog", "sku": "kimi-k2.7-code-highspeed", "component": "output", "meter_unit": "token", "usd_micros_per_unit": "8.0", "effective_at": "2026-06-17T00:00:00Z"}
+    {"resource_kind": "llm", "provider": "catalog", "sku": "kimi-k2.7-code-highspeed", "component": "output", "meter_unit": "token", "usd_micros_per_unit": "8.0", "effective_at": "2026-06-17T00:00:00Z"},
+    {"resource_kind": "audio", "provider": "gemini", "sku": "gemini-3.8-flash", "component": "model_seconds", "meter_unit": "second", "usd_micros_per_unit": "100", "effective_at": "2026-12-31T00:00:00Z"},
+    {"resource_kind": "image", "provider": "openai", "sku": "gpt-image-2", "component": "image:low", "meter_unit": "image", "usd_micros_per_unit": "12000", "effective_at": "2026-12-31T00:00:00Z"},
+    {"resource_kind": "image", "provider": "openai", "sku": "gpt-image-2", "component": "image:medium", "meter_unit": "image", "usd_micros_per_unit": "60000", "effective_at": "2026-12-31T00:00:00Z"},
+    {"resource_kind": "image", "provider": "openai", "sku": "gpt-image-2", "component": "image:high", "meter_unit": "image", "usd_micros_per_unit": "225000", "effective_at": "2026-12-31T00:00:00Z"},
+    {"resource_kind": "video", "provider": "seedance", "sku": "doubao-seedance-2-0-260128", "component": "video_second:480p", "meter_unit": "second", "usd_micros_per_unit": "68000", "effective_at": "2026-12-31T00:00:00Z"},
+    {"resource_kind": "video", "provider": "seedance", "sku": "doubao-seedance-2-0-260128", "component": "video_second:720p", "meter_unit": "second", "usd_micros_per_unit": "145000", "effective_at": "2026-12-31T00:00:00Z"},
+    {"resource_kind": "video", "provider": "seedance", "sku": "doubao-seedance-2-0-260128", "component": "video_second:1080p", "meter_unit": "second", "usd_micros_per_unit": "360000", "effective_at": "2026-12-31T00:00:00Z"}
   ]
 }

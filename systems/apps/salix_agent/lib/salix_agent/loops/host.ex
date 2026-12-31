@@ -196,36 +196,60 @@ defmodule SalixAgent.Loops.Host do
   @spec event_deliver(String.t(), String.t(), String.t(), term()) ::
           {:ok, map()} | {:error, term()}
   def event_deliver(object_id, event_id, topic, payload) do
-    case request("sf.event.deliver", %{
-           "object_id" => object_id,
-           "event_id" => event_id,
-           "topic" => topic,
-           "payload" => payload
-         }) do
-      {:ok, %{"accepted" => true} = reply} -> {:ok, reply}
-      {:ok, reply} -> {:error, {:not_accepted, reply}}
-      {:error, %{"kind" => "MAILBOX_FULL"}} -> {:error, :mailbox_full}
-      {:error, %{"kind" => "OBJECT_NOT_FOUND"}} -> {:error, :not_found}
-      {:error, %{"kind" => "INVALID_OBJECT"}} -> {:error, :not_active}
-      {:error, _} = error -> error
-    end
+    request("sf.event.deliver", %{
+      "object_id" => object_id,
+      "event_id" => event_id,
+      "topic" => topic,
+      "payload" => payload
+    })
+    |> normalize_event_deliver_reply()
   end
 
   @doc """
   Deliver an event to the object currently running `loop_id` on this node.
   Called on the owner node by `SalixAgent.Loops` (locally or over `:erpc`).
+  Uses an O(1) `loop_id -> object_id` index inside `Host` in a single call,
+  and fences on `expected_incarnation` when provided.
   """
-  @spec deliver_loop_event(String.t(), map()) :: {:ok, map()} | {:error, term()}
-  def deliver_loop_event(loop_id, %{
-        "event_id" => event_id,
-        "topic" => topic,
-        "payload" => payload
-      }) do
-    case object_for_loop(loop_id) do
-      nil -> {:error, :not_resident}
-      object_id -> event_deliver(object_id, event_id, topic, payload)
-    end
+  @spec deliver_loop_event(String.t(), map(), integer() | nil) ::
+          {:ok, map()} | {:error, term()}
+  def deliver_loop_event(
+        loop_id,
+        %{
+          "event_id" => event_id,
+          "topic" => topic,
+          "payload" => payload
+        },
+        expected_incarnation \\ nil
+      ) do
+    safe_call(
+      __MODULE__,
+      {:deliver_loop_event, loop_id, event_id, topic, payload, expected_incarnation},
+      @default_request_timeout_ms + 2_000,
+      {:error, :host_not_running}
+    )
+    |> normalize_event_deliver_reply()
   end
+
+  defp normalize_event_deliver_reply({:ok, %{"accepted" => true} = reply}), do: {:ok, reply}
+  defp normalize_event_deliver_reply({:ok, reply}), do: {:error, {:not_accepted, reply}}
+
+  defp normalize_event_deliver_reply({:error, %{"kind" => "MAILBOX_FULL"}}),
+    do: {:error, :mailbox_full}
+
+  defp normalize_event_deliver_reply({:error, %{"kind" => "OBJECT_NOT_FOUND"}}),
+    do: {:error, :not_found}
+
+  defp normalize_event_deliver_reply({:error, %{"kind" => "INVALID_OBJECT"}}),
+    do: {:error, :not_active}
+
+  defp normalize_event_deliver_reply(
+         {:error, %{"kind" => "BUSY", "message" => "object no longer accepts events"}}
+       ),
+       do: {:error, :not_active}
+
+  defp normalize_event_deliver_reply({:error, %{"kind" => "BUSY"}}), do: {:error, :busy}
+  defp normalize_event_deliver_reply({:error, _} = error), do: error
 
   @spec stats() :: {:ok, map()} | {:error, term()}
   def stats, do: request("sf.stats", %{})
@@ -240,10 +264,9 @@ defmodule SalixAgent.Loops.Host do
     server |> objects() |> Map.reject(fn {_id, ref} -> script_ref?(ref) end)
   end
 
-  @spec object_for_loop(String.t()) :: String.t() | nil
-  def object_for_loop(loop_id) do
-    loop_objects()
-    |> Enum.find_value(fn {object_id, ref} -> if ref.loop_id == loop_id, do: object_id end)
+  @spec object_for_loop(String.t(), GenServer.server()) :: String.t() | nil
+  def object_for_loop(loop_id, server \\ __MODULE__) do
+    safe_call(server, {:object_for_loop, loop_id}, 5_000, nil)
   end
 
   defp script_ref?(%{kind: :script}), do: true
@@ -291,6 +314,8 @@ defmodule SalixAgent.Loops.Host do
               queue: :queue.new(),
               # object_id => loop ref
               objects: %{},
+              # O(1) reverse index: loop_id => object_id for resident Loop objects
+              loop_to_object: %{},
               # dependency token => %{rpc_id, job, object_id, capability}
               host_calls: %{},
               # Loop object_id => its last failed host call
@@ -342,6 +367,48 @@ defmodule SalixAgent.Loops.Host do
 
   def handle_call(:objects, _from, state), do: {:reply, state.objects, state}
 
+  def handle_call({:object_for_loop, loop_id}, _from, state),
+    do: {:reply, Map.get(state.loop_to_object, loop_id), state}
+
+  def handle_call(
+        {:deliver_loop_event, loop_id, event_id, topic, payload, expected_incarnation},
+        from,
+        state
+      ) do
+    if not state.available do
+      {:reply, {:error, {:host_unavailable, state.reason}}, state}
+    else
+      case Map.get(state.loop_to_object, loop_id) do
+        nil ->
+          {:reply, {:error, :not_resident}, state}
+
+        object_id ->
+          ref = Map.get(state.objects, object_id)
+
+          if is_integer(expected_incarnation) and
+               (not is_map(ref) or Map.get(ref, :incarnation) != expected_incarnation) do
+            {:reply, {:error, :stale_incarnation}, state}
+          else
+            params = %{
+              "object_id" => object_id,
+              "event_id" => event_id,
+              "topic" => topic,
+              "payload" => payload
+            }
+
+            {:noreply,
+             enqueue_request(
+               state,
+               "sf.event.deliver",
+               params,
+               @default_request_timeout_ms,
+               from
+             )}
+          end
+      end
+    end
+  end
+
   def handle_call({:last_host_error, object_id}, _from, state),
     do: {:reply, Map.get(state.host_errors, object_id), state}
 
@@ -374,9 +441,20 @@ defmodule SalixAgent.Loops.Host do
   end
 
   def handle_call({:bind, object_id, loop}, _from, state) do
-    if Map.has_key?(state.objects, object_id),
-      do: {:reply, :ok, %{state | objects: Map.put(state.objects, object_id, loop)}},
-      else: {:reply, {:error, :not_found}, state}
+    case Map.get(state.objects, object_id) do
+      nil ->
+        {:reply, {:error, :not_found}, state}
+
+      prev ->
+        next_objects = Map.put(state.objects, object_id, loop)
+
+        loop_to_object =
+          state.loop_to_object
+          |> drop_loop_index(object_id, prev, next_objects)
+          |> put_loop_index(object_id, loop)
+
+        {:reply, :ok, %{state | objects: next_objects, loop_to_object: loop_to_object}}
+    end
   end
 
   def handle_call({:forget, object_id}, _from, state),
@@ -684,6 +762,7 @@ defmodule SalixAgent.Loops.Host do
         requests: %{},
         queue: :queue.new(),
         objects: %{},
+        loop_to_object: %{},
         host_calls: %{},
         host_errors: %{},
         rpc_tokens: %{},
@@ -859,7 +938,12 @@ defmodule SalixAgent.Loops.Host do
   # object then holds it through `state.objects`.
   defp reply_request({:load, from, ref}, {:ok, %{"object_id" => object_id}}, state) do
     SystemsRuntime.Server.reply(from, {:ok, object_id})
-    state = %{state | objects: Map.put(state.objects, object_id, ref)}
+
+    state = %{
+      state
+      | objects: Map.put(state.objects, object_id, ref),
+        loop_to_object: put_loop_index(state.loop_to_object, object_id, ref)
+    }
 
     case ref do
       %{kind: :script, owner: owner} ->
@@ -947,7 +1031,12 @@ defmodule SalixAgent.Loops.Host do
           end
         end)
 
-        %{state | objects: objects, host_errors: host_errors}
+        %{
+          state
+          | objects: objects,
+            loop_to_object: drop_loop_index(state.loop_to_object, object_id, loop, objects),
+            host_errors: host_errors
+        }
     end
   end
 
@@ -958,13 +1047,59 @@ defmodule SalixAgent.Loops.Host do
 
     for {monitor, _} <- dropped, do: SystemsRuntime.Proc.demonitor(monitor, [:flush])
 
+    prev = Map.get(state.objects, object_id)
+    next_objects = Map.delete(state.objects, object_id)
+
     %{
       state
-      | objects: Map.delete(state.objects, object_id),
+      | objects: next_objects,
+        loop_to_object: drop_loop_index(state.loop_to_object, object_id, prev, next_objects),
         host_errors: Map.delete(state.host_errors, object_id),
         monitors: Map.new(monitors),
         script_calls: Map.reject(state.script_calls, fn {_rpc, id} -> id == object_id end)
     }
+  end
+
+  defp put_loop_index(index, object_id, %{loop_id: loop_id} = ref)
+       when is_binary(loop_id) and loop_id != "" do
+    if script_ref?(ref), do: index, else: Map.put(index, loop_id, object_id)
+  end
+
+  defp put_loop_index(index, _object_id, _ref), do: index
+
+  defp drop_loop_index(index, object_id, %{loop_id: loop_id}, remaining_objects)
+       when is_binary(loop_id) and loop_id != "" do
+    if Map.get(index, loop_id) == object_id do
+      case latest_object_for_loop(remaining_objects, loop_id) do
+        nil -> Map.delete(index, loop_id)
+        replacement_id -> Map.put(index, loop_id, replacement_id)
+      end
+    else
+      index
+    end
+  end
+
+  defp drop_loop_index(index, _object_id, _ref, _remaining_objects), do: index
+
+  defp latest_object_for_loop(objects, loop_id) do
+    objects
+    |> Enum.reduce(nil, fn {oid, ref}, best ->
+      if not script_ref?(ref) and Map.get(ref, :loop_id) == loop_id do
+        inc = Map.get(ref, :incarnation, 0)
+
+        case best do
+          nil -> {oid, inc}
+          {_best_oid, best_inc} when inc >= best_inc -> {oid, inc}
+          _ -> best
+        end
+      else
+        best
+      end
+    end)
+    |> case do
+      {oid, _inc} -> oid
+      nil -> nil
+    end
   end
 
   @impl true

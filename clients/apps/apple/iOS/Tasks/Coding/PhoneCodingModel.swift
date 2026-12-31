@@ -718,6 +718,7 @@ struct PhoneNewTaskChoice: Codable, Equatable {
                 }
             } else if mergedStations.contains(where: { $0.id == preferred && $0.online }) {
                 resolved = preferred
+                autoPicked = true
             } else {
                 resolved = firstReached
                 autoPicked = true
@@ -822,6 +823,14 @@ struct PhoneNewTaskChoice: Codable, Equatable {
         }
     }
 
+    private static func isRunnableStationProfile(_ profile: NSDictionary) -> Bool {
+        guard let id = profile.string("id"), !profile.strings("runtimes").isEmpty else { return false }
+        if id.hasPrefix("local-model-"), profile.strings("models").isEmpty, (profile.string("model") ?? "").isEmpty {
+            return false
+        }
+        return true
+    }
+
     func loadEnvironment() async {
         profileGeneration += 1
         let generation = profileGeneration
@@ -835,19 +844,28 @@ struct PhoneNewTaskChoice: Codable, Equatable {
                 guard generation == profileGeneration, environmentID == initialStation else { return }
                 if candidate != initialStation, autoPickedStation != candidate { return }
                 let fetched = answer.array?.compactMap { $0 as? NSDictionary } ?? []
-                let hasRuns = fetched.contains { profile in
-                    profile.string("id") != nil && !profile.strings("runtimes").isEmpty
-                }
+                let hasRuns = fetched.contains(where: Self.isRunnableStationProfile)
                 let stillAutoProbing = autoPickedStation == candidate && scope.workspace.kind != "team"
                 if stillAutoProbing, !hasRuns {
                     exhaustedAutoStations.insert(candidate)
+                    let saved = choiceStore.read(scope.workspace.id)
                     if let nextStation = mergedStations.first(where: { $0.online && $0.id != candidate && !exhaustedAutoStations.contains($0.id) }) {
                         autoPickedStation = nextStation.id
                         candidate = nextStation.id
+                        if let saved {
+                            restoreSelections(for: nextStation.id, from: saved)
+                        } else {
+                            runID = ""
+                        }
                         continue
                     }
                     autoPickedStation = nil
                     environmentID = Self.salixID
+                    if let saved {
+                        restoreSelections(for: Self.salixID, from: saved)
+                    } else {
+                        cloudModelID = ""
+                    }
                     stationProfiles = []
                     profilesStation = nil
                     profilesLoaded = false
@@ -891,7 +909,9 @@ struct PhoneNewTaskChoice: Codable, Equatable {
         guard inSandbox else {
             guard profilesStation == environmentID else { return [] }
             return stationProfiles.flatMap { profile -> [PhoneCodingRun] in
-                guard let id = profile.string("id"), let runtime = profile.strings("runtimes").first else { return [] }
+                guard Self.isRunnableStationProfile(profile),
+                      let id = profile.string("id"),
+                      let runtime = profile.strings("runtimes").first else { return [] }
                 let name = profile.string("name") ?? PhoneStationRuntimes.label(runtime)
                 let models = profile.strings("models")
                 if models.isEmpty { return [.init(runtime: runtime, profile: id, model: profile.string("model"), label: name)] }

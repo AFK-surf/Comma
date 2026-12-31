@@ -1,3 +1,4 @@
+import { renderWithLocale } from "../../../test/renderWithLocale";
 import { messages } from "@comma/i18n";
 import type { ModelsValue, ShownProfile } from "@comma/core-client";
 import { createScriptedCore, resolvedWorkspace } from "@comma/test-utils/scripted-core";
@@ -28,7 +29,7 @@ function ModelsHarness() {
   );
 }
 
-it("explains profile use before connecting and saves on/off changes directly", async () => {
+function openAiFixture() {
   const profile: ShownProfile = {
     id: "profile-openai",
     credential_kind: "provider_api_key",
@@ -68,6 +69,49 @@ it("explains profile use before connecting and saves on/off changes directly", a
     sandboxTaskRuns: [],
     error: false,
   };
+  return { profile, page };
+}
+
+it("translates the custom family in the open model list", async () => {
+  const { profile, page } = openAiFixture();
+  page.models = ["catalog", "custom"].map((id) => ({
+    id,
+    name: id + " model",
+    vendor: id,
+    efforts: [],
+    routes: {},
+    serving: [profile.id],
+    ...(id === "custom" ? { custom: true as const } : {}),
+  }));
+  page.profiles = [
+    { ...profile, servable: page.models.map(({ id }) => ({ model: id, request: id })) },
+  ];
+  const core = createScriptedCore({
+    values: ({ topic }) =>
+      topic === "workspace"
+        ? resolvedWorkspace("ws-1")
+        : topic === "models"
+          ? page
+          : undefined,
+    calls: () => null,
+  });
+  const { switchLocale } = renderWithLocale(core.wrap(<ModelsHarness />));
+  await press(
+    await screen.findByRole("button", {
+      name: messages.settings_providers_open_named({ name: "OpenAI" }),
+    })
+  );
+  await press(
+    screen.getByRole("button", { name: messages.settings_providers_models_choose() })
+  );
+  expect(screen.getByText("Custom")).toBeVisible();
+  switchLocale("zh-CN");
+  expect(screen.getByText("自定义")).toBeVisible();
+  expect(screen.getByText("custom model")).toBeVisible();
+});
+
+it("explains profile use before connecting and saves on/off changes directly", async () => {
+  const { profile, page } = openAiFixture();
   const core = createScriptedCore({
     values: (topic) =>
       topic.topic === "workspace"

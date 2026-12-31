@@ -2565,4 +2565,121 @@ defmodule SalixAgent.ToolsHomeWidgetsTest do
                prevalidated: true
              )
   end
+
+  test "batched multi-widget home_widget_refresh rejects omitted widget_id instead of creating duplicate cards, and updates each widget with explicit widget_id" do
+    ws = unique_group()
+    {:ok, [sp]} = HomeSpaces.list(ws)
+
+    {:ok, w1} =
+      HomeWidgets.create(ws, %{
+        "space_id" => sp["id"],
+        "kind" => "custom_ui",
+        "title" => "Feishu"
+      })
+
+    {:ok, w2} =
+      HomeWidgets.create(ws, %{
+        "space_id" => sp["id"],
+        "kind" => "custom_ui",
+        "title" => "GitHub"
+      })
+
+    {:ok, widgets_before} = HomeWidgets.list(ws)
+    ids_before = widgets_before |> Enum.map(& &1["id"]) |> Enum.sort()
+
+    creator = SalixAgent.Principal.encode!({:comma_user, "usr_lin"})
+
+    o1 =
+      SalixAgent.Principal.schedule_origin("widget_refresh:" <> w1["id"], creator)
+      |> Map.merge(%{
+        "home_widget_refresh" => true,
+        "target_widget_id" => w1["id"],
+        "source_message_id" => "widget_refresh:#{w1["id"]}:1"
+      })
+
+    o2 =
+      SalixAgent.Principal.schedule_origin("widget_refresh:" <> w2["id"], creator)
+      |> Map.merge(%{
+        "home_widget_refresh" => true,
+        "target_widget_id" => w2["id"],
+        "source_message_id" => "widget_refresh:#{w2["id"]}:2"
+      })
+
+    ctx =
+      ctx_for(ws, "router")
+      |> Map.merge(%{
+        trusted_origins: [o1, o2],
+        source_message_ids: [o1["source_message_id"], o2["source_message_id"]]
+      })
+
+    # Omitting widget_id on widget_pin fails closed with ambiguous_target_widget (no duplicate card).
+    ambig_pin =
+      Jason.decode!(
+        Tool.widget_pin(
+          %{
+            "title" => "Should Not Duplicate",
+            "ui_payload" => %{"version" => 4, "view" => %{"type" => "surface", "children" => []}}
+          },
+          ctx
+        )
+      )
+
+    assert ambig_pin["error"] == "ambiguous_target_widget"
+
+    # Omitting widget_id on ui.create(pin: %{}) also returns pin_error without duplicating.
+    {ambig_dui_json, _effects} =
+      SalixAgent.Tools.DynamicUI.create(
+        %{
+          "view" => %{
+            "type" => "surface",
+            "title" => "Should Not Duplicate",
+            "children" => [%{"type" => "text", "text" => "hello"}]
+          },
+          "summary" => "Should Not Duplicate",
+          "pin" => %{}
+        },
+        ctx
+      )
+
+    ambig_dui = Jason.decode!(ambig_dui_json)
+
+    assert ambig_dui["pinned"] == false
+    assert ambig_dui["pin_error"] == "ambiguous_target_widget"
+
+    {:ok, widgets_after_reject} = HomeWidgets.list(ws)
+    assert Enum.sort(Enum.map(widgets_after_reject, & &1["id"])) == ids_before
+
+    # Explicit widget_id updates each card cleanly in place.
+    ok1 =
+      Jason.decode!(
+        Tool.widget_pin(
+          %{
+            "widget_id" => w1["id"],
+            "title" => "Feishu Updated",
+            "ui_payload" => %{"version" => 4, "view" => %{"type" => "surface", "children" => []}}
+          },
+          ctx
+        )
+      )
+
+    ok2 =
+      Jason.decode!(
+        Tool.widget_pin(
+          %{
+            "widget_id" => w2["id"],
+            "title" => "GitHub Updated",
+            "ui_payload" => %{"version" => 4, "view" => %{"type" => "surface", "children" => []}}
+          },
+          ctx
+        )
+      )
+
+    assert ok1["widget"]["id"] == w1["id"]
+    assert ok1["widget"]["title"] == "Feishu Updated"
+    assert ok2["widget"]["id"] == w2["id"]
+    assert ok2["widget"]["title"] == "GitHub Updated"
+
+    {:ok, widgets_after_update} = HomeWidgets.list(ws)
+    assert Enum.sort(Enum.map(widgets_after_update, & &1["id"])) == ids_before
+  end
 end

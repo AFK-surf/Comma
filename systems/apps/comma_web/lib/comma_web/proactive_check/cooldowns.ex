@@ -185,25 +185,30 @@ defmodule CommaWeb.ProactiveCheck.Cooldowns do
   defp billing_cooldown_duration_s(_streak), do: @billing_cooldown_short_s
 
   @doc false
-  def billing_recovered?(workspace) when is_map(workspace) do
+  def billing_recovered?(workspace), do: billing_recovery(workspace) == :ok
+
+  @doc false
+  def billing_recovery(workspace) when is_map(workspace) do
     llm_result = resolve_router_llm(workspace)
 
     case llm_result do
       {:ok, llm_opts} ->
         if SalixAgent.LLMMetering.tenant_funded_route?(llm_opts) do
-          true
+          :ok
         else
-          platform_billing_recovered?(workspace, llm_result)
+          platform_billing_recovery(workspace, llm_result)
         end
 
       _ ->
-        platform_billing_recovered?(workspace, llm_result)
+        platform_billing_recovery(workspace, llm_result)
     end
   rescue
-    _ -> false
+    exception -> {:error, {:billing_check_unavailable, exception.__struct__}}
+  catch
+    :exit, _ -> {:error, {:billing_check_unavailable, :exit}}
   end
 
-  def billing_recovered?(_workspace), do: false
+  def billing_recovery(_workspace), do: {:error, :workspace_unavailable}
 
   defp resolve_router_llm(workspace) do
     with agent_id when is_binary(agent_id) and agent_id != "" <- workspace["router_agent_id"],
@@ -215,7 +220,7 @@ defmodule CommaWeb.ProactiveCheck.Cooldowns do
     end
   end
 
-  defp platform_billing_recovered?(workspace, llm_result) do
+  defp platform_billing_recovery(workspace, llm_result) do
     with group_id when is_binary(group_id) and group_id != "" <- workspace["default_group_id"],
          tenant_id when is_binary(tenant_id) and tenant_id != "" <- workspace["salix_tenant_id"],
          {:ok, group} <- SalixAgent.GroupContext.get(group_id, tenant_id),
@@ -238,22 +243,21 @@ defmodule CommaWeb.ProactiveCheck.Cooldowns do
         {:ok, llm_opts} when is_map(llm_opts) ->
           if AccountPool.platform_route?(llm_opts) and
                not AccountPool.platform_only_route?(llm_opts) do
-            platform_router_billing_recovered?(tenant_id, llm_opts, base_fact)
+            platform_router_billing_recovery(tenant_id, llm_opts, base_fact)
           else
-            standard_platform_billing_recovered?(llm_opts, base_fact)
+            standard_platform_billing_recovery(llm_opts, base_fact)
           end
 
         _ ->
-          probe_billing_recovered?(base_fact)
+          probe_billing_recovery(base_fact)
       end
     else
-      _ -> false
+      {:error, reason} -> {:error, {:billing_context_unavailable, reason}}
+      _ -> {:error, :billing_owner_missing}
     end
-  rescue
-    _ -> false
   end
 
-  defp platform_router_billing_recovered?(tenant_id, llm_opts, base_fact) do
+  defp platform_router_billing_recovery(tenant_id, llm_opts, base_fact) do
     case extract_catalog_model(llm_opts) do
       {:ok, catalog_model} ->
         serving_model = platform_serving_model(llm_opts, catalog_model)
@@ -268,30 +272,35 @@ defmodule CommaWeb.ProactiveCheck.Cooldowns do
                 model: catalog_model
               })
 
-            admitted? =
-              fact
-              |> SalixAgent.LLMMetering.platform_admit_fun()
-              |> then(& &1.(billing_mode))
-              |> platform_admitted?()
+            admission = SalixAgent.LLMMetering.platform_admit_fun(fact).(billing_mode)
+            result = if admission == :ok, do: :ok, else: billing_admission(admission)
 
-            admitted? or
-              AccountPool.dispatchable_catalog?(
-                tenant_id,
-                catalog_model,
-                serving["allow_paid"] == true
-              )
+            if result == :ok or
+                 AccountPool.dispatchable_catalog?(
+                   tenant_id,
+                   catalog_model,
+                   serving["allow_paid"] == true
+                 ) do
+              :ok
+            else
+              result
+            end
 
           _ ->
-            AccountPool.choice_dispatchable?(tenant_id, %{
-              "kind" => "catalog",
-              "model" => catalog_model,
-              "allow_paid" => (llm_opts["allow_paid"] || llm_opts[:allow_paid]) == true,
-              "profile_id" => llm_opts["profile_id"] || llm_opts[:profile_id]
-            })
+            if AccountPool.choice_dispatchable?(tenant_id, %{
+                 "kind" => "catalog",
+                 "model" => catalog_model,
+                 "allow_paid" => (llm_opts["allow_paid"] || llm_opts[:allow_paid]) == true,
+                 "profile_id" => llm_opts["profile_id"] || llm_opts[:profile_id]
+               }) do
+              :ok
+            else
+              {:error, {:provider_unavailable, "platform_model_unavailable", nil}}
+            end
         end
 
       :error ->
-        probe_billing_recovered?(base_fact)
+        probe_billing_recovery(base_fact)
     end
   end
 
@@ -303,11 +312,10 @@ defmodule CommaWeb.ProactiveCheck.Cooldowns do
     if is_binary(model) and String.trim(model) != "", do: {:ok, model}, else: :error
   end
 
-  defp standard_platform_billing_recovered?(llm_opts, base_fact) do
+  defp standard_platform_billing_recovery(llm_opts, base_fact) do
     case extract_provider_sku(llm_opts) do
       {:ok, provider, sku} ->
-        match?(
-          {:ok, %{allowed?: true}},
+        billing_admission(
           SalixAgent.LLMMetering.before_llm_call(
             Map.merge(base_fact, %{
               model_purpose: :proactive,
@@ -318,13 +326,12 @@ defmodule CommaWeb.ProactiveCheck.Cooldowns do
         )
 
       :error ->
-        probe_billing_recovered?(base_fact)
+        probe_billing_recovery(base_fact)
     end
   end
 
-  defp probe_billing_recovered?(base_fact) do
-    match?(
-      {:ok, %{allowed?: true}},
+  defp probe_billing_recovery(base_fact) do
+    billing_admission(
       SalixAgent.LLMMetering.before_llm_call(
         Map.merge(base_fact, %{
           model_purpose: :billing_probe,
@@ -355,9 +362,36 @@ defmodule CommaWeb.ProactiveCheck.Cooldowns do
       else: model
   end
 
-  defp platform_admitted?(:ok), do: true
-  defp platform_admitted?({:ok, %{allowed?: true}}), do: true
-  defp platform_admitted?(_), do: false
+  defp billing_admission({:ok, %{allowed?: true}}), do: :ok
+
+  defp billing_admission({:error, {:billing_unavailable, decision}}),
+    do: billing_refusal(decision)
+
+  defp billing_admission({:error, %{} = decision}), do: billing_refusal(decision)
+  defp billing_admission({:ok, %{allowed?: false} = decision}), do: billing_refusal(decision)
+
+  defp billing_admission({:error, {module, _}}) when is_atom(module),
+    do: {:error, {:billing_check_unavailable, module}}
+
+  defp billing_admission({:error, reason}) when is_atom(reason),
+    do: {:error, {:billing_check_unavailable, reason}}
+
+  defp billing_admission(_), do: {:error, {:billing_unavailable, "fee_control_error"}}
+
+  defp billing_refusal(%{} = decision),
+    do:
+      decision
+      |> SalixAgent.BillingAvailability.error()
+      |> Map.fetch!("reason")
+      |> billing_refusal()
+
+  defp billing_refusal(reason) when reason in [:insufficient_credits, "insufficient_credits"],
+    do: {:error, :insufficient_credits}
+
+  defp billing_refusal(reason) when is_binary(reason),
+    do: {:error, {:billing_unavailable, reason}}
+
+  defp billing_refusal(_), do: {:error, {:billing_unavailable, "fee_control_error"}}
 
   @doc false
   def provider_cooldown_active?(profile_id, now \\ SystemsClock.utc_now())
@@ -483,8 +517,18 @@ defmodule CommaWeb.ProactiveCheck.Cooldowns do
   def proactive_health(workspace, profile_id, now \\ SystemsClock.utc_now()) do
     with %{remaining_s: seconds} = billing when seconds > 0 <-
            billing_cooldown_state(profile_id, now),
-         false <- billing_recovered?(workspace) do
-      stalled("billing", "insufficient_credits", billing, now)
+         {:error, reason} <- billing_recovery(workspace) do
+      cond do
+        match?({:provider_unavailable, _, _}, reason) or
+            reason_code(reason) in ~w(model_not_in_plan hosted_model_policy_conflict pricing_unavailable) ->
+          stalled("provider", reason_code(reason), billing, now)
+
+        ProactiveSourceError.billing_cooldown_denial?(reason) ->
+          stalled("billing", reason_code(reason), billing, now)
+
+        true ->
+          stalled("billing", "insufficient_credits", billing, now)
+      end
     else
       _ ->
         with %{} = state <- provider_cooldown_state(profile_id, now),
@@ -729,6 +773,12 @@ defmodule CommaWeb.ProactiveCheck.Cooldowns do
 
   @doc false
   def reason_code({:provider_unavailable, code, _}) when is_binary(code), do: code
+  def reason_code(:insufficient_credits), do: "insufficient_credits"
+  def reason_code({:billing_unavailable, code}) when is_binary(code), do: code
+
+  def reason_code({:billing_unavailable, %{} = decision}),
+    do: SalixAgent.BillingAvailability.error(decision)["reason"]
+
   def reason_code({:model_error, code}) when is_binary(code), do: code
   def reason_code(other), do: inspect(other)
 

@@ -83,6 +83,8 @@ pub enum StationEv {
   // A workspace's connection, or its Agents' commands, not made: (workspace, why). `home_unavailable`: the system names no home for its `root`, and
   // a connection never has a root that depends on how the app was started (Comma's data, `.`, a temporary folder).
   ConnectorBlocked(String, String)
+  // Standalone CLI `~/.comma-station` detected running/installed alongside this app's bundled station (`""` when absent).
+  LegacyCliStation(String)
 }
 
 pub struct PendingSnapshotBatch {
@@ -121,6 +123,8 @@ pub struct StationWorkerState {
   // repair has passed over everything)
   mut lfs_next_ms : Int64
   mut lfs_repaired : Bool
+  mut legacy_cli_next_ms : Int64
+  mut legacy_cli_said : String
   // (the Electron app's snapshots still to copy here, a few each tick: legacy_config_take.pion; None on any other build)
   pub mut legacy_snapshots : Option[LegacySnapshots]
 }
@@ -168,6 +172,8 @@ pub fn StationWorkerState::new(
     unavailable_said: false,
     lfs_next_ms: 0L,
     lfs_repaired: false,
+    legacy_cli_next_ms: 0L,
+    legacy_cli_said: "",
     legacy_snapshots: None,
   }
 }
@@ -184,6 +190,18 @@ pub fn StationWorkerState::keep_local_files(self : StationWorkerState, now : Int
   if !self.lfs_repaired {
     let (_, done) = self.snapshots.cleanup_startup(now, mtime_ms)
     self.lfs_repaired = done
+  }
+}
+
+fn StationWorkerState::check_legacy_cli_station(self : StationWorkerState, now : Int64, emit : (StationEv) -> Unit) -> Unit {
+  if self.legacy_cli_next_ms != 0L && now < self.legacy_cli_next_ms {
+    return
+  }
+  self.legacy_cli_next_ms = now + 15000L
+  let found = detect_legacy_cli_station(self.connector.root_dir, self.station.data_dir)
+  if found != self.legacy_cli_said {
+    self.legacy_cli_said = found
+    emit(StationEv::LegacyCliStation(found))
   }
 }
 
@@ -475,6 +493,7 @@ pub fn station_step_at(
         state.station_started = true
         state.station_down = false
       }
+      state.check_legacy_cli_station(now, emit)
     }
     StationCmd::Tick => {
       let exited = state.station.poll_and_supervise(now, path_env=path_env)
@@ -483,6 +502,7 @@ pub fn station_step_at(
         state.unavailable_said = true
         emit(StationEv::StationUnavailable(state.station.unavailable))
       }
+      state.check_legacy_cli_station(now, emit)
       for pair in state.connector.drain_expired_retiring(now) {
         emit(StationEv::NeedRevokeToken(pair.0, pair.1, CONNECTOR_REVOKE_TIMEOUT_MS))
       }
@@ -1175,6 +1195,8 @@ fn LocalStationHost::on_event(self : LocalStationHost, ev : StationEv) -> Unit {
       self.bridge.set_local_models_available(false)
       self.bridge.set_local_station_unavailable(why)
     }
+    StationEv::LegacyCliStation(station_id) =>
+      self.bridge.model.legacy_cli_station_id.set(station_id)
     StationEv::NeedMintToken(ws, name, ttl, stable_id) => {
       let id = self.fresh_id()
       self.mint_reqs.set(id, ws)

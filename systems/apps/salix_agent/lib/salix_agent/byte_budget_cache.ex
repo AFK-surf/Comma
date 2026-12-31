@@ -24,6 +24,8 @@ defmodule SalixAgent.ByteBudgetCache do
   @doc "The value kept for `key`, which becomes the most recently used."
   @spec lookup(atom(), term()) :: {:ok, term()} | :miss
   def lookup(table, key) do
+    key = encode(key)
+
     case SystemsRuntime.ETS.lookup(table, key) do
       [{^key, value, _bytes, order}] ->
         touch(table, key, order)
@@ -42,6 +44,7 @@ defmodule SalixAgent.ByteBudgetCache do
   @spec put(atom(), term(), term(), non_neg_integer(), non_neg_integer()) :: :ok
   def put(table, key, value, bytes, max_bytes) do
     if bytes <= div(max_bytes, 4) do
+      key = encode(key)
       order = SystemsRuntime.Proc.unique_integer([:monotonic, :positive])
 
       if SystemsRuntime.ETS.insert_new(table, {key, value, bytes, order}) do
@@ -56,15 +59,23 @@ defmodule SalixAgent.ByteBudgetCache do
 
   defp order(table), do: Module.concat(table, Order)
 
-  # A race with an eviction can only leave an order row that names nothing,
-  # which an eviction then skips.
+  # A literal key keeps match specs indexed, even for terms containing
+  # match variables such as :_ or :"$1".
+  defp encode(key), do: :erlang.term_to_binary(key, [:deterministic])
+
+  # Publish the index before moving the entry. Cancellation can leave a
+  # stale index for eviction to discard, but never an unindexed entry.
   defp touch(table, key, old) do
     new = SystemsRuntime.Proc.unique_integer([:monotonic, :positive])
+    index = order(table)
+    SystemsRuntime.ETS.insert(index, {new, key})
 
-    if SystemsRuntime.ETS.update_element(table, key, {4, new}) do
-      SystemsRuntime.ETS.insert(order(table), {new, key})
-      SystemsRuntime.ETS.delete(order(table), old)
-    end
+    moved =
+      SystemsRuntime.ETS.select_replace(table, [
+        {{key, :"$1", :"$2", old}, [], [{{key, :"$1", :"$2", new}}]}
+      ])
+
+    SystemsRuntime.ETS.delete(index, if(moved == 1, do: old, else: new))
   end
 
   defp evict(table, total, max_bytes) do
@@ -81,28 +92,17 @@ defmodule SalixAgent.ByteBudgetCache do
     end
   end
 
-  # Removes the oldest order row and its entry if the entry is still at that
-  # order. Answers the new total, or nil when another caller took the row.
+  # Keep the old index first until eviction or touch wins the same order.
   defp remove(table, order) do
-    case SystemsRuntime.ETS.take(order(table), order) do
-      [{^order, key}] ->
-        case SystemsRuntime.ETS.lookup(table, key) do
-          [{^key, _value, bytes, ^order}] ->
-            deleted =
-              SystemsRuntime.ETS.select_delete(table, [
-                {{key, :_, :_, order}, [], [true]}
-              ])
+    index = order(table)
 
-            if deleted == 1,
-              do: SystemsRuntime.ETS.update_counter(table, @bytes_key, -bytes),
-              else: nil
-
-          _ ->
-            nil
-        end
-
-      [] ->
-        nil
+    with [{^order, key}] <- SystemsRuntime.ETS.lookup(index, order) do
+      bytes = SystemsRuntime.ETS.lookup_element(table, key, 3, 0)
+      deleted = SystemsRuntime.ETS.select_delete(table, [{{key, :_, :_, order}, [], [true]}])
+      SystemsRuntime.ETS.delete(index, order)
+      if deleted == 1, do: SystemsRuntime.ETS.update_counter(table, @bytes_key, -bytes)
+    else
+      [] -> nil
     end
   end
 

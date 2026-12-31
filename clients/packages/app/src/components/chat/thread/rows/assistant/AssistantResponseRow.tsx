@@ -53,6 +53,7 @@ import {
 } from "../../threadContexts";
 import { MessageAvatar } from "../MessageAvatar";
 import { MessageBlockExtras } from "../MessageBlockExtras";
+import { resolveMeetingMessageText } from "../meetingMessageCopy";
 import { MessageCopyAction } from "../MessageCopyAction";
 import {
   MessageForwardButton,
@@ -126,6 +127,7 @@ export const AssistantResponseRow = memo(function AssistantResponseRow({
   workspaceId: string;
 }) {
   const messagesApi = useCommaMessages();
+  const meetingText = message && resolveMeetingMessageText(message, messagesApi);
   const locale = useCommaLocale();
   const routerName = useRouterDisplayName();
   const forward = useMessageForward(showActions ? message : undefined);
@@ -133,7 +135,7 @@ export const AssistantResponseRow = memo(function AssistantResponseRow({
   const streaming = Boolean(draft && (!message || message.status === "streaming"));
   const activelyStreaming = streaming && draft?.status === "streaming";
   const coalescedDraft = useFrameCoalescedDraft(
-    message?.text ?? draft?.text ?? "",
+    meetingText ?? message?.text ?? draft?.text ?? "",
     streaming ? draft?.markdown : undefined,
     activelyStreaming
   );
@@ -145,7 +147,7 @@ export const AssistantResponseRow = memo(function AssistantResponseRow({
     [draftTree]
   );
   const compiledMessage = useCompiledMessageMarkdown(
-    message,
+    meetingText ? undefined : message,
     live,
     groupId,
     workspaceId
@@ -183,17 +185,20 @@ export const AssistantResponseRow = memo(function AssistantResponseRow({
     ? isCodeBlockOnly(message.markdown as MarkdownTree)
     : false;
   // A reply with no words, such as an image with its own Copy, leaves a Copy beside the bubble nothing to copy.
-  const copyText = message
-    ? message.platformSource
-      ? message.text
-      : messagePartsPlainText(
-          message.parts ?? [{ kind: "markdown", text: message.text }],
-          {
-            task: messagesApi.chat_ref_task(),
-            unavailableTask: messagesApi.chat_ref_task_unavailable(),
-          }
-        )
-    : "";
+  const copyText =
+    meetingText !== undefined
+      ? meetingText
+      : message
+        ? message.platformSource
+          ? message.text
+          : messagePartsPlainText(
+              message.parts ?? [{ kind: "markdown", text: message.text }],
+              {
+                task: messagesApi.chat_ref_task(),
+                unavailableTask: messagesApi.chat_ref_task_unavailable(),
+              }
+            )
+        : "";
   const sourceLabel =
     !hideRouterIdentity && actorRole && groupFirst !== false ? (
       <div
@@ -322,6 +327,7 @@ export const AssistantResponseRow = memo(function AssistantResponseRow({
         "comma-chat-message-assistant",
         streaming && "comma-chat-message-assistant--draft"
       )}
+      data-meeting-copy={meetingText}
       data-message-id={relationshipId}
       data-reply-animation-key={streamId}
       data-message-created-at={

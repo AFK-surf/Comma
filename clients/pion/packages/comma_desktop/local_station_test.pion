@@ -1433,3 +1433,58 @@ test "proactive-cli (#7611): each call as proactiveLocalCli() sends it, its answ
   debug_assert(lcli_code(r10) == "aborted|-", "the host ended: not sent")
   listener.close()
 }
+
+test "legacy_cli_station: detects standalone ~/.comma-station via LaunchAgent/systemd or held lock, ignores removed_at and own station_data, and emits StationEv::LegacyCliStation" {
+  let home = "/tmp/comma-legacy-cli-" + comma_net::os_random_i64().abs().to_string()
+  let cli_dir = home + "/.comma-station"
+  let bundled_station = home + "/app-data/station"
+  let sid = "1111111111111111111111111111111111111111111111111111111111111111"
+  let _ = fs_mkdir_private(cli_dir + "/mesh")
+  let _ = fs_mkdir_private(cli_dir + "/run")
+  let _ = fs_mkdir_private(home + "/Library/LaunchAgents")
+  debug_assert(detect_legacy_cli_station(home, bundled_station) == "", "absent cloud.json returns empty")
+
+  let _ = fs_write_atomic(cli_dir + "/mesh/cloud.json", "{\"station\":\"" + sid + "\"}", mode_0600=true)
+  debug_assert(detect_legacy_cli_station(home, bundled_station) == "", "unlocked cloud.json without service plist returns empty")
+
+  // Held flock on run/station.lock without LaunchAgent plist is detected
+  let lock_path = cli_dir + "/run/station.lock"
+  let _ = fs_write_atomic(lock_path, "", mode_0600=true)
+  match ls_fs_try_lock(lock_path) {
+    Ok(Some(h)) => {
+      debug_assert(detect_legacy_cli_station(home, bundled_station) == sid, "held station.lock detected")
+      ls_fs_unlock(h)
+    }
+    _ => debug_assert(false, "expected exclusive lock on test station.lock")
+  }
+  debug_assert(detect_legacy_cli_station(home, bundled_station) == "", "released station.lock without plist returns empty")
+
+  // LaunchAgent plist triggers detection, unless removed_at is set or station_data == ~/.comma-station
+  let plist = home + "/Library/LaunchAgents/surf.comma.station.plist"
+  let _ = fs_write_atomic(plist, "<plist/>", mode_0600=false)
+  debug_assert(detect_legacy_cli_station(home, bundled_station) == sid, "LaunchAgent plist + active cloud.json detected")
+  debug_assert(detect_legacy_cli_station(home, cli_dir) == "", "own station_data == ~/.comma-station ignored")
+
+  let _ = fs_write_atomic(cli_dir + "/mesh/cloud.json", "{\"station\":\"" + sid + "\",\"removed_at\":\"2026-12-31T00:00:00Z\"}", mode_0600=true)
+  debug_assert(detect_legacy_cli_station(home, bundled_station) == "", "removed_at station ignored")
+
+  // Worker emits LegacyCliStation on detection and clears it once removed_at is written
+  let _ = fs_write_atomic(cli_dir + "/mesh/cloud.json", "{\"station\":\"" + sid + "\"}", mode_0600=true)
+  let st = StationWorkerState::new(home + "/exe", home + "/app-data", home, desktop_os())
+  let said : Array[String] = []
+  station_step_at(1000L, "", st, StationCmd::Tick, fn(ev : StationEv) {
+    match ev {
+      StationEv::LegacyCliStation(id) => said.push(id)
+      _ => ()
+    }
+  })
+  debug_assert(said == [sid], "Tick emits LegacyCliStation(sid)")
+  let _ = fs_write_atomic(cli_dir + "/mesh/cloud.json", "{\"station\":\"" + sid + "\",\"removed_at\":1798700000}", mode_0600=true)
+  station_step_at(20000L, "", st, StationCmd::Tick, fn(ev : StationEv) {
+    match ev {
+      StationEv::LegacyCliStation(id) => said.push(id)
+      _ => ()
+    }
+  })
+  debug_assert(said == [sid, ""], "Tick clears LegacyCliStation(\"\") once removed_at is written")
+}

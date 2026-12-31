@@ -559,6 +559,30 @@ defmodule SalixWeb.SiteServingTest do
     assert unchanged.headers["etag"] == second.headers["etag"]
   end
 
+  test "a publish during a read keeps the response bytes and validators on one revision", %{
+    agent: a,
+    encoded: e
+  } do
+    alias SalixStore.S3.Fake
+    path = "/.salix/websites/docs/app.css"
+    docs = site_host("docs", e)
+    write_files!(a, [{path, "old"}])
+    Fake.set_fault({:pause, :get, SalixStore.Keys.agent_workspace_state(a)})
+    read = SystemsRuntime.Task.async(fn -> request("GET", docs, "/app.css") end)
+
+    try do
+      Fake.await_pause()
+      write_files!(a, [{path, "new"}])
+    after
+      Fake.release_pause()
+    end
+
+    first = SystemsRuntime.Task.await(read, :infinity)
+    assert first.body == "old"
+    assert first.headers["etag"] == ~s("#{SalixStore.Crypto.hex("old")}")
+    assert request("GET", docs, "/app.css").body == "new"
+  end
+
   test "HTML decoration: tenant favicon + og:image from site thumbnail", %{
     agent: a,
     encoded: e
@@ -704,11 +728,103 @@ defmodule SalixWeb.SiteServingTest do
       assert image.headers["content-type"] == "image/jpeg"
       assert image.headers["cache-control"] == "no-cache"
 
+      SalixStore.S3.Fake.reset_read_log()
+      assert ^path = og_image_path(request("GET", docs, "/").body)
       unchanged = request("GET", docs, path, [{"If-None-Match", image.headers["etag"]}])
       assert unchanged.status == 304
 
       assert request("GET", docs, path).body == "jpeg-bytes"
       refute_received {:captured, _, _}
+
+      workspace = SalixStore.Keys.agent_workspace_state(a)
+      reads = SalixStore.S3.Fake.read_log()
+      assert {:head, workspace} in reads
+      refute {:get, workspace} in reads
+
+      for settings <- [
+            %{"mode" => "override", "allowed_domains" => ["example.com"]},
+            %{"mode" => "disabled"}
+          ] do
+        assert {:ok, :ok} = SalixStore.BrowserSettings.put(tenant_id, settings)
+        assert request("GET", docs, path).status == 404
+
+        assert request("GET", docs, path, [{"If-None-Match", image.headers["etag"]}]).status ==
+                 404
+      end
+    end
+
+    test "settings outage cannot authorize a cached image validator", %{agent: a} do
+      write_files!(a, [{"/.salix/websites/docs/index.html", "<html><head></head></html>"}])
+
+      SalixStore.ReadScope.run(fn ->
+        {:ok, _} = SalixAgent.Control.get(a)
+        previous = SalixStore.Repo.put_dynamic_repo(__MODULE__.UnavailableRepo)
+
+        try do
+          response =
+            Plug.Test.conn(:get, "/_og-image.jpg")
+            |> Plug.Conn.put_req_header("if-none-match", "*")
+            |> SalixWeb.Site.serve_host(a, "docs")
+
+          assert response.status == 503
+          assert Plug.Conn.get_resp_header(response, "retry-after") == ["60"]
+        after
+          SalixStore.Repo.put_dynamic_repo(previous)
+        end
+      end)
+    end
+
+    test "literal head terminators keep authored images and implicit heads preserve document declarations",
+         %{
+           agent: a,
+           encoded: e,
+           tenant_id: tid
+         } do
+      enable_browser!(tid)
+
+      html =
+        ~s(<!doctype html><html><head><script>const s = "</head>"</script><META PROPERTY='OG:IMAGE' content='own.jpg'></head></html>)
+
+      bom = <<0xEF, 0xBB, 0xBF>>
+      title = "<title>Implicit</title><body>Title</body>"
+      prefix = bom <> "<!doctype html>"
+
+      write_files!(a, [
+        {"/.salix/websites/docs/index.html", html},
+        {"/.salix/websites/docs/other.html", prefix <> "<html lang='en'>" <> title <> "</html>"},
+        {"/.salix/websites/docs/implicit.html", prefix <> title}
+      ])
+
+      docs = site_host("docs", e)
+      assert request("GET", docs, "/").body == html
+      await_captures()
+      refute_received {:captured, _, _}
+
+      for {name, opening} <- [{"other", "<html lang='en'>"}, {"implicit", ""}] do
+        resp = request("GET", docs, "/#{name}.html")
+        assert String.starts_with?(resp.body, prefix <> opening <> ~s(<meta property="og:image"))
+        assert resp.body =~ ~s(<meta property="og:title" content="Implicit">)
+        assert resp.body =~ title
+      end
+    end
+
+    test "blank images and strings inside an incomplete script cannot suppress the preview", %{
+      agent: a,
+      encoded: e,
+      tenant_id: tenant_id
+    } do
+      enable_browser!(tenant_id)
+
+      html =
+        ~s(<!doctype html><!--<head>--><html><head data-x=">">) <>
+          ~s(<meta property="og:image"><meta content=" " property="og:image">) <>
+          ~s(<script>const s = '<meta property="og:image" content="fake">';) <>
+          String.duplicate(" ", 256 * 1024) <> "</script></head></html>"
+
+      write_files!(a, [{"/.salix/websites/docs/index.html", html}])
+      body = request("GET", site_host("docs", e), "/").body
+      assert body =~ ~s(<head data-x=">"><meta property="og:image" content="http://)
+      assert og_image_path(body) =~ "/_og-image.jpg?v="
     end
 
     test "a publish replaces the image", %{agent: a, encoded: e, tenant_id: tenant_id} do
@@ -733,6 +849,61 @@ defmodule SalixWeb.SiteServingTest do
       refute_received {:captured, _, _}
     end
 
+    test "a delayed image miss sees a capture that has already released its marker", %{
+      agent: a,
+      tenant_id: tenant_id
+    } do
+      alias SalixStore.S3.Fake
+      enable_browser!(tenant_id)
+      key = SalixStore.Keys.agent_site_og_image(a, "docs")
+      Fake.set_fault({:pause, :get, key})
+      fetch = fn -> SalixWeb.SiteOgImage.fetch(a, "docs", "v1") end
+      late = SystemsRuntime.Task.async(fetch)
+
+      try do
+        Fake.await_pause()
+        assert {:ok, "jpeg-bytes"} = fetch.()
+      after
+        Fake.release_pause()
+      end
+
+      assert {:ok, "jpeg-bytes"} = SystemsRuntime.Task.await(late, :infinity)
+      assert_received {:captured, _, _}
+      refute_received {:captured, _, _}
+    end
+
+    test "a concurrent image reader waits for the same capture and reads the result once", %{
+      agent: a,
+      tenant_id: tenant_id
+    } do
+      alias SalixStore.S3.Fake
+      alias SalixWeb.SiteOgImage
+      enable_browser!(tenant_id)
+      key = SalixStore.Keys.agent_site_og_image(a, "docs")
+      Fake.set_fault({:pause, :put, key})
+      fetch = fn -> SiteOgImage.fetch(a, "docs", "v1") end
+      first = SystemsRuntime.Task.async(fetch)
+      Fake.await_pause()
+      Fake.reset_read_log()
+
+      second = SystemsRuntime.Task.async(fetch)
+
+      try do
+        settle_after(2_000)
+        assert SystemsRuntime.Task.yield(second, 0) == nil
+        assert Fake.read_log() == [{:get, key}]
+        assert {:error, :capture_limited} = SiteOgImage.fetch(a, "docs", "v2")
+      after
+        Fake.release_pause()
+      end
+
+      assert {:ok, "jpeg-bytes"} = SystemsRuntime.Task.await(first, :infinity)
+      assert {:ok, "jpeg-bytes"} = settled_await(second)
+      assert Enum.count(Fake.read_log(), &(&1 == {:get, key})) == 3
+      assert_received {:captured, _, _}
+      refute_received {:captured, _, _}
+    end
+
     test "a failed capture answers 503 and the site waits for its next window", %{
       agent: a,
       encoded: e,
@@ -747,6 +918,19 @@ defmodule SalixWeb.SiteServingTest do
       assert failed.status == 503
       assert failed.headers["retry-after"] == "60"
       assert_received {:captured, _, _}
+
+      # Neither the failed attempt nor a new publish has a live capture.
+      # The test clock is frozen, so waiting on the site bucket would hang.
+      for publish? <- [false, true] do
+        if publish?, do: write_files!(a, [{"/.salix/websites/docs/new.js", "x"}])
+        SalixStore.S3.Fake.reset_read_log()
+        limited = request("GET", docs, "/_og-image.jpg")
+        assert limited.status == 503
+        assert limited.headers["retry-after"] == "60"
+        refute_received {:captured, _, _}
+        key = SalixStore.Keys.agent_site_og_image(a, "docs")
+        assert Enum.count(SalixStore.S3.Fake.read_log(), &(&1 == {:get, key})) == 2
+      end
 
       capture_returns({:ok, "jpeg-bytes"})
       SystemsClock.advance(60_001)
@@ -790,19 +974,27 @@ defmodule SalixWeb.SiteServingTest do
       refute_received {:captured, _, _}
     end
 
-    test "an image the site or tenant chose is used, and nothing is captured", %{
-      agent: a,
-      encoded: e,
-      tenant_id: tenant_id
-    } do
+    test "home page screenshot wins over tenant default in host mode, while page og:image and site thumbnail stay ahead",
+         %{
+           agent: a,
+           encoded: e,
+           tenant_id: tenant_id
+         } do
       enable_browser!(tenant_id)
+
+      {:ok, _} =
+        Salix.Control.Tenants.update(tenant_id, %{
+          "config" =>
+            Jason.encode!(%{"default_og_image_url" => "https://cdn.example.test/default.png"})
+        })
 
       write_files!(a, [
         {"/.salix/websites/own/index.html",
          ~s(<html><head><meta property="og:image" content="https://own.example/og.png"></head></html>)},
         {"/.salix/websites/shot/index.html", "<html><head></head></html>"},
         {"/.salix/websites/shot/guide/index.html", "<html><head></head></html>"},
-        {"/.salix/websites/shot/og-image.png", "png-bytes"}
+        {"/.salix/websites/shot/og-image.png", "png-bytes"},
+        {"/.salix/websites/plain/index.html", "<html><head><title>Plain</title></head></html>"}
       ])
 
       own = request("GET", site_host("own", e), "/")
@@ -813,6 +1005,98 @@ defmodule SalixWeb.SiteServingTest do
       subpage = request("GET", shot, "/guide/")
       assert subpage.body =~ ~s(<meta property="og:image" content="http://#{shot}/og-image.png">)
       refute subpage.body =~ "og:image:width"
+      refute_received {:captured, _, _}
+
+      plain_host = site_host("plain", e)
+      plain = request("GET", plain_host, "/")
+      path = og_image_path(plain.body)
+      assert String.starts_with?(path, "/_og-image.jpg?v=")
+      assert plain.body =~ ~s(<meta property="og:image:width" content="1200">)
+      assert plain.body =~ ~s(<meta property="og:image:height" content="630">)
+      refute plain.body =~ "cdn.example.test/default.png"
+
+      home = "http://#{plain_host}/"
+      await_captures()
+      assert_received {:captured, ^home, {1200, 630}}
+      assert request("GET", plain_host, path).body == "jpeg-bytes"
+    end
+
+    test "path mode, missing home page, restricted Browser Run, and unconfigured Browser Run fall back to tenant default",
+         %{
+           agent: a,
+           encoded: e,
+           tenant_id: tenant_id
+         } do
+      {:ok, _} =
+        Salix.Control.Tenants.update(tenant_id, %{
+          "config" =>
+            Jason.encode!(%{"default_og_image_url" => "https://cdn.example.test/default.png"})
+        })
+
+      write_files!(a, [
+        {"/.salix/websites/docs/index.html", "<html><head></head></html>"},
+        {"/.salix/websites/nohome/guide/index.html", "<html><head></head></html>"}
+      ])
+
+      docs = site_host("docs", e)
+      default_tag = ~s(<meta property="og:image" content="https://cdn.example.test/default.png">)
+
+      assert request("GET", docs, "/").body =~ default_tag
+
+      enable_browser!(tenant_id)
+
+      path_conn =
+        Plug.Test.conn(:get, "/site/#{a}/docs/")
+        |> SalixWeb.Site.serve(a, "docs", [])
+
+      assert path_conn.status == 200
+      assert path_conn.resp_body =~ default_tag
+      refute path_conn.resp_body =~ "_og-image.jpg"
+
+      assert request("GET", site_host("nohome", e), "/guide/").body =~ default_tag
+
+      {:ok, :ok} =
+        SalixStore.BrowserSettings.put(tenant_id, %{
+          "mode" => "override",
+          "allowed_domains" => ["example.com"]
+        })
+
+      assert request("GET", docs, "/").body =~ default_tag
+      refute_received {:captured, _, _}
+    end
+
+    test "host thumbnails and relative defaults use the public site origin", %{
+      agent: a,
+      encoded: e,
+      tenant_id: tenant_id
+    } do
+      {:ok, _} =
+        Salix.Control.Tenants.update(tenant_id, %{
+          "config" => Jason.encode!(%{"default_og_image_url" => "/default.png"})
+        })
+
+      write_files!(a, [
+        {"/.salix/websites/docs/index.html", "<html><head></head></html>"},
+        {"/.salix/websites/docs/guide/index.html", "<html><head></head></html>"},
+        {"/.salix/websites/docs/guide/thumbnail.png", "png"}
+      ])
+
+      host = site_host("docs", e)
+      forwarded = [{"X-Forwarded-Host", "proxy.example"}, {"X-Forwarded-Proto", "https"}]
+
+      for {page, image} <- [{"/", "/default.png"}, {"/guide", "/guide/thumbnail.png"}] do
+        resp = request("GET", host, page, forwarded)
+        assert resp.body =~ ~s(<meta property="og:image" content="http://#{host}#{image}">)
+      end
+    end
+
+    test "staging and production salix-sites hosts emit HTTPS first-screen og:image URLs and serve the screenshot",
+         %{
+           agent: a,
+           encoded: e,
+           tenant_id: tenant_id
+         } do
+      enable_browser!(tenant_id)
 
       {:ok, _} =
         Salix.Control.Tenants.update(tenant_id, %{
@@ -820,13 +1104,108 @@ defmodule SalixWeb.SiteServingTest do
             Jason.encode!(%{"default_og_image_url" => "https://cdn.example.test/default.png"})
         })
 
-      write_files!(a, [{"/.salix/websites/plain/index.html", "<html><head></head></html>"}])
-      plain = request("GET", site_host("plain", e), "/")
+      previous_domain = SystemsRuntime.get_env(:salix_agent, :sites_domain)
 
-      assert plain.body =~
-               ~s(<meta property="og:image" content="https://cdn.example.test/default.png">)
+      try do
+        for {site, domain} <- [
+              {"stage", "salix-sites-staging.comma.surf"},
+              {"prod", "salix-sites.comma.surf"}
+            ] do
+          SystemsRuntime.put_env(:salix_agent, :sites_domain, domain)
 
-      refute_received {:captured, _, _}
+          write_files!(a, [
+            {"/.salix/websites/#{site}/index.html",
+             "<html><head><title>#{site}</title></head><body>ok</body></html>"}
+          ])
+
+          host = "#{site}-#{e}.#{domain}"
+          resp = request("GET", host, "/")
+          assert resp.status == 200
+
+          [_, path] =
+            Regex.run(
+              ~r/<meta property="og:image" content="https:\/\/#{Regex.escape(host)}([^"]+)">/,
+              resp.body
+            )
+
+          assert String.starts_with?(path, "/_og-image.jpg?v=")
+          assert resp.body =~ ~s(<meta property="og:url" content="https://#{host}/">)
+          assert resp.body =~ ~s(<meta name="twitter:image" content="https://#{host}#{path}">)
+          refute resp.body =~ "cdn.example.test/default.png"
+
+          expected_home = "https://#{host}/"
+          await_captures()
+          assert_received {:captured, ^expected_home, {1200, 630}}
+
+          image = request("GET", host, path)
+          assert image.status == 200
+          assert image.headers["content-type"] == "image/jpeg"
+          assert image.body == "jpeg-bytes"
+        end
+      after
+        SystemsRuntime.put_env(:salix_agent, :sites_domain, previous_domain)
+      end
+    end
+
+    test "256 KiB streaming boundary splitting a Chinese character still injects og:image and preserves exact bytes",
+         %{
+           agent: a,
+           encoded: e,
+           tenant_id: tenant_id
+         } do
+      enable_browser!(tenant_id)
+      head = "<html><head><title>中文大页</title></head><body>"
+      tail = "</body></html>"
+      marker = "中文边界完整保留"
+
+      # Place a 3-byte Chinese character so it straddles byte 262_144 (256 KiB).
+      pad_len = 256 * 1024 - byte_size(head) - 1
+      html = head <> String.duplicate("a", pad_len) <> marker <> tail
+
+      write_files!(a, [{"/.salix/websites/bigzh/index.html", html}])
+
+      host = site_host("bigzh", e)
+      resp = request("GET", host, "/")
+      assert resp.status == 200
+      assert resp.headers["content-length"] == Integer.to_string(byte_size(resp.body))
+      assert String.valid?(resp.body)
+
+      path = og_image_path(resp.body)
+      assert String.starts_with?(path, "/_og-image.jpg?v=")
+      assert resp.body =~ marker
+      assert String.ends_with?(resp.body, marker <> tail)
+
+      await_captures()
+      assert_received {:captured, _, {1200, 630}}
+    end
+
+    test "inject_html_head uses byte offsets when multi-byte characters precede or appear in <head>",
+         %{
+           agent: a,
+           encoded: e,
+           tenant_id: tenant_id
+         } do
+      enable_browser!(tenant_id)
+
+      html =
+        ~s(<!doctype html><!-- 中文注释前缀 --><html><head data-label="中文"><title>中文标题</title></head><body>正文</body></html>)
+
+      write_files!(a, [{"/.salix/websites/zhhead/index.html", html}])
+
+      host = site_host("zhhead", e)
+      resp = request("GET", host, "/")
+      assert resp.status == 200
+      assert String.valid?(resp.body)
+
+      path = og_image_path(resp.body)
+
+      assert resp.body =~
+               ~s(<head data-label="中文"><meta property="og:image" content="http://#{host}#{path}">)
+
+      assert resp.body =~ ~s(<title>中文标题</title></head><body>正文</body></html>)
+
+      await_captures()
+      assert_received {:captured, _, {1200, 630}}
     end
 
     test "Browser Run limited to allowed domains names no screenshot", %{

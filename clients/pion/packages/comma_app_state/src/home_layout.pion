@@ -52,6 +52,7 @@ pub struct HomeWidget {
   pub page : Option[UiWidget]
   pub asked : Option[HomeWidgetAsk]
   pub phase : String
+  pub seed_key : String
   pub placement_owner : String
   pub kept : Bool
   // The chat message it came of ("" none).
@@ -76,6 +77,7 @@ pub struct HomeSpace {
   pub icon : String
   pub theme : SpaceTheme
   pub is_default : Bool
+  pub expected_revision : Option[Int64]
 }
 
 ///|
@@ -115,7 +117,7 @@ pub fn HomeLayout::first() -> HomeLayout {
 ///|
 /// A Space with Comma's own ground, which nobody chose for the first one.
 pub fn HomeSpace::new(id : String, name : String, icon~ : String = "", is_default~ : Bool = false) -> HomeSpace {
-  HomeSpace::{ id, name, icon, theme: if is_default { SpaceTheme::unset() } else { SpaceTheme::plain() }, is_default }
+  HomeSpace::{ id, name, icon, expected_revision: None, theme: if is_default { SpaceTheme::unset() } else { SpaceTheme::plain() }, is_default }
 }
 
 ///|
@@ -125,7 +127,7 @@ pub fn HomeWidget::new(id : String, space : String, kind : HomeWidgetKind, size 
     HomeWidgetKind::HomeLoop(task, sched) => (task, sched)
     _ => ("", false)
   }
-  HomeWidget::{ id, space, kind, size, beside: false, title, page: None, asked: None, phase: "pinned", placement_owner: "", kept: false, source: "", loop_task, loop_id: "", scheduled, removed_ms: 0L, page_ms: 0L }
+  HomeWidget::{ id, space, kind, size, beside: false, title, page: None, asked: None, phase: "pinned", seed_key: "", placement_owner: "", kept: false, source: "", loop_task, loop_id: "", scheduled, removed_ms: 0L, page_ms: 0L }
 }
 
 ///|
@@ -183,6 +185,26 @@ pub fn HomeLayout::home(self : HomeLayout) -> HomeSpace {
     }
   }
   if self.spaces.length() > 0 { self.spaces[0] } else { HomeSpace::new(home_default_space, "", is_default=true) }
+}
+
+///|
+/// This layout as it is with `space` and nothing but `widgets` on it: in its place where it is among them, else the last.
+pub fn HomeLayout::with_space(self : HomeLayout, space : HomeSpace, widgets : Array[HomeWidget]) -> HomeLayout {
+  let spaces = self.spaces.copy()
+  match space_at(spaces, space.id) {
+    -1 => spaces.push(space)
+    at => spaces[at] = space
+  }
+  let all : Array[HomeWidget] = []
+  for w in self.widgets {
+    if w.space != space.id && widget_at(widgets, w.id) < 0 {
+      all.push(w)
+    }
+  }
+  for w in widgets {
+    all.push(HomeWidget::{ ..w, space: space.id })
+  }
+  HomeLayout::{ ..self, spaces, widgets: all }
 }
 
 ///|
@@ -400,7 +422,8 @@ pub fn HomeLayout::after(self : HomeLayout, e : HomeEdit) -> HomeLayout {
         return self
       }
       let spaces = self.spaces.copy()
-      spaces[i] = HomeSpace::{ ..s, name, is_default: self.spaces[i].is_default }
+      let expected_revision = if s.expected_revision is None { self.spaces[i].expected_revision } else { s.expected_revision }
+      spaces[i] = HomeSpace::{ ..s, name, expected_revision, is_default: self.spaces[i].is_default }
       HomeLayout::{ ..self, spaces }
     }
     HomeEdit::SpaceMove(id, to) => {
@@ -439,7 +462,7 @@ pub fn HomeLayout::after(self : HomeLayout, e : HomeEdit) -> HomeLayout {
         return self
       }
       let spaces = self.spaces.copy()
-      spaces.insert(if at < 0 { 0 } else if at > spaces.length() { spaces.length() } else { at }, s)
+      spaces.insert(if at < 0 { 0 } else if at > spaces.length() { spaces.length() } else { at }, HomeSpace::{ ..s, expected_revision: None })
       arrange(HomeLayout::{ ..self, spaces }, s.id, places)
     }
     HomeEdit::WidgetsArrange(space, places, shown) => arrange(HomeLayout::{ ..self, widgets: write_down(self.widgets, shown) }, space, places)
@@ -755,8 +778,11 @@ pub fn home_writes(was : HomeLayout, now : HomeLayout) -> Array[HomeWrite] {
     let k = space_at(was.spaces, s.id)
     if k < 0 {
       out.push(HomeWrite::PutSpace(s, i, true))
-    } else if was.spaces[k] != s {
-      out.push(HomeWrite::PutSpace(s, i, false))
+    } else {
+      let old = was.spaces[k]
+      if old.name != s.name || old.icon != s.icon || old.theme != s.theme || old.is_default != s.is_default {
+        out.push(HomeWrite::PutSpace(s, i, false))
+      }
     }
   }
   let (at_was, at_now) = (orders(was.widgets), orders(now.widgets))

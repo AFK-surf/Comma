@@ -153,16 +153,18 @@ test("a rejected real refresh replaces stale mock recommendations with canonical
   await expect(refreshControl).toBeDisabled();
 });
 
-test("exhausted Routine credits show one actionable toast and a new refusal shows it again", async ({
+test("a new briefing credit failure shows one actionable toast that a reload does not replay", async ({
   page,
 }) => {
   await app.stub().call("setRecommendations", { name: "no-credits" });
   await page.setViewportSize({ width: 1440, height: 900 });
   await app.open(page);
   const notice = page.getByTestId("out-of-credits");
-  await expect(notice).toHaveCount(1);
-  await expect(notice).toContainText("Out of Comma credits");
-  await notice.getByRole("button", { name: "Dismiss notification" }).click();
+  await eventually(
+    async () => (await calls()).reads,
+    (value) => expect(value).toBeGreaterThan(0)
+  );
+  await expect(page.getByRole("heading", { name: greetingHeading })).toBeVisible();
   await expect(notice).toHaveCount(0);
 
   const previousReads = (await calls()).reads;
@@ -183,9 +185,63 @@ test("exhausted Routine credits show one actionable toast and a new refusal show
   );
   await testClock().advance(2_100);
   await expect(notice).toHaveCount(1);
+  await notice.getByRole("button", { name: "Dismiss notification" }).click();
+  await expect(notice).toHaveCount(0);
+  await testClock().advance(61_000);
+  await page.evaluate(() => window.dispatchEvent(new Event("focus")));
+  await expect(notice).toHaveCount(0);
+
+  const readsBeforeReload = (await calls()).reads;
+  await page.reload();
+  await eventually(
+    async () => (await calls()).reads,
+    (value) => expect(value).toBeGreaterThan(readsBeforeReload)
+  );
+  await expect(notice).toHaveCount(0);
+
+  await page.getByTestId("fp-greeting-subtitle").click();
+  await page.getByTestId("fp-refresh-briefing").click();
+  await eventually(
+    async () => (await calls()).refreshes,
+    (value) => expect(value).toBe(2)
+  );
+  await testClock().advance(2_100);
+  await expect(notice).toHaveCount(1);
   await notice.getByRole("button", { name: "Add credits" }).click();
   await expect(page).toHaveURL(/#\/settings\?category=usage-billing$/);
   await testClock().advance(500);
+  await expect(notice).toHaveCount(0);
+});
+
+test("a refused refresh and the cached credit error stay quiet after the briefing recovers", async ({
+  page,
+}) => {
+  await app
+    .stub()
+    .call("setRecommendations", { name: "no-credits", refuseRefresh: true });
+  await page.setViewportSize({ width: 1440, height: 900 });
+  await app.open(page);
+  await page.getByTestId("fp-greeting-subtitle").click();
+  const refresh = page.getByTestId("fp-refresh-briefing");
+  const notice = page.getByTestId("out-of-credits");
+  const rows = page.locator(".comma-space-deck-list > li");
+  await expect(rows).toHaveCount(6);
+  await expect(refresh).toBeEnabled();
+  await expect(notice).toHaveCount(0);
+
+  const readsBeforeRefusal = (await calls()).reads;
+  await refresh.click();
+  await eventually(
+    async () => (await calls()).reads,
+    (value) => expect(value).toBeGreaterThan(readsBeforeRefusal)
+  );
+  await expect(rows).toHaveCount(0);
+  await expect(notice).toHaveCount(0);
+
+  await app.stub().call("setRecommendations", { name: "recovered-credits" });
+  await page.reload();
+  await page.getByTestId("fp-greeting-subtitle").click();
+  await expect(rows).toHaveCount(6);
   await expect(notice).toHaveCount(0);
 });
 

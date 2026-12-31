@@ -801,7 +801,9 @@ test("the Telegram Task list opens a bounded, read-only report of the same Task"
     await expect(page.getByRole("button", { name: "Slack report" })).toBeVisible();
     await page.route("**/assets/*.js", (route) => route.abort());
     await page.getByRole("button", { name: "Slack report" }).click();
-    await expect(page.getByRole("alert")).toContainText("Couldn't load the messages.");
+    await expect(page.getByRole("alert")).toContainText(
+      "Couldn’t load messages. Try again."
+    );
     await expect(
       page.getByRole("complementary", { name: "Task details" })
     ).toBeVisible();

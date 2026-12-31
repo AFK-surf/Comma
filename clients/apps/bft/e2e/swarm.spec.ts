@@ -423,8 +423,8 @@ test("the retired Schedules page opens the Scheduled view, which deletes behind 
   await expect(main.getByText("Every hour")).toBeVisible();
 
   await main.getByRole("button", { name: "Delete the schedule of Front desk" }).click();
-  const confirm = page.getByRole("dialog", { name: "Delete schedule" });
-  await confirm.getByRole("button", { name: "Delete" }).click();
+  const confirm = page.getByRole("dialog", { name: "Delete “Post the daily digest”?" });
+  await confirm.getByRole("button", { name: "Delete schedule" }).click();
   await expect(main.getByText("No recurring schedules.")).toBeVisible();
   expect(writes(requests)).toEqual([
     expect.objectContaining({
@@ -461,10 +461,10 @@ test("deleting a schedule that is already gone reloads the list", async ({ page 
   const main = page.getByRole("main");
   await main.getByRole("button", { name: "Delete the schedule of Task" }).click();
   await page
-    .getByRole("dialog", { name: "Delete schedule" })
-    .getByRole("button", { name: "Delete" })
+    .getByRole("dialog", { name: "Delete schedule?" })
+    .getByRole("button", { name: "Delete schedule" })
     .click();
-  await expect(page.getByRole("dialog", { name: "Delete schedule" })).toHaveCount(0);
+  await expect(page.getByRole("dialog", { name: "Delete schedule?" })).toHaveCount(0);
   await expect(main.getByText("Runs this task")).toHaveCount(0);
   await expect(main.getByText("Every hour")).toBeVisible();
 });
@@ -537,8 +537,8 @@ test("Settings renames, copies runtime ids and manages access", async ({ page })
 
   await main.getByRole("button", { name: "Remove sam@acme.test" }).click();
   await page
-    .getByRole("dialog", { name: "Remove access" })
-    .getByRole("button", { name: "Remove" })
+    .getByRole("dialog", { name: "Remove sam@acme.test from Support Desk?" })
+    .getByRole("button", { name: "Remove access" })
     .click();
   await expect(main.getByText("sam@acme.test")).toHaveCount(0);
 
@@ -797,8 +797,8 @@ test("an admin who removes their own access lands on the swarms list", async ({
 
   await page.getByRole("main").getByRole("button", { name: "Remove Mei Chen" }).click();
   await page
-    .getByRole("dialog", { name: "Remove access" })
-    .getByRole("button", { name: "Remove" })
+    .getByRole("dialog", { name: "Remove Mei Chen from Support Desk?" })
+    .getByRole("button", { name: "Remove access" })
     .click();
   await expect(page).toHaveURL(/\/orgs\/acme\/projects$/);
   await expect(page.getByRole("status")).toContainText(
@@ -874,7 +874,7 @@ test("archiving shows a blocker in place, then lands on the swarms list with a n
   await expect(page).toHaveURL(/\/settings#access$/);
   const main = page.getByRole("main");
   await main.getByRole("button", { name: "Archive Agent Swarm" }).click();
-  const confirm = page.getByRole("dialog", { name: "Archive Agent Swarm" });
+  const confirm = page.getByRole("dialog", { name: "Archive “Support Desk”?" });
   await confirm.getByRole("button", { name: "Archive Agent Swarm" }).click();
   await expect(confirm.getByRole("alert")).toContainText("Scheduled view of Tasks");
 

@@ -87,15 +87,15 @@ pub fn page_sidebar_width_of(raw : String) -> Double {
 }
 
 ///|
-/// The reader's width for the sidebars.
+/// The reader's width for the sidebars; the usual one in what is only looked at.
 pub fn AppModel::page_sidebar_width(self : AppModel) -> Double {
-  page_sidebar_width_of(self.pref(sidebar_width_pref, ""))
+  page_sidebar_width_of(if self.view_only { "" } else { self.pref(sidebar_width_pref, "") })
 }
 
 ///|
-/// Whether the reader folded the page's sidebar.
+/// Whether the reader folded the page's sidebar; it stands in what is only looked at.
 pub fn AppModel::page_sidebar_folded(self : AppModel, page : SidebarPage) -> Bool {
-  self.pref_on(page.folded_pref(), false)
+  !self.view_only && self.pref_on(page.folded_pref(), false)
 }
 
 ///|

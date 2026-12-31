@@ -4,6 +4,7 @@ import { Link } from "@tanstack/react-router";
 import {
   formatDate,
   formatNumber,
+  meetingExcerpt,
   messages as catalog,
   type CommaLocale,
 } from "@comma/i18n";
@@ -48,6 +49,17 @@ export function inboxFooterClearance(menuOpen: boolean) {
   return menuOpen
     ? "pr-[24px]"
     : "group-hover/inbox-row:pr-[24px] group-focus-within/inbox-row:pr-[24px]";
+}
+
+export function inboxTaskSubtitle(
+  latestAgentText: string | undefined,
+  statusBucket: Parameters<typeof taskStatusLabel>[0],
+  locale: CommaLocale
+) {
+  return (
+    squish(meetingExcerpt(latestAgentText, locale)) ||
+    taskStatusLabel(statusBucket, locale)
+  );
 }
 
 export const InboxRow = memo(function InboxRow({
@@ -124,7 +136,7 @@ export const InboxRow = memo(function InboxRow({
   const speakerFaceName = speakerIsSelf
     ? squish(auth?.userDisplayName)
     : (layout.kind === "collab" ? layout.speakerName : undefined) || knownName;
-  const latestLine = squish(latestAgentText) || taskStatusLabel(statusBucket, locale);
+  const latestLine = inboxTaskSubtitle(latestAgentText, statusBucket, locale);
   const where =
     layout.kind === "collab"
       ? `${messages.inbox_row_collab_in()} ${taskTitle}`

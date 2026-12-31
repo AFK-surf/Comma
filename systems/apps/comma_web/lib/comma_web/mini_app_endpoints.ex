@@ -325,7 +325,7 @@ defmodule CommaWeb.MiniAppEndpoints do
   def web_search(conn, id) do
     with_runtime(conn, id, fn user, session ->
       with {:ok, rt} <- MiniApps.runtime(user, session, id, via(conn), requested(conn)),
-           {:ok, results} <- MiniAppWeb.search(rt, body(conn)["query"]),
+           {:ok, results} <- MiniAppWeb.search(rt, body(conn)["query"], body(conn)["provider"]),
            do: json(conn, 200, %{results: results})
     end)
   end
@@ -613,8 +613,14 @@ defmodule CommaWeb.MiniAppEndpoints do
   defp error_reason(conn, {:github, status}),
     do: json(conn, 502, %{error: "github_failed", status: status})
 
-  defp error_reason(conn, {:runs_on, _reason, _source} = refusal),
-    do: json(conn, 409, %{error: "refused", message: SalixIM.TaskPlacement.message(refusal)})
+  defp error_reason(conn, {:runs_on, _reason, _source} = refusal) do
+    locale = Comma.Locale.resolve(conn.assigns[:comma_user], conn)
+
+    json(conn, 409, %{
+      error: "refused",
+      message: SalixIM.TaskPlacement.user_message(refusal, locale: locale)
+    })
+  end
 
   defp error_reason(conn, {:billing_unavailable, reason}),
     do: json(conn, 402, %{error: "billing_unavailable", reason: to_string(reason)})

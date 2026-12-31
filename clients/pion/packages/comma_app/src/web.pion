@@ -4,6 +4,7 @@
 // a slot whose host mounts nothing (the pictures, the tests, a host without web views) keeps its placeholder.
 
 import "signals"
+import "ui"
 import "view"
 
 ///|
@@ -20,6 +21,10 @@ pub enum WebSlot {
 }
 
 let web_mount : signals::Ref[Option[(view::View, WebSlot) -> Bool]] = signals::ref_new(None)
+
+// (whether every slot in a part of the app keeps its placeholder, whatever the host has: one only looked at, `app_frame`,
+// for a page runs in one place at a time, and few do at all)
+let web_slots_empty : ui::Context[Bool] = ui::Context::new(fn() { false })
 
 ///|
 /// How the host mounts a web view in a slot: `mount(slot, what)` makes it in `slot` (the slot's whole box) and says
@@ -38,8 +43,8 @@ pub fn has_web_views() -> Bool {
 /// Tries to mount the host's web view for `what` in `slot`; returns whether the host mounted one.
 pub fn try_web_slot(slot : view::View, what : WebSlot) -> Bool {
   match web_mount.v {
-    Some(f) => f(slot, what)
-    None => false
+    Some(f) if !web_slots_empty.untracked(slot) => f(slot, what)
+    _ => false
   }
 }
 

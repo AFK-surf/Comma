@@ -1,0 +1,663 @@
+// The onboarding's drawing (onboarding_v2.pion): Comma's window, and a mail window, in thin lines, their real icons and
+// bars where words would be. One ink at three strengths, nothing filled: what a step is about stands on it as it really
+// is. Comma's is drawn over the app's own places (shell.pion, home_spaces.pion), so at the end each line lies where the
+// real one comes.
+
+import "comma_app_state"
+import "comma_icons"
+import "comma_tokens"
+import "comma_ui"
+import "signals"
+import "ui"
+import "view"
+
+// --- The pen --------------------------------------------------------------------------------------------------------
+
+// (the ground of the stage: the app's window ground by day; by night half a step up from the page)
+fn ob_ground() -> Int64 {
+  let c = comma_ui::colors()
+  if comma_ui::is_dark() { comma_ui::mix(c.bg_secondary, 0.55, c.bg_primary) } else { c.bg_window }
+}
+
+// (the ink's three strengths: over the stage's ground a line comes to #D6D6D8, a bar to #E3E3E4, an icon to #C4C4C5)
+fn ob_line_ink() -> Int64 {
+  comma_ui::alpha(comma_ui::colors().text_primary, if comma_ui::is_dark() { 0.15 } else { 0.14 })
+}
+
+fn ob_bar_ink() -> Int64 {
+  comma_ui::alpha(comma_ui::colors().text_primary, if comma_ui::is_dark() { 0.1 } else { 0.08 })
+}
+
+fn ob_icon_ink() -> Int64 {
+  comma_ui::alpha(comma_ui::colors().text_primary, if comma_ui::is_dark() { 0.3 } else { 0.24 })
+}
+
+// (a line, on the screen: a point, whatever the camera makes of the window)
+let ob_line : Double = comma_tokens::border_width_default
+
+// (an icon's stroke, a little finer than the app's own)
+let ob_stroke : Double = 1.25
+
+// (a line of words as a bar: as high as its small letters are)
+let ob_words : Double = 7.0
+
+fn ob_box(p : view::View, x : Double, y : Double, w : Double, h : Double, body : (view::View) -> Unit) -> Unit {
+  let _ = p.box(fn(b : view::View) -> Unit {
+    let _ = b.over(.Is(true), edges=(Some(x), Some(y), None, None)).width(.Is(Some(w))).height(.Is(Some(h))).points(.Is(false))
+    body(b)
+  })
+}
+
+// (a bar whose middle is at `y`)
+fn ob_bar(p : view::View, x : Double, y : Double, w : Double, h~ : Double = ob_words) -> Unit {
+  ob_box(p, x, y - h / 2.0, w, h, fn(b) { let _ = b.radius(.Is(comma_tokens::radius_xxs)).ground(.By(ob_bar_ink)) })
+}
+
+fn ob_ring(p : view::View, x : Double, y : Double, w : Double, h : Double, r : Double) -> Unit {
+  ob_box(p, x, y, w, h, fn(b) { let _ = b.radius(.Is(r)).edge(.By(fn() { (ob_line, ob_line_ink()) })) })
+}
+
+fn ob_disc(p : view::View, x : Double, y : Double, d : Double) -> Unit {
+  ob_ring(p, x - d / 2.0, y - d / 2.0, d, d, d / 2.0)
+}
+
+fn ob_rule(p : view::View, x : Double, y : Double, w : Double) -> Unit {
+  ob_box(p, x, y, w, ob_line, fn(b) { let _ = b.ground(.By(ob_line_ink)) })
+}
+
+fn ob_stem(p : view::View, x : Double, y : Double, h : Double) -> Unit {
+  ob_box(p, x, y, ob_line, h, fn(b) { let _ = b.ground(.By(ob_line_ink)) })
+}
+
+// (a plate: something picked, a touch darker than what is round it)
+fn ob_plate(p : view::View, x : Double, y : Double, w : Double, h : Double, r : Double) -> Unit {
+  ob_box(p, x, y, w, h, fn(b) { let _ = b.radius(.Is(r)).ground(.By(fn() { comma_ui::alpha(comma_ui::colors().text_primary, if comma_ui::is_dark() { 0.055 } else { 0.04 }) })) })
+}
+
+// (how large what is drawn here is seen, once the camera over it rests)
+let ob_seen_at : ui::Context[Double] = ui::Context::new(fn() { 1.0 }, same=fn(a, b) { a == b })
+
+// (an icon, its middle at `x`, `y`: made for the size it comes to rest at, and not again at each it goes through)
+fn ob_icon(p : view::View, icon : comma_icons::Icon, x : Double, y : Double, side~ : Double = comma_tokens::space_xl) -> Unit {
+  ob_box(p, x - side / 2.0, y - side / 2.0, side, side, fn(b) {
+    let _ = comma_ui::icon_node(b, icon, side, ob_icon_ink, stroke=ob_stroke).image_for(.By(fn() { let s = side * ob_seen_at.get(b); (s, s) }))
+  })
+}
+
+fn ob_glyph(p : view::View, name : String, x : Double, y : Double, side~ : Double = comma_tokens::space_xl) -> Unit {
+  ob_icon(p, ic(name), x, y, side~)
+}
+
+// (some of it, there as far as `seen` says)
+fn ob_group(p : view::View, seen : (view::View) -> Double, body : (view::View) -> Unit) -> Unit {
+  let _ = p.box(fn(g : view::View) -> Unit {
+    let _ = g.over(.Is(true)).points(.Is(false)).alpha(.By(fn() { seen(g) }))
+    body(g)
+  })
+}
+
+// (what scrolls in the window, cut where the app cuts it: as wide as `w` from its left side, down to `foot`, where it goes
+// out softly over what stands under it. What is in it is placed in the window's own points)
+fn ob_port(p : view::View, w : Double, foot : Double, body : (view::View) -> Unit) -> Unit {
+  ob_box(p, 0.0, 0.0, w, foot, fn(port) {
+    let _ = port.clips(.Is(true)).fades(.Is((0.0, 0.0, 0.0, page_fade_foot)))
+    body(port)
+  })
+}
+
+// (some of it, drawn so far across and down from its place)
+fn ob_slid(p : view::View, by : (view::View) -> (Double, Double), body : (view::View) -> Unit) -> Unit {
+  let _ = p.box(fn(g : view::View) -> Unit {
+    let _ = g.over(.Is(true)).points(.Is(false)).drawn_off(.By(fn() { by(g) }), exact=true)
+    body(g)
+  })
+}
+
+// --- Where it stands ------------------------------------------------------------------------------------------------
+
+///|
+/// The drawing in `st`: Comma's window under the camera, the mail window on the same plane.
+fn ObStage::drawing(self : ObStage, st : view::View) -> Unit {
+  let (_, _, ww, wh) = self.host.window
+  let _ = st.box(fn(win : view::View) -> Unit {
+    let _ = win.over(.Is(true), edges=(Some(0.0), Some(0.0), None, None)).width(.Is(Some(ww))).height(.Is(Some(wh))).points(.Is(false))
+    self.under_camera(win, fn() { self.filled(win) })
+    self.wire_comma(win)
+  })
+  self.board(st, comma_app_state::ObStep::ObMac, 5, fn(b) {
+    self.beside(b)
+    self.wire_mail(b)
+  })
+}
+
+// --- Comma's window -------------------------------------------------------------------------------------------------
+
+// (the app's own places in its window, in its points, each worked out as the app does: the window bar's middle, the
+// rail's (`workspace_window_bar_node`, `left_rail_of`), where Home's column ends and its canvas begins (`route_split_node`),
+// the column's cards (home_spaces.pion). onboarding_v2_wire_test.pion holds the drawing to the app itself)
+let ob_bar_mid : Double = comma_ui::desktop_window_bar_height / 2.0
+
+let ob_rail_end : Double = comma_ui::left_rail_width
+
+let ob_rail_mid : Double = ob_rail_end / 2.0
+
+let ob_canvas_x : Double = ob_rail_end + comma_tokens::shell_sidebar_width
+
+let ob_canvas_y : Double = comma_ui::desktop_window_bar_height
+
+let ob_card_x : Double = ob_rail_end + column_inset
+
+let ob_card_w : Double = comma_tokens::shell_sidebar_width - 2.0 * column_inset
+
+let ob_card_side : Double = comma_app_state::grid_cell_side(ob_card_w)
+
+let ob_card_gap : Double = comma_app_state::grid_gap
+
+// (the column's head, the middle of each of its lines: the day, the greeting, what there is to decide; and the first row
+// of cards under it)
+let ob_day_at : Double = ob_canvas_y + comma_tokens::space_md + comma_tokens::type_scale_text_sm.line / 2.0
+
+let ob_greets_at : Double = ob_day_at + (comma_tokens::type_scale_text_sm.line + comma_tokens::type_scale_text_lg.line) / 2.0
+
+let ob_decide_at : Double = ob_greets_at + (comma_tokens::type_scale_text_lg.line + comma_tokens::type_scale_text_sm.line) / 2.0 + comma_tokens::space_xxs
+
+let ob_cards_y : Double = ob_decide_at + comma_tokens::type_scale_text_sm.line / 2.0 + comma_tokens::space_xxs + comma_tokens::space_lg
+
+// (the meetings' height, with two of them: what is in it makes it so)
+let ob_meet_h : Double = 191.0
+
+// (the middle of the account's face at the rail's foot, and of the bar of Spaces beside it, from the window's foot)
+let ob_face_up : Double = comma_tokens::space_xs + comma_tokens::shell_footer_inset + comma_tokens::shell_footer_height / 2.0
+
+let ob_spaces_up : Double = ob_face_up - comma_tokens::shell_space_bar_drop
+
+// (macOS's three lights in the bar: how large, where the middle of each is, and their colours)
+let ob_traffic_side : Double = comma_ui::tw(3.0)
+
+let ob_traffic : Array[Int64] = [0xFF5F57FFL, 0xFEBC2EFFL, 0x28C840FFL]
+
+fn ob_traffic_at(i : Int) -> Double {
+  comma_ui::desktop_traffic_lights_inset + ob_traffic_side / 2.0 + comma_ui::tw(5.0) * i.to_double()
+}
+
+// (Home's message field: left, top, width, height, as its chat stands in the canvas (`home_chat_column`, `chat_composer`).
+// `line`: the app's hairline there)
+fn ob_field_at(window : (Double, Double, Double, Double), line : Double) -> (Double, Double, Double, Double) {
+  let (_, _, ww, wh) = window
+  let canvas = ww - comma_tokens::space_xs - ob_canvas_x
+  let (inset, gutter) = if canvas < home_chat_narrow_width { (comma_tokens::space_xl, 0.0) } else { (chat_thread_inset, chat_avatar_gutter) }
+  let room = canvas - 2.0 * (comma_tokens::space_xl + inset)
+  let w = if room < chat_column_max_width { room } else { chat_column_max_width }
+  let h = composer_toolbar_height + 2.0 * line
+  (ob_canvas_x + comma_tokens::space_xl + inset + (room - w) / 2.0 + gutter, wh - comma_tokens::space_xs - comma_tokens::space_xl - h, w - gutter, h)
+}
+
+fn ob_field_line(v : view::View) -> Double {
+  signals::untracked(fn() { comma_ui::default_border_width(v) })
+}
+
+// (past the window's side and its foot its drawing goes on, out of the stage wherever the camera stands: only where the
+// window itself will be is it as large as that is)
+fn ob_past(f : ObFrame, window : (Double, Double, Double, Double)) -> (Double, Double) {
+  let (_, _, ww, wh) = window
+  let mut across = 0.0
+  let mut down = comma_tokens::space_11xl
+  if f.k > 0.0 {
+    let (right, foot) = (f.stage.0 + f.stage.2 + comma_tokens::space_3xl, f.stage.1 + f.stage.3 + comma_tokens::space_3xl)
+    for step in [comma_app_state::ObStep::ObTools, comma_app_state::ObStep::ObRouter, comma_app_state::ObStep::ObSpace] {
+      let (x, y, z) = ob_pose(f, Some(step), window)
+      let (a, d) = ((right - x) / z - ww, (foot - y) / z - wh)
+      if a > across {
+        across = a
+      }
+      if d > down {
+        down = d
+      }
+    }
+  }
+  (across, down)
+}
+
+fn ObStage::wire_comma(self : ObStage, win : view::View) -> Unit {
+  let (_, _, ww, wh) = self.host.window
+  let (past_x, past_y) = ob_past(self.f, self.host.window)
+  let (_, low) = self.talk_off()
+  // (each part of it goes as its real one comes)
+  let less = fn(part : (ObLook) -> Double) -> (view::View) -> Double { fn(v : view::View) { 1.0 - ob_part(part(self.look(v)), 0.35, 0.65, ease=fn(s) { s }) } }
+  let goes_on = fn(b : view::View, across : Double) -> Unit { let _ = b.ground_drawn(.By(fn() { let there = self.drawn(b) * (1.0 - self.covers(b)); view::GroundShape::{ dx: 0.0, dy: 0.0, dw: across * there, dh: past_y * there, corners: None } })) }
+  // (what stands at the window's foot stands where the conversation ends while that is what is shown)
+  let lowers = fn(v : view::View) -> (Double, Double) { (0.0, low * self.talks.shown(v)) }
+  ob_group(win, less(fn(l) { l.ground }), fn(g) {
+    ob_box(g, 0.0, 0.0, ww, wh, fn(b) { let _ = b.radius(.Is(comma_tokens::radius_xl)).edge(.By(fn() { (ob_line, ob_line_ink()) })); goes_on(b, past_x) })
+  })
+  ob_group(win, less(fn(l) { l.bar }), fn(g) { self.wire_bar(g) })
+  ob_group(win, less(fn(l) { l.rail }), fn(g) {
+    self.wire_rail(g)
+    ob_slid(g, lowers, fn(s) { ob_disc(s, ob_rail_mid, wh - ob_face_up, comma_ui::tw(6.0)) })
+    // (its edge comes out from under the bar as the app's does)
+    ob_box(g, ob_rail_end, ob_canvas_y, ob_line, rail_line_fade, fn(b) {
+      let _ = b.fades(.Is((0.0, rail_line_fade, 0.0, 0.0)))
+      ob_stem(b, 0.0, 0.0, rail_line_fade)
+    })
+    ob_box(g, ob_rail_end, ob_canvas_y + rail_line_fade, ob_line, wh - ob_canvas_y - rail_line_fade, fn(b) { let _ = b.ground(.By(ob_line_ink)); goes_on(b, 0.0) })
+  })
+  // (the column: its head, its cards, its bar of Spaces)
+  ob_group(win, less(fn(l) { l.column }), fn(g) {
+    // (the phone stands before it)
+    ob_group(g, fn(v) { 1.0 - self.talks.shown(v) }, fn(h) {
+      let x = ob_card_x + widget_pad
+      ob_bar(h, x, ob_day_at, 62.0)
+      ob_bar(h, x, ob_greets_at, 128.0, h=12.0)
+      ob_bar(h, x, ob_decide_at, 86.0)
+    })
+    ob_slid(g, lowers, fn(s) {
+      // (where no Space was made the app has only a dot there: these go before it comes)
+      ob_group(s, fn(v) { 1.0 - ob_part(self.leave.shown(v), 0.0, ob_covered) }, fn(r) {
+        let (mid, foot) = ((ob_rail_end + ob_canvas_x) / 2.0, wh - ob_spaces_up)
+        ob_glyph(r, "HomeIcon", mid - bar_hit / 2.0, foot)
+        ob_glyph(r, "ZapIcon", mid + bar_hit / 2.0, foot)
+        ob_glyph(r, "PlusIcon", ob_card_x + ob_card_w - bar_hit / 2.0, foot, side=comma_tokens::space_2xl)
+      })
+    })
+  })
+  ob_group(win, fn(v) { (1.0 - ob_part(self.real.shown(v), 0.35, 0.65)) * (1.0 - self.look(v).ground) }, fn(g) { ob_port(g, ob_canvas_x, wh - bar_high, fn(p) { self.wire_cards(p) }) })
+  self.wire_places(win)
+  ob_group(win, less(fn(l) { l.canvas }), fn(g) {
+    ob_box(g, ob_canvas_x, ob_canvas_y, ww - comma_tokens::space_xs - ob_canvas_x, wh - comma_tokens::space_xs - ob_canvas_y, fn(b) { let _ = b.radius(.Is(comma_tokens::radius_xl)).edge(.By(fn() { (ob_line, ob_line_ink()) })); goes_on(b, past_x) })
+    self.wire_field(g)
+    let (x, y, w, _) = ob_field_at(self.host.window, ob_field_line(win))
+    ob_group(g, fn(v) { 1.0 - self.talks.shown(v) }, fn(c) { ob_port(c, ww, y - comma_tokens::space_lg, fn(p) { ob_wire_chat(p, x, x + w) }) })
+  })
+}
+
+// (the window bar: macOS's lights, or none; the column's switch, the way back and on, Home's tab over the canvas's corner
+// and the way to another, the other side's switch, and the window's keys where they are the app's own)
+fn ObStage::wire_bar(self : ObStage, g : view::View) -> Unit {
+  let ww = self.host.window.2
+  let (key, side) = (comma_ui::tw(6.0), comma_ui::tw(3.5))
+  let glyph = fn(left : Double, icon : comma_icons::Icon) { ob_icon(g, icon, left + key / 2.0, ob_bar_mid, side~) }
+  let mut x = window_bar_no_lights_inset
+  if self.host.keys == ObKeys::KeysSystem {
+    for i in 0..<ob_traffic.length() {
+      ob_disc(g, ob_traffic_at(i), ob_bar_mid, ob_traffic_side)
+    }
+    x = comma_ui::desktop_traffic_lights_inset + comma_ui::desktop_traffic_lights_width + comma_tokens::space_md
+  }
+  glyph(x, ic("PanelLeftIcon"))
+  x += key + comma_tokens::space_md
+  glyph(x, ic("ArrowLeftIcon"))
+  x += key + comma_tokens::space_xs
+  glyph(x, ic("ArrowRightIcon"))
+  let (tab, high) = (comma_ui::workspace_tab_max_width, comma_ui::workspace_tab_height)
+  ob_ring(g, ob_canvas_x, ob_bar_mid - high / 2.0, tab, high, comma_tokens::radius_md)
+  let mark = ob_canvas_x + comma_tokens::space_md
+  ob_icon(g, ic("HomeIcon"), mark + side / 2.0, ob_bar_mid, side~)
+  ob_bar(g, mark + side + comma_tokens::space_sm, ob_bar_mid, 30.0)
+  glyph(ob_canvas_x + tab + comma_tokens::space_xs, ic("PlusSmallIcon"))
+  let mut end = ww - comma_tokens::space_lg - key
+  if self.host.keys == ObKeys::KeysOwn {
+    for icon in [comma_icons::outlined_cross_medium, comma_icons::outlined_square_placeholder, comma_icons::outlined_minus_medium] {
+      glyph(end, icon)
+      end -= key + comma_tokens::space_xs
+    }
+    // (what parts them from the rest)
+    let line = ob_field_line(g)
+    let rule = end + key - comma_tokens::space_xs - line
+    ob_stem(g, rule, ob_bar_mid - comma_ui::tw(2.0), comma_ui::tw(4.0))
+    end = rule - 2.0 * comma_tokens::space_xs - key
+  }
+  glyph(end, ic("PanelRightIcon"))
+}
+
+// (the rail: its places in the order this person has them, Home's the one that is chosen, and the search after them)
+fn ObStage::wire_rail(self : ObStage, g : view::View) -> Unit {
+  let m = self.m
+  g.switch_by(fn() { rail_order(m.pref(rail_order_pref, ""), people=m.people_enabled()) }, fn(v : view::View, places : Array[comma_app_state::Nav]) -> Unit {
+    let _ = v.over(.Is(true))
+    let slot = comma_ui::tw(7.0)
+    let at = fn(i : Int) -> Double { ob_canvas_y + comma_ui::left_rail_top + slot / 2.0 + rail_pitch * i.to_double() }
+    for i, n in places {
+      if n == comma_app_state::Nav::Home {
+        ob_ring(v, ob_rail_mid - slot / 2.0, at(i) - slot / 2.0, slot, slot, comma_tokens::radius_md)
+      }
+      ob_glyph(v, match n {
+        comma_app_state::Nav::Home => "HomeIcon"
+        comma_app_state::Nav::Inbox => "InboxIcon"
+        comma_app_state::Nav::Tasks => "ListChecksIcon"
+        comma_app_state::Nav::Drive => "Folder2Icon"
+        comma_app_state::Nav::Apps => "SquareGridCircleIcon"
+        comma_app_state::Nav::Plugins => "PuzzleIcon"
+        comma_app_state::Nav::People => "PeopleGroupIcon"
+      }, ob_rail_mid, at(i))
+    }
+    ob_glyph(v, "SearchIcon", ob_rail_mid, at(places.length()))
+  })
+}
+
+// (the message field, there in every step; for the Router it draws in to the conversation over it)
+fn ObStage::wire_field(self : ObStage, g : view::View) -> Unit {
+  let (aside, low) = self.talk_off()
+  let line = ob_field_line(g)
+  let (x, y, w, h) = ob_field_at(self.host.window, line)
+  let (left, right) = (ob_talk_x.0 + aside - x, ob_talk_x.1 + aside - x - w)
+  // (its two round buttons, `size-[30px]`, and where its words begin)
+  let (key, lead) = (30.0, comma_tokens::space_xs + line)
+  let words = lead + comma_ui::tw(7.0) + tw_editor_inset()
+  let field = fn(p : view::View, drawn_in : (view::View) -> Double) -> Unit {
+    ob_box(p, x, y, w, h, fn(b) {
+      let _ = b.radius(.Is(h / 2.0)).edge(.By(fn() { (ob_line, ob_line_ink()) }))
+      .ground_drawn(.By(fn() { let t = drawn_in(b); view::GroundShape::{ dx: left * t, dy: low * t, dw: (right - left) * t, dh: 0.0, corners: None } }))
+    })
+    ob_slid(p, fn(v) { let t = drawn_in(v); (left * t, low * t) }, fn(s) {
+      ob_disc(s, x + lead + key / 2.0, y + h / 2.0, key)
+      ob_glyph(s, "PlusIcon", x + lead + key / 2.0, y + h / 2.0)
+      ob_bar(s, x + words, y + h / 2.0, 152.0)
+    })
+    ob_slid(p, fn(v) { let t = drawn_in(v); (right * t, low * t) }, fn(s) {
+      ob_disc(s, x + w - lead - key / 2.0, y + h / 2.0, key)
+      ob_glyph(s, "MicrophoneIcon", x + w - lead - key / 2.0, y + h / 2.0)
+    })
+  }
+  if ob_still() {
+    // (with motion reduced nothing slides: the one is there in the other's stead)
+    ob_group(g, fn(v) { 1.0 - self.talks.shown(v) }, fn(p) { field(p, fn(_v) { 0.0 }) })
+    ob_group(g, fn(v) { self.talks.shown(v) }, fn(p) { field(p, fn(_v) { 1.0 }) })
+  } else {
+    field(g, fn(v) { self.talks.shown(v) })
+  }
+}
+
+// (a widget's card in lines: its mark, its name, and what it says in the one of three ways cards do, each where the app's
+// own card has it)
+fn ob_wire_card(g : view::View, x : Double, y : Double, w : Double, h : Double, name : String, says : Int) -> Unit {
+  ob_ring(g, x, y, w, h, widget_corner)
+  match says {
+    0 | 1 => {
+      ob_glyph(g, name, x + 24.0, y + 24.0)
+      ob_bar(g, x + 40.0, y + 24.0, 62.0)
+    }
+    _ => {
+      ob_glyph(g, name, x + 20.0, y + 22.0)
+      ob_bar(g, x + 34.0, y + 22.0, 58.0)
+    }
+  }
+  match says {
+    0 => {
+      // (a dial)
+      ob_disc(g, x + w / 2.0, y + 89.0, 78.0)
+      ob_bar(g, x + w / 2.0 - 17.0, y + 81.0, 34.0, h=14.0)
+      ob_bar(g, x + w / 2.0 - 13.0, y + 103.0, 26.0, h=5.0)
+    }
+    1 => {
+      // (a Small metric with a label and caption uses title3 for its two digits, see duv_small_metric_cap)
+      ob_bar(g, x + 16.0, y + 85.0, 84.0)
+      ob_bar(g, x + 16.0, y + 106.0, 19.0, h=14.0)
+      ob_bar(g, x + 39.0, y + 108.0, 26.0)
+      ob_bar(g, x + 16.0, y + 129.0, 70.0)
+    }
+    _ => {
+      // (the day: what is next and who comes, the hours, what comes after)
+      ob_bar(g, x + 12.0, y + 54.0, 105.0, h=20.0)
+      for i in 0..<3 {
+        ob_disc(g, x + w - 22.0 - 18.0 * i.to_double(), y + 54.0, 16.0)
+      }
+      let row = fn(mid : Double, title : Double, time : Double) {
+        ob_ring(g, x + 12.0, mid - 8.0, 16.0, 16.0, comma_tokens::radius_xs)
+        ob_bar(g, x + 36.0, mid, title)
+        ob_bar(g, x + w - 12.0 - time, mid, time)
+      }
+      row(y + 83.0, 83.0, 94.0)
+      ob_ring(g, x + 8.0, y + 104.0, w - 16.0, 43.0, comma_tokens::radius_xl)
+      ob_bar(g, x + 16.0, y + 118.0, w - 32.0, h=5.0)
+      for at in [16.0, 101.0, 197.0, 282.0] {
+        ob_bar(g, x + at, y + 133.0, 22.0, h=5.0)
+      }
+      row(y + 169.0, 96.0, 47.0)
+    }
+  }
+}
+
+// (where the cards stand in the column: a small one of the `row`th row at its `side`, 0 or 1)
+fn ob_card_at(top : Double, side : Int) -> (Double, Double) {
+  (ob_card_x + side.to_double() * (ob_card_side + ob_card_gap), top)
+}
+
+// (Home's cards as they are at the start, while Home itself is not what is looked at)
+fn ObStage::wire_cards(self : ObStage, g : view::View) -> Unit {
+  let _ = self
+  let card = fn(top : Double, side : Int, name : String, says : Int) { let (x, y) = ob_card_at(top, side); ob_wire_card(g, x, y, ob_card_side, ob_card_side, name, says) }
+  let second = ob_cards_y + ob_card_side + ob_card_gap
+  let third = second + ob_meet_h + ob_card_gap
+  card(ob_cards_y, 0, "SunIcon", 0)
+  card(ob_cards_y, 1, "CalendarIcon", 1)
+  ob_wire_card(g, ob_card_x, second, ob_card_w, ob_meet_h, "CalendarIcon", 2)
+  card(third, 0, "InboxIcon", 1)
+  card(third, 1, "PullRequestIcon", 1)
+}
+
+///|
+/// The places of the widgets the first tools will bring, in lines, under the real ones: a tool connected, its place is
+/// taken by the widget itself.
+fn ObStage::wire_places(self : ObStage, win : view::View) -> Unit {
+  let there = signals::computed(fn(_) -> Array[String] { self.facts.get().connected() })
+  let _ = win.box(fn(all : view::View) -> Unit {
+    let _ = all.over(.Is(true), edges=(Some(0.0), Some(0.0), None, None)).width(.Is(Some(ob_canvas_x))).height(.Is(Some(self.host.window.3 - bar_high))).clips(.Is(true)).fades(.Is((0.0, 0.0, 0.0, page_fade_foot))).points(.Is(false))
+    .alpha(.By(fn() { self.real.shown(all) * self.drawn(all) * (1.0 - self.look(all).column) * (1.0 - self.look(all).ground) }))
+    all.switch_by(fn() { ob_places(there.get()) }, fn(v : view::View, places : Array[(String, Int, Double, Int)]) -> Unit {
+      let _ = v.over(.Is(true))
+      let on = comma_ui::Eased::new(if there.untracked().length() == 0 { 1.0 } else { 0.0 })
+      on.go(v, 1.0, comma_tokens::ms_onboarding_exit, comma_tokens::ease_smooth_out)
+      let _ = v.alpha(.By(fn() { on.shown(v) }))
+      for p in places {
+        let (name, says, top, side) = p
+        if says == 2 {
+          ob_wire_card(v, ob_card_x, top, ob_card_w, ob_meet_h, name, says)
+        } else {
+          let (x, y) = ob_card_at(top, side)
+          ob_wire_card(v, x, y, ob_card_side, ob_card_side, name, says)
+        }
+      }
+    })
+  })
+}
+
+// (the places still empty once `connected` are, as Home fills them: what is there by row, then what Google and GitHub
+// would bring, each its mark, how it says, its top and its side)
+fn ob_places(connected : Array[String]) -> Array[(String, Int, Double, Int)] {
+  let out : Array[(String, Int, Double, Int)] = []
+  let mut top = ob_cards_y + ob_card_side + ob_card_gap
+  // (a small one waits for another beside it)
+  let mut half = false
+  let small = fn(name : String) {
+    if half {
+      if name != "" { out.push((name, 1, top, 1)) }
+      top += ob_card_side + ob_card_gap
+      half = false
+    } else {
+      if name != "" { out.push((name, 1, top, 0)) }
+      half = true
+    }
+  }
+  let wide = fn(name : String) {
+    if half {
+      top += ob_card_side + ob_card_gap
+      half = false
+    }
+    if name != "" { out.push((name, 2, top, 0)) }
+    top += ob_meet_h + ob_card_gap
+  }
+  for id in connected {
+    if id == "google" {
+      wide("")
+    }
+    small("")
+  }
+  let google = connected.contains("google")
+  if half {
+    small(if !connected.contains("github") { "PullRequestIcon" } else if !google { "InboxIcon" } else { "" })
+    if !google { wide("CalendarIcon") }
+  } else if !google {
+    wide("CalendarIcon")
+    small("InboxIcon")
+    if !connected.contains("github") { small("PullRequestIcon") }
+  }
+  out
+}
+
+// (a conversation in lines, from `x0` to `x1`, down from the canvas's top: asked, answered, two tasks side by side, asked
+// again, a file)
+fn ob_wire_chat(g : view::View, x0 : Double, x1 : Double) -> Unit {
+  let y = ob_canvas_y
+  let lines = fn(top : Double, widths : Array[Double]) {
+    for i, w in widths {
+      ob_bar(g, x0, top + 20.0 * i.to_double(), w)
+    }
+  }
+  let asked = fn(top : Double, w : Double) {
+    ob_ring(g, x1 - w, top, w, 38.0, 19.0)
+    ob_bar(g, x1 - w + 18.0, top + 19.0, w - 36.0 - w * 0.18)
+  }
+  asked(y + 33.0, 452.0)
+  lines(y + 107.0, [372.0, 418.0, 246.0])
+  let half = (x1 - x0 - 12.0) / 2.0
+  for i, name in ["CalendarIcon", "UtensilsIcon"] {
+    let x = x0 + (half + 12.0) * i.to_double()
+    ob_ring(g, x, y + 175.0, half, 88.0, comma_tokens::radius_xl)
+    ob_ring(g, x + 14.0, y + 187.0, 24.0, 24.0, comma_tokens::radius_sm)
+    ob_glyph(g, name, x + 26.0, y + 199.0, side=13.0)
+    ob_bar(g, x + 48.0, y + 194.0, 124.0)
+    ob_bar(g, x + 48.0, y + 208.0, 78.0, h=5.0)
+    ob_rule(g, x, y + 225.0, half)
+    ob_disc(g, x + 26.0, y + 244.0, 14.0)
+    ob_bar(g, x + 48.0, y + 244.0, 148.0)
+  }
+  lines(y + 295.0, [402.0, 232.0])
+  asked(y + 345.0, 356.0)
+  lines(y + 419.0, [388.0, 430.0, 408.0, 176.0])
+  ob_ring(g, x0, y + 505.0, 252.0, 56.0, comma_tokens::radius_xl)
+  ob_glyph(g, "FileTextIcon", x0 + 26.0, y + 533.0, side=20.0)
+  ob_bar(g, x0 + 48.0, y + 526.0, 132.0)
+  ob_bar(g, x0 + 48.0, y + 541.0, 68.0, h=5.0)
+  lines(y + 597.0, [344.0, 268.0])
+}
+
+// --- A mail window --------------------------------------------------------------------------------------------------
+
+// (macOS Mail on the board: its top left corner, where its three columns end, its reader's words)
+let ob_mail_at : (Double, Double) = (48.0, 44.0)
+
+let ob_mail_side : Double = 180.0
+
+let ob_mail_list : Double = 430.0
+
+let ob_mail_words : Double = 456.0
+
+// (its size: past the stage's side and its foot, whatever that is)
+fn ob_mail_size(f : ObFrame) -> (Double, Double) {
+  let or_more = fn(least : Double, room : Double) -> Double { if room > least { room } else { least } }
+  (or_more(1200.0, f.room.0), or_more(960.0, f.room.1))
+}
+
+fn ObStage::wire_mail(self : ObStage, b : view::View) -> Unit {
+  let (ww, wh) = ob_mail_size(self.f)
+  ob_box(b, ob_mail_at.0, ob_mail_at.1, ww, wh, fn(win) {
+    ob_ring(win, 0.0, 0.0, ww, wh, comma_tokens::radius_2xl)
+    // (the sidebar, a panel of its own within the window's edge)
+    let inset = comma_tokens::space_md
+    ob_ring(win, inset, inset, ob_mail_side - 2.0 * inset, wh - 2.0 * inset, comma_tokens::radius_2xl - inset + 1.0)
+    for i in 0..<3 {
+      ob_disc(win, 28.0 + 20.0 * i.to_double(), 30.0, 12.0)
+    }
+    ob_glyph(win, "PanelLeftIcon", ob_mail_side - 28.0, 30.0, side=15.0)
+    let side_group = fn(top : Double, w : Double, rows : Array[(String, Double, Double, Double)]) {
+      ob_bar(win, 24.0, top, w, h=6.0)
+      ob_glyph(win, "ChevronTriangleDownSmallIcon", 24.0 + w + 11.0, top, side=12.0)
+      for i, r in rows {
+        let (name, len, count, deep) = r
+        let y = top + 28.0 + 30.0 * i.to_double()
+        ob_glyph(win, name, 32.0 + deep, y, side=15.0)
+        ob_bar(win, 48.0 + deep, y, len)
+        if count > 0.0 {
+          ob_bar(win, ob_mail_side - 22.0 - count, y, count, h=6.0)
+        }
+      }
+    }
+    ob_plate(win, 16.0, 83.0, ob_mail_side - 32.0, 28.0, comma_tokens::radius_md)
+    side_group(69.0, 50.0, [("InboxIcon", 40.0, 14.0, 0.0), ("StarIcon", 28.0, 0.0, 0.0), ("FlagIcon", 46.0, 0.0, 0.0), ("FileTextIcon", 38.0, 8.0, 0.0), ("SendIcon", 30.0, 0.0, 0.0)])
+    side_group(271.0, 40.0, [("InboxIcon", 40.0, 14.0, 0.0), ("ArchiveIcon", 50.0, 0.0, 0.0), ("TrashCanIcon", 34.0, 0.0, 0.0), ("FolderIcon", 52.0, 0.0, 0.0), ("FolderIcon", 44.0, 0.0, 14.0), ("FolderIcon", 58.0, 8.0, 14.0), ("FolderIcon", 36.0, 0.0, 14.0)])
+    side_group(533.0, 58.0, [("TagLabelIcon", 44.0, 0.0, 0.0), ("TagLabelIcon", 32.0, 0.0, 0.0), ("TagLabelIcon", 54.0, 0.0, 0.0), ("TagLabelIcon", 40.0, 0.0, 0.0)])
+    // (the list)
+    ob_stem(win, ob_mail_list, 0.0, wh)
+    let lx = ob_mail_side + 14.0
+    ob_bar(win, lx, 24.0, 70.0, h=11.0)
+    ob_bar(win, lx, 41.0, 96.0, h=6.0)
+    ob_disc(win, ob_mail_list - 27.0, 31.0, 28.0)
+    ob_glyph(win, "Filter2Icon", ob_mail_list - 27.0, 31.0, side=14.0)
+    let row_h = 82.0
+    ob_plate(win, ob_mail_side - 2.0, 62.0, ob_mail_list - ob_mail_side - 6.0, row_h, comma_tokens::radius_lg)
+    let rows = [(66.0, 128.0, 206.0, 148.0), (84.0, 156.0, 198.0, 92.0), (58.0, 102.0, 210.0, 170.0), (92.0, 140.0, 188.0, 126.0), (74.0, 118.0, 204.0, 84.0), (62.0, 150.0, 196.0, 160.0), (80.0, 96.0, 208.0, 112.0), (70.0, 134.0, 200.0, 146.0), (88.0, 124.0, 192.0, 104.0), (60.0, 146.0, 206.0, 132.0), (78.0, 112.0, 194.0, 156.0), (64.0, 138.0, 202.0, 98.0)]
+    for i, r in rows {
+      let top = 62.0 + row_h * i.to_double()
+      ob_bar(win, lx + 12.0, top + 17.0, r.0, h=8.0)
+      ob_bar(win, ob_mail_list - 44.0, top + 17.0, 26.0, h=6.0)
+      ob_bar(win, lx + 12.0, top + 34.0, r.1)
+      ob_bar(win, lx + 12.0, top + 50.0, r.2, h=6.0)
+      ob_bar(win, lx + 12.0, top + 63.0, r.3, h=6.0)
+      if i == 1 || i == 3 || i == 4 {
+        ob_disc(win, lx + 2.0, top + 17.0, 7.0)
+      }
+      if i > 0 {
+        ob_rule(win, lx + 12.0, top + row_h, ob_mail_list - lx - 30.0)
+      }
+    }
+    // (the reader: its tools, who it is from, its words round the one line that is read)
+    let x = ob_mail_words
+    let mut at = x
+    for set in [["ArchiveIcon", "TrashCanIcon", "FolderIcon"], ["ArrowUndoIcon", "ArrowRedoIcon"], ["FlagIcon"]] {
+      let w = 34.0 * set.length().to_double() + (if set.length() == 1 { -4.0 } else { 0.0 })
+      ob_ring(win, at, 16.0, w, 30.0, 15.0)
+      for i, name in set {
+        ob_glyph(win, name, at + (w / set.length().to_double()) * (i.to_double() + 0.5), 31.0, side=15.0)
+        if i > 0 {
+          ob_stem(win, at + (w / set.length().to_double()) * i.to_double(), 24.0, 14.0)
+        }
+      }
+      at += w + 10.0
+    }
+    ob_ring(win, ww - 340.0, 16.0, 220.0, 30.0, 15.0)
+    ob_glyph(win, "SearchIcon", ww - 322.0, 31.0, side=14.0)
+    ob_rule(win, ob_mail_list, 61.0, ww - ob_mail_list)
+    ob_disc(win, x + 17.0, 100.0, 34.0)
+    ob_bar(win, x + 46.0, 92.0, 92.0, h=8.0)
+    ob_bar(win, x + 46.0, 108.0, 148.0, h=6.0)
+    ob_bar(win, 840.0, 92.0, 46.0, h=6.0)
+    ob_bar(win, x, 148.0, 224.0, h=13.0)
+    ob_bar(win, x, 184.0, 392.0)
+    ob_bar(win, x, 204.0, 318.0)
+    ob_bar(win, x, 316.0, 372.0)
+    ob_bar(win, x, 336.0, 204.0)
+    ob_bar(win, x, 372.0, 74.0)
+    ob_bar(win, x, 390.0, 112.0, h=6.0)
+    ob_rule(win, x, 424.0, ww - x)
+    // (what was written before, with what came with it)
+    let earlier = fn(top : Double, name : Double, words : Array[Double]) {
+      ob_disc(win, x + 17.0, top + 17.0, 34.0)
+      ob_bar(win, x + 46.0, top + 9.0, name, h=8.0)
+      ob_bar(win, x + 46.0, top + 25.0, name * 1.5, h=6.0)
+      ob_bar(win, 840.0, top + 9.0, 46.0, h=6.0)
+      for i, w in words {
+        ob_bar(win, x, top + 62.0 + 20.0 * i.to_double(), w)
+      }
+    }
+    earlier(450.0, 78.0, [366.0, 398.0, 312.0, 188.0])
+    for i, name in ["ImageIcon", "FileTextIcon"] {
+      let left = x + 206.0 * i.to_double()
+      ob_ring(win, left, 604.0, 194.0, 52.0, comma_tokens::radius_xl)
+      ob_glyph(win, name, left + 26.0, 630.0, side=20.0)
+      ob_bar(win, left + 48.0, 623.0, 96.0)
+      ob_bar(win, left + 48.0, 638.0, 54.0, h=5.0)
+    }
+    ob_rule(win, x, 690.0, ww - x)
+    earlier(716.0, 96.0, [388.0, 342.0, 402.0, 226.0])
+  })
+}

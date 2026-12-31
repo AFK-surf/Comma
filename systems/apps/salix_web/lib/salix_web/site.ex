@@ -21,9 +21,9 @@ defmodule SalixWeb.Site do
   cover only the source file.
 
   A page's share image is the first of: its own `og:image`, a thumbnail file in
-  its directory, one at the site root, the tenant's default, and a screenshot of
-  the site's home page (`SalixWeb.SiteOgImage`, host mode only). With that image
-  go the text tags link previews need, taken from the page's `<title>` and
+  its directory, one at the site root, a screenshot of the site's home page
+  (`SalixWeb.SiteOgImage`, host mode only), and the tenant's default. With that
+  image go the text tags link previews need, taken from the page's `<title>` and
   description. X shows no card without `og:title`, and `<title>` does not count.
   A page with its own `og:image` keeps its Open Graph tags as written.
 
@@ -35,10 +35,9 @@ defmodule SalixWeb.Site do
 
   alias Salix.Control.Tenants
   alias SalixAgent.{Control, SiteId}
-  alias SalixWeb.SiteOgImage
+  alias SalixStore.{Blob, Ids}
+  alias SalixWeb.{SiteFiles, SiteOgImage}
 
-  @primary_root "/.salix/websites"
-  @thumbnail_names ~w(thumbnail.png thumbnail.jpg thumbnail.webp og-image.png og-image.jpg)
   @html_decoration_scan_bytes 256 * 1024
 
   @mime_types %{
@@ -136,17 +135,17 @@ defmodule SalixWeb.Site do
         site_error(conn, 404, "Not found")
 
       true ->
-        case SalixAgent.AgentWorkspace.manifest(agent_id) do
-          {:ok, vfs} -> serve_resolved(conn, agent_id, site_name, vfs, req_path, mode)
+        case SiteFiles.resolve(agent_id, site_name, req_path) do
+          {:ok, file} -> serve_resolved(conn, agent_id, site_name, file, mode)
+          {:error, :not_found} -> site_error(conn, 404, "Not found")
           {:error, _} -> site_error(conn, 500, "Internal server error")
         end
     end
   end
 
   defp serve_default_og_image(conn, agent_id, site_name) do
-    with {:ok, vfs} <- SalixAgent.AgentWorkspace.manifest(agent_id),
-         {:ok, base, _path, _entry} <- resolve_site_file(vfs, site_name, "/") do
-      version = SiteOgImage.version(vfs, base)
+    with :ok <- SalixAgent.Browser.capture_access(Ids.tenant_id_from_agent!(agent_id)),
+         {:ok, version} <- SiteFiles.resolve(agent_id, site_name, :image) do
       etag = ~s("#{version}")
 
       if etag_matches?(get_req_header(conn, "if-none-match"), etag) do
@@ -159,20 +158,28 @@ defmodule SalixWeb.Site do
             |> put_og_image_headers(etag)
             |> send_resp(200, image)
 
-          {:error, reason}
-          when reason in [:browser_disabled, :browser_not_configured, :browser_capture_restricted] ->
-            site_error(conn, 404, "Not found")
-
-          {:error, _reason} ->
-            conn
-            |> put_resp_header("retry-after", SiteOgImage.retry_after_seconds())
-            |> site_error(503, "Preview image unavailable")
+          {:error, reason} ->
+            image_error(conn, reason)
         end
       end
     else
-      {:error, {status, message}} -> site_error(conn, status, message)
-      {:error, _} -> site_error(conn, 500, "Internal server error")
+      {:error, reason} -> image_error(conn, reason)
     end
+  end
+
+  defp image_error(conn, reason)
+       when reason in [
+              :not_found,
+              :browser_disabled,
+              :browser_not_configured,
+              :browser_capture_restricted
+            ],
+       do: site_error(conn, 404, "Not found")
+
+  defp image_error(conn, _reason) do
+    conn
+    |> put_resp_header("retry-after", SiteOgImage.retry_after_seconds())
+    |> site_error(503, "Preview image unavailable")
   end
 
   defp put_og_image_headers(conn, etag) do
@@ -181,69 +188,41 @@ defmodule SalixWeb.Site do
     |> put_resp_header("etag", etag)
   end
 
-  defp serve_resolved(conn, agent_id, site_name, vfs, req_path, mode) do
-    with {:ok, base, vfs_path, entry} <- resolve_site_file(vfs, site_name, req_path) do
-      content_type = content_type(vfs_path)
+  defp serve_resolved(conn, agent_id, site_name, file, mode) do
+    content_type = content_type(file.path)
+    html? = html_content_type?(content_type)
+    unless html?, do: SiteFiles.finish(file, false)
 
-      if not_modified?(conn, content_type, entry) do
+    if not_modified?(conn, content_type, file.entry) do
+      conn |> put_cache_headers(content_type, file.entry) |> send_resp(304, "")
+    else
+      # Keep the bytes and validators on the same immutable manifest entry.
+      {:ok, stream, size} = Blob.stream(agent_id, file.entry["ref"])
+
+      conn =
         conn
-        |> put_cache_headers(content_type, entry)
-        |> send_resp(304, "")
+        |> put_resp_header("content-type", content_type)
+        |> put_cache_headers(content_type, file.entry)
+
+      if html? do
+        {favicon, default} = tenant_site_branding(agent_id)
+
+        image = fn authored? ->
+          file = SiteFiles.finish(file, not authored?)
+          unless authored?, do: page_image(conn, agent_id, site_name, file, default, mode)
+        end
+
+        stream_html_response(
+          conn,
+          stream,
+          size,
+          favicon,
+          image,
+          page_url(conn, agent_id, site_name, mode)
+        )
       else
-        case SalixAgent.AgentWorkspace.stream(agent_id, vfs_path) do
-          {:ok, stream, size} ->
-            conn
-            |> put_resp_header("content-type", content_type)
-            |> put_cache_headers(content_type, entry)
-            |> stream_site_body(
-              stream,
-              size,
-              conn,
-              agent_id,
-              site_name,
-              vfs,
-              base,
-              vfs_path,
-              content_type,
-              mode
-            )
-
-          {:error, _} ->
-            site_error(conn, 500, "Internal server error")
-        end
+        stream_response(conn, stream, size)
       end
-    else
-      {:error, {status, message}} -> site_error(conn, status, message)
-    end
-  end
-
-  defp stream_site_body(
-         resp_conn,
-         stream,
-         size,
-         req_conn,
-         agent_id,
-         site_name,
-         vfs,
-         base,
-         file_path,
-         content_type,
-         mode
-       ) do
-    if String.starts_with?(content_type, "text/html") do
-      {favicon_url, default_og_image_url} = tenant_site_branding(agent_id)
-
-      page_image =
-        case thumbnail_url(req_conn, agent_id, site_name, vfs, base, file_path, mode) ||
-               absolute_url(req_conn, default_og_image_url) do
-          nil -> home_screenshot(agent_id, site_name, vfs, base, mode)
-          url -> %{url: url}
-        end
-
-      page_url = page_url(req_conn, agent_id, site_name, mode)
-      stream_html_response(resp_conn, stream, size, favicon_url, page_image, page_url)
-    else
-      stream_response(resp_conn, stream, size)
     end
   end
 
@@ -262,9 +241,6 @@ defmodule SalixWeb.Site do
       end
     end)
   end
-
-  defp stream_html_response(conn, stream, size, nil, nil, _page_url),
-    do: stream_response(conn, stream, size)
 
   defp stream_html_response(conn, stream, size, favicon_url, page_image, page_url) do
     state =
@@ -317,7 +293,7 @@ defmodule SalixWeb.Site do
       case Plug.Conn.chunk(conn, decorated) do
         {:ok, conn} ->
           case maybe_chunk(conn, rest) do
-            {:ok, conn} -> {:cont, %{state | conn: conn, prefix: "", sent?: true}}
+            {:ok, conn} -> {:cont, %{conn: conn, sent?: true}}
             {:error, _reason} -> {:halt, %{state | conn: conn, prefix: "", sent?: true}}
           end
 
@@ -337,63 +313,94 @@ defmodule SalixWeb.Site do
   end
 
   defp decorate_html_prefix(prefix, state) do
-    if String.valid?(prefix) do
-      warm_home_screenshot(prefix, state.page_image)
+    case :unicode.characters_to_binary(prefix, :utf8, :utf8) do
+      valid when is_binary(valid) ->
+        decorate_valid_html(valid, state)
 
-      prefix
-      |> site_html_decoration_tags(state.favicon_url, state.page_image, state.page_url)
-      |> then(&inject_html_head(prefix, &1))
-    else
-      prefix
+      {:incomplete, valid, tail} ->
+        decorate_valid_html(valid, state) <> tail
+
+      {:error, _, _} ->
+        prefix
     end
   end
 
-  # ---- resolution ----
+  defp decorate_valid_html(valid, state) do
+    offset = if String.starts_with?(valid, <<0xEF, 0xBB, 0xBF>>), do: 3, else: 0
 
-  defp resolve_site_file(vfs, site_name, req_path) do
-    base = @primary_root <> "/" <> site_name
+    head =
+      scan_head(valid, offset, %{
+        offset: offset,
+        names: MapSet.new(),
+        title: nil,
+        description: nil
+      })
 
-    if root_exists?(vfs, base) do
-      resolve_at_base(vfs, base, req_path)
-    else
-      {:error, {404, "Not found"}}
-    end
+    image = state.page_image.(MapSet.member?(head.names, "og:image"))
+    tags = site_html_decoration_tags(head, state.favicon_url, image, state.page_url)
+    inject_html_head(valid, head.offset, tags)
   end
 
-  # The manifest holds files only (directories are implicit), so a website
-  # root exists when anything lives under it.
-  defp root_exists?(vfs, base) do
-    Map.has_key?(vfs, base) or
-      Enum.any?(Map.keys(vfs), &String.starts_with?(&1, base <> "/"))
-  end
+  # Keep byte offsets into the original prefix. Skip comments and raw text so
+  # a string containing "<head>" or "</head>" cannot move the insertion point.
+  @head_token ~r/<!--.*?(?:-->|\z)|<(script|style|title)(?=[\s>])(?:[^>"']++|"[^"]*"|'[^']*')*>(.*?)(?:<\/\1\s*>|\z)|<([\/!\w:-]+)(?:[^>"']++|"[^"]*"|'[^']*')*>/is
+  @attribute ~r/\s+([^\s=\/>]+)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))/i
 
-  defp resolve_at_base(vfs, base, req_path) do
-    vfs_path = if req_path == "/", do: base, else: base <> req_path
+  defp scan_head(html, start, head) do
+    case Regex.run(@head_token, html, offset: start, return: :index) do
+      nil ->
+        head
 
-    case Map.fetch(vfs, vfs_path) do
-      {:ok, entry} ->
-        {:ok, base, vfs_path, entry}
+      [{pos, len} | captures] ->
+        next = pos + len
 
-      :error ->
-        # Try with /index.html appended (bare directory URLs).
-        index_path = String.trim_trailing(vfs_path, "/") <> "/index.html"
-
-        case Map.fetch(vfs, index_path) do
-          {:ok, entry} ->
-            {:ok, base, index_path, entry}
-
-          :error when vfs_path == base ->
-            # Preview entrypoint, only at the site root.
-            preview_path = base <> "/preview/index.html"
-
-            case Map.fetch(vfs, preview_path) do
-              {:ok, entry} -> {:ok, base, preview_path, entry}
-              :error -> {:error, {404, "Not found"}}
+        case captures do
+          [raw, text] ->
+            if String.downcase(:binary.part(html, raw), :ascii) == "title" do
+              scan_head(html, next, %{head | title: attribute_text(:binary.part(html, text))})
+            else
+              scan_head(html, next, head)
             end
 
-          :error ->
-            {:error, {404, "Not found"}}
+          [_, _, tag] ->
+            case String.downcase(:binary.part(html, tag), :ascii) do
+              name when name in ["body", "/head", "/html"] ->
+                head
+
+              name when name in ["head", "html", "!doctype"] ->
+                scan_head(html, next, %{head | offset: next})
+
+              "meta" ->
+                scan_head(html, next, read_meta(head, binary_part(html, pos, len)))
+
+              _ ->
+                scan_head(html, next, head)
+            end
+
+          [] ->
+            scan_head(html, next, head)
         end
+    end
+  end
+
+  defp read_meta(head, tag) do
+    attrs =
+      Regex.scan(@attribute, tag)
+      |> Map.new(fn [_, key | values] -> {String.downcase(key, :ascii), List.last(values)} end)
+
+    case trimmed(attrs["content"]) do
+      nil ->
+        head
+
+      content ->
+        name = String.downcase(attrs["name"] || "", :ascii)
+        property = String.downcase(attrs["property"] || "", :ascii)
+        names = head.names |> MapSet.put(name) |> MapSet.put(property)
+
+        description =
+          if name == "description", do: attribute_text(content), else: head.description
+
+        %{head | names: names, description: description}
     end
   end
 
@@ -529,8 +536,7 @@ defmodule SalixWeb.Site do
   # ---- HTML decoration ----
 
   defp tenant_site_branding(agent_id) do
-    with {:ok, agent} <- Control.get(agent_id),
-         {:ok, tenant} <- Tenants.get(agent["tenant_id"]),
+    with {:ok, tenant} <- Tenants.get(Ids.tenant_id_from_agent!(agent_id)),
          {:ok, config} <- Jason.decode(tenant["config"] || "{}") do
       {trimmed(config["favicon_url"]), trimmed(config["default_og_image_url"])}
     else
@@ -544,74 +550,36 @@ defmodule SalixWeb.Site do
   defp page_url(conn, _agent_id, _site_name, :path),
     do: absolute_url(conn, clean_path(conn.request_path))
 
-  # The capture needs the site's public URL, which path mode does not have. That
-  # URL also names the image: previews such as iMessage need https, which the
-  # request's forwarded scheme does not promise.
-  defp home_screenshot(_agent_id, _site_name, _vfs, _base, :path), do: nil
+  defp page_image(conn, agent, site, file, default, mode) do
+    cond do
+      file.thumbnail ->
+        %{url: site_path_url(conn, agent, site, file.thumbnail, mode)}
 
-  # A site without a home page has nothing to capture, so its pages name no image.
-  defp home_screenshot(agent_id, site_name, vfs, base, :host) do
-    if match?({:ok, _, _, _}, resolve_site_file(vfs, site_name, "/")) and
-         SiteOgImage.available?(agent_id) do
-      version = SiteOgImage.version(vfs, base)
+      mode == :host and is_binary(file.version) and SiteOgImage.available?(agent) ->
+        SiteOgImage.warm(agent, site, file.version)
+        %{url: SiteId.site_url(agent, site) <> SiteOgImage.url(file.version), screenshot: true}
 
-      %{
-        url: SiteId.site_url(agent_id, site_name) <> SiteOgImage.url(version),
-        screenshot: {agent_id, site_name, version}
-      }
+      url = default_image_url(conn, agent, site, default, mode) ->
+        %{url: url}
+
+      true ->
+        nil
     end
   end
 
-  # A crawler that meets a missing image may keep the miss for days, so the first
-  # visit starts the capture before anyone asks for the image.
-  defp warm_home_screenshot(existing, %{screenshot: {agent_id, site_name, version}}) do
-    unless meta?(existing, "og:image"), do: SiteOgImage.warm(agent_id, site_name, version)
-  end
+  defp site_path_url(_conn, agent, site, path, :host), do: SiteId.site_url(agent, site) <> path
 
-  defp warm_home_screenshot(_existing, _page_image), do: :ok
+  defp site_path_url(conn, agent, site, path, :path),
+    do: absolute_url(conn, "/site/" <> URI.encode(agent) <> "/" <> URI.encode(site) <> path)
 
-  # Probe the HTML file's directory, then the site root, for the fixed thumbnail
-  # names.
-  defp thumbnail_url(conn, agent_id, site_name, vfs, base, file_path, mode) do
-    dir = Path.dirname(file_path)
+  defp default_image_url(_conn, _agent, _site, nil, _mode), do: nil
+  defp default_image_url(conn, _agent, _site, url, :path), do: absolute_url(conn, url)
 
-    if String.starts_with?(dir, base) do
-      [String.trim_trailing(dir, "/"), base]
-      |> Enum.uniq()
-      |> Enum.flat_map(fn root -> Enum.map(@thumbnail_names, &(root <> "/" <> &1)) end)
-      |> Enum.find(&Map.has_key?(vfs, &1))
-      |> case do
-        nil -> nil
-        path -> site_path_url(conn, agent_id, site_name, base, path, mode)
-      end
-    else
-      nil
-    end
-  end
-
-  # Convert a site-relative VFS path to an absolute URL. Host mode resolves
-  # against the site subdomain itself; path mode against the path-addressed
-  # /site/ prefix.
-  defp site_path_url(conn, agent_id, site_name, base, vfs_path, mode) do
-    rel = String.replace_prefix(vfs_path, base, "")
-    rel = if String.starts_with?(rel, "/"), do: rel, else: "/" <> rel
-
-    case mode do
-      :host ->
-        absolute_url(conn, rel)
-
-      :path ->
-        absolute_url(
-          conn,
-          "/site/" <> URI.encode(agent_id) <> "/" <> URI.encode(site_name) <> rel
-        )
-    end
-  end
+  defp default_image_url(_conn, agent, site, url, :host),
+    do: SiteId.site_url(agent, site) |> URI.merge(url) |> URI.to_string()
 
   # Absolute refs pass through; relative refs resolve against the request
   # scheme/host (X-Forwarded-* aware).
-  defp absolute_url(_conn, nil), do: nil
-
   defp absolute_url(conn, ref) do
     ref = String.trim(ref)
 
@@ -662,10 +630,10 @@ defmodule SalixWeb.Site do
     end
   end
 
-  defp site_html_decoration_tags(existing, favicon_url, page_image, page_url) do
+  defp site_html_decoration_tags(head, favicon_url, page_image, page_url) do
     []
     |> maybe_add_favicon(favicon_url)
-    |> maybe_add_og_tags(existing, page_image, page_url)
+    |> maybe_add_og_tags(head, page_image, page_url)
     |> Enum.reverse()
     |> Enum.join("")
   end
@@ -675,32 +643,30 @@ defmodule SalixWeb.Site do
   defp maybe_add_favicon(tags, favicon_url),
     do: [~s(<link rel="icon" href="#{html_escape(favicon_url)}">\n) | tags]
 
-  defp maybe_add_og_tags(tags, _existing, nil, _page_url), do: tags
+  defp maybe_add_og_tags(tags, _head, nil, _page_url), do: tags
 
-  defp maybe_add_og_tags(tags, existing, page_image, page_url) do
-    if meta?(existing, "og:image") do
-      tags
-    else
-      image = html_escape(page_image.url)
+  defp maybe_add_og_tags(tags, head, page_image, page_url) do
+    image = html_escape(page_image.url)
 
-      missing =
-        [
-          {"property", "og:title", page_title(existing)},
-          {"property", "og:description", page_description(existing)},
-          {"property", "og:url", html_escape(page_url)},
-          {"property", "og:type", "website"},
-          {"name", "twitter:image", image},
-          {"name", "twitter:card", "summary_large_image"}
-        ]
-        |> Enum.reject(fn {_attr, name, content} -> is_nil(content) or meta?(existing, name) end)
-
-      [{"property", "og:image", image}]
-      |> Kernel.++(screenshot_tags(page_image))
-      |> Kernel.++(missing)
-      |> Enum.reduce(tags, fn {attr, name, content}, tags ->
-        [~s(<meta #{attr}="#{name}" content="#{content}">\n) | tags]
+    missing =
+      [
+        {"property", "og:title", head.title},
+        {"property", "og:description", head.description},
+        {"property", "og:url", html_escape(page_url)},
+        {"property", "og:type", "website"},
+        {"name", "twitter:image", image},
+        {"name", "twitter:card", "summary_large_image"}
+      ]
+      |> Enum.reject(fn {_attr, name, content} ->
+        is_nil(content) or MapSet.member?(head.names, name)
       end)
-    end
+
+    [{"property", "og:image", image}]
+    |> Kernel.++(screenshot_tags(page_image))
+    |> Kernel.++(missing)
+    |> Enum.reduce(tags, fn {attr, name, content}, tags ->
+      [~s(<meta #{attr}="#{name}" content="#{content}">\n) | tags]
+    end)
   end
 
   # Facebook shows an image on the first share only when it knows the size.
@@ -716,30 +682,7 @@ defmodule SalixWeb.Site do
 
   defp screenshot_tags(_page_image), do: []
 
-  defp meta?(existing, name) do
-    String.match?(
-      existing,
-      ~r/<meta\s+[^>]*(property|name)\s*=\s*["']#{Regex.escape(name)}["'][^>]*>/is
-    )
-  end
-
   # Both values are already HTML text. Only a quote can break out of the attribute.
-  defp page_title(existing) do
-    case Regex.run(~r/<title\b[^>]*>(.*?)<\/title>/is, existing) do
-      [_, title] -> attribute_text(title)
-      nil -> nil
-    end
-  end
-
-  defp page_description(existing) do
-    with [tag] <- Regex.run(~r/<meta\s+[^>]*name\s*=\s*["']description["'][^>]*>/is, existing),
-         [_, _quote, description] <- Regex.run(~r/\bcontent\s*=\s*(["'])(.*?)\1/is, tag) do
-      attribute_text(description)
-    else
-      nil -> nil
-    end
-  end
-
   defp attribute_text(text) do
     case text |> String.split() |> Enum.join(" ") do
       "" -> nil
@@ -747,17 +690,11 @@ defmodule SalixWeb.Site do
     end
   end
 
-  defp inject_html_head(body, ""), do: body
+  defp inject_html_head(body, _offset, ""), do: body
 
-  defp inject_html_head(body, tags) do
-    case Regex.run(~r/<head\b[^>]*>/is, body, return: :index) do
-      [{start, len}] ->
-        {before_head, rest} = String.split_at(body, start + len)
-        before_head <> tags <> rest
-
-      nil ->
-        tags <> body
-    end
+  defp inject_html_head(body, offset, tags) do
+    <<before_head::binary-size(^offset), rest::binary>> = body
+    before_head <> tags <> rest
   end
 
   defp trimmed(value) when is_binary(value) do

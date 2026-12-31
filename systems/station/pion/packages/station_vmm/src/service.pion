@@ -201,6 +201,63 @@ fn handle_service_op(
       ),
     )
   }
+  if op.op == "record_image" {
+    record_installed_image(host, op.arg1, op.arg2, op.arg3)?
+    return Ok(json::stringify(json::JsonValue::JObj([json::field("ok", json::JsonValue::JBool(true))])))
+  }
+  if op.op == "list_images" {
+    let imgs = list_installed_images(host)?
+    let arr : Array[json::JsonValue] = []
+    for img in imgs {
+      arr.push(
+        json::JsonValue::JObj([
+          json::field("reference", json::JsonValue::JStr(img.reference)),
+          json::field("digest", json::JsonValue::JStr(img.digest)),
+          json::field("platforms", json::JsonValue::JArr([json::JsonValue::JStr(img.platform)])),
+        ]),
+      )
+    }
+    return Ok(
+      json::stringify(
+        json::JsonValue::JObj([
+          json::field("ok", json::JsonValue::JBool(true)),
+          json::field("images", json::JsonValue::JArr(arr)),
+        ]),
+      ),
+    )
+  }
+  if op.op == "record_volume" {
+    record_volume(host, op.arg1, op.arg2, op.registration_id, op.request_id, op.arg3)?
+    return Ok(json::stringify(json::JsonValue::JObj([json::field("ok", json::JsonValue::JBool(true))])))
+  }
+  if op.op == "delete_volume" {
+    delete_volume_record(host, op.arg1, op.arg2)?
+    return Ok(json::stringify(json::JsonValue::JObj([json::field("ok", json::JsonValue::JBool(true))])))
+  }
+  if op.op == "list_volumes" {
+    let vols = list_volumes(host, op.arg1)?
+    let arr : Array[json::JsonValue] = []
+    for v in vols {
+      arr.push(
+        json::JsonValue::JObj([
+          json::field("id", json::JsonValue::JStr(v.volume_id)),
+          json::field("volume_id", json::JsonValue::JStr(v.volume_id)),
+          json::field("scope_id", json::JsonValue::JStr(v.scope_id)),
+          json::field("owner_uid", json::JsonValue::JStr(v.owner_uid)),
+          json::field("owner_gid", json::JsonValue::JStr(v.owner_gid)),
+          json::field("mode", json::JsonValue::JStr(v.mode)),
+        ]),
+      )
+    }
+    return Ok(
+      json::stringify(
+        json::JsonValue::JObj([
+          json::field("ok", json::JsonValue::JBool(true)),
+          json::field("volumes", json::JsonValue::JArr(arr)),
+        ]),
+      ),
+    )
+  }
   if op.op == "convert_oci" {
     let helper = if op.arg1 != "" { op.arg1 } else { cfg.oci_helper }
     if helper == "" {

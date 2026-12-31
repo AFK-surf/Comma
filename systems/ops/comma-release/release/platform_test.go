@@ -596,7 +596,7 @@ func TestBuildHelmValuesPreservesRuntimeWorkloadIdentity(t *testing.T) {
 			{"staging", "example-staging-project", "runtime-staging@example-staging-project.iam.gserviceaccount.com", true, "https://salix-staging.comma.surf"},
 			{"production", "example-prod-project", "runtime-prod@example-prod-project.iam.gserviceaccount.com", false, ""},
 		} {
-			platform := KubectlPlatform{Spec: EnvironmentSpec{Environment: test.environment, Project: test.project, RuntimeServiceAccount: test.want, ReleaseObserverServiceAccount: "observer@" + test.project + ".iam.gserviceaccount.com", AgentVmmGatewayEnabled: test.gatewayEnabled, ComputeRuntimeBaseURL: test.computeRuntimeURL, SSHEnabled: test.gatewayEnabled}}
+			platform := KubectlPlatform{Spec: EnvironmentSpec{Environment: test.environment, Project: test.project, RuntimeServiceAccount: test.want, ReleaseObserverServiceAccount: "observer@" + test.project + ".iam.gserviceaccount.com", ComputeRuntimeBaseURL: test.computeRuntimeURL, SSHEnabled: test.gatewayEnabled}}
 			body, err := platform.buildHelmValues(replacements)
 			if err != nil {
 				t.Fatal(err)
@@ -604,7 +604,6 @@ func TestBuildHelmValuesPreservesRuntimeWorkloadIdentity(t *testing.T) {
 			var values struct {
 				Runtime struct {
 					CloudSQLInstanceConnectionName string `json:"cloudSqlInstanceConnectionName"`
-					AgentVmmGatewayEnabled         bool   `json:"agentVmmGatewayEnabled"`
 					ComputeRuntimeBaseURL          string `json:"computeRuntimeBaseURL"`
 				} `json:"runtime"`
 				References     map[string]string `json:"references"`
@@ -640,10 +639,10 @@ func TestBuildHelmValuesPreservesRuntimeWorkloadIdentity(t *testing.T) {
 			if values.Runtime.CloudSQLInstanceConnectionName != "value" {
 				t.Fatalf("%s Cloud SQL connection name = %q, want candidate replacement", test.environment, values.Runtime.CloudSQLInstanceConnectionName)
 			}
-			if values.Runtime.AgentVmmGatewayEnabled != test.gatewayEnabled || values.Runtime.ComputeRuntimeBaseURL != test.computeRuntimeURL {
+			if values.Runtime.ComputeRuntimeBaseURL != test.computeRuntimeURL {
 				t.Fatalf("%s Agent VMM runtime values = %#v", test.environment, values.Runtime)
 			}
-			if values.References["agentVmmGatewayTlsSecret"] != "salix-vmm-gateway-tls" || values.References["computeWorkloadCredentialSecret"] != "salix-compute-runtime" {
+			if values.References["computeWorkloadCredentialSecret"] != "salix-compute-runtime" {
 				t.Fatalf("%s Agent VMM Secret references = %#v", test.environment, values.References)
 			}
 			if _, ok := values.References["agentVmmGatewayRuntimeSecret"]; ok {
@@ -689,60 +688,6 @@ func TestBuildHelmValuesPinsTheStationRelease(t *testing.T) {
 		}
 		if values.Stations["releaseManifestUrl"] != manifest {
 			t.Fatalf("stations = %v", values.Stations)
-		}
-	})
-}
-
-func TestBuildHelmValuesEnablesVMMRemoteOnlyWhenGatewayAndIPAreSet(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		replacements := testCandidateReplacements()
-		replacements["COMMA_VMM_REMOTE_IP"] = "203.0.113.7"
-
-		enabled := KubectlPlatform{Spec: EnvironmentSpec{
-			Environment:            "staging",
-			Project:                "example-staging-project",
-			RuntimeServiceAccount:  "runtime-staging@example-staging-project.iam.gserviceaccount.com",
-			AgentVmmGatewayEnabled: true,
-		}}
-		body, err := enabled.buildHelmValues(replacements)
-		if err != nil {
-			t.Fatal(err)
-		}
-		var values struct {
-			VMMRemote struct {
-				Enabled        bool              `json:"enabled"`
-				Port           int               `json:"port"`
-				ContainerPort  int               `json:"containerPort"`
-				LoadBalancerIP string            `json:"loadBalancerIP"`
-				Annotations    map[string]string `json:"annotations"`
-			} `json:"vmmRemote"`
-		}
-		if err = json.Unmarshal(body, &values); err != nil {
-			t.Fatal(err)
-		}
-		if !values.VMMRemote.Enabled || values.VMMRemote.Port != 7443 || values.VMMRemote.ContainerPort != 7443 || values.VMMRemote.LoadBalancerIP != "203.0.113.7" {
-			t.Fatalf("vmmRemote = %#v", values.VMMRemote)
-		}
-		if values.VMMRemote.Annotations["cloud.google.com/l4-rbs"] != "enabled" || values.VMMRemote.Annotations["cloud.google.com/network-tier"] != "Premium" {
-			t.Fatalf("vmmRemote annotations = %#v", values.VMMRemote.Annotations)
-		}
-
-		disabled := KubectlPlatform{Spec: EnvironmentSpec{
-			Environment:            "staging",
-			Project:                "example-staging-project",
-			RuntimeServiceAccount:  "runtime-staging@example-staging-project.iam.gserviceaccount.com",
-			AgentVmmGatewayEnabled: false,
-		}}
-		body, err = disabled.buildHelmValues(replacements)
-		if err != nil {
-			t.Fatal(err)
-		}
-		var raw map[string]any
-		if err = json.Unmarshal(body, &raw); err != nil {
-			t.Fatal(err)
-		}
-		if _, ok := raw["vmmRemote"]; ok {
-			t.Fatalf("disabled gateway rendered vmmRemote: %#v", raw["vmmRemote"])
 		}
 	})
 }

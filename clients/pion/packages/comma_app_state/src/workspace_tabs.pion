@@ -93,7 +93,65 @@ pub fn WorkspaceTabTarget::route(self : WorkspaceTabTarget) -> Route {
 }
 
 ///|
-/// One workspace tab and its independent navigation history.
+/// Per-tab page sub-view projection isolated from `AppModel`'s global active-page signals so opening or switching
+/// same-Place tabs (Home Spaces, Drive space/path/view, Tasks facets, Inbox section, People, Plugins, Apps) never
+/// clobbers another tab's view.
+#derive(Eq)
+pub struct WorkspaceTabView {
+  pub home_space : String
+  pub drive_space : String
+  pub drive_path : Array[String]
+  pub drive_view : Option[DriveView]
+  pub task_facets : Option[TaskFacetChoice]
+  pub inbox_section : Option[InboxSection]
+  pub person_open : Option[String]
+  // In-memory People "Start together" draft + composer text (never serialized to preference JSON).
+  pub together : Option[TogetherDraft]
+  pub together_text : String
+  pub plugin_open : Option[String]
+  pub apps_view : Option[AppsView]
+  pub app_running : Option[String]
+  pub app_spec : Option[MiniAppSpec]
+  // In-memory Apps right-sidebar open state and active tab id (never serialized to preference JSON).
+  pub apps_sidebar_open : Option[Bool]
+  pub apps_sidebar_active : Option[String]
+}
+
+///|
+/// Clean unspecified default sub-view (preserves backward compatibility for all callers of `WorkspaceTab::new`).
+pub fn WorkspaceTabView::default() -> WorkspaceTabView {
+  WorkspaceTabView::{
+    home_space: "",
+    drive_space: "",
+    drive_path: [],
+    drive_view: None,
+    task_facets: None,
+    inbox_section: None,
+    person_open: None,
+    together: None,
+    together_text: "",
+    plugin_open: None,
+    apps_view: None,
+    app_running: None,
+    app_spec: None,
+    apps_sidebar_open: None,
+    apps_sidebar_active: None,
+  }
+}
+
+fn WorkspaceTabView::copy(self : WorkspaceTabView) -> WorkspaceTabView {
+  WorkspaceTabView::{
+    ..self,
+    drive_path: self.drive_path.copy(),
+    together: match self.together {
+      Some(d) => Some(d.copy())
+      None => None
+    },
+  }
+}
+
+///|
+/// One workspace tab and its independent navigation history and per-tab page sub-view state.
 #derive(Eq)
 pub struct WorkspaceTab {
   pub id : String
@@ -102,6 +160,7 @@ pub struct WorkspaceTab {
   // True when opened explicitly via `+` / `⌘T` on `Home` before navigating elsewhere (renders localized `New tab`).
   pub is_new_home : Bool
   pub tasks : Array[String]
+  pub view : WorkspaceTabView
   back : Array[Visit]
   forward : Array[Visit]
 }
@@ -121,6 +180,7 @@ pub fn WorkspaceTab::new(
   pinned~ : Bool = false,
   is_new_home~ : Bool = false,
   tasks~ : Array[String] = [],
+  view~ : WorkspaceTabView = WorkspaceTabView::default(),
 ) -> WorkspaceTab {
   let clean_target = match target {
     WorkspaceTabTarget::TabRoute(Route::Login) => WorkspaceTabTarget::TabRoute(Route::Home)
@@ -135,6 +195,7 @@ pub fn WorkspaceTab::new(
     target: clean_target,
     is_new_home: is_new_home && clean_target == WorkspaceTabTarget::TabRoute(Route::Home),
     tasks: clean_tasks,
+    view: view.copy(),
     back: [],
     forward: [],
   }
@@ -145,8 +206,10 @@ pub fn WorkspaceTab::new(
 #derive(Eq)
 pub enum WorkspaceTabAct {
   NewTab
-  // Opens or deduplicates `target`; when `background` is true, keeps the current active tab focused.
+  // Explicitly opens `target` in a new tab; when `background` is true, keeps the current active tab and view untouched.
   OpenTarget(WorkspaceTabTarget, Bool)
+  // Explicitly opens `target` in a new tab seeded with a per-tab sub-view projection; never mutates the active tab when `background` is true.
+  OpenTargetWithView(WorkspaceTabTarget, WorkspaceTabView, Bool)
   Select(String)
   Close(String)
   CloseOthers(String)
@@ -168,6 +231,8 @@ pub enum WorkspaceTabAct {
   PurgeDriveFiles(Array[String])
   // Workspace-scoped Drive file purge (handles async/partial batch deletions even if the active workspace switched meanwhile).
   PurgeDriveFilesIn(String, Array[String])
+  // Clears `id` from every Workspace Tab's `view.app_running` / `view.app_spec` when explicitly closed via the Mini App tab `×` and persists preferences.
+  ClearClosedApp(String, Option[MiniAppSpec])
 }
 
 ///|
@@ -684,6 +749,163 @@ pub fn AppModel::workspace_tabs_active_here(self : AppModel) -> Bool {
 }
 
 ///|
+/// True when any open Workspace Tab currently holds a running Mini App in its per-tab view
+/// or owns a sidebar session containing an open `SideTab::App`.
+pub fn AppModel::any_workspace_tab_runs_app(self : AppModel) -> Bool {
+  if !self.workspace_tabs_active_here() {
+    return false
+  }
+  let tabs = self.workspace_tabs.tabs.untracked()
+  let open_hosts : Array[String] = []
+  for t in tabs {
+    if t.view.app_running is Some(_) {
+      return true
+    }
+    let h = sidebar_host(t.target.route())
+    // (`"place:apps"` owns its Mini Apps through each Apps WorkspaceTab's `view.app_running`, checked above;
+    // skipping `"place:apps"` here ensures closing the last Apps tab running an app does not treat a hidden
+    // `place:apps` `SideTab::App` as still owned by a clean gallery tab.)
+    if h != "place:apps" && !open_hosts.contains(h) {
+      open_hosts.push(h)
+    }
+  }
+  self.sidebar_has_any_app_tab(open_hosts)
+}
+
+///|
+/// All in-flight `TogetherStarting` request keys across the active People page and any background Workspace Tabs
+/// (both in the current workspace strip and in kept workspace snapshots).
+pub fn AppModel::pending_together_keys(self : AppModel) -> Array[String] {
+  let out : Array[String] = []
+  let push_draft = fn(draft : Option[TogetherDraft]) {
+    match draft {
+      Some(d) if d.stage == TogetherStage::TogetherStarting && d.key != "" =>
+        if !out.contains(d.key) {
+          out.push(d.key)
+        }
+      _ => ()
+    }
+  }
+  push_draft(self.together.untracked())
+  if self.workspace_tabs_active_here() {
+    for t in self.workspace_tabs.tabs.untracked() {
+      push_draft(t.view.together)
+    }
+    for k in self.workspace_tabs.kept {
+      for t in k.1.tabs {
+        push_draft(t.view.together)
+      }
+    }
+  }
+  out
+}
+
+///|
+/// Settles an in-flight People `TogetherStarting` request in-place on whichever background Workspace Tab owns `key`
+/// without disturbing the currently active tab. When the owning tab is pinned, preserves its pinned `People` target
+/// and spawns an unpinned background tab for the created Task instead.
+fn AppModel::workspace_tabs_complete_together(
+  self : AppModel,
+  key : String,
+  result : Result[String, String],
+) -> Array[Effect] {
+  if !self.workspace_tabs_active_here() || key == "" {
+    return []
+  }
+  let book = self.workspace_tabs
+  let tasks_view = signals::untracked(fn() { self.tasks_view.get() })
+  let settle_list = fn(list : Array[WorkspaceTab], act_id : String) -> Option[Array[WorkspaceTab]] {
+    let next : Array[WorkspaceTab] = []
+    let mut changed = false
+    let spawned_targets : Array[WorkspaceTabTarget] = []
+    for t in list {
+      match t.view.together {
+        Some(d) if d.key == key && d.stage == TogetherStage::TogetherStarting => {
+          changed = true
+          match result {
+            Ok(conv) => {
+              let want_target = self.normalize_tab_target(
+                WorkspaceTabTarget::TabRoute(Route::Tasks(tasks_view, None, Some(conv))),
+              )
+              if t.pinned {
+                let next_view = WorkspaceTabView::{
+                  ..t.view.copy(),
+                  together: None,
+                  together_text: "",
+                }
+                next.push(WorkspaceTab::{ ..t, view: next_view })
+                spawned_targets.push(want_target)
+              } else {
+                let next_view = WorkspaceTabView::{
+                  ..t.view.copy(),
+                  person_open: None,
+                  together: None,
+                  together_text: "",
+                }
+                next.push(WorkspaceTab::{ ..t, target: want_target, is_new_home: false, view: next_view })
+              }
+            }
+            Err(why) => {
+              let next_view = WorkspaceTabView::{
+                ..t.view.copy(),
+                together: Some(TogetherDraft::{ ..d.copy(), stage: TogetherStage::TogetherRefused(why) }),
+              }
+              next.push(WorkspaceTab::{ ..t, view: next_view })
+            }
+          }
+        }
+        _ => next.push(t)
+      }
+    }
+    if !changed {
+      return None
+    }
+    let mut out = next
+    for want_target in spawned_targets {
+      let mut has_existing = false
+      for x in out {
+        if workspace_targets_same(x.target, want_target) {
+          has_existing = true
+          break
+        }
+      }
+      if !has_existing {
+        let spawned = WorkspaceTab::new(book.fresh_id(), want_target)
+        out = insert_normal_tab_ordered(out, spawned, act_id, true)
+      }
+    }
+    Some(out)
+  }
+  let cur = book.tabs.untracked()
+  let act_id = book.active_id.untracked()
+  match settle_list(cur, act_id) {
+    Some(next) => {
+      let _ = book.set_strip(next, act_id)
+      book.bump_rev()
+      return match result {
+        Ok(_) => self.workspace_tabs_persist_now()
+        Err(_) => []
+      }
+    }
+    None => ()
+  }
+  let mut kept_changed = false
+  for i, entry in book.kept {
+    match settle_list(entry.1.tabs, entry.1.active_id) {
+      Some(ktabs) => {
+        book.kept[i] = (entry.0, WorkspaceStripSnapshot::{ ..entry.1, tabs: ktabs })
+        kept_changed = true
+      }
+      None => ()
+    }
+  }
+  if kept_changed {
+    book.bump_rev()
+  }
+  []
+}
+
+///|
 /// True when the strip holds only a single unpinned `Home` tab with empty Back and Forward history on both the tab and
 /// `AppModel` (in which case `[×]` is hidden, `Close tab` is disabled, and `⌘W`/`Ctrl+W` yields to OS window close).
 pub fn AppModel::is_lone_blank_home_tab(self : AppModel) -> Bool {
@@ -705,6 +927,10 @@ pub fn AppModel::is_lone_blank_home_tab(self : AppModel) -> Bool {
 ///|
 /// Enables or disables desktop Workspace Multi-Tab chrome & keyboard shortcuts on this model.
 pub fn AppModel::set_workspace_tabs_enabled(self : AppModel, on : Bool) -> Unit {
+  // (what is only looked at has the one tab it was made with, whichever ones this device kept)
+  if self.view_only {
+    return
+  }
   let book = self.workspace_tabs
   if signals::untracked(fn() { book.enabled.get() }) != on {
     book.enabled.set(on)
@@ -1061,6 +1287,20 @@ fn AppModel::resolve_live_tab_target(self : AppModel, prev_target : WorkspaceTab
   WorkspaceTabTarget::TabRoute(r_now)
 }
 
+fn inbox_section_compat(r : Route, s : InboxSection) -> InboxSection {
+  match r {
+    Route::InboxOpen(id) =>
+      if inbox_thread_of(id) is Some(_) {
+        if s == InboxSection::InboxTasks { InboxSection::InboxThreads } else { s }
+      } else if s == InboxSection::InboxThreads {
+        InboxSection::InboxAll
+      } else {
+        s
+      }
+    _ => s
+  }
+}
+
 fn AppModel::snapshot_into_tab(
   self : AppModel,
   tab : WorkspaceTab,
@@ -1076,9 +1316,79 @@ fn AppModel::snapshot_into_tab(
   let tasks_now : Array[String] = if route_task_seq_id(next_target.route()) is Some(_) { raw_tasks } else { [] }
   let back_now = self.back_stack
   let fwd_now = self.forward_stack
+  let mut view = tab.view.copy()
+  match next_target {
+    WorkspaceTabTarget::TabRoute(Route::Home) =>
+      if self.spaces_home.ready.untracked() {
+        let cur_space = self.spaces_home.active.untracked()
+        if cur_space != "" {
+          view = WorkspaceTabView::{ ..view, home_space: cur_space }
+        }
+      }
+    WorkspaceTabTarget::TabRoute(Route::Place(Nav::Drive)) => {
+      let d = self.drive.untracked()
+      view = WorkspaceTabView::{
+        ..view,
+        drive_space: d.space,
+        drive_path: d.path.copy(),
+        drive_view: Some(d.view),
+      }
+    }
+    WorkspaceTabTarget::TabRoute(Route::Tasks(_, _, _)) =>
+      view = WorkspaceTabView::{ ..view, task_facets: Some(self.task_facets.untracked()) }
+    WorkspaceTabTarget::TabRoute(Route::Place(Nav::Inbox))
+    | WorkspaceTabTarget::TabRoute(Route::InboxOpen(_)) =>
+      view = WorkspaceTabView::{
+        ..view,
+        inbox_section: Some(inbox_section_compat(next_target.route(), self.rt.inbox_section.untracked())),
+      }
+    WorkspaceTabTarget::TabRoute(Route::Place(Nav::People)) => {
+      let tg = match self.together.untracked() {
+        Some(d) => Some(d.copy())
+        None => None
+      }
+      let tg_text = if tg is Some(_) { self.together_text.untracked() } else { "" }
+      view = WorkspaceTabView::{
+        ..view,
+        person_open: self.person_open.untracked(),
+        together: tg,
+        together_text: tg_text,
+      }
+    }
+    WorkspaceTabTarget::TabRoute(Route::Place(Nav::Plugins)) =>
+      view = WorkspaceTabView::{ ..view, plugin_open: self.plugin_open.untracked() }
+    WorkspaceTabTarget::TabRoute(Route::Place(Nav::Apps)) => {
+      let spec = match self.app_spec.untracked() {
+        Some(s) if s.app != "" => Some(s)
+        _ => match self.app_running.untracked() {
+          Some(id) if id != "" => Some(MiniAppSpec::auto(id))
+          _ => None
+        }
+      }
+      let running = match spec {
+        Some(s) => Some(s.app)
+        None => None
+      }
+      let (apps_sidebar_open, apps_sidebar_active) = if self.sidebar.host.untracked() == "place:apps" {
+        (Some(self.right_sidebar_open.untracked()), Some(self.sidebar_now().active()))
+      } else {
+        (view.apps_sidebar_open, view.apps_sidebar_active)
+      }
+      view = WorkspaceTabView::{
+        ..view,
+        apps_view: Some(self.apps_view.untracked()),
+        app_running: running,
+        app_spec: spec,
+        apps_sidebar_open,
+        apps_sidebar_active,
+      }
+    }
+    _ => ()
+  }
   if tab.target == next_target &&
     tab.is_new_home == (tab.is_new_home && next_target == WorkspaceTabTarget::TabRoute(Route::Home)) &&
     tab.tasks == tasks_now &&
+    tab.view == view &&
     tab.back == back_now &&
     tab.forward == fwd_now {
     return tab
@@ -1088,6 +1398,7 @@ fn AppModel::snapshot_into_tab(
     target: next_target,
     is_new_home: tab.is_new_home && next_target == WorkspaceTabTarget::TabRoute(Route::Home),
     tasks: tasks_now.copy(),
+    view,
     back: back_now.copy(),
     forward: fwd_now.copy(),
   }
@@ -1113,7 +1424,52 @@ fn AppModel::activate_tab_state(self : AppModel, tab : WorkspaceTab) -> Array[Ef
   }
   self.note_opened(r)
   match r {
-    Route::InboxOpen(id) =>
+    Route::Home => {
+      let want_home = if tab.view.home_space != "" {
+        tab.view.home_space
+      } else if self.spaces_home.ready.untracked() {
+        self.spaces_home.layout.untracked().home().id
+      } else {
+        ""
+      }
+      if want_home != "" &&
+        self.spaces_home.layout.untracked().space(want_home) is Some(_) &&
+        self.spaces_home.active.untracked() != want_home {
+        for x in self.apply_spaces(SpacesAct::SpacesOpen(want_home)) {
+          fx.push(x)
+        }
+      }
+    }
+    Route::Tasks(tv, _, _) => {
+      if self.tasks_view.untracked() != tv {
+        self.tasks_view.set(tv)
+      }
+      let want_facets = tab.view.task_facets.unwrap_or(task_facets_none)
+      if self.task_facets.untracked() != want_facets {
+        self.task_facets.set(want_facets)
+        fx.push(Effect::SetTaskFacets(want_facets))
+      }
+    }
+    Route::Place(Nav::Inbox) => {
+      let want_sec = tab.view.inbox_section.unwrap_or(InboxSection::InboxAll)
+      if self.rt.inbox_section.untracked() != want_sec {
+        for x in self.apply_rt(RtAct::InboxSection(want_sec)) {
+          fx.push(x)
+        }
+      }
+    }
+    Route::InboxOpen(id) => {
+      match tab.view.inbox_section {
+        Some(sec) => {
+          let compat_sec = inbox_section_compat(r, sec)
+          if self.rt.inbox_section.untracked() != compat_sec {
+            for x in self.apply_rt(RtAct::InboxSection(compat_sec)) {
+              fx.push(x)
+            }
+          }
+        }
+        None => ()
+      }
       match inbox_thread_of(id) {
         Some(root) => {
           if self.rt.inbox_section.untracked() == InboxSection::InboxTasks {
@@ -1128,7 +1484,54 @@ fn AppModel::activate_tab_state(self : AppModel, tab : WorkspaceTab) -> Array[Ef
         }
         None => self.mark(id, false)
       }
+    }
+    Route::Place(Nav::People) => {
+      if self.person_open.untracked() != tab.view.person_open {
+        self.person_open.set(tab.view.person_open)
+      }
+      let want_tg = match tab.view.together {
+        Some(d) => Some(d.copy())
+        None => None
+      }
+      if self.together.untracked() != want_tg {
+        self.together.set(want_tg)
+      }
+      let want_text = if want_tg is Some(_) { tab.view.together_text } else { "" }
+      if self.together_text.untracked() != want_text {
+        self.together_text.set(want_text)
+      }
+    }
+    Route::Place(Nav::Plugins) =>
+      if self.plugin_open.untracked() != tab.view.plugin_open {
+        self.plugin_open.set(tab.view.plugin_open)
+      }
+    Route::Place(Nav::Apps) => {
+      let want_av = tab.view.apps_view.unwrap_or(AppsView::Gallery)
+      if self.apps_view.untracked() != want_av {
+        self.apps_view.set(want_av)
+      }
+      let want_spec = match tab.view.app_spec {
+        Some(s) if s.app != "" => Some(s)
+        _ => match tab.view.app_running {
+          Some(aid) if aid != "" => Some(MiniAppSpec::auto(aid))
+          _ => None
+        }
+      }
+      self.set_running_spec(want_spec)
+      match want_spec {
+        Some(spec) => fx.push(Effect::RunAppSpec(spec))
+        None => ()
+      }
+    }
     _ => ()
+  }
+  if r != Route::Place(Nav::People) {
+    if self.together.untracked() is Some(_) {
+      self.together.set(None)
+    }
+    if self.together_text.untracked() != "" {
+      self.together_text.set("")
+    }
   }
   self.refold()
   self.note_route()
@@ -1137,10 +1540,124 @@ fn AppModel::activate_tab_state(self : AppModel, tab : WorkspaceTab) -> Array[Ef
       fx.push(x)
     }
   }
+  if r != Route::Place(Nav::Apps) {
+    self.set_running_spec(None)
+  }
   // Synchronize `sidebar.host` immediately for ALL tab targets so subsequent same-turn actions (`PaletteTaskFile` ->
   // `PreviewOpen`, `SetSidebarTab`, or `workspace_tabs_persist_now` sampling `drive.preview`) operate on the new host!
-  for x in self.sidebar_follow() {
+  for x in self.sidebar_follow(read_app = r != Route::Place(Nav::Apps)) {
     fx.push(x)
+  }
+  if r == Route::Place(Nav::Apps) {
+    let restore_non_app = fn(aid : String) -> (Bool, Bool) {
+      if aid == "" || aid.starts_with("app:") {
+        return (false, false)
+      }
+      for item in self.sidebar_now().items {
+        if item.id() == aid {
+          match item {
+            SidebarItem::SideFile(k) => {
+              self.more.preview_tabs.set(signals::untracked(fn() { self.more.preview_tabs.get() }).open(k))
+              self.sidebar_tab.set(SidebarTab::Files)
+              return (true, false)
+            }
+            SidebarItem::SideHistory(_) => {
+              self.sidebar.history_at.set(aid)
+              self.sidebar_tab.set(SidebarTab::History)
+              return (true, true)
+            }
+            SidebarItem::SidePage(p) => {
+              self.ui.browser_at.set(p.id)
+              self.sidebar_tab.set(SidebarTab::Browser)
+              return (true, false)
+            }
+            SidebarItem::SideMore(t) => {
+              self.sidebar.tab_at.set(aid)
+              if t is SideTab::Task(_) {
+                self.sidebar.chat_at.set(aid)
+              }
+              self.sidebar_tab.set(SidebarTab::Tabs)
+              return (true, false)
+            }
+          }
+        }
+      }
+      (false, false)
+    }
+    match self.app_spec.untracked() {
+      Some(spec) =>
+        match tab.view.apps_sidebar_open {
+          None => self.sync_apps_place_sidebar(Some(spec), focus=true)
+          Some(want_open) => {
+            self.sync_apps_place_sidebar(Some(spec), focus=false)
+            let mut restored_non_app = false
+            let mut is_history = false
+            match tab.view.apps_sidebar_active {
+              Some(aid) => {
+                let (ok, hist) = restore_non_app(aid)
+                restored_non_app = ok
+                is_history = hist
+              }
+              None => ()
+            }
+            if !restored_non_app {
+              let mut target_id = ""
+              for t in self.sidebar.tabs.untracked() {
+                match t {
+                  SideTab::App(a) if a.app == spec.app => {
+                    target_id = a.tab_id()
+                    break
+                  }
+                  _ => ()
+                }
+              }
+              if target_id != "" {
+                self.sidebar.tab_at.set(target_id)
+                self.sidebar_tab.set(SidebarTab::Tabs)
+              }
+            }
+            self.sidebar_opened(want_open)
+            if want_open && restored_non_app && is_history {
+              for x in self.sidebar_read(read_app=false) {
+                fx.push(x)
+              }
+            }
+          }
+        }
+      None => {
+        let mut restored_non_app = false
+        let mut is_history = false
+        match tab.view.apps_sidebar_active {
+          Some(aid) => {
+            let (ok, hist) = restore_non_app(aid)
+            restored_non_app = ok
+            is_history = hist
+          }
+          None => ()
+        }
+        if restored_non_app {
+          let want_open = tab.view.apps_sidebar_open.unwrap_or(self.right_sidebar_open.untracked())
+          self.sidebar_opened(want_open)
+          if want_open && is_history {
+            for x in self.sidebar_read(read_app=false) {
+              fx.push(x)
+            }
+          }
+        } else if tab.view.apps_sidebar_open == Some(false) {
+          self.sidebar_opened(false)
+        } else if self.right_sidebar_open.untracked() {
+          let view_now = self.sidebar_now()
+          if view_now.items.length() == 0 {
+            self.sidebar_opened(false)
+          } else {
+            match view_now.panel {
+              SidebarPanel::PanelItem(SidebarItem::SideMore(SideTab::App(_))) => self.sidebar_opened(false)
+              _ => ()
+            }
+          }
+        }
+      }
+    }
   }
   match tab.target {
     WorkspaceTabTarget::TabDriveFile(fid) if fid != "" => {
@@ -1158,10 +1675,52 @@ fn AppModel::activate_tab_state(self : AppModel, tab : WorkspaceTab) -> Array[Ef
       }
     }
     _ =>
-      if r == Route::Place(Nav::Drive) && signals::untracked(fn() { self.drive.get() }).preview is Some(_) {
-        // Hide the shared `place:drive` preview when activating a directory tab without destroying or unpinning
-        // `SideTab::Drive(...)` tabs owned by background `TabDriveFile` tabs!
-        self.sidebar_opened(false)
+      if r == Route::Place(Nav::Drive) {
+        let mut cur_d = self.drive.untracked()
+        let mut d_changed = false
+        let spaces = self.drive_spaces.untracked()
+        if tab.view.drive_space != "" {
+          let mut valid = spaces.length() == 0 || tab.view.drive_space == drive_system_space
+          if !valid {
+            for sp in spaces {
+              if sp.id == tab.view.drive_space {
+                valid = true
+                break
+              }
+            }
+          }
+          if valid {
+            if cur_d.space != tab.view.drive_space || cur_d.path != tab.view.drive_path {
+              cur_d = DriveAt::{ ..cur_d, space: tab.view.drive_space, path: tab.view.drive_path.copy() }
+              d_changed = true
+            }
+          } else if cur_d.path.length() > 0 {
+            cur_d = DriveAt::{ ..cur_d, path: [] }
+            d_changed = true
+          }
+        } else {
+          if cur_d.path.length() > 0 {
+            cur_d = DriveAt::{ ..cur_d, path: [] }
+            d_changed = true
+          }
+          if (cur_d.space == "" || cur_d.space == drive_system_space) && spaces.length() > 0 {
+            cur_d = DriveAt::{ ..cur_d, space: spaces[0].id }
+            d_changed = true
+          }
+        }
+        let want_dv = tab.view.drive_view.unwrap_or(DriveView::DriveList)
+        if cur_d.view != want_dv {
+          cur_d = DriveAt::{ ..cur_d, view: want_dv }
+          d_changed = true
+        }
+        if d_changed {
+          self.drive.set(cur_d)
+        }
+        if cur_d.preview is Some(_) {
+          // Hide the shared `place:drive` preview when activating a directory tab without destroying or unpinning
+          // `SideTab::Drive(...)` tabs owned by background `TabDriveFile` tabs!
+          self.sidebar_opened(false)
+        }
       }
   }
   for x in self.drive_follow() {
@@ -1515,13 +2074,14 @@ fn AppModel::workspace_tabs_follow(
     let history_changed = updated.back.length() != act_tab.back.length() || updated.forward.length() != act_tab.forward.length()
     let target_changed = updated.target != act_tab.target || updated.is_new_home != act_tab.is_new_home
     let tasks_changed = updated.tasks != act_tab.tasks
+    let view_changed = updated.view != act_tab.view
     let next_tabs = cur.copy()
     next_tabs[act_idx] = updated
     let _ = book.set_strip(next_tabs, act_id)
     if history_changed || target_changed {
       book.bump_rev()
     }
-    if target_changed || history_changed || tasks_changed || book.dirty_persist {
+    if target_changed || history_changed || tasks_changed || view_changed || book.dirty_persist {
       book.dirty_persist = false
       for e in self.workspace_tabs_persist_now() {
         fx.push(e)
@@ -1945,27 +2505,29 @@ fn AppModel::apply_workspace_tab_inner(self : AppModel, act : WorkspaceTabAct) -
 
   match act {
     WorkspaceTabAct::NewTab => {
-      let fresh = WorkspaceTab::new(book.fresh_id(), WorkspaceTabTarget::TabRoute(Route::Home), is_new_home=true)
+      let mut home_view = WorkspaceTabView::default()
+      if self.spaces_home.ready.untracked() {
+        home_view = WorkspaceTabView::{ ..home_view, home_space: self.spaces_home.layout.untracked().home().id }
+      }
+      let fresh = WorkspaceTab::new(book.fresh_id(), WorkspaceTabTarget::TabRoute(Route::Home), is_new_home=true, view=home_view)
       let clean = insert_normal_tab_ordered(cur, fresh, act_id, true)
       let _ = book.set_strip(clean, fresh.id, born_id=fresh.id)
       book.bump_rev()
       self.activate_tab_state(fresh)
     }
-    WorkspaceTabAct::OpenTarget(raw_target, background) => {
+    WorkspaceTabAct::OpenTarget(raw_target, background) =>
+      self.apply_workspace_tab_inner(WorkspaceTabAct::OpenTargetWithView(raw_target, WorkspaceTabView::default(), background))
+    WorkspaceTabAct::OpenTargetWithView(raw_target, view, background) => {
       let target = self.normalize_tab_target(raw_target)
-      for t in cur {
-        if workspace_targets_same(t.target, target) {
-          if background || t.id == act_id {
-            return []
-          }
-          let _ = book.set_strip(if active_dirty { cur } else { signals::untracked(fn() { book.tabs.get() }) }, t.id)
-          book.bump_rev()
-          return self.activate_tab_state(t)
-        }
+      let mut seeded_view = view.copy()
+      if target == WorkspaceTabTarget::TabRoute(Route::Home) &&
+        seeded_view.home_space == "" &&
+        self.spaces_home.ready.untracked() {
+        seeded_view = WorkspaceTabView::{ ..seeded_view, home_space: self.spaces_home.layout.untracked().home().id }
       }
-      let fresh = WorkspaceTab::new(book.fresh_id(), target)
+      let fresh = WorkspaceTab::new(book.fresh_id(), target, view=seeded_view)
       // Foreground spawned tabs (`Open in new tab`) insert adjacent to the active normal tab for spatial continuity;
-      // background spawns append in opening order so multi-item middle-click stays ordered.
+      // background spawns append in opening order so multi-item Cmd/middle-click stays ordered.
       let clean = insert_normal_tab_ordered(cur, fresh, act_id, background)
       if background {
         let _ = book.set_strip(clean, act_id, born_id=fresh.id)
@@ -1997,6 +2559,7 @@ fn AppModel::apply_workspace_tab_inner(self : AppModel, act : WorkspaceTabAct) -
             target,
             is_new_home: false,
             tasks: if route_task_seq_id(target.route()) is Some(_) { saved.tasks.copy() } else { [] },
+            view: saved.view.copy(),
             back: saved.back.copy(),
             forward: saved.forward.copy(),
           }
@@ -2180,12 +2743,26 @@ fn AppModel::apply_workspace_tab_inner(self : AppModel, act : WorkspaceTabAct) -
       for t in cur {
         next.push(t)
         if t.id == id && dup is None {
+          let mut dup_view = t.view.copy()
+          match dup_view.together {
+            Some(d) =>
+              if d.stage == TogetherStage::TogetherStarting {
+                dup_view = WorkspaceTabView::{ ..dup_view, together: None, together_text: "" }
+              } else {
+                dup_view = WorkspaceTabView::{
+                  ..dup_view,
+                  together: Some(TogetherDraft::{ ..d.copy(), key: self.together_key(), stage: TogetherStage::TogetherEditing }),
+                }
+              }
+            None => ()
+          }
           let copy = WorkspaceTab::{
             id: book.fresh_id(),
             pinned: false,
             target: t.target,
             is_new_home: false,
             tasks: t.tasks.copy(),
+            view: dup_view,
             back: t.back.copy(),
             forward: t.forward.copy(),
           }
@@ -2261,6 +2838,7 @@ fn AppModel::apply_workspace_tab_inner(self : AppModel, act : WorkspaceTabAct) -
         ..last,
         id: book.fresh_id(),
         pinned: false,
+        view: last.view.copy(),
       }
       let next = cur.copy()
       next.push(reopened)
@@ -2356,6 +2934,7 @@ fn AppModel::apply_workspace_tab_inner(self : AppModel, act : WorkspaceTabAct) -
           pinned: false,
           is_new_home: false,
           tasks: tab.tasks.copy(),
+          view: tab.view.copy(),
           back: tab.back.copy(),
           forward: tab.forward.copy(),
         })
@@ -2404,6 +2983,54 @@ fn AppModel::apply_workspace_tab_inner(self : AppModel, act : WorkspaceTabAct) -
     }
     WorkspaceTabAct::PurgeDriveFiles(ids) => self.workspace_tabs_drop_drive_files(ids)
     WorkspaceTabAct::PurgeDriveFilesIn(ws, ids) => self.workspace_tabs_drop_drive_files_in(ws, ids)
+    WorkspaceTabAct::ClearClosedApp(id, fallback) => {
+      if id == "" {
+        return []
+      }
+      let norm_fb = match fallback {
+        Some(s) if s.app != "" => Some(s)
+        _ => None
+      }
+      let mut changed = false
+      let next : Array[WorkspaceTab] = []
+      for t in cur {
+        let matches = t.view.app_running == Some(id) || match t.view.app_spec {
+          Some(s) => s.app == id
+          None => false
+        }
+        if matches {
+          changed = true
+          let next_spec = if t.id == act_id { norm_fb } else { None }
+          let next_app = match next_spec {
+            Some(s) => Some(s.app)
+            None => None
+          }
+          let clear_sidebar = next_spec is None && (match t.view.apps_sidebar_active {
+            None => true
+            Some(aid) => aid == "" || aid.starts_with("app:")
+          })
+          let next_open = if clear_sidebar { None } else { t.view.apps_sidebar_open }
+          let next_active = if clear_sidebar { None } else { t.view.apps_sidebar_active }
+          next.push(WorkspaceTab::{
+            ..t,
+            view: WorkspaceTabView::{
+              ..t.view,
+              app_running: next_app,
+              app_spec: next_spec,
+              apps_sidebar_open: next_open,
+              apps_sidebar_active: next_active,
+            },
+          })
+        } else {
+          next.push(t)
+        }
+      }
+      if changed {
+        let _ = book.set_strip(next, act_id)
+        book.bump_rev()
+      }
+      []
+    }
   }
 }
 
@@ -3170,6 +3797,99 @@ fn encode_tab_json(t : WorkspaceTab) -> json::Json {
     Some(cid) if t.tasks.length() > 0 => pairs.push(("tasks", encode_tasks_seq_json(t.tasks, center_id=cid)))
     _ => ()
   }
+  if t.view.home_space != "" {
+    pairs.push(("homeSpace", json::Json::Str(t.view.home_space)))
+  }
+  if t.view.drive_space != "" {
+    pairs.push(("driveSpace", json::Json::Str(t.view.drive_space)))
+  }
+  if t.view.drive_path.length() > 0 {
+    let segs : Array[json::Json] = []
+    for seg in t.view.drive_path {
+      segs.push(json::Json::Str(seg))
+    }
+    pairs.push(("drivePath", json::Json::Array(segs)))
+  }
+  match t.view.drive_view {
+    Some(DriveView::DriveList) => pairs.push(("driveView", json::Json::Str("list")))
+    Some(DriveView::DriveGrid) => pairs.push(("driveView", json::Json::Str("grid")))
+    None => ()
+  }
+  match t.view.task_facets {
+    Some(tf) if tf != task_facets_none => {
+      let tf_pairs : Array[(String, json::Json)] = []
+      if tf.narrowed.length() > 0 {
+        let nar : Array[(String, json::Json)] = []
+        for entry in tf.narrowed {
+          if entry.0 != "" {
+            let vals : Array[json::Json] = []
+            for v in entry.1 {
+              vals.push(json::Json::Str(v))
+            }
+            nar.push((entry.0, json::Json::Array(vals)))
+          }
+        }
+        if nar.length() > 0 {
+          tf_pairs.push(("narrowed", json::Json::Object(json::JsonObject::from_pairs(nar))))
+        }
+      }
+      if tf.dates.length() > 0 {
+        let ds : Array[(String, json::Json)] = []
+        for entry in tf.dates {
+          if entry.0 != "" && entry.1 != "" {
+            ds.push((entry.0, json::Json::Str(entry.1)))
+          }
+        }
+        if ds.length() > 0 {
+          tf_pairs.push(("dates", json::Json::Object(json::JsonObject::from_pairs(ds))))
+        }
+      }
+      if tf_pairs.length() > 0 {
+        pairs.push(("taskFacets", json::Json::Object(json::JsonObject::from_pairs(tf_pairs))))
+      }
+    }
+    _ => ()
+  }
+  match t.view.inbox_section {
+    Some(InboxSection::InboxAll) => pairs.push(("inboxSection", json::Json::Str("all")))
+    Some(InboxSection::InboxTasks) => pairs.push(("inboxSection", json::Json::Str("tasks")))
+    Some(InboxSection::InboxThreads) => pairs.push(("inboxSection", json::Json::Str("threads")))
+    None => ()
+  }
+  match t.view.person_open {
+    Some(id) if id != "" => pairs.push(("personOpen", json::Json::Str(id)))
+    _ => ()
+  }
+  match t.view.plugin_open {
+    Some(id) if id != "" => pairs.push(("pluginOpen", json::Json::Str(id)))
+    _ => ()
+  }
+  match t.view.apps_view {
+    Some(AppsView::Gallery) => pairs.push(("appsView", json::Json::Str("gallery")))
+    Some(AppsView::AppsList) => pairs.push(("appsView", json::Json::Str("list")))
+    None => ()
+  }
+  let eff_spec = match t.view.app_spec {
+    Some(s) if s.app != "" => Some(s)
+    _ => match t.view.app_running {
+      Some(id) if id != "" => Some(MiniAppSpec::auto(id))
+      _ => None
+    }
+  }
+  match eff_spec {
+    Some(spec) => {
+      pairs.push(("appRunning", json::Json::Str(spec.app)))
+      if spec.version > 0L {
+        pairs.push(("appVersion", json::Json::Int(spec.version)))
+      }
+      match spec.via {
+        MiniAppOpenVia::MiniAppViaCollab(g, tk) if g != "" && tk != "" =>
+          pairs.push(("appCollab", json::Json::Array([json::Json::Str(g), json::Json::Str(tk)])))
+        _ => ()
+      }
+    }
+    None => ()
+  }
   json::Json::Object(json::JsonObject::from_pairs(pairs))
 }
 
@@ -3193,12 +3913,140 @@ fn decode_tab_json(j : json::Json, fresh_id : () -> String) -> Option[WorkspaceT
   let tasks = decode_tasks_seq_json(obj.get("tasks"))
   let back = decode_visits_json(obj.get("back"))
   let forward = decode_visits_json(obj.get("forward"))
+  let home_space = match obj.get("homeSpace") {
+    Some(json::Json::Str(s)) => s
+    _ => ""
+  }
+  let drive_space = match obj.get("driveSpace") {
+    Some(json::Json::Str(s)) => s
+    _ => ""
+  }
+  let drive_path : Array[String] = []
+  match obj.get("drivePath") {
+    Some(json::Json::Array(items)) => {
+      for it in items {
+        match it {
+          json::Json::Str(seg) if seg != "" => drive_path.push(seg)
+          _ => ()
+        }
+      }
+    }
+    _ => ()
+  }
+  let drive_view = match obj.get("driveView") {
+    Some(json::Json::Str("list")) => Some(DriveView::DriveList)
+    Some(json::Json::Str("grid")) => Some(DriveView::DriveGrid)
+    _ => None
+  }
+  let task_facets = match obj.get("taskFacets") {
+    Some(json::Json::Object(tf_obj)) => {
+      let narrowed : Array[(String, Array[String])] = []
+      match tf_obj.get("narrowed") {
+        Some(json::Json::Object(nar_obj)) => {
+          for k in nar_obj.keys() {
+            match nar_obj.get(k) {
+              Some(json::Json::Array(items)) if k != "" => {
+                let vals : Array[String] = []
+                for it in items {
+                  match it {
+                    json::Json::Str(s) if s != "" => vals.push(s)
+                    _ => ()
+                  }
+                }
+                narrowed.push((k, vals))
+              }
+              _ => ()
+            }
+          }
+        }
+        _ => ()
+      }
+      let dates : Array[(String, String)] = []
+      match tf_obj.get("dates") {
+        Some(json::Json::Object(ds_obj)) => {
+          for k in ds_obj.keys() {
+            match ds_obj.get(k) {
+              Some(json::Json::Str(s)) if k != "" && s != "" => dates.push((k, s))
+              _ => ()
+            }
+          }
+        }
+        _ => ()
+      }
+      if narrowed.length() > 0 || dates.length() > 0 {
+        Some(TaskFacetChoice::{ narrowed, dates })
+      } else {
+        None
+      }
+    }
+    _ => None
+  }
+  let inbox_section = match obj.get("inboxSection") {
+    Some(json::Json::Str("all")) => Some(InboxSection::InboxAll)
+    Some(json::Json::Str("tasks")) => Some(InboxSection::InboxTasks)
+    Some(json::Json::Str("threads")) => Some(InboxSection::InboxThreads)
+    _ => None
+  }
+  let person_open = match obj.get("personOpen") {
+    Some(json::Json::Str(s)) if s != "" => Some(s)
+    _ => None
+  }
+  let plugin_open = match obj.get("pluginOpen") {
+    Some(json::Json::Str(s)) if s != "" => Some(s)
+    _ => None
+  }
+  let apps_view = match obj.get("appsView") {
+    Some(json::Json::Str("gallery")) => Some(AppsView::Gallery)
+    Some(json::Json::Str("list")) => Some(AppsView::AppsList)
+    _ => None
+  }
+  let app_running = match obj.get("appRunning") {
+    Some(json::Json::Str(s)) if s != "" => Some(s)
+    _ => None
+  }
+  let app_spec = match app_running {
+    Some(aid) => {
+      let version = match obj.get("appVersion") {
+        Some(json::Json::Int(v)) if v > 0L => v
+        _ => 0L
+      }
+      let via = match obj.get("appCollab") {
+        Some(json::Json::Array(items)) if items.length() == 2 =>
+          match (items[0], items[1]) {
+            (json::Json::Str(g), json::Json::Str(tk)) if g != "" && tk != "" =>
+              MiniAppOpenVia::MiniAppViaCollab(g, tk)
+            _ => MiniAppOpenVia::MiniAppViaAuto
+          }
+        _ => MiniAppOpenVia::MiniAppViaAuto
+      }
+      Some(MiniAppSpec::{ app: aid, version, via })
+    }
+    None => None
+  }
+  let view = WorkspaceTabView::{
+    home_space,
+    drive_space,
+    drive_path,
+    drive_view,
+    task_facets,
+    inbox_section,
+    person_open,
+    together: None,
+    together_text: "",
+    plugin_open,
+    apps_view,
+    app_running,
+    app_spec,
+    apps_sidebar_open: None,
+    apps_sidebar_active: None,
+  }
   Some(WorkspaceTab::{
     id,
     pinned,
     target,
     is_new_home,
     tasks,
+    view,
     back,
     forward,
   })

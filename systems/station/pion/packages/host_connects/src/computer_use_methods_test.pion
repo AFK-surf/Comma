@@ -2206,3 +2206,457 @@ test "computer_use Wave S7 v4 P1-2: typed MCP initialize, CallToolResult, and JS
   }
   let _ = fs::remove_all(w, tmp)
 }
+
+test "computer_use: destroy_mcp_conn and shutdown gracefully exit cua-driver on stdin EOF with code 0" (w : World) {
+  let py = match cu_test_find_python(w) {
+    Some(p) => p
+    None => {
+      assert(false, "python interpreter required for graceful quit test")
+      return
+    }
+  }
+  let tmp = match fs::create_temp_dir(w, fs::temp_dir(w), "cu-graceful-eof-") {
+    Ok(p) => p
+    Err(e) => {
+      assert(false, "temp dir failed: " + e.to_string())
+      return
+    }
+  }
+
+  // 1. Direct destroy_mcp_conn(graceful=true): driver spawns a same-pgrp descendant (on POSIX),
+  // observes stdin EOF, flushes >64 KiB stdout, writes marker, and exits 0 without force-kill;
+  // POSIX kill_group_on_reap cleans up the same-pgrp descendant on leader exit.
+  let direct_script = fs::join(tmp, "eof_exit_zero.py")
+  let direct_marker = fs::join(tmp, "eof_direct.marker")
+  let child_pid_path = fs::join(tmp, "eof_grandchild.pid")
+  let spawn_child_flag = if fs::is_windows() { "False" } else { "True" }
+  let direct_src =
+  "import json, subprocess, sys\n" +
+  "MARKER = " + host_runtime::stringify_ecma_json(json::JsonValue::JStr(direct_marker)) + "\n" +
+  "CHILD_PID_PATH = " + host_runtime::stringify_ecma_json(json::JsonValue::JStr(child_pid_path)) + "\n" +
+  "if " + spawn_child_flag + ":\n" +
+  "    sub = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(30)'], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)\n" +
+  "    with open(CHILD_PID_PATH, 'w', encoding='utf-8') as f: f.write(str(sub.pid))\n" +
+  "for raw in sys.stdin:\n" +
+  "    line = raw.strip()\n" +
+  "    if not line: continue\n" +
+  "    msg = json.loads(line)\n" +
+  "    if msg.get('method') == 'initialize':\n" +
+  "        sys.stdout.write(json.dumps({'jsonrpc':'2.0','id':msg.get('id'),'result':{'protocolVersion':'2025-03-26','serverInfo':{'name':'local','version':'1'},'capabilities':{'tools':{}}}}) + '\\n')\n" +
+  "        sys.stdout.flush()\n" +
+  "sys.stdout.write(('z' * 131072) + '\\n')\n" +
+  "sys.stdout.flush()\n" +
+  "with open(MARKER, 'w', encoding='utf-8') as f:\n" +
+  "    f.write('eof_clean\\n')\n" +
+  "sys.exit(0)\n"
+  assert(cu_test_write_text(w, direct_script, direct_src), "write eof_exit_zero.py")
+
+  let never = AtomicInt::new(0)
+  let empty_env : Map[String, String] = Map::new()
+  let conn = match spawn_and_init_mcp_conn(w, 1L, [py, "-u", direct_script], empty_env, 5000L, never, never, None) {
+    Ok(c) => c
+    Err(e) => {
+      assert(false, "spawn_and_init_mcp_conn failed: " + e)
+      let _ = fs::remove_all(w, tmp)
+      return
+    }
+  }
+  let direct_pid = conn.child.pid
+  let t0 = proc::monotonic_ms(w)
+  let st = destroy_mcp_conn(w, conn, true)
+  let elapsed = proc::monotonic_ms(w) - t0
+  let exited_zero = match st {
+    Some(proc::ExitStatus::Exited(0)) => true
+    _ => false
+  }
+  assert(exited_zero, "expected graceful Exited(0) on stdin EOF")
+  assert(elapsed < 2000L, "destroy_mcp_conn graceful EOF exit took too long: " + elapsed.to_string() + "ms")
+  let marker_txt = match read_limited_bytes(w, direct_marker, 128) {
+    Ok(b) => b.to_string()
+    Err(_) => ""
+  }
+  assert(marker_txt.contains("eof_clean"), "driver must observe stdin EOF and run cleanup before exit 0")
+  assert(!proc::pid_alive(w, direct_pid), "driver pid must not remain alive after destroy_mcp_conn")
+  if !fs::is_windows() {
+    let gpid_str = match read_limited_bytes(w, child_pid_path, 64) {
+      Ok(b) => b.to_string().trim()
+      Err(_) => ""
+    }
+    match json::parse(gpid_str) {
+      Ok(json::JsonValue::JInt(gp)) if gp > 0L => {
+        let _ = proc::pid_wait_exit(w, gp.to_int(), 1000)
+        assert(!proc::pid_alive(w, gp.to_int()), "same-pgrp grandchild pid " + gpid_str + " must be reaped via kill_group_on_reap")
+      }
+      _ => assert(false, "invalid grandchild pid: " + gpid_str)
+    }
+  }
+
+  // 2. ComputerUseHandle::shutdown path: sends end_session then closes stdin so driver exits cleanly on EOF.
+  let sd_script = fs::join(tmp, "shutdown_eof.py")
+  let sd_log = fs::join(tmp, "shutdown_eof.log")
+  let sd_pid = fs::join(tmp, "shutdown_eof.pid")
+  let sd_src =
+  "import json, os, sys\n" +
+  "LOG_PATH = " + host_runtime::stringify_ecma_json(json::JsonValue::JStr(sd_log)) + "\n" +
+  "PID_PATH = " + host_runtime::stringify_ecma_json(json::JsonValue::JStr(sd_pid)) + "\n" +
+  "with open(PID_PATH, 'w', encoding='utf-8') as f: f.write(str(os.getpid()))\n" +
+  "def log(line):\n" +
+  "    with open(LOG_PATH, 'a', encoding='utf-8') as f: f.write(line + '\\n')\n" +
+  "def send(obj):\n" +
+  "    sys.stdout.write(json.dumps(obj) + '\\n')\n" +
+  "    sys.stdout.flush()\n" +
+  "for raw in sys.stdin:\n" +
+  "    line = raw.strip()\n" +
+  "    if not line: continue\n" +
+  "    msg = json.loads(line)\n" +
+  "    m = msg.get('method', '')\n" +
+  "    mid = msg.get('id')\n" +
+  "    if m == 'initialize':\n" +
+  "        send({'jsonrpc':'2.0','id':mid,'result':{'protocolVersion':'2025-03-26','serverInfo':{'name':'local','version':'1'},'capabilities':{'tools':{}}}})\n" +
+  "    elif m == 'tools/call':\n" +
+  "        name = msg['params']['name']\n" +
+  "        log('tool:' + name)\n" +
+  "        send({'jsonrpc':'2.0','id':mid,'result':{'structuredContent':{'ok':True},'content':[]}})\n" +
+  "log('eof_clean')\n" +
+  "sys.exit(0)\n"
+  assert(cu_test_write_text(w, sd_script, sd_src), "write shutdown_eof.py")
+
+  let mgr = live_control_daemon_manager_new()
+  let cfg = default_connector_config()
+  let h = computer_use_handle_for_test(
+    mgr,
+    ComputerUseTestConfig::{
+      ..default_computer_use_test_config("windows"),
+      helper_available_override: Some(true),
+      win_driver_argv: [py, "-u", sd_script].to_imm(),
+      runtime_dir: tmp,
+    },
+    Some(desktop_control_handle_new()),
+  )
+  h.begin_connection(1L)
+  let start_res = execute_computer_use(w, cfg, h, cu_test_parse("{\"action\":\"start\",\"session_id\":\"quit-s1\"}"))
+  assert(cu_test_bool(start_res, "ok"), "start session failed: " + cu_test_str(start_res, "error"))
+  h.shutdown(w)
+  let sd_log_txt = match read_limited_bytes(w, sd_log, 4096) {
+    Ok(b) => b.to_string()
+    Err(_) => ""
+  }
+  assert(sd_log_txt.contains("tool:end_session") && sd_log_txt.contains("eof_clean"), "shutdown must deliver end_session and stdin EOF, log=" + sd_log_txt)
+  let pid_str = match read_limited_bytes(w, sd_pid, 64) {
+    Ok(b) => b.to_string().trim()
+    Err(_) => ""
+  }
+  match json::parse(pid_str) {
+    Ok(json::JsonValue::JInt(p)) if p > 0L => assert(!proc::pid_alive(w, p.to_int()), "shutdown driver pid " + pid_str + " leaked")
+    _ => assert(false, "invalid shutdown driver pid: " + pid_str)
+  }
+  let _ = fs::remove_all(w, tmp)
+}
+
+test "computer_use: destroy_mcp_conn force-kills driver ignoring stdin EOF after 500ms" (w : World) {
+  let py = match cu_test_find_python(w) {
+    Some(p) => p
+    None => {
+      assert(false, "python interpreter required for force-kill fallback test")
+      return
+    }
+  }
+  let tmp = match fs::create_temp_dir(w, fs::temp_dir(w), "cu-force-kill-") {
+    Ok(p) => p
+    Err(e) => {
+      assert(false, "temp dir failed: " + e.to_string())
+      return
+    }
+  }
+
+  let stuck_script = fs::join(tmp, "ignore_eof.py")
+  let stuck_marker = fs::join(tmp, "ignore_eof.marker")
+  let stuck_src =
+  "import json, signal, sys, time\n" +
+  "MARKER = " + host_runtime::stringify_ecma_json(json::JsonValue::JStr(stuck_marker)) + "\n" +
+  "try:\n" +
+  "    signal.signal(signal.SIGTERM, signal.SIG_IGN)\n" +
+  "except Exception:\n" +
+  "    pass\n" +
+  "for raw in sys.stdin:\n" +
+  "    line = raw.strip()\n" +
+  "    if not line: continue\n" +
+  "    msg = json.loads(line)\n" +
+  "    if msg.get('method') == 'initialize':\n" +
+  "        sys.stdout.write(json.dumps({'jsonrpc':'2.0','id':msg.get('id'),'result':{'protocolVersion':'2025-03-26','serverInfo':{'name':'local','version':'1'},'capabilities':{'tools':{}}}}) + '\\n')\n" +
+  "        sys.stdout.flush()\n" +
+  "with open(MARKER, 'w', encoding='utf-8') as f:\n" +
+  "    f.write('saw_eof\\n')\n" +
+  "for _ in range(30):\n" +
+  "    time.sleep(1)\n"
+  assert(cu_test_write_text(w, stuck_script, stuck_src), "write ignore_eof.py")
+
+  let never = AtomicInt::new(0)
+  let empty_env : Map[String, String] = Map::new()
+  let conn = match spawn_and_init_mcp_conn(w, 1L, [py, "-u", stuck_script], empty_env, 5000L, never, never, None) {
+    Ok(c) => c
+    Err(e) => {
+      assert(false, "spawn_and_init_mcp_conn (stuck) failed: " + e)
+      let _ = fs::remove_all(w, tmp)
+      return
+    }
+  }
+  let stuck_pid = conn.child.pid
+  let t0 = proc::monotonic_ms(w)
+  let st = destroy_mcp_conn(w, conn, true)
+  let elapsed = proc::monotonic_ms(w) - t0
+  let killed_non_zero = match st {
+    Some(proc::ExitStatus::Exited(0)) => false
+    Some(_) => true
+    None => false
+  }
+  assert(killed_non_zero, "stuck driver must be reaped with non-zero/signaled status, not None or Exited(0)")
+  assert(elapsed >= 480L, "destroy_mcp_conn must wait the 500ms graceful window before force-kill, took " + elapsed.to_string() + "ms")
+  assert(elapsed < 10000L, "destroy_mcp_conn force-kill fallback took too long: " + elapsed.to_string() + "ms")
+  let marker_txt = match read_limited_bytes(w, stuck_marker, 128) {
+    Ok(b) => b.to_string()
+    Err(_) => ""
+  }
+  assert(marker_txt.contains("saw_eof"), "stdin EOF must be delivered before escalating to force-kill")
+  assert(!proc::pid_alive(w, stuck_pid), "stuck driver pid must be dead after destroy_mcp_conn")
+  let _ = fs::remove_all(w, tmp)
+}
+
+test "computer_use: destroy_mcp_conn unblocks full-pipe stdin_thread without deadlock and force-kills boundedly" (w : World) {
+  let py = match cu_test_find_python(w) {
+    Some(p) => p
+    None => {
+      assert(false, "python interpreter required for full-pipe deadlock test")
+      return
+    }
+  }
+  let tmp = match fs::create_temp_dir(w, fs::temp_dir(w), "cu-full-pipe-") {
+    Ok(p) => p
+    Err(e) => {
+      assert(false, "temp dir failed: " + e.to_string())
+      return
+    }
+  }
+
+  let full_script = fs::join(tmp, "full_pipe_stuck.py")
+  let ready_marker = fs::join(tmp, "full_pipe_ready.marker")
+  let full_src =
+  "import json, os, sys, time\n" +
+  "READY = " + host_runtime::stringify_ecma_json(json::JsonValue::JStr(ready_marker)) + "\n" +
+  "def read_line_unbuffered():\n" +
+  "    buf = bytearray()\n" +
+  "    while True:\n" +
+  "        ch = os.read(0, 1)\n" +
+  "        if not ch: break\n" +
+  "        buf.extend(ch)\n" +
+  "        if ch == b'\\n': break\n" +
+  "    return buf.decode('utf-8')\n" +
+  "init_msg = json.loads(read_line_unbuffered().strip())\n" +
+  "sys.stdout.write(json.dumps({'jsonrpc':'2.0','id':init_msg.get('id'),'result':{'protocolVersion':'2025-03-26','serverInfo':{'name':'local','version':'1'},'capabilities':{'tools':{}}}}) + '\\n')\n" +
+  "sys.stdout.flush()\n" +
+  "_ = read_line_unbuffered()\n" +
+  "prefix = bytearray()\n" +
+  "while len(prefix) < 18:\n" +
+  "    ch = os.read(0, 18 - len(prefix))\n" +
+  "    if not ch: break\n" +
+  "    prefix.extend(ch)\n" +
+  "if b'FULL_PIPE_SENTINEL' in prefix:\n" +
+  "    with open(READY, 'w', encoding='utf-8') as f: f.write('ready\\n')\n" +
+  "for _ in range(30):\n" +
+  "    time.sleep(1)\n"
+  assert(cu_test_write_text(w, full_script, full_src), "write full_pipe_stuck.py")
+
+  let never = AtomicInt::new(0)
+  let empty_env : Map[String, String] = Map::new()
+  let conn2 = match spawn_and_init_mcp_conn(w, 2L, [py, "-u", full_script], empty_env, 5000L, never, never, None) {
+    Ok(c) => c
+    Err(e) => {
+      assert(false, "spawn_and_init_mcp_conn (full pipe) failed: " + e)
+      let _ = fs::remove_all(w, tmp)
+      return
+    }
+  }
+  let full_pid = conn2.child.pid
+  let sb = StringBuilder::new()
+  sb.write_string("FULL_PIPE_SENTINEL:")
+  let chunk = "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
+  let mut i = 0
+  while i < 8192 {
+    sb.write_string(chunk)
+    i = i + 1
+  }
+  sb.write_string("\n")
+  let write_res = mcp_write_line_deadline(w, conn2, sb.to_string(), proc::monotonic_ms(w) + 250L, never, never, None)
+  match write_res {
+    Err(e) => assert(e == "cua-driver write timed out", "expected explicit write timeout, got: " + e)
+    Ok(_) => assert(false, "oversized write to unread pipe must time out")
+  }
+  let ready_txt = match read_limited_bytes(w, ready_marker, 128) {
+    Ok(b) => b.to_string()
+    Err(_) => ""
+  }
+  assert(ready_txt.contains("ready"), "stub must confirm receipt of sentinel prefix before stopping stdin reads")
+  let t1 = proc::monotonic_ms(w)
+  let st2 = destroy_mcp_conn(w, conn2, true)
+  let elapsed2 = proc::monotonic_ms(w) - t1
+  let killed_non_zero2 = match st2 {
+    Some(proc::ExitStatus::Exited(0)) => false
+    Some(_) => true
+    None => false
+  }
+  assert(killed_non_zero2, "full-pipe stuck driver must be reaped with non-zero/signaled status, not None or Exited(0)")
+  assert(elapsed2 >= 480L, "destroy_mcp_conn(graceful=true) on full-pipe stall must complete 500ms window before force-kill, took " + elapsed2.to_string() + "ms")
+  assert(elapsed2 < 10000L, "destroy_mcp_conn on full-pipe stall took too long: " + elapsed2.to_string() + "ms")
+  assert(!proc::pid_alive(w, full_pid), "full-pipe stuck driver pid must be dead after destroy_mcp_conn")
+  let _ = fs::remove_all(w, tmp)
+}
+
+test "computer_use: cancel and outer timeout immediately force-kill in-flight driver without 500ms grace" (w : World) {
+  let py = match cu_test_find_python(w) {
+    Some(p) => p
+    None => {
+      assert(false, "python interpreter required for abort force-kill regression test")
+      return
+    }
+  }
+  let tmp = match fs::create_temp_dir(w, fs::temp_dir(w), "cu-abort-kill-") {
+    Ok(p) => p
+    Err(e) => {
+      assert(false, "temp dir failed: " + e.to_string())
+      return
+    }
+  }
+
+  let modes : Array[String] = ["cancel", "outerTimeout"]
+  for mode in modes {
+    let sub = fs::join(tmp, mode)
+    assert(fs::create_dir_all(w, sub) is Ok(()), "mkdir " + mode)
+    let drv = fs::join(sub, "abort_drv.py")
+    let pid_path = fs::join(sub, "drv.pid")
+    let ready_path = fs::join(sub, "ready.marker")
+    let eof_marker_path = fs::join(sub, "eof_before_kill.marker")
+    let drv_src =
+    "import json, os, sys\n" +
+    "PID_PATH = " + host_runtime::stringify_ecma_json(json::JsonValue::JStr(pid_path)) + "\n" +
+    "READY_PATH = " + host_runtime::stringify_ecma_json(json::JsonValue::JStr(ready_path)) + "\n" +
+    "EOF_MARKER_PATH = " + host_runtime::stringify_ecma_json(json::JsonValue::JStr(eof_marker_path)) + "\n" +
+    "with open(PID_PATH, 'w', encoding='utf-8') as f: f.write(str(os.getpid()))\n" +
+    "def send(obj):\n" +
+    "    sys.stdout.write(json.dumps(obj) + '\\n')\n" +
+    "    sys.stdout.flush()\n" +
+    "def read_line_unbuffered():\n" +
+    "    buf = bytearray()\n" +
+    "    while True:\n" +
+    "        ch = os.read(0, 1)\n" +
+    "        if not ch: return ''\n" +
+    "        buf.extend(ch)\n" +
+    "        if ch == b'\\n': return buf.decode('utf-8')\n" +
+    "while True:\n" +
+    "    raw = read_line_unbuffered()\n" +
+    "    if not raw: break\n" +
+    "    line = raw.strip()\n" +
+    "    if not line: continue\n" +
+    "    msg = json.loads(line)\n" +
+    "    m = msg.get('method', '')\n" +
+    "    mid = msg.get('id')\n" +
+    "    if m == 'initialize':\n" +
+    "        send({'jsonrpc':'2.0','id':mid,'result':{'protocolVersion':'2025-03-26','serverInfo':{'name':'local','version':'1'},'capabilities':{'tools':{}}}})\n" +
+    "    elif m == 'tools/call':\n" +
+    "        name = msg['params']['name']\n" +
+    "        if name == 'list_apps':\n" +
+    "            with open(READY_PATH, 'w', encoding='utf-8') as f: f.write('ready\\n')\n" +
+    "            while os.read(0, 64):\n" +
+    "                pass\n" +
+    "            with open(EOF_MARKER_PATH, 'w', encoding='utf-8') as f: f.write('eof_before_kill\\n')\n" +
+    "            sys.exit(0)\n" +
+    "        else:\n" +
+    "            send({'jsonrpc':'2.0','id':mid,'result':{'structuredContent':{'ok':True},'content':[]}})\n"
+    assert(cu_test_write_text(w, drv, drv_src), "write abort_drv.py " + mode)
+
+    let dc = desktop_control_handle_new()
+    let mgr = live_control_daemon_manager_new()
+    let h = computer_use_handle_for_test(
+      mgr,
+      ComputerUseTestConfig::{
+        ..default_computer_use_test_config("windows"),
+        helper_available_override: Some(true),
+        win_driver_argv: [py, "-u", drv].to_imm(),
+        runtime_dir: sub,
+      },
+      Some(dc),
+    )
+    h.begin_connection(1L)
+    let warm = execute_computer_use(w, default_connector_config(), h, cu_test_parse("{\"action\":\"start\",\"session_id\":\"S1\"}"))
+    assert(cu_test_bool(warm, "ok"), mode + ": warm start ok")
+    let pid_txt = match read_limited_bytes(w, pid_path, 64) {
+      Ok(b) => b.to_string().trim()
+      Err(_) => ""
+    }
+
+    let rc = request_cancel_registry_new()
+    let rc_bg = rc
+    let w_bg = w
+    let ready_bg = ready_path
+    let is_cancel = mode == "cancel"
+    let cancel_job = fn() {
+      if is_cancel && cu_v2_wait_for_log(w_bg, ready_bg, "ready", 2000L) {
+        rc_bg.cancel_all()
+      }
+    }
+    let th_cancel = match thread::start(move cancel_job) {
+      Ok(t) => t
+      Err(_) => {
+        assert(false, "spawn cancel thread " + mode)
+        return
+      }
+    }
+
+    let stop = AtomicInt::new(0)
+    let run_cfg = ConnectorConfig::{
+      ..default_connector_config(),
+      request_execution_timeout_ms: if is_cancel { 5000L } else { 200L },
+    }
+    let tbl = ProcessTable::{
+      ..process_table_new_with_desktop_control(stop, dc),
+      computer_use: h,
+    }
+    let scope_st = init_runtime_scope_state(w, run_cfg)
+    let disp = dispatch_request_with_cancel_gen(
+      w,
+      run_cfg,
+      scope_st,
+      tbl,
+      stop,
+      Some(rc),
+      1L,
+      "r-abort-" + mode,
+      "computer_use",
+      cu_test_parse("{\"action\":\"list_apps\",\"session_id\":\"S1\"}"),
+    )
+    th_cancel.join()
+
+    let wire = host_runtime::encode_message_json(disp.reply)
+    let ready_seen = match read_limited_bytes(w, ready_path, 64) {
+      Ok(b) => b.to_string().contains("ready")
+      Err(_) => false
+    }
+    assert(ready_seen, mode + ": driver must have received tools/call before abort")
+    if is_cancel {
+      assert(wire.contains("cancelled"), mode + ": cancel path must return cancel error, got " + wire)
+      assert(!wire.contains("station request timed out"), mode + ": cancel must not be overwritten by outer timeout, got " + wire)
+    } else {
+      assert(wire.contains("station request timed out"), mode + ": outer timeout must return wire timeout, got " + wire)
+    }
+    match json::parse(pid_txt) {
+      Ok(json::JsonValue::JInt(p)) if p > 0L => assert(!proc::pid_alive(w, p.to_int()), mode + ": driver pid " + pid_txt + " must be dead immediately")
+      _ => assert(false, mode + ": invalid driver pid " + pid_txt)
+    }
+    let eof_before_kill = match read_limited_bytes(w, eof_marker_path, 64) {
+      Ok(b) => b.to_string().contains("eof_before_kill")
+      Err(_) => false
+    }
+    assert(!eof_before_kill, mode + ": abort path must force-kill before closing stdin (must not deliver EOF first)")
+    tbl.shutdown(w)
+  }
+  let _ = fs::remove_all(w, tmp)
+}

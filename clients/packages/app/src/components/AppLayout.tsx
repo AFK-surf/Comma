@@ -76,6 +76,7 @@ import {
 import { SidebarChrome } from "./sidebar/SidebarChrome";
 import {
   CommandPaletteProvider,
+  useProvideCommandPaletteAscOpener,
   useProvideCommandPaletteFilePreview,
 } from "./search/CommandPaletteContext";
 import { NewTaskDialogProvider } from "./tasks/station/NewTaskDialogContext";
@@ -339,7 +340,9 @@ function CommaProductFrame() {
   const floatingRouterEnabled = !isGuest;
   const homeSpaces = useHomeSpacesEnabled();
   useWindowResizingFlag();
-  useProvideCommandPaletteFilePreview(useChatSidebarActions().openFilePreview);
+  const sidebarActions = useChatSidebarActions();
+  useProvideCommandPaletteFilePreview(sidebarActions.openFilePreview);
+  useProvideCommandPaletteAscOpener(sidebarActions.openAscInActiveHost);
 
   return (
     <RouterChatFloatingProvider enabled={floatingRouterEnabled} onHome={homeVisible}>

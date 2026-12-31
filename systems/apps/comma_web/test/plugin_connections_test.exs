@@ -143,7 +143,7 @@ defmodule CommaWeb.PluginConnectionsTest do
     # Member requests run in a task; the test process started the chain.
     defp caller, do: List.last(Process.get(:"$callers", [SystemsRuntime.Proc.self()]))
 
-    def get_connected_account(_settings, id) do
+    def get_connected_account(_settings, id, _opts \\ []) do
       case Enum.find(
              SystemsRuntime.get_env(:comma_web, :plugin_connection_accounts, []),
              &(&1["id"] == id)

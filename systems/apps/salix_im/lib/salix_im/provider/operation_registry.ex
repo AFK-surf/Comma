@@ -87,13 +87,67 @@ defmodule SalixIM.Provider.OperationRegistry do
   @compact_param SalixIM.Provider.LarkSuite.Message.compact_parameter()
   @slack_compact_param SalixIM.Provider.Slack.MessageRead.compact_parameter()
 
+  @slack_search_schema %{
+    "type" => "object",
+    "additionalProperties" => false,
+    "required" => ["query"],
+    "properties" => %{
+      "query" => %{
+        "type" => "string",
+        "minLength" => 1,
+        "description" =>
+          "Required search string. Case-insensitive. Whitespace-separated terms AND; OR combines AND-groups; -term / -\"phrase\" exclude. Quoted phrases are substrings. Modifiers: from:<@U…> / from:U…, in:C… / in:<#C…>, after:YYYY-MM-DD, before:YYYY-MM-DD, has:file. Wrap literal text containing \":\" in double quotes."
+      },
+      "count" => %{
+        "type" => "integer",
+        "minimum" => 1,
+        "maximum" => 50,
+        "description" => "Optional page size, default 30, max 50. Alias: limit."
+      },
+      "limit" => %{
+        "type" => "integer",
+        "minimum" => 1,
+        "maximum" => 50,
+        "description" =>
+          "Alias for count (1–50, default 30). Do not pass a conflicting value with count."
+      },
+      "cursor" => %{
+        "type" => "string",
+        "description" =>
+          "Pass next_cursor from the previous page unchanged. Omit on the first page."
+      },
+      "sort" => %{
+        "type" => "string",
+        "enum" => ["timestamp"],
+        "description" => "Optional. Only timestamp is supported (default timestamp)."
+      },
+      "sort_dir" => %{
+        "type" => "string",
+        "enum" => ["asc", "desc"],
+        "description" => "Optional asc or desc. Default desc."
+      }
+    }
+  }
+
   @message_search_schema %{
     "type" => "object",
     "additionalProperties" => false,
     "properties" => %{
       "query" => %{"type" => "string", "description" => "Query, 1–4096 UTF-8 bytes."},
       "mode" => %{"type" => "string", "enum" => ["keyword", "semantic", "hybrid"]},
-      "count" => %{"type" => "integer", "minimum" => 1, "maximum" => 20},
+      "count" => %{
+        "type" => "integer",
+        "minimum" => 1,
+        "maximum" => 20,
+        "description" => "Optional result count, default 10, maximum 20. Alias: limit."
+      },
+      "limit" => %{
+        "type" => "integer",
+        "minimum" => 1,
+        "maximum" => 20,
+        "description" =>
+          "Alias for count (1–20, default 10). Do not pass a conflicting value with count."
+      },
       "channel" => %{"type" => "string", "description" => "Optional channel ID filter."},
       "workspace" => %{"type" => "string", "description" => "Optional workspace ID filter."},
       "sender" => %{
@@ -118,13 +172,19 @@ defmodule SalixIM.Provider.OperationRegistry do
       }
     },
     "oneOf" => [
-      %{"required" => ["query"], "not" => %{"required" => ["cursor"]}},
       %{
+        "description" => "start a new search with non-empty query (without cursor)",
+        "required" => ["query"],
+        "not" => %{"required" => ["cursor"]}
+      },
+      %{
+        "description" =>
+          "continue pagination with cursor alone (optional connect_id only; no query, limit/count, or filters)",
         "required" => ["cursor"],
         "not" => %{
           "anyOf" =>
             Enum.map(
-              ~w(query mode count channel workspace sender kind oldest latest),
+              ~w(query mode count limit channel workspace sender kind oldest latest),
               &%{"required" => [&1]}
             )
         }
@@ -569,13 +629,16 @@ defmodule SalixIM.Provider.OperationRegistry do
       "name" => "slack.search",
       "safety" => "read",
       "description" =>
-        "Deterministic keyword search over Comma's mirror of Slack history: in:/from:/after:/before: filters, newest-first cursor pages, no ranking model. Long messages return a window around the first matching term with truncated=true; read full text with slack.get_thread_replies or slack.get_channel_history. One page of indexed Slack messages matching query, including thread replies, sized to stay readable in one tool result. Required query. count default 30, max 50; a page may hold fewer when hits are long, with has_more=true. Continue by passing next_cursor back as cursor. sort is timestamp only (default desc); sort=score is rejected. Matching is case-insensitive substring on text and blocks. Juxtaposed terms AND; OR combines AND-groups; -term and -\"phrase\" exclude. Supported modifiers: from:<@U…> or from:U…, in:C… or in:<#C…>, after:YYYY-MM-DD, before:YYYY-MM-DD, has:file, quoted phrases. in: must be a channel id — resolve names with slack.list_channels. Unsupported syntax (-from:, has:link, on:, during:, in:channel_name, parentheses) errors rather than being ignored. Each human message's user field is an opaque Slack user ID, not a person's name. Before naming or attributing content to a person, call slack.get_user_info for every relevant ID. Never infer identity from message text, prior memory, or another user's profile. Files are metadata only; fetch bytes with slack.fetch_file. stale=true means this copy may lag a later edit. incomplete.reason=not_synced means older history is not indexed yet, not that there were no matches. This reads the local index, not Slack search.messages. Each message includes its exact permalink when available (for thread replies, pointing to that reply) and compact reactions when present.",
+        "Keyword search over mirrored Slack history (query, count/limit, cursor; in:/from:/after:/before:). Deterministic search over Comma's mirror of Slack history with newest-first cursor pages and no ranking model. Long messages return a window around the first matching term with truncated=true; read full text with slack.get_thread_replies or slack.get_channel_history. One page of indexed Slack messages matching query, including thread replies, sized to stay readable in one tool result. Required query. count (or limit alias) default 30, max 50; a page may hold fewer when hits are long, with has_more=true. Continue by passing next_cursor back as cursor. sort is timestamp only (default desc); sort=score is rejected. Matching is case-insensitive substring on text and blocks. Juxtaposed terms AND; OR combines AND-groups; -term and -\"phrase\" exclude. Supported modifiers: from:<@U…> or from:U…, in:C… or in:<#C…>, after:YYYY-MM-DD, before:YYYY-MM-DD, has:file, quoted phrases (wrap literal text containing \":\" in double quotes). in: must be a channel id — resolve names with slack.list_channels. Unsupported syntax (-from:, has:link, on:, during:, in:channel_name, parentheses) errors rather than being ignored. Each human message's user field is an opaque Slack user ID, not a person's name. Before naming or attributing content to a person, call slack.get_user_info for every relevant ID. Never infer identity from message text, prior memory, or another user's profile. Files are metadata only; fetch bytes with slack.fetch_file. stale=true means this copy may lag a later edit. incomplete.reason=not_synced means older history is not indexed yet, not that there were no matches. This reads the local index, not Slack search.messages. Each message includes its exact permalink when available (for thread replies, pointing to that reply) and compact reactions when present.",
       "required_params" => ["query"],
+      "input_schema" => @slack_search_schema,
       "parameters" => %{
         "query" =>
-          "Required search string. Case-insensitive. Whitespace-separated terms AND; OR combines AND-groups; -term / -\"phrase\" exclude. Quoted phrases are substrings. Modifiers: from:<@U…> / from:U…, in:C… / in:<#C…>, after:YYYY-MM-DD, before:YYYY-MM-DD, has:file. Mentions as <@U…>. Channel names are not accepted in in:.",
+          "Required search string. Case-insensitive. Whitespace-separated terms AND; OR combines AND-groups; -term / -\"phrase\" exclude. Quoted phrases are substrings. Modifiers: from:<@U…> / from:U…, in:C… / in:<#C…>, after:YYYY-MM-DD, before:YYYY-MM-DD, has:file. Mentions as <@U…>. Channel names are not accepted in in:. Wrap literal text containing \":\" in double quotes.",
         "count" =>
-          "Optional page size, default 30, max 50. A page may hold fewer hits to stay within its size budget; follow next_cursor while has_more is true.",
+          "Optional page size (1–50, default 30; alias: limit). A page may hold fewer hits to stay within its size budget; follow next_cursor while has_more is true.",
+        "limit" =>
+          "Alias for count (1–50, default 30). Do not pass a conflicting value with count.",
         "cursor" => "Pass next_cursor from the previous page unchanged. Omit on the first page.",
         "sort" =>
           "Optional. Only timestamp is supported. Default timestamp. sort=score is rejected.",
@@ -591,7 +654,7 @@ defmodule SalixIM.Provider.OperationRegistry do
       "safety" => "read",
       "connect_required" => false,
       "description" =>
-        "Best-effort relevance search across channels: hybrid semantic + keyword ranking over retained Slack messages and processed media. Available only where the semantic index runs; no match does not mean the message does not exist, so confirm with slack.search. Searches this group's connected data domains. Every agent in the group uses the same search scope. Omit connect_id and channel for group-wide search; either is an optional narrowing filter. Default hybrid combines semantic ranking and literal case-insensitive substring matches; keyword and semantic are explicit alternatives. Results are grouped by message with the matching text/file/page/time locator. History has no fixed day window. Text is indexed in resumable slices; processed images, video, OCR, speech transcripts and documents participate. Background coverage is partial, and independent file edits may lag. No matches does not prove absence. Continue using next_cursor alone; the finite result window expires after 15 minutes and rechecks current access. Open original messages/files through their separately authorized read operations.",
+        "Best-effort hybrid/semantic/keyword search across channels (query, mode, count/limit, cursor). Searches retained Slack messages and processed media where the semantic index runs; no match does not mean the message does not exist, so confirm with slack.search. Searches this group's connected data domains. Every agent in the group uses the same search scope. Omit connect_id and channel for group-wide search; either is an optional narrowing filter. Default hybrid combines semantic ranking and literal case-insensitive substring matches; keyword and semantic are explicit alternatives. Results are grouped by message with the matching text/file/page/time locator. History has no fixed day window. Text is indexed in resumable slices; processed images, video, OCR, speech transcripts and documents participate. Background coverage is partial, and independent file edits may lag. No matches does not prove absence. Continue using next_cursor alone; the finite result window expires after 15 minutes and rechecks current access. Open original messages/files through their separately authorized read operations.",
       "required_params" => [],
       "input_schema" => @message_search_schema,
       "example_params" => %{"query" => "为什么上次部署回滚了？", "mode" => "hybrid", "count" => 20}
@@ -601,13 +664,14 @@ defmodule SalixIM.Provider.OperationRegistry do
       "safety" => "read",
       "connect_required" => false,
       "description" =>
-        "Group-scoped message search with semantic mode as its default, using the independent index; mode may explicitly select keyword or hybrid. Omit connect_id/channel to search retained history across the group's connected Slack data domains. There is no fixed 14-day window or 8000-character text truncation. Up to 20 distinct messages per page; processed media return file/page/time locators. Coverage is partial and file snapshots may lag; an empty result does not prove absence. Continue with next_cursor alone. Ordinary original-message/file reads retain their own authorization.",
+        "Group-scoped semantic message search across channels (query, count/limit, cursor). Uses the independent index with semantic mode as its default; mode may explicitly select keyword or hybrid. Omit connect_id/channel to search retained history across the group's connected Slack data domains. There is no fixed 14-day window or 8000-character text truncation. Up to 20 distinct messages per page; processed media return file/page/time locators. Coverage is partial and file snapshots may lag; an empty result does not prove absence. Continue with next_cursor alone. Ordinary original-message/file reads retain their own authorization.",
       "required_params" => [],
       "input_schema" => @message_search_schema,
       "parameters" => %{
         "channel" => "Optional Slack channel ID filter; names are not accepted.",
         "query" => "Natural-language query, 1–4096 UTF-8 bytes. No keyword modifiers.",
-        "count" => "Optional result count, default 10, maximum 20.",
+        "count" => "Optional result count, default 10, maximum 20. Alias: limit.",
+        "limit" => "Alias for count (1–20, default 10).",
         "oldest" =>
           "Optional inclusive Slack timestamp; defaults to the start of retained history.",
         "latest" => "Optional exclusive Slack timestamp; defaults to now."

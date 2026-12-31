@@ -2346,6 +2346,7 @@ struct McpWriteReq {
 struct McpStdioConn {
   conn_id : Int64
   child : proc::Child
+  tree_cleanup_on_reap : Bool
   stdin_ch : Channel[McpWriteReq]
   stdin_thread : thread::Thread
   stdout_buf : Mutex[String]
@@ -2424,13 +2425,64 @@ fn win_session_state_new() -> WinSessionState {
   }
 }
 
-fn destroy_mcp_conn(w : World, conn : McpStdioConn) -> Unit {
+let MCP_GRACEFUL_EXIT_WAIT_MS : Int64 = 500L
+let MCP_FORCE_KILL_WAIT_MS : Int = 2000
+
+fn destroy_mcp_conn(w : World, conn : McpStdioConn, graceful : Bool) -> Option[proc::ExitStatus] {
   conn.stdin_ch.close()
-  kill_child_tree_force(w, conn.child)
-  proc::child_close_stdin(w, conn.child)
+  let status = if graceful && conn.tree_cleanup_on_reap {
+    proc::child_close_stdin(w, conn.child)
+    let deadline = proc::monotonic_ms(w) + MCP_GRACEFUL_EXIT_WAIT_MS
+    let mut stdout_open = true
+    let mut exited : Option[proc::ExitStatus] = None
+    while true {
+      match proc::child_try_wait(w, conn.child) {
+        Ok(Some(st)) => {
+          exited = Some(st)
+          break
+        }
+        Err(_) => break
+        Ok(None) => ()
+      }
+      let rem = deadline - proc::monotonic_ms(w)
+      if rem <= 0L {
+        break
+      }
+      if stdout_open {
+        let slice = lc_clamp_slice_i32(rem, 25)
+        match proc::child_read_stdout_timeout(w, conn.child, 65536, slice) {
+          Ok(proc::ReadChunk::Eof) | Err(_) => stdout_open = false
+          _ => ()
+        }
+      } else {
+        match proc::child_wait_timeout(w, conn.child, lc_clamp_slice_i32(rem, 500)) {
+          Ok(Some(st)) => exited = Some(st)
+          _ => ()
+        }
+        break
+      }
+    }
+    match exited {
+      Some(st) => Some(st)
+      None => {
+        kill_child_tree_force(w, conn.child)
+        match proc::child_wait_timeout(w, conn.child, MCP_FORCE_KILL_WAIT_MS) {
+          Ok(Some(st)) => Some(st)
+          _ => None
+        }
+      }
+    }
+  } else {
+    kill_child_tree_force(w, conn.child)
+    proc::child_close_stdin(w, conn.child)
+    match proc::child_wait_timeout(w, conn.child, MCP_FORCE_KILL_WAIT_MS) {
+      Ok(Some(st)) => Some(st)
+      _ => None
+    }
+  }
   conn.stdin_thread.join()
-  let _ = proc::child_wait_timeout(w, conn.child, 2000)
   proc::child_close(w, conn.child)
+  status
 }
 
 fn mcp_write_line_deadline(
@@ -2678,13 +2730,24 @@ fn spawn_and_init_mcp_conn(
     env_set: env,
     clear_env: env.length() > 0,
     new_process_group: true,
+    kill_group_on_reap: true,
     stdin: proc::Stdio::Pipe,
     stdout: proc::Stdio::Pipe,
     stderr: proc::Stdio::Null,
   }
-  let child = match proc::start(w, argv, opts) {
-    Ok(c) => c
-    Err(e) => return Err("spawn cua-driver failed: " + e.to_string())
+  let (child, tree_cleanup_on_reap) = match proc::start(w, argv, opts) {
+    Ok(c) => (c, true)
+    Err(e) => {
+      if fs::is_windows() {
+        let fb_opts = proc::SpawnOptions::{ ..opts, kill_group_on_reap: false }
+        match proc::start(w, argv, fb_opts) {
+          Ok(c2) => (c2, false)
+          Err(e2) => return Err("spawn cua-driver failed: " + e2.to_string())
+        }
+      } else {
+        return Err("spawn cua-driver failed: " + e.to_string())
+      }
+    }
   }
   let stdin_ch : Channel[McpWriteReq] = Channel::new(2)
   let w_in = w
@@ -2717,6 +2780,7 @@ fn spawn_and_init_mcp_conn(
   let conn = McpStdioConn::{
     conn_id: conn_id,
     child: child,
+    tree_cleanup_on_reap: tree_cleanup_on_reap,
     stdin_ch: stdin_ch,
     stdin_thread: th,
     stdout_buf: Mutex::new(""),
@@ -2746,7 +2810,7 @@ fn spawn_and_init_mcp_conn(
   let init_reply = match mcp_exchange_rpc(w, conn, 1L, init_line, deadline, stop, cancel, req_cancels) {
     Ok(v) => v
     Err(e) => {
-      destroy_mcp_conn(w, conn)
+      let _ = destroy_mcp_conn(w, conn, false)
       return Err("cua-driver initialize failed: " + e)
     }
   }
@@ -2760,18 +2824,18 @@ fn spawn_and_init_mcp_conn(
         }
         None => "initialize error"
       }
-      destroy_mcp_conn(w, conn)
+      let _ = destroy_mcp_conn(w, conn, false)
       return Err("cua-driver initialize error: " + emsg)
     }
     Err(e) => {
-      destroy_mcp_conn(w, conn)
+      let _ = destroy_mcp_conn(w, conn, false)
       return Err("cua-driver initialize failed: " + e)
     }
   }
   match cu_validate_mcp_initialize_result(init_reply) {
     Ok(()) => ()
     Err(e) => {
-      destroy_mcp_conn(w, conn)
+      let _ = destroy_mcp_conn(w, conn, false)
       return Err("cua-driver initialize failed: " + e)
     }
   }
@@ -2783,7 +2847,7 @@ fn spawn_and_init_mcp_conn(
   match mcp_write_line_deadline(w, conn, notif_line, deadline, stop, cancel, req_cancels) {
     Ok(()) => Ok(conn)
     Err(e) => {
-      destroy_mcp_conn(w, conn)
+      let _ = destroy_mcp_conn(w, conn, false)
       Err("cua-driver initialized notification failed: " + e)
     }
   }
@@ -3412,7 +3476,7 @@ fn ComputerUseHandle::is_win_conn_retired(self : ComputerUseHandle, conn_id : In
 
 fn ComputerUseHandle::return_win_conn(self : ComputerUseHandle, w : World, conn : McpStdioConn) -> Unit {
   if self.is_win_conn_retired(conn.conn_id) {
-    destroy_mcp_conn(w, conn)
+    let _ = destroy_mcp_conn(w, conn, true)
   } else {
     self.win_conn.set(Some(conn))
   }
@@ -3488,7 +3552,7 @@ fn ComputerUseHandle::close_win_driver(self : ComputerUseHandle, w : World, send
           None,
         )
       }
-      destroy_mcp_conn(w, conn)
+      let _ = destroy_mcp_conn(w, conn, true)
     }
     None => ()
   }
@@ -3857,7 +3921,7 @@ fn ComputerUseHandle::win_call_tool_impl(
   let existing = match popped {
     Some(c) =>
     if self.is_win_conn_retired(c.conn_id) {
-      destroy_mcp_conn(w, c)
+      let _ = destroy_mcp_conn(w, c, true)
       None
     } else {
       Some(c)
@@ -3933,7 +3997,7 @@ fn ComputerUseHandle::win_call_tool_impl(
     Err(e) => {
       // Poison and tear down child BEFORE releasing `win_io_sem` so the next caller
       // never observes partial NDJSON framing or a dead pipe.
-      destroy_mcp_conn(w, conn)
+      let _ = destroy_mcp_conn(w, conn, false)
       let _ = self.win_io_sem.send(())
       if cu_outer_deadline_expired(w, outer_deadline_opt) {
         return Err(CU_OUTER_TIMEOUT_ERR)
@@ -3942,7 +4006,7 @@ fn ComputerUseHandle::win_call_tool_impl(
     }
   }
   if cu_is_cancelled(stop, cancel, req_cancels) {
-    destroy_mcp_conn(w, conn)
+    let _ = destroy_mcp_conn(w, conn, false)
     let _ = self.win_io_sem.send(())
     return Err("cua-driver call cancelled")
   }
@@ -3953,14 +4017,14 @@ fn ComputerUseHandle::win_call_tool_impl(
   let is_rpc_result = match cu_validate_jsonrpc2_response(reply) {
     Ok(b) => b
     Err(e) => {
-      destroy_mcp_conn(w, conn)
+      let _ = destroy_mcp_conn(w, conn, false)
       let _ = self.win_io_sem.send(())
       return Err(e)
     }
   }
   if !is_rpc_result {
     if tool_name == "end_session" {
-      destroy_mcp_conn(w, conn)
+      let _ = destroy_mcp_conn(w, conn, false)
     } else {
       self.return_win_conn(w, conn)
     }
@@ -3977,13 +4041,13 @@ fn ComputerUseHandle::win_call_tool_impl(
   let parsed = match cu_parse_mcp_tool_result(reply) {
     Ok(p) => p
     Err(e) => {
-      destroy_mcp_conn(w, conn)
+      let _ = destroy_mcp_conn(w, conn, false)
       let _ = self.win_io_sem.send(())
       return Err(e)
     }
   }
   if tool_name == "end_session" && parsed.is_error {
-    destroy_mcp_conn(w, conn)
+    let _ = destroy_mcp_conn(w, conn, false)
   } else {
     self.return_win_conn(w, conn)
   }

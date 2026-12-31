@@ -1,4 +1,10 @@
 import {
+  coreErrorMessage,
+  refusalMessage,
+  requestFailure,
+  type RequestFailure,
+} from "@comma/core/request-failure";
+import {
   STATION_RUNTIME_NAMES,
   STATION_RUNTIME_VENDORS,
   stationRunEfforts,
@@ -113,6 +119,7 @@ import { useWorkspaceCapabilityInScope, usePeopleEnabled } from "../../activeWor
 import { startFailure } from "../../people/startFailure";
 import { useCommaSettingsOverlay } from "../../settingsOverlay";
 import { useOptionalCommaClientSettingsOwner } from "../../commaClientSettings";
+import { useCommaConnectorState } from "../../useCommaConnectorScope";
 import { AgentCard, AgentCardFoot } from "../../chat/agent-card/AgentCard";
 import { deviceShortId } from "../../devices/deviceShortId";
 import { AddComputerDialog } from "../../devices/AddComputerDialog";
@@ -1030,6 +1037,15 @@ export function dismissTaskToasts() {
   taskToasts.clear();
 }
 
+type TaskProblem =
+  | { kind: "length" }
+  | { kind: "request" | "swarm"; failure: RequestFailure }
+  | { kind: "create" | "together"; failure: RequestFailure & { detail: unknown } };
+const taskFailure = (failure: unknown) => ({
+  ...requestFailure(failure),
+  detail: (failure as { detail?: unknown } | null)?.detail,
+});
+
 export function NewStationTaskDialog({
   agentCard,
   choiceEditor = false,
@@ -1084,61 +1100,93 @@ export function NewStationTaskDialog({
     workspaceId: workspace,
   });
   const localMachines = localComputers === true;
+  const localConnector = useCommaConnectorState(localMachines, workspace || undefined);
+  const localDeviceId = localConnector.deviceId;
+  const legacyCliStationId = localConnector.legacyCliStationId;
   const stationsTopic = useTopic(
     localMachines ? { topic: "stations", workspace } : null
   );
   const devicesTopic = useTopic(
     localMachines ? { topic: "devices", prefer: workspace } : null
   );
-  const stations = useMemo(() => {
-    const enrolled = stationsTopic.value?.stations ?? [];
-    const own = stationsTopic.value?.ownComputers ?? [];
-    if (own.length === 0) return enrolled;
-    const devices = devicesTopic.value?.devices ?? [];
-    const devicesById = new Map(devices.map((d) => [d.device_id, d]));
-    const devicesByStation = new Map(
-      devices.flatMap((d) => (d.station_id ? [[d.station_id, d] as const] : []))
-    );
-    const seen = new Set(enrolled.map((s) => s.id));
-    const merged = [...enrolled];
-    for (const c of own) {
-      if (seen.has(c.id)) continue;
-      const device =
-        (c.deviceId ? devicesById.get(c.deviceId) : undefined) ??
-        devicesByStation.get(c.id);
-      if (
-        device &&
-        (device.tasks_readiness === "device_needs_station" ||
-          device.tasks_readiness === "station_outdated")
-      )
-        continue;
-      seen.add(c.id);
-      merged.push({
-        id: c.id,
-        name: c.name || device?.name || c.id,
-        version: null,
-        present: c.link.state === "online",
-        enrolledAt: null,
-        enrolledBy: null,
-        link: c.link,
-      });
-    }
-    return merged;
-  }, [
-    stationsTopic.value?.stations,
-    stationsTopic.value?.ownComputers,
-    devicesTopic.value?.devices,
-  ]);
-  const stationIds = useMemo(() => new Set(stations.map((s) => s.id)), [stations]);
   // The Connector device of each station of the person's computers, as its own computers and the devices name it.
   const deviceOfStation = useMemo(() => {
     const devices = new Map<string, string>();
     for (const d of devicesTopic.value?.devices ?? [])
-      if (d.station_id) devices.set(d.station_id, d.device_id);
+      if (d.station_id && !d.device_id.startsWith("station_"))
+        devices.set(d.station_id, d.device_id);
     for (const c of stationsTopic.value?.ownComputers ?? [])
       if (c.deviceId) devices.set(c.id, c.deviceId);
     return devices;
   }, [devicesTopic.value?.devices, stationsTopic.value?.ownComputers]);
+  const stations = useMemo(() => {
+    const enrolled = stationsTopic.value?.stations ?? [];
+    const own = stationsTopic.value?.ownComputers ?? [];
+    const merged = [...enrolled];
+    if (own.length > 0) {
+      const devices = devicesTopic.value?.devices ?? [];
+      const devicesById = new Map(devices.map((d) => [d.device_id, d]));
+      const devicesByStation = new Map(
+        devices.flatMap((d) => (d.station_id ? [[d.station_id, d] as const] : []))
+      );
+      const indexById = new Map(merged.map((s, idx) => [s.id, idx]));
+      for (const c of own) {
+        const existingIdx = indexById.get(c.id);
+        if (existingIdx !== undefined) {
+          const existing = merged[existingIdx]!;
+          if (
+            (c.connectorAuthRequired && !existing.connectorAuthRequired) ||
+            (c.noModels && !existing.noModels)
+          ) {
+            merged[existingIdx] = {
+              ...existing,
+              ...(c.connectorAuthRequired ? { connectorAuthRequired: true } : {}),
+              ...(c.noModels ? { noModels: true } : {}),
+            };
+          }
+          continue;
+        }
+        const device =
+          (c.deviceId ? devicesById.get(c.deviceId) : undefined) ??
+          devicesByStation.get(c.id);
+        if (
+          device &&
+          (device.tasks_readiness === "device_needs_station" ||
+            device.tasks_readiness === "station_outdated")
+        )
+          continue;
+        indexById.set(c.id, merged.length);
+        merged.push({
+          id: c.id,
+          name: c.name || device?.name || c.id,
+          version: null,
+          present: c.link.state === "online",
+          enrolledAt: null,
+          enrolledBy: null,
+          link: c.link,
+          ...(c.connectorAuthRequired ? { connectorAuthRequired: true } : {}),
+          ...(c.noModels ? { noModels: true } : {}),
+        });
+      }
+    }
+    if (localDeviceId) {
+      const localIdx = merged.findIndex(
+        (s) => deviceOfStation.get(s.id) === localDeviceId
+      );
+      if (localIdx > 0) {
+        const [localStation] = merged.splice(localIdx, 1);
+        merged.unshift(localStation!);
+      }
+    }
+    return merged;
+  }, [
+    deviceOfStation,
+    devicesTopic.value?.devices,
+    localDeviceId,
+    stationsTopic.value?.ownComputers,
+    stationsTopic.value?.stations,
+  ]);
+  const stationIds = useMemo(() => new Set(stations.map((s) => s.id)), [stations]);
   const connectorOnlyDevices = useMemo(
     () =>
       (devicesTopic.value?.devices ?? []).filter(
@@ -1159,10 +1207,13 @@ export function NewStationTaskDialog({
   }, [call]);
   const [chosen, setChosen] = useState<string>();
   const [autoPickedStation, setAutoPickedStation] = useState<string | null>(null);
+  const [exhaustedToCloud, setExhaustedToCloud] = useState(false);
   const [profilesStation, setProfilesStation] = useState<string | null>(null);
   const exhaustedAutoStations = useRef(new Set<string>());
+  const probedOverviewStations = useRef(new Set<string>());
   const [profiles, setProfiles] = useState<StationProfile[] | null>(null);
-  const [profilesFailed, setProfilesFailed] = useState<string>();
+  const [profilesFailure, setProfilesFailed] = useState<RequestFailure>();
+  const profilesFailed = profilesFailure && coreErrorMessage(profilesFailure);
   const [run, setRun] = useState<string>();
   const [text, setText] = useState(request?.content ?? initialText ?? "");
   // The message is where the person starts (except inline in chat, where stealing composer focus is disruptive).
@@ -1191,7 +1242,7 @@ export function NewStationTaskDialog({
       document.removeEventListener("mouseover", onMove, true);
     };
   }, [moreHint]);
-  const [error, setError] = useState<string>();
+  const [problem, setError] = useState<TaskProblem>();
   const [key, setKey] = useState(newKey);
   const locale = useCommaLocale();
   // Where the person may send requests: the workspaces whose invite they accepted. A request's own card sends none.
@@ -1261,7 +1312,7 @@ export function NewStationTaskDialog({
       }
       created({ conversationId: task.id, groupId: task.group_id });
     } catch (failure) {
-      setError(startFailure(failure, messages));
+      setError({ kind: "together", failure: taskFailure(failure) });
     } finally {
       setPending(false);
     }
@@ -1327,9 +1378,10 @@ export function NewStationTaskDialog({
   // workspace when still available), or the cloud with none; it stays chosen until the person chooses another (none
   // known when they cannot be read). Before then nothing is chosen and nothing goes up.
   const known =
-    localComputers === false ||
-    (stationsTopic.value !== undefined && !stationsTopic.value.loading) ||
-    !!stationsTopic.error;
+    localConnector.ready &&
+    (localComputers === false ||
+      (stationsTopic.value !== undefined && !stationsTopic.value.loading) ||
+      !!stationsTopic.error);
   // Team Workspaces (no personal LLM CLI accounts) default to the org-managed
   // Cloud computer (`SALIX`) so a fresh task is immediately submittable even
   // when a member's online computer has no local CLI profiles configured.
@@ -1393,10 +1445,7 @@ export function NewStationTaskDialog({
     stillfailRuns.find((r) => stillfailRunKey(r) === stillfailRun) ?? stillfailRuns[0];
   // A coding session's repository (one page of the account's, recently pushed first), base branch and runtime.
   const [repos, setRepos] = useState<CodingRepo[] | null>(null);
-  const [reposFailure, setReposFailure] = useState<{
-    code: string | undefined;
-    message: string;
-  }>();
+  const [reposFailure, setReposFailure] = useState<RequestFailure>();
   const [reposPage, setReposPage] = useState(1);
   const [moreRepos, setMoreRepos] = useState(false);
   const [loadingMoreRepos, setLoadingMoreRepos] = useState(false);
@@ -1446,21 +1495,15 @@ export function NewStationTaskDialog({
       },
       (failure: unknown) => {
         if (!live) return;
-        setReposFailure({
-          code: (failure as { code?: string }).code,
-          message: (failure as Error).message,
-        });
+        setReposFailure(requestFailure(failure));
       }
     );
     return () => {
       live = false;
     };
   }, [call, inSandbox, workspace]);
-  const reposFailed = reposFailure
-    ? reposFailure.code === "github_not_connected"
-      ? messages.coding_github_not_connected()
-      : reposFailure.message
-    : undefined;
+  const reposFailed =
+    reposFailure && coreErrorMessage(reposFailure, messages.repo_snapshot_repos_failed);
   const loadMoreRepos = useCallback(() => {
     if (!moreRepos || loadingMoreRepos) return;
     const nextPage = reposPage + 1;
@@ -1577,6 +1620,7 @@ export function NewStationTaskDialog({
       }
     } else if (reached.some((s) => s.id === preferred)) {
       resolved = preferred;
+      autoPicked = !choiceEditor;
     } else {
       resolved = firstReached;
       autoPicked = true;
@@ -1586,6 +1630,9 @@ export function NewStationTaskDialog({
       autoPicked && personalLlmAccounts !== false && resolved !== SALIX
         ? resolved
         : null
+    );
+    setExhaustedToCloud(
+      autoPicked && !choiceEditor && personalLlmAccounts !== false && resolved === SALIX
     );
     if (
       saved &&
@@ -1597,6 +1644,7 @@ export function NewStationTaskDialog({
       restoreSelections(resolved, saved);
   }, [
     asking,
+    choiceEditor,
     chosen,
     firstReached,
     known,
@@ -1616,18 +1664,54 @@ export function NewStationTaskDialog({
     if (chosen === undefined || inCloud || inSandbox || inStillfail) return undefined;
     let live = true;
     const requestedStation = chosen;
+    if (workspace) {
+      probedOverviewStations.current.add(`${workspace}:${requestedStation}`);
+    }
     call("stations.profiles", { station: requestedStation, workspace }).then(
       (answer) => {
         if (!live) return;
         setProfiles(answer);
         setProfilesStation(requestedStation);
       },
-      (failure: unknown) => live && setProfilesFailed((failure as Error).message)
+      (failure: unknown) => live && setProfilesFailed(requestFailure(failure))
     );
     return () => {
       live = false;
     };
   }, [call, chosen, inCloud, inSandbox, inStillfail, workspace]);
+  useEffect(() => {
+    if (
+      !localMachines ||
+      personalLlmAccounts === false ||
+      !workspace ||
+      chosen === undefined ||
+      asking ||
+      together
+    ) {
+      return;
+    }
+    let prefetched = 0;
+    for (const s of reached) {
+      if (prefetched >= 8) break;
+      prefetched += 1;
+      if (s.id === chosen || s.noModels !== undefined) continue;
+      const probeKey = `${workspace}:${s.id}`;
+      if (probedOverviewStations.current.has(probeKey)) continue;
+      probedOverviewStations.current.add(probeKey);
+      void call("stations.profiles", { station: s.id, workspace }).catch(
+        () => undefined
+      );
+    }
+  }, [
+    asking,
+    call,
+    chosen,
+    localMachines,
+    personalLlmAccounts,
+    reached,
+    together,
+    workspace,
+  ]);
 
   // Add device over the window, opened from the machine menu (it reads the devices again as it closes).
   const [addingComputer, setAddingComputer] = useState(false);
@@ -1644,6 +1728,7 @@ export function NewStationTaskDialog({
         return;
       }
       setAutoPickedStation(null);
+      setExhaustedToCloud(false);
       setChosen(next);
       if (request) {
         setRun(undefined);
@@ -1670,6 +1755,7 @@ export function NewStationTaskDialog({
     if (liveChoice.slashPersonId) setPerson(liveChoice.slashPersonId);
     if (liveChoice.machine) {
       setAutoPickedStation(null);
+      setExhaustedToCloud(false);
       setChosen(liveChoice.machine);
       restoreSelections(liveChoice.machine, liveChoice);
     }
@@ -1678,6 +1764,7 @@ export function NewStationTaskDialog({
   const selectCloudModel = useCallback(
     (next: string) => {
       const { baseId, effort } = splitEffortId(next);
+      setExhaustedToCloud(false);
       setCloudModel(baseId);
       setCloudEffort(effort);
       if (!request)
@@ -1778,23 +1865,66 @@ export function NewStationTaskDialog({
     const nextStation = reached.find(
       (s) => s.id !== chosen && !exhaustedAutoStations.current.has(s.id)
     );
+    const saved = request ? undefined : readNewTaskChoice(workspace);
     if (nextStation) {
+      setExhaustedToCloud(false);
       setProfiles(null);
       setProfilesStation(null);
       setAutoPickedStation(nextStation.id);
       setChosen(nextStation.id);
+      if (saved) restoreSelections(nextStation.id, saved);
     } else {
       setAutoPickedStation(null);
+      setExhaustedToCloud(!choiceEditor);
       setChosen(SALIX);
+      if (saved) restoreSelections(SALIX, saved);
     }
   }, [
     autoPickedStation,
+    choiceEditor,
     chosen,
     profiles,
     profilesFailed,
     profilesStation,
     reached,
+    request,
+    restoreSelections,
     runs.length,
+    workspace,
+  ]);
+  useEffect(() => {
+    if (
+      !exhaustedToCloud ||
+      choiceEditor ||
+      asking ||
+      together ||
+      pending ||
+      chosen !== SALIX ||
+      personalLlmAccounts === false
+    ) {
+      return;
+    }
+    const nextStation = reached.find((s) => !exhaustedAutoStations.current.has(s.id));
+    if (!nextStation) return;
+    const saved = request ? undefined : readNewTaskChoice(workspace);
+    setExhaustedToCloud(false);
+    setProfiles(null);
+    setProfilesStation(null);
+    setAutoPickedStation(nextStation.id);
+    setChosen(nextStation.id);
+    if (saved) restoreSelections(nextStation.id, saved);
+  }, [
+    asking,
+    choiceEditor,
+    chosen,
+    exhaustedToCloud,
+    pending,
+    personalLlmAccounts,
+    reached,
+    request,
+    restoreSelections,
+    together,
+    workspace,
   ]);
   const profileCount = new Set(runs.map((r) => r.profile.id)).size;
   const chosenRun = runs.find((r) => runKey(r) === run) ?? runs[0];
@@ -1856,12 +1986,38 @@ export function NewStationTaskDialog({
       const twin =
         reached.filter((other) => (other.name || other.id) === (s.name || s.id))
           .length > 1;
+      const isLocal =
+        Boolean(localDeviceId) && deviceOfStation.get(s.id) === localDeviceId;
+      const isLegacyCli =
+        !isLocal && Boolean(legacyCliStationId) && s.id === legacyCliStationId;
+      const stationNoModels =
+        personalLlmAccounts !== false &&
+        (Boolean(s.noModels) ||
+          (profiles !== null &&
+            profilesStation === s.id &&
+            profilesFailed === undefined &&
+            runs.length === 0));
+      const subtitle = [
+        isLocal
+          ? messages.remote_screen_this_computer()
+          : isLegacyCli
+            ? messages.station_task_machine_legacy_cli()
+            : undefined,
+        twin && !isLocal && !isLegacyCli ? deviceShortId(s.id) : undefined,
+        stationNoModels
+          ? s.connectorAuthRequired
+            ? messages.station_task_machine_auth_expired()
+            : messages.station_task_machine_no_models()
+          : undefined,
+      ]
+        .filter(Boolean)
+        .join(" · ");
       return {
         id: s.id,
         label: s.name || s.id,
         leading: <MacbookIcon className="size-4" />,
         group: messages.devices_section(),
-        ...(twin ? { subtitle: deviceShortId(s.id) } : {}),
+        ...(subtitle ? { subtitle } : {}),
       };
     }),
     ...(personalLlmAccounts === false && request ? [] : connectorOnlyDevices).map(
@@ -2101,9 +2257,17 @@ export function NewStationTaskDialog({
     profilesStation === chosen &&
     profilesFailed === undefined &&
     runs.length === 0;
+  const chosenStation =
+    chosen !== undefined ? stations.find((s) => s.id === chosen) : undefined;
   const computerProblem =
     profilesFailed ??
-    (noComputerModels ? messages.station_task_no_models() : undefined);
+    (noComputerModels
+      ? legacyCliStationId && chosen === legacyCliStationId
+        ? messages.station_task_legacy_cli_station_problem()
+        : chosenStation?.connectorAuthRequired
+          ? messages.station_task_connector_auth_required()
+          : messages.station_task_no_models()
+      : undefined);
   const files = useTaskAttachments({
     cloud: SALIX,
     place: inSandbox || inStillfail ? SALIX : probingAutoStation ? undefined : chosen,
@@ -2205,13 +2369,13 @@ export function NewStationTaskDialog({
     onCreated?.(task);
     const toastId = `station-task-created:${task.conversationId}`;
     const previewText = truncatePreview(body, CREATED_TOAST_WORDS);
-    toast.success(messages.station_task_created(), {
+    toast.success(() => messages.station_task_created(), {
       id: toastId,
       ...(previewText ? { description: previewText } : {}),
       testId: "new-task-created-toast",
       actions: [
         {
-          label: messages.chat_task_open(),
+          label: () => messages.chat_task_open(),
           onPress: () => {
             toast.dismiss(toastId);
             void router?.navigate(
@@ -2265,11 +2429,10 @@ export function NewStationTaskDialog({
         })
       );
     } catch (failure) {
-      setError(
-        chosenSwarm
-          ? swarmRequestFailure(failure, messages)
-          : (failure as Error).message || messages.task_requests_failed()
-      );
+      setError({
+        kind: chosenSwarm ? "swarm" : "request",
+        failure: requestFailure(failure),
+      });
     } finally {
       setPending(false);
     }
@@ -2339,11 +2502,30 @@ export function NewStationTaskDialog({
                 : code === "rate_limited" || code === "http_429"
                   ? messages.station_task_create_rate_limited()
                   : stationRejected
-                    ? (failure as Error).message ||
-                      messages.station_task_create_failed()
-                    : messages.station_task_create_failed()),
+                    ? (refusalMessage(failure) ??
+                      coreErrorMessage(failure, messages.station_task_create_failed))
+                    : ["timeout", "network", "bad_response"].includes(
+                          requestFailure(failure).code ?? ""
+                        )
+                      ? coreErrorMessage(failure, messages.station_task_create_failed)
+                      : messages.station_task_create_failed()),
     };
   };
+  const problemMessage = (issue: TaskProblem) => {
+    switch (issue.kind) {
+      case "length":
+        return messages.station_task_too_long();
+      case "request":
+        return coreErrorMessage(issue.failure, messages.task_requests_failed);
+      case "swarm":
+        return swarmRequestFailure(issue.failure, messages);
+      case "together":
+        return startFailure(issue.failure, messages);
+      case "create":
+        return createFailure(issue.failure).message;
+    }
+  };
+  const error = problem && problemMessage(problem);
   const create = async () => {
     if (asking) return send();
     if (together) return startTogether();
@@ -2440,7 +2622,7 @@ export function NewStationTaskDialog({
         if (
           composeMessageWithAttachments(body, uploads).length > CODING_START_TEXT_MAX
         ) {
-          setError(messages.station_task_too_long());
+          setError({ kind: "length" });
           return;
         }
         // Edit keeps what it was made from: the words, and the place and model as the window remembers them.
@@ -2458,7 +2640,7 @@ export function NewStationTaskDialog({
         const attempt = async (attemptKey: string): Promise<void> => {
           const creatingId = `station-task-creating:${attemptKey}`;
           taskToasts.add(creatingId);
-          toast.info(messages.station_task_creating(), {
+          toast.info(() => messages.station_task_creating(), {
             id: creatingId,
             duration: Number.POSITIVE_INFINITY,
             ...(previewText ? { description: previewText } : {}),
@@ -2473,16 +2655,16 @@ export function NewStationTaskDialog({
             taskToasts.delete(creatingId);
             // The account ended or changed under the request: there is no one to tell, and nothing to retry as.
             if ((failure as { code?: string }).code === "signed_out") return;
-            const { message, freshKey } = createFailure(failure);
+            const { freshKey } = createFailure(failure);
             const failedId = `station-task-failed:${attemptKey}`;
             taskToasts.add(failedId);
             let retried = false;
-            toast.error(message, {
+            toast.error(() => createFailure(failure).message, {
               id: failedId,
               ...(previewText ? { description: previewText } : {}),
               actions: [
                 {
-                  label: messages.common_retry(),
+                  label: () => messages.common_retry(),
                   onPress: () => {
                     // A second press while the toast leaves would make a second Task.
                     if (retried) return;
@@ -2495,7 +2677,7 @@ export function NewStationTaskDialog({
                 ...(onEditFailed
                   ? [
                       {
-                        label: messages.station_task_edit(),
+                        label: () => messages.station_task_edit(),
                         onPress: () => {
                           if (retried) return;
                           retried = true;
@@ -2619,9 +2801,9 @@ export function NewStationTaskDialog({
       }
       created({ conversationId: made.conversationId, groupId: made.groupId });
     } catch (failure) {
-      const { message, freshKey } = createFailure(failure);
+      const { freshKey } = createFailure(failure);
       if (freshKey) setKey(newKey());
-      setError(message);
+      setError({ kind: "create", failure: taskFailure(failure) });
     } finally {
       setPending(false);
     }
@@ -2954,7 +3136,7 @@ export function NewStationTaskDialog({
           size="small"
         />
         <Popover
-          className="z-50 w-60 rounded-2xl border-[0.5px] border-primary bg-popup-primary p-sm shadow-lg outline-none"
+          className="z-50 w-80 rounded-2xl border-[0.5px] border-primary bg-popup-primary p-sm shadow-lg outline-none"
           offset={6}
           placement="bottom start"
         >
@@ -3063,7 +3245,10 @@ export function NewStationTaskDialog({
                       </span>
                       <span className="min-w-0 flex-1 truncate">{item.label}</span>
                       {item.subtitle ? (
-                        <span className="shrink-0 text-xs font-normal text-quaternary">
+                        <span
+                          className="max-w-[60%] shrink-0 truncate text-xs font-normal text-quaternary"
+                          title={item.subtitle}
+                        >
                           {item.subtitle}
                         </span>
                       ) : null}
@@ -3205,7 +3390,7 @@ export function NewStationTaskDialog({
       },
       (failure: unknown) => {
         setPending(false);
-        setError((failure as Error).message || messages.task_requests_failed());
+        setError({ kind: "request", failure: requestFailure(failure) });
       }
     );
   };

@@ -1,5 +1,4 @@
 import { useCall } from "@comma/core-client";
-import { useCommaLocale } from "@comma/i18n/react";
 import type { ChatPanelMediaDownloadAction } from "@comma/ui/components/chat-panel";
 import { useEffect, useMemo, useState } from "react";
 import { createFileDownloadCapability } from "../../../../runtime-files/fileDownloads";
@@ -52,7 +51,6 @@ export function useInlineMediaFile({
   position,
   source,
 }: InlineMediaFileOptions) {
-  const locale = useCommaLocale();
   const call = useCall();
   const key = conversationFileSourceKey(source);
   const fileSource = useMemo(() => conversationFileSource(source), [source]);
@@ -128,15 +126,11 @@ export function useInlineMediaFile({
   const parts = useMemo(() => readConversationFileParts(call, source), [call, source]);
   const download = useMemo(
     (): ChatPanelMediaDownloadAction => ({
-      capability: createFileDownloadCapability(
-        resolveBytes,
-        { locale },
-        { save, link, parts }
-      ),
+      capability: createFileDownloadCapability(resolveBytes, { save, link, parts }),
       fileName: source.fileName,
       ...(source.size === undefined ? {} : { fileSize: source.size }),
     }),
-    [resolveBytes, locale, save, link, parts, source.fileName, source.size]
+    [resolveBytes, save, link, parts, source.fileName, source.size]
   );
 
   return { download, key, link, parts, resolveBytes, save, streamUrl, url };

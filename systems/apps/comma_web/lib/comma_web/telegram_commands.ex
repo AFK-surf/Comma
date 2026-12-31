@@ -4,7 +4,7 @@ defmodule CommaWeb.TelegramCommands do
   @commands [
     {"start", "Get started with Comma", "开始使用 Comma"},
     {"help", "Show help and available commands", "查看帮助和可用命令"},
-    {"status", "Show your connected workspace", "查看当前绑定的工作空间"},
+    {"status", "Show your connected workspace", "查看当前绑定的工作区"},
     {"devices", "Browse connected devices", "查看设备列表与状态"},
     {"tasks", "Open recent tasks in Comma", "在 Comma 中打开最近任务"},
     {"disconnect", "Disconnect this Telegram account", "断开此 Telegram 账号"}
@@ -61,28 +61,28 @@ defmodule CommaWeb.TelegramCommands do
       case kind do
         :welcome ->
           {"Welcome to Comma. Connect your workspace, then message your Comma assistant here.",
-           "欢迎使用 Comma。连接工作空间后，就能在这里与你的 Comma 助手对话。"}
+           "欢迎使用 Comma。连接工作区后，就能在这里与你的 Comma 助手对话。"}
 
         :link ->
           {"Open Comma Settings → Channels → Telegram, choose a workspace and click Connect to sign in with Telegram.",
-           "打开 Comma 设置 → 消息渠道 → Telegram，选择工作空间并点击连接，通过 Telegram 登录完成绑定。"}
+           "打开 Comma 设置 → 消息渠道 → Telegram，选择工作区并点击连接，通过 Telegram 登录完成绑定。"}
 
         :connected ->
           {"Connected to Comma workspace “#{workspace}”. You can message Comma here now.",
-           "已连接 Comma 工作空间「#{workspace}」。现在可以在这里与 Comma 对话。"}
+           "已连接 Comma 工作区“#{workspace}”。现在可以在这里与 Comma 对话。"}
 
         :tasks ->
-          {"Recent tasks in “#{workspace}”", "「#{workspace}」的最近任务"}
+          {"Recent tasks in “#{workspace}”", "“#{workspace}”的最近任务"}
 
         :tasks_hint ->
           {"Tap a number to open the Task in Comma.", "点击序号，在 Comma 中打开任务。"}
 
         :no_tasks ->
           {"No recent tasks to show in “#{workspace}”. Send Comma a request here to start work.",
-           "「#{workspace}」暂无可展示的最近任务。可以在这里向 Comma 交代工作。"}
+           "“#{workspace}”暂无可展示的最近任务。可以在这里向 Comma 交代工作。"}
 
         :status ->
-          {"Connected to Comma workspace “#{workspace}”.", "已连接 Comma 工作空间「#{workspace}」。"}
+          {"Connected to Comma workspace “#{workspace}”.", "已连接 Comma 工作区“#{workspace}”。"}
 
         :not_linked ->
           {"This Telegram account is not connected to Comma yet. Open Comma Settings → Channels → Telegram to connect.",

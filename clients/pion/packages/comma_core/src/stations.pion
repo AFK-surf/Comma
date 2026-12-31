@@ -78,6 +78,7 @@ pub struct StationProfilesView {
   pub loading : Bool
   // The failure's code ("" none): `machine_offline`, `unavailable`, `bad_response`, …
   pub failed : String
+  pub connector_auth_required : Bool
   pub profiles : Array[comma_protocol::StationProfile]
 }
 
@@ -295,7 +296,7 @@ pub fn Core::station_profiles(self : Core, ws : String, station : String) -> Opt
   match self.kept_json("task_profiles:" + k) {
     Some(v) =>
     match comma_protocol::decode_station_profiles(v, "$") {
-      Ok(profiles) => Some(StationProfilesView::{ loading: true, failed: "", profiles })
+      Ok(profiles) => Some(StationProfilesView::{ loading: true, failed: "", connector_auth_required: false, profiles })
       Err(_) => None
     }
     None => None
@@ -340,11 +341,11 @@ fn Core::read_station_profiles(self : Core, ws : String, station : String) -> Un
     None => ()
   }
   self.stations.profiles_reload.remove(k)
-  let kept = match self.station_profiles(ws, station) {
-    Some(v) => v.profiles
-    None => []
+  let (kept, kept_auth) = match self.station_profiles(ws, station) {
+    Some(v) => (v.profiles, v.connector_auth_required)
+    None => ([], false)
   }
-  self.stations.profiles.set(k, StationProfilesView::{ loading: true, failed: "", profiles: kept })
+  self.stations.profiles.set(k, StationProfilesView::{ loading: true, failed: "", connector_auth_required: kept_auth, profiles: kept })
   self.stations.ver = self.stations.ver + 1
   self.station_ask(ws, station, "GET", "/overview", None, "", StationPurpose::Profiles(ws, station))
 }
@@ -792,28 +793,33 @@ fn Core::station_answered(self : Core, call : StationCall, r : Result[json::Json
       let reload = self.stations.profiles_reload.get(k).unwrap_or(false)
       if reload {
         self.stations.profiles_reload.remove(k)
-        let kept = match self.stations.profiles.get(k) {
-          Some(v) => v.profiles
-          None => []
+        let (kept, kept_auth) = match self.stations.profiles.get(k) {
+          Some(v) => (v.profiles, v.connector_auth_required)
+          None => ([], false)
         }
-        self.stations.profiles.set(k, StationProfilesView::{ loading: false, failed: "", profiles: kept })
+        self.stations.profiles.set(k, StationProfilesView::{ loading: false, failed: "", connector_auth_required: kept_auth, profiles: kept })
         self.read_station_profiles(ws, station)
         return
       }
-      let kept = match self.stations.profiles.get(k) {
-        Some(v) => v.profiles
-        None => []
+      let (kept, kept_auth) = match self.stations.profiles.get(k) {
+        Some(v) => (v.profiles, v.connector_auth_required)
+        None => ([], false)
       }
       let view = match r {
         Ok(v) =>
         match comma_protocol::decode_station_profiles(v, "$") {
           Ok(ps) => {
             self.keep_station_profiles(k, ps)
-            StationProfilesView::{ loading: false, failed: "", profiles: ps }
+            StationProfilesView::{
+              loading: false,
+              failed: "",
+              connector_auth_required: comma_protocol::decode_station_connector_auth_required(v),
+              profiles: ps,
+            }
           }
-          Err(_) => StationProfilesView::{ loading: false, failed: "bad_response", profiles: kept }
+          Err(_) => StationProfilesView::{ loading: false, failed: "bad_response", connector_auth_required: kept_auth, profiles: kept }
         }
-        Err((code, _)) => StationProfilesView::{ loading: false, failed: code, profiles: kept }
+        Err((code, _)) => StationProfilesView::{ loading: false, failed: code, connector_auth_required: kept_auth, profiles: kept }
       }
       self.stations.profiles.set(k, view)
       self.stations.ver = self.stations.ver + 1
@@ -882,4 +888,12 @@ fn Core::start_station_task_cmd(self : Core, key : String, workspace : String, t
 /// What is known of `station`'s profiles in the current workspace.
 pub fn Core::station_profiles_here(self : Core, station : String) -> Option[StationProfilesView] {
   self.station_profiles(self.current_workspace.unwrap_or(""), station)
+}
+
+///|
+/// Whether `ReadStationProfiles` has already been started or answered in memory for `station` in the current workspace
+/// (distinct from a restored `kept_json` preview, which does not occupy `self.stations.profiles`).
+pub fn Core::station_profiles_fetched_here(self : Core, station : String) -> Bool {
+  let ws = self.current_workspace.unwrap_or("")
+  ws != "" && self.stations.profiles.contains(profiles_key(ws, station))
 }

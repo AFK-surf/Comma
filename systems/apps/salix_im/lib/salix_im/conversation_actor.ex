@@ -5067,9 +5067,7 @@ defmodule SalixIM.ConversationActor do
           finalize_scope_prompt_state(state, owner_id, scope_key, effective_prompt_id, now_ms)
 
         :not_found ->
-          zh? =
-            is_binary(locale_hint) and
-              String.starts_with?(String.downcase(String.trim(locale_hint)), "zh")
+          zh? = SalixIM.Locale.zh?(locale_hint)
 
           {prompt_text, question} = build_scope_mute_prompt_content(label, zh?)
 
@@ -5395,7 +5393,7 @@ defmodule SalixIM.ConversationActor do
          router_agent_id when is_binary(router_agent_id) and router_agent_id != "" <-
            group["router_agent_id"],
          {:ok, _router_pid} <- unique_membership_id(state, {:agent, router_agent_id}) do
-      zh? = is_binary(locale) and String.starts_with?(String.downcase(String.trim(locale)), "zh")
+      zh? = SalixIM.Locale.zh?(locale)
 
       text =
         case {mode, zh?} do
@@ -11981,28 +11979,31 @@ defmodule SalixIM.ConversationActor do
          question_message
        )
        when is_map(question_message) do
-    case SalixIM.ConversationQuestion.question_block(question_message["content"]) do
-      %{"independent" => true} ->
-        attachments = rec["attachments"]
-        refs = rec["refs"]
-        content = if is_list(rec["content"]), do: rec["content"], else: []
+    question = SalixIM.ConversationQuestion.question_block(question_message["content"])
+    answer = SalixIM.ConversationQuestion.answer_block(rec["content"])
 
-        has_non_text_block =
-          Enum.any?(content, fn
-            %{"type" => type} when type in ["text", "question_answer"] -> false
-            _ -> true
-          end)
+    if is_map(question) and
+         (question["independent"] == true or
+            SalixIM.ConversationQuestion.dismiss_answer?(answer, question)) do
+      attachments = rec["attachments"]
+      refs = rec["refs"]
+      content = if is_list(rec["content"]), do: rec["content"], else: []
 
-        if (is_nil(attachments) or attachments == []) and (is_nil(refs) or refs == []) and
-             not has_non_text_block do
-          metadata = if is_map(rec["metadata"]), do: rec["metadata"], else: %{}
-          Map.put(rec, "metadata", Map.put(metadata, "silent_question_answer", true))
-        else
-          rec
-        end
+      has_non_text_block =
+        Enum.any?(content, fn
+          %{"type" => type} when type in ["text", "question_answer"] -> false
+          _ -> true
+        end)
 
-      _ ->
+      if (is_nil(attachments) or attachments == []) and (is_nil(refs) or refs == []) and
+           not has_non_text_block do
+        metadata = if is_map(rec["metadata"]), do: rec["metadata"], else: %{}
+        Map.put(rec, "metadata", Map.put(metadata, "silent_question_answer", true))
+      else
         rec
+      end
+    else
+      rec
     end
   end
 

@@ -7,7 +7,7 @@ defmodule SalixWeb.Dashboard.MediaSettingsLive do
   """
   use SalixWeb.Dashboard, :live_view
 
-  alias SalixAgent.MediaSettings
+  alias SalixAgent.{MediaBilling, MediaSettings}
 
   @labels %{
     "image_config" => "Image generation",
@@ -65,9 +65,15 @@ defmodule SalixWeb.Dashboard.MediaSettingsLive do
       for {purpose, {:error, message}} <- decoded, into: %{}, do: {purpose, message}
 
     if errors == %{} do
-      case MediaSettings.put(
-             Map.new(decoded, fn {purpose, {:ok, config}} -> {purpose, config} end)
-           ) do
+      next = Map.new(decoded, fn {purpose, {:ok, config}} -> {purpose, config} end)
+
+      result =
+        with {:ok, current} <- MediaSettings.get(),
+             :ok <- MediaBilling.validate_settings(current, next) do
+          MediaSettings.put(next, current)
+        end
+
+      case result do
         {:ok, _} ->
           {:noreply, socket |> put_flash(:info, "Media settings saved.") |> load()}
 
@@ -79,6 +85,13 @@ defmodule SalixWeb.Dashboard.MediaSettingsLive do
              "Someone else saved first. Review the current settings, then retry."
            )
            |> load()}
+
+        {:error, :missing_pricing} ->
+          {:noreply,
+           assign(socket,
+             form: form,
+             page_error: "The media model needs an active positive price."
+           )}
 
         {:error, _} ->
           {:noreply, assign(socket, form: form, page_error: "Could not save media settings.")}

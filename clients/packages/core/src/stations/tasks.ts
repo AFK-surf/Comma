@@ -32,6 +32,7 @@ const effortList = lazySchema(() => z.array(name).max(16));
 /** The profiles a new Task can run on (`GET /overview`'s `profiles`), with their models. */
 const profilesSchema = lazySchema(() =>
   z.object({
+    connectorState: z.string().max(64).nullish(),
     profiles: z
       .array(
         z.object({
@@ -307,6 +308,21 @@ export function stationTaskCalls(
                   : {}),
               });
             }
+            const hasRunnable = profiles.some(
+              (prof) =>
+                prof.runtimes.length > 0 &&
+                !(
+                  prof.id.startsWith("local-model-") &&
+                  prof.models.length === 0 &&
+                  prof.model === null
+                )
+            );
+            stations.noteOverviewStatus(
+              workspace,
+              station,
+              read.data.connectorState === "auth_required",
+              !hasRunnable
+            );
             return Effect.succeed(profiles);
           })
         );

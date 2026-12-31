@@ -55,11 +55,15 @@ export interface CardEngine {
    * Draws `comma.chart` data the way the trend and bars cards draw theirs.
    * The runtime has checked the data: equal lengths, finite numbers.
    */
-  chart(spec: {
-    type: "bar" | "line";
-    labels: string[];
-    series: Array<{ name: string; values: number[] }>;
-  }): DocumentFragment;
+  chart(
+    spec: {
+      type: "bar" | "line";
+      labels: string[];
+      series: Array<{ name: string; values: number[] }>;
+    },
+    target?: HTMLElement
+  ): DocumentFragment;
+  receiveLocale(locale: string, copy: Partial<CardCopy>): void;
   receiveIcons(icons: unknown): void;
   /** A map base the host drew for a `map-snapshot` request: a `data:image/` URL. */
   receiveMapSnapshot(id: unknown, src: unknown): void;
@@ -101,18 +105,24 @@ export function cardEngine(env: CardEnv): CardEngine {
     offline: "Offline",
     upNext: "Up next",
   };
+  let locale = env.locale;
   const copy: CardCopy = { ...english };
-  for (const name of Object.keys(english) as Array<keyof CardCopy>) {
-    const localized = env.copy?.[name];
-    if (
-      typeof localized === "string" &&
-      localized.length > 0 &&
-      localized.length <= 120
-    )
-      copy[name] = localized;
-  }
+  const setCopy = (labels: Partial<CardCopy>) => {
+    for (const name of Object.keys(english) as Array<keyof CardCopy>) {
+      const localized = labels?.[name];
+      if (
+        typeof localized === "string" &&
+        localized.length > 0 &&
+        localized.length <= 120
+      )
+        copy[name] = localized;
+      else copy[name] = english[name];
+    }
+  };
+  setCopy(env.copy);
   type Tone = "neutral" | "brand" | "success" | "warning" | "error";
-  type Child = Node | string | false | null | undefined;
+  type Label = () => string;
+  type Child = Node | Label | string | false | null | undefined;
   type Delta = { value: string; direction: "up" | "down" | "flat"; good: boolean };
   type Frame = {
     title: string;
@@ -121,7 +131,7 @@ export function cardEngine(env: CardEnv): CardEngine {
     sourceBrand?: string | undefined;
     updatedAt?: string | undefined;
     /** The observation time on the viewer's clock. */
-    observedAt?: string | undefined;
+    observedAt?: number | undefined;
     actions: Array<{ label: string; prompt: string }>;
   };
   type Built = { root: HTMLElement; cleanup?: () => void; sync?: () => void };
@@ -129,8 +139,20 @@ export function cardEngine(env: CardEnv): CardEngine {
   // ---------------------------------------------------------------- DOM
   const cx = (...names: Array<string | false | null | undefined>) =>
     names.filter(Boolean).join(" ");
+  // Only app-authored labels have bindings. A timer tick or filter change may
+  // replace a label, so its binding lives no longer than the node itself.
+  const translations = new WeakMap<Node, () => void>();
+  const translated = (read: Label) => {
+    const node = document.createTextNode(read());
+    translations.set(node, () => {
+      const next = read();
+      if (node.data !== next) node.data = next;
+    });
+    return node;
+  };
   const put = <T extends ParentNode>(node: T, children: Child[]) => {
-    for (const child of children) if (child) node.append(child);
+    for (const child of children)
+      if (child) node.append(typeof child === "function" ? translated(child) : child);
     return node;
   };
   const h = (tag: string, className?: string | false | null, ...children: Child[]) => {
@@ -143,7 +165,7 @@ export function cardEngine(env: CardEnv): CardEngine {
     node.setAttribute("aria-hidden", "true");
     return node;
   };
-  const sr = (text: string) => h("span", "wc-sr", text);
+  const sr = (text: string | Label) => h("span", "wc-sr", text);
   const svg = (
     tag: string,
     attributes: Record<string, string | number>,
@@ -341,7 +363,7 @@ export function cardEngine(env: CardEnv): CardEngine {
   // the year too outside this year.
   const clockFor = (timeZone: string | undefined) => {
     const at = (options: Intl.DateTimeFormatOptions) =>
-      new Intl.DateTimeFormat(env.locale || undefined, {
+      new Intl.DateTimeFormat(locale || undefined, {
         timeZone,
         hour: "2-digit",
         minute: "2-digit",
@@ -366,12 +388,15 @@ export function cardEngine(env: CardEnv): CardEngine {
     };
   };
   let clockOf: (moment: number) => string;
-  try {
-    clockOf = clockFor(env.timeZone || undefined);
-  } catch {
-    // An unknown zone name falls back to the frame's own zone.
-    clockOf = clockFor(undefined);
-  }
+  const resetClock = () => {
+    try {
+      clockOf = clockFor(env.timeZone || undefined);
+    } catch {
+      // An unknown zone name falls back to the frame's own zone.
+      clockOf = clockFor(undefined);
+    }
+  };
+  resetClock();
   const momentText = (value: unknown) => {
     const moment = momentOf(value);
     return moment === undefined ? undefined : clockOf(moment);
@@ -398,32 +423,35 @@ export function cardEngine(env: CardEnv): CardEngine {
     source: text(data.source),
     sourceBrand: brandOf(data.sourceBrand),
     updatedAt: text(data.updatedAt),
-    observedAt: momentText(data.observedAt),
+    observedAt: momentOf(data.observedAt),
     actions: actionsOf(data.actions, 2),
   });
 
   // A number as it was given, grouped for the reader: every digit a double
   // holds, so 0.001 stays 0.001 and 0.1 + 0.2 reads 0.3.
   let formatNumber: (value: number) => string;
-  try {
-    const format = new Intl.NumberFormat(env.locale || undefined, {
-      maximumSignificantDigits: 15,
-    });
-    formatNumber = (value) => format.format(value);
-  } catch {
-    formatNumber = (value) => String(value);
-  }
   let formatCompact: (value: number) => string;
-  try {
-    const format = new Intl.NumberFormat(env.locale || undefined, {
-      notation: "compact",
-      // Same precision in every locale: 63.2K and 6.32万.
-      maximumSignificantDigits: 3,
-    });
-    formatCompact = (value) => format.format(value);
-  } catch {
-    formatCompact = (value) => String(Math.round(value));
-  }
+  const resetNumbers = () => {
+    try {
+      const format = new Intl.NumberFormat(locale || undefined, {
+        maximumSignificantDigits: 15,
+      });
+      formatNumber = (value) => format.format(value);
+    } catch {
+      formatNumber = (value) => String(value);
+    }
+    try {
+      const format = new Intl.NumberFormat(locale || undefined, {
+        notation: "compact",
+        // Same precision in every locale: 63.2K and 6.32万.
+        maximumSignificantDigits: 3,
+      });
+      formatCompact = (value) => format.format(value);
+    } catch {
+      formatCompact = (value) => String(Math.round(value));
+    }
+  };
+  resetNumbers();
 
   // ------------------------------------------------------------- icons
   const brandIcons = new Map<string, string>();
@@ -493,7 +521,7 @@ export function cardEngine(env: CardEnv): CardEngine {
     entries.some((entry) => entry.brand);
 
   // --------------------------------------------------------- primitives
-  const badge = (label: string, color: "brand" | "gray") =>
+  const badge = (label: string | Label, color: "brand" | "gray") =>
     h("span", `wc-badge wc-badge-${color}`, label);
   const dot = (tone: Tone) => hidden(h("span", `wc-dot wc-dot-${tone}`));
   const status = (value: { label: string; tone: Tone }) =>
@@ -690,14 +718,19 @@ export function cardEngine(env: CardEnv): CardEngine {
   };
 
   const segmented = (
-    label: string,
+    label: string | Label,
     options: Array<{ key: string; label: string; count?: number | undefined }>,
     value: string,
     onChange: (key: string) => void
   ) => {
     const group = h("div", "wc-seg");
     group.setAttribute("role", "group");
-    group.setAttribute("aria-label", label);
+    if (typeof label === "string") group.setAttribute("aria-label", label);
+    else {
+      const refresh = () => group.setAttribute("aria-label", label());
+      translations.set(group, refresh);
+      refresh();
+    }
     group.style.setProperty("--wc-seg-count", String(options.length));
     group.append(hidden(h("span", "wc-seg-thumb")));
     const buttons = options.map((option, index) => {
@@ -802,10 +835,15 @@ export function cardEngine(env: CardEnv): CardEngine {
         )
       );
     put(root, children);
-    const provenance = [frame.source, frame.updatedAt, frame.observedAt]
-      .filter(Boolean)
-      .join(" · ");
-    if (provenance || frame.actions.length) {
+    const provenance = () =>
+      [
+        frame.source,
+        frame.updatedAt,
+        frame.observedAt === undefined ? undefined : clockOf(frame.observedAt),
+      ]
+        .filter(Boolean)
+        .join(" · ");
+    if (provenance() || frame.actions.length) {
       const glyph =
         frame.sourceBrand && frame.source ? hidden(h("span", "wc-glyph")) : null;
       if (glyph && frame.sourceBrand) place(glyph, frame.sourceBrand);
@@ -964,17 +1002,19 @@ export function cardEngine(env: CardEnv): CardEngine {
         temperature: num(current.temperature)!,
         condition: conditionOf(current.condition),
         label: text(current.label) ?? "",
-        details: [
-          num(current.feelsLike) === undefined
-            ? null
-            : `${copy.feelsLike} ${deg(num(current.feelsLike)!)}`,
-          num(current.humidity) === undefined
-            ? null
-            : `${copy.humidity} ${num(current.humidity)}%`,
-          text(current.wind),
-        ]
-          .filter(Boolean)
-          .join(" · "),
+        get details() {
+          return [
+            num(current.feelsLike) === undefined
+              ? null
+              : `${copy.feelsLike} ${deg(num(current.feelsLike)!)}`,
+            num(current.humidity) === undefined
+              ? null
+              : `${copy.humidity} ${num(current.humidity)}%`,
+            text(current.wind),
+          ]
+            .filter(Boolean)
+            .join(" · ");
+        },
       },
       days,
       highlight: text(data.highlight),
@@ -1015,8 +1055,12 @@ export function cardEngine(env: CardEnv): CardEngine {
                 "div",
                 "wc-col wc-gap-xs wc-grow",
                 h("span", "wc-fc-temp", deg(current.temperature)),
-                h("span", "wc-sm wc-c2", `${current.label}${highLow(data.days[0])}`),
-                current.details && h("span", "wc-xs wc-c3", current.details)
+                h(
+                  "span",
+                  "wc-sm wc-c2",
+                  () => `${current.label}${highLow(data.days[0])}`
+                ),
+                current.details && h("span", "wc-xs wc-c3", () => current.details)
               ),
               weather(current.condition, current.label, "wc-fc-hero-glyph")
             ),
@@ -1119,7 +1163,7 @@ export function cardEngine(env: CardEnv): CardEngine {
                   h(
                     "span",
                     "wc-xs wc-c3 wc-clip",
-                    `${current.label}${highLow(data.days[0])}`
+                    () => `${current.label}${highLow(data.days[0])}`
                   )
                 ),
                 h("span", "wc-fc-compact-temp", deg(current.temperature))
@@ -1243,7 +1287,7 @@ export function cardEngine(env: CardEnv): CardEngine {
                   "div",
                   "wc-tags",
                   item.meta && h("span", null, item.meta),
-                  item.recommended && badge(copy.recommended, "brand"),
+                  item.recommended && badge(() => copy.recommended, "brand"),
                   ...item.tags.map((tag) => badge(tag, "gray"))
                 )
               )
@@ -1278,7 +1322,7 @@ export function cardEngine(env: CardEnv): CardEngine {
                 "wc-grow wc-xs wc-c3 wc-clip",
                 [item.meta?.split(" · ")[0], item.span].filter(Boolean).join(" · ")
               ),
-              item.recommended && badge(copy.recommended, "brand"),
+              item.recommended && badge(() => copy.recommended, "brand"),
               item.status && status(item.status),
               h("span", "wc-opt-price wc-sm wc-w5 wc-c1 wc-num", item.price ?? "")
             )
@@ -1303,7 +1347,7 @@ export function cardEngine(env: CardEnv): CardEngine {
                 h(
                   "div",
                   "wc-col wc-gap-xs wc-grow",
-                  chosen.recommended && badge(copy.recommended, "brand"),
+                  chosen.recommended && badge(() => copy.recommended, "brand"),
                   h("span", "wc-md wc-w6 wc-c1", chosen.primary),
                   chosen.meta && h("span", "wc-xs wc-c3", chosen.meta)
                 ),
@@ -1322,7 +1366,7 @@ export function cardEngine(env: CardEnv): CardEngine {
               h(
                 "div",
                 "wc-col",
-                h("span", "wc-xs wc-c3 wc-pad-b", copy.alternatives),
+                h("span", "wc-xs wc-c3 wc-pad-b", () => copy.alternatives),
                 h(
                   "ul",
                   "wc-list",
@@ -1657,7 +1701,7 @@ export function cardEngine(env: CardEnv): CardEngine {
     title: string;
     labels: string[];
     values: number[];
-    shown: string[];
+    shown: (index: number) => string;
     averageLabel?: string | undefined;
     /** The last bar is the current period. */
     latest: boolean;
@@ -1699,7 +1743,7 @@ export function cardEngine(env: CardEnv): CardEngine {
                         ? "wc-bars-value-latest"
                         : !few && "wc-bars-value-peak")
                   ),
-                  h("span", null, shown[index]!)
+                  h("span", null, () => shown(index))
                 )
               : null;
           // A value stands over its bar, and over the zero line when the bar
@@ -1743,13 +1787,17 @@ export function cardEngine(env: CardEnv): CardEngine {
       ["narrow", 18],
     ] as const;
     // Every value shows where the widest one fits over its own bar.
-    const widestValue = Math.max(...shown.map(widthOf)) + 1;
-    figure.dataset.values = few
-      ? widths
-          .filter(([, ems]) => widestValue * count <= ems)
-          .map(([name]) => name)
-          .join(" ")
-      : "";
+    const fitValues = () => {
+      const widestValue = Math.max(...values.map((_, i) => widthOf(shown(i)))) + 1;
+      figure.dataset.values = few
+        ? widths
+            .filter(([, ems]) => widestValue * count <= ems)
+            .map(([name]) => name)
+            .join(" ")
+        : "";
+    };
+    fitValues();
+    translations.set(figure, fitValues);
     if (!few) {
       // Many bars are a sequence, so every nth label stands for its
       // neighbours. The step leaves each shown label its own width, counted
@@ -1823,9 +1871,9 @@ export function cardEngine(env: CardEnv): CardEngine {
           const min = Math.min(...range.points);
           end.style.top = `${y(range.points.at(-1) ?? 0)}%`;
           high.style.top = `${y(max)}%`;
-          high.textContent = formatCompact(max);
+          high.replaceChildren(translated(() => formatCompact(max)));
           low.style.top = `${y(min)}%`;
-          low.textContent = formatCompact(min);
+          low.replaceChildren(translated(() => formatCompact(min)));
           axis.replaceChildren(...range.axis.map((tick) => h("span", null, tick)));
           caption.textContent = `${data.frame.title} · ${range.label}`;
         };
@@ -1833,7 +1881,8 @@ export function cardEngine(env: CardEnv): CardEngine {
         show(initial);
         const head = headline(data);
         const picker =
-          data.ranges.length > 1 && segmented(copy.range, data.ranges, initial, show);
+          data.ranges.length > 1 &&
+          segmented(() => copy.range, data.ranges, initial, show);
         return {
           root: card(data.frame, [
             (head || picker) &&
@@ -1855,9 +1904,8 @@ export function cardEngine(env: CardEnv): CardEngine {
               title: data.frame.title,
               labels: bars.labels,
               values: bars.values,
-              shown: bars.values.map(
-                (item, index) => bars.valueLabels[index] || formatCompact(item)
-              ),
+              shown: (index) =>
+                bars.valueLabels[index] || formatCompact(bars.values[index]!),
               averageLabel: bars.averageLabel,
               latest: true,
             }),
@@ -1963,7 +2011,7 @@ export function cardEngine(env: CardEnv): CardEngine {
       "wc-row-center wc-wrap wc-gap-sm",
       branded(among) && mark(subject.brand, subject.name, "md", true),
       h("span", className, subject.name),
-      subject.recommended && badge(copy.recommended, "brand")
+      subject.recommended && badge(() => copy.recommended, "brand")
     );
   const comparisonCard = (data: Comparison, body: HTMLElement) =>
     card(data.frame, [body, data.verdict && insight(data.verdict)]);
@@ -1972,7 +2020,11 @@ export function cardEngine(env: CardEnv): CardEngine {
       "columns",
       (data) => data.subjects.length <= 3,
       (data) => {
-        const corner = h("th", "wc-cmp-corner", sr(copy.attribute));
+        const corner = h(
+          "th",
+          "wc-cmp-corner",
+          sr(() => copy.attribute)
+        );
         corner.setAttribute("scope", "col");
         corner.style.setProperty(
           "--wc-label-ems",
@@ -1998,7 +2050,7 @@ export function cardEngine(env: CardEnv): CardEngine {
                       h(
                         "span",
                         "wc-col wc-gap-xxs",
-                        subject.recommended && badge(copy.recommended, "brand"),
+                        subject.recommended && badge(() => copy.recommended, "brand"),
                         h(
                           "span",
                           "wc-row-center wc-gap-sm",
@@ -2049,7 +2101,11 @@ export function cardEngine(env: CardEnv): CardEngine {
       // Each row becomes a column; more than four stop fitting a chat card.
       (data) => data.rows.length <= 4,
       (data) => {
-        const corner = h("th", null, sr(copy.option));
+        const corner = h(
+          "th",
+          null,
+          sr(() => copy.option)
+        );
         corner.setAttribute("scope", "col");
         return {
           root: comparisonCard(
@@ -2144,13 +2200,13 @@ export function cardEngine(env: CardEnv): CardEngine {
                   "wc-vs-name",
                   branded(data.subjects) && mark(left.brand, left.name, "md", true),
                   h("span", "wc-md wc-w6 wc-c1 wc-clip", left.name),
-                  left.recommended && badge(copy.recommended, "brand")
+                  left.recommended && badge(() => copy.recommended, "brand")
                 ),
-                h("span", "wc-xs wc-w5 wc-c4", copy.versus),
+                h("span", "wc-xs wc-w5 wc-c4", () => copy.versus),
                 h(
                   "span",
                   "wc-vs-name wc-vs-right",
-                  right.recommended && badge(copy.recommended, "brand"),
+                  right.recommended && badge(() => copy.recommended, "brand"),
                   h("span", "wc-md wc-w6 wc-c1 wc-clip", right.name),
                   branded(data.subjects) && mark(right.brand, right.name, "md", true)
                 )
@@ -2183,7 +2239,7 @@ export function cardEngine(env: CardEnv): CardEngine {
     start: string;
     end?: string | undefined;
     /** The date an ISO start falls on; events of several dates show under their dates. */
-    day?: string | undefined;
+    day?: Label | undefined;
     title: string;
     detail?: string | undefined;
     state: "done" | "current" | "upcoming";
@@ -2208,7 +2264,7 @@ export function cardEngine(env: CardEnv): CardEngine {
     const written = text(input);
     if (!written) return undefined;
     const zoned = zonedOf(written, zone);
-    if (zoned) return { time: zoned.time, day: zoned.date };
+    if (zoned) return { time: zoned.time, day: () => zoned.date };
     const local =
       /^(\d{4})-(\d{2})-(\d{2})[T ](\d{2}):(\d{2})(?::\d{2}(?:\.\d{1,9})?)?$/.exec(
         written.trim()
@@ -2218,12 +2274,13 @@ export function cardEngine(env: CardEnv): CardEngine {
     return {
       time: `${local[4]}:${local[5]}`,
       day: Number.isFinite(date)
-        ? new Intl.DateTimeFormat(env.locale || undefined, {
-            timeZone: "UTC",
-            month: "short",
-            day: "numeric",
-            weekday: "short",
-          }).format(date)
+        ? () =>
+            new Intl.DateTimeFormat(locale || undefined, {
+              timeZone: "UTC",
+              month: "short",
+              day: "numeric",
+              weekday: "short",
+            }).format(date)
         : undefined,
     };
   };
@@ -2231,19 +2288,20 @@ export function cardEngine(env: CardEnv): CardEngine {
     const schedule: Schedule = {
       frame: frameOf(data),
       now: clockTime(data.now, data.zone)?.time,
-      events: list(data.events, 8, (event) =>
-        isRecord(event) && text(event.start) && text(event.title)
-          ? {
-              start: clockTime(event.start, data.zone)!.time,
-              end: clockTime(event.end, data.zone)?.time,
-              day: clockTime(event.start, data.zone)!.day,
-              title: text(event.title)!,
-              detail: text(event.detail),
-              state: stateOf(event.state),
-              tone: toneOf(event.tone),
-            }
-          : undefined
-      ),
+      events: list(data.events, 8, (event) => {
+        if (!isRecord(event) || !text(event.title)) return undefined;
+        const start = clockTime(event.start, data.zone);
+        if (!start) return undefined;
+        return {
+          start: start.time,
+          end: clockTime(event.end, data.zone)?.time,
+          day: start.day,
+          title: text(event.title)!,
+          detail: text(event.detail),
+          state: stateOf(event.state),
+          tone: toneOf(event.tone),
+        };
+      }),
       stages: list(data.stages, 6, (stage) =>
         isRecord(stage) && text(stage.label)
           ? {
@@ -2261,13 +2319,15 @@ export function cardEngine(env: CardEnv): CardEngine {
           "Card data needs events or at least two stages"
       );
     // One date needs no heading: the card's title names the day.
-    if (new Set(schedule.events.map((event) => event.day)).size < 2)
+    if (new Set(schedule.events.map((event) => event.day?.())).size < 2)
       for (const event of schedule.events) event.day = undefined;
     return schedule;
   };
   /** The heading of a date, before the first event that falls on it. */
   const dayHeading = (event: Event, previous: Event | undefined) =>
-    event.day && event.day !== previous?.day ? h("li", "wc-day", event.day) : null;
+    event.day && event.day() !== previous?.day?.()
+      ? h("li", "wc-day", event.day)
+      : null;
   const scheduleLayouts: Array<Layout<Schedule>> = [
     [
       "agenda",
@@ -2298,7 +2358,7 @@ export function cardEngine(env: CardEnv): CardEngine {
                   "span",
                   cx("wc-sm wc-w5 wc-clip", event.state === "done" ? "wc-c3" : "wc-c1"),
                   event.title,
-                  event.state === "current" && sr(` · ${copy.ongoing}`)
+                  event.state === "current" && sr(() => ` · ${copy.ongoing}`)
                 ),
                 h(
                   "span",
@@ -2633,6 +2693,7 @@ export function cardEngine(env: CardEnv): CardEngine {
       grouped ? [body] : [bar.node, body]
     );
     root.querySelector(".wc-head")?.append(meta);
+    translations.set(meta, refresh);
     refresh();
     // Another open copy saved progress: show it without sending it back.
     const sync = () => {
@@ -2680,13 +2741,13 @@ export function cardEngine(env: CardEnv): CardEngine {
         unread(data.segments, "segments", "a label and a value of 0 or more") ??
           "Card data needs segments"
       );
+    const total = num(data.total) ?? need(data.total, "a total");
     return {
       frame: frameOf(data),
       // A total given as a number shows grouped as the viewer's locale writes it.
-      total:
-        num(data.total) === undefined
-          ? need(data.total, "a total")
-          : formatNumber(num(data.total)!),
+      get total() {
+        return typeof total === "number" ? formatNumber(total) : total;
+      },
       totalLabel: text(data.totalLabel) ?? "",
       segments,
     };
@@ -2729,7 +2790,7 @@ export function cardEngine(env: CardEnv): CardEngine {
             "div",
             "wc-col wc-gap-xxs",
             h("span", "wc-xs wc-c3", data.totalLabel),
-            h("span", "wc-title-2 wc-w6 wc-c1", data.total)
+            h("span", "wc-title-2 wc-w6 wc-c1", () => data.total)
           ),
           hidden(
             h(
@@ -2794,7 +2855,7 @@ export function cardEngine(env: CardEnv): CardEngine {
                   h(
                     "span",
                     "wc-donut-center",
-                    h("span", "wc-md wc-w6 wc-c1", data.total),
+                    h("span", "wc-md wc-w6 wc-c1", () => data.total),
                     h("span", "wc-micro wc-c3", data.totalLabel)
                   )
                 )
@@ -3133,7 +3194,12 @@ export function cardEngine(env: CardEnv): CardEngine {
           return { root: card(data.frame, [placeMap(data), nearbyList(data)]) };
         const item = data.places[0]!;
         const go = item.href
-          ? h("a", "wc-action wc-action-link", copy.directions, icon("arrow-right"))
+          ? h(
+              "a",
+              "wc-action wc-action-link",
+              () => copy.directions,
+              icon("arrow-right")
+            )
           : null;
         if (go && item.href) go.setAttribute("href", item.href);
         const facts = [about(item, true), item.status && status(item.status)].filter(
@@ -3166,7 +3232,12 @@ export function cardEngine(env: CardEnv): CardEngine {
       (data) => {
         const item = data.places[0]!;
         const go = item.href
-          ? h("a", "wc-action wc-action-link", copy.directions, icon("arrow-right"))
+          ? h(
+              "a",
+              "wc-action wc-action-link",
+              () => copy.directions,
+              icon("arrow-right")
+            )
           : null;
         if (go && item.href) go.setAttribute("href", item.href);
         return {
@@ -3231,7 +3302,9 @@ export function cardEngine(env: CardEnv): CardEngine {
               brand: brandOf(item.brand),
               title: text(item.title)!,
               excerpt: text(item.excerpt),
-              time: momentText(item.at) ?? text(item.time),
+              get time() {
+                return momentText(item.at) ?? text(item.time);
+              },
               status: statusOf(item.status),
               tags: list(item.tags, 3, (tag) => text(tag)),
               href: httpsOf(item.href),
@@ -3292,9 +3365,7 @@ export function cardEngine(env: CardEnv): CardEngine {
                     "wc-row-center wc-wrap wc-gap-sm wc-xs wc-c3",
                     item.status && status(item.status),
                     ...item.tags.map((tag) => badge(tag, "gray")),
-                    h(
-                      "span",
-                      null,
+                    h("span", null, () =>
                       [item.source, item.time].filter(Boolean).join(" · ")
                     )
                   )
@@ -3328,9 +3399,7 @@ export function cardEngine(env: CardEnv): CardEngine {
               item.href,
               "wc-feed-row",
               h("span", "wc-sm wc-w5 wc-c1 wc-clamp-2", item.title),
-              h(
-                "span",
-                "wc-xs wc-c3",
+              h("span", "wc-xs wc-c3", () =>
                 [item.status?.label, item.source, item.time].filter(Boolean).join(" · ")
               )
             );
@@ -3569,13 +3638,15 @@ export function cardEngine(env: CardEnv): CardEngine {
             hidden(
               h("span", cx("wc-dot", paused ? "wc-dot-neutral" : "wc-dot-accent"))
             ),
-            done
-              ? copy.timeUp
-              : paused
-                ? copy.paused
-                : data.phase === "break"
-                  ? copy.rest
-                  : copy.focus
+            translated(() =>
+              done
+                ? copy.timeUp
+                : paused
+                  ? copy.paused
+                  : data.phase === "break"
+                    ? copy.rest
+                    : copy.focus
+            )
           );
           if (done && !finished) {
             finished = true;
@@ -3583,7 +3654,7 @@ export function cardEngine(env: CardEnv): CardEngine {
             orbit?.remove();
             face.replaceChildren(
               icon("check", "wc-dial-check"),
-              h("span", "wc-sm wc-w5 wc-c1", copy.timeUp)
+              h("span", "wc-sm wc-w5 wc-c1", () => copy.timeUp)
             );
             // Only a countdown seen running celebrates reaching zero.
             if (shown) dial.classList.add("wc-dial-complete");
@@ -3644,9 +3715,7 @@ export function cardEngine(env: CardEnv): CardEngine {
                     )
                   )
                 ),
-                h(
-                  "span",
-                  "wc-xs wc-c3 wc-num",
+                h("span", "wc-xs wc-c3 wc-num", () =>
                   fill(copy.timerCycle, { current: cycle.current, total: cycle.total })
                 )
               )
@@ -3674,7 +3743,7 @@ export function cardEngine(env: CardEnv): CardEngine {
                 "span",
                 "wc-baseline wc-gap-xs",
                 h("span", "wc-display-lg wc-tight wc-w6 wc-c1", String(data.daysLeft)),
-                h("span", "wc-lg wc-c3", copy.days)
+                h("span", "wc-lg wc-c3", () => copy.days)
               ),
               data.date && h("span", "wc-sm wc-c3", data.date)
             ),
@@ -3710,7 +3779,7 @@ export function cardEngine(env: CardEnv): CardEngine {
     stages: Stage[];
   };
   const orderOf = (data: Record<string, unknown>): Order => {
-    const by = momentText(data.arrivesBy);
+    const arrivesBy = momentOf(data.arrivesBy);
     const stages = list<Stage>(data.stages, 5, (stage) =>
       isRecord(stage) && text(stage.label)
         ? { label: text(stage.label)!, state: stateOf(stage.state) }
@@ -3721,7 +3790,11 @@ export function cardEngine(env: CardEnv): CardEngine {
       brand: brandOf(data.brand),
       orderId: text(data.orderId),
       status: need(data.status, "a status"),
-      arrival: by ? fill(copy.arrivesBy, { time: by }) : text(data.arrival),
+      get arrival() {
+        return arrivesBy === undefined
+          ? text(data.arrival)
+          : fill(copy.arrivesBy, { time: clockOf(arrivesBy) });
+      },
       items: list(data.items, 6, (item) => {
         if (!isRecord(item) || !text(item.name)) return undefined;
         const quantity = num(item.quantity);
@@ -3812,7 +3885,7 @@ export function cardEngine(env: CardEnv): CardEngine {
             h(
               "div",
               "wc-col wc-gap-xs",
-              h("p", "wc-lg wc-w6 wc-c1", orderHeadline(data)),
+              h("p", "wc-lg wc-w6 wc-c1", () => orderHeadline(data)),
               data.items.length > 0 &&
                 h(
                   "ul",
@@ -3836,7 +3909,7 @@ export function cardEngine(env: CardEnv): CardEngine {
           data.frame,
           [
             orderHead(data),
-            h("p", "wc-lg wc-w6 wc-c1", orderHeadline(data)),
+            h("p", "wc-lg wc-w6 wc-c1", () => orderHeadline(data)),
             data.items.length > 0 &&
               h(
                 "ul",
@@ -3884,7 +3957,7 @@ export function cardEngine(env: CardEnv): CardEngine {
               h(
                 "span",
                 "wc-col wc-grow",
-                h("span", "wc-md wc-w6 wc-c1 wc-clip", orderHeadline(data)),
+                h("span", "wc-md wc-w6 wc-c1 wc-clip", () => orderHeadline(data)),
                 h(
                   "span",
                   "wc-sm wc-c3 wc-clip",
@@ -3913,20 +3986,30 @@ export function cardEngine(env: CardEnv): CardEngine {
           ? zone
           : env.timeZone || undefined;
       try {
-        return new Intl.DateTimeFormat(env.locale || undefined, {
+        return new Intl.DateTimeFormat(locale || undefined, {
           ...options,
           timeZone: named,
         }).format(moment);
       } catch {
-        return new Intl.DateTimeFormat(env.locale || undefined, options).format(moment);
+        return new Intl.DateTimeFormat(locale || undefined, options).format(moment);
       }
     };
     return {
-      time: format({ hour: "2-digit", minute: "2-digit", hourCycle: "h23" }),
-      date: format({ month: "short", day: "numeric", weekday: "short" }),
-      month: format({ month: "short" }),
-      day: format({ day: "numeric" }),
-      weekday: format({ weekday: "short" }),
+      get time() {
+        return format({ hour: "2-digit", minute: "2-digit", hourCycle: "h23" });
+      },
+      get date() {
+        return format({ month: "short", day: "numeric", weekday: "short" });
+      },
+      get month() {
+        return format({ month: "short" });
+      },
+      get day() {
+        return format({ day: "numeric" });
+      },
+      get weekday() {
+        return format({ weekday: "short" });
+      },
     };
   };
   type Zoned = NonNullable<ReturnType<typeof zonedOf>>;
@@ -4059,15 +4142,13 @@ export function cardEngine(env: CardEnv): CardEngine {
     h(
       "div",
       cx("wc-col wc-gap-xxs wc-ticket-end", align === "end" && "wc-end"),
-      h("span", "wc-display-md wc-tight wc-w6 wc-c1 wc-num", end.at.time),
+      h("span", "wc-display-md wc-tight wc-w6 wc-c1 wc-num", () => end.at.time),
       h(
         "span",
         "wc-md wc-w5 wc-c1 wc-clip",
         end.code ? `${end.place} ${end.code}` : end.place
       ),
-      h(
-        "span",
-        "wc-xs wc-c3 wc-clip",
+      h("span", "wc-xs wc-c3 wc-clip", () =>
         [end.at.date, end.terminal].filter(Boolean).join(" · ")
       )
     );
@@ -4575,15 +4656,19 @@ export function cardEngine(env: CardEnv): CardEngine {
                 h(
                   "span",
                   "wc-cal",
-                  h("span", "wc-cal-month", data.at.month),
-                  h("span", "wc-cal-day wc-num", data.at.day)
+                  h("span", "wc-cal-month", () => data.at.month),
+                  h("span", "wc-cal-day wc-num", () => data.at.day)
                 )
               ),
               h(
                 "span",
                 "wc-col wc-gap-xxs wc-grow",
                 h("h3", "wc-order-merchant", data.frame.title),
-                h("span", "wc-md wc-c1 wc-num", `${data.at.date} ${data.at.time}`),
+                h(
+                  "span",
+                  "wc-md wc-c1 wc-num",
+                  () => `${data.at.date} ${data.at.time}`
+                ),
                 data.status && status(data.status)
               )
             ),
@@ -4617,7 +4702,11 @@ export function cardEngine(env: CardEnv): CardEngine {
             h(
               "div",
               "wc-col wc-gap-xxs",
-              h("p", "wc-lg wc-w6 wc-c1 wc-num", `${data.at.date} ${data.at.time}`),
+              h(
+                "p",
+                "wc-lg wc-w6 wc-c1 wc-num",
+                () => `${data.at.date} ${data.at.time}`
+              ),
               data.details.length > 0 &&
                 h(
                   "span",
@@ -4675,7 +4764,7 @@ export function cardEngine(env: CardEnv): CardEngine {
             ? "wc-power-idle"
             : "wc-power-on"
       ),
-      !device.online ? copy.offline : (device.mode ?? "")
+      !device.online ? () => copy.offline : (device.mode ?? "")
     );
   const reading = (device: Device, size: string) =>
     device.value &&
@@ -4776,7 +4865,9 @@ export function cardEngine(env: CardEnv): CardEngine {
     amount: need(data.amount, "an amount"),
     status: statusOf(data.status) ?? fail("Card data needs a status with a label"),
     counterparty: text(data.counterparty),
-    at: momentText(data.at),
+    get at() {
+      return momentText(data.at);
+    },
     details: factsOf(data.details, 5),
   });
   /** A drawn check for a payment that went through; the host's arrow otherwise. */
@@ -4808,9 +4899,7 @@ export function cardEngine(env: CardEnv): CardEngine {
                 data.status.label
               ),
               (data.counterparty || data.at) &&
-                h(
-                  "span",
-                  "wc-sm wc-c3 wc-num",
+                h("span", "wc-sm wc-c3 wc-num", () =>
                   [data.counterparty, data.at].filter(Boolean).join(" · ")
                 )
             )
@@ -4846,9 +4935,7 @@ export function cardEngine(env: CardEnv): CardEngine {
                   "wc-md wc-w6 wc-c1 wc-clip",
                   data.counterparty ?? data.frame.title
                 ),
-                h(
-                  "span",
-                  "wc-sm wc-c3 wc-clip wc-num",
+                h("span", "wc-sm wc-c3 wc-clip wc-num", () =>
                   [data.status.label, data.at].filter(Boolean).join(" · ")
                 )
               ),
@@ -5002,7 +5089,7 @@ export function cardEngine(env: CardEnv): CardEngine {
           h(
             "div",
             "wc-col wc-gap-xs wc-player-queue",
-            h("span", "wc-xs wc-w6 wc-player-dim", copy.upNext),
+            h("span", "wc-xs wc-w6 wc-player-dim", () => copy.upNext),
             h(
               "ol",
               "wc-col",
@@ -5056,12 +5143,15 @@ export function cardEngine(env: CardEnv): CardEngine {
       return {
         label: text(item.label)!,
         value: num(item.value)!,
-        shown: text(item.valueLabel) ?? formatNumber(num(item.value)!),
+        get shown() {
+          return text(item.valueLabel) ?? formatNumber(num(item.value)!);
+        },
         compare,
-        compareShown:
-          compare === undefined
+        get compareShown() {
+          return compare === undefined
             ? undefined
-            : (text(item.compareLabel) ?? formatNumber(compare)),
+            : (text(item.compareLabel) ?? formatNumber(compare));
+        },
         delta: deltaOf(item.delta),
         caption: text(item.caption),
         status: statusOf(item.status),
@@ -5124,9 +5214,9 @@ export function cardEngine(env: CardEnv): CardEngine {
   };
   /** An item's value, the value it is compared with, and its change. */
   const barValues = (item: BarItem) => [
-    h("span", "wc-sm wc-w5 wc-c1 wc-num", item.shown),
+    h("span", "wc-sm wc-w5 wc-c1 wc-num", () => item.shown),
     item.compareShown !== undefined &&
-      h("span", "wc-xs wc-c3 wc-num", item.compareShown),
+      h("span", "wc-xs wc-c3 wc-num", () => item.compareShown!),
     item.delta && delta(item.delta),
   ];
   const barsLayouts: Array<Layout<Bars>> = [
@@ -5230,7 +5320,7 @@ export function cardEngine(env: CardEnv): CardEngine {
             title: data.frame.title,
             labels: data.items.map((item) => item.label),
             values: data.items.map((item) => item.value),
-            shown: data.items.map((item) => item.shown),
+            shown: (index) => data.items[index]!.shown,
             latest: false,
             tones: data.items.map((item) => item.tone),
           }),
@@ -5240,15 +5330,25 @@ export function cardEngine(env: CardEnv): CardEngine {
   ];
 
   // =============================================================== table
-  type Cell = { text: string; tone?: Tone | undefined; numeric: boolean };
+  type Cell = {
+    text: string;
+    label?: Label;
+    tone?: Tone | undefined;
+    numeric: boolean;
+  };
   type Table = { frame: Frame; columns: string[]; rows: Cell[][] };
   // A number, with the sign, currency or unit it is written with.
   const numeric = /^[-+−–]?[$¥€£]?\d[\d.,]*\s?[%‰]?[^\d\s]{0,3}$/;
   const cellOf = (input: unknown): Cell | undefined => {
     if (input === null || (typeof input === "string" && !input.trim()))
       return { text: "", numeric: true };
-    if (num(input) !== undefined)
-      return { text: formatNumber(num(input)!), numeric: true };
+    const amount = num(input);
+    if (amount !== undefined)
+      return {
+        text: formatNumber(amount),
+        label: () => formatNumber(amount),
+        numeric: true,
+      };
     const written = isRecord(input) ? text(input.text) : text(input);
     if (!written) return undefined;
     return {
@@ -5335,7 +5435,7 @@ export function cardEngine(env: CardEnv): CardEngine {
                       end[index] && "wc-table-end",
                       item.tone && `wc-text-${item.tone}`
                     ),
-                    item.text
+                    item.label ?? item.text
                   );
                   if (index === 0) node.setAttribute("scope", "row");
                   else node.dataset.label = data.columns[index]!;
@@ -5414,7 +5514,7 @@ export function cardEngine(env: CardEnv): CardEngine {
           title: "",
           labels,
           values: first.values,
-          shown: first.values.map(formatNumber),
+          shown: (index) => formatNumber(first.values[index]!),
           latest: false,
         });
       const area = barPlot(first.values);
@@ -5430,7 +5530,9 @@ export function cardEngine(env: CardEnv): CardEngine {
             null,
             h("span", "wc-rank-name", h("span", "wc-sm wc-c1", label)),
             hidden(h("span", "wc-rank-tracks", track)),
-            h("span", "wc-sm wc-w5 wc-c1 wc-num", formatNumber(first.values[index]!))
+            h("span", "wc-sm wc-w5 wc-c1 wc-num", () =>
+              formatNumber(first.values[index]!)
+            )
           );
         })
       );
@@ -5483,13 +5585,13 @@ export function cardEngine(env: CardEnv): CardEngine {
         .join(" ");
     const id = nextId();
     const single = series.length === 1;
-    const high = h(
-      "span",
-      "wc-area-label wc-area-high",
+    const high = h("span", "wc-area-label wc-area-high", () =>
       formatCompact(Math.max(...all))
     );
     high.style.top = `${y(Math.max(...all))}%`;
-    const low = h("span", "wc-area-label wc-area-low", formatCompact(Math.min(...all)));
+    const low = h("span", "wc-area-label wc-area-low", () =>
+      formatCompact(Math.min(...all))
+    );
     low.style.top = `${y(Math.min(...all))}%`;
     return h(
       "figure",
@@ -5608,10 +5710,29 @@ export function cardEngine(env: CardEnv): CardEngine {
       fragment.append(built.root);
       return fragment;
     },
-    chart(spec) {
+    chart(spec, target) {
       const fragment = document.createDocumentFragment();
-      fragment.append(chartOf(spec));
+      const root = chartOf(spec);
+      if (target) {
+        release(target);
+        mounted.set(target, { root });
+      }
+      fragment.append(root);
       return fragment;
+    },
+    receiveLocale(nextLocale, labels) {
+      locale = nextLocale;
+      setCopy(labels);
+      resetClock();
+      resetNumbers();
+      // Walk only the bounded live card trees. Do not replay the script or
+      // rebuild controls, maps, timers or the user's current selection.
+      for (const { root } of mounted.values()) {
+        const walker = document.createTreeWalker(root);
+        do {
+          translations.get(walker.currentNode)?.();
+        } while (walker.nextNode());
+      }
     },
     receiveIcons(icons) {
       const received = isRecord(icons) ? icons : {};

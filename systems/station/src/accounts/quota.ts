@@ -90,7 +90,9 @@ function message(text: string): string | undefined {
   const error = body?.error;
   let said: unknown = typeof error === "string" ? error : error !== undefined && error !== null ? error?.message : undefined;
   if (typeof said !== "string") said = typeof body?.detail === "string" ? body.detail : typeof body?.message === "string" ? body.message : undefined;
-  return typeof said === "string" ? [...said].slice(0, 200).join("") : undefined;
+  if (typeof said !== "string") return undefined;
+  const cleaned = [...said.trim()].slice(0, 200).join("").replace(/[.。!！?？]+$/u, "").trim();
+  return cleaned.length > 0 ? cleaned : undefined;
 }
 
 /// A provider's refusal as a quota: the account refused (blocked), or its sign-in no longer good.
@@ -113,7 +115,7 @@ const get = (url: string, headers: Record<string, string>) => fetch(url, { heade
 
 async function opencode(urls: Urls, key: string, lang: Lang): Promise<ProfileQuota> {
   const response = await get(`${urls.opencode}/v1/usage`, { authorization: `Bearer ${key}` });
-  if (!response.ok) throw new Error(tr(lang, "station.quota.providerStatus", { provider: "OpenCode Go ", status: response.status }));
+  if (!response.ok) throw new Error(tr(lang, "station.quota.providerStatus", { provider: "OpenCode Go", status: response.status }));
   return shared("opencode-go", await response.json());
 }
 
@@ -139,7 +141,7 @@ export async function claudeUsage(base: string, token: string, lang: Lang = stat
 
 async function claudeUsageResponse(base: string, token: string, lang: Lang): Promise<[ProfileQuota, boolean]> {
   const response = await get(`${base}/api/oauth/usage`, { authorization: `Bearer ${token}`, "anthropic-beta": "oauth-2025-04-20" });
-  if (!response.ok) return [await refused("Anthropic ", response, lang), response.status === 401];
+  if (!response.ok) return [await refused("Anthropic", response, lang), response.status === 401];
   return [shared("claude", await response.json()), false];
 }
 
@@ -194,7 +196,7 @@ export async function codexUsage(authFile: string, urls: Urls = URLS, lang: Lang
   const headers: Record<string, string> = { authorization: `Bearer ${access}`, "user-agent": "codex_cli_rs" };
   if (typeof tokens.account_id === "string") headers["chatgpt-account-id"] = tokens.account_id;
   const response = await get(`${urls.chatgpt}/backend-api/wham/usage`, headers);
-  if (!response.ok) return refused("ChatGPT ", response, lang);
+  if (!response.ok) return refused("ChatGPT", response, lang);
   return codexQuota(await response.json(), lang);
 }
 

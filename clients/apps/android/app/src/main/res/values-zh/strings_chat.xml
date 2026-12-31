@@ -8,7 +8,7 @@
     <string name="chat_reply_load_earlier">加载更早的消息</string>
     <!-- Another person in a Task together whose name is not known yet. -->
     <string name="chat_someone">未命名成员</string>
-    <string name="chat_send_not_ready">暂时无法发送，请稍后重试</string>
+    <string name="chat_send_not_ready">暂时无法发送，稍后重试</string>
     <string name="chat_paused">已离线 · 点此重试</string>
     <string name="chat_account">账号</string>
     <string name="chat_send_failed_note">未发送 · 点按重试</string>
@@ -17,7 +17,7 @@
     <string name="chat_reply_error_title">回复出错了</string>
     <!-- Between shown history and the newest messages while the messages in between load. -->
     <string name="chat_history_gap">正在加载错过的消息…</string>
-    <string name="chat_reply_error_detail">请稍后再试。</string>
+    <string name="chat_reply_error_detail">稍后再试。</string>
     <string name="chat_send_failed_icon">发送失败，查看选项</string>
     <string name="chat_session_retry">连接失败 · 点此重试</string>
     <string name="chat_scroll_to_latest">回到最新消息</string>
@@ -29,13 +29,13 @@
     <string name="chat_question_add_image">添加图片</string>
     <string name="chat_question_remove_image">移除 %1$s</string>
     <string name="chat_question_uploading">正在上传</string>
-    <string name="chat_question_upload_failed">上传失败</string>
+    <string name="chat_question_upload_failed">上传失败。重试。</string>
     <string name="chat_question_skip">跳过</string>
     <string name="chat_question_dismiss">忽略</string>
     <string name="chat_question_send">发送</string>
-    <string name="chat_question_pick_one">选一项，或在「其他」里写下答案。</string>
-    <string name="chat_question_pick_any">至少选一项，或在「其他」里写下答案。</string>
-    <string name="chat_question_other_empty">在「其他」里写下答案或添加图片，或者选上面的一项。</string>
+    <string name="chat_question_pick_one">选一项，或在“其他”里写下答案。</string>
+    <string name="chat_question_pick_any">至少选一项，或在“其他”里写下答案。</string>
+    <string name="chat_question_other_empty">在“其他”里写下答案或添加图片，或者选上面的一项。</string>
     <string name="chat_question_wait_upload">图片上传完成后会自动发送。</string>
     <string name="chat_question_failed">发送失败，你的选择还在。</string>
     <string name="chat_question_retry">重试</string>
@@ -56,7 +56,7 @@
     <string name="chat_request_expired">请求已过期</string>
     <string name="chat_request_cancelled">Agent 撤回了这次请求</string>
     <string name="chat_request_failed">这次请求没有完成</string>
-    <string name="chat_request_decline_failed">没能拒绝，请重试。</string>
+    <string name="chat_request_decline_failed">没能拒绝，重试。</string>
     <string name="chat_request_fill">填写</string>
     <string name="chat_request_fill_title">填写 %1$s</string>
     <string name="chat_request_save">保存</string>
@@ -69,14 +69,14 @@
     <string name="chat_request_value_help">去哪里获取</string>
     <string name="chat_request_redirect_url">重定向 URL</string>
     <string name="chat_request_fill_hint">直接保存给 Comma，不进聊天记录，也不发给模型。</string>
-    <string name="chat_request_fill_failed">没能保存，请重试。</string>
+    <string name="chat_request_fill_failed">没能保存，重试。</string>
     <string name="chat_request_location_title">分享你的位置</string>
     <string name="chat_request_location_share_once">仅这次</string>
     <string name="chat_request_location_share_always">始终分享</string>
     <string name="chat_request_location_locating">正在获取你的位置…</string>
-    <string name="chat_request_location_denied">Comma 的定位权限已关闭。请在设置中打开后重试。</string>
-    <string name="chat_request_location_unavailable">暂时无法获取你的位置，请重试。</string>
-    <string name="chat_request_location_failed">没能分享，请重试。</string>
+    <string name="chat_request_location_denied">Comma 的定位权限已关闭。在设置中打开后重试。</string>
+    <string name="chat_request_location_unavailable">暂时无法获取你的位置，重试。</string>
+    <string name="chat_request_location_failed">没能分享，重试。</string>
     <string name="chat_request_location_shared">已分享位置</string>
     <string name="chat_request_location_declined">你没有分享位置</string>
     <string name="chat_request_login_title">登录 %1$s CLI</string>
@@ -84,11 +84,11 @@
     <string name="chat_request_login_copy_open">复制验证码并打开</string>
     <string name="chat_request_login_code">网页显示的验证码</string>
     <string name="chat_request_login_open">打开登录页</string>
-    <string name="chat_request_login_submit">提交</string>
+    <string name="chat_request_login_submit">发送验证码</string>
     <string name="chat_request_plugin_title">添加 %1$s</string>
     <string name="chat_request_plugin_add">添加到 Comma</string>
     <string name="chat_request_plugin_adding">正在添加…</string>
-    <string name="chat_request_plugin_add_failed">没能添加，请重试。</string>
+    <string name="chat_request_plugin_add_failed">没能添加，重试。</string>
     <string name="chat_request_plugin_added">已添加 %1$s</string>
     <string name="chat_request_plugin_declined">你没有添加 %1$s</string>
     <string name="chat_suggestions">建议回复</string>
@@ -97,8 +97,12 @@
     <string name="share_image_title">分享为图片</string>
     <string name="share_image_preview">分享图片，含下载 iOS 版（左）和 Android 版（右）的二维码</string>
     <string name="share_image_share">分享</string>
-    <string name="share_image_save_failed">无法保存分享图</string>
-    <string name="share_image_share_failed">无法分享这张图片</string>
+    <string name="share_image_save_failed">无法保存分享图。重试。</string>
+    <string name="share_image_share_failed">无法分享这张图片。重试。</string>
     <string name="share_image_too_long">选中内容过长，单张分享图最多支持 %1$d 字</string>
     <string name="chat_generating_image">正在生成图片</string>
+    <string name="meeting_context_awaiting_recording">检测到会议，等待开始录音。</string>
+    <string name="meeting_recording_saved">会议录音已保存。</string>
+    <string name="meeting_recording_saved_summary_off">会议录音已保存，智能纪要已关闭。</string>
+    <string name="meeting_recording_import_failed">多次重试后仍无法从桌面设备导入会议录音。保持录音设备上的 Comma 处于打开状态，或直接将音频文件上传到此任务。</string>
 </resources>

@@ -330,7 +330,7 @@ class DynamicUiInlineStoreTest {
     }
 
     @Test
-    fun `Match enforces strict Web size fallback without leaking large into chat or expanded`() {
+    fun `Match aligns with viewTree MATCH_CASE_FALLBACK across large medium chat and expanded`() {
         val matchJson = JSONObject()
             .put("version", CirContract.VERSION)
             .put("format", CirContract.FORMAT)
@@ -354,8 +354,8 @@ class DynamicUiInlineStoreTest {
         val onExpanded = CirCardView(activity).apply { bind(cir, CirSize.EXPANDED, nowMs = 0L, dark = false) }
         assertNotNull(findTextView(onLarge, "LargeOnly"))
         assertNotNull("medium falls back to large", findTextView(onMedium, "LargeOnly"))
-        assertNull("chat must not fall back to large", findTextView(onChat, "LargeOnly"))
-        assertNull("expanded must not fall back to large", findTextView(onExpanded, "LargeOnly"))
+        assertNotNull("chat falls back to large per MATCH_CASE_FALLBACK", findTextView(onChat, "LargeOnly"))
+        assertNotNull("expanded falls back to large per MATCH_CASE_FALLBACK", findTextView(onExpanded, "LargeOnly"))
     }
 
     @Test

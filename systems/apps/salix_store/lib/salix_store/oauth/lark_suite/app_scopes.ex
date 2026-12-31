@@ -333,7 +333,8 @@ defmodule SalixStore.OAuth.LarkSuite.AppScopes do
                explicit_scopes: explicit,
                negotiation_mode: negotiation_mode,
                requested_capabilities: raw_capabilities,
-               source: source
+               source: source,
+               app_user_scopes: app_user_scopes
              }}
           end
         else
@@ -343,12 +344,25 @@ defmodule SalixStore.OAuth.LarkSuite.AppScopes do
              explicit_scopes: explicit,
              negotiation_mode: negotiation_mode,
              requested_capabilities: raw_capabilities,
-             source: source
+             source: source,
+             app_user_scopes: app_user_scopes
            }}
         end
       end
     end
   end
+
+  @doc """
+  Member baseline scopes confirmed unavailable as user scopes on the Feishu/Lark
+  app from a live scope negotiation. Returns `[]` whenever `source != :live`
+  (never guesses unknown scopes as unavailable).
+  """
+  @spec unavailable_member_baseline_scopes(atom(), MapSet.t(String.t()) | nil) :: [String.t()]
+  def unavailable_member_baseline_scopes(:live, %MapSet{} = app_user_scopes) do
+    Enum.reject(ScopeCatalog.member_baseline_scopes(), &MapSet.member?(app_user_scopes, &1))
+  end
+
+  def unavailable_member_baseline_scopes(_source, _app_user_scopes), do: []
 
   defp resolve_capabilities(_provider, []), do: {:ok, []}
 

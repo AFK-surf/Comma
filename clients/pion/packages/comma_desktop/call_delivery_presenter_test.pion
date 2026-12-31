@@ -835,7 +835,7 @@ test "call_delivery: M-37 the card speaks Comma's language and wears its appeara
   locale[0] = "en"
   look[0] = "light"
   cd.on_downloaded(cd.call_gen, "m_2", "/mock/cd-words/b.pdf", "b.pdf", false)
-  debug_assert(said() == ("Sent during call", "Copy", "Dismiss", "light"), "English, light")
+  debug_assert(said() == ("Sent during call", "Copy file", "Dismiss", "light"), "English, light")
   // (a file of this computer's: the agent's own words for it, or the same where it gave none)
   locale[0] = "zh-CN"
   look[0] = "system"

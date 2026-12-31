@@ -145,6 +145,20 @@ describe("resolveRouterMediaTargetTask", () => {
 });
 
 describe("extractTaskWhiteboardMediaItems", () => {
+  it("leaves unnamed attachments untitled in batch imports", () => {
+    const items = extractTaskWhiteboardMediaItems([
+      msg({
+        messageId: "m_blank",
+        role: "assistant",
+        attachments: [
+          { blockType: "image", attachmentIndex: 0, mimeType: "image/png" },
+          { blockType: "file", attachmentIndex: 1, mimeType: "video/mp4" },
+        ],
+      }),
+    ]);
+    expect(items.map((item) => item.fileName)).toEqual(["", ""]);
+  });
+
   it("extracts completed assistant image/video attachments in chronological order and deduplicates by source and blob UUID", () => {
     const messages = [
       msg({

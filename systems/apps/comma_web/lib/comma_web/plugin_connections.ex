@@ -449,19 +449,38 @@ defmodule CommaWeb.PluginConnections do
   end
 
   # The scopes a grant lacks, less those a Team Workspace's organization turned
-  # off: the sign-in does not ask for them (`SalixWeb.OAuthFlow`).
+  # off and those confirmed unavailable as user scopes on the Feishu/Lark app
+  # during live OAuth negotiation (`SalixWeb.OAuthFlow`). Strictly local (zero
+  # outbound HTTP, zero extra PG/S3 reads, deterministic across replicas).
   defp missing_scopes(workspace, wanted, connection) do
     case wanted -- List.wrap(connection["scopes"]) do
       [] ->
         []
 
       missing ->
-        case OrgPolicy.for_group(workspace["default_group_id"]) do
-          {:ok, {:team, policy}} ->
-            missing -- ScopeCatalog.disabled_only_scopes(policy.disabled_personal_im_capabilities)
+        missing =
+          case connection["app_unavailable_scopes"] do
+            [_ | _] = unavailable ->
+              allowed = MapSet.new(ScopeCatalog.member_baseline_scopes())
+              missing -- Enum.filter(unavailable, &MapSet.member?(allowed, &1))
 
-          _none_or_unreadable ->
-            missing
+            _ ->
+              missing
+          end
+
+        case missing do
+          [] ->
+            []
+
+          _ ->
+            case OrgPolicy.for_group(workspace["default_group_id"]) do
+              {:ok, {:team, policy}} ->
+                missing --
+                  ScopeCatalog.disabled_only_scopes(policy.disabled_personal_im_capabilities)
+
+              _none_or_unreadable ->
+                missing
+            end
         end
     end
   end
@@ -940,9 +959,9 @@ defmodule CommaWeb.PluginConnections do
          {:ok, definition} <- plugin_definition(workspace, plugin_id) do
       cond do
         plugin_id in ["lark", "feishu"] and is_binary(opts["registration"]) and
-            match?({:ok, ^plugin_id, _, _}, unseal_member_sign_in(opts["registration"])) ->
-          {:ok, ^plugin_id, connect_id, code} = unseal_member_sign_in(opts["registration"])
-          ask_member_sign_in(user, session, workspace, plugin_id, connect_id, code)
+            match?({:ok, ^plugin_id, _, _, _}, unseal_member_sign_in(opts["registration"])) ->
+          {:ok, ^plugin_id, connect_id, code, meta} = unseal_member_sign_in(opts["registration"])
+          ask_member_sign_in(user, session, workspace, plugin_id, connect_id, code, meta)
 
         plugin_id in ["lark", "feishu"] and opts["connection_id"] == "#{plugin_id}-im" ->
           rescan(user, session, workspace, plugin_id, opts["registration"])
@@ -1411,8 +1430,8 @@ defmodule CommaWeb.PluginConnections do
       cond do
         plugin_id in ["lark", "feishu"] and is_binary(opts["registration"]) ->
           case unseal_member_sign_in(opts["registration"]) do
-            {:ok, ^plugin_id, connect_id, code} ->
-              ask_member_sign_in(user, session, workspace, plugin_id, connect_id, code)
+            {:ok, ^plugin_id, connect_id, code, meta} ->
+              ask_member_sign_in(user, session, workspace, plugin_id, connect_id, code, meta)
 
             _scan ->
               finish_by_scan(user, session, workspace, plugin_id, opts["registration"])
@@ -1874,6 +1893,12 @@ defmodule CommaWeb.PluginConnections do
              group_id: workspace["default_group_id"]
            ) do
         {:ok, begun} ->
+          meta = %{
+            "s" => Map.get(begun, :requested_scopes, []),
+            "u" => Map.get(begun, :app_unavailable_scopes, []),
+            "c" => Map.get(begun, :app_client_id)
+          }
+
           {:ok,
            registration_result(plugin, %{
              "state" => "waiting",
@@ -1882,7 +1907,7 @@ defmodule CommaWeb.PluginConnections do
              "intervalS" => begun.interval_s,
              "expiresInS" => begun.expires_in_s,
              "token" =>
-               seal_member_sign_in(plugin_id, sealed_app(workspace, app), begun.device_code)
+               seal_member_sign_in(plugin_id, sealed_app(workspace, app), begun.device_code, meta)
            })}
 
         {:error, reason} ->
@@ -2068,15 +2093,21 @@ defmodule CommaWeb.PluginConnections do
   # place of a bot's connect: only that Workspace asks it, with that app.
   # One with a bot's connect is asked with that bot's app, which must still
   # be this Workspace's (`SalixWeb.OAuthFlow`).
-  defp ask_member_sign_in(user, session, workspace, plugin_id, sealed, code) do
+  defp ask_member_sign_in(user, session, workspace, plugin_id, sealed, code, meta) do
     with {:ok, plugin} <- installed_plugin(user, session, workspace["id"], plugin_id),
          true <- workspace["owner_user_id"] == user["id"] || {:error, :not_found} do
       app = if team?(workspace) and sealed == workspace["id"], do: :organization, else: sealed
-      poll_member_sign_in(user, workspace, plugin_id, plugin, app, code)
+      poll_member_sign_in(user, workspace, plugin_id, plugin, app, code, meta)
     end
   end
 
-  defp poll_member_sign_in(user, workspace, plugin_id, plugin, app, code) do
+  defp poll_member_sign_in(user, workspace, plugin_id, plugin, app, code, meta) do
+    poll_opts = [
+      requested_scopes: List.wrap(meta["s"]),
+      app_unavailable_scopes: List.wrap(meta["u"]),
+      app_client_id: meta["c"]
+    ]
+
     answer =
       SalixWeb.OAuthFlow.poll_member_device(
         workspace["salix_tenant_id"],
@@ -2085,7 +2116,8 @@ defmodule CommaWeb.PluginConnections do
         code,
         member_app_source(workspace, user, app),
         %{"user_id" => user["id"], "workspace_id" => workspace["id"]},
-        CommaWeb.RecommendationPreviewCatalog.binding_alias(plugin_id)
+        CommaWeb.RecommendationPreviewCatalog.binding_alias(plugin_id),
+        poll_opts
       )
 
     case answer do
@@ -2102,7 +2134,7 @@ defmodule CommaWeb.PluginConnections do
            "state" => "waiting",
            "step" => "member",
            "slowDown" => kind == :slow_down,
-           "token" => seal_member_sign_in(plugin_id, sealed_app(workspace, app), code)
+           "token" => seal_member_sign_in(plugin_id, sealed_app(workspace, app), code, meta)
          })}
 
       {:error, state} when state in [:denied, :expired] ->
@@ -2163,16 +2195,21 @@ defmodule CommaWeb.PluginConnections do
       "connect_id" => connect_id
     }
 
-  defp seal_member_sign_in(plugin_id, connect_id, code),
-    do: Plug.Crypto.encrypt(registration_secret(), @member_salt, [plugin_id, connect_id, code])
+  defp seal_member_sign_in(plugin_id, connect_id, code, meta),
+    do:
+      Plug.Crypto.encrypt(registration_secret(), @member_salt, [plugin_id, connect_id, code, meta])
 
   defp unseal_member_sign_in(sealed) when is_binary(sealed) do
     case Plug.Crypto.decrypt(registration_secret(), @member_salt, sealed,
            max_age: @registration_max_age_s
          ) do
+      {:ok, [plugin_id, connect_id, code, meta]}
+      when is_binary(plugin_id) and is_binary(connect_id) and is_binary(code) and is_map(meta) ->
+        {:ok, plugin_id, connect_id, code, meta}
+
       {:ok, [plugin_id, connect_id, code]}
       when is_binary(plugin_id) and is_binary(connect_id) and is_binary(code) ->
-        {:ok, plugin_id, connect_id, code}
+        {:ok, plugin_id, connect_id, code, %{}}
 
       _ ->
         :error
@@ -2762,6 +2799,9 @@ defmodule CommaWeb.PluginConnections do
   def disconnect_stillfail_station(user, session, workspace_id, plugin_id, device_id) do
     with {:ok, workspace} <- stillfail_workspace(user, session, workspace_id, plugin_id),
          :ok <- SalixEnv.StillfailDevices.remove(workspace["default_group_id"], device_id) do
+      # `SalixStore.StillfailStations.remove_in_group/3` notifies
+      # `CommaWeb.HomeMonoidObserver.stillfail_stations_removed/1` after commit,
+      # which invalidates the station cache and archives or refreshes `app:monoid`.
       stillfail_stations(user, session, workspace_id, plugin_id)
     end
   end
@@ -3228,9 +3268,21 @@ defmodule CommaWeb.PluginConnections do
   # Uninstalling still.fail removes the Group's still.fail stations (the
   # devices its installs made), and with them their credentials.
   defp disconnect_stillfail(workspace, connections) do
-    if Enum.any?(connections, &(&1["kind"] == "stillfail_connect")),
-      do: SalixEnv.StillfailDevices.remove_all(workspace["default_group_id"]),
-      else: :ok
+    if Enum.any?(connections, &(&1["kind"] == "stillfail_connect")) do
+      case SalixEnv.StillfailDevices.remove_all(workspace["default_group_id"]) do
+        :ok ->
+          # Synchronous fallback for environments where `HomeMonoidObserver` is
+          # disabled (e.g. test nodes); no-op if the removal observer already archived it.
+          group_id = workspace["default_group_id"]
+          _ = Comma.HomeOnboarding.cleanup_monoid_if_disconnected(group_id)
+          :ok
+
+        other ->
+          other
+      end
+    else
+      :ok
+    end
   end
 
   # A key's binding goes with the plugin; so does a binding each person signs

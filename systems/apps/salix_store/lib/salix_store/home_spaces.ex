@@ -189,9 +189,7 @@ defmodule SalixStore.HomeSpaces do
   def create(workspace_id, attrs)
       when is_binary(workspace_id) and workspace_id != "" and is_map(attrs) do
     with {:ok, client_id} <- validate_optional_client_id(attr(attrs, "id")),
-         {:ok, name} <- validate_name(attr(attrs, "name")),
-         {:ok, icon} <- validate_icon(attr(attrs, "icon") || "home"),
-         {:ok, theme} <- validate_theme(attr(attrs, "theme") || default_theme()),
+         {:ok, {name, icon, theme}} <- create_fields(attrs),
          {:ok, _existing} <- list(workspace_id) do
       now = now_ms()
       id = client_id || new_space_id()
@@ -245,33 +243,8 @@ defmodule SalixStore.HomeSpaces do
             true ->
               active_rows = query_active(workspace_id)
 
-              if length(active_rows) >= @max_spaces_per_workspace do
-                Repo.rollback(:space_limit_reached)
-              end
-
-              sort_order =
-                case attr(attrs, "sort_order") do
-                  n when is_integer(n) and n >= 0 -> n
-                  _ -> next_sort_order(active_rows)
-                end
-
-              rev = bump_workspace_revision!(workspace_id, now)
-
-              row = %Row{
-                id: id,
-                workspace_id: workspace_id,
-                name: name,
-                icon: icon,
-                theme: theme,
-                sort_order: sort_order,
-                is_default: false,
-                archived_at: nil,
-                revision: rev,
-                created_at: now,
-                updated_at: now
-              }
-
-              {:created, Repo.insert!(row)}
+              {:created,
+               insert_space!(workspace_id, id, name, icon, theme, attrs, active_rows, now)}
           end
         end)
 
@@ -299,6 +272,79 @@ defmodule SalixStore.HomeSpaces do
   end
 
   def create(_workspace_id, _attrs), do: {:error, :invalid_arguments}
+
+  defp create_fields(attrs) do
+    with {:ok, name} <- validate_name(attr(attrs, "name")),
+         {:ok, icon} <- validate_icon(attr(attrs, "icon") || "home"),
+         {:ok, theme} <- validate_theme(attr(attrs, "theme") || default_theme()) do
+      {:ok, {name, icon, theme}}
+    end
+  end
+
+  defp insert_space!(workspace_id, id, name, icon, theme, attrs, active_rows, now) do
+    if length(active_rows) >= @max_spaces_per_workspace do
+      Repo.rollback(:space_limit_reached)
+    end
+
+    sort_order =
+      case attr(attrs, "sort_order") do
+        n when is_integer(n) and n >= 0 -> n
+        _ -> next_sort_order(active_rows)
+      end
+
+    rev = bump_workspace_revision!(workspace_id, now)
+
+    row = %Row{
+      id: id,
+      workspace_id: workspace_id,
+      name: name,
+      icon: icon,
+      theme: theme,
+      sort_order: sort_order,
+      is_default: false,
+      archived_at: nil,
+      revision: rev,
+      created_at: now,
+      updated_at: now
+    }
+
+    Repo.insert!(row)
+  end
+
+  @doc false
+  # Caller holds the workspace lock. A retry can never undo a later deletion.
+  def create_onboarding_in_tx!(workspace_id, attrs, first?, now) do
+    id =
+      case validate_optional_client_id(attr(attrs, "id")) do
+        {:ok, nil} -> Repo.rollback({:invalid_field, "id", "required for onboarding"})
+        {:ok, id} -> id
+        {:error, reason} -> Repo.rollback(reason)
+      end
+
+    rows = ensure_active_rows_in_tx!(workspace_id, now)
+    existing = Enum.find(rows, &(&1.id == id))
+    other = first? && Enum.find(rows, &(not &1.is_default))
+
+    cond do
+      existing ->
+        {:existing, existing}
+
+      Repo.get(Row, id) ->
+        Repo.rollback(:conflict)
+
+      other ->
+        {:already_exists, other}
+
+      true ->
+        with {:ok, {name, icon, theme}} <- create_fields(attrs),
+             {:ok, _} <- maybe_validate(attrs, "sort_order", :sort_order, &validate_sort_order/1) do
+          space = insert_space!(workspace_id, id, name, icon, theme, attrs, rows, now)
+          {:created, space, Enum.find(rows, & &1.is_default)}
+        else
+          {:error, reason} -> Repo.rollback(reason)
+        end
+    end
+  end
 
   @doc """
   Updates an active HomeSpace (`name`, `icon`, `theme`, `sort_order`).

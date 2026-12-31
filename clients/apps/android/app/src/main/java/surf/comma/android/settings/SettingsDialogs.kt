@@ -174,11 +174,16 @@ internal open class SettingsDialog(private val activity: Activity, keyboard: Boo
     protected fun message(text: CharSequence) = activity.text(Level.REGULAR, R.color.token_text_tertiary).apply { this.text = text }
 
     /** Cancel and confirm side by side. */
-    protected fun buttons(confirm: CharSequence, destructive: Boolean, onConfirm: () -> Unit): LinearLayout =
+    protected fun buttons(
+        confirm: CharSequence,
+        destructive: Boolean,
+        cancelLabel: CharSequence = activity.getString(R.string.settings_cancel),
+        onConfirm: () -> Unit,
+    ): LinearLayout =
         LinearLayout(activity).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.END
-            val cancel = button(activity.getString(R.string.settings_cancel), R.color.token_bg_quaternary, R.color.token_text_primary)
+            val cancel = button(cancelLabel, R.color.token_bg_quaternary, R.color.token_text_primary)
             cancel.setOnClickListener { dismiss() }
             val ok = button(confirm, if (destructive) R.color.token_fg_error else R.color.token_bg_brand_solid, null)
             ok.id = R.id.settings_dialog_confirm
@@ -188,6 +193,17 @@ internal open class SettingsDialog(private val activity: Activity, keyboard: Boo
             }
             addView(cancel, LinearLayout.LayoutParams(0, activity.dp(44), 1f))
             addView(ok, LinearLayout.LayoutParams(0, activity.dp(44), 1f).apply { marginStart = activity.dp(8) })
+        }
+
+    /** Single dismissal button for informational blockers. */
+    protected fun singleButton(label: CharSequence): LinearLayout =
+        LinearLayout(activity).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.END
+            val close = button(label, R.color.token_bg_quaternary, R.color.token_text_primary)
+            close.id = R.id.settings_dialog_confirm
+            close.setOnClickListener { dismiss() }
+            addView(close, LinearLayout.LayoutParams(-1, activity.dp(44)))
         }
 
     protected fun button(label: CharSequence, fill: Int, textColor: Int?): TextView = activity.filledButton(label, fill, textColor)
@@ -248,6 +264,7 @@ internal class ConfirmDialog(
     confirm: CharSequence,
     destructive: Boolean,
     private val onCancel: (() -> Unit)? = null,
+    cancelLabel: CharSequence = activity.getString(R.string.settings_cancel),
     onConfirm: () -> Unit,
 ) : SettingsDialog(activity) {
     private var confirmed = false
@@ -255,13 +272,27 @@ internal class ConfirmDialog(
     init {
         card.addView(title(title))
         card.addView(message(message), LinearLayout.LayoutParams(-1, -2).apply { topMargin = activity.dp(8) })
-        card.addView(buttons(confirm, destructive) { confirmed = true; onConfirm() },
+        card.addView(buttons(confirm, destructive, cancelLabel) { confirmed = true; onConfirm() },
             LinearLayout.LayoutParams(-1, -2).apply { topMargin = activity.dp(20) })
     }
 
     /** Cancel, Back and a tap outside all close without confirming. */
     override fun onClosing() {
         if (!confirmed) onCancel?.invoke()
+    }
+}
+
+/** Informs the user why an action cannot proceed right now, with a single Close button. */
+internal class NoticeDialog(
+    activity: Activity,
+    title: CharSequence,
+    message: CharSequence,
+    closeLabel: CharSequence = activity.getString(R.string.settings_close),
+) : SettingsDialog(activity) {
+    init {
+        card.addView(title(title))
+        card.addView(message(message), LinearLayout.LayoutParams(-1, -2).apply { topMargin = activity.dp(8) })
+        card.addView(singleButton(closeLabel), LinearLayout.LayoutParams(-1, -2).apply { topMargin = activity.dp(20) })
     }
 }
 

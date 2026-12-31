@@ -221,6 +221,7 @@ config :comma_web,
   session_cookie: [secure: false],
   colab_install_reconciler_enabled: false,
   whiteboard_ai_activity_tick: false,
+  home_monoid_observer_enabled: false,
   home_widget_refresh_sweep: false
 
 config :comma_core, :auth,

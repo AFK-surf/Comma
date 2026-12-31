@@ -28,11 +28,16 @@ defmodule SalixAnalytics.SlackMessageSearchIndexer do
         [source] ->
           with :ok <- ensure_document(scope, source, indexed, captured) do
             if source["deleted"] do
-              :ok
+              SlackMessageSearchIndex.reconcile_if_source_drifted(scope, source)
             else
               with :ok <- text_slices(scope, source, indexed, captured, build, start, opts) do
                 next = start + @step * @slices_per_job
-                if next < source["source_characters"], do: {:continue, next}, else: :ok
+
+                if next < source["source_characters"] do
+                  {:continue, next}
+                else
+                  SlackMessageSearchIndex.reconcile_if_source_drifted(scope, source)
+                end
               end
             end
           end
@@ -55,42 +60,50 @@ defmodule SalixAnalytics.SlackMessageSearchIndexer do
 
           with :ok <- ensure_document(scope, source, indexed, captured),
                {:ok, files} <- Jason.decode(source["source_files"]),
-               file when is_map(file) <- Enum.find(files, &(&1["id"] == file_id)) do
-            cond do
-              captured.file_deleted ->
-                store(scope, source, captured, build, component, file_id, [])
+               file when is_map(file) <- Enum.find(files, &(&1["id"] == file_id)),
+               :ok <-
+                 (cond do
+                    captured.file_deleted ->
+                      store(scope, source, captured, build, component, file_id, [])
 
-              current?(old, source, captured) and old["file_epoch"] == captured.file_epoch and
-                  (not editable?(file) or old["refresh_due"] in [false, 0]) ->
-                publish_existing(scope, source, Map.put(old, "editable_file", editable?(file)))
+                    current?(old, source, captured) and old["file_epoch"] == captured.file_epoch and
+                        (not editable?(file) or old["refresh_due"] in [false, 0]) ->
+                      publish_existing(
+                        scope,
+                        source,
+                        Map.put(old, "editable_file", editable?(file))
+                      )
 
-              true ->
-                with {:ok, units} <-
-                       extractor.extract(
-                         scope,
-                         file_id,
-                         &SlackSemanticIndex.media(&1, &2, opts),
-                         opts
-                       ) do
-                  store(
-                    scope,
-                    source,
-                    captured,
-                    build,
-                    component,
-                    file_id,
-                    units,
-                    editable?(file)
-                  )
-                end
-            end
+                    true ->
+                      with {:ok, units} <-
+                             extractor.extract(
+                               scope,
+                               file_id,
+                               &SlackSemanticIndex.media(&1, &2, opts),
+                               opts
+                             ) do
+                        store(
+                          scope,
+                          source,
+                          captured,
+                          build,
+                          component,
+                          file_id,
+                          units,
+                          editable?(file)
+                        )
+                      end
+                  end) do
+            SlackMessageSearchIndex.reconcile_if_source_drifted(scope, source)
           else
             nil -> :ok
             error -> error
           end
 
         [%{"deleted" => true} = source] ->
-          ensure_document(scope, source, indexed, captured)
+          with :ok <- ensure_document(scope, source, indexed, captured) do
+            SlackMessageSearchIndex.reconcile_if_source_drifted(scope, source)
+          end
 
         _ ->
           :ok

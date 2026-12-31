@@ -10,6 +10,7 @@ export {
 } from "./model/screenShare";
 export * from "./model/userMessageText";
 export * from "./model/attachmentQuota";
+export * from "./model/attachmentFailure";
 export * from "./model/forwardMessage";
 export { projectionToChannelState } from "./view-state";
 export * from "./model/mentionSerialization";

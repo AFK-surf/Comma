@@ -588,7 +588,7 @@ describe("proposal rows", () => {
     await t.settle();
     expect(
       t.service.shownProposals.map((item) => [item.lane, item.primaryActionLabel])
-    ).toEqual([["T", "Create Task"]]);
+    ).toEqual([["T", "Create task"]]);
   });
 
   it("a claimed R draft shows beside the focused window, and its row leaves when it is dismissed", async () => {
@@ -950,7 +950,7 @@ describe("Fable R1: a glance, and what an Apply from a row does", () => {
     await applying;
     expect(t.slot()?.items[0]).toMatchObject({
       state: "failed",
-      statusText: "Access revoked",
+      statusText: "Access revoked. Reconnect in Plugins.",
       autoDismissMs: PROPOSAL_FAILED_MS,
     });
     t.service.proposalClosed({ itemId: "t-1#0" });
@@ -974,7 +974,7 @@ describe("Fable R1: a glance, and what an Apply from a row does", () => {
     expect(t.slot()?.items[0]).toMatchObject({
       state: "created",
       subtitle: "Task created",
-      primaryActionLabel: "Open",
+      primaryActionLabel: "Open task",
       autoDismissMs: PROPOSAL_CREATED_MS,
     });
     expect(t.openTask).not.toHaveBeenCalled();
@@ -1106,7 +1106,7 @@ describe("Fable R1: a glance, and what an Apply from a row does", () => {
     expect(tRow.slot()?.items[0]).toMatchObject({
       state: "created",
       subtitle: "Task created",
-      primaryActionLabel: "Open",
+      primaryActionLabel: "Open task",
       autoDismissMs: PROPOSAL_CREATED_MS,
     });
     expect(tRow.openTask).not.toHaveBeenCalled();
@@ -1298,7 +1298,7 @@ describe("Fable R1: a glance, and what an Apply from a row does", () => {
       draftRev: 2,
     });
     expect(t.slot()?.items[0]?.state).toBeUndefined();
-    expect(t.slot()?.items[0]?.primaryActionLabel).not.toBe("Open");
+    expect(t.slot()?.items[0]?.primaryActionLabel).not.toBe("Open task");
   });
 
   it("Discard closes the preview window: its undo stays in the rows alone", async () => {
@@ -1464,7 +1464,7 @@ describe("Astra R2: one showing, at the anchor, under the epoch", () => {
     expect(await first).toEqual({ ok: false, errorCode: "permission_unverifiable" });
     expect(t.slot()?.items[0]).toMatchObject({
       state: "failed",
-      statusText: "Can't verify access",
+      statusText: "Can't verify access. Check Plugins and try again.",
     });
     t.service.proposalClosed({ itemId: "t-1#0", mailKey: "t-1" });
     expect(t.slot()).toBeUndefined();
@@ -3434,8 +3434,8 @@ describe("Astra 2b R3: a request goes out only while what it stands for stands; 
     for (const [errorCode, expectedLabel] of [
       ["source_revoked", ""],
       ["source_closed", ""],
-      ["network", "Create Task"],
-      ["permission_unverifiable", "Create Task"],
+      ["network", "Create task"],
+      ["permission_unverifiable", "Create task"],
     ] as const) {
       const t = lanes();
       t.fake.queue(

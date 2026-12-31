@@ -234,8 +234,8 @@ fn loop_card_body_lines(large : Bool, card_h : Double) -> Int {
 
 ///|
 /// Shared Loop card face used by both Home (`static_preview=false`) and chat reply thumbnails
-/// (`static_preview=true`: zero `m.clock` ticks, zero `task_status_spin`, zero `on_layout` signal writes,
-/// and optional session-shared `task_override` to avoid per-card `m.tasks` fan-out).
+/// (`static_preview=true`: zero `m.clock` ticks, zero `task_status_spin`, zero `on_layout` signal writes).
+/// Home grids and chat sessions supply `task_override` so each card reads only its Task.
 fn loop_card_face(
   v : view::View,
   m : comma_app_state::AppModel,
@@ -267,7 +267,7 @@ fn loop_card_face(
     match task() { Some(t) => loop_foot(m, t, static_preview~); None => LoopFoot::{ glyph: comma_ui::LoopGlyph::LoopOther, words: msg("home_widget_loop_waiting"), failed: false, running: false } }
   }, fn(a, b) { a == b })
   let name = fn() { match task() { Some(t) if t.title != "" => t.title; _ => title } }
-  let said = fn() { match task() { Some(t) => preview_line(t.report.trim(" \t\r\n").to_string(), 400); None => "" } }
+  let said = fn() { match task() { Some(t) => preview_line(meeting_excerpt(t.report).trim(" \t\r\n").to_string(), 400); None => "" } }
   let natural_flow = large && !static_preview && card_height is None
   let body = fn(b : view::View) {
     if !natural_flow {
@@ -355,8 +355,19 @@ fn loop_card_face(
 ///|
 /// A Loop's card: what it said last, and at its foot when it checked, that it is checking, or why it stopped. A press
 /// opens its Task.
-fn loop_card(v : view::View, f : Frame, ink : SpaceInk, id : String, title : String, large : Bool, covered : () -> Double, compact~ : Bool = false, card_height? : () -> Double) -> Unit {
-  loop_card_face(v, f.model, ink, id, title, large, covered, static_preview=false, compact~, card_height?=card_height)
+fn loop_card(
+  v : view::View,
+  f : Frame,
+  ink : SpaceInk,
+  id : String,
+  title : String,
+  large : Bool,
+  covered : () -> Double,
+  compact~ : Bool = false,
+  task_override? : () -> Option[comma_app_state::TaskItem],
+  card_height? : () -> Double,
+) -> Unit {
+  loop_card_face(v, f.model, ink, id, title, large, covered, static_preview=false, compact~, task_override?=task_override, card_height?=card_height)
 }
 
 // ---- A page Comma made, and one it is making
@@ -430,11 +441,11 @@ fn making_card(v : view::View, f : Frame, ink : SpaceInk, widget : () -> Option[
 fn page_is_card(w : comma_app_state::HomeWidget) -> Bool {
   match w.page {
     Some(p) =>
-      match parse_declarative_view(p.payload_json) {
-        DeclarativeParse::Declarative(root, _) => root.get_str("type") == Some("surface")
-        DeclarativeParse::Cir(doc) => cir_root(doc).get_str("type") == Some("Surface")
-        _ => false
-      }
+    match parse_declarative_view(p.payload_json) {
+      DeclarativeParse::Declarative(root, _) => root.get_str("type") == Some("surface")
+      DeclarativeParse::Cir(doc) => cir_root(doc).get_str("type") == Some("Surface")
+      _ => false
+    }
     None => false
   }
 }
@@ -442,11 +453,12 @@ fn page_is_card(w : comma_app_state::HomeWidget) -> Bool {
 ///|
 /// A page Comma made, as a tile (`ViewSize::Small` or `Large`). Regular tiles open on card press; Large tiles already
 /// show their full surface in-place and only open the side drawer on an explicit `{ "expand": true }` action or context menu.
-fn page_tile(v : view::View, f : Frame, ink : SpaceInk, widget : () -> Option[comma_app_state::HomeWidget], size : ViewSize, covered : () -> Double, kept_of? : (String) -> DuvKept) -> Unit {
+/// `plated`: it stands on a card its host draws.
+fn page_tile(v : view::View, f : Frame, ink : SpaceInk, widget : () -> Option[comma_app_state::HomeWidget], size : ViewSize, covered : () -> Double, plated~ : Bool = false, kept_of? : (String) -> DuvKept, host_room? : () -> Double, host_max_height? : () -> Double) -> Unit {
   let m = f.model
   let name = fn() { match widget() { Some(w) => w.title; None => "" } }
   let open = fn() {
-    match signals::untracked(widget) { Some(w) => m.act(comma_app_state::AppAction::Spaces(comma_app_state::SpacesAct::SpacesExpand(w.id))); None => () }
+    match signals::untracked(widget) { Some(w) => m.act(comma_app_state::AppAction::Spaces(comma_app_state::SpacesAct::SpacesExpandIn(w.id, wants_primary_mod(m)))); None => () }
   }
   let body = fn(b : view::View) -> Unit {
     let _ = duv_tile_part(b, size)
@@ -458,18 +470,19 @@ fn page_tile(v : view::View, f : Frame, ink : SpaceInk, widget : () -> Option[co
         widget_head(face, ink, widget_glyph("SparklesIcon", fn() { ink.tone(WidgetTone::ToneNext) }), name, covered~)
       }
       let at = face.box(fn(at : view::View) -> Unit { let _ = duv_tile_part(at, size) })
-      page_live(at, m, widget, size, Some(open), kept_of?=kept_of)
+      page_live(at, m, widget, size, Some(open), plated~, kept_of?=kept_of, host_room?=host_room, host_max_height?=host_max_height)
     })
   }
   if size == ViewSize::Small {
-    let _ = plain_button(v, name, open, body)
+    // (a card its host draws is lit by nothing under the pointer, as `.comma-widget-open`)
+    let _ = plain_button(v, name, open, body, hover_ground=!plated)
   } else {
     let _ = v.box(body)
   }
 }
 
 // (the page of `widget` in `v`, kept as it goes from one version to the next)
-fn page_live(v : view::View, m : comma_app_state::AppModel, widget : () -> Option[comma_app_state::HomeWidget], size : ViewSize, expand : Option[() -> Unit], kept_of? : (String) -> DuvKept) -> Unit {
+fn page_live(v : view::View, m : comma_app_state::AppModel, widget : () -> Option[comma_app_state::HomeWidget], size : ViewSize, expand : Option[() -> Unit], plated~ : Bool = false, kept_of? : (String) -> DuvKept, host_room? : () -> Double, host_max_height? : () -> Double) -> Unit {
   guard signals::untracked(widget) is Some(w) && w.page is Some(first) else { return }
   // (one taken off stays as it was while it leaves)
   let kept = signals::ref_new(first)
@@ -482,5 +495,5 @@ fn page_live(v : view::View, m : comma_app_state::AppModel, widget : () -> Optio
   }, fn(a, b) { a == b })
   // (a tile's drawings take the Space's colour, Plain's the ink; opened whole it stands outside every Space)
   let themed = fn() -> Bool { size.is_tile() && comma_ui::theme_sample() is Some(_) }
-  ui_widget_live_node(v, m, page, size=fn() { size }, themed~, expand?=expand, widget_id=fn() { match signals::untracked(widget) { Some(w) => w.id; None => "" } }, kept_of?=kept_of)
+  ui_widget_live_node(v, m, page, size=fn() { size }, themed~, plated~, expand?=expand, widget_id=fn() { match signals::untracked(widget) { Some(w) => w.id; None => "" } }, kept_of?=kept_of, host_room?=host_room, host_max_height?=host_max_height)
 }

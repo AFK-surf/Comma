@@ -1,4 +1,4 @@
-// AscNewTabSection, AscPanel and the parts of AscKit shared by both surfaces.
+// App Store Connect overview tab, view panels, and the parts of AscKit shared by both surfaces.
 import "color"
 import "comma_i18n"
 import "paint"
@@ -26,16 +26,6 @@ fn asc_entry(name : String) -> (String, String, String) {
 fn asc_icon(name : String) -> String { asc_entry(name).2 }
 fn asc_title(name : String) -> String { msg(asc_entry(name).0) }
 fn asc_description(name : String) -> String { msg(asc_entry(name).1) }
-
-fn asc_needle(query : String) -> String {
-  let q = ascii_lower(query.trim(" \t\r\n").to_string())
-  if q.contains(".") || q.contains("/") || q.contains(":") { "" } else { q }
-}
-
-fn asc_matches(name : String, query : String) -> Bool {
-  let q = asc_needle(query)
-  q == "" || ascii_lower(asc_title(name)).contains(q) || ascii_lower(asc_description(name)).contains(q)
-}
 
 fn asc_act(m : comma_app_state::AppModel, a : comma_app_state::SidebarAct) -> Unit {
   m.act(comma_app_state::AppAction::Sidebar(a))
@@ -312,7 +302,7 @@ fn asc_link(p : view::View, m : comma_app_state::AppModel, v : comma_protocol::A
   let title = asc_title(name)
   let attention = item.tone == "attention"
   let _ = comma_ui::plain_button_node(p, fn() { title + ": " + item.text }, fn() {
-    asc_act(m, comma_app_state::SidebarAct::OpenAsc(v.workspace, name))
+    asc_act(m, comma_app_state::SidebarAct::OpenAscIn(v.workspace, name, wants_primary_mod(m)))
   }, fn(b : view::View) {
     asc_row(b, comma_tokens::space_lg)
     asc_pad(b, comma_tokens::space_lg, comma_tokens::space_md)
@@ -420,19 +410,7 @@ fn asc_list(p : view::View, m : comma_app_state::AppModel, v : comma_protocol::A
   })
 }
 
-fn asc_new_tab(p : view::View, m : comma_app_state::AppModel, v : comma_protocol::AscSnapshot, app : String, query : String) -> Unit {
-  if asc_needle(query) != "" {
-    let names : Array[String] = []
-    for name in ["xcode-cloud", "testflight", "app-info", "app-clips", "app-review", "iap", "sales-reports", "aso"] {
-      if asc_matches(name, query) { names.push(name) }
-    }
-    if names.is_empty() {
-      asc_pad(p, comma_tokens::space_lg, 0.0)
-      let _ = words_node(p, fn() { msg("asc_search_empty", args=[("query", query.trim().to_string())]) }, comma_tokens::type_small, fn() { comma_ui::colors().text_tertiary }, wrap=true)
-    }
-    else { asc_list(p, m, v, names) }
-    return
-  }
+fn asc_overview(p : view::View, m : comma_app_state::AppModel, v : comma_protocol::AscSnapshot, app : String) -> Unit {
   if v.stale { asc_note(p, msg("asc_shell_update_failed")) }
   if v.summary is Some(summary) { asc_hero(p, m, v, app, summary) }
   else if v.reading {
@@ -465,7 +443,7 @@ fn asc_new_tab(p : view::View, m : comma_app_state::AppModel, v : comma_protocol
   }
 }
 
-fn asc_panel(p : view::View, f : Frame, ws : String, name : String, query : () -> String) -> Unit {
+fn asc_panel(p : view::View, f : Frame, ws : String, name : String) -> Unit {
   let m = f.model
   // AscPanel.useShownReading keeps the refresh arrow visible for one turn.
   let turning = signals::signal(false)
@@ -551,9 +529,9 @@ fn asc_panel(p : view::View, f : Frame, ws : String, name : String, query : () -
         }, fn(list : view::View, v : comma_protocol::AscSnapshot) {
           if v.status is None { asc_card(list, fn(c : view::View) { asc_state(c, m, v, name) }); return }
           let app = match v.status { Some(s) => match s.app() { Some(a) => a.name; None => "" }; None => "" }
-          list.switch_by(query, fn(content : view::View, q : String) {
+          let _ = list.box(fn(content : view::View) {
             let _ = content.gap(view::Live::Is(comma_tokens::space_3xl))
-            asc_new_tab(content, m, v, app, q)
+            asc_overview(content, m, v, app)
           })
         })
       }, label=if name == "" { msg("asc_title") } else { asc_title(name) })

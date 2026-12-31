@@ -1,0 +1,38 @@
+import "comma_app_state"
+import "comma_i18n"
+
+test "mounted meeting notices follow language changes and copy what they show" {
+  let saved = locale()
+  set_locale(comma_i18n::Locale::En)
+  let rows : Array[comma_app_state::Message] = []
+  for kind in ["awaiting_recording", "recording_saved_summary_off", "recording_failed"] {
+    rows.push(comma_app_state::Message::{ id: kind, from: if kind == "recording_saved_summary_off" { "" } else { "Worker" }, at_ms: comma_app_state::fixture_now_ms, parts: [comma_app_state::Part::MeetingNotice(kind)] })
+  }
+  let (_, t) = b4_task(rows)
+  for lang in [comma_i18n::Locale::En, comma_i18n::Locale::ZhCn] {
+    set_locale(lang)
+    t.run_for(400.0)
+    for row in rows {
+      debug_assert(mine(row) == (row.from == ""), "notice keeps its sender")
+      let words = meeting_notice_text(row.id)
+      debug_assert(shows(t, words) && message_copy_words(row) == words, "notice " + words + " in " + joined(drawn_words(t)))
+    }
+  }
+  t.dispose()
+  set_locale(saved)
+}
+
+test "attachment-only recording has live copy and reply words but no bubble or forward" {
+  let saved = locale()
+  let row = comma_app_state::Message::{ id: "audio", from: "", at_ms: 1L, parts: [comma_app_state::Part::MeetingNotice("recording_attachment")] }
+  let prompt = " Process this saved meeting recording in THIS Task."
+  let entry = comma_app_state::FeedEntry::{ ..tlf_entry("meeting", comma_app_state::TaskState::InProgress, 1L), trigger_text: prompt }
+  debug_assert(drawn_message(row).parts.is_empty() && !forwardable_body(row), "only the file is visible")
+  for lang in [comma_i18n::Locale::En, comma_i18n::Locale::ZhCn] {
+    set_locale(lang)
+    let words = msg("meeting_recording_saved")
+    debug_assert(message_copy_words(row) == words && reply_words(row, shown=true) == words, "copy and quote")
+    debug_assert(feed_copy(entry) == words && inbox_subtitle(prompt) == words, "feed and inbox")
+  }
+  set_locale(saved)
+}

@@ -1,3 +1,4 @@
+import { useCommaMessages } from "@comma/i18n/react";
 /* oxlint-disable jsx-a11y/prefer-tag-over-role -- The mascot is an interactive vector graphic; replacing it with img would remove its mesh interaction. */
 import { uiClock, type CancelUiTimer } from "../../clock";
 import {
@@ -343,7 +344,7 @@ export const CommaMascot = ({
   eyeColor,
   followPointer = false,
   interactive = true,
-  label = "Comma mascot",
+  label,
   onPointerDown,
   onPointerMove,
   onPointerUp,
@@ -353,6 +354,7 @@ export const CommaMascot = ({
   style,
   ...rest
 }: CommaMascotProps) => {
+  const messages = useCommaMessages();
   const svgRef = useRef<SVGSVGElement | null>(null);
   const meshRef = useRef(createSoftBodyMesh());
   const meshFrameRef = useRef<CancelUiTimer | null>(null);
@@ -530,7 +532,7 @@ export const CommaMascot = ({
     <svg
       {...rest}
       ref={svgRef}
-      aria-label={label}
+      aria-label={label ?? messages.ui_comma_mascot()}
       className={cx("comma-mascot", className)}
       data-dragging={dragging ? "true" : "false"}
       data-expression={expression}

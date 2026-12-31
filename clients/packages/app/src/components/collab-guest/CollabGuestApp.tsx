@@ -536,7 +536,7 @@ export function CollabGuestApp({
         <Dialog
           actions={[
             {
-              label: messages.collab_guest_cancel(),
+              label: messages.collab_guest_leave_stay(),
               hierarchy: "secondary-gray",
               onPress: () => setLeaveOpen(false),
             },
@@ -552,7 +552,13 @@ export function CollabGuestApp({
           onOpenChange={(isOpen) => {
             if (!isOpen && !leaving) setLeaveOpen(false);
           }}
-          title={messages.collab_guest_leave_confirm_title()}
+          title={
+            state.kind === "active" && state.taskData.task.title.trim()
+              ? messages.collab_guest_leave_confirm_title_named({
+                  title: state.taskData.task.title.trim(),
+                })
+              : messages.collab_guest_leave_confirm_title()
+          }
         />
       ) : null}
     </>

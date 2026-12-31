@@ -473,6 +473,7 @@ test "P-593 Task page: a question is dismissed in the dock, no thread opened" {
   t.click(view::Role::Button, label=msg("chat_question_dismiss_aria", args=[("title", tpd_second)]))
   t.run_for(300.0)
   let answer = fn(at : Int) { match tpd_chat()[at].parts[0] { comma_app_state::Part::Card(c) => signals::untracked(fn() { m.card_state(c) }).answer; _ => abort("a card") } }
+  t.run_for(3600.0)
   debug_assert(answer(3) == comma_app_state::CardAnswer::Skipped && answer(1) == comma_app_state::CardAnswer::Open, "that one alone")
   debug_assert(tpd_root(m) == "-", "no thread")
   debug_assert(t.query(view::Role::Button, label=msg("chat_question_dismiss_aria", args=[("title", tpd_first)])) is Some(_), "the next one leads")

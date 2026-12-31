@@ -70,6 +70,18 @@ defmodule SalixLlm.AudioChunker do
   @spec max_audio_bytes() :: pos_integer()
   def max_audio_bytes, do: @max_audio_bytes
 
+  @doc "Reject audio whose decoded sample count exceeds a strict duration limit."
+  def validate_duration(path, max_seconds) when is_binary(path) and max_seconds > 0 do
+    with {:ok, ffprobe} <-
+           available_executable(System.find_executable("ffprobe"), :ffprobe_unavailable),
+         {:ok, source} <-
+           probe_decoded_source_audio(ffprobe, path, @probe_timeout_ms, max_seconds) do
+      if source.duration_seconds <= max_seconds,
+        do: :ok,
+        else: {:error, {:asr_audio_too_long, ceil(source.duration_seconds), max_seconds}}
+    end
+  end
+
   @spec with_mp3_chunks(binary(), String.t(), ([chunk()] -> term()), keyword()) :: term()
   def with_mp3_chunks(audio, source_filename, callback, opts \\ [])
       when is_binary(audio) and is_binary(source_filename) and is_function(callback, 1) do

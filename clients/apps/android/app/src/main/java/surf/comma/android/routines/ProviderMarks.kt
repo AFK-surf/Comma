@@ -18,8 +18,9 @@ object ProviderMarks {
             null -> null
             "comma" -> R.drawable.ic_cue_mark
             "googleworkspace" -> R.drawable.provider_google
-            // The desktop's resolver names Google Colab both ways.
+            // The desktop's resolver names Google Colab and Monoid both ways.
             "colab" -> R.drawable.provider_googlecolab
+            "monoid" -> R.drawable.provider_stillfail
             else -> artwork[key]
         }
         val drawable = resource?.let { ContextCompat.getDrawable(context, it)?.mutate() }
@@ -33,7 +34,7 @@ object ProviderMarks {
     }
 
     /** Whether the app has artwork of its own. */
-    fun hasArtwork(appId: String?): Boolean = RecommendationSource.brandKey(appId)?.let { it in artwork || it == "googleworkspace" || it == "colab" } == true
+    fun hasArtwork(appId: String?): Boolean = RecommendationSource.brandKey(appId)?.let { it in artwork || it == "googleworkspace" || it == "colab" || it == "monoid" } == true
 
     /** The decorative sample shown before any source is connected, as on the desktop. */
     val samples = listOf("linear", "slack", "github", "googledrive")

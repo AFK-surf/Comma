@@ -1354,7 +1354,7 @@ defmodule BillingStripe.WebhooksTest do
         SELECT period_start, period_end
         FROM billing_subscription_cycles
         WHERE billing_account_id = $1
-        ORDER BY period_start
+        ORDER BY period_start, id
         """,
         [account_id]
       )

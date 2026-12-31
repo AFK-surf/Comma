@@ -25,7 +25,9 @@ pub fn is_vmm_method(method : String) -> Bool {
   method == "vmm.container.delete" ||
   method == "vmm.image.import" ||
   method == "vmm.image_import" ||
+  method == "vmm.image.list" ||
   method == "vmm.volume.create" ||
+  method == "vmm.volume.list" ||
   method == "vmm.volume.delete" ||
   method == "vmm.process.tail" ||
   method == "vmm.workspace" ||
@@ -373,6 +375,47 @@ fn dispatch_dom0_container(
   Err("unsupported container method: " + method)
 }
 
+fn record_image_from_params(
+  svc : VmmHostService,
+  params : json::JsonValue,
+  sha256 : String,
+) -> Result[Unit, String] {
+  let reference = {
+    let r1 = param_str(params, "reference")
+    if r1 != "" {
+      r1
+    } else {
+      let r2 = param_str(params, "x-comma-image-reference")
+      if r2 != "" { r2 } else { "sha256:" + sha256 }
+    }
+  }
+  let digest_str = {
+    let d1 = param_str(params, "manifest_digest")
+    if d1 != "" {
+      d1
+    } else {
+      let d2 = param_str(params, "x-comma-manifest-digest")
+      if d2 != "" { d2 } else { "sha256:" + sha256 }
+    }
+  }
+  let platform = {
+    let p1 = param_str(params, "platform")
+    if p1 != "" {
+      p1
+    } else {
+      let p2 = param_str(params, "x-comma-platform")
+      if p2 != "" { p2 } else { "linux/arm64" }
+    }
+  }
+  let _ = svc.call_op("record_image", "", "", reference, digest_str, platform)?
+  Ok(())
+}
+
+fn dispatch_dom0_image_list(svc : VmmHostService) -> Result[json::JsonValue, String] {
+  let raw = svc.call_op("list_images", "", "", "", "", "")?
+  json::parse(raw)
+}
+
 fn dispatch_dom0_image_import(
   w : World,
   svc : VmmHostService,
@@ -389,6 +432,7 @@ fn dispatch_dom0_image_import(
   let precheck_req = json::stringify(json::JsonValue::JObj([json::field("ImageInstalled", digest)]))
   let precheck = svc.dom0_call_timeout_with_stop(w, precheck_req, 30000L, stop_opt)?
   if json::as_bool(precheck).unwrap_or(false) {
+    record_image_from_params(svc, params, sha256)?
     return Ok(
       json::JsonValue::JObj([
         json::field("ok", json::JsonValue::JBool(true)),
@@ -405,6 +449,7 @@ fn dispatch_dom0_image_import(
       return Err("vmm.image.import with tar_path requires positive tar_size")
     }
     let artifact = svc.stage_and_install_oci(w, digest, tar_path, tar_size, timeout_ms, stop_opt)?
+    record_image_from_params(svc, params, sha256)?
     return Ok(
       json::JsonValue::JObj([
         json::field("ok", json::JsonValue::JBool(true)),
@@ -434,6 +479,7 @@ fn dispatch_dom0_image_import(
     if !json::as_bool(postcheck).unwrap_or(false) {
       return Err("dom0 reported ImageInstalled=false after Install")
     }
+    record_image_from_params(svc, params, sha256)?
     return Ok(
       json::JsonValue::JObj([
         json::field("ok", json::JsonValue::JBool(true)),
@@ -467,6 +513,7 @@ fn dispatch_dom0_image_import(
   let install_res = svc.stage_and_install_oci(w, digest, tmp_path, downloaded_size, rem_ms, stop_opt)
   let _ = fs::remove_file(w, tmp_path)
   let artifact = install_res?
+  record_image_from_params(svc, params, sha256)?
   Ok(
     json::JsonValue::JObj([
       json::field("ok", json::JsonValue::JBool(true)),
@@ -483,6 +530,11 @@ fn dispatch_dom0_volume(
   params : json::JsonValue,
   stop_opt : Option[AtomicInt],
 ) -> Result[json::JsonValue, String] {
+  if method == "vmm.volume.list" {
+    let scope_id = param_str(params, "scope_id")
+    let raw = svc.call_op("list_volumes", "", "", scope_id, "", "")?
+    return json::parse(raw)
+  }
   if method == "vmm.volume.create" {
     let vol_obj = match json::obj_get(params, "volume") {
       Some(v) => v
@@ -495,7 +547,27 @@ fn dispatch_dom0_volume(
     }
     let req = json::stringify(json::JsonValue::JObj([json::field("Volume", vol_obj)]))
     let _ = svc.dom0_call_timeout_with_stop(w, req, 30000L, stop_opt)?
-    return Ok(json::JsonValue::JObj([json::field("ok", json::JsonValue::JBool(true))]))
+    let scope_id = param_str(vol_obj, "scope_id")
+    let volume_id = param_str(vol_obj, "volume_id")
+    if scope_id != "" && volume_id != "" {
+      let uid = param_int(vol_obj, "owner_uid", 0L).to_string()
+      let gid = param_int(vol_obj, "owner_gid", 0L).to_string()
+      let mode = param_int(vol_obj, "mode", 493L).to_string()
+      let _ = svc.call_op("record_volume", gid, uid, scope_id, volume_id, mode)?
+    }
+    return Ok(
+      json::JsonValue::JObj([
+        json::field("ok", json::JsonValue::JBool(true)),
+        json::field(
+          "volume",
+          json::JsonValue::JObj([
+            json::field("id", json::JsonValue::JStr(volume_id)),
+            json::field("volume_id", json::JsonValue::JStr(volume_id)),
+            json::field("scope_id", json::JsonValue::JStr(scope_id)),
+          ]),
+        ),
+      ]),
+    )
   }
   if method == "vmm.volume.delete" {
     let scope_id = param_str(params, "scope_id")
@@ -512,6 +584,7 @@ fn dispatch_dom0_volume(
       ]),
     )
     let _ = svc.dom0_call_timeout_with_stop(w, req, 30000L, stop_opt)?
+    let _ = svc.call_op("delete_volume", "", "", scope_id, volume_id, "")?
     return Ok(json::JsonValue::JObj([json::field("ok", json::JsonValue::JBool(true))]))
   }
   Err("unsupported volume method: " + method)
@@ -737,10 +810,15 @@ pub fn dispatch_vmm_request_with_stop(
   method == "vmm.container.delete" {
     return dispatch_dom0_container(w, svc, id, method, params, stop_opt)
   }
+  if method == "vmm.image.list" {
+    return dispatch_dom0_image_list(svc)
+  }
   if method == "vmm.image.import" || method == "vmm.image_import" {
     return dispatch_dom0_image_import(w, svc, id, method, params, stop_opt)
   }
-  if method == "vmm.volume.create" || method == "vmm.volume.delete" {
+  if method == "vmm.volume.create" ||
+  method == "vmm.volume.list" ||
+  method == "vmm.volume.delete" {
     return dispatch_dom0_volume(w, svc, method, params, stop_opt)
   }
   if method == "vmm.process.tail" {

@@ -1407,7 +1407,9 @@ export interface PluginNotice {
   /** The reauthorized connection id (e.g. `gmail-composio`), for `reauthorized`. */
   connection?: string;
   reason?: PluginFailureReason;
-  /** What the server said, for an uninstall or a scan that failed. */
+  /** Why an uninstall failed, without the request diagnostic. */
+  failure?: Pick<ErrorBody, "code" | "status">;
+  /** What the server said for a scan that failed. */
   message?: string;
   /** Where to authorize, for `authorize`. */
   url?: string;
@@ -3090,6 +3092,10 @@ export interface StationRow {
   enrolledBy: string | null;
   /** `via` while it is online, once the endpoint said. */
   link: { state: StationLinkState; message?: string; via?: StationVia };
+  /** True when `/overview` reported Salix Connector authentication rejection (`auth_required`). */
+  connectorAuthRequired?: boolean;
+  /** True when `/overview` completed in this workspace with 0 runnable profiles. */
+  noModels?: boolean;
 }
 
 export interface StationsValue {
@@ -3101,6 +3107,8 @@ export interface StationsValue {
     name?: string;
     deviceId?: string;
     link: StationRow["link"];
+    connectorAuthRequired?: boolean;
+    noModels?: boolean;
   }[];
   /** The first read is under way with nothing kept. */
   loading: boolean;
@@ -4765,6 +4773,8 @@ export interface RecommendationsValue {
   envelope: RecommendationEnvelope | null;
   failure: "unavailable" | "rate_limited" | null;
   discovering: boolean;
+  /** The server confirmed an active run in this session. */
+  serverRefreshing?: true;
   /** A refresh someone asked for is under way. */
   refreshing: boolean;
 }
@@ -10567,7 +10577,7 @@ export interface DriveBatchDownloaded {
 /** `driveSearch`'s value. `revision` grows when the index changed; `more`: there are matches past `limit`. */
 export interface DriveSearchValue {
   status: "unavailable" | "loading" | "ready" | "error";
-  reason?: string;
+  failure?: Pick<ErrorBody, "code" | "status">;
   revision: number;
   items: DriveCatalogItem[];
   more: boolean;

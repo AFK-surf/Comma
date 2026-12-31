@@ -64,6 +64,17 @@ const read = (wire: SalixMessage[]) =>
   normalizeServerMessages(wire, [], "agent_task", "cnv_task");
 
 describe("Task Activity", () => {
+  it("skips Worker handoffs as Activity targets but keeps an Agent's own message", () => {
+    const metadata = { message_type: "task_run_switched" };
+    const messages = read([
+      message(1, [text("Visible")], { metadata }),
+      message(2, [text("Handoff")], { actor_type: "system", metadata }),
+      message(3, [milestone("Reviewed")]),
+    ]);
+    expect(transcriptMessages(messages).map((m) => m.messageId)).toEqual(["msg_1"]);
+    expect(taskActivity(messages)?.groups[0]?.entries[0]?.messageId).toBe("msg_1");
+  });
+
   it("shows no milestone-only message in a transcript, and keeps one that also says something", () => {
     const messages = read([
       brief(1),

@@ -58,6 +58,34 @@ defmodule SalixIM.PeopleMentionsTest do
       assert {:ok, only_mention} = RequestMention.parse("[Alice](comma:request/trg_1)")
       assert only_mention.text == ""
     end
+
+    test "strips attachment blocks without leaking paths and falls back blank labels" do
+      msg =
+        "[Alice](comma:request/trg_1) 帮我看下这个需求\n\n" <>
+          "Attached files in your workspace:\n" <>
+          "- spec.pdf (workspace file: /uploads/aaaaaaaaaaaaaaaaaaaaaa-spec.pdf)\n\n" <>
+          "Attached local files on the sender's computer:\n" <>
+          "- secret.txt (local path: /Users/private/secret.txt)"
+
+      assert {:ok, parsed} = RequestMention.parse(msg)
+      assert parsed.text == "帮我看下这个需求"
+      assert parsed.files == 2
+
+      files_only =
+        "[Alice](comma:request/trg_1) I've attached some files:\n\n" <>
+          "Attached local files on the sender's computer:\n" <>
+          "- secret.txt (local path: /Users/private/secret.txt)"
+
+      assert {:ok, empty_parsed} = RequestMention.parse(files_only)
+      assert empty_parsed.text == ""
+      assert empty_parsed.files == 1
+
+      assert {:ok, blank_req} = RequestMention.parse("[   ](comma:request/trg_1) hello")
+      assert blank_req.recipients == [%{grant: "trg_1", name: "trg_1"}]
+
+      assert {:ok, blank_share} = ShareMention.parse("[   ](comma:share/usr_1) hello")
+      assert blank_share.people == [%{id: "usr_1", name: "usr_1"}]
+    end
   end
 
   describe "ConversationActor.worker_named?/1" do

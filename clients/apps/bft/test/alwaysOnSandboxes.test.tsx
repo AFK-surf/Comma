@@ -87,12 +87,12 @@ describe("task always-on sandbox", () => {
     await user.click(renewal.getByRole("button", { name: "Cancel" }));
 
     await user.click(screen.getByRole("button", { name: "Release" }));
-    const release = within(screen.getByRole("dialog", { name: "Release always-on" }));
+    const release = within(screen.getByRole("dialog", { name: "Release always-on?" }));
     expect(fetch).not.toHaveBeenCalledWith(
       taskPath,
       expect.objectContaining({ method: "DELETE" })
     );
-    await user.click(release.getByRole("button", { name: "Release" }));
+    await user.click(release.getByRole("button", { name: "Release always-on" }));
     expect(await screen.findByRole("button", { name: "Turn on" })).toBeEnabled();
     expect(fetch).toHaveBeenCalledWith(
       taskPath,
@@ -179,6 +179,50 @@ describe("task always-on sandbox", () => {
     expect(screen.queryByRole("alert")).toBeNull();
   });
 
+  it("names the task in the release confirmation dialog when taskTitle is provided", async () => {
+    let until: string | null = expires;
+    const { fetch, user } = await mount(
+      <TaskKeepaliveSection
+        org={org}
+        project="swarm-acme"
+        task="task-acme"
+        taskTitle="Deploy billing hotfix"
+      />,
+      (_path, init) => {
+        if (init?.method === "DELETE") {
+          until = null;
+          return ok({ keepalive_until: until });
+        }
+        return ok({ ...status, keepalive_until: until });
+      }
+    );
+
+    await user.click(screen.getByRole("button", { name: "Release" }));
+    const dialog = within(
+      screen.getByRole("dialog", {
+        name: "Release always-on for “Deploy billing hotfix”?",
+      })
+    );
+    await user.click(dialog.getByRole("button", { name: "Keep always-on" }));
+    expect(fetch).not.toHaveBeenCalledWith(
+      taskPath,
+      expect.objectContaining({ method: "DELETE" })
+    );
+
+    await user.click(screen.getByRole("button", { name: "Release" }));
+    const confirmed = within(
+      screen.getByRole("dialog", {
+        name: "Release always-on for “Deploy billing hotfix”?",
+      })
+    );
+    await user.click(confirmed.getByRole("button", { name: "Release always-on" }));
+    expect(await screen.findByRole("button", { name: "Turn on" })).toBeEnabled();
+    expect(fetch).toHaveBeenCalledWith(
+      taskPath,
+      expect.objectContaining({ method: "DELETE" })
+    );
+  });
+
   it("hides the feature on a Privacy Swarm", async () => {
     const { fetch } = await mount(taskView, () =>
       Response.json(
@@ -235,10 +279,12 @@ it("renders a redacted Team Workspace and releases only the confirmed workload",
   if (!row) throw new Error("Missing Team Workspace row");
   await user.click(within(row).getByRole("button", { name: "Release" }));
 
-  const dialog = within(screen.getByRole("dialog", { name: "Release always-on" }));
+  const dialog = within(
+    screen.getByRole("dialog", { name: "Release always-on for “Team Workspace”?" })
+  );
   expect(dialog.getByText(/workload_acme_workspace/)).toBeInTheDocument();
   expect(fetch).not.toHaveBeenCalledWith(releasePath, expect.anything());
-  await user.click(dialog.getByRole("button", { name: "Release" }));
+  await user.click(dialog.getByRole("button", { name: "Release always-on" }));
   expect(
     await screen.findByRole("heading", { name: "1 / 4 seats in use" })
   ).toBeInTheDocument();

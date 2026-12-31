@@ -1,0 +1,201 @@
+// The onboarding's film (onboarding_v2.pion): one take, at the speed it runs, gone through by a hand whose pointer is
+// drawn, and what each of its frames cost.
+
+import "comma_app"
+import "comma_tokens"
+import "comma_ui"
+import "film"
+import "signals"
+import "ui"
+import "ui_svg"
+import "view"
+
+// --- The hand ---------------------------------------------------------------------------------------------------------
+
+// (a hand's way from one thing to the next: a point of it for each frame, `hz` of them a second, then a press as long as
+// a click is)
+struct ObShotHand {
+  lines : Array[String]
+  hz : Double
+  mut x : Double
+  mut y : Double
+}
+
+fn ObShotHand::rests(self : ObShotHand, ms : Int) -> Unit {
+  self.lines.push("wait \{ms}")
+}
+
+fn ObShotHand::presses(self : ObShotHand, x : Double, y : Double) -> Unit {
+  let (dx, dy) = (x - self.x, y - self.y)
+  let far = (dx * dx + dy * dy).sqrt()
+  if far > 1.0 {
+    // (a way twice as long takes no twice the time; it sets out and comes to rest softly, and bends a little)
+    let n = ((260.0 + 13.0 * far.sqrt()) * self.hz / 1000.0).round().to_int()
+    let tenths = fn(v : Double) -> String { let k = (v * 10.0).round().to_int(); "\{k / 10}.\{k % 10}" }
+    for i in 1..<(n + 1) {
+      let t = i.to_double() / n.to_double()
+      let s = t * t * t * (10.0 - 15.0 * t + 6.0 * t * t)
+      let bow = 0.2 * s * (1.0 - s)
+      self.lines.push("move \{tenths(self.x + dx * s + dy * bow)} \{tenths(self.y + dy * s - dx * bow)}")
+    }
+    self.rests(90)
+  }
+  self.lines.push("holdon 40 0 0 16 @\{x.to_int()},\{y.to_int()}")
+  self.x = x
+  self.y = y
+}
+
+///|
+/// The person's own pointer, over everything: Comma's is blue (onboarding_v2_demos.pion), this one black.
+fn ob_shot_hand(root : view::View) -> Unit {
+  let _ = root.box(fn(k : view::View) -> Unit {
+    let (side, half) = (comma_app::cua_cursor_sprite_box, comma_app::cua_cursor_sprite_half)
+    let at = signals::signal((-side, -side))
+    let _ = root.on_window_pointer(fn(p : Option[(Double, Double)]) {
+      match p {
+        Some(p) => at.set(p)
+        None => ()
+      }
+    })
+    let down = comma_ui::eased_by(k, fn() { root.window_held() }, comma_tokens::ms_feedback_in, comma_tokens::ease_smooth_out)
+    let _ = k.over(.Is(true), edges=(Some(0.0), Some(0.0), None, None)).width(.Is(Some(side))).height(.Is(Some(side))).points(.Is(false))
+    .drawn_off(.By(fn() { let p = at.get(); (p.0 - half, p.1 - half) }), exact=true)
+    .scale(.By(fn() { 1.0 - 0.12 * down.shown(k) }))
+    let _ = ui_svg::svg_node(k, .Is(comma_app::cua_cursor_arrow_svg().replace("#1040F2", "#111214")), size=side)
+  })
+}
+
+// (the opening, looked at till the mark has come to rest, and Start pressed)
+fn ObShotHand::begins(self : ObShotHand) -> Unit {
+  self.rests(5400)
+  self.presses(748.0, 524.0)
+}
+
+///|
+/// The opening alone, into the first step.
+fn ob_shot_opening() -> String {
+  let h = ObShotHand::{ lines: [], hz: film::film_fps.to_double(), x: 700.0, y: 930.0 }
+  h.begins()
+  h.rests(2200)
+  h.lines.join("\n")
+}
+
+///|
+/// Every step, as someone who knows what they want goes through them, each story told to its end.
+fn ob_shot_film(hz~ : Double = film::film_fps.to_double()) -> String {
+  let h = ObShotHand::{ lines: [], hz, x: 700.0, y: 930.0 }
+  // (what is pressed is pressed beside its words, which stay to be read: the button left of the longest it says, a list's
+  // row between its name and what it says at its end)
+  let main = fn() { h.presses(80.0, 838.0) }
+  let row = fn(i : Int) { h.presses(250.0, 392.0 + 52.0 * i.to_double()) }
+  h.begins()
+  h.rests(2300)
+  // (Google, then GitHub while Google's widgets still grow)
+  row(0)
+  h.rests(1300)
+  row(1)
+  h.rests(2900)
+  main()
+  // (the Router: one message on two screens, the same in each of its apps, then iMessage linked, and seen to be)
+  h.rests(4800)
+  row(1)
+  h.rests(850)
+  row(2)
+  h.rests(850)
+  row(0)
+  h.rests(450)
+  main()
+  h.rests(3300)
+  main()
+  // (the Mac: seen, answered, reported back, each allowed once it is understood)
+  h.rests(3200)
+  main()
+  h.rests(3900)
+  main()
+  h.rests(2900)
+  main()
+  h.rests(1300)
+  main()
+  // (the Space: two of its colours, a widget left out and taken back; and into it)
+  h.rests(1500)
+  h.presses(119.0, 446.0)
+  h.rests(850)
+  h.presses(202.0, 446.0)
+  h.rests(900)
+  h.presses(330.0, 652.0)
+  h.rests(850)
+  h.presses(330.0, 652.0)
+  h.rests(750)
+  main()
+  h.rests(2600)
+  h.lines.join("\n")
+}
+
+// --- What it costs ----------------------------------------------------------------------------------------------------
+
+// (the CPU's work on a frame, in microseconds: those of a motion, and those that lay something out; and what the longest
+// of them spent it on)
+struct ObShotCost {
+  moved : Array[Int]
+  laid : Array[(Int, Int, Int)]
+  long : Array[String]
+  mut first : Double
+}
+
+fn ObShotCost::takes(self : ObShotCost, s : ui::FrameStats) -> Unit {
+  if self.first < 0.0 {
+    self.first = s.frame_at_ms
+  }
+  let us = (s.total_ms * 1000.0).round().to_int()
+  if us > 1500 {
+    let ms = fn(v : Double) { (v * 100.0).round() / 100.0 }
+    self.long.push("\{(s.frame_at_ms - self.first).to_int()}ms: \{ms(s.total_ms)} = tree \{ms(s.perf.tree_ms)} build \{ms(s.perf.build_ms)} layout \{ms(s.perf.layout_ms)} paint \{ms(s.perf.paint_ms)} present \{ms(s.present_ms)} (\{s.perf.tree_laid} laid, \{s.perf.insts} drawn)")
+  }
+  if s.perf.tree_laid > 0 {
+    self.laid.push(((s.frame_at_ms - self.first).to_int(), s.perf.tree_laid, us))
+  } else {
+    self.moved.push(us)
+  }
+}
+
+fn ob_shot_ms(us : Int) -> Double {
+  (us / 10).to_double() / 100.0
+}
+
+fn ob_shot_spread(all : Array[Int]) -> String {
+  let c = all.copy()
+  c.sort()
+  if c.length() == 0 {
+    return "none"
+  }
+  let mut sum = 0
+  for x in c {
+    sum += x
+  }
+  "mean=\{ob_shot_ms(sum / c.length())} p50=\{ob_shot_ms(c[c.length() / 2])} p99=\{ob_shot_ms(c[c.length() * 99 / 100])} max=\{ob_shot_ms(c[c.length() - 1])}"
+}
+
+fn ObShotCost::says(self : ObShotCost, name : String, to~ : (String) -> Unit = fn(line : String) { film::say(line) }) -> Unit {
+  let brought : Array[Int] = []
+  let when : Array[String] = []
+  for l in self.laid {
+    brought.push(l.2)
+    when.push("\{l.0}ms:\{l.1}n:\{ob_shot_ms(l.2)}")
+  }
+  to("PERF \{name}: frames=\{self.moved.length() + self.laid.length()} budget_240hz=4.17 cpu_ms laid0 n=\{self.moved.length()} \{ob_shot_spread(self.moved)} | laying_out n=\{brought.length()} \{ob_shot_spread(brought)}")
+  to("PERF \{name} laying out: \{when.join(" ")}")
+  to("PERF \{name} longest:\n  \{self.long.join("\n  ")}")
+}
+
+///|
+/// The film, and what its frames cost by a real clock.
+fn ob_shot_film_made(scene : (view::View) -> Unit, script : String, out : String, name : String, w : Double, h : Double, dark : Bool) -> Bool {
+  let cost = ObShotCost::{ moved: [], laid: [], long: [], first: -1.0 }
+  ui::set_work_clock(Some(film::now_ms))
+  let id = ui::on_frame_stats(fn(s : ui::FrameStats) { cost.takes(s) })
+  let ok = film::film(scene, script~, out~, w~, h~, scale=2.0, dark~, fps=film::film_fps, theme=comma_ui::ui_theme)
+  ui::remove_frame_stats(id)
+  ui::set_work_clock(None)
+  cost.says(name)
+  ok
+}

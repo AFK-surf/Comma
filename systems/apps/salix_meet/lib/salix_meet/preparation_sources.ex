@@ -148,16 +148,20 @@ defmodule SalixMeet.PreparationSources do
   defp params("search", args) do
     with {:ok, parsed} <- SearchQuery.parse(args["query"]),
          true <- parsed.channel_id in [nil, args["channel"]] do
+      base = %{
+        "query" =>
+          if(parsed.channel_id,
+            do: args["query"],
+            else: "in:#{args["channel"]} " <> args["query"]
+          ),
+        "count" => 30
+      }
+
       {:ok,
-       %{
-         "query" =>
-           if(parsed.channel_id,
-             do: args["query"],
-             else: "in:#{args["channel"]} " <> args["query"]
-           ),
-         "count" => 30,
-         "cursor" => args["cursor"]
-       }}
+       if(is_nil(args["cursor"]),
+         do: base,
+         else: Map.put(base, "cursor", args["cursor"])
+       )}
     else
       _ -> {:error, :invalid_meeting_shared_source}
     end

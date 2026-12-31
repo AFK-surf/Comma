@@ -41,7 +41,7 @@ test "declarative UI sets a figure's sign once, before digits, and none on words
 }
 
 test "declarative UI draws where a thing stands, its people and its service" {
-  for name in ["github", "linear", "slack", "notion", "figma", "stripe", "google", "gmail", "google-calendar", "google-drive", "google-meet", "zoom", "microsoft-teams", "outlook", "telegram", "wechat", "feishu", "dropbox", "hubspot"] {
+  for name in ["github", "linear", "slack", "notion", "figma", "stripe", "google", "gmail", "google-calendar", "google-drive", "google-meet", "zoom", "microsoft-teams", "outlook", "telegram", "wechat", "feishu", "dropbox", "hubspot", "monoid"] {
     match duv_brand(Some(name)) {
       Some(logo) => debug_assert(comma_icons::brand_logo(logo) is Some(_), "the logo of \{name}")
       None => debug_assert(false, "\{name} is a service")

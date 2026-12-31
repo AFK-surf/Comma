@@ -1,7 +1,7 @@
 import { teamExhaustion, type BillingSummary } from "@comma/core/contract";
 import type { CreditExhaustionScope } from "@comma/core/chat";
-import { messages, type CommaLocale } from "@comma/i18n";
-import { toast } from "@comma/ui/components/toast";
+import { getLocale, messages, type CommaLocale } from "@comma/i18n";
+import { toast, type ToastText } from "@comma/ui/components/toast";
 import type { BillingEntry } from "../../analytics/client";
 
 export const OUT_OF_CREDITS_TOAST_ID = "out-of-credits";
@@ -72,16 +72,16 @@ export function openFundingSettings(
  * action keeps it up until it is closed or the member leaves for billing.
  */
 export function showOutOfCreditsToast(
-  locale: CommaLocale,
   onClose?: () => void,
-  context?: CreditsStopContext & { title?: string; description?: string }
+  context?: CreditsStopContext & { title?: ToastText; description?: ToastText }
 ) {
-  const resolved = resolveCreditsStopCopy(locale, context);
-  const isTeam = Boolean(context?.isTeamWorkspace || context?.exhaustionScope);
-  return toast.error(isTeam ? resolved.title : (context?.title ?? resolved.title), {
+  const resolved = () => resolveCreditsStopCopy(getLocale(), context);
+  const override =
+    context?.isTeamWorkspace || context?.exhaustionScope ? undefined : context;
+  return toast.error(override?.title ?? (() => resolved().title), {
     actions: [
       {
-        label: resolved.actionLabel,
+        label: () => resolved().actionLabel,
         onPress: () => {
           toast.dismiss(OUT_OF_CREDITS_TOAST_ID);
           onClose?.();
@@ -89,7 +89,7 @@ export function showOutOfCreditsToast(
         },
       },
     ],
-    description: isTeam ? resolved.detail : (context?.description ?? resolved.detail),
+    description: override?.description ?? (() => resolved().detail),
     icon: "gauge",
     id: OUT_OF_CREDITS_TOAST_ID,
     testId: OUT_OF_CREDITS_TOAST_ID,

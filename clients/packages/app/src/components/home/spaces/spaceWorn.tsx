@@ -50,10 +50,10 @@ function wear(change: Partial<Worn>) {
   worn = { ...worn, ...change };
   for (const listener of listeners) listener();
 }
-const snapshot = () => worn.shown ?? worn.standing ?? plainSpaceTheme;
+const snapshot = () => worn.shown ?? worn.standing;
 
-/** Current active Space's theme (including live preview/transition), readable by the app shell. */
-export const useWornSpaceTheme = (): SpaceTheme =>
+/** A window without a Space keeps its own appearance. An active Space can follow the system. */
+export const useWornSpaceTheme = (): SpaceTheme | undefined =>
   useSyncExternalStore(subscribe, snapshot, snapshot);
 
 /** Home shows a page in `theme`; the chrome around it goes with it. */
@@ -68,7 +68,7 @@ export function useShownSpaceTheme(active: boolean, theme: SpaceTheme) {
 }
 
 export function WornSpaceChrome({ children }: { children: ReactNode }) {
-  const theme = useSyncExternalStore(subscribe, snapshot, snapshot);
+  const theme = useWornSpaceTheme() ?? plainSpaceTheme;
   const lookOf = useSpaceLook();
   return <SpaceChromeProvider value={lookOf(theme)}>{children}</SpaceChromeProvider>;
 }
@@ -77,13 +77,6 @@ export function WornSpaceChrome({ children }: { children: ReactNode }) {
 export function ActiveSpaceTheme() {
   const { isGuest = false, userId } = useCommaAuth();
   const workspaceId = useActiveWorkspace(!isGuest)?.workspace?.id;
-  useLayoutEffect(() => {
-    if (isGuest || !userId || !workspaceId) {
-      if (worn.scopeKey !== null || worn.standing !== undefined) {
-        wear({ scopeKey: null, standing: undefined });
-      }
-    }
-  }, [isGuest, userId, workspaceId]);
   return !isGuest && userId && workspaceId ? (
     <StandingTheme userId={userId} workspaceId={workspaceId} />
   ) : null;
@@ -104,17 +97,16 @@ function StandingTheme({
     state.spaces.find((space) => space.id === state.activeSpaceId) ??
       homeDefaultSpace(state)
   );
+  useLayoutEffect(() => () => wear({ scopeKey: null, standing: undefined }), []);
   useLayoutEffect(() => {
-    if (worn.scopeKey !== scopeKey) {
-      const cached = readStanding(scopeKey);
-      wear({ scopeKey, standing: loaded ? theme : cached });
-      if (!loaded) return;
-    } else if (!loaded && worn.standing) {
-      // Until Core finishes loading, what this workspace wore last is the best there is.
+    if (!loaded) {
+      // Keep this workspace's last theme while Core loads its layout.
+      if (worn.scopeKey !== scopeKey) {
+        wear({ scopeKey, standing: readStanding(scopeKey) ?? plainSpaceTheme });
+      }
       return;
-    } else {
-      wear({ standing: theme });
     }
+    wear({ scopeKey, standing: theme });
     try {
       globalThis.localStorage?.setItem(
         scopeKey,

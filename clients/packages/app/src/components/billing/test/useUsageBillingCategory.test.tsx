@@ -190,7 +190,7 @@ describe("useUsageBillingCategory with the monthly personal catalog", () => {
     await userEvent.click(await screen.findByRole("button", { name: "Change plan" }));
 
     expect(
-      await screen.findByRole("dialog", { name: "Confirm plan change" })
+      await screen.findByRole("dialog", { name: "Switch to Comma Pro Plus?" })
     ).toHaveAccessibleDescription(
       "Pay $80.00 now to start a new monthly billing cycle today. After payment, remaining subscription credits from your current cycle are replaced with the full new plan allowance (credit packs and welcome credits stay). Any scheduled downgrade is cancelled."
     );
@@ -254,7 +254,7 @@ describe("useUsageBillingCategory with the monthly personal catalog", () => {
     expect(await screen.findByText("Comma Pro")).toBeVisible();
     expect(screen.getByText("$192.00 / year · Active")).toBeVisible();
     expect(screen.getByRole("button", { name: "Manage" })).toBeEnabled();
-    expect(screen.getByRole("button", { name: "Cancel renewal" })).toBeEnabled();
+    expect(screen.getByRole("button", { name: "Cancel auto-renewal" })).toBeEnabled();
     // Nothing on sale shares its period: no list of plans, and no empty one.
     expect(screen.queryByText("Subscription plans")).not.toBeInTheDocument();
     expect(
@@ -280,7 +280,7 @@ describe("useUsageBillingCategory with the monthly personal catalog", () => {
 
     expect(await screen.findByText("Comma Pro Plus")).toBeVisible();
     expect(screen.getByRole("button", { name: "Manage" })).toBeEnabled();
-    expect(screen.getByRole("button", { name: "Cancel renewal" })).toBeEnabled();
+    expect(screen.getByRole("button", { name: "Cancel auto-renewal" })).toBeEnabled();
     expect(screen.getByText("Change plan")).toBeVisible();
     expect(
       screen.getByText(
@@ -337,7 +337,7 @@ describe("useUsageBillingCategory with the monthly personal catalog", () => {
 
     await userEvent.click(await screen.findByRole("button", { name: "Upgrade" }));
     expect(
-      await screen.findByRole("dialog", { name: "Confirm plan change" })
+      await screen.findByRole("dialog", { name: "Switch to Comma Ultra?" })
     ).toBeVisible();
     expect(calls).toContain("billing.previewChange");
     expect(calls).not.toContain("billing.checkout");

@@ -2344,7 +2344,7 @@ fn AudioHost::heard_one(self : AudioHost, ev : AudioEv) -> Unit {
       if notify {
         self.bridge.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::MeetingFolderOpening(false))))
         if count > 0 {
-          notice(comma_app::msg("settings_meeting_recovery_repaired_toast", args=[("count", count.to_string())]), comma_app_state::NoticeTone::NoticeDone)
+          notice(comma_app::msg_plural("settings_meeting_recovery_repaired_toast", count, args=[("count", count.to_string())]), comma_app_state::NoticeTone::NoticeDone)
         }
       }
     }

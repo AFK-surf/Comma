@@ -474,9 +474,10 @@ function Access({
                       hierarchy="tertiary-gray"
                       onPress={() =>
                         confirm.ask({
-                          title: t.removeTitle,
+                          title: t.removeTitle(name, data.project.name),
                           description: t.removeBody(name, data.project.name),
-                          confirmLabel: t.remove,
+                          cancelLabel: t.keepAccess,
+                          confirmLabel: t.removeConfirm,
                           action: () =>
                             api
                               .removeSwarmAccess(org, project, member.id)
@@ -795,8 +796,9 @@ function DangerZone({
             hierarchy="secondary-gray"
             onPress={() =>
               confirm.ask({
-                title: t.archiveTitle,
+                title: t.archiveTitle(data.project.name),
                 description: t.archiveBody(data.project.name),
+                cancelLabel: t.keepSwarm,
                 confirmLabel: t.archive,
                 action: () =>
                   api.archiveSwarm(org, project).then(({ redirect, notice }) => {

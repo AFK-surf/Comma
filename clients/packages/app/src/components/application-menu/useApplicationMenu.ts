@@ -1,3 +1,4 @@
+import { coreErrorMessage } from "@comma/core/request-failure";
 import { useCommaLocale } from "@comma/i18n/react";
 import {
   getNativeBridge,
@@ -128,6 +129,6 @@ export function runApplicationMenuCommand(id: ApplicationMenuCommand) {
     void Promise.resolve()
       .then(action.run)
       .catch((error: unknown) => {
-        toast.error(error instanceof Error ? error.message : "Menu action failed");
+        toast.error(() => coreErrorMessage(error));
       });
 }

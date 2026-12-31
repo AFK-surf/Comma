@@ -175,3 +175,58 @@ test "browser app links: P-529 the address asked for, once left, is stopped as a
   debug_assert(bal_open(rig.b) == "w_2/a_2", "the app opened here: " + bal_open(rig.b))
   rig.done()
 }
+
+test "browser app links: cmd_click commaBrowserTab opens background browser tab only on real host input" {
+  let clock_now : signals::Ref[Double] = signals::ref_new(10000.0)
+  browser_page_clock.v = fn() { clock_now.v }
+  let (b, t, v) = bal_rig("https://shop.example/a")
+  let id = v.view.id()
+  b.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::OpenBrowserTab("https://shop.example/a")))
+  t.frame()
+  let first_tab_id = signals::untracked(fn() { b.model.ui.browser_at.get() })
+  debug_assert(signals::untracked(fn() { b.model.ui.browser_tabs.get().length() }) == 1, "one initial browser tab")
+  // Forged postMessage without recent host input (never pressed or stale >5s) MUST be rejected.
+  t.browser_page_says(id, "{\"commaBrowserTab\":1,\"url\":\"https://docs.example/guide\"}")
+  t.browser_page_says(id, "{\"commaBrowserTab\":1,\"url\":\"https://docs.example/guide\"}", input_age_ms=5001.0)
+  // Agent-injected click without real host input MUST be rejected for commaBrowserTab.
+  browser_agent_pressed(7)
+  t.browser_page_says(id, "{\"commaBrowserTab\":1,\"url\":\"https://docs.example/agent-forged\"}")
+  // Unsafe scheme even with fresh host input MUST be rejected.
+  t.browser_page_says(id, "{\"commaBrowserTab\":1,\"url\":\"javascript:alert(1)\"}", input_age_ms=25.0)
+  t.frame()
+  debug_assert(
+    signals::untracked(fn() { b.model.ui.browser_tabs.get().length() }) == 1,
+    "forged or unsafe commaBrowserTab rejected",
+  )
+  // Real host input opens background browser tab while preserving active browser_at!
+  t.browser_page_says(id, "{\"commaBrowserTab\":1,\"url\":\"https://docs.example/guide\"}", input_age_ms=25.0)
+  t.frame()
+  let tabs = signals::untracked(fn() { b.model.ui.browser_tabs.get() })
+  debug_assert(
+    tabs.length() == 2 &&
+      tabs[1].url == "https://docs.example/guide" &&
+      signals::untracked(fn() { b.model.ui.browser_at.get() }) == first_tab_id,
+    "commaBrowserTab opened background BrowserTab without stealing active browser_at",
+  )
+  // P2: A second message within the same gesture window (`pressed <= tab_opened_at + browser_step_ms`) MUST be rejected.
+  clock_now.v = 10020.0
+  t.browser_page_says(id, "{\"commaBrowserTab\":1,\"url\":\"https://docs.example/spam\"}", input_age_ms=45.0)
+  t.frame()
+  debug_assert(
+    signals::untracked(fn() { b.model.ui.browser_tabs.get().length() }) == 2,
+    "duplicate commaBrowserTab within same gesture window rejected",
+  )
+  // Advancing the clock past browser_step_ms (>50ms) with a new real gesture opens a 3rd background tab cleanly.
+  clock_now.v = 10200.0
+  t.browser_page_says(id, "{\"commaBrowserTab\":1,\"url\":\"https://docs.example/next\"}", input_age_ms=20.0)
+  t.frame()
+  let tabs3 = signals::untracked(fn() { b.model.ui.browser_tabs.get() })
+  debug_assert(
+    tabs3.length() == 3 &&
+      tabs3[2].url == "https://docs.example/next" &&
+      signals::untracked(fn() { b.model.ui.browser_at.get() }) == first_tab_id,
+    "next real gesture after >50ms opens 3rd background tab while preserving first_tab_id",
+  )
+  browser_page_clock.v = browser_page_time
+  bal_done(t)
+}

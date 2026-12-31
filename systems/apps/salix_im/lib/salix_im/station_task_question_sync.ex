@@ -28,6 +28,7 @@ defmodule SalixIM.StationTaskQuestionSync do
     ConversationQuestion,
     Conversations,
     GroupDirectory,
+    Locale,
     RouterConversationInput
   }
 
@@ -52,7 +53,7 @@ defmodule SalixIM.StationTaskQuestionSync do
   def build_home_notification(stop, opts \\ []) when is_map(stop) do
     kind = to_string(stop[:kind] || stop["kind"] || "need")
     card_kind = stop[:card_kind] || stop["card_kind"]
-    zh? = zh_locale?(stop[:locale] || stop["locale"])
+    zh? = Locale.zh?(stop[:locale] || stop["locale"])
     attachments = normalize_attachments(Keyword.get(opts, :attachments, []))
 
     cond do
@@ -736,7 +737,7 @@ defmodule SalixIM.StationTaskQuestionSync do
       when is_list(stillfail_messages) do
     card_seq = Keyword.get(opts, :card_seq)
     reason = Keyword.get(opts, :reason, :closed)
-    zh? = zh_locale?(Keyword.get(opts, :locale))
+    zh? = Locale.zh?(Keyword.get(opts, :locale))
 
     chosen = extract_stillfail_choice(stillfail_messages, card_seq)
     choices = List.wrap(question_block["choices"])
@@ -1030,9 +1031,6 @@ defmodule SalixIM.StationTaskQuestionSync do
   defp system_card_label(k, true) when k in ~w(device adb rig), do: "设备授权"
   defp system_card_label(k, false) when k in ~w(device adb rig), do: "device authorization"
   defp system_card_label(other, _zh?), do: to_string(other)
-
-  defp zh_locale?(locale) when is_binary(locale), do: String.starts_with?(locale, "zh")
-  defp zh_locale?(_), do: false
 
   defp normalize_attachments(list) when is_list(list), do: Enum.filter(list, &is_map/1)
   defp normalize_attachments(_), do: []

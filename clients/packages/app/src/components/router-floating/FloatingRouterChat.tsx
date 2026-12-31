@@ -11,7 +11,6 @@ import { Expand45Icon, Minimize45Icon, MinusIcon } from "@comma/ui/components/ic
 import {
   claimToastObstructionRight,
   releaseToastObstructionRight,
-  toast,
 } from "@comma/ui/components/toast";
 import { appKeybindingKeycaps } from "@comma/ui/components/settings-shortcut";
 import { Tooltip } from "@comma/ui/components/tooltip";
@@ -46,11 +45,7 @@ import {
 } from "../chat/conversation/ConversationView";
 import { acceptedSendPromise } from "../chat/conversation/sendAcceptance";
 import { useConversation } from "../chat/conversation/useConversation";
-import {
-  resolveWorkspaceChat,
-  useWorkspaceChat,
-  type WorkspaceChatState,
-} from "../chat/useWorkspaceChat";
+import { resolveWorkspaceChat, useWorkspaceChat } from "../chat/useWorkspaceChat";
 import { useWorkspaceSkills } from "../chat/useWorkspaceSkills";
 import { CommaProductMark } from "../CommaProductMark";
 import { finishHiddenSurfaceMotion } from "../commaSurfaceMotion";
@@ -68,7 +63,10 @@ import {
   type RouterThreadTarget,
 } from "../router-threads/routerThreadHost";
 import { routerThreadHomeSearch } from "../router-threads/HomeThreadDeepLink";
-import { useOnboardingOpen } from "../onboarding/onboardingPresence";
+import {
+  HomeResolutionFeedback,
+  type HomeSendError,
+} from "../chat/HomeResolutionFeedback";
 import { useOnboardingAhead } from "../onboarding/useOnboardingAhead";
 import type { RecommendationComposerPrompt } from "../recommendations/briefingShared";
 import { useOpenPendingScreen } from "../remote-screen/pendingScreen";
@@ -89,76 +87,6 @@ const FLOATING_ROUTER_TOAST_CLAIM_ID = "comma-floating-router";
 
 function hasDraftText(draft: string) {
   return draft.length > 0;
-}
-
-function FloatingRouterResolutionFeedback({
-  onRetry,
-  pendingError,
-  workspaceState,
-}: {
-  onRetry: () => unknown;
-  pendingError: string | undefined;
-  workspaceState: WorkspaceChatState;
-}) {
-  const messages = useCommaMessages();
-  const onboardingOpen = useOnboardingOpen();
-  const heldBack = useRef(onboardingOpen);
-  const status = workspaceState.status;
-
-  const sendError =
-    status === "loading" || status === "ready" ? pendingError : undefined;
-  useEffect(() => {
-    if (!sendError) return undefined;
-    const toastId = toast.error(sendError, {
-      duration: Number.POSITIVE_INFINITY,
-      testId: "home-pending-error",
-    });
-    return () => {
-      toast.dismiss(toastId);
-    };
-  }, [sendError]);
-
-  useEffect(() => {
-    if (onboardingOpen) {
-      heldBack.current = true;
-      return undefined;
-    }
-    if (heldBack.current) {
-      heldBack.current = false;
-      if (status === "provisioning" || status === "error") {
-        onRetry();
-        return undefined;
-      }
-    }
-    const retry = { label: messages.common_retry(), onPress: onRetry };
-    let toastId: string | number;
-    if (status === "provisioning") {
-      toastId = toast.info(messages.home_workspace_preparing(), {
-        actions: [retry],
-        testId: "workspace-resolution",
-      });
-    } else if (status === "error" || status === "hidden") {
-      toastId = toast.error(
-        status === "error" ? messages.chat_unavailable() : messages.home_no_workspace(),
-        {
-          actions: [retry],
-          testId: "workspace-resolution",
-        }
-      );
-    } else if (status === "unauthorized") {
-      toastId = toast.error(messages.chat_unauthorized(), {
-        duration: Number.POSITIVE_INFINITY,
-        testId: "workspace-resolution",
-      });
-    } else {
-      return undefined;
-    }
-    return () => {
-      toast.dismiss(toastId);
-    };
-  }, [messages, onRetry, onboardingOpen, status]);
-
-  return null;
 }
 
 export interface FloatingRouterChatHostProps {
@@ -238,7 +166,7 @@ const FloatingRouterChatSession = memo(function FloatingRouterChatSession({
       : undefined;
 
   const [pendingDraft, setPendingDraft] = useState("");
-  const [pendingError, setPendingError] = useState<string | undefined>();
+  const [pendingError, setPendingError] = useState<HomeSendError | undefined>();
   const [pendingSend, setPendingSend] = useState(false);
   const workspaceBusy = chat.state.status === "provisioning" || workspaceUndetermined;
   const noWorkspaceMessage = messages.home_no_workspace();
@@ -329,8 +257,8 @@ const FloatingRouterChatSession = memo(function FloatingRouterChatSession({
         setPendingDraft(text);
         setPendingError(
           error instanceof Error && error.message === noWorkspaceMessage
-            ? noWorkspaceMessage
-            : messages.chat_unavailable()
+            ? "home_no_workspace"
+            : "chat_unavailable"
         );
       }
     } finally {
@@ -689,7 +617,7 @@ const FloatingRouterChatSession = memo(function FloatingRouterChatSession({
       focusRequest: combinedFocusRequest,
       snippets: composerDraftSnippets,
       feedback: (
-        <FloatingRouterResolutionFeedback
+        <HomeResolutionFeedback
           onRetry={chat.retry}
           pendingError={pendingError}
           workspaceState={chat.state}

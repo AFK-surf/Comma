@@ -699,15 +699,25 @@ defmodule SalixIM.GroupTriageTelegramTest do
 
     assert {:ok, :queued} = SalixIM.ProviderHTTP.handle_telegram_update(connect, watched_update)
 
-    assert %{rows: [[@chat, ["100"]]]} =
+    # Unknown bare slash command in a watched group also stays context_only:
+    # observed by GroupTriage, never creating a PrivacyCftRouter binding or waking Router.
+    watched_bare_cmd = %{
+      "update_id" => 91011,
+      "message" => message(1001, text: "/order_lookup 12345")
+    }
+
+    assert {:ok, :queued} = SalixIM.ProviderHTTP.handle_telegram_update(connect, watched_bare_cmd)
+
+    assert %{rows: [[@chat, ["100", "1001"]]]} =
              Repo.query!(
                "SELECT chat_id, message_ids FROM lark_suite_triage_batches WHERE tenant_id = $1 AND provider = 'telegram'",
                [tenant]
              )
 
+    assert :none = SalixStore.PrivacyCftBindings.get(group, connect["connect_id"], @chat)
     refute_received {:router_delivery, ^router_agent_id, _, _}
 
-    # 2. Unwatched Telegram group unmentioned message -> nobody's: the group is external.
+    # 2. Unwatched Telegram group unmentioned message and unknown bare slash command -> ignored.
     unwatched_update = %{
       "update_id" => 9102,
       "message" => message(101, chat: -1002, text: "未监听群的普通消息")
@@ -716,6 +726,15 @@ defmodule SalixIM.GroupTriageTelegramTest do
     assert {:error, {:ignored, :external_chat}} =
              SalixIM.ProviderHTTP.handle_telegram_update(connect, unwatched_update)
 
+    unwatched_bare_cmd = %{
+      "update_id" => 91021,
+      "message" => message(1011, chat: -1002, text: "/order_lookup 12345")
+    }
+
+    assert {:error, {:ignored, :external_chat}} =
+             SalixIM.ProviderHTTP.handle_telegram_update(connect, unwatched_bare_cmd)
+
+    assert :none = SalixStore.PrivacyCftBindings.get(group, connect["connect_id"], "-1002")
     refute_received {:router_delivery, ^router_agent_id, _, _}
 
     # A message to the bot in either group enters that group's own Task.

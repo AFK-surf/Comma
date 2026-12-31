@@ -17,11 +17,13 @@ export function TaskKeepaliveSection({
   project,
   refreshKey,
   task,
+  taskTitle,
 }: {
   org: string;
   project: string;
   refreshKey?: string;
   task: string;
+  taskTitle?: string | null;
 }) {
   const api = useApi();
   const [resource, retry, refresh] = useResource(
@@ -106,9 +108,10 @@ export function TaskKeepaliveSection({
                     className="bft-td-inline-action bft-td-inline-action-danger"
                     onClick={() =>
                       confirm.ask({
-                        title: t.confirmRelease,
+                        title: t.confirmReleaseTitle(taskTitle ?? undefined),
                         description: t.releaseTask,
-                        confirmLabel: t.release,
+                        cancelLabel: t.keepAlwaysOn,
+                        confirmLabel: t.confirmRelease,
                         action: () =>
                           api.releaseTaskKeepalive(org, project, task).then(refresh),
                       })

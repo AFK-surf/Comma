@@ -323,6 +323,18 @@ describe("dynamic-ui viewTree expression & action engine", () => {
     // The type never passes what its place allows, and never leaves the steps.
     expect(figureSize("4", "", 288, 24)).toBe(24);
     expect(figureSize("a sentence that no tile has room for", "", 122, 36)).toBe(15);
+    // Tile floor reaches 12pt and supports injected font measurement.
+    expect(
+      figureSize("a sentence that no tile has room for", "", 122, 36, { minSize: 12 })
+    ).toBe(12);
+    expect(
+      figureSize("12,580", "", 77, 24, {
+        minSize: 12,
+        measureWidth: (s, px) => s.length * px * 0.62,
+      })
+    ).toBe(20);
+    // Unit uses fixed 4pt gap + fixed 13pt/15pt unit font size.
+    expect(figureSize("12,580", "kg", 90, 24, { minSize: 12 })).toBeLessThanOrEqual(20);
   });
 
   it("draws a micro chart from its marked point and its bars' own starts", () => {

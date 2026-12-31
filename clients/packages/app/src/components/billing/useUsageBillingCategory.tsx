@@ -570,17 +570,32 @@ export function useUsageBillingCategory(enabled: boolean): SettingsCategoryDefin
           : zh
             ? "取消待降档，保持当前套餐。"
             : "Cancel the scheduled downgrade and keep your current plan.";
+    const isKeepCurrent = preview.effect === "keep_current";
+    const resolvedPlanName = (() => {
+      const candidate = changeQuote.plan.name.trim();
+      if (candidate && candidate !== changeQuote.plan.plan_key) return candidate;
+      const fromCatalog = plans
+        .find((p) => p.plan_key === changeQuote.plan.plan_key)
+        ?.name.trim();
+      if (fromCatalog && fromCatalog !== changeQuote.plan.plan_key) return fromCatalog;
+      return "";
+    })();
+    const dialogTitle = isKeepCurrent
+      ? m.settings_billing_cancel_downgrade_title()
+      : resolvedPlanName
+        ? m.settings_billing_switch_title({ plan: resolvedPlanName })
+        : m.settings_billing_confirm_change();
     // In the plan card, which every subscriber keeps: undoing a scheduled downgrade of a plan no longer sold asks
     // here too, with no list of plans on the page.
     planRows.push({
       id: "billing.plans.confirm",
-      title: changeQuote.plan.name,
+      title: dialogTitle,
       control: {
         type: "custom",
         content: (
           <Dialog
             isOpen
-            title={zh ? "确认套餐变更" : "Confirm plan change"}
+            title={dialogTitle}
             description={description}
             isDismissable={!pending}
             onOpenChange={(open) => {
@@ -588,13 +603,19 @@ export function useUsageBillingCategory(enabled: boolean): SettingsCategoryDefin
             }}
             actions={[
               {
-                label: zh ? "取消" : "Cancel",
+                label: isKeepCurrent
+                  ? m.settings_billing_keep_downgrade()
+                  : m.settings_billing_keep_current_plan(),
                 hierarchy: "secondary-gray",
                 disabled: !!pending,
                 onPress: () => setChangeQuote(undefined),
               },
               {
-                label: zh ? "确认" : "Confirm",
+                label: isKeepCurrent
+                  ? m.settings_billing_cancel_downgrade_confirm()
+                  : resolvedPlanName
+                    ? m.settings_billing_switch_confirm({ plan: resolvedPlanName })
+                    : m.settings_billing_confirm(),
                 hierarchy: "primary",
                 disabled: !!pending,
                 onPress: confirmSubscriptionChange,
@@ -656,7 +677,7 @@ export function useUsageBillingCategory(enabled: boolean): SettingsCategoryDefin
     const ends = activeSubscription.source_metadata?.current_period_end;
     planRows.push({
       id: "billing.plan.cancel",
-      title: zh ? "取消续费" : "Cancel renewal",
+      title: m.settings_billing_cancel_renewal(),
       ...(cancellation
         ? {
             description:
@@ -672,9 +693,7 @@ export function useUsageBillingCategory(enabled: boolean): SettingsCategoryDefin
           ? zh
             ? "已取消"
             : "Cancelled"
-          : zh
-            ? "取消续费"
-            : "Cancel renewal",
+          : m.settings_billing_cancel_renewal(),
         disabled: !!pending || !!cancellation,
         onPress: () => {
           if (workspace)

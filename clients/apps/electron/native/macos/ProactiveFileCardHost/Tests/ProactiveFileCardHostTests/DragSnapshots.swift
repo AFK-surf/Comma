@@ -18,11 +18,11 @@ private let dragSnapshotDir = ProcessInfo.processInfo.environment["DRAG_SNAPSHOT
 
         let pdf = SnapshotRenderer.file(
             "pdf-long", name: "Q4 Financial Review & Margin Analysis 2026.pdf", type: "PDF",
-            reason: "Downloaded just now", label: "Apply"
+            reason: "Downloaded just now", label: "Attach"
         )
         let img = SnapshotRenderer.file(
             "img-shot", name: "Screenshot 2026-12-10 at 14.32.png", type: "PNG", kind: .image,
-            reason: "Screenshot just taken", label: "Apply", thumbnail: SampleScreenshot.png(light: false)
+            reason: "Screenshot just taken", label: "Attach", thumbnail: SampleScreenshot.png(light: false)
         )
 
         for dark in [false, true] {

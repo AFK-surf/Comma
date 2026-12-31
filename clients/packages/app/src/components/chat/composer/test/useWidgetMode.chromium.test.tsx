@@ -1,3 +1,4 @@
+import { renderWithLocale } from "../../../../test/renderWithLocale";
 import "@comma/ui/styles.css";
 import "@comma/app/styles.css";
 import type { HomeLayoutValue } from "@comma/core-client";
@@ -194,23 +195,21 @@ async function chat(
         : undefined,
     calls: () => null,
   });
-  render(
+  const { switchLocale } = renderWithLocale(
     core.wrap(
-      <CommaI18nProvider locale="en">
-        <CommaAuthContext
-          value={
-            { userEmail: "lin@example.com", userId: "user-a" } as CommaAuthContextValue
-          }
-        >
-          <HomeSpacesScope enabled={enabled}>
-            <Chat draft={draft} size={size} withTaskPanel={withTaskPanel} />
-          </HomeSpacesScope>
-        </CommaAuthContext>
-      </CommaI18nProvider>
+      <CommaAuthContext
+        value={
+          { userEmail: "lin@example.com", userId: "user-a" } as CommaAuthContextValue
+        }
+      >
+        <HomeSpacesScope enabled={enabled}>
+          <Chat draft={draft} size={size} withTaskPanel={withTaskPanel} />
+        </HomeSpacesScope>
+      </CommaAuthContext>
     )
   );
   await act(async () => clock.advanceFrames(2));
-  return draft;
+  return { ...draft, switchLocale };
 }
 
 const input = () => screen.getByRole("textbox");
@@ -231,6 +230,17 @@ const advanceWaapi = (el: HTMLElement, ms: number, finish = false) => {
 };
 const focusOn = (focus: Parameters<typeof writeWidgetFocus>[1]) =>
   act(async () => writeWidgetFocus(key, focus));
+
+it("translates the current widget idea before the carousel moves", async () => {
+  const { switchLocale } = await chat();
+  await focusOn({ kind: "new" });
+  await wait(400);
+  const composer = input();
+  expect(idea()).toBe("Email still waiting on me, the oldest first");
+  switchLocale("zh-CN");
+  expect(input()).toBe(composer);
+  expect(idea()).toBe("还在等我回的邮件，等得最久的排最前");
+});
 
 it("turns to a new widget where it stands, and shows one idea after another", async () => {
   await chat();

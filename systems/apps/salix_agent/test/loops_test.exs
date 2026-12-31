@@ -489,6 +489,158 @@ defmodule SalixAgent.LoopsTest do
     assert {:ok, %{"status" => "paused", "paused_by" => "exited"}} = Store.get(id)
   end
 
+  defmodule CurrentWorker do
+    def loop_worker(%{"session_id" => session}), do: {:ok, session}
+    def loop_ended(_, _), do: :ok
+  end
+
+  describe "Worker Loop context" do
+    alias SalixAgent.{ContextProviders, InternalSession}
+
+    setup %{ctx: ctx, sha: sha} do
+      task = in_task(ctx, SalixStore.Ids.new_conversation_id())
+      %{"loop_id" => id} = create!(task, sha)
+      {:ok, row} = Loops.begin_incarnation(id, "node@a", "s1")
+      SystemsRuntime.put_env(:salix_agent, :loop_task_owner_mod, CurrentWorker)
+      {:ok, row: row}
+    end
+
+    defp source(row, suffix), do: "loop:#{row["id"]}:#{suffix}"
+
+    defp record(row, suffix) do
+      :ok = Loops.record_run(row["id"], row["incarnation"], source(row, suffix))
+    end
+
+    defp wake(row, suffix, states \\ %{}) do
+      source = source(row, suffix)
+
+      origin = %{
+        "provider" => "loop",
+        "conversation_kind" => "agent_task",
+        "agent_group_id" => row["group_id"],
+        "conversation_id" => row["task_conversation_id"],
+        "loop_id" => row["id"],
+        "loop_incarnation" => row["incarnation"],
+        "source_message_id" => source
+      }
+
+      session =
+        InternalSession.new(row["agent_id"], row["session_id"], %{})
+        |> InternalSession.apply_event(%{
+          "type" => "assistant",
+          "message_id" => 1,
+          "content" => "done",
+          "do_not_send_to_llm" => %{"context_provider_states" => states}
+        })
+        |> InternalSession.apply_event(%{
+          "type" => "delivery",
+          "message_id" => 2,
+          "from_queue" => true,
+          "source_message_id" => source,
+          "trusted_origin" => origin,
+          "content" => "check"
+        })
+
+      {:ok, session} = InternalSession.load(InternalSession.persist(session))
+      assert ContextProviders.provider_states(session)["loop_check"] == states["loop_check"]
+      {session, [source], [origin]}
+    end
+
+    defp check({session, sources, origins}) do
+      ContextProviders.with_loop_check(nil, session, "worker", sources, origins)
+    end
+
+    test "a new Loop marks its first wake silently on either side of the run commit", %{row: row} do
+      first = wake(row, 1)
+      {:ok, initial} = Store.get(row["id"])
+      assert (initial["run_count"] || 0) == 0
+      assert is_nil(initial["last_run_source"])
+      assert %{messages: [], provider_state: states} = check(first)
+      assert get_in(states, ["loop_check", row["id"]]) == true
+      record(row, 1)
+      assert %{messages: [], provider_state: ^states} = check(first)
+      second = wake(row, 2, states)
+      refute check(second)
+      record(row, 2)
+      refute check(second)
+    end
+
+    test "an existing Loop gets one check before or after the run commit", %{row: row} do
+      for n <- 1..6, do: record(row, n)
+      {:ok, previous} = Store.get(row["id"])
+      assert previous["run_count"] == 6
+      assert previous["last_run_source"] == source(row, 6)
+
+      seventh = wake(row, 7)
+      delta = check(seventh)
+
+      assert [%{"runtime_message_type" => "runtime_guidance", "content" => content}] =
+               delta.messages
+
+      assert content =~ ~r/[A-Za-z]/
+      refute content =~ ~r/\p{Han}/u
+      assert get_in(delta.provider_state, ["loop_check", row["id"]]) == true
+      record(row, 7)
+      assert check(seventh) == delta
+      refute check(wake(row, 7, delta.provider_state))
+      refute check(wake(row, 5))
+      record(row, 8)
+      refute check(wake(row, 8, delta.provider_state))
+    end
+
+    test "only the final recorded source qualifies after the run limit", %{row: row} do
+      {:ok, _} = Store.update(row["id"], fn r -> {:ok, Map.put(r, "max_runs", 2)} end)
+      record(row, 1)
+      record(row, 2)
+      assert {:ok, %{"status" => "ended", "ended_reason" => "max_runs"}} = Store.get(row["id"])
+      assert %{messages: [_]} = check(wake(row, 2))
+      refute check(wake(row, 1))
+      refute check(wake(row, 3))
+    end
+
+    test "activation keeps interaction tools and private memory with the Loop mark", %{row: row} do
+      retained = %{
+        "interaction_tools" => %{"tools" => ["reply"]},
+        "private_standing_memory" => %{"revision" => 1}
+      }
+
+      {session, sources, origins} = wake(row, 1, retained)
+      {:delta, base} = ContextProviders.prepare_activation_delta(session, %{role: "worker"})
+      delta = ContextProviders.with_loop_check(base, session, "worker", sources, origins)
+      assert delta.messages == base.messages
+      assert Map.delete(delta.provider_state, "loop_check") == base.provider_state
+      expected = Map.put(retained, "loop_check", %{row["id"] => true})
+      {next, _, _} = wake(row, 2, delta.provider_state)
+      {:delta, updated} = ContextProviders.prepare_activation_delta(next, %{role: "worker"})
+      assert Map.take(updated.provider_state, Map.keys(expected)) == expected
+    end
+
+    test "only a single current Worker wake outside preset and lifecycle events qualifies", %{
+      row: row
+    } do
+      record(row, "first")
+      record(row, "second")
+      {session, sources, [origin] = origins} = wake(row, "second")
+      refute ContextProviders.with_loop_check(nil, session, "router", sources, origins)
+      refute ContextProviders.with_loop_check(nil, session, "worker", sources, origins ++ origins)
+      refute ContextProviders.with_loop_check(nil, session, "worker", sources ++ sources, origins)
+
+      for change <- [%{"preset_reflection" => true}, %{"conversation_id" => "other"}] do
+        refute ContextProviders.with_loop_check(nil, session, "worker", sources, [
+                 Map.merge(origin, change)
+               ])
+      end
+
+      record(row, "lifecycle:paused")
+      {notice, ids, refs} = wake(row, "lifecycle:paused")
+      refute ContextProviders.with_loop_check(nil, notice, "worker", ids, refs)
+      refute ContextProviders.with_loop_check(nil, session, "worker", sources, origins)
+      {:ok, _} = Store.update(row["id"], fn r -> {:ok, put_in(r, ["config", "preset"], true)} end)
+      {preset, ids, refs} = wake(row, "preset")
+      refute ContextProviders.with_loop_check(nil, preset, "worker", ids, refs)
+    end
+  end
+
   describe "a Task's Loop takes a new program" do
     setup %{ctx: ctx} do
       {:ok, %{"loop_id" => id}} =

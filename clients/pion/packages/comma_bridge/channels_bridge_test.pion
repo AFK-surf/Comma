@@ -1,7 +1,12 @@
 // Settings › Channels from the window to the server and back (`FakeHost`): each channel read as its page opens and no
 // longer as it leaves, the workspace changing under it, and what the core read as the page's rows.
 
+import "comma_app"
 import "comma_app_state"
+import "comma_protocol"
+import "comma_ui"
+import "ui"
+import "view"
 import "comma_core"
 
 let CB_WS : String = "/v1/comma/workspaces/ws_1"
@@ -92,4 +97,219 @@ test "channels P1-257, P1-259, P2-349, P2-351: what the server says, as the rows
   debug_assert(cb_row(r, "line").issue == "failed", "a disconnect refused is said, past the read after it")
   debug_assert(!r.b.model.more_busy("channel:line"), "and waits on nothing")
   r.b.assert_current()
+}
+
+fn cb_sheet(b : Bridge) -> ui::Tester {
+  b.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::OnboardingReplayDesktop(false, false)))
+  let t = ui::Tester::tree(fn(root : view::View) { comma_app::onboarding_sheet_tree(root, b.model) }, w=1440.0, h=900.0, theme=comma_ui::ui_theme)
+  t.app_state(true, true)
+  t.run_for(100.0)
+  b.sync()
+  t
+}
+
+test "onboarding return: a sheet and Settings share subscriptions until the last owner leaves" {
+  let r = pcb_run()
+  let t = cb_sheet(r.b)
+  debug_assert(r.b.model.settings.get() is None)
+  for ch in comma_app_state::ob_channel_ids {
+    debug_assert(r.asks("GET", CB_WS + "/integrations/" + ch) == 1, "opened " + ch)
+  }
+  debug_assert(r.asks("GET", CB_WS + "/integrations/wechat") == 0)
+  cb_open(r, comma_app_state::SettingsTab::Channels)
+  for ch in comma_app_state::ob_channel_ids {
+    debug_assert(r.asks("GET", CB_WS + "/integrations/" + ch) == 1, "shared " + ch)
+  }
+  r.b.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::OnboardingClose))
+  debug_assert(r.b.extra.channels_shown.length() == 6, "Settings keeps all six")
+  t.dispose()
+  cb_open(r, comma_app_state::SettingsTab::General)
+  debug_assert(r.b.extra.channels_shown == [])
+  let again = cb_sheet(r.b)
+  debug_assert(r.b.extra.channels_shown == comma_app_state::ob_channel_ids)
+  again.dispose()
+  (r.settle)()
+  debug_assert(r.b.extra.channels_shown == [], "unmount releases the sheet's subscriptions")
+}
+
+test "onboarding return: switching to a Team while mounted drops the three subscriptions" {
+  let r = signed_in()
+  let t = cb_sheet(r.b)
+  debug_assert(r.b.extra.channels_shown == comma_app_state::ob_channel_ids)
+  r.b.team(comma_core::TeamCmd::CreateTeam("Smoke Team", "smoke-team"))
+  debug_assert(r.b.extra.channels_shown == [])
+  for req in r.app.host.sent {
+    for ch in comma_app_state::ob_channel_ids {
+      debug_assert(req.req.path != "/v1/comma/workspaces/ws_team/integrations/" + ch, ch)
+    }
+  }
+  t.dispose()
+}
+
+test "onboarding return: a Team workspace never asks for personal channels" {
+  let r = signed_in()
+  r.b.team(comma_core::TeamCmd::CreateTeam("Smoke Team", "smoke-team"))
+  let t = cb_sheet(r.b)
+  debug_assert(r.b.extra.channels_shown == [])
+  for req in r.app.host.sent {
+    for ch in comma_app_state::ob_channel_ids {
+      debug_assert(req.req.path != "/v1/comma/workspaces/ws_team/integrations/" + ch)
+    }
+  }
+  r.b.act(comma_app_state::AppAction::OpenSettings(comma_app_state::SettingsTab::Channels))
+  debug_assert(r.b.extra.channels_shown == ["linear"])
+  t.dispose()
+}
+
+fn cb_router(t : ui::Tester) -> Unit {
+  t.run_for(4500.0)
+  t.click(view::Role::Button, label=comma_app::msg("onboarding_intro_start"))
+  t.run_for(2000.0)
+  t.click(view::Role::Button, label=comma_app::msg("onboarding_v2_not_now"))
+  t.run_for(1500.0)
+}
+
+fn cb_done(t : ui::Tester, name : String, who : String) -> Bool {
+  let (x, y, w, h) = t.get(view::Role::Button, label=name).rect
+  let mut note = false
+  let mut green = false
+  for d in t.drawn() {
+    if d.x < x || d.x + d.w > x + w + 0.5 || d.y < y - 0.5 || d.y + d.h > y + h + 0.5 || d.alpha <= 0.5 {
+      continue
+    }
+    if d.words == who { note = true }
+    if d.image is Some(_) && d.x > x + w / 2.0 && d.tint == comma_ui::colors().fg_success_primary { green = true }
+  }
+  debug_assert(note == green, "the account and check agree")
+  green
+}
+
+test "onboarding return: discovery ranks one local provider without claiming a connection" {
+  let r = pcb_run()
+  r.answer("GET", PCB_AT, 200, "{\"data\":[" + pcb_plugin("lark", false) + "," + pcb_plugin("feishu", false) + "]}")
+  let t = cb_sheet(r.b)
+  t.run_for(4500.0)
+  t.click(view::Role::Button, label=comma_app::msg("onboarding_intro_start"))
+  t.run_for(2000.0)
+  let feishu = comma_app::msg("task_panel_origin_feishu")
+  let at = fn(name : String) { t.get(view::Role::Button, label=name).rect }
+  debug_assert(t.query(view::Role::Button, label="Lark") is None && at(feishu).1 > at("Google").1)
+  let discover = fn(apps : Array[String], first : String, absent : String) {
+    r.b.report_computer_context("ws_1", comma_protocol::ComputerContext::{
+      device_name: None, platform: Some("macos"), installed_apps: apps.to_imm(),
+      active_repos: ImmArray::new(), recent_docs: ImmArray::new(),
+    })
+    t.run_for(1000.0)
+    debug_assert(at(first).1 < at("Google").1 && t.query(view::Role::Button, label=absent) is None, first)
+  }
+  discover(["lark", "other"], "Lark", feishu)
+  discover(["lark", "feishu"], feishu, "Lark")
+  discover(["feishu"], feishu, "Lark")
+  debug_assert(r.b.model.onboarding_facts(false, 1700000000000L).connected() == [])
+  t.dispose()
+}
+
+test "onboarding return: two failed Telegram checks then a binding reach the live account" {
+  let r = pcb_run()
+  let t = cb_sheet(r.b)
+  r.answer("GET", PCB_AT, 200, pcb_catalog(false, false))
+  let path = CB_WS + "/integrations/telegram"
+  r.answer("GET", path, 200, "{\"official_login_available\":true,\"configured\":true,\"link\":null,\"workspace_id\":\"ws_1\",\"workspace_name\":\"W\"}")
+  cb_router(t)
+  t.click(view::Role::Button, label="Telegram")
+  t.run_for(750.0)
+  t.click(view::Role::Button, label=comma_app::msg("onboarding_v2_link_named", args=[("channel", "Telegram")]))
+  (r.settle)()
+  r.answer("POST", path + "/connect", 200, "{\"authorization_url\":\"https://login.example.com/tg?state=one\"}")
+  r.answer("GET", path, 200, "{\"official_login_available\":true,\"configured\":true,\"link\":null,\"workspace_id\":\"ws_1\",\"workspace_name\":\"W\"}")
+  t.run_for(1000.0)
+  t.click(view::Role::Button, label=comma_app::msg("onboarding_v2_open_again"))
+  (r.settle)()
+  r.answer("DELETE", path + "/connect", 200, "{}")
+  r.answer("POST", path + "/connect", 200, "{\"authorization_url\":\"https://login.example.com/tg?state=two\"}")
+  debug_assert(r.opened.length() == 2)
+  r.answer("GET", path, 503, "{}")
+  r.wait(1500L)
+  r.answer("GET", path, 200, "{}")
+  r.wait(1500L)
+  r.answer("GET", path, 200, CB_TG)
+  let facts = r.b.model.onboarding_facts(false, 1700000003000L)
+  debug_assert(facts.live("telegram") && facts.channel("telegram") is Some(c) && c.who == "@lin")
+  t.run_for(1000.0)
+  debug_assert(cb_done(t, "Telegram", "@lin"))
+  r.b.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::RefreshChannel("telegram"))))
+  r.answer("GET", path, 200, "{\"official_login_available\":true,\"configured\":true,\"link\":{\"telegram_user_id\":\"42\",\"telegram_username\":\"lin\",\"connected_at\":1,\"updated_at\":1},\"connection_active\":false,\"workspace_id\":\"ws_1\",\"workspace_name\":\"W\"}")
+  t.run_for(1000.0)
+  debug_assert(r.b.model.onboarding_facts(false, 1700000004000L).channel("telegram") is Some(dead) && dead.state == comma_app_state::ObLinkState::LinkRepair)
+  debug_assert(!cb_done(t, "Telegram", "@lin"))
+  t.dispose()
+}
+
+test "onboarding return: focus recovers pending iMessage and Signal and renders both owners" {
+  let r = pcb_run()
+  r.answer("GET", PCB_AT, 200, pcb_catalog(false, false))
+  let t = cb_sheet(r.b)
+  let im = CB_WS + "/integrations/imessage"
+  let sg = CB_WS + "/integrations/signal"
+  let code = "{\"photon_configured\":true,\"connection_active\":false,\"pending_claim\":{\"code\":\"CM-1234\",\"expires_at\":1900000000,\"transport\":\"photon\",\"sender_handle\":\"+15550100\",\"line_handle\":\"+15550199\"},\"link\":null}"
+  let number = "{\"override\":null,\"platform\":{\"e164\":\"+15550111\"},\"effective\":{\"e164\":\"+15550111\"}}"
+  let pending = "{\"account\":{\"e164\":\"+15550111\"},\"bindings\":[],\"pending_claims\":[{\"claim_id\":\"c\",\"expires_at\":1900000000000}]}"
+  r.answer("GET", im, 200, code)
+  r.answer("GET", sg + "/number", 200, number)
+  r.answer("GET", sg, 200, pending)
+  cb_router(t)
+  t.app_state(true, false)
+  t.frame(ms=16.0)
+  r.wait(3000L)
+  for path in [im, sg] { r.answer("GET", path, 503, "{}") }
+  for id in ["imessage", "signal"] { debug_assert(cb_row(r, id).issue == "unread") }
+  let n = r.asks("GET", PCB_AT)
+  t.app_state(true, true)
+  t.frame(ms=16.0)
+  (r.settle)()
+  debug_assert(r.asks("GET", PCB_AT) == n + 1, "catalog refreshed")
+  r.answer("GET", im, 200, code)
+  r.answer("GET", sg + "/number", 200, number)
+  r.answer("GET", sg, 200, pending)
+  for id in ["imessage", "signal"] { debug_assert(cb_row(r, id).issue == "") }
+  r.wait(3000L)
+  r.answer("GET", im, 200, "{\"photon_configured\":true,\"connection_active\":true,\"pending_claim\":null,\"link\":{\"sender_handle\":\"+15550100\",\"transport\":\"photon\",\"connection_id\":\"conn_1\",\"connected_at\":1700000100}}")
+  r.answer("GET", sg, 200, "{\"account\":{\"e164\":\"+15550111\"},\"bindings\":[{\"binding_id\":\"b\",\"kind\":\"user\",\"peer\":\"p\",\"display_name\":\"Lin Signal\",\"number\":\"+15550111\"}],\"pending_claims\":[]}")
+  t.run_for(1000.0)
+  let facts = r.b.model.onboarding_facts(false, 1700000006000L)
+  for pair in [("imessage", "+15550100"), ("signal", "Lin Signal")] {
+    let (id, who) = pair
+    debug_assert(facts.live(id) && facts.channel(id) is Some(c) && c.who == who, id)
+    debug_assert(cb_done(t, if id == "signal" { "Signal" } else { "iMessage" }, who), who)
+  }
+  t.dispose()
+}
+
+// Bridge::channels_from_model sends Connector commands directly. Count them at
+// the dispatch port so a missing subscription cannot pass as balanced.
+test "onboarding: 100x show, switch and share with Settings balance each personal channel" {
+  let r = signed_in()
+  let b = r.b
+  for i in 0..<100 {
+    r.cmds.clear()
+    b.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::OnboardingBeginDesktop(false, true)))
+    b.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::OnboardingV2Shown(i + 1)))
+    debug_assert(b.extra.channels_shown == comma_app_state::ob_channel_ids)
+    if i % 3 == 0 {
+      b.act(comma_app_state::AppAction::OpenSettings(comma_app_state::SettingsTab::Channels))
+      b.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::OnboardingClose))
+      for ch in comma_app_state::ob_channel_ids {
+        debug_assert(b.extra.channels_shown.contains(ch) && sent(r, "CloseChannel:" + ch) == 0)
+      }
+      b.act(comma_app_state::AppAction::OpenSettings(comma_app_state::SettingsTab::General))
+    } else if i % 3 == 1 {
+      b.act(comma_app_state::AppAction::AccountSwitched("other-" + i.to_string()))
+    } else {
+      b.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::OnboardingV2Shown(0)))
+    }
+    debug_assert(b.extra.channels_shown == [] && b.model.more.onboarding_v2_show.untracked() == 0)
+    for ch in comma_app_state::ob_channel_ids {
+      debug_assert(sent(r, "OpenChannel:" + ch) == 1 && sent(r, "CloseChannel:" + ch) == 1, ch + " cycle " + i.to_string())
+    }
+  }
 }

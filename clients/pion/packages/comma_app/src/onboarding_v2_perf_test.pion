@@ -1,0 +1,782 @@
+// What the onboarding (onboarding_v2.pion) costs, over the app as it is shown there (onboarding_v2_home.pion), at 60, 120
+// and 240 Hz: a frame of a motion lays nothing out (what a step brings in is laid out on the frame it comes, once), and at
+// rest an idle host draws no frame, neither one asked for nor one a timer wakes it for. The whole window is drawn only
+// while more than half of it moves (and now and then through the mark's loop: `ob_perf_atlas_ms`). Invar's own audits
+// hold over every frame of it as well: no word over another, no text that jumps, nothing pressed that is not seen. (How
+// long a frame takes is measured where words and light are real: comma_ui_shots onboarding_v2_film.pion. What it does for
+// someone who goes another way than straight through: onboarding_v2_test.pion.)
+
+import "comma_app_state"
+import "comma_i18n"
+import "comma_tokens"
+import "comma_ui"
+import "signals"
+import "ui"
+import "view"
+
+struct ObPerf {
+  t : ui::Tester
+  // (all of it stands in this; and whether it is there at all: a host takes it away with the account it was for)
+  root : view::View
+  there : signals::Signal[Bool]
+  // (from one frame to the next, ms)
+  dt : Double
+  flow : signals::Signal[comma_app_state::ObFlow]
+  facts : signals::Signal[comma_app_state::ObFacts]
+  // (the app it is over, and the Space being made with what will stand on it, as Home shows it: the app has none of it)
+  m : comma_app_state::AppModel
+  being : signals::Signal[Option[(comma_app_state::HomeSpace, Array[comma_app_state::HomeWidget])]]
+  host : ObHost
+  // (what the host was asked for, in order)
+  did : Array[comma_app_state::ObFx]
+  // (the Spaces Home was to show as they were being made, by their names; None: Home as it is)
+  shown : Array[Option[String]]
+  // (of the last motion's frames, where the host is recorded: those drawn whole, those drawn in parts, and how much of the
+  // window these were, one with another)
+  drawn : signals::Ref[(Int, Int, Double)]
+  // (what was not as it should be, said together at the end)
+  wrong : Array[String]
+}
+
+// (the time as each of them starts; and what the Tester's clock says then, ms)
+let ob_perf_now : Int64 = comma_app_state::fixture_now_ms
+
+let ob_perf_began : Double = 1000.0
+
+fn ob_perf_facts(platform : comma_app_state::Platform) -> comma_app_state::ObFacts {
+  let u = comma_app_state::PermStatus::PermUnknown
+  let channels : Array[comma_app_state::ObChannel] = []
+  for id in comma_app_state::ob_channel_ids {
+    channels.push(comma_app_state::ObChannel::new(id))
+  }
+  comma_app_state::ObFacts::{
+    tools: comma_app_state::ObFact::FactKnown([]),
+    channels: comma_app_state::ObFact::FactKnown(channels),
+    permissions: if platform == comma_app_state::Platform::MacOS {
+      comma_app_state::ObFact::FactKnown(comma_app_state::HostPermissions::{ available: true, screen_recording: u, accessibility: u, notifications: u, microphone: u, camera: u, calendar: u, location: u, chosen_apps_only: false, reading: false })
+    } else {
+      comma_app_state::ObFact::FactUnavailable
+    },
+    spaces: comma_app_state::ObFact::FactKnown(0),
+    online: true,
+  }
+}
+
+// (`f` as the app would tell of it at `now_ms`: a code whose time is over is waited for no more, `ob_channel_of`)
+fn ob_perf_by(f : comma_app_state::ObFacts, now_ms : Int64) -> comma_app_state::ObFacts {
+  let all : Array[comma_app_state::ObChannel] = []
+  for c in f.offers() {
+    let over = c.state == comma_app_state::ObLinkState::LinkWaiting && c.ends_ms > 0L && now_ms >= c.ends_ms
+    all.push(if over { comma_app_state::ObChannel::{ ..c, state: comma_app_state::ObLinkState::LinkExpired } } else { c })
+  }
+  if all.length() > 0 { comma_app_state::ObFacts::{ ..f, channels: comma_app_state::ObFact::FactKnown(all) } } else { f }
+}
+
+let ob_perf_draft : comma_app_state::ObDraft = comma_app_state::ObDraft::{ name: "Launch", icon: "zap", theme: ob_theme("plain"), without: [] }
+
+// (the Space `d` as Home has it: the day's meetings across it, the other widgets two by two)
+fn ob_perf_space(d : comma_app_state::ObDraft, facts : comma_app_state::ObFacts) -> (comma_app_state::HomeSpace, Array[comma_app_state::HomeWidget]) {
+  let widgets : Array[comma_app_state::HomeWidget] = []
+  let mut small = 0
+  for id in d.widgets(facts) {
+    if id == "meetings" {
+      widgets.push(hsp_widget("space-1-" + id, comma_app_state::HomeWidgetKind::HomeBuiltin(id), true, false, ""))
+    } else {
+      widgets.push(hsp_page("space-1-" + id, false, small % 2 == 1, id))
+      small += 1
+    }
+  }
+  (comma_app_state::HomeSpace::{ ..comma_app_state::HomeSpace::new("space-1", d.name, icon=d.icon), theme: d.theme }, widgets)
+}
+
+// (`at`: come back to that step, after a restart, with nothing of the opening; `knows`: what the app knows by then)
+fn ob_perf_start(reduced~ : Bool = false, platform~ : comma_app_state::Platform = comma_app_state::Platform::MacOS, zh~ : Bool = false, screen~ : (Double, Double) = (1440.0, 900.0), hz~ : Double = 240.0, at~ : Option[comma_app_state::ObStep] = None, knows~ : (comma_app_state::ObFacts) -> comma_app_state::ObFacts = fn(f) { f }) -> ObPerf {
+  let (w, h) = screen
+  let (ww, wh) = (if w > 1300.0 { 1200.0 } else { w - 80.0 }, if h > 860.0 { 776.0 } else { h - 90.0 })
+  let mac = hsp_model(w=ww, h=wh)
+  let lights = platform == comma_app_state::Platform::MacOS
+  let m = if lights { mac } else { comma_app_state::AppModel::new(w=ww, h=wh, tasks=[], platform~) }
+  if zh {
+    set_locale(comma_i18n::Locale::ZhCn)
+  }
+  let shown : Array[Option[String]] = []
+  let did : Array[comma_app_state::ObFx] = []
+  let facts = signals::signal(knows(ob_perf_facts(platform)))
+  let resume = match at {
+    Some(step) => Some(comma_app_state::ObResume::{ steps: comma_app_state::ob_all_steps, step, channel: "", draft: ob_perf_draft, space_id: "space-1" })
+    None => None
+  }
+  let flow = signals::signal(comma_app_state::ob_start(platform, facts.untracked(), ob_perf_draft, "space-1", resume~))
+  let being : signals::Signal[Option[(comma_app_state::HomeSpace, Array[comma_app_state::HomeWidget])]] = signals::signal(None)
+  let clock = signals::ref_new(fn() -> Double { 0.0 })
+  let now_ms = fn() -> Int64 { ob_perf_now + (clock.v)().to_int64() }
+  let host = ObHost::{ facts: fn() { ob_perf_by(facts.get(), now_ms()) }, now_ms, carry: fn(x) { did.push(x) }, window: ((w - ww) / 2.0, 38.0, ww, wh), keys: if lights { ObKeys::KeysSystem } else { ObKeys::KeysOwn }, dock: fn() { (1, 78.0) }, home: fn(v : view::View) { onboarding_home_preview_node(v, m, traffic_lights=lights, draws=fn() { being.get() }) }, found: ["google", "github"], preview: fn(d) {
+    match d {
+      Some(d) => {
+        shown.push(Some(d.name))
+        being.set(Some(ob_perf_space(d, facts.untracked())))
+      }
+      None => {
+        shown.push(None)
+        being.set(None)
+      }
+    }
+  } }
+  // (the app has a setting of its own for motion, and reads it as it is made: the environment's stands over it)
+  let env = if reduced { [("INVAR_REDUCE_MOTION", "1")] } else { [] }
+  let holds : signals::Ref[Option[view::View]] = signals::ref_new(None)
+  let there = signals::signal(true)
+  let t = ui::Tester::tree(fn(root : view::View) {
+    holds.v = Some(root)
+    root.show(fn() { there.get() }, fn(all : view::View) -> Unit {
+      let _ = all.over(.Is(true))
+      onboarding_v2_node(all, m, w, h, flow, host)
+    })
+  }, w~, h~, scale=2.0, env~, time=ob_perf_began, theme=comma_ui::ui_theme)
+  let dt = 1000.0 / hz
+  t.set_frame_period(dt)
+  clock.v = fn() { t.time() }
+  let root = match holds.v { Some(root) => root; None => panic("no root") }
+  ObPerf::{ t, root, there, dt, flow, facts, m, being, host, did, shown, drawn: signals::ref_new((0, 0, 0.0)), wrong: [] }
+}
+
+// (the Space Home was told to show last, by its name; None: it is as it is)
+fn ObPerf::previewed(self : ObPerf) -> Option[String] {
+  if self.shown.length() == 0 { None } else { self.shown[self.shown.length() - 1] }
+}
+
+// (how long it has been there, ms: what it does by the time it does by this, and not by what a test asked to pass)
+fn ObPerf::age(self : ObPerf) -> Double {
+  self.t.time() - ob_perf_began
+}
+
+fn ObPerf::tell(self : ObPerf, e : comma_app_state::ObEvent) -> Unit {
+  comma_ui::cause(fn() { onboarding_v2_tell(self.flow, self.host, e) })
+}
+
+// (off the welcome as someone does who waits for its button, and on till the first step is at rest and the later ones built)
+fn ObPerf::enters(self : ObPerf) -> Unit {
+  self.t.run_for(ob_welcome_ms)
+  self.row(msg("onboarding_intro_start"))
+  self.t.run_for(ob_built_at(ob_builds) + 100.0)
+}
+
+fn ObPerf::knows(self : ObPerf, f : (comma_app_state::ObFacts) -> comma_app_state::ObFacts) -> Unit {
+  comma_ui::cause(fn() { self.facts.set(f(self.facts.untracked())) })
+}
+
+// (the tools connected are `ids`)
+fn ObPerf::tools(self : ObPerf, ids : Array[String]) -> Unit {
+  self.knows(fn(f) { comma_app_state::ObFacts::{ ..f, tools: comma_app_state::ObFact::FactKnown(ids) } })
+}
+
+// (the channel of `c`'s id is as `c` says; the others as they were)
+fn ob_perf_channel(f : comma_app_state::ObFacts, c : comma_app_state::ObChannel) -> comma_app_state::ObFacts {
+  let all : Array[comma_app_state::ObChannel] = []
+  for was in f.offers() {
+    all.push(if was.id == c.id { c } else { was })
+  }
+  comma_app_state::ObFacts::{ ..f, channels: comma_app_state::ObFact::FactKnown(all) }
+}
+
+fn ObPerf::channel(self : ObPerf, c : comma_app_state::ObChannel) -> Unit {
+  self.knows(fn(f) { ob_perf_channel(f, c) })
+}
+
+// (iMessage with a code to be scanned; and linked, as whom)
+let ob_perf_code : comma_app_state::ObChannel = comma_app_state::ObChannel::{ ..comma_app_state::ObChannel::new("imessage", state=comma_app_state::ObLinkState::LinkWaiting), to: "+15550100", say: "LINK-4821" }
+
+fn ob_perf_live(id : String, who : String) -> comma_app_state::ObChannel {
+  comma_app_state::ObChannel::{ ..comma_app_state::ObChannel::new(id, state=comma_app_state::ObLinkState::LinkLive), who }
+}
+
+// (what this Mac allows)
+fn ob_perf_allowed(f : comma_app_state::ObFacts, change : (comma_app_state::HostPermissions) -> comma_app_state::HostPermissions) -> comma_app_state::ObFacts {
+  match f.permissions {
+    comma_app_state::ObFact::FactKnown(p) => comma_app_state::ObFacts::{ ..f, permissions: comma_app_state::ObFact::FactKnown(change(p)) }
+    _ => f
+  }
+}
+
+fn ObPerf::mac(self : ObPerf, change : (comma_app_state::HostPermissions) -> comma_app_state::HostPermissions) -> Unit {
+  self.knows(fn(f) { ob_perf_allowed(f, change) })
+}
+
+// (the server's answer for the Space that is being made: it has it. By then the app does, as it was drawn, and open)
+fn ObPerf::saves(self : ObPerf) -> Unit {
+  match self.being.untracked() {
+    Some((space, widgets)) => comma_ui::cause(fn() {
+      for a in [comma_app_state::SpacesAct::SpacesRows(self.m.spaces_home.layout.untracked().with_space(space, widgets), true, 0, ""), comma_app_state::SpacesAct::SpacesOpen(space.id)] {
+        let _ = self.m.dispatch(comma_app_state::AppAction::Spaces(a))
+      }
+    })
+    None => debug_assert(false, "no Space is being made")
+  }
+  self.tell(comma_app_state::ObEvent::ObSaved(self.flow.untracked().space_id, true, self.ask(comma_app_state::ob_space_ask), ""))
+}
+
+///|
+/// `ms` of frames. What is laid out in them is laid out within two frames of a change (the flow's, or of what the app
+/// knows), or of one of `goes`, the moments (ms) the step left behind is let go of; or at the moments what later steps
+/// show is built ahead, a part at a time, told from when the first step came: `built_from`, 0 where that is now, less
+/// where it was before. Every other frame lays out nothing. `sees` looks at one frame in four at 240 Hz, 60 a second.
+/// `whole`: for how long (ms) what moves in it is more than half of the window, which a host then draws whole; where the
+/// host is recorded, no other motion has it do that.
+fn ObPerf::moves(self : ObPerf, world : World, name : String, ms : Double, goes~ : Array[Double] = [], built_from~ : Option[Double] = None, whole~ : Double = 0.0, sees~ : () -> Unit = fn() { () }) -> Unit {
+  let dt = self.dt
+  let began = self.t.time()
+  let n = (ms / dt).round().to_int()
+  let every = (1000.0 / 60.0 / dt).round().to_int()
+  let brought : Array[String] = []
+  let ahead : Array[String] = []
+  let stray : Array[String] = []
+  let mut changed = 0.0
+  let mut flow = self.flow.untracked()
+  let _ = self.t.host_frames()
+  for i in 0..<n {
+    self.t.frame(ms=dt)
+    let at = i.to_double() * dt
+    if self.flow.untracked() != flow {
+      flow = self.flow.untracked()
+      changed = at
+    }
+    // (`laid` counts what is not of the tree: none of it is)
+    let perf = self.t.frame_perf()
+    let laid = perf.tree_laid + perf.laid
+    if laid > 0 {
+      let mut told = at <= changed + 2.0 * dt
+      for g in goes {
+        if at >= g - dt && at <= g + 2.0 * dt {
+          told = true
+        }
+      }
+      // (a timer is due on the frame that shows its moment, which is made a little before it; and a press that began it
+      // was a frame of its own)
+      let early = match built_from {
+        Some(from) => at >= from + ob_built_at(0) - 30.0 - 2.0 * dt && at <= from + ob_built_at(ob_builds - 1) + 2.0 * dt
+        None => false
+      }
+      (if told { brought } else if early { ahead } else { stray }).push("\{at.to_int()}ms:\{laid}")
+    }
+    if i % every == 0 {
+      sees()
+    }
+  }
+  // (of the frames that changed anything: those drawn whole, and from when to when, and how much of the window the
+  // others were)
+  let mut wholes = 0
+  let mut parts = 0
+  let mut share = 0.0
+  let runs : Array[(Double, Double)] = []
+  for f in self.t.host_frames() {
+    let at = f.at - began
+    if f.damage_share >= 1.0 {
+      wholes += 1
+      let last = runs.length() - 1
+      if last >= 0 && at - runs[last].1 < 1.5 * dt { runs[last] = (runs[last].0, at) } else { runs.push((at, at)) }
+    } else if f.damage_share > 0.0 {
+      parts += 1
+      share += f.damage_share
+    }
+  }
+  self.drawn.v = (wholes, parts, if parts > 0 { share / parts.to_double() } else { 0.0 })
+  let when : Array[String] = []
+  for r in runs {
+    when.push("\{r.0.to_int()}-\{r.1.to_int()}ms")
+  }
+  let drawn = if wholes + parts > 0 { " whole=\{wholes}[\{when.join(" ")}] parts=\{parts} share=\{(self.drawn.v.2 * 1000.0).round() / 10.0}%" } else { "" }
+  io_println("PERF \{(1000.0 / dt).round().to_int()}Hz \{name}: frames=\{n} laid_in_motion=\{stray.length()} brought_in=[\{brought.join(" ")}]\{if built_from is Some(_) { " built_ahead_at_rest=[" + ahead.join(" ") + "]" } else { "" }} stray=[\{stray.join(" ")}]\{drawn}")
+  if stray.length() > 0 {
+    self.wrong.push("\{name}: laid out in a frame of motion: \{stray.join(" ")}")
+  }
+  if wholes.to_double() * dt > whole + 2.0 * dt {
+    self.wrong.push("\{name}: the whole window drawn \{wholes} times, for more than \{whole} ms: \{when.join(" ")}")
+  }
+}
+
+// (the frames an idle host draws in `ms`: those it is asked for, and those a timer wakes it for)
+fn ObPerf::drawn_in(self : ObPerf, ms : Double) -> Int {
+  let n = signals::ref_new(0)
+  let id = ui::on_frame_stats(fn(_s) { n.v += 1 })
+  // (a display's frame at a time: within one run Invar's Tester takes each frame it presented as one asking for the next
+  // (`run_as_host` compares `frames_on`, which `FakeHost::present` counts up), and only a run's first by what is wanted)
+  for _i in 0..<(ms / self.dt).round().to_int() { self.t.run_as_host(self.dt, skip_unasked=true) }
+  ui::remove_frame_stats(id)
+  n.v
+}
+
+///|
+/// Two seconds as an idle host lives them: it draws nothing.
+fn ObPerf::rests(self : ObPerf, world : World, name : String) -> Unit {
+  let why = self.t.wanted_why()
+  let idle = self.drawn_in(2000.0)
+  io_println("PERF idle \{name}: idle_2s=\{idle} \{why}")
+  if idle != 0 {
+    self.wrong.push("\{name}: \{idle} frames drawn at rest: \{why}")
+  }
+}
+
+// (a wait, once it is long enough to be said: the button turns quiet, the one beside it goes, and the look it had)
+let ob_wait_said : Array[Double] = [ob_wait_shows_ms, ob_wait_shows_ms + comma_tokens::ms_state_change, ob_wait_shows_ms + ob_part_ms]
+
+fn ObPerf::over(self : ObPerf) -> Unit {
+  self.t.dispose()
+  debug_assert(self.wrong.length() == 0, self.wrong.join("\n"))
+}
+
+// (the first `n` of the grants, given)
+fn ob_perf_grants(f : comma_app_state::ObFacts, n : Int) -> comma_app_state::ObFacts {
+  let g = comma_app_state::PermStatus::PermGranted
+  ob_perf_allowed(f, fn(p) { comma_app_state::HostPermissions::{ ..p, screen_recording: if n > 0 { g } else { p.screen_recording }, accessibility: if n > 1 { g } else { p.accessibility }, notifications: if n > 2 { g } else { p.notifications } } })
+}
+
+// (for how long, at most, all of the window is drawn while the mark's loop plays, ms: each frame of it is a shape of its
+// own in the glyph atlas, and where that lets one go for another Invar forgets the whole picture its host keeps, not only
+// what was drawn with it (ui's `shape_glyph_gone`, `h_present`). 0 once it forgets no more than that)
+let ob_perf_atlas_ms : Double = 600.0
+
+// (straight through all of it, resting where someone would)
+fn ob_perf_walk(world : World, hz : Double) -> Unit {
+  let p = ob_perf_start(hz~)
+  p.t.record_host()
+  p.moves(world, "the light, and the mark comes", ob_mark_ms + comma_tokens::ms_onboarding_logo_enter, whole=ob_mark_ms)
+  p.moves(world, "the mark's loop, and the welcome", ob_loop_ms + 100.0, whole=ob_perf_atlas_ms)
+  p.rests(world, "welcome")
+  p.row(msg("onboarding_intro_start"))
+  p.moves(world, "the light into its stage", 2300.0, goes=[ob_split_ms], built_from=Some(0.0), whole=ob_split_ms)
+  p.rests(world, "tools")
+  p.tools(["google"])
+  p.moves(world, "a tool flies to Home", 1200.0)
+  p.rests(world, "tools, one connected")
+  p.tell(comma_app_state::ObEvent::ObMain)
+  // (the window that goes by under the camera is more than half of the overlay, so all of it is drawn: only as it goes)
+  p.moves(world, "to the Router, one message on two screens", 6200.0, whole=ob_camera_ms)
+  p.rests(world, "router")
+  p.tell(comma_app_state::ObEvent::ObMain)
+  p.channel(ob_perf_code)
+  p.moves(world, "a code to scan", 1100.0, goes=ob_wait_said)
+  // (waited for, one small mark turns)
+  p.moves(world, "a code waited for", 1000.0)
+  debug_assert(p.drawn.v.2 < 0.01, "and nothing else is drawn: \{p.drawn.v.2}")
+  p.channel(ob_perf_live("imessage", "+15550142"))
+  p.moves(world, "linked, and the code goes", 700.0, goes=[comma_tokens::ms_state_change, ob_part_ms])
+  p.rests(world, "router, linked")
+  p.tell(comma_app_state::ObEvent::ObLooked("telegram"))
+  p.moves(world, "another channel looked at", 500.0)
+  p.tell(comma_app_state::ObEvent::ObPass)
+  // (out of sight there, Home turns to the Space being made)
+  p.moves(world, "to the Mac: seen", 4000.0, goes=[ob_camera_ms], whole=ob_camera_ms)
+  p.rests(world, "mac")
+  p.knows(fn(f) { ob_perf_grants(f, 1) })
+  p.moves(world, "answered by its own hand", 4400.0)
+  p.knows(fn(f) { ob_perf_grants(f, 2) })
+  p.moves(world, "told", 2700.0)
+  p.knows(fn(f) { ob_perf_grants(f, 3) })
+  p.moves(world, "all granted", 600.0, goes=[comma_tokens::ms_state_change])
+  p.tell(comma_app_state::ObEvent::ObMain)
+  p.moves(world, "to the Space", 1800.0, whole=ob_camera_ms)
+  p.rests(world, "space")
+  p.tell(comma_app_state::ObEvent::ObDraws(comma_app_state::ObDraft::{ ..p.flow.untracked().draft, theme: ob_theme("glacier") }))
+  p.moves(world, "its colours over the light", 700.0)
+  p.tell(comma_app_state::ObEvent::ObMain)
+  debug_assert(p.flow.untracked().phase == comma_app_state::ObPhase::ObAsking, "asked for, and not made by that")
+  p.saves()
+  debug_assert(p.flow.untracked().phase == comma_app_state::ObPhase::ObLeaving, "made, and on the way into Home")
+  p.moves(world, "into Home", 1700.0, whole=ob_leave_ms)
+  debug_assert(p.flow.untracked().phase == comma_app_state::ObPhase::ObGone, "there")
+  p.rests(world, "home")
+  io_println("PERF pictures: \{p.t.host_image_bytes_most()} bytes of them at most")
+  p.over()
+}
+
+test "onboarding v2 perf: at 240 Hz no frame of a motion lays anything out, and none is drawn at rest" (world : World) {
+  ob_perf_walk(world, 240.0)
+}
+
+test "onboarding v2 perf: at 120 Hz no frame of a motion lays anything out, and none is drawn at rest" (world : World) {
+  ob_perf_walk(world, 120.0)
+}
+
+test "onboarding v2 perf: at 60 Hz no frame of a motion lays anything out, and none is drawn at rest" (world : World) {
+  ob_perf_walk(world, 60.0)
+}
+
+test "onboarding v2 perf: a timer that wakes the app at rest is found, and so is a layout in a motion" (world : World) {
+  let p = ob_perf_start(at=Some(comma_app_state::ObStep::ObTools))
+  p.t.run_for(ob_built_at(ob_builds) + 100.0)
+  p.rests(world, "come back to")
+  debug_assert(p.wrong.length() == 0, "at rest as it is")
+  // (ten times a second, for nothing: no frame is asked for by it, the host is woken)
+  let stops = signals::ref_new(fn() { () })
+  let again : signals::Ref[() -> Unit] = signals::ref_new(fn() { () })
+  again.v = fn() { stops.v = ui::after(p.root, 100.0, fn() { (again.v)() }, later=true) }
+  // (counted from the frame before it: from one long past, it would first catch up with all it missed)
+  p.t.frame(ms=p.dt)
+  (again.v)()
+  let woken = p.drawn_in(2000.0)
+  (stops.v)()
+  // (and the wake the host was told of before is let go with the frame after)
+  p.t.frame(ms=p.dt)
+  let after = p.drawn_in(2000.0)
+  io_println("PERF a timer every 100 ms: idle_2s=\{woken}, and \{after} once it is stopped")
+  debug_assert(woken >= 19 && woken <= 21, "found: \{woken} frames")
+  debug_assert(after == 0, "and gone with it: \{after} frames")
+  // (a part that grows by its width, a little each frame)
+  let grows = comma_ui::Eased::new(0.0)
+  let _ = p.root.box(fn(b : view::View) -> Unit { let _ = b.over(.Is(true), edges=(Some(0.0), Some(0.0), None, None)).width(.By(fn() { Some(10.0 + 90.0 * grows.shown(b)) })).height(.Is(Some(1.0))) })
+  p.t.run_for(100.0)
+  comma_ui::cause(fn() { grows.go(p.root, 1.0, 200.0, ob_linear) })
+  p.moves(world, "a width in motion", 300.0)
+  debug_assert(p.wrong.length() == 1, "found")
+  p.t.dispose()
+}
+
+test "onboarding v2 perf: with motion reduced each step is there at once and at rest" (world : World) {
+  let p = ob_perf_start(reduced=true)
+  p.t.run_for(50.0)
+  debug_assert(p.seen(msg("onboarding_intro_title")) == 1.0 && p.seen(msg("onboarding_intro_start")) == 1.0, "all of the welcome, at once")
+  p.rests(world, "welcome, motion reduced")
+  debug_assert(p.flow.untracked().phase == comma_app_state::ObPhase::ObEntering, "and it waits as any does")
+  p.row(msg("onboarding_intro_start"))
+  p.t.run_for(500.0)
+  debug_assert(p.flow.untracked().phase == comma_app_state::ObPhase::ObAsking && p.seen(msg("onboarding_intro_title")) == 0.0, "the first step, at once")
+  p.rests(world, "tools, motion reduced")
+  for name in ["router", "mac", "space"] {
+    p.tell(comma_app_state::ObEvent::ObPass)
+    p.t.run_for(500.0)
+    p.rests(world, name + ", motion reduced")
+  }
+  p.tell(comma_app_state::ObEvent::ObMain)
+  p.saves()
+  // (past the moment a longer wait would have been said: its timer wakes the app once, for nothing)
+  p.t.run_for(ob_wait_shows_ms + 100.0)
+  debug_assert(p.flow.untracked().phase == comma_app_state::ObPhase::ObGone, "Home at once")
+  p.rests(world, "home, motion reduced")
+  p.over()
+}
+
+// (the one button pressed by its words, and the one frame after it)
+fn ObPerf::clicks(self : ObPerf, label : String) -> Unit {
+  match self.t.find(label) {
+    Some(at) => self.t.tap_once(at.0, at.1)
+    None => debug_assert(false, "no button says \{label}")
+  }
+}
+
+test "onboarding v2: a key held down and a double click take one step, and a quick answer never changes the button" (world : World) {
+  let p = ob_perf_start()
+  let at = fn() { p.flow.untracked().at }
+  let asks = fn() { p.flow.untracked().asks.length() }
+  p.enters()
+  // (⌘↵ held for a second, as the system goes on telling it: the next step's button is not pressed as well)
+  p.t.key(ui::key_enter, mods=ui::mod_cmd)
+  debug_assert(at() == 1, "one press, one step")
+  for _ in 0..<20 {
+    p.t.run_for(50.0)
+    p.t.key(ui::key_enter, mods=ui::mod_cmd, repeat=true)
+  }
+  debug_assert(at() == 1 && asks() == 0, "held: no second step, and nothing asked for")
+  p.t.key_release(ui::key_enter, mods=ui::mod_cmd)
+  p.t.key(ui::key_enter, mods=ui::mod_cmd)
+  debug_assert(at() == 1 && asks() == 1, "let go and pressed again: the channel is asked for")
+  p.t.key_release(ui::key_enter, mods=ui::mod_cmd)
+  // (a double click on Continue: not the next step's button as well)
+  p.channel(ob_perf_live("imessage", ""))
+  p.t.run_for(600.0)
+  p.clicks("Continue")
+  p.t.run_for(120.0)
+  p.clicks("Allow Screen Recording")
+  debug_assert(at() == 2 && asks() == 1, "the second click of the two asks for nothing")
+  // (allowed while what it is for is still being told: that runs out to its end, and nothing on the stage jumps)
+  p.t.run_for(ob_camera_ms + ob_work_parts[0].1 * 0.6)
+  // (granted within the wait nobody is told of: the button goes from one thing to allow to the next)
+  p.clicks("Allow Screen Recording")
+  debug_assert(asks() == 2, "asked for")
+  p.t.run_for(300.0)
+  debug_assert(p.t.find("Allow Screen Recording") is Some(_) && p.t.find("Continue without it") is None, "not said to be waited for yet")
+  p.knows(fn(f) { ob_perf_grants(f, 1) })
+  p.t.run_for(20.0)
+  debug_assert(p.t.find("Allow Accessibility") is Some(_), "the next one")
+  // (no answer: then it is said, and the way on is open)
+  p.clicks("Allow Accessibility")
+  p.t.run_for(ob_wait_shows_ms + 50.0)
+  debug_assert(p.t.find("Continue without it") is Some(_), "a wait long enough is said")
+  p.clicks("Continue without it")
+  debug_assert(at() == 3, "and left")
+  io_println("ONE STEP a held key, a double click, a quick answer: each one step")
+  p.t.dispose()
+}
+
+test "onboarding v2: the button takes a press while one of its looks still goes over into the other" (world : World) {
+  let p = ob_perf_start()
+  p.enters()
+  debug_assert(p.t.find("Continue") is None, "nothing connected: the way on is without")
+  p.tools(["google"])
+  p.t.run_for(50.0)
+  p.clicks("Continue")
+  debug_assert(p.flow.untracked().at == 1, "the quiet one, on its way out over it, does not take the press")
+  io_println("PRESSED while the button changes its look")
+  p.t.dispose()
+}
+
+test "onboarding v2: what stands on the stage is looked at, and nothing of it answers the pointer" (world : World) {
+  let p = ob_perf_start()
+  p.enters()
+  p.t.move_to(700.0, 895.0)
+  p.t.run_for(500.0)
+  // (over a widget, the divider of Home's panes, the drawing's bar and its foot)
+  let spots = [(700.0, 320.0), (985.0, 500.0), (1250.0, 90.0), (1000.0, 860.0), (860.0, 600.0)]
+  let looks = fn() -> String { p.t.drawn_instances_text() }
+  let rest = looks()
+  let lit : Array[String] = []
+  for at in spots {
+    p.t.move_to(at.0, at.1)
+    p.t.run_for(500.0)
+    if looks() != rest {
+      lit.push("(\{at.0}, \{at.1})")
+    }
+  }
+  io_println("POINTED AT on the stage: \{spots.length()} places, answered at [\{lit.join(" ")}]")
+  p.t.dispose()
+  debug_assert(lit.length() == 0, "answered: \{lit.join(" ")}")
+}
+
+test "onboarding v2: the welcome waits for its button, whatever else is pressed and however long that is" (world : World) {
+  let p = ob_perf_start()
+  let start = msg("onboarding_intro_start")
+  let waits = fn(what : String) { debug_assert(p.flow.untracked().phase == comma_app_state::ObPhase::ObEntering, "\{what}: it is left") }
+  // (none to press before it is there to be seen, and the keyboard's from then on)
+  p.t.run_for(ob_start_ms - 100.0)
+  debug_assert(p.seen(start) == 0.0 && p.t.query(view::Role::Button, label=start) is None, "not there yet, and none to be told of")
+  p.t.tap_once(720.0, 521.0)
+  waits("pressed where it is to come")
+  p.t.run_for(ob_welcome_ms - ob_start_ms + 200.0)
+  let has = fn() -> String { match p.t.focused() { Some(n) => n.label, None => "nothing" } }
+  debug_assert(p.seen(start) == 1.0 && has() == start, "\{has()} has the keyboard")
+  p.t.run_for(ob_loop_ms)
+  for at in [(200.0, 200.0), (720.0, 345.0), (720.0, 440.0), (640.0, 521.0), (1300.0, 860.0), (80.0, 838.0)] {
+    p.t.tap_once(at.0, at.1)
+    p.t.run_for(400.0)
+    waits("a press at \{at.0}, \{at.1}")
+  }
+  for k in [ui::key_escape, ui::key_code_down, ui::key_code_left, 1000 + 97] {
+    p.t.key(k)
+    p.t.key_release(k)
+    p.t.run_for(100.0)
+    waits("key \{k}")
+  }
+  // (the sound is let be: by its key, and by its button, whose first press opens its slider)
+  let muted = msg("onboarding_sound_muted")
+  let there = fn(label : String) -> Bool { p.t.query(view::Role::Button, label~) is Some(_) }
+  p.t.key(1000 + 109)
+  p.t.run_for(400.0)
+  debug_assert(there(muted), "muted by its key")
+  p.row(muted)
+  p.t.run_for(400.0)
+  debug_assert(there(muted) && p.t.query(view::Role::Slider, label=msg("onboarding_sound_slider")) is Some(_), "its slider, and no sound yet")
+  p.row(muted)
+  p.t.run_for(400.0)
+  debug_assert(!there(muted), "and back by its button")
+  waits("its sound")
+  p.rests(world, "welcome, pressed all over")
+  p.t.run_as_host(60000.0, skip_unasked=true)
+  waits("a minute on")
+  p.over()
+}
+
+test "onboarding v2: Start takes one step, however it is pressed" (world : World) {
+  let start = msg("onboarding_intro_start")
+  // (as the system tells of a key held on)
+  let held = fn(code : Int, mods : Int) {
+    fn(t : ui::Tester) {
+      t.key(code, mods~)
+      for _ in 0..<20 {
+        t.run_for(50.0)
+        t.key(code, mods~, repeat=true)
+      }
+      t.key_release(code, mods~)
+    }
+  }
+  let twice = fn(t : ui::Tester) {
+    t.tap_once(720.0, 521.0)
+    t.run_for(120.0)
+    t.tap_once(720.0, 521.0)
+  }
+  // (the sound's slider open, and with the keyboard: it goes with the rest)
+  let slider = fn(t : ui::Tester) -> Bool { t.query(view::Role::Slider, label=msg("onboarding_sound_slider")) is Some(_) }
+  let loud = fn(t : ui::Tester) {
+    let (x, y, w, h) = t.get(view::Role::Button, label=msg("onboarding_sound_volume", args=[("percent", "100")])).rect
+    t.tap_once(x + w / 2.0, y + h / 2.0)
+    t.run_for(300.0)
+    debug_assert(slider(t), "the slider is open")
+    held(ui::key_enter, 0)(t)
+  }
+  for way in [("a double click", twice), ("Enter", held(ui::key_enter, 0)), ("Space", held(ui::key_space, 0)), ("⌘↵", held(ui::key_enter, ui::mod_cmd)), ("Ctrl ↵", held(ui::key_enter, ui::mod_ctrl)), ("Enter over the slider", loud)] {
+    let p = ob_perf_start()
+    p.t.run_for(ob_welcome_ms + 300.0)
+    (way.1)(p.t)
+    let s = p.flow.untracked()
+    debug_assert(s.phase == comma_app_state::ObPhase::ObAsking && s.at == 0 && s.asks.length() == 0, "\{way.0}: the first step, no further, and nothing asked for")
+    p.t.run_for(ob_split_ms + 1200.0)
+    debug_assert(p.seen(start) == 0.0 && p.seen(msg("onboarding_intro_title")) == 0.0 && p.t.query(view::Role::Button, label=start) is None && !slider(p.t), "\{way.0}: all of the welcome is gone")
+    p.over()
+  }
+}
+
+test "onboarding v2: Start's keys before it is seen, whenever that is, come to what waiting for it does" (world : World) {
+  let whole = ob_perf_start()
+  whole.enters()
+  whole.t.run_for(2000.0)
+  let there = whole.t.drawn_instances_text()
+  whole.t.dispose()
+  let other : Array[String] = []
+  for way in [(120.0, ui::key_enter, 0), (1500.0, ui::key_space, 0), (3300.0, ui::key_enter, ui::mod_cmd), (4000.0, ui::key_enter, 0)] {
+    let (at, code, mods) = way
+    let p = ob_perf_start()
+    p.t.run_for(at)
+    p.t.key(code, mods~)
+    debug_assert(p.flow.untracked().phase == comma_app_state::ObPhase::ObAsking, "\{at.to_int()} ms: begun")
+    p.t.key_release(code, mods~)
+    p.moves(world, "begun at \{at.to_int()} ms", 2300.0, goes=[ob_split_ms], built_from=Some(0.0))
+    // (what was still to come of the welcome does not)
+    p.t.run_for(2500.0)
+    if p.t.drawn_instances_text() != there {
+      other.push("\{at.to_int()} ms")
+    }
+    p.rests(world, "begun at \{at.to_int()} ms")
+    p.over()
+  }
+  debug_assert(other.length() == 0, "not the same picture where begun at \{other.join(", ")}")
+}
+
+test "onboarding v2: closed at the welcome, the light lifts off Home, and no step is seen" (world : World) {
+  // (as the light comes up, as the mark's loop begins, and at rest)
+  for at in [900.0, ob_start_ms + 200.0, ob_welcome_ms + 1500.0] {
+    let p = ob_perf_start()
+    p.t.run_for(at)
+    p.row(msg("onboarding_close"))
+    debug_assert(p.flow.untracked().phase == comma_app_state::ObPhase::ObLeaving, "closed")
+    p.moves(world, "closed at \{at.to_int()} ms", ob_leave_ms + 300.0, goes=[ob_split_ms, ob_leave_ms], sees=fn() {
+      if p.seen(msg("onboarding_v2_tools_title")) > 0.0 {
+        p.wrong.push("the first step is seen")
+      }
+    })
+    debug_assert(p.flow.untracked().phase == comma_app_state::ObPhase::ObGone, "Home")
+    debug_assert(p.seen(msg("onboarding_intro_title")) == 0.0, "and nothing over it")
+    p.rests(world, "home, closed at \{at.to_int()} ms")
+    p.over()
+  }
+}
+
+test "onboarding v2: what is said takes the thread up, on the phone and in Comma" (world : World) {
+  let p = ob_perf_start()
+  p.enters()
+  p.tell(comma_app_state::ObEvent::ObPass)
+  let down = fn(words : String) -> Double {
+    match p.t.find(words) {
+      Some(at) => at.1
+      None => { debug_assert(false, "nowhere: \{words}"); 0.0 }
+    }
+  }
+  // (one line of each, there from the start; the talk's clock starts half the camera's way in)
+  let at = fn() -> (Double, Double) { (down("Perfect."), down("Dinner for six")) }
+  p.t.run_for(ob_camera_ms * 0.5 + ob_dots.0 - 20.0)
+  let heard = at()
+  p.t.run_for(800.0)
+  let writes = at()
+  p.t.run_for(ob_talk_ms)
+  let answered = at()
+  io_println("THREAD the phone's at \{heard.0.to_int()}, \{writes.0.to_int()}, \{answered.0.to_int()}; Comma's at \{heard.1.to_int()}, \{writes.1.to_int()}, \{answered.1.to_int()}")
+  p.t.dispose()
+  debug_assert(heard.0 - writes.0 > 8.0 && writes.0 - answered.0 > 8.0, "the phone's goes up for the dots, then for the answer")
+  debug_assert(heard.1 - writes.1 > 8.0 && writes.1 - answered.1 > 8.0, "Comma's for its tasks, then for the answer")
+}
+
+test "onboarding v2: a Space's cards go over to the colours picked as one, whoever draws them" (world : World) {
+  let p = ob_perf_start()
+  p.enters()
+  p.tools(["google", "github"])
+  for _ in 0..<3 {
+    p.tell(comma_app_state::ObEvent::ObPass)
+    p.t.run_for(2500.0)
+  }
+  let night = fn(name : String) -> comma_app_state::SpaceTheme { comma_app_state::SpaceTheme::{ ..ob_theme(name), mode: comma_app_state::SpaceThemeMode::ThemeDark } }
+  let picks = fn(name : String) { p.tell(comma_app_state::ObEvent::ObDraws(comma_app_state::ObDraft::{ ..p.flow.untracked().draft, theme: night(name) })) }
+  let ground = fn(name : String) -> Int64 { comma_ui::theme_scope(space_theme_scope(fn() { night(name) }), comma_ui::card_ground) }
+  picks("plain")
+  p.t.run_for(1200.0)
+  // (every large part painted on it: our own card, and the plates the pages Comma made stand on. Told by where it is and
+  // which of those there it is)
+  let large = fn() -> Array[(String, Int64)] {
+    let out : Array[(String, Int64)] = []
+    let there : Array[String] = []
+    for r in p.t.drawn_rects() {
+      if r.2 > 100.0 && r.3 > 100.0 {
+        let place = "\{r.0.round().to_int()},\{r.1.round().to_int()} \{r.2.round().to_int()}x\{r.3.round().to_int()}"
+        let mut nth = 0
+        for x in there { if x == place { nth += 1 } }
+        there.push(place)
+        out.push(("\{place} #\{nth}", r.4))
+      }
+    }
+    out
+  }
+  let cards : Array[String] = []
+  for r in large() { if r.1 == ground("plain") { cards.push(r.0) } }
+  let now = fn() -> Array[Int64] {
+    let out : Array[Int64] = []
+    for r in large() { if cards.contains(r.0) && !out.contains(r.1) { out.push(r.1) } }
+    out
+  }
+  let apart = fn(a : Int64, b : Int64) -> Double {
+    let mut most = 0.0
+    for shift in [24, 16, 8] {
+      let d = (((a >> shift) & 0xFFL) - ((b >> shift) & 0xFFL)).to_double().abs()
+      if d > most { most = d }
+    }
+    most
+  }
+  let told : Array[String] = []
+  let wrong : Array[String] = []
+  for name in ["glacier", "peony", "plain"] {
+    let mut was = now()[0]
+    let all = apart(was, ground(name))
+    let mut step = 0.0
+    let mut split = 0
+    picks(name)
+    for _ in 0..<(700.0 / p.dt).to_int() {
+      p.t.frame(ms=p.dt)
+      let at = now()
+      if at.length() != 1 { split += 1 }
+      let d = apart(was, at[0])
+      if d > step { step = d }
+      was = at[0]
+    }
+    told.push("\{name}: \{all.to_int()} of 255 in steps of \{step.to_int()} at most, \{split} frames of cards unlike each other")
+    if split > 0 || step > 3.0 || was != ground(name) { wrong.push(name) }
+  }
+  io_println("CARDS \{cards.length()} painted [\{cards.join("; ")}], \{told.join("; ")}")
+  p.t.dispose()
+  debug_assert(cards.length() == 4, "Meetings, and the three pages: \{cards.length()}")
+  debug_assert(wrong.length() == 0, "\{wrong.join(", ")}: \{told.join("; ")}")
+}
+
+test "onboarding v2: in any window on any screen the drawing goes out of the stage, and the Space stands whole on it" {
+  for size in [(1440.0, 900.0, 1200.0, 776.0), (1180.0, 760.0, 1100.0, 670.0), (1107.0, 692.0, 1027.0, 602.0), (1000.0, 680.0, 920.0, 560.0), (1920.0, 1080.0, 1200.0, 776.0), (2560.0, 1440.0, 1200.0, 776.0), (1728.0, 1117.0, 1728.0, 1079.0)] {
+    let (w, h, ww, wh) = size
+    let f = ob_frame(w, h)
+    let window = ((w - ww) / 2.0, 38.0, ww, wh)
+    let (past_x, past_y) = ob_past(f, window)
+    let (right, foot) = (f.stage.0 + f.stage.2, f.stage.1 + f.stage.3)
+    let at = fn(step : comma_app_state::ObStep) -> (Double, Double, Double) { ob_pose(f, Some(step), window) }
+    for step in [comma_app_state::ObStep::ObTools, comma_app_state::ObStep::ObRouter, comma_app_state::ObStep::ObSpace] {
+      let (x, y, z) = at(step)
+      debug_assert(x > f.stage.0 && y > f.stage.1, "\{w}x\{h}: its corner stands on the stage")
+      debug_assert(x + (ww + past_x) * z > right && y + (wh + past_y) * z > foot, "\{w}x\{h}: and it goes out at the right and at the foot")
+    }
+    let (_, near_y, near) = at(comma_app_state::ObStep::ObTools)
+    debug_assert(near_y + (wh - bar_high - page_fade_foot) * near > foot - 1.0, "\{w}x\{h}: the widgets are cut off by the stage and by nothing on it")
+    let (_, space_y, whole) = at(comma_app_state::ObStep::ObSpace)
+    debug_assert(space_y + (wh + comma_tokens::space_md) * whole < foot, "\{w}x\{h}: the Space's foot is on the stage")
+  }
+}

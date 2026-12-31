@@ -683,7 +683,20 @@ defmodule Comma.Admin do
         rejected_target_id,
         prepare,
         execute,
-        replay
+        replay,
+        execution \\ :transactional
+      )
+
+  def run_human_receipted_external_command(
+        actor_user,
+        action,
+        attrs,
+        rejected_target_type,
+        rejected_target_id,
+        prepare,
+        execute,
+        replay,
+        execution
       )
       when is_map(actor_user) and is_function(prepare, 3) and is_function(execute, 2) and
              is_function(replay, 2) do
@@ -703,9 +716,7 @@ defmodule Comma.Admin do
              :replay_succeeded
            ) do
         {:ok, event} ->
-          execute_audited(event, fn command_id ->
-            execute.(command_id, prepared.command)
-          end)
+          execute_receipted(event, prepared.command, execute, execution)
 
         {:replay_succeeded, event} ->
           replay_receipt(event, prepared.command, replay)
@@ -745,7 +756,8 @@ defmodule Comma.Admin do
         _rejected_target_id,
         _prepare,
         _execute,
-        _replay
+        _replay,
+        _execution
       ),
       do: {:error, :forbidden}
 
@@ -1701,6 +1713,164 @@ defmodule Comma.Admin do
     rescue
       error ->
         _ = finish_audit_event(event, "failed", "internal_error")
+        reraise error, __STACKTRACE__
+    end
+  end
+
+  defp execute_receipted(event, command, execute, :transactional) do
+    execute_audited(event, fn command_id -> execute.(command_id, command) end)
+  end
+
+  # The reservation lives in the audit row until settlement. Its lifetime is
+  # independent of the attempt lease, which can expire after a process dies.
+  defp execute_receipted(event, command, execute, {:package_sale, reserve}) do
+    with {:ok, effect, replay?} <-
+           observe_package_sale(:admin_package_sale_claim, fn ->
+             in_owned_transaction(event, &reserve_package_sale(&1, command, reserve))
+           end) do
+      result =
+        observe_package_sale(:admin_package_sale_stripe, fn ->
+          execute.(event.id, {command, effect})
+        end)
+
+      observe_package_sale(:admin_package_sale_audit, fn ->
+        in_owned_transaction(event, &settle_package_sale(&1, result, replay?))
+      end)
+    end
+  rescue
+    _error in [DBConnection.ConnectionError, Postgrex.Error] ->
+      {:error, :billing_policy_unavailable}
+  end
+
+  defp in_owned_transaction(event, fun) do
+    case Repo.transaction(fn ->
+           with {:ok, owned} <- lock_owned_audit_event(event), do: fun.(owned)
+         end) do
+      {:ok, result} -> result
+      {:error, reason} -> {:error, reason}
+    end
+  end
+
+  defp reserve_package_sale(event, command, reserve) do
+    # Acquire the lock only for the reservation check and write. The existing
+    # target index scopes the pending lookup to this package version.
+    %{rows: [[locked?]]} =
+      Repo.query!(
+        "SELECT pg_try_advisory_xact_lock(hashtextextended('comma_package_sale:' || $1, 0))",
+        [event.target_id]
+      )
+
+    cond do
+      not locked? ->
+        retry_package_sale(event, :admin_command_in_progress)
+
+      effect = event.evidence["package_sale"] ->
+        # Stripe can prune keys after 24 hours. Leave the reservation in place
+        # for reconciliation rather than sending a potentially new mutation.
+        {:ok, reserved_at, 0} = DateTime.from_iso8601(effect["reserved_at"])
+
+        if DateTime.diff(SystemsClock.utc_now(), reserved_at, :hour) < 23 do
+          {:ok, effect, true}
+        else
+          retry_package_sale(event, :stripe_price_reconciliation_required)
+        end
+
+      Repo.exists?(
+        from(other in AuditEvent,
+          where:
+            other.target_type == ^event.target_type and other.target_id == ^event.target_id and
+              other.action == ^event.action and other.outcome == "started" and
+                fragment("jsonb_exists(?, 'package_sale')", other.evidence)
+        )
+      ) ->
+        retry_package_sale(event, :admin_command_in_progress)
+
+      true ->
+        case reserve.(command) do
+          {:ok, effect} ->
+            effect = Map.put(effect, "reserved_at", DateTime.to_iso8601(SystemsClock.utc_now()))
+
+            event
+            |> Ecto.Changeset.change(evidence: %{"package_sale" => effect})
+            |> Repo.update!()
+
+            {:ok, effect, false}
+
+          {:error, reason} = error ->
+            with :ok <- finish_audit_event(event, "failed", public_error_code(reason)), do: error
+        end
+    end
+  end
+
+  defp settle_package_sale(event, {:ok, commit}, _replay?) do
+    case commit.() do
+      {:ok, public} = result ->
+        with :ok <- record_receipt(event.id, %{"result" => public}),
+             :ok <- finish_audit_event(event, "succeeded", nil) do
+          result
+        else
+          {:error, reason} -> Repo.rollback(reason)
+        end
+
+      {:error, _reason} ->
+        retry_package_sale(event, :stripe_price_update_uncertain)
+    end
+  end
+
+  defp settle_package_sale(event, {:error, reason} = error, false)
+       when reason in [:stripe_not_configured, :stripe_price_update_failed] do
+    with :ok <- finish_audit_event(event, "failed", public_error_code(reason)), do: error
+  end
+
+  defp settle_package_sale(event, {:error, reason}, _replay?) do
+    case reason do
+      :stripe_price_update_timed_out -> retry_package_sale(event, reason)
+      _ -> retry_package_sale(event, :stripe_price_update_uncertain)
+    end
+  end
+
+  defp retry_package_sale(event, reason) do
+    event
+    |> Ecto.Changeset.change(
+      lease_expires_at: SystemsClock.utc_now(),
+      error_code: public_error_code(reason)
+    )
+    |> Repo.update!()
+
+    {:error, reason}
+  end
+
+  defp observe_package_sale(operation, fun) do
+    started = SystemsClock.monotonic_time()
+
+    try do
+      result = fun.()
+
+      outcome =
+        case result do
+          {:error, :admin_command_in_progress} -> :conflict
+          {:error, :stripe_price_update_timed_out} -> :timeout
+          {:error, :stripe_price_update_failed} -> :rejected
+          {:error, :stripe_price_update_uncertain} -> :unavailable
+          {:error, _} -> :error
+          _ -> :ok
+        end
+
+      CommaProduct.Telemetry.emit_operation(
+        operation,
+        outcome,
+        SystemsClock.monotonic_time() - started
+      )
+
+      result
+    rescue
+      error ->
+        CommaProduct.Telemetry.emit_operation(
+          operation,
+          :error,
+          SystemsClock.monotonic_time() - started
+        )
+
         reraise error, __STACKTRACE__
     end
   end

@@ -1296,3 +1296,101 @@ test "dialog: unified group opacity on enter and exit, zero layout during animat
   debug_assert(t.query(view::Role::Dialog, label="Share task") is Some(_), "dialog stays open after rapid reopen")
   t.dispose()
 }
+
+test "pointer_tip_node: tracks pointer along a drawn_off seam, holds exit point on leave, and centers on drawn seam on keyboard focus" {
+  ui::set_pointing(None)
+  let off = signals::signal(380.0)
+  let dragging = signals::signal(false)
+  let layer = Layer::new()
+  set_dark(Some(false))
+  let t = ui::Tester::tree(
+    fn(root : view::View) -> Unit {
+      layer_node(root, layer)
+      let seam = root.box(fn(s : view::View) -> Unit {
+        let _ = s
+        .over(view::Live::Is(true), edges=(Some(0.0), Some(0.0), None, Some(0.0)))
+        .width(view::Live::Is(Some(10.0)))
+        .drawn_off(view::Live::By(fn() { (off.get(), 0.0) }))
+        .focusable(view::Live::Is(true))
+        .says(view::Live::Is(Some(view::said(view::Role::Button, label="Collapse sidebar"))))
+      })
+      pointer_tip_node(
+        layer,
+        seam,
+        fn() { "Click to collapse" },
+        side=view::Side::Right,
+        supporting=fn() { "Drag to resize" },
+        disabled=fn() { dragging.get() },
+        drawn_by=fn() { (off.get(), 0.0) },
+      )
+    },
+    w=900.0,
+    h=700.0,
+    theme=ui_theme,
+    platform=0,
+  )
+  t.run_shown(100.0)
+
+  // 1) Hover drawn_off seam near bottom (y=560): opens 14pt right of pointer, centered at y=560 (never at x~14 or y~350)
+  t.move_to(385.0, 560.0)
+  t.run_shown(500.0)
+  let tip1_node = t.get(view::Role::Tooltip, label="Click to collapse")
+  let tip1 = tip1_node.rect
+  let tip1_id = tip1_node.id
+  debug_assert(t.find("Drag to resize") is Some(_), "supporting line rendered")
+  debug_assert((tip1.0 - (385.0 + 14.0)).abs() <= 4.0, "tooltip anchored 14pt right of pointer on drawn_off seam: x=\{tip1.0}")
+  debug_assert(((tip1.1 + tip1.3 / 2.0) - 560.0).abs() <= 4.0, "tooltip centered vertically on pointer y=560: cy=\{tip1.1 + tip1.3 / 2.0}")
+
+  // 2) Move pointer up along the seam to y=180: follows pointer live on the same open tooltip node
+  t.frame(ms=50.0)
+  t.move_to(385.0, 180.0)
+  let tip2_node = t.get(view::Role::Tooltip, label="Click to collapse")
+  let tip2 = tip2_node.rect
+  debug_assert(tip2_node.id == tip1_id, "moving along seam reuses mounted tooltip node")
+  debug_assert(((tip2.1 + tip2.3 / 2.0) - 180.0).abs() <= 4.0, "tooltip follows pointer along seam to y=180: cy=\{tip2.1 + tip2.3 / 2.0}")
+
+  // 3) Leave seam to a different y (310): exit fade keeps last pointer y=180 (neither following to 310 nor snapping to 350)
+  t.frame(ms=50.0)
+  t.move_to(200.0, 310.0)
+  t.frame(ms=24.0)
+  let mut saw_exiting = false
+  for d in t.drawn() {
+    if d.words == "Click to collapse" {
+      saw_exiting = true
+      debug_assert((d.y - tip2.1).abs() <= 24.0, "exiting tooltip must stay near pointer exit y=\{tip2.1}, got \{d.y}")
+    }
+  }
+  debug_assert(saw_exiting, "exiting tooltip words must still be drawn mid-fade at 24ms")
+
+  // 4) Revive mid-exit via Tab (< ms_tooltip_exit) AND then hand off live back to mouse without Escape on the same NodeId
+  t.tab()
+  t.frame(ms=50.0)
+  let tip_revived = t.get(view::Role::Tooltip, label="Click to collapse")
+  debug_assert(tip_revived.id == tip1_id, "Tab during exit fade revives the same tooltip node")
+  debug_assert((tip_revived.rect.0 - (390.0 + 14.0)).abs() <= 4.0, "keyboard focus tooltip stands beside drawn seam right edge: x=\{tip_revived.rect.0}")
+  debug_assert(((tip_revived.rect.1 + tip_revived.rect.3 / 2.0) - 350.0).abs() <= 4.0, "keyboard focus tooltip centers on seam midpoint y=350: cy=\{tip_revived.rect.1 + tip_revived.rect.3 / 2.0}")
+
+  // Direct keyboard -> mouse handoff while tooltip remains open (no Escape in between): re-anchors beside pointer y=560
+  t.frame(ms=50.0)
+  t.move_to(385.0, 560.0)
+  t.frame(ms=50.0)
+  let tip_handoff = t.get(view::Role::Tooltip, label="Click to collapse")
+  debug_assert(tip_handoff.id == tip1_id, "direct keyboard->mouse handoff keeps same mounted tooltip node")
+  debug_assert((tip_handoff.rect.0 - (385.0 + 14.0)).abs() <= 4.0, "handoff tooltip stands 14pt right of pointer: x=\{tip_handoff.rect.0}")
+  debug_assert(((tip_handoff.rect.1 + tip_handoff.rect.3 / 2.0) - 560.0).abs() <= 4.0, "handoff tooltip moves from midpoint y=350 to pointer y=560: cy=\{tip_handoff.rect.1 + tip_handoff.rect.3 / 2.0}")
+
+  t.key(ui::key_escape)
+  t.run_shown(250.0)
+  debug_assert(t.query(view::Role::Tooltip, label="Click to collapse") is None, "Escape closes pointer tip")
+
+  // 5) Move off seam first so `pointed()` resets to false, re-hover seam, and toggle disabled (active drag): dismisses immediately
+  t.move_to(200.0, 420.0)
+  t.frame(ms=16.0)
+  t.move_to(385.0, 420.0)
+  t.run_shown(360.0)
+  debug_assert(t.query(view::Role::Tooltip, label="Click to collapse") is Some(_), "re-opened on hover")
+  cause(fn() { dragging.set(true) })
+  t.frame(ms=16.0)
+  debug_assert(t.query(view::Role::Tooltip, label="Click to collapse") is None, "disabled=true hides tooltip immediately on drag start")
+  t.dispose()
+}

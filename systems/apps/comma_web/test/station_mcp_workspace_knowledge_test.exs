@@ -106,7 +106,7 @@ defmodule CommaWeb.StationMcpWorkspaceKnowledgeTest do
     }
   end
 
-  test "CMFT Router StationMcp exposes knowledge__search + knowledge__record and enforces memory_writers",
+  test "CMFT Router StationMcp exposes workspace knowledge tools and enforces memory_writers",
        ctx do
     unauth_origin = %{
       "provider" => "slack",
@@ -123,7 +123,7 @@ defmodule CommaWeb.StationMcpWorkspaceKnowledgeTest do
     unauth_token = sign_token!(ctx, unauth_origin, "src_wk_1")
     writer_token = sign_token!(ctx, writer_origin, "src_wk_2")
 
-    # 1. tools/list exposes knowledge__search, knowledge__record, and knowledge__resolve
+    # 1. tools/list exposes all workspace knowledge tools
     list_resp =
       mcp_req(ctx.station, writer_token, %{
         "jsonrpc" => "2.0",
@@ -136,6 +136,7 @@ defmodule CommaWeb.StationMcpWorkspaceKnowledgeTest do
     tool_names = Jason.decode!(list_resp.resp_body)["result"]["tools"] |> Enum.map(& &1["name"])
     assert "knowledge__search" in tool_names
     assert "knowledge__record" in tool_names
+    assert "knowledge__defer" in tool_names
     assert "knowledge__resolve" in tool_names
 
     recent_us = (SystemsClock.system_time(:millisecond) - 60_000) * 1_000
@@ -230,9 +231,33 @@ defmodule CommaWeb.StationMcpWorkspaceKnowledgeTest do
     assert ok_res_body["isError"] == false
     [%{"type" => "text", "text" => resolved_json}] = ok_res_body["content"]
     assert %{"disposition" => "resolved", "state" => "resolved"} = Jason.decode!(resolved_json)
+
+    # 6. Only the authorized writer can defer the same due follow-up.
+    now = SystemsClock.system_time(:millisecond)
+
+    follow_up = %{
+      "kind" => "follow_up",
+      "subject" => "Incident report",
+      "value" => "Waiting for the report",
+      "sources" => record_args["sources"],
+      "next_check_at" => now - 60_000
+    }
+
+    created = call_tool(ctx.station, writer_token, 7, "knowledge__record", follow_up)
+    assert %{"isError" => false, "content" => [%{"text" => json}]} = created
+    assert %{"entry_id" => id, "disposition" => "created"} = Jason.decode!(json)
+    args = %{"entry_id" => id, "next_check_at" => now + 3_600_000}
+
+    denied = call_tool(ctx.station, unauth_token, 8, "knowledge__defer", args)
+    assert denied["isError"] == true
+    assert Enum.any?(denied["content"], &(&1["text"] =~ "Memory in this workspace"))
+
+    deferred = call_tool(ctx.station, writer_token, 9, "knowledge__defer", args)
+    assert %{"isError" => false, "content" => [%{"text" => json}]} = deferred
+    assert %{"disposition" => "deferred", "superseded_entry_id" => ^id} = Jason.decode!(json)
   end
 
-  test "CMFT Worker StationMcp exposes only knowledge__search read-only and rejects knowledge__record and knowledge__resolve",
+  test "CMFT Worker StationMcp exposes only knowledge__search and rejects all knowledge writes",
        ctx do
     writer_origin = %{
       "provider" => "slack",
@@ -305,6 +330,7 @@ defmodule CommaWeb.StationMcpWorkspaceKnowledgeTest do
     worker_tools = Jason.decode!(list_resp.resp_body)["result"]["tools"] |> Enum.map(& &1["name"])
     assert "knowledge__search" in worker_tools
     refute "knowledge__record" in worker_tools
+    refute "knowledge__defer" in worker_tools
     refute "knowledge__resolve" in worker_tools
 
     search_resp =
@@ -327,7 +353,12 @@ defmodule CommaWeb.StationMcpWorkspaceKnowledgeTest do
 
     for {req_id, tool_name, args} <- [
           {13, "knowledge__record", record_args},
-          {14, "knowledge__resolve", %{"entry_id" => entry_id}}
+          {14, "knowledge__resolve", %{"entry_id" => entry_id}},
+          {15, "knowledge__defer",
+           %{
+             "entry_id" => entry_id,
+             "next_check_at" => SystemsClock.system_time(:millisecond) + 3_600_000
+           }}
         ] do
       resp =
         mcp_req(ctx.station, worker_token, %{
@@ -340,6 +371,19 @@ defmodule CommaWeb.StationMcpWorkspaceKnowledgeTest do
       assert resp.status == 200
       assert %{"error" => %{"code" => -32_602}} = Jason.decode!(resp.resp_body)
     end
+  end
+
+  defp call_tool(station, token, id, name, args) do
+    resp =
+      mcp_req(station, token, %{
+        "jsonrpc" => "2.0",
+        "id" => id,
+        "method" => "tools/call",
+        "params" => %{"name" => name, "arguments" => args}
+      })
+
+    assert resp.status == 200
+    Jason.decode!(resp.resp_body)["result"]
   end
 
   defp sign_token!(ctx, origin, source_id) do

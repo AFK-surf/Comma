@@ -168,8 +168,7 @@ export function extractTaskWhiteboardMediaItems(
       seenKeys.add(sourceKey);
       if (blobUuid) seenBlobs.add(blobUuid);
 
-      const defaultName = kind === "video" ? "video.mp4" : "image.png";
-      const fileName = attachment.fileName || attachment.title || defaultName;
+      const fileName = attachment.fileName || attachment.title || "";
       const mimeType =
         attachment.mimeType || (kind === "video" ? "video/mp4" : "image/png");
 

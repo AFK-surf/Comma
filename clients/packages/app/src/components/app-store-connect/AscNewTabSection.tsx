@@ -1,12 +1,13 @@
-// The New Tab page's App Store Connect part, while the workspace has the plugin: the default app's launch readiness.
+// The App Store Connect overview tab, while the workspace has the plugin: the default app's launch readiness.
 // Its title names the app every view opens on and switches it. Signed in, one card says where the app stands (what
 // needs the person, as a queue that opens each view, or that it is ready) and hands what needs the person to Comma
 // in one place; then every view in the order of the work (build and test, store listing, App Review, growth) as one
-// card per stage, each row with its line from the server. What the address bar holds narrows the views to one list.
+// card per stage, each row with its line from the server.
 // Not signed in (or the sign-in expired), it offers the sign-in and nothing that would only lead to it.
 import { useCall, useTopic } from "@comma/core-client";
 import type { AscSummaryItem, AscViewName } from "@comma/core/contract";
 import { useCommaLocale, useCommaMessages } from "@comma/i18n/react";
+import { Button } from "@comma/ui/components/Button";
 import { CircleCheckIcon, ChevronRightSmallIcon } from "@comma/ui/components/icons";
 import { cx } from "@comma/ui/components/utils";
 import { useEffect } from "react";
@@ -15,22 +16,26 @@ import {
   AscAppSwitcher,
   AscCard,
   AscConnect,
+  AscLoading,
+  AscStateMessage,
   AscToneMark,
   ascAgentPrompt,
   ascPressRow,
   type AscTaskTarget,
 } from "./AscKit";
-import { ascPhases, ascViewEntry, ascViews, type AscViewEntry } from "./ascViews";
+import { ascPhases, ascViewEntry, type AscViewEntry } from "./ascViews";
 import { useAscPreload } from "./AscAppIcon";
 
 const PLUGIN = "app-store-connect";
 
 /**
- * The workspace whose App Store Connect plugin a page offers: `workspace` (empty: the one plugins default to) once
- * its catalog says the plugin is installed there.
+ * The workspace whose App Store Connect plugin a page offers: `workspace` (empty: the one plugins default to; `null`
+ * skips subscribing while the surface is closed) once its catalog says the plugin is installed there.
  */
-export function useAscWorkspace(workspace: string): string | undefined {
-  const { value: plugins } = useTopic({ topic: "plugins", workspace, prefer: "" });
+export function useAscWorkspace(workspace: string | null): string | undefined {
+  const { value: plugins } = useTopic(
+    workspace === null ? null : { topic: "plugins", workspace, prefer: "" }
+  );
   return plugins?.status === "ready" && plugins.installed.includes(PLUGIN)
     ? plugins.workspace
     : undefined;
@@ -38,52 +43,83 @@ export function useAscWorkspace(workspace: string): string | undefined {
 
 export function AscNewTabSection({
   installedIn,
-  query,
   onOpen,
+  onOpenPlugins,
   onOpenTask,
 }: {
   /** The workspace with the plugin (`useAscWorkspace`). */
   installedIn: string;
-  /** What the address bar holds: the views whose name or purpose has it. */
-  query: string;
   onOpen: (view: AscViewName, workspace: string) => void;
+  /** Opens Plugins so the person can turn App Store Connect back on when disabled. */
+  onOpenPlugins?: (() => void) | undefined;
   /** Shows the Task the sign-in runs in. */
   onOpenTask: (task: AscTaskTarget) => void;
 }) {
   const messages = useCommaMessages();
   const locale = useCommaLocale();
   const call = useCall();
-  const { value: status } = useTopic({ topic: "ascStatus", workspace: installedIn });
-  const ready = status?.status === "ready" ? status.data : undefined;
-  const apps = ready?.connected ? ready.apps : [];
+  const { value: plugins } = useTopic({
+    topic: "plugins",
+    workspace: installedIn,
+    prefer: "",
+  });
+  const catalogReady =
+    plugins?.status === "ready" &&
+    (!installedIn || !plugins.workspace || plugins.workspace === installedIn);
+  const installed = catalogReady && plugins.installed.includes(PLUGIN);
+  const uninstalled = catalogReady && !plugins.installed.includes(PLUGIN);
+  const loadFailedFromCatalog = plugins?.status === "error";
+  const canSubscribeAsc = installed;
+  const { value: status } = useTopic(
+    canSubscribeAsc ? { topic: "ascStatus", workspace: installedIn } : null,
+    { lingerMs: 0 }
+  );
+  const ready = canSubscribeAsc && status?.status === "ready" ? status.data : undefined;
+  const disabled =
+    uninstalled ||
+    (ready !== undefined && !ready.plugin_enabled) ||
+    (canSubscribeAsc &&
+      status?.status === "error" &&
+      status.problem === "plugin_disabled");
+  const signIn =
+    disabled || !installed
+      ? null
+      : ready
+        ? ready.needs_reauthorization
+          ? "again"
+          : !ready.connected
+            ? "first"
+            : null
+        : status?.status === "error"
+          ? status.problem === "reauthorization_required"
+            ? "again"
+            : status.problem === "not_connected"
+              ? "first"
+              : null
+          : null;
+  const loadFailed =
+    !disabled && !signIn && (loadFailedFromCatalog || status?.status === "error");
+  const loading =
+    !disabled &&
+    !signIn &&
+    !loadFailed &&
+    (!installed || !status || status.status === "loading");
+  const apps = !disabled && ready?.connected ? ready.apps : [];
   const app = apps.find((a) => a.id === ready?.default_app_id) ?? apps[0];
-  const signIn = ready
-    ? ready.needs_reauthorization
-      ? "again"
-      : !ready.connected
-        ? "first"
-        : null
-    : null;
   const { value: summary } = useTopic(
-    app && !signIn ? { topic: "ascSummary", workspace: installedIn, locale } : null
+    canSubscribeAsc && !disabled && app && !signIn
+      ? { topic: "ascSummary", workspace: installedIn, locale }
+      : null,
+    { lingerMs: 0 }
   );
   useAscPreload(app?.icon_url);
-  // A New Tab page opened after a sign-in elsewhere reads the account again rather than offer the sign-in twice.
+  // An overview tab opened after a sign-in elsewhere reads the account again rather than offer the sign-in twice.
   useEffect(() => {
     if (signIn)
       void call("asc.refresh", { workspace: installedIn }).catch(() => undefined);
     // oxlint-disable-next-line react-hooks/exhaustive-deps -- once per page opened.
   }, []);
 
-  const needle = query.trim().toLowerCase();
-  // An address being typed is not a search for a view.
-  const searching = needle !== "" && !/[./:]/.test(needle);
-  const matches = ascViews.filter(
-    (entry) =>
-      !searching ||
-      entry.title(messages).toLowerCase().includes(needle) ||
-      entry.summary(messages).toLowerCase().includes(needle)
-  );
   const lines =
     summary?.status === "ready"
       ? new Map(summary.data.items.map((item) => [item.view, item]))
@@ -118,31 +154,55 @@ export function AscNewTabSection({
         ) : null}
       </header>
 
-      {signIn ? (
+      {disabled ? (
+        <AscCard>
+          <AscStateMessage
+            action={
+              onOpenPlugins ? (
+                <Button
+                  hierarchy="secondary-gray"
+                  onPress={onOpenPlugins}
+                  size="medium"
+                >
+                  {messages.asc_shell_open_plugins()}
+                </Button>
+              ) : undefined
+            }
+            body={messages.asc_disabled()}
+            title={messages.asc_shell_disabled_title()}
+          />
+        </AscCard>
+      ) : signIn ? (
         <AscConnect
           again={signIn === "again"}
           compact
           onOpenTask={onOpenTask}
           workspace={installedIn}
         />
-      ) : searching ? (
-        matches.length ? (
-          <AscCard>
-            {matches.map((entry) => (
-              <AscViewRow
-                entry={entry}
-                key={entry.view}
-                line={lines?.get(entry.view)}
-                lineState={lineState}
-                onOpen={open}
-              />
-            ))}
-          </AscCard>
-        ) : (
-          <p className="m-0 px-lg text-sm text-tertiary">
-            {messages.asc_search_empty({ query: query.trim() })}
-          </p>
-        )
+      ) : loadFailed ? (
+        <AscCard>
+          <AscStateMessage
+            action={
+              <Button
+                hierarchy="secondary-gray"
+                onPress={() =>
+                  void (
+                    loadFailedFromCatalog
+                      ? call("plugins.refresh", { workspace: installedIn })
+                      : call("asc.refresh", { workspace: installedIn })
+                  ).catch(() => undefined)
+                }
+                size="medium"
+              >
+                {messages.asc_retry()}
+              </Button>
+            }
+            body={messages.asc_shell_load_failed_body()}
+            title={messages.asc_shell_load_failed_title()}
+          />
+        </AscCard>
+      ) : loading ? (
+        <AscLoading label={messages.asc_refreshing()} />
       ) : (
         <>
           <AscReadiness

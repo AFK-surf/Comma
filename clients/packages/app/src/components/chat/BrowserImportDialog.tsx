@@ -46,7 +46,7 @@ export function BrowserImportDialog({
   const bridge = getNativeBridge();
   const [profiles, setProfiles] = useState<BrowserImportProfile[]>();
   const [selected, setSelected] = useState<ReadonlySet<string>>(new Set());
-  const [message, setMessage] = useState<string>();
+  const [notice, setNotice] = useState<"none" | "failed" | BrowserCookieImportResult>();
   const [outcomes, setOutcomes] = useState<ProfileOutcome[]>([]);
   const [pending, setPending] = useState(false);
   const [done, setDone] = useState(false);
@@ -61,15 +61,15 @@ export function BrowserImportDialog({
         setSelected(
           new Set(found.filter((profile) => profile.status === "ready").map(profileKey))
         );
-        if (found.length === 0) setMessage(m.settings_browser_import_none());
+        if (found.length === 0) setNotice("none");
       })
       .catch(() => {
-        if (current) setMessage(m.settings_browser_import_failed());
+        if (current) setNotice("failed");
       });
     return () => {
       current = false;
     };
-  }, [bridge, m]);
+  }, [bridge]);
 
   // Sites are what the user signed in to; cookies are not.
   const counted = (count: number) => ({
@@ -134,7 +134,7 @@ export function BrowserImportDialog({
   const runImport = async () => {
     if (chosen.length === 0 || pending) return;
     setPending(true);
-    setMessage(undefined);
+    setNotice(undefined);
     try {
       const result = await bridge.browserSidebar.importCookies({
         profiles: chosen.map(({ profileDirectory, source }) => ({
@@ -142,7 +142,7 @@ export function BrowserImportDialog({
           source,
         })),
       });
-      setMessage(resultMessage(result));
+      setNotice(result);
       if (result.status === "imported") {
         setOutcomes([
           ...result.profiles.map((profile) => ({ read: true as const, ...profile })),
@@ -152,7 +152,7 @@ export function BrowserImportDialog({
         onImported?.(result);
       }
     } catch {
-      setMessage(m.settings_browser_import_failed());
+      setNotice("failed");
     } finally {
       setPending(false);
     }
@@ -166,7 +166,15 @@ export function BrowserImportDialog({
         if (!open && !pending) onClose();
       }}
       title={m.browser_import_sign_ins()}
-      description={message ?? m.browser_import_dialog_description()}
+      description={
+        notice === "none"
+          ? m.settings_browser_import_none()
+          : notice === "failed"
+            ? m.settings_browser_import_failed()
+            : notice
+              ? resultMessage(notice)
+              : m.browser_import_dialog_description()
+      }
       actions={
         done
           ? [{ label: m.browser_import_done(), hierarchy: "primary", onPress: onClose }]
@@ -264,7 +272,7 @@ export function BrowserImportDialog({
                     else next.delete(key);
                     return next;
                   });
-                  setMessage(undefined);
+                  setNotice(undefined);
                 }}
               />
             );

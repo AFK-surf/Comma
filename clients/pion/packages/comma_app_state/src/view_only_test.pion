@@ -1,0 +1,97 @@
+// The app's model only looked at: what the app knows shows in it, where the app is does not, and it does nothing.
+
+import "comma_tokens"
+
+fn vot_sidebar_width(m : AppModel, words : String) -> Unit {
+  let _ = m.dispatch(AppAction::Settings(SettingsAction::Do(SettingsCmd::SetPref(sidebar_width_pref, words))))
+}
+
+fn vot_tab(m : AppModel, nav : Nav) -> Unit {
+  let _ = m.dispatch(AppAction::WorkspaceTabs(WorkspaceTabAct::OpenTarget(WorkspaceTabTarget::TabRoute(Route::Place(nav)), true)))
+}
+
+test "view only: nothing asked of it is done, in it or in the app" {
+  let m = hs_model()
+  let told : Array[Effect] = []
+  m.on_effect(fn(e : Effect) { told.push(e) })
+  let v = m.as_view_only()
+  let (rev, layout) = (m.rev.get(), m.spaces_home.layout.get())
+  for a in [
+    AppAction::Navigate(Route::Place(Nav::Apps)),
+    AppAction::OpenPalette,
+    AppAction::ToggleRightSidebar,
+    AppAction::OpenSettings(SettingsTab::Permissions),
+    AppAction::SendTo("home", "hello"),
+    AppAction::Spaces(SpacesAct::SpacesOpen("b")),
+    AppAction::Spaces(SpacesAct::SpacesRemove("p", "Prices")),
+    AppAction::Spaces(SpacesAct::SpacesCreate("Trip", "globe", SpaceTheme::plain())),
+    AppAction::WorkspaceTabs(WorkspaceTabAct::OpenTarget(WorkspaceTabTarget::TabRoute(Route::Place(Nav::Apps)), true)),
+    AppAction::Settings(SettingsAction::Do(SettingsCmd::OpenArea("labels"))),
+    AppAction::Clock(1L),
+  ] {
+    debug_assert(v.dispatch(a).length() == 0, "it asks the host for nothing")
+    v.act(a)
+  }
+  debug_assert(told.length() == 0, "the app's host was told of \{told.length()}")
+  debug_assert(m.rev.get() == rev, "the app has nothing to bring up to date")
+  for x in [m, v] {
+    debug_assert(x.route.get() == Route::Home && x.palette.get() is None && x.settings.get() is None && !x.right_sidebar_open.get(), "nobody went anywhere")
+    debug_assert(x.spaces_home.layout.get() == layout && x.spaces_home.active.get() == "a", "Home is as it was")
+    debug_assert(x.clock.get() != 1L)
+  }
+}
+
+test "view only: what the app comes to know shows in it" {
+  let m = hs_model()
+  let v = m.as_view_only()
+  let _ = m.dispatch(AppAction::Clock(fixture_now_ms + 60000L))
+  let given = HostPermissions::{ ..host_permissions_default, available: true, notifications: PermStatus::PermGranted }
+  let _ = m.dispatch(AppAction::HostPermissionsLoaded(given))
+  let _ = hs_do(m, SpacesAct::SpacesRefreshing(["p"], 0))
+  debug_assert(v.clock.get() == fixture_now_ms + 60000L, "the time")
+  debug_assert(v.host_permissions.get() == given, "a grant")
+  debug_assert(v.spaces_home.refreshing.get() == ["p"] && v.spaces_home.ready.get(), "a widget brought up to date")
+}
+
+test "view only: where the app is, and what stands open in it, is its own" {
+  // (in a workspace, for this device to keep its tabs by)
+  let m = hs_model()
+  let _ = m.dispatch(AppAction::Surface(SurfaceAct::WorkspacesLoaded([wt_ws("ws-1", "Garden")], "ws-1")))
+  let _ = hs_do(m, SpacesAct::SpacesRows(hs_layout(), true, 0, "dev"))
+  vot_sidebar_width(m, "480")
+  let _ = m.dispatch(AppAction::Settings(SettingsAction::Do(SettingsCmd::SetPref(SidebarPage::HomeSide.folded_pref(), "true"))))
+  m.set_workspace_tabs_enabled(true)
+  vot_tab(m, Nav::Apps)
+  let _ = m.dispatch(AppAction::Navigate(Route::Place(Nav::Apps)))
+  debug_assert(m.pref(workspace_tabs_pref, "") != "", "its tabs are kept")
+  // (gone somewhere before it was looked at, and on from there after)
+  let v = m.as_view_only()
+  v.set_workspace_tabs_enabled(true)
+  let at_home = fn(why : String) {
+    debug_assert(v.route.get() == Route::Home && !v.can_back() && !v.can_forward(), "\{why}: it is on Home, with nowhere to go back to")
+    debug_assert(v.palette.get() is None && v.settings.get() is None && !v.right_sidebar_open.get(), "\{why}: nothing stands open in it")
+    debug_assert(v.more.search_for.get() == "" && v.files_held.get() is None, "\{why}: nothing is looked for in it, or held over it")
+    debug_assert(v.workspace_tabs.tabs.get().length() == 1 && v.is_lone_blank_home_tab(), "\{why}: Home's is its one tab")
+    debug_assert(v.page_sidebar_width() == comma_tokens::shell_sidebar_width && !v.page_sidebar_folded(SidebarPage::HomeSide), "\{why}: its column stands as it does for someone new")
+    debug_assert(v.spaces_home.active.get() == "a", "\{why}: and the Space is the one that was open")
+  }
+  at_home("made")
+  vot_tab(m, Nav::Inbox)
+  vot_sidebar_width(m, "500")
+  let _ = m.dispatch(AppAction::Navigate(Route::Place(Nav::Drive)))
+  let _ = m.dispatch(AppAction::OpenPalette)
+  let _ = m.dispatch(AppAction::ToggleRightSidebar)
+  let _ = m.dispatch(AppAction::OpenSettings(SettingsTab::Permissions))
+  let _ = m.dispatch(AppAction::More(MoreAct::SearchOpen("home")))
+  let _ = m.dispatch(AppAction::FilesHeld(Some((600.0, 400.0))))
+  let _ = hs_do(m, SpacesAct::SpacesOpen("b"))
+  at_home("the app went on")
+  // (and the other way: a Space shown in it is open there alone)
+  v.spaces_home.active.set("c")
+  debug_assert(m.spaces_home.active.get() == "b" && m.route.get() == Route::Place(Nav::Drive) && m.workspace_tabs.tabs.get().length() > 1, "the app is where it went")
+}
+
+test "view only: one that is looked at only is so already" {
+  let v = hs_model().as_view_only()
+  debug_assert(physical_equal(v.as_view_only(), v))
+}

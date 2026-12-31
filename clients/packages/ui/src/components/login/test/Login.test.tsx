@@ -1,9 +1,28 @@
 import userEvent from "@testing-library/user-event";
 import { act, fireEvent, render, screen } from "@comma/test-utils/render";
-import { describe, expect, it, vi } from "vitest";
+import { initializeCommaI18n } from "@comma/i18n";
+import { describe, expect, it, onTestFinished, vi } from "vitest";
 import { Login } from "../Login";
 
 describe("Login", () => {
+  it.each(["en", "zh-CN"] as const)(
+    "uses localized form labels without custom copy in %s",
+    (locale) => {
+      onTestFinished(() => {
+        initializeCommaI18n(["en"]);
+      });
+      initializeCommaI18n([locale]);
+      const zh = locale === "zh-CN";
+      render(<Login mode="email" />);
+      expect(
+        screen.getByRole("region", { name: zh ? "登录" : "Sign in" })
+      ).toBeVisible();
+      expect(
+        screen.getByRole("textbox", { name: zh ? "邮箱" : "Email" })
+      ).toHaveAttribute("placeholder", "name@example.com");
+    }
+  );
+
   it("enables email continuation and submits the trimmed value", async () => {
     const user = userEvent.setup();
     const onEmailChange = vi.fn();

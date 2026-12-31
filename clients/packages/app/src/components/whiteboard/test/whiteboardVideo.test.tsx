@@ -1,6 +1,15 @@
-import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { renderWithLocale } from "../../../test/renderWithLocale";
+import {
+  act,
+  cleanup,
+  fireEvent,
+  render,
+  screen,
+  waitFor,
+} from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { initializeCommaI18n } from "@comma/i18n";
+import { afterEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import { CommaI18nProvider } from "@comma/i18n/react";
 import { installUiClock } from "@comma/ui/clock";
 import { commaReducedMotionAttribute } from "@comma/ui/tokens";
@@ -36,6 +45,7 @@ import {
   seekVideoCoalesced,
   WHITEBOARD_MEDIA_DRAG_MIME,
 } from "../mediaDrop";
+import { whiteboardMediaFileStem, whiteboardMediaTitle } from "../mediaTitle";
 import { VideoEditorBar } from "../VideoEditorBar";
 import type { WhiteboardClient } from "../whiteboardApi";
 import { WhiteboardPanel } from "../WhiteboardPanel";
@@ -362,6 +372,116 @@ describe("Whiteboard Video Nodes, Drag-and-Drop & Dedicated Video Toolbar (v6 §
     expect(text).toContain('trim="1500,8200"');
   });
 
+  it.each([
+    ["en", "zh-CN", ".mp4", "Video", "视频"],
+    ["zh-CN", "en", ".mp4", "视频", "Video"],
+    ["en", "zh-CN", ".png", "Image", "图片"],
+    ["zh-CN", "en", ".png", "图片", "Image"],
+    ["en", "zh-CN", "demo.mp4", "demo", "demo"],
+    ["zh-CN", "en", "demo.mp4", "demo", "demo"],
+    ["en", "zh-CN", "Video.mp4", "Video", "Video"],
+    ["zh-CN", "en", "Video.mp4", "Video", "Video"],
+  ] as const)(
+    "switches %s to %s after dropping %s",
+    async (from, to, fileName, before, after) => {
+      const video = fileName.endsWith(".mp4");
+      mockDesktopViewport();
+      const texts: string[] = [];
+      vi.spyOn(HTMLCanvasElement.prototype, "getContext").mockReturnValue(
+        makeFakeContext(texts)
+      );
+      const clock = createVirtualUiClock({ start: BASE_TS, frameMs: 16 });
+      const restore = installUiClock(clock);
+      onTestFinished(restore);
+      const board = createEmptyBoard({
+        id: "wb_video_locale",
+        title: "Clips",
+        conversationId: "cnv1_vid",
+        nowMs: BASE_TS,
+      });
+      const saved: WhiteboardDocument[] = [];
+      const client: WhiteboardClient = {
+        getWhiteboard: async () => ({ kind: "ok", board, revision: "rev_1" }),
+        putWhiteboard: async (_group, doc) => {
+          saved.push(doc);
+          return { kind: "ok", board: doc, revision: "rev_2" };
+        },
+        pinMessageAttachment: async () => ({
+          path: `/uploads/cccccccccccccccccccccc-${fileName}`,
+          name: fileName,
+          size: 512,
+        }),
+        uploadGroupFile: vi.fn(),
+        fetchGroupFileBlob: async () => null,
+        runImageOp: vi.fn(),
+      };
+      const panel = (
+        <CommaAuthContext.Provider value={createFakeAuth()}>
+          <DraftSelectionsProvider>
+            <WhiteboardPanel
+              workspaceId="ws_1"
+              groupId="grp_1"
+              conversationId="cnv1_vid"
+              boardId={board.id}
+              whiteboardClient={client}
+            />
+          </DraftSelectionsProvider>
+        </CommaAuthContext.Provider>
+      );
+      const { switchLocale } = renderWithLocale(panel, from);
+      const target = await screen.findByTestId("whiteboard-panel");
+      await waitFor(() => expect(target).toHaveAttribute("data-board-ready", "true"));
+      await act(async () => {
+        fireEvent(
+          target,
+          Object.assign(
+            new MouseEvent("drop", { bubbles: true, clientX: 300, clientY: 250 }),
+            {
+              dataTransfer: {
+                types: [WHITEBOARD_MEDIA_DRAG_MIME],
+                files: [],
+                getData: (mime: string) =>
+                  mime === WHITEBOARD_MEDIA_DRAG_MIME
+                    ? JSON.stringify({
+                        kind: video ? "video" : "image",
+                        groupId: "grp_1",
+                        conversationId: "cnv1_vid",
+                        messageId: "m_1",
+                        attachmentIndex: 0,
+                        fileName,
+                        mimeType: video ? "video/mp4" : "image/png",
+                      })
+                    : "",
+              },
+            }
+          )
+        );
+      });
+      await act(async () => clock.advanceFrames(90));
+      fireEvent.click(
+        screen.getByRole("button", { name: from === "en" ? "Next item" : "下一项" })
+      );
+      if (video) fireEvent.click(screen.getByTestId("whiteboard-video-editor-toggle"));
+      await act(async () => clock.advanceFrames(90));
+      const editorTitle = video
+        ? screen.getByTestId("whiteboard-video-editor-title")
+        : null;
+      expect(texts).toContain(before);
+      if (video) expect(editorTitle).toHaveTextContent(before);
+      const doc = saved.at(-1);
+      expect(doc?.nodes[0]?.title).toBe(fileName.startsWith(".") ? "" : before);
+      expect(validateBoard(JSON.parse(JSON.stringify(doc))).ok).toBe(true);
+      texts.length = 0;
+      act(() => clock.advanceFrames(1));
+      expect(texts).toHaveLength(0);
+      switchLocale(to);
+      act(() => clock.advanceFrames(1));
+      expect(texts).toContain(after);
+      if (video) expect(editorTitle).toHaveTextContent(after);
+      expect(screen.getByTestId("whiteboard-panel")).toBe(target);
+    }
+  );
+
   it("renders paused video duration pill with 0 idle frames", () => {
     const clock = createVirtualUiClock({ start: BASE_TS, frameMs: 16 });
     const restore = installUiClock(clock);
@@ -414,6 +534,63 @@ describe("Whiteboard Video Nodes, Drag-and-Drop & Dedicated Video Toolbar (v6 §
       restore();
     }
   });
+
+  const editorProps = {
+    title: "Clip",
+    barWidth: 760,
+    durationMs: 20_000,
+    startMs: 0,
+    endMs: 20_000,
+    isPlaying: false,
+    muted: false,
+    loop: true,
+    playbackRate: 1 as const,
+    canUndo: false,
+    canRedo: false,
+    canSplit: true,
+    isTrimmed: false,
+    filmstripFrames: [],
+    onTogglePlay: () => {},
+    onSeek: () => {},
+    onSeekEnd: () => {},
+    onTrimDragStart: () => {},
+    onCommitTrim: () => {},
+    onSplit: () => {},
+    onResetTrim: () => {},
+    onUndo: () => {},
+    onRedo: () => {},
+    onSetSpeed: () => {},
+    onToggleLoop: () => {},
+    onToggleMute: () => {},
+    onClose: () => {},
+  };
+
+  it.each(["en", "zh-CN"] as const)(
+    "names only untitled whiteboard media in %s",
+    (locale) => {
+      onTestFinished(() => {
+        initializeCommaI18n(["en"]);
+      });
+      initializeCommaI18n([locale]);
+      const zh = locale === "zh-CN";
+      expect(whiteboardMediaFileStem(".mp4")).toBe("");
+      expect(whiteboardMediaFileStem("   .png")).toBe("");
+      expect(whiteboardMediaFileStem("demo.mp4")).toBe("demo");
+      expect(whiteboardMediaFileStem("封面.v2.jpg")).toBe("封面.v2");
+      expect(whiteboardMediaTitle("demo.mp4", "video")).toBe("demo.mp4");
+      expect(whiteboardMediaTitle(undefined, "image")).toBe(zh ? "图片" : "Image");
+      const { rerender } = render(
+        <VideoEditorBar {...editorProps} currentTimeMs={0} title=" " />
+      );
+      expect(screen.getByTestId("whiteboard-video-editor-title")).toHaveTextContent(
+        zh ? "视频" : "Video"
+      );
+      rerender(<VideoEditorBar {...editorProps} currentTimeMs={0} title="demo.mp4" />);
+      expect(screen.getByTestId("whiteboard-video-editor-title")).toHaveTextContent(
+        "demo.mp4"
+      );
+    }
+  );
 
   it("handles OS drop (PNG + Apple HEIC transcode + MOV streaming upload + unsupported) and in-app chat drag", async () => {
     const board = createEmptyBoard({
@@ -493,7 +670,7 @@ describe("Whiteboard Video Nodes, Drag-and-Drop & Dedicated Video Toolbar (v6 §
       fireEvent.dragEnter(panel, { dataTransfer: { types: ["Files"] } });
       expect(screen.getByTestId("whiteboard-drop-overlay")).toBeTruthy();
 
-      const png = new File([new Uint8Array([137, 80, 78, 71])], "shot.png", {
+      const png = new File([new Uint8Array([137, 80, 78, 71])], ".png", {
         type: "image/png",
       });
       const heic = new File([new Uint8Array([0, 0, 0, 24])], "IMG_0001.heic", {
@@ -524,6 +701,12 @@ describe("Whiteboard Video Nodes, Drag-and-Drop & Dedicated Video Toolbar (v6 §
       });
       expect(saved.doc?.nodes.map((n) => n.kind)).toEqual(["image", "image", "video"]);
 
+      expect(saved.doc?.nodes.map((n) => n.title)).toEqual([
+        "",
+        "IMG_0001",
+        "IMG_4821",
+      ]);
+
       // In-app chat media drag pins existing attachment without re-uploading bytes
       fireEvent.drop(panel, {
         clientX: 400,
@@ -539,7 +722,6 @@ describe("Whiteboard Video Nodes, Drag-and-Drop & Dedicated Video Toolbar (v6 §
                   conversationId: "cnv1_drop",
                   messageId: "m_1",
                   attachmentIndex: 0,
-                  fileName: "chat.png",
                   mimeType: "image/png",
                 })
               : "",
@@ -553,6 +735,7 @@ describe("Whiteboard Video Nodes, Drag-and-Drop & Dedicated Video Toolbar (v6 §
           0
         );
         expect(saved.doc?.nodes).toHaveLength(4);
+        expect(saved.doc?.nodes.at(-1)?.title).toBe("");
       });
     } finally {
       if (origCreateImageBitmap) {
@@ -1289,38 +1472,9 @@ describe("Whiteboard Video Nodes, Drag-and-Drop & Dedicated Video Toolbar (v6 §
   });
 
   it("hides the ruler labels under the playhead timecode pill and shows them again once it moves on", () => {
-    const props = {
-      title: "Clip",
-      barWidth: 760,
-      durationMs: 20_000,
-      startMs: 0,
-      endMs: 20_000,
-      isPlaying: false,
-      muted: false,
-      loop: true,
-      playbackRate: 1 as const,
-      canUndo: false,
-      canRedo: false,
-      canSplit: true,
-      isTrimmed: false,
-      filmstripFrames: [],
-      onTogglePlay: () => {},
-      onSeek: () => {},
-      onSeekEnd: () => {},
-      onTrimDragStart: () => {},
-      onCommitTrim: () => {},
-      onSplit: () => {},
-      onResetTrim: () => {},
-      onUndo: () => {},
-      onRedo: () => {},
-      onSetSpeed: () => {},
-      onToggleLoop: () => {},
-      onToggleMute: () => {},
-      onClose: () => {},
-    };
     const { rerender } = render(
       <CommaI18nProvider locale="en">
-        <VideoEditorBar {...props} currentTimeMs={9_200} />
+        <VideoEditorBar {...editorProps} currentTimeMs={9_200} />
       </CommaI18nProvider>
     );
     expect(screen.getByTestId("whiteboard-video-playhead-time")).toHaveTextContent(
@@ -1332,7 +1486,7 @@ describe("Whiteboard Video Nodes, Drag-and-Drop & Dedicated Video Toolbar (v6 §
 
     rerender(
       <CommaI18nProvider locale="en">
-        <VideoEditorBar {...props} currentTimeMs={0} />
+        <VideoEditorBar {...editorProps} currentTimeMs={0} />
       </CommaI18nProvider>
     );
     expect(rulerLabel("00:10").style.opacity).toBe("");

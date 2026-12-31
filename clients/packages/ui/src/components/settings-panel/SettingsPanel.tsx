@@ -313,15 +313,17 @@ export interface SettingsPanelProps {
   compact?: boolean;
 }
 
-const defaultSections: SettingsPanelSection[] = [
+const defaultSections = (
+  m: ReturnType<typeof useCommaMessages>
+): SettingsPanelSection[] => [
   {
     id: "general",
-    title: "General",
+    title: m.settings_general(),
     items: [
       {
         id: "file-destination",
-        title: "Default file open destination",
-        description: "Where files and folders open by default",
+        title: m.ui_file_destination(),
+        description: m.ui_file_destination_description(),
         control: {
           type: "dropdown",
           value: "cursor",
@@ -333,21 +335,21 @@ const defaultSections: SettingsPanelSection[] = [
       },
       {
         id: "language",
-        title: "Language",
-        description: "Language for the app UI",
+        title: m.settings_language(),
+        description: m.settings_language_description(),
         control: {
           type: "dropdown",
           value: "auto",
           items: [
-            { id: "auto", label: "Auto detect" },
-            { id: "en", label: "English" },
+            { id: "auto", label: m.ui_language_auto() },
+            { id: "en", label: m.settings_language_english() },
           ],
         },
       },
       {
         id: "menu-bar",
-        title: "Show in menu bar",
-        description: "Keep Comma in the macOS menu bar when the main window is closed",
+        title: m.settings_show_in_menu_bar(),
+        description: m.settings_show_in_menu_bar_description(),
         control: { type: "toggle" },
       },
     ],
@@ -521,7 +523,7 @@ export const SettingsControlView = ({
           fullWidth && "w-full"
         )}
         items={control.items}
-        placeholder={control.placeholder ?? "Select team member"}
+        placeholder={control.placeholder ?? messages.ui_select_team_member()}
         size="sm"
         width={fullWidth || control.width === "fixed" ? "default" : "content"}
         {...definedProps({
@@ -1261,7 +1263,7 @@ export const SettingsSectionView = ({
 
 export const SettingsPanel = ({
   activeItemId,
-  sections = defaultSections,
+  sections: sectionsProp,
   className,
   surface = "standalone",
   title: titleProp,
@@ -1272,6 +1274,7 @@ export const SettingsPanel = ({
   compact = false,
 }: SettingsPanelProps) => {
   const messages = useCommaMessages();
+  const sections = sectionsProp ?? defaultSections(messages);
   const emptyTitle = emptyTitleProp ?? messages.settings_empty_title();
   const title = titleProp ?? messages.settings_general();
   const panelRef = useRef<HTMLDivElement>(null);

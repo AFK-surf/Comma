@@ -4997,6 +4997,33 @@ code.admin-row-value,
   gap: 20px;
 }
 
+.admin-mp-plans-stack .admin-save-bar {
+  flex-wrap: wrap;
+  margin: 0;
+  padding: var(--spacing-lg) 0 0;
+}
+
+.admin-mp-plans-stack .admin-row-end {
+  flex-wrap: wrap;
+}
+
+.admin-mp-plans-stack .admin-row-end:only-child {
+  max-width: 100%;
+  justify-content: flex-start;
+}
+
+@container admin-workspace (max-width: 600px) {
+  .admin-mp-plans-stack .admin-row-copy,
+  .admin-mp-plans-stack .admin-save-bar > :first-child {
+    flex-basis: 100%;
+    justify-content: flex-start;
+  }
+
+  .admin-mp-plans-stack .admin-row-end {
+    justify-content: flex-start;
+  }
+}
+
 .admin-mp-section-block {
   display: flex;
   flex-direction: column;

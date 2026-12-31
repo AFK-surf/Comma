@@ -777,8 +777,17 @@ fn tasks_shown_for_filter(m : comma_app_state::AppModel, filter : Option[comma_a
 /// Tasks opened narrowed to `section`'s one choice `key` alone (taskChips.tsx useOpenTasksFilter: a chip on a card or
 /// in a Task's details, Settings › Labels › View labeled tasks): the Tasks page, its view kept, no Task open.
 pub fn open_tasks_filtered(m : comma_app_state::AppModel, section : String, key : String) -> Unit {
-  m.act(comma_app_state::AppAction::SetTaskFacets(comma_app_state::task_facets_only(section, key)))
+  let facets = comma_app_state::task_facets_only(section, key)
   let view_ = signals::untracked(fn() { signals_view(m) })
+  if wants_background_tab(m) {
+    open_background_tab_with_view(
+      m,
+      comma_app_state::WorkspaceTabTarget::TabRoute(comma_app_state::Route::Tasks(view_, None, None)),
+      comma_app_state::WorkspaceTabView::{ ..comma_app_state::WorkspaceTabView::default(), task_facets: Some(facets) },
+    )
+    return
+  }
+  m.act(comma_app_state::AppAction::SetTaskFacets(facets))
   m.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Tasks(view_, None, None)))
 }
 
@@ -1360,7 +1369,22 @@ fn view_picker(parent : view::View, f : Frame) -> Unit {
     for v in [(comma_app_state::TasksView::Board, "LayoutColumnIcon", "tasks_board"), (comma_app_state::TasksView::List, "BarsThreeIcon", "tasks_list"), (comma_app_state::TasksView::Feed, "ListBulletsIcon", "tasks_feed")] {
       let (view_, icon, name) = v
       let _ = plain_button(p, fn() { msg(name) }, fn() {
-        m.act(comma_app_state::AppAction::SetTasksView(view_))
+        if wants_background_tab(m) {
+          let cur_filter = match signals::untracked(fn() { m.route.get() }) {
+            comma_app_state::Route::Tasks(_, filter, _) => filter
+            _ => None
+          }
+          open_background_tab_with_view(
+            m,
+            comma_app_state::WorkspaceTabTarget::TabRoute(comma_app_state::Route::Tasks(view_, cur_filter, None)),
+            comma_app_state::WorkspaceTabView::{
+              ..comma_app_state::WorkspaceTabView::default(),
+              task_facets: Some(m.task_facets.untracked()),
+            },
+          )
+        } else {
+          m.act(comma_app_state::AppAction::SetTasksView(view_))
+        }
         close()
       }, fn(b : view::View) {
         // (a tile not chosen goes `bg-quaternary` under the pointer (MenuItem's `active`); pressed, the tactile scale)
@@ -2734,6 +2758,7 @@ fn task_conversation(slot : view::View, f : Frame, id : String, chat : Option[Ar
 pub fn outline_words(msg_ : comma_app_state::Message, screens~ : Bool = true) -> String {
   for i, p in msg_.parts {
     let (t, is_md) = match p {
+      comma_app_state::Part::MeetingNotice(kind) => (meeting_notice_text(kind), false)
       comma_app_state::Part::Said(w) => (w, false)
       comma_app_state::Part::Quote(q) => (q, false)
       comma_app_state::Part::AttachedText(_, txt) => (txt, false)
@@ -3606,7 +3631,7 @@ fn whiteboard_section(p : view::View, m : comma_app_state::AppModel, id : String
           })
         } else {
           let _ = panel_pill(sec, lead, fn() { msg("whiteboard_open") }, press=fn() {
-            m.open_default_board(id, msg("whiteboard_default_title"))
+            m.open_default_board(id, msg("whiteboard_default_title"), background=wants_primary_mod(m))
           })
         }
       })
@@ -6109,7 +6134,7 @@ fn feed_copy(e : comma_app_state::FeedEntry) -> String {
   if outcome != "" {
     return outcome
   }
-  e.trigger_text.trim(" \n\t").to_string()
+  meeting_excerpt(e.trigger_text.trim(" \n\t").to_string())
 }
 
 // (a moment of the Feed in full, on hover (feedTime.ts formatFullFeedTime: `{ month: "short", day: "numeric", hour:
@@ -7063,11 +7088,10 @@ fn feed_entry_node(parent : view::View, f : Frame, deck : FeedDeck, s : comma_ap
           let _ = feed_icon_action(o, f.layer, fn() { msg("task_feed_open_full_task") }, fn() { feed_open_full(m, e) }, fn() { false }, fn(b : view::View, ink : () -> Int64) { let _ = comma_ui::icon_node(b, ic("ArrowUpRightIcon"), comma_ui::tw(4.0), ink) })
         })
       })
-      let copy = feed_copy(e)
-      if copy != "" {
+      if e.outcome_text.trim() != "" || e.trigger_text.trim() != "" {
         let _ = c.box(fn(w : view::View) -> Unit {
           let _ = w.margin(view::Live::Is((0.0, comma_tokens::space_xs, 0.0, 0.0)))
-          let _ = words_node(w, fn() { copy }, comma_tokens::type_small, fn() { comma_ui::colors().text_secondary }, wrap=true, max_lines=3)
+          let _ = words_node(w, fn() { feed_copy(e) }, comma_tokens::type_small, fn() { comma_ui::colors().text_secondary }, wrap=true, max_lines=3)
         })
       }
       if e.media.length() > 0 {

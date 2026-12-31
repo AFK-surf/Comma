@@ -3132,7 +3132,7 @@ defmodule SalixStore.Compute do
   @doc "Stop one exact Workload generation before its business owner becomes terminal."
   def stop_workload(workload_id, expected_revision, _reason)
       when is_binary(workload_id) and is_integer(expected_revision) do
-    case SalixStore.AgentVMMCommandWakeups.transaction(fn ->
+    case Repo.transaction(fn ->
            workload =
              Repo.one!(from(w in Workload, where: w.id == ^workload_id, lock: "FOR UPDATE"))
 
@@ -3832,7 +3832,7 @@ defmodule SalixStore.Compute do
              {:error, :invalid_desired_state},
          :ok <- if(is_nil(retention), do: :ok, else: validate_retention(retention)),
          true <- (is_nil(pool_id) or is_binary(pool_id)) || {:error, :invalid_pool} do
-      SalixStore.AgentVMMCommandWakeups.transaction(fn ->
+      Repo.transaction(fn ->
         environment = Repo.one!(from(e in Environment, where: e.id == ^id, lock: "FOR UPDATE"))
 
         if environment.revision != expected_revision or environment.desired_state == "revoked" do
@@ -4069,7 +4069,7 @@ defmodule SalixStore.Compute do
             inserted,
             0,
             succeeded_allocation_ids,
-            registrations
+            _registrations
           ]
         ]
         when agent_vmm_drained == adopted + inserted ->
@@ -4094,8 +4094,6 @@ defmodule SalixStore.Compute do
                 if length(rows) != length(ids), do: Repo.rollback(:release_obligation_conflict)
                 List.flatten(rows)
             end
-
-          Enum.each(registrations, &SalixStore.AgentVMMCommandWakeups.pending/1)
 
           %{drained: drained, obligations_created: inserted, obligations_adopted: adopted}
 
@@ -4153,7 +4151,7 @@ defmodule SalixStore.Compute do
            )
          ) do
       {%Command{} = command, %Allocation{} = allocation, environment_generation, "agent_vmm",
-       binding_status, registration_id} ->
+       binding_status, _registration_id} ->
         incarnation = release_incarnation(allocation.id, allocation.generation)
 
         cond do
@@ -4208,7 +4206,6 @@ defmodule SalixStore.Compute do
                 inc: [attempt_count: 1]
               )
 
-            SalixStore.AgentVMMCommandWakeups.pending(registration_id)
             {:ok, :reissued}
 
           true ->
@@ -4458,7 +4455,7 @@ defmodule SalixStore.Compute do
         )
       )
 
-    SalixStore.AgentVMMCommandWakeups.transaction(fn ->
+    Repo.transaction(fn ->
       allocation =
         Repo.one!(from(a in Allocation, where: a.id == ^allocation_id, lock: "FOR UPDATE"))
 
@@ -4490,7 +4487,6 @@ defmodule SalixStore.Compute do
 
           case Repo.insert_all(Command, [row], on_conflict: :nothing) do
             {1, _} ->
-              SalixStore.AgentVMMCommandWakeups.pending(binding.provider_ref)
               :inserted
 
             {0, _} ->
@@ -4553,9 +4549,6 @@ defmodule SalixStore.Compute do
 
           cond do
             is_nil(existing_incarnation) ->
-              if status == "pending",
-                do: SalixStore.AgentVMMCommandWakeups.pending(binding.provider_ref)
-
               :adopted
 
             restored_cancelled? ->

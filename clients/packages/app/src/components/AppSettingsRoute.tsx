@@ -2696,12 +2696,12 @@ function AppSettingsPage({ additionalSystemCategories = [] }: AppSettingsRoutePr
                           description: m.settings_meeting_hide_description(),
                           control: {
                             type: "toggle" as const,
-                            checked: clientSettings.settings.meetingHideRecorder,
+                            checked: !clientSettings.settings.meetingHideRecorder,
                             disabled: clientSettingsPending,
                             onChange: (event: { target: { checked: boolean } }) => {
                               if (desktopOnly) return requestDesktopApp("meeting");
                               void clientSettings.update({
-                                meetingHideRecorder: event.target.checked,
+                                meetingHideRecorder: !event.target.checked,
                               });
                             },
                           },

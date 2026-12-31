@@ -149,10 +149,10 @@ test("disabling a Provider API key asks first; a subscription toggles at once", 
   );
   await toggleFor(page, "Enable Team gateway").click();
   await expect(
-    page.getByRole("dialog", { name: "Disable Provider API key" })
+    page.getByRole("dialog", { name: "Disable “Team gateway”?" })
   ).toContainText("Offline runtimes can still hold the key");
   expect(writes(requests)).toEqual([]);
-  await page.getByRole("button", { name: "Disable", exact: true }).click();
+  await page.getByRole("button", { name: "Disable API key", exact: true }).click();
   await expect(
     page.getByRole("switch", { name: "Enable Team gateway" })
   ).not.toBeChecked();
@@ -437,7 +437,7 @@ test("a selected model stays selected when an account change stops serving it", 
       new URL(request.url()).pathname.endsWith("/orgs/acme/settings/models")
   );
   await toggleFor(page, "Enable Team gateway").click();
-  await page.getByRole("button", { name: "Disable", exact: true }).click();
+  await page.getByRole("button", { name: "Disable API key", exact: true }).click();
   await reread;
 
   // The unsaved choice keeps its data: listed as served by no account, still

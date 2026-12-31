@@ -622,9 +622,22 @@ defmodule CommaWeb.RecommendationSourceCollector do
       "appId" => source["appId"],
       "class" => CommaWeb.ProactiveSourceError.failure_class(reason),
       "message" => reason |> inspect() |> String.slice(0, 240),
-      "sourceId" => source["connectionId"]
+      "sourceId" => source["connectionId"],
+      "transient" => transient_failure?(reason)
     }
   end
+
+  @doc false
+  def transient_failure?(reason)
+      when reason in [
+             :collection_deadline_exceeded,
+             :dependency_saturated,
+             {:collector_exit, :timeout},
+             {:collector_exit, {:dependency_timeout, :tool}}
+           ],
+      do: true
+
+  def transient_failure?(reason), do: RecommendationMemberRead.transient?(reason)
 
   defp positive_integer(value, _default) when is_integer(value) and value > 0, do: value
   defp positive_integer(_value, default), do: default

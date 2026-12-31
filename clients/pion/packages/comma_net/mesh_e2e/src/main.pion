@@ -354,6 +354,10 @@ fn mesh_thread_carries(world : World, salix : String, failures : Array[String]) 
 }
 
 pub fn main(world : World) -> Int {
+  let e2e_phase = env(world, "COMMA_E2E_PHASE")
+  if e2e_phase != "" {
+    return run_pion_host_e2e(world, env(world, "COMMA_API_URL"), e2e_phase)
+  }
   let station = env(world, "COMMA_MESH_STATION_ID")
   let at = env(world, "COMMA_MESH_STATION_ADDR")
   let lfd = tcp_listen(world, "127.0.0.1", 0)

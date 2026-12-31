@@ -8,6 +8,16 @@ import CommaCore
 
 @MainActor
 final class AttachmentUploadTests: XCTestCase {
+    func testUploadFailureReadsTheLimitAndKeepsPickerText() {
+        let failure = ChatDraftAttachment.Failure(["code": "too_large", "limit": 8 * 1024 * 1024] as NSDictionary)
+        XCTAssertEqual(ConversationPane.uploadFailureMessage(failure), String(localized: "The file exceeds the \("8") MB limit"))
+        XCTAssertEqual(ConversationPane.uploadFailureMessage(.core(code: "too_large", limit: 10_000_000)),
+                       String(localized: "The file exceeds the \("10") MB limit"))
+        XCTAssertEqual(ConversationPane.uploadFailureMessage(.picker("Camera unavailable")), "Camera unavailable")
+        XCTAssertEqual(ConversationPane.uploadFailureMessage(.core(code: "unknown", limit: nil)),
+                       String(localized: "The file could not be uploaded."))
+    }
+
     // MARK: - AttachmentFile.photo
 
     func testLargeOpaquePNGCompressesToJPEGWithin2048px() async throws {
@@ -181,21 +191,21 @@ final class AttachmentUploadTests: XCTestCase {
                 "conversation": ["id": "router"],
                 "draftAttachments": [
                     ["id": "att-1", "name": "Photo.jpg", "size": 2048, "status": "failed",
-                     "error": "Upload timed out"],
+                     "error": ["code": "timeout"]],
                 ],
             ],
         ])
         await until { router.state.revision == 6 }
-        XCTAssertEqual(router.error, "Upload timed out")
+        XCTAssertEqual(router.error, String(localized: "Upload timed out"))
         XCTAssertEqual(router.errorOrigin, .attachment)
         XCTAssertEqual(router.errorRevision, revAfterFirstFail + 1)
         if case .failed(let tileMessage) = router.drafts.first?.state {
-            XCTAssertEqual(tileMessage, "Upload timed out")
+            XCTAssertEqual(tileMessage, String(localized: "Upload timed out"))
         } else {
             XCTFail("Expected failed draft state")
         }
 
-        XCTAssertEqual(ConversationPane.uploadFailureMessage("   \n  "),
+        XCTAssertEqual(ConversationPane.uploadFailureMessage(.picker("   \n  ")),
                        String(localized: "The file could not be uploaded."))
         XCTAssertEqual(ConversationPane.uploadFailureMessage(nil),
                        String(localized: "The file could not be uploaded."))

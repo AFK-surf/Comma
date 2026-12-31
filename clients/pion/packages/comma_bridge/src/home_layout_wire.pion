@@ -12,9 +12,11 @@ import "comma_app_state"
 import "comma_core"
 import "comma_protocol"
 import "json"
+import "signals"
 
 struct HomeLink {
   mut open : Bool
+  mut making : Option[comma_app_state::OnboardingSpace]
   // The core's version last told (-1 none).
   mut seen : Int
   // What this device makes ids from.
@@ -25,19 +27,25 @@ struct HomeLink {
   // one put back is written with all of it.
   mut states : Map[String, String]
   mut gone : Array[(String, String)]
+  // Whether each widget row is an unedited ephemeral preset card (`view_rev <= 1 && ui_ref == ""`).
+  mut ephemeral : Map[String, Bool]
+  mut gone_ephemeral : Array[(String, Bool)]
   // The version of each widget's page last read, and when that was new (0: nobody can say).
   mut dated : Map[String, (Int64, Int64)]
 }
 
 fn HomeLink::new() -> HomeLink {
-  HomeLink::{ open: false, seen: -1, seed: "", pages: Map::new(), states: Map::new(), gone: [], dated: Map::new() }
+  HomeLink::{ open: false, making: None, seen: -1, seed: "", pages: Map::new(), states: Map::new(), gone: [], ephemeral: Map::new(), gone_ephemeral: [], dated: Map::new() }
 }
 
 fn HomeLink::forget(self : HomeLink) -> Unit {
+  self.making = None
   self.seen = -1
   self.pages = Map::new()
   self.states = Map::new()
   self.gone = []
+  self.ephemeral = Map::new()
+  self.gone_ephemeral = []
   self.dated = Map::new()
 }
 
@@ -58,8 +66,15 @@ fn HomeLink::take_dates(self : HomeLink, rows : comma_protocol::HomeLayoutRows) 
 
 fn HomeLink::take_states(self : HomeLink, rows : comma_protocol::HomeLayoutRows) -> Unit {
   let now : Map[String, String] = Map::new()
+  let now_eph : Map[String, Bool] = Map::new()
   for r in rows.widgets {
     now.set(r.id, r.state)
+    let is_eph =
+      r.view_rev <= 1L &&
+      r.ui_ref == "" &&
+      ((r.state != "" && json_ephemeral_seed_key(comma_protocol::kept_json(r.state))) ||
+        (r.ui != "" && json_ephemeral_payload(r.ui)))
+    now_eph.set(r.id, is_eph)
   }
   let gone : Array[(String, String)] = []
   for g in self.gone {
@@ -75,8 +90,24 @@ fn HomeLink::take_states(self : HomeLink, rows : comma_protocol::HomeLayoutRows)
   while gone.length() > comma_app_state::undo_kept {
     let _ = gone.remove(0)
   }
+  let gone_eph : Array[(String, Bool)] = []
+  for g in self.gone_ephemeral {
+    if !now_eph.contains(g.0) {
+      gone_eph.push(g)
+    }
+  }
+  for id in self.ephemeral.keys() {
+    if !now_eph.contains(id) {
+      gone_eph.push((id, self.ephemeral.get(id).unwrap_or(false)))
+    }
+  }
+  while gone_eph.length() > comma_app_state::undo_kept {
+    let _ = gone_eph.remove(0)
+  }
   self.states = now
   self.gone = gone
+  self.ephemeral = now_eph
+  self.gone_ephemeral = gone_eph
 }
 
 fn HomeLink::state_of(self : HomeLink, id : String) -> String {
@@ -86,6 +117,15 @@ fn HomeLink::state_of(self : HomeLink, id : String) -> String {
     }
   }
   self.states.get(id).unwrap_or("")
+}
+
+fn HomeLink::is_ephemeral_unedited(self : HomeLink, id : String) -> Bool {
+  for g in self.gone_ephemeral {
+    if g.0 == id {
+      return g.1
+    }
+  }
+  self.ephemeral.get(id).unwrap_or(false)
 }
 
 // (the server's word for a first Space with no name of its own)
@@ -113,6 +153,7 @@ fn Bridge::home_layout_from_core(self : Bridge) -> Unit {
       rows_layout(v.workspace, rows, dated=link.dated)
     }
     None => {
+      self.finish_onboarding(v)
       link.pages = Map::new()
       self.model_do(comma_app_state::AppAction::Spaces(comma_app_state::SpacesAct::SpacesNone))
       return
@@ -147,17 +188,72 @@ fn Bridge::home_layout_from_core(self : Bridge) -> Unit {
     link.pages = pages
     self.home_projection = None
   }
-  self.model_do(comma_app_state::AppAction::Spaces(comma_app_state::SpacesAct::SpacesRows(layout, v.settled, v.failures, link.seed)))
+  // Never expose the server ids to the grid without their preview faces.
+  signals::batch(fn() {
+    self.model_do(comma_app_state::AppAction::Spaces(comma_app_state::SpacesAct::SpacesRows(layout, v.settled, v.failures, link.seed)))
+    self.finish_onboarding(v)
+  })
   self.model_do(comma_app_state::AppAction::Spaces(comma_app_state::SpacesAct::SpacesRefreshing(v.refreshing, v.refresh_failures)))
   self.ui_saved_from_core()
 }
 
+// SpacesRows publishes settled rows before the stage can open the Space.
+// Take the attempt once, even if the same core result survives later edits.
+fn Bridge::finish_onboarding(self : Bridge, v : comma_core::HomeLayoutView) -> Unit {
+  guard self.home_link.making is Some(make) else { return }
+  if !v.settled && v.workspace == make.workspace && v.rows is Some(_) { return }
+  self.home_link.making = None
+  let faces : Array[(String, String)] = []
+  let mut id = ""
+  let mut existing = false
+  if v.workspace == make.workspace && v.rows is Some(_) && v.onboarding_result is Some(created) &&
+     (created.already_exists || created.space.id == make.space.id) {
+    id = created.space.id
+    existing = created.already_exists
+    if !existing {
+      // A seed event may have given the preview its server id before submit.
+      let previews : Map[String, String] = Map::new()
+      for card in make.preview { previews.set(card.seed_key, card.id) }
+      let seen : Map[String, Bool] = Map::new()
+      for outcome in created.widget_outcomes {
+        if outcome.status != "created" && outcome.status != "moved" && outcome.status != "present" { continue }
+        let wid = outcome.widget_id
+        let key = outcome.seed_key
+        if wid == "" || key == "" || seen.contains(wid) { continue }
+        seen.set(wid, true)
+        let preview = match previews.get(key) {
+          Some(face) => face
+          None => comma_app_state::deterministic_home_widget_id(v.workspace, "seed", key)
+        }
+        if preview != wid { faces.push((wid, preview)) }
+      }
+    }
+  }
+  self.model_do(comma_app_state::AppAction::Spaces(comma_app_state::SpacesAct::SpacesMade(make, id, existing, faces)))
+}
+
 fn Bridge::home_layout_effect(self : Bridge, fx : comma_app_state::SpacesFx) -> Unit {
   match fx {
+    comma_app_state::SpacesFx::SpacesMake(make) => {
+      let v = self.ports.core.home_layout()
+      if !self.home_link.open || v.workspace != make.workspace || !v.authoritative_snapshot || self.home_link.making is Some(_) {
+        self.model_do(comma_app_state::AppAction::Spaces(comma_app_state::SpacesAct::SpacesMade(make, "", false, [])))
+        return
+      }
+      self.home_link.making = Some(make)
+      let req = comma_protocol::home_onboarding_space_request(make.space.id, space_fields(make.space), make.slugs, only_if_first_custom_space=true)
+      (self.ports.dispatch)(comma_core::CoreCmd::HomeLayout(comma_core::HomeLayoutCmd::Write(ImmArray::from_array([req]))))
+    }
     comma_app_state::SpacesFx::SpacesWrite(writes) => {
       let out : Array[comma_protocol::HomeRequest] = []
       for w in writes {
-        out.push(home_request(w, fn(id : String) { self.home_link.state_of(id) }))
+        out.push(
+          home_request(
+            w,
+            fn(id : String) { self.home_link.state_of(id) },
+            ephemeral_of=fn(id : String) { self.home_link.is_ephemeral_unedited(id) },
+          ),
+        )
       }
       (self.ports.dispatch)(comma_core::CoreCmd::HomeLayout(comma_core::HomeLayoutCmd::Write(out.to_imm())))
     }
@@ -261,6 +357,7 @@ fn row_widget(r : comma_protocol::HomeWidgetRow) -> Option[comma_app_state::Home
     beside: r.col == 1,
     page,
     phase: if r.phase == "" { "pinned" } else { r.phase },
+    seed_key: r.seed_key,
     placement_owner: r.placement_owner,
     kept: state.get("kept") is Some(json::Json::Bool(true)),
     source: r.message_id,
@@ -280,6 +377,7 @@ fn rows_layout(ws : String, rows : comma_protocol::HomeLayoutRows, dated~ : Map[
       icon: s.icon,
       theme: if s.theme == "" { comma_app_state::SpaceTheme::unset() } else { comma_app_state::decode_space_theme(comma_protocol::kept_json(s.theme)) },
       is_default: s.is_default,
+      expected_revision: if s.revision > 0L { Some(s.revision) } else { None },
     })
   }
   let widgets : Array[comma_app_state::HomeWidget] = []
@@ -344,8 +442,41 @@ fn json_body(fields : Array[(String, json::Json)]) -> String {
   comma_protocol::encode(comma_protocol::jobj(fields))
 }
 
-fn made_widget(w : comma_app_state::HomeWidget, at : Int, state : String) -> String {
-  let out = widget_fields(w, state)
+fn is_ephemeral_seed_key(k : String) -> Bool {
+  k == "app:monoid" || k == "default:weather" || k == "default:next_holiday"
+}
+
+fn json_ephemeral_seed_key(v : json::Json) -> Bool {
+  match v {
+    json::Json::Object(o) => {
+      match o.get("seedKey") {
+        Some(json::Json::Str(k)) if is_ephemeral_seed_key(k) => return true
+        _ => ()
+      }
+      match o.get("seed_key") {
+        Some(json::Json::Str(k)) if is_ephemeral_seed_key(k) => return true
+        _ => ()
+      }
+      false
+    }
+    _ => false
+  }
+}
+
+fn json_ephemeral_payload(payload_json : String) -> Bool {
+  match comma_protocol::kept_json(payload_json) {
+    json::Json::Object(o) => {
+      match o.get("state") {
+        Some(st) => json_ephemeral_seed_key(st)
+        None => false
+      }
+    }
+    _ => false
+  }
+}
+
+fn made_widget(w : comma_app_state::HomeWidget, at : Int, state : String, is_ephemeral : Bool) -> String {
+  let out = widget_fields(w, if is_ephemeral { "" } else { state })
   let text = fn(key : String, v : String) -> Unit {
     if v != "" {
       out.push((key, json::Json::Str(v)))
@@ -383,15 +514,23 @@ fn made_widget(w : comma_app_state::HomeWidget, at : Int, state : String) -> Str
   }
   match w.page {
     Some(p) => {
-      text("ui_ref", p.content_id)
-      out.push(("ui_payload", comma_protocol::kept_json(p.payload_json)))
+      if !p.content_id.starts_with("hwg_") && p.content_id != w.id {
+        text("ui_ref", p.content_id)
+      }
+      if !is_ephemeral {
+        out.push(("ui_payload", comma_protocol::kept_json(p.payload_json)))
+      }
     }
     None => ()
   }
   json_body(out)
 }
 
-fn home_request(w : comma_app_state::HomeWrite, state_of : (String) -> String) -> comma_protocol::HomeRequest {
+fn home_request(
+  w : comma_app_state::HomeWrite,
+  state_of : (String) -> String,
+  ephemeral_of~ : (String) -> Bool = fn(_) { false },
+) -> comma_protocol::HomeRequest {
   let ask = fn(verb : String, tail : String, body : String) { comma_protocol::HomeRequest::{ verb, tail, body } }
   match w {
     comma_app_state::HomeWrite::PutSpace(s, at, made) => {
@@ -401,7 +540,7 @@ fn home_request(w : comma_app_state::HomeWrite, state_of : (String) -> String) -
         fields.push(("sort_order", json::Json::Int(at.to_int64())))
         ask("POST", "spaces", json_body(fields))
       } else {
-        ask("PATCH", "spaces/" + s.id, json_body(fields))
+        comma_protocol::home_update_space_request(s.id, fields, expected_revision=s.expected_revision)
       }
     }
     comma_app_state::HomeWrite::DropSpace(id) => ask("DELETE", "spaces/" + id, "")
@@ -413,8 +552,13 @@ fn home_request(w : comma_app_state::HomeWrite, state_of : (String) -> String) -
       ask("POST", "spaces/reorder", json_body([("space_ids", json::Json::Array(list))]))
     }
     comma_app_state::HomeWrite::PutWidget(x, at, made) => {
-      let state = state_of(x.id)
-      if made { ask("POST", "widgets", made_widget(x, at, state)) } else { ask("PATCH", "widgets/" + x.id, json_body(widget_fields(x, state))) }
+      let is_eph = ephemeral_of(x.id)
+      let state = if is_eph { "" } else { state_of(x.id) }
+      if made {
+        ask("POST", "widgets", made_widget(x, at, state, is_eph))
+      } else {
+        ask("PATCH", "widgets/" + x.id, json_body(widget_fields(x, state)))
+      }
     }
     comma_app_state::HomeWrite::DropWidget(id) => ask("DELETE", "widgets/" + id, "")
     comma_app_state::HomeWrite::PlaceWidgets(xs) => {

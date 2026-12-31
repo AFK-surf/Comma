@@ -185,7 +185,8 @@ defmodule SalixIM.DreamingSkillCardsTest do
   for provider <- ~w(feishu lark) do
     @tag provider: provider
     test "#{provider}: the card names the Skill and targets and goes to the owner", %{
-      connect: connect
+      connect: connect,
+      provider: provider
     } do
       assert {:ok, "om_card"} =
                DreamingSkillCards.send(
@@ -204,6 +205,18 @@ defmodule SalixIM.DreamingSkillCardsTest do
       assert text =~ "weekly-recap"
       assert text =~ "Sales"
       assert text =~ "Summarize the week."
+
+      button_labels =
+        for %{"tag" => "button", "text" => %{"content" => label}} <- card["body"]["elements"],
+            do: label
+
+      if provider == "feishu" do
+        assert text =~ "Skill“weekly-recap”"
+        refute text =~ "「"
+        assert button_labels == ["批准下发", "拒绝下发"]
+      else
+        assert button_labels == ["Approve delivery", "Reject delivery"]
+      end
 
       assert [
                %{
@@ -231,6 +244,11 @@ defmodule SalixIM.DreamingSkillCardsTest do
 
       assert_received {:open_api, "POST", ["im", "v1", "messages"], long}
       long_card = Jason.decode!(long["content"])
+      long_text = Jason.encode!(long_card)
+
+      if provider == "feishu" do
+        assert long_text =~ "前往后台或通过 API 看完全文后再批准。"
+      end
 
       assert [%{"decision" => "reject"}] =
                for(
@@ -310,7 +328,8 @@ defmodule SalixIM.DreamingSkillCardsTest do
 
       assert_received {:decide, _request}
       pending_text = Jason.encode!(pending_card)
-      assert pending_text =~ if(provider == "feishu", do: "正在下发", else: "Delivering")
+      assert pending_text =~ if(provider == "feishu", do: "正在下发…", else: "Delivering…")
+      refute pending_text =~ "……"
       refute pending_text =~ if(provider == "feishu", do: "已下发", else: "Delivered:")
 
       SystemsRuntime.Test.put_env(:salix_im, :dreaming_test_answer, {:refused, :not_owner})

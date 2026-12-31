@@ -4,7 +4,7 @@
     <string name="media_viewer_close">关闭</string>
     <string name="media_viewer_save">保存到相册</string>
     <string name="media_viewer_saved">已保存到相册</string>
-    <string name="media_viewer_save_failed">保存失败</string>
+    <string name="media_viewer_save_failed">保存失败。重试。</string>
     <string name="media_viewer_counter">%1$d / %2$d</string>
     <string name="media_viewer_load_failed">图片加载失败，轻点重试</string>
     <string name="media_video_play">播放视频</string>
@@ -35,7 +35,7 @@
     <string name="media_file_save_as">另存为…</string>
     <string name="media_file_share">分享…</string>
     <string name="media_file_saved">已保存</string>
-    <string name="media_file_save_failed">保存失败</string>
+    <string name="media_file_save_failed">保存失败。重试。</string>
     <string name="media_image_group_expand">%1$d 张图片</string>
     <string name="media_image_group_hide">收起</string>
     <string name="media_image_group_next">下一张图片</string>

@@ -428,14 +428,14 @@ function ApproveDialog({
   return (
     <ConfirmDialog
       busy={busy}
-      confirmLabel={t.approve}
+      confirmLabel={t.approveConfirm}
       description={t.approveBody(request.name, personName(request.lead))}
       error={error}
       onClose={() => {
         if (!busy) onClose();
       }}
       onConfirm={approve}
-      title={t.approveTitle}
+      title={t.approveTitle(request.name)}
     />
   );
 }
@@ -587,6 +587,7 @@ export function MySwarmRequests({ org, refresh }: { org: string; refresh: number
       {cancelling ? (
         <ConfirmDialog
           busy={write.busy}
+          cancelLabel={t.keepRequest}
           confirmLabel={t.cancelRequest}
           description={t.cancelRequestBody(cancelling.name)}
           destructive
@@ -612,7 +613,7 @@ export function MySwarmRequests({ org, refresh }: { org: string; refresh: number
               }
             )
           }
-          title={t.cancelRequestTitle}
+          title={t.cancelRequestTitle(cancelling.name)}
         />
       ) : null}
     </section>

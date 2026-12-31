@@ -45,7 +45,7 @@ private struct Rows {
     static func task(_ id: String = "t1") -> ProposalItem {
         ProposalItem(
             id: id, mailKey: "mail:\(id)", lane: .task, title: "Track Q4 margin gap", subtitle: "From #finance",
-            primaryActionLabel: "Create Task", dismissLabel: "Dismiss"
+            primaryActionLabel: "Create task", dismissLabel: "Dismiss"
         )
     }
 
@@ -168,8 +168,8 @@ extension Rows {
     // The Task's action turns and takes no press until Main says how it went.
     #expect(rows.controller.model.item("t1")?.state == .applying)
     #expect(!rows.controller.model.isEnabled(.primary("t1")))
-    rows.show([Rows.result(), { var failed = Rows.task(); failed.state = .failed; failed.statusText = "Source closed"; return failed }()])
-    #expect(rows.controller.model.item("t1")?.shownSubtitle == "Source closed")
+    rows.show([Rows.result(), { var failed = Rows.task(); failed.state = .failed; failed.statusText = "Source closed. Reopen it to try again."; return failed }()])
+    #expect(rows.controller.model.item("t1")?.shownSubtitle == "Source closed. Reopen it to try again.")
     #expect(rows.controller.model.isEnabled(.primary("t1")))
     rows.controller.closeNow()
 }
@@ -180,7 +180,7 @@ extension Rows {
     // Terminal failure (Main clears primaryActionLabel): primary button disabled, omitted from targets/width, × still dismisses.
     var terminalFailed = offered
     terminalFailed.state = .failed
-    terminalFailed.statusText = "Access revoked"
+    terminalFailed.statusText = "Access revoked. Reconnect in Plugins."
     terminalFailed.primaryActionLabel = ""
     rows.show([terminalFailed])
     #expect(!rows.controller.model.isEnabled(.primary("t1")))
@@ -387,7 +387,7 @@ extension Rows {
     #expect(rows.controller.model.layout.width == ProposalMetrics.cardWidth)
     task.state = .created
     task.subtitle = "Task created"
-    task.primaryActionLabel = "Open"
+    task.primaryActionLabel = "Open task"
     rows.show([task])
     #expect(rows.controller.model.layout.width == ProposalMetrics.cardWidth)
     // By a selection: the first proposal alone, as wide as its title, 148 to 288pt.
@@ -458,9 +458,9 @@ extension Rows {
     // A Task's state changing in place is no move: it shows at once.
     var failed = Rows.task()
     failed.state = .failed
-    failed.statusText = "Source closed"
+    failed.statusText = "Source closed. Reopen it to try again."
     rows.show([Rows.result(), failed])
-    #expect(rows.controller.model.item("t1")?.shownSubtitle == "Source closed")
+    #expect(rows.controller.model.item("t1")?.shownSubtitle == "Source closed. Reopen it to try again.")
 
     // Let go: the latest change Main held back follows.
     rows.controller.handle(.hide(immediate: false))
@@ -514,7 +514,7 @@ extension Rows {
     var created = Rows.task()
     created.state = .created
     created.subtitle = "Task created"
-    created.primaryActionLabel = "Open"
+    created.primaryActionLabel = "Open task"
     rows.show([Rows.timed(created, ms: 4_000)])
     rows.controller.activate(.primary("t1"), now: 100)
     #expect(rows.lines == [#"{"action":"open_task","itemId":"t1","mailKey":"mail:t1","type":"proposalAction"}"#])

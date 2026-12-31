@@ -1,5 +1,4 @@
-import { formatNumber, type CommaLocale } from "@comma/i18n";
-import { useCommaLocale, useCommaMessages } from "@comma/i18n/react";
+import { formatNumber, messages, getLocale } from "@comma/i18n";
 import {
   getNativeBridge,
   type AirDropState,
@@ -9,7 +8,6 @@ import { useOptionalRouterChatFloatingActions } from "../router-floating/RouterC
 import { toast, type FileTransferToastProps } from "@comma/ui/components/toast";
 import { useEffect, useMemo, useRef, useState } from "react";
 
-type CommaMessages = ReturnType<typeof useCommaMessages>;
 type AirDropAct = (
   action: "accept" | "decline" | "dismiss" | "hold" | "release" | "reveal",
   requestId: string
@@ -23,8 +21,6 @@ type AirDropAct = (
 export function AirDropToasts() {
   const bridge = getNativeBridge();
   const isDesktop = bridge.platform === "electron";
-  const messages = useCommaMessages();
-  const locale = useCommaLocale();
   const routerFloating = useOptionalRouterChatFloatingActions();
   const [state, setState] = useState<AirDropState | null>(null);
   const raised = useRef(new Set<string>());
@@ -68,13 +64,11 @@ export function AirDropToasts() {
         testId: id,
         ...airDropToastProps(transfer, {
           act,
-          locale,
-          messages,
           previewUrl: (index) => previewUrls.get(previewKey(transfer.requestId, index)),
         }),
       });
     }
-  }, [bridge, locale, messages, previewUrls, routerFloating, shown, state]);
+  }, [bridge, previewUrls, routerFloating, shown, state]);
 
   useEffect(
     () => () => {
@@ -161,26 +155,23 @@ export function airDropToastProps(
   transfer: AirDropTransfer,
   {
     act,
-    locale,
-    messages,
     previewUrl,
   }: {
     act: AirDropAct;
-    locale: CommaLocale;
-    messages: CommaMessages;
     previewUrl: (index: number) => string | undefined;
   }
 ): FileTransferToastProps {
-  const { requestId } = transfer;
-  const sender = transfer.senderName ?? messages.airdrop_unknown_sender();
+  const { requestId, unattachedCount } = transfer;
+  const sender = () => transfer.senderName ?? messages.airdrop_unknown_sender();
   const chat = transfer.chatTitle ?? "";
   // With several workspaces, the offer says which one's chat takes the files.
-  const destination = transfer.workspaceLabel
-    ? messages.airdrop_chat_destination_workspace({
-        chat,
-        workspace: transfer.workspaceLabel,
-      })
-    : messages.airdrop_chat_destination({ chat });
+  const destination = () =>
+    transfer.workspaceLabel
+      ? messages.airdrop_chat_destination_workspace({
+          chat,
+          workspace: transfer.workspaceLabel,
+        })
+      : messages.airdrop_chat_destination({ chat });
   const files = transfer.files.map((file, index) => {
     const src = file.preview && previewUrl(index);
     return {
@@ -195,17 +186,25 @@ export function airDropToastProps(
   // Main keeps a result on screen while the user reads or scrolls it.
   const onHoldChange = (held: boolean) => act(held ? "hold" : "release", requestId);
   const reveal = transfer.canReveal
-    ? [{ label: messages.airdrop_reveal(), onPress: () => act("reveal", requestId) }]
+    ? [
+        {
+          label: () => messages.airdrop_reveal(),
+          onPress: () => act("reveal", requestId),
+        },
+      ]
     : [];
 
   switch (transfer.phase) {
     case "offer":
       return {
         actions: [
-          { label: messages.airdrop_accept(), onPress: () => act("accept", requestId) },
+          {
+            label: () => messages.airdrop_accept(),
+            onPress: () => act("accept", requestId),
+          },
           {
             hierarchy: "tertiary-gray",
-            label: messages.airdrop_decline(),
+            label: () => messages.airdrop_decline(),
             onPress: () => act("decline", requestId),
           },
         ],
@@ -214,7 +213,7 @@ export function airDropToastProps(
         onClose: dismiss,
         onHoldChange,
         status: "offer",
-        title: messages.airdrop_offer_title({ sender }),
+        title: () => messages.airdrop_offer_title({ sender: sender() }),
       };
     case "receiving":
       return {
@@ -223,29 +222,30 @@ export function airDropToastProps(
         onHoldChange,
         ...(transfer.progress === undefined ? {} : { progress: transfer.progress }),
         status: "progress",
-        title: messages.airdrop_receiving_title({ sender }),
+        title: () => messages.airdrop_receiving_title({ sender: sender() }),
       };
     case "completed":
       return {
         actions: reveal,
-        ...(transfer.unattachedCount
+        ...(unattachedCount
           ? {
-              description: messages.airdrop_completed_unattached({
-                count: transfer.unattachedCount,
-                formattedCount: formatNumber(transfer.unattachedCount, locale),
-              }),
+              description: () =>
+                messages.airdrop_completed_unattached({
+                  count: unattachedCount,
+                  formattedCount: formatNumber(unattachedCount, getLocale()),
+                }),
             }
           : {}),
         files,
         onClose: dismiss,
         onHoldChange,
         status: "success",
-        title: messages.airdrop_completed_title({ chat }),
+        title: () => messages.airdrop_completed_title({ chat }),
       };
     case "failed":
       return {
         actions: reveal,
-        description:
+        description: () =>
           transfer.failure === "no_chat"
             ? messages.airdrop_failed_no_chat()
             : transfer.failure === "directory"
@@ -259,7 +259,7 @@ export function airDropToastProps(
         onClose: dismiss,
         onHoldChange,
         status: "error",
-        title: messages.airdrop_failed_title(),
+        title: () => messages.airdrop_failed_title(),
       };
   }
 }

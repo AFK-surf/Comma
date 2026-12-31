@@ -142,6 +142,57 @@ defmodule SalixStore.OAuth do
 
   def mark_token_refused(_id, _token, _opts), do: :ok
 
+  @doc """
+  Record that the provider rejected `token` specifically as expired (e.g.
+  Feishu/Lark `99991677` or `token_expired`).
+
+  When the stored connection still holds `token`, is active, and has a
+  `refresh_token`, moves `expires_at` via `If-Match` CAS to a positive expired
+  timestamp (`max(1, now - 1_000)`) so the next credential resolution enters the
+  standard single-flight refresh lease rather than reusing the dead token until
+  the local clock catches up. Preserves any active `refresh_lease_until` and
+  skips redundant writes when `expires_at` is already expired or `token` was
+  already rotated. When no `refresh_token` is present, marks the connection
+  `reauthorization_required`.
+  """
+  @spec mark_token_expired(String.t(), String.t(), keyword()) :: :ok | {:error, term()}
+  def mark_token_expired(id, token, opts \\ [])
+
+  def mark_token_expired(id, token, opts) when is_binary(token) and token != "" do
+    now = Keyword.get(opts, :now) || SystemsClock.system_time(:millisecond)
+    expired_at = max(1, now - 1_000)
+
+    update(id, fn record ->
+      cond do
+        token not in [record["access_token"], record["slack_user_token"]] ->
+          :skip
+
+        record["status"] == "reauthorization_required" ->
+          :skip
+
+        present_token?(record["refresh_token"]) ->
+          current_exp = record["expires_at"]
+
+          if is_integer(current_exp) and current_exp > 0 and current_exp <= expired_at do
+            :skip
+          else
+            {:ok, Map.put(record, "expires_at", expired_at)}
+          end
+
+        true ->
+          {:ok, Map.put(record, "status", "reauthorization_required")}
+      end
+    end)
+    |> case do
+      {:ok, _} -> :ok
+      :skipped -> :ok
+      {:error, :not_found} -> :ok
+      {:error, _} = error -> error
+    end
+  end
+
+  def mark_token_expired(_id, _token, _opts), do: :ok
+
   defp present_token?(value), do: is_binary(value) and value != ""
 
   defp refresh(id, refresher, now, leeway_ms, attempts) do

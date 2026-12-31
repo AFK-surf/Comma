@@ -228,4 +228,88 @@ defmodule SalixAgent.ToolCallProvenanceTest do
 
     assert {:source, ^latest, "src_2"} = ToolCallProvenance.activation_acting([first, latest])
   end
+
+  test "batched home_widget_refresh schedules by the same person keep exact received origin and fail closed across boundaries" do
+    alias SalixAgent.Principal
+
+    user_a = Principal.encode!({:comma_user, "usr_lin"})
+    user_b = Principal.encode!({:comma_user, "usr_chen"})
+
+    widget_refresh = fn widget_id, creator, src_id ->
+      Principal.schedule_origin("widget_refresh:" <> widget_id, creator)
+      |> Map.merge(%{
+        "home_widget_refresh" => true,
+        "target_widget_id" => widget_id,
+        "source_message_id" => src_id
+      })
+    end
+
+    feishu_card = widget_refresh.("hwg_feishu", user_a, "widget_refresh:hwg_feishu:1")
+    github_card = widget_refresh.("hwg_github", user_a, "widget_refresh:hwg_github:2")
+
+    # Same person clicking multiple cards in rapid succession preserves person identity
+    # and keeps an exact received origin (never synthesizes a new origin outside trusted_origins).
+    assert {:person, ^github_card, "widget_refresh:hwg_github:2"} =
+             ToolCallProvenance.activation_acting([feishu_card, github_card])
+
+    # Different people triggering refreshes in the same batch stay fail-closed (:none).
+    other_user_card = widget_refresh.("hwg_slack", user_b, "widget_refresh:hwg_slack:3")
+    assert :none == ToolCallProvenance.activation_acting([feishu_card, other_user_card])
+
+    # Non-widget schedule mixed with a widget refresh stays fail-closed (:none).
+    regular_schedule =
+      Principal.schedule_origin("sch_morning_digest", user_a)
+      |> Map.put("source_message_id", "sched:1")
+
+    assert :none == ToolCallProvenance.activation_acting([feishu_card, regular_schedule])
+
+    # Two non-widget schedules stay fail-closed (:none).
+    regular_schedule_2 =
+      Principal.schedule_origin("sch_evening_digest", user_a)
+      |> Map.put("source_message_id", "sched:2")
+
+    assert :none == ToolCallProvenance.activation_acting([regular_schedule, regular_schedule_2])
+
+    # Station-prefixed schedules stay fail-closed even if home_widget_refresh is set.
+    station_a =
+      Principal.schedule_origin("station:stn_1:job_a", user_a)
+      |> Map.merge(%{
+        "home_widget_refresh" => true,
+        "target_widget_id" => "hwg_a",
+        "source_message_id" => "stn:1"
+      })
+
+    station_b =
+      Principal.schedule_origin("station:stn_1:job_b", user_a)
+      |> Map.merge(%{
+        "home_widget_refresh" => true,
+        "target_widget_id" => "hwg_b",
+        "source_message_id" => "stn:2"
+      })
+
+    assert :none == ToolCallProvenance.activation_acting([station_a, station_b])
+
+    # Extra authority fields (e.g. grants/capabilities) are never ignored during coalescing.
+    narrowed_authority =
+      update_in(github_card, ["authority"], &Map.put(&1, "grants", ["read_only"]))
+
+    assert :none == ToolCallProvenance.activation_acting([feishu_card, narrowed_authority])
+
+    # Mismatched top-level scope/grant fields stay fail-closed.
+    different_scope = Map.put(github_card, "grants", ["read_only"])
+    assert :none == ToolCallProvenance.activation_acting([feishu_card, different_scope])
+
+    # Missing target_widget_id or creator-less schedules stay fail-closed.
+    missing_target = Map.delete(github_card, "target_widget_id")
+    assert :none == ToolCallProvenance.activation_acting([feishu_card, missing_target])
+
+    creatorless = %{
+      "provider" => "schedule",
+      "home_widget_refresh" => true,
+      "target_widget_id" => "hwg_x",
+      "source_message_id" => "widget_refresh:hwg_x:1"
+    }
+
+    assert :none == ToolCallProvenance.activation_acting([feishu_card, creatorless])
+  end
 end

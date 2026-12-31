@@ -32,7 +32,7 @@ const pages: Record<LarkTriageView, [string, string]> = {
 const groupOrder = ["ready", "empty", "unavailable"];
 
 const sourceLabel = (source: BftLarkTriageSource) =>
-  source.app_name ?? t.providers[source.provider];
+  source.app_name?.trim() || t.providers[source.provider] || source.connect_id;
 
 /**
  * Group chat triage (Feishu, Lark and Telegram): the pages of one Agent Swarm's Router, chosen in the
@@ -266,6 +266,7 @@ function Overview({
       {confirming ? (
         <ConfirmDialog
           busy={busy}
+          cancelLabel={source.enabled ? t.keepOn : t.keepOff}
           confirmLabel={source.enabled ? t.turnOff : t.turnOn}
           description={source.enabled ? t.confirmOff : t.confirmOn}
           destructive={source.enabled}
@@ -276,7 +277,11 @@ function Overview({
               api.setLarkTriageSource(org, agent.id, source.connect_id, !source.enabled)
             )
           }
-          title={source.enabled ? t.turnOff : t.turnOn}
+          title={
+            source.enabled
+              ? t.confirmOffTitle(sourceLabel(source))
+              : t.confirmOnTitle(sourceLabel(source))
+          }
         />
       ) : null}
       {adding ? (

@@ -248,6 +248,7 @@ export function resolveChatMessageText(
   }[],
   assistantDraft?: { responseKey: string; text: string } | undefined
 ): string {
+  if (article.dataset.meetingCopy) return article.dataset.meetingCopy;
   const messageId = article.dataset.messageId;
   if (messageId) {
     const message = messages.find((item) => item.messageId === messageId);

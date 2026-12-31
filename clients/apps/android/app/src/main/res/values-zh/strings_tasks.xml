@@ -28,8 +28,8 @@
     <string name="task_list_empty_filtered">这个标签下没有任务</string>
     <string name="task_detail_messages_placeholder">任务的消息会显示在这里</string>
     <string name="task_archive_not_allowed">这个任务现在不能归档</string>
-    <string name="task_archive_conflict">任务刚刚有变化，请再试一次</string>
-    <string name="task_archive_unavailable">暂时无法归档，请稍后再试</string>
+    <string name="task_archive_conflict">任务刚刚有变化，再试一次</string>
+    <string name="task_archive_unavailable">暂时无法归档，稍后再试</string>
     <string name="task_list_offline">网络不可用</string>
     <string name="task_list_problem">任务加载失败</string>
     <string name="task_list_refresh_failed">刷新失败，显示的是之前的内容</string>

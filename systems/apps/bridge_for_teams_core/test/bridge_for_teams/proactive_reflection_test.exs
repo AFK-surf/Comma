@@ -945,6 +945,42 @@ defmodule BridgeForTeams.ProactiveReflectionTest do
     assert exact_boundary_digest =~ "cnv1_boundary_moved"
   end
 
+  test "old overdue entries stay quiet alone and precede upcoming entries on an activity wake" do
+    project = insert_project!(insert_org!())
+    group = project.salix_group_id
+    now = ~U[2026-12-25 09:26:00Z]
+    wake = %{last_wake_at_ms: DateTime.to_unix(~U[2026-12-25 07:26:00Z], :millisecond)}
+    old = %{entry_id: "fu_overdue", next_check_at: ~U[2026-12-25 06:00:00Z]}
+    window = %{entry_id: "fu_window", next_check_at: now}
+    upcoming = %{entry_id: "fu_next", next_check_at: DateTime.add(now, 86_400, :second)}
+    later = %{entry_id: "fu_later", next_check_at: DateTime.add(now, 86_401, :second)}
+
+    SystemsRuntime.put_env(:bridge_for_teams_core, ProactiveReflection,
+      context_store: FakeContextStore
+    )
+
+    for fresh <- [[], [window]] do
+      with_fakes(%{}, %{}, %{project.id => {:ok, [old, upcoming, later] ++ fresh}}, fn ->
+        if fresh == [] do
+          assert {:skip, :idle} = ProactiveReflection.preset_prompt(group, "2h", now, wake)
+        end
+
+        FakeSalixClient.put_conversations(group, [
+          %{
+            "conversation_id" => "cnv1_active",
+            "kind" => "user_chat",
+            "status" => "active",
+            "updated_at" => DateTime.to_unix(now, :millisecond)
+          }
+        ])
+
+        assert {:deliver, prompt} = ProactiveReflection.preset_prompt(group, "2h", now, wake)
+        expected = Enum.map(fresh ++ [old, upcoming], & &1.entry_id)
+        assert List.flatten(Regex.scan(~r/fu_[a-z0-9_]+/, prompt)) == expected
+      end)
+    end
+  end
+
   test "non-first-of-day wake queries [since, now] so newly due follow-up behind >12 older overdue items wakes and appears first" do
     org = insert_org!()
     project = insert_project!(org)
@@ -992,17 +1028,18 @@ defmodule BridgeForTeams.ProactiveReflectionTest do
                    last_wake_at_ms: same_day_wake_ms
                  })
 
-        assert [{_, trigger_opts}, {_, upcoming_opts}] = FakeContextStore.calls()
+        assert [{_, trigger_opts}, {_, overdue_opts}] = FakeContextStore.calls()
         assert trigger_opts[:due_after] == DateTime.from_unix!(same_day_wake_ms, :millisecond)
         assert trigger_opts[:due_before] == @now
-        assert upcoming_opts[:due_after] == @now
+        assert overdue_opts[:due_before] == @now
+        refute overdue_opts[:due_after]
 
-        assert prompt =~ "fu_newly_due"
-        assert prompt =~ "fu_upcoming_1h"
-        refute prompt =~ "fu_too_far_30h"
-        {newly_pos, _} = :binary.match(prompt, "fu_newly_due")
-        {upcoming_pos, _} = :binary.match(prompt, "fu_upcoming_1h")
-        assert newly_pos < upcoming_pos
+        expected =
+          ~w(fu_newly_due fu_old_15 fu_old_14 fu_old_13 fu_old_12 fu_old_11 fu_old_10 fu_old_9)
+
+        assert List.flatten(Regex.scan(~r/fu_[a-z0-9_]+/, prompt)) == expected
+        assert {:deliver, daily} = ProactiveReflection.preset_prompt(group, "2h", @now)
+        assert List.flatten(Regex.scan(~r/fu_[a-z0-9_]+/, daily)) == expected
       end
     )
   end

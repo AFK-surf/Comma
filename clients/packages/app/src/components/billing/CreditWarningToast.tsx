@@ -18,9 +18,8 @@ export const CreditWarningToast = memo(function CreditWarningToast({
   workspaceId: string | undefined;
   active: boolean;
 }) {
-  const locale = useCommaLocale();
   const { warning, showToast } = useCreditWarning(workspaceId, active);
-  useEffect(() => showToast(locale), [locale, showToast, warning]);
+  useEffect(showToast, [showToast]);
   return warning?.scope ? <TeamCreditsNotice scope={warning.scope} /> : null;
 });
 

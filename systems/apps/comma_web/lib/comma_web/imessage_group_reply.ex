@@ -1771,7 +1771,7 @@ defmodule CommaWeb.IMessageGroupReply do
     query = args["query"] || args[:query]
     search_fun = Keyword.get(opts, :web_search, &Web.search/2)
 
-    case search_fun.(query, []) do
+    case search_fun.(query, provider: :exa) do
       {:ok, results} -> %{"ok" => true, "results" => results}
       {:error, reason} -> %{"error" => to_string_reason(reason)}
     end

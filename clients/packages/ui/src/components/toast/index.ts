@@ -21,6 +21,7 @@ export type {
   ToastGlyph,
   ToastIntent,
   ToastProps,
+  ToastText,
   ToastVariant,
 } from "./types";
 export { COPY_FEEDBACK_TOAST_ID, copyWithFeedback } from "./copyWithFeedback";

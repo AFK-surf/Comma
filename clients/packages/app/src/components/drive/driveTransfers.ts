@@ -1,6 +1,6 @@
 import type { CallFn } from "@comma/core-client";
 import type { DriveBatchDownloaded, DriveDownloaded } from "@comma/core/contract";
-import { messages, type CommaLocale } from "@comma/i18n";
+import { messages, getLocale } from "@comma/i18n";
 import { getNativeBridge, type CommaNativeBridge } from "@comma/native-bridge";
 import { toast } from "@comma/ui/components/toast";
 import { revealLabel, saveThroughBrowser } from "../../runtime-files/fileDownloads";
@@ -24,7 +24,6 @@ type DriveTransferBridge = Pick<
 export interface DriveTransferDeps {
   call: CallFn;
   bridge?: DriveTransferBridge;
-  locale: CommaLocale;
   /**
    * Skip the progress and success toasts. Reveal-in-Finder downloads first
    * only as a means to an end, and the Finder window that follows is its own
@@ -38,12 +37,8 @@ export const driveDownloadToastId = (key: string) => `comma-drive-download-${key
 // Update a transfer's existing notification to its terminal result. Sonner
 // resets its duration on update; a separate dismiss can overtake a queued add.
 
-const showDownloadInProgress = (
-  toastKey: string,
-  fileName: string,
-  locale: CommaLocale
-) => {
-  toast(messages.ui_file_downloading(undefined, { locale }), {
+const showDownloadInProgress = (toastKey: string, fileName: string) => {
+  toast(() => messages.ui_file_downloading(), {
     description: fileName,
     duration: Number.POSITIVE_INFINITY,
     id: driveDownloadToastId(toastKey),
@@ -51,32 +46,25 @@ const showDownloadInProgress = (
   });
 };
 
-const showDownloadFailed = (
-  toastKey: string,
-  description: string,
-  locale: CommaLocale
-) => {
-  toast.error(messages.file_download_failed_title(undefined, { locale }), {
+const showDownloadFailed = (toastKey: string, description: () => string) => {
+  toast.error(() => messages.file_download_failed_title(), {
     description,
     id: driveDownloadToastId(toastKey),
     testId: driveDownloadToastId(toastKey),
   });
 };
 
-const showRevealFailed = (fileName: string, locale: CommaLocale) => {
-  toast.error(messages.file_download_missing_title(undefined, { locale }), {
-    description: messages.file_download_missing_description({ fileName }, { locale }),
+const showRevealFailed = (fileName: string) => {
+  toast.error(() => messages.file_download_missing_title(), {
+    description: () => messages.file_download_missing_description({ fileName }),
     id: "comma-drive-reveal-failed",
     testId: "comma-drive-reveal-failed",
   });
 };
 
-const showOpenFailed = (fileName: string, locale: CommaLocale) => {
-  toast.error(messages.file_download_open_failed_title(undefined, { locale }), {
-    description: messages.file_download_open_failed_description(
-      { fileName },
-      { locale }
-    ),
+const showOpenFailed = (fileName: string) => {
+  toast.error(() => messages.file_download_open_failed_title(), {
+    description: () => messages.file_download_open_failed_description({ fileName }),
     id: "comma-drive-reveal-failed",
     testId: "comma-drive-reveal-failed",
   });
@@ -85,53 +73,51 @@ const showOpenFailed = (fileName: string, locale: CommaLocale) => {
 export const revealDriveDownload = (
   bridge: DriveTransferBridge,
   downloadRef: string,
-  fileName: string,
-  locale: CommaLocale
+  fileName: string
 ) => {
-  void bridge.files.revealDownload({ downloadRef }).then((result) => {
-    if (result.status !== "revealed") {
-      showRevealFailed(fileName, locale);
-    }
-  });
+  void bridge.files
+    .revealDownload({ downloadRef })
+    .then((result) => {
+      if (result.status !== "revealed") {
+        showRevealFailed(fileName);
+      }
+    })
+    .catch(() => showRevealFailed(fileName));
 };
 
 const showSavedInDownloads = ({
   bridge,
-  locale,
   saved,
   toastKey,
 }: {
   bridge: DriveTransferBridge;
-  locale: CommaLocale;
   saved: { downloadRef: string; fileName: string };
   toastKey: string;
 }) => {
-  toast.success(messages.file_download_complete_title(undefined, { locale }), {
+  toast.success(() => messages.file_download_complete_title(), {
     actions: [
       {
         hierarchy: "secondary-gray",
-        label: revealLabel(bridge.os, locale),
-        onPress: () =>
-          revealDriveDownload(bridge, saved.downloadRef, saved.fileName, locale),
+        label: () => revealLabel(bridge.os, getLocale()),
+        onPress: () => revealDriveDownload(bridge, saved.downloadRef, saved.fileName),
       },
       {
         hierarchy: "tertiary-gray",
-        label: messages.file_download_open(undefined, { locale }),
+        label: () => messages.file_download_open(),
         onPress: () => {
           void bridge.files
             .openDownload({ downloadRef: saved.downloadRef })
             .then((result) => {
               if (result.status !== "opened") {
-                showOpenFailed(saved.fileName, locale);
+                showOpenFailed(saved.fileName);
               }
-            });
+            })
+            .catch(() => showOpenFailed(saved.fileName));
         },
       },
     ],
-    description: messages.file_download_complete_description(
-      { fileName: saved.fileName },
-      { locale }
-    ),
+    description: () =>
+      messages.file_download_complete_description({ fileName: saved.fileName }),
     id: driveDownloadToastId(toastKey),
     testId: driveDownloadToastId(toastKey),
   });
@@ -142,13 +128,12 @@ function showDownloaded(
   downloaded: DriveDownloaded,
   fileName: string,
   toastKey: string,
-  { bridge = getNativeBridge(), locale, quiet = false }: DriveTransferDeps
+  { bridge = getNativeBridge(), quiet = false }: DriveTransferDeps
 ) {
   if ("saved" in downloaded) {
     if (!quiet)
       showSavedInDownloads({
         bridge,
-        locale,
         saved: downloaded.saved,
         toastKey: toastKey,
       });
@@ -161,11 +146,9 @@ function showDownloaded(
     fileName
   );
   if (quiet) return;
-  toast.success(messages.file_download_complete_title(undefined, { locale }), {
-    description: messages.file_download_complete_browser_description(
-      { fileName },
-      { locale }
-    ),
+  toast.success(() => messages.file_download_complete_title(), {
+    description: () =>
+      messages.file_download_complete_browser_description({ fileName }),
     id: driveDownloadToastId(toastKey),
     testId: driveDownloadToastId(toastKey),
   });
@@ -175,16 +158,14 @@ export async function downloadDriveFile(
   file: Pick<DriveFile, "id" | "name">,
   deps: DriveTransferDeps
 ): Promise<boolean> {
-  const { call, locale, quiet = false } = deps;
-  if (!quiet) showDownloadInProgress(file.id, file.name, locale);
+  const { call, quiet = false } = deps;
+  if (!quiet) showDownloadInProgress(file.id, file.name);
   let downloaded: DriveDownloaded;
   try {
     downloaded = await call("drive.download", { file: file.id });
   } catch {
-    showDownloadFailed(
-      file.id,
-      messages.file_download_failed_description({ fileName: file.name }, { locale }),
-      locale
+    showDownloadFailed(file.id, () =>
+      messages.file_download_failed_description({ fileName: file.name })
     );
     return false;
   }
@@ -209,13 +190,11 @@ export async function downloadDriveFiles(
   options?: DriveBatchDownloadOptions
 ): Promise<void> {
   if (files.length === 0) return;
-  const { bridge = getNativeBridge(), call, locale } = deps;
+  const { bridge = getNativeBridge(), call } = deps;
   const toastId = "comma-drive-download-all";
-  toast(messages.ui_file_downloading(undefined, { locale }), {
-    description: messages.drive_download_all_progress(
-      { count: String(files.length) },
-      { locale }
-    ),
+  toast(() => messages.ui_file_downloading(), {
+    description: () =>
+      messages.drive_download_all_progress({ count: String(files.length) }),
     duration: Number.POSITIVE_INFINITY,
     id: toastId,
     testId: toastId,
@@ -229,11 +208,9 @@ export async function downloadDriveFiles(
       ...(options?.rootFolderName ? { rootFolderName: options.rootFolderName } : {}),
     });
   } catch {
-    toast.error(messages.file_download_failed_title(undefined, { locale }), {
-      description: messages.drive_download_all_failed(
-        { count: String(files.length) },
-        { locale }
-      ),
+    toast.error(() => messages.file_download_failed_title(), {
+      description: () =>
+        messages.drive_download_all_failed({ count: String(files.length) }),
       id: toastId,
       testId: toastId,
     });
@@ -250,11 +227,11 @@ export async function downloadDriveFiles(
   }
 
   if (outcome.saved === 0) {
-    toast.error(messages.file_download_failed_title(undefined, { locale }), {
-      description: messages.drive_download_all_failed(
-        { count: String(outcome.failed || files.length) },
-        { locale }
-      ),
+    toast.error(() => messages.file_download_failed_title(), {
+      description: () =>
+        messages.drive_download_all_failed({
+          count: String(outcome.failed || files.length),
+        }),
       id: toastId,
       testId: toastId,
     });
@@ -262,34 +239,26 @@ export async function downloadDriveFiles(
   }
 
   const folder = outcome.folder;
-  toast.success(messages.file_download_complete_title(undefined, { locale }), {
+  toast.success(() => messages.file_download_complete_title(), {
     ...(folder
       ? {
           actions: [
             {
               hierarchy: "secondary-gray" as const,
-              label: revealLabel(bridge.os, locale),
+              label: () => revealLabel(bridge.os, getLocale()),
               onPress: () =>
-                revealDriveDownload(
-                  bridge,
-                  folder.downloadRef,
-                  folder.folderName,
-                  locale
-                ),
+                revealDriveDownload(bridge, folder.downloadRef, folder.folderName),
             },
           ],
         }
       : {}),
-    description:
+    description: () =>
       outcome.failed === 0
-        ? messages.drive_download_all_complete(
-            { count: String(outcome.saved) },
-            { locale }
-          )
-        : messages.drive_download_all_partial(
-            { failed: String(outcome.failed), saved: String(outcome.saved) },
-            { locale }
-          ),
+        ? messages.drive_download_all_complete({ count: String(outcome.saved) })
+        : messages.drive_download_all_partial({
+            failed: String(outcome.failed),
+            saved: String(outcome.saved),
+          }),
     id: toastId,
     testId: toastId,
   });
@@ -356,8 +325,8 @@ function batchRemoteSources(
   return batches;
 }
 
-const showUploadFailed = (locale: CommaLocale) => {
-  toast.error(messages.drive_upload_failed_publish(undefined, { locale }), {
+const showUploadFailed = () => {
+  toast.error(() => messages.drive_upload_failed_publish(), {
     id: "comma-drive-upload-failed",
     testId: "comma-drive-upload-failed",
   });
@@ -380,7 +349,7 @@ export async function uploadDriveFiles(
     spaceId: string;
     workspaceId?: string;
   },
-  { bridge = getNativeBridge(), call, locale }: DriveTransferDeps
+  { bridge = getNativeBridge(), call }: DriveTransferDeps
 ): Promise<void> {
   if (sources.length === 0) return;
   const items = sources.map(normalizeUploadSource);
@@ -415,7 +384,7 @@ export async function uploadDriveFiles(
         hadFailure = true;
       }
     }
-    if (hadFailure) showUploadFailed(locale);
+    if (hadFailure) showUploadFailed();
     return;
   }
 
@@ -449,7 +418,7 @@ export async function uploadDriveFiles(
       hadFailure = true;
     }
   }
-  if (hadFailure) showUploadFailed(locale);
+  if (hadFailure) showUploadFailed();
 }
 
 /** Runs a failed transfer again; a download shows its outcome as a first one does. */
@@ -457,29 +426,22 @@ export async function retryDriveTransfer(
   transfer: DriveTransfer,
   deps: DriveTransferDeps
 ): Promise<void> {
-  const { call, locale } = deps;
+  const { call } = deps;
   const toastKey = transfer.fileId ?? transfer.id;
   const download = transfer.direction === "download";
-  if (download) showDownloadInProgress(toastKey, transfer.fileName, locale);
+  if (download) showDownloadInProgress(toastKey, transfer.fileName);
   try {
     const downloaded = await call("drive.retryTransfer", { transfer: transfer.id });
     if (downloaded) showDownloaded(downloaded, transfer.fileName, toastKey, deps);
   } catch (error) {
     if (download) {
-      showDownloadFailed(
-        toastKey,
-        messages.file_download_failed_description(
-          { fileName: transfer.fileName },
-          { locale }
-        ),
-        locale
+      showDownloadFailed(toastKey, () =>
+        messages.file_download_failed_description({ fileName: transfer.fileName })
       );
     } else if (isRetryExpiredError(error)) {
-      toast.error(messages.drive_upload_failed_publish(undefined, { locale }), {
-        description: messages.drive_upload_retry_expired(
-          { fileName: transfer.fileName },
-          { locale }
-        ),
+      toast.error(() => messages.drive_upload_failed_publish(), {
+        description: () =>
+          messages.drive_upload_retry_expired({ fileName: transfer.fileName }),
         id: `comma-drive-upload-retry-${transfer.id}`,
         testId: `comma-drive-upload-retry-${transfer.id}`,
       });

@@ -1,3 +1,4 @@
+import { coreErrorMessage } from "@comma/core/request-failure";
 import {
   useCall,
   useTopic,
@@ -97,14 +98,16 @@ export function useTaskArchive() {
         });
         // Another change of this Task was already under way: it says how it went.
         if (!changed) return;
-        toast.success(
+        toast.success(() =>
           action === "archive"
             ? messages.tasks_archive_success()
             : messages.tasks_unarchive_success()
         );
       } catch (error) {
-        toast.error(
-          error instanceof Error ? error.message : messages.tasks_archive_failed()
+        toast.error(() =>
+          !task.updated_at
+            ? messages.tasks_archive_unavailable()
+            : coreErrorMessage(error, messages.tasks_archive_failed)
         );
         throw error;
       }
@@ -130,9 +133,9 @@ export function useTaskClose() {
           version: task.updated_at,
         });
         if (!changed) return;
-        toast.success(messages.people_collab_closed_toast());
+        toast.success(() => messages.people_collab_closed_toast());
       } catch (error) {
-        toast.error(messages.task_requests_failed());
+        toast.error(() => messages.task_requests_failed());
         throw error;
       }
     },

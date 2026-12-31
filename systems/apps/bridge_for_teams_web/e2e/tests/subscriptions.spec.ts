@@ -38,6 +38,9 @@ test("organization subscriptions and Claude OAuth popup", async ({ page, context
   await page.getByRole("button", { name: "Cancel", exact: true }).click();
   await page.getByRole("button", { name: `Actions for ${identity}`, exact: true }).click();
   await page.getByRole("menuitem", { name: "Remove", exact: true }).click();
-  await page.getByRole("dialog", { name: "Remove subscription" }).getByRole("button", { name: "Remove", exact: true }).click();
+  await page
+    .getByRole("dialog", { name: `Remove “${identity}”?`, exact: true })
+    .getByRole("button", { name: "Remove subscription", exact: true })
+    .click();
   await expect(row).toHaveCount(0);
 });

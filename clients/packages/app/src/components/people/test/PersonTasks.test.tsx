@@ -233,14 +233,14 @@ describe("PersonTasks", () => {
 
     fireEvent.contextMenu(screen.getByTestId("person-task"));
     await flush();
-    await user().click(screen.getByRole("menuitem", { name: "Delete" }));
+    await user().click(screen.getByRole("menuitem", { name: "Remove from list" }));
     await flush();
-    expect(screen.getByText("Delete this request?")).toBeTruthy();
+    expect(screen.getByText("Remove request from your list?")).toBeTruthy();
     expect(core.sent).not.toContainEqual([
       "taskRequests.hide",
       { request: "trq_stuck", workspace: "w_me" },
     ]);
-    await user().click(screen.getByRole("button", { name: "Delete" }));
+    await user().click(screen.getByRole("button", { name: "Remove request" }));
     await flush();
 
     expect(core.sent).toContainEqual([
@@ -632,13 +632,13 @@ describe("PersonTasks", () => {
     await flush();
     await user().click(screen.getByRole("menuitem", { name: "Leave task" }));
     await flush();
-    expect(screen.getByText("Leave this task?")).toBeTruthy();
+    expect(screen.getByText("Leave “Build Linux together”?")).toBeTruthy();
     expect(core.sent).not.toContainEqual([
       "collaborations.answer",
       { id: "col_active", answer: "leave" },
     ]);
 
-    await user().click(screen.getByRole("button", { name: "Leave" }));
+    await user().click(screen.getByRole("button", { name: "Leave task" }));
     await flush();
 
     // Hidden immediately while the leave call is in flight.
@@ -693,7 +693,7 @@ describe("PersonTasks", () => {
     await flush();
     await user().click(screen.getByRole("menuitem", { name: "Leave task" }));
     await flush();
-    await user().click(screen.getByRole("button", { name: "Leave" }));
+    await user().click(screen.getByRole("button", { name: "Leave task" }));
     await flush();
 
     expect(screen.getByText("Unleavable task")).toBeTruthy();

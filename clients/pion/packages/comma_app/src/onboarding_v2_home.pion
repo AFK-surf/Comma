@@ -1,0 +1,43 @@
+// Home as the onboarding shows it (onboarding_v2.pion, `ObHost::home`): the app's own window with its tabs, on Home, over
+// what the app knows, in a window that is not the app's. It is only looked at (`AppModel::as_view_only`): it asks for
+// nothing, takes nothing that is the app's window's own, and can hold a Space that is being made and is kept nowhere.
+
+import "comma_app_state"
+import "comma_ui"
+import "signals"
+import "view"
+
+///|
+/// The app's window, on Home, in `v`, which is as large as that window is; `traffic_lights` as `app_frame` takes it.
+/// While `draws` has a Space, that is the one open: in its place where the app has it, else the last, with the widgets it
+/// will have and no others. When it has none, Home is as the app has it. The widgets bear the ids they will be made with
+/// (`comma_app_state::deterministic_home_widget_id`): so once the app has the Space, nothing here is made again for it.
+pub fn onboarding_home_preview_node(
+  v : view::View,
+  m : comma_app_state::AppModel,
+  traffic_lights~ : Bool = false,
+  draws~ : () -> Option[(comma_app_state::HomeSpace, Array[comma_app_state::HomeWidget])] = fn() { None },
+) -> Unit {
+  let seen = m.as_view_only()
+  let now = fn() -> (comma_app_state::HomeLayout, String) {
+    let layout = m.spaces_home.layout.get()
+    match draws() {
+      Some((space, widgets)) => (layout.with_space(space, widgets), space.id)
+      None => (layout, m.spaces_home.active.get())
+    }
+  }
+  let tell = fn(home : (comma_app_state::HomeLayout, String)) {
+    seen.spaces_home.layout.set(home.0)
+    seen.spaces_home.active.set(home.1)
+  }
+  tell(signals::untracked(now))
+  // (both at once, for Home goes on to a Space it has)
+  v.reacts(now, fn(home : (comma_app_state::HomeLayout, String)) { comma_ui::cause(fn() { tell(home) }) }, at_start=false)
+  let _ = v.points(.Is(false)).presses(.Is(false)).hides(.Is(true))
+  app_frame(v, seen, fn(page : view::View, f : Frame) -> Unit {
+    let _ = page.box(fn(home : view::View) -> Unit {
+      let _ = home.fill()
+      home_page(home, f, [], deck_viewport=signals::untracked(fn() { m.window.get() }).0, live=true)
+    })
+  }, traffic_lights~, workspace_tabs=true)
+}

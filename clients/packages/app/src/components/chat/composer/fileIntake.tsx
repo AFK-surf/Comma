@@ -1,10 +1,15 @@
-import { ATTACHMENT_ACCEPT, type AttachmentUploadInput } from "@comma/core/chat";
-import { formatNumber, type CommaLocale } from "@comma/i18n";
-import { useCommaMessages } from "@comma/i18n/react";
+import {
+  ATTACHMENT_ACCEPT,
+  attachmentErrorMessage,
+  type AttachmentError,
+  type AttachmentUploadInput,
+} from "@comma/core/chat";
+import { formatNumber, messages, type CommaLocale } from "@comma/i18n";
 import { toast } from "@comma/ui/components/toast";
 import {
   useCallback,
   useEffect,
+  useLayoutEffect,
   useRef,
   type ChangeEvent,
   type ReactNode,
@@ -157,7 +162,7 @@ export type IntakeUpload = {
   name: string;
   size?: number | undefined;
   status: "uploading" | "uploaded" | "failed";
-  error?: string | undefined;
+  error?: AttachmentError | undefined;
   /** Why it failed where trying again changes nothing (too many files, too large): the toast offers no retry for it. */
   refused?: string | true | undefined;
 };
@@ -174,12 +179,17 @@ export function useUploadFailureToast(
   onRetry: ((id: string) => void) | undefined,
   onRemove: ((id: string) => void) | undefined
 ) {
-  const messages = useCommaMessages();
+  const handlers = useRef({ onRetry, onRemove });
+  useLayoutEffect(() => {
+    handlers.current = { onRetry, onRemove };
+  });
   const failedAttachments = attachments.filter(
     (attachment) => attachment.status === "failed"
   );
   const failedAttachmentsKey = failedAttachments
-    .map((attachment) => `${attachment.id}\u0000${attachment.error ?? ""}`)
+    .map((attachment) =>
+      JSON.stringify([attachment.id, attachment.error, attachment.refused])
+    )
     .join("\n");
   useEffect(() => {
     if (failedAttachments.length === 0) {
@@ -188,48 +198,43 @@ export function useUploadFailureToast(
     }
 
     const first = failedAttachments[0]!;
-    const title =
+    const title = () =>
       failedAttachments.length === 1
         ? messages.chat_upload_failed_named({ name: first.name })
         : messages.chat_upload_failed_count({ count: failedAttachments.length });
     // One shared failure reason (the common case - e.g. the connector is
     // down) reads as the detail; mixed reasons fall back to the file list.
-    const distinctErrors = [
-      ...new Set(
-        failedAttachments.flatMap((attachment) =>
-          attachment.error ? [attachment.error] : []
-        )
-      ),
-    ];
-    const description =
-      failedAttachments.length === 1
-        ? first.error
-        : distinctErrors.length === 1
-          ? distinctErrors[0]
-          : failedAttachments.map((attachment) => attachment.name).join(", ");
+    const description = () => {
+      const reason = attachmentErrorMessage(first.error);
+      return failedAttachments.every(
+        (item) => attachmentErrorMessage(item.error) === reason
+      )
+        ? reason
+        : failedAttachments.map((item) => item.name).join(", ");
+    };
     const failedIds = failedAttachments.map((attachment) => attachment.id);
     const retryIds = failedAttachments
       .filter((attachment) => !attachment.refused)
       .map((attachment) => attachment.id);
 
     toast.error(title, {
-      ...(description ? { description } : {}),
+      description,
       actions: [
         ...(retryIds.length > 0
           ? [
               {
-                label: messages.chat_retry_upload(),
+                label: () => messages.chat_retry_upload(),
                 onPress: () => {
-                  for (const id of retryIds) onRetry?.(id);
+                  for (const id of retryIds) handlers.current.onRetry?.(id);
                 },
               },
             ]
           : []),
         {
           hierarchy: "tertiary-gray",
-          label: messages.chat_remove_attachment(),
+          label: () => messages.chat_remove_attachment(),
           onPress: () => {
-            for (const id of failedIds) onRemove?.(id);
+            for (const id of failedIds) handlers.current.onRemove?.(id);
           },
         },
       ],
@@ -238,7 +243,7 @@ export function useUploadFailureToast(
     });
     // failedAttachmentsKey covers the identity-unstable failedAttachments array.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [failedAttachmentsKey, messages, onRemove, onRetry, toastId]);
+  }, [failedAttachmentsKey, toastId]);
   useEffect(
     () => () => {
       toast.dismiss(toastId);

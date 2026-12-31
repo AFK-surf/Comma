@@ -97,6 +97,43 @@ interface ProjectedHomeLayout {
   readonly refreshingIds: ReadonlySet<string>;
 }
 
+const EPHEMERAL_SEED_KEYS = new Set([
+  "default:weather",
+  "default:next_holiday",
+  "app:monoid",
+]);
+
+export function isRealUiRef(raw: unknown, widgetId?: string): raw is string {
+  return (
+    typeof raw === "string" &&
+    raw.length > 0 &&
+    !raw.startsWith("hwg_") &&
+    (!widgetId || raw !== widgetId)
+  );
+}
+
+function isEphemeralSeededRow(row?: HomeWidget): boolean {
+  if (!row) return false;
+  if ((row.view_rev ?? 1) > 1 || isRealUiRef(row.ui_ref, row.id)) return false;
+  const rawSeedKey = (row as { seed_key?: unknown }).seed_key;
+  const candidates: unknown[] = [rawSeedKey, row.state_json?.seedKey];
+  return candidates.some((k) => typeof k === "string" && EPHEMERAL_SEED_KEYS.has(k));
+}
+
+function isEphemeralSeededWidget(w: HomeWidgetRecord, row?: HomeWidget): boolean {
+  const effectiveViewRev = row?.view_rev ?? w.viewRev ?? 1;
+  const rawUiRef = row?.ui_ref ?? w.ui?.part.uiRef;
+  const widgetId = row?.id ?? w.id;
+  if (effectiveViewRev > 1 || isRealUiRef(rawUiRef, widgetId)) return false;
+  const candidates: unknown[] = [
+    w.seedKey,
+    (row as { seed_key?: unknown } | undefined)?.seed_key,
+    row?.state_json?.seedKey,
+    (w.ui?.payload?.state as Record<string, unknown> | undefined)?.seedKey,
+  ];
+  return candidates.some((k) => typeof k === "string" && EPHEMERAL_SEED_KEYS.has(k));
+}
+
 /**
  * Pure projection of `@comma/core`'s `homeLayout` topic into the view's
  * `HomeLayoutState`. `@comma/core` is the single source of truth for optimistic
@@ -169,6 +206,14 @@ export function projectHomeLayoutValue(
           ? row.loop_id
           : undefined);
     const boundLoopId = row.loop_id ?? undefined;
+    const rawRowSeedKey = (row as { seed_key?: unknown }).seed_key;
+    const seedKey =
+      typeof rawRowSeedKey === "string" && rawRowSeedKey.length > 0
+        ? rawRowSeedKey
+        : typeof row.state_json?.seedKey === "string" &&
+            row.state_json.seedKey.length > 0
+          ? row.state_json.seedKey
+          : undefined;
 
     return {
       id,
@@ -176,6 +221,8 @@ export function projectHomeLayoutValue(
       kind: row.kind,
       size: row.size,
       ...(row.title ? { title: row.title } : {}),
+      ...(seedKey ? { seedKey } : {}),
+      viewRev: row.view_rev,
       ...(row.col === 1 ? { beside: true } : {}),
       ...(builtin ? { builtin } : {}),
       ...(loopId ? { loopId } : {}),
@@ -585,6 +632,14 @@ export function useReaderHomeLayout(
             const sortOrder = last ? maxOrder + 1 : 0;
             const loopIdToWrite = widget.boundLoopId;
 
+            const rawUiRef = widget.ui?.part.uiRef;
+            const validUiRef = isRealUiRef(rawUiRef, id) ? rawUiRef : undefined;
+            const rawState = stateJsonForWidget(widget);
+            const isEphemeralSeeded = isEphemeralSeededWidget(
+              widget,
+              cur.rowsByShownId.get(widget.id)
+            );
+
             void (async () => {
               const pinned = await runCall("homeLayout.pinWidget", {
                 id,
@@ -595,13 +650,15 @@ export function useReaderHomeLayout(
                 col: 0,
                 title: widget.title ?? "Widget",
                 phase,
-                uiRef: widget.ui?.part.uiRef,
-                uiPayload: normalizeUiPayload(widget.ui?.payload),
+                ...(validUiRef ? { uiRef: validUiRef } : {}),
+                ...(isEphemeralSeeded
+                  ? {}
+                  : { uiPayload: normalizeUiPayload(widget.ui?.payload) }),
                 ...(loopIdToWrite ? { loopId: loopIdToWrite } : {}),
                 sourceConversationId: widget.loopId ?? widget.ui?.part.conversationId,
                 sourceMessageId: widget.askedBy,
                 builtinType: widget.builtin,
-                stateJson: stateJsonForWidget(widget),
+                stateJson: isEphemeralSeeded ? {} : rawState,
               });
               // If inserted at the top of a non-empty space, re-read the latest widgets after
               // `await pinWidget` so concurrent additions/deletions are preserved cleanly.
@@ -785,6 +842,13 @@ export function useReaderHomeLayout(
                 const id = resolveRealId(w.id);
                 const place = items.find((item) => item.id === id);
                 const loopIdToWrite = w.boundLoopId;
+                const rawUiRef = w.ui?.part.uiRef;
+                const validUiRef = isRealUiRef(rawUiRef, id) ? rawUiRef : undefined;
+                const rawState = stateJsonForWidget(w);
+                const isEphemeralSeeded = isEphemeralSeededWidget(
+                  w,
+                  cur.rowsByShownId.get(w.id)
+                );
                 await runCall("homeLayout.pinWidget", {
                   id,
                   spaceId: targetSpace,
@@ -794,22 +858,27 @@ export function useReaderHomeLayout(
                   col: place?.col,
                   title: w.title,
                   phase: "pinned",
-                  uiRef: w.ui?.part.uiRef,
-                  uiPayload: normalizeUiPayload(w.ui?.payload),
+                  ...(validUiRef ? { uiRef: validUiRef } : {}),
+                  ...(isEphemeralSeeded
+                    ? {}
+                    : { uiPayload: normalizeUiPayload(w.ui?.payload) }),
                   ...(loopIdToWrite ? { loopId: loopIdToWrite } : {}),
                   sourceConversationId: w.loopId ?? w.ui?.part.conversationId,
                   sourceMessageId: w.askedBy,
                   builtinType: w.builtin,
-                  stateJson: stateJsonForWidget(w),
+                  stateJson: isEphemeralSeeded ? {} : rawState,
                 });
               }
               for (const row of toUnarchive) {
                 const { removed_at: _, ...restState } = row.state_json;
+                const unarchiveState = isEphemeralSeededRow(row)
+                  ? { kept: true }
+                  : { ...restState, kept: true };
                 await runCall("homeLayout.updateWidget", {
                   widgetId: row.id,
                   patch: {
                     phase: "pinned",
-                    stateJson: { ...restState, kept: true },
+                    stateJson: unarchiveState,
                   },
                 });
               }

@@ -326,13 +326,15 @@ test("deletes a custom skill after confirming, from its row or its dialog", asyn
   );
 
   await page.getByRole("button", { name: "Delete Release checklist" }).click();
-  const confirm = page.getByRole("dialog", { name: "Delete skill" });
+  const confirm = page.getByRole("dialog", {
+    name: "Delete skill “Release checklist”?",
+  });
   await expect(
     confirm.getByText(
       "Delete Release checklist? This Agent Swarm loses it immediately."
     )
   ).toBeVisible();
-  await confirm.getByRole("button", { name: "Delete" }).click();
+  await confirm.getByRole("button", { name: "Delete skill" }).click();
   await expect(page.getByText("Skill deleted.")).toBeVisible();
   await expect(custom(page)).toHaveCount(2);
 
@@ -341,7 +343,10 @@ test("deletes a custom skill after confirming, from its row or its dialog", asyn
     .getByRole("dialog", { name: "Weekly recap" })
     .getByRole("button", { name: "Delete" })
     .click();
-  await confirm.getByRole("button", { name: "Delete" }).click();
+  await page
+    .getByRole("dialog", { name: "Delete skill “Weekly recap”?" })
+    .getByRole("button", { name: "Delete skill" })
+    .click();
   await expect(custom(page)).toHaveCount(1);
 
   expect(

@@ -612,3 +612,77 @@ test "channels: Telegram's and Linear's sign-ins go on side by side; one given u
   h.cmd(cx(ConnectorCmd::CancelLinear(false)))
   debug_assert(h.core.connectors().attempts.length() == 0 && h.has_request("GET", ln), "let go, read")
 }
+
+let OB_TG_PAGE : String = "{\"authorization_url\":\"https://login.example.com/tg?state=first\",\"expires_in_seconds\":600,\"workspace_id\":\"ws_1\"}"
+let OB_TG_PATH : String = CX_WS + "/integrations/telegram"
+
+fn ob_tg_login() -> FakeHost {
+  let h = wx_host()
+  h.cmd(cx(ConnectorCmd::Open("telegram")))
+  debug_assert(h.respond("GET", OB_TG_PATH, 200, TG_NONE))
+  h.cmd(cx(ConnectorCmd::ConnectTelegram("staging")))
+  debug_assert(h.respond("POST", OB_TG_PATH + "/connect", 200, OB_TG_PAGE))
+  h
+}
+
+test "onboarding return: Telegram survives HTTP and decode failures and stops on the third answer" {
+  let h = ob_tg_login()
+  debug_assert(h.respond("GET", OB_TG_PATH, 503, "{}"))
+  h.advance(1500L)
+  debug_assert(h.respond("GET", OB_TG_PATH, 200, "{}"), "a failed HTTP read is retried")
+  h.advance(1500L)
+  debug_assert(h.respond("GET", OB_TG_PATH, 200, TG_LINKED), "a bad payload is retried")
+  let v = h.core.connectors()
+  debug_assert(v.checks == 3 && v.errors == [] && !v.busy.contains("telegram") && v.authorization is None)
+  h.advance(3000L)
+  debug_assert(!h.has_request("GET", OB_TG_PATH))
+}
+
+test "onboarding return: Telegram resets consecutive failures and bounds retries" {
+  let h = ob_tg_login()
+  for code in [500, 500, 200, 500, 500, 500] {
+    debug_assert(h.respond("GET", OB_TG_PATH, code, if code == 200 { TG_NONE } else { "{}" }))
+    h.advance(1500L)
+  }
+  let v = h.core.connectors()
+  debug_assert(v.checks == 6 && v.errors.contains("telegram") && !v.busy.contains("telegram"))
+  debug_assert(!h.has_request("GET", OB_TG_PATH))
+}
+
+test "onboarding return: Telegram refresh brings the scheduled check forward exactly once" {
+  let h = ob_tg_login()
+  debug_assert(h.respond("GET", OB_TG_PATH, 200, TG_NONE))
+  h.cmd(cx(ConnectorCmd::Open("telegram")))
+  h.cmd(cx(ConnectorCmd::Refresh("telegram")))
+  debug_assert(h.has_request("GET", OB_TG_PATH), "immediate check")
+  h.advance(1500L)
+  debug_assert(cx_asked(h, "GET", OB_TG_PATH) == 3, "no parallel follow")
+  debug_assert(h.respond("GET", OB_TG_PATH, 200, TG_LINKED))
+  debug_assert(!h.core.connectors().busy.contains("telegram"))
+}
+
+test "onboarding return: Telegram retries while cancelling and ignores the previous follow" {
+  for code in [200, 503] {
+    let h = ob_tg_login()
+    h.cmd(cx(ConnectorCmd::CancelTelegram(false)))
+    h.cmd(cx(ConnectorCmd::ConnectTelegram("staging")))
+    debug_assert(h.core.connectors().failed is None, "retry accepted while DELETE is in flight")
+    debug_assert(h.respond("DELETE", OB_TG_PATH + "/connect", code, "{}"))
+    debug_assert(h.respond("POST", OB_TG_PATH + "/connect", 200, "{\"authorization_url\":\"https://login.example.com/tg?state=second\"}"))
+    debug_assert(h.respond("GET", OB_TG_PATH, 200, TG_LINKED))
+    debug_assert(h.core.connectors().checks == 0 && h.core.connectors().busy.contains("telegram"), "old read ignored")
+    debug_assert(h.respond("GET", OB_TG_PATH, 200, TG_LINKED))
+    debug_assert(!h.core.connectors().busy.contains("telegram") && h.core.connectors().errors == [])
+  }
+}
+
+test "onboarding return: leaving or cancelling a queued retry never reopens the browser" {
+  for cmd in [ConnectorCmd::Close("telegram"), ConnectorCmd::CancelTelegram(false)] {
+    let h = ob_tg_login()
+    h.cmd(cx(ConnectorCmd::CancelTelegram(false)))
+    h.cmd(cx(ConnectorCmd::ConnectTelegram("staging")))
+    h.cmd(cx(cmd))
+    debug_assert(h.respond("DELETE", OB_TG_PATH + "/connect", 200, "{}"))
+    debug_assert(!h.has_request("POST", OB_TG_PATH + "/connect") && !h.core.connectors().busy.contains("telegram"))
+  }
+}

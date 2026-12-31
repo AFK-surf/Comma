@@ -484,7 +484,7 @@ defmodule BillingStripe.UpgradeResetTest do
   defp cycles(account) do
     for [key, starts, ends, metadata] <-
           query!(
-            "SELECT cycle_key, period_start, period_end, source_metadata FROM billing_subscription_cycles WHERE billing_account_id = $1 ORDER BY period_start",
+            "SELECT cycle_key, period_start, period_end, source_metadata FROM billing_subscription_cycles WHERE billing_account_id = $1 ORDER BY period_start, cycle_key, id",
             [account]
           ) do
       %{

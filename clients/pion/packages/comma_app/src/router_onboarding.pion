@@ -443,7 +443,7 @@ fn router_onboarding_card(group : view::View, m : comma_app_state::AppModel) -> 
       let _ = rule.height(view::Live::Is(Some(comma_tokens::border_width_default))).ground(view::Live::By(fn() { comma_ui::colors().border_tertiary }))
     })
     let label = fn() { if m.connected_platforms().length() > 0 { msg("router_onboarding_manage_apps") } else { msg("router_onboarding_connect_other") } }
-    let _ = plain_button(foot, label, fn() { m.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Place(comma_app_state::Nav::Plugins))) }, fn(b : view::View) {
+    let _ = plain_button(foot, label, fn() { click_open_route(m, comma_app_state::Route::Place(comma_app_state::Nav::Plugins)) }, fn(b : view::View) {
       let lit = fn() { comma_ui::lit(b, fn() { true }) }
       let _ = b.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).padding(view::Live::Is((18.0, 11.0, 18.0, 11.0))) // padding 11px 18px
       let _ = b.ground(view::Live::By(fn() { if !lit() { 0L } else if comma_ui::is_dark() { 0xFFFFFF0AL } else { comma_ui::colors().bg_secondary } }))

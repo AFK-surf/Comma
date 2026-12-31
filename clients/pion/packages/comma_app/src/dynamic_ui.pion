@@ -31,13 +31,13 @@ pub enum DynamicUiTold {
 
 ///|
 /// A generated UI as the host mounts it: the widget, what it saved as the core keeps it (state, cards; "" none, read
-/// tracked), the scheme (`"dark"` or `"light"`, tracked), the locale, optional IANA `time_zone` (`""` for system), and
+/// tracked), the scheme (`"dark"` or `"light"`, tracked), the tracked locale, optional IANA `time_zone` (`""` for system), and
 /// where the page's words go.
 pub struct DynamicUiMount {
   pub widget : comma_app_state::UiWidget
   pub saved : () -> (String, String)
   pub scheme : () -> String
-  pub locale : String
+  pub locale : () -> String
   pub time_zone : String
   pub told : (DynamicUiTold) -> Unit
 }
@@ -96,19 +96,28 @@ pub fn slot_in_view_state(v : view::View) -> Int {
 }
 
 ///|
+/// What a host offers under a generated UI (`AddToHome.tsx`): `made` in the row the proposal's Add to input stands in,
+/// `shown` (tracked) whether there is any.
+pub struct UiWidgetActions {
+  shown : () -> Bool
+  made : (view::View) -> Unit
+}
+
+///|
 /// The generated UI `w` in `parent`, `m` taking what its page asks of the app. `size`: where it is drawn, a chat message
 /// unless said; at a tile's `parent` is a column that bounds its height (`Regular` a square, `Large` one to two cells) and gives the
 /// scoped colors.
 /// `themed`: it stands in a region with a colour of its own, a Space's (a `ThemeScope` with a hue), which a view's
 /// drawings take where they name no tone, and its accent too.
 /// `expand` opens a tile's widget as a workspace. A host whose widget changes as it is shown takes `ui_widget_live_node`.
-/// The node.
-pub fn ui_widget_node(parent : view::View, m : comma_app_state::AppModel, w : comma_app_state::UiWidget, size~ : ViewSize = ViewSize::Chat, themed~ : Bool = false, expand? : () -> Unit, refresh? : () -> Unit) -> view::View {
-  ui_widget_kept_node(parent, m, w, size, themed, expand, DuvKept::new(), refresh?=refresh)
+/// `actions` are the host's own under it. The node.
+pub fn ui_widget_node(parent : view::View, m : comma_app_state::AppModel, w : comma_app_state::UiWidget, size~ : ViewSize = ViewSize::Chat, themed~ : Bool = false, expand? : () -> Unit, refresh? : () -> Unit, host_room? : () -> Double, host_max_height? : () -> Double, actions? : UiWidgetActions) -> view::View {
+  ui_widget_kept_node(parent, m, w, size, themed, expand, DuvKept::new(), refresh?=refresh, host_room?=host_room, host_max_height?=host_max_height, actions?=actions)
 }
 
-// (`kept`: what its view carries over from the version before, `ui_widget_live_node`)
-fn ui_widget_kept_node(parent : view::View, m : comma_app_state::AppModel, w : comma_app_state::UiWidget, size : ViewSize, themed : Bool, expand : Option[() -> Unit], kept : DuvKept, refresh? : () -> Unit, widget_id~ : () -> String = fn() { "" }, static_preview~ : Bool = false) -> view::View {
+// (`kept`: what its view carries over from the version before, `ui_widget_live_node`; `plated`: a tile whose host draws the
+// card it is: its ground, edge and shadow)
+fn ui_widget_kept_node(parent : view::View, m : comma_app_state::AppModel, w : comma_app_state::UiWidget, size : ViewSize, themed : Bool, expand : Option[() -> Unit], kept : DuvKept, refresh? : () -> Unit, plated~ : Bool = false, widget_id~ : () -> String = fn() { "" }, static_preview~ : Bool = false, host_room? : () -> Double, host_max_height? : () -> Double, actions? : UiWidgetActions) -> view::View {
   let load_scope = w.state_key + "\n" + w.id
   parent.box(fn(n : view::View) -> Unit {
     let _ = n.min_width(view::Live::Is(Some(0.0))).gap(view::Live::Is(comma_tokens::space_md))
@@ -119,10 +128,10 @@ fn ui_widget_kept_node(parent : view::View, m : comma_app_state::AppModel, w : c
     let proposal = signals::signal("")
     match parse_declarative_view(w.payload_json) {
       DeclarativeParse::Cir(cir_doc) => {
-        cir_ui_view_node(n, m, w, cir_doc, proposal, kept, size~, themed~, expand?=expand, refresh?=refresh, widget_id~, static_preview~)
+        cir_ui_view_node(n, m, w, cir_doc, kept, size~, themed~, plated~, expand?=expand, refresh?=refresh, widget_id~, static_preview~, host_room?=host_room, host_max_height?=host_max_height)
       }
       DeclarativeParse::Declarative(view_root, init_state) => {
-        declarative_ui_view_node(n, m, w, view_root, init_state, proposal, kept, size~, themed~, expand?=expand, refresh?=refresh, widget_id~, static_preview~)
+        declarative_ui_view_node(n, m, w, view_root, init_state, kept, size~, themed~, plated~, expand?=expand, refresh?=refresh, widget_id~, static_preview~, host_room?=host_room, host_max_height?=host_max_height)
       }
       // (a view this client cannot draw: its summary and the failure notice, as DeclarativeUiView.tsx's budget
       // failure shows; never the host's web view)
@@ -202,7 +211,7 @@ fn ui_widget_kept_node(parent : view::View, m : comma_app_state::AppModel, w : c
         widget: w,
         saved: fn() { m.ui_saved_for(w.state_key) },
         scheme: fn() { if comma_ui::is_dark() { "dark" } else { "light" } },
-        locale: if locale() == comma_i18n::Locale::ZhCn { "zh-CN" } else { "en" },
+        locale: fn() { if locale() == comma_i18n::Locale::ZhCn { "zh-CN" } else { "en" } },
         time_zone: tz,
         told,
       }
@@ -216,25 +225,56 @@ fn ui_widget_kept_node(parent : view::View, m : comma_app_state::AppModel, w : c
     })
       }
     }
-    // (the words the page proposed, and Add to chat putting them in the thread's composer (DynamicUiWidget.tsx:741))
-    n.switch_by(fn() { proposal.get() }, fn(pv : view::View, words : String) -> Unit {
-      if words == "" {
-        // (nothing proposed: nothing there, nor the gap over it)
-        let _ = pv.laid_nowhere(view::Live::Is(true))
-        return
-      }
-      let _ = pv.gap(view::Live::Is(comma_tokens::space_md)).lines_up(view::Live::Is(Some(view::Along::Start)))
-      let _ = words_node(pv, fn() { words }, comma_tokens::type_small, fn() { comma_ui::colors().text_primary }, wrap=true)
-      let _ = comma_ui::button_node(pv, fn() { msg("chat_ui_add_to_chat") }, fn() {
-        let wid = widget_id()
-        if wid != "" {
-          m.act(comma_app_state::AppAction::Spaces(comma_app_state::SpacesAct::SpacesWriteAbout(comma_app_state::WidgetWriting::{ thread: "home", about: wid })))
-          m.act(comma_app_state::AppAction::Spaces(comma_app_state::SpacesAct::SpacesDraft(wid, words)))
-        } else {
-          let _ = m.act(comma_app_state::AppAction::Ui(comma_app_state::UiAct::UiAddToChat(w, words, msg("chat_ui_continue_original"))))
-        }
-        proposal.set("")
-      }, size=comma_ui::Size::Small)
+    // (the words a web page proposed: its script may ask with nobody's press, so a person's Add to input is what
+    // puts them in; a view drawn natively asks by a press alone and goes straight there. Under them one row: Add to input, which puts them in the thread's composer
+    // (DynamicUiWidget.tsx `proposal`), then what the host offers; with neither, nothing there nor the gap over it)
+    let offered = fn() -> Bool { match actions { Some(a) => (a.shown)(); None => false } }
+    let _ = n.box(fn(under : view::View) -> Unit {
+      let _ = under
+      .min_width(view::Live::Is(Some(0.0)))
+      .gap(view::Live::Is(comma_tokens::space_md))
+      .laid_nowhere(view::Live::By(fn() { proposal.get() == "" && !offered() }))
+      under.show(fn() { proposal.get() != "" }, at_once=true, fn(said : view::View) -> Unit {
+        let _ = words_node(said, fn() { proposal.get() }, comma_tokens::type_small, fn() { comma_ui::colors().text_secondary }, wrap=true)
+      })
+      let _ = under.box(fn(row : view::View) -> Unit {
+        let _ = row
+        .row(view::Live::Is(true))
+        .lines_up(view::Live::Is(Some(view::Along::Middle)))
+        .gap(view::Live::Is(comma_tokens::space_md))
+        .wraps(view::Live::Is(Some(comma_tokens::space_md)))
+        row.show(fn() { proposal.get() != "" }, at_once=true, fn(slot : view::View) -> Unit {
+          let _ = proposal_button(slot, fn() {
+            let words = proposal.untracked()
+            let wid = widget_id()
+            if wid != "" {
+              m.act(comma_app_state::AppAction::Spaces(comma_app_state::SpacesAct::SpacesWriteAbout(comma_app_state::WidgetWriting::{ thread: "home", about: wid })))
+              m.act(comma_app_state::AppAction::Spaces(comma_app_state::SpacesAct::SpacesDraft(wid, words)))
+            } else {
+              let _ = m.act(comma_app_state::AppAction::Ui(comma_app_state::UiAct::UiAddToChat(w, words, msg("chat_ui_continue_original"), "")))
+            }
+            proposal.set("")
+          })
+        })
+        match actions { Some(a) => (a.made)(row); None => () }
+      })
     })
   })
+}
+
+// (the proposal's Add to input: the pill beside it's own height, corner and words (`ui_widget_card`), in the ink of a
+// card's own primary button, as what is left to do)
+fn proposal_button(parent : view::View, press : () -> Unit) -> view::View {
+  plain_button(parent, fn() { msg("chat_ui_add_to_chat") }, press, fn(b : view::View) {
+    let hand = comma_ui::eased_by(b, fn() { comma_ui::lit(b, fn() { true }) }, comma_tokens::ms_feedback_in, comma_tokens::ease_smooth_out)
+    let _ = b
+    .row(view::Live::Is(true))
+    .lines_up(view::Live::Is(Some(view::Along::Middle)))
+    .height(view::Live::Is(Some(comma_ui::tw(7.0))))
+    .padding(view::Live::Is((comma_tokens::space_lg, 0.0, comma_tokens::space_lg, 0.0)))
+    .radius(view::Live::Is(comma_tokens::radius_full))
+    .ground(view::Live::By(fn() { let c = comma_ui::colors(); comma_ui::mix(c.text_secondary, hand.shown(b), c.text_primary) }))
+    .ring(view::Live::By(fn() { if b.focus_shown() { (comma_ui::focus_ring_width(), 0.0, comma_ui::focus_ink_gray()) } else { (0.0, 0.0, 0L) } }))
+    let _ = words_node(b, fn() { msg("chat_ui_add_to_chat") }, comma_tokens::type_scale_text_sm, fn() { comma_ui::colors().bg_primary }, weight=comma_tokens::weight_medium, max_lines=1)
+  }, hover_ground=false)
 }

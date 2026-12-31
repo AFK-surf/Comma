@@ -351,3 +351,24 @@ test "home grid trailing slot: 0, 1, 2, mixed, and 64 widgets without mutating p
   debug_assert(s64.x == 0.0 && s64.y == p64.height + grid_gap && h64 == p64.height + grid_gap + 158.0, "64 widgets -> next row left")
   debug_assert(p64.cells.length() == 64, "64 cells untouched")
 }
+
+test "home grid: a widget pulled by its corner turns past half the way, softest there, and gives way less past its sizes" {
+  let w = 344.0
+  let cell = grid_cell_side(w)
+  let near = fn(a : Double, b : Double) -> Bool { (a - b).abs() < 0.001 }
+  let rest = widget_pulled(w, WidgetSize::Small, 0.0, cell, cell)
+  debug_assert(rest.size == WidgetSize::Small && near(rest.soft, 0.0), "at rest")
+  let before = widget_pulled(w, WidgetSize::Small, 0.0, cell + (w - cell) * 0.49, cell)
+  let after = widget_pulled(w, WidgetSize::Small, 0.0, cell + (w - cell) * 0.51, cell)
+  debug_assert(before.size == WidgetSize::Small && after.size == WidgetSize::Medium, "turns to medium at half across")
+  debug_assert(near(before.soft, 0.98) && near(after.soft, 0.98), "softest at half: \{before.soft} \{after.soft}")
+  debug_assert(widget_pulled(w, WidgetSize::Small, 0.0, cell, cell + (w - cell) * 0.6).size == WidgetSize::Large, "down from small turns to large")
+  debug_assert(widget_pulled(w, WidgetSize::Medium, cell, w, cell + (w - cell) * 0.6).size == WidgetSize::Large, "down from medium turns to large")
+  debug_assert(widget_pulled(w, WidgetSize::Medium, cell, cell, cell).size == WidgetSize::Small, "left from medium turns to small")
+  let past = widget_pulled(w, WidgetSize::Large, 300.0, w + 50.0, cell - 50.0)
+  debug_assert(near(past.w, w + 10.0) && near(past.h, cell - 10.0), "gives way less: \{past.w} by \{past.h}")
+  // (a page a cell high is made smaller by its width alone)
+  debug_assert(widget_pulled(w, WidgetSize::Large, cell + 10.0, w, cell).size == WidgetSize::Large, "no way down in it")
+  debug_assert(widget_pulled(w, WidgetSize::Large, 300.0, w, cell).size == WidgetSize::Medium, "a taller one, up to medium")
+  debug_assert(widget_pulled(w, WidgetSize::Large, 300.0, cell, 300.0).size == WidgetSize::Small, "a taller one, left to small")
+}

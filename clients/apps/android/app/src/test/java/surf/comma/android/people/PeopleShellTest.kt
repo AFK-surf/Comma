@@ -397,7 +397,7 @@ class PeopleShellTest {
 
         assertTrue("hide not called before confirming", core.calls.none { it.first == "taskRequests.hide" })
         dialogRoot.descendants.filterIsInstance<TextView>()
-            .first { it.isShown && it.text.toString() == activity.getString(R.string.ds_requests_delete_request) }
+            .first { it.isShown && it.text.toString() == activity.getString(R.string.ds_requests_remove_confirm) }
             .performClick()
         settle(60)
         val hideCall = core.calls.lastOrNull { it.first == "taskRequests.hide" }

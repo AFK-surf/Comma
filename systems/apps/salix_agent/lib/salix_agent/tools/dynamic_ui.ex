@@ -42,6 +42,7 @@ defmodule SalixAgent.Tools.DynamicUI do
   - "how or why does it work", "what is it made of": a diagram (svg or chart), with controls where a variable matters;
   - converters, calculators, simulators, checklists: working controls.
   Do not offer a card or ask first.
+  A blocking choice is a `question` block, never view controls: `{"type":"question","prompt":"...","choices":[{"label":"...","description":"...","recommended":true}]}` (at most one recommended, first).
   Text only: small talk, a single fact or yes/no, brief opening, progress, or routine proactive notices, open questions, code, prose to copy (drafts, translations), missing data, and users who ask for text.
   """
 
@@ -174,7 +175,7 @@ defmodule SalixAgent.Tools.DynamicUI do
           "code" => %{
             "type" => "string",
             "description" =>
-              "Restricted L1 JSX source (<= 64 KiB) compiled to CIR v1 (`version: 6, format: \"cir/1\"`). Supports `const data = useData({...})`, `const [slot, setSlot] = useState(init, { persist?: true })`, `const now = useClock(\"1s\"|\"1m\")`, acyclic derived `const`, and L1 components (Surface, Inset, Stack, Row, Grid, Text, Metric, Badge, Progress, Gauge, Kv, Table, List, Item, Chart, RangeBar, Clock, Svg, Media, LinkCard, Diff, Tabs, Collapse, Slider, Stepper, Segmented, Toggle, Input, Button). Zero raw HTML/CSS."
+              "Restricted L1 JSX source (<= 64 KiB) compiled to CIR v1 (`version: 6, format: \"cir/1\"`). Supports `const data = useData({...})`, `const [slot, setSlot] = useState(init, { persist?: true })`, `const now = useClock(\"1s\"|\"1m\")`, acyclic derived `const`, and L1 components (Surface, Inset, Stack, Row, Grid, Text, Metric, Badge, Progress, Gauge, Kv, Table, List, Item, Chart, RangeBar, Clock, Svg, Media, LinkCard, Diff, Tabs, Collapse, Slider, Stepper, Segmented, Toggle, Input, Button, Match). For Home widgets, adapt all three tile sizes with `<Match small={...} medium={...} large={...} default={...}>`: `small` (1x1) shows one focus (<=2 metrics, <=4 list items, <=1 action; enforced when `pin` is set), `medium` (2x1) shows a core summary of 2-3 metrics or metric+trend (advisory <=4 metrics, <=6 list items, <=2 actions), and `large` (2x2) shows overview + focus + 1-2 lists (advisory <=6 metrics, <=12 list items, <=4 actions). Zero raw HTML/CSS."
           },
           "data" => %{
             "type" => "object",
@@ -231,7 +232,7 @@ defmodule SalixAgent.Tools.DynamicUI do
           "type" => "string",
           "enum" => ["small", "medium", "large"],
           "description" =>
-            "Initial card size: \"small\" (1x1), \"medium\" (2x1), or \"large\" (2x2). Default \"small\"."
+            "Initial Home tile size: \"small\" (1x1, single focus: 1 metric/progress; hard budget <=2 metrics, <=4 list items, <=1 action), \"medium\" (2x1, core summary: 2-3 metrics or metric+trend; advisory budget <=4 metrics, <=6 list items, <=2 actions), or \"large\" (2x2, overview + focus + 1-2 lists; advisory budget <=6 metrics, <=12 list items, <=4 actions). Default \"small\"."
         },
         "loop_id" => %{
           "type" => "string",
@@ -300,7 +301,7 @@ defmodule SalixAgent.Tools.DynamicUI do
   - icon is one of sun, moon, cloud, partly-cloudy, rain, snow, clock, calendar, location, bell, check, info, tag,
     train, airplane, car, shopping-bag; or a service, drawn as its own logo: github, linear, slack, notion, figma,
     stripe, google, gmail, google-calendar, google-drive, google-meet, zoom, microsoft-teams, outlook, telegram, wechat,
-    feishu, dropbox, hubspot. Name the service a thing comes from.
+    feishu, dropbox, hubspot, monoid. Name the service a thing comes from.
   - chart {chart bar|line|dots (use "bar", never "bars"), labels (1..64), values | series (1..4 {name, values, tone?}), title?, unit?, tone?,
     highlight?, max?, from?}: a line is a smooth curve with its latest point marked; bars are pills with the peak solid;
     dots are a day or an item each, filled by its value (0 is empty), for a streak or attendance. `highlight` names the
@@ -326,8 +327,9 @@ defmodule SalixAgent.Tools.DynamicUI do
     {set|toggle|inc {by, min, max}|request|openUrl|expand|refresh}}: one primary button at most.
     link {label, href, detail?}. A list item takes the same action.
     `request` drafts its text into the chat for the person to send; `{key}` puts one value in it and `{$state}` every
-    state key as a `key: value` line, so an answered form reaches you in full. `expand: true` opens a Home widget as a
-    full workspace; it shows only in regular and large. `refresh: true` triggers a silent in-place refresh on a Home widget.
+    state key as a `key: value` line, so an answered form of several values reaches you in full. One decision is a
+    `question` block beside the view, not a `segmented` and a button. `expand: true` opens a Home widget as a
+    full workspace; it shows only in small, medium, and large (legacy `regular` aliases `small`). `refresh: true` triggers a silent in-place refresh on a Home widget.
 
   ### Draw it
 
@@ -350,39 +352,46 @@ defmodule SalixAgent.Tools.DynamicUI do
   ## Home widgets
 
   A result the person keeps looking at (a Loop's latest run, a Schedule's day, a custom Home widget) is pinned to Home
-  as a tile. Give it one view that suits every place it can be drawn. `$size` in a `when` is that place:
-  - regular, one square cell, 122 by 100 points under its head: one figure and one small drawing, or a gauge alone, or
-    one figure and one row of a list. Two parts at most. No controls, no inset, no paragraph.
-  - large, the full row, 288 wide and as tall as what it holds, from 100 to 266 under its head: the figure beside its
-    drawing in a grid of two, then one more part: insets in a grid, an inset with a list of up to three rows, or a
-    shared bar. Three parts at most. A short widget stays one cell high.
+  as a tile. Give it one view that suits every place it can be drawn. `$size` in a `when` is that place (`regular` is
+  kept as a compatibility alias for `small`):
+  - small (1x1, legacy alias `regular`), one square cell, 122 by 100 points under its head: one core focus—one metric
+    or progress/gauge, or one figure and one small drawing/row. Two parts at most. No controls, no inset, no paragraph.
+  - medium (2x1), one wide cell: a core summary—two to three metrics in a grid, or a headline metric beside a trend
+    chart or compact list. Two parts at most.
+  - large (2x2), the full tile, 288 wide and up to 266 tall under its head: overview + focus + one or two lists (e.g.,
+    the figure beside its drawing in a grid of two, then insets or a list of up to three rows). Three parts at most. A
+    short widget stays one cell high.
   - expanded, the opened workspace, and chat, a message: everything, with the controls and the whole list. A message
     shows what expanded shows unless a condition names chat.
   What does not fit a tile is dropped whole, from the last part, so choose what each size shows; do not shrink one
   layout. In large a figure with its caption takes 62 points, a small chart 76, an inset with a figure 68, a row 32, a
   shared bar 36, a button 32, and 12 stand between parts.
-  `$size=large|expanded` holds at any size it names and `$size!=regular` at any other. Without a condition a node shows
-  everywhere. In a tile the title is one quiet line of small capitals and `regular` shows only it and the icon: keep it
-  to two or three words, and give a metric a `label` only when the title does not already name it. When a widget tracks
-  a specific app, product, or service (such as GitHub, Linear, an iOS app, or a website), include a 16–20px rounded app
-  logo or brand icon to the left of the title (`[logo] TITLE`, matching Meetings) — prefer a built-in brand `icon`, or
-  use a real public `https://` icon URL returned by tools (e.g. App Store `artworkUrl60` or official icon, never invent
-  a URL); alternatively place the brand mark in the bottom source line. Never place icons or key badges in the top-right
-  36×36 area, which is reserved for the system hover `...` menu. Add an `expand`
+  `$size=large|expanded` holds at any size it names and `$size!=small` (or legacy `$size!=regular`) at any other;
+  when no explicit `medium` condition or branch is authored, `medium` follows `small`/`regular` compatibility semantics.
+  Without a condition a node shows everywhere. In a tile the title is one quiet line of small capitals and `small` shows
+  only it and the icon: keep it to two or three words, and give a metric a `label` only when the title does not already
+  name it. When a widget tracks a specific app, product, or service (such as GitHub, Linear, an iOS app, or a website),
+  include a 16–20px rounded app logo or brand icon to the left of the title (`[logo] TITLE`, matching Meetings) — prefer
+  a built-in brand `icon`, or use a real public `https://` icon URL returned by tools (e.g. App Store `artworkUrl60` or
+  official icon, never invent a URL); alternatively place the brand mark in the bottom source line. Never place icons or
+  key badges in the top-right 36×36 area, which is reserved for the system hover `...` menu. Add an `expand`
   button or item when the opened view holds more.
 
   Start from what the thing is, not from a table of its fields:
-  - A monitored stream (releases, commits, alerts): regular how many are new over bars by day; large the newest one
-    beside those bars, then an inset with the last rows and their `at`.
-  - Checks, builds, a release: regular a ring of how many passed, or the count over `steps`; large the bar with what is
-    left in words, then an inset with what is running or failed.
-  - Weather or readings: regular a gauge between the day's ends; large the figure beside the hours ahead, then insets.
-  - A business figure: regular the figure over its line; large the figure with its change beside the line, then its parts
-    as `segments`.
-  - A schedule: regular the next time and one row; large the day as a list with bars.
-  - A habit or a checklist: regular the count over dots; large two figures over dots, and the button that marks today.
-  - A form, review or blind test: regular an arc of how many are done; large where it stands and an `expand` button;
-    expanded the question, segmented choices bound to state, and one primary button whose `request` carries `{$state}`.
+  - A monitored stream (releases, commits, alerts): small how many are new over bars by day; medium count beside trend
+    bars; large the newest one beside those bars, then an inset with the last rows and their `at`.
+  - Checks, builds, a release: small a ring of how many passed, or the count over `steps`; medium status metrics beside
+    the progress bar; large the bar with what is left in words, then an inset with what is running or failed.
+  - Weather or readings: small a gauge between the day's ends; medium current figure beside key readings; large the
+    figure beside the hours ahead, then insets.
+  - A business figure: small the figure over its line; medium two to three key figures or figure beside trend; large the
+    figure with its change beside the line, then its parts as `segments`.
+  - A schedule: small the next time and one row; medium next event and remaining count; large the day as a list with bars.
+  - A habit or a checklist: small the count over dots; medium progress and streak beside dots; large two figures over
+    dots, and the button that marks today.
+  - A form, review or blind test: small an arc of how many are done; medium completion summary and status; large where
+    it stands and an `expand` button; expanded the question, segmented choices bound to state, and one primary button
+    whose `request` carries `{$state}`.
   A kv or a plain list of sentences is not the layout of a tile.
   """
 
@@ -393,9 +402,10 @@ defmodule SalixAgent.Tools.DynamicUI do
   ## Intelligent UI (`code` -> CIR v1)
 
   Author restricted JSX (`useData`, `useState`, `useClock`) with native L1 components (`Surface`, `Stack`, `Row`, `Grid`, `Inset`, `Metric`, `List`, `Item`, `Chart`, `Gauge`, `Progress`, `Table`, `Tabs`, `Match`, `Media`, `LinkCard`, `Diff`, `Svg`, controls).
-  Follow Apple HIG widget craft: one glanceable focus, quiet metadata, restrained semantic `tone` (`neutral`/`brand`/`info`/`success`/`warning`/`error`) only when color conveys meaning.
-  Reuse `<Surface>`/`<List>`/`<Item>` with `people` (`string` or `{name, src?}`), `status`, and `icon` (omit repeated row icons); adapt Home tiles via `<Match>`/`$size` (bound Loops can refresh `data` in place via Loop capability `home.widget.refresh`).
-  Trust single-row `<Tabs>` elastic layout and automatic overflow pagination—never hand-paginate or hardcode app-specific styling.
+  Follow Apple HIG craft: quiet metadata, semantic `tone` (`neutral`/`brand`/`info`/`success`/`warning`/`error`) only when color conveys meaning, and `<Surface>`/`<List>`/`<Item>` with `people` (`string` or `{name, src?}`), `status`, and `icon`.
+  Adapt Home tiles via `<Match small={...} medium={...} large={...} default={...}>`: `small` shows one focus (1 metric/progress/gauge), `medium` core summary (2–3 metrics or metric+trend), `large` overview+focus+1–2 lists (Loops refresh via `home.widget.refresh`).
+  A decision goes in a `question` block, not a Button.
+  Trust `<Tabs>` elastic layout and automatic overflow pagination—never hand-paginate.
   """
 
   defp views_manual(true), do: @views_manual
@@ -408,11 +418,11 @@ defmodule SalixAgent.Tools.DynamicUI do
 
   defp view_description("router", true),
     do:
-      "Native declarative view tree. Root node with `type`: stack, row, grid, surface, inset, list, divider, text, metric, badge, progress, gauge, kv, table, chart, diff, range_bar, svg, tabs, collapse, toggle, slider, stepper, segmented, button, or link. Supports `when` conditions (key, !key, key=val, key!=val), `{expr}` interpolation over state keys, actions (set, toggle, inc, request, openUrl, expand, refresh), and `$size` conditions ($size=regular, $size=large|expanded, $size!=regular) that lay one view out for each Home widget size."
+      "Native declarative view tree. Root node with `type`: stack, row, grid, surface, inset, list, divider, text, metric, badge, progress, gauge, kv, table, chart, diff, range_bar, svg, tabs, collapse, toggle, slider, stepper, segmented, button, or link. Supports `when` conditions (key, !key, key=val, key!=val), `{expr}` interpolation over state keys, actions (set, toggle, inc, request, openUrl, expand, refresh), and `$size` conditions ($size=small, $size=medium, $size=large|expanded, $size!=small; legacy `regular` aliases `small`) that lay one view out for each Home widget size."
 
   defp view_description(_role, true),
     do:
-      "The default for every new widget: a native declarative view tree (mutually exclusive with html/script). Root node with `type`: stack, row, grid, surface, inset, list, divider, text, metric, badge, progress, gauge, kv, table, chart, diff, range_bar, svg, tabs, collapse, toggle, slider, stepper, segmented, button, or link. Supports reactive `when` conditions (key, !key, key=val, key!=val), `{expr}` interpolation (arithmetic + - * / () round floor ceil abs min max over state keys), actions (set, toggle, inc, request, openUrl, expand, refresh), and `$size` conditions ($size=regular, $size=large|expanded, $size!=regular) that lay one view out for each Home widget size. Help lists each node's fields and the widget sizes."
+      "The default for every new widget: a native declarative view tree (mutually exclusive with html/script). Root node with `type`: stack, row, grid, surface, inset, list, divider, text, metric, badge, progress, gauge, kv, table, chart, diff, range_bar, svg, tabs, collapse, toggle, slider, stepper, segmented, button, or link. Supports reactive `when` conditions (key, !key, key=val, key!=val), `{expr}` interpolation (arithmetic + - * / () round floor ceil abs min max over state keys), actions (set, toggle, inc, request, openUrl, expand, refresh), and `$size` conditions ($size=small, $size=medium, $size=large|expanded, $size!=small; legacy `regular` aliases `small`) that lay one view out for each Home widget size. Help lists each node's fields and the widget sizes."
 
   defp data_description(_home?),
     do:
@@ -463,7 +473,7 @@ defmodule SalixAgent.Tools.DynamicUI do
           "code" => %{
             "type" => "string",
             "description" =>
-              "Preferred: restricted L1 JSX source (<= 64 KiB) compiled to CIR v1 (`useData`, `useState`, `useClock`, L1 components). Mutually exclusive with `view`."
+              "Preferred: restricted L1 JSX source (<= 64 KiB) compiled to CIR v1 (`useData`, `useState`, `useClock`, L1 components). Mutually exclusive with `view`. For Home widgets, adapt all three tile sizes with `<Match small={...} medium={...} large={...} default={...}>`: `small` (1x1) single focus (<=2 metrics, <=4 list items, <=1 action; hard-enforced when pinned), `medium` (2x1) core summary of 2-3 metrics or metric+trend (advisory <=4 metrics, <=6 list items, <=2 actions), `large` (2x2) overview + focus + 1-2 lists (advisory <=6 metrics, <=12 list items, <=4 actions)."
           },
           "data" => %{
             "type" => "object",
@@ -648,13 +658,19 @@ defmodule SalixAgent.Tools.DynamicUI do
   end
 
   defp validate_view(%{"view" => view} = payload, true) do
-    with :ok <- DynamicUIView.validate(view, payload["state"]),
-         do: {:ok, Map.put(payload, "version", view_level(view))}
+    with :ok <- DynamicUIView.validate(view, payload["state"]) do
+      normalized_view = DynamicUIView.normalize_icon_aliases(view)
+
+      {:ok,
+       payload
+       |> Map.put("view", normalized_view)
+       |> Map.put("version", view_level(normalized_view))}
+    end
   end
 
   defp validate_view(%{"view" => view} = payload, false) do
     with {:ok, view} <- DynamicUIView.Level4.validate(view, payload["state"]),
-         do: {:ok, Map.put(payload, "view", view)}
+         do: {:ok, Map.put(payload, "view", DynamicUIView.normalize_icon_aliases(view))}
   end
 
   # The lowest level that shows the tree in full, so a view with nothing new
@@ -1351,9 +1367,17 @@ defmodule SalixAgent.Tools.DynamicUI do
         maybe_refresh_bound_home_widgets(ctx, origin, ui_ref, payload, title)
       end
 
+      advisories =
+        if match?({:pinned, _, _}, pin_outcome) and Compiler.cir_payload?(payload) do
+          Compiler.tile_budget_advisories(payload, home_widget: true)
+        else
+          []
+        end
+
       response =
         %{"ui_ref" => ui_ref, "content" => block}
         |> merge_pin_outcome(pin_outcome)
+        |> maybe_put_advisories(advisories)
 
       {Jason.encode!(response), [event]}
     else
@@ -1397,16 +1421,21 @@ defmodule SalixAgent.Tools.DynamicUI do
 
         auth_result =
           with :ok <- SalixAgent.Tools.HomeWidgets.authorize_worker_source_refs(pin_spec, ctx) do
-            if is_binary(resolved_widget_id) do
-              SalixAgent.Tools.HomeWidgets.authorize_widget_write_with_mode(
-                group_id,
-                resolved_widget_id,
-                ctx,
-                allow_sealed_content_only?:
-                  SalixAgent.Tools.HomeWidgets.content_only_widget_mutation?(pin_spec)
-              )
-            else
-              {:ok, nil, :full}
+            cond do
+              is_binary(resolved_widget_id) ->
+                SalixAgent.Tools.HomeWidgets.authorize_widget_write_with_mode(
+                  group_id,
+                  resolved_widget_id,
+                  ctx,
+                  allow_sealed_content_only?:
+                    SalixAgent.Tools.HomeWidgets.content_only_widget_mutation?(pin_spec)
+                )
+
+              SalixAgent.Tools.HomeWidgets.ambiguous_home_widget_refresh_pin?(pin_spec, ctx) ->
+                {:error, :ambiguous_target_widget}
+
+              true ->
+                {:ok, nil, :full}
             end
           end
 
@@ -1527,6 +1556,9 @@ defmodule SalixAgent.Tools.DynamicUI do
   defp merge_pin_outcome(response, {:pin_error, reason}) do
     Map.merge(response, %{"pinned" => false, "pin_error" => reason})
   end
+
+  defp maybe_put_advisories(response, []), do: response
+  defp maybe_put_advisories(response, advisories), do: Map.put(response, "advisories", advisories)
 
   defp format_pin_error({:invalid_field, field, message}), do: "#{field}: #{message}"
   defp format_pin_error(reason) when is_binary(reason), do: reason

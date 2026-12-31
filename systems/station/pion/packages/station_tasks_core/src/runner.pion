@@ -301,7 +301,7 @@ pub fn TaskEngine::record_tool(
   let wait_for = jget_str(args, "for")
   let wait_seconds = jget_int64(args, "seconds")
   let now = (self.clock)()
-  self.db.tx(fn(d : sql_db::Db) -> Result[Option[String], String] {
+  let (written_ts, committed_entry) = self.db.tx(fn(d : sql_db::Db) -> Result[(Option[String], Option[(Int64, Int64, Option[String])]), String] {
     let mut active = false
     match d.each_row_args(
       "SELECT state, generation FROM pion_turn_sessions WHERE session_key = ?",
@@ -323,8 +323,9 @@ pub fn TaskEngine::record_tool(
       None => None
     }
     let mut committed_tid : Option[Int64] = None
+    let mut committed_entry : Option[(Int64, Int64, Option[String])] = None
     if should_commit {
-      let (tid, _, committed_ts) = self.commit_assistant_reply_in_tx(
+      let (tid, seq_n, committed_ts, inserted) = self.commit_assistant_reply_in_tx(
         d,
         now,
         req,
@@ -337,6 +338,10 @@ pub fn TaskEngine::record_tool(
       )?
       written_ts = Some(committed_ts)
       committed_tid = Some(tid)
+      if inserted {
+        let host_opt = db_thread_host_of(d, tid)?
+        committed_entry = Some((tid, seq_n, host_opt))
+      }
     }
     if kind != "" {
       match about_opt {
@@ -381,8 +386,13 @@ pub fn TaskEngine::record_tool(
         None => ()
       }
     }
-    Ok(written_ts)
-  })
+    Ok((written_ts, committed_entry))
+  })?
+  match committed_entry {
+    Some((tid, seq_n, host_opt)) => self.emit_thread_entries(tid, host_opt, seq_n, seq_n)
+    None => ()
+  }
+  Ok(written_ts)
 }
 
 pub fn TaskEngine::started_agent(self : TaskEngine, b : BegunTurn, resume : Option[String]) -> Result[Unit, String] {

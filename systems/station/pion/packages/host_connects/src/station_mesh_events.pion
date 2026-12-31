@@ -35,6 +35,26 @@ let MESH_EVENTS_MAX_INFLIGHT : Int = 4
 let MESH_EVENTS_QUEUE_FULL_MAX_RETRIES : Int = 100
 /// Max consecutive per-domain snapshot refresh failures before clearing bucket & resetting domain streams.
 let MESH_EVENTS_MAX_REFRESH_RETRIES : Int = 4
+/// Default max entries allowed in one `event: thread` frame (`station-api.ts:threadEventSchema` `.max(2_000)`).
+pub let MESH_EVENTS_MAX_THREAD_ENTRIES : Int = 2000
+/// Per-domain bounded pending write-site thread push queue capacity before downgrading ONLY that domain to `missed`.
+let MESH_EVENTS_MAX_PENDING_THREAD_PUSHES_PER_DOMAIN : Int = 1024
+/// Per-domain bounded batch consumed per `tick_once` so a burst in one domain never starves other domains.
+let MESH_EVENTS_MAX_THREAD_PUSHES_PER_TICK : Int = 16
+
+/// Post-commit write-site notification for newly inserted entries `[first_n, last_n]` on `thread_id`.
+pub struct MeshThreadEntriesPush {
+  pub thread_id : Int64
+  pub host : Option[String]
+  pub first_n : Int64
+  pub last_n : Int64
+}
+
+struct MeshDomainMeta {
+  viewer : station_mesh::Viewer
+  is_en : Bool
+  host : String
+}
 
 /// Configurable parameters for `MeshEventsHub` (100% `Send`, supports deterministic virtual-clock tests).
 pub struct MeshEventsConfig {
@@ -112,11 +132,19 @@ struct DomainRetryEntry {
 struct MeshEventsState {
   log_store : MeshEventLogStore
   rows_told : Map[String, Map[String, String]]
-  domain_locks : Map[String, Mutex[Unit]]
+  jobs_told : Map[String, Map[String, (String, String)]]
+  domain_gates : Map[String, Channel[Unit]]
+  domain_gate_users : Map[String, Int]
+  domain_gate_held : Map[String, Bool]
+  domain_meta : Map[String, MeshDomainMeta]
   domain_last_unsub_ms : Map[String, Int64]
   domain_gen : Map[String, Int64]
   retry_domains : Map[String, DomainRetryEntry]
   pending_dirty_domains : Map[String, Bool]
+  domain_thread_pushes : Map[String, Array[MeshThreadEntriesPush]]
+  domain_thread_overflow : Map[String, Bool]
+  open_stream_hold_gates : Map[String, (Channel[Unit], Channel[Unit])]
+  tick_cand_hold_gates : Map[String, (Channel[Unit], Channel[Unit])]
   mut notify_gen : Int64
   mut next_domain_epoch : Int64
   mut clients : Array[MeshEventSubscriber]
@@ -141,6 +169,8 @@ pub struct MeshEventsHub {
   mu : Mutex[MeshEventsState]
   wake_ch : Channel[Unit]
   poll_ms_override : AtomicInt
+  max_thread_entries_override : AtomicInt
+  pause_thread_push_tick : AtomicInt
   snapshot_reads : AtomicInt
   probe_checks : AtomicInt
   coordinator_ticks : AtomicInt
@@ -155,11 +185,19 @@ pub fn mesh_events_hub_new_with_config(cfg : MeshEventsConfig) -> MeshEventsHub 
   let state = MeshEventsState::{
     log_store: MeshEventLogStore::new_with_keeps(cfg.keep_ms, cfg.keep_most, cfg.keep_bytes),
     rows_told: Map::new(),
-    domain_locks: Map::new(),
+    jobs_told: Map::new(),
+    domain_gates: Map::new(),
+    domain_gate_users: Map::new(),
+    domain_gate_held: Map::new(),
+    domain_meta: Map::new(),
     domain_last_unsub_ms: Map::new(),
     domain_gen: Map::new(),
     retry_domains: Map::new(),
     pending_dirty_domains: Map::new(),
+    domain_thread_pushes: Map::new(),
+    domain_thread_overflow: Map::new(),
+    open_stream_hold_gates: Map::new(),
+    tick_cand_hold_gates: Map::new(),
     notify_gen: 0L,
     next_domain_epoch: 1L,
     clients: [],
@@ -182,6 +220,8 @@ pub fn mesh_events_hub_new_with_config(cfg : MeshEventsConfig) -> MeshEventsHub 
     mu: Mutex::new(move state),
     wake_ch: Channel::new(1),
     poll_ms_override: AtomicInt::new(-1),
+    max_thread_entries_override: AtomicInt::new(-1),
+    pause_thread_push_tick: AtomicInt::new(0),
     snapshot_reads: AtomicInt::new(0),
     probe_checks: AtomicInt::new(0),
     coordinator_ticks: AtomicInt::new(0),
@@ -263,6 +303,28 @@ fn monotonic_now_locked(cfg : MeshEventsConfig, st : MeshEventsState) -> Int64 {
 fn MeshEventsHub::effective_poll_ms(self : MeshEventsHub) -> Int64 {
   let ov = self.poll_ms_override.load()
   if ov >= 0 { ov.to_int64() } else { self.cfg.poll_ms }
+}
+
+fn MeshEventsHub::effective_max_thread_entries(self : MeshEventsHub) -> Int {
+  let ov = self.max_thread_entries_override.load()
+  if ov > 0 { ov } else { MESH_EVENTS_MAX_THREAD_ENTRIES }
+}
+
+/// Test hook: override max entries allowed per `event: thread` push before single-domain `missed` downgrade.
+fn MeshEventsHub::set_max_thread_entries_override(self : MeshEventsHub, limit : Option[Int]) -> Unit {
+  match limit {
+    Some(v) if v > 0 => self.max_thread_entries_override.store(v)
+    _ => self.max_thread_entries_override.store(-1)
+  }
+}
+
+/// Test hook: pause/resume draining of `domain_thread_pushes` / `domain_thread_overflow` in `tick_once`
+/// for deterministic overflow and post-commit-archive-race tests.
+fn MeshEventsHub::set_pause_thread_push_tick(self : MeshEventsHub, paused : Bool) -> Unit {
+  self.pause_thread_push_tick.store(if paused { 1 } else { 0 })
+  if !paused {
+    self.wake()
+  }
 }
 
 /// Test hook: override `poll_ms` on an existing hub (e.g. `acquire_station_data_hub` E2E tests).
@@ -369,6 +431,89 @@ pub fn MeshEventsHub::notify_changed(self : MeshEventsHub) -> Unit {
   self.notify_changed_for_host(None)
 }
 
+/// Post-commit write-site push of newly inserted entries `[first_n, last_n]` on `thread_id`.
+/// Enqueues strictly into per-domain bounded queues for matching `host` domains ONLY:
+/// - `host` must be `Some(h)` (non-empty) resolved authoritatively inside the write transaction;
+///   unscoped (`None`) threads never touch any host-scoped domain.
+/// - Per-domain overflow marks ONLY that domain's `domain_thread_overflow` and never affects any other domain.
+pub fn MeshEventsHub::notify_thread_entries(
+  self : MeshEventsHub,
+  thread_id : Int64,
+  host : Option[String],
+  first_n : Int64,
+  last_n : Int64,
+) -> Unit {
+  if thread_id <= 0L || first_n <= 0L || last_n < first_n {
+    return
+  }
+  let target_host = match host {
+    Some(h) if h.length() > 0 => h
+    _ => return
+  }
+  let push = MeshThreadEntriesPush::{ thread_id, host: Some(target_host), first_n, last_n }
+  let should_wake = self.mu.with_lock(fn(st) -> Bool {
+    if st.domain_meta.length() == 0 {
+      return false
+    }
+    let mut matched = false
+    for bk in st.domain_meta.keys() {
+      match st.domain_meta.get(bk) {
+        Some(meta) if meta.host == target_host => {
+          matched = true
+          if st.domain_thread_overflow.get(bk) is Some(_) {
+            continue
+          }
+          match st.domain_thread_pushes.get(bk) {
+            Some(q) =>
+            if q.length() >= MESH_EVENTS_MAX_PENDING_THREAD_PUSHES_PER_DOMAIN {
+              st.domain_thread_overflow.set(bk, true)
+              let _ = st.domain_thread_pushes.remove(bk)
+            } else {
+              q.push(push)
+            }
+            None => st.domain_thread_pushes.set(bk, [push])
+          }
+        }
+        _ => ()
+      }
+    }
+    matched
+  })
+  if should_wake {
+    let _ = self.wake_ch.try_send(())
+  }
+}
+
+/// Test hook: pause `open_stream` for `bucket_key` while holding `dom_lock` (after snapshot read)
+/// to deterministically verify non-blocking coordinator yield for other domains.
+fn MeshEventsHub::set_open_stream_hold_gate(
+  self : MeshEventsHub,
+  bucket_key : String,
+  gate : Option[(Channel[Unit], Channel[Unit])],
+) -> Unit {
+  self.mu.with_lock(fn(st) {
+    match gate {
+      Some(g) => st.open_stream_hold_gates.set(bucket_key, g)
+      None => { let _ = st.open_stream_hold_gates.remove(bucket_key) }
+    }
+  })
+}
+
+/// Test hook: one-shot barrier in `tick_once` right BEFORE `cand.gate.try_recv()` for `bucket_key`
+/// to deterministically test stale-epoch candidates and deferred gate pruning.
+fn MeshEventsHub::set_tick_cand_hold_gate(
+  self : MeshEventsHub,
+  bucket_key : String,
+  gate : Option[(Channel[Unit], Channel[Unit])],
+) -> Unit {
+  self.mu.with_lock(fn(st) {
+    match gate {
+      Some(g) => st.tick_cand_hold_gates.set(bucket_key, g)
+      None => { let _ = st.tick_cand_hold_gates.remove(bucket_key) }
+    }
+  })
+}
+
 /// Wake the coordinator loop (e.g. after advancing a virtual clock or stopping the transport).
 pub fn MeshEventsHub::wake(self : MeshEventsHub) -> Unit {
   let _ = self.wake_ch.try_send(())
@@ -470,14 +615,14 @@ pub fn MeshEventsHub::debug_stats(self : MeshEventsHub) -> (Int, Int, Int, Int) 
   })
 }
 
-/// Inspect `(rows_told, buckets, domain_locks, domain_gen, domain_last_unsub_ms)` for leak assertions.
+/// Inspect `(rows_told, buckets, domain_gates, domain_gen, domain_last_unsub_ms)` for leak assertions.
 pub fn MeshEventsHub::debug_internal_counts(self : MeshEventsHub) -> (Int, Int, Int, Int, Int) {
   self.mu.with_lock(fn(st) {
     let (_, _, buckets) = st.log_store.stats()
     (
       st.rows_told.length(),
       buckets,
-      st.domain_locks.length(),
+      st.domain_gates.length(),
       st.domain_gen.length(),
       st.domain_last_unsub_ms.length(),
     )
@@ -507,11 +652,19 @@ pub fn MeshEventsHub::clear_all_state(self : MeshEventsHub) -> Unit {
     }
     st.clients = []
     st.rows_told.clear()
-    st.domain_locks.clear()
+    st.jobs_told.clear()
+    st.domain_gates.clear()
+    st.domain_gate_users.clear()
+    st.domain_gate_held.clear()
+    st.domain_meta.clear()
     st.domain_last_unsub_ms.clear()
     st.domain_gen.clear()
     st.retry_domains.clear()
     st.pending_dirty_domains.clear()
+    st.domain_thread_pushes.clear()
+    st.domain_thread_overflow.clear()
+    st.open_stream_hold_gates.clear()
+    st.tick_cand_hold_gates.clear()
     st.dirty_all = false
     st.dirty_hosts.clear()
     st.log_store.clear_all()
@@ -592,8 +745,14 @@ fn evict_expired_domains_locked(
   for k in expired {
     let _ = st.domain_last_unsub_ms.remove(k)
     let _ = st.rows_told.remove(k)
-    if keep_lock_for != Some(k) {
-      let _ = st.domain_locks.remove(k)
+    let _ = st.jobs_told.remove(k)
+    let _ = st.domain_meta.remove(k)
+    let _ = st.domain_thread_pushes.remove(k)
+    let _ = st.domain_thread_overflow.remove(k)
+    if keep_lock_for != Some(k) &&
+    st.domain_gate_users.get(k).unwrap_or(0) == 0 &&
+    st.domain_gate_held.get(k) is None {
+      let _ = st.domain_gates.remove(k)
     }
     let _ = st.domain_gen.remove(k)
     let _ = st.retry_domains.remove(k)
@@ -602,19 +761,46 @@ fn evict_expired_domains_locked(
   }
 }
 
-/// Acquire (or create) the per-domain serialization mutex for `bucket_key`.
-/// Strict lock order: `domain_lock(k)` -> `self.mu` (never reversed).
-fn MeshEventsHub::domain_lock_for(self : MeshEventsHub, bucket_key : String) -> Mutex[Unit] {
-  self.mu.with_lock(fn(st) {
-    match st.domain_locks.get(bucket_key) {
-      Some(m) => m
-      None => {
-        let m : Mutex[Unit] = Mutex::new(())
-        st.domain_locks.set(bucket_key, m)
-        m
-      }
+/// Get or create the 1-slot semaphore gate for `bucket_key` (pre-seeded with 1 token).
+fn ensure_domain_gate_locked(st : MeshEventsState, bucket_key : String) -> Channel[Unit] {
+  match st.domain_gates.get(bucket_key) {
+    Some(g) => g
+    None => {
+      let g : Channel[Unit] = Channel::new(1)
+      let _ = g.try_send(())
+      st.domain_gates.set(bucket_key, g)
+      g
     }
-  })
+  }
+}
+
+/// Release one `domain_gate_users` reference (and clear `domain_gate_held`), optionally pruning an
+/// unused gate when baseline open fails. Returns `true` if `bucket_key` still has pending coordinator work.
+fn release_domain_gate_locked(
+  st : MeshEventsState,
+  bucket_key : String,
+  was_held : Bool,
+  prune_if_unused : Bool,
+) -> Bool {
+  if was_held {
+    let _ = st.domain_gate_held.remove(bucket_key)
+  }
+  let cur = st.domain_gate_users.get(bucket_key).unwrap_or(0)
+  if cur <= 1 {
+    let _ = st.domain_gate_users.remove(bucket_key)
+    if prune_if_unused &&
+    st.domain_gate_held.get(bucket_key) is None &&
+    !has_active_sub_in_domain_locked(st, bucket_key) &&
+    st.rows_told.get(bucket_key) is None &&
+    st.domain_last_unsub_ms.get(bucket_key) is None {
+      let _ = st.domain_gates.remove(bucket_key)
+    }
+  } else {
+    st.domain_gate_users.set(bucket_key, cur - 1)
+  }
+  st.domain_thread_pushes.get(bucket_key) is Some(_) ||
+  st.domain_thread_overflow.get(bucket_key) is Some(_) ||
+  st.pending_dirty_domains.get(bucket_key) is Some(_)
 }
 
 /// Mark a domain's `last_unsub_ms` ONLY when an actual subscriber removal leaves the domain
@@ -725,13 +911,27 @@ struct TellRowsOutcome {
   budget_exceeded : Bool
 }
 
-/// Diff pre-encoded `rows` against `rows_told[bucket_key]`, logging and broadcasting `chat` / `chat-removed`.
-/// - `chat-removed` IDs are derived strictly from `before \ now` (never querying DB post-delete).
-/// - Online oversize frame (`> effective_max_frame_bytes`): clears the bucket AND resets all existing
-///   live subscribers in `bucket_key` (forcing desktop reconnect to full `/chats`; never emits an online
-///   `missed` frame that desktop would ignore).
-/// - `collect_budget`: `Some((max_frames, max_bytes))` ONLY when a resuming subscriber is opening;
-///   bails out immediately and frees collected frames on budget overflow. `None` allocates zero temp frames.
+fn copy_jobs_told_locked(
+  st : MeshEventsState,
+  bucket_key : String,
+) -> Option[ImmArray[(String, String, String)]] {
+  match st.jobs_told.get(bucket_key) {
+    Some(m) => {
+      let pairs : Array[(String, String, String)] = []
+      for k in m.keys() {
+        match m.get(k) {
+          Some((sess, fp)) => pairs.push((k, sess, fp))
+          None => ()
+        }
+      }
+      Some(pairs.to_imm())
+    }
+    None => None
+  }
+}
+
+/// Diff pre-encoded `snap` against `rows_told` and `jobs_told` for `bucket_key`,
+/// logging and broadcasting `chat`, `chat-removed`, `job`, and `job-removed`.
 fn tell_rows_locked(
   cfg : MeshEventsConfig,
   w : World,
@@ -744,27 +944,117 @@ fn tell_rows_locked(
   collect_budget : Option[(Int, Int)],
   to_reset : Array[(station_mesh::StationMeshTransport, Int64)],
 ) -> TellRowsOutcome {
+  let snap = MeshEventsSnapshot::{
+    rows: ImmArray::from_array(rows),
+    job_fps: ImmArray::from_array([]),
+    job_upserts: ImmArray::from_array([]),
+    job_removed: ImmArray::from_array([]),
+  }
+  tell_snapshot_locked(
+    cfg,
+    w,
+    st,
+    bucket_key,
+    snap,
+    now,
+    from_open,
+    expected_epoch,
+    collect_budget,
+    to_reset,
+  )
+}
+
+fn emit_single_event_locked(
+  cfg : MeshEventsConfig,
+  w : World,
+  st : MeshEventsState,
+  bucket_key : String,
+  name : String,
+  data : String,
+  of_key : Option[String],
+  now : Int64,
+  max_frame : Int,
+  to_reset : Array[(station_mesh::StationMeshTransport, Int64)],
+) -> Option[String] {
+  let next_hdr = st.log_store.peek_next_header(bucket_key)
+  let est_run = match next_hdr {
+    Some((r, _)) => r
+    None => "00000000"
+  }
+  let est_seq = match next_hdr {
+    Some((_, s)) => s
+    None => 1L
+  }
+  if sse_frame_byte_len(est_run, est_seq, name, data) > max_frame {
+    st.log_store.clear_bucket(bucket_key)
+    reset_domain_subscribers_locked(st, bucket_key, now, to_reset)
+    return None
+  }
+  let frame_text = if next_hdr is None {
+    match mesh_events_try_make_run_id(cfg, w, st) {
+      Some(run_id) => {
+        let logged = st.log_store.append(
+          bucket_key,
+          fn() -> String { run_id },
+          name,
+          data,
+          now,
+          of_key,
+        )
+        logged.text
+      }
+      None => "event: " + name + "\ndata: " + data + "\n\n"
+    }
+  } else {
+    let logged = st.log_store.append(
+      bucket_key,
+      fn() -> String { est_run },
+      name,
+      data,
+      now,
+      of_key,
+    )
+    logged.text
+  }
+  deliver_frame_locked(cfg, st, Some(bucket_key), frame_text, now, to_reset)
+  Some(frame_text)
+}
+
+fn tell_snapshot_locked(
+  cfg : MeshEventsConfig,
+  w : World,
+  st : MeshEventsState,
+  bucket_key : String,
+  snap : MeshEventsSnapshot,
+  now : Int64,
+  from_open : Bool,
+  expected_epoch : Option[Int64],
+  collect_budget : Option[(Int, Int)],
+  to_reset : Array[(station_mesh::StationMeshTransport, Int64)],
+) -> TellRowsOutcome {
   // Reject stale commits if domain epoch changed or was evicted.
   match expected_epoch {
     Some(exp_ep) =>
     if st.domain_gen.get(bucket_key) != Some(exp_ep) {
-      return TellRowsOutcome::{
-        emitted_frames: [],
-        had_oversize: false,
-        budget_exceeded: false,
-      }
+      return TellRowsOutcome::{ emitted_frames: [], had_oversize: false, budget_exceeded: false }
     }
     None => ()
   }
   let now_map : Map[String, String] = Map::new()
   let ordered_ids : Array[String] = []
-  for row in rows {
+  for row in snap.rows {
     if now_map.get(row.id) is None {
       ordered_ids.push(row.id)
     }
     now_map.set(row.id, row.encoded)
   }
+  let now_jobs_map : Map[String, (String, String)] = Map::new()
+  for fp in snap.job_fps {
+    now_jobs_map.set(fp.0, (fp.1, fp.2))
+  }
   let before_opt = st.rows_told.get(bucket_key)
+  let before_jobs_opt = st.jobs_told.get(bucket_key)
+  st.jobs_told.set(bucket_key, now_jobs_map)
   let before = match before_opt {
     Some(b) => {
       st.rows_told.set(bucket_key, now_map)
@@ -781,11 +1071,7 @@ fn tell_rows_locked(
         st.log_store.clear_bucket(bucket_key)
         reset_domain_subscribers_locked(st, bucket_key, now, to_reset)
       }
-      return TellRowsOutcome::{
-        emitted_frames: [],
-        had_oversize: false,
-        budget_exceeded: false,
-      }
+      return TellRowsOutcome::{ emitted_frames: [], had_oversize: false, budget_exceeded: false }
     }
   }
 
@@ -811,65 +1097,23 @@ fn tell_rows_locked(
     }
   }
 
-  let emit_one = fn(name : String, data : String, of_key : String) -> Unit {
+  let emit_one = fn(name : String, data : String, of_key : Option[String]) -> Unit {
     if had_oversize {
       return
     }
-    let next_hdr = st.log_store.peek_next_header(bucket_key)
-    let est_run = match next_hdr {
-      Some((r, _)) => r
-      None => "00000000"
-    }
-    let est_seq = match next_hdr {
-      Some((_, s)) => s
-      None => 1L
-    }
-    if sse_frame_byte_len(est_run, est_seq, name, data) > max_frame {
-      had_oversize = true
-      emitted_frames = []
-      st.log_store.clear_bucket(bucket_key)
-      reset_domain_subscribers_locked(st, bucket_key, now, to_reset)
-      return
-    }
-    if next_hdr is None {
-      match mesh_events_try_make_run_id(cfg, w, st) {
-        Some(run_id) => {
-          let logged = st.log_store.append(
-            bucket_key,
-            fn() -> String { run_id },
-            name,
-            data,
-            now,
-            Some(of_key),
-          )
-          record_for_opener(logged.text)
-          deliver_frame_locked(cfg, st, Some(bucket_key), logged.text, now, to_reset)
-        }
-        None => {
-          // Entropy failure: emit live frame without `id:` and do NOT record resumable cursor.
-          let unindexed = "event: " + name + "\ndata: " + data + "\n\n"
-          record_for_opener(unindexed)
-          deliver_frame_locked(cfg, st, Some(bucket_key), unindexed, now, to_reset)
-        }
+    match emit_single_event_locked(cfg, w, st, bucket_key, name, data, of_key, now, max_frame, to_reset) {
+      Some(frame_text) => record_for_opener(frame_text)
+      None => {
+        had_oversize = true
+        emitted_frames = []
       }
-      return
     }
-    let logged = st.log_store.append(
-      bucket_key,
-      fn() -> String { est_run },
-      name,
-      data,
-      now,
-      Some(of_key),
-    )
-    record_for_opener(logged.text)
-    deliver_frame_locked(cfg, st, Some(bucket_key), logged.text, now, to_reset)
   }
 
   for id in ordered_ids {
     let encoded = now_map.get(id).unwrap_or("")
     if before.get(id) != Some(encoded) {
-      emit_one("chat", encoded, "chat\u{0000}" + id)
+      emit_one("chat", encoded, Some("chat\u{0000}" + id))
     }
   }
   for gone in before.keys() {
@@ -877,9 +1121,27 @@ fn tell_rows_locked(
       let payload = base_codec::json_stringify(
         base_codec::json_obj([("id", base_codec::json_str(gone))]),
       )
-      emit_one("chat-removed", payload, "chat\u{0000}" + gone)
+      emit_one("chat-removed", payload, Some("chat\u{0000}" + gone))
     }
   }
+  match before_jobs_opt {
+    Some(_) => {
+      for u in snap.job_upserts {
+        emit_one("job", u.encoded, Some("job\u{0000}" + u.id))
+      }
+      for gone in snap.job_removed {
+        let payload = base_codec::json_stringify(
+          base_codec::json_obj([
+            ("id", base_codec::json_str(gone.0)),
+            ("session", base_codec::json_str(gone.1)),
+          ]),
+        )
+        emit_one("job-removed", payload, Some("job\u{0000}" + gone.0))
+      }
+    }
+    None => ()
+  }
+
   TellRowsOutcome::{ emitted_frames, had_oversize, budget_exceeded }
 }
 
@@ -913,135 +1175,111 @@ fn MeshEventsHub::open_stream(
   let pairs = mesh_parse_query_pairs(req.search)
   let since = mesh_query_first(pairs, "since")
 
-  let dom_lock = self.domain_lock_for(bucket_key)
-  let mut result : Result[OpenedMeshEventStream, String] = Err("events open aborted")
+  let cfg = self.cfg
+  let max_init_frames = if cfg.max_initial_frames > 0 { cfg.max_initial_frames } else { MESH_EVENTS_MAX_INITIAL_FRAMES }
+  let max_init_bytes = if cfg.max_initial_bytes > 0 { cfg.max_initial_bytes } else { MESH_EVENTS_MAX_INITIAL_BYTES }
 
-  dom_lock.with_lock(fn(_) {
-    let notify_gen_before = self.mu.with_lock(fn(st) { st.notify_gen })
-    let _ = self.snapshot_reads.fetch_add(1)
-    let rows = match read_mesh_chats_snapshot(w, ctx, viewer, host, is_en, false) {
-      Ok(r) =>
-      match validate_mesh_chat_rows(r) {
-        Ok(_) => r
-        Err(msg) => {
-          self.mu.with_lock(fn(st) {
-            if !has_active_sub_in_domain_locked(st, bucket_key) &&
-            st.rows_told.get(bucket_key) is None &&
-            st.domain_last_unsub_ms.get(bucket_key) is None {
-              let _ = st.domain_locks.remove(bucket_key)
-            }
-          })
-          result = Err(msg)
-          return
-        }
+  let gate = self.mu.with_lock(fn(st) -> Channel[Unit] {
+    let g = ensure_domain_gate_locked(st, bucket_key)
+    let cur = st.domain_gate_users.get(bucket_key).unwrap_or(0)
+    st.domain_gate_users.set(bucket_key, cur + 1)
+    g
+  })
+  // Blocking per-domain semaphore acquire (strict order: `domain_gate(k)` -> `self.mu`).
+  let _ = gate.recv()
+
+  let (notify_gen_before, prev_jobs) = self.mu.with_lock(fn(st) {
+    st.domain_gate_held.set(bucket_key, true)
+    let now = monotonic_now_locked(cfg, st)
+    evict_expired_domains_locked(st, now, cfg.linger_ms, Some(bucket_key))
+    (st.notify_gen, copy_jobs_told_locked(st, bucket_key))
+  })
+  let _ = self.snapshot_reads.fetch_add(1)
+  let snap = match read_mesh_events_snapshot(w, ctx, viewer, host, is_en, prev_jobs) {
+    Ok(s) => s
+    Err(msg) => {
+      let wake_more = self.mu.with_lock(fn(st) -> Bool {
+        release_domain_gate_locked(st, bucket_key, true, true)
+      })
+      let _ = gate.try_send(())
+      if wake_more {
+        self.wake()
       }
-      Err(msg) => {
-        self.mu.with_lock(fn(st) {
-          if !has_active_sub_in_domain_locked(st, bucket_key) &&
-          st.rows_told.get(bucket_key) is None &&
-          st.domain_last_unsub_ms.get(bucket_key) is None {
-            let _ = st.domain_locks.remove(bucket_key)
-          }
-        })
-        result = Err(msg)
-        return
-      }
+      return Err(msg)
     }
-    let encoded_rows = encode_mesh_chat_rows(rows)
+  }
+  let hold_gate = self.mu.with_lock(fn(st) {
+    let g = st.open_stream_hold_gates.get(bucket_key)
+    let _ = st.open_stream_hold_gates.remove(bucket_key)
+    g
+  })
+  match hold_gate {
+    Some((entered, release)) => {
+      let _ = entered.try_send(())
+      let _ = release.recv_timeout(5000L)
+    }
+    None => ()
+  }
 
-    let to_reset : Array[(station_mesh::StationMeshTransport, Int64)] = []
-    let cfg = self.cfg
-    let max_init_frames = if cfg.max_initial_frames > 0 { cfg.max_initial_frames } else { MESH_EVENTS_MAX_INITIAL_FRAMES }
-    let max_init_bytes = if cfg.max_initial_bytes > 0 { cfg.max_initial_bytes } else { MESH_EVENTS_MAX_INITIAL_BYTES }
-    let mut host_changed_during_open = false
+  let to_reset : Array[(station_mesh::StationMeshTransport, Int64)] = []
+  let mut host_changed_during_open = false
+  let (headers, sub, initial_frames) = self.mu.with_lock(fn(st) {
+    let now = monotonic_now_locked(cfg, st)
+    evict_expired_domains_locked(st, now, cfg.linger_ms, Some(bucket_key))
+    let was_empty = st.clients.length() == 0
+    let _ = st.domain_last_unsub_ms.remove(bucket_key)
+    let _ = st.retry_domains.remove(bucket_key)
+    if was_empty {
+      st.last_ping_ms = now
+    }
+    if st.domain_gen.get(bucket_key) is None {
+      let ep = st.next_domain_epoch
+      st.next_domain_epoch = ep + 1L
+      st.domain_gen.set(bucket_key, ep)
+    }
+    st.domain_meta.set(bucket_key, MeshDomainMeta::{ viewer, is_en, host })
 
-    let (headers, sub, initial_frames) = self.mu.with_lock(fn(st) {
-      let now = monotonic_now_locked(cfg, st)
-      evict_expired_domains_locked(st, now, cfg.linger_ms, Some(bucket_key))
-      let was_empty = st.clients.length() == 0
-      let _ = st.domain_last_unsub_ms.remove(bucket_key)
-      let _ = st.retry_domains.remove(bucket_key)
-      if was_empty {
-        st.last_ping_ms = now
-      }
-      if st.domain_gen.get(bucket_key) is None {
-        let ep = st.next_domain_epoch
-        st.next_domain_epoch = ep + 1L
-        st.domain_gen.set(bucket_key, ep)
-      }
+    // P1-2: If this domain's thread push queue overflowed before `tick_once` ran, clear the bucket
+    // and reset stale streams BEFORE computing `resumes` so reconnect strictly returns `missed`.
+    if st.domain_thread_overflow.get(bucket_key) is Some(_) {
+      let _ = st.domain_thread_overflow.remove(bucket_key)
+      let _ = st.domain_thread_pushes.remove(bucket_key)
+      st.log_store.clear_bucket(bucket_key)
+      reset_domain_subscribers_locked(st, bucket_key, now, to_reset)
+    }
 
-      let mut resumes = match since {
-        Some(s) =>
-        match st.rows_told.get(bucket_key) {
-          Some(_) => st.log_store.has(bucket_key, s, now)
-          None => false
-        }
+    let mut resumes = match since {
+      Some(s) =>
+      match st.rows_told.get(bucket_key) {
+        Some(_) => st.log_store.has(bucket_key, s, now)
         None => false
       }
-
-      let initial_frames_arr : Array[String] = ["retry: 3000\n\n"]
-
-      if resumes {
-        // Bounded historical replay with immediate bailout BEFORE diffing offline changes.
-        let replay_opt : Option[(Array[String], Int)] = match since {
-          Some(s) => st.log_store.after_bounded(bucket_key, s, now, max_init_frames, max_init_bytes)
-          None => Some(([], 0))
-        }
-        match replay_opt {
-          Some((replay, replay_bytes)) => {
-            let rem_frames = max_init_frames - replay.length()
-            let rem_bytes = max_init_bytes - replay_bytes
-            let outcome = tell_rows_locked(
-              cfg,
-              w,
-              st,
-              bucket_key,
-              encoded_rows,
-              now,
-              true,
-              None,
-              Some((rem_frames, rem_bytes)),
-              to_reset,
-            )
-            if outcome.had_oversize || outcome.budget_exceeded {
-              resumes = false
-              initial_frames_arr.push("event: missed\ndata: {}\n\n")
-              let cursor_opt : Option[String] = match st.log_store.peek_next_header(bucket_key) {
-                Some(_) => Some(st.log_store.at_or_create(bucket_key, fn() -> String { "" }))
-                None =>
-                match mesh_events_try_make_run_id(cfg, w, st) {
-                  Some(run_id) => Some(st.log_store.at_or_create(bucket_key, fn() -> String { run_id }))
-                  None => None
-                }
-              }
-              match cursor_opt {
-                Some(c) => initial_frames_arr.push("id: " + c + "\n\n")
-                None => ()
-              }
-            } else {
-              for f in replay {
-                initial_frames_arr.push(f)
-              }
-              for f in outcome.emitted_frames {
-                initial_frames_arr.push(f)
-              }
-            }
-          }
-          None => {
-            // Historical replay alone exceeded budget -> downgrade immediately without collecting diff frames.
+      None => false
+    }
+    let initial_frames_arr : Array[String] = ["retry: 3000\n\n"]
+    if resumes {
+      let replay_opt : Option[(Array[String], Int)] = match since {
+        Some(s) => st.log_store.after_bounded(bucket_key, s, now, max_init_frames, max_init_bytes)
+        None => Some(([], 0))
+      }
+      match replay_opt {
+        Some((replay, replay_bytes)) => {
+          let rem_frames = max_init_frames - replay.length()
+          let rem_bytes = max_init_bytes - replay_bytes
+          let outcome = tell_snapshot_locked(
+            cfg,
+            w,
+            st,
+            bucket_key,
+            snap,
+            now,
+            true,
+            None,
+            Some((rem_frames, rem_bytes)),
+            to_reset,
+          )
+          if outcome.had_oversize || outcome.budget_exceeded {
             resumes = false
-            let _ = tell_rows_locked(
-              cfg,
-              w,
-              st,
-              bucket_key,
-              encoded_rows,
-              now,
-              true,
-              None,
-              None,
-              to_reset,
-            )
             initial_frames_arr.push("event: missed\ndata: {}\n\n")
             let cursor_opt : Option[String] = match st.log_store.peek_next_header(bucket_key) {
               Some(_) => Some(st.log_store.at_or_create(bucket_key, fn() -> String { "" }))
@@ -1055,25 +1293,30 @@ fn MeshEventsHub::open_stream(
               Some(c) => initial_frames_arr.push("id: " + c + "\n\n")
               None => ()
             }
+          } else {
+            for f in replay {
+              initial_frames_arr.push(f)
+            }
+            for f in outcome.emitted_frames {
+              initial_frames_arr.push(f)
+            }
           }
         }
-      } else {
-        if since is Some(_) {
+        None => {
+          resumes = false
+          let _ = tell_snapshot_locked(
+            cfg,
+            w,
+            st,
+            bucket_key,
+            snap,
+            now,
+            true,
+            None,
+            None,
+            to_reset,
+          )
           initial_frames_arr.push("event: missed\ndata: {}\n\n")
-        }
-        let _ = tell_rows_locked(
-          cfg,
-          w,
-          st,
-          bucket_key,
-          encoded_rows,
-          now,
-          true,
-          None,
-          None,
-          to_reset,
-        )
-        if st.rows_told.get(bucket_key) is Some(_) {
           let cursor_opt : Option[String] = match st.log_store.peek_next_header(bucket_key) {
             Some(_) => Some(st.log_store.at_or_create(bucket_key, fn() -> String { "" }))
             None =>
@@ -1088,45 +1331,77 @@ fn MeshEventsHub::open_stream(
           }
         }
       }
-
-      let sub_id = st.next_sub_id
-      st.next_sub_id = st.next_sub_id + 1L
-      let _ = st.domain_last_unsub_ms.remove(bucket_key)
-      let _ = st.pending_dirty_domains.remove(bucket_key)
-      let pause_gate = st.pause_next_sub_gate
-      st.pause_next_sub_gate = None
-      let qcap = if cfg.sub_queue_cap > 0 { cfg.sub_queue_cap } else { 1 }
-      let sub = MeshEventSubscriber::{
-        id: sub_id,
-        stream_id: req.stream_id,
-        tr,
-        bucket_key,
-        viewer,
-        lang,
-        is_en,
-        host,
-        queue: Channel::new(qcap),
-        queued_bytes: AtomicInt::new(0),
-        overflowed: AtomicInt::new(0),
-        closed: AtomicInt::new(0),
-        pause_gate,
-      }
-      st.clients.push(sub)
-      if st.notify_gen != notify_gen_before {
-        host_changed_during_open = true
-      }
-      (mesh_events_response_headers(resumes), sub, Mutex::new(Some(initial_frames_arr.to_imm())))
-    })
-
-    reset_overflowed_streams(to_reset)
-    if host_changed_during_open {
-      self.notify_changed_for_host(Some(host))
     } else {
-      self.wake()
+      let _ = tell_snapshot_locked(
+        cfg,
+        w,
+        st,
+        bucket_key,
+        snap,
+        now,
+        true,
+        None,
+        None,
+        to_reset,
+      )
+      if since is Some(_) {
+        initial_frames_arr.push("event: missed\ndata: {}\n\n")
+      }
+      if st.rows_told.get(bucket_key) is Some(_) {
+        let cursor_opt : Option[String] = match st.log_store.peek_next_header(bucket_key) {
+          Some(_) => Some(st.log_store.at_or_create(bucket_key, fn() -> String { "" }))
+          None =>
+          match mesh_events_try_make_run_id(cfg, w, st) {
+            Some(run_id) => Some(st.log_store.at_or_create(bucket_key, fn() -> String { run_id }))
+            None => None
+          }
+        }
+        match cursor_opt {
+          Some(c) => initial_frames_arr.push("id: " + c + "\n\n")
+          None => ()
+        }
+      }
     }
-    result = Ok(OpenedMeshEventStream::{ headers, sub, initial_frames })
+
+    let sub_id = st.next_sub_id
+    st.next_sub_id = st.next_sub_id + 1L
+    let _ = st.domain_last_unsub_ms.remove(bucket_key)
+    let _ = st.pending_dirty_domains.remove(bucket_key)
+    let pause_gate = st.pause_next_sub_gate
+    st.pause_next_sub_gate = None
+    let qcap = if cfg.sub_queue_cap > 0 { cfg.sub_queue_cap } else { 1 }
+    let sub = MeshEventSubscriber::{
+      id: sub_id,
+      stream_id: req.stream_id,
+      tr,
+      bucket_key,
+      viewer,
+      lang,
+      is_en,
+      host,
+      queue: Channel::new(qcap),
+      queued_bytes: AtomicInt::new(0),
+      overflowed: AtomicInt::new(0),
+      closed: AtomicInt::new(0),
+      pause_gate,
+    }
+    st.clients.push(sub)
+    if st.notify_gen != notify_gen_before {
+      host_changed_during_open = true
+    }
+    (mesh_events_response_headers(resumes), sub, Mutex::new(Some(initial_frames_arr.to_imm())))
   })
-  result
+  reset_overflowed_streams(to_reset)
+  let _ = self.mu.with_lock(fn(st) -> Bool {
+    release_domain_gate_locked(st, bucket_key, true, false)
+  })
+  let _ = gate.try_send(())
+  if host_changed_during_open {
+    self.notify_changed_for_host(Some(host))
+  } else {
+    self.wake()
+  }
+  Ok(OpenedMeshEventStream::{ headers, sub, initial_frames })
 }
 
 /// Remove a subscriber cleanly; if this call actually removed a subscriber and left the domain with
@@ -1186,151 +1461,356 @@ fn MeshEventsHub::close_all_subscribers(self : MeshEventsHub, w : World) -> Unit
   self.wake()
 }
 
-/// Run one synchronous coordinator pass.
-/// Returns `true` if every attempted domain refresh succeeded and no dirty domain was deferred by backoff,
-/// and `false` if any domain refresh failed or was skipped due to unexpired retry backoff.
+struct TickCandidate {
+  dom : MeshEventsDomain
+  gate : Channel[Unit]
+  has_thread_work : Bool
+  wants_chat_refresh : Bool
+}
+
+/// Run one synchronous coordinator pass (100% atomic non-blocking per domain via `domain_gates.try_recv()`).
+/// Returns `true` if every attempted domain refresh succeeded and no dirty domain was deferred by backoff or busy gate.
 pub fn MeshEventsHub::tick_once(self : MeshEventsHub, w : World, ctx : StationMeshHttpContext) -> Bool {
   let to_reset : Array[(station_mesh::StationMeshTransport, Int64)] = []
-  let domains : Array[MeshEventsDomain] = []
+  let candidates : Array[TickCandidate] = []
   let mut explicit_dirty_all = false
   let dirty_host_set : Map[String, Bool] = Map::new()
   let due_retry_set : Map[String, Bool] = Map::new()
-  let mut had_deferred_retry = false
-  let mut read_gate : Option[(Channel[Unit], Channel[Unit])] = None
+  let mut had_deferred = false
   let cfg = self.cfg
+  let thread_push_paused = self.pause_thread_push_tick.load() != 0
 
   self.mu.with_lock(fn(st) {
     let now = monotonic_now_locked(cfg, st)
     evict_expired_domains_locked(st, now, cfg.linger_ms, None)
+
+    let thread_work_set : Map[String, Bool] = Map::new()
+    if !thread_push_paused {
+      for bk in st.domain_thread_overflow.keys() {
+        thread_work_set.set(bk, true)
+      }
+      for bk in st.domain_thread_pushes.keys() {
+        thread_work_set.set(bk, true)
+      }
+    }
+
+    let chat_work_set : Map[String, MeshEventsDomain] = Map::new()
     if st.clients.length() == 0 {
       st.dirty_all = false
       st.dirty_hosts.clear()
       st.retry_domains.clear()
       st.pending_dirty_domains.clear()
-      return
-    }
-    if cfg.ping_ms > 0L && now - st.last_ping_ms >= cfg.ping_ms {
-      st.last_ping_ms = now
-      deliver_frame_locked(cfg, st, None, ": ping\n\n", now, to_reset)
-    }
-    if st.clients.length() == 0 {
-      st.dirty_all = false
-      st.dirty_hosts.clear()
-      st.retry_domains.clear()
-      st.pending_dirty_domains.clear()
-      return
-    }
-    // Check per-domain backoff retries (active even when `poll_ms == 0`).
-    for bk in st.retry_domains.keys() {
-      match st.retry_domains.get(bk) {
-        Some(entry) if now >= entry.next_retry_ms => due_retry_set.set(bk, true)
-        _ => ()
+    } else {
+      if cfg.ping_ms > 0L && now - st.last_ping_ms >= cfg.ping_ms {
+        st.last_ping_ms = now
+        deliver_frame_locked(cfg, st, None, ": ping\n\n", now, to_reset)
       }
-    }
-    let has_dirty_hosts = st.dirty_hosts.length() > 0
-    let has_due_retries = due_retry_set.length() > 0
-    let has_pending_dirty = st.pending_dirty_domains.length() > 0
-    if st.dirty_all || has_dirty_hosts || has_due_retries || has_pending_dirty {
-      explicit_dirty_all = st.dirty_all
-      for h in st.dirty_hosts.keys() {
-        dirty_host_set.set(h, true)
-      }
-      st.dirty_all = false
-      st.dirty_hosts.clear()
-      let seen : Map[String, Bool] = Map::new()
-      for sub in st.clients {
-        if sub.closed.load() != 0 || sub.overflowed.load() != 0 {
-          continue
+      if st.clients.length() == 0 {
+        st.dirty_all = false
+        st.dirty_hosts.clear()
+        st.retry_domains.clear()
+        st.pending_dirty_domains.clear()
+      } else {
+        // Check per-domain backoff retries (active even when `poll_ms == 0`).
+        for bk in st.retry_domains.keys() {
+          match st.retry_domains.get(bk) {
+            Some(entry) if now >= entry.next_retry_ms => due_retry_set.set(bk, true)
+            _ => ()
+          }
         }
-        if seen.get(sub.bucket_key) is None {
-          seen.set(sub.bucket_key, true)
-          let wants_refresh = explicit_dirty_all ||
-          dirty_host_set.get(sub.host) is Some(_) ||
-          due_retry_set.get(sub.bucket_key) is Some(_) ||
-          st.pending_dirty_domains.get(sub.bucket_key) is Some(_)
-          if !wants_refresh {
-            continue
+        let has_dirty_hosts = st.dirty_hosts.length() > 0
+        let has_due_retries = due_retry_set.length() > 0
+        let has_pending_dirty = st.pending_dirty_domains.length() > 0
+        if st.dirty_all || has_dirty_hosts || has_due_retries || has_pending_dirty {
+          explicit_dirty_all = st.dirty_all
+          for h in st.dirty_hosts.keys() {
+            dirty_host_set.set(h, true)
           }
-          // P1-4: Never let dirty notifications bypass an unexpired per-domain backoff deadline.
-          let in_unexpired_backoff = match st.retry_domains.get(sub.bucket_key) {
-            Some(entry) if now < entry.next_retry_ms => true
-            _ => false
+          st.dirty_all = false
+          st.dirty_hosts.clear()
+          let seen : Map[String, Bool] = Map::new()
+          for sub in st.clients {
+            if sub.closed.load() != 0 || sub.overflowed.load() != 0 {
+              continue
+            }
+            if seen.get(sub.bucket_key) is None {
+              seen.set(sub.bucket_key, true)
+              let wants_refresh = explicit_dirty_all ||
+              dirty_host_set.get(sub.host) is Some(_) ||
+              due_retry_set.get(sub.bucket_key) is Some(_) ||
+              st.pending_dirty_domains.get(sub.bucket_key) is Some(_)
+              if !wants_refresh {
+                continue
+              }
+              // P1-4: Never let dirty notifications bypass an unexpired per-domain backoff deadline.
+              let in_unexpired_backoff = match st.retry_domains.get(sub.bucket_key) {
+                Some(entry) if now < entry.next_retry_ms => true
+                _ => false
+              }
+              if in_unexpired_backoff {
+                st.pending_dirty_domains.set(sub.bucket_key, true)
+                had_deferred = true
+                continue
+              }
+              // Keep pending_dirty_domains set until this domain's gate is atomically acquired!
+              st.pending_dirty_domains.set(sub.bucket_key, true)
+              match st.domain_gen.get(sub.bucket_key) {
+                Some(ep) =>
+                chat_work_set.set(
+                  sub.bucket_key,
+                  MeshEventsDomain::{
+                    bucket_key: sub.bucket_key,
+                    viewer: sub.viewer,
+                    is_en: sub.is_en,
+                    host: sub.host,
+                    epoch: ep,
+                  },
+                )
+                None => ()
+              }
+            }
           }
-          if in_unexpired_backoff {
-            st.pending_dirty_domains.set(sub.bucket_key, true)
-            had_deferred_retry = true
-            continue
-          }
-          let _ = st.pending_dirty_domains.remove(sub.bucket_key)
-          match st.domain_gen.get(sub.bucket_key) {
-            Some(ep) =>
-            domains.push(MeshEventsDomain::{
-              bucket_key: sub.bucket_key,
-              viewer: sub.viewer,
-              is_en: sub.is_en,
-              host: sub.host,
+        }
+      }
+    }
+
+    // Build unified candidate list; NEVER pop queues or clear overflow/dirty before `gate.try_recv()`.
+    let added : Map[String, Bool] = Map::new()
+    for bk in thread_work_set.keys() {
+      match (st.domain_meta.get(bk), st.domain_gen.get(bk)) {
+        (Some(meta), Some(ep)) => {
+          let gate = ensure_domain_gate_locked(st, bk)
+          let cur_u = st.domain_gate_users.get(bk).unwrap_or(0)
+          st.domain_gate_users.set(bk, cur_u + 1)
+          let dom = match chat_work_set.get(bk) {
+            Some(d) => d
+            None =>
+            MeshEventsDomain::{
+              bucket_key: bk,
+              viewer: meta.viewer,
+              is_en: meta.is_en,
+              host: meta.host,
               epoch: ep,
-            })
-            None => ()
+            }
           }
+          added.set(bk, true)
+          candidates.push(TickCandidate::{
+            dom,
+            gate,
+            has_thread_work: true,
+            wants_chat_refresh: chat_work_set.get(bk) is Some(_),
+          })
+        }
+        _ => {
+          let _ = st.domain_thread_pushes.remove(bk)
+          let _ = st.domain_thread_overflow.remove(bk)
         }
       }
-      if domains.length() > 0 {
-        st.poll_count = st.poll_count + 1L
-        read_gate = st.after_poll_read_gate
-        st.after_poll_read_gate = None
+    }
+    for bk in chat_work_set.keys() {
+      if added.get(bk) is Some(_) {
+        continue
+      }
+      match chat_work_set.get(bk) {
+        Some(dom) => {
+          let gate = ensure_domain_gate_locked(st, bk)
+          let cur_u = st.domain_gate_users.get(bk).unwrap_or(0)
+          st.domain_gate_users.set(bk, cur_u + 1)
+          candidates.push(TickCandidate::{
+            dom,
+            gate,
+            has_thread_work: false,
+            wants_chat_refresh: true,
+          })
+        }
+        None => ()
       }
     }
   })
   reset_overflowed_streams(to_reset)
 
-  if domains.length() == 0 {
-    return !had_deferred_retry
+  if candidates.length() == 0 {
+    return !had_deferred
   }
 
+  let max_entries = self.effective_max_thread_entries()
+  let max_frame = effective_max_frame_bytes(cfg)
   let mut all_succeeded = true
-  let mut gate_slot = read_gate
+  let mut bumped_poll_count = false
 
-  for dom in domains {
-    let dom_lock = self.domain_lock_for(dom.bucket_key)
-    let mut dom_ok = false
-    let to_reset2 : Array[(station_mesh::StationMeshTransport, Int64)] = []
-    dom_lock.with_lock(fn(_) {
+  for cand in candidates {
+    let dom = cand.dom
+    let cand_hold = self.mu.with_lock(fn(st) {
+      let g = st.tick_cand_hold_gates.get(dom.bucket_key)
+      let _ = st.tick_cand_hold_gates.remove(dom.bucket_key)
+      g
+    })
+    match cand_hold {
+      Some((entered, release)) => {
+        let _ = entered.try_send(())
+        let _ = release.recv_timeout(5000L)
+      }
+      None => ()
+    }
+    // Atomic non-blocking domain gate acquire: 0ns yield if `open_stream` holds this domain.
+    match cand.gate.try_recv() {
+      Err(()) => {
+        self.mu.with_lock(fn(st) {
+          let _ = release_domain_gate_locked(st, dom.bucket_key, false, true)
+        })
+        had_deferred = true
+        continue
+      }
+      Ok(_) => ()
+    }
+
+    let to_reset_ov : Array[(station_mesh::StationMeshTransport, Int64)] = []
+    let batch : Array[MeshThreadEntriesPush] = []
+    let mut do_chat = false
+    let mut prev_jobs : Option[ImmArray[(String, String, String)]] = None
+    let mut read_gate : Option[(Channel[Unit], Channel[Unit])] = None
+
+    self.mu.with_lock(fn(st) {
+      st.domain_gate_held.set(dom.bucket_key, true)
+      // R4 P1: Verify domain epoch BEFORE touching new-epoch queues, overflow, or pending dirty flags.
+      if st.domain_gen.get(dom.bucket_key) != Some(dom.epoch) {
+        return
+      }
+      let now = monotonic_now_locked(cfg, st)
+      if cand.has_thread_work && !thread_push_paused {
+        if st.domain_thread_overflow.get(dom.bucket_key) is Some(_) {
+          let _ = st.domain_thread_overflow.remove(dom.bucket_key)
+          let _ = st.domain_thread_pushes.remove(dom.bucket_key)
+          st.log_store.clear_bucket(dom.bucket_key)
+          reset_domain_subscribers_locked(st, dom.bucket_key, now, to_reset_ov)
+        } else {
+          match st.domain_thread_pushes.get(dom.bucket_key) {
+            Some(q) if q.length() > 0 => {
+              let take = if q.length() > MESH_EVENTS_MAX_THREAD_PUSHES_PER_TICK {
+                MESH_EVENTS_MAX_THREAD_PUSHES_PER_TICK
+              } else {
+                q.length()
+              }
+              for i in 0..<take {
+                batch.push(q[i])
+              }
+              if take >= q.length() {
+                let _ = st.domain_thread_pushes.remove(dom.bucket_key)
+              } else {
+                let rest : Array[MeshThreadEntriesPush] = []
+                for i in take..<q.length() {
+                  rest.push(q[i])
+                }
+                st.domain_thread_pushes.set(dom.bucket_key, rest)
+              }
+            }
+            _ => { let _ = st.domain_thread_pushes.remove(dom.bucket_key) }
+          }
+        }
+      }
+      if cand.wants_chat_refresh && has_active_sub_in_domain_locked(st, dom.bucket_key) {
+        let _ = st.pending_dirty_domains.remove(dom.bucket_key)
+        if !bumped_poll_count {
+          st.poll_count = st.poll_count + 1L
+          bumped_poll_count = true
+        }
+        read_gate = st.after_poll_read_gate
+        st.after_poll_read_gate = None
+        prev_jobs = copy_jobs_told_locked(st, dom.bucket_key)
+        do_chat = true
+      } else if cand.wants_chat_refresh {
+        let _ = st.pending_dirty_domains.remove(dom.bucket_key)
+      }
+    })
+    reset_overflowed_streams(to_reset_ov)
+
+    if batch.length() > 0 {
+      let to_reset_push : Array[(station_mesh::StationMeshTransport, Int64)] = []
+      for push in batch {
+        let read_res = read_mesh_thread_entries_range(
+          w,
+          ctx,
+          dom.viewer,
+          dom.host,
+          dom.is_en,
+          push.thread_id,
+          push.first_n,
+          push.last_n,
+          max_entries,
+        )
+        let invalidated = self.mu.with_lock(fn(st) -> Bool {
+          if st.domain_gen.get(dom.bucket_key) != Some(dom.epoch) {
+            return true
+          }
+          let now = monotonic_now_locked(cfg, st)
+          match read_res {
+            Ok(MeshThreadRangeRead::Skip) => false
+            Ok(MeshThreadRangeRead::Payload(data)) => {
+              match emit_single_event_locked(
+                cfg,
+                w,
+                st,
+                dom.bucket_key,
+                "thread",
+                data,
+                None,
+                now,
+                max_frame,
+                to_reset_push,
+              ) {
+                Some(_) => false
+                None => true
+              }
+            }
+            Ok(MeshThreadRangeRead::InvalidateCursor) | Err(_) => {
+              let _ = st.domain_thread_pushes.remove(dom.bucket_key)
+              let _ = st.domain_thread_overflow.remove(dom.bucket_key)
+              st.log_store.clear_bucket(dom.bucket_key)
+              reset_domain_subscribers_locked(st, dom.bucket_key, now, to_reset_push)
+              true
+            }
+          }
+        })
+        if invalidated {
+          break
+        }
+      }
+      reset_overflowed_streams(to_reset_push)
+    }
+
+    if do_chat {
+      let mut dom_ok = false
+      let to_reset2 : Array[(station_mesh::StationMeshTransport, Int64)] = []
       let _ = self.snapshot_reads.fetch_add(1)
       let injected_fail = self.fail_next_snapshots.load() > 0 && self.fail_next_snapshots.fetch_add(-1) > 0
-      let encoded_opt : Option[Array[EncodedChatRow]] = if injected_fail {
+      let snap_opt : Option[MeshEventsSnapshot] = if injected_fail {
         None
       } else {
-        match read_mesh_chats_snapshot(w, ctx, dom.viewer, dom.host, dom.is_en, false) {
-          Ok(rows) =>
-          match validate_mesh_chat_rows(rows) {
-            Ok(_) => Some(encode_mesh_chat_rows(rows))
-            Err(_) => None
-          }
+        match read_mesh_events_snapshot(w, ctx, dom.viewer, dom.host, dom.is_en, prev_jobs) {
+          Ok(s) => Some(s)
           Err(_) => None
         }
       }
       // Dual-barrier concurrency test hook: pause AFTER reading snapshot and BEFORE committing.
-      match gate_slot {
+      match read_gate {
         Some((entered, release)) => {
-          gate_slot = None
           let _ = entered.try_send(())
           let _ = release.recv_timeout(5000L)
         }
         None => ()
       }
-      match encoded_opt {
-        Some(encoded_rows) => {
+      match snap_opt {
+        Some(snap) => {
           self.mu.with_lock(fn(st) {
             let now = monotonic_now_locked(cfg, st)
             let _ = st.retry_domains.remove(dom.bucket_key)
             let _ = st.pending_dirty_domains.remove(dom.bucket_key)
-            let _ = tell_rows_locked(
+            let _ = tell_snapshot_locked(
               cfg,
               w,
               st,
               dom.bucket_key,
-              encoded_rows,
+              snap,
               now,
               false,
               Some(dom.epoch),
@@ -1368,13 +1848,21 @@ pub fn MeshEventsHub::tick_once(self : MeshEventsHub, w : World, ctx : StationMe
           })
         }
       }
+      reset_overflowed_streams(to_reset2)
+      if !dom_ok {
+        all_succeeded = false
+      }
+    }
+
+    let wake_more = self.mu.with_lock(fn(st) -> Bool {
+      release_domain_gate_locked(st, dom.bucket_key, true, true)
     })
-    reset_overflowed_streams(to_reset2)
-    if !dom_ok {
-      all_succeeded = false
+    let _ = cand.gate.try_send(())
+    if wake_more {
+      self.wake()
     }
   }
-  all_succeeded && !had_deferred_retry
+  all_succeeded && !had_deferred
 }
 
 /// Scoped background coordinator task for one `run_station_mesh_http_loop` lifetime.
@@ -1651,13 +2139,36 @@ fn run_mesh_events_coordinator(
     }
 
     let wait_ms = hub.mu.with_lock(fn(st) -> Int64 {
+      let now = monotonic_now_locked(hub.cfg, st)
+      if hub.pause_thread_push_tick.load() == 0 {
+        for bk in st.domain_thread_overflow.keys() {
+          if st.domain_gate_held.get(bk) is None {
+            return 1L
+          }
+        }
+        for bk in st.domain_thread_pushes.keys() {
+          if st.domain_gate_held.get(bk) is None {
+            return 1L
+          }
+        }
+      }
       if st.clients.length() == 0 {
         return -1L
       }
       if st.dirty_all || st.dirty_hosts.length() > 0 {
         return 1L
       }
-      let now = monotonic_now_locked(hub.cfg, st)
+      for bk in st.pending_dirty_domains.keys() {
+        if st.domain_gate_held.get(bk) is None {
+          let in_backoff = match st.retry_domains.get(bk) {
+            Some(entry) if now < entry.next_retry_ms => true
+            _ => false
+          }
+          if !in_backoff {
+            return 1L
+          }
+        }
+      }
       let mut next_ms : Int64 = if hub.cfg.virtual_now_ms is Some(_) { 50L } else { 250L }
       if poll_ms > 0L {
         let rem_poll = if last_probe_at_ms < 0L {

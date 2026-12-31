@@ -862,7 +862,7 @@ defmodule CommaWeb.RecommendationCardAuthor do
   end
 
   defp with_language(instructions, locale) do
-    language = if locale == "zh-CN", do: "Simplified Chinese", else: "English"
+    language = if Comma.Locale.zh?(locale), do: "Simplified Chinese", else: "English"
 
     """
     Output language: #{language}. Write `understanding`, every option `label`, and every `draft`
@@ -875,6 +875,5 @@ defmodule CommaWeb.RecommendationCardAuthor do
       "Finally, check that `understanding` and every `label` are in #{language}.\n"
   end
 
-  defp output_language("zh-CN"), do: "zh-CN"
-  defp output_language(_), do: "en"
+  defp output_language(locale), do: if(Comma.Locale.zh?(locale), do: "zh-CN", else: "en")
 end

@@ -68,17 +68,33 @@ let auto_scroll_tick_ms : Double = 16.0
 
 ///|
 /// Whether the current pointer click is holding the platform's primary "open in background tab" modifier (`⌘` on
-/// macOS, `Ctrl` on Windows/Linux, without conflicting modifiers) while desktop Workspace Multi-Tab is active.
-fn wants_background_tab(m : comma_app_state::AppModel) -> Bool {
-  if !m.workspace_tabs_active_here() {
-    return false
-  }
+/// macOS, `Ctrl` on Windows/Linux, without conflicting modifiers).
+fn wants_primary_mod(m : comma_app_state::AppModel) -> Bool {
   let mods = ui::mods_held()
   if m.platform == comma_app_state::Platform::MacOS {
     (mods & ui::mod_cmd) != 0 && (mods & (ui::mod_ctrl | ui::mod_alt | ui::mod_shift_key)) == 0
   } else {
     (mods & ui::mod_ctrl) != 0 && (mods & (ui::mod_cmd | ui::mod_alt | ui::mod_shift_key)) == 0
   }
+}
+
+///|
+/// Whether the current pointer click is holding the platform's primary "open in background tab" modifier (`⌘` on
+/// macOS, `Ctrl` on Windows/Linux, without conflicting modifiers) while desktop Workspace Multi-Tab is active.
+fn wants_background_tab(m : comma_app_state::AppModel) -> Bool {
+  m.workspace_tabs_active_here() && wants_primary_mod(m)
+}
+
+fn open_background_tab_with_view(
+  m : comma_app_state::AppModel,
+  target : comma_app_state::WorkspaceTabTarget,
+  view : comma_app_state::WorkspaceTabView,
+) -> Unit {
+  m.act(comma_app_state::AppAction::WorkspaceTabs(comma_app_state::WorkspaceTabAct::OpenTargetWithView(
+    target,
+    view,
+    true,
+  )))
 }
 
 ///|
@@ -2210,7 +2226,7 @@ pub fn workspace_window_bar_node(
         disabled=fn() { m.more.guest_session.get() },
       )
       tail.show(window_keys, fn(keys : view::View) -> Unit {
-        let _ = comma_ui::window_buttons_node(keys, locale, layer=frame.layer)
+        let _ = comma_ui::window_buttons_node(keys, locale, layer=frame.layer, snaps=!m.view_only)
       }, at_once=true)
     })
   })

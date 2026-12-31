@@ -1,7 +1,9 @@
+import { renderWithLocale } from "../../../test/renderWithLocale";
 import { act } from "react";
 import { flush } from "@comma/test-utils/fake-clock";
-import { renderHook } from "@comma/test-utils/render";
+import { renderHook, screen } from "@comma/test-utils/render";
 import { createScriptedCore } from "@comma/test-utils/scripted-core";
+import userEvent from "@testing-library/user-event";
 import type { ReactNode } from "react";
 import { expect, it } from "vitest";
 import { useTaskRequestsCategory } from "../useTaskRequestsCategory";
@@ -244,4 +246,111 @@ it("accepts nothing for the person's own invite", async () => {
     await flush();
   });
   expect(core.sentTo("taskRequests.acceptInvite")).toEqual([]);
+});
+
+function Confirmation() {
+  const category = useTaskRequestsCategory(true, null, "sample-link");
+  return <div>{category.detail?.description}</div>;
+}
+
+it("keeps the account preview when translating a link confirmation", async () => {
+  const core = createScriptedCore({
+    values: (topic) =>
+      topic.topic === "workspace"
+        ? { status: "ready", workspace, selected: true }
+        : topic.topic === "taskRequests"
+          ? {
+              workspace: workspace.id,
+              incoming: [],
+              grants: [],
+              targets: [],
+              sent: [],
+              error: false,
+            }
+          : undefined,
+    calls: (name) =>
+      name === "taskRequests.linkPreview"
+        ? { provider: "slack", name: "Sample account" }
+        : null,
+  });
+  const view = renderWithLocale(core.wrap(<Confirmation />));
+  await flush();
+  expect(view.container).toHaveTextContent("Sample account");
+  view.switchLocale("zh-CN");
+  expect(view.container).toHaveTextContent("Sample account");
+  expect(core.sentTo("taskRequests.linkPreview")).toHaveLength(1);
+});
+
+function SentSectionHarness() {
+  const category = useTaskRequestsCategory(true);
+  const sentSection = category.sections.find((s) => s.id === "task-requests.sent");
+  const sentItem = sentSection?.items[0];
+  const deleteItem =
+    sentItem?.control?.type === "menu"
+      ? sentItem.control.items.find((item) => item.id === "delete")
+      : undefined;
+  return (
+    <div>
+      {sentSection?.titleAction}
+      <button onClick={() => deleteItem?.onPress?.()} type="button">
+        Trigger remove
+      </button>
+    </div>
+  );
+}
+
+it("asks for confirmation before removing a sent request from the list", async () => {
+  const core = createScriptedCore({
+    values: (topic) =>
+      topic.topic === "workspace"
+        ? { status: "ready", workspace, selected: true }
+        : topic.topic === "taskRequests"
+          ? {
+              workspace: workspace.id,
+              incoming: [],
+              grants: [],
+              targets: [],
+              sent: [
+                {
+                  id: "trq_sent_1",
+                  workspace: { id: "ws-b", name: "Sam's", owner: sender },
+                  title: "Review Q4 deck",
+                  content: "Please check the numbers",
+                  status: "declined",
+                  decline_reason: "No capacity",
+                  reply: null,
+                  task: null,
+                  created_at: 1_790_200_000,
+                },
+              ],
+              error: false,
+            }
+          : undefined,
+    calls: () => null,
+  });
+
+  const user = userEvent.setup();
+  renderWithLocale(core.wrap(<SentSectionHarness />));
+  await flush();
+
+  await user.click(screen.getByRole("button", { name: "Trigger remove" }));
+  await flush();
+
+  expect(screen.getByRole("dialog")).toHaveTextContent(
+    "Remove request from your list?"
+  );
+  expect(core.sentTo("taskRequests.hide")).toEqual([]);
+
+  await user.click(screen.getByRole("button", { name: "Keep in list" }));
+  await flush();
+  expect(screen.queryByRole("dialog")).toBeNull();
+  expect(core.sentTo("taskRequests.hide")).toEqual([]);
+
+  await user.click(screen.getByRole("button", { name: "Trigger remove" }));
+  await flush();
+  await user.click(screen.getByRole("button", { name: "Remove request" }));
+  await flush();
+
+  expect(screen.queryByRole("dialog")).toBeNull();
+  expect(core.sentTo("taskRequests.hide")).toEqual([{ request: "trq_sent_1" }]);
 });

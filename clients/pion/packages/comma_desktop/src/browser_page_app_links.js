@@ -11,7 +11,8 @@
 //
 // `bridge`: the app's (browser_page_once.js). Answers what hangs its listeners, which a document written anew
 // (`document.open()`) has lost: hung twice, each is there once. What it calls then is what was there at first.
-function installBrowserSidebarAppLinks(origins, inFrames, bridge) {
+// `isMac`: true on macOS (`metaKey` opens a background sidebar browser tab), false elsewhere (`ctrlKey`).
+function installBrowserSidebarAppLinks(origins, inFrames, bridge, isMac) {
   const topFrame = top === window;
   if (!bridge || typeof bridge.post !== "function" || !(topFrame || inFrames)) return;
 
@@ -24,7 +25,22 @@ function installBrowserSidebarAppLinks(origins, inFrames, bridge) {
   const addListener = window.addEventListener;
   const listen = (type, heard) => apply(addListener, window, [type, heard]);
   const Address = window.URL;
+  const hasAttr = window.Element && window.Element.prototype && window.Element.prototype.hasAttribute;
+  const downloadGetter =
+    window.HTMLAnchorElement && window.HTMLAnchorElement.prototype
+      ? Object.getOwnPropertyDescriptor(window.HTMLAnchorElement.prototype, "download")?.get
+      : undefined;
   const local = ["localhost", "127.0.0.1", "[::1]"];
+
+  const hasDownload = (link) => {
+    try {
+      if (typeof hasAttr === "function" && apply(hasAttr, link, ["download"])) return true;
+    } catch {}
+    try {
+      if (typeof downloadGetter === "function" && apply(downloadGetter, link, [])) return true;
+    } catch {}
+    return typeof link.download === "string" && link.download !== "";
+  };
 
   // The run address `value` names from this document, as `parseMiniAppRunLink` takes it; undefined for any other.
   const runLink = (value) => {
@@ -40,9 +56,23 @@ function installBrowserSidebarAppLinks(origins, inFrames, bridge) {
       return undefined;
     }
   };
+  const webLink = (value) => {
+    try {
+      const url = new Address(value, document.baseURI);
+      if ((url.protocol !== "http:" && url.protocol !== "https:") || url.username || url.password) return undefined;
+      return url.href;
+    } catch {
+      return undefined;
+    }
+  };
   const tell = (url, landed) => {
     try {
       say(stringify({ __proto__: null, commaAppLink: 1, url, landed }));
+    } catch {}
+  };
+  const tellTab = (url) => {
+    try {
+      say(stringify({ __proto__: null, commaBrowserTab: 1, url }));
     } catch {}
   };
   // (a move within this document is its own, never a navigation)
@@ -63,9 +93,23 @@ function installBrowserSidebarAppLinks(origins, inFrames, bridge) {
     const away =
       event.button === 1 || event.metaKey || event.ctrlKey || event.shiftKey ||
       (link.target && link.target !== "_self");
-    if (!url || (!away && within(link.href))) return;
+    if (url && (away || !within(link.href))) {
+      event.preventDefault();
+      tell(url, false);
+      return;
+    }
+    if (event.isTrusted === false || hasDownload(link)) return;
+    const primaryMod = isMac
+      ? Boolean(event.metaKey && !event.ctrlKey && !event.altKey && !event.shiftKey)
+      : Boolean(event.ctrlKey && !event.metaKey && !event.altKey && !event.shiftKey);
+    const wantsTab =
+      (event.type === "click" && event.button === 0 && primaryMod) ||
+      (event.type === "auxclick" && event.button === 1 && !event.altKey && !event.shiftKey);
+    if (!wantsTab) return;
+    const tabUrl = webLink(link.href);
+    if (!tabUrl) return;
     event.preventDefault();
-    tell(url, false);
+    tellTab(tabUrl);
   };
   const open = window.open;
   if (typeof open === "function") {

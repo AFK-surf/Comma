@@ -1486,6 +1486,7 @@ pub enum MoreFeed {
   TaskReviewUnseen(Array[String])
   TaskRefFacts(Array[TaskRefFact])
   Channels(ChannelsFeed)
+  OnboardingApps(String, Array[String])
   Share(ShareRow)
   // Settings › Shared tasks' Documents as the core now has them.
   SharedDocs(SharedDocs)
@@ -2499,6 +2500,7 @@ pub enum MoreAct {
   FeedChat(String, String, Bool)
   // A preview's tab opened (its key), closed.
   PreviewOpen(String)
+  PreviewOpenIn(String, Bool)
   PreviewClose(String)
   // A version of a Markdown document came while the person is in its chat (its key; whether an Agent sent it).
   DocCame(String, Bool)
@@ -2518,6 +2520,7 @@ pub enum MoreAct {
   // Onboarding begun (permissions asked, the shortcut known), an item answered, finished.
   OnboardingBegin(Bool, Bool)
   OnboardingBeginDesktop(Bool, Bool)
+  OnboardingReplayDesktop(Bool, Bool)
   OnboardingStart
   OnboardingBack
   OnboardingAnswer(OnboardingResult)
@@ -2526,6 +2529,10 @@ pub enum MoreAct {
   OnboardingShortcut
   OnboardingSkipShortcut
   OnboardingFinish
+  // The multi-tab introduction runs its own exit before OnboardingFinish.
+  OnboardingV2Leaving
+  // The mounted desktop show. Zero releases its subscriptions.
+  OnboardingV2Shown(Int)
   // The intro card closed (its ×, or Got it on its last tip): it ends wherever it was.
   OnboardingClose
   // The meeting recorder paused (true) or going on.
@@ -2675,6 +2682,9 @@ pub struct MoreState {
   pub desktop_call : signals::Signal[DesktopCallState]
   quick : signals::Signal[QuickChat]
   onboarding : signals::Signal[Option[Onboarding]]
+  onboarding_apps : signals::Signal[(String, Array[String])]
+  onboarding_v2_show : signals::Signal[Int]
+  onboarding_v2_leaving : signals::Signal[Bool]
   meeting_paused : signals::Signal[Bool]
   meeting_paused_at : signals::Signal[Option[Int64]]
   meeting_paused_total : signals::Signal[Int64]
@@ -3483,6 +3493,9 @@ pub fn MoreState::new() -> MoreState {
     desktop_call: signals::signal(desktop_call_idle),
     quick: signals::signal(QuickChat::new()),
     onboarding: signals::signal(None),
+    onboarding_apps: signals::signal(("", [])),
+    onboarding_v2_show: signals::signal(0),
+    onboarding_v2_leaving: signals::signal(false),
     meeting_paused: signals::signal(false),
     meeting_paused_at: signals::signal(None),
     meeting_paused_total: signals::signal(0L),
@@ -3701,6 +3714,9 @@ fn MoreState::forget(self : MoreState, all : Bool) -> Unit {
     self.meeting_devices.set([])
     self.meeting_selected_mic.set("")
     self.meeting_folder_opening.set(false)
+    self.onboarding_apps.set(("", []))
+    self.onboarding_v2_show.set(0)
+    self.onboarding_v2_leaving.set(false)
     self.onboarding.set(None)
     self.pending_task_link = None
     let dc = signals::untracked(fn() { self.desktop_call.get() })
@@ -4175,6 +4191,7 @@ fn AppModel::more_fed(self : AppModel, f : MoreFeed) -> Array[Effect] {
   let s = self.more
   let busy = signals::untracked(fn() { s.busy.get() })
   match f {
+    MoreFeed::OnboardingApps(ws, ids) => s.onboarding_apps.set((ws, ids))
     MoreFeed::Channels(c) => {
       s.channels.set(c)
       let mut b = without_busy(busy, "channel:")
@@ -5024,12 +5041,16 @@ fn AppModel::more_search(self : AppModel, a : MoreAct) -> Array[Effect] {
 fn AppModel::more_life(self : AppModel, a : MoreAct) -> Array[Effect] {
   let s = self.more
   match a {
-    MoreAct::PreviewOpen(k) => {
-      let turned = self.doc_opened(k)
+    MoreAct::PreviewOpen(k) => self.more_life(MoreAct::PreviewOpenIn(k, false))
+    MoreAct::PreviewOpenIn(k, bg) => {
+      let keep_bg = bg && signals::untracked(fn() { self.right_sidebar_open.get() }) && self.sidebar_now().active() != ""
+      let turned = if keep_bg { None } else { self.doc_opened(k) }
       if turned is None {
-        s.preview_tabs.set(signals::untracked(fn() { s.preview_tabs.get() }).open(k))
+        s.preview_tabs.set(signals::untracked(fn() { s.preview_tabs.get() }).open_in(k, background=keep_bg))
       }
-      self.sidebar_tab.set(SidebarTab::Files)
+      if !keep_bg {
+        self.sidebar_tab.set(SidebarTab::Files)
+      }
       // (a message's file keeps its name on its tab while its conversation's files are read again)
       match signals::untracked(fn() { self.chat_file_by_key(k) }) {
         Some(f) => self.note_preview_name(k, f.name)
@@ -5244,25 +5265,25 @@ fn AppModel::more_life(self : AppModel, a : MoreAct) -> Array[Effect] {
       }
     }
     MoreAct::QuickSent(failed) => { s.quick.set(signals::untracked(fn() { s.quick.get() }).sent(failed)); [] }
-    MoreAct::OnboardingBegin(permissions, shortcut) => {
+    MoreAct::OnboardingBegin(permissions, shortcut)
+    | MoreAct::OnboardingBeginDesktop(permissions, shortcut)
+    | MoreAct::OnboardingReplayDesktop(permissions, shortcut) => {
+      s.onboarding_v2_show.set(0)
+      s.onboarding_v2_leaving.set(false)
       self.onboarding_name_active_req.v = 0
       self.onboarding_name_saving.set(false)
       self.onboarding_name_error.set("")
       let name = signals::untracked(fn() { self.assistant_name.get() })
-      let is_desktop = (permissions || shortcut) && !signals::untracked(fn() { self.can(web_sign_in) })
-      if is_desktop {
-        s.onboarding.set(Some(Onboarding::new_desktop(permissions, shortcut, name)))
-      } else {
-        s.onboarding.set(Some(Onboarding::new(permissions, shortcut, name).begin()))
+      let replay = !(a is MoreAct::OnboardingBeginDesktop(_, _))
+      let desktop = match a {
+        MoreAct::OnboardingBegin(_, _) => (permissions || shortcut) && !signals::untracked(fn() { self.can(web_sign_in) })
+        _ => true
       }
-      []
-    }
-    MoreAct::OnboardingBeginDesktop(permissions, shortcut) => {
-      self.onboarding_name_active_req.v = 0
-      self.onboarding_name_saving.set(false)
-      self.onboarding_name_error.set("")
-      let name = signals::untracked(fn() { self.assistant_name.get() })
-      s.onboarding.set(Some(Onboarding::new_desktop(permissions, shortcut, name)))
+      if desktop {
+        s.onboarding.set(Some(Onboarding::new_desktop(permissions, shortcut, name, replay~)))
+      } else {
+        s.onboarding.set(Some(Onboarding::new(permissions, shortcut, name, replay~).begin()))
+      }
       []
     }
     MoreAct::OnboardingStart => {
@@ -5335,6 +5356,8 @@ fn AppModel::more_life(self : AppModel, a : MoreAct) -> Array[Effect] {
       []
     }
     MoreAct::OnboardingClose => {
+      s.onboarding_v2_show.set(0)
+      s.onboarding_v2_leaving.set(false)
       self.onboarding_name_active_req.v = 0
       self.onboarding_name_saving.set(false)
       self.onboarding_name_error.set("")
@@ -5344,14 +5367,27 @@ fn AppModel::more_life(self : AppModel, a : MoreAct) -> Array[Effect] {
       }
       []
     }
+    MoreAct::OnboardingV2Shown(show) => {
+      s.onboarding_v2_show.set(show)
+      []
+    }
+    MoreAct::OnboardingV2Leaving => {
+      s.onboarding_v2_show.set(0)
+      s.onboarding_v2_leaving.set(true)
+      []
+    }
     MoreAct::OnboardingFinish => {
       self.onboarding_name_active_req.v = 0
       self.onboarding_name_saving.set(false)
       self.onboarding_name_error.set("")
       match signals::untracked(fn() { s.onboarding.get() }) {
+        // Only v1 visits its Welcome phase. The v2 stage has already reached Home.
+        Some(o) if s.onboarding_v2_leaving.untracked() => s.onboarding.set(Some(Onboarding::{ ..o, phase: OnboardingPhase::Exit }))
         Some(o) => s.onboarding.set(Some(o.finish()))
         None => ()
       }
+      s.onboarding_v2_show.set(0)
+      s.onboarding_v2_leaving.set(false)
       // P2-1: announce focus handoff to Home composer.
       let rev = signals::untracked(fn() { self.onboarding_handoff_rev.get() })
       self.onboarding_handoff_rev.set(rev + 1)
@@ -5464,10 +5500,10 @@ pub fn AppModel::follow_route(self : AppModel) -> Array[Effect] {
       s.route.set(None)
       self.dispatch(AppAction::OpenLink(AppLink::LinkMiniApp(token)))
     }
-    Some(WebRoute::CollaborationApp(_, _, app)) => {
+    Some(WebRoute::CollaborationApp(g, t, app)) => {
       s.route.set(None)
       let fx = self.dispatch(AppAction::Navigate(Route::Place(Nav::Apps)))
-      for e in self.dispatch(AppAction::RunApp(Some(app))) {
+      for e in self.dispatch(AppAction::RunCollabApp(g, t, app)) {
         fx.push(e)
       }
       fx

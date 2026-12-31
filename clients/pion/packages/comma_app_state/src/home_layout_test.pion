@@ -186,6 +186,20 @@ test "home layout: a widget may go under all the others" {
   debug_assert(hly_in(more, "b") == "p +q n", hly_in(more, "b"))
 }
 
+test "home layout: a Space put on it with its widgets stands where it stood, or last, and the others as they are" {
+  let places = [("p", hly_l, false), ("q", hly_l, false)]
+  let l = hly(places)
+  let w = HomeWidget::new("n", "", HomeWidgetKind::HomePage, hly_l)
+  let named = HomeSpace::new("b", "Books")
+  let there = l.with_space(named, [w])
+  debug_assert(there.spaces.length() == 3 && there.spaces[1] == named, "in its own place")
+  debug_assert(hly_in(there, "b") == "n" && there.widgets.length() == 1, "what stood on it makes way: " + hly_in(there, "b"))
+  let more = l.with_space(HomeSpace::new("d", "Garden"), [w])
+  debug_assert(more.spaces.length() == 4 && more.spaces[3].id == "d" && hly_in(more, "d") == "n", "one that was not there comes last")
+  debug_assert(hly_in(more, "b") == "p q", "the others keep theirs: " + hly_in(more, "b"))
+  debug_assert(l == hly(places), "and the layout it was made of is as it was")
+}
+
 test "home layout: a Space's colours are kept within the picker, each place from 0 to 1" {
   let far = SpaceTheme::{ ..SpaceTheme::plain(), points: [(-0.4, 0.5), (0.5, 0.5), (1.7, -3.0)] }
   let kept = decode_space_theme(encode_space_theme(far))
@@ -200,5 +214,28 @@ test "home layout: a Space's colours are kept within the picker, each place from
       }
     }
     _ => abort("no points")
+  }
+}
+
+test "home layout: moving a preview widget to a new Space leaves just one copy" {
+  let layout = HomeLayout::first()
+  let card = home_builtin_widget("work", "meetings", layout.home().id)
+  let initial = layout.with_space(layout.home(), [card])
+  let result = initial.with_space(HomeSpace::new("studio", "Studio"), [card])
+  debug_assert(result.widgets.length() == 1 && result.widgets[0].space == "studio")
+  debug_assert(initial.widgets == [card])
+}
+
+test "home layout: draft ids before the first layout include owner, workspace, time and show" {
+  let id = fn(owner : String, work : String, ms : Int64, show : Int) {
+    HomeSpacesModel::new().onboarding_space_id(owner, work, ms, show)
+  }
+  let first = id("alice", "one", 1L, 1)
+  debug_assert(first == id("alice", "one", 1L, 1))
+  for next in [id("bob", "one", 1L, 1), id("alice", "two", 1L, 1), id("alice", "one", 2L, 1), id("alice", "one", 1L, 2)] {
+    debug_assert(first != next && next.starts_with("hsp_") && next.length() == 40)
+    for i in 4..<next.length() {
+      debug_assert("0123456789abcdefABCDEF-".contains(next.slice(i, i + 1)))
+    }
   }
 }

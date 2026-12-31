@@ -191,7 +191,7 @@ defmodule SalixIM.ProviderConnects do
   This does not reuse provider-operation role policy or personal Slack identity.
   At most 64 distinct candidate connects, four local reads in flight, and a
   three-second batch deadline. There is no per-channel/file provider request.
-  Modeled in tla/salix/MessageSearchGroupScope.tla.
+  See `docs/storage-search.md`.
   """
   def authorize_message_search(scope, candidates) when length(candidates) <= 200 do
     connects = Enum.map(candidates, & &1["connect_id"]) |> Enum.uniq()

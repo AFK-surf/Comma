@@ -115,7 +115,7 @@ function useTestFlightAct(workspace: string) {
     key: string,
     op: "builds" | "groups" | "testers",
     body: Record<string, unknown>,
-    done?: { title: string; undo?: () => void }
+    done?: { title: () => string; undo?: () => void }
   ) => {
     setPending((was) => new Set(was).add(key));
     call("asc.act", { workspace, view: "testflight", op, body })
@@ -125,7 +125,11 @@ function useTestFlightAct(workspace: string) {
           toast.success(
             done.title,
             done.undo
-              ? { actions: [{ label: messages.asc_tf_undo(), onPress: done.undo }] }
+              ? {
+                  actions: [
+                    { label: () => messages.asc_tf_undo(), onPress: done.undo },
+                  ],
+                }
               : undefined
           );
         },
@@ -490,7 +494,7 @@ function BuildDetails({
       build.id,
       "builds",
       { action: "add_to_groups", build_id: build.id, beta_group_ids: [id] },
-      { title: messages.asc_tf_given_to({ group: groupName(id) }) }
+      { title: () => messages.asc_tf_given_to({ group: groupName(id) }) }
     );
   const removeGroup = (id: string) =>
     act(
@@ -498,7 +502,7 @@ function BuildDetails({
       "builds",
       { action: "remove_from_groups", build_id: build.id, beta_group_ids: [id] },
       {
-        title: messages.asc_tf_taken_back({ group: groupName(id) }),
+        title: () => messages.asc_tf_taken_back({ group: groupName(id) }),
         undo: () => addGroup(id),
       }
     );

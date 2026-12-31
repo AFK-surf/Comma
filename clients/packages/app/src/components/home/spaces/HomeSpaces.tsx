@@ -1,3 +1,4 @@
+import { messages as liveMessages } from "@comma/i18n";
 import { useCommaMessages } from "@comma/i18n/react";
 import { uiClock } from "@comma/ui/clock";
 import { PlusSmallIcon, SparklesIcon } from "@comma/ui/components/icons";
@@ -65,6 +66,7 @@ import { SpaceTravel, travelGap, type TravelPage } from "./spaceTravel";
 import { useShownSpaceTheme, useSpaceGroundLayer } from "./spaceWorn";
 import { themeOf, useSpaceLook, useSystemAppearance } from "./useSpaceTheme";
 import { WidgetDrag } from "./widgetDrag";
+import { WidgetResize } from "./widgetResize";
 import {
   insertWidget,
   resizeWidget,
@@ -122,7 +124,6 @@ export interface HomeSpacesProps {
   greeting: string;
   layout: HomeLayoutAdapter;
   loops: readonly HomeLoopSource[];
-  onConnectApps?: (() => void) | undefined;
   /** Sends a sentence to Comma as it reads. */
   onAsk?: SendToComma | undefined;
   /** What runs now: above the widgets of every Space, not one of them. */
@@ -151,7 +152,6 @@ export function HomeSpaces({
   greeting,
   layout,
   loops,
-  onConnectApps,
   onAsk,
   sharePayloadOf,
   strip,
@@ -177,9 +177,9 @@ export function HomeSpaces({
   useEffect(
     () =>
       layout.onRefused(() =>
-        toast.error(messages.home_layout_not_saved(), { id: "home-layout" })
+        toast.error(() => liveMessages.home_layout_not_saved(), { id: "home-layout" })
       ),
-    [layout, messages]
+    [layout]
   );
   // Each widget with something to show, and what it shows.
   const { shown, views } = useMemo(() => {
@@ -217,9 +217,14 @@ export function HomeSpaces({
   const column = useRef<HTMLDivElement>(null);
   const grids = useRef(new Map<string, WidgetGridMotion>());
   const drag = useRef<WidgetDrag | undefined>(undefined);
-  const latest = useRef({ layout, shown, state });
+  const pull = useRef<WidgetResize | undefined>(undefined);
+  const inHand = useCallback(
+    () => (drag.current?.carrying ?? pull.current?.carrying) !== undefined,
+    []
+  );
+  const latest = useRef({ layout, shown, state, messages });
   useLayoutEffect(() => {
-    latest.current = { layout, shown, state };
+    latest.current = { layout, shown, state, messages };
   });
 
   const [travel] = useState(
@@ -238,6 +243,7 @@ export function HomeSpaces({
   const here = spaceOf(view.nearest) ?? homeDefaultSpace(state);
 
   const [heldId, setHeldId] = useState<string>();
+  const [sizing, setSizing] = useState<{ id: string; size: HomeWidgetSize }>();
   const [arrived, setArrived] = useState<string>();
   useEffect(
     () => (arrived ? uiClock.after(arrival, () => setArrived(undefined)) : undefined),
@@ -434,20 +440,16 @@ export function HomeSpaces({
     });
   }, []);
   /** Says so where nothing more fits in a Space. */
-  const isFull = useCallback(
-    (spaceId: string) => {
-      const { layout: home } = latest.current;
-      const now = home.state();
-      if (!homeSpaceIsFull(now, spaceId)) return false;
-      const name = now.spaces.find(({ id }) => id === spaceId)?.name;
-      toast.error(
-        messages.home_widget_space_full({ space: name || messages.nav_home() }),
-        { id: "home-layout" }
-      );
-      return true;
-    },
-    [messages]
-  );
+  const isFull = useCallback((spaceId: string) => {
+    const { layout: home, messages: labels } = latest.current;
+    const now = home.state();
+    if (!homeSpaceIsFull(now, spaceId)) return false;
+    const name = now.spaces.find(({ id }) => id === spaceId)?.name;
+    toast.error(labels.home_widget_space_full({ space: name || labels.nav_home() }), {
+      id: "home-layout",
+    });
+    return true;
+  }, []);
   const send = useCallback(
     (id: string, spaceId: string) => {
       const now = latest.current;
@@ -495,11 +497,11 @@ export function HomeSpaces({
         });
         // Nothing was made yet to put back.
         if (isMaking(widget)) return;
-        toast(messages.home_widget_removed({ title: name }), {
+        toast(() => messages.home_widget_removed({ title: name }), {
           id: "home-layout",
           actions: [
             {
-              label: messages.home_review_undo(),
+              label: () => messages.home_review_undo(),
               onPress: () => {
                 // Only this one comes back: what was moved or sized since stays so.
                 const { shown: standing, state: home } = latest.current;
@@ -587,7 +589,7 @@ export function HomeSpaces({
         if (grids.current.get(spaceId) === grid) grids.current.delete(spaceId);
       };
     },
-    carrying: () => drag.current?.carrying !== undefined,
+    carrying: inHand,
     arrange,
     resize,
     remove: (widget) => asks.current.remove(widget),
@@ -604,9 +606,27 @@ export function HomeSpaces({
         return x >= box.left && x <= box.right;
       }) as HTMLElement | undefined;
     };
-    const mine = new WidgetDrag(pages.current!, {
-      grid: (id) => grids.current.get(id),
+    const shared = {
+      grid: (id: string) => grids.current.get(id),
       activeSpace: () => latest.current.state.activeSpaceId,
+      held: (id: string | undefined) => {
+        travel.keep(id === undefined ? undefined : latest.current.state.activeSpaceId);
+        setHeldId(id);
+      },
+    };
+    const corner = new WidgetResize(pages.current!, {
+      ...shared,
+      show: (id, size) => flushSync(() => setSizing(size && { id, size })),
+      resize: (id, size) =>
+        flushSync(() => {
+          const widget = latest.current.state.widgets.find((one) => one.id === id);
+          if (widget) resize(widget, size);
+          setSizing(undefined);
+        }),
+    });
+    pull.current = corner;
+    const mine = new WidgetDrag(pages.current!, {
+      ...shared,
       spaceAt: (x, y) => iconAt(x, y)?.dataset.spaceId,
       aimAt: (id) => {
         for (const icon of dots.current?.children ?? [])
@@ -618,10 +638,6 @@ export function HomeSpaces({
       showSpace: (id) =>
         flushSync(() => latest.current.layout.dispatch({ type: "space.activate", id })),
       settled: () => travel.settled,
-      held: (id) => {
-        travel.keep(id === undefined ? undefined : latest.current.state.activeSpaceId);
-        setHeldId(id);
-      },
       arrange: (spaceId, places) =>
         flushSync(() => arrange(spaceId, widgetRows(places))),
       send: (id, spaceId) => flushSync(() => send(id, spaceId)),
@@ -630,8 +646,10 @@ export function HomeSpaces({
     return () => {
       mine.dispose();
       drag.current = undefined;
+      corner.dispose();
+      pull.current = undefined;
     };
-  }, [arrange, send, travel]);
+  }, [arrange, resize, send, travel]);
 
   // A sideways wheel or finger turns the page, one to one.
   const several = state.spaces.length > 1;
@@ -641,7 +659,7 @@ export function HomeSpaces({
     const onWheel = (event: WheelEvent) => {
       if (Math.abs(event.deltaX) <= Math.abs(event.deltaY)) return;
       event.preventDefault();
-      if (!drag.current?.carrying) travel.wheel(event.deltaX, uiClock.monotonic());
+      if (!inHand()) travel.wheel(event.deltaX, uiClock.monotonic());
     };
     let swipe: { id: number; x: number; y: number; on: boolean } | undefined;
     const onDown = (event: PointerEvent) => {
@@ -650,7 +668,7 @@ export function HomeSpaces({
     };
     const onMove = (event: PointerEvent) => {
       if (!swipe || event.pointerId !== swipe.id) return;
-      if (drag.current?.carrying) return void (swipe = undefined);
+      if (inHand()) return void (swipe = undefined);
       const by = swipe.x - event.clientX;
       if (!swipe.on) {
         if (Math.abs(event.clientY - swipe.y) > swipeSlack) swipe = undefined;
@@ -678,7 +696,7 @@ export function HomeSpaces({
       node.removeEventListener("pointerup", onUp);
       node.removeEventListener("pointercancel", onUp);
     };
-  }, [several, travel]);
+  }, [inHand, several, travel]);
 
   // What runs grew or shrank by a row: the pages are there, and drawn on the way.
   const makeWay = useCallback((by: number) => {
@@ -703,12 +721,12 @@ export function HomeSpaces({
     const onKey = (event: globalThis.KeyboardEvent) => {
       // Esc puts a card in hand down first, and closes a menu first.
       if (event.key !== "Escape" || event.defaultPrevented) return;
-      if (drag.current?.carrying || menuOpen || themeOpen || iconPickerOpen) return;
+      if (inHand() || menuOpen || themeOpen || iconPickerOpen) return;
       setEditing(false);
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [active, ending, iconPickerOpen, menuOpen, themeOpen]);
+  }, [active, ending, iconPickerOpen, inHand, menuOpen, themeOpen]);
   useEffect(() => {
     // Under a pane the pages stay as they are.
     if (!active || !several || pane !== undefined) return undefined;
@@ -737,11 +755,11 @@ export function HomeSpaces({
       )
     );
     layout.dispatch({ type: "space.delete", id: space.id });
-    toast(messages.home_space_deleted({ space: space.name }), {
+    toast(() => messages.home_space_deleted({ space: space.name }), {
       id: "home-layout",
       actions: [
         {
-          label: messages.home_review_undo(),
+          label: () => messages.home_review_undo(),
           onPress: () =>
             layout.dispatch({ type: "space.restore", space, index, places }),
         },
@@ -769,7 +787,6 @@ export function HomeSpaces({
       setRenaming(space.id);
     },
     deleteSpace,
-    apps: onConnectApps,
     resize,
     send: (widget, spaceId) => send(widget.id, spaceId),
     remove,
@@ -801,6 +818,7 @@ export function HomeSpaces({
     refresh:
       layout.refreshWidget &&
       (async (widget) => {
+        if (layout.refreshingIds?.().has(widget.id)) return;
         try {
           await layout.refreshWidget?.(widget.id);
         } catch {
@@ -1008,6 +1026,7 @@ export function HomeSpaces({
                     heldId={heldId}
                     host={gridHost}
                     listRows={listRows}
+                    sizing={sizing}
                     menuOpenId={
                       menuOpen && shownMenu?.target.kind === "widget"
                         ? shownMenu.target.widget.id
@@ -1096,6 +1115,7 @@ export function HomeSpaces({
               : `space:${shownMenu.target.space.id}:${menu?.turn ?? 0}`
           }
           onOpenChange={setMenuOpen}
+          refreshingWidgetIds={layout.refreshingIds?.()}
           spaces={state.spaces}
           state={shownMenu}
         />

@@ -23,7 +23,7 @@
     <string name="devices_add_connecting_title">正在连接 %1$s</string>
     <string name="devices_add_connecting_body">让手机靠近 %1$s。</string>
     <string name="devices_add_code_title">与 %1$s 配对</string>
-    <string name="devices_add_code_body">如果 %1$s 的屏幕上显示 6 位配对码，手机会弹出配对请求让你输入。如果配对请求出现在通知里，先点「Pair &amp; connect」（配对并连接），再输入配对码。没有屏幕的设备会自动完成配对，如果手机弹出配对请求，确认即可。</string>
+    <string name="devices_add_code_body">如果 %1$s 的屏幕上显示 6 位配对码，手机会弹出配对请求让你输入。如果配对请求出现在通知里，先点“Pair &amp; connect”（配对并连接），再输入配对码。没有屏幕的设备会自动完成配对，如果手机弹出配对请求，确认即可。</string>
 
     <string name="devices_add_wifi_title">选择 Wi-Fi</string>
     <string name="devices_add_wifi_body">选择 %1$s 在家里使用的网络。</string>
@@ -31,7 +31,7 @@
     <string name="devices_add_wifi_band">只显示 2.4 GHz 网络。</string>
     <string name="devices_add_wifi_scanning">正在查找网络…</string>
     <string name="devices_add_wifi_rescan">重新查找</string>
-    <string name="devices_add_wifi_scan_failed">无法查找网络，请重试。</string>
+    <string name="devices_add_wifi_scan_failed">无法查找网络，重试。</string>
     <string name="devices_add_wifi_strong">信号强</string>
     <string name="devices_add_wifi_good">信号良好</string>
     <string name="devices_add_wifi_weak">信号弱</string>
@@ -39,15 +39,15 @@
     <string name="devices_add_wifi_open">开放</string>
     <string name="devices_add_wifi_password_description">输入 Wi-Fi 密码。</string>
     <string name="devices_add_wifi_join">加入</string>
-    <string name="devices_add_wifi_wrong_password">“%1$s”的密码不对，请重试。</string>
-    <string name="devices_add_wifi_not_found">找不到“%1$s”。请确认它是范围内的 2.4 GHz 网络。</string>
-    <string name="devices_add_wifi_timeout">“%1$s”没有响应，请重试。</string>
-    <string name="devices_add_wifi_failed">无法加入“%1$s”，请重试。</string>
+    <string name="devices_add_wifi_wrong_password">“%1$s”的密码不对，重试。</string>
+    <string name="devices_add_wifi_not_found">找不到“%1$s”。确认它是范围内的 2.4 GHz 网络。</string>
+    <string name="devices_add_wifi_timeout">“%1$s”没有响应，重试。</string>
+    <string name="devices_add_wifi_failed">无法加入“%1$s”，重试。</string>
     <string name="devices_add_name">名称</string>
     <string name="devices_add_name_description">这台设备在 Comma 中显示的名称。</string>
 
     <string name="devices_add_setup_title">正在设置 %1$s</string>
-    <string name="devices_add_setup_body">完成前请让手机留在设备旁边。</string>
+    <string name="devices_add_setup_body">完成前让手机留在设备旁边。</string>
     <string name="devices_add_setup_wifi">加入“%1$s”</string>
     <string name="devices_add_setup_credentials">创建访问凭证</string>
     <string name="devices_add_setup_save">保存到设备</string>
@@ -65,19 +65,19 @@
     <string name="devices_add_try_again">重试</string>
 
     <string name="devices_problem_connect">无法连接。让设备靠近手机，并确认它仍处于配对模式。</string>
-    <string name="devices_problem_pairing">配对没有完成。如果设备显示了配对码，请核对后重试。</string>
+    <string name="devices_problem_pairing">配对没有完成。如果设备显示了配对码，核对后重试。</string>
     <string name="devices_problem_disconnected">和设备的连接断开了。</string>
     <string name="devices_problem_timeout">设备没有响应。</string>
     <string name="devices_problem_rejected">设备没有接受这些设置。</string>
-    <string name="devices_problem_save">设备无法保存设置。</string>
-    <string name="devices_problem_not_online">设备没有上线。请确认这个 Wi-Fi 能连上互联网。</string>
-    <string name="devices_problem_network">无法连接 Comma，请检查网络。</string>
-    <string name="devices_problem_server">Comma 无法为设备创建访问凭证，请稍后重试。</string>
+    <string name="devices_problem_save">设备无法保存设置。重试。</string>
+    <string name="devices_problem_not_online">设备没有上线。确认这个 Wi-Fi 能连上互联网。</string>
+    <string name="devices_problem_network">无法连接 Comma，检查网络。</string>
+    <string name="devices_problem_server">Comma 无法为设备创建访问凭证，稍后重试。</string>
     <string name="devices_problem_forbidden">你的账号不能在这个工作区添加设备。</string>
-    <string name="devices_problem_limit">这个工作区的语音密钥已达上限，请先移除一台设备。</string>
+    <string name="devices_problem_limit">这个工作区的语音密钥已达上限，先移除一台设备。</string>
 
     <string name="devices_problem_connector_rejected">Comma 拒绝了这台设备的访问凭证。按住它的按键 3 秒后重新设置。</string>
-    <string name="devices_problem_storage">这部手机无法保存设备的访问凭证，设置已停止。请重试。</string>
+    <string name="devices_problem_storage">这部手机无法保存设备的访问凭证，设置已停止。重试。</string>
 
     <string name="devices_status">状态</string>
     <string name="devices_kind">类型</string>
@@ -88,21 +88,21 @@
     <string name="devices_remove_description">撤销它访问 Comma 的权限。</string>
     <string name="devices_removing">正在移除…</string>
     <string name="devices_remove_title">移除 %1$s？</string>
-    <string name="devices_remove_message">%1$s 将无法再访问 Comma。之后请重置设备：按住按键 10 秒，直到它重启。</string>
+    <string name="devices_remove_message">%1$s 将无法再访问 Comma。之后重置设备：按住按键 10 秒，直到它重启。</string>
     <string name="devices_remove_elsewhere">它是用另一台手机设置的，在重置之前仍可能重新连上。</string>
-    <string name="devices_remove_failed">无法移除设备，请重试。</string>
+    <string name="devices_remove_failed">无法移除设备，重试。</string>
     <string name="devices_removed">设备已移除。按住它的按键 10 秒即可重置。</string>
     <string name="devices_access">允许操作</string>
     <string name="devices_access_description">让 Comma 通过这台设备执行操作。关闭时设备只读。</string>
     <string name="devices_access_offline">设备离线。</string>
-    <string name="devices_access_confirm_title">允许操作？</string>
+    <string name="devices_access_confirm_title">允许通过“%1$s”发送局域网请求？</string>
     <string name="devices_access_confirm_message">Comma 将能通过这台设备向你的局域网发送请求。</string>
-    <string name="devices_access_allow">允许</string>
-    <string name="devices_access_unconfirmed">设备没有确认这次更改，请重试。</string>
-    <string name="devices_access_timeout">设备没有及时响应，请重试。</string>
+    <string name="devices_access_allow">允许访问</string>
+    <string name="devices_access_unconfirmed">设备没有确认这次更改，重试。</string>
+    <string name="devices_access_timeout">设备没有及时响应，重试。</string>
     <string name="devices_access_forbidden">你的账号不能更改这台设备的权限。</string>
     <string name="devices_access_not_found">这台设备已不在你的工作区。</string>
-    <string name="devices_access_server">Comma 无法更改设备的权限，请稍后重试。</string>
+    <string name="devices_access_server">Comma 无法更改设备的权限，稍后重试。</string>
     <string name="devices_password_show">显示密码</string>
     <string name="devices_password_hide">隐藏密码</string>
 
@@ -110,10 +110,10 @@
     <string name="devices_offer_dismissed">已忽略</string>
     <string name="devices_offer_expired">已过期</string>
     <string name="devices_offer_unavailable">不可用</string>
-    <string name="devices_offer_nearby_phone">请用设备旁边的手机设置</string>
+    <string name="devices_offer_nearby_phone">用设备旁边的手机设置</string>
     <string name="devices_offer_started">已开始设置</string>
     <string name="devices_offer_ready">可以设置</string>
     <string name="devices_offer_connect">连接</string>
-    <string name="devices_offer_update_failed">无法更新设备设置，请重试。</string>
+    <string name="devices_offer_update_failed">无法更新设备设置，重试。</string>
     <string name="devices_offer_continue">可以继续设置，但无法更新聊天卡片。</string>
 </resources>

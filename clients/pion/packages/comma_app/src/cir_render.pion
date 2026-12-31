@@ -36,10 +36,11 @@ struct CirHost {
   state_rev : signals::Signal[Int]
   now_ms : () -> Int64
   commit : (Array[(String, json::Json)]) -> Unit
-  propose : (String) -> Unit
+  propose : (String, String) -> Unit
   open_link : (String) -> Unit
   expand : Option[() -> Unit]
   refresh : Option[() -> Unit]
+  refreshing : () -> Bool
   drawn : signals::Ref[Int]
 }
 
@@ -98,10 +99,10 @@ fn cir_slot_at(key : String) -> Option[Int] {
 fn cir_slot_number(v : Option[json::Json], st : Array[(String, DuvVal)]) -> Option[json::Json] {
   match v {
     Some(json::Json::Str(s)) if s.starts_with("{" + CIR_SLOT) && s.ends_with("}") =>
-      match duv_state_get(st, s.slice(1, s.length() - 1).to_string()) {
-        Some(DuvVal::VNum(d)) => Some(cir_num_json(d))
-        _ => v
-      }
+    match duv_state_get(st, s.slice(1, s.length() - 1).to_string()) {
+      Some(DuvVal::VNum(d)) => Some(cir_num_json(d))
+      _ => v
+    }
     _ => v
   }
 }
@@ -153,7 +154,7 @@ fn cir_reads_live(e : json::Json, live : Array[Bool], ticks : Bool) -> Bool {
         match xs[i] {
           json::Json::Array(_) => if cir_reads_live(xs[i], live, ticks) { return true }
           json::Json::Int(id) if op == "ref" || i == 2 && (op == "filter" || op == "map" || op == "sortBy") =>
-            if id >= 0L && id.to_int() < live.length() && live[id.to_int()] { return true }
+          if id >= 0L && id.to_int() < live.length() && live[id.to_int()] { return true }
           _ => ()
         }
       }
@@ -526,6 +527,9 @@ fn CirScope::fields(self : CirScope, node : json::Json, at : CirAt, depth : Int)
   }
   let mut as_ = cir_kind(kind)
   match kind {
+    "Metric" => {
+      fields.push(("_cir_slot", json::Json::Str(cir_metric_slot_key(self.host, node, at))))
+    }
     "Surface" => {
       // (the payload's own name, icon and source, where its first surface says none)
       if physical_equal(node, cir_root(self.host.doc)) {
@@ -737,6 +741,24 @@ fn CirScope::press(self : CirScope, act : Int) -> Unit {
   self.run(act, self.host.state_ref.v, json::Json::Null)
 }
 
+fn CirScope::has_refresh(self : CirScope, act : Int) -> Bool {
+  let handlers = cir_list(self.host.doc, "handlers")
+  let at = if act >= 0 && act < self.acts.length() { self.acts[act].0 } else { -1 }
+  if at < 0 || at >= handlers.length() { return false }
+  match handlers[at] {
+    json::Json::Array(ops) => {
+      for op in ops {
+        match op {
+          json::Json::Array(parts) if parts.length() > 0 && parts[0] is json::Json::Str("refresh") => return true
+          _ => ()
+        }
+      }
+      false
+    }
+    _ => false
+  }
+}
+
 // (whether a handler has anywhere to go here: one that only opens the tile, where there is no tile to open, has not)
 fn CirScope::shows(self : CirScope, act : Int) -> Bool {
   let handlers = cir_list(self.host.doc, "handlers")
@@ -767,7 +789,7 @@ fn CirScope::run(self : CirScope, act : Int, from : Array[(String, json::Json)],
   let (handler, at) = self.acts[act]
   let out = cir_run_handler(host.doc, handler, CirEnv::{ size: host.size, now_ms: signals::untracked(host.now_ms), state: from, item: at.item, index: at.index, event_value: event }, legacy_medium=host.legacy_medium)
   if out.state_changed || !physical_equal(from, was) { (host.commit)(out.next_state) }
-  match out.request { Some(words) => (host.propose)(words); None => () }
+  match out.request { Some(words) => (host.propose)(words, "\{handler}:\{at.index}"); None => () }
   match out.open_url { Some(url) => (host.open_link)(url); None => () }
   match host.expand { Some(open) if out.expand && host.size.is_tile() => open(); _ => () }
   match host.refresh { Some(go) if out.refresh => go(); _ => () }
@@ -819,14 +841,14 @@ fn cir_node_holds_rows(host : CirHost, node : json::Json, depth : Int) -> Bool {
   }
   match node.get("each") {
     Some(e) =>
-      match e.get("templateNode") {
-        Some(tid) =>
-          match host.node(tid) {
-            Some(tn) if cir_node_holds_rows(host, tn, depth + 1) => return true
-            _ => ()
-          }
-        None => ()
+    match e.get("templateNode") {
+      Some(tid) =>
+      match host.node(tid) {
+        Some(tn) if cir_node_holds_rows(host, tn, depth + 1) => return true
+        _ => ()
       }
+      None => ()
+    }
     None => ()
   }
   for cid in cir_list(node, "children") {
@@ -1012,7 +1034,7 @@ fn cir_collect_node_leads(host : CirHost, node : json::Json, at : CirAt, cx : Du
           match found { Some(v) => cir_to_bool(v); None => default_open }
         }
         _ =>
-          match cx.kept.fold_of(key) { Some(was) => was == "open"; None => default_open }
+        match cx.kept.fold_of(key) { Some(was) => was == "open"; None => default_open }
       }
       if is_open {
         for x in host.under(node, at) {
@@ -1360,20 +1382,23 @@ fn cir_compare_node(parent : view::View, node : json::Json, state : signals::Sig
   let quiet = fn() { comma_ui::colors().text_tertiary }
   let pad = comma_tokens::space_md
   let is_split = node.get_str("mode") == Some("split")
-  let raw_pane_room = if is_split {
-    ((cx.room - comma_tokens::space_sm) * 0.5 - pad * 2.0).floor()
-  } else {
-    (cx.room - pad * 2.0).floor()
-  }
-  let pane_room = if raw_pane_room > 80.0 { raw_pane_room } else { 80.0 }
   let pane = fn(at : view::View, side : String, sub_cx : DuvCx) {
     let nodes = cir_list(node, side + "Pane")
     if nodes.length() == 0 {
       let _ = words_node(at, words(side), comma_tokens::type_small, fn() { comma_ui::colors().text_secondary }, wrap=true)
     }
-    let pane_rail = duv_make_lead_rail(at, nodes, state, sub_cx, pane_room)
-    let pane_cx = DuvCx::{ ..sub_cx, room: pane_room, lead_rail: Some(pane_rail) }
-    for n in nodes { duv_render_node(at, n, state, pane_cx, depth + 1) }
+    let pane_cx = duv_sub_room(sub_cx, fn(w : Double) -> Double {
+      let raw = if is_split {
+        ((w - comma_tokens::space_sm) * 0.5 - pad * 2.0).floor()
+      } else {
+        (w - pad * 2.0).floor()
+      }
+      if raw > 80.0 { raw } else { 80.0 }
+    })
+    let pane_room = duv_cx_room_untracked(pane_cx)
+    let pane_rail = duv_make_lead_rail(at, nodes, state, pane_cx, pane_room)
+    let final_cx = DuvCx::{ ..pane_cx, lead_rail: Some(pane_rail) }
+    for n in nodes { duv_render_node(at, n, state, final_cx, depth + 1) }
   }
   let named = node.get("beforeLabel") is Some(_) || node.get("afterLabel") is Some(_)
   parent.box(fn(col : view::View) -> Unit {
@@ -1581,19 +1606,490 @@ fn cir_sec_subscribe(parent : view::View) -> () -> Int64 {
   }
 }
 
+fn cir_metric_slot_key(host : CirHost, node : json::Json, at : CirAt) -> String {
+  let mut idx = -1
+  for i, n in host.nodes {
+    if physical_equal(n, node) {
+      idx = i
+      break
+    }
+  }
+  let base = if idx >= 0 {
+    "cir:n" + idx.to_string()
+  } else {
+    "cir:m:" + cir_props(node).get_str("label").unwrap_or("")
+  }
+  if at.index > 0 { base + "#" + at.index.to_string() } else { base }
+}
+
+fn cir_node_is_pure_metric(host : CirHost, node : json::Json, at : CirAt, depth : Int) -> Bool {
+  if depth > 4 { return false }
+  match node.get("when") {
+    Some(w) if !cir_to_bool(host.value(w, at)) => return true
+    _ => ()
+  }
+  match node.get_str("type").unwrap_or("") {
+    "Metric" => true
+    "Inset" | "Stack" => {
+      let mut count = 0
+      for x in host.under(node, at) {
+        match host.node(x.0) {
+          Some(cn) => {
+            count += 1
+            if !cir_node_is_pure_metric(host, cn, x.1, depth + 1) { return false }
+          }
+          None => ()
+        }
+      }
+      count > 0
+    }
+    "Match" => {
+      match cir_match_case(node.get("cases").unwrap_or(json::Json::Null), host.size) {
+        Some(json::Json::Array(xs)) => {
+          if xs.length() == 0 { return false }
+          for cid in xs {
+            match host.node(cid) {
+              Some(cn) => if !cir_node_is_pure_metric(host, cn, at, depth + 1) { return false }
+              None => return false
+            }
+          }
+          true
+        }
+        Some(cid) => match host.node(cid) {
+          Some(cn) => cir_node_is_pure_metric(host, cn, at, depth + 1)
+          None => false
+        }
+        None => false
+      }
+    }
+    _ => false
+  }
+}
+
+// (estimates minimum viable height of a live CIR node for deterministic tile height budgeting,
+// including `pag_h` for multi-row Large List/Table and folded row counts for narrow Grids)
+fn cir_live_min_h(host : CirHost, node : json::Json, at : CirAt, cx : DuvCx, depth : Int) -> Double {
+  if depth > 16 { return 0.0 }
+  let _ = host.state_rev.get()
+  match node.get("when") {
+    Some(w) if !cir_to_bool(host.value(w, at)) => return 0.0
+    _ => ()
+  }
+  let kind = node.get_str("type").unwrap_or("")
+  let props = cir_props(node)
+  match kind {
+    "Divider" => comma_tokens::border_width_0_5
+    "Text" => {
+      let role = match props.get_str("role") {
+        Some("label") => comma_tokens::type_micro
+        Some("title") => comma_tokens::type_regular
+        Some("heading") => comma_tokens::type_small
+        Some("caption") | Some("mono") => comma_tokens::type_mini
+        _ => comma_tokens::type_small
+      }
+      let is_primary = props.get_str("role") == Some("title") || props.get_str("role") == Some("heading") || props.get_bool("bold").unwrap_or(false)
+      let wt = if props.get_str("role") == Some("label") { comma_tokens::weight_medium } else if is_primary { comma_tokens::weight_semibold } else { comma_tokens::weight_regular }
+      let said = match props.get("text") { Some(tv) => cir_to_str(host.resolved(tv, at)); None => "" }
+      let ml = duv_text_lines(props, cx.size)
+      let h = duv_estimate_text_h(said, role, wt, ml, duv_cx_room(cx))
+      if h > 0.0 { h } else { role.line }
+    }
+    "Metric" => {
+      let has_lab = props.get("label") is Some(_)
+      let has_foot = props.get("delta") is Some(_) || props.get("caption") is Some(_)
+      let lab_h = if has_lab { (if cx.size is ViewSize::Small { 14.0 } else { comma_tokens::type_mini.line }) + comma_tokens::space_xxs } else { 0.0 }
+      let tile = cx.size.is_tile()
+      let min_sz = duv_figure_min_size(cx.size)
+      let weight = if tile { comma_tokens::weight_medium } else { comma_tokens::weight_semibold }
+      let avail = duv_cx_room(cx)
+      let most = match cx.cap {
+        Some(f) => f()
+        None => if tile { comma_tokens::type_title1.size } else { comma_tokens::type_scale_display_sm.size }
+      }
+      let unit = match props.get("unit") { Some(u) => cir_to_str(host.resolved(u, at)); None => "" }
+      let raw_v = match props.get("value") { Some(v) => Some(host.resolved(v, at)); None => None }
+      let fake = json::Json::obj([("type", json::Json::Str("metric")), ("value", raw_v.unwrap_or(json::Json::Str(""))), ("unit", json::Json::Str(unit))])
+      let (fig_v, u) = duv_figure_words(fake, [])
+      let u_eff = if tile && u != "" && !duv_figure_fits(fig_v, u, avail, min_sz, weight~) { "" } else { u }
+      let fitted = duv_figure_size_for(fig_v, u_eff, avail, most, min_size=min_sz, weight~, allow_extreme=(u_eff == ""))
+      let fig_h = duv_figure_role(fitted).line
+      let foot_h = if has_foot { (if cx.size is ViewSize::Small { 0.0 } else { comma_tokens::space_xxs }) + comma_tokens::type_mini.line + comma_tokens::space_xxs } else { 0.0 }
+      lab_h + fig_h + foot_h
+    }
+    "Badge" => comma_tokens::type_mini.line + comma_tokens::space_xxs * 2.0
+    "Button" => comma_ui::tw(7.0)
+    "List" => {
+      let mut vis_n = 0
+      let mut row0_h = 0.0
+      let mut full_h = 0.0
+      if node.get("each") is None && props.get("items") is Some(_) {
+        for it in cir_list(props, "items") {
+          match it.get("when") {
+            Some(w) if !cir_to_bool(host.value(w, at)) => continue
+            _ => ()
+          }
+          let has_sub = match it.get("subtitle") {
+            Some(sv) => cir_to_str(host.resolved(sv, at)).trim() != ""
+            None => false
+          }
+          let rh = duv_row_tall(cx, has_sub, vis_n == 0)
+          if vis_n == 0 { row0_h = rh }
+          full_h += rh
+          vis_n += 1
+        }
+      } else {
+        for x in host.under(node, at) {
+          let child = match host.node(x.0) { Some(n) => n; None => continue }
+          match child.get("when") {
+            Some(w) if !cir_to_bool(host.value(w, x.1)) => continue
+            _ => ()
+          }
+          if child.get_str("type") == Some("Item") {
+            let has_sub = match cir_props(child).get("subtitle") {
+              Some(sv) => cir_to_str(host.resolved(sv, x.1)).trim() != ""
+              None => false
+            }
+            let rh = duv_row_tall(cx, has_sub, vis_n == 0)
+            if vis_n == 0 { row0_h = rh }
+            full_h += rh
+            vis_n += 1
+          }
+        }
+      }
+      if vis_n == 0 { return 0.0 }
+      let _ = full_h
+      row0_h
+    }
+    "Item" => {
+      let has_sub = match props.get("subtitle") {
+        Some(sv) => cir_to_str(host.resolved(sv, at)).trim() != ""
+        None => false
+      }
+      duv_row_tall(cx, has_sub, true)
+    }
+    "Table" => {
+      let rows = cir_list(props, "rows")
+      if rows.length() == 0 {
+        0.0
+      } else {
+        duv_table_head_tall() + duv_table_row_tall()
+      }
+    }
+    "Stack" | "Inset" => {
+      let gap = duv_gap(props.get_str("gap"))
+      let inner_cx = if kind == "Inset" {
+        duv_sub_room(cx, fn(w : Double) -> Double { duv_max(0.0, w - comma_tokens::space_md * 2.0) })
+      } else {
+        cx
+      }
+      let mut sum = 0.0
+      let mut count = 0
+      for x in host.under(node, at) {
+        let child = match host.node(x.0) { Some(n) => n; None => continue }
+        let ch = cir_live_min_h(host, child, x.1, inner_cx, depth + 1)
+        if ch > 0.0 {
+          if count > 0 { sum += gap }
+          sum += ch
+          count += 1
+        }
+      }
+      if count == 0 { return 0.0 }
+      if kind == "Inset" { sum + comma_tokens::space_md * 2.0 } else { sum }
+    }
+    "Match" => {
+      match cir_match_case(node.get("cases").unwrap_or(json::Json::Null), host.size) {
+        Some(json::Json::Array(xs)) => {
+          let mut sum = 0.0
+          let mut count = 0
+          for cid in xs {
+            match host.node(cid) {
+              Some(cn) => {
+                let ch = cir_live_min_h(host, cn, at, cx, depth + 1)
+                if ch > 0.0 {
+                  if count > 0 { sum += comma_tokens::space_sm }
+                  sum += ch
+                  count += 1
+                }
+              }
+              None => ()
+            }
+          }
+          sum
+        }
+        Some(cid) => match host.node(cid) { Some(cn) => cir_live_min_h(host, cn, at, cx, depth + 1); None => 0.0 }
+        None => 0.0
+      }
+    }
+    "Grid" => {
+      let raw_cols = duv_clamp(duv_num_field(props, "cols", 2.0), 1.0, 8.0).to_int()
+      let mut cols = if host.size is ViewSize::Small && raw_cols > 2 { 2 } else { raw_cols }
+      let mut insets = false
+      let mut count = 0
+      let mut max_h = 0.0
+      let metrics : Array[(String, String, Bool, Option[String])] = []
+      for x in host.under(node, at) {
+        let child = match host.node(x.0) { Some(n) => n; None => continue }
+        if child.get_str("type") == Some("Inset") { insets = true }
+        cir_collect_metrics_live(host, child, x.1, cx, false, metrics, depth + 1)
+        let ch = cir_live_min_h(host, child, x.1, cx, depth + 1)
+        if ch > 0.0 {
+          count += 1
+          if ch > max_h { max_h = ch }
+        }
+      }
+      if count == 0 { return 0.0 }
+      let small_multi_row = (host.size is ViewSize::Small) && count > 2
+      let gap = match props.get_str("gap") { Some(_) => duv_gap(props.get_str("gap")); None => if insets { comma_tokens::space_sm } else if small_multi_row { comma_tokens::space_xs } else { comma_tokens::space_lg } }
+      if host.size.is_tile() && cols > 1 && metrics.length() > 0 {
+        let grid_w = duv_cx_room(cx)
+        let min_sz = duv_figure_min_size(host.size)
+        let weight = comma_tokens::weight_medium
+        if cols >= 3 {
+          let cg = duv_grid_col_gap(props, insets, gap, cols, true)
+          if duv_metrics_overflow_cols(metrics, grid_w, cols, cg, min_sz, weight) {
+            cols = 2
+          }
+        }
+        if cols == 2 {
+          let cg2 = duv_grid_col_gap(props, insets, gap, 2, true)
+          if duv_metrics_overflow_cols(metrics, grid_w, 2, cg2, min_sz, weight) {
+            cols = 1
+          }
+        }
+      }
+      let mut max_h = 0.0
+      let tile = host.size.is_tile()
+      let col_gap = duv_grid_col_gap(props, insets, gap, cols, tile)
+      let cols_d = cols.to_double()
+      let raw_grid_cap = match cx.cap {
+        Some(f) => f()
+        None => if cols >= 3 || (tile && insets) { comma_tokens::type_title2.size } else if tile { comma_tokens::type_title1.size } else { comma_tokens::type_scale_display_sm.size }
+      }
+      let grid_cap_px = if small_multi_row && raw_grid_cap > comma_tokens::type_title3.size { comma_tokens::type_title3.size } else { raw_grid_cap }
+      let cell_cx = DuvCx::{
+        ..duv_sub_room(cx, fn(w : Double) -> Double { duv_max(0.0, (w - (cols_d - 1.0) * col_gap) / cols_d) }),
+        cap: Some(fn() -> Double { grid_cap_px }),
+      }
+      for x in host.under(node, at) {
+        let child = match host.node(x.0) { Some(n) => n; None => continue }
+        let ch = cir_live_min_h(host, child, x.1, cell_cx, depth + 1)
+        if ch > max_h { max_h = ch }
+      }
+      let rows = (count + cols - 1) / cols
+      rows.to_double() * max_h + (rows - 1).to_double() * gap
+    }
+    "Row" => {
+      let mut max_h = 0.0
+      for x in host.under(node, at) {
+        let child = match host.node(x.0) { Some(n) => n; None => continue }
+        let ch = cir_live_min_h(host, child, x.1, cx, depth + 1)
+        if ch > max_h { max_h = ch }
+      }
+      max_h
+    }
+    "Tabs" => comma_ui::tw(7.0) + comma_tokens::space_sm + duv_row_tall(cx, false, true)
+    _ => comma_tokens::type_small.line
+  }
+}
+
+fn cir_live_extra_rows_h(
+  host : CirHost,
+  node : json::Json,
+  at : CirAt,
+  cx : DuvCx,
+  depth : Int,
+) -> (Double, Double) {
+  if depth > 8 { return (0.0, 0.0) }
+  match node.get("when") {
+    Some(w) if !cir_to_bool(host.value(w, at)) => return (0.0, 0.0)
+    _ => ()
+  }
+  let kind = node.get_str("type").unwrap_or("")
+  let props = cir_props(node)
+  match kind {
+    "List" => {
+      let mut vis_n = 0
+      let mut extra_h = 0.0
+      match props.get("items") {
+        Some(raw) => {
+          let xs = match host.resolved(raw, at) { json::Json::Array(xs) => xs; _ => [] }
+          for item in xs {
+            let has_sub = item.get_str("subtitle").unwrap_or("").trim() != ""
+            let rh = duv_row_tall(cx, has_sub, vis_n == 0)
+            if vis_n > 0 { extra_h += rh }
+            vis_n += 1
+          }
+        }
+        None => ()
+      }
+      if vis_n == 0 {
+        for x in host.under(node, at) {
+          let child = match host.node(x.0) { Some(n) => n; None => continue }
+          match child.get("when") {
+            Some(w) if !cir_to_bool(host.value(w, x.1)) => continue
+            _ => ()
+          }
+          if child.get_str("type") == Some("Item") {
+            let has_sub = match cir_props(child).get("subtitle") {
+              Some(sv) => cir_to_str(host.resolved(sv, x.1)).trim() != ""
+              None => false
+            }
+            let rh = duv_row_tall(cx, has_sub, vis_n == 0)
+            if vis_n > 0 { extra_h += rh }
+            vis_n += 1
+          }
+        }
+      }
+      if extra_h > 0.0 {
+        let pag = duv_paginator_tall()
+        (extra_h, if extra_h < pag { extra_h } else { pag })
+      } else {
+        (0.0, 0.0)
+      }
+    }
+    "Table" => {
+      let rows = cir_list(props, "rows")
+      if rows.length() > 1 {
+        let extra_h = (rows.length() - 1).to_double() * duv_table_row_tall()
+        let raw_pag = duv_paginator_tall() - duv_table_head_tall()
+        let pag = if raw_pag > 0.0 { raw_pag } else { 0.0 }
+        (extra_h, if extra_h < pag { extra_h } else { pag })
+      } else {
+        (0.0, 0.0)
+      }
+    }
+    "Stack" | "Inset" => {
+      let mut total_extra = 0.0
+      let mut total_need = 0.0
+      for x in host.under(node, at) {
+        let child = match host.node(x.0) { Some(n) => n; None => continue }
+        let (e, n) = cir_live_extra_rows_h(host, child, x.1, cx, depth + 1)
+        total_extra += e
+        total_need += n
+      }
+      (total_extra, total_need)
+    }
+    "Match" => {
+      match cir_match_case(node.get("cases").unwrap_or(json::Json::Null), host.size) {
+        Some(json::Json::Array(ids)) => {
+          let mut total_extra = 0.0
+          let mut total_need = 0.0
+          for id in ids {
+            match host.node(id) {
+              Some(cn) => {
+                let (e, n) = cir_live_extra_rows_h(host, cn, at, cx, depth + 1)
+                total_extra += e
+                total_need += n
+              }
+              None => ()
+            }
+          }
+          (total_extra, total_need)
+        }
+        Some(cid) => match host.node(cid) {
+          Some(cn) => cir_live_extra_rows_h(host, cn, at, cx, depth + 1)
+          None => (0.0, 0.0)
+        }
+        None => (0.0, 0.0)
+      }
+    }
+    _ => (0.0, 0.0)
+  }
+}
+
+// (recursively collects visible Metric `(value, unit, in_inset, roll_from)` tuples from a live CIR subtree for Grid-wide sizing;
+// penetrates Inset, Stack, active Match and `each` loops, stops at nested Grid / Row / Tabs)
+fn cir_collect_metrics_live(
+  host : CirHost,
+  node : json::Json,
+  at : CirAt,
+  cx : DuvCx,
+  in_inset : Bool,
+  out : Array[(String, String, Bool, Option[String])],
+  depth : Int,
+) -> Unit {
+  if depth > 16 { return }
+  let _ = host.state_rev.get()
+  match node.get("when") {
+    Some(w) if !cir_to_bool(host.value(w, at)) => return
+    _ => ()
+  }
+  let kind = node.get_str("type").unwrap_or("")
+  let props = cir_props(node)
+  match kind {
+    "Metric" => {
+      let unit = match props.get("unit") {
+        Some(u) => cir_to_str(host.resolved(u, at))
+        None => ""
+      }
+      let raw_v = match props.get("value") {
+        Some(v) => Some(host.resolved(v, at))
+        None => None
+      }
+      let fake = json::Json::obj([
+        ("type", json::Json::Str("metric")),
+        ("value", raw_v.unwrap_or(json::Json::Str(""))),
+        ("unit", json::Json::Str(unit)),
+      ])
+      let (fig_v, u) = duv_figure_words(fake, [])
+      let slot_key = cir_metric_slot_key(host, node, at)
+      let val_from = if slot_key != "" { cx.kept.metric_get(slot_key + ":v") } else { None }
+      out.push((fig_v, u, in_inset, val_from))
+    }
+    "Inset" => {
+      for x in host.under(node, at) {
+        match host.node(x.0) {
+          Some(cn) => cir_collect_metrics_live(host, cn, x.1, cx, true, out, depth + 1)
+          None => ()
+        }
+      }
+    }
+    "Stack" => {
+      for x in host.under(node, at) {
+        match host.node(x.0) {
+          Some(cn) => cir_collect_metrics_live(host, cn, x.1, cx, in_inset, out, depth + 1)
+          None => ()
+        }
+      }
+    }
+    "Match" => {
+      match cir_match_case(node.get("cases").unwrap_or(json::Json::Null), host.size) {
+        Some(json::Json::Array(xs)) => {
+          for cid in xs {
+            match host.node(cid) {
+              Some(cn) => cir_collect_metrics_live(host, cn, at, cx, in_inset, out, depth + 1)
+              None => ()
+            }
+          }
+        }
+        Some(cid) => {
+          match host.node(cid) {
+            Some(cn) => cir_collect_metrics_live(host, cn, at, cx, in_inset, out, depth + 1)
+            None => ()
+          }
+        }
+        None => ()
+      }
+    }
+    _ => ()
+  }
+}
+
 pub fn cir_ui_view_node(
   parent : view::View,
   m : comma_app_state::AppModel,
   w : comma_app_state::UiWidget,
   doc : json::Json,
-  proposal : signals::Signal[String],
   kept : DuvKept,
   size~ : ViewSize = ViewSize::Chat,
   themed~ : Bool = false,
+  plated~ : Bool = false,
   expand? : () -> Unit,
   refresh? : () -> Unit,
   widget_id~ : () -> String = fn() { "" },
   static_preview~ : Bool = false,
+  host_room? : () -> Double,
+  host_max_height? : () -> Double,
 ) -> Unit {
   let (saved_str, _) = signals::untracked(fn() { m.ui_saved_for(w.state_key) })
   let saved_json : Option[json::Json] = match kept.cir_state {
@@ -1656,7 +2152,7 @@ pub fn cir_ui_view_node(
   }
   let _ = parent.owns(flush)
 
-  let propose = fn(words : String) {
+  let propose = fn(words : String, asker : String) {
     if static_preview || words == "" { return }
     let capped = if comma_app_state::dynamic_ui_units(words) > comma_app_state::dynamic_ui_text_max {
       let sb = StringBuilder::new()
@@ -1680,10 +2176,8 @@ pub fn cir_ui_view_node(
     if wid != "" {
       m.act(comma_app_state::AppAction::Spaces(comma_app_state::SpacesAct::SpacesWriteAbout(comma_app_state::WidgetWriting::{ thread: "home", about: wid })))
       m.act(comma_app_state::AppAction::Spaces(comma_app_state::SpacesAct::SpacesDraft(wid, capped)))
-    } else if size is ViewSize::Chat {
-      proposal.set(capped)
     } else {
-      let _ = m.act(comma_app_state::AppAction::Ui(comma_app_state::UiAct::UiAddToChat(w, capped, msg("chat_ui_continue_original"))))
+      let _ = m.act(comma_app_state::AppAction::Ui(comma_app_state::UiAct::UiAddToChat(w, capped, msg("chat_ui_continue_original"), asker)))
     }
   }
   let open_link = fn(url : String) {
@@ -1694,19 +2188,27 @@ pub fn cir_ui_view_node(
   let refresh_cb : Option[() -> Unit] = match refresh {
     Some(go) => Some(go)
     None =>
-      if !static_preview && widget_id() != "" {
-        Some(fn() {
-          let wid = widget_id()
-          if wid != "" && !signals::untracked(fn() { m.home_widget_refreshing(wid) }) {
-            let _ = m.act(comma_app_state::AppAction::Spaces(comma_app_state::SpacesAct::SpacesRefresh(wid, "")))
-          }
-        })
-      } else {
-        None
-      }
+    if !static_preview && widget_id() != "" {
+      Some(fn() {
+        let wid = widget_id()
+        if wid != "" && !signals::untracked(fn() { m.home_widget_refreshing(wid) }) {
+          let _ = m.act(comma_app_state::AppAction::Spaces(comma_app_state::SpacesAct::SpacesRefresh(wid, "")))
+        }
+      })
+    } else {
+      None
+    }
+  }
+  let is_refreshing : () -> Bool = fn() {
+    if static_preview {
+      false
+    } else {
+      let wid = widget_id()
+      wid != "" && m.home_widget_refreshing(wid)
+    }
   }
   let legacy_medium = (size is ViewSize::Medium) && !cir_doc_has_medium(doc)
-  let host = CirHost::{ doc, nodes: cir_list(doc, "nodes"), live: cir_live_exprs(doc), size, legacy_medium, state_ref, state_rev, now_ms, commit, propose, open_link, expand, refresh: refresh_cb, drawn: signals::ref_new(0) }
+  let host = CirHost::{ doc, nodes: cir_list(doc, "nodes"), live: cir_live_exprs(doc), size, legacy_medium, state_ref, state_rev, now_ms, commit, propose, open_link, expand, refresh: refresh_cb, refreshing: is_refreshing, drawn: signals::ref_new(0) }
   let media = fn(key : String) { m.media_of(key) }
   let load_media = fn(key : String) {
     let _ = m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::LoadMedia(key))))
@@ -1714,7 +2216,13 @@ pub fn cir_ui_view_node(
   let roll_refresh = signals::ref_new(!static_preview && kept.last_payload != "" && kept.last_payload != w.payload_json)
   let roll_slots : signals::Ref[Array[String]] = signals::ref_new([])
   kept.last_payload = w.payload_json
-  let cx = DuvCx::{ size, legacy_medium, compact: size.is_tile(), fills: false, level: false, room: duv_view_room(size), cap: None, lead_rail: None, themed, ground: fn() { if size.is_tile() { duv_card_ground() } else { comma_ui::colors().main_panel_bg } }, out: (0.0, 0.0), medium_side: false, clip_body: None, now: fn() { if static_preview { base_now } else { m.clock.get() } }, commit: fn(_next : Array[(String, DuvVal)]) { () }, propose, open_link, expand, refresh: refresh_cb, kept, place: fn(_n : json::Json) -> String { "" }, roll_refresh, roll_slots, cir: None, media, load_media, app: Some(m) }
+  let cir_place = fn(n : json::Json) -> String {
+    match n.get_str("_cir_slot") {
+      Some(s) => s
+      None => n.get_str("label").unwrap_or("")
+    }
+  }
+  let cx = DuvCx::{ size, legacy_medium, compact: size.is_tile(), fills: false, level: false, room: duv_view_room(size), host_room, host_max_height, cap: None, lead_rail: None, themed, plated, ground: fn() { if size.is_tile() { duv_card_ground() } else { comma_ui::colors().main_panel_bg } }, out: (0.0, 0.0), medium_side: false, clip_body: None, dropped_rows: None, now: fn() { if static_preview { base_now } else { m.clock.get() } }, commit: fn(_next : Array[(String, DuvVal)]) { () }, propose, open_link, expand, refresh: refresh_cb, refreshing: is_refreshing, kept, place: cir_place, roll_refresh, roll_slots, cir: None, media, load_media, app: Some(m) }
 
   parent.box(fn(frame : view::View) -> Unit {
     let _ = frame.min_width(view::Live::Is(Some(0.0))).gap(view::Live::Is(comma_tokens::space_xs))

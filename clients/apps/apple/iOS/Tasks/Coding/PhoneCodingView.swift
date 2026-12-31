@@ -461,7 +461,7 @@ struct PhoneRepositoryPickerView: View {
         Button {
             if let selected = model.selected { confirm(selected); dismiss() }
         } label: { CentralIcon("central-checkmark-1", size: 20).frame(width: 20, height: 20) }
-            .disabled(model.selected == nil).accessibilityLabel("Confirm").accessibilityIdentifier("confirmRepository")
+            .disabled(model.selected == nil).accessibilityLabel("Select repository").accessibilityIdentifier("confirmRepository")
     }
 
     private func ownerAvatar(_ owner: PhoneRepositoryOwner) -> some View {

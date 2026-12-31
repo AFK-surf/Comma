@@ -1,4 +1,5 @@
 import { taskStatusLabel } from "@comma/i18n";
+import { resolveMeetingMessageText } from "../chat/thread/rows/meetingMessageCopy";
 import { useCommaLocale, useCommaMessages } from "@comma/i18n/react";
 import { Button } from "@comma/ui/components/Button";
 import { LoadingIndicator } from "@comma/ui/components/LoadingIndicator";
@@ -180,7 +181,9 @@ function LatestReply({
   const isTurnFailed =
     message.messageType === TASK_TURN_FAILED && message.turnFailed !== undefined;
   // Keep structured parts in order. Only plain Markdown replies split their lead.
-  const structured = !isTurnFailed && messagePartsHaveInlineElements(message.parts);
+  const notice = resolveMeetingMessageText(message, messages);
+  const structured =
+    !notice && !isTurnFailed && messagePartsHaveInlineElements(message.parts);
   const { lead, body } = isTurnFailed
     ? {
         lead: turnFailureTitle(messages, message.turnFailed!),
@@ -188,7 +191,7 @@ function LatestReply({
       }
     : structured
       ? { lead: undefined, body: message.text }
-      : splitReplyLead(message.text);
+      : splitReplyLead(notice ?? message.text);
   const foldable = body.length > FOLDED_BODY_CHARS;
   const [open, setOpen] = useState(false);
   return (
@@ -286,15 +289,17 @@ function Progress({
           const failureDetail = isTurnFailed
             ? turnFailureDetail(messages, message.turnFailed!)
             : undefined;
+          const notice = resolveMeetingMessageText(message, messages);
           const text = isTurnFailed
             ? ""
-            : messagePartsPlainText(
+            : (notice ??
+              messagePartsPlainText(
                 message.parts ?? [{ kind: "markdown", text: message.text }],
                 {
                   task: messages.chat_ref_task(),
                   unavailableTask: messages.chat_ref_task_unavailable(),
                 }
-              );
+              ));
           const summary = isTurnFailed
             ? plainLine(failureTitle || failureDetail || "")
             : plainLine(splitReplyLead(text).lead ?? text) ||
@@ -333,7 +338,7 @@ function Progress({
                   ) : (
                     <MessageContent
                       message={message}
-                      content={message.text}
+                      content={notice ?? message.text}
                       groupId={conversation.group_id}
                       workspaceId={workspaceId}
                     />

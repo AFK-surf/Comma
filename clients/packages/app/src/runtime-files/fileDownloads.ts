@@ -1,5 +1,5 @@
 import { uiClock } from "@comma/ui/clock";
-import { messages, type CommaLocale } from "@comma/i18n";
+import { getLocale, messages, type CommaLocale } from "@comma/i18n";
 import {
   fileDownloadMaxBytes,
   getNativeBridge,
@@ -59,7 +59,6 @@ type FileDownloadBridge = Pick<CommaNativeBridge, "files" | "os" | "platform">;
 
 export interface FileDownloadOptions {
   bridge?: FileDownloadBridge;
-  locale: CommaLocale;
 }
 
 /**
@@ -108,11 +107,7 @@ const retrievalError = (error: unknown): DownloadError => {
   return { code, httpStatus, retryable: code === "network", status: "error" };
 };
 
-const showRetrievalFailed = (
-  fileName: string,
-  locale: CommaLocale,
-  error: DownloadError
-) => {
+const showRetrievalFailed = (fileName: string, error: DownloadError) => {
   const description = {
     "not-found": messages.file_download_unavailable_description,
     unauthorized: messages.file_download_unauthorized_description,
@@ -123,8 +118,8 @@ const showRetrievalFailed = (
     expired: messages.file_download_unavailable_description,
     unknown: messages.file_download_network_description,
   }[error.code];
-  toast.error(messages.file_download_failed_title(undefined, { locale }), {
-    description: description({ fileName }, { locale }),
+  toast.error(() => messages.file_download_failed_title(), {
+    description: () => description({ fileName }),
     id: FILE_DOWNLOAD_TOAST_ID,
     testId: FILE_DOWNLOAD_TOAST_ID,
   });
@@ -143,28 +138,25 @@ export const revealLabel = (
     ? messages.file_download_reveal_in_finder(undefined, { locale })
     : messages.file_download_show_in_folder(undefined, { locale });
 
-const showDownloadFailed = (fileName: string, locale: CommaLocale) => {
-  toast.error(messages.file_download_failed_title(undefined, { locale }), {
-    description: messages.file_download_failed_description({ fileName }, { locale }),
+const showDownloadFailed = (fileName: string) => {
+  toast.error(() => messages.file_download_failed_title(), {
+    description: () => messages.file_download_failed_description({ fileName }),
     id: FILE_DOWNLOAD_TOAST_ID,
     testId: FILE_DOWNLOAD_TOAST_ID,
   });
 };
 
-const showRevealFailed = (fileName: string, locale: CommaLocale) => {
-  toast.error(messages.file_download_missing_title(undefined, { locale }), {
-    description: messages.file_download_missing_description({ fileName }, { locale }),
+const showRevealFailed = (fileName: string) => {
+  toast.error(() => messages.file_download_missing_title(), {
+    description: () => messages.file_download_missing_description({ fileName }),
     id: FILE_DOWNLOAD_TOAST_ID,
     testId: FILE_DOWNLOAD_TOAST_ID,
   });
 };
 
-const showOpenFailed = (fileName: string, locale: CommaLocale) => {
-  toast.error(messages.file_download_open_failed_title(undefined, { locale }), {
-    description: messages.file_download_open_failed_description(
-      { fileName },
-      { locale }
-    ),
+const showOpenFailed = (fileName: string) => {
+  toast.error(() => messages.file_download_open_failed_title(), {
+    description: () => messages.file_download_open_failed_description({ fileName }),
     id: FILE_DOWNLOAD_TOAST_ID,
     testId: FILE_DOWNLOAD_TOAST_ID,
   });
@@ -173,7 +165,6 @@ const showOpenFailed = (fileName: string, locale: CommaLocale) => {
 /** What the toast of a file saved in Downloads offers: to show it in its folder, and to open it. */
 export const savedDownloadActions = (
   bridge: FileDownloadBridge,
-  locale: CommaLocale,
   saved: Pick<
     Extract<FilesSaveDownloadResult, { status: "saved" }>,
     "downloadRef" | "fileName"
@@ -181,47 +172,45 @@ export const savedDownloadActions = (
 ): ToastAction[] => [
   {
     hierarchy: "secondary-gray",
-    label: revealLabel(bridge.os, locale),
+    label: () => revealLabel(bridge.os, getLocale()),
     onPress: () => {
       void bridge.files
         .revealDownload({ downloadRef: saved.downloadRef })
         .then((result) => {
           if (result.status !== "revealed") {
-            showRevealFailed(saved.fileName, locale);
+            showRevealFailed(saved.fileName);
           }
-        });
+        })
+        .catch(() => showRevealFailed(saved.fileName));
     },
   },
   {
     hierarchy: "tertiary-gray",
-    label: messages.file_download_open(undefined, { locale }),
+    label: () => messages.file_download_open(),
     onPress: () => {
       void bridge.files
         .openDownload({ downloadRef: saved.downloadRef })
         .then((result) => {
           if (result.status !== "opened") {
-            showOpenFailed(saved.fileName, locale);
+            showOpenFailed(saved.fileName);
           }
-        });
+        })
+        .catch(() => showOpenFailed(saved.fileName));
     },
   },
 ];
 
 const showSavedInDownloads = ({
   bridge,
-  locale,
   saved,
 }: {
   bridge: FileDownloadBridge;
-  locale: CommaLocale;
   saved: Extract<FilesSaveDownloadResult, { status: "saved" }>;
 }) => {
-  toast.success(messages.file_download_complete_title(undefined, { locale }), {
-    actions: savedDownloadActions(bridge, locale, saved),
-    description: messages.file_download_complete_description(
-      { fileName: saved.fileName },
-      { locale }
-    ),
+  toast.success(() => messages.file_download_complete_title(), {
+    actions: savedDownloadActions(bridge, saved),
+    description: () =>
+      messages.file_download_complete_description({ fileName: saved.fileName }),
     id: FILE_DOWNLOAD_TOAST_ID,
     testId: FILE_DOWNLOAD_TOAST_ID,
   });
@@ -276,12 +265,9 @@ const startLinkedBrowserDownload = (url: string) => {
     browserDownloadFrames.shift()!.remove();
 };
 
-const showStartedThroughBrowser = (fileName: string, locale: CommaLocale) => {
-  toast(messages.file_download_started_title(undefined, { locale }), {
-    description: messages.file_download_started_browser_description(
-      { fileName },
-      { locale }
-    ),
+const showStartedThroughBrowser = (fileName: string) => {
+  toast(() => messages.file_download_started_title(), {
+    description: () => messages.file_download_started_browser_description({ fileName }),
     id: FILE_DOWNLOAD_TOAST_ID,
     testId: FILE_DOWNLOAD_TOAST_ID,
   });
@@ -289,7 +275,7 @@ const showStartedThroughBrowser = (fileName: string, locale: CommaLocale) => {
 
 export async function downloadFile(
   { fileName, resolve, save, link, parts }: FileDownloadRequest,
-  { bridge = getNativeBridge(), locale }: FileDownloadOptions
+  { bridge = getNativeBridge() }: FileDownloadOptions = {}
 ): Promise<ChatPanelMediaDownloadResult> {
   // A file with no link to it (a Task's on a machine: `no_link`) is read a part at a time, at any size, and handed to
   // the browser.
@@ -300,7 +286,7 @@ export async function downloadFile(
     } catch (error) {
       if (!(error instanceof CoreError && error.code === "no_link")) {
         const failure = retrievalError(error);
-        showRetrievalFailed(fileName, locale, failure);
+        showRetrievalFailed(fileName, failure);
         return failure;
       }
       if (parts) {
@@ -309,11 +295,11 @@ export async function downloadFile(
           read = await parts();
         } catch (partError) {
           const failure = retrievalError(partError);
-          showRetrievalFailed(fileName, locale, failure);
+          showRetrievalFailed(fileName, failure);
           return failure;
         }
         saveThroughBrowser(read, fileName);
-        showStartedThroughBrowser(fileName, locale);
+        showStartedThroughBrowser(fileName);
         return { status: "started" };
       }
     }
@@ -322,17 +308,15 @@ export async function downloadFile(
     try {
       startLinkedBrowserDownload(url);
     } catch {
-      toast.error(messages.file_download_failed_title(undefined, { locale }), {
-        description: messages.file_download_browser_start_description(
-          { fileName },
-          { locale }
-        ),
+      toast.error(() => messages.file_download_failed_title(), {
+        description: () =>
+          messages.file_download_browser_start_description({ fileName }),
         id: FILE_DOWNLOAD_TOAST_ID,
         testId: FILE_DOWNLOAD_TOAST_ID,
       });
       return failedDownload;
     }
-    showStartedThroughBrowser(fileName, locale);
+    showStartedThroughBrowser(fileName);
     return { status: "started" };
   }
 
@@ -342,14 +326,14 @@ export async function downloadFile(
       saved = await save();
     } catch (error) {
       const failure = retrievalError(error);
-      showRetrievalFailed(fileName, locale, failure);
+      showRetrievalFailed(fileName, failure);
       return failure;
     }
     if (!saved) {
-      showDownloadFailed(fileName, locale);
+      showDownloadFailed(fileName);
       return failedDownload;
     }
-    showSavedInDownloads({ bridge, locale, saved: { ...saved, status: "saved" } });
+    showSavedInDownloads({ bridge, saved: { ...saved, status: "saved" } });
     return { status: "success" };
   }
 
@@ -358,7 +342,7 @@ export async function downloadFile(
     blob = await resolve();
   } catch (error) {
     const failure = retrievalError(error);
-    showRetrievalFailed(fileName, locale, failure);
+    showRetrievalFailed(fileName, failure);
     return failure;
   }
 
@@ -371,13 +355,13 @@ export async function downloadFile(
       retryable: false,
       status: "error",
     };
-    showRetrievalFailed(fileName, locale, failure);
+    showRetrievalFailed(fileName, failure);
     return failure;
   }
 
   if (bridge.platform !== "electron") {
     saveThroughBrowser(blob, fileName);
-    showStartedThroughBrowser(fileName, locale);
+    showStartedThroughBrowser(fileName);
     return { status: "started" };
   }
 
@@ -388,16 +372,16 @@ export async function downloadFile(
       fileName,
     });
   } catch {
-    showDownloadFailed(fileName, locale);
+    showDownloadFailed(fileName);
     return failedDownload;
   }
 
   if (saved.status !== "saved") {
-    showDownloadFailed(fileName, locale);
+    showDownloadFailed(fileName);
     return failedDownload;
   }
 
-  showSavedInDownloads({ bridge, locale, saved });
+  showSavedInDownloads({ bridge, saved });
   return { status: "success" };
 }
 
@@ -415,7 +399,6 @@ export async function saveFileAndShow(
   {
     bridge = getNativeBridge(),
     downloadRef,
-    locale,
   }: FileDownloadOptions & { downloadRef?: string | undefined }
 ): Promise<string | undefined> {
   const showRef = async (ref: string) =>
@@ -432,18 +415,18 @@ export async function saveFileAndShow(
       fileName,
     });
   } catch {
-    showDownloadFailed(fileName, locale);
+    showDownloadFailed(fileName);
     return undefined;
   }
 
   if (saved.status !== "saved") {
-    showDownloadFailed(fileName, locale);
+    showDownloadFailed(fileName);
     return undefined;
   }
 
   if (!(await showRef(saved.downloadRef))) {
-    if (show === "open") showOpenFailed(saved.fileName, locale);
-    else showRevealFailed(saved.fileName, locale);
+    if (show === "open") showOpenFailed(saved.fileName);
+    else showRevealFailed(saved.fileName);
   }
   return saved.downloadRef;
 }
@@ -454,8 +437,12 @@ export async function saveFileAndShow(
  */
 export function createFileDownloadCapability(
   resolve: ResolveFileBytes,
-  options: FileDownloadOptions,
-  { save, link, parts }: Pick<FileDownloadRequest, "save" | "link" | "parts"> = {}
+  {
+    save,
+    link,
+    parts,
+    ...options
+  }: FileDownloadOptions & Pick<FileDownloadRequest, "save" | "link" | "parts"> = {}
 ): ChatPanelMediaDownloadCapability {
   return {
     execute: ({ fileName }) =>

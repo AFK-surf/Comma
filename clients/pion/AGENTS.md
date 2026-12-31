@@ -60,7 +60,8 @@ to this file.
   `words_share`) or fades as one group (`group_alpha`, as Settings' and New task's cards do), never words over words.
 - Comma's surfaces are solid on the desktop and in the browser (`comma_ui`, `comma_app`, as the React components):
   never glass there, but for the Windows tray menu (`tray_menu.pion`), the Windows tray chat panel (`tray_chat_win.pion`), and the macOS menu bar chat panel (`tray_chat.pion`),
-  which stand on the system's backdrop where the host gives it and are solid where not. On the menu bar chat
+  which stand on the system's backdrop where the host gives it and are solid where not, and the corner a Home widget is
+  resized by (`home_widget_size.pion`), frosted glass over Home's own ground. On the menu bar chat
   panel's backdrop the controls that float (its composer, avatar, name, and call button) go through
   `comma_ui::backdrop_glass_capsule`: where the host supports system glass pieces (`ui::system_glass_here()`,
   macOS 26+), each mounts a native `NSGlassEffectView` piece with no custom edge or shadow (the piece punches a

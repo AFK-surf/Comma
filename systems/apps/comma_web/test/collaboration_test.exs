@@ -789,6 +789,75 @@ defmodule CommaWeb.CollaborationTest do
              List.last(shown.())
   end
 
+  test "Home collaboration mention answers in zh-CN when the host's profile locale is Chinese" do
+    host = person("share-host-zh", workspace: true)
+    member = person("share-member-zh")
+    linked!(host, member)
+    grant_credits!(host.workspace)
+    group = host.workspace["default_group_id"]
+    Mock.script([])
+
+    req(host, :patch, "/v1/comma/me/profile", json: %{"locale" => "zh-CN"})
+    |> expect_status(200)
+
+    home =
+      req(host, :post, "/v1/comma/groups/#{group}/assistant-chat", json: %{})
+      |> expect_status(200)
+      |> Map.fetch!("id")
+
+    say = fn id, text ->
+      req(host, :post, "/v1/comma/groups/#{group}/conversations/#{home}/messages",
+        json: %{"client_request_id" => id, "message" => %{"type" => "text", "text" => text}}
+      )
+      |> expect_status(202)
+    end
+
+    shown = fn ->
+      {:ok, messages} =
+        SalixIM.Conversations.list_group_conversation_messages(group, home, limit: 20)
+
+      Enum.reject(messages, &(&1["actor_type"] == "system"))
+    end
+
+    mention = "[share-member-zh](comma:share/#{member.user["id"]})"
+    say.("share-zh-00000001", mention <> " 一起整理方案")
+    settle()
+
+    assert [
+             %{"text" => "已与 share-member-zh 发起协作任务，邀请已发送至对方收件箱。"},
+             %{"type" => "conversation_ref"}
+           ] = List.last(shown.())["content"]
+
+    say.("share-zh-00000002", mention <> " [x](comma:request/trg_1) 一起整理")
+    settle()
+
+    assert %{
+             "content" => [
+               %{
+                 "text" => "协作任务与请求不能放在同一条消息中，本次未发起协作也未发送请求，请分开发送。"
+               }
+             ]
+           } = List.last(shown.())
+
+    say.("share-zh-00000003", mention)
+    settle()
+
+    assert %{
+             "content" => [
+               %{"text" => "请在 share-member-zh 后写明要协作的内容。"}
+             ]
+           } = List.last(shown.())
+
+    say.("share-zh-00000004", "[share-host-zh](comma:share/#{host.user["id"]}) 自己和自己协作")
+    settle()
+
+    assert %{
+             "content" => [
+               %{"text" => "无法与 share-host-zh 发起协作任务：只能邀请其他伙伴加入协作任务。"}
+             ]
+           } = List.last(shown.())
+  end
+
   test "Home shared task carries uploaded images into the task folder and strips local-only paths" do
     host = person("share-upload-host", workspace: true)
     member = person("share-upload-member")

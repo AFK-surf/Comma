@@ -229,7 +229,7 @@ class ChatDraftTest {
 
         screen.type("the photo")
         screen.tapSend()
-        assertEquals(RuntimeEnvironment.getApplication().getString(R.string.composer_uploads_failed), ShadowToast.getTextOfLatestToast())
+        assertEquals("The upload failed", ShadowToast.getTextOfLatestToast())
         assertTrue(core.sends.isEmpty())
 
         core.uploads = true

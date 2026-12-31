@@ -1149,7 +1149,7 @@ export class Accounts {
 
   /// PUT /automatic-decisions (a workspace manager's).
   putAutomaticDecisions(input: Record<string, unknown>, viewer: Viewer) {
-    if (!manages(viewer)) throw new Refusal(403, "只有 workspace 管理员能配置自动决策");
+    if (!manages(viewer)) throw new Refusal(403, "只有工作区管理员能配置自动决策");
     try {
       checkAutomaticDecisions(input);
     } catch {
@@ -1167,7 +1167,7 @@ export class Accounts {
 
   /// POST /automatic-decisions/review: the done chats no decision has answered, reviewed now in the background; how many.
   reviewUndecided(viewer: Viewer): number {
-    if (!manages(viewer)) throw new Refusal(403, "只有 workspace 管理员能触发自动决策");
+    if (!manages(viewer)) throw new Refusal(403, "只有工作区管理员能触发自动决策");
     const review = this.deps.reviewUndecided;
     if (!review) throw new Refusal(503, "这台 station 暂不支持手动检查");
     if (!hubConfig(this.deps.config.raw(), this.deps.data).automaticDecisions.completion.enabled) throw new Refusal(409, "先启用并保存这条规则");
@@ -1178,7 +1178,7 @@ export class Accounts {
 
   /// POST /automatic-decisions/refresh: every profile checked again (four at a time).
   async refreshDecisionModels(viewer: Viewer, lang: Lang = stationLang()) {
-    if (!manages(viewer)) throw new Refusal(403, "只有 workspace 管理员能刷新决策模型");
+    if (!manages(viewer)) throw new Refusal(403, "只有工作区管理员能刷新决策模型");
     const ids = this.profiles().filter((p) => this.inUse(p)).map((p) => p.id);
     const errors: unknown[] = [];
     let next = 0;
@@ -1276,7 +1276,7 @@ export class Accounts {
   /// PUT /automatic-decisions/policy (a workspace manager's): the policy in words and its options; the done chats are
   /// checked again under it.
   putArchivePolicy(input: Record<string, unknown>, viewer: Viewer) {
-    if (!manages(viewer)) throw new Refusal(403, "只有 workspace 管理员能改归档策略");
+    if (!manages(viewer)) throw new Refusal(403, "只有工作区管理员能改归档策略");
     let changed: string | null;
     try {
       changed = savePolicy(this.deps.store, input, { kind: "person", email: viewer.email, name: viewer.name || null });

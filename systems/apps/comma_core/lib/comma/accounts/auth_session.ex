@@ -106,7 +106,8 @@ defmodule Comma.Accounts.AuthSession do
         "raycast_pairing",
         "ssh_public_key",
         "telegram_miniapp",
-        "guest"
+        "guest",
+        "afk_id"
       ],
       allow_nil: true
     )

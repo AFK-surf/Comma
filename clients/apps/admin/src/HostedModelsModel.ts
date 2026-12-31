@@ -37,6 +37,13 @@ export const hostedModelPlanKeys = [
 
 export type HostedModelPlanKey = (typeof hostedModelPlanKeys)[number];
 
+// The server uses all models for these plans when no policy row exists.
+const plansWithUnrestrictedDefault = new Set<HostedModelPlanKey>([
+  "package:comma_plus",
+  "package:comma_pro",
+  "package:comma_ultra",
+]);
+
 export const hostedModelPlanLabel = (key: string): string => {
   switch (key) {
     case "package:comma_personal":
@@ -67,6 +74,7 @@ const unrestricted: HostedModelPolicy = { mode: "unrestricted" };
 export interface HostedPolicyEditorState {
   readonly catalog: ReadonlyArray<HostedModelCatalogItem>;
   readonly draft: HostedModelPolicy;
+  readonly missingRowPolicy: HostedModelPolicy | null;
   readonly preset: HostedModelPolicy;
   readonly preview: HostedModelPreview | undefined;
   readonly previewError: string | undefined;
@@ -85,13 +93,17 @@ export interface HostedPolicyEditor {
   readonly applyPreset: Effect.Effect<void>;
   readonly setQuery: (query: string) => Effect.Effect<void>;
   readonly discard: Effect.Effect<void>;
+  readonly ensurePreview: Effect.Effect<void>;
   /** Takes a newly saved row as the saved state. */
   readonly saved: (row: HostedModelPolicyRow) => Effect.Effect<void>;
 }
 
-/** Whether the draft differs from the saved policy (a missing row always differs). */
+/** Whether the draft differs from the saved policy or the plan's default. */
 export function hostedPolicyChanged(state: HostedPolicyEditorState) {
-  return JSON.stringify(state.draft) !== JSON.stringify(state.saved);
+  return (
+    JSON.stringify(state.draft) !==
+    JSON.stringify(state.saved ?? state.missingRowPolicy)
+  );
 }
 
 /** Whether the server's preview of the draft has no save error. */
@@ -162,8 +174,10 @@ const sameFamily = (a: HostedModelFamilyRef, b: HostedModelFamilyRef) =>
 /** Makes an editor of one policy row; its preview follows every draft change. */
 export const makeHostedPolicyEditor = (input: {
   readonly catalog: ReadonlyArray<HostedModelCatalogItem>;
-  /** The draft to start from, when it is not the saved policy; previewed once. */
+  readonly deferPreview?: boolean;
+  /** The draft to start from when it differs from the saved policy. */
   readonly draft?: HostedModelPolicy;
+  readonly missingRowPolicy?: HostedModelPolicy;
   readonly preset: HostedModelPolicy;
   readonly revision: number | null;
   readonly saved: HostedModelPolicy | null;
@@ -175,9 +189,11 @@ export const makeHostedPolicyEditor = (input: {
   Effect.gen(function* () {
     const api = yield* AdminApi;
     const failures = yield* makeFailures;
+    const missingRowPolicy = input.missingRowPolicy ?? null;
     const state = yield* SubscriptionRef.make<HostedPolicyEditorState>({
       catalog: input.catalog,
-      draft: input.draft ?? input.saved ?? unrestricted,
+      draft: input.draft ?? input.saved ?? missingRowPolicy ?? unrestricted,
+      missingRowPolicy,
       preset: input.preset,
       preview: undefined,
       previewError: undefined,
@@ -230,7 +246,13 @@ export const makeHostedPolicyEditor = (input: {
         Effect.asVoid
       );
 
-    yield* FiberHandle.run(previewing, refreshPreview);
+    const ensurePreview = Effect.gen(function* () {
+      const { draft, preview } = yield* SubscriptionRef.get(state);
+      if (draft.mode === "allowlist" && preview === undefined) {
+        yield* FiberHandle.run(previewing, refreshPreview, { onlyIfMissing: true });
+      }
+    });
+    if (!input.deferPreview) yield* ensurePreview;
 
     const editor: HostedPolicyEditor = {
       state,
@@ -267,11 +289,12 @@ export const makeHostedPolicyEditor = (input: {
       setQuery: (query) =>
         SubscriptionRef.update(state, (current) => ({ ...current, query })),
       // One write of the saved policy, then its preview.
-      discard: edit((_draft, saved) => saved ?? unrestricted),
+      discard: edit((_draft, saved) => saved ?? missingRowPolicy ?? unrestricted),
+      ensurePreview,
       saved: (row) =>
         SubscriptionRef.update(state, (current) => ({
           ...current,
-          draft: row.policy ?? unrestricted,
+          draft: row.policy ?? missingRowPolicy ?? unrestricted,
           revision: row.revision,
           saved: row.policy,
         })),
@@ -297,12 +320,12 @@ export const reviewHostedPolicy = (options: {
   Effect.gen(function* () {
     const current = yield* SubscriptionRef.get(options.editor.state);
     if (!hostedPolicyChanged(current) || !hostedPolicySavable(current)) return;
-    const { draft, revision, saved } = current;
+    const { draft, missingRowPolicy, revision, saved } = current;
     yield* options.confirmation.open({
       changes: [
         {
           label: options.label,
-          before: hostedPolicySummary(saved),
+          before: hostedPolicySummary(saved ?? missingRowPolicy),
           after: hostedPolicySummary(draft),
         },
       ],
@@ -370,6 +393,12 @@ export function makePlanPoliciesModel(defer = false) {
     const update = (change: (current: HostedModelsState) => HostedModelsState) =>
       SubscriptionRef.update(state, change);
 
+    const previewSelected = Effect.gen(function* () {
+      const { selected } = yield* SubscriptionRef.get(state);
+      const editor = (yield* SubscriptionRef.get(editors))[selected];
+      if (editor) yield* editor.ensurePreview;
+    });
+
     const load = Effect.gen(function* () {
       yield* update((current) => ({
         ...current,
@@ -399,6 +428,10 @@ export function makePlanPoliciesModel(defer = false) {
                 const row = overview.policies.find((policy) => policy.key === key);
                 next[key] = yield* makeHostedPolicyEditor({
                   catalog: overview.catalog,
+                  deferPreview: true,
+                  ...(plansWithUnrestrictedDefault.has(key)
+                    ? { missingRowPolicy: unrestricted }
+                    : {}),
                   preset: overview.preset,
                   revision: row?.revision ?? null,
                   saved: row?.policy ?? null,
@@ -406,6 +439,7 @@ export function makePlanPoliciesModel(defer = false) {
               }
               yield* SubscriptionRef.set(editors, next);
               yield* update((current) => ({ ...current, overview }));
+              yield* previewSelected;
             }),
         })
       );
@@ -418,7 +452,10 @@ export function makePlanPoliciesModel(defer = false) {
       editors,
       confirmation,
       reload,
-      select: (selected) => update((current) => ({ ...current, selected })),
+      select: (selected) =>
+        update((current) => ({ ...current, selected })).pipe(
+          Effect.andThen(previewSelected)
+        ),
       dismissNotice: update((current) => ({ ...current, notice: undefined })),
       review: Effect.gen(function* () {
         const { selected } = yield* SubscriptionRef.get(state);

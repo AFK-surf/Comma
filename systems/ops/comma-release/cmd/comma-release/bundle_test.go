@@ -2,22 +2,15 @@ package main
 
 import (
 	"context"
-	"crypto/rand"
-	"crypto/rsa"
-	"crypto/x509"
-	"crypto/x509/pkix"
 	"encoding/base64"
 	"encoding/json"
-	"encoding/pem"
 	"fmt"
-	"math/big"
 	"os"
 	"reflect"
 	"strconv"
 	"strings"
 	"testing"
 	"testing/synctest"
-	"time"
 
 	"github.com/AFK-surf/comma/systems/ops/comma-release/release"
 )
@@ -73,46 +66,6 @@ type unexpectedBundleKubectlRunner struct{}
 
 func (unexpectedBundleKubectlRunner) Run(_ context.Context, _ []byte, args ...string) ([]byte, error) {
 	return nil, fmt.Errorf("unexpected kubectl call: %v", args)
-}
-
-type bundleKubectlRunner struct {
-	encodedCA []byte
-	err       error
-	calls     int
-}
-
-func (r *bundleKubectlRunner) Run(_ context.Context, _ []byte, args ...string) ([]byte, error) {
-	r.calls++
-	want := []string{"-n", "comma", "get", "secret", "salix-vmm-gateway-tls", "-o", `jsonpath={.data.ca\.crt}`}
-	if !reflect.DeepEqual(args, want) {
-		return nil, fmt.Errorf("kubectl args = %v, want %v", args, want)
-	}
-	if r.err != nil {
-		return nil, r.err
-	}
-	return r.encodedCA, nil
-}
-
-func testCACertificate(t *testing.T) []byte {
-	t.Helper()
-	key, err := rsa.GenerateKey(rand.Reader, 2048)
-	if err != nil {
-		t.Fatal(err)
-	}
-	template := &x509.Certificate{
-		SerialNumber:          big.NewInt(1),
-		Subject:               pkix.Name{CommonName: "test Agent VMM CA"},
-		NotBefore:             fixtureNow.Add(-time.Hour),
-		NotAfter:              fixtureNow.Add(time.Hour),
-		IsCA:                  true,
-		BasicConstraintsValid: true,
-		KeyUsage:              x509.KeyUsageCertSign,
-	}
-	der, err := x509.CreateCertificate(rand.Reader, template, template, &key.PublicKey, key)
-	if err != nil {
-		t.Fatal(err)
-	}
-	return pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der})
 }
 
 func bundleConfig(t *testing.T, body []byte) map[string]any {
@@ -350,81 +303,6 @@ func TestBuildBundleInjectsProductDatabasesIntoReleaseConfig(t *testing.T) {
 		}
 		if got := bundle.Replacements["COMMA_ADMIN_COOKIE_ORIGIN"]; got != "https://admin-staging.comma.surf" {
 			t.Fatalf("COMMA_ADMIN_COOKIE_ORIGIN = %q", got)
-		}
-	})
-}
-
-func TestBuildBundleBindsAgentVMMTrustToSelectedCluster(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		setBundleEnvironment(t)
-		t.Setenv("SALIX_CONFIG_JSON", `{
-		"web":{"api_base_url":"https://salix.example","sites_domain":"sites.example"},
-		"email":{"postmark_server_token":"postmark-token"},
-		"comma":{"auth":{"secret":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","rate_limit_secret":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"},"email":{"from":"login@comma.test"}},
-		"bridge_for_teams":{"dashboard":{"public_base_url":"https://teams.example"}},
-		"agent_vmm":{"connection_config":{"remote_connection":{"gateway_endpoint":"gateway.example:7443","trust_bundle":"stale-config-value"}}}
-	}`)
-		fixture := makeVMMFixture(t)
-		ca := fixture.roots["server"]
-		// The next release uses this CA for Host control connections.
-		kubectl := &bundleKubectlRunner{encodedCA: []byte(fixture.bundle.Secrets[vmmTLSBundleName].Data["ca.crt"])}
-
-		body, err := buildBundle(context.Background(), release.EnvironmentSpec{RedisSecret: "test-redis", OAuthIdpSecret: "test-oauth-idp",
-			Environment: "staging",
-			Project:     "project",
-			Cluster:     "cluster",
-			Namespace:   "comma",
-		}, bundleSecretRunner{}, kubectl)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if kubectl.calls != 1 {
-			t.Fatalf("kubectl calls = %d, want 1", kubectl.calls)
-		}
-		config := bundleConfig(t, body)
-		got := nestedString(config, "agent_vmm", "connection_config", "remote_connection", "trust_bundle")
-		want := base64.StdEncoding.EncodeToString(ca)
-		if got != want {
-			t.Fatal("release config did not use the selected cluster gateway CA")
-		}
-
-		t.Setenv("COMMA_VMM_REMOTE_IP", "203.0.113.7")
-		body, err = buildBundle(context.Background(), release.EnvironmentSpec{RedisSecret: "test-redis", OAuthIdpSecret: "test-oauth-idp",
-			Environment: "staging",
-			Project:     "project",
-			Cluster:     "cluster",
-			Namespace:   "comma",
-		}, bundleSecretRunner{}, kubectl)
-		if err != nil {
-			t.Fatal(err)
-		}
-		var candidate release.CandidateBundle
-		if err = json.Unmarshal(body, &candidate); err != nil {
-			t.Fatal(err)
-		}
-		if candidate.Replacements["COMMA_VMM_REMOTE_IP"] != "203.0.113.7" {
-			t.Fatalf("COMMA_VMM_REMOTE_IP = %q, want 203.0.113.7", candidate.Replacements["COMMA_VMM_REMOTE_IP"])
-		}
-	})
-}
-
-func TestBuildBundleRejectsInvalidClusterAgentVMMCA(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		setBundleEnvironment(t)
-		t.Setenv("SALIX_CONFIG_JSON", `{
-		"web":{"api_base_url":"https://salix.example","sites_domain":"sites.example"},
-		"email":{"postmark_server_token":"postmark-token"},
-		"comma":{"auth":{"secret":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","rate_limit_secret":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"},"email":{"from":"login@comma.test"}},
-		"bridge_for_teams":{"dashboard":{"public_base_url":"https://teams.example"}},
-		"agent_vmm":{"connection_config":{"remote_connection":{"gateway_endpoint":"gateway.example:7443"}}}
-	}`)
-		kubectl := &bundleKubectlRunner{encodedCA: []byte(base64.StdEncoding.EncodeToString([]byte("not a certificate")))}
-
-		_, err := buildBundle(context.Background(), release.EnvironmentSpec{RedisSecret: "test-redis", OAuthIdpSecret: "test-oauth-idp",
-			Environment: "staging", Project: "project", Cluster: "cluster", Namespace: "comma",
-		}, bundleSecretRunner{}, kubectl)
-		if err == nil || !strings.Contains(err.Error(), "exactly one PEM certificate") {
-			t.Fatalf("buildBundle() error = %v, want invalid gateway CA rejection", err)
 		}
 	})
 }

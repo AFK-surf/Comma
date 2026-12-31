@@ -156,6 +156,7 @@ fn settings_state(root : view::View, m : comma_app_state::AppModel, which : Int)
         camera: comma_app_state::PermStatus::PermUnknown,
         calendar: comma_app_state::PermStatus::PermDenied,
         location: comma_app_state::PermStatus::PermGranted,
+        chosen_apps_only: false,
         reading: false,
       }))
       let _ = m.dispatch(comma_app_state::AppAction::OpenSettings(comma_app_state::SettingsTab::Permissions))

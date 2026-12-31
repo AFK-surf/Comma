@@ -410,7 +410,7 @@ internal class HomeDevicePage(private val ctx: SettingsContext, private val devi
             ctx.devices.setAccess(current, false)
             return
         }
-        ConfirmDialog(activity, activity.getString(R.string.devices_access_confirm_title),
+        ConfirmDialog(activity, activity.getString(R.string.devices_access_confirm_title, current.name),
             activity.getString(R.string.devices_access_confirm_message), activity.getString(R.string.devices_access_allow),
             destructive = false) { ctx.devices.setAccess(shown(), true) }.show()
     }

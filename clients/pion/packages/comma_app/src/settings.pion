@@ -948,7 +948,7 @@ fn general_category(c : view::View, f : Frame) -> Unit {
           let has_shortcut = shortcut_host && signals::untracked(fn() { m.pref(comma_app_state::open_comma_pref, comma_app_state::open_comma_default) }) != ""
           m.act(comma_app_state::AppAction::CloseSettings)
           if desktop_host {
-            m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::OnboardingBeginDesktop(mac_host, has_shortcut)))
+            m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::OnboardingReplayDesktop(mac_host, has_shortcut)))
           } else {
             m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::OnboardingBegin(false, false)))
           }

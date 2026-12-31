@@ -16,7 +16,7 @@
 
 import { taskFileOwner } from "@comma/core/chat";
 import { useCall, useTopic, type FileSource } from "@comma/core-client";
-import { useCommaLocale, useCommaMessages } from "@comma/i18n/react";
+import { useCommaMessages } from "@comma/i18n/react";
 import { uiClock, type CancelUiTimer } from "@comma/ui/clock";
 import { Button } from "@comma/ui/components/Button";
 import {
@@ -121,6 +121,7 @@ import {
   sha256Hex,
   whiteboardSessionUploadCache,
 } from "./mediaDrop";
+import { whiteboardMediaFileStem, whiteboardMediaTitle } from "./mediaTitle";
 import {
   VIDEO_EDITOR_FILMSTRIP_FRAMES,
   VIDEO_FRAME_STEP_MS,
@@ -702,19 +703,15 @@ function imageExtensionFromMime(mimeType: string | undefined): string {
 
 const WHITEBOARD_DOWNLOAD_MAX_FILENAME_BYTES = 200;
 
-function formatWhiteboardDownloadFileName(
-  title: string | undefined,
-  fallbackStem: string,
-  ext: string
-): string {
+function formatWhiteboardDownloadFileName(node: WhiteboardNode, ext: string): string {
   const normalizedExt = ext.replace(/^\.+/, "").toLowerCase() || "png";
   const suffix = `.${normalizedExt}`;
-  const rawStem = (title ?? "")
+  const rawStem = node.title
     .trim()
     .replace(/[\\/:*?"<>|]+/g, "_")
     .replace(/\.(png|jpe?g|webp|gif|heic|heif|mp4|mov|m4v|webm)$/i, "")
     .trim();
-  const stem = rawStem || fallbackStem;
+  const stem = whiteboardMediaTitle(rawStem, node.kind);
   const encoder = new TextEncoder();
   const suffixBytes = encoder.encode(suffix).byteLength;
   const maxStemBytes = Math.max(
@@ -732,7 +729,7 @@ function formatWhiteboardDownloadFileName(
     truncated += ch;
     usedBytes += chBytes;
   }
-  return `${truncated.trim() || fallbackStem}${suffix}`;
+  return `${whiteboardMediaTitle(truncated.trim(), node.kind)}${suffix}`;
 }
 
 function isTextControl(el: Element | null): boolean {
@@ -764,7 +761,6 @@ export function WhiteboardPanel({
   onPinnedMediaKeysChange,
 }: WhiteboardPanelProps) {
   const messages = useCommaMessages();
-  const locale = useCommaLocale();
   const callCore = useCall();
   const chatRegistry = useOptionalChatRegistry();
   const stageSelection = useStageDraftSelection();
@@ -1250,7 +1246,7 @@ export function WhiteboardPanel({
   const engine = useMemo(() => {
     const empty = createEmptyBoard({
       id: boardId,
-      title: initialTitle || "Whiteboard",
+      title: initialTitle || messagesRef.current.whiteboard_default_title(),
       conversationId,
       nowMs: uiClock.now(),
     });
@@ -1321,6 +1317,7 @@ export function WhiteboardPanel({
   }, [renderer, theme]);
 
   useEffect(() => {
+    // Redraw even when the board is idle.
     renderer.setLabels({
       removingBg: messages.whiteboard_status_removing_bg(),
       upscaling: messages.whiteboard_status_upscaling(),
@@ -2071,10 +2068,7 @@ export function WhiteboardPanel({
               const node: WhiteboardNode = {
                 id: nodeId,
                 kind: isVid ? "video" : "image",
-                title: (att.fileName || (isVid ? "Video" : "Image")).replace(
-                  /\.[^.]+$/,
-                  ""
-                ),
+                title: whiteboardMediaFileStem(att.fileName),
                 x: pos.x,
                 y: pos.y,
                 w,
@@ -2155,9 +2149,9 @@ export function WhiteboardPanel({
     lastHandledFocusIdRef.current = focusTarget.requestId;
 
     const nodes = engine.getDocument().nodes;
-    const normalizedFileName = focusTarget.fileName
-      ?.replace(/\.[^.]+$/, "")
-      .toLowerCase();
+    const normalizedFileName = whiteboardMediaFileStem(
+      focusTarget.fileName
+    ).toLowerCase();
     let matched =
       (focusTarget.messageId
         ? nodes.find(
@@ -2175,7 +2169,7 @@ export function WhiteboardPanel({
             (n) =>
               n.asset.file_path.endsWith(`/${focusTarget.fileName}`) ||
               n.asset.file_path === focusTarget.fileName ||
-              (normalizedFileName !== undefined &&
+              (normalizedFileName !== "" &&
                 n.title.toLowerCase() === normalizedFileName)
           )
         : undefined);
@@ -2207,9 +2201,7 @@ export function WhiteboardPanel({
       const inserted: WhiteboardNode = {
         id: createWhiteboardId("n", nowMs, seqRef.current),
         kind,
-        title:
-          focusTarget.fileName?.replace(/\.[^.]+$/, "") ||
-          messagesRef.current.whiteboard_default_title(),
+        title: whiteboardMediaFileStem(focusTarget.fileName),
         x: pos.x,
         y: pos.y,
         w: cardW,
@@ -2516,7 +2508,7 @@ export function WhiteboardPanel({
         return {
           id: createWhiteboardId("n", nowMs, seqRef.current),
           kind: "image",
-          title: `${existing.title} (${idx + 2})`,
+          title: `${whiteboardMediaTitle(existing.title, existing.kind)} (${idx + 2})`,
           x: pos.x,
           y: pos.y,
           w: size.w,
@@ -3454,7 +3446,7 @@ export function WhiteboardPanel({
         const rightClip: WhiteboardNode = {
           id: rightId,
           kind: "video",
-          title: `${node.title || "Video"} (2)`,
+          title: `${whiteboardMediaTitle(node.title, "video")} (2)`,
           x: pos.x,
           y: pos.y,
           w: node.w,
@@ -3657,7 +3649,7 @@ export function WhiteboardPanel({
         const frameNode: WhiteboardNode = {
           id: createWhiteboardId("n", nowMs, seqRef.current),
           kind: "image",
-          title: `${node.title || "Video"} · ${messages.whiteboard_video_extract_frame()}`,
+          title: `${whiteboardMediaTitle(node.title, "video")} · ${messages.whiteboard_video_extract_frame()}`,
           x: pos.x,
           y: pos.y,
           w,
@@ -4028,7 +4020,7 @@ export function WhiteboardPanel({
             action,
             source_node_id: source.id,
             source_file_path: sourceFilePath,
-            source_title: source.title || "Image",
+            source_title: whiteboardMediaTitle(source.title, "image"),
             node_id: nodeId,
             ...(prompt ? { prompt } : {}),
           },
@@ -4168,7 +4160,7 @@ export function WhiteboardPanel({
           const exported = await exportVideo(workspaceId, boardId, {
             task_conversation_id: conversationId,
             source_file_path: node.asset.file_path,
-            source_title: node.title || "Video",
+            source_title: whiteboardMediaTitle(node.title, "video"),
             trim_start_ms: range.startMs,
             trim_end_ms: range.endMs,
             muted,
@@ -4331,7 +4323,7 @@ export function WhiteboardPanel({
           const placeholder: WhiteboardNode = {
             id: placeholderId,
             kind: "image",
-            title: `${liveSourceNode.title || messages.whiteboard_default_title()} · ${actionLabel}`,
+            title: `${whiteboardMediaTitle(liveSourceNode.title, liveSourceNode.kind)} · ${actionLabel}`,
             x: pos.x,
             y: pos.y,
             w: liveSourceNode.w,
@@ -4384,7 +4376,7 @@ export function WhiteboardPanel({
         retrySourceByNodeIdRef.current.set(placeholderId, {
           sourceNodeId: sourceDescriptor.id,
           sourceFilePath,
-          sourceTitle: sourceDescriptor.title || "Image",
+          sourceTitle: whiteboardMediaTitle(sourceDescriptor.title, "image"),
           naturalW: sourceDescriptor.natural_w,
           naturalH: sourceDescriptor.natural_h,
         });
@@ -4453,7 +4445,7 @@ export function WhiteboardPanel({
       await copyImageBlob(blob);
       toast.success(messages.drive_preview_copied_title(), {
         description: messages.drive_preview_copied_description({
-          name: node.title || "whiteboard-image",
+          name: whiteboardMediaTitle(node.title, "image"),
         }),
         id: "whiteboard-image-copy",
       });
@@ -4485,24 +4477,17 @@ export function WhiteboardPanel({
                 : out.mimeType === "video/webm"
                   ? "webm"
                   : "mp4";
-          const fileName = formatWhiteboardDownloadFileName(
-            node.title,
-            "whiteboard-video",
-            ext
-          );
-          await downloadFile(
-            {
-              fileName,
-              resolve: async () => {
-                const blob =
-                  lodCache.getBlob(out.filePath) ??
-                  (await boardClient.fetchGroupFileBlob(groupId, out.filePath));
-                if (!blob) throw new Error("Failed to fetch video file");
-                return blob;
-              },
+          const fileName = formatWhiteboardDownloadFileName(node, ext);
+          await downloadFile({
+            fileName,
+            resolve: async () => {
+              const blob =
+                lodCache.getBlob(out.filePath) ??
+                (await boardClient.fetchGroupFileBlob(groupId, out.filePath));
+              if (!blob) throw new Error("Failed to fetch video file");
+              return blob;
             },
-            { locale }
-          );
+          });
           continue;
         }
         if (node.kind === "image" && !isFullCrop(node.crop)) {
@@ -4513,18 +4498,11 @@ export function WhiteboardPanel({
               continue;
             }
             const exported = await rasterizeCropToPng(decoded, node.crop);
-            const fileName = formatWhiteboardDownloadFileName(
-              node.title,
-              "whiteboard-crop",
-              "png"
-            );
-            await downloadFile(
-              {
-                fileName,
-                resolve: async () => exported.blob,
-              },
-              { locale }
-            );
+            const fileName = formatWhiteboardDownloadFileName(node, "png");
+            await downloadFile({
+              fileName,
+              resolve: async () => exported.blob,
+            });
           } catch {
             toast.error(messages.whiteboard_error_crop());
           }
@@ -4532,24 +4510,17 @@ export function WhiteboardPanel({
         }
         const key = node.asset.file_path || node.id;
         const ext = imageExtensionFromMime(node.asset.mime_type);
-        const fileName = formatWhiteboardDownloadFileName(
-          node.title,
-          "whiteboard-image",
-          ext
-        );
-        await downloadFile(
-          {
-            fileName,
-            resolve: async () => {
-              const blob =
-                lodCache.getBlob(key) ??
-                (await boardClient.fetchGroupFileBlob(groupId, node.asset.file_path));
-              if (!blob) throw new Error("Failed to fetch image file");
-              return blob;
-            },
+        const fileName = formatWhiteboardDownloadFileName(node, ext);
+        await downloadFile({
+          fileName,
+          resolve: async () => {
+            const blob =
+              lodCache.getBlob(key) ??
+              (await boardClient.fetchGroupFileBlob(groupId, node.asset.file_path));
+            if (!blob) throw new Error("Failed to fetch image file");
+            return blob;
           },
-          { locale }
-        );
+        });
       }
     } finally {
       outputBusyRef.current = false;
@@ -4559,7 +4530,6 @@ export function WhiteboardPanel({
     boardClient,
     engine,
     groupId,
-    locale,
     lodCache,
     messages,
     resolveNodeImageSource,
@@ -4606,10 +4576,10 @@ export function WhiteboardPanel({
             out.mimeType || videoBlob.type || node.asset.mime_type || "video/mp4";
           const videoExt = videoExtensionFromMimeOrPath(videoMime, resolvedFilePath);
           const safeTitle =
-            (node.title || "Video")
+            whiteboardMediaTitle(node.title, "video")
               .trim()
               .replace(/[\\/:*?"<>|]+/g, "_")
-              .replace(/\.[a-z0-9]+$/i, "") || "whiteboard-video";
+              .replace(/\.[a-z0-9]+$/i, "") || messages.media_video_group();
           mediaFile = {
             bytes: videoBytes,
             name: `${safeTitle}.${videoExt}`,
@@ -4672,7 +4642,7 @@ export function WhiteboardPanel({
         }
 
         const ok = stageSelection(conversationId, {
-          note: node.title || (node.kind === "video" ? "Video" : "Image"),
+          note: whiteboardMediaTitle(node.title, node.kind),
           picture,
           mediaFile,
           thumbnail,
@@ -4682,7 +4652,7 @@ export function WhiteboardPanel({
             boardTitle,
             nodeId: node.id,
             nodeKind: node.kind,
-            title: node.title || (node.kind === "video" ? "Video" : "Image"),
+            title: whiteboardMediaTitle(node.title, node.kind),
             filePath: resolvedFilePath,
             naturalWidth: node.natural_w,
             naturalHeight: node.natural_h,
@@ -4993,9 +4963,7 @@ export function WhiteboardPanel({
           {
             id: nodeId,
             kind: entry.classification === "video" ? "video" : "image",
-            title:
-              entry.file.name.replace(/\.[^.]+$/, "") ||
-              (entry.classification === "video" ? "Video" : "Image"),
+            title: whiteboardMediaFileStem(entry.file.name),
             x: pos.x,
             y: pos.y,
             w: size.w,
@@ -5478,9 +5446,7 @@ export function WhiteboardPanel({
           {
             id: placeholderId,
             kind: chatMedia.kind === "video" ? "video" : "image",
-            title:
-              chatMedia.fileName.replace(/\.[^.]+$/, "") ||
-              (chatMedia.kind === "video" ? "Video" : "Image"),
+            title: whiteboardMediaFileStem(chatMedia.fileName),
             x: initPos!.x,
             y: initPos!.y,
             w: initSize.w,
@@ -5937,7 +5903,7 @@ export function WhiteboardPanel({
   navNodesRef.current = navNodes;
   const navItems: ScrubberItem[] = navNodes.map((node) => ({
     id: node.id,
-    title: node.title || boardTitle,
+    title: whiteboardMediaTitle(node.title, node.kind),
     thumb: () => thumbFor(node),
   }));
   const focusedNavIndex = singleSelected
@@ -6424,7 +6390,7 @@ export function WhiteboardPanel({
         <VideoEditorBar
           portalScopeId={portalScopeId}
           handleRef={videoEditorBarRef}
-          title={editorNode.title || "Video"}
+          title={editorNode.title}
           barWidth={videoEditorBarWidth(viewportSize.w)}
           durationMs={editorNode.video?.duration_ms ?? 0}
           startMs={effectiveVideoRange(editorNode.video).startMs}

@@ -1414,7 +1414,7 @@ describe("ChatCoordinator", () => {
     coordinator.close();
   });
 
-  it("localizes main-owned attachment validation with the coordinator locale", () => {
+  it("projects attachment validation reasons without freezing the coordinator locale", () => {
     const api = createApi();
     api.uploadGroupFile = vi.fn();
     const coordinator = new ChatCoordinator({
@@ -1441,8 +1441,8 @@ describe("ChatCoordinator", () => {
 
     expect(api.uploadGroupFile).not.toHaveBeenCalled();
     expect(coordinator.state().sessions[0]?.state.draftAttachments).toMatchObject([
-      { error: "不支持此文件类型", status: "failed" },
-      { error: "文件超过 10 MB 上限", status: "failed" },
+      { error: { code: "unsupported" }, status: "failed" },
+      { error: { code: "too_large", limit: 10000000 }, status: "failed" },
     ]);
     coordinator.close();
   });

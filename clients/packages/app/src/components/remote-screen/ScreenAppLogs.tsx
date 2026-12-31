@@ -1,10 +1,15 @@
 import {
+  coreErrorMessage,
+  requestFailure,
+  type RequestFailure,
+} from "@comma/core/request-failure";
+import {
   useCore,
   type ListedScreen,
   type ScreenLogEvent,
   type ScreenLogLine,
 } from "@comma/core-client";
-import { useCommaMessages } from "@comma/i18n/react";
+import { useCommaLocale, useCommaMessages } from "@comma/i18n/react";
 import { Badge } from "@comma/ui/components/Badge";
 import {
   Button,
@@ -75,10 +80,11 @@ export function useScreenAppLogs(o: {
   open: boolean;
   mode: "app" | "all";
 }) {
+  useCommaLocale();
   const core = useCore();
   const [book, setBook] = useState<ScreenLogBook>(emptyLogBook);
   const [state, setState] = useState<ScreenLogsState>("connecting");
-  const [why, setWhy] = useState<string | undefined>();
+  const [failure, setFailure] = useState<RequestFailure>();
   const { workspace, device, open, mode } = o;
   const { id: screen, instance } = o.screen;
   useEffect(() => {
@@ -102,7 +108,7 @@ export function useScreenAppLogs(o: {
         waiting = null;
         setBook(restartLogs);
         setState("live");
-        setWhy(undefined);
+        setFailure(undefined);
         return;
       }
       if (waiting) {
@@ -132,12 +138,12 @@ export function useScreenAppLogs(o: {
             draw();
             again();
           },
-          (error: { code?: unknown; message?: unknown }) => {
+          (error: { code?: unknown }) => {
             if (stop.signal.aborted) return;
             draw();
             if (error.code === "unsupported") return setState("unavailable");
             setState("stopped");
-            setWhy(typeof error.message === "string" ? error.message : undefined);
+            setFailure(requestFailure(error));
             again();
           }
         );
@@ -149,7 +155,7 @@ export function useScreenAppLogs(o: {
       cancelDraw();
     };
   }, [core, workspace, device, screen, instance, open, mode]);
-  return { book, setBook, state, why };
+  return { book, setBook, state, why: failure && coreErrorMessage(failure) };
 }
 
 /**

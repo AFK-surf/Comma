@@ -293,20 +293,22 @@ test("disconnects and deletes a device after confirming", async ({ page }) => {
 
   await page.getByRole("button", { name: "Actions for Mac Studio" }).click();
   await page.getByRole("menuitem", { name: "Disconnect" }).click();
-  const disconnect = page.getByRole("dialog", { name: "Disconnect device" });
+  const disconnect = page.getByRole("dialog", {
+    name: "Disconnect device “Mac Studio”?",
+  });
   await expect(disconnect.getByText(/Disconnect Mac Studio\?/)).toBeVisible();
-  await disconnect.getByRole("button", { name: "Disconnect" }).click();
+  await disconnect.getByRole("button", { name: "Disconnect device" }).click();
   await expect(page.getByText("Device disconnected.")).toBeVisible();
 
   await page.getByRole("button", { name: "Actions for Build box" }).click();
   await page.getByRole("menuitem", { name: "Delete" }).click();
-  const remove = page.getByRole("dialog", { name: "Delete device" });
+  const remove = page.getByRole("dialog", { name: "Delete device “Build box”?" });
   await expect(
     remove.getByText(
       "Delete Build box? It will be disconnected and removed from this Agent Swarm. Agents using it will become unavailable."
     )
   ).toBeVisible();
-  await remove.getByRole("button", { name: "Delete" }).click();
+  await remove.getByRole("button", { name: "Delete device" }).click();
   await expect(page.getByText("Device deleted.")).toBeVisible();
 
   expect(
@@ -521,12 +523,14 @@ test("removes a runner that no Cloud VM runs on after confirming", async ({ page
 
   const vm = cloudVmSection(page);
   await expect(vm.getByText("Needs attention")).toBeVisible();
-  await vm.getByRole("button", { name: "Remove runner" }).click();
-  const confirm = page.getByRole("dialog", { name: "Remove runner" });
+  await vm.getByRole("button", { name: "Revoke Host authorization" }).click();
+  const confirm = page.getByRole("dialog", {
+    name: "Revoke host authorization for “Lab Mac mini”?",
+  });
   await expect(
-    confirm.getByText(/Remove Lab Mac mini from this Agent Swarm\?/)
+    confirm.getByText(/Revoke Lab Mac mini's authorization for this Agent Swarm\?/)
   ).toBeVisible();
-  await confirm.getByRole("button", { name: "Remove runner" }).click();
+  await confirm.getByRole("button", { name: "Revoke Host authorization" }).click();
   await expect(page.getByText("Runner removed from this Agent Swarm.")).toBeVisible();
   expect(writes(requests).map(({ method, path }) => [method, path])).toEqual([
     ["DELETE", `${api}/cloud-vm/runner`],

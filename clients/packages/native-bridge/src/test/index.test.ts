@@ -8,6 +8,8 @@ import {
   createGeneratedNativeWebBridge,
   createNativePeerAsyncCall,
   browserSidebarOpenInputSchema,
+  browserSidebarInspectResultSchema,
+  browserSitePermissionsResultSchema,
   browserSidebarStateSchema,
   browserSidebarUpdateInputSchema,
   defineNativeCapability,
@@ -1440,6 +1442,23 @@ describe("native bridge contracts", () => {
 });
 
 describe("webNativeBridge golden fallbacks", () => {
+  it("keeps legacy browser diagnostics and identifies unavailable web features", async () => {
+    const legacy = { status: "unavailable", reason: "Legacy reason" };
+    expect(browserSidebarInspectResultSchema.parse(legacy)).toEqual(legacy);
+    expect(browserSitePermissionsResultSchema.parse(legacy)).toEqual(legacy);
+    const expected = {
+      status: "unavailable",
+      code: "runtime_unavailable",
+      reason: expect.any(String),
+    };
+    await expect(
+      webNativeBridge.browserSidebar.inspect({ sessionId: "test", action: "start" })
+    ).resolves.toEqual(expected);
+    await expect(
+      webNativeBridge.browserSidebar.showPermissions({ sessionId: "test" })
+    ).resolves.toEqual(expected);
+  });
+
   it("exposes a web renderer identity fallback", () => {
     expect(webNativeBridge.self).toEqual({
       role: "unknown",

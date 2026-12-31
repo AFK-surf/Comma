@@ -1907,7 +1907,7 @@ test "proactivity_card E2E (PR-E): focus -> 250 ms -> async T1 -> show -> receip
   debug_assert(shows.length() == 1, "one show line")
   let show = match json::parse(shows[0].trim().to_string()) { Ok(v) => v; Err(_) => json::Json::Null }
   debug_assert(show.get_str("type") == Some("show") && show.get_str("cardId") == Some(card_id), "show for the card")
-  debug_assert(show.get_str("actionMode") == Some("attach") && show.get_str("primaryActionLabel") == Some("Apply"), "Apply")
+  debug_assert(show.get_str("actionMode") == Some("attach") && show.get_str("primaryActionLabel") == Some("Attach"), "Attach")
   debug_assert(show.get_str("reason") == Some("Suggested for this message") && show.get_str("fileKind") == Some("image"), "words")
   debug_assert(show.get_i64("targetWindowNumber") == Some(42L) && show.get_i64("autoDismissMs") == Some(10000L), "window and auto dismiss")
 
@@ -2016,7 +2016,7 @@ test "proactivity_card (PR-E): file card words, placement, substance and a Dismi
   debug_assert(en.reason(LaneFVia::T0A, Some(HotFileSource::DownloadComplete), 60_000L) == "Downloaded 1 minute ago", "en 1 minute")
   debug_assert(en.reason(LaneFVia::T0A, None, 150_000L) == "Saved 3 minutes ago", "en 2.5 minutes rounds up")
   debug_assert(zh.reason(LaneFVia::T0A, Some(HotFileSource::ClipboardFileUrl), 120_000L) == "2 分钟前复制", "zh minutes")
-  debug_assert(zh.reason(LaneFVia::T1, None, 0L) == "适合这条消息" && zh.attach == "应用", "zh words")
+  debug_assert(zh.reason(LaneFVia::T1, None, 0L) == "适合这条消息" && zh.attach == "添加附件", "zh words")
   debug_assert(en.age(59_400L) == "59s ago" && en.age(59_600L) == "1m ago" && en.age(90L * 60_000L) == "2h ago" && en.age(48L * 3_600_000L) == "2d ago", "age")
   debug_assert(en.source(Some(HotFileSource::AxDocument)) == "Open document" && zh.source(None) == "最近的文件", "source")
   debug_assert(lane_f_substance("发一下，  这个文件！") == lane_f_substance("发一下这个文件") && lane_f_substance("a+b") == "a+b", "substance")

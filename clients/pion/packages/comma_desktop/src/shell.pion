@@ -2548,7 +2548,7 @@ pub fn Shell::effect(self : Shell, e : comma_app_state::Effect) -> Unit {
       None => ()
     }
     // (P1-8: Onboarding Permissions — open real OS settings pane and re-read notifications permission; never fabricate grant)
-    comma_app_state::Effect::RequestHostPermission(id) => {
+    comma_app_state::Effect::RequestHostPermission(id) | comma_app_state::Effect::OpenHostPermissionSettings(id) => {
       let opened = if id == "notifications" {
         let opened = hostapi::notice_settings()
         self.notice_permission_said()

@@ -1,4 +1,5 @@
 import { useTopicSelect } from "@comma/core-client";
+import { classifyMeetingMessage } from "../thread/rows/meetingMessageCopy";
 import { forwardPreview, type ChatMessage } from "@comma/core/chat";
 import { useCommaMessages } from "@comma/i18n/react";
 import { PeopleGroupIcon } from "@comma/ui/components/icons";
@@ -81,7 +82,14 @@ export function useMessageForward(
   const forward = useContext(ThreadForwardContext);
   const source = useContext(ThreadFileSourceContext);
   const sendable = useMemo(
-    () => Boolean(message && forward && source && forwardPreview(message)),
+    () =>
+      Boolean(
+        message &&
+        forward &&
+        source &&
+        classifyMeetingMessage(message) !== "recording_instructions" &&
+        forwardPreview(message)
+      ),
     [forward, message, source]
   );
   return useMemo(

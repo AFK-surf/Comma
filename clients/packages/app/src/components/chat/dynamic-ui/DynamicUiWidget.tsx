@@ -1,3 +1,4 @@
+import { createPortal } from "react-dom";
 import { renderToStaticMarkup } from "react-dom/server";
 import {
   spacing,
@@ -41,14 +42,17 @@ import {
   useSessionLifecycleSnapshot,
 } from "../../../session/react";
 import { ChatLinkHoverCard } from "../thread/inline/ChatLinkHoverCard";
-import { ThreadFileSourceContext } from "../thread/threadContexts";
+import {
+  ThreadFileSourceContext,
+  WidgetActionsRowContext,
+} from "../thread/threadContexts";
 import { cardBrandIcons, cardCopy, cardIconMarkup, cardTokenProbe } from "./cardHost";
 import { WidgetFailureNotice, type WidgetFailure } from "./WidgetFailureNotice";
 import { useReportWidgetPresence } from "./widgetPresence";
 import { captureCommaWidgetFailure } from "../../../analytics/client";
 
 export const DynamicUiDraftContext = createContext<
-  ((text: string, messageId: string) => void) | undefined
+  ((text: string, messageId: string, asker?: string) => void) | undefined
 >(undefined);
 export const DynamicUiLinkContext = createContext<((url: string) => void) | undefined>(
   undefined
@@ -85,6 +89,8 @@ type Props = {
   onExpand?: () => void;
   /** Triggers silent in-place refresh on a Home widget. */
   onRefresh?: (() => void) | undefined;
+  /** True while this Home widget is refreshing silently in place. */
+  refreshing?: boolean | undefined;
   /** Optional handler for in-card action prompts (used by Home widgets to target themselves). */
   onPrompt?: ((words: string) => void) | undefined;
   /** The host's region has a colour of its own, a Space's: a view's drawings take it. */
@@ -223,6 +229,7 @@ function NativeDynamicUiWidget({
   size = "chat",
   onExpand,
   onRefresh,
+  refreshing,
   onPrompt,
   themed,
   stateId = part.contentId,
@@ -232,11 +239,24 @@ function NativeDynamicUiWidget({
 }: Props) {
   const messages = useCommaMessages();
   const locale = useCommaLocale();
-  const localeRef = useRef(locale);
-  localeRef.current = locale;
+  const language = useMemo(
+    () => ({
+      locale,
+      copy: {
+        ...cardCopy(messages),
+        partFailed: messages.chat_ui_part_failed(),
+        diffRemoved: messages.chat_ui_diff_removed(),
+        diffAdded: messages.chat_ui_diff_added(),
+      },
+    }),
+    [locale, messages]
+  );
+  const viewer = useRef(language);
+  viewer.current = language;
   const session = useSessionHostController();
   const snapshot = useSessionLifecycleSnapshot(session.lifecycle);
   const draft = useContext(DynamicUiDraftContext);
+  const actionsRow = useContext(WidgetActionsRowContext);
   const openLink = useContext(DynamicUiLinkContext);
   const openLinkRef = useRef(openLink);
   openLinkRef.current = openLink;
@@ -770,14 +790,8 @@ function NativeDynamicUiWidget({
           tokens: tokenProbe.read(),
           // Card templates pick each card's layout from this widget's identity.
           seed: part.contentId,
-          locale: localeRef.current,
+          ...viewer.current,
           timeZone: viewerTimeZone(),
-          copy: {
-            ...cardCopy(messages),
-            partFailed: messages.chat_ui_part_failed(),
-            diffRemoved: messages.chat_ui_diff_removed(),
-            diffAdded: messages.chat_ui_diff_added(),
-          },
           cardState,
         },
         "*",
@@ -800,7 +814,11 @@ function NativeDynamicUiWidget({
       // The links under a preview leave with this runtime; a remount starts clean.
       setLinkHover(undefined);
     };
-  }, [mounted, payload, stateKey, loadScope, messages, part.contentId]);
+  }, [mounted, payload, stateKey, loadScope, part.contentId]);
+
+  useEffect(() => {
+    port.current?.postMessage({ type: "locale", ...language });
+  }, [language]);
 
   // A save on any window reaches the running widget: its own state always (the
   // widget settles on what was kept), its cards' progress unless this copy saved it.
@@ -824,11 +842,26 @@ function NativeDynamicUiWidget({
     }
   }, [savedCards]);
 
-  const addToChat = (words: string) =>
+  const addToChat = (words: string, asker?: string) =>
     draft?.(
       `${words}${part.originTaskId ? `\n\n[${messages.chat_ui_continue_original()}](comma:task/${part.originTaskId})` : ""}\n\n> ${part.summary.replaceAll("\n", "\n> ")}`,
-      part.messageId
+      part.messageId,
+      asker && `${part.contentId || part.messageId}/${asker}`
     );
+
+  const proposalAction = (
+    <button
+      className="comma-widget-proposal-action"
+      disabled={!draft}
+      onClick={() => {
+        addToChat(proposal);
+        setProposal("");
+      }}
+      type="button"
+    >
+      {messages.chat_ui_add_to_chat()}
+    </button>
+  );
 
   if (payload !== undefined && part.version === CIR_VERSION && !isCirPayload(payload)) {
     return <span>{part.summary}</span>;
@@ -857,9 +890,12 @@ function NativeDynamicUiWidget({
           locale={locale}
           timeZone={viewerTimeZone()}
           onSaveState={(next) => save.current("state", next)}
-          onRequest={onPrompt ?? (size === "chat" || !draft ? setProposal : addToChat)}
+          // A native view asks by the reader's own press, which needs no second one. Only a
+          // frame, whose script may ask with no press, proposes first.
+          onRequest={onPrompt ?? (draft ? addToChat : setProposal)}
           onExpand={onExpand}
           onRefresh={onRefresh}
+          refreshing={refreshing}
           themed={themed}
           onOpenLink={(url) => openLinkRef.current?.(url)}
           onError={(reason) => setError({ kind: "display", reason })}
@@ -918,18 +954,14 @@ function NativeDynamicUiWidget({
         </Button>
       ) : null}
       {proposal ? (
-        <div className="stack">
-          <p className="whitespace-pre-wrap">{proposal}</p>
-          <Button
-            isDisabled={!draft}
-            onPress={() => {
-              addToChat(proposal);
-              setProposal("");
-            }}
-          >
-            {messages.chat_ui_add_to_chat()}
-          </Button>
-        </div>
+        <>
+          <p className="mt-md whitespace-pre-wrap text-sm text-secondary">{proposal}</p>
+          {actionsRow ? (
+            createPortal(proposalAction, actionsRow)
+          ) : (
+            <div className="comma-widget-actions">{proposalAction}</div>
+          )}
+        </>
       ) : null}
     </div>
   );

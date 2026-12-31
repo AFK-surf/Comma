@@ -1,3 +1,4 @@
+import { useCommaMessages } from "@comma/i18n/react";
 import { memo, useCallback, useLayoutEffect, useRef } from "react";
 import {
   SettingsSidebarItemControl,
@@ -96,21 +97,27 @@ const SettingsTab = ({ item }: { item: SettingsSidebarItem }) => {
  * and the page passes the same props until the categories or search change.
  */
 export const SettingsSidebar = memo(function SettingsSidebar({
-  ariaLabel = "Settings sections",
+  ariaLabel: ariaLabelProp,
   className,
   groups,
   items = [],
   layout = "rail",
   onSearchChange,
   searchable = true,
-  searchAriaLabel = "Search settings",
+  searchAriaLabel: searchAriaLabelProp,
   searchEmptyDescription,
-  searchEmptyTitle = "No settings found",
+  searchEmptyTitle: searchEmptyTitleProp,
   searchGroups,
-  searchPlaceholder = "Search settings",
+  searchPlaceholder: searchPlaceholderProp,
   searchValue,
   title,
 }: SettingsSidebarProps) {
+  const m = useCommaMessages();
+  const ariaLabel: string = ariaLabelProp ?? m.settings_sections();
+  const searchAriaLabel: string = searchAriaLabelProp ?? m.settings_search();
+  const searchEmptyTitle: string = searchEmptyTitleProp ?? m.settings_search_empty();
+  const searchPlaceholder: string =
+    searchPlaceholderProp ?? m.settings_search_placeholder();
   const resolvedGroups =
     groups ??
     (items.length > 0

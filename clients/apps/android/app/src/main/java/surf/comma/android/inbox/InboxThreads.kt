@@ -186,7 +186,9 @@ internal object InboxContext {
         self: Self?, faceOf: (String) -> surf.comma.android.chat.live.WriterFace?,
     ): InboxItem {
         val title = oneLine(task.title).ifEmpty { context.getString(R.string.task_title_fallback) }
-        val latest = task.latestAgentText?.let(::oneLine)?.takeIf(String::isNotEmpty)
+        val latest = task.latestAgentText?.let { text ->
+            oneLine(surf.comma.android.chat.live.meetingExcerpt(text)?.let { context.getString(it.resource) } ?: text)
+        }?.takeIf(String::isNotEmpty)
         val bucket = task.listBucket.takeIf { !task.isArchived } ?: TaskStatusBucket.ARCHIVED
         val requester = task.requestedByName?.let(::oneLine)?.takeIf { task.origin == "task_request" && it.isNotEmpty() }
         val avatar = if (requester != null) InboxAvatar.Person(requester, task.requestedByAvatar) else InboxAvatar.Origin(task.origin)

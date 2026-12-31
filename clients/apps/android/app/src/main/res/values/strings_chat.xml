@@ -29,7 +29,7 @@
     <string name="chat_question_add_image">Add image</string>
     <string name="chat_question_remove_image">Remove %1$s</string>
     <string name="chat_question_uploading">Uploading</string>
-    <string name="chat_question_upload_failed">Upload failed</string>
+    <string name="chat_question_upload_failed">Upload failed. Try again.</string>
     <string name="chat_question_skip">Skip</string>
     <string name="chat_question_dismiss">Dismiss</string>
     <string name="chat_question_send">Send</string>
@@ -84,7 +84,7 @@
     <string name="chat_request_login_copy_open">Copy code and open</string>
     <string name="chat_request_login_code">Code from the page</string>
     <string name="chat_request_login_open">Open the sign-in page</string>
-    <string name="chat_request_login_submit">Submit</string>
+    <string name="chat_request_login_submit">Send code</string>
     <string name="chat_request_plugin_title">Add %1$s</string>
     <string name="chat_request_plugin_add">Add to Comma</string>
     <string name="chat_request_plugin_adding">Adding…</string>
@@ -96,8 +96,12 @@
     <string name="share_image_title">Share as Image</string>
     <string name="share_image_preview">Share image with QR codes to download for iOS (left) and Android (right)</string>
     <string name="share_image_share">Share</string>
-    <string name="share_image_save_failed">Couldn\'t save share image</string>
-    <string name="share_image_share_failed">Couldn\'t share this image</string>
+    <string name="share_image_save_failed">Couldn\'t save share image. Try again.</string>
+    <string name="share_image_share_failed">Couldn\'t share this image. Try again.</string>
     <string name="share_image_too_long">Selection is too long to share as an image (max %1$d characters)</string>
     <string name="chat_generating_image">Generating image</string>
+    <string name="meeting_context_awaiting_recording">Meeting detected. Waiting for recording.</string>
+    <string name="meeting_recording_saved">Meeting recording saved.</string>
+    <string name="meeting_recording_saved_summary_off">Meeting audio saved. Smart summary is off.</string>
+    <string name="meeting_recording_import_failed">Could not import the meeting recording from the desktop device after retries. Keep Comma open on the recording device, or upload the audio file directly to this task.</string>
 </resources>

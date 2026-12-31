@@ -3,6 +3,7 @@ defmodule SalixMeetNative.GuestSessionTest do
   use SystemsClock.Test, scope: ["Elixir.SalixMeetNative"]
 
   alias SalixMeetNative.{Codec, Device, GuestSession, Wire}
+  alias SalixMeetNative.Events.Event
 
   @device "spaces/abc/devices/7"
   @operation 1
@@ -12,9 +13,10 @@ defmodule SalixMeetNative.GuestSessionTest do
     previous = SystemsRuntime.get_env(:salix_meet_native, :rpc_req_options)
     test_pid = self()
     join_state = Map.get(context, :join_state, :DEVICE_JOIN_STATE_JOINED)
+    device_resp = Map.get(context, :device_resp, :ok)
 
     SystemsRuntime.put_env(:salix_meet_native, :rpc_req_options,
-      plug: &meet(&1, test_pid, join_state)
+      plug: &meet(&1, test_pid, join_state, device_resp)
     )
 
     on_exit(fn ->
@@ -138,19 +140,111 @@ defmodule SalixMeetNative.GuestSessionTest do
     assert :counters.get(attempts, 1) == 1
   end
 
+  @tag device_resp: :invalid
+  test "undecodable CreateMeetingDevice response still arms the 10m knock timer" do
+    session = start_guest(&handoff/1, knock_timeout_ms: 2_000)
+    settle_receive({:sync, "t1"})
+
+    %{attempt: %{transport: transport, sync: sync_pid, knock_timer: knock_timer}} =
+      :sys.get_state(session)
+
+    assert knock_timer != nil
+    if is_pid(sync_pid), do: Process.exit(sync_pid, :killed)
+    send(session, {:meet_transport, transport, {:channel_open, "collections"}})
+    assert :sys.get_state(session).attempt.collections_open?
+    GenServer.stop(transport, :normal)
+
+    SystemsClock.run_for(2_500)
+    settle_receive({:meet_native, _pid, {:ended, :admission_timeout}})
+  end
+
+  @tag device_resp: :invalid
+  test "non-empty caption promotes self_state to joined and cancels the knock timer" do
+    session = start_guest(&handoff/1, knock_timeout_ms: 2_000)
+    settle_receive({:sync, "t1"})
+
+    %{attempt: %{sync: sync_pid, transport: transport, knock_timer: knock_timer}} =
+      :sys.get_state(session)
+
+    assert is_pid(sync_pid)
+    assert knock_timer != nil
+    send(session, {:meet_transport, transport, {:channel_open, "collections"}})
+    assert :sys.get_state(session).attempt.collections_open?
+
+    send(
+      session,
+      {:meet_sync, sync_pid,
+       {:events, [%Event{type: "caption", payload: %{"text" => "hello team", "final" => true}}]}}
+    )
+
+    settle_receive({:meet_native, ^session, {:status, %{self: "joined"}}})
+
+    Process.exit(sync_pid, :killed)
+    GenServer.stop(transport, :normal)
+    assert GuestSession.status(session).self_state == "joined"
+    assert is_nil(:sys.get_state(session).attempt.knock_timer)
+
+    SystemsClock.run_for(2_500)
+    refute_received {:meet_native, ^session, {:ended, :admission_timeout}}
+  end
+
+  @tag device_resp: :invalid
+  test "confirm_admitted from ASR evidence cancels the 10m knock timer without native captions" do
+    session = start_guest(&handoff/1, knock_timeout_ms: 2_000)
+    settle_receive({:sync, "t1"})
+
+    %{attempt: %{sync: sync_pid, transport: transport, knock_timer: knock_timer}} =
+      :sys.get_state(session)
+
+    assert knock_timer != nil
+    if is_pid(sync_pid), do: Process.exit(sync_pid, :killed)
+    send(session, {:meet_transport, transport, {:channel_open, "collections"}})
+    assert :sys.get_state(session).attempt.collections_open?
+    GenServer.stop(transport, :normal)
+
+    :ok = GuestSession.confirm_admitted(session)
+    settle_receive({:meet_native, ^session, {:status, %{self: "joined"}}})
+
+    assert GuestSession.status(session).self_state == "joined"
+    assert is_nil(:sys.get_state(session).attempt.knock_timer)
+
+    SystemsClock.run_for(2_500)
+    refute_received {:meet_native, ^session, {:ended, :admission_timeout}}
+  end
+
+  @tag device_resp: :invalid
+  test "join_complete :joined promotes self_state and notifies subscriber" do
+    session = start_guest()
+    settle_receive({:sync, "t1"})
+
+    %{attempt: %{id: attempt_id, sync: sync_pid, transport: transport}} = :sys.get_state(session)
+    if is_pid(sync_pid), do: Process.exit(sync_pid, :killed)
+    send(session, {:meet_transport, transport, {:channel_open, "collections"}})
+    assert :sys.get_state(session).attempt.collections_open?
+    GenServer.stop(transport, :normal)
+
+    send(session, {:join_complete, attempt_id, :gated, :joined})
+
+    settle_receive({:meet_native, ^session, {:status, %{self: "joined"}}})
+
+    assert GuestSession.status(session).self_state == "joined"
+  end
+
   # Supervised by the test, so it stops before on_exit removes the stubbed
   # Meet transport: it traps exits and would outlive the test.
-  defp start_guest(handoff_plug \\ &handoff/1) do
+  defp start_guest(handoff_plug \\ &handoff/1, extra_opts \\ []) do
     start_supervised!(
       {GuestSession,
-       url: "https://meet.google.com/abc-defg-hij",
-       subscriber: self(),
-       captions: [],
-       token_factory: [
-         url: "https://guest.example/v1/handoff",
-         secret: "s",
-         req_options: [plug: handoff_plug]
-       ]}
+       [
+         url: "https://meet.google.com/abc-defg-hij",
+         subscriber: self(),
+         captions: [],
+         token_factory: [
+           url: "https://guest.example/v1/handoff",
+           secret: "s",
+           req_options: [plug: handoff_plug]
+         ]
+       ] ++ extra_opts}
     )
   end
 
@@ -184,7 +278,7 @@ defmodule SalixMeetNative.GuestSessionTest do
     Plug.Conn.send_resp(conn, 200, Jason.encode!(frames))
   end
 
-  defp meet(conn, test_pid, join_state) do
+  defp meet(conn, test_pid, join_state, device_resp) do
     token = conn |> Plug.Conn.get_req_header("x-goog-meeting-token") |> List.first()
 
     case conn.path_info |> List.last() do
@@ -192,11 +286,15 @@ defmodule SalixMeetNative.GuestSessionTest do
         Plug.Conn.send_resp(conn, 200, fixture("createmediasession-answer.bin"))
 
       "CreateMeetingDevice" ->
-        device = %Wire.MeetingDevice{name: @device, join_state: join_state}
+        body =
+          case device_resp do
+            :invalid -> <<0xFF, 0xFF, 0xFF>>
+            :ok -> Codec.encode(%Wire.MeetingDevice{name: @device, join_state: join_state})
+          end
 
         conn
         |> Plug.Conn.put_resp_header("x-goog-meeting-token", "t1")
-        |> Plug.Conn.send_resp(200, Codec.encode(device))
+        |> Plug.Conn.send_resp(200, body)
 
       "SyncMeetingSpaceCollections" ->
         send(test_pid, {:sync, token})

@@ -144,11 +144,12 @@ export function SwarmStillfailPage({
 
   const disconnect = (station: Station, router: boolean) =>
     confirm.ask({
-      title: t.disconnectTitle,
+      title: t.disconnectTitle(stationName(station)),
       description: router
         ? `${t.disconnectBody(stationName(station))} ${t.disconnectRouter}`
         : t.disconnectBody(stationName(station)),
-      confirmLabel: t.disconnect,
+      cancelLabel: t.keepConnected,
+      confirmLabel: t.disconnectConfirm,
       action: () =>
         api.removeStillfailStation(org, project, station.id).then(() => {
           setLine(null);
@@ -160,6 +161,7 @@ export function SwarmStillfailPage({
     confirm.ask({
       title: on ? t.routerOnTitle : t.routerOffTitle,
       description: on ? t.routerOnBody(stationName(station)) : t.routerOffBody,
+      cancelLabel: t.keepRouter,
       confirmLabel: on ? t.routerOnConfirm : t.routerOffConfirm,
       action: () =>
         api

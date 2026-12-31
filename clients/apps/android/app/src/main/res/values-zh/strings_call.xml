@@ -9,11 +9,11 @@
     <string name="call_interrupted">通话中断</string>
     <string name="call_not_connected">未接通</string>
     <string name="call_disabled">此工作区已关闭语音通话。</string>
-    <string name="call_microphone_settings">请在 Android 设置里允许使用麦克风，然后重试。</string>
+    <string name="call_microphone_settings">在 Android 设置里允许使用麦克风，然后重试。</string>
     <string name="call_microphone_title">允许使用麦克风</string>
-    <string name="call_microphone_message">通话需要使用麦克风。请在 Android 设置里允许 Comma 使用麦克风，然后重新发起通话。</string>
+    <string name="call_microphone_message">通话需要使用麦克风。在 Android 设置里允许 Comma 使用麦克风，然后重新发起通话。</string>
     <string name="call_microphone_open_settings">去设置</string>
-    <string name="call_output_failed">无法切换音频输出。</string>
+    <string name="call_output_failed">无法切换音频输出。重试。</string>
     <string name="call_minimize">缩小通话</string>
     <string name="call_expand">展开通话</string>
     <string name="call_mute">静音</string>

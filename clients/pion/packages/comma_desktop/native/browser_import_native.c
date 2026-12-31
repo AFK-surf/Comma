@@ -1882,6 +1882,18 @@ int64_t comma_fs_size(const char *path) {
 #endif
 }
 
+int64_t comma_fs_allocated_bytes(const char *path) {
+  if (!path || !*path) return 0;
+#ifdef _WIN32
+  // The local sandbox is available only on macOS.
+  return 0;
+#else
+  struct stat st;
+  if (lstat(path, &st) != 0 || !S_ISREG(st.st_mode) || st.st_blocks < 0) return 0;
+  return (int64_t)st.st_blocks * 512;
+#endif
+}
+
 // What the program was packed as, as NAME=VALUE lines (src/release.pion `packed_identity`): on Windows its own settings,
 // RCDATA "INVAR_ENV" (a program packed before the rename: "MBUI_ENV"), which Invar's host takes its AppUserModelID,
 // single run and shader folder from (win_life.h own_env_load); on macOS its bundle's identifier as INVAR_APP_ID (what

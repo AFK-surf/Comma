@@ -1,6 +1,10 @@
 // Unit tests for the zero-bureaucracy single-row Sandbox card in comma_app/compute_settings.pion.
 
+import "comma_i18n"
+import "comma_ui"
 import "signals"
+import "ui"
+import "view"
 
 test "format_sandbox_bytes formats B, KB, MB, GB cleanly" {
   debug_assert(format_sandbox_bytes(0L) == "0 B", "zero")
@@ -19,7 +23,15 @@ test "format_compute_bytes parses decimal strings and rejects invalid input" {
 test "compute_port can be installed and cleared reactively" {
   set_compute_port(None)
   debug_assert(compute_port().is_none(), "starts empty")
-  let port = ComputePort::{
+  let port = sandbox_test_port()
+  set_compute_port(Some(port))
+  debug_assert(compute_port().is_some(), "installed")
+  set_compute_port(None)
+  debug_assert(compute_port().is_none(), "cleared")
+}
+
+fn sandbox_test_port() -> ComputePort {
+  ComputePort::{
     state: signals::signal(local_sandbox_disabled(eligible=true)),
     pending: signals::signal(false),
     hidden: signals::signal(false),
@@ -29,9 +41,86 @@ test "compute_port can be installed and cleared reactively" {
     clear_cache: fn() { () },
     retry: fn() { () },
     refresh: fn() { () },
+    open_logs: fn() { () },
   }
-  set_compute_port(Some(port))
-  debug_assert(compute_port().is_some(), "installed")
-  set_compute_port(None)
-  debug_assert(compute_port().is_none(), "cleared")
+}
+
+test "sandbox error text and alert follow the locale while mounted" {
+  let saved = locale()
+  let saved_ui = comma_ui::ui_locale.v
+  let port = sandbox_test_port()
+  let diagnostic = "Failed to open /private/runtime"
+  for entry in [
+    (LocalSandboxErrorCode::DownloadFailed, "compute_sandbox_download_failed"),
+    (LocalSandboxErrorCode::PrepareFailed, "compute_sandbox_prepare_failed"),
+    (LocalSandboxErrorCode::StoppedUnexpectedly, "compute_sandbox_stopped_unexpectedly"),
+    (LocalSandboxErrorCode::StartFailed, "compute_sandbox_start_failed"),
+    (LocalSandboxErrorCode::Unknown, "compute_sandbox_start_failed"),
+  ] {
+    let (code, key) = entry
+    set_locale(comma_i18n::Locale::En)
+    port.state.set(LocalSandboxState::{
+      ..local_sandbox_disabled(),
+      status: LocalSandboxStatus::Error,
+      error_code: code,
+      error_reason: diagnostic,
+    })
+    let t = ui::Tester::tree(fn(root : view::View) { compute_device_section(root, port) }, w=900.0, h=300.0, theme=comma_ui::ui_theme)
+    let mut previous = diagnostic
+    for lang in [comma_i18n::Locale::En, comma_i18n::Locale::ZhCn, comma_i18n::Locale::En] {
+      set_locale(lang)
+      t.run_for(100.0)
+      let expected = msg(key)
+      debug_assert(shows(t, expected) && !shows(t, previous) && !shows(t, diagnostic), "translated text for " + key)
+      debug_assert(t.query(view::Role::Alert, label=expected) is Some(_), "translated alert for " + key)
+      debug_assert(t.query(view::Role::Alert, label=previous) is None && t.query(view::Role::Alert, label=diagnostic) is None, "no stale alert or diagnostic")
+      previous = expected
+    }
+    t.dispose()
+  }
+  set_locale(saved)
+  comma_ui::ui_locale.v = saved_ui
+}
+
+fn tap_sandbox_button(t : ui::Tester, label : String) -> Unit {
+  match t.query(view::Role::Button, label~) {
+    Some(node) => {
+      let (x, y, w, h) = node.rect
+      t.tap(x + w / 2.0, y + h / 2.0)
+      t.run_for(100.0)
+    }
+    None => debug_assert(false, "Sandbox button missing: " + label)
+  }
+}
+
+test "sandbox details render and act only when open" {
+  let ref = signals::ref_new(0)
+  let logs = signals::ref_new(0)
+  let port = ComputePort::{
+    ..sandbox_test_port(),
+    refresh: fn() { ref.v = ref.v + 1 },
+    open_logs: fn() { logs.v = logs.v + 1 },
+  }
+  port.state.set(LocalSandboxState::{
+    ..local_sandbox_disabled(),
+    status: LocalSandboxStatus::Error,
+    running_sandboxes: 2,
+    carrier_pid: 42,
+    cpus: 4,
+    memory_bytes: 4294967296L,
+    error_reason: "Guest fixture stopped",
+  })
+  let t = ui::Tester::tree(fn(root : view::View) { compute_device_section(root, port) }, w=900.0, h=550.0, theme=comma_ui::ui_theme)
+  let disk = msg("compute_sandbox_disk")
+  debug_assert(!shows(t, disk) && ref.v == 0, "collapsed by default")
+  tap_sandbox_button(t, msg("compute_sandbox_details"))
+  debug_assert(ref.v == 1 && shows(t, disk), "details refresh on opening")
+  debug_assert(shows(t, msg("compute_sandbox_vm_running", args=[("count", "2")])), "running sandbox count")
+  debug_assert(shows(t, "Guest fixture stopped"), "expanded diagnostic")
+  tap_sandbox_button(t, msg("compute_sandbox_refresh"))
+  tap_sandbox_button(t, msg("compute_sandbox_open_logs"))
+  debug_assert(ref.v == 2 && logs.v == 1, "refresh and log actions")
+  tap_sandbox_button(t, msg("compute_sandbox_hide_details"))
+  debug_assert(!shows(t, disk) && ref.v == 2, "hide without another refresh")
+  t.dispose()
 }

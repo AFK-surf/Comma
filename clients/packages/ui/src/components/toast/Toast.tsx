@@ -1,3 +1,4 @@
+import { useToastText } from "./useToastText";
 import type { ReactNode } from "react";
 import { cx, definedProps } from "../utils";
 import { ToastActions, ToastCloseButton } from "./ToastActions";
@@ -50,8 +51,8 @@ const ToastStatusIcon = ({
 };
 
 export const Toast = ({
-  title,
-  description,
+  title: titleText,
+  description: descriptionText,
   variant = "single",
   intent = variant === "action" ? "success" : "info",
   icon,
@@ -61,6 +62,7 @@ export const Toast = ({
   className,
   testId,
 }: ToastProps) => {
+  const { title, description } = useToastText(titleText, descriptionText);
   const shellClass = cx(toastShellBase, toastShellVariant[variant], className);
   const shellTestId = testId ? { "data-testid": testId } : {};
 

@@ -23,10 +23,12 @@ defmodule Salix.Bindings.MeetingNativeRuntime do
     end
   end
 
-  # A Meeting whose bot already runs reuses it, so it needs no account check.
+  # A Meeting whose bot already runs actively reuses it, so it needs no account check.
+  # A draining bot must finish exiting before a retry starts a fresh runtime.
   defp select_session(meeting_id, policy) do
-    case {SalixMeetNative.session_status(meeting_id), policy} do
-      {{:ok, :live}, _policy} -> {:ok, []}
+    case {SalixMeetNative.join_status(meeting_id), policy} do
+      {{:ok, :active}, _policy} -> {:ok, []}
+      {{:ok, :draining}, _policy} -> {:error, :runtime_draining}
       {{:ok, :none}, %{"join_as" => "guest"}} -> {:ok, guest_session(guest_factory())}
       {{:ok, :none}, _policy} -> select_session()
     end
@@ -117,7 +119,16 @@ defmodule Salix.Bindings.MeetingNativeRuntime do
     else
       case payload["native_node"] || stored_native_node(meeting_id) do
         node_name when is_binary(node_name) and node_name != "" ->
-          leave_on_node(String.to_atom(node_name), meeting_id)
+          case parse_existing_node(node_name) do
+            {:ok, node_atom} ->
+              leave_on_node(node_atom, meeting_id)
+
+            :error ->
+              case SalixMeetNative.leave(meeting_id) do
+                :ok -> :ok
+                _ -> {:error, :runtime_unreachable}
+              end
+          end
 
         _ ->
           SalixMeetNative.leave(meeting_id)
@@ -139,37 +150,84 @@ defmodule Salix.Bindings.MeetingNativeRuntime do
     do: SalixMeetNative.leave(meeting_id)
 
   defp leave_on_node(node, meeting_id) do
-    :erpc.call(node, SalixMeetNative, :leave, [meeting_id], 10_000)
+    case :erpc.call(node, SalixMeetNative, :leave, [meeting_id], 10_000) do
+      :ok ->
+        :ok
+
+      {:error, :not_found} ->
+        SalixMeetNative.leave(meeting_id)
+
+      other ->
+        other
+    end
   catch
     _, _ ->
-      SalixMeetNative.leave(meeting_id)
+      case SalixMeetNative.leave(meeting_id) do
+        :ok -> :ok
+        _ -> {:error, :runtime_unreachable}
+      end
   end
 
   def session_status(payload) do
     meeting_id = to_string(payload["meeting_id"] || "")
+    timeout_ms = normalize_timeout_ms(payload["timeout_ms"])
 
-    case SalixMeet.Store.get(meeting_id) do
-      {:ok, %{"state" => %{"native_node" => node}}, _etag} when is_binary(node) and node != "" ->
-        ask_node(String.to_atom(node), meeting_id)
+    case payload["native_node"] do
+      node when is_binary(node) and node != "" ->
+        probe_node_with_global_fallback(node, meeting_id, timeout_ms)
 
-      {:ok, _doc, _etag} ->
-        {:ok, :none}
+      _ ->
+        case SalixMeet.Store.get(meeting_id) do
+          {:ok, %{"state" => %{"native_node" => node}}, _etag}
+          when is_binary(node) and node != "" ->
+            probe_node_with_global_fallback(node, meeting_id, timeout_ms)
 
-      {:error, _} ->
-        {:ok, :unavailable}
+          {:ok, _doc, _etag} ->
+            SalixMeetNative.session_status(meeting_id)
+
+          {:error, _} ->
+            {:ok, :unavailable}
+        end
     end
   end
 
-  defp ask_node(node, meeting_id) when node == node(),
+  defp probe_node_with_global_fallback(node, meeting_id, timeout_ms) do
+    remote_result =
+      case parse_existing_node(node) do
+        {:ok, node_atom} -> ask_node(node_atom, meeting_id, timeout_ms)
+        :error -> {:ok, :unavailable}
+      end
+
+    case remote_result do
+      {:ok, :live} ->
+        {:ok, :live}
+
+      other ->
+        if SalixMeetNative.session_status(meeting_id) == {:ok, :live},
+          do: {:ok, :live},
+          else: other
+    end
+  end
+
+  defp ask_node(node, meeting_id, _timeout_ms) when node == node(),
     do: {:ok, SalixMeetNative.local_status(meeting_id)}
 
-  defp ask_node(node, meeting_id) do
-    case :erpc.call(node, SalixMeetNative, :local_status, [meeting_id], 5_000) do
+  defp ask_node(node, meeting_id, timeout_ms) do
+    case :erpc.call(node, SalixMeetNative, :local_status, [meeting_id], timeout_ms) do
       status when status in [:live, :none] -> {:ok, status}
       _ -> {:ok, :unavailable}
     end
   catch
     _, _ -> {:ok, :unavailable}
+  end
+
+  defp normalize_timeout_ms(ms) when is_integer(ms) and ms > 0, do: ms
+  defp normalize_timeout_ms(_), do: 5_000
+
+  defp parse_existing_node(node_name) when is_binary(node_name) do
+    {:ok, String.to_existing_atom(node_name)}
+  rescue
+    ArgumentError -> :error
   end
 
   # A draining node is about to stop its bots. For a calendar Meeting the join

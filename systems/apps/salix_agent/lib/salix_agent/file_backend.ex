@@ -57,11 +57,21 @@ defmodule SalixAgent.FileBackend do
 
   @doc "Read the file and return the precondition for an edit."
   def read_for_edit(ctx, path) do
-    if OrganizationDriveMount.matches?(path) do
-      with {:ok, body, etag} <- OrganizationDriveMount.read_for_edit(normalize_ctx(ctx), path),
-           do: {:ok, body, [if_match: etag]}
-    else
-      with {:ok, body, _truncated} <- read(ctx, path), do: {:ok, body, []}
+    ctx = normalize_ctx(ctx)
+
+    cond do
+      OrganizationDriveMount.matches?(path) ->
+        with {:ok, body, etag} <- OrganizationDriveMount.read_for_edit(ctx, path),
+             do: {:ok, body, [if_match: etag]}
+
+      SkillProjection.matches?(path) ->
+        with {:ok, _skill, _rel_path, entry} <- SkillProjection.resolve_file(ctx, path),
+             {:ok, body} <- SkillStore.read_entry(ctx_agent_id(ctx), entry) do
+          {:ok, body, [if_match: entry["hash"]]}
+        end
+
+      true ->
+        with {:ok, body, _truncated} <- read(ctx, path), do: {:ok, body, []}
     end
   end
 
@@ -167,14 +177,14 @@ defmodule SalixAgent.FileBackend do
       OrganizationDriveMount.matches?(path) ->
         OrganizationDriveMount.prepare_write(ctx, path, content, opts)
 
-      opts != [] ->
-        {:error, :unsupported_write_precondition}
-
       SkillProjection.matches?(path) ->
         with :ok <- authorize_skill_write(ctx, path, "skill_file_write"),
              {:ok, skill, rel_path, _entry} <- SkillProjection.resolve_file(ctx, path) do
-          SkillStore.prepare_file_write(ctx, skill, rel_path, content)
+          SkillStore.prepare_file_write(ctx, skill, rel_path, content, opts)
         end
+
+      opts != [] ->
+        {:error, :unsupported_write_precondition}
 
       RuntimeFiles.matches?(path) ->
         {:error, "#{RuntimeFiles.prefix()} is read-only"}

@@ -527,7 +527,8 @@ describe("DeclarativeUiView in a Home tile (real browser)", () => {
     );
     const tile = container.querySelector("section")!.getBoundingClientRect();
     const seen = lines.filter((text) => {
-      const line = page.getByText(text, { exact: true }).element();
+      const line = page.getByText(text, { exact: true }).query();
+      if (!line) return false;
       const box = line.getBoundingClientRect();
       return !line.closest("[inert]") && box.top < tile.bottom && box.left < tile.right;
     });
@@ -2118,11 +2119,13 @@ describe("DeclarativeUiView in a Home tile (real browser)", () => {
     await act(nextFrame);
     const avgEl = page.getByText("64%", { exact: true }).element() as HTMLElement;
     expect(avgEl.closest("[inert]")).toBeNull();
-    const headEl = page
-      .getByText("Hourly trend", { exact: true })
-      .element() as HTMLElement;
-    expect(headEl.closest("[inert]")).not.toBeNull();
-    expect(getComputedStyle(headEl).visibility).toBe("hidden");
+    const headEl = page.getByText("Hourly trend", { exact: true }).query();
+    if (headEl) {
+      expect(headEl.closest("[inert]")).not.toBeNull();
+      expect(getComputedStyle(headEl).visibility).toBe("hidden");
+    } else {
+      expect(headEl).toBeNull();
+    }
     groupedSmall.unmount();
 
     // 3. Small 4-column table contracts to Service + p95 with zero right-edge clipping of numeric values
@@ -2993,5 +2996,1605 @@ describe("DeclarativeUiView in a Home tile (real browser)", () => {
     const afterSlots = Array.from(container.querySelectorAll("[data-cir-lead-slot]"));
     expect(afterSlots.length).toBe(2);
     expect(afterSlots[0]!.getBoundingClientRect().width).toBeGreaterThan(beforeW + 10);
+  });
+});
+
+function makeSalesPayload(orders: string): DeclarativeUiPayload {
+  return {
+    version: 5,
+    summary: "Sales",
+    view: {
+      type: "surface",
+      title: "Sales",
+      children: [
+        {
+          type: "grid",
+          cols: 2,
+          children: [
+            { type: "metric", label: "Orders", value: orders },
+            { type: "metric", label: "Revenue", value: "$2,280" },
+          ],
+        },
+      ],
+    },
+  };
+}
+
+function ProdWidgetHost({
+  width,
+  maxHeight,
+  height,
+  children,
+}: {
+  width: number;
+  maxHeight?: number;
+  height?: number;
+  children: React.ReactNode;
+}) {
+  return (
+    <div
+      className="comma-widget-body"
+      data-widget-body=""
+      style={{
+        display: "flex",
+        flexDirection: "column",
+        width,
+        ...(maxHeight !== undefined ? { maxHeight } : {}),
+        ...(height !== undefined ? { height } : {}),
+      }}
+    >
+      <div className="comma-widget-content flex min-h-0 flex-1 flex-col">
+        <div className="comma-chat-widget flex min-h-0 flex-1 flex-col">{children}</div>
+      </div>
+    </div>
+  );
+}
+
+describe("DeclarativeUiView tile height budget, Stage 4 metric fit, and Grid rolling lock (real browser)", () => {
+  it("unmounts overflowing groups deterministically with zero dead whitespace and aligned more button", async () => {
+    await page.viewport(480, 420);
+    let expanded = 0;
+    const agendaPayload: DeclarativeUiPayload = {
+      version: 5,
+      summary: "Today Agenda",
+      view: {
+        type: "surface",
+        title: "Today Agenda",
+        children: [
+          {
+            type: "grid",
+            cols: 4,
+            children: [
+              { type: "metric", label: "Due", value: 4 },
+              { type: "metric", label: "Meetings", value: 3 },
+              { type: "metric", label: "Done", value: 7 },
+              { type: "metric", label: "Blocked", value: 1 },
+            ],
+          },
+          { type: "divider" },
+          { type: "text", role: "label", text: "Priority Tasks" },
+          {
+            type: "list",
+            items: [
+              { title: "Finalize Q3 API spec", meta: "10:00" },
+              { title: "Review PR from lin@example.com", meta: "11:30" },
+            ],
+          },
+          { type: "divider" },
+          { type: "text", role: "label", text: "Upcoming Meetings" },
+          {
+            type: "list",
+            items: [
+              { title: "Weekly Design Review", lead: "14:30" },
+              { title: "Backend Sync", lead: "16:00" },
+            ],
+          },
+        ],
+      },
+    };
+    const { container } = render(
+      <CommaI18nProvider locale={locale}>
+        <div
+          style={{
+            display: "flex",
+            flexDirection: "column",
+            width: 320,
+            maxHeight: 220,
+          }}
+        >
+          <DeclarativeUiView
+            payload={agendaPayload}
+            size="large"
+            locale="en"
+            onExpand={() => {
+              expanded += 1;
+            }}
+            onSaveState={() => {}}
+            onRequest={() => {}}
+            onOpenLink={() => {}}
+            onError={() => {}}
+          />
+        </div>
+      </CommaI18nProvider>
+    );
+    await act(nextFrame);
+    await act(nextFrame);
+
+    // Overflowing second section must be unmounted (zero inert dead whitespace) and replaced by a more button.
+    expect(container.querySelector("[inert]")).toBeNull();
+    expect(container.textContent).not.toContain("Upcoming Meetings");
+    const moreBtn = page
+      .getByRole("button", { name: /more/i })
+      .element() as HTMLButtonElement;
+    expect(moreBtn).toBeTruthy();
+    const dueEl = page.getByText("Due", { exact: true }).element();
+    // Button text ink left edge aligns with body left edge (button has -ml-sm + px-sm).
+    const moreRange = document.createRange();
+    moreRange.selectNodeContents(moreBtn);
+    expect(
+      Math.abs(
+        moreRange.getBoundingClientRect().left - dueEl.getBoundingClientRect().left
+      )
+    ).toBeLessThanOrEqual(1.5);
+    await userEvent.click(moreBtn);
+    expect(expanded).toBe(1);
+  });
+
+  it("folds 4-col ultra-long metric grid down to 1 column and shrinks proportionally without clipping", async () => {
+    await page.viewport(480, 420);
+    const ultraPayload: DeclarativeUiPayload = {
+      version: 5,
+      summary: "Treasury",
+      view: {
+        type: "surface",
+        title: "Treasury",
+        children: [
+          {
+            type: "grid",
+            cols: 4,
+            children: [
+              { type: "metric", label: "Total Assets", value: "$1,234,567,890,123.45" },
+              { type: "metric", label: "Liquid Cash", value: "$987,654,321.00" },
+            ],
+          },
+        ],
+      },
+    };
+    const { container } = render(
+      <CommaI18nProvider locale={locale}>
+        <div
+          style={{
+            display: "flex",
+            flexDirection: "column",
+            width: 240,
+            maxHeight: 260,
+          }}
+        >
+          <DeclarativeUiView
+            payload={ultraPayload}
+            size="large"
+            locale="en"
+            onSaveState={() => {}}
+            onRequest={() => {}}
+            onOpenLink={() => {}}
+            onError={() => {}}
+          />
+        </div>
+      </CommaI18nProvider>
+    );
+    await act(nextFrame);
+    await act(nextFrame);
+
+    const gridEl = container.querySelector(
+      "[style*='grid-template-columns']"
+    ) as HTMLElement;
+    expect(gridEl.style.gridTemplateColumns).toMatch(
+      /^repeat\(1, minmax\(0(px)?, 1fr\)\)$/
+    );
+    const longEl = page.getByText("$1,234,567,890,123.45").element() as HTMLElement;
+    const cellRect = gridEl.getBoundingClientRect();
+    expect(longEl.getBoundingClientRect().width).toBeLessThanOrEqual(
+      cellRect.width + 1
+    );
+  });
+
+  it("keeps sibling metrics in the same Grid at identical font size across refresh", async () => {
+    await page.viewport(480, 420);
+    const view = render(
+      <CommaI18nProvider locale={locale}>
+        <div style={{ display: "flex", flexDirection: "column", width: 260 }}>
+          <DeclarativeUiView
+            payload={makeSalesPayload("$12,580")}
+            size="large"
+            locale="en"
+            onSaveState={() => {}}
+            onRequest={() => {}}
+            onOpenLink={() => {}}
+            onError={() => {}}
+          />
+        </div>
+      </CommaI18nProvider>
+    );
+    await act(nextFrame);
+    view.rerender(
+      <CommaI18nProvider locale={locale}>
+        <div style={{ display: "flex", flexDirection: "column", width: 260 }}>
+          <DeclarativeUiView
+            payload={makeSalesPayload("$980")}
+            size="large"
+            locale="en"
+            onSaveState={() => {}}
+            onRequest={() => {}}
+            onOpenLink={() => {}}
+            onError={() => {}}
+          />
+        </div>
+      </CommaI18nProvider>
+    );
+    await act(nextFrame);
+    const metricVals = Array.from(
+      view.container.querySelectorAll<HTMLElement>("span[aria-label]")
+    );
+    expect(metricVals.length).toBe(2);
+    expect(getComputedStyle(metricVals[0]!).fontSize).toBe(
+      getComputedStyle(metricVals[1]!).fontSize
+    );
+  });
+
+  it("activates computeVisibleBudget through 4-layer prod .comma-widget-body DOM for Large/Medium Today Agenda and 5-group Large", async () => {
+    await page.viewport(480, 520);
+    const agendaPayload: DeclarativeUiPayload = {
+      version: 5,
+      summary: "Today Agenda",
+      view: {
+        type: "surface",
+        title: "Today Agenda",
+        children: [
+          {
+            type: "grid",
+            cols: 4,
+            children: [
+              { type: "metric", label: "Due", value: 4 },
+              { type: "metric", label: "Meetings", value: 3 },
+              { type: "metric", label: "Done", value: 7 },
+              { type: "metric", label: "Blocked", value: 1 },
+            ],
+          },
+          { type: "divider" },
+          {
+            type: "inset",
+            children: [
+              {
+                type: "text",
+                role: "caption",
+                text: "Focus window 14:00-16:00 · 2 tasks due",
+              },
+            ],
+          },
+          { type: "text", role: "label", text: "Priority Tasks" },
+          {
+            type: "list",
+            items: [
+              {
+                title: "Finalize Q3 API spec",
+                subtitle: "Design review",
+                meta: "10:00",
+              },
+              {
+                title: "Review PR from lin@example.com",
+                subtitle: "CI checks",
+                meta: "11:30",
+              },
+            ],
+          },
+          { type: "divider" },
+          { type: "text", role: "label", text: "Upcoming Meetings" },
+          {
+            type: "list",
+            items: [
+              { title: "Weekly Design Review", lead: "14:30" },
+              { title: "Backend Sync", lead: "16:00" },
+            ],
+          },
+        ],
+      },
+    };
+    for (const cfg of [
+      { size: "large" as const, maxHeight: 320 },
+      { size: "medium" as const, maxHeight: 154 },
+    ]) {
+      const { container, unmount } = render(
+        <CommaI18nProvider locale={locale}>
+          <ProdWidgetHost width={320} maxHeight={cfg.maxHeight}>
+            <DeclarativeUiView
+              payload={agendaPayload}
+              size={cfg.size}
+              locale="en"
+              onExpand={() => {}}
+              onSaveState={() => {}}
+              onRequest={() => {}}
+              onOpenLink={() => {}}
+              onError={() => {}}
+            />
+          </ProdWidgetHost>
+        </CommaI18nProvider>
+      );
+      await act(nextFrame);
+      await act(nextFrame);
+      expect(container.querySelector("[inert]")).toBeNull();
+      expect(container.textContent).toMatch(/\d+ more/);
+      if (cfg.size === "large") {
+        expect(container.textContent).toContain("Finalize Q3 API spec");
+        const clipRect = container
+          .querySelector<HTMLElement>(".comma-widget-body")!
+          .getBoundingClientRect();
+        const blocks = Array.from(
+          container.querySelectorAll<HTMLElement>("section > div > *, ul > li")
+        ).filter((el) => {
+          const r = el.getBoundingClientRect();
+          return (
+            r.width > 0.5 &&
+            r.height > 0.5 &&
+            getComputedStyle(el).visibility !== "hidden"
+          );
+        });
+        const topBlocks = blocks.filter((el) => !el.matches("ul > li"));
+        for (let i = 0; i < topBlocks.length; i++) {
+          const a = topBlocks[i]!.getBoundingClientRect();
+          expect(a.bottom).toBeLessThanOrEqual(clipRect.bottom + 1);
+          for (let j = i + 1; j < topBlocks.length; j++) {
+            const b = topBlocks[j]!.getBoundingClientRect();
+            const overlapX = a.left < b.right - 1 && b.left < a.right - 1;
+            const overlapY = a.top < b.bottom - 1 && b.top < a.bottom - 1;
+            expect(overlapX && overlapY).toBe(false);
+          }
+        }
+      }
+      if (container.textContent?.includes("Upcoming Meetings")) {
+        expect(container.textContent).toContain("Weekly Design Review");
+      }
+      unmount();
+    }
+
+    const fiveGroupsPayload: DeclarativeUiPayload = {
+      version: 5,
+      summary: "Five Sections",
+      view: {
+        type: "surface",
+        title: "Five Sections",
+        children: [
+          { type: "text", role: "label", text: "Section 1" },
+          { type: "list", items: [{ title: "S1 Row 1" }, { title: "S1 Row 2" }] },
+          { type: "text", role: "label", text: "Section 2" },
+          { type: "list", items: [{ title: "S2 Row 1" }, { title: "S2 Row 2" }] },
+          { type: "text", role: "label", text: "Section 3" },
+          { type: "list", items: [{ title: "S3 Row 1" }, { title: "S3 Row 2" }] },
+          { type: "text", role: "label", text: "Section 4" },
+          { type: "list", items: [{ title: "S4 Row 1" }, { title: "S4 Row 2" }] },
+          { type: "text", role: "label", text: "Section 5" },
+          { type: "list", items: [{ title: "S5 Row 1" }, { title: "S5 Row 2" }] },
+        ],
+      },
+    };
+    const fiveView = render(
+      <CommaI18nProvider locale={locale}>
+        <ProdWidgetHost width={320} maxHeight={260}>
+          <DeclarativeUiView
+            payload={fiveGroupsPayload}
+            size="large"
+            locale="en"
+            onExpand={() => {}}
+            onSaveState={() => {}}
+            onRequest={() => {}}
+            onOpenLink={() => {}}
+            onError={() => {}}
+          />
+        </ProdWidgetHost>
+      </CommaI18nProvider>
+    );
+    await act(nextFrame);
+    await act(nextFrame);
+    expect(fiveView.container.querySelector("[inert]")).toBeNull();
+    expect(fiveView.container.textContent).toMatch(/\d+ more/);
+    expect(fiveView.container.textContent).not.toContain("Section 5");
+    fiveView.unmount();
+  });
+
+  it("preserves Stack.each and Row.each items under 4-layer prod DOM budget", async () => {
+    await page.viewport(480, 420);
+    const eachCir = {
+      version: 6,
+      format: "cir/1",
+      summary: "Each Test",
+      clock: "none",
+      consts: [],
+      data: {
+        stackItems: ["Stack A", "Stack B", "Stack C"],
+        rowItems: ["Pill 1", "Pill 2", "Pill 3"],
+      },
+      state: {},
+      exprs: [["data", "stackItems"], ["item"], ["data", "rowItems"]],
+      handlers: [],
+      nodes: [
+        { type: "Surface", props: { title: "Each Card" }, children: [1, 2] },
+        { type: "Stack", props: { gap: "xs" }, each: { listExpr: 0, templateNode: 3 } },
+        { type: "Row", props: { gap: "xs" }, each: { listExpr: 2, templateNode: 4 } },
+        { type: "Text", props: { text: { $expr: 1 } } },
+        { type: "Badge", props: { label: { $expr: 1 } } },
+      ],
+      root: 0,
+    } as never;
+    const { container } = render(
+      <CommaI18nProvider locale={locale}>
+        <ProdWidgetHost width={320} maxHeight={320}>
+          <DeclarativeUiView
+            payload={eachCir}
+            size="large"
+            locale="en"
+            onSaveState={() => {}}
+            onRequest={() => {}}
+            onOpenLink={() => {}}
+            onError={() => {}}
+          />
+        </ProdWidgetHost>
+      </CommaI18nProvider>
+    );
+    await act(nextFrame);
+    await act(nextFrame);
+    for (const label of [
+      "Stack A",
+      "Stack B",
+      "Stack C",
+      "Pill 1",
+      "Pill 2",
+      "Pill 3",
+    ]) {
+      expect(container.textContent).toContain(label);
+    }
+  });
+
+  it("reports cropped rows as N more in Medium 8-row List under 4-layer prod DOM (zero silent drop)", async () => {
+    await page.viewport(480, 420);
+    const eightRowPayload: DeclarativeUiPayload = {
+      version: 5,
+      summary: "Medium List",
+      view: {
+        type: "surface",
+        title: "Medium List",
+        children: [
+          {
+            type: "list",
+            items: Array.from({ length: 8 }, (_, i) => ({
+              title: `Queue Item ${i + 1}`,
+            })),
+          },
+        ],
+      },
+    };
+    const { container } = render(
+      <CommaI18nProvider locale={locale}>
+        <ProdWidgetHost width={320} maxHeight={154} height={154}>
+          <DeclarativeUiView
+            payload={eightRowPayload}
+            size="medium"
+            locale="en"
+            onExpand={() => {}}
+            onSaveState={() => {}}
+            onRequest={() => {}}
+            onOpenLink={() => {}}
+            onError={() => {}}
+          />
+        </ProdWidgetHost>
+      </CommaI18nProvider>
+    );
+    await act(nextFrame);
+    await act(nextFrame);
+    expect(container.textContent).toContain("Queue Item 1");
+    expect(container.textContent).toMatch(/\d+ more/);
+  });
+
+  it("reports cropped rows as N more in Medium 8-row Table under 4-layer prod DOM (zero silent drop)", async () => {
+    await page.viewport(480, 420);
+    const table8Payload: DeclarativeUiPayload = {
+      version: 5,
+      summary: "Jobs Table",
+      view: {
+        type: "surface",
+        title: "Jobs",
+        children: [
+          {
+            type: "table",
+            columns: ["Job", "Status"],
+            rows: Array.from({ length: 8 }, (_, i) => [`Build ${i + 1}`, "ok"]),
+          },
+        ],
+      },
+    };
+    const { container } = render(
+      <CommaI18nProvider locale={locale}>
+        <ProdWidgetHost width={320} maxHeight={154} height={154}>
+          <DeclarativeUiView
+            payload={table8Payload}
+            size="medium"
+            locale="en"
+            onExpand={() => {}}
+            onSaveState={() => {}}
+            onRequest={() => {}}
+            onOpenLink={() => {}}
+            onError={() => {}}
+          />
+        </ProdWidgetHost>
+      </CommaI18nProvider>
+    );
+    await act(nextFrame);
+    await act(nextFrame);
+    expect(container.textContent).toContain("Build 1");
+    expect(container.textContent).toMatch(/\d+ more/);
+  });
+
+  it("shows N more when Medium 1-line body text + 3-item Stack each overflows under 4-layer prod DOM", async () => {
+    await page.viewport(480, 420);
+    const overflowEachCir = {
+      version: 6,
+      format: "cir/1",
+      summary: "Release Notes",
+      clock: "none",
+      consts: [],
+      data: {
+        notes: [
+          "First release highlight covering desktop layout fixes and metric scaling",
+          "Second release highlight covering table pagination and compact tiles",
+          "Third release highlight covering keyboard focus and dark mode contrast",
+        ],
+      },
+      state: {},
+      exprs: [["data", "notes"], ["item"]],
+      handlers: [],
+      nodes: [
+        {
+          type: "Surface",
+          props: { title: "Release Notes" },
+          children: [1, 2, 3],
+        },
+        {
+          type: "Text",
+          props: { text: "Summary of this week's client improvements" },
+        },
+        {
+          type: "Stack",
+          props: { gap: "xs" },
+          each: { listExpr: 0, templateNode: 4 },
+        },
+        {
+          type: "Text",
+          props: {
+            role: "caption",
+            text: "Footer note that should not silently vanish",
+          },
+        },
+        { type: "Text", props: { text: { $expr: 1 } } },
+      ],
+      root: 0,
+    } as never;
+    const { container } = render(
+      <CommaI18nProvider locale={locale}>
+        <ProdWidgetHost width={320} maxHeight={154} height={154}>
+          <DeclarativeUiView
+            payload={overflowEachCir}
+            size="medium"
+            locale="en"
+            onExpand={() => {}}
+            onSaveState={() => {}}
+            onRequest={() => {}}
+            onOpenLink={() => {}}
+            onError={() => {}}
+          />
+        </ProdWidgetHost>
+      </CommaI18nProvider>
+    );
+    await act(nextFrame);
+    await act(nextFrame);
+    expect(container.textContent).toContain("Summary of this week");
+    expect(container.textContent).toMatch(/\d+ more/);
+    expect(container.textContent).not.toContain(
+      "Footer note that should not silently vanish"
+    );
+  });
+
+  it("fits Small (154x154) 4-metric and 3-metric Grids with visible unclipped N more", async () => {
+    await page.viewport(480, 420);
+    const cases: Array<{
+      name: string;
+      cols: 1 | 2 | 3 | 4;
+      metrics: Array<{ label: string; value: number }>;
+    }> = [
+      {
+        name: "4 metrics",
+        cols: 4,
+        metrics: [
+          { label: "Due", value: 4 },
+          { label: "Meetings", value: 3 },
+          { label: "Done", value: 7 },
+          { label: "Blocked", value: 1 },
+        ],
+      },
+      {
+        name: "3 metrics",
+        cols: 3,
+        metrics: [
+          { label: "Due", value: 4 },
+          { label: "Meetings", value: 3 },
+          { label: "Done", value: 7 },
+        ],
+      },
+    ];
+    for (const tc of cases) {
+      const payload: DeclarativeUiPayload = {
+        version: 5,
+        summary: `Today ${tc.name}`,
+        view: {
+          type: "surface",
+          title: "Today",
+          children: [
+            {
+              type: "grid",
+              cols: tc.cols,
+              children: tc.metrics.map((m) => ({
+                type: "metric",
+                label: m.label,
+                value: m.value,
+              })),
+            },
+            { type: "divider" },
+            {
+              type: "inset",
+              children: [
+                { type: "text", role: "caption", text: "Starting soon · 14:30" },
+              ],
+            },
+            { type: "text", role: "label", text: "GitHub" },
+            {
+              type: "list",
+              items: [{ title: "PR #9801 · Home tile fit", meta: "open" }],
+            },
+          ],
+        },
+      };
+      const { container, unmount } = render(
+        <CommaI18nProvider locale={locale}>
+          <ProdWidgetHost width={154} maxHeight={154} height={154}>
+            <DeclarativeUiView
+              payload={payload}
+              size="small"
+              locale="en"
+              onExpand={() => {}}
+              onSaveState={() => {}}
+              onRequest={() => {}}
+              onOpenLink={() => {}}
+              onError={() => {}}
+            />
+          </ProdWidgetHost>
+        </CommaI18nProvider>
+      );
+      await act(nextFrame);
+      await act(nextFrame);
+      const clipRect = container
+        .querySelector<HTMLElement>(".comma-widget-body")!
+        .getBoundingClientRect();
+      const figures = Array.from(
+        container.querySelectorAll<HTMLElement>("span[aria-label]")
+      );
+      expect(figures.length).toBe(tc.metrics.length);
+      for (const fig of figures) {
+        const r = fig.getBoundingClientRect();
+        expect(getComputedStyle(fig).visibility).not.toBe("hidden");
+        expect(parseFloat(getComputedStyle(fig).fontSize)).toBeLessThanOrEqual(20);
+        expect(r.bottom).toBeLessThanOrEqual(clipRect.bottom + 0.5);
+      }
+      const moreEl = Array.from(
+        container.querySelectorAll<HTMLElement>("button, span")
+      ).find((el) => /^\d+ more$/.test(el.textContent?.trim() ?? ""));
+      expect(moreEl).toBeTruthy();
+      expect(getComputedStyle(moreEl!).visibility).not.toBe("hidden");
+      expect(moreEl!.getBoundingClientRect().bottom).toBeLessThanOrEqual(
+        clipRect.bottom + 0.5
+      );
+      unmount();
+    }
+  });
+
+  it("shows GITHUB heading and at least one PR row with zero overlap in Mafuzhen-style Today Large (320x320)", async () => {
+    await page.viewport(480, 520);
+    const todayLargePayload: DeclarativeUiPayload = {
+      version: 5,
+      summary: "Today",
+      view: {
+        type: "surface",
+        title: "Today",
+        children: [
+          {
+            type: "grid",
+            cols: 4,
+            children: [
+              { type: "metric", label: "Due", value: 4 },
+              { type: "metric", label: "Meetings", value: 3 },
+              { type: "metric", label: "Done", value: 7 },
+              { type: "metric", label: "Blocked", value: 1 },
+            ],
+          },
+          {
+            type: "inset",
+            children: [
+              {
+                type: "text",
+                role: "caption",
+                text: "Starting soon · Design review in 15m",
+              },
+            ],
+          },
+          { type: "text", role: "label", text: "GITHUB" },
+          {
+            type: "list",
+            items: [
+              {
+                title: "PR #9801 · Home tile fit",
+                subtitle: "AFK-surf/Cue · checks green",
+                meta: "10m",
+              },
+              {
+                title: "PR #9812 · Preserve delegated identity",
+                subtitle: "AFK-surf/Cue · review requested",
+                meta: "25m",
+              },
+            ],
+          },
+          { type: "text", role: "label", text: "STATION" },
+          {
+            type: "list",
+            items: [
+              { title: "tokyo-mac-studio-0", subtitle: "Metal GPU ready", meta: "ok" },
+              { title: "pvg-office-1", subtitle: "Linux builder", meta: "ok" },
+            ],
+          },
+        ],
+      },
+    };
+    const { container, unmount } = render(
+      <CommaI18nProvider locale={locale}>
+        <ProdWidgetHost width={320} maxHeight={320} height={320}>
+          <DeclarativeUiView
+            payload={todayLargePayload}
+            size="large"
+            locale="en"
+            onExpand={() => {}}
+            onSaveState={() => {}}
+            onRequest={() => {}}
+            onOpenLink={() => {}}
+            onError={() => {}}
+          />
+        </ProdWidgetHost>
+      </CommaI18nProvider>
+    );
+    await act(nextFrame);
+    await act(nextFrame);
+    const clipRect = container
+      .querySelector<HTMLElement>(".comma-widget-body")!
+      .getBoundingClientRect();
+    expect(container.textContent).toContain("GITHUB");
+    expect(container.textContent).toContain("PR #9801 · Home tile fit");
+    const moreEl = Array.from(
+      container.querySelectorAll<HTMLElement>("button, span")
+    ).find((el) => /^\d+ more$/.test(el.textContent?.trim() ?? ""));
+    expect(moreEl).toBeTruthy();
+    expect(getComputedStyle(moreEl!).visibility).not.toBe("hidden");
+    expect(moreEl!.getBoundingClientRect().bottom).toBeLessThanOrEqual(
+      clipRect.bottom + 0.5
+    );
+    const bodyChildren = Array.from(
+      container.querySelectorAll<HTMLElement>("section > div > *")
+    ).filter((el) => {
+      const r = el.getBoundingClientRect();
+      return (
+        r.width > 0.5 && r.height > 0.5 && getComputedStyle(el).visibility !== "hidden"
+      );
+    });
+    for (let i = 0; i < bodyChildren.length; i++) {
+      const a = bodyChildren[i]!.getBoundingClientRect();
+      expect(a.bottom).toBeLessThanOrEqual(clipRect.bottom + 1);
+      for (let j = i + 1; j < bodyChildren.length; j++) {
+        const b = bodyChildren[j]!.getBoundingClientRect();
+        const overlapX = a.left < b.right - 1 && b.left < a.right - 1;
+        const overlapY = a.top < b.bottom - 1 && b.top < a.bottom - 1;
+        expect(overlapX && overlapY).toBe(false);
+      }
+    }
+    unmount();
+  });
+
+  it("sweeps Large heights 280..380 (step 6px) across 4 mixed layouts with zero text clipping, zero orphan headings, and zero silent drops", async () => {
+    const heights: number[] = [];
+    for (let h = 280; h <= 380; h += 6) heights.push(h);
+    if (heights[heights.length - 1] !== 380) heights.push(380);
+
+    const scenarios: Array<{
+      name: string;
+      payload: DeclarativeUiPayload;
+      headings: Array<{ title: string; rowPrefix: string }>;
+      allRowPrefixes: Array<{ prefix: string; count: number }>;
+    }> = [
+      {
+        name: "Today Agenda (dual Stack[label, List])",
+        payload: {
+          version: 5,
+          summary: "Today Agenda",
+          view: {
+            type: "surface",
+            title: "Today Agenda",
+            icon: "calendar",
+            source: "Calendar & Tasks",
+            children: [
+              {
+                type: "grid",
+                cols: 4,
+                children: [
+                  { type: "metric", label: "Due", value: 4 },
+                  { type: "metric", label: "Meetings", value: 3 },
+                  { type: "metric", label: "Done", value: 7 },
+                  { type: "metric", label: "Blocked", value: 1 },
+                ],
+              },
+              { type: "divider" },
+              {
+                type: "inset",
+                children: [
+                  {
+                    type: "text",
+                    role: "caption",
+                    text: "Focus window 14:00-16:00 · 2 tasks due before 18:00",
+                  },
+                ],
+              },
+              {
+                type: "stack",
+                gap: "xs",
+                children: [
+                  { type: "text", role: "label", text: "UPCOMING MEETINGS" },
+                  {
+                    type: "list",
+                    items: [
+                      { title: "M0 Weekly Design Review", meta: "10:30" },
+                      { title: "M1 Backend API Sync", meta: "13:00" },
+                      { title: "M2 Sprint Planning", meta: "15:30" },
+                    ],
+                  },
+                ],
+              },
+              {
+                type: "stack",
+                gap: "xs",
+                children: [
+                  { type: "text", role: "label", text: "PRIORITY TASKS" },
+                  {
+                    type: "list",
+                    items: [
+                      { title: "T0 Finalize Q3 API spec", meta: "Due 17:00" },
+                      { title: "T1 Review PR #9821", meta: "Due 18:00" },
+                      { title: "T2 Ship Home tile fix", meta: "Today" },
+                      { title: "T3 Update release notes", meta: "Tomorrow" },
+                    ],
+                  },
+                ],
+              },
+            ],
+          },
+        },
+        headings: [
+          { title: "UPCOMING MEETINGS", rowPrefix: "M0" },
+          { title: "PRIORITY TASKS", rowPrefix: "T0" },
+        ],
+        allRowPrefixes: [
+          { prefix: "M", count: 3 },
+          { prefix: "T", count: 4 },
+        ],
+      },
+      {
+        name: "List(2) + List(8)",
+        payload: {
+          version: 5,
+          summary: "Dual Lists",
+          view: {
+            type: "surface",
+            title: "Dual Lists",
+            children: [
+              { type: "text", role: "label", text: "SHORT LIST" },
+              {
+                type: "list",
+                items: [{ title: "S0 Short row zero" }, { title: "S1 Short row one" }],
+              },
+              { type: "text", role: "label", text: "LONG LIST" },
+              {
+                type: "list",
+                items: Array.from({ length: 8 }, (_, i) => ({
+                  title: `L${i} Long row item ${i}`,
+                })),
+              },
+            ],
+          },
+        },
+        headings: [
+          { title: "SHORT LIST", rowPrefix: "S0" },
+          { title: "LONG LIST", rowPrefix: "L0" },
+        ],
+        allRowPrefixes: [
+          { prefix: "S", count: 2 },
+          { prefix: "L", count: 8 },
+        ],
+      },
+      {
+        name: "Today (4 metrics + Inset + 2 subtitle lists)",
+        payload: {
+          version: 5,
+          summary: "Today",
+          view: {
+            type: "surface",
+            title: "Today",
+            icon: "calendar",
+            source: "Apr 15",
+            children: [
+              {
+                type: "grid",
+                cols: 4,
+                children: [
+                  { type: "metric", label: "Events", value: 3 },
+                  { type: "metric", label: "Open PRs", value: 4 },
+                  { type: "metric", label: "Review", value: 2 },
+                  { type: "metric", label: "Alerts", value: 1 },
+                ],
+              },
+              {
+                type: "inset",
+                children: [
+                  {
+                    type: "text",
+                    role: "caption",
+                    text: "Next up: Design review in 25m · Room 4B",
+                  },
+                ],
+              },
+              { type: "text", role: "label", text: "CALENDAR" },
+              {
+                type: "list",
+                items: [
+                  {
+                    title: "C0 Design review",
+                    subtitle: "10:00 - 11:00 · Room 4B",
+                  },
+                  {
+                    title: "C1 Infra sync",
+                    subtitle: "14:00 - 14:30 · Meet",
+                  },
+                ],
+              },
+              { type: "text", role: "label", text: "GITHUB" },
+              {
+                type: "list",
+                items: [
+                  {
+                    title: "G0 PR #9821 Home tile fit",
+                    subtitle: "AFK-surf/Cue · CI running",
+                  },
+                  {
+                    title: "G1 PR #9815 Pion grid cap",
+                    subtitle: "AFK-surf/Cue · Approved",
+                  },
+                  {
+                    title: "G2 PR #9801 Surface budget",
+                    subtitle: "AFK-surf/Cue · Merged",
+                  },
+                ],
+              },
+            ],
+          },
+        },
+        headings: [
+          { title: "CALENDAR", rowPrefix: "C0" },
+          { title: "GITHUB", rowPrefix: "G0" },
+        ],
+        allRowPrefixes: [
+          { prefix: "C", count: 2 },
+          { prefix: "G", count: 3 },
+        ],
+      },
+      {
+        name: "Table(6) + List(5)",
+        payload: {
+          version: 5,
+          summary: "Table and List",
+          view: {
+            type: "surface",
+            title: "Table and List",
+            children: [
+              { type: "text", role: "label", text: "METRICS TABLE" },
+              {
+                type: "table",
+                columns: ["Service", "P99"],
+                rows: Array.from({ length: 6 }, (_, i) => [
+                  `TB${i} Service ${i}`,
+                  `${12 + i}ms`,
+                ]),
+              },
+              { type: "text", role: "label", text: "RECENT ALERTS" },
+              {
+                type: "list",
+                items: Array.from({ length: 5 }, (_, i) => ({
+                  title: `AL${i} Alert notice ${i}`,
+                })),
+              },
+            ],
+          },
+        },
+        headings: [
+          { title: "METRICS TABLE", rowPrefix: "TB0" },
+          { title: "RECENT ALERTS", rowPrefix: "AL0" },
+        ],
+        allRowPrefixes: [
+          { prefix: "TB", count: 6 },
+          { prefix: "AL", count: 5 },
+        ],
+      },
+    ];
+
+    for (const sc of scenarios) {
+      for (const h of heights) {
+        const { container, unmount } = render(
+          <CommaI18nProvider locale={locale}>
+            <div className="flex flex-col" style={{ width: 320, height: h }}>
+              <div className="comma-widget-body flex min-h-0 flex-1 flex-col overflow-hidden">
+                <div className="relative flex min-h-0 flex-1 flex-col">
+                  <div className="flex min-h-0 flex-1 flex-col">
+                    <DeclarativeUiView
+                      payload={sc.payload}
+                      size="large"
+                      locale="en"
+                      onSaveState={() => {}}
+                      onRequest={() => {}}
+                      onOpenLink={() => {}}
+                      onError={() => {}}
+                    />
+                  </div>
+                </div>
+              </div>
+            </div>
+          </CommaI18nProvider>
+        );
+        await act(async () => {
+          await nextFrame();
+          await nextFrame();
+          await nextFrame();
+        });
+
+        const clipEl = container.querySelector<HTMLElement>(".comma-widget-body")!;
+        const clipRect = clipEl.getBoundingClientRect();
+        const isVisibleInClip = (el: HTMLElement) => {
+          const style = getComputedStyle(el);
+          if (
+            style.visibility === "hidden" ||
+            style.display === "none" ||
+            style.opacity === "0"
+          ) {
+            return false;
+          }
+          const r = el.getBoundingClientRect();
+          return (
+            r.width > 0.5 &&
+            r.height > 0.5 &&
+            r.top < clipRect.bottom &&
+            r.bottom > clipRect.top
+          );
+        };
+        const ctx = `${sc.name} @ h=${h}`;
+
+        // 1. Real text/row-level rect check: zero half-clipped text, rows, paginators, or N more buttons
+        const textLeaves = Array.from(
+          clipEl.querySelectorAll<HTMLElement>(
+            "li, tr, p, span, button, [data-card-paginator]"
+          )
+        ).filter((el) => {
+          if (!el.textContent?.trim()) return false;
+          const style = getComputedStyle(el);
+          if (
+            style.visibility === "hidden" ||
+            style.display === "none" ||
+            style.opacity === "0"
+          ) {
+            return false;
+          }
+          const r = el.getBoundingClientRect();
+          return r.width > 0.5 && r.height > 0.5;
+        });
+
+        for (const el of textLeaves) {
+          const r = el.getBoundingClientRect();
+          expect(
+            r.bottom,
+            `${ctx}: element "${el.textContent?.trim().slice(0, 40)}" clipped at bottom (${r.bottom.toFixed(1)} > ${clipRect.bottom.toFixed(1)})`
+          ).toBeLessThanOrEqual(clipRect.bottom + 1.0);
+          expect(
+            r.top,
+            `${ctx}: element "${el.textContent?.trim().slice(0, 40)}" clipped at top`
+          ).toBeGreaterThanOrEqual(clipRect.top - 1.0);
+        }
+
+        // 2. Zero orphan headings: any visible section heading must have its first row visible
+        const visibleText = textLeaves
+          .filter((el) => isVisibleInClip(el))
+          .map((el) => el.textContent ?? "")
+          .join("\n");
+        for (const hd of sc.headings) {
+          if (visibleText.includes(hd.title)) {
+            expect(
+              visibleText.includes(hd.rowPrefix),
+              `${ctx}: orphan heading "${hd.title}" without row "${hd.rowPrefix}"`
+            ).toBe(true);
+          }
+        }
+
+        // 3. Zero silent drops (per-list): if K lists/tables are incomplete, must have >= K visible paginators or visible N more
+        let incompleteLists = 0;
+        for (const { prefix, count } of sc.allRowPrefixes) {
+          let missing = false;
+          for (let i = 0; i < count; i++) {
+            if (!visibleText.includes(`${prefix}${i}`)) {
+              missing = true;
+              break;
+            }
+          }
+          if (missing) incompleteLists += 1;
+        }
+        if (incompleteLists > 0) {
+          const visiblePaginators = Array.from(
+            clipEl.querySelectorAll<HTMLElement>("span, div")
+          ).filter(
+            (el) =>
+              el.children.length === 0 &&
+              /^\d+\s*\/\s*\d+$/.test((el.textContent ?? "").trim()) &&
+              isVisibleInClip(el)
+          ).length;
+          const hasMore = Array.from(
+            clipEl.querySelectorAll<HTMLElement>("button, span")
+          ).some((el) => /\d+ more/.test(el.textContent ?? "") && isVisibleInClip(el));
+          expect(
+            visiblePaginators >= incompleteLists || hasMore,
+            `${ctx}: silent row drop (incompleteLists=${incompleteLists}, visiblePaginators=${visiblePaginators}, hasMore=${hasMore})`
+          ).toBe(true);
+        }
+
+        unmount();
+      }
+    }
+  });
+
+  it("sweeps production square w===h 280..380 and critical wrap/paginator boundaries with per-list zero silent drop", async () => {
+    const agendaTop = [
+      {
+        type: "grid" as const,
+        cols: 4 as const,
+        children: [
+          { type: "metric" as const, label: "Due", value: 4 },
+          { type: "metric" as const, label: "Meetings", value: 3 },
+          { type: "metric" as const, label: "Done", value: 7 },
+          { type: "metric" as const, label: "Blocked", value: 1 },
+        ],
+      },
+      { type: "divider" as const },
+      {
+        type: "inset" as const,
+        children: [
+          {
+            type: "text" as const,
+            role: "caption" as const,
+            text: "Focus window 14:00-16:00 · 2 tasks due before 18:00",
+          },
+        ],
+      },
+    ];
+    const agendaLists = [
+      {
+        type: "stack" as const,
+        gap: "xs" as const,
+        children: [
+          {
+            type: "text" as const,
+            role: "label" as const,
+            text: "Priority Tasks",
+          },
+          {
+            type: "list" as const,
+            items: [
+              { title: "P0 Finalize Q3 API spec", meta: "10:00" },
+              { title: "P1 Review PR from lin@example.com", meta: "11:30" },
+              { title: "P2 Sync design tokens", meta: "14:00" },
+              { title: "P3 Ship staging checklist", meta: "17:00" },
+            ],
+          },
+        ],
+      },
+      { type: "divider" as const },
+      {
+        type: "stack" as const,
+        gap: "xs" as const,
+        children: [
+          {
+            type: "text" as const,
+            role: "label" as const,
+            text: "Upcoming Meetings",
+          },
+          {
+            type: "list" as const,
+            items: [
+              { title: "M0 Weekly Design Review", lead: "14:30", meta: "30m" },
+              { title: "M1 Backend Sync with Alex", lead: "16:00", meta: "45m" },
+              { title: "M2 Release Readiness", lead: "17:30", meta: "30m" },
+            ],
+          },
+        ],
+      },
+    ];
+
+    const agendaSquare: DeclarativeUiPayload = {
+      version: 5,
+      summary: "Today Agenda",
+      view: {
+        type: "surface",
+        title: "Today Agenda",
+        children: [...agendaTop, ...agendaLists],
+      },
+    };
+
+    const agendaWithCaption: DeclarativeUiPayload = {
+      version: 5,
+      summary: "Today Agenda",
+      view: {
+        type: "surface",
+        title: "Today Agenda",
+        children: [
+          ...agendaTop,
+          {
+            type: "text",
+            role: "caption",
+            text: "Synced 2m ago from calendar",
+          },
+          ...agendaLists,
+        ],
+      },
+    };
+
+    const table6List5: DeclarativeUiPayload = {
+      version: 5,
+      summary: "Ops + Tasks",
+      view: {
+        type: "surface",
+        title: "Ops + Tasks",
+        children: [
+          {
+            type: "stack",
+            gap: "xs",
+            children: [
+              { type: "text", role: "label", text: "SERVICES" },
+              {
+                type: "table",
+                columns: ["Service", "P99"],
+                rows: Array.from({ length: 6 }, (_, i) => [
+                  `T${i} svc-${i}`,
+                  `${12 + i * 5}ms`,
+                ]),
+              },
+            ],
+          },
+          {
+            type: "stack",
+            gap: "xs",
+            children: [
+              { type: "text", role: "label", text: "ACTIONS" },
+              {
+                type: "list",
+                items: Array.from({ length: 5 }, (_, i) => ({
+                  title: `A${i} action-${i}`,
+                })),
+              },
+            ],
+          },
+        ],
+      },
+    };
+
+    const list2List8: DeclarativeUiPayload = {
+      version: 5,
+      summary: "Short + Long",
+      view: {
+        type: "surface",
+        title: "Short + Long",
+        children: [
+          {
+            type: "stack",
+            gap: "xs",
+            children: [
+              { type: "text", role: "label", text: "SHORT" },
+              {
+                type: "list",
+                items: [{ title: "SH0 Alpha" }, { title: "SH1 Beta" }],
+              },
+            ],
+          },
+          {
+            type: "stack",
+            gap: "xs",
+            children: [
+              { type: "text", role: "label", text: "LONG" },
+              {
+                type: "list",
+                items: Array.from({ length: 8 }, (_, i) => ({
+                  title: `LG${i} Long item ${i}`,
+                })),
+              },
+            ],
+          },
+        ],
+      },
+    };
+
+    const oneStack2Lists: DeclarativeUiPayload = {
+      version: 5,
+      summary: "Single Stack 2 Lists",
+      view: {
+        type: "surface",
+        title: "Single Stack 2 Lists",
+        children: [
+          {
+            type: "stack",
+            children: [
+              {
+                type: "list",
+                items: [
+                  { title: "U0 Upper zero" },
+                  { title: "U1 Upper one" },
+                  { title: "U2 Upper two" },
+                ],
+              },
+              {
+                type: "list",
+                items: [
+                  { title: "D0 Lower zero" },
+                  { title: "D1 Lower one" },
+                  { title: "D2 Lower two" },
+                  { title: "D3 Lower three" },
+                ],
+              },
+            ],
+          },
+        ],
+      },
+    };
+
+    const squarePoints = [
+      280, 286, 292, 298, 304, 310, 316, 322, 328, 334, 340, 346, 347, 348, 349, 350,
+      351, 352, 358, 364, 370, 376, 380,
+    ];
+
+    const runs: Array<{
+      name: string;
+      payload: DeclarativeUiPayload;
+      dims: Array<[number, number]>;
+      headings: Array<{ title: string; rowPrefix: string }>;
+      allRowPrefixes: Array<{ prefix: string; count: number }>;
+    }> = [
+      {
+        name: "Today Agenda square + w=320",
+        payload: agendaSquare,
+        dims: [[320, 280], ...squarePoints.map((s): [number, number] => [s, s])],
+        headings: [
+          { title: "Priority Tasks", rowPrefix: "P0" },
+          { title: "Upcoming Meetings", rowPrefix: "M0" },
+        ],
+        allRowPrefixes: [
+          { prefix: "P", count: 4 },
+          { prefix: "M", count: 3 },
+        ],
+      },
+      {
+        name: "Today Agenda + caption",
+        payload: agendaWithCaption,
+        dims: [
+          [320, 307],
+          [320, 308],
+          [320, 309],
+          [320, 310],
+        ],
+        headings: [
+          { title: "Priority Tasks", rowPrefix: "P0" },
+          { title: "Upcoming Meetings", rowPrefix: "M0" },
+        ],
+        allRowPrefixes: [
+          { prefix: "P", count: 4 },
+          { prefix: "M", count: 3 },
+        ],
+      },
+      {
+        name: "Table(6)+List(5) boundaries",
+        payload: table6List5,
+        dims: [
+          [320, 292],
+          [320, 293],
+          [320, 294],
+          [320, 295],
+          [320, 296],
+          [320, 297],
+        ],
+        headings: [
+          { title: "SERVICES", rowPrefix: "T0" },
+          { title: "ACTIONS", rowPrefix: "A0" },
+        ],
+        allRowPrefixes: [
+          { prefix: "T", count: 6 },
+          { prefix: "A", count: 5 },
+        ],
+      },
+      {
+        name: "List(2)+List(8) square",
+        payload: list2List8,
+        dims: [280, 298, 316, 334, 352, 370, 380].map((s): [number, number] => [s, s]),
+        headings: [
+          { title: "SHORT", rowPrefix: "SH0" },
+          { title: "LONG", rowPrefix: "LG0" },
+        ],
+        allRowPrefixes: [
+          { prefix: "SH", count: 2 },
+          { prefix: "LG", count: 8 },
+        ],
+      },
+      {
+        name: "onestack2lists",
+        payload: oneStack2Lists,
+        dims: [
+          [301, 301],
+          [280, 280],
+          [320, 320],
+          [352, 352],
+        ],
+        headings: [],
+        allRowPrefixes: [
+          { prefix: "U", count: 3 },
+          { prefix: "D", count: 4 },
+        ],
+      },
+    ];
+
+    for (const sc of runs) {
+      for (const [w, h] of sc.dims) {
+        const ctx = `${sc.name} @ ${w}x${h}`;
+        const { container, unmount } = render(
+          <CommaI18nProvider locale={locale}>
+            <div style={{ width: w }}>
+              <div
+                style={{
+                  position: "relative",
+                  minHeight: 154,
+                  maxHeight: h,
+                  overflow: "hidden",
+                  display: "flex",
+                  flexDirection: "column",
+                }}
+              >
+                <div
+                  className="comma-widget-body"
+                  style={{
+                    flex: "1 1 auto",
+                    minHeight: 0,
+                    display: "flex",
+                    flexDirection: "column",
+                  }}
+                >
+                  <DeclarativeUiView
+                    payload={sc.payload}
+                    size="large"
+                    locale="en"
+                    onSaveState={() => {}}
+                    onRequest={() => {}}
+                    onOpenLink={() => {}}
+                    onError={() => {}}
+                  />
+                </div>
+              </div>
+            </div>
+          </CommaI18nProvider>
+        );
+        await act(async () => {
+          await nextFrame();
+          await nextFrame();
+          await nextFrame();
+        });
+        const clipEl = container.querySelector<HTMLElement>(".comma-widget-body")!;
+
+        const clipRect = clipEl.getBoundingClientRect();
+        const isVisibleInClip = (el: HTMLElement) => {
+          const style = getComputedStyle(el);
+          if (
+            style.visibility === "hidden" ||
+            style.display === "none" ||
+            style.opacity === "0"
+          ) {
+            return false;
+          }
+          if (el.closest("[inert]")) return false;
+          const r = el.getBoundingClientRect();
+          return (
+            r.width > 0.5 &&
+            r.height > 0.5 &&
+            r.top < clipRect.bottom &&
+            r.bottom > clipRect.top
+          );
+        };
+
+        const textLeaves = Array.from(
+          clipEl.querySelectorAll<HTMLElement>("p, span, button, td, th")
+        ).filter((el) => el.children.length === 0 && el.textContent?.trim());
+
+        for (const el of textLeaves) {
+          if (!isVisibleInClip(el)) continue;
+          const r = el.getBoundingClientRect();
+          expect(
+            r.bottom,
+            `${ctx}: clipped bottom "${el.textContent?.trim().slice(0, 40)}"`
+          ).toBeLessThanOrEqual(clipRect.bottom + 1.0);
+          expect(
+            r.top,
+            `${ctx}: clipped top "${el.textContent?.trim().slice(0, 40)}"`
+          ).toBeGreaterThanOrEqual(clipRect.top - 1.0);
+        }
+
+        const visibleText = textLeaves
+          .filter((el) => isVisibleInClip(el))
+          .map((el) => el.textContent ?? "")
+          .join("\n");
+        for (const hd of sc.headings) {
+          if (visibleText.includes(hd.title)) {
+            expect(
+              visibleText.includes(hd.rowPrefix),
+              `${ctx}: orphan heading "${hd.title}"`
+            ).toBe(true);
+          }
+        }
+
+        let incompleteLists = 0;
+        for (const { prefix, count } of sc.allRowPrefixes) {
+          let missing = false;
+          for (let i = 0; i < count; i++) {
+            if (!visibleText.includes(`${prefix}${i}`)) {
+              missing = true;
+              break;
+            }
+          }
+          if (missing) incompleteLists += 1;
+        }
+        if (incompleteLists > 0) {
+          const visiblePaginators = Array.from(
+            clipEl.querySelectorAll<HTMLElement>("span, div")
+          ).filter(
+            (el) =>
+              el.children.length === 0 &&
+              /^\d+\s*\/\s*\d+$/.test((el.textContent ?? "").trim()) &&
+              isVisibleInClip(el)
+          ).length;
+          const hasMore = Array.from(
+            clipEl.querySelectorAll<HTMLElement>("button, span")
+          ).some((el) => /\d+ more/.test(el.textContent ?? "") && isVisibleInClip(el));
+          expect(
+            visiblePaginators >= incompleteLists || hasMore,
+            `${ctx}: silent row drop (incompleteLists=${incompleteLists}, visiblePaginators=${visiblePaginators}, hasMore=${hasMore})`
+          ).toBe(true);
+        }
+        unmount();
+      }
+    }
   });
 });

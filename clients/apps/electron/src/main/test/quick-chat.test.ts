@@ -2311,7 +2311,7 @@ describe("QuickChatService", () => {
         preparing: "正在准备语音识别…",
         resume: "按 ⌘ 继续",
         send: "发送",
-        sendFailed: "发送失败，请在刘海处重试。",
+        sendFailed: "发送失败，在刘海处重试。",
         speechUnavailable: "语音识别不可用。",
       },
       tap: "meta",

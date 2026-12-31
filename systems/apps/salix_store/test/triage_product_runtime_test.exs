@@ -1322,6 +1322,89 @@ defmodule SalixStore.TriageProductRuntimeTest do
              )
   end
 
+  test "deferral rejects active facts in this project without exposing them to another project" do
+    insert_active_context!("fact", "Release", "In review")
+    next = DateTime.add(SystemsClock.utc_now(), 3600, :second)
+
+    assert {:error, :not_due} =
+             TriageProductRuntime.defer_due_follow_up("project-1", "agent-1", "fact", next, nil)
+
+    assert {:ok, %{"disposition" => "stale_ignored"}} =
+             TriageProductRuntime.defer_due_follow_up("project-2", "agent-1", "fact", next, nil)
+  end
+
+  test "only one concurrent deferral can replace a due entry in its own project" do
+    now = DateTime.truncate(SystemsClock.utc_now(), :second)
+    next = DateTime.add(now, 3600, :second)
+
+    due = %{
+      "kind" => "follow_up",
+      "subject" => "Vendor quote",
+      "value" => "Waiting for a response",
+      "confidence" => "explicit",
+      "next_check_at" => now,
+      "source_refs" => ["ref://quote"]
+    }
+
+    assert {:ok, %{"entries" => [%{"entry_id" => id}]}} =
+             TriageProductRuntime.record_group_triage_context("project-1", "agent-1", "quote", [
+               due
+             ])
+
+    for {project, target} <- [{"project-2", id}, {"project-1", "missing"}] do
+      assert {:ok, %{"disposition" => "stale_ignored"}} =
+               TriageProductRuntime.defer_due_follow_up(project, "agent-1", target, next, nil)
+    end
+
+    tasks =
+      for seconds <- [0, 60] do
+        Task.async(fn ->
+          TriageProductRuntime.defer_due_follow_up(
+            "project-1",
+            "agent-1",
+            id,
+            DateTime.add(next, seconds, :second),
+            nil
+          )
+        end)
+      end
+
+    results = Task.await_many(tasks, :infinity)
+
+    assert Enum.sort(Enum.map(results, fn {:ok, row} -> row["disposition"] end)) ==
+             ~w(deferred stale_ignored)
+
+    assert {:ok, [%{state: :superseded}]} =
+             TriageProductRuntime.list_context("project-1", entry_id: id)
+
+    assert {:ok, [active]} = TriageProductRuntime.list_active_context("project-1")
+    assert active.payload["evidence_ts_explicit"] == false
+    refute Map.has_key?(active.payload, "evidence_at_ms")
+
+    assert {:error, :not_due} =
+             TriageProductRuntime.defer_due_follow_up(
+               "project-1",
+               "agent-1",
+               active.entry_id,
+               DateTime.add(next, 120, :second),
+               nil
+             )
+
+    assert {:ok, _} =
+             TriageProductRuntime.resolve_project_context("project-1", "agent-1", active.entry_id)
+
+    assert {:ok, %{"disposition" => "stale_ignored"}} =
+             TriageProductRuntime.defer_due_follow_up(
+               "project-1",
+               "agent-1",
+               active.entry_id,
+               next,
+               nil
+             )
+
+    assert {:ok, []} = TriageProductRuntime.list_active_context("project-1")
+  end
+
   test "follow_up lifecycle: validation, create, reinforce, reschedule supersede, cross-kind supersede, and due_before ordering" do
     t1 = "2026-12-10T10:00:00.000Z"
     t2 = "2026-12-11T10:00:00.000Z"

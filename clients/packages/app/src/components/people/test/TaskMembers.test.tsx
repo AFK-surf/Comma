@@ -164,6 +164,7 @@ describe("TaskMembers avatars", () => {
               {
                 id: "col_1",
                 status: "active",
+                title: "Shared",
                 host: { id: "u_host", name: "Host Person", avatar_id: null },
                 task: {
                   id: "cnv_shared",
@@ -230,7 +231,7 @@ describe("TaskMembers avatars", () => {
 
     await user().click(leaveButton);
     await flush();
-    expect(screen.getByText("Leave this task?")).toBeTruthy();
+    expect(screen.getByText("Leave “Shared”?")).toBeTruthy();
   });
 
   it("tells a member of a Team Workspace's Task together that the host's workspace and cap pay for it", async () => {

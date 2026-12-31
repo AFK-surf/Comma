@@ -1,11 +1,10 @@
-import { useCommaLocale, useCommaMessages } from "@comma/i18n/react";
 import type { ProductInboxListResult } from "@comma/core-client";
-import { toast } from "@comma/ui/components/toast";
 import { useEffect } from "react";
 import { productInboxErrorMessage } from "../../product-inbox";
+import { getLocale, messages } from "@comma/i18n";
+import { toast } from "@comma/ui/components/toast";
 
-const INBOX_SYNC_TOAST_ID = "inbox-sync-state";
-const INBOX_LOAD_MORE_TOAST_ID = "inbox-load-more-error";
+export type InboxLoadError = { code: string | undefined; status: number | undefined };
 
 /**
  * Sync degradation surfaces as a persistent toast (error = sync failed,
@@ -14,11 +13,9 @@ const INBOX_LOAD_MORE_TOAST_ID = "inbox-load-more-error";
  */
 export function useInboxSyncToasts(
   result: ProductInboxListResult | null,
-  loadMoreError: string | undefined,
+  loadMoreError: InboxLoadError | undefined,
   onLoadMore: (() => void) | undefined
 ) {
-  const locale = useCommaLocale();
-  const messages = useCommaMessages();
   const source = result?.source;
   const syncErrorCode = result?.errorCode;
   const syncErrorStatus = result?.errorStatus;
@@ -28,45 +25,45 @@ export function useInboxSyncToasts(
     (source === "cache" && Boolean(syncErrorCode));
 
   useEffect(() => {
-    if (!syncDegraded) {
-      toast.dismiss(INBOX_SYNC_TOAST_ID);
-      return undefined;
-    }
-    const detail = syncErrorCode
-      ? productInboxErrorMessage(syncErrorCode, locale, syncErrorStatus)
-      : undefined;
-    const showSyncToast = source === "cache" ? toast.warning : toast.error;
-    showSyncToast(
-      source === "cache"
-        ? messages.inbox_showing_cache()
-        : messages.inbox_sync_failed(),
+    if (!syncDegraded) return undefined;
+    const id = toast(
+      () =>
+        source === "cache"
+          ? messages.inbox_showing_cache()
+          : messages.inbox_sync_failed(),
       {
-        ...(detail ? { description: detail } : {}),
+        intent: source === "cache" ? "warning" : "error",
+        ...(syncErrorCode
+          ? {
+              description: () =>
+                productInboxErrorMessage(syncErrorCode, getLocale(), syncErrorStatus),
+            }
+          : {}),
         duration: Number.POSITIVE_INFINITY,
-        id: INBOX_SYNC_TOAST_ID,
         testId: "inbox-banner",
       }
     );
     return () => {
-      toast.dismiss(INBOX_SYNC_TOAST_ID);
+      toast.dismiss(id);
     };
-  }, [locale, messages, source, syncDegraded, syncErrorCode, syncErrorStatus]);
+  }, [source, syncDegraded, syncErrorCode, syncErrorStatus]);
 
   useEffect(() => {
-    if (!loadMoreError) {
-      toast.dismiss(INBOX_LOAD_MORE_TOAST_ID);
-      return undefined;
-    }
-    toast.error(loadMoreError, {
-      ...(onLoadMore
-        ? { actions: [{ label: messages.common_retry(), onPress: onLoadMore }] }
-        : {}),
-      duration: Number.POSITIVE_INFINITY,
-      id: INBOX_LOAD_MORE_TOAST_ID,
-      testId: "inbox-load-more-error",
-    });
+    if (!loadMoreError) return undefined;
+    const id = toast(
+      () =>
+        productInboxErrorMessage(loadMoreError.code, getLocale(), loadMoreError.status),
+      {
+        intent: "error",
+        ...(onLoadMore
+          ? { actions: [{ label: () => messages.common_retry(), onPress: onLoadMore }] }
+          : {}),
+        duration: Number.POSITIVE_INFINITY,
+        testId: "inbox-load-more-error",
+      }
+    );
     return () => {
-      toast.dismiss(INBOX_LOAD_MORE_TOAST_ID);
+      toast.dismiss(id);
     };
-  }, [loadMoreError, messages, onLoadMore]);
+  }, [loadMoreError, onLoadMore]);
 }

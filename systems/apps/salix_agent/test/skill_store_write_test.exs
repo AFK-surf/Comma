@@ -710,6 +710,275 @@ defmodule SalixAgent.SkillStoreWriteTest do
     assert catalog_shared["deletable"] == true
   end
 
+  describe "standard CFT Group skill files" do
+    alias SalixAgent.TestSupport
+
+    @path "/.runtime/skills/exports/SKILL.md"
+    @notes "/.runtime/skills/exports/notes.md"
+    @index "/.runtime/skills/index.md"
+
+    setup %{tenant_id: tenant, group_id: group, peer_id: worker} do
+      TestSupport.create_control_group!(group, %{
+        "billing_owner" => %{"surface" => "bridge"},
+        "task_agent_id" => worker
+      })
+
+      router = TestSupport.create_control_agent_in_group!(tenant, group, %{role: "router"})
+      ctx = %{tool_ctx(router["agent_id"], tenant, group) | role: "router"}
+      create_skill!(ctx, "exports", "Exports")
+      %{router: ctx}
+    end
+
+    test "the Task Worker updates the Router's files in place but cannot delete either", %{
+      router: router,
+      peer_ctx: worker
+    } do
+      assert {:ok, %{editable: true}} = SkillProjection.stat(worker, @path)
+      assert {:ok, index} = SkillProjection.read(worker, @index)
+      assert index_section_for(index, "exports") =~ "- editable: true"
+      body = "---\nname: Exports\n---\n\nCheck columns.\n"
+      write = execute!(worker, "fs.write_file", %{"path" => @path, "content" => body})
+      assert {:ok, _} = commit(worker, write)
+
+      edit =
+        execute!(worker, "fs.edit_file", %{
+          "path" => @path,
+          "old" => "columns",
+          "new" => "columns and dates"
+        })
+
+      assert {:ok, _} = commit(worker, edit)
+
+      assert exact_tool_read(router, @path) ==
+               String.replace(body, "columns", "columns and dates")
+
+      assert {:ok, event} = FileBackend.prepare_write_stream(worker, @notes, ["Use ", "UTC"])
+      assert {:ok, _} = commit(worker, %{id: "stream", events: [event]})
+      assert {:ok, "Use UTC", _} = FileBackend.read(router, @notes)
+      assert execute(worker, "fs.delete_file", %{"path" => @notes}).error
+      assert execute(worker, "skill.delete", %{"skill_id" => "exports"}).error
+      assert {:ok, delete_file} = FileBackend.prepare_delete(router, @notes)
+      assert {:ok, delete_skill} = SkillStore.prepare_group_delete(router, "exports")
+
+      for delete <- [delete_file, delete_skill] do
+        assert {:error, _} =
+                 commit(worker, %{
+                   id: delete["type"],
+                   events: [Map.put(delete, "created_by_agent_id", worker.agent_id)]
+                 })
+      end
+
+      assert {:ok, state} = SkillStore.read_scope(:group, worker.group_id)
+      assert Map.keys(state.skills) == ["exports"]
+      assert state.skills["exports"]["created_by_agent_id"] == router.agent_id
+      assert state.skills["exports"]["version"] == 4
+    end
+
+    test "a warm projection follows session restrictions and never restores hidden files", %{
+      peer_ctx: worker
+    } do
+      assert {:ok, projection} = SkillProjection.materialize(worker)
+      warm = Map.put(worker, :skill_projection_revision, projection.revision)
+      assert {:ok, {:cached, _}} = SkillProjection.prepare_materialization(warm)
+
+      for restriction <- [
+            %{privacy_cft_policy: :internal},
+            %{inspector_policy: TestSupport.inspector_policy()},
+            %{recommendation_policy: :restricted},
+            %{cross_swarm_ask_policy: :read_only},
+            %{group_triage_policy: :read_only},
+            %{guest_policy: :unresolved},
+            %{cxo_dreaming_policy: :restricted},
+            %{tool_disclosure: %{"privacy_cft_policy" => "internal"}}
+          ] do
+        restricted = Map.merge(warm, restriction)
+        assert {:ok, %{editable: false}} = SkillProjection.stat(restricted, @path)
+        assert {:ok, index} = SkillProjection.read(restricted, @index)
+        assert index_section_for(index, "exports") =~ "- editable: false"
+        assert {:ok, revision} = SkillProjection.revision(restricted)
+        refute revision == projection.revision
+        assert {:error, _} = FileBackend.prepare_write(restricted, @path, "no")
+      end
+
+      hidden = %{warm | collaboration_policy: :restricted}
+      assert {:error, :not_found} = SkillProjection.stat(hidden, @path)
+      assert {:error, _} = FileBackend.prepare_write(hidden, @path, "no")
+      assert {:ok, prepared} = SkillProjection.prepare_materialization(worker)
+      assert {:ok, limited} = SkillProjection.finish_materialization(prepared, hidden)
+      refute Map.has_key?(limited.paths, @path)
+      assert {:ok, %{editable: true}} = SkillProjection.stat(warm, @path)
+    end
+
+    test "ordinary hints cannot override a restricted Worker record", %{
+      tenant_id: tenant,
+      group_id: group
+    } do
+      for purpose <- [
+            SalixAgent.PrivacyCftPolicy.purpose(),
+            SalixAgent.CollaborationPolicy.purpose(),
+            "comma_recommendation"
+          ] do
+        agent =
+          TestSupport.create_control_agent_in_group!(tenant, group, %{
+            role: "worker",
+            purpose: purpose
+          })
+
+        ctx = tool_ctx(agent["agent_id"], tenant, group)
+        assert {:ok, %{editable: false}} = SkillProjection.stat(ctx, @path)
+        assert {:error, _} = FileBackend.prepare_write(ctx, @path, "no")
+      end
+    end
+
+    test "the session binds the actor and commit rechecks membership and Group policy", %{
+      peer_ctx: worker,
+      router: router
+    } do
+      write = execute!(worker, "fs.write_file", %{"path" => @path, "content" => "changed"})
+      [event] = write.events
+      forged = %{write | events: [Map.put(event, "created_by_agent_id", router.agent_id)]}
+
+      assert {:error, :invalid_skill_actor} =
+               WorkspaceEvents.commit_result(worker.agent_id, @session_id, forged, "test",
+                 skill_actor: router.agent_id
+               )
+
+      assert {:error, :invalid_skill_actor} =
+               WorkspaceEvents.prepare_result_commit(worker.agent_id, @session_id, forged, "test",
+                 store_result: true,
+                 skill_actor: router.agent_id
+               )
+
+      assert {:error, _} =
+               SkillStore.commit_operation("direct", :ok, [Map.put(event, "shared", true)])
+
+      SalixStore.ReadScope.run(fn ->
+        assert {:ok, %{editable: true}} = SkillProjection.stat(worker, @path)
+        TestSupport.create_control_group!(worker.group_id, %{"project_kind" => "privacy"})
+        assert {:error, _} = commit(worker, write)
+      end)
+
+      TestSupport.create_control_group!(worker.group_id, %{"project_kind" => "standard"})
+      assert {:ok, %{editable: true}} = SkillProjection.stat(worker, @path)
+      assert {:ok, _} = SalixAgent.AgentControl.delete(worker.agent_id)
+      assert {:error, _} = commit(worker, write)
+      assert {:ok, state} = SkillStore.read_scope(:group, worker.group_id)
+      assert state.skills["exports"]["version"] == 1
+    end
+
+    test "a cold skill edit keeps the hash read before another writer commits", %{
+      peer_ctx: worker,
+      router: router
+    } do
+      worker = Map.put(worker, :skill_projection_revision, nil)
+      assert {:error, :not_found} = FileBackend.read_for_edit(worker, @notes)
+      assert {:ok, original, [if_match: hash] = opts} = FileBackend.read_for_edit(worker, @path)
+      assert is_binary(hash)
+
+      assert {:ok, %{"base_hash" => ^hash}} =
+               FileBackend.prepare_write(worker, @path, original, opts)
+
+      assert {:error, :unsupported_write_precondition} =
+               FileBackend.prepare_write(worker, @path, original, if_match: hash, other: true)
+
+      assert {:error, :skill_changed} =
+               FileBackend.prepare_write(worker, @path, original, if_match: nil)
+
+      assert {:ok, %{"base_hash" => nil}} =
+               FileBackend.prepare_write(worker, @notes, "first", if_match: nil)
+
+      latest = original <> "Router correction."
+      write = execute!(router, "fs.write_file", %{"path" => @path, "content" => latest})
+      assert {:ok, _} = commit(router, write)
+      SkillProjection.invalidate_cache()
+
+      assert {:error, :skill_changed} =
+               FileBackend.prepare_write(worker, @path, original <> "Worker edit.", opts)
+
+      assert exact_tool_read(worker, @path) == latest
+
+      edit =
+        execute!(worker, "fs.edit_file", %{
+          "path" => @path,
+          "old" => "Router correction.",
+          "new" => "Router correction. Worker edit."
+        })
+
+      assert {:ok, _} = commit(worker, edit)
+      assert exact_tool_read(router, @path) == latest <> " Worker edit."
+    end
+
+    test "a stale update or duplicate name cannot overwrite a newer file", %{
+      peer_ctx: worker,
+      router: router
+    } do
+      create_skill!(router, "reserved", "Reserved")
+
+      duplicate =
+        execute!(worker, "fs.write_file", %{
+          "path" => @path,
+          "content" => "---\nname: Reserved\n---\nBody"
+        })
+
+      assert {:error, "skill name already exists in this scope"} = commit(worker, duplicate)
+      stale = execute!(worker, "fs.write_file", %{"path" => @path, "content" => "stale"})
+      latest = execute!(router, "fs.write_file", %{"path" => @path, "content" => "current"})
+      assert {:ok, _} = commit(router, latest)
+      assert {:error, :skill_changed} = commit(worker, stale)
+      assert exact_tool_read(worker, @path) == "current"
+    end
+
+    test "only the creator can write without a full round policy", %{
+      router: router,
+      peer_ctx: worker
+    } do
+      assert {:ok, skill} = SkillProjection.get_skill(worker, "exports")
+
+      assert {:ok, _} =
+               SkillStore.prepare_file_write(
+                 Map.take(router, [:group_id, :agent_id]),
+                 skill,
+                 "notes.md",
+                 "ok"
+               )
+
+      assert {:error, _} =
+               SkillStore.prepare_file_write(
+                 Map.drop(worker, [:guest_policy, :tool_disclosure]),
+                 skill,
+                 "notes.md",
+                 "no"
+               )
+    end
+
+    test "the shared permission is confined to the caller's editable Group files", %{
+      peer_ctx: worker
+    } do
+      assert {:ok, skill} = SkillProjection.get_skill(worker, "exports")
+      other = SalixStore.Ids.new_group_id(worker.tenant_id)
+
+      for ctx <- [%{worker | tenant_id: TestSupport.new_tenant_id()}, %{worker | group_id: other}] do
+        assert {:error, _} = SkillStore.prepare_file_write(ctx, skill, "SKILL.md", "no")
+      end
+
+      for patch <- [
+            %{"scope" => %{"layer" => "agent", "id" => worker.agent_id}},
+            %{"scope" => %{"layer" => "group", "id" => other}},
+            %{"scope" => %{"layer" => "tenant", "id" => worker.tenant_id}},
+            %{"editable" => false},
+            %{"source" => "cxo_dreaming"},
+            %{"created_by_agent_id" => " "},
+            %{"created_by_agent_id" => nil}
+          ] do
+        assert {:error, _} =
+                 SkillStore.prepare_file_write(worker, Map.merge(skill, patch), "SKILL.md", "no")
+      end
+    end
+
+    defp commit(ctx, result),
+      do: WorkspaceEvents.commit_result(ctx.agent_id, @session_id, result, "test")
+  end
+
   defp index_section_for(index_md, skill_id) do
     index_md
     |> String.split("\n## ")

@@ -1,3 +1,9 @@
+import {
+  coreErrorMessage,
+  refusalMessage,
+  requestFailure,
+  type RequestFailure,
+} from "@comma/core/request-failure";
 import type { ChatMessage, ChatTurnFailure } from "@comma/core/chat";
 import type { StationRuntimeUpdate } from "@comma/core/contract";
 import { useCommaMessages } from "@comma/i18n/react";
@@ -32,7 +38,7 @@ type UpdatePhase =
   | { status: "idle" }
   | { status: "updating"; progress?: string | undefined; percent?: number | undefined }
   | { status: "done"; version?: string | undefined }
-  | { status: "failed"; message: string };
+  | { status: "failed"; message?: string | undefined; failure?: RequestFailure };
 
 export function turnFailureTitle(
   messages: ReturnType<typeof useCommaMessages>,
@@ -120,17 +126,11 @@ export function turnFailureDetail(
   }
 }
 
-function errorMessageOf(error: unknown, fallback: string): string {
-  if (
-    error &&
-    typeof error === "object" &&
-    "message" in error &&
-    typeof (error as { message?: unknown }).message === "string"
-  ) {
-    const trimmed = (error as { message: string }).message.trim();
-    if (trimmed !== "") return trimmed;
-  }
-  return fallback;
+function failedUpdate(error: unknown): UpdatePhase {
+  const message =
+    refusalMessage(error) ??
+    (error instanceof Error && !("code" in error) ? error.message.trim() : undefined);
+  return { status: "failed", failure: requestFailure(error), message };
 }
 
 /**
@@ -190,7 +190,7 @@ export function TaskTurnFailedCard({ message }: { message: ChatMessage }) {
     if (item.state === "failed") {
       setUpdatePhase({
         status: "failed",
-        message: item.message?.trim() || messages.task_turn_failed_update_failed(),
+        message: item.message?.trim(),
       });
       return;
     }
@@ -206,7 +206,6 @@ export function TaskTurnFailedCard({ message }: { message: ChatMessage }) {
     if (attempt >= UPDATE_POLL_MAX_ATTEMPTS || !context?.readRuntimeUpdate) {
       setUpdatePhase({
         status: "failed",
-        message: messages.task_turn_failed_update_failed(),
       });
       return;
     }
@@ -230,10 +229,7 @@ export function TaskTurnFailedCard({ message }: { message: ChatMessage }) {
             schedulePoll(station, attempt + 1, consecutiveErrors + 1);
             return;
           }
-          setUpdatePhase({
-            status: "failed",
-            message: errorMessageOf(error, messages.task_turn_failed_update_failed()),
-          });
+          setUpdatePhase(failedUpdate(error));
         }
       );
     });
@@ -248,10 +244,7 @@ export function TaskTurnFailedCard({ message }: { message: ChatMessage }) {
       applyUpdateItem(result.station, result.item, 0);
     } catch (error) {
       if (!mountedRef.current) return;
-      setUpdatePhase({
-        status: "failed",
-        message: errorMessageOf(error, messages.task_turn_failed_update_failed()),
-      });
+      setUpdatePhase(failedUpdate(error));
     }
   };
 
@@ -311,7 +304,11 @@ export function TaskTurnFailedCard({ message }: { message: ChatMessage }) {
         ) : null}
         {updatePhase.status === "failed" ? (
           <p className="text-pretty text-xs text-error-primary" role="alert">
-            {updatePhase.message}
+            {updatePhase.message ||
+              coreErrorMessage(
+                updatePhase.failure,
+                messages.task_turn_failed_update_failed
+              )}
           </p>
         ) : null}
         {hasActions ? (

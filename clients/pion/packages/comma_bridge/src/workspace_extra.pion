@@ -364,6 +364,12 @@ fn Bridge::channels_from_model(self : Bridge, tab : Option[comma_app_state::Sett
       _ => []
     }
   }
+  // Settings and the mounted desktop sheet share a single subscription per channel.
+  if ws != "" && !team && self.model.more.onboarding_v2_show.get() != 0 {
+    for ch in comma_app_state::ob_channel_ids {
+      if !want.contains(ch) { want.push(ch) }
+    }
+  }
   if want == x.channels_shown && ws == x.channels_ws {
     return
   }

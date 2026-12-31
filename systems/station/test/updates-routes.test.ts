@@ -59,7 +59,7 @@ test("the update channel is said with the versions and set by an admin", async (
   assert.equal(typeof stationOf(lines).checkedAt, "number");
 
   // A member may not; nor a channel that is not one.
-  assert.deepEqual(await ask("POST", "/updates/channel", { channel: "stable" }, "member"), [403, { error: "只有 workspace 的 owner 或管理员能更新 station 和它的运行时" }]);
+  assert.deepEqual(await ask("POST", "/updates/channel", { channel: "stable" }, "member"), [403, { error: "只有工作区的 owner 或管理员能更新 station 和它的运行时" }]);
   assert.deepEqual(await ask("POST", "/updates/channel", { channel: "nightly" }, "admin"), [400, { error: "channel 必须是 stable 或 beta" }]);
   assert.deepEqual(await ask("POST", "/updates/channel", "{", "admin"), [400, { error: "invalid JSON" }]);
 

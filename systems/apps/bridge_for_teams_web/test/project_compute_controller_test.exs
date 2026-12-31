@@ -197,8 +197,12 @@ defmodule BridgeForTeamsWeb.ProjectComputeControllerTest do
         |> put_req_header("idempotency-key", "linux-unavailable")
         |> DashboardEndpoint.call([])
 
-      assert response.status == 503, response.resp_body
+      assert response.status == 410, response.resp_body
       assert get_resp_header(response, "cache-control") == ["no-store"]
+
+      assert %{"error" => %{"code" => "client_upgrade_required"}} =
+               Jason.decode!(response.resp_body)
+
       assert Repo.aggregate(AgentVMM.Registration, :count) == before_count
     end
   end
@@ -405,12 +409,6 @@ defmodule BridgeForTeamsWeb.ProjectComputeControllerTest do
        ctx do
     SystemsRuntime.Test.put_env(:salix_web, :public_base_url, "https://api.example.test")
 
-    SystemsRuntime.Test.put_env(
-      :salix_store,
-      :agent_vmm_connection_config,
-      SalixStore.AgentVMMConnectionConfigFixtures.catalog()
-    )
-
     {:ok, descriptor} =
       Compute.request_agent_vmm_headless_install(
         ctx.org,
@@ -422,14 +420,17 @@ defmodule BridgeForTeamsWeb.ProjectComputeControllerTest do
 
     id = descriptor.registration.id
 
-    {<<4, x::binary-size(32), y::binary-size(32)>>, private} =
+    {<<4, x::binary-size(32), y::binary-size(32)>>, _private} =
       SystemsRuntime.Proc.generate_key(:ecdh, :secp256r1)
 
     public = <<2 + Bitwise.band(:binary.last(y), 1), x::binary>>
     identity = %{device_id: "headless-host", root_public_key: public, root_key_revision: 1}
     original = String.duplicate("a", 43)
-    assert {:ok, _} = AgentVMMRegistrations.claim(id, descriptor.ticket, identity, original)
-    assert {:ok, _} = AgentVMMRegistrations.configure_registration(id, false)
+
+    # Legacy :7443 registration claim is retired and returns :legacy_gateway_retired without mutating state.
+    assert {:error, :legacy_gateway_retired} =
+             AgentVMMRegistrations.claim(id, descriptor.ticket, identity, original)
+
     admin = user_fixture()
     {:ok, _} = Memberships.put_org_member(ctx.org.id, admin.id, "member")
     {:ok, _} = Memberships.put_project_member(ctx.project.id, admin.id, "admin")
@@ -441,39 +442,21 @@ defmodule BridgeForTeamsWeb.ProjectComputeControllerTest do
 
     candidate = String.duplicate("b", 43)
 
-    response =
-      api_json(:post, path <> "/challenge", token, %{
-        candidate_credential_hash: Base.encode64(:crypto.hash(:sha256, candidate))
+    replaced =
+      api_json(:post, path, token, %{
+        proof: %{
+          device_id: identity.device_id,
+          root_public_key: Base.encode64(public),
+          root_key_revision: 1,
+          nonce: "retired",
+          signature: Base.encode64(<<0::512>>)
+        },
+        candidate_credential: Base.encode64(candidate)
       })
 
-    assert response.status == 200, response.resp_body
-    c = Jason.decode!(response.resp_body)["challenge"]
-    {:ok, wire} = SalixStore.AgentVMMRecovery.wire(c)
-
-    <<0x30, _, 0x02, r_size, rest::binary>> =
-      SystemsRuntime.Proc.sign(:ecdsa, :sha256, wire, [private, :secp256r1])
-
-    <<r::binary-size(^r_size), 0x02, s_size, s::binary-size(s_size)>> = rest
-    r = :binary.decode_unsigned(r)
-    s = :binary.decode_unsigned(s)
-    order = 0xFFFFFFFF00000000FFFFFFFFFFFFFFFFBCE6FAADA7179E84F3B9CAC2FC632551
-
-    proof = %{
-      device_id: identity.device_id,
-      root_public_key: Base.encode64(public),
-      root_key_revision: 1,
-      nonce: c["nonce"],
-      signature: Base.encode64(<<r::256, min(s, order - s)::256>>)
-    }
-
-    replaced =
-      api_json(:post, path, token, %{proof: proof, candidate_credential: Base.encode64(candidate)})
-
-    assert replaced.status == 200, replaced.resp_body
-    assert Jason.decode!(replaced.resp_body)["registration_id"] == id
-    assert SalixStore.AgentVMM.authenticate_registration(id, candidate) == :ok
-    assert SalixStore.AgentVMM.authenticate_registration(id, original) == {:error, :unauthorized}
-    refute Repo.get!(SalixStore.AgentVMM.Registration, id).desired_enabled
+    assert replaced.status == 410, replaced.resp_body
+    replaced_body = Jason.decode!(replaced.resp_body)
+    assert replaced_body["error"]["code"] == "client_upgrade_required"
   end
 
   defp api(method, path, token) do

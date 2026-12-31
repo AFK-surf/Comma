@@ -28,7 +28,6 @@ import {
 } from "react";
 import { CommaUiThemeProvider, type CommaUiThemeName } from "./commaUiTheme";
 import { useCommaClientSettings } from "./commaClientSettings";
-import { useHomeSpacesShown } from "./homeSpacesFlag";
 import { useWornSpaceTheme } from "./home/spaces/spaceWorn";
 
 export type CommaThemePreference =
@@ -292,9 +291,8 @@ export function CommaAppearanceProvider({
   const preferences = clientSettings.settings.appearance;
   const [systemTheme, setSystemTheme] = useState(systemThemeName);
   const systemReducedMotion = useSystemReducedMotion();
-  const homeSpacesShown = useHomeSpacesShown();
   const wornSpaceTheme = useWornSpaceTheme();
-  const spaceThemeActive = homeSpacesShown && !colorScheme;
+  const spaceThemeActive = wornSpaceTheme !== undefined && !colorScheme;
   const themePreference: CommaThemePreference = colorScheme
     ? colorScheme === "dark"
       ? "dark"

@@ -917,7 +917,7 @@ describe("ProactivityService", () => {
       fileKind: "image",
       thumbnailPngBase64: null,
       actionMode: "attach",
-      primaryActionLabel: "Apply",
+      primaryActionLabel: "Attach",
       anchorRect: { x: 300, y: 700, width: 800, height: 40 },
       targetWindowNumber: 42,
     });
@@ -1751,8 +1751,10 @@ describe("ProactivityService", () => {
       fileName: "Q4 Review.pdf",
       reason: "Downloaded just now",
     });
-    expect(proactivityLabels("en").attach).toBe("Apply");
-    expect(proactivityLabels("zh-CN").attach).toBe("应用");
+    expect(proactivityLabels("en").attach).toBe("Attach");
+    expect(proactivityLabels("zh-CN").attach).toBe("添加附件");
+    expect(proactivityLabels("en").copy).toBe("Copy file");
+    expect(proactivityLabels("zh-CN").copy).toBe("复制文件");
     expect(proactivityLabels("en").reason("T0-A", "ax_document", 0)).toBe(
       "Open document"
     );

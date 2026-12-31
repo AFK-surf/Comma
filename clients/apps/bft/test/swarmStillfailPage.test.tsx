@@ -309,7 +309,7 @@ describe("SwarmStillfailPage", () => {
     await user.click(card.getByRole("switch", { name: "Use Monoid as the Router" }));
     const dialog = within(screen.getByRole("dialog"));
     expect(dialog.getByText(/New messages go to Hypershell · Tokyo/)).toBeVisible();
-    await user.click(dialog.getByRole("button", { name: "Turn on" }));
+    await user.click(dialog.getByRole("button", { name: "Use Monoid as Router" }));
     expect(setTakeover).toHaveBeenCalledWith("acme", "prj_1", {
       enabled: true,
       device_id: "dev_1",
@@ -335,7 +335,9 @@ describe("SwarmStillfailPage", () => {
     expect(toggle).toBeChecked();
     await user.click(toggle);
     await user.click(
-      within(screen.getByRole("dialog")).getByRole("button", { name: "Turn off" })
+      within(screen.getByRole("dialog")).getByRole("button", {
+        name: "Stop using Monoid",
+      })
     );
     expect(setTakeover).toHaveBeenCalledWith("acme", "prj_1", { enabled: false });
   });

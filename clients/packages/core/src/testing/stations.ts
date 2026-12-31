@@ -121,6 +121,8 @@ export class FakeStation {
   profiles: unknown[] | undefined;
   /** The updates `GET /overview` says (`SoftwareVersion[]`). */
   updates: unknown[] = [];
+  /** Optional `connectorState` (`"auth_required" | null`) returned by `GET /overview`. */
+  connectorState: string | null | undefined;
   /** What each new chat was asked with (`POST /sessions`). */
   readonly sessions: unknown[] = [];
   /** Files put on it, by name, and sessions whose chat it made. */
@@ -163,6 +165,9 @@ export class FakeStation {
         profiles:
           this.profiles ?? this.runtimes.map((runtime) => ({ id: runtime, runtime })),
         updates: this.updates,
+        ...(this.connectorState !== undefined
+          ? { connectorState: this.connectorState }
+          : {}),
       })
     );
     this.on("POST", "/uploads", (request) => {

@@ -279,6 +279,10 @@ fn uninstalled_runtimes_from_overview(v : json::Json) -> Array[String] {
   missing
 }
 
+pub fn decode_station_connector_auth_required(v : json::Json) -> Bool {
+  v.get_str("connectorState") == Some("auth_required")
+}
+
 pub fn decode_station_profiles(v : json::Json, path : String) -> Result[Array[StationProfile], DecodeError] {
   let _ = obj_of(v, path)?
   let uninstalled = uninstalled_runtimes_from_overview(v)

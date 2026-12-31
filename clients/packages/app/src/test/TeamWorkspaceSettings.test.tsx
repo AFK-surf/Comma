@@ -479,10 +479,10 @@ describe("Settings › Team Workspace", () => {
     await user.click(orgGeneral());
     await flush();
     await user.click(
-      setting("team.general.leave").getByRole("button", { name: "Leave" })
+      setting("team.general.leave").getByRole("button", { name: "Leave workspace" })
     );
     const dialog = await screen.findByRole("dialog");
-    expect(within(dialog).getByText("Leave Team Workspace?")).toBeVisible();
+    expect(within(dialog).getByText("Leave team workspace?")).toBeVisible();
     expect(
       within(dialog).getByText(/Your tasks, files and history stay with Acme/)
     ).toBeVisible();
@@ -506,7 +506,7 @@ describe("Settings › Team Workspace", () => {
     await user.click(orgGeneral());
     await flush();
     expect(
-      setting("team.general.leave").queryByRole("button", { name: "Leave" })
+      setting("team.general.leave").queryByRole("button", { name: "Leave workspace" })
     ).toBeNull();
     await user.click(
       setting("team.general.leave").getByRole("button", { name: "Transfer ownership" })
@@ -731,7 +731,7 @@ describe("Settings › Team Workspace › Members", () => {
       }),
     });
     await openMembers(user);
-    expect(screen.getByText("Couldn't load members.")).toBeVisible();
+    expect(screen.getByText("Couldn’t load members. Try again.")).toBeVisible();
     const before = core.sentTo("teamAdmin.refresh").length;
     await user.click(screen.getByRole("button", { name: "Try again" }));
     await flush();

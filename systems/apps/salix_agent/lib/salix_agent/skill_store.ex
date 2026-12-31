@@ -7,7 +7,8 @@ defmodule SalixAgent.SkillStore do
   Runtime-visible `/.runtime/skills/...` paths are not physical S3 keys.
   """
 
-  alias SalixStore.{Blob, Codec, Keys, S3}
+  alias SalixAgent.{Control, GroupContext, PolicyDecoder, SkillProjection}
+  alias SalixStore.{Blob, Codec, Ids, Keys, ReadScope, S3}
 
   defmodule State do
     @moduledoc false
@@ -72,6 +73,86 @@ defmodule SalixAgent.SkillStore do
   end
 
   def editable_by_agent?(_skill, _ctx), do: false
+
+  # Resolve once per projection. Never take write access from a projection hint.
+  @doc false
+  def file_access(ctx) do
+    agent_id = value(ctx, :agent_id)
+    group_id = value(ctx, :group_id)
+    tenant_id = value(ctx, :tenant_id)
+
+    cond do
+      not unrestricted_session?(ctx) ->
+        :read_only
+
+      not Enum.all?(PolicyDecoder.ordinary_defaults(), fn {key, _} ->
+        PolicyDecoder.decode(ctx, key, [:ordinary]) == :ordinary
+      end) ->
+        :creator
+
+      not Ids.valid_agent_id_for_group?(agent_id, group_id) ->
+        :creator
+
+      not Ids.valid_group_id_for_tenant?(group_id, tenant_id) ->
+        :creator
+
+      shared_writer?(agent_id, group_id, tenant_id) ->
+        group_id
+
+      true ->
+        :creator
+    end
+  end
+
+  defp unrestricted_session?(ctx) do
+    policies = PolicyDecoder.ordinary_defaults()
+    disclosure = value(ctx, :tool_disclosure) || %{}
+
+    Enum.all?([ctx, disclosure], fn source ->
+      is_map(source) and is_nil(value(source, :inspector_policy)) and
+        Enum.all?([:recommendation_policy | Map.keys(policies)], fn key ->
+          Map.get(source, key, :ordinary) in [:ordinary, "ordinary"] and
+            Map.get(source, Atom.to_string(key), "ordinary") in [:ordinary, "ordinary"]
+        end)
+    end)
+  end
+
+  defp shared_writer?(agent_id, group_id, tenant_id) do
+    with {:ok, %{"group_id" => ^group_id, "tenant_id" => ^tenant_id} = group} <-
+           GroupContext.get(group_id, tenant_id),
+         true <- SkillProjection.standard_cft_swarm_group?(group),
+         false <- Map.has_key?(group, "archived_at"),
+         {:ok, %{"group_id" => ^group_id, "tenant_id" => ^tenant_id} = agent} <-
+           Control.get_record(agent_id),
+         false <- Control.archived?(agent),
+         true <- agent["role"] in ["router", "worker"],
+         nil <- agent["inspector_policy"],
+         false <- agent["purpose"] == "comma_recommendation" do
+      {policies, _} = PolicyDecoder.resolve_agent_policies(agent, group: {:ok, group})
+      policies == PolicyDecoder.ordinary_defaults()
+    else
+      _ -> false
+    end
+  end
+
+  @doc false
+  def writable_file?(_skill, _ctx, :read_only), do: false
+
+  def writable_file?(skill, ctx, access) do
+    not control_plane?(skill) and
+      (editable_by_agent?(skill, ctx) or shared_file?(skill, skill["scope"], access))
+  end
+
+  defp shared_file?(
+         %{"editable" => true, "created_by_agent_id" => creator} = skill,
+         %{"layer" => "group", "id" => id},
+         id
+       )
+       when is_binary(id) and is_binary(creator) do
+    String.trim(creator) != "" and not control_plane?(skill)
+  end
+
+  defp shared_file?(_, _, _), do: false
 
   @doc "Read a skill scope catalog. Missing scopes are empty catalogs."
   @spec read_scope(String.t() | atom(), String.t() | nil) :: {:ok, State.t()} | {:error, term()}
@@ -413,11 +494,13 @@ defmodule SalixAgent.SkillStore do
   end
 
   @doc "Prepare writing a runtime skill file."
-  @spec prepare_file_write(ctx(), map(), String.t(), binary()) :: {:ok, map()} | {:error, term()}
-  def prepare_file_write(ctx, skill, rel_path, content)
+  @spec prepare_file_write(ctx(), map(), String.t(), binary(), keyword()) ::
+          {:ok, map()} | {:error, term()}
+  def prepare_file_write(ctx, skill, rel_path, content, opts \\ [])
       when is_map(skill) and is_binary(content) do
-    with :ok <- ensure_mutable(ctx, skill),
+    with :ok <- ensure_mutable(ctx, skill, file_access(ctx)),
          {:ok, rel_path} <- validate_relative_path(rel_path),
+         :ok <- check_write_precondition(skill, rel_path, opts),
          scope <- skill_scope(skill),
          {:ok, agent_id} <- required(ctx, :agent_id),
          :ok <- validate_miniskill_file(skill, rel_path, content),
@@ -426,11 +509,21 @@ defmodule SalixAgent.SkillStore do
     end
   end
 
+  # The same immutable skill supplies the event's base_hash after this check.
+  defp check_write_precondition(_skill, _path, []), do: :ok
+
+  defp check_write_precondition(skill, path, if_match: hash)
+       when is_binary(hash) or is_nil(hash) do
+    check_base_hash(skill, %{"path" => path, "base_hash" => hash})
+  end
+
+  defp check_write_precondition(_, _, _), do: {:error, :unsupported_write_precondition}
+
   @doc "Prepare writing a streamed runtime skill file."
   @spec prepare_file_write_stream(ctx(), map(), String.t(), Enumerable.t()) ::
           {:ok, map()} | {:error, term()}
   def prepare_file_write_stream(ctx, skill, rel_path, stream) when is_map(skill) do
-    with :ok <- ensure_mutable(ctx, skill),
+    with :ok <- ensure_mutable(ctx, skill, file_access(ctx)),
          {:ok, rel_path} <- validate_relative_path(rel_path),
          scope <- skill_scope(skill),
          {:ok, agent_id} <- required(ctx, :agent_id) do
@@ -441,7 +534,7 @@ defmodule SalixAgent.SkillStore do
   @doc "Prepare deleting a runtime skill file."
   @spec prepare_file_delete(ctx(), map(), String.t()) :: {:ok, map()} | {:error, term()}
   def prepare_file_delete(ctx, skill, rel_path) when is_map(skill) do
-    with :ok <- ensure_mutable(ctx, skill),
+    with :ok <- ensure_mutable(ctx, skill, :creator),
          {:ok, rel_path} <- validate_relative_path(rel_path),
          {:ok, agent_id} <- required(ctx, :agent_id),
          true <- rel_path != "SKILL.md" or {:error, "cannot delete SKILL.md; delete the skill"} do
@@ -561,7 +654,7 @@ defmodule SalixAgent.SkillStore do
             "committed_at" => now
           }
 
-          with {:ok, validated_state} <- validate_events(state, events) do
+          with {:ok, validated_state} <- validate_events(state, events, opts[:skill_actor]) do
             next_state =
               validated_state
               |> put_operation(operation_id, record, now)
@@ -743,14 +836,29 @@ defmodule SalixAgent.SkillStore do
     %State{state | operations: operations}
   end
 
-  defp validate_events(%State{} = state, events) do
+  defp validate_events(%State{} = state, events, actor) do
     Enum.reduce_while(events, {:ok, state}, fn event, {:ok, current} ->
-      case validate_event(current, event) do
+      case validate_event(current, event, actor) do
         {:ok, next} -> {:cont, {:ok, next}}
         {:error, _} = err -> {:halt, err}
       end
     end)
   end
+
+  defp validate_event(state, %{"type" => "skill_file_write"} = event, actor) do
+    with :ok <- validate_mutating_file_event(state, event, actor),
+         :ok <- check_base_hash(state.skills[event["skill_id"]], event) do
+      {:ok, apply_skill_event(event, state)}
+    end
+  end
+
+  defp validate_event(state, event, _actor), do: validate_event(state, event)
+
+  defp check_base_hash(skill, %{"base_hash" => hash, "path" => path}) do
+    if get_in(skill, ["files", path, "hash"]) == hash, do: :ok, else: {:error, :skill_changed}
+  end
+
+  defp check_base_hash(_, _), do: {:error, :skill_changed}
 
   defp validate_event(%State{} = state, %{"type" => "skill_create", "skill" => skill} = event) do
     skill = normalize_skill_record(skill)
@@ -775,14 +883,6 @@ defmodule SalixAgent.SkillStore do
 
       true ->
         {:error, "skill name already exists in this scope"}
-    end
-  end
-
-  defp validate_event(%State{} = state, %{"type" => "skill_file_write"} = event) do
-    validate_mutating_file_event(state, event)
-    |> case do
-      :ok -> {:ok, apply_skill_event(event, state)}
-      {:error, _} = err -> err
     end
   end
 
@@ -813,7 +913,7 @@ defmodule SalixAgent.SkillStore do
     do: {:error, "skill is read-only"}
 
   defp validate_event(%State{} = state, %{"type" => "skill_file_delete"} = event) do
-    validate_mutating_file_event(state, event)
+    validate_mutating_file_event(state, event, nil)
     |> case do
       :ok -> {:ok, apply_skill_event(event, state)}
       {:error, _} = err -> err
@@ -901,7 +1001,7 @@ defmodule SalixAgent.SkillStore do
 
   defp published_by?(_skill, _source, _proposal_id), do: false
 
-  defp validate_mutating_file_event(%State{} = state, event) do
+  defp validate_mutating_file_event(%State{} = state, event, actor) do
     skill_id = string(event["skill_id"] || event[:skill_id])
     actor_agent_id = string(event["created_by_agent_id"] || event[:created_by_agent_id])
 
@@ -909,16 +1009,33 @@ defmodule SalixAgent.SkillStore do
       nil ->
         {:error, "skill not found"}
 
-      %{"editable" => true, "created_by_agent_id" => ^actor_agent_id} = skill ->
-        validate_skill_md_metadata_change(state, event, skill)
-
-      %{"editable" => true} ->
-        {:error, "only the creating agent can modify this skill"}
+      %{"editable" => true} = skill ->
+        if (is_nil(actor) or actor == actor_agent_id) and not control_plane?(skill) and
+             (editable_by_agent?(skill, %{agent_id: actor_agent_id}) or
+                shared_commit?(state.scope, skill, actor)) do
+          validate_skill_md_metadata_change(state, event, skill)
+        else
+          {:error, "only the creating agent can modify this skill"}
+        end
 
       _ ->
         {:error, "skill is read-only"}
     end
   end
+
+  # Recheck both records on every CAS attempt, even within a memoized round.
+  defp shared_commit?(%{"layer" => "group", "id" => group_id} = scope, skill, actor)
+       when is_binary(actor) do
+    if Ids.valid_agent_id_for_group?(actor, group_id) and shared_file?(skill, scope, group_id) do
+      ReadScope.invalidate({:record, Keys.ctl_agent(actor)})
+      ReadScope.invalidate({:record, Keys.ctl_group(group_id)})
+      shared_writer?(actor, group_id, Ids.tenant_id_from_group!(group_id))
+    else
+      false
+    end
+  end
+
+  defp shared_commit?(_, _, _), do: false
 
   defp validate_skill_md_metadata_change(
          %State{} = state,
@@ -986,6 +1103,7 @@ defmodule SalixAgent.SkillStore do
   defp file_write_event(scope, skill, rel_path, agent_id, entry, content) do
     %{
       "type" => "skill_file_write",
+      "base_hash" => get_in(skill, ["files", rel_path, "hash"]),
       "scope" => scope,
       "skill_id" => skill["skill_id"],
       "path" => rel_path,
@@ -1077,7 +1195,10 @@ defmodule SalixAgent.SkillStore do
       "activation" => skill["activation"] || skill[:activation] || "regular",
       "origin" => string(skill["origin"] || skill[:origin] || "imported"),
       "created_by_agent_id" =>
-        string(skill["created_by_agent_id"] || skill[:created_by_agent_id]),
+        case skill["created_by_agent_id"] || skill[:created_by_agent_id] do
+          id when is_binary(id) -> string(id)
+          _ -> ""
+        end,
       "legacy_source_path" => string(skill["legacy_source_path"] || skill[:legacy_source_path]),
       "editable" => truthy?(skill["editable"] || skill[:editable]),
       "version" => int(skill["version"] || skill[:version], 1),
@@ -1180,12 +1301,12 @@ defmodule SalixAgent.SkillStore do
     |> String.trim()
   end
 
-  defp ensure_mutable(ctx, skill) do
+  defp ensure_mutable(ctx, skill, access) do
     cond do
       skill["editable"] != true ->
         {:error, "skill is read-only"}
 
-      not editable_by_agent?(skill, ctx) ->
+      not writable_file?(skill, ctx, access) ->
         {:error, "only the creating agent can modify this skill"}
 
       true ->

@@ -758,7 +758,8 @@ fn HomePager::draft(self : HomePager) -> comma_app_state::SpaceTheme {
 /// that interpolates the base colour, both directional washes, and grain directly across the active Space, its
 /// neighbour in flight, and a Space being made. Eliminates full-window offscreen FBOs and duplicate grain tile grids
 /// during Space switches while preserving exact colours (including translucent macOS vibrancy Plain <-> Colored fades).
-/// The chrome is light or dark, and tinted, as the nearer one is: what it draws with is given back.
+/// The window's chrome is light or dark, and tinted, as the nearer one is, unless the app is only looked at here: what it
+/// draws with is given back.
 fn HomePager::ground(self : HomePager, win : view::View) -> () -> comma_app_state::SpaceChromeTokens {
   let m = self.m
   let slot_id = fn(want_hi : Bool) -> () -> String {
@@ -834,10 +835,13 @@ fn HomePager::ground(self : HomePager, win : view::View) -> () -> comma_app_stat
       }
     }
   }
-  let _ = space_ground_live_of(win, paint, ui::window_size_now, any_grain)
+  let _ = space_ground_live_of(win, paint, ui::window_size_now, any_grain).alpha(view::Live::By(fn() { onboarding_look.get(win).ground }))
   let nearer = win.memo_by(fn() { if self.making.shown(win) > 0.5 { space_draft_id } else { self.nearest(win) } }, fn(a, b) { a == b })
   let theme = fn() { home_theme_shown(m, nearer()) }
   let tokens = space_tokens(theme)
+  if m.view_only {
+    return tokens
+  }
   // (as the Spaces are turned off, and this shell let go of, the chrome is the app's own again)
   let _ = win.owns(fn() {
     signals::batch(fn() {

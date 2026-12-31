@@ -8,8 +8,10 @@ import { testEpoch } from "@comma/test-utils/test-clock";
 import { MainCredentialGate } from "../modules/session/main-credential-gate";
 import type { MainSessionTransportAuthority } from "../modules/session/main-session-transport";
 import {
+  LEGACY_CLI_CHECK_EVERY_MS,
   SYSTEM_PROXY_TIMEOUT_MS,
   WorkspaceConnectorRuntimeService,
+  detectLegacyCliStationId,
   type StationHost,
   type WorkspaceConnectorScopeSnapshot,
 } from "../modules/connector-runtime";
@@ -248,6 +250,8 @@ function createTimers() {
 
 /** The runtime's wait for the system's proxy answer. */
 const isProxyWait = (timer: Timer) => timer.ms === SYSTEM_PROXY_TIMEOUT_MS;
+/** The runtime's periodic check for a standalone `~/.comma-station` daemon. */
+const isLegacyCliWatch = (timer: Timer) => timer.ms === LEGACY_CLI_CHECK_EVERY_MS;
 
 function createRuntimeHarness(
   options: {
@@ -283,7 +287,8 @@ function createRuntimeHarness(
   const timers = createTimers();
   const isPoll = (timer: Timer) => timer.ms === POLL_MS;
   /** A mint retry or the credential watch: what the runtime arms once an attempt is over. */
-  const isAfterAttempt = (timer: Timer) => !isPoll(timer) && !isProxyWait(timer);
+  const isAfterAttempt = (timer: Timer) =>
+    !isPoll(timer) && !isProxyWait(timer) && !isLegacyCliWatch(timer);
   const runtime = new WorkspaceConnectorRuntimeService({
     ...(options.clientControl ? { clientControl: options.clientControl } : {}),
     computerUseHelperApp: join(tempDir, "Comma Computer Use.app"),
@@ -984,5 +989,96 @@ describe("WorkspaceConnectorRuntimeService", () => {
     );
     expect(existsSync(join(personalInst.config.electron.bin_dir, "synch"))).toBe(true);
     await harness.runtime.close();
+  });
+
+  it("detects an enrolled standalone ~/.comma-station alongside Comma Desktop and ignores removed or self-hosted stations", async () => {
+    const fakeHome = await mkdtemp(join(tmpdir(), "comma-legacy-cli-test-"));
+    try {
+      const stationHex = "a".repeat(64);
+      const cliDir = join(fakeHome, ".comma-station");
+      await mkdir(join(cliDir, "mesh"), { recursive: true });
+      await writeFile(
+        join(cliDir, "mesh", "cloud.json"),
+        JSON.stringify({ station: stationHex })
+      );
+
+      // Without LaunchAgent / systemd / runtime marker, an inert folder is ignored.
+      expect(detectLegacyCliStationId(fakeHome)).toBeUndefined();
+
+      // Stale crash file `run/local-admin.address` or dead PID in `run/station.json` is ignored.
+      await mkdir(join(cliDir, "run"), { recursive: true });
+      await writeFile(join(cliDir, "run", "local-admin.address"), "stale-local-admin");
+      await writeFile(
+        join(cliDir, "run", "station.json"),
+        JSON.stringify({ pid: 999_999_991 })
+      );
+      expect(detectLegacyCliStationId(fakeHome)).toBeUndefined();
+
+      // Live process PID in `run/station.json` is detected even without a LaunchAgent plist.
+      await writeFile(
+        join(cliDir, "run", "station.json"),
+        JSON.stringify({ pid: process.pid })
+      );
+      expect(detectLegacyCliStationId(fakeHome)).toBe(stationHex);
+      await rm(join(cliDir, "run", "station.json"), { force: true });
+
+      // With macOS LaunchAgent present, reports the 64-hex station id.
+      const launchAgentsDir = join(fakeHome, "Library", "LaunchAgents");
+      await mkdir(launchAgentsDir, { recursive: true });
+      await writeFile(join(launchAgentsDir, "surf.comma.station.plist"), "<plist/>");
+      expect(
+        detectLegacyCliStationId(
+          fakeHome,
+          join(
+            fakeHome,
+            "Library",
+            "Application Support",
+            "Comma",
+            "station",
+            "connector",
+            "instances"
+          )
+        )
+      ).toBe(stationHex);
+
+      // If Desktop itself were configured to use ~/.comma-station, do not flag itself.
+      expect(
+        detectLegacyCliStationId(fakeHome, join(cliDir, "connector", "instances"))
+      ).toBeUndefined();
+
+      // Live scope snapshot notifications fire when the standalone CLI station is cleaned up while Desktop runs.
+      const pushed: WorkspaceConnectorScopeSnapshot[] = [];
+      const timers = createTimers();
+      const { session } = createSessionHarness();
+      const service = new WorkspaceConnectorRuntimeService({
+        clock: timers,
+        connectorFileRoot: fakeHome,
+        connectorsRootDir: join(fakeHome, "connectors"),
+        core: () => undefined,
+        localFileIndexRoot: join(fakeHome, "index"),
+        onScopeStateChanged: (snap) => pushed.push(snap),
+        session,
+        station: undefined,
+      });
+      try {
+        expect(service.scopeSnapshot().legacyCliStationId).toBe(stationHex);
+        // Once `removed_at` is written (or the service plist removed), the background watcher pushes an updated snapshot.
+        await writeFile(
+          join(cliDir, "mesh", "cloud.json"),
+          JSON.stringify({ station: stationHex, removed_at: 1798697000 })
+        );
+        const watch = await timers.armed(
+          (timer) => timer.ms === LEGACY_CLI_CHECK_EVERY_MS
+        );
+        timers.at(timers.now() + LEGACY_CLI_CHECK_EVERY_MS);
+        watch.run();
+        expect(pushed).toHaveLength(1);
+        expect(pushed[0]?.legacyCliStationId).toBeUndefined();
+      } finally {
+        await service.close();
+      }
+    } finally {
+      await rm(fakeHome, { recursive: true, force: true });
+    }
   });
 });

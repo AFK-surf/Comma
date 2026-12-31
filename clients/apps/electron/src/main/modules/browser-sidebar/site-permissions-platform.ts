@@ -1,54 +1,48 @@
+import { messages, type CommaLocale } from "@comma/i18n";
 import type { SitePermissionMenuWindow } from "../../site-permission-menu-window";
 import { BaseWindow, dialog, systemPreferences } from "electron";
-import type {
-  SitePermissionPlatform,
-  SiteMediaPermission,
-  SitePermissionChoice,
-} from "./site-permissions";
+import type { SitePermissionPlatform } from "./site-permissions";
 
 const windowFor = (owner: unknown) =>
   owner instanceof BaseWindow && !owner.isDestroyed() ? owner : undefined;
 
 /** OS consent stays native; website settings use the trusted Comma menu window. */
 export function createSitePermissionPlatform(
-  locale?: string,
+  language: CommaLocale | (() => CommaLocale) = "en",
   menu?: SitePermissionMenuWindow
 ): SitePermissionPlatform {
-  const zh = locale === "zh-CN";
-  const title = zh ? "网站权限" : "Site permissions";
-  const mediaName = (media: SiteMediaPermission) =>
-    media === "microphone" ? (zh ? "麦克风" : "Microphone") : zh ? "摄像头" : "Camera";
-  const choiceName = (choice: SitePermissionChoice) =>
-    ({
-      ask: zh ? "每次询问" : "Ask",
-      allow: zh ? "允许" : "Allow",
-      block: zh ? "阻止" : "Block",
-    })[choice];
-
-  const error = (owner: unknown, message: string) => {
+  const currentLocale = () => (typeof language === "function" ? language() : language);
+  const error = (owner: unknown, message: string, locale: CommaLocale) => {
     const window = windowFor(owner);
     if (window)
       void dialog
-        .showMessageBox(window, { type: "error", title, message })
+        .showMessageBox(window, {
+          type: "error",
+          title: messages.browser_site_permissions({}, { locale }),
+          message,
+        })
         .catch(() => undefined);
   };
   return {
     async prompt({ owner, origin, media, signal }) {
       const window = windowFor(owner);
       if (!window || signal.aborted) return "ask";
+      const locale = currentLocale();
+      const devices =
+        media.length === 2
+          ? messages.browser_media_mic_and_camera({}, { locale })
+          : media[0] === "microphone"
+            ? messages.browser_media_mic({}, { locale })
+            : messages.browser_media_camera({}, { locale });
       const result = await dialog.showMessageBox(window, {
         type: "question",
-        title,
-        message: zh
-          ? `${origin} 请求使用${media.map(mediaName).join("和")}`
-          : `${origin} wants to use your ${media.map(mediaName).join(" and ").toLowerCase()}`,
-        detail: zh
-          ? "选择将仅为此网站保存。可在地址栏的“更多操作”菜单中修改。"
-          : "Your choice is saved for this website. Change it from More actions in the address bar.",
+        title: messages.browser_site_permissions({}, { locale }),
+        message: messages.browser_media_request({ origin, media: devices }, { locale }),
+        detail: messages.browser_media_choice_saved({}, { locale }),
         buttons: [
-          choiceName("allow"),
-          choiceName("block"),
-          zh ? "暂不允许" : "Not now",
+          messages.settings_permission_allow({}, { locale }),
+          messages.browser_site_block({}, { locale }),
+          locale === "zh-CN" ? "暂不允许" : "Not now",
         ],
         defaultId: 2,
         cancelId: 2,
@@ -81,17 +75,31 @@ export function createSitePermissionPlatform(
           if (await systemPreferences.askForMediaAccess(type)) status = "granted";
         }
         if (status !== "granted") {
+          const locale = currentLocale();
+          const device =
+            type === "microphone"
+              ? messages.settings_permission_microphone({}, { locale })
+              : messages.browser_site_camera({}, { locale });
           error(
             owner,
-            zh
-              ? `请在系统设置 → 隐私与安全性 → ${mediaName(type)}中允许 Comma（开发版为 Electron），然后重新加载页面。`
-              : `Allow Comma (Electron in development) under System Settings → Privacy & Security → ${mediaName(type)}, then reload the page.`
+            locale === "zh-CN"
+              ? `请在系统设置 → 隐私与安全性 → ${device}中允许 Comma（开发版为 Electron），然后重新加载页面。`
+              : `Allow Comma (Electron in development) under System Settings → Privacy & Security → ${device}, then reload the page.`,
+            locale
           );
           return false;
         }
       }
       return true;
     },
-    reportError: error,
+    reportError(owner, code) {
+      const locale = currentLocale();
+      const message = {
+        permissions_unreadable: messages.browser_permissions_unreadable,
+        storage_full: messages.browser_permissions_full,
+        request_failed: messages.browser_permission_failed,
+      }[code];
+      error(owner, message({}, { locale }), locale);
+    },
   };
 }

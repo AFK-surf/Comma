@@ -207,16 +207,29 @@ defmodule SalixAgent.OAuthCredentials do
   defp note_refused(ref, bindings, secrets, host, status, body) do
     with token when is_binary(token) <- Map.get(secrets, ref.env_var),
          {:ok, adapter} <- adapter_for(ref.provider),
-         true <- refused?(adapter, host, status, body),
          {:ok, binding} <- find_binding(bindings, ref),
          {:ok, conn_id} <- connection_id(binding) do
-      _ = SalixStore.OAuth.mark_token_refused(conn_id, token)
+      cond do
+        refused?(adapter, host, status, body) ->
+          _ = SalixStore.OAuth.mark_token_refused(conn_id, token)
+
+        expired?(adapter, host, status, body) ->
+          _ = SalixStore.OAuth.mark_token_expired(conn_id, token)
+
+        true ->
+          :ok
+      end
     end
   end
 
   defp refused?(adapter, host, status, body) do
     Code.ensure_loaded?(adapter) and function_exported?(adapter, :token_refused?, 3) and
       adapter.token_refused?(host, status, body) == true
+  end
+
+  defp expired?(adapter, host, status, body) do
+    Code.ensure_loaded?(adapter) and function_exported?(adapter, :token_expired?, 3) and
+      adapter.token_expired?(host, status, body) == true
   end
 
   @doc """

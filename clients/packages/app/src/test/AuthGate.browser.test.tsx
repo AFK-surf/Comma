@@ -1,3 +1,5 @@
+import { toast } from "@comma/ui/components/toast";
+import { renderWithLocale } from "./renderWithLocale";
 import userEvent from "@testing-library/user-event";
 import type {
   SessionLifecycleExpectation,
@@ -11,7 +13,7 @@ import type { ProfileValue } from "@comma/core/contract";
 import { advance, flush } from "@comma/test-utils/fake-clock";
 import { act, render, screen } from "@comma/test-utils/render";
 import { createScriptedCore } from "@comma/test-utils/scripted-core";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import { CommaAuthGate, useCommaAuth } from "../components/AuthGate";
 import type { CommaApiSessionTransport, SessionHostController } from "../index";
 import { CommaSessionHostProvider } from "../session/react";
@@ -171,6 +173,45 @@ describe("CommaAuthGate with an injected Session host", () => {
     ]);
   });
 
+  it("remembers this window requested a switch across a locale change", async () => {
+    const notify = vi.spyOn(toast, "info").mockReturnValue("switch");
+    onTestFinished(() => {
+      notify.mockRestore();
+    });
+    const kept = [] as const;
+    const controller = Object.assign(
+      new FakeSessionHostController(signedInSnapshot()),
+      {
+        accounts: {
+          get: () => kept,
+          subscribe: () => () => {},
+          add: async () => {},
+          switchTo: vi.fn(async () => {}),
+          signOut: async () => {},
+        },
+      }
+    );
+    const { switchLocale } = renderWithLocale(
+      <CommaSessionHostProvider controller={controller}>
+        <CommaAuthGate>
+          <SwitchAccount />
+        </CommaAuthGate>
+      </CommaSessionHostProvider>
+    );
+    await user().click(screen.getByRole("button", { name: "Switch" }));
+    expect(controller.accounts.switchTo).toHaveBeenCalledWith("user-2");
+    switchLocale("zh-CN");
+    act(() =>
+      controller.publish({
+        ...signedInSnapshot(),
+        principal: { userId: "user-2", email: "lin@example.com" },
+        generation: 2,
+        revision: 3,
+      })
+    );
+    expect(notify).toHaveBeenCalledWith("已切换到 lin@example.com。");
+  });
+
   it("shows a guest by name only and keeps the handoff notice through sign-in", async () => {
     const controller = new FakeSessionHostController(signedOutSnapshot());
 
@@ -326,6 +367,11 @@ describe("CommaAuthGate with an injected Session host", () => {
     expect(screen.queryByText("Product")).toBeNull();
   });
 });
+
+function SwitchAccount() {
+  const { otherAccounts } = useCommaAuth();
+  return <button onClick={() => void otherAccounts?.switchTo("user-2")}>Switch</button>;
+}
 
 function EmailAndSignOut() {
   const auth = useCommaAuth();

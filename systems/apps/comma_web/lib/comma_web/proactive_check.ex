@@ -695,7 +695,7 @@ defmodule CommaWeb.ProactiveCheck do
     snooze? = match?({:snooze, _}, disposition)
     profile_id = job.args["profile_id"]
 
-    if cancel? and ProactiveSourceError.billing_denied?(reason) do
+    if cancel? and ProactiveSourceError.billing_cooldown_denial?(reason) do
       notify.("billing", Cooldowns.record_billing_denial(job, profile_id))
     else
       cond do

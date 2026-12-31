@@ -1,10 +1,15 @@
-import { existsSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import { mkdir, readFile, readdir, rename, rm, writeFile } from "node:fs/promises";
 import { createHash, randomBytes } from "node:crypto";
-import { join } from "node:path";
+import {
+  isAbsolute,
+  join,
+  relative as relativePath,
+  resolve as resolvePath,
+} from "node:path";
 import { sessionExpectation } from "@comma/session-contract";
 import { z } from "zod";
-import { realMainClock, type MainClock } from "../../clock";
+import { clockInterval, realMainClock, type MainClock } from "../../clock";
 import { proxyQueryUrl, stationProxy } from "./system-proxy";
 import type { LocalFileRegistrationTarget } from "../local-files/registration";
 import type { CoreClient } from "@comma/core-kernel/client";
@@ -38,6 +43,79 @@ export interface WorkspaceConnectorScopeState {
 export interface WorkspaceConnectorScopeSnapshot {
   revision: number;
   scopes: WorkspaceConnectorScopeState[];
+  legacyCliStationId?: string;
+}
+
+const LEGACY_CLI_STATION_ID_HEX = /^[0-9a-f]{64}$/;
+export const LEGACY_CLI_CHECK_EVERY_MS = 15_000;
+
+function isSubpathOrEqual(parentDir: string, candidateDir: string): boolean {
+  const rel = relativePath(resolvePath(parentDir), resolvePath(candidateDir));
+  return rel === "" || (!rel.startsWith("..") && !isAbsolute(rel));
+}
+
+function isPidAlive(pid: number): boolean {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (error) {
+    return (error as NodeJS.ErrnoException | undefined)?.code === "EPERM";
+  }
+}
+
+function isLegacyCliProcessRunning(cliDir: string): boolean {
+  const runtimePath = join(cliDir, "run", "station.json");
+  if (!existsSync(runtimePath)) return false;
+  try {
+    const raw = readFileSync(runtimePath, "utf8");
+    if (raw.length > 65_536) return false;
+    const parsed = JSON.parse(raw) as { pid?: unknown };
+    return typeof parsed.pid === "number" && isPidAlive(parsed.pid);
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Detects an enrolled standalone CLI station (`~/.comma-station`) installed or running on this same computer alongside
+ * Comma Desktop's bundled station. Returns its 64-hex `station_id` when `~/.comma-station/mesh/cloud.json` is active
+ * (no `removed_at`) and a LaunchAgent (`surf.comma.station.plist`), systemd user unit, or live `run/station.json` PID exists.
+ */
+export function detectLegacyCliStationId(
+  homeDir: string,
+  stationInstancesDir?: string | undefined
+): string | undefined {
+  if (!homeDir) return undefined;
+  const cliDir = join(homeDir, ".comma-station");
+  if (stationInstancesDir && isSubpathOrEqual(cliDir, stationInstancesDir)) {
+    return undefined;
+  }
+  const cloudPath = join(cliDir, "mesh", "cloud.json");
+  if (!existsSync(cloudPath)) return undefined;
+  try {
+    const raw = readFileSync(cloudPath, "utf8");
+    if (raw.length > 65_536) return undefined;
+    const parsed = JSON.parse(raw) as { station?: unknown; removed_at?: unknown };
+    if (parsed.removed_at !== undefined && parsed.removed_at !== null) return undefined;
+    if (
+      typeof parsed.station !== "string" ||
+      !LEGACY_CLI_STATION_ID_HEX.test(parsed.station)
+    ) {
+      return undefined;
+    }
+    const hasService =
+      existsSync(
+        join(homeDir, "Library", "LaunchAgents", "surf.comma.station.plist")
+      ) ||
+      existsSync(
+        join(homeDir, ".config", "systemd", "user", "comma-station.service")
+      ) ||
+      isLegacyCliProcessRunning(cliDir);
+    return hasService ? parsed.station : undefined;
+  } catch {
+    return undefined;
+  }
 }
 
 /**
@@ -270,6 +348,15 @@ export class WorkspaceConnectorRuntimeService implements WorkspaceConnectorRunti
     this.#tokenTtlSeconds = options.tokenTtlSeconds ?? CONNECTOR_TOKEN_TTL_SECONDS;
     this.#clock = options.clock ?? realMainClock;
     this.#setTimer = (ms, run) => this.#clock.setTimer(ms, run);
+    if (options.onScopeStateChanged && !options.staticStatusFilePath) {
+      this.#legacyCliWatch = clockInterval(
+        this.#clock,
+        LEGACY_CLI_CHECK_EVERY_MS,
+        () => {
+          this.#refreshLegacyCliStationId(true);
+        }
+      );
+    }
   }
 
   /**
@@ -294,12 +381,51 @@ export class WorkspaceConnectorRuntimeService implements WorkspaceConnectorRunti
   }
 
   scopeSnapshot(): WorkspaceConnectorScopeSnapshot {
+    const legacyCliStationId = this.#currentLegacyCliStationId();
     return {
       revision: this.#scopeRevision,
       scopes: [...this.#scopeStates.values()]
         .toSorted((left, right) => left.workspaceId.localeCompare(right.workspaceId))
         .map((state) => ({ ...state })),
+      ...(legacyCliStationId ? { legacyCliStationId } : {}),
     };
+  }
+
+  #legacyCliCheckedAt = -1;
+  #legacyCliCached: string | undefined;
+  #legacyCliWatch: (() => void) | undefined;
+
+  #refreshLegacyCliStationId(notifyOnChange: boolean): string | undefined {
+    this.#legacyCliCheckedAt = this.#clock.now();
+    const next = detectLegacyCliStationId(
+      this.#options.connectorFileRoot,
+      this.#options.station?.instancesDir
+    );
+    if (next !== this.#legacyCliCached) {
+      const hadPreviousCheck = this.#legacyCliInitialized;
+      this.#legacyCliCached = next;
+      this.#legacyCliInitialized = true;
+      if (notifyOnChange && hadPreviousCheck && !this.#closed) {
+        this.#scopeRevision += 1;
+        this.#options.onScopeStateChanged?.(this.scopeSnapshot());
+      }
+      return next;
+    }
+    this.#legacyCliInitialized = true;
+    return this.#legacyCliCached;
+  }
+
+  #legacyCliInitialized = false;
+
+  #currentLegacyCliStationId(): string | undefined {
+    const now = this.#clock.now();
+    if (
+      !this.#legacyCliInitialized ||
+      now - this.#legacyCliCheckedAt >= LEGACY_CLI_CHECK_EVERY_MS
+    ) {
+      return this.#refreshLegacyCliStationId(false);
+    }
+    return this.#legacyCliCached;
   }
 
   prewarm(workspaceId: string): void {
@@ -462,6 +588,10 @@ export class WorkspaceConnectorRuntimeService implements WorkspaceConnectorRunti
   async close(): Promise<void> {
     if (this.#closed) return;
     this.#closed = true;
+    if (this.#legacyCliWatch !== undefined) {
+      this.#legacyCliWatch();
+      this.#legacyCliWatch = undefined;
+    }
     this.#confirmedActiveWorkspaces = null;
     const entries = [...this.#entries.values()];
     this.#entries.clear();

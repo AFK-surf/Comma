@@ -1,4 +1,5 @@
 import "comma_app"
+import "comma_store"
 
 struct SandboxFakeFs {
   files : Map[String, String]
@@ -11,8 +12,11 @@ struct SandboxFakeFs {
   stopped : Array[Int64]
   mut alive_polls : Int
   mut carrier_alive : Bool
+  mut carrier_stderr : String
+  mut stale_process : String
+  mut stale_alive : Bool
   mut dir_size : Int64
-  mut prepare_err : String
+  mut prepare_err : Option[(comma_app::LocalSandboxErrorCode, String)]
 }
 
 fn SandboxFakeFs::new() -> SandboxFakeFs {
@@ -27,18 +31,23 @@ fn SandboxFakeFs::new() -> SandboxFakeFs {
     stopped: [],
     alive_polls: 0,
     carrier_alive: true,
+    carrier_stderr: "",
+    stale_process: "",
+    stale_alive: false,
     dir_size: 2300000000L,
-    prepare_err: "",
+    prepare_err: None,
   }
 }
 
-fn SandboxFakeFs::ports(self : SandboxFakeFs, eligible~ : Bool = true) -> SandboxPorts {
+fn SandboxFakeFs::ports(self : SandboxFakeFs, eligible~ : Bool = true, data_dir~ : String = "/Users/test/Library/Application Support/Comma") -> SandboxPorts {
   SandboxPorts::{
+    runtime_release: "",
     is_macos: true,
     eligible,
     uid: 501,
+    self_pid: 499,
     home: "/Users/test",
-    data_dir: "/Users/test/Library/Application Support/Comma",
+    data_dir,
     fs_kind: fn(p : String) -> String {
       if self.symlinks.contains(p) {
         "symlink"
@@ -53,6 +62,8 @@ fn SandboxFakeFs::ports(self : SandboxFakeFs, eligible~ : Bool = true) -> Sandbo
       }
     },
     fs_read: fn(p : String) -> Option[String] { self.files.get(p) },
+    fs_realpath: fn(_) { None },
+    read_carrier_pid_file: fn(p) { self.files.get(p) },
     fs_write: fn(p : String, text : String) -> Bool {
       self.files.set(p, text)
       true
@@ -88,17 +99,34 @@ fn SandboxFakeFs::ports(self : SandboxFakeFs, eligible~ : Bool = true) -> Sandbo
       self.dirs.set(p, true)
       true
     },
+    carrier_pid: fn(_h) { 77 },
+    read_vmm_counts: fn(_dir) { (0, 0) },
+    open_logs: fn(_path, _reveal) { () },
     fs_dir_size: fn(_p : String) -> Int64 { self.dir_size },
     run_cmd: fn(file : String, args : Array[String], _ms : Int) -> Result[String, Int] {
       self.cmds.push(file + " " + args.join(" "))
       if args.length() >= 2 && args[0] == "print" && args[1].contains("agent-vmm-host") {
         Ok("  pid = 4242\n  state = running\n")
+      } else if file == "/bin/mkdir" {
+        self.dirs.set(args[2], true)
+        Ok("")
+      } else if file == "/usr/bin/stat" {
+        Ok("501:700")
+      } else if file == "/bin/ps" {
+        Ok(self.stale_process)
+      } else if file == "/bin/kill" {
+        self.stale_alive = false
+        Ok("")
+      } else if file == "/usr/bin/tail" {
+        Ok(self.files.get(args[2]).unwrap_or(""))
       } else {
         Ok("")
       }
     },
     pid_alive: fn(pid : Int) -> Bool {
-      if pid == 4242 && self.alive_polls < 1 {
+      if pid == 555 {
+        self.stale_alive
+      } else if pid == 4242 && self.alive_polls < 1 {
         self.alive_polls = self.alive_polls + 1
         true
       } else {
@@ -106,10 +134,11 @@ fn SandboxFakeFs::ports(self : SandboxFakeFs, eligible~ : Bool = true) -> Sandbo
       }
     },
     sleep_ms: fn(_ms : Int) -> Unit { () },
-    prepare_runtime: fn(vmm_dir : String, on_pct : (Int) -> Unit) -> Result[Unit, String] {
+    quitting: fn() { false },
+    prepare_runtime: fn(vmm_dir : String, on_pct : (Int) -> Unit) -> Result[Unit, (comma_app::LocalSandboxErrorCode, String)] {
       on_pct(64)
-      if self.prepare_err != "" {
-        Err(self.prepare_err)
+      if self.prepare_err is Some(failure) {
+        Err(failure)
       } else {
         self.files.set(vmm_dir + "/agent-vmm-carrier", "bin")
         self.dirs.set(vmm_dir + "/bundle", true)
@@ -117,14 +146,20 @@ fn SandboxFakeFs::ports(self : SandboxFakeFs, eligible~ : Bool = true) -> Sandbo
         Ok(())
       }
     },
-    spawn_carrier: fn(bin : String, args : Array[String]) -> Result[Int64, String] {
+    spawn_carrier: fn(bin : String, args : Array[String], log : String) -> Result[Int64, String] {
       self.spawned.push(bin + " " + args.join(" "))
-      self.sockets.set("/Users/test/Library/Application Support/Comma/vmm/carrier.sock", true)
+      self.files.set(log, self.carrier_stderr)
+      if self.carrier_alive {
+        self.sockets.set(args[9], true)
+      }
       Ok(77L)
     },
-    is_carrier_alive: fn(_h : Int64) -> Bool { self.carrier_alive },
-    stop_carrier: fn(h : Int64) -> Unit {
+    poll_carrier_exit: fn(_h : Int64) -> Option[String] {
+      if self.carrier_alive { None } else { Some(" (exit 1)") }
+    },
+    stop_carrier: fn(h : Int64) -> Bool {
       self.stopped.push(h)
+      true
     },
   }
 }
@@ -165,6 +200,7 @@ test "phase 0+1 inherits desiredEnabled, cleans legacy locks/dirs, skips symlink
   debug_assert(fs.spawned[0].contains("--memory-bytes 4294967296"), "4GiB memory flag")
   debug_assert(fs.spawned[0].contains("--cpus 4"), "4 cpus flag")
   debug_assert(fs.spawned[0].contains("--socket " + data + "/vmm/carrier.sock"), "socket flag")
+  debug_assert(fs.spawned[0].contains("--serial-log " + data + "/vmm/serial.log"), "serial log flag")
   debug_assert(seen.contains(comma_app::LocalSandboxStatus::Migrating), "emitted migrating")
   debug_assert(seen.contains(comma_app::LocalSandboxStatus::Preparing), "emitted preparing")
 
@@ -191,16 +227,36 @@ test "phase 0 ignores retired root compute-node-intent.json and detects unexpect
 
   ctl.enable()
   debug_assert(ctl.current_state().status == comma_app::LocalSandboxStatus::Ready, "enabled and ready")
+  fs.files.set(data + "/vmm/carrier.log", "booted\ncarrier runtime diagnostic\n\n")
   fs.carrier_alive = false
   ctl.refresh()
+  debug_assert(ctl.current_state().error_reason.contains("(exit 1): carrier runtime diagnostic"), "runtime exit reports diagnostics")
+  debug_assert(!fs.files.contains(data + "/vmm/carrier.pid"), "confirmed exit removes PID")
   debug_assert(ctl.current_state().status == comma_app::LocalSandboxStatus::Error, "unexpected exit transitions to error")
+  debug_assert(ctl.current_state().error_code == comma_app::LocalSandboxErrorCode::StoppedUnexpectedly, "unexpected exit code")
+}
+
+test "sandbox reports allocated bytes for a sparse state disk" (w : World) {
+  if desktop_os() != DesktopOs::MacOS { return }
+  let dir = join_path(comma_store::temp_dir(), "comma-sandbox-sparse-" + unsafe { comma_proc_pid() }.to_string())
+  debug_assert(native_mkdir_exclusive(dir) == 0, "own the test directory")
+  let disk = dir + "/state.disk"
+  let created = macos_run_bounded_command(w, ["/bin/dd", "if=/dev/null", "of=" + disk, "bs=1048576", "seek=64"], 5000L)
+  let logical = ls_fs_size(disk)
+  let sparse = host_dir_size(dir)
+  let wrote = fs_write_atomic(dir + "/data", "sandbox data")
+  let with_data = host_dir_size(dir)
+  let _ = remove_tree(w, dir, [])
+  debug_assert(created != None && logical == 67108864L, "created a 64 MiB disk")
+  debug_assert(sparse < 1048576L, "the sparse disk uses less than 1 MiB")
+  debug_assert(wrote && with_data > sparse && with_data < 1048576L, "written data adds allocated space")
 }
 
 test "error state retries cleanly and clear_cache refreshes used bytes" {
   let fs = SandboxFakeFs::new()
   let data = "/Users/test/Library/Application Support/Comma"
   fs.files.set(data + "/vmm_cutover_v1", "v1\n")
-  fs.prepare_err = "network timeout"
+  fs.prepare_err = Some((comma_app::LocalSandboxErrorCode::DownloadFailed, "network timeout"))
   let ctl = LocalSandboxController::new(fs.ports(), fn(_st) { () })
   ctl.start()
   debug_assert(ctl.current_state().status == comma_app::LocalSandboxStatus::Disabled, "starts disabled")
@@ -209,11 +265,259 @@ test "error state retries cleanly and clear_cache refreshes used bytes" {
   debug_assert(ctl.current_state().status == comma_app::LocalSandboxStatus::Error, "error on prepare failure")
   debug_assert(ctl.current_state().error_reason == "network timeout", "preserves reason")
 
-  fs.prepare_err = ""
+  debug_assert(ctl.current_state().error_code == comma_app::LocalSandboxErrorCode::DownloadFailed, "download failure")
+  fs.prepare_err = Some((comma_app::LocalSandboxErrorCode::PrepareFailed, "checksum mismatch"))
+  ctl.retry()
+  debug_assert(ctl.current_state().error_code == comma_app::LocalSandboxErrorCode::PrepareFailed, "prepare failure")
+  fs.prepare_err = None
   ctl.retry()
   debug_assert(ctl.current_state().status == comma_app::LocalSandboxStatus::Ready, "recovers on retry")
 
+  debug_assert(ctl.current_state().error_code == comma_app::LocalSandboxErrorCode::Unknown && ctl.current_state().error_reason == "", "retry clears failure")
   fs.dir_size = 512000000L
   ctl.clear_cache()
   debug_assert(ctl.current_state().used_bytes == 512000000L, "refreshes used bytes after clear_cache")
+}
+
+test "sandbox spawn failure preserves diagnostics and reports a start failure" {
+  let ports = SandboxPorts::{
+    ..SandboxFakeFs::new().ports(),
+    spawn_carrier: fn(_, _, _) { Err("spawn failed") },
+  }
+  let ctl = LocalSandboxController::new(ports, fn(_) { () })
+  ctl.enable()
+  debug_assert(ctl.current_state().error_code == comma_app::LocalSandboxErrorCode::StartFailed, "spawn failure")
+  debug_assert(ctl.current_state().error_reason == "spawn failed", "diagnostic retained")
+}
+
+
+test "sandbox runtime resolves pinned feed and recognizes staged app layout" {
+  debug_assert(sandbox_runtime_url("https://example.com///", "") == "https://example.com/" + pinned_runtime_path, "pinned runtime URL")
+  debug_assert(sandbox_runtime_url("https://example.com", "https://custom.example/runtime.tar.gz") == "https://custom.example/runtime.tar.gz", "custom runtime URL")
+  let app = "/stage/Agent VMM Host.app/Contents"
+  let bin = app + "/Helpers/agent-vmm-carrier"
+  let guest = app + "/Resources/Guest"
+  let layout = sandbox_runtime_layout(fn(path) {
+    if path == bin { "file" } else if path == guest { "dir" } else { "none" }
+  }, "/stage")
+  debug_assert(layout == Some((bin, guest)), "signed app carrier and guest layout")
+}
+
+test "sandbox runtime refreshes a missing or outdated release" {
+  debug_assert(!sandbox_runtime_current(pinned_runtime_release_id, None), "reinstall legacy runtime")
+  debug_assert(!sandbox_runtime_current(pinned_runtime_release_id, Some("old")), "refresh stale runtime")
+  debug_assert(sandbox_runtime_current(pinned_runtime_release_id, Some(sandbox_runtime_marker(pinned_runtime_release_id) + "\n")), "keep current runtime")
+}
+
+
+test "sandbox runtime replaces an installed bundle on custom URL changes" {
+  let fs = SandboxFakeFs::new()
+  let base = fs.ports()
+  let vmm_dir = base.data_dir + "/vmm"
+  let marker = vmm_dir + "/runtime-release.json"
+  fs.files.set(vmm_dir + "/agent-vmm-carrier", "bundled")
+  fs.dirs.set(vmm_dir + "/bundle", true)
+  let bundled_release = sandbox_runtime_release("", "", true, true)
+  fs.files.set(marker, sandbox_runtime_marker(bundled_release))
+  let first = sandbox_runtime_release("https://example.com/first.zip", "", true, true)
+  let second = sandbox_runtime_release("https://example.com/second.zip", "", true, true)
+  let prepared : Array[String] = []
+  for release in [first, second, second] {
+    let ports = SandboxPorts::{
+      ..base,
+      runtime_release: release,
+      prepare_runtime: fn(dir, on_pct) {
+        prepared.push(release)
+        let result = (base.prepare_runtime)(dir, on_pct)
+        if result is Ok(_) {
+          fs.files.set(marker, sandbox_runtime_marker(release))
+        }
+        result
+      },
+    }
+    let ctl = LocalSandboxController::new(ports, fn(_) { () })
+    ctl.enable()
+    debug_assert(ctl.current_state().status == comma_app::LocalSandboxStatus::Ready, "custom runtime starts")
+    ctl.disable()
+  }
+  debug_assert(first != bundled_release && first != second, "custom source and URL are part of the release identity")
+  debug_assert(prepared == [first, second], "first install and URL change prepare runtime once each")
+}
+
+test "sandbox refresh publishes disk, allocation, process and pool observations" {
+  let fake = SandboxFakeFs::new()
+  let base = fake.ports()
+  let dir = base.data_dir + "/vmm"
+  let log_dirs : Array[String] = []
+  fake.dirs.set(dir + "/cache", true)
+  fake.dirs.set(dir + "/instance/cache", true)
+  let ports = SandboxPorts::{
+    ..base,
+    fs_dir_size: fn(path) {
+      let cache = if fake.removed.contains(dir + "/cache") { 0L } else { 30L }
+      let instance_cache = if fake.removed.contains(dir + "/instance/cache") { 0L } else { 20L }
+      if path == dir { 340L + cache + instance_cache }
+      else if path == dir + "/agent-vmm-carrier" { 10L }
+      else if path == dir + "/bundle" { 100L }
+      else if path == dir + "/instance" { 180L + instance_cache }
+      else if path == dir + "/pool" { 50L }
+      else if path == dir + "/cache" { cache }
+      else if path == dir + "/instance/cache" { instance_cache }
+      else { 0L }
+    },
+    carrier_pid: fn(_h) { 42 },
+    read_vmm_counts: fn(_dir) { (2, 3) },
+    open_logs: fn(path, _reveal) { log_dirs.push(path) },
+  }
+  let ctl = LocalSandboxController::new(ports, fn(_st) { () })
+  ctl.enable()
+  ctl.refresh()
+  let state = ctl.state
+  debug_assert(state.used_bytes == 390L && state.runtime_bytes == 110L, "allocated runtime")
+  debug_assert(state.state_bytes == 230L && state.cache_bytes == 50L, "state excludes instance cache")
+  debug_assert(state.runtime_bytes + state.state_bytes + state.cache_bytes <= state.used_bytes, "disk groups do not overlap")
+  debug_assert(state.carrier_pid == 42 && state.cpus == 4 && state.memory_bytes == 4294967296L, "process and quotas")
+  debug_assert(state.running_sandboxes == 2 && state.image_count == 3, "pool counts")
+  ctl.clear_cache()
+  let cleared = ctl.current_state()
+  debug_assert(cleared.cache_bytes == 0L && cleared.state_bytes == state.state_bytes, "clear cache keeps instance state size")
+  fake.carrier_alive = false
+  ctl.refresh()
+  let stopped = ctl.current_state()
+  debug_assert(stopped.status == comma_app::LocalSandboxStatus::Error && stopped.error_code == comma_app::LocalSandboxErrorCode::StoppedUnexpectedly, "carrier exit")
+  debug_assert(stopped.carrier_pid == 0 && stopped.running_sandboxes == 0, "no live process remains")
+  debug_assert(stopped.used_bytes == cleared.used_bytes && stopped.runtime_bytes == state.runtime_bytes && stopped.state_bytes == state.state_bytes, "error retains physical usage")
+  debug_assert(stopped.cpus == state.cpus && stopped.memory_bytes == state.memory_bytes && stopped.image_count == 3, "error retains quotas and images")
+  ctl.open_logs()
+  debug_assert(log_dirs.length() == 1 && log_dirs[0] == dir + "/carrier.log", "managed logs path")
+  debug_assert(parse_vmm_counts("2|3\n") == (2, 3), "sqlite counts")
+  debug_assert(parse_vmm_counts("2|not a count") == (0, 0), "malformed counts fail open")
+}
+
+test "sandbox uses the short UTF-8 socket path and cleans it after a matched stale PID" {
+  let fs = SandboxFakeFs::new()
+  let data = "/Users/test/Library/Application Support/Comma staging/路径路径路径路径路径路径路径路径"
+  let dir = data + "/vmm"
+  let socket = carrier_socket_path(dir, 501)
+  debug_assert(socket == "/tmp/comma-vmm-501-a5d9bba0afd2/carrier.sock", "deterministic UTF-8 hash")
+  fs.files.set(dir + "/carrier.pid", "555\n")
+  fs.sockets.set(socket, true)
+  fs.stale_process = dir + "/agent-vmm-carrier"
+  fs.stale_alive = true
+  let ctl = LocalSandboxController::new(fs.ports(data_dir=data), fn(_) { () })
+  ctl.enable()
+  debug_assert(ctl.current_state().status == comma_app::LocalSandboxStatus::Ready, "restarted")
+  debug_assert(fs.cmds.contains("/bin/ps -p 555 -o comm="), "checked the exact recorded process")
+  debug_assert(fs.cmds.contains("/bin/kill -TERM 555"), "only the verified PID was signaled")
+  debug_assert(fs.removed.contains(socket), "removed stale short socket")
+  debug_assert(fs.files.get(dir + "/carrier.pid") == Some("77\n"), "recorded new child PID")
+  debug_assert(fs.spawned[0].contains("--socket " + socket), "carrier uses short path")
+  ctl.disable()
+  debug_assert(!fs.sockets.contains(socket) && !fs.files.contains(dir + "/carrier.pid"), "cleaned up on stop")
+}
+
+test "sandbox recovers a carrier with no PID file and only signals the matching process" {
+  for exits in [true, false] {
+    let fs = SandboxFakeFs::new()
+    let base = fs.ports(data_dir="/var/test/Application Support/Comma")
+    let vmm = base.data_dir + "/vmm"
+    let instance = vmm + "/instance"
+    let canonical = "/private" + instance
+    let socket = carrier_socket_path(vmm, base.uid)
+    fs.files.set(base.data_dir + "/" + vmm_cutover_marker, "v1\n")
+    fs.files.set(instance + "/carrier.lock", "")
+    fs.sockets.set(socket, true)
+    fs.stale_alive = true
+    let signals : Array[String] = []
+    let checks : Array[String] = []
+    let ports = SandboxPorts::{
+      ..base,
+      fs_realpath: fn(_) { Some(canonical) },
+      pid_alive: fn(pid) { if pid == 555 { fs.stale_alive } else { true } },
+      run_cmd: fn(file, args, timeout) {
+        if file == "/bin/ps" && args == ["-ww", "-u", "501", "-o", "pid=,args="] && timeout == 1000 {
+          Ok("  555 /bin/agent-vmm-carrier --instance " + canonical + " --socket " + socket +
+             "\n  556 /bin/agent-vmm-carrier --instance " + instance + "2" +
+             "\n  557 /bin/sh --instance " + instance +
+             "\n  499 /bin/agent-vmm-carrier --instance " + instance +
+             "\n    0 /bin/agent-vmm-carrier --instance " + instance)
+        } else if file == "/bin/ps" && args[0] == "-p" {
+          checks.push(args[1])
+          Ok(if args[1] == "557" { "/bin/sh" } else { "/bin/agent-vmm-carrier" })
+        } else if file == "/bin/kill" {
+          signals.push(args.join(" "))
+          if exits && args == ["-KILL", "555"] { fs.stale_alive = false }
+          Ok("")
+        } else {
+          (base.run_cmd)(file, args, timeout)
+        }
+      },
+    }
+    let ctl = LocalSandboxController::new(ports, fn(_) { () })
+    ctl.enable()
+    debug_assert(signals == ["-TERM 555", "-KILL 555"], "only the verified carrier receives signals")
+    if exits {
+      debug_assert(checks == ["555", "555", "557"], "verify the orphan and the shell, skip near matches")
+      debug_assert(fs.removed.contains(socket) && fs.spawned.length() == 1, "remove stale socket and start a new carrier")
+      debug_assert(fs.files.get(vmm + "/carrier.pid") == Some("77\n"), "record the replacement PID")
+    } else {
+      debug_assert(fs.spawned.length() == 0 && !fs.removed.contains(socket), "leave the live carrier socket in place")
+      debug_assert(ctl.current_state().error_code == comma_app::LocalSandboxErrorCode::StartFailed, "start failed")
+      debug_assert(ctl.current_state().error_reason == "Previous sandbox carrier did not exit", "explain that the carrier did not exit")
+    }
+  }
+}
+
+test "sandbox discards a reused PID without touching its process or socket" {
+  let fs = SandboxFakeFs::new()
+  let ports = fs.ports()
+  let dir = ports.data_dir + "/vmm"
+  let socket = carrier_socket_path(dir, ports.uid)
+  fs.files.set(dir + "/carrier.pid", "555\n")
+  fs.sockets.set(socket, true)
+  fs.stale_process = "/bin/unrelated"
+  fs.stale_alive = true
+  let ctl = LocalSandboxController::new(ports, fn(_) { () })
+  ctl.enable()
+  debug_assert(fs.cmds.contains("/bin/ps -p 555 -o comm="), "checked reused PID")
+  debug_assert(fs.stale_alive && !fs.removed.contains(socket), "unrelated process and socket untouched")
+  debug_assert(fs.removed.contains(dir + "/carrier.pid"), "discarded stale PID file")
+}
+
+test "sandbox startup exit reports stderr without publishing ready" {
+  let fs = SandboxFakeFs::new()
+  let ports = fs.ports()
+  let statuses : Array[comma_app::LocalSandboxStatus] = []
+  fs.carrier_alive = false
+  fs.carrier_stderr = "first line\nbad sandbox arguments\n\nUsage: carrier\nFor more information, try '--help'.\n"
+  let ctl = LocalSandboxController::new(ports, fn(st) { statuses.push(st.status) })
+  ctl.enable()
+  debug_assert(!statuses.contains(comma_app::LocalSandboxStatus::Ready), "never reported Ready")
+  debug_assert(ctl.current_state().error_code == comma_app::LocalSandboxErrorCode::StartFailed, "reported start failure")
+  debug_assert(ctl.current_state().error_reason.contains("(exit 1): bad sandbox arguments"), "reported final stderr")
+  debug_assert(!fs.files.contains(ports.data_dir + "/vmm/carrier.pid"), "reaped child PID removed")
+}
+
+test "sandbox quit during startup stops the carrier without publishing ready" {
+  let fs = SandboxFakeFs::new()
+  let base = fs.ports()
+  let statuses : Array[comma_app::LocalSandboxStatus] = []
+  let sleeps : Array[Int] = []
+  let ports = SandboxPorts::{
+    ..base,
+    spawn_carrier: fn(_, _, _) { Ok(77L) },
+    sleep_ms: fn(ms) { sleeps.push(ms) },
+    quitting: fn() { sleeps.length() > 0 },
+  }
+  let ctl = LocalSandboxController::new(ports, fn(st) { statuses.push(st.status) })
+  ctl.enable()
+  debug_assert(sleeps == [50], "quit stopped the startup wait after one interval")
+  debug_assert(fs.stopped == [77L], "stopped the spawned carrier")
+  debug_assert(!statuses.contains(comma_app::LocalSandboxStatus::Ready), "never reported Ready")
+  debug_assert(!fs.files.contains(base.data_dir + "/vmm/carrier.pid"), "removed the carrier PID")
+}
+
+test "sandbox empty carrier log preserves exit status" {
+  debug_assert(carrier_error_reason("", " (exit 1)") == "Local sandbox stopped unexpectedly (exit 1)", "keeps exit code")
+  debug_assert(carrier_error_reason("", " (signal 9)") == "Local sandbox stopped unexpectedly (signal 9)", "keeps signal")
 }

@@ -344,8 +344,8 @@ test("invalid edits are refused and leave the config unchanged", async () => {
     assert.equal(bad[0], 400);
     assert.match(bad[1].error, /unknown runtime/);
     assert.deepEqual(await t.ask("PUT", "/connects/y", {}), [400, { error: "runtime is required" }]);
-    assert.deepEqual(await t.ask("PUT", "/connects/ds", { bind: { profile: "cx" } }), [400, { error: "「cx」不能跑 claude" }]);
-    assert.deepEqual(await t.ask("PUT", "/connects/ds", { bind: { profile: "cc", model: "opus" } }), [400, { error: "「cc」没有启用 opus" }]);
+    assert.deepEqual(await t.ask("PUT", "/connects/ds", { bind: { profile: "cx" } }), [400, { error: "“cx”不能跑 claude" }]);
+    assert.deepEqual(await t.ask("PUT", "/connects/ds", { bind: { profile: "cc", model: "opus" } }), [400, { error: "“cc”没有启用 opus" }]);
     assert.equal((await t.ask("PUT", "/connects/ds", { bind: { effort: "ultra" } }))[0], 400);
     assert.deepEqual(await t.ask("PUT", "/connects/ds", "{" as unknown as Json).then(([s]) => s), 200, "a body that is a string is no object: {}");
     assert.equal(readFileSync(t.path, "utf8").includes("nope"), false);
@@ -417,7 +417,7 @@ test("a connect's app is looked up by its bot token, made for it when it has non
     assert.equal(t.fake.calls("bots.info").length, 1);
     await t.ask("PUT", "/connects/gone", { bind: { runtime: "claude" }, slack: { appToken: "xapp-6", botToken: "xoxb-gone" } });
     const gone = await t.get("/connects/gone/slack-app");
-    assert.deepEqual([gone.state, gone.appId, gone.error], ["no_app", null, "配置 token 无效，请重新填写"]);
+    assert.deepEqual([gone.state, gone.appId, gone.error], ["no_app", null, "配置 token 无效，重新填写"]);
     // A connect with no tokens yet: its app made with the configuration token, so only installing it is left.
     await t.ask("PUT", "/connects/fresh", { bind: { runtime: "claude" } });
     assert.deepEqual((await t.get("/connects/fresh/slack-app")).state, "no_app");
@@ -448,7 +448,7 @@ test("connects remember who created them; only a manager or its owner hands one 
     await t.ask("PUT", "/connects/ds", { owner: { id: "Bob@Example.test", name: "Bob" } });
     assert.deepEqual(created("ds"), { id: "bob@example.test", name: "Bob" });
     assert.deepEqual(await t.ask("PUT", "/connects/ds", { owner: { id: "not an email" } }), [400, { error: "所属用户要写成邮箱" }]);
-    assert.deepEqual(await t.ask("PUT", "/connects/ds", { owner: { id: "dev@example.com" } }, dev), [400, { error: "只有 workspace 的 owner、管理员或者当前所属用户能改所属用户" }]);
+    assert.deepEqual(await t.ask("PUT", "/connects/ds", { owner: { id: "dev@example.com" } }, dev), [400, { error: "只有工作区的 owner、管理员或者当前所属用户能改所属用户" }]);
     await t.ask("PUT", "/connects/mine", { bind: { runtime: "claude" } }, dev);
     assert.deepEqual(created("mine"), { id: "dev@example.com", name: "dev@example.com" });
     assert.equal((await t.ask("PUT", "/connects/mine", { owner: { id: "local" } }, dev))[0], 200, "its owner hands it on");

@@ -32,6 +32,7 @@ import {
   inferVideoMimeType,
   type DecodedVideoInfo,
 } from "../../whiteboard/mediaDrop";
+import { whiteboardMediaFileStem } from "../../whiteboard/mediaTitle";
 import { createCoreWhiteboardClient } from "../../whiteboard/whiteboardApi";
 import {
   defaultConversationBoardId,
@@ -67,6 +68,7 @@ import {
   DynamicUiLinkContext,
   DynamicUiLinkMenuContext,
 } from "../dynamic-ui/DynamicUiWidget";
+import { withWidgetDraft } from "../dynamic-ui/widgetDraft";
 import { HomeLayout } from "../../home/HomeRailFolds";
 import { isHomeWidgetAssistantTurn } from "../../home/spaces/widgetRequest";
 import { ConversationParticipants } from "../session-history/SessionHistory";
@@ -111,7 +113,10 @@ import { useTaskSequenceEntry } from "../../tasks/taskSequence";
 import { TaskShareButton } from "../../tasks/TaskShareButton";
 import { TaskMembers, useMembership, useTogetherRole } from "../../people/TaskMembers";
 import { taskLoopStanding, taskLoopStop } from "../../tasks/taskLoopLabels";
-import { taskStatusLabel as taskStatusLabelOf } from "@comma/i18n";
+import {
+  messages as liveMessages,
+  taskStatusLabel as taskStatusLabelOf,
+} from "@comma/i18n";
 import { useCommaLocale, useCommaMessages } from "@comma/i18n/react";
 import type { AiInputAttachment } from "@comma/ui/components/ai-input";
 import { Badge } from "@comma/ui/components/Badge";
@@ -571,15 +576,15 @@ export const ConversationView = memo(function ConversationView({
           (pending) =>
             pending.status === "failed" &&
             (pending.failureAction === "billing" ||
-              pending.error === messages.chat_insufficient_credits())
+              pending.error === liveMessages.chat_insufficient_credits())
         )
         .map((pending) => pending.clientRequestId)
     );
     if ([...failures].some((id) => !announcedCreditFailures.current.has(id))) {
-      showOutOfCreditsToast(locale, undefined, resolveCreditsContext());
+      showOutOfCreditsToast(undefined, resolveCreditsContext());
     }
     announcedCreditFailures.current = failures;
-  }, [locale, messages, resolveCreditsContext, state.pending, surfaceActive]);
+  }, [resolveCreditsContext, state.pending, surfaceActive]);
   // A participant that stops mid-request for lack of funds raises the matching
   // toast once per stop in this view: Comma credits, the provider account
   // behind the member's own key, or an external runtime's own subscription.
@@ -618,7 +623,7 @@ export const ConversationView = memo(function ConversationView({
     }
     for (const [key, status] of stops) {
       if (!announcedFundingStops.current.has(key)) {
-        showFundingStopToast(status, locale, resolveCreditsContext(status.issueDetail));
+        showFundingStopToast(status, resolveCreditsContext(status.issueDetail));
       }
     }
     const before = new Set(announcedFundingStops.current.values());
@@ -635,7 +640,6 @@ export const ConversationView = memo(function ConversationView({
     if (quota(before) && !quota(now)) toast.dismiss(FUNDING_STOP_TOAST_ID);
     announcedFundingStops.current = kinds;
   }, [
-    locale,
     resolveCreditsContext,
     state.participantStatus,
     state.participantStatuses,
@@ -993,25 +997,26 @@ export const ConversationView = memo(function ConversationView({
   // retries by itself, so it is only a quiet status beside the title.
   const syncWarning = surfaceActive ? state.syncWarning : undefined;
   const syncWarningShown = syncWarning === "suspect-empty";
-  const refresh = actions.refresh;
-  // Raising the same id again updates the toast in place, so a change of
-  // retry callback must not dismiss it first: that dismissal lands a couple
-  // of frames later and would take the re-raised toast with it.
+  const refresh = useRef(actions.refresh);
+  useLayoutEffect(() => {
+    refresh.current = actions.refresh;
+  }, [actions.refresh]);
+  // Callback changes must not republish a warning the reader already closed.
   useEffect(() => {
     if (!syncWarningShown) return undefined;
-    const retrySync = createSyncWarningRetry(refresh, syncWarningToastId);
-    toast.warning(messages.chat_suspect_empty(), {
-      actions: [{ label: messages.chat_retry_sync(), onPress: retrySync.onPress }],
+    const retrySync = createSyncWarningRetry(
+      () => refresh.current(),
+      syncWarningToastId
+    );
+    toast.warning(() => liveMessages.chat_suspect_empty(), {
+      actions: [
+        { label: () => liveMessages.chat_retry_sync(), onPress: retrySync.onPress },
+      ],
       id: syncWarningToastId,
       testId: "chat-sync-warning",
     });
     return () => {
       retrySync.deactivate();
-    };
-  }, [messages, refresh, syncWarningShown, syncWarningToastId]);
-  useEffect(() => {
-    if (!syncWarningShown) return undefined;
-    return () => {
       toast.dismiss(syncWarningToastId);
     };
   }, [syncWarningShown, syncWarningToastId]);
@@ -1156,10 +1161,7 @@ export const ConversationView = memo(function ConversationView({
           groupId: targetGroupId,
           conversationId: targetConversationId,
           boardId: targetBoardId,
-          title: (source.fileName || (isVideo ? "Video" : "Image")).replace(
-            /\.[^.]+$/,
-            ""
-          ),
+          title: whiteboardMediaFileStem(source.originalFileName ?? source.fileName),
           asset: {
             file_path: "",
             mime_type: rawMimeType,
@@ -1295,10 +1297,7 @@ export const ConversationView = memo(function ConversationView({
         groupId: targetGroupId,
         conversationId: targetConversationId,
         boardId: targetBoardId,
-        title: (source.fileName || (isVideo ? "Video" : "Image")).replace(
-          /\.[^.]+$/,
-          ""
-        ),
+        title: whiteboardMediaFileStem(source.originalFileName ?? source.fileName),
         asset: {
           file_path: filePath,
           mime_type: mimeType,
@@ -1654,16 +1653,31 @@ export const ConversationView = memo(function ConversationView({
     releaseReplyTarget();
     return draftSource.subscribe(releaseReplyTarget);
   }, [draftSource]);
+  const focusComposer = useCallback(() => {
+    routeRef.current
+      ?.querySelector<HTMLElement>('.comma-chat-composer [role="textbox"]')
+      ?.focus({ preventScroll: true });
+  }, []);
   // Reads the draft when a widget replies, so the context value stays stable
   // and a keystroke does not re-render every widget in the transcript.
   const { setDraft } = actions;
+  // What each control of a widget last put in the composer.
+  const widgetDraftsRef = useRef(new Map<string, string>());
   const replyFromDynamicUi = useCallback(
-    (text: string, messageId: string) => {
+    (text: string, messageId: string, asker?: string) => {
       uiReplyRef.current = messageId;
-      const draft = draftSource.getSnapshot();
-      setDraft(draft ? `${draft}\n\n${text}` : text);
+      // Focused first, so the editor leaves the caret after the words it takes.
+      focusComposer();
+      setDraft(
+        withWidgetDraft(
+          draftSource.getSnapshot(),
+          text,
+          asker && widgetDraftsRef.current.get(asker)
+        )
+      );
+      if (asker) widgetDraftsRef.current.set(asker, text);
     },
-    [draftSource, setDraft]
+    [draftSource, focusComposer, setDraft]
   );
   // An app running in this thread writes into its composer; the person sends it.
   const draftFromMiniApp = useCallback(
@@ -2277,11 +2291,6 @@ export const ConversationView = memo(function ConversationView({
     },
     [state.assistantDraft?.draftId, state.messages]
   );
-  const focusComposer = useCallback(() => {
-    routeRef.current
-      ?.querySelector<HTMLElement>('.comma-chat-composer [role="textbox"]')
-      ?.focus({ preventScroll: true });
-  }, []);
   // In the Router chat a thread opens beside it (Home) or in Home (the floating Router), not over the transcript.
   const routerThreadHost = useRouterThreadHost();
   const threadHost = variant === "home" && !isTask ? routerThreadHost : undefined;
@@ -3607,10 +3616,7 @@ export const ConversationView = memo(function ConversationView({
               groupId: taskGroupId,
               conversationId: whiteboardConversationId,
               boardId: taskWhiteboardBoardId,
-              title: (item.fileName || (isVideo ? "Video" : "Image")).replace(
-                /\.[^.]+$/,
-                ""
-              ),
+              title: whiteboardMediaFileStem(item.fileName),
               asset: {
                 file_path: pinned.path,
                 mime_type: mimeType,

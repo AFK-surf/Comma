@@ -86,25 +86,42 @@ defmodule SalixMeet.LarkProvider do
            Runtime.start_for_group(connect["tenant_id"], connect["group_id"]),
          {:ok, meeting_id, state, created?} <-
            ensure_meeting(connect, meeting_agent, envelope, event, message, request),
-         :ok <- if(created?, do: notify_start(connect, meeting_id, state), else: :ok),
-         :ok <- if(created?, do: request_meeting_join(meeting_id), else: :ok),
-         :ok <-
-           if(created?,
-             do: deliver_trigger(connect, meeting_id, state, envelope, message),
-             else: :ok
-           ) do
-      {:ok,
-       %{
-         "meeting_id" => meeting_id,
-         "status" => if(created?, do: "joining", else: "already_active"),
-         "provider" => "lark"
-       }}
+         :ok <- maybe_request_meeting_join(meeting_id, state, created?) do
+      reconciling? = not created? and state["runtime_liveness"] == "unavailable"
+
+      status =
+        cond do
+          created? -> "joining"
+          state["status"] in RuntimeEvents.terminal_statuses() -> state["status"]
+          reconciling? -> "reconciling"
+          finishing_or_left?(state) -> "processing"
+          true -> "already_active"
+        end
+
+      response = %{
+        "meeting_id" => meeting_id,
+        "status" => status,
+        "provider" => "lark"
+      }
+
+      response =
+        if reconciling?,
+          do: Map.put(response, "runtime_liveness", "unavailable"),
+          else: response
+
+      {:ok, response}
     else
+      {:reconciling, existing_id} ->
+        {:ok, reconciling_result(existing_id)}
+
+      {:already_in_meeting, existing_id, existing_state} ->
+        {:ok, already_in_meeting_result(existing_id, existing_state)}
+
       {:already_in_meeting, existing_id} ->
-        {:ok, already_in_meeting_result(existing_id)}
+        {:ok, already_in_meeting_result(existing_id, read_existing_state(existing_id))}
 
       {:error, {:join_abandoned, {:already_in_meeting, existing_id}}} ->
-        {:ok, already_in_meeting_result(existing_id)}
+        {:ok, already_in_meeting_result(existing_id, read_existing_state(existing_id))}
 
       {:error, _} = error ->
         error
@@ -117,14 +134,70 @@ defmodule SalixMeet.LarkProvider do
     end
   end
 
-  defp already_in_meeting_result(existing_id) do
-    base = %{"status" => "already_in_meeting", "provider" => "lark"}
+  defp already_in_meeting_result(existing_id, existing_state) do
+    state = stringify(existing_state || %{})
 
-    if is_binary(existing_id) and trim(existing_id) != "",
-      do: Map.put(base, "meeting_id", trim(existing_id)),
-      else: base
+    cond do
+      state["runtime_liveness"] == "unavailable" ->
+        reconciling_result(existing_id)
+
+      finishing_or_left?(state) ->
+        %{
+          "status" => "processing",
+          "existing_status" => "processing",
+          "provider" => "lark"
+        }
+        |> maybe_put_meeting_id(existing_id)
+
+      pending_dispatch?(state) ->
+        %{
+          "status" => "already_joining",
+          "existing_status" => "provisioning",
+          "provider" => "lark"
+        }
+        |> maybe_put_meeting_id(existing_id)
+
+      true ->
+        %{"status" => "already_in_meeting", "provider" => "lark"}
+        |> maybe_put_meeting_id(existing_id)
+        |> maybe_put_existing_status(state)
+    end
   end
 
+  defp reconciling_result(existing_id) do
+    %{"status" => "reconciling", "runtime_liveness" => "unavailable", "provider" => "lark"}
+    |> maybe_put_meeting_id(existing_id)
+  end
+
+  defp finishing_or_left?(state) do
+    state = stringify(state || %{})
+    trim(state["status"]) == "processing" or not is_nil(state["left_at"])
+  end
+
+  defp pending_dispatch?(state) do
+    state["status"] == "provisioning" and
+      get_in(state, ["join_dispatch", "status"]) != "dispatched"
+  end
+
+  defp maybe_put_meeting_id(map, existing_id) do
+    if is_binary(existing_id) and trim(existing_id) != "",
+      do: Map.put(map, "meeting_id", trim(existing_id)),
+      else: map
+  end
+
+  defp maybe_put_existing_status(map, state) do
+    status = trim(state["status"])
+    if status != "", do: Map.put(map, "existing_status", status), else: map
+  end
+
+  defp read_existing_state(existing_id) when is_binary(existing_id) do
+    case Store.get(existing_id) do
+      {:ok, %{"state" => state}, _etag} -> stringify(state)
+      _ -> %{}
+    end
+  end
+
+  defp read_existing_state(_), do: %{}
   @doc "Terminal meeting publication used by `SalixMeet.ProviderDispatcher`."
   @spec publish(map(), map()) :: {:ok, map()} | {:error, term()}
   def publish(meeting_agent, payload) when is_map(meeting_agent) and is_map(payload) do
@@ -273,17 +346,41 @@ defmodule SalixMeet.LarkProvider do
     ref = request["lark_ref"]
 
     case find_active_meeting(connect, ref) do
+      %{id: id, state: %{"runtime_liveness" => "unavailable"}} ->
+        {:reconciling, id}
+
       %{id: id, state: state} ->
         if trim(state["meet_url"]) == trim(request["meet_url"]) do
-          {:ok, id, state, false}
+          with {:ok, updated} <-
+                 maybe_attach_reuse_trigger(connect, id, state, envelope, message) do
+            {:ok, id, updated, false}
+          end
         else
           {:error, :meeting_thread_has_different_meeting}
         end
 
       nil ->
+        expected_id = meeting_id(connect, ref, request["meet_url"])
+
         case Store.find_active_google_meet(connect["group_id"], request["meet_url"]) do
-          {:ok, existing_id, _existing_state} ->
-            {:already_in_meeting, existing_id}
+          {:ok, existing_id, %{"runtime_liveness" => "unavailable"}} ->
+            {:reconciling, existing_id}
+
+          {:ok, ^expected_id, existing_state} ->
+            with :ok <- put_source_index(connect, ref, expected_id),
+                 {:ok, updated} <-
+                   maybe_attach_reuse_trigger(
+                     connect,
+                     expected_id,
+                     existing_state,
+                     envelope,
+                     message
+                   ) do
+              {:ok, expected_id, updated, false}
+            end
+
+          {:ok, existing_id, existing_state} ->
+            {:already_in_meeting, existing_id, existing_state}
 
           :not_found ->
             create_meeting(connect, meeting_agent, envelope, event, message, request)
@@ -293,7 +390,59 @@ defmodule SalixMeet.LarkProvider do
 
   defp create_meeting(connect, meeting_agent, envelope, event, message, request) do
     ref = request["lark_ref"]
-    meeting_id = meeting_id(connect, ref, request["meet_url"])
+    base_meeting_id = meeting_id(connect, ref, request["meet_url"])
+
+    case create_meeting_with_id(
+           base_meeting_id,
+           connect,
+           meeting_agent,
+           envelope,
+           event,
+           message,
+           request
+         ) do
+      {:terminal_exists, existing} ->
+        msg_id = trim(message["message_id"])
+        orig_msg_id = trim(get_in(existing, ["source", "message_id"]))
+
+        if msg_id == "" or msg_id == orig_msg_id do
+          {:error, :meeting_thread_already_completed}
+        else
+          retry_id = meeting_id(connect, ref, request["meet_url"], msg_id)
+
+          if retry_id == base_meeting_id do
+            {:error, :meeting_thread_already_completed}
+          else
+            case create_meeting_with_id(
+                   retry_id,
+                   connect,
+                   meeting_agent,
+                   envelope,
+                   event,
+                   message,
+                   request
+                 ) do
+              {:terminal_exists, _} -> {:error, :meeting_thread_already_completed}
+              other -> other
+            end
+          end
+        end
+
+      other ->
+        other
+    end
+  end
+
+  defp create_meeting_with_id(
+         meeting_id,
+         connect,
+         meeting_agent,
+         envelope,
+         event,
+         message,
+         request
+       ) do
+    ref = request["lark_ref"]
     now = SystemsClock.system_time(:second)
 
     with {:ok, state} <-
@@ -321,20 +470,52 @@ defmodule SalixMeet.LarkProvider do
                  ])
              }
            }) do
+      state =
+        state
+        |> Map.put("pending_immediate_join", true)
+        |> Map.put("pending_start_notice", true)
+        |> Map.put(
+          "pending_triggers",
+          [build_trigger(connect, meeting_id, state, envelope, message)]
+        )
+
       case Store.create_once(meeting_id, state: state) do
         {:ok, _doc, _etag} ->
           with :ok <- put_source_index(connect, ref, meeting_id),
                do: {:ok, meeting_id, state, true}
 
         {:error, :exists} ->
-          with {:ok, %{"state" => existing}, _etag} <- Store.get(meeting_id),
-               :ok <- put_source_index(connect, ref, meeting_id) do
-            {:ok, meeting_id, stringify(existing), false}
+          with {:ok, %{"state" => existing}, _etag} <- Store.get(meeting_id) do
+            existing = stringify(existing)
+
+            if existing["status"] in RuntimeEvents.terminal_statuses() do
+              {:terminal_exists, existing}
+            else
+              with :ok <- put_source_index(connect, ref, meeting_id),
+                   {:ok, updated} <-
+                     maybe_attach_reuse_trigger(connect, meeting_id, existing, envelope, message),
+                   do: {:ok, meeting_id, updated, false}
+            end
           end
 
         {:error, _} = error ->
           error
       end
+    end
+  end
+
+  @doc false
+  def deliver_start_notice(meeting_id, state)
+      when is_binary(meeting_id) and is_map(state) do
+    state = stringify(state)
+
+    with {:ok, connect} <-
+           SalixIM.ProviderConnects.get_active_connect_by_id(
+             state["group_id"],
+             state["connect_id"],
+             "lark"
+           ) do
+      notify_start(connect, meeting_id, state)
     end
   end
 
@@ -348,39 +529,55 @@ defmodule SalixMeet.LarkProvider do
     |> ok_result()
   end
 
+  defp maybe_request_meeting_join(meeting_id, _state, true),
+    do: request_meeting_join(meeting_id)
+
+  defp maybe_request_meeting_join(meeting_id, state, false) do
+    if SalixMeet.Meeting.pending_join_work?(%{"state" => state}) do
+      request_meeting_join(meeting_id)
+    else
+      :ok
+    end
+  end
+
+  defp maybe_attach_reuse_trigger(
+         _connect,
+         _meeting_id,
+         %{"runtime_liveness" => "unavailable"} = state,
+         _envelope,
+         _message
+       ),
+       do: {:ok, state}
+
+  defp maybe_attach_reuse_trigger(connect, meeting_id, state, envelope, message) do
+    event_id = first_nonblank([get_in(envelope, ["header", "event_id"]), envelope["event_id"]])
+    source_event_id = trim(get_in(state, ["source", "event_id"]))
+
+    if event_id != "" and event_id != source_event_id and
+         state["status"] not in RuntimeEvents.terminal_statuses() do
+      trigger = build_trigger(connect, meeting_id, state, envelope, message)
+
+      case SalixMeet.Meeting.append_pending_trigger(meeting_id, trigger) do
+        {:ok, updated} -> {:ok, preserve_runtime_liveness(stringify(updated), state)}
+        {:error, _} = error -> error
+      end
+    else
+      {:ok, state}
+    end
+  end
+
+  defp preserve_runtime_liveness(updated, %{"runtime_liveness" => liveness})
+       when not is_nil(liveness),
+       do: Map.put(updated, "runtime_liveness", liveness)
+
+  defp preserve_runtime_liveness(updated, _state), do: updated
+
   defp request_meeting_join(meeting_id) do
-    with :ok <- ensure_meeting_process(meeting_id) do
-      request_join(meeting_id, 5)
-    end
+    SalixMeet.Meeting.request_join_async(meeting_id)
   end
 
-  defp request_join(_meeting_id, 0), do: {:error, :meeting_join_not_leader}
-
-  defp request_join(meeting_id, attempts) do
-    case SalixMeet.Meeting.join(meeting_id) do
-      {:ok, _joined_at} ->
-        :ok
-
-      {:error, reason} when reason in [:not_leader, :not_running] ->
-        SystemsClock.sleep(10)
-        request_join(meeting_id, attempts - 1)
-
-      {:error, _} = error ->
-        error
-    end
-  end
-
-  defp ensure_meeting_process(meeting_id) do
-    case SalixMeet.Application.start_meeting(meeting_id) do
-      {:ok, _pid} -> :ok
-      {:error, {:already_started, _pid}} -> :ok
-      {:error, {:already_present, _pid}} -> :ok
-      {:error, _} = error -> error
-    end
-  end
-
-  defp deliver_trigger(connect, meeting_id, state, envelope, message) do
-    trigger = %{
+  defp build_trigger(connect, meeting_id, state, envelope, message) do
+    %{
       "type" => "meeting_trigger",
       "event_id" =>
         first_nonblank([
@@ -398,19 +595,15 @@ defmodule SalixMeet.LarkProvider do
       "source" => state["source"],
       "text" => LarkMessage.text(message)
     }
-
-    case Runtime.deliver_event(connect["tenant_id"], connect["group_id"], trigger) do
-      {:ok, _result} -> :ok
-      {:error, _} = error -> error
-    end
   end
 
   defp find_active_meeting(connect, ref) do
     with {:ok, %{"meeting_id" => meeting_id}} <- read_source_index(connect, ref),
-         {:ok, %{"state" => state}, _etag} <- Store.get(meeting_id),
+         {:ok, %{"state" => state} = doc, _etag} <- Store.get(meeting_id),
          state = stringify(state),
-         true <- active_same_thread?(state, connect, ref) do
-      %{id: meeting_id, state: state}
+         true <- active_same_thread?(state, connect, ref),
+         {:active, live_state} <- Store.reconcile_active_meeting_liveness(meeting_id, doc) do
+      %{id: meeting_id, state: live_state}
     else
       _ -> nil
     end
@@ -476,9 +669,9 @@ defmodule SalixMeet.LarkProvider do
   defp ref_identity(ref),
     do: first_nonblank([ref["root_message_id"], ref["trigger_message_id"]])
 
-  defp meeting_id(connect, ref, meet_url) do
-    digest =
-      Crypto.hex([
+  defp meeting_id(connect, ref, meet_url, suffix \\ "") do
+    parts =
+      [
         "comma30-lark-meeting-v1",
         <<0>>,
         trim(connect["tenant_id"]),
@@ -492,7 +685,11 @@ defmodule SalixMeet.LarkProvider do
         ref_identity(ref),
         <<0>>,
         meet_url
-      ])
+      ] ++ if(suffix == "", do: [], else: [<<0>>, suffix])
+
+    digest =
+      parts
+      |> Crypto.hex()
       |> binary_part(0, 24)
 
     "mtg-" <> digest
@@ -991,6 +1188,9 @@ defmodule SalixMeet.LarkProvider do
 
   defp status_text(%{"type" => "status", "status" => "left"}),
     do: {"left", "Left the meeting. Preparing the summary and the files…"}
+
+  defp status_text(%{"type" => "status", "status" => "already_in_meeting"}),
+    do: {"already_in_meeting", "The bot is already in this meeting."}
 
   defp status_text(%{"type" => "status", "status" => "error"} = event),
     do:

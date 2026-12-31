@@ -350,7 +350,7 @@ pub fn TaskEngine::append_local_page_entry(
     Some(arr) => Some(base_codec::json_stringify(jstr_arr(arr)))
     None => None
   }
-  self.db.tx_task(fn(d : sql_db::Db) -> Result[Int64, TaskError] {
+  let (n, thread_host) = self.db.tx_task(fn(d : sql_db::Db) -> Result[(Int64, Option[String]), TaskError] {
     let n = next_entry_n(d, thread_id)?
     let ts = next_unique_entry_ts(d, thread_id, now)?
     match d.run_args(
@@ -368,10 +368,17 @@ pub fn TaskEngine::append_local_page_entry(
         sql_opt_str(ms_json),
       ],
     ) {
-      Ok(_) => Ok(n)
-      Err(e) => Err(task_err("storage_error", e.message))
+      Ok(_) => ()
+      Err(e) => return Err(task_err("storage_error", e.message))
     }
-  })
+    let thread_host = match db_thread_host_of(d, thread_id) {
+      Ok(h) => h
+      Err(e) => return Err(task_err("storage_error", e))
+    }
+    Ok((n, thread_host))
+  })?
+  self.emit_thread_entries(thread_id, thread_host, n, n)
+  Ok(n)
 }
 
 /// `task.read` over a real local ember page (`surface = 'ember'`).
@@ -471,7 +478,7 @@ pub fn TaskEngine::local_task_say(
   let now = (self.clock)()
   let author = peer + "/" + requester
 
-  self.db.tx_task(fn(d : sql_db::Db) -> Result[base_codec::Json, TaskError] {
+  let (committed_tid, committed_n, is_dup, committed_host) = self.db.tx_task(fn(d : sql_db::Db) -> Result[(Int64, Int64, Bool, Option[String]), TaskError] {
     let (thread_id, _, _) = find_local_ember_thread(d, task)?
     if said == "" || unicode_code_point_count(said) > LOCAL_SAY_MAX_CODEPOINTS {
       return Err(
@@ -503,7 +510,7 @@ pub fn TaskEngine::local_task_say(
       Err(e) => return Err(task_err("storage_error", e.message))
     }
     match existing {
-      Some(n) => return Ok(base_codec::json_obj([("seq", base_codec::json_int64(n))]))
+      Some(n) => return Ok((thread_id, n, true, None))
       None => ()
     }
     let n = next_entry_n(d, thread_id)?
@@ -589,8 +596,16 @@ pub fn TaskEngine::local_task_say(
       Ok(()) => ()
       Err(e) => return Err(task_err("storage_error", e))
     }
-    Ok(base_codec::json_obj([("seq", base_codec::json_int64(n))]))
-  })
+    let thread_host = match db_thread_host_of(d, thread_id) {
+      Ok(h) => h
+      Err(e) => return Err(task_err("storage_error", e))
+    }
+    Ok((thread_id, n, false, thread_host))
+  })?
+  if !is_dup {
+    self.emit_thread_entries(committed_tid, committed_host, committed_n, committed_n)
+  }
+  Ok(base_codec::json_obj([("seq", base_codec::json_int64(committed_n))]))
 }
 
 /// Resolves the workspace directory of the coding session taking part in `(peer, task)`

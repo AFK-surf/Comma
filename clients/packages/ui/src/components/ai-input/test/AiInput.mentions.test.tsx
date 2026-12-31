@@ -119,7 +119,7 @@ it("lists the @ panel's sections, runs the Add action, and clears the trigger", 
   expect(within(menu()).getByText("Tasks")).toBeVisible();
   // The routines section is still indexing, so the panel keeps one shimmer row.
   expect(within(menu()).getByTestId("ai-input-menu-searching")).toHaveTextContent(
-    "Searching..."
+    "Searching…"
   );
   expect(
     within(menu()).getByRole("option", { name: "Add files or folders" })

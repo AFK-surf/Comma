@@ -322,7 +322,21 @@ struct ChatDraftAttachment: Sendable, Equatable, Identifiable {
     let status: Status
     /// Its place in the workspace once uploaded.
     let path: String?
-    let error: String?
+    enum Failure: Equatable, Sendable {
+        case picker(String)
+        case core(code: String, limit: Int?)
+
+        init?(_ raw: Any?) {
+            if let text = raw as? String {
+                self = .picker(text)
+            } else if let reason = raw as? NSDictionary, let code = reason.string("code") {
+                self = .core(code: code, limit: reason.int("limit"))
+            } else {
+                return nil
+            }
+        }
+    }
+    let error: Failure?
 }
 
 struct ChatDraft: Sendable, Equatable {
@@ -540,7 +554,7 @@ final class ChatViewReader: @unchecked Sendable {
         default: .uploading
         }
         return ChatDraftAttachment(id: id, name: item.text("name") ?? "", size: item.int("size") ?? 0, status: status,
-                                   path: item.string("path"), error: item.string("error"))
+                                   path: item.string("path"), error: ChatDraftAttachment.Failure(item["error"]))
     }
 
     /**
@@ -614,8 +628,11 @@ final class ChatViewReader: @unchecked Sendable {
         }
         let files = files(display)
         let attachedTexts = attachedTexts(display)
-        let text = (display?.text("body") ?? json.text("text") ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-        let markdown = json.array("markdown")
+        let body = (display?.text("body") ?? json.text("text") ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let notice = json.string("platformSource") == nil
+            ? meetingNotice(json.string("messageType"), body, hasFile: !attachments.isEmpty) : nil
+        let text = notice ?? body
+        let markdown = notice == nil ? json.array("markdown") : nil
         if text.isEmpty && display?.string("command") == nil && attachments.isEmpty && refs.isEmpty && files.isEmpty &&
             attachedTexts.isEmpty &&
             (markdown?.count ?? 0) == 0 && parts.allSatisfy({ if case .markdown(let words) = $0 { words.isEmpty } else { false } }) {
@@ -623,7 +640,8 @@ final class ChatViewReader: @unchecked Sendable {
         }
         let replyPreview = json.object("replyPreview").flatMap { preview -> ChatReplyPreview? in
             guard let targetID = preview.string("messageId") else { return nil }
-            return ChatReplyPreview(messageID: targetID, text: preview.text("text") ?? "",
+            let words = preview.text("text") ?? ""
+            return ChatReplyPreview(messageID: targetID, text: meetingNoticePlainText(words) ?? words,
                                     attachmentName: preview.string("attachmentName"))
         }
         return ChatItem(id: id, seq: json.int("seq") ?? 0, isUser: user, actorType: json.string("actorType") ?? (user ? "user" : "agent"),
@@ -631,7 +649,7 @@ final class ChatViewReader: @unchecked Sendable {
                         clientRequestID: json.string("clientRequestId"), replyToMessageID: json.string("replyToMessageId"),
                         threadRootMessageID: json.string("threadRootMessageId"), createdAt: json.double("createdAt"),
                         text: text, command: display?.string("command"), quotes: display?.strings("quotes") ?? [], attachedTexts: attachedTexts, files: files,
-                        parts: parts, attachments: attachments, refs: refs, brief: json.bool("brief"),
+                        parts: notice.map { $0.isEmpty ? [] : [ChatPart.markdown($0)] } ?? parts, attachments: attachments, refs: refs, brief: json.bool("brief"),
                         markdown: markdown.map { CoreJSON(value: $0) }, platformSource: json.string("platformSource"),
                         participantID: json.string("participantId"), replyPreview: replyPreview,
                         messageType: json.string("messageType"),

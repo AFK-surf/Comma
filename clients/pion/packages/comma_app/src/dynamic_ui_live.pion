@@ -256,8 +256,8 @@ fn duv_remade[K : Eq](at : view::View, which : () -> K, make : (view::View, K) -
 /// The generated UI `w` says, in `parent`, as `ui_widget_node`, for a host that shows it as it goes on changing: a new
 /// version, another `size` or another say of `themed` is drawn at once, and the person keeps their answers, the control with the keyboard's
 /// focus and what they folded or scrolled in it. While a press is held in it the change waits for its end. `parent`
-/// is the host's box alone. A widget of another `state_key` starts afresh.
-pub fn ui_widget_live_node(parent : view::View, m : comma_app_state::AppModel, w : () -> comma_app_state::UiWidget, size~ : () -> ViewSize = fn() { ViewSize::Chat }, themed~ : () -> Bool = fn() { false }, expand? : () -> Unit, refresh? : () -> Unit, widget_id~ : () -> String = fn() { "" }, kept_of? : (String) -> DuvKept) -> Unit {
+/// is the host's box alone. A script page tracks the locale through DynamicUiMount, outside this rebuild key. A widget of another `state_key` starts afresh.
+pub fn ui_widget_live_node(parent : view::View, m : comma_app_state::AppModel, w : () -> comma_app_state::UiWidget, size~ : () -> ViewSize = fn() { ViewSize::Chat }, themed~ : () -> Bool = fn() { false }, plated~ : Bool = false, expand? : () -> Unit, refresh? : () -> Unit, widget_id~ : () -> String = fn() { "" }, kept_of? : (String) -> DuvKept, host_room? : () -> Double, host_max_height? : () -> Double) -> Unit {
   let kept = signals::ref_new(("", DuvKept::new()))
   let shown = signals::signal(signals::untracked(fn() { (w(), size(), themed()) }))
   duv_remade(
@@ -275,7 +275,7 @@ pub fn ui_widget_live_node(parent : view::View, m : comma_app_state::AppModel, w
         }
       }
       shown.set(k)
-      let _ = ui_widget_kept_node(slot, m, k.0, k.1, k.2, expand, live_kept, refresh?=refresh, widget_id~)
+      let _ = ui_widget_kept_node(slot, m, k.0, k.1, k.2, expand, live_kept, refresh?=refresh, plated~, widget_id~, host_room?=host_room, host_max_height?=host_max_height)
     },
     contents=true,
   )

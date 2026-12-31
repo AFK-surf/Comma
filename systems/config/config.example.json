@@ -68,14 +68,6 @@
     "strategy": "kubernetes_dns",
     "k8s_headless_service": "salix-headless"
   },
-  "agent_vmm": {
-    "connection_config": {
-      "remote_connection": {
-        "gateway_endpoint": "vmm.example.com:7443",
-        "trust_bundle": "base64-pem-ca-bundle"
-      }
-    }
-  },
   "archive": {
     "agent_events": {
       "enabled": false,

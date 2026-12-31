@@ -71,8 +71,8 @@ test "Generated UI: a save reaches the core and comes back to the model; its pro
   r.app.settle()
   debug_assert(r.app.host.core.dynamic_ui_state(w.state_key).0 == Some("{\"tab\":2}"), "the core keeps it")
   debug_assert(m.ui_saved_for(w.state_key) == ("{\"tab\":2}", ""), "the model has it back")
-  r.b.act(comma_app_state::AppAction::Ui(comma_app_state::UiAct::UiAddToChat(w, "Book the cheapest", "Continue original task")))
-  r.b.act(comma_app_state::AppAction::Ui(comma_app_state::UiAct::UiAddToChat(w, "Then the hotel", "Continue original task")))
+  r.b.act(comma_app_state::AppAction::Ui(comma_app_state::UiAct::UiAddToChat(w, "Book the cheapest", "Continue original task", "")))
+  r.b.act(comma_app_state::AppAction::Ui(comma_app_state::UiAct::UiAddToChat(w, "Then the hotel", "Continue original task", "")))
   let words = "Book the cheapest\n\n[Continue original task](comma:task/t-9)\n\n> Sales by month"
   debug_assert(m.draft_for("home") == words + "\n\nThen the hotel\n\n[Continue original task](comma:task/t-9)\n\n> Sales by month", "both in the composer, one after the other: \{m.draft_for("home")}")
   for url in ["http://example.com/", "javascript:alert(1)", "https://u:p@example.com/", "https://u@example.com", "https:///nohost", "https://exa mple.com/"] {
@@ -96,7 +96,7 @@ test "Generated UI: a sign-out lets go of what the widgets saved; a proposal is 
   for _ in 0..<1500 {
     b.write_string("订")
   }
-  r.b.act(comma_app_state::AppAction::Ui(comma_app_state::UiAct::UiAddToChat(w, b.to_string(), "Continue original task")))
+  r.b.act(comma_app_state::AppAction::Ui(comma_app_state::UiAct::UiAddToChat(w, b.to_string(), "Continue original task", "")))
   debug_assert(m.draft_for("home").starts_with(b.to_string()), "1500 characters in the composer")
   r.b.act(comma_app_state::AppAction::Ui(comma_app_state::UiAct::UiSave(w.state_key, "cards", "[1]")))
   r.app.settle()

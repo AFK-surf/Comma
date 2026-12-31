@@ -718,7 +718,7 @@ pub fn daily_collabs(
             }
             faces.push(DailyCollabFace::{ id: pid, name: lbl, avatar: av })
           }
-          let meta = if names.length() > 0 { names.join(", ") } else { preview_line(t.report.trim(" \t\r\n").to_string(), 120) }
+          let meta = if names.length() > 0 { names.join(", ") } else { preview_line(meeting_excerpt(t.report).trim(" \t\r\n").to_string(), 120) }
           let other_count = if skipped_self && x.together_count > 0 { x.together_count - 1 } else { x.together_count }
           let face_total = if faces.length() > 0 && other_count > faces.length() { other_count } else { faces.length() }
           let status = match t.state {
@@ -1392,7 +1392,7 @@ fn todos_group(g : view::View, f : Frame, todos : () -> Array[comma_app_state::T
     daily_list(v, fn(list) {
       for t in ts {
         let id = t.id
-        let meta = preview_line(t.report.trim(" \t\r\n").to_string(), 120)
+        let meta = preview_line(meeting_excerpt(t.report).trim(" \t\r\n").to_string(), 120)
         daily_row(list, t.title, Some(fn() { (open_task_of(m))(id) }), fn(gl) {
           let spinner = comma_ui::icon_node(gl, ic("LoaderIcon"), 14.0, fn() { comma_ui::colors().text_tertiary })
           comma_ui::task_status_spin(spinner)
@@ -1430,7 +1430,7 @@ fn loops_group(g : view::View, f : Frame, loops : () -> Array[comma_app_state::T
       let meta = match (stop, standing) {
         (Some((words, _)), _) => words
         (None, Some(s)) => s.text
-        _ => preview_line(t.report.trim(" \t\r\n").to_string(), 120)
+        _ => preview_line(meeting_excerpt(t.report).trim(" \t\r\n").to_string(), 120)
       }
       out.push(DailyLoopRow::{ id: t.id, title: t.title, meta, glyph })
     }
@@ -1515,6 +1515,7 @@ fn collabs_group(g : view::View, f : Frame, collabs : () -> Array[DailyCollab], 
   let m = f.model
   let confirming : signals::Signal[Bool] = signals::signal(false)
   let leave_target : signals::Ref[String] = signals::ref_new("")
+  let leave_title : signals::Ref[String] = signals::ref_new("")
   let confirming_close : signals::Signal[Bool] = signals::signal(false)
   let close_target : signals::Ref[String] = signals::ref_new("")
   if headed {
@@ -1547,6 +1548,7 @@ fn collabs_group(g : view::View, f : Frame, collabs : () -> Array[DailyCollab], 
             if can_leave {
               items.push(comma_ui::menu_item(msg("people_member_leave"), fn() {
                 leave_target.v = cid
+                leave_title.v = r.title.trim(" \t\r\n").to_string()
                 comma_ui::cause(fn() { confirming.set(true) })
               }, icon=ic("CircleMinusOutlineIcon"), danger=true))
             }
@@ -1615,8 +1617,8 @@ fn collabs_group(g : view::View, f : Frame, collabs : () -> Array[DailyCollab], 
       }
     })
   })
-  comma_ui::dialog_node(f.layer, confirming, fn() { msg("people_member_leave_title") }, description=fn() { msg("people_member_leave_description") }, actions=fn(a : view::View) {
-    let _ = comma_ui::dialog_action_node(a, fn() { msg("people_cancel") }, fn() { comma_ui::cause(fn() { confirming.set(false) }) })
+  comma_ui::dialog_node(f.layer, confirming, fn() { if leave_title.v != "" { msg("people_member_leave_title_named", args=[("title", leave_title.v)]) } else { msg("people_member_leave_title") } }, description=fn() { msg("people_member_leave_description") }, actions=fn(a : view::View) {
+    let _ = comma_ui::dialog_action_node(a, fn() { msg("people_member_leave_stay") }, fn() { comma_ui::cause(fn() { confirming.set(false) }) })
     let _ = comma_ui::dialog_action_node(a, fn() { msg("people_member_leave_confirm") }, fn() {
       comma_ui::cause(fn() { confirming.set(false) })
       leave_collab(leave_target.v)

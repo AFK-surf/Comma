@@ -1,3 +1,4 @@
+import { renderWithLocale } from "./renderWithLocale";
 import {
   DICTATION_BATCH_MAX_DURATION_MS,
   DICTATION_BATCH_MAX_SAMPLES,
@@ -16,7 +17,7 @@ import { createScriptedCore } from "@comma/test-utils/scripted-core";
 import { stubProperty } from "@comma/test-utils/stub-property";
 import { installUiClock } from "@comma/ui/clock";
 import { createVirtualUiClock } from "@comma/ui/clock/virtual";
-import { toast } from "@comma/ui/components/toast";
+import { Toaster, toast } from "@comma/ui/components/toast";
 import { useState } from "react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { Composer } from "../components/chat/composer/Composer";
@@ -1519,32 +1520,31 @@ describe("Composer voice dictation", () => {
       },
     });
     const core = createScriptedCore();
-    const errorToast = vi.spyOn(toast, "error");
-
-    render(
-      core.wrap(
-        <Composer
-          draftSource={fixedDraftSource("")}
-          onDraftChange={() => {}}
-          onSend={() => {}}
-          showVoiceButton
-          submitDisabled={false}
-        />
-      )
+    const { switchLocale: setLocale } = renderWithLocale(
+      <>
+        {core.wrap(
+          <Composer
+            draftSource={fixedDraftSource("")}
+            onDraftChange={() => {}}
+            onSend={() => {}}
+            showVoiceButton
+            submitDisabled={false}
+          />
+        )}
+        <Toaster />
+      </>
     );
-
     fireEvent.click(screen.getByRole("button", { name: "Voice input" }));
-    await waitFor(() =>
-      expect(errorToast).toHaveBeenCalledWith(
-        "Comma can’t access your microphone",
-        expect.objectContaining({
-          testId: "chat-dictation-permission",
-        })
-      )
-    );
-    const options = errorToast.mock.calls.at(-1)?.[1];
-    expect(options?.actions?.[0]?.label).toBe("Open Settings");
-    await act(async () => options?.actions?.[0]?.onPress?.());
+    const notice = await screen.findByTestId("chat-dictation-permission");
+    expect(notice).toHaveTextContent("Comma can’t access your microphone");
+    const settings = screen.getByRole("button", { name: "Open Settings" });
+    setLocale("zh-CN");
+    expect(notice).toHaveTextContent("Comma 无法访问麦克风");
+    expect(screen.getByRole("button", { name: "打开设置" })).toBe(settings);
+    setLocale("en");
+    expect(screen.getByRole("button", { name: "Open Settings" })).toBe(settings);
+    fireEvent.click(settings);
+    act(() => toast.dismissAll());
     expect(requestMic).toHaveBeenCalledOnce();
   });
 

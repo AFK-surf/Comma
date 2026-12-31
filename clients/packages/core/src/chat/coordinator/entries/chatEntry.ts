@@ -107,7 +107,7 @@ export function createChatEntry(
     ...(kept?.questionDeciders?.length
       ? { initialQd: [kept.questionDeciders, kept.unverifiedQuestionIds] as const }
       : {}),
-    locale: host.locale,
+    getLocale: () => host.locale,
     ...(host.onLocalFilesCommitted
       ? { onLocalFilesCommitted: host.onLocalFilesCommitted }
       : {}),

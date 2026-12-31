@@ -1,6 +1,5 @@
 // A message the person sends here flying from the composer into its place (outgoingBubbleMotion.ts on
-// tokens/motion.ts `motionMessageSend`, the spring arithmetic onboarding.pion's `onboarding_bubble_flight` ports, shared
-// from there): its bubble's material fades in over the first 150ms (`materialKeyframes`) and springs from the column's
+// tokens/motion.ts `motionMessageSend`): its bubble fades in over the first 150ms and springs from the column's
 // width (the composer's) to its own (width: response 0.34, damping 0.86, initial velocity 3.4, no overshoot), the
 // message's words standing where they land throughout (one content node owns its text through the morph, never words
 // over words); it rises from the composer's line to its row (position: response 0.44, damping 0.99, 20ms late, 8px of
@@ -13,6 +12,7 @@
 import "comma_app_state"
 import "comma_tokens"
 import "comma_ui"
+import "dmath"
 import "paint"
 import "signals"
 import "ui"
@@ -185,6 +185,73 @@ pub fn FlownOrders::take(self : FlownOrders, n : Int) -> Bool {
   }
   true
 }
+
+fn send_spring_state(response : Double, damping : Double, v0 : Double, time_s : Double) -> (Double, Double) {
+  let omega = 2.0 * 3.141592653589793 / response
+  if (damping - 1.0).abs() < 0.00001 {
+    let b = omega - v0
+    let decay = dmath::exp(-omega * time_s)
+    (1.0 - (1.0 + b * time_s) * decay, (omega * (1.0 + b * time_s) - b) * decay)
+  } else if damping < 1.0 {
+    let a = damping * omega
+    let b = omega * dmath::sqrt(1.0 - damping * damping)
+    let c = (a - v0) / b
+    let decay = dmath::exp(-a * time_s)
+    let cs = dmath::cos(b * time_s)
+    let sn = dmath::sin(b * time_s)
+    (1.0 - decay * (cs + c * sn), decay * (a * (cs + c * sn) + b * (sn - c * cs)))
+  } else {
+    let root = dmath::sqrt(damping * damping - 1.0)
+    let r1 = -omega * (damping - root)
+    let r2 = -omega * (damping + root)
+    let c1 = (-v0 - r2) / (r1 - r2)
+    let c2 = 1.0 - c1
+    let e1 = dmath::exp(r1 * time_s)
+    let e2 = dmath::exp(r2 * time_s)
+    (1.0 - c1 * e1 - c2 * e2, -c1 * r1 * e1 - c2 * r2 * e2)
+  }
+}
+
+fn send_channel_end_ms(response : Double, damping : Double, v0 : Double, delay_ms : Double) -> Double {
+  let mut dur = 3000.0
+  for sample in 1..<361 {
+    let (p, v) = send_spring_state(response, damping, v0, sample.to_double() / 120.0)
+    if (1.0 - p).abs() <= 0.001 && v.abs() <= 0.01 {
+      dur = sample.to_double() / 120.0 * 1000.0
+      break
+    }
+  }
+  delay_ms + dur
+}
+
+fn send_channel_at(
+  response : Double,
+  damping : Double,
+  v0 : Double,
+  delay_ms : Double,
+  end_ms : Double,
+  max_overshoot_px : Double,
+  distance : Double,
+  time_ms : Double,
+) -> Double {
+  if time_ms <= delay_ms {
+    return 0.0
+  }
+  if time_ms >= end_ms {
+    return 1.0
+  }
+  let (progress, _) = send_spring_state(response, damping, v0, (time_ms - delay_ms) / 1000.0)
+  if progress <= 1.0 {
+    return progress
+  }
+  let dist_abs = distance.abs()
+  let denom = if dist_abs > 1.0 { dist_abs } else { 1.0 }
+  let limit = max_overshoot_px / denom
+  let overshoot = progress - 1.0
+  if limit == 0.0 { 1.0 } else { 1.0 + limit * overshoot / (limit + overshoot) }
+}
+
+let send_linear_ease : comma_tokens::Bezier = comma_tokens::Bezier::{ x1: 0.0, y1: 0.0, x2: 1.0, y2: 1.0 }
 
 ///|
 /// When the width spring comes to rest (`motionMessageSend.width`).

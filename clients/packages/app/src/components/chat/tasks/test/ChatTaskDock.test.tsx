@@ -255,7 +255,7 @@ describe("ChatTaskDock beside Router threads", () => {
     expect(dock.revealMessage).not.toHaveBeenCalled();
   });
 
-  it("dismisses skipBehavior=dismiss questions via onDismissQuestion and leaves decide questions non-dismissible", async () => {
+  it("stages skipBehavior=dismiss questions with a 3.5s Undo toast, supports Undo and batch dismiss, and leaves decide questions non-dismissible", async () => {
     const onDismissQuestion = vi.fn();
     const dismissibleQ = (messageId: string, prompt: string): ChatQuestionPart => ({
       ...question(messageId, prompt),
@@ -279,17 +279,169 @@ describe("ChatTaskDock beside Router threads", () => {
     await userEvent.click(
       await screen.findByTestId("chat-dock-card-dismiss-question:q_2")
     );
-    expect(onDismissQuestion).toHaveBeenCalledExactlyOnceWith("q_2");
+    expect(onDismissQuestion).not.toHaveBeenCalled();
     expect(dock.openReplyThread).not.toHaveBeenCalled();
     expect(dock.revealMessage).not.toHaveBeenCalled();
-    onDismissQuestion.mockClear();
+    expect(screen.queryByTestId("chat-dock-card-question:q_2")).toBeNull();
+    expect(screen.getByTestId("chat-dock-dismiss-undo-toast")).toHaveTextContent(
+      "Dismissed 1"
+    );
 
-    // Opening the popover lets the user dismiss all dismissible questions while skipping the decide question.
+    // Clicking Undo restores the card with zero network calls.
+    await userEvent.click(screen.getByTestId("chat-dock-dismiss-undo"));
+    expect(screen.queryByTestId("chat-dock-dismiss-undo-toast")).toBeNull();
+    expect(screen.getByTestId("chat-dock-card-question:q_2")).toBeVisible();
+    await act(async () => {
+      vi.advanceTimersByTime(4_000);
+    });
+    expect(onDismissQuestion).not.toHaveBeenCalled();
+
+    // Opening the popover lets the user batch-dismiss all dismissible questions while skipping the decide question.
     await userEvent.click(screen.getByTestId("chat-dock-attention-toggle"));
     expect(
       screen.queryByTestId("chat-dock-card-row-dismiss-question:q_decide")
     ).toBeNull();
-    await userEvent.click(screen.getByTestId("chat-dock-attention-dismiss-all"));
+    const dismissAllBtn = screen.getByTestId("chat-dock-attention-dismiss-all");
+    expect(dismissAllBtn).toHaveTextContent("Dismiss 2");
+    await userEvent.click(dismissAllBtn);
+
+    // Optimistically hidden; Undo toast shows combined count; commit fires after 3.5s.
+    expect(onDismissQuestion).not.toHaveBeenCalled();
+    expect(screen.getByTestId("chat-dock-dismiss-undo-toast")).toHaveTextContent(
+      "Dismissed 2"
+    );
+    expect(screen.getByTestId("chat-dock-card-question:q_decide")).toBeVisible();
+
+    await act(async () => {
+      vi.advanceTimersByTime(3_500);
+    });
     expect(onDismissQuestion.mock.calls).toEqual([["q_2"], ["q_1"]]);
+    expect(screen.queryByTestId("chat-dock-dismiss-undo-toast")).toBeNull();
+  });
+
+  it("merges rapid consecutive dismisses and flushes pending dismisses on unmount", async () => {
+    const onDismissQuestion = vi.fn();
+    const dismissibleQ = (messageId: string, prompt: string): ChatQuestionPart => ({
+      ...question(messageId, prompt),
+      skipBehavior: "dismiss",
+    });
+    const messages = [
+      chatMessage("u1", "user", "Check updates"),
+      chatMessage("q_1", "assistant", "Need follow-up?", {
+        parts: [dismissibleQ("q_1", "Need follow-up?")],
+      }),
+      chatMessage("q_2", "assistant", "Is this yours?", {
+        parts: [dismissibleQ("q_2", "Is this yours?")],
+      }),
+    ];
+    renderDock({ messages, onDismissQuestion });
+
+    await userEvent.click(
+      await screen.findByTestId("chat-dock-card-dismiss-question:q_2")
+    );
+    expect(screen.getByTestId("chat-dock-dismiss-undo-toast")).toHaveTextContent(
+      "Dismissed 1"
+    );
+
+    await act(async () => {
+      vi.advanceTimersByTime(2_000);
+    });
+    await userEvent.click(
+      await screen.findByTestId("chat-dock-card-dismiss-question:q_1")
+    );
+    expect(screen.getByTestId("chat-dock-dismiss-undo-toast")).toHaveTextContent(
+      "Dismissed 2"
+    );
+    expect(onDismissQuestion).not.toHaveBeenCalled();
+
+    // Unmounting before the 3.5s timer expires flushes the pending dismisses immediately.
+    cleanup();
+    expect(onDismissQuestion.mock.calls).toEqual([["q_2"], ["q_1"]]);
+  });
+
+  it("flushes staged dismissals with the original conversation callback on conversation switch", async () => {
+    const onDismissA = vi.fn();
+    const onDismissB = vi.fn();
+    const dismissibleQ = (messageId: string, prompt: string): ChatQuestionPart => ({
+      ...question(messageId, prompt),
+      skipBehavior: "dismiss",
+    });
+    const messagesA = [
+      chatMessage("u1", "user", "Check A"),
+      chatMessage("q_a", "assistant", "Question in A?", {
+        parts: [dismissibleQ("q_a", "Question in A?")],
+      }),
+    ];
+    const messagesB = [
+      chatMessage("u2", "user", "Check B"),
+      chatMessage("q_b", "assistant", "Question in B?", {
+        parts: [dismissibleQ("q_b", "Question in B?")],
+      }),
+    ];
+    const dock = renderDock({
+      conversationId: "conv-a",
+      messages: messagesA,
+      onDismissQuestion: onDismissA,
+    });
+
+    await userEvent.click(
+      await screen.findByTestId("chat-dock-card-dismiss-question:q_a")
+    );
+    expect(onDismissA).not.toHaveBeenCalled();
+    expect(screen.getByTestId("chat-dock-dismiss-undo-toast")).toHaveTextContent(
+      "Dismissed 1"
+    );
+
+    // Switching to conv-b must flush q_a via onDismissA (never onDismissB) and clear the toast.
+    dock.rerender({
+      conversationId: "conv-b",
+      messages: messagesB,
+      onDismissQuestion: onDismissB,
+    });
+    expect(onDismissA).toHaveBeenCalledExactlyOnceWith("q_a");
+    expect(onDismissB).not.toHaveBeenCalled();
+    expect(screen.queryByTestId("chat-dock-dismiss-undo-toast")).toBeNull();
+    expect(screen.getByTestId("chat-dock-card-question:q_b")).toBeVisible();
+  });
+
+  it("drops staged items that are removed externally during the Undo window", async () => {
+    const onDismissQuestion = vi.fn();
+    const dismissibleQ = (messageId: string, prompt: string): ChatQuestionPart => ({
+      ...question(messageId, prompt),
+      skipBehavior: "dismiss",
+    });
+    const q1 = chatMessage("q_1", "assistant", "First?", {
+      parts: [dismissibleQ("q_1", "First?")],
+    });
+    const q2 = chatMessage("q_2", "assistant", "Second?", {
+      parts: [dismissibleQ("q_2", "Second?")],
+    });
+    const dock = renderDock({
+      conversationId: "conv-sync",
+      messages: [chatMessage("u1", "user", "Check"), q1, q2],
+      onDismissQuestion,
+    });
+
+    // Open popover and batch-dismiss both questions.
+    await userEvent.click(await screen.findByTestId("chat-dock-attention-toggle"));
+    await userEvent.click(screen.getByTestId("chat-dock-attention-dismiss-all"));
+    expect(screen.getByTestId("chat-dock-dismiss-undo-toast")).toHaveTextContent(
+      "Dismissed 2"
+    );
+
+    // Simulate server answering q_1 while still inside the 3.5s Undo window.
+    dock.rerender({
+      conversationId: "conv-sync",
+      messages: [chatMessage("u1", "user", "Check"), q2],
+      onDismissQuestion,
+    });
+    expect(screen.getByTestId("chat-dock-dismiss-undo-toast")).toHaveTextContent(
+      "Dismissed 1"
+    );
+
+    await act(async () => {
+      vi.advanceTimersByTime(3_500);
+    });
+    expect(onDismissQuestion).toHaveBeenCalledExactlyOnceWith("q_2");
   });
 });

@@ -24,7 +24,7 @@ import type { Workspaces } from "./workspaces.ts";
 const homePath = (ws: string) => route`/v1/comma/workspaces/${ws}/home`;
 const MAX_BACKOFF_MS = 15_000;
 const RECORD_SAVE_THROTTLE_MS = 300;
-const REFRESH_TIMEOUT_MS = 45_000;
+const REFRESH_TIMEOUT_MS = 48_000;
 const EMPTY_REFRESHING_IDS: readonly string[] = [];
 
 const themePointSchema = z.object({
@@ -168,6 +168,7 @@ const refreshWidgetResponseSchema = lazySchema(() =>
     mode: z.enum(["loop", "onboarding", "builtin", "background"]),
     deduped: z.boolean().optional().default(false),
     widget_id: z.string(),
+    remaining_ms: z.number().int().positive().optional(),
     widget: homeWidgetWireSchema.optional(),
   })
 );
@@ -1245,7 +1246,16 @@ export class HomeLayout {
                       this.#clearRefreshing(ws, widgetId);
                       return Effect.succeed(base);
                     }
-                    return this.#scheduleRefreshTimeout(ws, widgetId).pipe(
+                    // If a fast SSE widget.updated already cleared #refreshing before
+                    // HTTP 202 returned, do not arm an orphan timeout fiber.
+                    if (!this.#refreshing.get(ws)?.has(widgetId)) {
+                      return Effect.succeed(base);
+                    }
+                    const timeoutMs =
+                      typeof res.remaining_ms === "number" && res.remaining_ms > 0
+                        ? Math.min(res.remaining_ms, REFRESH_TIMEOUT_MS)
+                        : REFRESH_TIMEOUT_MS;
+                    return this.#scheduleRefreshTimeout(ws, widgetId, timeoutMs).pipe(
                       Effect.as(base)
                     );
                   })
@@ -1772,6 +1782,9 @@ export class HomeLayout {
           };
         }
       }
+    } else if (ev.type === "widget.refresh_settled" && ev.widget_id) {
+      this.#clearRefreshing(ws, ev.widget_id);
+      return;
     } else if (ev.type === "widget.deleted" && ev.widget_id) {
       this.#clearRefreshing(ws, ev.widget_id);
       next = this.#applyWidgetDeleted(ws, next, {
@@ -2403,12 +2416,19 @@ export class HomeLayout {
     }
   }
 
-  #scheduleRefreshTimeout(ws: string, widgetId: string): Effect.Effect<void> {
+  #scheduleRefreshTimeout(
+    ws: string,
+    widgetId: string,
+    timeoutMs: number = REFRESH_TIMEOUT_MS
+  ): Effect.Effect<void> {
     const timerKey = `${ws}:${widgetId}`;
     const existing = this.#refreshTimers.get(timerKey);
-    if (existing) return Effect.void;
+    if (existing) {
+      this.#refreshTimers.delete(timerKey);
+      Effect.runFork(Fiber.interrupt(existing));
+    }
     return Effect.forkDetach(
-      Effect.sleep(REFRESH_TIMEOUT_MS).pipe(
+      Effect.sleep(timeoutMs).pipe(
         Effect.andThen(
           Effect.sync(() => {
             this.#refreshTimers.delete(timerKey);

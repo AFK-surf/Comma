@@ -1160,6 +1160,96 @@ defmodule CommaWeb.RouterThreadsEndpointsTest do
 
     refute q_indep_marked["message_id"] in Enum.map(real_threads["data"], & &1["root_message_id"])
 
+    # skip_behavior: "dismiss" skip and action: "close" choice are marked silent_question_answer by ConversationActor
+    {:ok, q_dismiss_marked} =
+      SalixIM.ConversationServer.append_group_conversation_message(real_group, real_conv_id, %{
+        "actor_type" => "agent",
+        "agent_id" => real_router_id,
+        "delivery_filter" => %{"participant_ids" => []},
+        "content" => [
+          %{
+            "type" => "question",
+            "prompt" => "Need follow-up?",
+            "skip_behavior" => "dismiss",
+            "choices" => [
+              %{"id" => "act", "label" => "Follow up"},
+              %{"id" => "dismiss", "label" => "Dismiss", "action" => "close"}
+            ]
+          }
+        ]
+      })
+
+    {:ok, ans_dismiss_marked} =
+      SalixIM.ConversationServer.append_group_conversation_message(real_group, real_conv_id, %{
+        "actor_type" => "user",
+        "user_id" => ctx.user["id"],
+        "client_request_id" => "question-answer:" <> q_dismiss_marked["message_id"],
+        "reply_to_message_id" => q_dismiss_marked["message_id"],
+        "delivery_filter" => %{"participant_ids" => []},
+        "content" => [
+          %{"type" => "text", "text" => "Dismissed."},
+          %{
+            "type" => "question_answer",
+            "question_message_id" => q_dismiss_marked["message_id"],
+            "choice_ids" => [],
+            "skipped" => true
+          }
+        ]
+      })
+
+    {:ok, stored_ans_dismiss} =
+      ConversationPGStore.message_by_id(real_scope, ans_dismiss_marked["message_id"])
+
+    assert get_in(stored_ans_dismiss, ["metadata", "silent_question_answer"]) == true
+
+    {:ok, q_close_marked} =
+      SalixIM.ConversationServer.append_group_conversation_message(real_group, real_conv_id, %{
+        "actor_type" => "agent",
+        "agent_id" => real_router_id,
+        "delivery_filter" => %{"participant_ids" => []},
+        "content" => [
+          %{
+            "type" => "question",
+            "prompt" => "Is this yours?",
+            "skip_behavior" => "dismiss",
+            "choices" => [
+              %{"id" => "act", "label" => "Yes"},
+              %{"id" => "not_mine", "label" => "Not mine", "action" => "close"}
+            ]
+          }
+        ]
+      })
+
+    {:ok, ans_close_marked} =
+      SalixIM.ConversationServer.append_group_conversation_message(real_group, real_conv_id, %{
+        "actor_type" => "user",
+        "user_id" => ctx.user["id"],
+        "client_request_id" => "question-answer:" <> q_close_marked["message_id"],
+        "reply_to_message_id" => q_close_marked["message_id"],
+        "delivery_filter" => %{"participant_ids" => []},
+        "content" => [
+          %{"type" => "text", "text" => "Not mine"},
+          %{
+            "type" => "question_answer",
+            "question_message_id" => q_close_marked["message_id"],
+            "choice_ids" => ["not_mine"],
+            "skipped" => false
+          }
+        ]
+      })
+
+    {:ok, stored_ans_close} =
+      ConversationPGStore.message_by_id(real_scope, ans_close_marked["message_id"])
+
+    assert get_in(stored_ans_close, ["metadata", "silent_question_answer"]) == true
+
+    {:ok, real_threads_after_dismiss} =
+      SalixIM.Conversations.list_group_conversation_threads(real_group, real_conv_id, [])
+
+    thread_roots = Enum.map(real_threads_after_dismiss["data"], & &1["root_message_id"])
+    refute q_dismiss_marked["message_id"] in thread_roots
+    refute q_close_marked["message_id"] in thread_roots
+
     # Independent question answer WITH content attachment (image/file block) must NOT be marked silent
     {:ok, conv2, rev2} = ConversationPGStore.read(real_scope)
     q_indep_att_id = Ids.new_message_id()

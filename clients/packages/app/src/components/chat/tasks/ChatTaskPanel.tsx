@@ -147,9 +147,15 @@ function DockCountdown({ expiresAt }: { expiresAt: number }) {
  * the composer column, so opening or closing them never resizes the transcript
  * scrollport or triggers stick-to-bottom reflows.
  */
+export type ChatDockDismissUndo = {
+  count: number;
+  onUndo: () => void;
+};
+
 export const ChatTaskPanel = memo(function ChatTaskPanel({
   attentionCards = NO_ATTENTION_CARDS,
   defaultOpenPopover = null,
+  dismissUndo,
   items,
   onArchive,
   onDismiss,
@@ -163,6 +169,8 @@ export const ChatTaskPanel = memo(function ChatTaskPanel({
   attentionCards?: readonly ChatAttentionCard[] | undefined;
   /** Optional initial open popover for deterministic tests. */
   defaultOpenPopover?: ChatDockPopoverKind | null | undefined;
+  /** Pending undo window for recently dismissed dock items. */
+  dismissUndo?: ChatDockDismissUndo | undefined;
   items: readonly ChatCreatedTask[];
   onDismissAll?: ((tasks: readonly ChatCreatedTask[]) => void) | undefined;
   onDismissAllCards?: ((cards: readonly ChatAttentionCard[]) => void) | undefined;
@@ -333,15 +341,19 @@ export const ChatTaskPanel = memo(function ChatTaskPanel({
     onDismissCard,
   ]);
 
-  if (attentionCount === 0 && activeCount === 0) return null;
+  if (attentionCount === 0 && activeCount === 0 && !dismissUndo) return null;
 
   const restAttentionCount = Math.max(0, attentionCount - 1);
   const formattedAttentionCount = formatNumber(attentionCount, locale);
   const dismissibleCount = dismissibleCards.length + attentionTasks.length;
-  const dismissAllLabel =
-    dismissibleCards.length > 0
-      ? messages.chat_question_dismiss_all()
-      : messages.chat_task_dismiss_all();
+  const dismissAllLabel = messages.chat_dock_dismiss_count({
+    formattedCount: formatNumber(dismissibleCount, locale),
+  });
+  const undoNotice = dismissUndo
+    ? messages.chat_dock_dismiss_undo_notice({
+        formattedCount: formatNumber(dismissUndo.count, locale),
+      })
+    : undefined;
   const dismissAllAria =
     dismissibleCards.length > 0 && attentionTasks.length > 0
       ? messages.chat_dock_dismiss_all_aria({
@@ -491,6 +503,25 @@ export const ChatTaskPanel = memo(function ChatTaskPanel({
               />
             </div>
           ) : null}
+          {dismissUndo && undoNotice ? (
+            <output
+              aria-live="polite"
+              className="comma-chat-dock-undo-footer"
+              data-testid="chat-dock-dismiss-undo-toast"
+            >
+              <span className="comma-chat-dock-undo-text comma-chat-dock-tabular">
+                {undoNotice}
+              </span>
+              <AriaButton
+                className="comma-chat-dock-undo-btn"
+                data-no-press-feedback
+                data-testid="chat-dock-dismiss-undo"
+                onPress={dismissUndo.onUndo}
+              >
+                {messages.chat_dock_dismiss_undo()}
+              </AriaButton>
+            </output>
+          ) : null}
         </section>
       ) : null}
 
@@ -595,10 +626,76 @@ export const ChatTaskPanel = memo(function ChatTaskPanel({
               />
             </div>
           ) : null}
+          {dismissUndo && undoNotice ? (
+            <output
+              aria-live="polite"
+              className="comma-chat-dock-undo-footer"
+              data-testid="chat-dock-dismiss-undo-toast"
+            >
+              <span className="comma-chat-dock-undo-text comma-chat-dock-tabular">
+                {undoNotice}
+              </span>
+              <AriaButton
+                className="comma-chat-dock-undo-btn"
+                data-no-press-feedback
+                data-testid="chat-dock-dismiss-undo"
+                onPress={dismissUndo.onUndo}
+              >
+                {messages.chat_dock_dismiss_undo()}
+              </AriaButton>
+            </output>
+          ) : null}
         </section>
       ) : null}
 
+      {dismissUndo &&
+      undoNotice &&
+      effectivePopover === null &&
+      (attentionCount > 0 || activeCount > 0) ? (
+        <output
+          aria-live="polite"
+          className="comma-chat-dock-undo-toast"
+          data-testid="chat-dock-dismiss-undo-toast"
+        >
+          <span className="comma-chat-dock-undo-text comma-chat-dock-tabular">
+            {undoNotice}
+          </span>
+          <AriaButton
+            className="comma-chat-dock-undo-btn"
+            data-no-press-feedback
+            data-testid="chat-dock-dismiss-undo"
+            onPress={dismissUndo.onUndo}
+          >
+            {messages.chat_dock_dismiss_undo()}
+          </AriaButton>
+        </output>
+      ) : null}
+
       <div className="comma-chat-dock-bar">
+        {dismissUndo &&
+        undoNotice &&
+        effectivePopover === null &&
+        attentionCount === 0 &&
+        activeCount === 0 ? (
+          <output
+            aria-live="polite"
+            className="comma-chat-dock-undo-toast"
+            data-inline="true"
+            data-testid="chat-dock-dismiss-undo-toast"
+          >
+            <span className="comma-chat-dock-undo-text comma-chat-dock-tabular">
+              {undoNotice}
+            </span>
+            <AriaButton
+              className="comma-chat-dock-undo-btn"
+              data-no-press-feedback
+              data-testid="chat-dock-dismiss-undo"
+              onPress={dismissUndo.onUndo}
+            >
+              {messages.chat_dock_dismiss_undo()}
+            </AriaButton>
+          </output>
+        ) : null}
         {focusCard ? (
           <div className="comma-chat-dock-focus-wrap">
             <div
@@ -846,7 +943,9 @@ const FocusTaskBubble = memo(function FocusTaskBubble({
                     data-testid="chat-dock-focus-dismiss-all"
                     onPress={onDismissAll}
                   >
-                    {messages.chat_task_dismiss_all()}
+                    {messages.chat_dock_dismiss_count({
+                      formattedCount: formatNumber(totalAttentionCount, locale),
+                    })}
                   </AriaButton>
                 ) : null}
                 <AriaButton

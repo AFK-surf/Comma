@@ -341,7 +341,7 @@ test "w30 desktop P-467: velopack still_ready shares velo_gate and full_check on
   let pkg = w30_velo_pkg("surf.comma.desktop.staging", "2.0.0-pion.2", "staging", helper)
   let c = w30_velo_ctx(tmp, "2.0.0-pion.1", feed)
   w30_velo_stage_files(w, c, pkg, helper)
-  let empty_feed = fn() { Ok("{\"Assets\":[]}") }
+  let empty_feed = fn() -> Result[String, String] { Ok("{\"Assets\":[]}") }
   let noop_prog = fn(_v : String, _pct : Int) { () }
 
   // 1. VeloFailed with unused manual retry + intact files + Assets:[] -> VeloReadyAt(v1)
@@ -368,7 +368,7 @@ test "w30 desktop P-467: velopack still_ready shares velo_gate and full_check on
   // VeloFailed with unused retry + missing .nupkg + feed offering same asset -> VeloFailedBefore(v1, false)
   debug_assert(write_ledger(c, w30_velo_ledger(pkg, "2.0.0-pion.2", feed, VeloState::VeloFailed, [VeloAttempt::{ how: "start", result: "failed" }])), "write retryable ledger for missing nupkg")
   let same_sha = crypto::sha256_hex(pkg)
-  let same_feed = fn() {
+  let same_feed = fn() -> Result[String, String] {
     Ok("{\"Assets\":[{\"PackageId\":\"surf.comma.desktop.staging\",\"Version\":\"2.0.0-pion.2\",\"Type\":\"Full\",\"FileName\":\"p-full.nupkg\",\"SHA1\":\"aa\",\"SHA256\":\"" + same_sha + "\",\"Size\":" + pkg.length().to_string() + "}]}")
   }
   debug_assert(velo_check_feed(w, c, same_feed, noop_prog) == VeloOutcome::VeloFailedBefore("2.0.0-pion.2", false), "missing nupkg clears retryable flag on VeloFailedBefore")

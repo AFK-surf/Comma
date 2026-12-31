@@ -27,7 +27,7 @@ class LocalSettingsTest {
 
     @Config(qualifiers = "fr-rFR")
     @Test fun unsupportedLanguageFallsBackToEnglish() {
-        assertEquals("CHATS", app.getString(R.string.title_conversations))
+        assertEquals("Conversations", app.getString(R.string.title_conversations))
         assertEquals("Welcome to Comma", app.getString(R.string.auth_welcome_title))
         assertEquals("You’re offline", app.getString(R.string.connection_offline_title))
         assertEquals("Generating image", app.getString(R.string.chat_generating_image))

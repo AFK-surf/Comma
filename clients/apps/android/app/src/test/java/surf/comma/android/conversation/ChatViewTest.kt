@@ -12,6 +12,7 @@ import org.junit.Assert.assertNull
 import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import surf.comma.android.media.AttachmentFailure
 
 /**
  * What the chat makes of the client core's `chatView` topic: its rows and their keys, and the calls the person's
@@ -22,6 +23,19 @@ class ChatViewTest {
     private val sessions = FakeSessions()
     private val core = FakeChatViewCore()
     private val view = ChatView(sessions, core, newRequestId = { "req-new-1" })
+
+    @Test fun `failed attachments keep structured reasons and native picker text`() {
+        fun row(id: String, error: Any) = JSONObject().put("id", id).put("status", "failed").put("error", error)
+        val files = JSONArray()
+            .put(row("a", JSONObject().put("code", "too_large").put("limit", 8388608)))
+            .put(row("b", JSONObject().put("code", "timeout")))
+            .put(row("c", "Camera unavailable"))
+        val viewState = ChatViewReader(scope(1), CHAT).read(JSONObject().put("state",
+            JSONObject().put("draftAttachments", files).put("questionAttachments", JSONObject().put("q", files))))
+        assertEquals(listOf(AttachmentFailure.Core("too_large", 8388608L), AttachmentFailure.Core("timeout"),
+            AttachmentFailure.Picker("Camera unavailable")), viewState.attachments.map { it.error })
+        assertEquals(viewState.attachments, viewState.questionAttachments["q"])
+    }
 
     @After fun after() = view.close()
 

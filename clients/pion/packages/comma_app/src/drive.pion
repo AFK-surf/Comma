@@ -205,11 +205,9 @@ pub fn drive_columns(w : Double) -> (Double, Double, Double) {
 pub let drive_action_width : Double = 56.0
 
 ///|
-/// A Drive entry's glyph (DriveFileIcon: `size-6 text-quaternary`; a folder Folder1Icon; an image its thumbnail).
+/// A Drive entry's glyph (DriveFileIcon: `size-4 text-quaternary`; a folder Folder1Icon; an image its thumbnail once read,
+/// FileIcon till then).
 pub fn file_icon_node(parent : view::View, f : comma_app_state::DriveFile, side : Double) -> view::View {
-  if f.kind == comma_app_state::FileKind::KindImage && !f.folder {
-    return comma_ui::icon_node(parent, ic("ImageIcon"), side, fn() { comma_ui::colors().text_quaternary })
-  }
   comma_ui::icon_node(parent, ic(if f.folder { "Folder1Icon" } else { "FileIcon" }), side, fn() { comma_ui::colors().text_quaternary })
 }
 
@@ -419,8 +417,21 @@ fn space_rail(parent : view::View, f : Frame, writable : () -> Bool, on_open~ : 
           let id = sp.id
           let open = fn() { m.drive.get().space == id }
           space_rail_row(s, f, sp, open, fn() {
-            m.act(comma_app_state::AppAction::OpenDriveSpace(id))
-            on_open()
+            if wants_background_tab(m) {
+              open_background_tab_with_view(
+                m,
+                comma_app_state::WorkspaceTabTarget::TabRoute(comma_app_state::Route::Place(comma_app_state::Nav::Drive)),
+                comma_app_state::WorkspaceTabView::{
+                  ..comma_app_state::WorkspaceTabView::default(),
+                  drive_space: id,
+                  drive_path: [],
+                  drive_view: Some(m.drive.untracked().view),
+                },
+              )
+            } else {
+              m.act(comma_app_state::AppAction::OpenDriveSpace(id))
+              on_open()
+            }
           }, space_menu)
         }
         for sp in spaces {
@@ -987,11 +998,11 @@ pub fn drive_all_kept(loc : comma_app_state::DriveLocalState, files : Array[comm
 // (a folder row (DriveFolderRow): pressed while a selection is under way it checks or unchecks every file under it,
 // else it opens; its checkbox checks every file under it, on while all are, mixed while some are; "{count} items"
 // all of them)
-fn folder_row(parent : view::View, fl : comma_app_state::DriveFile, under : Array[String], checked : signals::Signal[Array[String]], selected : () -> Array[comma_app_state::DriveFile], set : () -> Map[String, Bool], cols : () -> (Double, Double, Double), open : () -> Unit) -> view::View {
+fn folder_row(parent : view::View, fl : comma_app_state::DriveFile, under : Array[String], checked : signals::Signal[Array[String]], selected : () -> Array[comma_app_state::DriveFile], set : () -> Map[String, Bool], cols : () -> (Double, Double, Double), open : () -> Unit, on_middle~ : () -> Unit = fn() { () }) -> view::View {
   let some = row_copy(parent, fn() { checked_among(set(), under) })
   let all = fn() { under.length() > 0 && some() == under.length() }
   let toggle = fn(on : Bool) { comma_ui::cause(fn() { checked.set(with_ids(signals::untracked(fn() { checked.get() }), under, on)) }) }
-  plain_button(parent, fn() { msg("drive_folder_row_open", args=[("name", fl.name)]) }, fn() {
+  let row = plain_button(parent, fn() { msg("drive_folder_row_open", args=[("name", fl.name)]) }, fn() {
     if signals::untracked(selected).length() > 0 {
       toggle(!signals::untracked(all))
     } else {
@@ -1018,6 +1029,13 @@ fn folder_row(parent : view::View, fl : comma_app_state::DriveFile, under : Arra
     meta_cell(r, fn() { cols().2 }, "")
     let _ = gap_node(r, w=drive_action_width)
   })
+  let _ = row.on_middle(fn(mb : view::Buttons) {
+    let (rw, rh) = row.laid_size()
+    if mb.went == view::ButtonWent::ButtonUp && mb.x >= 0.0 && mb.y >= 0.0 && mb.x <= rw && mb.y <= rh {
+      on_middle()
+    }
+  })
+  row
 }
 
 fn child_path(p : Array[String], name : String) -> Array[String] {
@@ -1548,7 +1566,21 @@ fn file_pane(parent : view::View, f : Frame, checked : signals::Signal[Array[Str
               let _ = row.gap(view::Live::Is(comma_tokens::space_xxs)).padding(view::Live::Is((comma_tokens::space_md, comma_tokens::space_lg, comma_tokens::space_md, 0.0)))
               list_header(row, cols, fn() { listed.get().2 }, checked, fn() { set.get() }, sort)
             }
-            Some(ListRow::RowFolder(fr)) => places.set(fr.file.id, folder_row(row, fr.file, fr.under, checked, acts.selected, fn() { set.get() }, fn() { ctx.cols_of(fr.file.id) }, fn() { open_folder(fr.file.name) }))
+            Some(ListRow::RowFolder(fr)) => places.set(fr.file.id, folder_row(row, fr.file, fr.under, checked, acts.selected, fn() { set.get() }, fn() { ctx.cols_of(fr.file.id) }, fn() { open_folder(fr.file.name) }, on_middle=fn() {
+              if m.workspace_tabs_active_here() {
+                let d = m.drive.untracked()
+                open_background_tab_with_view(
+                  m,
+                  comma_app_state::WorkspaceTabTarget::TabRoute(comma_app_state::Route::Place(comma_app_state::Nav::Drive)),
+                  comma_app_state::WorkspaceTabView::{
+                    ..comma_app_state::WorkspaceTabView::default(),
+                    drive_space: d.space,
+                    drive_path: child_path(path, fr.file.name),
+                    drive_view: Some(d.view),
+                  },
+                )
+              }
+            }))
             Some(ListRow::RowFile(fl)) => places.set(fl.id, file_row(row, m, fl, ctx, acts, src.open))
             Some(ListRow::RowTruncated) => ()
             None => ()
@@ -1807,10 +1839,7 @@ pub fn file_preview_body(parent : view::View, fl : comma_app_state::DriveFile, m
       // (its tree, read from its directory or headers (ArchiveFilePreview.tsx))
       bytes_preview(parent, m, fl, fn(slot : view::View, b : Bytes) { archive_preview_node(slot, m, fl, b) })
     comma_app_state::PreviewAs::AsSvg => svg_preview(parent, m, fl)
-    comma_app_state::PreviewAs::AsImage => {
-      image_preview(parent, m, fl, layer)
-      preview_state_words(parent, m, fl)
-    }
+    comma_app_state::PreviewAs::AsImage => image_preview(parent, m, fl, layer)
     comma_app_state::PreviewAs::AsAudio | comma_app_state::PreviewAs::AsVideo => media_preview(parent, m, fl, layer)
     comma_app_state::PreviewAs::AsOffice if is_sheet_name(fl.name) =>
       // (a workbook fills what holds it, its own scroller)
@@ -1878,11 +1907,11 @@ fn bytes_preview(parent : view::View, m : comma_app_state::AppModel, fl : comma_
   })
 }
 
-// (what shows while a file's bytes are read)
+// (what shows while a file's bytes are read: FilePreviewLoading -> PageLoading, `flex size-full min-h-0 flex-1
+// items-center justify-center p-xl`, the Comma mark `size-8 shrink-0 text-disabled`)
 fn preview_loading(slot : view::View) -> Unit {
-  let _ = slot.lines_up(view::Live::Is(Some(view::Along::Middle))).padding(view::Live::Is((0.0, comma_tokens::space_3xl, 0.0, comma_tokens::space_3xl))).gap(view::Live::Is(comma_tokens::space_md))
-  let _ = comma_ui::icon_node(slot, ic("FileTextIcon"), comma_tokens::space_4xl, fn() { comma_ui::colors().fg_quaternary })
-  let _ = words_node(slot, fn() { msg("file_preview_loading") }, comma_tokens::type_small, fn() { comma_ui::colors().text_tertiary })
+  let _ = slot.grow(view::Live::Is(1.0)).fills_across(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).lies_along(view::Live::Is(view::Lies::Middle)).padding(view::Live::Is((comma_tokens::space_xl, comma_tokens::space_xl, comma_tokens::space_xl, comma_tokens::space_xl))).says(view::Live::By(fn() { Some(view::said(view::Role::Status, label=msg("file_preview_loading"))) }))
+  let _ = comma_logo_animation_node(slot, comma_ui::tw(8.0), fn() { comma_ui::colors().text_disabled })
 }
 
 // (a text file's words as its bytes are read: `draw` given them (its first `text_preview_max` bytes), or why they could
@@ -2062,16 +2091,8 @@ fn svg_preview(parent : view::View, m : comma_app_state::AppModel, fl : comma_ap
         })
       }
       (2, Some(Err(why))) => read_failed_node(slot, m, fl, why)
-      _ => image_waiting(slot)
+      _ => preview_loading(slot)
     }
-  })
-}
-
-// (the image glyph in a `h-56` box on bg-secondary, while a picture is read or where it could not be)
-fn image_waiting(slot : view::View) -> Unit {
-  let _ = slot.box(fn(b : view::View) -> Unit {
-    let _ = b.height(view::Live::Is(Some(comma_ui::tw(56.0)))).radius(view::Live::Is(comma_tokens::radius_lg)).lines_up(view::Live::Is(Some(view::Along::Middle))).lies_along(view::Live::Is(view::Lies::Middle)).ground(view::Live::By(fn() { comma_ui::colors().bg_secondary }))
-    let _ = comma_ui::icon_node(b, ic("ImageIcon"), comma_tokens::space_4xl, fn() { comma_ui::colors().text_quaternary })
   })
 }
 
@@ -2108,7 +2129,8 @@ fn image_preview(parent : view::View, m : comma_app_state::AppModel, fl : comma_
           }
         })
       }
-      _ => image_waiting(slot)
+      (2, Some(Err(why))) => read_failed_node(slot, m, fl, why)
+      _ => preview_loading(slot)
     }
   })
 }
@@ -2384,19 +2406,10 @@ fn media_preview(parent : view::View, m : comma_app_state::AppModel, fl : comma_
         // Cancel a pending frame grab before releasing its native player.
         let _ = slot.owns(fn() { media.close() })
       }
+      (1, Some(Ok(_)), None) => file_chip(slot, fl.name, if audio { "AudioIcon" } else { "VideoIcon" }, msg("file_preview_unavailable"))
       (2, Some(Err(why)), _) => read_failed_node(slot, m, fl, why)
-      _ => file_chip(slot, fl.name, if audio { "AudioIcon" } else { "VideoIcon" }, if st == 1 { msg("file_preview_unavailable") } else { msg("file_preview_loading") })
+      _ => preview_loading(slot)
     }
-  })
-}
-
-// (an image's read refused: why, under it, with Retry where reading it again may help)
-fn preview_state_words(parent : view::View, m : comma_app_state::AppModel, fl : comma_app_state::DriveFile) -> Unit {
-  parent.show(fn() { bytes_state(m, fl.id) == 2 }, fn(w : view::View) -> Unit {
-    let why = match signals::untracked(fn() { file_bytes(fl.id) }) { Some(Err(e)) => e; _ => "" }
-    let _ = w.gap(view::Live::Is(comma_tokens::space_md)).lines_up(view::Live::Is(Some(view::Along::Start)))
-    let _ = words_node(w, fn() { read_failed_words(why) }, comma_tokens::type_mini, fn() { comma_ui::colors().text_tertiary }, wrap=true)
-    retry_read_button(w, m, fl, why)
   })
 }
 
@@ -2418,6 +2431,7 @@ fn retry_read_button(parent : view::View, m : comma_app_state::AppModel, fl : co
 /// Where a file's bytes could not be read for its preview: the file glyph, why (past the 10 MB the core reads, or
 /// failed), and Retry, which reads them again (`SurfaceAct::ReadFileAgain`), never a blank panel.
 pub fn read_failed_node(parent : view::View, m : comma_app_state::AppModel, fl : comma_app_state::DriveFile, why : String) -> Unit {
+  let _ = parent.grow(view::Live::Is(1.0)).fills_across(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).lies_along(view::Live::Is(view::Lies::Middle))
   let _ = parent.box(fn(b : view::View) -> Unit {
     let _ = b.lines_up(view::Live::Is(Some(view::Along::Middle))).padding(view::Live::Is((0.0, comma_tokens::space_3xl, 0.0, comma_tokens::space_3xl))).gap(view::Live::Is(comma_tokens::space_md)).says(view::Live::Is(Some(view::said(view::Role::Group, label="file-preview-error"))))
     let _ = comma_ui::icon_node(b, ic("FileIcon"), comma_tokens::space_4xl, fn() { comma_ui::colors().fg_quaternary })
@@ -2498,6 +2512,20 @@ pub fn drive_preview_tab(parent : view::View, m : comma_app_state::AppModel, id 
       })
       rule_under(bar)
     })
+    let md_ready = fn() {
+      if doc_editing_files.get().contains(id) {
+        return true
+      }
+      let cur = comma_app_state::find_file(m.files.get(), id).unwrap_or(fl)
+      listed_text(cur) || bytes_state(m, fid) == 1
+    }
+    let md_waiting = fn() {
+      if doc_editing_files.get().contains(id) {
+        return false
+      }
+      let cur = comma_app_state::find_file(m.files.get(), id).unwrap_or(fl)
+      preview_of(cur) == comma_app_state::PreviewAs::AsMarkdown && !listed_text(cur) && bytes_state(m, fid) == 0
+    }
     preview_scroller(p, m, fl, page_at, fn(pv : view::View, under : (view::View) -> Unit) {
       pv.switch_by(fn() { (comma_app_state::find_file(m.files.get(), id), doc_editing_files.get().contains(id)) }, fn(body_view : view::View, key : (Option[comma_app_state::DriveFile], Bool)) -> Unit {
         let (cur, editing) = key
@@ -2514,6 +2542,13 @@ pub fn drive_preview_tab(parent : view::View, m : comma_app_state::AppModel, id 
           Some(f) => {
             if is_sheet_name(f.name) {
               let _ = body_view.fill()
+            } else {
+              let shown = preview_of(f)
+              let document = shown == comma_app_state::PreviewAs::AsMarkdown || shown == comma_app_state::PreviewAs::AsCode || shown == comma_app_state::PreviewAs::AsText || shown == comma_app_state::PreviewAs::AsArchive || shown == comma_app_state::PreviewAs::AsTable || shown == comma_app_state::PreviewAs::AsNotebook
+              let _ = body_view.grow(view::Live::By(fn() { if shown != comma_app_state::PreviewAs::AsMarkdown || !md_ready() { 1.0 } else { 0.0 } }))
+              if !document && shown != comma_app_state::PreviewAs::AsPdf && shown != comma_app_state::PreviewAs::AsHtml {
+                let _ = body_view.lies_along(view::Live::Is(view::Lies::Middle))
+              }
             }
             file_preview_body(body_view, f, model=m, layer?=layer, fill_height=fn() { drive_document_height(m) }, reads=fn(page : DocEditing) { page_at.shows(body_view, page) }, after=under, scroll=page_at.scroll)
           }
@@ -2528,7 +2563,7 @@ pub fn drive_preview_tab(parent : view::View, m : comma_app_state::AppModel, id 
         meta_row_by(dl, msg("drive_preview_meta_device"), fn() { drive_preview_device(m, m.ui.drive_local.get(), fl) })
         meta_row_by(dl, msg("drive_preview_meta_contents"), fn() { drive_contents_hash(m, fl) })
       }
-    }, foot=fn(s : view::View) { drive_versions_panel(s, m, fl) })
+    }, foot=fn(s : view::View) { drive_versions_panel(s, m, fl) }, page_ready=md_ready, hide_under=md_waiting)
   })
 }
 
@@ -2597,7 +2632,7 @@ fn drive_download_button(acts : view::View, m : comma_app_state::AppModel, fl : 
 
 // (FilePreviewPanel under its toolbar, in `p`: the file (`draw`) over its facts (`facts`), then `foot`, scrolled; a
 // workbook fills the panel and is given those to draw after its sheet, in its own scroll)
-fn preview_scroller(p : view::View, m : comma_app_state::AppModel, fl : comma_app_state::DriveFile, page_at : DocPage, draw : (view::View, (view::View) -> Unit) -> Unit, facts : (view::View) -> Unit, foot~ : (view::View) -> Unit = fn(_s : view::View) { () }) -> Unit {
+fn preview_scroller(p : view::View, m : comma_app_state::AppModel, fl : comma_app_state::DriveFile, page_at : DocPage, draw : (view::View, (view::View) -> Unit) -> Unit, facts : (view::View) -> Unit, foot~ : (view::View) -> Unit = fn(_s : view::View) { () }, page_ready~ : () -> Bool = fn() { true }, hide_under~ : () -> Bool = fn() { false }) -> Unit {
   let under = fn(s : view::View) {
     let _ = s.box(fn(dl : view::View) -> Unit {
       let _ = dl.gap(view::Live::Is(comma_tokens::space_md)).padding(view::Live::Is((comma_tokens::space_xl, comma_tokens::space_xl, comma_tokens::space_xl, comma_tokens::space_xl)))
@@ -2613,24 +2648,26 @@ fn preview_scroller(p : view::View, m : comma_app_state::AppModel, fl : comma_ap
     }
     let area = comma_ui::scroll_area_node(body, fn(s : view::View) {
       // (FilePreviewPanel's scroller: `flex min-h-full flex-col`, the preview `flex min-h-0 flex-1 flex-col p-xl` over
-      // its facts, so the facts sit at the panel's foot under a short file, but right under a Markdown file's page; a document (`kind === "text" ||
-      // "markdown"`) from its top across the width, anything else in the middle of the room above the facts
-      // (`items-center justify-center`))
+      // its facts, so the facts sit at the panel's foot under a short file, and right under a loaded Markdown page;
+      // while a Markdown file's bytes are on their way (or failed), the preview room takes `flex-1` over the facts)
       let _ = s.min_height(view::Live::By(fn() { Some(drive_document_height(m)) }))
       let _ = s.box(fn(pv : view::View) -> Unit {
         let shown = preview_of(fl)
         // (a structured preview (an archive's tree, a table, a JSON tree, a notebook) from its top too, as FilePreviewPanel
         // lays out `flex-1` viewers)
         let document = shown == comma_app_state::PreviewAs::AsMarkdown || shown == comma_app_state::PreviewAs::AsCode || shown == comma_app_state::PreviewAs::AsText || shown == comma_app_state::PreviewAs::AsArchive || shown == comma_app_state::PreviewAs::AsTable || shown == comma_app_state::PreviewAs::AsNotebook
-        // (a document's page is as tall as it is, its facts right under it; any other takes the room over them)
-        let _ = pv.grow(view::Live::Is(if shown == comma_app_state::PreviewAs::AsMarkdown { 0.0 } else { 1.0 })).padding(view::Live::Is(preview_inset(fl)))
+        let _ = pv.grow(view::Live::By(fn() { if shown != comma_app_state::PreviewAs::AsMarkdown || !page_ready() { 1.0 } else { 0.0 } })).padding(view::Live::Is(preview_inset(fl)))
         // (in the middle of its room top to bottom; across, a picture keeps the width it is drawn at (its own ratio))
         if !document && shown != comma_app_state::PreviewAs::AsPdf && shown != comma_app_state::PreviewAs::AsHtml {
           let _ = pv.lies_along(view::Live::Is(view::Lies::Middle))
         }
         draw(pv, under)
       })
-      under(s)
+      // (FilePreviewPanel.tsx `paged && !page`: while a Markdown document's bytes are on their way with no error,
+      // `<FilePreviewLoading />` sits in the middle of the whole panel and its metadata/versions wait for the page)
+      s.show(fn() { !hide_under() }, fn(u : view::View) -> Unit {
+        under(u)
+      })
     }, label=msg("drive_preview_sidebar"), scroll=page_at.scroll, fades=preview_of(fl) != comma_app_state::PreviewAs::AsNotebook)
     page_at.area.push(area)
   })
@@ -3051,7 +3088,23 @@ pub fn drive_page(parent : view::View, f : Frame, active~ : () -> Bool = fn() { 
     space: fn() { m.drive.get().space },
     path: fn() { m.drive.get().path },
     space_name: fn() { space_label(m, m.drive.get().space) },
-    go: fn(p : Array[String]) { m.act(comma_app_state::AppAction::OpenDrivePath(p)) },
+    go: fn(p : Array[String]) {
+      if wants_background_tab(m) {
+        let d = m.drive.untracked()
+        open_background_tab_with_view(
+          m,
+          comma_app_state::WorkspaceTabTarget::TabRoute(comma_app_state::Route::Place(comma_app_state::Nav::Drive)),
+          comma_app_state::WorkspaceTabView::{
+            ..comma_app_state::WorkspaceTabView::default(),
+            drive_space: d.space,
+            drive_path: p.copy(),
+            drive_view: Some(d.view),
+          },
+        )
+      } else {
+        m.act(comma_app_state::AppAction::OpenDrivePath(p))
+      }
+    },
     open: fn(fl : comma_app_state::DriveFile) {
       if !fl.folder && wants_background_tab(m) {
         m.act(comma_app_state::AppAction::WorkspaceTabs(comma_app_state::WorkspaceTabAct::OpenTarget(
@@ -3701,6 +3754,9 @@ fn system_file_panel(parent : view::View, f : Frame, path : String) -> Unit {
           pv.switch_by(fn() { (open_now(), m.more.system_files.get().read_failed) }, fn(slot : view::View, key : (Option[(String, String)], String)) -> Unit {
             match key {
               (Some((text, _)), _) => {
+                if preview_of(unlisted) != comma_app_state::PreviewAs::AsMarkdown {
+                  let _ = slot.grow(view::Live::Is(1.0))
+                }
                 let bytes = text.to_bytes().length().to_int64()
                 file_preview_body(slot, comma_app_state::DriveFile::{ ..unlisted, size: bytes, body: text }, model=m, layer=f.layer, fill_height=fn() { drive_document_height(m) }, reads=fn(page : DocEditing) { page_at.shows(slot, page) })
               }
@@ -3716,7 +3772,7 @@ fn system_file_panel(parent : view::View, f : Frame, path : String) -> Unit {
               None => ()
             }
           })
-        })
+        }, page_ready=fn() { open_now() is Some(_) }, hide_under=fn() { preview_of(unlisted) == comma_app_state::PreviewAs::AsMarkdown && open_now() is None && m.more.system_files.get().read_failed == "" })
       })
     })
   })

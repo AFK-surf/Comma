@@ -33,10 +33,13 @@ struct InboxRow: View {
         spoken(InboxItem.task(task, unread: unread, pinned: false, context: context, own: (nil, nil)) { _ in nil })
     }
 
+    /// Localized VoiceOver separator between spoken row segments.
+    static var accessibilitySeparator: String { String(localized: "inbox_accessibility_separator") }
+
     /// An Inbox row's lines as VoiceOver reads them: unread, then each line in the order it shows.
     static func spoken(_ item: InboxItem) -> String {
         ([item.unread ? String(localized: "Unread") : nil, item.eyebrow, item.title, item.subtitle, item.footer?.spoken]
-            as [String?]).compactMap { $0 }.joined(separator: ", ")
+            as [String?]).compactMap { $0 }.joined(separator: Self.accessibilitySeparator)
     }
 
     /// What VoiceOver reads after the title: the status, the Loop's kind on a Loop Task, whether it is pinned,
@@ -47,7 +50,7 @@ struct InboxRow: View {
          pinned ? String(localized: "Pinned") : nil,
          task.origin.flatMap(TaskOrigin.init(rawValue:))?.label,
          date.formatted(.relative(presentation: .named))]
-            .compactMap { $0 }.joined(separator: ", ")
+            .compactMap { $0 }.joined(separator: Self.accessibilitySeparator)
     }
 
     /// The desktop's compact age: "now" under a minute, then whole minutes, hours and days, each rounded.
@@ -68,9 +71,14 @@ struct InboxSource: Equatable {
     let kind: Kind
     let target: String
 
-    var prefix: String { kind == .thread ? String(localized: "Thread in") : String(localized: "in") }
     var icon: String { kind == .thread ? "central-chat-bubble-7" : "central-people" }
-    var spoken: String { prefix + " " + target }
+    var label: String {
+        switch kind {
+        case .thread: String(localized: "inbox_source_thread \(target)")
+        case .task: String(localized: "inbox_source_task \(target)")
+        }
+    }
+    var spoken: String { label }
 }
 
 /// A source line: a small glyph, then where, all in one quiet colour.
@@ -81,7 +89,7 @@ struct InboxSourceLine: View {
         HStack(spacing: 4) {
             CentralIcon(source.icon, size: 12, relativeTo: .footnote).foregroundStyle(CommaTheme.textTertiary)
             // One quiet colour for the whole line, the glyph's.
-            Text(verbatim: source.prefix + " " + source.target).foregroundStyle(CommaTheme.textTertiary)
+            Text(verbatim: source.label).foregroundStyle(CommaTheme.textTertiary)
                 .font(.footnote).lineLimit(1).truncationMode(.tail)
         }
         .accessibilityElement(children: .ignore)

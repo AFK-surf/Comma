@@ -1,3 +1,4 @@
+import { useCommaMessages } from "@comma/i18n/react";
 import {
   useCallback,
   useEffect,
@@ -435,6 +436,7 @@ function ActivityEventList({
   events: readonly AiActivityEvent[];
   initialEventIds: ReadonlySet<string> | null;
 }) {
+  const messages = useCommaMessages();
   return (
     <ScrollArea
       className="comma-ai-activity-events-scroll"
@@ -443,7 +445,7 @@ function ActivityEventList({
       edgeEffect="blur"
       orientation="vertical"
       scrollbar={false}
-      viewportProps={{ "aria-label": "Activity history" }}
+      viewportProps={{ "aria-label": messages.ui_activity_history() }}
     >
       <ol className="comma-ai-activity-events">
         {events.map((event) => (
@@ -684,25 +686,26 @@ export function AiActivity({
   );
 }
 
-const workerStatusLabels: Record<AiActivityStatus, string> = {
-  complete: "done",
-  failed: "failed",
-  running: "working",
-};
-
 /**
  * A compact boundary for delegated work. The Router remains the narrative
  * owner; Worker implementation detail is progressively disclosed on hover or
  * keyboard focus instead of expanding the main activity timeline.
  */
 export function AiWorkerActivity({
-  actor = "Worker",
+  actor: actorProp,
   className,
   messages = [],
   status,
   ...props
 }: AiWorkerActivityProps) {
-  const statusLabel = workerStatusLabels[status];
+  const m = useCommaMessages();
+  const actor: string = actorProp ?? m.chat_actor_worker();
+  const statusLabel =
+    status === "complete"
+      ? m.ui_worker_done()
+      : status === "failed"
+        ? m.chat_activity_step_failed()
+        : m.ui_worker_working();
   const accessibleLabel = `${actor}, ${statusLabel}`;
   const workerCopy = (
     <span
@@ -729,7 +732,9 @@ export function AiWorkerActivity({
           arrow="left"
           content={
             <span className="comma-ai-worker-activity-chat">
-              <span className="comma-ai-worker-activity-chat-title">{actor} chat</span>
+              <span className="comma-ai-worker-activity-chat-title">
+                {m.ui_worker_chat({ actor })}
+              </span>
               <span className="comma-ai-worker-activity-chat-messages">
                 {messages.map((message) => (
                   <span

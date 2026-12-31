@@ -391,7 +391,7 @@ test "people tasks (#7080): Leave task confirms, hides optimistically, and resto
   t.run_for(300.0)
   t.click(view::Role::MenuItem, label=msg("people_member_leave"))
   t.run_for(300.0)
-  debug_assert(t.query(view::Role::Dialog, label=msg("people_member_leave_title")) is Some(_), "leave confirmation dialog shown")
+  debug_assert(t.query(view::Role::Dialog, label=msg("people_member_leave_title_named", args=[("title", "Build Linux together")])) is Some(_), "leave confirmation dialog shown")
   debug_assert(!fx.contains(comma_app_state::Effect::More(comma_app_state::MoreCmd::AnswerCollaboration("col_active", "leave"))), "no call before confirm")
 
   // Confirming dispatches AnswerCollaboration("col_active", "leave"), hides row immediately, and closes sidebar tab.
@@ -433,7 +433,7 @@ test "home daily collabs (#7080): active member collaboration offers Leave task 
   t.run_for(300.0)
   t.click(view::Role::MenuItem, label=msg("people_member_leave"))
   t.run_for(300.0)
-  debug_assert(t.query(view::Role::Dialog, label=msg("people_member_leave_title")) is Some(_), "Home leave dialog shown")
+  debug_assert(t.query(view::Role::Dialog, label=msg("people_member_leave_title_named", args=[("title", "Shared Home Task")])) is Some(_), "Home leave dialog shown")
   t.click(view::Role::Button, label=msg("people_member_leave_confirm"))
   t.run_for(300.0)
   debug_assert(fx.contains(comma_app_state::Effect::More(comma_app_state::MoreCmd::AnswerCollaboration("c_home_1", "leave"))), "Home dispatched leave")

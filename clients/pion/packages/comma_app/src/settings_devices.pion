@@ -414,7 +414,7 @@ pub fn devices_error(feed : comma_app_state::DevicesFeed, held~ : String = "") -
   }
 }
 
-fn devices_list(c : view::View, m : comma_app_state::AppModel, feed : comma_app_state::DevicesFeed, router_failed~ : Bool = false) -> Unit {
+fn devices_list(c : view::View, m : comma_app_state::AppModel, feed : comma_app_state::DevicesFeed, router_failed~ : Bool = false, legacy_cli~ : String = "") -> Unit {
   let _ = c.box(fn(l : view::View) -> Unit {
     // (this computer first, then the others online, the Cloud VM, and the offline ones last)
     let rows : Array[comma_app_state::DeviceRow] = []
@@ -441,6 +441,9 @@ fn devices_list(c : view::View, m : comma_app_state::AppModel, feed : comma_app_
       devices_notice(l, msg("common_loading"))
     }
     local_hold_notice(l, m, inset=(0.0, 0.0, 0.0, comma_tokens::space_md))
+    if legacy_cli != "" {
+      devices_notice(l, msg("settings_devices_legacy_cli_notice"))
+    }
     // (Add device's ask for the Router refused here: said in the others' place, useDeviceSettingsCategory.tsx's
     // `actionError`)
     let err = if router_failed { msg("settings_devices_router_failed") } else { devices_error(feed, held=signals::untracked(fn() { m.local_hold.get().0 })) }
@@ -937,14 +940,6 @@ fn device_local_cli_section(parent : view::View, m : comma_app_state::AppModel, 
   })
 }
 
-// (this Mac's page shows: the sandbox is read again for it)
-fn compute_on_local_page(m : comma_app_state::AppModel) -> Bool {
-  match settings_subpage_now(comma_app_state::SettingsTab::Devices) {
-    Some(SettingsSubpage::Device(id)) => m.devices.get().is_local(id)
-    _ => false
-  }
-}
-
 // (what the page is made again for: whether the host has a compute port)
 fn compute_page_key() -> Bool {
   match compute_port() {
@@ -979,31 +974,19 @@ fn devices_category(c : view::View, f : Frame) -> Unit {
       m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Refocused))
       // (the workspace's workloads read again too, their budget back)
       compute_workloads_refresh()
-      // (this Mac's sandbox read again too, while its page shows)
-      if signals::untracked(fn() { compute_on_local_page(m) }) {
-        match signals::untracked(compute_port) { Some(p) => (p.refresh)(); None => () }
-      }
     }
   })
-  // (opening this Mac's page reads the sandbox again)
   c.reacts(fn() { settings_subpage_now(comma_app_state::SettingsTab::Devices) }, fn(sub : Option[SettingsSubpage]) -> Unit {
     // (another page: its details fold)
     match sub {
       Some(SettingsSubpage::Device(id)) if signals::untracked(fn() { device_facts_open.get() }).1 == id => ()
       _ => device_facts_open.set(("", ""))
     }
-    match sub {
-      Some(SettingsSubpage::Device(_)) =>
-        if signals::untracked(fn() { compute_on_local_page(m) }) {
-          match signals::untracked(compute_port) { Some(p) => (p.refresh)(); None => () }
-        }
-      _ => ()
-    }
   })
   c.reacts(fn() { compute_workloads_place(m) }, fn(k : (String, Int)) -> Unit { compute_workloads_open(k.0) })
   c.reacts(fn() { match compute_port() { Some(p) => Some(p.state.get().status); None => None } }, fn(_k : Option[LocalSandboxStatus]) -> Unit { compute_workloads_refresh() }, at_start=false)
-  c.switch_by(fn() { (settings_subpage_now(comma_app_state::SettingsTab::Devices), m.devices.get(), locale(), compute_page_key(), compute_workloads_key(), m.router_ask_failed()) }, fn(v : view::View, k : (Option[SettingsSubpage], comma_app_state::DevicesFeed, comma_i18n::Locale, Bool, WorkloadsKey, Bool)) -> Unit {
-    let (sub, feed, _, _, _, router_failed) = k
+  c.switch_by(fn() { (settings_subpage_now(comma_app_state::SettingsTab::Devices), m.devices.get(), m.legacy_cli_station_id.get(), locale(), compute_page_key(), compute_workloads_key(), m.router_ask_failed()) }, fn(v : view::View, k : (Option[SettingsSubpage], comma_app_state::DevicesFeed, String, comma_i18n::Locale, Bool, WorkloadsKey, Bool)) -> Unit {
+    let (sub, feed, legacy_cli, _, _, _, router_failed) = k
     match sub { Some(SettingsSubpage::Workload(_)) => return compute_workloads_screen(v, f); _ => () }
     let opened = match sub {
       Some(SettingsSubpage::Device(id)) => device_card_of(feed, id)
@@ -1011,7 +994,7 @@ fn devices_category(c : view::View, f : Frame) -> Unit {
     }
     match opened {
       Some(r) => device_page(v, f, feed, r)
-      None => devices_list(v, m, feed, router_failed~)
+      None => devices_list(v, m, feed, router_failed~, legacy_cli~)
     }
   })
 }

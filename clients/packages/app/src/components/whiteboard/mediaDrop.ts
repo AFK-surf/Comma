@@ -320,7 +320,7 @@ export function parseDraggedChatMedia(
       conversationId: parsed.conversationId,
       messageId: parsed.messageId,
       attachmentIndex: parsed.attachmentIndex,
-      fileName: typeof parsed.fileName === "string" ? parsed.fileName : "media",
+      fileName: typeof parsed.fileName === "string" ? parsed.fileName : "",
       mimeType: typeof parsed.mimeType === "string" ? parsed.mimeType : undefined,
     };
   } catch {

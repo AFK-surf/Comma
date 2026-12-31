@@ -26,6 +26,7 @@ import {
   emphasisRuns,
   facePile,
   figureSize,
+  figureWidth,
   figureWords,
   formatFigure,
   formatFiniteNumber,
@@ -188,12 +189,15 @@ type Props = {
   locale: string;
   timeZone?: string | undefined;
   onSaveState: (state: ViewState) => void;
-  onRequest: (proposal: string) => void;
+  /** `asker` tells the control that asked from the view's others. */
+  onRequest: (proposal: string, asker: string) => void;
   onOpenLink: (url: string) => void;
   /** Opens the tile as a workspace. Without it a view shows no `expand` action. */
   onExpand?: (() => void) | undefined;
   /** Triggers silent in-place refresh on a Home widget. Without it a view shows no `refresh` action. */
   onRefresh?: (() => void) | undefined;
+  /** True while this Home widget has an in-flight silent refresh; disables in-card refresh buttons with inline progress. */
+  refreshing?: boolean | undefined;
   /**
    * It stands in a region with a colour of its own, a Space's: a drawing takes
    * that hue (`--comma-theme-h`) where it names no tone, and so does the accent.
@@ -317,6 +321,9 @@ const ICON_ALIASES: Record<string, ViewIcon> = {
   "git-pull-request": "git-pr",
   gcal: "google-calendar",
   "calendar-google": "google-calendar",
+  stillfail: "monoid",
+  "still.fail": "monoid",
+  "still-fail": "monoid",
 };
 
 const TONE_ALIASES: Record<string, ViewTone> = {
@@ -569,7 +576,7 @@ const CLAMP: Record<number, string> = {
 const Compact = createContext(false);
 
 /** The largest type a figure drawn here takes; 0 where its size alone says. */
-const FigureCap = createContext<0 | FigureSize>(0);
+const FigureCap = createContext<number>(0);
 
 /** Whether figures drawn here stand on one line at the foot of their row. */
 const Level = createContext(false);
@@ -959,6 +966,11 @@ const TileClip = createContext<{
   sunk: number;
 } | null>(null);
 
+/** Enclosing tile surface reporter for non-paginated List/Table dropped rows (zero silent drops). */
+const TileDroppedRows = createContext<((key: string, count: number) => void) | null>(
+  null
+);
+
 /** A 0.5 px rule seen on the card in either theme. */
 const RULE =
   "border-[color-mix(in_srgb,var(--color-text-primary)_8%,transparent)] dark:border-[color-mix(in_srgb,var(--color-text-primary)_10%,transparent)]";
@@ -1085,6 +1097,7 @@ export const DeclarativeUiView = memo(function DeclarativeUiView({
   onOpenLink,
   onExpand,
   onRefresh,
+  refreshing = false,
   themed = false,
   onError,
 }: Props) {
@@ -1332,6 +1345,7 @@ export const DeclarativeUiView = memo(function DeclarativeUiView({
                       onOpenLink={onOpenLink}
                       onExpand={onExpand}
                       onRefresh={onRefresh}
+                      refreshing={refreshing}
                       visibleBudget={visibleBudget}
                       localUi={localUi}
                       onSetLocalUi={onSetLocalUi}
@@ -1448,13 +1462,27 @@ function computeCirVisibleBudget(
     if (
       node.type === "Surface" &&
       !node.each &&
-      (env.size === "small" || env.size === "medium")
+      (env.size === "small" || env.size === "medium" || env.size === "large")
     ) {
       const entries = resolveSurfaceTileEntries(cir, node, path, env);
-      if (env.size === "small" || matchMediumMetricVisual(cir, entries, env) !== null) {
+      if (
+        env.size === "small" ||
+        (env.size === "medium" && matchMediumMetricVisual(cir, entries, env) !== null)
+      ) {
         for (const entry of entries) {
           walk(entry.idx, env, entry.path);
         }
+        return;
+      }
+      if (entries.some((entry) => entry.path.includes(".s"))) {
+        const beforeCount = count;
+        walkChildren(node, env, path);
+        const afterCount = count;
+        count = beforeCount;
+        for (const entry of entries) {
+          walk(entry.idx, env, entry.path);
+        }
+        count = Math.max(afterCount, count);
         return;
       }
     }
@@ -1474,10 +1502,12 @@ type CirNodeProps = {
   locale: string;
   timeZone?: string | undefined;
   onUpdateState: (updater: (prev: CirState) => CirState) => void;
-  onRequest: (proposal: string) => void;
+  /** `asker` tells the control that asked from the view's others. */
+  onRequest: (proposal: string, asker: string) => void;
   onOpenLink: (url: string) => void;
   onExpand?: (() => void) | undefined;
   onRefresh?: (() => void) | undefined;
+  refreshing?: boolean | undefined;
   visibleBudget: Set<string>;
   localUi: Record<string, string | boolean>;
   onSetLocalUi: (path: string, val: string | boolean) => void;
@@ -1581,6 +1611,13 @@ function cirShowsHandler(
   });
 }
 
+function cirHasRefreshOp(cir: CirPayload, handlerIdx: number | undefined): boolean {
+  if (handlerIdx === undefined) return false;
+  const ops = cir.handlers[handlerIdx];
+  if (!ops || ops.length === 0) return false;
+  return ops.some((op) => op[0] === "refresh");
+}
+
 function invokeCirHandler(
   handlerIdx: number | undefined,
   props: CirNodeProps,
@@ -1609,7 +1646,7 @@ function invokeCirHandler(
     return outcome.stateChanged ? outcome.nextState : prev;
   });
 
-  if (reqText) onRequest(reqText);
+  if (reqText) onRequest(reqText, `${handlerIdx}:${env.index ?? ""}`);
   if (openUrlStr) onOpenLink(openUrlStr);
   if (shouldExpand && isTileSize(env.size)) onExpand?.();
   if (shouldRefresh) onRefresh?.();
@@ -1668,7 +1705,7 @@ function applyBindAndChange(
     return outcome.stateChanged ? outcome.nextState : afterBind;
   });
 
-  if (reqText) onRequest(reqText);
+  if (reqText) onRequest(reqText, `${handlerIdx}:${env.index ?? ""}`);
   if (openUrlStr) onOpenLink(openUrlStr);
   if (shouldExpand && isTileSize(env.size)) onExpand?.();
   if (shouldRefresh) onRefresh?.();
@@ -1692,6 +1729,7 @@ function CirChildren({
   onOpenLink,
   onExpand,
   onRefresh,
+  refreshing,
   visibleBudget,
   localUi,
   onSetLocalUi,
@@ -1717,6 +1755,7 @@ function CirChildren({
             onOpenLink={onOpenLink}
             onExpand={onExpand}
             onRefresh={onRefresh}
+            refreshing={refreshing}
             visibleBudget={visibleBudget}
             localUi={localUi}
             onSetLocalUi={onSetLocalUi}
@@ -1742,6 +1781,7 @@ function CirChildren({
           onOpenLink={onOpenLink}
           onExpand={onExpand}
           onRefresh={onRefresh}
+          refreshing={refreshing}
           visibleBudget={visibleBudget}
           localUi={localUi}
           onSetLocalUi={onSetLocalUi}
@@ -1771,16 +1811,16 @@ function cirHoldsList(
   if (node.type === "List") {
     if (node.each) {
       const v = evalCirExpr(cir, node.each.listExpr, env).value;
-      return Array.isArray(v) && v.length > 1;
+      return Array.isArray(v) && v.length >= 1;
     }
     if (Array.isArray(node.props?.items)) {
-      return (node.props.items as unknown[]).length > 1;
+      return (node.props.items as unknown[]).length >= 1;
     }
     const visible = (node.children ?? []).filter((idx) => {
       const child = cir.nodes[idx];
       return child && cirWhen(cir, env, child);
     });
-    return visible.length > 1;
+    return visible.length >= 1;
   }
   if (node.type === "Table" && isTileSize(env.size)) {
     const rows = Array.isArray(node.props?.rows) ? node.props.rows.length : 0;
@@ -2513,11 +2553,17 @@ function RenderCirNode(props: CirNodeProps) {
       )
         return null;
       const variant = typeof p.variant === "string" ? p.variant : "secondary";
+      const buttonRefreshing =
+        Boolean(props.refreshing) && cirHasRefreshOp(cir, node.onPress);
       return (
         <CirActionButton
+          isRefreshing={buttonRefreshing}
           label={s(p.label)}
           className={cx("shrink-0", PILL[variant] ?? PILL.secondary)}
-          onPress={() => invokeCirHandler(node.onPress, props)}
+          onPress={() => {
+            if (buttonRefreshing) return false;
+            return invokeCirHandler(node.onPress, props);
+          }}
         />
       );
     }
@@ -2633,10 +2679,7 @@ function CirRowScope({
   const gapPx = GAP_PX[gap] ?? GAP_PX.md ?? 8;
   const childRoom =
     visibleCount > 1
-      ? Math.max(
-          80,
-          Math.floor((outerRoom - gapPx * (visibleCount - 1)) / visibleCount)
-        )
+      ? Math.max(0, Math.floor((outerRoom - gapPx * (visibleCount - 1)) / visibleCount))
       : outerRoom;
   return (
     <div
@@ -2741,40 +2784,422 @@ function CirDiffScope({
   );
 }
 
-function CirGrid(props: CirNodeProps & { node: CirNode }) {
-  const { cir, node, env } = props;
-  const p = node.props ?? {};
-  const cols = Math.min(
-    8,
-    Math.max(1, typeof p.cols === "number" ? Math.trunc(p.cols) : 2)
+function figureMinSizeFor(size: ViewSize): FigureSize {
+  if (size === "small" || size === "medium") return 12;
+  if (size === "large") return 13;
+  return 15;
+}
+
+let cachedMetricMeasureRev = -1;
+const cachedMetricWidthMap = new Map<string, number>();
+
+let cachedTextLinesRev = -1;
+const cachedTextLinesMap = new Map<string, number>();
+
+/** Measures wrapped line count for body/caption/heading/title/label/mono text using its real font weight & normal tracking. */
+function measureTextDomLines(
+  text: string,
+  role: string,
+  fontSize: number,
+  lineH: number,
+  avail: number,
+  fontRev: number
+): number {
+  if (!text.trim()) return 1;
+  const fallback = () => Math.max(1, Math.ceil((fontSize * textEms(text)) / avail));
+  if (
+    typeof document === "undefined" ||
+    (typeof navigator !== "undefined" && /jsdom/i.test(navigator.userAgent))
+  ) {
+    return fallback();
+  }
+  if (cachedTextLinesRev !== fontRev) {
+    cachedTextLinesRev = fontRev;
+    cachedTextLinesMap.clear();
+  }
+  const availKey = Math.floor(avail);
+  const key = `${role}:${fontSize}:${lineH}:${availKey}:${text}`;
+  const hit = cachedTextLinesMap.get(key);
+  if (hit !== undefined) return hit;
+  let probe = document.getElementById("comma-duv-text-probe") as HTMLDivElement | null;
+  if (!probe) {
+    probe = document.createElement("div");
+    probe.id = "comma-duv-text-probe";
+    probe.setAttribute("aria-hidden", "true");
+    probe.style.position = "fixed";
+    probe.style.visibility = "hidden";
+    probe.style.pointerEvents = "none";
+    probe.style.top = "-9999px";
+    probe.style.left = "-9999px";
+    probe.style.whiteSpace = "normal";
+    probe.style.overflowWrap = "break-word";
+    probe.style.boxSizing = "border-box";
+    document.body.appendChild(probe);
+  }
+  probe.style.width = `${avail}px`;
+  probe.style.fontSize = `${fontSize}px`;
+  probe.style.lineHeight = `${lineH}px`;
+  probe.style.fontWeight =
+    role === "title" || role === "heading" ? "600" : role === "label" ? "500" : "400";
+  probe.style.letterSpacing = role === "label" ? "0.04em" : "normal";
+  probe.style.textTransform = role === "label" ? "uppercase" : "none";
+  probe.style.fontFamily =
+    role === "mono"
+      ? "var(--font-mono, ui-monospace, monospace)"
+      : "var(--font-sans, inherit)";
+  probe.textContent = text;
+  const h = probe.getBoundingClientRect().height;
+  probe.textContent = "";
+  const lines = h > 0 ? Math.max(1, Math.round(h / lineH)) : fallback();
+  if (cachedTextLinesMap.size > 512) cachedTextLinesMap.clear();
+  cachedTextLinesMap.set(key, lines);
+  return lines;
+}
+
+function measureMetricDomWidth(
+  text: string,
+  fontSize: number,
+  tabular: boolean,
+  fontRev: number,
+  isTile = true
+): number {
+  if (!text) return 0;
+  if (typeof document === "undefined") return fontSize * textEms(text);
+  if (cachedMetricMeasureRev !== fontRev) {
+    cachedMetricMeasureRev = fontRev;
+    cachedMetricWidthMap.clear();
+  }
+  const key = `${fontSize}:${tabular ? 1 : 0}:${isTile ? 1 : 0}:${text}`;
+  const hit = cachedMetricWidthMap.get(key);
+  if (hit !== undefined) return hit;
+  let probe = document.getElementById(
+    "comma-duv-metric-probe"
+  ) as HTMLSpanElement | null;
+  if (!probe) {
+    probe = document.createElement("span");
+    probe.id = "comma-duv-metric-probe";
+    probe.setAttribute("aria-hidden", "true");
+    probe.style.position = "fixed";
+    probe.style.visibility = "hidden";
+    probe.style.pointerEvents = "none";
+    probe.style.top = "-9999px";
+    probe.style.left = "-9999px";
+    probe.style.whiteSpace = "nowrap";
+    document.body.appendChild(probe);
+  }
+  const typeClass =
+    FIGURE_TYPE[fontSize as FigureSize] ??
+    (fontSize >= 15 ? "text-md" : fontSize >= 13 ? "text-sm" : "text-xs");
+  probe.style.fontSize = fontSize < 12 ? `${fontSize}px` : "";
+  probe.className = cx(
+    "font-sans tracking-tight whitespace-nowrap",
+    isTile ? "font-medium" : "font-semibold",
+    tabular && "tabular-nums",
+    typeClass
   );
-  const kids = node.children ?? [];
-  const shownNodes = kids
-    .map((idx) => cir.nodes[idx])
-    .filter((child): child is CirNode => Boolean(child && cirWhen(cir, env, child)));
-  const wells = shownNodes.some((child) => child.type === "Inset");
-  const tile = isTileSize(env.size);
-  const room = (useContext(Room) - (cols - 1) * (wells ? 8 : 16)) / cols;
-  const around = useContext(FigureCap);
-  const cap = around || (cols >= 3 || (tile && wells) ? 24 : tile ? 36 : 30);
-  const figures = shownNodes
-    .flatMap((child) =>
-      child.type === "Inset"
-        ? (child.children ?? [])
-            .map((idx) => cir.nodes[idx])
-            .filter((c): c is CirNode => Boolean(c && cirWhen(cir, env, c)))
-        : [child]
-    )
-    .filter((child) => child.type === "Metric")
-    .map((child) => {
+  probe.textContent = text;
+  const measured = probe.getBoundingClientRect().width;
+  probe.textContent = "";
+  probe.style.fontSize = "";
+  const width = measured > 0 ? measured : fontSize * textEms(text);
+  if (cachedMetricWidthMap.size >= 512) cachedMetricWidthMap.clear();
+  cachedMetricWidthMap.set(key, width);
+  return width;
+}
+
+/**
+ * Fits a metric figure to `room`, stepping through the 8-step ladder down to `minSize`
+ * and—when `allowExtreme` is true (Stage 4 single-column fallback with unit hidden)—
+ * scaling proportionally down to 6px so trailing digits are never silently clipped.
+ */
+function fitFigurePx(
+  value: string,
+  unit: string,
+  room: number,
+  cap: number,
+  minSize: FigureSize,
+  measureWidth: (text: string, fontSize: number, tabular: boolean) => number,
+  allowExtreme: boolean
+): number {
+  const stepped = figureSize(
+    value,
+    unit,
+    room,
+    (cap > 0 ? Math.min(36, Math.max(12, Math.round(cap))) : 36) as FigureSize,
+    { minSize, measureWidth }
+  );
+  const res = cap > 0 && cap < stepped ? cap : stepped;
+  if (allowExtreme && !unit && value && room > 1.5) {
+    const wFloor = figureWidth(value, "", res, measureWidth);
+    if (wFloor > room) {
+      let scaled = Math.max(
+        6,
+        Math.min(res, Math.floor((res * (room - 1.5)) / Math.max(1, wFloor - 1.5)))
+      );
+      while (scaled > 6 && figureWidth(value, "", scaled, measureWidth) > room) {
+        scaled -= 0.5;
+      }
+      return scaled;
+    }
+  }
+  return res;
+}
+
+function isPureMetricCirNode(
+  cir: CirPayload,
+  idx: number,
+  env: CirEnv,
+  depth = 0
+): boolean {
+  if (depth > 4) return false;
+  const node = cir.nodes[idx];
+  if (!node || !cirWhen(cir, env, node)) return true;
+  if (node.type === "Metric") return true;
+  if (node.type === "Inset" || node.type === "Stack") {
+    const kids = (node.children ?? []).filter((ci) => {
+      const cn = cir.nodes[ci];
+      return Boolean(cn && cirWhen(cir, env, cn));
+    });
+    return (
+      kids.length > 0 &&
+      kids.every((ci) => isPureMetricCirNode(cir, ci, env, depth + 1))
+    );
+  }
+  if (node.type === "Match") {
+    const target = resolveMatchCase(node.cases, env.size);
+    if (target === undefined) return false;
+    const list = Array.isArray(target) ? target : [target];
+    return (
+      list.length > 0 &&
+      list.every((ci) => isPureMetricCirNode(cir, ci, env, depth + 1))
+    );
+  }
+  return false;
+}
+
+function collectCirGridMetrics(
+  cir: CirPayload,
+  indices: readonly number[],
+  basePath: string,
+  env: CirEnv,
+  inInset: boolean,
+  out: Array<{ value: string; unit: string; inInset: boolean; slotKey: string }>,
+  depth = 0
+): void {
+  if (depth > 16) return;
+  for (let i = 0; i < indices.length; i++) {
+    const idx = indices[i]!;
+    const childPath = `${basePath}.${i}`;
+    const child = cir.nodes[idx];
+    if (!child || !cirWhen(cir, env, child)) continue;
+    if (child.type === "Metric") {
       const cp = child.props ?? {};
       const rv = cirVal(cir, env, cp.value);
       const val = typeof rv === "number" ? rv : cirToStr(rv);
       const unit = cp.unit !== undefined ? cirStr(cir, env, cp.unit) : "";
       const words = figureWords(val, unit);
-      return figureSize(words.value, words.unit, room - (wells ? 16 : 0), cap);
+      out.push({
+        value: words.value,
+        unit: words.unit,
+        inInset,
+        slotKey: `${childPath}:v`,
+      });
+    } else if (child.type === "Inset") {
+      collectCirGridMetrics(
+        cir,
+        child.children ?? [],
+        childPath,
+        env,
+        true,
+        out,
+        depth + 1
+      );
+    } else if (child.type === "Stack") {
+      if (child.each) {
+        const listVal = evalCirExpr(cir, child.each.listExpr, env).value;
+        const tplIdx = child.each.templateNode;
+        if (Array.isArray(listVal)) {
+          const lim = Math.min(listVal.length, CIR_MAX_LIST_ITEMS);
+          for (let j = 0; j < lim; j++) {
+            collectCirGridMetrics(
+              cir,
+              [tplIdx],
+              `${childPath}#${j}`,
+              { ...env, item: listVal[j] ?? null, index: j },
+              inInset,
+              out,
+              depth + 1
+            );
+          }
+        }
+      } else {
+        collectCirGridMetrics(
+          cir,
+          child.children ?? [],
+          childPath,
+          env,
+          inInset,
+          out,
+          depth + 1
+        );
+      }
+    } else if (child.type === "Match") {
+      const target = resolveMatchCase(child.cases, env.size);
+      if (target !== undefined) {
+        const list = Array.isArray(target) ? target : [target];
+        collectCirGridMetrics(
+          cir,
+          list,
+          `${childPath}.m`,
+          env,
+          inInset,
+          out,
+          depth + 1
+        );
+      }
+    }
+  }
+}
+
+function CirGrid(props: CirNodeProps & { node: CirNode }) {
+  const { cir, node, nodePath, env } = props;
+  const p = node.props ?? {};
+  const rawCols = Math.min(
+    8,
+    Math.max(1, typeof p.cols === "number" ? Math.trunc(p.cols) : 2)
+  );
+  // Scheme C conservative fallback: cap Small tile Grids to at most 2 columns.
+  const baseCols = env.size === "small" && rawCols > 2 ? 2 : rawCols;
+  const kids = node.children ?? [];
+  const rawEach = node.each ? evalCirExpr(cir, node.each.listExpr, env).value : null;
+  const resolvedKids = node.each
+    ? (Array.isArray(rawEach) ? rawEach.slice(0, CIR_MAX_LIST_ITEMS) : []).map(
+        (item, index) => ({
+          idx: node.each!.templateNode,
+          env: { ...env, item, index } as CirEnv,
+          path: `${nodePath}#${index}`,
+        })
+      )
+    : kids.map((idx, i) => ({ idx, env, path: `${nodePath}.${i}` }));
+  const shownKids = resolvedKids.filter((kid) => {
+    const child = cir.nodes[kid.idx];
+    return Boolean(child && cirWhen(cir, kid.env, child));
+  });
+  const shownNodes = shownKids.map((kid) => cir.nodes[kid.idx]!);
+  const wells = shownNodes.some((child) => child.type === "Inset");
+  const tile = isTileSize(env.size);
+  const outerRoom = useContext(Room) || VIEW_ROOM[env.size];
+  const fontRev = useContext(LeadFontRev);
+  const roll = useContext(MetricRoll);
+  const measureWidth = useMemo(
+    () => (text: string, fontSize: number, tabular: boolean) =>
+      measureMetricDomWidth(text, fontSize, tabular, fontRev, tile),
+    [fontRev, tile]
+  );
+  const explicitXl = p.gap === "xl";
+  const colGapFor = (c: number) => {
+    if (wells) return 8;
+    if (tile && !explicitXl && c >= 4) return 8;
+    if (tile && !explicitXl && c === 3) return 12;
+    return 16;
+  };
+  const minSize = figureMinSizeFor(env.size);
+  const collected: Array<{
+    value: string;
+    unit: string;
+    inInset: boolean;
+    slotKey: string;
+  }> = [];
+  if (node.each) {
+    for (const kid of shownKids) {
+      collectCirGridMetrics(cir, [kid.idx], kid.path, kid.env, false, collected);
+    }
+  } else {
+    collectCirGridMetrics(cir, kids, nodePath, env, false, collected);
+  }
+  const metricsOverflow = (c: number) => {
+    const cg = colGapFor(c);
+    const colRoom = Math.max(0, (outerRoom - (c - 1) * cg) / c);
+    return collected.some((m) => {
+      const avail = Math.max(0, colRoom - (m.inInset ? 16 : 0));
+      return figureWidth(m.value, "", minSize, measureWidth) > avail;
     });
-  const same = figures.length > 0 ? (Math.min(...figures) as FigureSize) : cap;
+  };
+  const pureMetricGrid =
+    shownKids.length > 0 &&
+    shownKids.every((kid) => isPureMetricCirNode(cir, kid.idx, kid.env, 0));
+  let cols = baseCols;
+  if (tile && (pureMetricGrid || collected.length > 0)) {
+    // Stage 3: 3/4-col Grid containing Metric overflows at minSize (unit hidden) -> fold to 2 cols
+    if (cols >= 3 && metricsOverflow(cols)) {
+      cols = 2;
+    }
+    // Stage 4a: 2-col Grid still overflows at minSize (ultra-long amount) -> fold to 1 col
+    if (cols === 2 && metricsOverflow(2)) {
+      cols = 1;
+    }
+  }
+  const colGap = colGapFor(cols);
+  const room = Math.max(0, (outerRoom - (cols - 1) * colGap) / cols);
+  const around = useContext(FigureCap);
+  const smallMultiRow = env.size === "small" && shownKids.length > 2;
+  const cap =
+    around > 0
+      ? smallMultiRow
+        ? Math.min(around, 20)
+        : around
+      : smallMultiRow
+        ? 20
+        : cols >= 3 || (tile && wells)
+          ? 24
+          : tile
+            ? 36
+            : 30;
+  const prevValuesRef = useRef<Map<string, string>>(new Map());
+  const rollLockRef = useRef<{ sig: string; px: number } | null>(null);
+  const sig = `${cols}:${Math.round(room)}:${collected.map((m) => `${m.value};${m.unit}`).join("|")}`;
+  let same: number;
+  if (rollLockRef.current && rollLockRef.current.sig === sig) {
+    same = rollLockRef.current.px;
+  } else {
+    let sizePx = cap;
+    let hasRoll = false;
+    for (const m of collected) {
+      const avail = Math.max(0, room - (m.inInset ? 16 : 0));
+      const unitFits =
+        !tile ||
+        !m.unit ||
+        figureWidth(m.value, m.unit, minSize, measureWidth) <= avail;
+      const uEff = unitFits ? m.unit : "";
+      sizePx = Math.min(
+        sizePx,
+        fitFigurePx(m.value, uEff, avail, sizePx, minSize, measureWidth, !uEff)
+      );
+      const slotEntry = roll?.isRefresh ? roll.slots?.get(m.slotKey) : undefined;
+      const slotVal =
+        slotEntry && typeof (slotEntry as { value?: unknown }).value === "string"
+          ? (slotEntry as { value: string }).value
+          : undefined;
+      const fromVal = slotVal ?? prevValuesRef.current.get(m.slotKey);
+      if (fromVal && fromVal !== m.value) {
+        hasRoll = true;
+        const fromUnitFits =
+          !tile ||
+          !m.unit ||
+          figureWidth(fromVal, m.unit, minSize, measureWidth) <= avail;
+        const fromU = fromUnitFits ? m.unit : "";
+        sizePx = Math.min(
+          sizePx,
+          fitFigurePx(fromVal, fromU, avail, sizePx, minSize, measureWidth, !fromU)
+        );
+      }
+    }
+    const nextPrev = new Map<string, string>();
+    for (const m of collected) nextPrev.set(m.slotKey, m.value);
+    prevValuesRef.current = nextPrev;
+    same = collected.length > 0 ? sizePx : cap;
+    rollLockRef.current = hasRoll ? { sig, px: same } : null;
+  }
   const level = shownNodes.length > 1 && shownNodes.every((c) => c.type === "Metric");
   // Wells of figures alone share a tile's spare height no further than keeps their figures company.
   const lines = Math.ceil(shownNodes.length / cols);
@@ -2790,14 +3215,18 @@ function CirGrid(props: CirNodeProps & { node: CirNode }) {
       : undefined;
   // What stands beside a gauge is centred on it: a ring has no first line to share.
   const round = !wells && shownNodes.some((c) => c.type === "Gauge");
+  const colGapClass = colGap <= 8 ? "gap-x-md" : colGap <= 12 ? "gap-x-lg" : "gap-x-xl";
   return (
     <div
       data-well={wells || undefined}
       className={cx(
-        "grid min-w-0",
+        "grid min-w-0 [&>*]:min-w-0 [&>*]:overflow-x-clip",
         wells
           ? cx(GAP[(p.gap as string) ?? "sm"], env.size === "large" && "shrink-0 grow")
-          : cx("gap-x-xl", GAP[(p.gap as string) ?? "lg"]),
+          : cx(
+              colGapClass,
+              p.gap ? GAP[p.gap as string] : smallMultiRow ? "gap-y-xs" : GAP.lg
+            ),
         round && "items-center"
       )}
       style={{
@@ -2987,19 +3416,19 @@ function matchMediumMetricVisual(
   return null;
 }
 
-type SmallPartGroup =
+type TilePartGroup =
   | { kind: "single"; item: CirChildEntry }
   | { kind: "group"; items: [CirChildEntry, CirChildEntry] };
 
-function groupSmallHeadingBlocks(
+function groupTileParts(
   cir: CirPayload,
   entries: readonly CirChildEntry[],
-  isSmall: boolean
-): SmallPartGroup[] {
-  if (!isSmall) {
+  isTile: boolean
+): TilePartGroup[] {
+  if (!isTile) {
     return entries.map((item) => ({ kind: "single", item }));
   }
-  const out: SmallPartGroup[] = [];
+  const out: TilePartGroup[] = [];
   for (let i = 0; i < entries.length; ) {
     const cur = entries[i]!;
     const next = entries[i + 1];
@@ -3016,6 +3445,395 @@ function groupSmallHeadingBlocks(
     }
   }
   return out;
+}
+
+/**
+ * Pure single-pass deterministic tile height budget planner (isomorphic to Pion `duv_plan_tile_groups`).
+ * Returns `keptFlags` (unmounted when false -> zero dead whitespace) and `hiddenCount` (non-divider groups).
+ */
+export function computeVisibleBudget(
+  minHeights: readonly number[],
+  isDividerFlags: readonly boolean[],
+  bodyMaxH: number,
+  bodyGap: number,
+  overflowH: number
+): { keptFlags: boolean[]; hiddenCount: number } {
+  const n = minHeights.length;
+  const vis = minHeights.map((h) => h > 0);
+  let totalAll = 0;
+  let visCount = 0;
+  for (let i = 0; i < n; i++) {
+    if (vis[i]) {
+      if (visCount > 0) totalAll += bodyGap;
+      totalAll += minHeights[i]!;
+      visCount += 1;
+    }
+  }
+  if (bodyMaxH <= 0 || totalAll <= bodyMaxH + 0.5) {
+    const kept = [...vis];
+    for (let j = n - 1; j >= 0; j--) {
+      if (kept[j]) {
+        if (isDividerFlags[j]) kept[j] = false;
+        else break;
+      }
+    }
+    return { keptFlags: kept, hiddenCount: 0 };
+  }
+  const reserve = overflowH > 0 ? bodyGap + overflowH : 0;
+  const budget = Math.max(0, bodyMaxH - reserve);
+  const kept = Array.from({ length: n }, () => false);
+  let used = 0;
+  let keptAny = false;
+  for (let i = 0; i < n; i++) {
+    if (!vis[i]) continue;
+    const need = (keptAny ? bodyGap : 0) + minHeights[i]!;
+    if (!keptAny || used + need <= budget + 0.5) {
+      kept[i] = true;
+      used += need;
+      keptAny = true;
+    } else {
+      break;
+    }
+  }
+  for (let j = n - 1; j >= 0; j--) {
+    if (kept[j]) {
+      if (isDividerFlags[j]) kept[j] = false;
+      else break;
+    }
+  }
+  let hiddenCount = 0;
+  for (let i = 0; i < n; i++) {
+    if (vis[i] && !kept[i] && !isDividerFlags[i]) hiddenCount += 1;
+  }
+  return { keptFlags: kept, hiddenCount };
+}
+
+function estimateCirNodeMinH(
+  cir: CirPayload,
+  nodeIdx: number,
+  env: CirEnv,
+  room: number,
+  fontRev: number,
+  depth = 0,
+  capPx = 0
+): number {
+  if (depth > 16) return 0;
+  const node = cir.nodes[nodeIdx];
+  if (!node || !cirWhen(cir, env, node)) return 0;
+  const p = node.props ?? {};
+  const tile = isTileSize(env.size);
+  const compact = tile;
+  switch (node.type) {
+    case "Divider":
+      return 1;
+    case "Text": {
+      const role = typeof p.role === "string" ? p.role : "body";
+      const fontSize =
+        role === "label"
+          ? 11
+          : role === "title"
+            ? 15
+            : role === "caption" || role === "mono"
+              ? 12
+              : 13;
+      const lineH =
+        role === "label"
+          ? 16
+          : role === "title"
+            ? 22
+            : role === "caption" || role === "mono"
+              ? SUB_LINE
+              : 20;
+      const text = p.text !== undefined ? cirStr(cir, env, p.text) : "";
+      if (!text.trim()) return lineH;
+      const avail = Math.max(40, room);
+      const maxLines =
+        typeof p.lines === "number" && p.lines > 0 ? Math.trunc(p.lines) : 0;
+      let lines = measureTextDomLines(text, role, fontSize, lineH, avail, fontRev);
+      if (maxLines > 0 && lines > maxLines) lines = maxLines;
+      return lines * lineH;
+    }
+    case "Metric": {
+      const hasLab = p.label !== undefined && cirStr(cir, env, p.label) !== "";
+      const hasFoot = p.delta !== undefined || p.caption !== undefined;
+      const labH = hasLab ? (env.size === "small" ? 14 : 16) + 2 : 0;
+      const rv = cirVal(cir, env, p.value);
+      const val = typeof rv === "number" ? rv : cirToStr(rv);
+      const unit = p.unit !== undefined ? cirStr(cir, env, p.unit) : "";
+      const words = figureWords(val, unit);
+      const minSize = figureMinSizeFor(env.size);
+      const mw = (t: string, fs: number, tab: boolean) =>
+        measureMetricDomWidth(t, fs, tab, fontRev, tile);
+      const uFits =
+        !tile ||
+        !words.unit ||
+        figureWidth(words.value, words.unit, minSize, mw) <= room;
+      const px = fitFigurePx(
+        words.value,
+        uFits ? words.unit : "",
+        room,
+        capPx > 0 ? capPx : tile ? 36 : 30,
+        minSize,
+        mw,
+        !uFits || !words.unit
+      );
+      const figLineH =
+        px >= 36
+          ? 40
+          : px >= 30
+            ? 34
+            : px >= 24
+              ? 28
+              : px >= 20
+                ? 24
+                : px >= 18
+                  ? 22
+                  : px >= 15
+                    ? 20
+                    : px >= 13
+                      ? 18
+                      : px >= 12
+                        ? 16
+                        : Math.ceil(px * 1.25);
+      const footH = hasFoot ? (env.size === "small" ? 0 : 2) + 16 + 2 : 0;
+      return labH + figLineH + footH;
+    }
+    case "Badge":
+      return 20;
+    case "Button":
+      return 28;
+    case "List": {
+      const entries = resolveCirListEntries(cir, node, env);
+      if (entries.length === 0) return 0;
+      const rowPad = compact ? 12 : 16;
+      const rowH = (i: number) => {
+        const sub = entries[i]!.itemNode.props?.subtitle;
+        const hasSub =
+          sub !== undefined && cirStr(cir, entries[i]!.itemEnv, sub).trim() !== "";
+        return ROW_LINE + rowPad + (hasSub ? SUB_LINE : 0) + (i > 0 ? 1 : 0);
+      };
+      return rowH(0);
+    }
+    case "Table": {
+      const rows = Array.isArray(p.rows) ? p.rows : [];
+      if (rows.length === 0) return 0;
+      const head = 28;
+      const rh = 34;
+      return head + rh;
+    }
+    case "Stack":
+    case "Inset": {
+      const gap =
+        GAP_PX[(p.gap as string) ?? (node.type === "Inset" ? "sm" : "md")] ?? 8;
+      const innerRoom = node.type === "Inset" ? Math.max(0, room - 24) : room;
+      const rawEach = node.each
+        ? evalCirExpr(cir, node.each.listExpr, env).value
+        : null;
+      const resolvedKids = node.each
+        ? (Array.isArray(rawEach) ? rawEach.slice(0, CIR_MAX_LIST_ITEMS) : []).map(
+            (item, index) => ({
+              idx: node.each!.templateNode,
+              env: { ...env, item, index } as CirEnv,
+            })
+          )
+        : (node.children ?? []).map((idx) => ({ idx, env }));
+      let sum = 0;
+      let count = 0;
+      for (const kid of resolvedKids) {
+        const ch = estimateCirNodeMinH(
+          cir,
+          kid.idx,
+          kid.env,
+          innerRoom,
+          fontRev,
+          depth + 1,
+          capPx
+        );
+        if (ch > 0) {
+          if (count > 0) sum += gap;
+          sum += ch;
+          count += 1;
+        }
+      }
+      if (count === 0) return 0;
+      return node.type === "Inset" ? sum + 16 : sum;
+    }
+    case "Grid": {
+      const rawEach = node.each
+        ? evalCirExpr(cir, node.each.listExpr, env).value
+        : null;
+      const resolvedKids = node.each
+        ? (Array.isArray(rawEach) ? rawEach.slice(0, CIR_MAX_LIST_ITEMS) : []).map(
+            (item, index) => ({
+              idx: node.each!.templateNode,
+              env: { ...env, item, index } as CirEnv,
+            })
+          )
+        : (node.children ?? []).map((idx) => ({ idx, env }));
+      const kids = resolvedKids.filter((kid) => {
+        const cn = cir.nodes[kid.idx];
+        return Boolean(cn && cirWhen(cir, kid.env, cn));
+      });
+      if (kids.length === 0) return 0;
+      const rawCols = Math.min(
+        8,
+        Math.max(1, typeof p.cols === "number" ? Math.trunc(p.cols) : 2)
+      );
+      let cols = env.size === "small" && rawCols > 2 ? 2 : rawCols;
+      const wells = kids.some((kid) => cir.nodes[kid.idx]?.type === "Inset");
+      const smallMultiRow = env.size === "small" && kids.length > 2;
+      const gap =
+        GAP_PX[(p.gap as string) ?? (wells ? "sm" : smallMultiRow ? "xs" : "lg")] ?? 12;
+      const collected: Array<{
+        value: string;
+        unit: string;
+        inInset: boolean;
+        slotKey: string;
+      }> = [];
+      for (let i = 0; i < kids.length; i++) {
+        collectCirGridMetrics(
+          cir,
+          [kids[i]!.idx],
+          `est.${i}`,
+          kids[i]!.env,
+          false,
+          collected
+        );
+      }
+      if (tile && collected.length > 0) {
+        const mw = (t: string, fs: number, tab: boolean) =>
+          measureMetricDomWidth(t, fs, tab, fontRev, true);
+        const minSize = figureMinSizeFor(env.size);
+        const explicitXl = p.gap === "xl";
+        const cg = (c: number) =>
+          wells ? 8 : !explicitXl && c >= 4 ? 8 : !explicitXl && c === 3 ? 12 : 16;
+        const over = (c: number) => {
+          const cr = Math.max(0, (room - (c - 1) * cg(c)) / c);
+          return collected.some(
+            (m) =>
+              figureWidth(m.value, "", minSize, mw) >
+              Math.max(0, cr - (m.inInset ? 16 : 0))
+          );
+        };
+        if (cols >= 3 && over(cols)) cols = 2;
+        if (cols === 2 && over(2)) cols = 1;
+      }
+      const colRoom = Math.max(0, (room - (cols - 1) * gap) / cols);
+      const gridCapPx =
+        capPx > 0
+          ? smallMultiRow
+            ? Math.min(capPx, 20)
+            : capPx
+          : smallMultiRow
+            ? 20
+            : cols >= 3 || (tile && wells)
+              ? 24
+              : tile
+                ? 36
+                : 30;
+      let maxH = 0;
+      for (const kid of kids) {
+        maxH = Math.max(
+          maxH,
+          estimateCirNodeMinH(
+            cir,
+            kid.idx,
+            kid.env,
+            colRoom,
+            fontRev,
+            depth + 1,
+            gridCapPx
+          )
+        );
+      }
+      const rows = Math.ceil(kids.length / cols);
+      return rows * maxH + (rows - 1) * gap;
+    }
+    case "Row": {
+      const rawEach = node.each
+        ? evalCirExpr(cir, node.each.listExpr, env).value
+        : null;
+      const resolvedKids = node.each
+        ? (Array.isArray(rawEach) ? rawEach.slice(0, CIR_MAX_LIST_ITEMS) : []).map(
+            (item, index) => ({
+              idx: node.each!.templateNode,
+              env: { ...env, item, index } as CirEnv,
+            })
+          )
+        : (node.children ?? []).map((idx) => ({ idx, env }));
+      let maxH = 0;
+      for (const kid of resolvedKids) {
+        maxH = Math.max(
+          maxH,
+          estimateCirNodeMinH(cir, kid.idx, kid.env, room, fontRev, depth + 1, capPx)
+        );
+      }
+      return maxH;
+    }
+    case "Chart": {
+      if (env.size === "small") {
+        const hasTitle = Boolean(cirOptStr(cir, env, p.title));
+        const multiSeries = Array.isArray(p.series) && p.series.length > 1;
+        return smallChartMinHeightPx(hasTitle, multiSeries);
+      }
+      return 52;
+    }
+    case "Gauge":
+      return 88;
+    case "Progress":
+      return 32;
+    case "Kv": {
+      const items = Array.isArray(p.items) ? p.items : [];
+      return items.length > 0 ? Math.min(3, items.length) * 24 : 0;
+    }
+    case "Tabs":
+      return 28 + 8 + 32;
+    case "Match": {
+      const target = resolveMatchCase(node.cases, env.size);
+      if (target === undefined) return 0;
+      const list = Array.isArray(target) ? target : [target];
+      let sum = 0;
+      for (let i = 0; i < list.length; i++) {
+        const ch = estimateCirNodeMinH(cir, list[i]!, env, room, fontRev, depth + 1);
+        if (ch > 0) sum += (sum > 0 ? 8 : 0) + ch;
+      }
+      return sum;
+    }
+    default:
+      return 18;
+  }
+}
+
+function estimateTileGroupMinH(
+  cir: CirPayload,
+  group: TilePartGroup,
+  env: CirEnv,
+  room: number,
+  fontRev: number,
+  capPx = 0
+): number {
+  if (group.kind === "group") {
+    const h0 = estimateCirNodeMinH(
+      cir,
+      group.items[0].idx,
+      env,
+      room,
+      fontRev,
+      0,
+      capPx
+    );
+    const h1 = estimateCirNodeMinH(
+      cir,
+      group.items[1].idx,
+      env,
+      room,
+      fontRev,
+      0,
+      capPx
+    );
+    return h0 <= 0 || h1 <= 0 ? 0 : h0 + 4 + h1;
+  }
+  return estimateCirNodeMinH(cir, group.item.idx, env, room, fontRev, 0, capPx);
 }
 
 function useClipOverflow<T extends HTMLElement>(
@@ -3070,6 +3888,7 @@ function useTileBodyClip<T extends HTMLElement>(
   keepFirst = false
 ) {
   const ref = useRef<T>(null);
+  const [hiddenCount, setHiddenCount] = useState(0);
   useLayoutEffect(() => {
     const column = ref.current;
     if (!column) return;
@@ -3078,10 +3897,12 @@ function useTileBodyClip<T extends HTMLElement>(
       const first = parts[0]?.getBoundingClientRect();
       const colRect = column.getBoundingClientRect();
       const padBottom = parseFloat(getComputedStyle(column).paddingBottom) || 0;
+      const hiddenFlags: boolean[] = [];
       for (let i = 0; i < parts.length; i++) {
         const part = parts[i]!;
         if (part.dataset.clipSkip === "1" || (keepFirst && i === 0)) {
           part.toggleAttribute("inert", false);
+          hiddenFlags.push(false);
           continue;
         }
         const r = part.getBoundingClientRect();
@@ -3094,8 +3915,26 @@ function useTileBodyClip<T extends HTMLElement>(
         const limit = colRect.bottom - Math.max(0, padBottom + partMarginBottom) + 0.5;
         const pastBottom =
           clipOverflow && colRect.height > 0 && r.height > 0 && r.bottom > limit;
-        part.toggleAttribute("inert", wrapped || pastBottom);
+        const isHidden = wrapped || pastBottom;
+        part.toggleAttribute("inert", isHidden);
+        hiddenFlags.push(isHidden);
       }
+      // Clean up any trailing dangling divider (`<hr>`).
+      for (let i = parts.length - 1; i >= 0; i--) {
+        if (!hiddenFlags[i]) {
+          if (parts[i]!.tagName === "HR") {
+            parts[i]!.toggleAttribute("inert", true);
+            hiddenFlags[i] = true;
+          } else {
+            break;
+          }
+        }
+      }
+      let hidden = 0;
+      for (let i = 0; i < parts.length; i++) {
+        if (hiddenFlags[i] && parts[i]!.tagName !== "HR") hidden += 1;
+      }
+      setHiddenCount((prev) => (prev === hidden ? prev : hidden));
     };
     mark();
     if ((!wraps && !clipOverflow) || typeof ResizeObserver === "undefined") return;
@@ -3103,18 +3942,22 @@ function useTileBodyClip<T extends HTMLElement>(
     for (const box of [column, ...parts]) sizes.observe(box);
     return () => sizes.disconnect();
   });
-  return ref;
+  return { ref, hiddenCount };
 }
 
-function renderSmallGroupedEntries(
+function renderTileGroupedEntries(
   props: Omit<CirNodeProps, "nodeIdx">,
   entries: readonly CirChildEntry[],
-  isSmall: boolean,
-  skipClippingPredicate?: (idx: number) => boolean
+  isTile: boolean,
+  skipClippingPredicate?: (idx: number) => boolean,
+  keptFlags?: readonly boolean[],
+  minHeights?: readonly number[]
 ) {
   const { cir, env } = props;
-  const groups = groupSmallHeadingBlocks(cir, entries, isSmall);
+  const groups = groupTileParts(cir, entries, isTile);
   return groups.map((entry, gIdx) => {
+    if (keptFlags && keptFlags[gIdx] === false) return null;
+    const floorPx = env.size === "large" ? (minHeights?.[gIdx] ?? 0) : 0;
     if (entry.kind === "group") {
       const [head, block] = entry.items;
       const blockNode = cir.nodes[block.idx];
@@ -3126,22 +3969,33 @@ function renderSmallGroupedEntries(
         blockIsChart &&
         Array.isArray(blockNode?.props?.series) &&
         blockNode.props.series.length > 1;
+      const blockHoldsRows = cirHoldsList(cir, block.idx, env);
+      const regular = env.size === "small";
       return (
         <div
           key={`g-${head.idx}-${block.idx}-${gIdx}`}
+          data-clip-skip={blockHoldsRows ? "1" : undefined}
           className={cx(
-            "flex min-w-0 flex-col gap-xs",
-            blockIsChart ? "flex-1" : "shrink-0"
+            "flex min-w-0 flex-col gap-xs overflow-y-clip",
+            blockIsChart || (regular && blockHoldsRows)
+              ? "min-h-0 flex-1"
+              : blockHoldsRows
+                ? "min-h-0 shrink"
+                : "shrink-0"
           )}
           style={
             blockIsChart
               ? {
                   minHeight: `${SUB_LINE + (GAP_PX.xs ?? 4) + smallChartMinHeightPx(chartHasTitle, chartMultiSeries)}px`,
                 }
-              : undefined
+              : blockHoldsRows && floorPx > 0
+                ? { minHeight: `${floorPx}px` }
+                : undefined
           }
         >
-          <RenderCirNode {...props} nodeIdx={head.idx} nodePath={head.path} />
+          <div className="shrink-0">
+            <RenderCirNode {...props} nodeIdx={head.idx} nodePath={head.path} />
+          </div>
           <RenderCirNode {...props} nodeIdx={block.idx} nodePath={block.path} />
         </div>
       );
@@ -3149,14 +4003,33 @@ function renderSmallGroupedEntries(
     const { item } = entry;
     const skip = skipClippingPredicate?.(item.idx) ?? false;
     if (skip) {
+      const regular = env.size === "small";
+      const itemNode = cir.nodes[item.idx];
+      const longBareList =
+        env.size === "large" &&
+        itemNode?.type === "List" &&
+        resolveCirListEntries(cir, itemNode, env).length > 2;
+      const skipStyle: React.CSSProperties | undefined =
+        (floorPx > 0 && !cirIsTabsNode(cir, item.idx, env)) || longBareList
+          ? {
+              ...(floorPx > 0 && !cirIsTabsNode(cir, item.idx, env)
+                ? { minHeight: `${floorPx}px` }
+                : {}),
+              ...(longBareList ? { flexShrink: 100 } : {}),
+            }
+          : undefined;
       return (
         <div
-          key={`${item.idx}-${gIdx}`}
+          key={item.path}
           data-clip-skip="1"
           className={cx(
-            "flex min-h-0 min-w-0 flex-1 flex-col",
+            "flex min-w-0 flex-col",
+            regular || cirIsTabsNode(cir, item.idx, env)
+              ? "min-h-0 flex-1"
+              : "min-h-0 shrink",
             cirFills(cir, item.idx, env) && "grow"
           )}
+          style={skipStyle}
         >
           <RenderCirNode {...props} nodeIdx={item.idx} nodePath={item.path} />
         </div>
@@ -3164,7 +4037,7 @@ function renderSmallGroupedEntries(
     }
     return (
       <RenderCirNode
-        key={`${item.idx}-${gIdx}`}
+        key={item.path}
         {...props}
         nodeIdx={item.idx}
         nodePath={item.path}
@@ -3179,12 +4052,22 @@ function CirStack(props: CirNodeProps & { node: CirNode }) {
   const gap = typeof p.gap === "string" ? p.gap : "md";
   const align = typeof p.align === "string" ? p.align : undefined;
   const tileClip = useContext(TileClip);
+  const tile = isTileSize(env.size);
   const regular = env.size === "small";
-  const clipActive = regular && tileClip !== null && !node.each;
+  const clipActive = tile && tileClip !== null && !node.each;
   const ref = useClipOverflow<HTMLDivElement>(clipActive, tileClip?.bodyRef ?? null);
   const entries = clipActive
     ? cirVisibleEntries(cir, node.children ?? [], props.nodePath, env)
     : null;
+  const hasHeadingPair =
+    entries !== null &&
+    entries.some(
+      (cur, i) =>
+        i + 1 < entries.length &&
+        cirIsHeadingNode(cir.nodes[cur.idx]) &&
+        cirIsPairedBlockNode(cir.nodes[entries[i + 1]!.idx])
+    );
+  const useGrouped = Boolean(entries && (regular || hasHeadingPair));
   return (
     <div
       ref={ref}
@@ -3192,7 +4075,7 @@ function CirStack(props: CirNodeProps & { node: CirNode }) {
       className={cx(
         "flex min-w-0 flex-col",
         clipActive && CUT,
-        isTileSize(env.size) && cirHoldsList(cir, nodeIdx, env) && "min-h-0",
+        tile && cirHoldsList(cir, nodeIdx, env) && "min-h-0 overflow-y-clip",
         cirFills(cir, nodeIdx, env) && "grow",
         GAP[gap] ?? GAP.md,
         align === "center" && "items-center",
@@ -3200,8 +4083,8 @@ function CirStack(props: CirNodeProps & { node: CirNode }) {
         align === "start" && "items-start"
       )}
     >
-      {entries ? (
-        renderSmallGroupedEntries(
+      {useGrouped && entries ? (
+        renderTileGroupedEntries(
           props,
           entries,
           true,
@@ -3235,6 +4118,7 @@ const BRAND_SOURCE_NAMES: Record<string, readonly string[]> = {
   feishu: ["feishu", "lark", "飞书"],
   dropbox: ["dropbox"],
   hubspot: ["hubspot"],
+  monoid: ["monoid", "stillfail", "still.fail"],
 };
 
 const STATUS_ICON_REDUNDANT_BADGES: Partial<Record<ViewIcon, ReadonlySet<string>>> = {
@@ -3294,6 +4178,7 @@ function isRedundantBrandSource(
 }
 
 function CirSurface(props: CirNodeProps & { node: CirNode }) {
+  const messages = useCommaMessages();
   const { cir, node, env, locale, timeZone } = props;
   const p = node.props ?? {};
   const s = (raw: unknown) => cirStr(cir, env, raw);
@@ -3377,11 +4262,38 @@ function CirSurface(props: CirNodeProps & { node: CirNode }) {
       ? shown.some((idx) => {
           const child = cir.nodes[idx];
           const said = child?.props;
-          return (
+          if (
             child?.type === "Metric" &&
             said?.label !== undefined &&
             (said?.delta !== undefined || said?.caption !== undefined)
-          );
+          ) {
+            return true;
+          }
+          if (child?.type === "Grid") {
+            if (child.each) {
+              const rawEach = evalCirExpr(cir, child.each.listExpr, env).value;
+              const arr = Array.isArray(rawEach)
+                ? rawEach.slice(0, CIR_MAX_LIST_ITEMS)
+                : [];
+              let vis = 0;
+              for (let i = 0; i < arr.length; i++) {
+                const tn = cir.nodes[child.each.templateNode];
+                if (
+                  tn &&
+                  cirWhen(cir, { ...env, item: arr[i], index: i } as CirEnv, tn)
+                ) {
+                  vis++;
+                }
+              }
+              return vis > 2;
+            }
+            const vis = (child.children ?? []).filter((ci) => {
+              const cn = cir.nodes[ci];
+              return Boolean(cn && cirWhen(cir, env, cn));
+            }).length;
+            return vis > 2;
+          }
+          return false;
         })
         ? 20
         : shown.some((idx) => {
@@ -3395,8 +4307,83 @@ function CirSurface(props: CirNodeProps & { node: CirNode }) {
           ? 30
           : 0
       : 0;
-  const body = useTileBodyClip<HTMLDivElement>(wraps, tile && !mediumSplit, tile);
+  const { ref: body } = useTileBodyClip<HTMLDivElement>(
+    wraps,
+    tile && !mediumSplit,
+    tile
+  );
+  const sectionRef = useRef<HTMLElement>(null);
   const outerRoom = useContext(Room) || VIEW_ROOM[env.size];
+  const [measuredRoom, setMeasuredRoom] = useState(0);
+  const [measuredMaxH, setMeasuredMaxH] = useState(0);
+  const droppedMapRef = useRef<Map<string, number>>(new Map());
+  const [droppedRowCount, setDroppedRowCount] = useState(0);
+  const reportDroppedRows = useCallback((key: string, count: number) => {
+    const map = droppedMapRef.current;
+    const prev = map.get(key) ?? 0;
+    if (prev === count) return;
+    if (count > 0) map.set(key, count);
+    else map.delete(key);
+    let total = 0;
+    for (const v of map.values()) total += v;
+    setDroppedRowCount((cur) => (cur === total ? cur : total));
+  }, []);
+  useLayoutEffect(() => {
+    const el = body.current;
+    const sec = sectionRef.current;
+    if (!el) return;
+    const widgetBody = tile
+      ? (sec?.closest<HTMLElement>("[data-widget-body], .comma-widget-body") ?? null)
+      : null;
+    const read = () => {
+      // `body` has `-mx-md px-md` (8px each side) in tile mode; subtract horizontal padding for inner content room.
+      const padX = tile ? 16 : 0;
+      const w = Math.max(0, Math.floor(el.clientWidth - padX));
+      if (w > 0) setMeasuredRoom((prev) => (Math.abs(prev - w) < 0.5 ? prev : w));
+      if (tile && sec) {
+        let hostMaxH = 0;
+        if (widgetBody) {
+          const wbMax = parseFloat(getComputedStyle(widgetBody).maxHeight);
+          if (Number.isFinite(wbMax) && wbMax > 0) {
+            hostMaxH = wbMax;
+          } else if (regular && widgetBody.clientHeight > 0) {
+            hostMaxH = widgetBody.clientHeight;
+          }
+        }
+        if (hostMaxH <= 0) {
+          let cur: HTMLElement | null = sec;
+          for (let hop = 0; hop <= 6 && cur; hop++) {
+            const mh = parseFloat(getComputedStyle(cur).maxHeight);
+            if (Number.isFinite(mh) && mh > 0) {
+              hostMaxH = mh;
+              break;
+            }
+            if ((cur.style.height || (regular && hop > 0)) && cur.clientHeight > 0) {
+              hostMaxH = cur.clientHeight;
+              break;
+            }
+            cur = cur.parentElement;
+          }
+        }
+        if (
+          hostMaxH <= 0 &&
+          sec.clientHeight > 0 &&
+          sec.scrollHeight > sec.clientHeight + 0.5
+        ) {
+          hostMaxH = sec.clientHeight;
+        }
+        setMeasuredMaxH((prev) => (Math.abs(prev - hostMaxH) < 0.5 ? prev : hostMaxH));
+      }
+    };
+    read();
+    if (typeof ResizeObserver === "undefined") return;
+    const ro = new ResizeObserver(read);
+    ro.observe(el);
+    if (sec) ro.observe(sec);
+    if (widgetBody) ro.observe(widgetBody);
+    return () => ro.disconnect();
+  }, [body, tile, regular]);
+  const liveRoom = measuredRoom > 0 ? measuredRoom : outerRoom;
   const fontRev = useContext(LeadFontRev);
   const scopeLeadWidth = useMemo(() => {
     void fontRev;
@@ -3406,9 +4393,9 @@ function CirSurface(props: CirNodeProps & { node: CirNode }) {
       props.nodePath,
       env,
       props.localUi,
-      outerRoom,
+      liveRoom,
       false,
-      regular && tileEntries ? tileEntries : null
+      tile && tileEntries ? tileEntries : null
     );
   }, [
     cir,
@@ -3416,8 +4403,8 @@ function CirSurface(props: CirNodeProps & { node: CirNode }) {
     props.nodePath,
     env,
     props.localUi,
-    outerRoom,
-    regular,
+    liveRoom,
+    tile,
     tileEntries,
     fontRev,
   ]);
@@ -3426,8 +4413,175 @@ function CirSurface(props: CirNodeProps & { node: CirNode }) {
     [tile, body]
   );
   const rowsFirst = cirRowsFirst(cir, shown, env);
+  const tileGroups = useMemo(
+    () =>
+      tile && !mediumSplit && tileEntries
+        ? groupTileParts(cir, tileEntries, true)
+        : null,
+    [tile, mediumSplit, tileEntries, cir]
+  );
+  const hasTileHead = tile && Boolean(mark || title || tileSourceInHeader || sided);
+  const tileBudget = useMemo(() => {
+    if (!tile || !tileGroups || measuredMaxH <= 0) return null;
+    const padPx = 16;
+    const partGapPx = 6;
+    const bodyGapPx = shortTile ? 6 : 12;
+    const headH = hasTileHead
+      ? (regular ? 16 : 18) +
+        (tileSourceInHeader ? 2 + 14 : 0) +
+        (rowsFirst ? 0 : regular ? 2 : 4) +
+        partGapPx
+      : 0;
+    const footH = foot ? 16 + partGapPx : 0;
+    const bodyMaxH = Math.max(0, measuredMaxH - padPx * 2 - headH - footH);
+    const minHeights = tileGroups.map((g) =>
+      estimateTileGroupMinH(cir, g, env, liveRoom, fontRev, cap)
+    );
+    const isDividers = tileGroups.map(
+      (g) => g.kind === "single" && cir.nodes[g.item.idx]?.type === "Divider"
+    );
+    const moreRes = regular ? 16 : 24;
+    const budget = computeVisibleBudget(
+      minHeights,
+      isDividers,
+      bodyMaxH,
+      bodyGapPx,
+      moreRes
+    );
+    // In Large, if all top-level groups fit at their single-row minHeight,
+    // recursively check whether kept multi-row Lists/Tables (including inside
+    // Stack / Inset / active Match) exceed the remaining slack AND lack room
+    // to fit either all their rows or a paginator. When so, reserve space for
+    // `N more` once (passing 0 as moreReserve to avoid double subtraction).
+    if (env.size === "large" && budget.hiddenCount === 0) {
+      let usedMinH = 0;
+      let keptCount = 0;
+      let totalExtraH = 0;
+      let neededForNoMore = 0;
+      const pagerNeed = minHeights.map(() => 0);
+      let pagedCount = 0;
+      const rowPad = compact ? 12 : 16;
+      const collectExtraRows = (idx: number, localEnv: CirEnv, depth = 0): void => {
+        const targetNode = cir.nodes[idx];
+        if (!targetNode || depth > 8 || !cirWhen(cir, localEnv, targetNode)) return;
+        if (
+          (targetNode.type === "Stack" || targetNode.type === "Inset") &&
+          !targetNode.each
+        ) {
+          for (const c of targetNode.children ?? []) {
+            collectExtraRows(c, localEnv, depth + 1);
+          }
+          return;
+        }
+        if (targetNode.type === "Match") {
+          const target = resolveMatchCase(targetNode.cases, localEnv.size);
+          if (target !== undefined) {
+            const list = Array.isArray(target) ? target : [target];
+            for (const c of list) {
+              collectExtraRows(c, localEnv, depth + 1);
+            }
+          }
+          return;
+        }
+        let extraH = 0;
+        if (targetNode.type === "List") {
+          const entries = resolveCirListEntries(cir, targetNode, localEnv);
+          if (entries.length > 1) {
+            for (let j = 1; j < entries.length; j++) {
+              const sub = entries[j]!.itemNode.props?.subtitle;
+              const hasSub =
+                sub !== undefined &&
+                cirStr(cir, entries[j]!.itemEnv, sub).trim() !== "";
+              extraH += ROW_LINE + rowPad + (hasSub ? SUB_LINE : 0) + 1;
+            }
+          }
+        } else if (targetNode.type === "Table") {
+          const rows = Array.isArray(targetNode.props?.rows)
+            ? targetNode.props.rows
+            : [];
+          if (rows.length > 1) {
+            extraH = (rows.length - 1) * 34;
+          }
+        }
+        if (extraH > 0) {
+          totalExtraH += extraH;
+          // CirTable hides its 28px header when tight, so at minH = 28 + 34 = 62px
+          // it already fits row0 + CardPaginator (34 + 28 = 62px) without emitting `N more`.
+          const pagNeed =
+            targetNode.type === "Table"
+              ? Math.max(0, CARD_PAGINATOR_HEIGHT - 28)
+              : CARD_PAGINATOR_HEIGHT;
+          neededForNoMore += Math.min(extraH, pagNeed);
+          pagedCount += 1;
+        }
+      };
+      for (let i = 0; i < tileGroups.length; i++) {
+        if (!budget.keptFlags[i]) continue;
+        if (keptCount > 0) usedMinH += bodyGapPx;
+        usedMinH += minHeights[i] ?? 0;
+        keptCount += 1;
+        const g = tileGroups[i]!;
+        const targetIdx = g.kind === "group" ? g.items[1].idx : g.item.idx;
+        const before = neededForNoMore;
+        pagedCount = 0;
+        collectExtraRows(targetIdx, env, 0);
+        // One floor cannot be split between two lists of the same group.
+        if (pagedCount === 1) pagerNeed[i] = neededForNoMore - before;
+      }
+      const slack = bodyMaxH - usedMinH;
+      if (totalExtraH > 0 && totalExtraH > slack && slack < neededForNoMore) {
+        const reBudget = computeVisibleBudget(
+          minHeights,
+          isDividers,
+          Math.max(0, bodyMaxH - moreRes - bodyGapPx),
+          bodyGapPx,
+          0
+        );
+        return { ...reBudget, minHeights };
+      }
+      // No `N more` planned: every list was promised its paginator, so hold that room.
+      return {
+        ...budget,
+        minHeights: minHeights.map((h, i) => h + (pagerNeed[i] ?? 0)),
+      };
+    }
+    return { ...budget, minHeights };
+  }, [
+    tile,
+    tileGroups,
+    measuredMaxH,
+    shortTile,
+    hasTileHead,
+    regular,
+    tileSourceInHeader,
+    rowsFirst,
+    foot,
+    cir,
+    env,
+    liveRoom,
+    fontRev,
+    cap,
+    compact,
+  ]);
+  const plannedHiddenCount = tileBudget?.hiddenCount ?? 0;
+  const totalHiddenCount = plannedHiddenCount + droppedRowCount;
+  const useBudgetedRender = Boolean(
+    tile &&
+    tileEntries &&
+    tileGroups &&
+    (regular ||
+      (measuredMaxH > 0 &&
+        (plannedHiddenCount > 0 ||
+          Boolean(tileBudget?.keptFlags.some((k) => !k)) ||
+          tileGroups.some(
+            (g) =>
+              g.kind === "group" ||
+              (env.size === "large" && cirHoldsList(cir, g.item.idx, env))
+          ))))
+  );
   return (
     <section
+      ref={sectionRef}
       className={cx(
         "flex min-w-0 flex-col border-[0.5px] border-primary bg-popup-secondary shadow-xs dark:inset-shadow-[0_0.5px_0_color-mix(in_srgb,var(--color-text-primary)_6%,transparent)]",
         tile
@@ -3528,100 +4682,185 @@ function CirSurface(props: CirNodeProps & { node: CirNode }) {
         )}
       >
         <Compact.Provider value={compact}>
-          <FigureCap.Provider value={cap}>
-            <TileClip.Provider value={tileClipValue}>
-              <LeadRail.Provider value={scopeLeadWidth}>
-                {mediumSplit ? (
-                  (() => {
-                    const splitGap = 16;
-                    const leftRoom = Math.floor((outerRoom - splitGap) * 0.46);
-                    const rightRoom = Math.floor((outerRoom - splitGap) * 0.54);
-                    const leftNode = cir.nodes[mediumSplit.left.idx];
-                    const leftLead = leftNode
-                      ? computeCirScopeLeadWidth(
-                          cir,
-                          leftNode,
-                          mediumSplit.left.path,
-                          env,
-                          props.localUi,
-                          leftRoom,
-                          true
-                        )
-                      : 0;
-                    const rightLead = clampLeadWidth(
-                      Math.max(
-                        0,
-                        ...mediumSplit.right.map((entry) => {
-                          const n = cir.nodes[entry.idx];
-                          return n
-                            ? computeCirScopeLeadWidth(
-                                cir,
-                                n,
-                                entry.path,
-                                env,
-                                props.localUi,
-                                rightRoom,
-                                true
-                              )
-                            : 0;
-                        })
-                      ),
-                      env.size,
-                      rightRoom
-                    );
-                    const rightIsGauge =
-                      mediumSplit.right.length === 1 &&
-                      cir.nodes[mediumSplit.right[0]!.idx]?.type === "Gauge";
-                    return (
-                      <div className="flex min-h-[88px] min-w-0 flex-auto flex-row items-stretch gap-xl">
-                        <div className="flex min-w-0 max-w-[48%] shrink-0 flex-col justify-center">
-                          <Room.Provider value={leftRoom}>
-                            <LeadRail.Provider value={leftLead}>
-                              <RenderCirNode
-                                {...props}
-                                nodeIdx={mediumSplit.left.idx}
-                                nodePath={mediumSplit.left.path}
-                              />
-                            </LeadRail.Provider>
-                          </Room.Provider>
-                        </div>
-                        <div
-                          className={cx(
-                            "flex min-h-[88px] min-w-0 flex-1 flex-col gap-xs",
-                            rightIsGauge && "items-center justify-center"
-                          )}
-                        >
-                          <Room.Provider value={rightRoom}>
-                            <LeadRail.Provider value={rightLead}>
-                              <MediumSideVisual.Provider value={true}>
-                                {mediumSplit.right.map((entry, idx) => (
+          <Room.Provider value={liveRoom}>
+            <FigureCap.Provider value={cap}>
+              <TileClip.Provider value={tileClipValue}>
+                <TileDroppedRows.Provider value={tile ? reportDroppedRows : null}>
+                  <LeadRail.Provider value={scopeLeadWidth}>
+                    {mediumSplit ? (
+                      (() => {
+                        const splitGap = 16;
+                        const leftRoom = Math.floor((liveRoom - splitGap) * 0.46);
+                        const rightRoom = Math.floor((liveRoom - splitGap) * 0.54);
+                        const leftNode = cir.nodes[mediumSplit.left.idx];
+                        const leftLead = leftNode
+                          ? computeCirScopeLeadWidth(
+                              cir,
+                              leftNode,
+                              mediumSplit.left.path,
+                              env,
+                              props.localUi,
+                              leftRoom,
+                              true
+                            )
+                          : 0;
+                        const rightLead = clampLeadWidth(
+                          Math.max(
+                            0,
+                            ...mediumSplit.right.map((entry) => {
+                              const n = cir.nodes[entry.idx];
+                              return n
+                                ? computeCirScopeLeadWidth(
+                                    cir,
+                                    n,
+                                    entry.path,
+                                    env,
+                                    props.localUi,
+                                    rightRoom,
+                                    true
+                                  )
+                                : 0;
+                            })
+                          ),
+                          env.size,
+                          rightRoom
+                        );
+                        const rightIsGauge =
+                          mediumSplit.right.length === 1 &&
+                          cir.nodes[mediumSplit.right[0]!.idx]?.type === "Gauge";
+                        return (
+                          <div className="flex min-h-[88px] min-w-0 flex-auto flex-row items-stretch gap-xl">
+                            <div className="flex min-w-0 max-w-[48%] shrink-0 flex-col justify-center">
+                              <Room.Provider value={leftRoom}>
+                                <LeadRail.Provider value={leftLead}>
                                   <RenderCirNode
-                                    key={`${entry.idx}-${idx}`}
                                     {...props}
-                                    nodeIdx={entry.idx}
-                                    nodePath={entry.path}
+                                    nodeIdx={mediumSplit.left.idx}
+                                    nodePath={mediumSplit.left.path}
                                   />
-                                ))}
-                              </MediumSideVisual.Provider>
-                            </LeadRail.Provider>
-                          </Room.Provider>
-                        </div>
-                      </div>
-                    );
-                  })()
-                ) : regular && tileEntries ? (
-                  renderSmallGroupedEntries(
-                    props,
-                    tileEntries,
-                    true,
-                    (idx) => cirHoldsList(cir, idx, env) || cirIsTabsNode(cir, idx, env)
-                  )
-                ) : (
-                  <CirChildren {...props} node={node} />
-                )}
-              </LeadRail.Provider>
-            </TileClip.Provider>
-          </FigureCap.Provider>
+                                </LeadRail.Provider>
+                              </Room.Provider>
+                            </div>
+                            <div
+                              className={cx(
+                                "flex min-h-[88px] min-w-0 flex-1 flex-col gap-xs",
+                                rightIsGauge && "items-center justify-center"
+                              )}
+                            >
+                              <Room.Provider value={rightRoom}>
+                                <LeadRail.Provider value={rightLead}>
+                                  <MediumSideVisual.Provider value={true}>
+                                    {mediumSplit.right.map((entry, idx) => (
+                                      <RenderCirNode
+                                        key={`${entry.idx}-${idx}`}
+                                        {...props}
+                                        nodeIdx={entry.idx}
+                                        nodePath={entry.path}
+                                      />
+                                    ))}
+                                  </MediumSideVisual.Provider>
+                                </LeadRail.Provider>
+                              </Room.Provider>
+                            </div>
+                          </div>
+                        );
+                      })()
+                    ) : useBudgetedRender && tileEntries ? (
+                      <>
+                        {renderTileGroupedEntries(
+                          props,
+                          tileEntries,
+                          true,
+                          (idx) =>
+                            cirHoldsList(cir, idx, env) || cirIsTabsNode(cir, idx, env),
+                          tileBudget?.keptFlags,
+                          tileBudget?.minHeights
+                        )}
+                        {totalHiddenCount > 0 ? (
+                          props.onExpand ? (
+                            <button
+                              type="button"
+                              onClick={props.onExpand}
+                              className={cx(
+                                "-ml-sm shrink-0 self-start rounded-sm px-sm text-left font-medium text-tertiary transition-colors hover:bg-[color-mix(in_srgb,var(--color-text-primary)_5%,transparent)]",
+                                regular
+                                  ? cx(
+                                      "-mt-sm py-0 text-[11px] leading-[14px]",
+                                      !foot && "-mb-md"
+                                    )
+                                  : "py-xxs text-xs"
+                              )}
+                            >
+                              {messages.home_running_more({
+                                count: String(totalHiddenCount),
+                              })}
+                            </button>
+                          ) : (
+                            <span
+                              className={cx(
+                                "shrink-0 self-start font-medium text-tertiary",
+                                regular
+                                  ? cx(
+                                      "-mt-sm py-0 text-[11px] leading-[14px]",
+                                      !foot && "-mb-md"
+                                    )
+                                  : "text-xs"
+                              )}
+                            >
+                              {messages.home_running_more({
+                                count: String(totalHiddenCount),
+                              })}
+                            </span>
+                          )
+                        ) : null}
+                      </>
+                    ) : (
+                      <>
+                        <CirChildren {...props} node={node} />
+                        {tile && !mediumSplit && totalHiddenCount > 0 ? (
+                          props.onExpand ? (
+                            <button
+                              type="button"
+                              onClick={props.onExpand}
+                              className={cx(
+                                "-ml-sm shrink-0 self-start rounded-sm px-sm text-left font-medium text-tertiary transition-colors hover:bg-[color-mix(in_srgb,var(--color-text-primary)_5%,transparent)]",
+                                regular
+                                  ? cx(
+                                      "-mt-sm py-0 text-[11px] leading-[14px]",
+                                      !foot && "-mb-md"
+                                    )
+                                  : "py-xxs text-xs"
+                              )}
+                            >
+                              {messages.home_running_more({
+                                count: String(totalHiddenCount),
+                              })}
+                            </button>
+                          ) : (
+                            <span
+                              className={cx(
+                                "shrink-0 self-start font-medium text-tertiary",
+                                regular
+                                  ? cx(
+                                      "-mt-sm py-0 text-[11px] leading-[14px]",
+                                      !foot && "-mb-md"
+                                    )
+                                  : "text-xs"
+                              )}
+                            >
+                              {messages.home_running_more({
+                                count: String(totalHiddenCount),
+                              })}
+                            </span>
+                          )
+                        ) : null}
+                      </>
+                    )}
+                  </LeadRail.Provider>
+                </TileDroppedRows.Provider>
+              </TileClip.Provider>
+            </FigureCap.Provider>
+          </Room.Provider>
         </Compact.Provider>
       </div>
       {foot ? (
@@ -3648,7 +4887,7 @@ function CirInset(props: CirNodeProps & { node: CirNode }) {
       data-well
       className={cx(
         "flex min-w-0 flex-col rounded-xl bg-[color-mix(in_srgb,var(--color-text-primary)_5%,transparent)] px-md",
-        yields ? "min-h-0 flex-1" : "[&>:only-child]:flex-1",
+        yields ? "min-h-0 flex-1 overflow-y-clip" : "[&>:only-child]:flex-1",
         rows ? (compact ? "py-xxs" : "py-xs") : compact ? "py-md" : "py-lg",
         GAP[(p.gap as string) ?? "sm"]
       )}
@@ -3872,9 +5111,26 @@ function CirList(props: CirNodeProps & { node: CirNode }) {
   );
   const naturalH = rowHeights.reduce((sum, h) => sum + h, 0);
 
+  const tightLargeNoPaginator =
+    isLargeTile &&
+    availH > 0 &&
+    entries.length > 1 &&
+    naturalH > availH + 0.5 &&
+    availH + 0.5 < (rowHeights[0] ?? 0) + CARD_PAGINATOR_HEIGHT;
   const fallbackPageSize = listPageSize(env.size, hasSubtitles);
   const pages: Array<[number, number]> = (() => {
     if (!canPaginate || entries.length <= 1) return [[0, entries.length]];
+    if (tightLargeNoPaginator) {
+      let used = 0;
+      let fit = 0;
+      for (let i = 0; i < rowHeights.length; i++) {
+        const h = rowHeights[i]!;
+        if (used + h > availH + 0.5) break;
+        used += h;
+        fit += 1;
+      }
+      return [[0, fit]];
+    }
     if (isLargeTile && availH > 0) {
       return computeHeightPages(rowHeights, availH, CARD_PAGINATOR_HEIGHT);
     }
@@ -3893,12 +5149,27 @@ function CirList(props: CirNodeProps & { node: CirNode }) {
     Math.max(0, Number.isFinite(rawPage) ? Math.trunc(rawPage) : 0)
   );
   const [pageStart, pageEnd] = pages[pageIdx] ?? [0, entries.length];
-  const visibleEntries = totalPages > 1 ? entries.slice(pageStart, pageEnd) : entries;
+  const visibleEntries =
+    totalPages > 1 || pageEnd < entries.length
+      ? entries.slice(pageStart, pageEnd)
+      : entries;
 
   // Regular 1×1 square tiles keep whole-row drop (`useCut`); large paginated tiles never hide rows via `useCut`.
   const yields =
     (env.size === "small" || env.size === "medium") && visibleEntries.length > 1;
-  const rowsRef = useTileBodyClip<HTMLUListElement>(yields, false);
+  const { ref: rowsRef, hiddenCount: listHiddenCount } =
+    useTileBodyClip<HTMLUListElement>(yields, false);
+  const reportDroppedRows = useContext(TileDroppedRows);
+  const tightDroppedCount = tightLargeNoPaginator
+    ? Math.max(0, entries.length - (pageEnd - pageStart))
+    : 0;
+  useEffect(() => {
+    if (!reportDroppedRows) return;
+    reportDroppedRows(nodePath, yields ? listHiddenCount : tightDroppedCount);
+    return () => {
+      reportDroppedRows(nodePath, 0);
+    };
+  }, [reportDroppedRows, nodePath, yields, listHiddenCount, tightDroppedCount]);
 
   // One column for what leads the rows, as wide as the widest of them, so every title starts on one line.
   const leadWidth = Math.max(
@@ -4109,9 +5380,10 @@ function CirList(props: CirNodeProps & { node: CirNode }) {
   if (totalPages <= 1 && !isLargeTile) return listEl;
 
   const flexBox = isLargeTile && entries.length > 1;
-  const minH = flexBox
-    ? Math.min(naturalH, (rowHeights[0] ?? 0) + CARD_PAGINATOR_HEIGHT)
-    : undefined;
+  const minH = flexBox ? Math.min(naturalH, rowHeights[0] ?? 0) : undefined;
+  const pagFloor = (rowHeights[0] ?? 0) + CARD_PAGINATOR_HEIGHT;
+  const shrinkWeight =
+    naturalH > pagFloor + 8 ? 100 * Math.max(1, (naturalH - pagFloor) / 100) : 1;
   return (
     <div
       ref={wrapRef}
@@ -4124,7 +5396,7 @@ function CirList(props: CirNodeProps & { node: CirNode }) {
           ? {
               flexBasis: `${naturalH}px`,
               minHeight: `${minH}px`,
-              flexShrink: Math.max(1, naturalH / 100),
+              flexShrink: shrinkWeight,
             }
           : undefined
       }
@@ -4274,12 +5546,19 @@ function DeclarativeTable({
   const headH = SUB_LINE + 6;
   const naturalH = headH + rowHeights.reduce((sum, h) => sum + h, 0);
 
-  const hideHeader =
+  const tightLargeNoPaginator =
     isLargeTile &&
     availH > 0 &&
     node.rows.length > 1 &&
     naturalH > availH + 0.5 &&
-    availH + 0.5 < headH + (rowHeights[0] ?? 0) + CARD_PAGINATOR_HEIGHT;
+    availH + 0.5 < (rowHeights[0] ?? 0) + CARD_PAGINATOR_HEIGHT;
+  const hideHeader = tightLargeNoPaginator
+    ? availH + 0.5 < headH + (rowHeights[0] ?? 0)
+    : isLargeTile &&
+      availH > 0 &&
+      node.rows.length > 1 &&
+      naturalH > availH + 0.5 &&
+      availH + 0.5 < headH + (rowHeights[0] ?? 0) + CARD_PAGINATOR_HEIGHT;
 
   const fallbackPageSize = tablePageSize(size);
   const pages: Array<[number, number]> = (() => {
@@ -4296,6 +5575,18 @@ function DeclarativeTable({
       return [[0, fit]];
     }
     if (!canPaginate || node.rows.length <= 1) return [[0, node.rows.length]];
+    if (tightLargeNoPaginator) {
+      const bodyAvail = hideHeader ? availH : Math.max(0, availH - headH);
+      let used = 0;
+      let fit = 0;
+      for (let i = 0; i < rowHeights.length; i++) {
+        const h = rowHeights[i]!;
+        if (used + h > bodyAvail + 0.5) break;
+        used += h;
+        fit += 1;
+      }
+      return [[0, fit]];
+    }
     if (isLargeTile && availH > 0) {
       const bodyAvail = hideHeader ? availH : Math.max(0, availH - headH);
       return computeHeightPages(rowHeights, bodyAvail, CARD_PAGINATOR_HEIGHT);
@@ -4310,6 +5601,17 @@ function DeclarativeTable({
   const totalPages = pages.length;
   const pageIdx = Math.min(totalPages - 1, Math.max(0, page));
   const [pageStart, pageEnd] = pages[pageIdx] ?? [0, node.rows.length];
+  const reportDroppedRows = useContext(TileDroppedRows);
+  const dropKey = useId();
+  const droppedRows =
+    size === "small" || size === "medium" || tightLargeNoPaginator
+      ? Math.max(0, node.rows.length - (pageEnd - pageStart))
+      : 0;
+  useEffect(() => {
+    if (!reportDroppedRows) return;
+    reportDroppedRows(dropKey, droppedRows);
+    return () => reportDroppedRows(dropKey, 0);
+  }, [reportDroppedRows, dropKey, droppedRows]);
   const visibleRows =
     totalPages > 1 || pageEnd < node.rows.length
       ? node.rows.slice(pageStart, pageEnd)
@@ -4319,7 +5621,7 @@ function DeclarativeTable({
     ((size === "small" || size === "medium") && node.rows.length > 0);
   const minH =
     isLargeTile && node.rows.length > 1
-      ? Math.min(naturalH, (rowHeights[0] ?? 0) + CARD_PAGINATOR_HEIGHT)
+      ? Math.min(naturalH, headH + (rowHeights[0] ?? 0))
       : undefined;
   return (
     <div
@@ -4556,7 +5858,7 @@ function CirTabs(props: CirNodeProps & { node: CirNode }) {
           )}
         >
           {panelEntries ? (
-            renderSmallGroupedEntries(
+            renderTileGroupedEntries(
               { ...props, nodePath: activePanelPath },
               panelEntries,
               regular,
@@ -4628,7 +5930,10 @@ const FIGURE_TYPE: Record<ReturnType<typeof figureSize>, string> = {
   30: "text-display-sm leading-8.5",
   24: "text-title-2 leading-7",
   20: "text-title-3 leading-6",
+  18: "text-lg leading-5.5",
   15: "text-md leading-5",
+  13: "text-sm leading-4.5",
+  12: "text-xs leading-4",
 };
 
 type FigureSize = ReturnType<typeof figureSize>;
@@ -4696,15 +6001,60 @@ function DeclarativeMetric({
   const activeDeltaInk = deltaRoll.isPending ? shownDeltaInkRef.current : deltaInk;
 
   const room = useContext(Room);
+  const fontRev = useContext(LeadFontRev);
+  const measureWidth = useMemo(
+    () => (t: string, fs: number, tab: boolean) =>
+      measureMetricDomWidth(t, fs, tab, fontRev, tile),
+    [fontRev, tile]
+  );
+  const minSize = figureMinSizeFor(size);
+  const aroundCap = useContext(FigureCap);
+  const cap = aroundCap || (tile ? 36 : 30);
   // Where not even the least type has room for both, the figure stays whole and its unit is only read out.
   const unitFits =
-    !tile || 15 * textEms(valRoll.displayText) + 4 + 13 * textEms(unit) <= room;
-  const figure = figureSize(
+    !tile ||
+    !unit ||
+    figureWidth(valRoll.displayText, unit, minSize, measureWidth) <= room;
+  const uEff = unitFits ? unit : "";
+  const rawFigure = fitFigurePx(
     valRoll.displayText,
-    unitFits ? unit : "",
+    uEff,
     room,
-    useContext(FigureCap) || (tile ? 36 : 30)
+    cap,
+    minSize,
+    measureWidth,
+    !uEff
   );
+  // Bidirectional rolling lock for standalone metrics (Grid-level lock is handled in CirGrid via FigureCap).
+  const prevValueRef = useRef(value);
+  const lockedRef = useRef<{ value: string; px: number } | null>(null);
+  if (!aroundCap && (valRoll.isPending || valRoll.phase.kind === "rolling")) {
+    const fromFit = fitFigurePx(
+      prevValueRef.current,
+      uEff,
+      room,
+      cap,
+      minSize,
+      measureWidth,
+      !uEff
+    );
+    const toFit = fitFigurePx(value, uEff, room, cap, minSize, measureWidth, !uEff);
+    lockedRef.current = {
+      value,
+      px: Math.min(fromFit, toFit),
+    };
+  } else {
+    if (lockedRef.current && lockedRef.current.value !== value) {
+      lockedRef.current = null;
+    }
+    prevValueRef.current = value;
+  }
+  const figure = aroundCap
+    ? rawFigure
+    : lockedRef.current
+      ? lockedRef.current.px
+      : rawFigure;
+  const figureTypeClass = FIGURE_TYPE[figure as FigureSize];
   const level = useContext(Level);
   return (
     <div
@@ -4728,15 +6078,17 @@ function DeclarativeMetric({
       ) : null}
       <div className="flex min-w-0 items-baseline gap-xs">
         <span
+          title={!unitFits && unit ? `${valRoll.displayText} ${unit}` : undefined}
+          aria-label={unit ? `${valRoll.displayText} ${unit}` : valRoll.displayText}
+          style={
+            figureTypeClass
+              ? undefined
+              : { fontSize: `${figure}px`, lineHeight: `${Math.ceil(figure * 1.25)}px` }
+          }
           className={cx(
             "tracking-tight text-primary tabular-nums",
-            tile
-              ? cx(
-                  "font-medium whitespace-nowrap",
-                  valRoll.phase.kind !== "rolling" && "overflow-x-clip text-ellipsis"
-                )
-              : "font-semibold",
-            FIGURE_TYPE[figure]
+            tile ? "overflow-x-clip font-medium whitespace-nowrap" : "font-semibold",
+            figureTypeClass
           )}
         >
           <RollingNumberView key={valSlotKey} handle={valRoll} />

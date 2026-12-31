@@ -1,7 +1,7 @@
 defmodule SalixAgent.MigrationNotice do
   @moduledoc false
 
-  @version 84
+  @version 85
   @superseded_versions [
     71,
     73,
@@ -97,6 +97,10 @@ defmodule SalixAgent.MigrationNotice do
       "content" => content(version)
     }
   end
+
+  defp summary(85),
+    do:
+      "A decision the person must make is a question block beside the view, not the view's controls"
 
   defp summary(84),
     do:
@@ -221,6 +225,10 @@ defmodule SalixAgent.MigrationNotice do
   defp summary(47), do: "Router delivery requires separate completion"
 
   defp summary(_version), do: "migration notice changed"
+
+  defp content(85),
+    do:
+      "Version 85 adds one rule to version 84. A choice the person must make before the work can go on is a `question` block in the same message, `{\"type\":\"question\",\"prompt\":\"...\",\"choices\":[{\"label\":\"...\",\"description\":\"...\"}]}` (another channel's decision card), never a ui.create view's own controls and button, whose `request` only drafts text that the person must still send. The view shows what the choice rests on; the question sends the answer itself; the choice you advise comes first with `\"recommended\":true`, on one at most. Views that explore data, compute, or collect a form of several values keep their controls. Continue silently; this notice requests no new work."
 
   defp content(84),
     do:

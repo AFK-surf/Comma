@@ -37,7 +37,7 @@ import {
   providerDisplayName,
   swarmMachineOptionsOf,
 } from "./CmftShared";
-import { messages } from "@comma/i18n";
+import { useCommaMessages } from "@comma/i18n/react";
 
 type AccountStatusFilter = "all" | "available" | "assigned" | "attention";
 
@@ -75,6 +75,7 @@ function inventoryPriorityRank(
 }
 
 export function CmftPoolsPanel({ model }: { model: CmftModel }) {
+  const messages = useCommaMessages();
   const run = useAdminCommand();
   const { pools: poolsState, projects: projectsState } = useAdminState(model.state);
   const [search, setSearch] = useState("");
@@ -119,9 +120,9 @@ export function CmftPoolsPanel({ model }: { model: CmftModel }) {
     }
     return [...seen].map((id) => ({
       id,
-      label: providerDisplayName(id),
+      label: providerDisplayName(id, messages),
     }));
-  }, [allAccounts]);
+  }, [allAccounts, messages]);
 
   const visibleAccounts = useMemo(() => {
     const needle = search.trim().toLowerCase();
@@ -152,7 +153,7 @@ export function CmftPoolsPanel({ model }: { model: CmftModel }) {
           const matched = [
             account.label,
             account.provider,
-            providerDisplayName(account.provider),
+            providerDisplayName(account.provider, messages),
             account.sandbox_name,
             project?.project_name,
             project?.org_name,
@@ -171,6 +172,7 @@ export function CmftPoolsPanel({ model }: { model: CmftModel }) {
       });
   }, [
     allAccounts,
+    messages,
     nowMs,
     projectById,
     projectBySandboxId,

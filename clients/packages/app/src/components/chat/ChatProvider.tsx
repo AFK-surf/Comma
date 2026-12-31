@@ -1,4 +1,3 @@
-import type { CommaLocale } from "@comma/i18n";
 import { useCommaLocale } from "@comma/i18n/react";
 import { useCall, useCore, type CoreClient } from "@comma/core-client";
 import { getNativeBridge } from "@comma/native-bridge";
@@ -255,17 +254,18 @@ export function ChatSessionProvider({
       productLease.sessionId,
     ]
   );
+  // A language change updates the core above. Keep the same session and
+  // mounted consumers, including open menus and unfinished drafts.
   const session = useMemo(
     () =>
       createChatSession({
         core,
-        locale,
         owner,
         productLease: stableProductLease,
         sessionSignal,
         workspaceKey,
       }),
-    [core, locale, owner, sessionSignal, stableProductLease, workspaceKey]
+    [core, owner, sessionSignal, stableProductLease, workspaceKey]
   );
 
   useLayoutEffect(() => {
@@ -355,14 +355,12 @@ export function useHomeConversationTarget() {
 
 function createChatSession({
   core,
-  locale,
   owner,
   productLease,
   sessionSignal,
   workspaceKey,
 }: {
   core: CoreClient;
-  locale: CommaLocale;
   owner: ChatSessionOwner;
   productLease: SessionProductLease;
   sessionSignal: AbortSignal | undefined;
@@ -467,7 +465,6 @@ function createChatSession({
           conversationId,
           groupId,
           ...(seed ? { initialState: seed } : {}),
-          locale,
           ...(router ? { scope: owner.threadScope } : {}),
           session: productLease,
           workspaceId,

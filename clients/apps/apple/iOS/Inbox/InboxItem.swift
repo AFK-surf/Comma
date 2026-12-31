@@ -116,7 +116,7 @@ extension InboxItem {
                              footer: context?.source, date: date, pinned: pinned)
         case nil:
             return InboxItem(avatar: fallback, badge: status, unread: unread, title: title,
-                             subtitle: task.latestAgentText.flatMap(InboxRowContext.oneLine)
+                             subtitle: task.latestAgentText.map { meetingNoticePlainText($0) ?? $0 }.flatMap(InboxRowContext.oneLine)
                                 ?? String(localized: task.listBucket.label),
                              date: date, pinned: pinned)
         }

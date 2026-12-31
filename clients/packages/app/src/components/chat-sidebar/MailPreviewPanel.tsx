@@ -42,11 +42,8 @@ export function MailPreviewPanel({
     { lingerMs: 0 }
   );
 
-  const source = useMemo(
-    () => providerFromHref(tab.href) ?? { appId: "outlook", appName: "Mail" },
-    [tab.href]
-  );
-  const providerName = source.appName ?? "Mail";
+  const source = useMemo(() => providerFromHref(tab.href), [tab.href]);
+  const providerName = source?.appName ?? messages.mail_preview_label();
 
   const readyPreview =
     value?.status === "ready" &&
@@ -57,12 +54,16 @@ export function MailPreviewPanel({
       : undefined;
 
   useEffect(() => {
-    if (readyPreview?.title && readyPreview.title !== tab.title) {
+    if (readyPreview?.title?.trim() && readyPreview.title !== tab.title) {
       onTitleChange?.(readyPreview.title);
     }
   }, [onTitleChange, readyPreview?.title, tab.title]);
 
-  const title = readyPreview?.title ?? tab.title ?? providerName;
+  const title = readyPreview?.title?.trim()
+    ? readyPreview.title
+    : tab.title?.trim()
+      ? tab.title
+      : providerName;
   const loading = !value || value.status === "loading";
   const openExternalLabel = messages.mail_preview_open_in({
     provider: providerName,
@@ -134,7 +135,7 @@ export function MailPreviewPanel({
         ) : (
           <article className="comma-mail-reader">
             <div className="comma-mail-meta">
-              <h2 className="comma-mail-subject">{readyPreview.title}</h2>
+              <h2 className="comma-mail-subject">{title}</h2>
               <div className="comma-mail-fields">
                 {readyPreview.sender ? (
                   <div className="comma-mail-field">

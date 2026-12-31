@@ -136,11 +136,21 @@ defmodule BillingCommerce.PackageCatalog do
 
     at = attrs[:at] || attrs["at"] || SystemsClock.utc_now()
 
-    {surface_where, surface_params} =
-      if is_binary(surface) and String.trim(surface) != "" do
-        {"AND v.surface = $2", [surface]}
-      else
-        {"", []}
+    {surface_where, params} =
+      if is_binary(surface) and String.trim(surface) != "",
+        do: {"AND v.surface = $2", [at, surface]},
+        else: {"", [at]}
+
+    {version_where, params} =
+      case attrs[:version_key] do
+        {code, version} ->
+          next = length(params) + 1
+
+          {"AND v.package_code = $#{next} AND v.version = $#{next + 1}",
+           params ++ [code, version]}
+
+        nil ->
+          {"", params}
       end
 
     issuable_where =
@@ -183,10 +193,11 @@ defmodule BillingCommerce.PackageCatalog do
         WHERE ($1::timestamptz IS NOT NULL OR TRUE)
           AND p.status = 'active'
           #{surface_where}
+          #{version_where}
           #{issuable_where}
         ORDER BY #{order_by}
         """,
-        [at | surface_params]
+        params
       )
 
     {:ok, %{data: Enum.map(result.rows, &row_to_listed_version/1)}}

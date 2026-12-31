@@ -1302,12 +1302,12 @@ function CameraCapture({
 }) {
   const messages = useCommaMessages();
   const [stream, setStream] = useState<MediaStream | null>(null);
-  const [error, setError] = useState<string>();
+  const [failed, setFailed] = useState(false);
   useEffect(() => {
     let closed = false;
     let opened: MediaStream | undefined;
     if (!navigator.mediaDevices?.getUserMedia) {
-      setError(messages.mini_app_camera_failed());
+      setFailed(true);
       return;
     }
     navigator.mediaDevices
@@ -1319,20 +1319,18 @@ function CameraCapture({
           else setStream(media);
         },
         () => {
-          if (!closed) setError(messages.mini_app_camera_failed());
+          if (!closed) setFailed(true);
         }
       );
     return () => {
       closed = true;
       for (const track of opened?.getTracks() ?? []) track.stop();
     };
-    // The sheet opens the camera once; the language does not reopen it.
-    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [facing]);
   return (
     <MiniAppCameraSheet
       appName={appName}
-      error={error}
+      error={failed ? messages.mini_app_camera_failed() : undefined}
       onCancel={() => onDone(null)}
       onTake={(preview) => {
         void takePhoto(preview).then(onDone, () => onDone(null));

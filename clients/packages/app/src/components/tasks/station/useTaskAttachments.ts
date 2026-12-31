@@ -1,5 +1,8 @@
 import { useCall } from "@comma/core-client";
 import {
+  attachmentUploadFailure,
+  attachmentErrorMessage,
+  MAX_ATTACHMENT_BYTES,
   isImageAttachment,
   isTranscodedImageAttachment,
   MAX_ATTACHMENTS_PER_MESSAGE,
@@ -93,7 +96,7 @@ export function useTaskAttachments({
         inFlight.current.delete(id);
         settle({
           status: "failed",
-          error: messages.stations_attachment_too_large(),
+          error: { code: "station_size" },
           refused: "size",
         });
         return;
@@ -105,11 +108,14 @@ export function useTaskAttachments({
         (failure: unknown) =>
           settle({
             status: "failed",
-            error: failure instanceof Error ? failure.message : String(failure),
+            error: attachmentUploadFailure(
+              failure,
+              to === cloud ? MAX_ATTACHMENT_BYTES : "station"
+            ),
           })
       );
     },
-    [cloud, messages, uploadTo]
+    [cloud, uploadTo]
   );
 
   const attach = useCallback(
@@ -118,7 +124,7 @@ export function useTaskAttachments({
       // path the file is turned away with guidance, as the composer turns it away.
       const admitted = files.filter((file) => !isTranscodedImageAttachment(file.name));
       if (admitted.length !== files.length)
-        toast.error(messages.chat_heic_unsupported_browser(), {
+        toast.error(() => messages.chat_heic_unsupported_browser(), {
           id: heicToastId,
           testId: "chat-heic-unsupported",
         });
@@ -141,7 +147,7 @@ export function useTaskAttachments({
           size: file.size,
           ...(refused
             ? {
-                error: messages.chat_too_many_attachments(),
+                error: { code: "too_many" as const },
                 refused: "count" as const,
                 status: "failed" as const,
               }
@@ -217,7 +223,9 @@ export function useTaskAttachments({
     () =>
       Promise.all(
         attachmentsRef.current.map(
-          (a) => inFlight.current.get(a.id) ?? Promise.reject(new Error(a.error))
+          (a) =>
+            inFlight.current.get(a.id) ??
+            Promise.reject(new Error(attachmentErrorMessage(a.error)))
         )
       ),
     []

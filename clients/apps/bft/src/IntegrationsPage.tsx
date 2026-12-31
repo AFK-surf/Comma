@@ -131,9 +131,10 @@ function OAuthSection({ org, initial }: { org: string; initial: BftOAuthSection 
                   hierarchy="tertiary-gray"
                   onPress={() =>
                     confirm.ask({
-                      title: t.oauth.removeTitle,
+                      title: t.oauth.removeTitle(app.label),
                       description: t.oauth.removeBody(app.label),
-                      confirmLabel: s.remove,
+                      cancelLabel: t.oauth.keepApp,
+                      confirmLabel: t.oauth.removeConfirm,
                       action: () => api.deleteOAuthApp(org, app.provider).then(setData),
                     })
                   }
@@ -368,7 +369,8 @@ function ComposioSection({
                   confirm.ask({
                     title: t.composio.removeTitle,
                     description: t.composio.removeBody,
-                    confirmLabel: s.remove,
+                    cancelLabel: t.composio.keepSettings,
+                    confirmLabel: t.composio.removeConfirm,
                     action: () => api.deleteComposio(org).then(setData),
                   })
                 }

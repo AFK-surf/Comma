@@ -210,7 +210,11 @@ fn requests_sent(col : view::View, phone : Phone, busy : () -> Bool) -> Unit {
       }
       out.push(mobile_ui::MenuItem::new(comma_app::msg("task_requests_archive"), icon=invar_icons::archive(), on_press=fn() { change("archive") }))
       if x.status != "withdrawn" {
-        out.push(mobile_ui::MenuItem::new(comma_app::msg("task_requests_delete"), icon=invar_icons::trash(), destructive=true, on_press=fn() { request_do(m, comma_app_state::SettingsCmd::HideSentRequest(id)) }))
+        out.push(mobile_ui::MenuItem::new(comma_app::msg("task_requests_delete"), icon=invar_icons::trash(), destructive=true, on_press=fn() {
+          phone.dialog.show(title=said("task_requests_delete_title"), message=said("task_requests_delete_description"), cancel_label=said("task_requests_keep_in_list"), actions=fn() {
+            [mobile_ui::DialogAction::new(comma_app::msg("task_requests_delete_request"), on_press=fn() { request_do(m, comma_app_state::SettingsCmd::HideSentRequest(id)) }, destructive=true)]
+          })
+        }))
       }
       out
     }, disabled=busy)

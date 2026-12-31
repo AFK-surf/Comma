@@ -1,0 +1,189 @@
+import "comma_app"
+import "comma_app_state"
+import "comma_core"
+import "comma_protocol"
+import "comma_ui"
+import "json"
+import "ui"
+import "view"
+
+let ob_path : String = "/v1/comma/workspaces/ws_1/home/"
+let ob_home : String = "{\"id\":\"home\",\"name\":\"Home\",\"is_default\":true,\"revision\":1}"
+let ob_defaults : String = "{\"id\":\"meet\",\"kind\":\"builtin\",\"builtin_type\":\"meetings\",\"space_id\":\"home\",\"size\":\"large\",\"phase\":\"pinned\",\"revision\":1},{\"id\":\"sun\",\"kind\":\"custom_ui\",\"seed_key\":\"default:weather\",\"space_id\":\"home\",\"size\":\"small\",\"phase\":\"pinned\",\"ui_payload\":{},\"revision\":1}"
+
+fn ob_request(h : comma_core::FakeHost, method : String, path : String) -> json::Json {
+  guard h.find(method, ob_path + path) is Some(r) else {
+    debug_assert(false, "missing " + method + " " + ob_path + path)
+    return json::Json::Null
+  }
+  debug_assert(r.req.path == ob_path + path)
+  comma_protocol::kept_json(r.req.body.unwrap_or(""))
+}
+
+fn ob_launch(gmail~ : String = "") -> (comma_core::FakeHost, comma_core::CoreSignals, Bridge, ui::Tester) {
+  let (h, sigs, b) = ntd_rig([])
+  h.seed_credential("tok_1", "s_1", "u_1", "lin@example.com")
+  h.start()
+  debug_assert(h.respond("GET", "/v1/comma/auth/session", 200, "{\"expires_at\":2000000000,\"session_id\":\"s_1\",\"user\":{\"id\":\"u_1\",\"email\":\"lin@example.com\"}}"))
+  debug_assert(h.respond("GET", "/v1/comma/workspaces", 200, "{\"data\":[{\"id\":\"ws_1\",\"name\":\"Lin\",\"group_id\":\"g_1\",\"kind\":\"personal\"}],\"home_spaces_enabled\":true}"))
+  ntd_sync(h, sigs, b)
+  debug_assert(h.stream_accept(ob_path + "events", 200, ""))
+  let early = if gmail == "" { "" } else { ",{\"id\":\"" + gmail + "\",\"space_id\":\"home\",\"kind\":\"custom_ui\",\"ui_payload\":{},\"phase\":\"pinned\",\"size\":\"large\",\"seed_key\":\"app:gmail\",\"revision\":1}" }
+  let _ = h.stream_push(ob_path + "events", "event: snapshot\ndata: {\"revision\":1,\"spaces\":[" + ob_home + "],\"widgets\":[" + ob_defaults + early + "]}\n\n")
+  ntd_sync(h, sigs, b)
+  let m = b.model
+  let draft = comma_app_state::ObDraft::{ name: " Launch ", icon: "rocket", theme: comma_app::ob_theme("glacier"), without: [] }
+  let step = comma_app_state::ObStep::ObSpace
+  let resume = comma_app_state::ObResume::{ steps: [step], step, draft, channel: "", space_id: "hsp_launch" }
+  let pref = fn(k : String, v : String) { m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::SetPref(k, v)))) }
+  pref("onboardingResume:u_1", resume.to_json())
+  let t = ui::Tester::tree(fn(root : view::View) { comma_app::onboarding_sheet_tree(root, m) }, w=1440.0, h=900.0, theme=comma_ui::ui_theme)
+  t.frame(ms=16.0)
+  let catalog = "{\"data\":[" + pcb_plugin("google", true) + "," + pcb_plugin("github", true) + "]}"
+  debug_assert(h.respond("GET", PCB_AT, 200, catalog))
+  ntd_sync(h, sigs, b)
+  t.run_for(1500.0)
+  t.click(view::Role::Button, label=comma_app::msg("onboarding_v2_open_home"))
+  t.frame(ms=16.0)
+  let body = ob_request(h, "POST", "spaces")
+  debug_assert(body.get_str("id") == Some(resume.space_id) && body.get_str("icon") == Some("rocket") && body.get_str("name") == Some("Launch"))
+  debug_assert(body.get("theme") is Some(theme) && comma_app_state::decode_space_theme(theme) == comma_app_state::decode_space_theme(comma_app_state::encode_space_theme(draft.theme)))
+  let options = body.get("onboarding").unwrap_or(json::Json::Null)
+  debug_assert(options.get("only_if_first_custom_space") is Some(json::Json::Bool(true)))
+  debug_assert(comma_protocol::encode(options.get("plugin_slugs").unwrap_or(json::Json::Null)) == "[\"google\",\"github\"]")
+  (h, sigs, b, t)
+}
+
+fn ob_created(h : comma_core::FakeHost, other : Bool, status~ : String = "created") -> Unit {
+  let id = if other { "hsp_other_device" } else { "hsp_launch" }
+  let theme = comma_protocol::encode(comma_app_state::encode_space_theme(comma_app::ob_theme("glacier")))
+  let space = "{\"id\":\"" + id + "\",\"name\":\"Launch\",\"icon\":\"rocket\",\"revision\":7,\"sort_order\":1,\"theme\":" + theme + "}"
+  let cards = [ob_defaults]
+  let outcomes : Array[String] = []
+  if !other {
+    for i, key in ["gmail", "github"] {
+      cards.push("{\"id\":\"server_" + key + "\",\"space_id\":\"" + id + "\",\"kind\":\"custom_ui\",\"ui_payload\":{},\"phase\":\"pinned\",\"size\":\"large\",\"sort_order\":" + i.to_string() + ",\"seed_key\":\"app:" + key + "\",\"revision\":7}")
+      outcomes.push("{\"widget_id\":\"server_" + key + "\",\"seed_key\":\"app:" + key + "\",\"status\":\"" + status + "\"}")
+    }
+  }
+  let layout = "{\"revision\":7,\"spaces\":[" + ob_home + "," + space + "],\"widgets\":[" + cards.join(",") + "]}"
+  debug_assert(h.respond("POST", ob_path + "spaces", if other { 200 } else { 201 }, "{\"space\":" + space + ",\"layout\":" + layout + ",\"already_exists\":" + (if other { "true" } else { "false" }) + ",\"widget_outcomes\":[" + outcomes.join(",") + "]}"))
+}
+
+test "onboarding persistence: preview order, faces and first edit use the atomic snapshot" {
+  let (h, sigs, b, t) = ob_launch()
+  ob_created(h, false)
+  ntd_sync(h, sigs, b)
+  t.frame(ms=16.0)
+  let m = b.model
+  let id = "hsp_launch"
+  debug_assert(m.spaces_home.active.get() == id && comma_app::onboarding_completed(m))
+  let s = m.spaces_home.layout.get().spaces[1]
+  debug_assert(s.id == id && s.name == "Launch" && s.icon == "rocket" && s.theme == comma_app_state::decode_space_theme(comma_app_state::encode_space_theme(comma_app::ob_theme("glacier"))))
+  for key in ["gmail", "github"] {
+    debug_assert(m.home_face("server_" + key) == comma_app_state::deterministic_home_widget_id("ws_1", "seed", "app:" + key))
+  }
+  let items = ob_request(h, "POST", "widgets/reorder").get_array("items").unwrap_or([])
+  let shown = m.home_widgets(id)
+  debug_assert(items.length() == 4 && shown.length() == 4)
+  for i, key in ["meet", "server_gmail", "server_github", "sun"] {
+    debug_assert(shown[i].id == key && !shown[i].beside)
+    debug_assert(items[i].get_str("id") == Some(key) && items[i].get_str("space_id") == Some(id))
+    debug_assert(items[i].get("col") is Some(json::Json::Int(0L)) && items[i].get("sort_order") is Some(json::Json::Int(n)) && n == i.to_int64())
+    debug_assert(items[i].get_str("size") == Some(if i == 3 { "small" } else { "large" }))
+  }
+  b.act(comma_app_state::AppAction::Spaces(comma_app_state::SpacesAct::SpacesUpdate(comma_app_state::HomeSpace::{ ..s, name: "Plan" })))
+  debug_assert(h.find("PATCH", ob_path + "spaces/" + id) is None)
+  debug_assert(h.respond("POST", ob_path + "widgets/reorder", 200, "{\"widgets\":[]}"))
+  debug_assert(ob_request(h, "PATCH", "spaces/" + id).get("expected_revision") is Some(json::Json::Int(7L)))
+  t.dispose()
+}
+
+test "onboarding persistence: moved starters keep the preview even before the seed event arrives" {
+  let (h, sigs, b, t) = ob_launch()
+  ob_created(h, false, status="moved")
+  ntd_sync(h, sigs, b)
+  debug_assert(b.model.home_face("server_gmail") == comma_app_state::deterministic_home_widget_id("ws_1", "seed", "app:gmail"))
+  t.dispose()
+}
+
+test "onboarding persistence: a moved card uses its frozen id and never maps to itself" {
+  for id in ["server_gmail", "earlier_gmail"] {
+    let (h, sigs, b, t) = ob_launch(gmail=id)
+    ob_created(h, false, status="moved")
+    ntd_sync(h, sigs, b)
+    debug_assert(b.model.home_face("server_gmail") == id)
+    debug_assert(!b.model.spaces_home.faces.get().contains(("server_gmail", "server_gmail")))
+    t.dispose()
+  }
+}
+
+test "onboarding persistence: another device wins without moving default cards" {
+  let (h, sigs, b, t) = ob_launch()
+  ob_created(h, true)
+  ntd_sync(h, sigs, b)
+  t.run_for(1500.0)
+  debug_assert(b.model.spaces_home.active.get() == "hsp_other_device" && comma_app::onboarding_completed(b.model))
+  debug_assert(h.find("POST", ob_path + "widgets/reorder") is None && b.model.spaces_home.layout.get().widgets[0].space == "home")
+  t.dispose()
+}
+
+test "onboarding persistence: retry the same draft id after a server error" {
+  let (h, sigs, b, t) = ob_launch()
+  debug_assert(h.respond("POST", ob_path + "spaces", 500, "{}"))
+  ntd_sync(h, sigs, b)
+  t.run_for(700.0)
+  debug_assert(!comma_app::onboarding_completed(b.model))
+  t.click(view::Role::Button, label=comma_app::msg("onboarding_v2_try_again"))
+  debug_assert(ob_request(h, "POST", "spaces").get_str("id") == Some("hsp_launch"))
+  ob_created(h, false, status="present")
+  ntd_sync(h, sigs, b)
+  t.run_for(1500.0)
+  debug_assert(b.model.spaces_home.active.get() == "hsp_launch" && b.model.spaces_home.layout.get().spaces.length() == 2)
+  debug_assert(b.model.home_face("server_github") == comma_app_state::deterministic_home_widget_id("ws_1", "seed", "app:github"))
+  t.dispose()
+}
+
+test "onboarding Space: distinct bridges reserve distinct ids before the first layout" {
+  let (_, _, left) = ctw_rig()
+  let (_, _, right) = ctw_rig()
+  let a = left.model.spaces_home
+  let b = right.model.spaces_home
+  debug_assert(!a.ready.untracked() && !b.ready.untracked())
+  let seed = a.seed
+  debug_assert(a.onboarding_space_id("alice", "work", 1L, 1) != b.onboarding_space_id("alice", "work", 1L, 1))
+  left.forget_session()
+  debug_assert(a.seed != seed && a.seed != "new")
+}
+
+test "onboarding persistence: a disconnected stream blocks stale writes and a fresh snapshot enables retry" {
+  let (h, sigs, b, t) = ob_launch()
+  debug_assert(h.fail("POST", ob_path + "spaces", "offline"))
+  debug_assert(h.stream_end(ob_path + "events", None))
+  ntd_sync(h, sigs, b)
+  t.run_for(700.0)
+  debug_assert(!h.core.home_layout().authoritative_snapshot && b.model.spaces_home.ready.get())
+  t.click(view::Role::Button, label=comma_app::msg("onboarding_v2_try_again"))
+  t.run_for(700.0)
+  debug_assert(h.find("POST", ob_path + "spaces") is None && !comma_app::onboarding_completed(b.model))
+  h.advance(comma_protocol::AGENT_REQUESTS_RETRY_MS[0])
+  debug_assert(h.stream_accept(ob_path + "events", 200, ""))
+  let _ = h.stream_push(ob_path + "events", "event: snapshot\ndata: {\"revision\":1,\"spaces\":[" + ob_home + "],\"widgets\":[" + ob_defaults + "]}\n\n")
+  ntd_sync(h, sigs, b)
+  t.click(view::Role::Button, label=comma_app::msg("onboarding_v2_try_again"))
+  debug_assert(ob_request(h, "POST", "spaces").get_str("id") == Some("hsp_launch"))
+  t.dispose()
+}
+
+test "onboarding persistence: leave after three seconds without a late answer reopening the Space" {
+  let (h, sigs, b, t) = ob_launch()
+  t.run_for(3500.0)
+  t.click(view::Role::Button, label=comma_app::msg("onboarding_v2_home_now"))
+  t.run_for(1500.0)
+  debug_assert(comma_app::onboarding_completed(b.model))
+  ob_created(h, true)
+  ntd_sync(h, sigs, b)
+  t.frame(ms=16.0)
+  debug_assert(b.model.spaces_home.active.get() == "home")
+  t.dispose()
+}

@@ -639,7 +639,7 @@ pub fn deck_task_card(parent : view::View, f : Frame, t : comma_app_state::TaskI
     card_body_node(card, scroll?=body_scroll, fn(secs : view::View) {
       card_block(secs, fn(sec : view::View) {
         block_label(sec, fn() { msg("home_deck_context") })
-        let report = t.report.trim(" \t\r\n").to_string()
+        let report = meeting_excerpt(t.report).trim(" \t\r\n").to_string()
         if report != "" {
           draw_report(sec, report)
           return
@@ -810,7 +810,7 @@ fn preview_line(text : String, max : Int) -> String {
 
 // (an address Home shows opened inside Comma, read through the connection it was found in ("" not known))
 fn open_in_comma(m : comma_app_state::AppModel, url : String, source_id : String) -> Unit {
-  m.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::OpenInComma(url, source_id)))
+  m.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::OpenInCommaIn(url, source_id, wants_primary_mod(m))))
 }
 
 // (Link context menu for Home cards and daily meeting links: Open in External Browser, Open in Comma (`in_comma` where
@@ -1690,7 +1690,8 @@ fn deck_empty_node(e : view::View, m : comma_app_state::AppModel, which : Int, c
 pub fn empty_thread(parent : view::View) -> view::View {
   parent.box(fn(e : view::View) -> Unit {
     let _ = e.fill().lines_up(view::Live::Is(Some(view::Along::Middle))).lies_along(view::Live::Is(view::Lies::Middle)).gap(view::Live::Is(comma_tokens::space_lg)).padding(view::Live::Is((24.0, 24.0, 24.0, 24.0)))
-    let _ = comma_ui::product_mark_node(e, side=72.0, ink=fn() { comma_ui::colors().bg_quaternary })
+    // (made once, for the room it has: under a camera, the onboarding's, it is not made anew at each size it goes through)
+    let _ = comma_ui::product_mark_node(e, side=72.0, ink=fn() { comma_ui::colors().bg_quaternary }).image_for(view::Live::Is((72.0, 72.0)))
     let _ = e.box(fn(copy : view::View) -> Unit {
       let _ = copy.lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_xxs))
       let _ = words_node(copy, fn() { msg("chat_empty_title") }, comma_tokens::type_large, fn() { comma_ui::colors().text_primary }, weight=comma_tokens::weight_medium)

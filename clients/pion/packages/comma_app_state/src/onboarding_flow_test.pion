@@ -1,0 +1,714 @@
+// The onboarding's flow: how many steps, what a late or doubled answer does, that nothing it waits for holds the person,
+// and that it comes back to where it was when Comma is restarted in the middle of it.
+
+fn obt_perms(screen : PermStatus, hand : PermStatus, say : PermStatus) -> HostPermissions {
+  HostPermissions::{ ..host_permissions_default, available: true, screen_recording: screen, accessibility: hand, notifications: say }
+}
+
+fn obt_allows(screen : PermStatus, hand : PermStatus, say : PermStatus) -> ObFact[HostPermissions] {
+  ObFact::FactKnown(obt_perms(screen, hand, say))
+}
+
+fn obt_offers(state~ : ObLinkState = ObLinkState::LinkOpen) -> Array[ObChannel] {
+  let out : Array[ObChannel] = []
+  for id in ob_channel_ids {
+    out.push(ObChannel::new(id, state~))
+  }
+  out
+}
+
+// (someone new: everything was read, and nothing is there)
+fn obt_facts() -> ObFacts {
+  let u = PermStatus::PermUnknown
+  ObFacts::{ tools: ObFact::FactKnown([]), channels: ObFact::FactKnown(obt_offers()), permissions: obt_allows(u, u, u), spaces: ObFact::FactKnown(0), online: true }
+}
+
+// (`f` with the channel `id` in `state`)
+fn obt_link(f : ObFacts, id : String, state : ObLinkState) -> ObFacts {
+  let out : Array[ObChannel] = []
+  for c in f.offers() {
+    out.push(if c.id == id { ObChannel::{ ..c, state } } else { c })
+  }
+  ObFacts::{ ..f, channels: ObFact::FactKnown(out) }
+}
+
+fn obt_tools(f : ObFacts, ids : Array[String]) -> ObFacts {
+  ObFacts::{ ..f, tools: ObFact::FactKnown(ids) }
+}
+
+fn obt_draft() -> ObDraft {
+  ObDraft::{ name: "Launch", icon: "zap", theme: SpaceTheme::plain(), without: [] }
+}
+
+fn obt_start(platform : Platform, facts : ObFacts) -> ObFlow {
+  ob_start(platform, facts, obt_draft(), "space-1")
+}
+
+fn obt_at(platform : Platform, facts : ObFacts) -> ObFlow {
+  ob_next(obt_start(platform, facts), facts, ObEvent::ObMain).0
+}
+
+fn obt_ask(id : String, attempt : Int) -> ObAsk {
+  ObAsk::{ show: 1, id, attempt }
+}
+
+// (at the Mac's step, everything before it done)
+fn obt_mac_facts() -> ObFacts {
+  obt_link(obt_tools(obt_facts(), ["google"]), "imessage", ObLinkState::LinkLive)
+}
+
+test "onboarding flow: four steps on a Mac, three elsewhere, and only what is missing on a second computer" {
+  let f = obt_facts()
+  debug_assert(ob_steps(Platform::MacOS, f) == [ObStep::ObTools, ObStep::ObRouter, ObStep::ObMac, ObStep::ObSpace])
+  debug_assert(ob_steps(Platform::Windows, f) == [ObStep::ObTools, ObStep::ObRouter, ObStep::ObSpace])
+  let known = ObFacts::{ ..obt_link(obt_tools(f, ["google"]), "telegram", ObLinkState::LinkLive), spaces: ObFact::FactKnown(2) }
+  debug_assert(ob_steps(Platform::MacOS, known) == [ObStep::ObMac])
+  // (nothing left to ask: it never shows)
+  let g = PermStatus::PermGranted
+  debug_assert(obt_start(Platform::MacOS, ObFacts::{ ..known, permissions: obt_allows(g, g, g) }).phase == ObPhase::ObGone)
+}
+
+test "onboarding flow: nothing told, or a read that failed, passes over no step; there being none of it does" {
+  let all = [ObStep::ObTools, ObStep::ObRouter, ObStep::ObMac, ObStep::ObSpace]
+  debug_assert(ob_steps(Platform::MacOS, ObFacts::untold()) == all)
+  debug_assert(ob_steps(Platform::MacOS, ObFacts::{ tools: ObFact::FactFailed, channels: ObFact::FactFailed, permissions: ObFact::FactFailed, spaces: ObFact::FactFailed, online: true }) == all)
+  // (a Mac's browser has nothing of the system to ask for, a server without plugins or Spaces nothing of those; the
+  // shortcut is told of on every one)
+  let none = ObFacts::{ tools: ObFact::FactUnavailable, channels: ObFact::FactUnavailable, permissions: ObFact::FactUnavailable, spaces: ObFact::FactUnavailable, online: true }
+  debug_assert(ob_steps(Platform::MacOS, none) == [ObStep::ObRouter])
+  debug_assert(ob_button(obt_at(Platform::MacOS, none), none) == ObButton::ButtonNext)
+}
+
+test "onboarding flow: the welcome is left by its one button, or closed, and by nothing else" {
+  let f = obt_facts()
+  let s = obt_start(Platform::MacOS, f)
+  debug_assert(s.phase == ObPhase::ObEntering)
+  // (what the app comes to know meanwhile, a step's own ways on and back, an answer nobody asked for)
+  let known = obt_mac_facts()
+  for facts in [f, known, ObFacts::untold()] {
+    for e in [ObEvent::ObPass, ObEvent::ObBack, ObEvent::ObLeft, ObEvent::ObTold, ObEvent::ObAsked("google"), ObEvent::ObAnswered(obt_ask("google", 1), true), ObEvent::ObCalledOff(obt_ask("google", 1)), ObEvent::ObSaved("space-1", true, obt_ask(ob_space_ask, 1), ""), ObEvent::ObLooked("signal"), ObEvent::ObPicked("accessibility"), ObEvent::ObAccount("lin@example.com"), ObEvent::ObDraws(obt_draft())] {
+      debug_assert(ob_next(s, facts, e) == (s, []))
+    }
+  }
+  let (begun, fx) = ob_next(s, f, ObEvent::ObMain)
+  debug_assert(begun == ObFlow::{ ..s, phase: ObPhase::ObAsking } && fx.length() == 0, "Start: the first step, and nothing asked for")
+  let (closed, fx) = ob_next(s, f, ObEvent::ObSkipAll)
+  debug_assert(closed.phase == ObPhase::ObLeaving && fx == [ObFx::FxHome], "closed: Home")
+  // (told while the welcome stood there: the steps are what is left when Start is pressed)
+  debug_assert(ob_next(s, known, ObEvent::ObMain).0.steps == [ObStep::ObMac, ObStep::ObSpace])
+  let g = PermStatus::PermGranted
+  let (home, fx) = ob_next(s, ObFacts::{ ..known, permissions: obt_allows(g, g, g), spaces: ObFact::FactKnown(1) }, ObEvent::ObMain)
+  debug_assert(home.phase == ObPhase::ObLeaving && fx == [ObFx::FxHome], "nothing left by then: straight to Home")
+}
+
+test "onboarding flow: an answer to an earlier attempt or an earlier show changes nothing" {
+  let f = obt_facts()
+  let s0 = obt_at(Platform::MacOS, f)
+  let (s1, fx1) = ob_next(s0, f, ObEvent::ObAsked("google"))
+  debug_assert(fx1 == [ObFx::FxConnect(obt_ask("google", 1))] && s1.waits("google") == Some(obt_ask("google", 1)))
+  // (its browser tab closed, or left behind another: asked again from the same row)
+  let (s2, fx2) = ob_next(s1, f, ObEvent::ObAsked("google"))
+  debug_assert(fx2 == [ObFx::FxConnect(obt_ask("google", 2))] && s2.asks.length() == 1)
+  for late in [ObEvent::ObAnswered(obt_ask("google", 1), false), ObEvent::ObAnswered(obt_ask("google", 1), true), ObEvent::ObCalledOff(obt_ask("google", 1))] {
+    debug_assert(ob_next(s2, f, late) == (s2, []), "the first tab's end, late")
+  }
+  // (shown again, for another account say: what the first show asked for is nobody's, though it was attempt 2 as well)
+  let shown = ob_next(ob_start(Platform::MacOS, f, obt_draft(), "space-2", show=2), f, ObEvent::ObMain).0
+  let (again, fx) = ob_next(ob_next(shown, f, ObEvent::ObAsked("google")).0, f, ObEvent::ObAsked("google"))
+  debug_assert(fx == [ObFx::FxConnect(ObAsk::{ show: 2, id: "google", attempt: 2 })])
+  debug_assert(ob_next(again, f, ObEvent::ObAnswered(obt_ask("google", 2), false)) == (again, []))
+  // (called off: nothing said of it, and the way on is open)
+  let (s4, _) = ob_next(s2, f, ObEvent::ObCalledOff(obt_ask("google", 2)))
+  debug_assert(s4.waits("google") is None && s4.failed.length() == 0 && ob_button(s4, f) == ObButton::ButtonSkip)
+  // (refused: said on its row, asked again from there)
+  let (s5, _) = ob_next(s2, f, ObEvent::ObAnswered(obt_ask("google", 2), false))
+  debug_assert(s5.failed == ["google"])
+  debug_assert(ob_next(s5, f, ObEvent::ObAsked("google")).0.failed.length() == 0)
+}
+
+test "onboarding flow: a channel looked at is not asked for; its button starts it, and each keeps its own attempt" {
+  let f = obt_tools(obt_facts(), ["google"])
+  let s0 = obt_at(Platform::MacOS, f)
+  debug_assert(s0.step() == ObStep::ObRouter && ob_button(s0, f) == ObButton::ButtonLink("imessage"))
+  let (s1, fx) = ob_next(s0, f, ObEvent::ObLooked("telegram"))
+  debug_assert(fx.length() == 0 && s1.asks.length() == 0 && ob_button(s1, f) == ObButton::ButtonLink("telegram"))
+  let (s2, fx) = ob_next(s1, f, ObEvent::ObMain)
+  debug_assert(fx == [ObFx::FxLink(obt_ask("telegram", 1), "")] && ob_button(s2, f) == ObButton::ButtonWaiting("telegram"))
+  // (another looked at while the browser is open: its own button, the first still waited for)
+  let (s3, _) = ob_next(s2, f, ObEvent::ObLooked("signal"))
+  debug_assert(ob_button(s3, f) == ObButton::ButtonLink("signal") && s3.waits("telegram") == Some(obt_ask("telegram", 1)))
+  // (without any of them, the way on is one press)
+  debug_assert(ob_next(s3, f, ObEvent::ObPass).0.step() == ObStep::ObMac)
+  // (linked over there: said here at once, whichever is looked at and whether or not its attempt was answered)
+  debug_assert(ob_button(s3, obt_link(f, "telegram", ObLinkState::LinkLive)) == ObButton::ButtonNext)
+}
+
+test "onboarding flow: what the button does for a channel is as the channel stands, and only a working link is one" {
+  let f = obt_tools(obt_facts(), ["google"])
+  let s = obt_at(Platform::MacOS, f)
+  let told = fn(state : ObLinkState) -> (ObButton, Bool) {
+    let facts = obt_link(f, "imessage", state)
+    (ob_button(s, facts), ob_settled(facts, ObStep::ObRouter))
+  }
+  debug_assert(told(ObLinkState::LinkReading) == (ObButton::ButtonChecking("imessage"), false))
+  debug_assert(told(ObLinkState::LinkOpen) == (ObButton::ButtonLink("imessage"), false))
+  debug_assert(told(ObLinkState::LinkWaiting) == (ObButton::ButtonWaiting("imessage"), false))
+  debug_assert(told(ObLinkState::LinkExpired) == (ObButton::ButtonLink("imessage"), false), "over: a new code")
+  debug_assert(told(ObLinkState::LinkRepair) == (ObButton::ButtonLink("imessage"), false), "an old link: linked anew")
+  debug_assert(told(ObLinkState::LinkRefused) == (ObButton::ButtonLink("imessage"), false))
+  debug_assert(told(ObLinkState::LinkUnread) == (ObButton::ButtonRetry("imessage"), false))
+  debug_assert(told(ObLinkState::LinkLive) == (ObButton::ButtonNext, true))
+  // (being read, it is not asked for; not read, it is read again and not linked over whatever is there)
+  debug_assert(ob_next(s, obt_link(f, "imessage", ObLinkState::LinkUnread), ObEvent::ObMain) == (s, [ObFx::FxRead("imessage")]))
+  // (the list itself)
+  let none = ObFacts::{ ..f, channels: ObFact::FactFailed }
+  debug_assert(ob_next(s, none, ObEvent::ObMain) == (s, [ObFx::FxRead(ob_channels_ask)]))
+}
+
+test "onboarding flow: over a line several people share, iMessage is linked for the account given" {
+  let f = obt_link(obt_tools(obt_facts(), ["google"]), "imessage", ObLinkState::LinkAccount)
+  let s = obt_at(Platform::MacOS, f)
+  debug_assert(ob_button(s, f) == ObButton::ButtonUnnamed("imessage") && ob_button(s, f).asks(), "nothing to press yet, and the way on beside it")
+  debug_assert(ob_next(s, f, ObEvent::ObMain) == (s, []) && ob_next(s, f, ObEvent::ObPass).0.step() == ObStep::ObMac)
+  let (given, _) = ob_next(s, f, ObEvent::ObAccount("lin@example.com"))
+  let (asked, fx) = ob_next(given, f, ObEvent::ObMain)
+  debug_assert(fx == [ObFx::FxLink(obt_ask("imessage", 1), "lin@example.com")] && ob_button(asked, f) == ObButton::ButtonWaiting("imessage"))
+  // (another account: the first's answer is nobody's)
+  let (other, _) = ob_next(asked, f, ObEvent::ObAccount("lin.w@example.com"))
+  debug_assert(ob_button(other, f) == ObButton::ButtonLink("imessage"))
+  debug_assert(ob_next(other, f, ObEvent::ObAnswered(obt_ask("imessage", 1), false)) == (other, []))
+  debug_assert(ob_next(asked, f, ObEvent::ObAccount("lin@example.com")) == (asked, []), "the same one written again changes nothing")
+  // (refused: what is said of it goes with the account it was)
+  let (refused, _) = ob_next(asked, f, ObEvent::ObAnswered(obt_ask("imessage", 1), false))
+  debug_assert(refused.failed == ["imessage"] && ob_next(refused, f, ObEvent::ObAccount("")).0.failed == [])
+}
+
+test "onboarding flow: the channels may be told late, or less of them: the one looked at is always one there is" {
+  let only = fn(ids : Array[String]) -> ObFact[Array[ObChannel]] {
+    let out : Array[ObChannel] = []
+    for id in ids {
+      out.push(ObChannel::new(id))
+    }
+    ObFact::FactKnown(out)
+  }
+  // (a server with no channel set up: the step tells of the shortcut alone)
+  let bare = ObFacts::{ ..obt_tools(obt_facts(), ["google"]), channels: ObFact::FactUnavailable }
+  let s = obt_at(Platform::MacOS, bare)
+  debug_assert(s.step() == ObStep::ObRouter && ob_channel(s, bare) == "" && ob_button(s, bare) == ObButton::ButtonNext)
+  // (not told yet is not none: nothing to ask for, and nothing said of there being none)
+  debug_assert(ob_button(s, ObFacts::{ ..bare, channels: ObFact::FactUnknown }) == ObButton::ButtonChecking(ob_channels_ask))
+  // (it says so while the step is looked at: its first is looked at, and the button asks for that)
+  let late = ObFacts::{ ..bare, channels: only(["telegram", "signal"]) }
+  debug_assert(ob_channel(s, late) == "telegram" && ob_button(s, late) == ObButton::ButtonLink("telegram"))
+  debug_assert(ob_next(s, late, ObEvent::ObMain).1 == [ObFx::FxLink(obt_ask("telegram", 1), "")])
+  // (one before it in the list does not take its place once it is picked; gone, the first there is does)
+  let (picked, _) = ob_next(s, late, ObEvent::ObLooked("signal"))
+  debug_assert(ob_channel(picked, ObFacts::{ ..late, channels: only(ob_channel_ids) }) == "signal")
+  debug_assert(ob_button(picked, ObFacts::{ ..late, channels: only(["telegram"]) }) == ObButton::ButtonLink("telegram"))
+}
+
+test "onboarding flow: the Mac's grants are asked one by one; refused ones open Settings, unread ones are read again" {
+  let u = PermStatus::PermUnknown
+  let g = PermStatus::PermGranted
+  let f = obt_mac_facts()
+  let s = obt_at(Platform::MacOS, f)
+  debug_assert(ob_button(s, f) == ObButton::ButtonAllow("screenRecording"))
+  let (w, fx) = ob_next(s, f, ObEvent::ObMain)
+  debug_assert(fx == [ObFx::FxAllow(obt_ask("screenRecording", 1))] && ob_button(w, f) == ObButton::ButtonWaiting("screenRecording"))
+  // (the system's prompt left open: the same button goes on)
+  debug_assert(ob_next(w, f, ObEvent::ObMain).0.step() == ObStep::ObSpace)
+  let one = ObFacts::{ ..f, permissions: obt_allows(g, u, u) }
+  debug_assert(ob_button(ob_next(w, one, ObEvent::ObAnswered(obt_ask("screenRecording", 1), true)).0, one) == ObButton::ButtonAllow("accessibility"))
+  // (refused in the prompt just now, or before: the system asks once, its settings are the way)
+  let (no, _) = ob_next(w, f, ObEvent::ObAnswered(obt_ask("screenRecording", 1), false))
+  debug_assert(ob_next(no, f, ObEvent::ObMain).1 == [ObFx::FxSettings("screenRecording")])
+  let refused = ObFacts::{ ..f, permissions: obt_allows(g, PermStatus::PermDenied, u) }
+  debug_assert(ob_next(s, refused, ObEvent::ObMain).1 == [ObFx::FxSettings("accessibility")])
+  // (one that could not be read is not asked for: what can be comes first, then it is read again, and it can be passed)
+  let x = PermStatus::PermUnreadable
+  debug_assert(ob_button(s, ObFacts::{ ..f, permissions: obt_allows(x, u, u) }) == ObButton::ButtonAllow("accessibility"))
+  let blind = ObFacts::{ ..f, permissions: obt_allows(x, g, g) }
+  debug_assert(ob_next(s, blind, ObEvent::ObMain) == (s, [ObFx::FxRead("screenRecording")]))
+  debug_assert(ob_button(s, blind).asks() && ob_next(s, blind, ObEvent::ObPass).0.step() == ObStep::ObSpace)
+  let again = ObFacts::{ ..f, permissions: ObFact::FactKnown(HostPermissions::{ ..obt_perms(x, g, g), reading: true }) }
+  debug_assert(ob_button(s, again) == ObButton::ButtonChecking("screenRecording"), "read again: being checked")
+}
+
+test "onboarding flow: a grant still being read is never asked for, by its button or its row" {
+  let c = PermStatus::PermChecking
+  let u = PermStatus::PermUnknown
+  let f = obt_mac_facts()
+  let s = obt_at(Platform::MacOS, f)
+  for facts in [ObFacts::{ ..f, permissions: obt_allows(c, c, u) }, ObFacts::{ ..f, permissions: ObFact::FactUnknown }] {
+    debug_assert(ob_button(s, facts) == ObButton::ButtonChecking("screenRecording"))
+    debug_assert(ob_next(s, facts, ObEvent::ObAsked("screenRecording")) == (s, []))
+    // (pressed, it goes on without it; and asks the system for nothing)
+    let (on, fx) = ob_next(s, facts, ObEvent::ObMain)
+    debug_assert(on.step() == ObStep::ObSpace && fx.length() == 0 && on.asks.length() == 0)
+  }
+}
+
+test "onboarding flow: Accessibility given for chosen apps alone is not given, whatever else is said of it" {
+  let u = PermStatus::PermUnknown
+  let g = PermStatus::PermGranted
+  let f = obt_mac_facts()
+  let s = obt_at(Platform::MacOS, f)
+  // (macOS 27.3's "Choose Apps": only the system's settings make it whole)
+  for hand in [u, PermStatus::PermDenied, g] {
+    let some = ObFacts::{ ..f, permissions: ObFact::FactKnown(HostPermissions::{ ..obt_perms(g, hand, u), chosen_apps_only: true }) }
+    debug_assert(ob_grant(some, "accessibility") == ObGrant::GrantPartly && ob_grant(some, "notifications") == ObGrant::GrantWanted)
+    debug_assert(ob_button(s, some) == ObButton::ButtonSettings("accessibility"))
+    debug_assert(ob_next(s, some, ObEvent::ObMain) == (s, [ObFx::FxSettings("accessibility")]) && ob_next(s, some, ObEvent::ObPass).0.step() == ObStep::ObSpace)
+    debug_assert(ob_steps(Platform::MacOS, ObFacts::{ ..some, spaces: ObFact::FactKnown(1) }) == [ObStep::ObMac], "a second computer still asks for the rest of it")
+  }
+  let unread = ObFacts::{ ..f, permissions: ObFact::FactKnown(HostPermissions::{ ..obt_perms(g, PermStatus::PermChecking, u), chosen_apps_only: true }) }
+  debug_assert(ob_grant(unread, "accessibility") == ObGrant::GrantChecking, "read again: not known by now")
+  // (made whole there: the next one)
+  debug_assert(ob_button(s, ObFacts::{ ..f, permissions: obt_allows(g, g, u) }) == ObButton::ButtonAllow("notifications"))
+}
+
+test "onboarding flow: the grant picked is the one the button asks for, then the next one open, coming round" {
+  let u = PermStatus::PermUnknown
+  let g = PermStatus::PermGranted
+  let f = obt_mac_facts()
+  let s = obt_at(Platform::MacOS, f)
+  let (last, fx) = ob_next(s, f, ObEvent::ObPicked("notifications"))
+  debug_assert(fx.length() == 0 && last.asks.length() == 0, "picking one asks for nothing")
+  debug_assert(ob_grant_wanted(f, from=last.grant) == Some("notifications") && ob_button(last, f) == ObButton::ButtonAllow("notifications"))
+  let (asked, fx) = ob_next(last, f, ObEvent::ObMain)
+  debug_assert(fx == [ObFx::FxAllow(obt_ask("notifications", 1))] && ob_button(asked, f) == ObButton::ButtonWaiting("notifications"))
+  // (another picked while the system's prompt is open: its own button, the first still waited for, and back to that)
+  let (other, _) = ob_next(asked, f, ObEvent::ObPicked("accessibility"))
+  debug_assert(ob_button(other, f) == ObButton::ButtonAllow("accessibility") && other.waits("notifications") == Some(obt_ask("notifications", 1)))
+  debug_assert(ob_button(ob_next(other, f, ObEvent::ObPicked("notifications")).0, f) == ObButton::ButtonWaiting("notifications"))
+  // (given: on from there, round to those before it)
+  let told = ObFacts::{ ..f, permissions: obt_allows(u, u, g) }
+  let (on, _) = ob_next(asked, told, ObEvent::ObAnswered(obt_ask("notifications", 1), true))
+  debug_assert(ob_button(on, told) == ObButton::ButtonAllow("screenRecording"))
+  let (hand, _) = ob_next(on, told, ObEvent::ObPicked("accessibility"))
+  debug_assert(ob_button(hand, ObFacts::{ ..f, permissions: obt_allows(u, g, g) }) == ObButton::ButtonAllow("screenRecording"))
+  // (one given takes nothing from the one asked for)
+  debug_assert(ob_next(hand, told, ObEvent::ObPicked("notifications")) == (hand, []))
+  // (a refused one picked: the way to Settings; one that could not be read: read again)
+  let refused = ObFacts::{ ..f, permissions: obt_allows(u, u, PermStatus::PermDenied) }
+  debug_assert(ob_next(last, refused, ObEvent::ObMain).1 == [ObFx::FxSettings("notifications")])
+  let blind = ObFacts::{ ..f, permissions: obt_allows(PermStatus::PermUnreadable, u, g) }
+  debug_assert(ob_next(ob_next(hand, blind, ObEvent::ObPicked("screenRecording")).0, blind, ObEvent::ObMain).1 == [ObFx::FxRead("screenRecording")])
+  debug_assert(ob_button(hand, ObFacts::{ ..f, permissions: obt_allows(g, g, g) }) == ObButton::ButtonNext)
+}
+
+// (macOS quits and reopens Comma once Screen Recording is allowed: what the last run kept is all there is of it)
+test "onboarding flow: restarted by macOS over Screen Recording, it is back at the Mac's step, the Space as it was drafted" {
+  let u = PermStatus::PermUnknown
+  let g = PermStatus::PermGranted
+  let f = obt_facts()
+  let drafted = ObDraft::{ name: "Trip to Kyoto", icon: "flag", theme: SpaceTheme::plain(), without: ["weather"] }
+  let mut s = ob_next(ob_start(Platform::MacOS, f, obt_draft(), "space-7"), f, ObEvent::ObMain).0
+  for e in [ObEvent::ObDraws(drafted), ObEvent::ObPass, ObEvent::ObLooked("signal"), ObEvent::ObPass, ObEvent::ObMain] {
+    s = ob_next(s, f, e).0
+  }
+  debug_assert(s.step() == ObStep::ObMac && s.waits("screenRecording") is Some(_), "asked for when Comma was quit")
+  let kept = s.resume()
+  debug_assert(kept is Some(_))
+  // (the next run: another draft and another id of its own, which are not used)
+  let again = fn(facts : ObFacts) -> ObFlow { ob_start(Platform::MacOS, facts, obt_draft(), "space-8", resume=kept) }
+  let given = ObFacts::{ ..f, permissions: obt_allows(g, u, u) }
+  let back = again(given)
+  debug_assert(back.phase == ObPhase::ObAsking && back.step() == ObStep::ObMac, "no welcome: the step it was at")
+  debug_assert(back.at == 2 && back.steps.length() == 4, "in the same row of steps")
+  debug_assert(ob_button(back, given) == ObButton::ButtonAllow("accessibility"), "the next grant, not the one just given")
+  debug_assert(back.draft == drafted && back.space_id == "space-7" && back.channel == "signal" && back.asks.length() == 0)
+  // (that was the last of them: the step after it, never the one that is done, nor the welcome)
+  let done = again(ObFacts::{ ..f, permissions: obt_allows(g, g, g) })
+  debug_assert(done.phase == ObPhase::ObAsking && done.step() == ObStep::ObSpace && done.draft == drafted)
+  // (and nothing left at all: it does not show)
+  debug_assert(again(ObFacts::{ ..f, permissions: obt_allows(g, g, g), spaces: ObFact::FactKnown(1) }).phase == ObPhase::ObGone)
+}
+
+test "onboarding flow: back before the app has read what is left, it stays, and goes on by itself only while nobody acts" {
+  let u = PermStatus::PermUnknown
+  let c = PermStatus::PermChecking
+  let g = PermStatus::PermGranted
+  let f = obt_facts()
+  let kept = ObResume::{ steps: ob_steps(Platform::MacOS, f), step: ObStep::ObMac, channel: "", draft: obt_draft(), space_id: "space-1" }
+  let blank = ObFacts::untold()
+  let back = ob_start(Platform::MacOS, blank, obt_draft(), "space-8", resume=Some(kept))
+  debug_assert(back.step() == ObStep::ObMac && back.landing)
+  let told = fn(s : ObFlow, facts : ObFacts) -> ObFlow { ob_next(s, facts, ObEvent::ObTold).0 }
+  // (one of them told, the other two still being read: there is no saying yet)
+  let some = told(back, ObFacts::{ ..f, permissions: obt_allows(c, c, g) })
+  debug_assert(some == back)
+  // (something is left of it: it stays there, for good)
+  let open = told(some, ObFacts::{ ..f, permissions: obt_allows(g, u, g) })
+  debug_assert(open.step() == ObStep::ObMac && !open.landing)
+  let all = ObFacts::{ ..f, permissions: obt_allows(g, g, g) }
+  debug_assert(told(open, all).step() == ObStep::ObMac, "the last one given there: its own button goes on")
+  // (nothing is: on to the next that asks for something)
+  let on = told(some, all)
+  debug_assert(on.step() == ObStep::ObSpace && !on.landing)
+  let (home, fx) = ob_next(some, ObFacts::{ ..all, spaces: ObFact::FactKnown(1) }, ObEvent::ObTold)
+  debug_assert(home.phase == ObPhase::ObLeaving && fx == [ObFx::FxHome])
+  // (the person did something there meanwhile: it does not go from under them)
+  let (picked, _) = ob_next(some, blank, ObEvent::ObPicked("notifications"))
+  debug_assert(told(picked, all).step() == ObStep::ObMac)
+}
+
+test "onboarding flow: what is kept for the next run is only ever a step, and one that names none is the welcome" {
+  let f = obt_facts()
+  let s = obt_start(Platform::MacOS, f)
+  debug_assert(s.resume() is None, "the welcome: it is shown again")
+  let (left, _) = ob_next(ob_next(s, f, ObEvent::ObMain).0, f, ObEvent::ObSkipAll)
+  debug_assert(left.resume() is None && ob_next(left, f, ObEvent::ObLeft).0.resume() is None, "left: nothing to come back to")
+  let bad = ObResume::{ steps: [ObStep::ObTools], step: ObStep::ObMac, channel: "", draft: obt_draft(), space_id: "space-1" }
+  debug_assert(ob_start(Platform::MacOS, f, obt_draft(), "space-8", resume=Some(bad)) == ob_start(Platform::MacOS, f, obt_draft(), "space-8"))
+  // (the Space may have been made just as Comma was quit: tried again it is that one)
+  let known = obt_mac_facts()
+  let mut at = obt_at(Platform::Windows, known)
+  at = ob_next(at, known, ObEvent::ObMain).0
+  debug_assert(at.save == ObSaveState::SaveSaving)
+  let back = ob_start(Platform::Windows, known, obt_draft(), "space-8", resume=at.resume())
+  debug_assert(back.save == ObSaveState::SaveIdle && ob_next(back, known, ObEvent::ObMain).1 == [ObFx::FxMake("space-1", obt_ask(ob_space_ask, 1), obt_draft())])
+}
+
+// (each step in each state it may have to wait or be stuck in)
+fn obt_stuck() -> Array[(String, ObFlow, ObFacts)] {
+  let u = PermStatus::PermUnknown
+  let f = obt_facts()
+  let out : Array[(String, ObFlow, ObFacts)] = []
+  let tools = obt_at(Platform::MacOS, f)
+  out.push(("a tool's browser open", ob_next(tools, f, ObEvent::ObAsked("google")).0, f))
+  out.push(("tools not told", tools, ObFacts::untold()))
+  out.push(("tools not read", tools, ObFacts::{ ..f, tools: ObFact::FactFailed }))
+  let router = ob_next(tools, f, ObEvent::ObPass).0
+  out.push(("channels not told", router, ObFacts::untold()))
+  out.push(("channels not read", router, ObFacts::{ ..f, channels: ObFact::FactFailed }))
+  for id in ob_channel_ids {
+    let at = ob_next(router, f, ObEvent::ObLooked(id)).0
+    out.push((id + " asked for", ob_next(at, f, ObEvent::ObMain).0, f))
+    for state in [("read", ObLinkState::LinkReading), ("waited for", ObLinkState::LinkWaiting), ("over", ObLinkState::LinkExpired), ("broken", ObLinkState::LinkRepair), ("refused", ObLinkState::LinkRefused), ("not read", ObLinkState::LinkUnread)] {
+      out.push((id + " " + state.0, at, obt_link(f, id, state.1)))
+    }
+  }
+  let mac = ob_next(router, f, ObEvent::ObPass).0
+  out.push(("grants not told", mac, ObFacts::untold()))
+  for i, id in ob_mac_grants {
+    let at = ob_next(mac, f, ObEvent::ObPicked(id)).0
+    out.push((id + "'s prompt open", ob_next(at, f, ObEvent::ObMain).0, f))
+    for state in [("checked", PermStatus::PermChecking), ("refused", PermStatus::PermDenied), ("not read", PermStatus::PermUnreadable)] {
+      let of = fn(k : Int) { if k == i { state.1 } else { u } }
+      out.push((id + " " + state.0, at, ObFacts::{ ..f, permissions: obt_allows(of(0), of(1), of(2)) }))
+    }
+  }
+  let space = ob_next(mac, f, ObEvent::ObPass).0
+  let (saving, _) = ob_next(space, f, ObEvent::ObMain)
+  out.push(("Spaces not told", space, ObFacts::untold()))
+  out.push(("Spaces not read", space, ObFacts::{ ..f, spaces: ObFact::FactFailed }))
+  out.push(("the Space on its way", saving, f))
+  out.push(("the Space refused", ob_next(saving, f, ObEvent::ObSaved("space-1", false, obt_ask(ob_space_ask, 1), "")).0, f))
+  out.push(("the Space not answered for", ob_next(saving, f, ObEvent::ObCalledOff(obt_ask(ob_space_ask, 1))).0, f))
+  out
+}
+
+test "onboarding flow: whatever is waited for, the button does something, and on, back and out are open" {
+  let all = obt_stuck()
+  debug_assert(all.length() == 3 + 2 + 3 * 7 + 1 + 3 * 4 + 5, "each of them, \{all.length()}")
+  for x in all {
+    let (name, s, f) = x
+    debug_assert(s.phase == ObPhase::ObAsking, name)
+    // (its own button: on without what is waited for, or a way to try again)
+    let (n, fx) = ob_next(s, f, ObEvent::ObMain)
+    let on = n.at > s.at || n.phase == ObPhase::ObLeaving
+    match ob_button(s, f) {
+      ObButton::ButtonChecking(_) | ObButton::ButtonWaiting(_) | ObButton::ButtonMaking | ObButton::ButtonSkip | ObButton::ButtonNext => debug_assert(on, name + ": the button goes on")
+      ObButton::ButtonUnnamed(_) => debug_assert(false, name + ": nothing to press")
+      _ => debug_assert(fx.length() > 0, name + ": the button tries again")
+    }
+    let (p, _) = ob_next(s, f, ObEvent::ObPass)
+    debug_assert(p.at > s.at || p.phase == ObPhase::ObLeaving, name + ": on")
+    let (b, _) = ob_next(s, f, ObEvent::ObBack)
+    debug_assert(s.at == 0 || b.at == s.at - 1, name + ": back")
+    let (o, fx) = ob_next(s, f, ObEvent::ObSkipAll)
+    debug_assert(o.phase == ObPhase::ObLeaving && fx == [ObFx::FxHome], name + ": out")
+    // (and what comes of it after that takes nobody back, nor on)
+    for ask in s.asks {
+      for late in [ObEvent::ObAnswered(ask, true), ObEvent::ObAnswered(ask, false), ObEvent::ObCalledOff(ask), ObEvent::ObSaved(s.space_id, true, ask, ""), ObEvent::ObSaved(s.space_id, false, ask, "")] {
+        for moved in [p, b, o] {
+          if s.at == 0 && moved == s {
+            continue
+          }
+          let (after, fx) = ob_next(moved, f, late)
+          debug_assert(after.at == moved.at && after.phase == moved.phase && fx.length() == 0, name + ": answered late")
+        }
+      }
+    }
+  }
+}
+
+test "onboarding flow: a Space without a name is not made, and one is made under its name as the app keeps it" {
+  let f = obt_mac_facts()
+  let s = obt_at(Platform::Windows, f)
+  let written = fn(name : String) -> ObFlow { ob_next(s, f, ObEvent::ObDraws(ObDraft::{ ..obt_draft(), name })).0 }
+  for name in ["", "   ", " \t\n "] {
+    let blank = written(name)
+    debug_assert(ob_button(blank, f) == ObButton::ButtonUnnamed(ob_space_ask) && !ob_button(blank, f).asks())
+    debug_assert(ob_next(blank, f, ObEvent::ObMain) == (blank, []), "nothing asked of the server for \{name.length()} blanks")
+    // (nor is anyone kept there for it)
+    debug_assert(ob_next(blank, f, ObEvent::ObSkipAll).0.phase == ObPhase::ObLeaving)
+  }
+  let (_, fx) = ob_next(written("  Trip  to Kyoto "), f, ObEvent::ObMain)
+  debug_assert(fx == [ObFx::FxMake("space-1", obt_ask(ob_space_ask, 1), ObDraft::{ ..obt_draft(), name: "Trip to Kyoto" })])
+  let long = StringBuilder::new()
+  for _ in 0..<(home_space_name_limit + 20) {
+    long.write_string("a")
+  }
+  for x in ob_next(written(long.to_string()), f, ObEvent::ObMain).1 {
+    match x {
+      ObFx::FxMake(_, _, draft) => debug_assert(draft.name.length() == home_space_name_limit, "no longer than one may be")
+      _ => debug_assert(false, "made")
+    }
+  }
+}
+
+test "onboarding flow: the Space is made once: Home waits for the server's word, and a second try is the same Space" {
+  let f = obt_mac_facts()
+  let s = obt_at(Platform::Windows, f)
+  debug_assert(s.step() == ObStep::ObSpace && s.save == ObSaveState::SaveIdle)
+  let (going, fx) = ob_next(s, f, ObEvent::ObMain)
+  debug_assert(fx == [ObFx::FxMake("space-1", obt_ask(ob_space_ask, 1), obt_draft())], "asked for, and no Home yet")
+  debug_assert(going.phase == ObPhase::ObAsking && going.save == ObSaveState::SaveSaving && !going.made() && ob_button(going, f) == ObButton::ButtonMaking)
+  // (drawn on while it is on its way: nothing; and only the server's own word on it counts, the app showing it does not)
+  debug_assert(ob_next(going, f, ObEvent::ObDraws(ObDraft::{ ..obt_draft(), name: "Other" })) == (going, []))
+  let shown = ObFacts::{ ..f, spaces: ObFact::FactKnown(1) }
+  for e in [ObEvent::ObTold, ObEvent::ObAnswered(obt_ask(ob_space_ask, 1), true), ObEvent::ObSaved("space-2", true, obt_ask(ob_space_ask, 2), ""), ObEvent::ObSaved("space-1", true, obt_ask(ob_space_ask, 2), "")] {
+    debug_assert(ob_next(going, shown, e) == (going, []))
+  }
+  // (refused: the step as it was, with why, and the next try is made under the same id)
+  let (back, fx) = ob_next(going, f, ObEvent::ObSaved("space-1", false, obt_ask(ob_space_ask, 1), "Too many Spaces"))
+  debug_assert(fx.length() == 0 && back.phase == ObPhase::ObAsking && back.save == ObSaveState::SaveFailed("Too many Spaces") && back.draft == obt_draft())
+  let (again, fx) = ob_next(back, f, ObEvent::ObMain)
+  debug_assert(fx == [ObFx::FxMake("space-1", obt_ask(ob_space_ask, 2), obt_draft())] && again.save == ObSaveState::SaveSaving)
+  debug_assert(ob_next(again, f, ObEvent::ObSaved("space-1", true, obt_ask(ob_space_ask, 1), "")) == (again, []))
+  let (made, fx) = ob_next(again, f, ObEvent::ObSaved("space-1", true, obt_ask(ob_space_ask, 2), ""))
+  debug_assert(fx == [ObFx::FxHome] && made.phase == ObPhase::ObLeaving && made.made())
+  debug_assert(ob_next(made, f, ObEvent::ObMain).1.length() == 0)
+  debug_assert(ob_next(made, f, ObEvent::ObLeft).0.phase == ObPhase::ObGone)
+  // (no answer at all: pressed again it goes into Home, which nobody says holds the Space)
+  let (home, fx) = ob_next(going, f, ObEvent::ObMain)
+  debug_assert(fx == [ObFx::FxHome] && home.phase == ObPhase::ObLeaving && !home.made())
+}
+
+test "onboarding flow: the connection gone before the answer, the Space may be there: tried again it is brought up to the draft" {
+  let f = obt_mac_facts()
+  let s = obt_at(Platform::Windows, f)
+  let going = ob_next(s, f, ObEvent::ObMain).0
+  let (lost, _) = ob_next(going, f, ObEvent::ObCalledOff(obt_ask(ob_space_ask, 1)))
+  debug_assert(lost.save == ObSaveState::SaveUnknown && lost.phase == ObPhase::ObAsking)
+  // (renamed since, and the app shows a Space by now: still that one, not a second and not left as it was)
+  let named = ObDraft::{ ..obt_draft(), name: "Kyoto" }
+  let (drawn, _) = ob_next(lost, f, ObEvent::ObDraws(named))
+  let shown = ObFacts::{ ..f, spaces: ObFact::FactKnown(1) }
+  debug_assert(ob_next(drawn, shown, ObEvent::ObMain).1 == [ObFx::FxMake("space-1", obt_ask(ob_space_ask, 2), named)])
+  // (gone back while it was on its way: its answer is nobody's, and the next try is the same Space)
+  let two = obt_at(Platform::Windows, obt_tools(f, []))
+  let at = ob_next(two, obt_tools(f, []), ObEvent::ObPass).0
+  debug_assert(at.step() == ObStep::ObSpace)
+  let (back, _) = ob_next(ob_next(at, f, ObEvent::ObMain).0, f, ObEvent::ObBack)
+  debug_assert(back.save == ObSaveState::SaveIdle && back.asks.length() == 0)
+  debug_assert(ob_next(back, f, ObEvent::ObSaved("space-1", true, obt_ask(ob_space_ask, 1), "")) == (back, []))
+}
+
+test "onboarding flow: no Space is made beside one there is, nor before the app knows whether there is one" {
+  let f = obt_mac_facts()
+  let s = obt_at(Platform::Windows, f)
+  let told = fn(spaces : ObFact[Int]) -> (ObButton, Array[ObFx]) {
+    let facts = ObFacts::{ ..f, spaces }
+    (ob_button(s, facts), ob_next(s, facts, ObEvent::ObMain).1)
+  }
+  debug_assert(told(ObFact::FactUnknown) == (ObButton::ButtonChecking(ob_space_ask), [ObFx::FxHome]))
+  debug_assert(told(ObFact::FactFailed) == (ObButton::ButtonRetry(ob_space_ask), [ObFx::FxRead(ob_space_ask)]))
+  debug_assert(told(ObFact::FactKnown(2)) == (ObButton::ButtonNext, [ObFx::FxHome]))
+}
+
+test "onboarding flow: every step can be left, back never leaves it, and what was settled meanwhile is passed over" {
+  let f = obt_facts()
+  let mut s = obt_at(Platform::MacOS, f)
+  debug_assert(ob_next(s, f, ObEvent::ObBack).0 == s)
+  for step in [ObStep::ObTools, ObStep::ObRouter, ObStep::ObMac] {
+    debug_assert(s.step() == step)
+    let (n, fx) = ob_next(s, f, ObEvent::ObPass)
+    debug_assert(fx.length() == 0 && ob_next(n, f, ObEvent::ObBack).0.step() == step)
+    s = n
+  }
+  debug_assert(s.step() == ObStep::ObSpace)
+  let (skipped, fx) = ob_next(s, f, ObEvent::ObPass)
+  debug_assert(fx == [ObFx::FxHome] && skipped.phase == ObPhase::ObLeaving && !skipped.made())
+  // (skipped from the entrance itself)
+  debug_assert(ob_next(obt_start(Platform::Windows, f), f, ObEvent::ObSkipAll).0.phase == ObPhase::ObLeaving)
+  // (told after Start that Telegram works already: on from the tools is the Mac's step, back from there Telegram's)
+  let late = obt_link(f, "telegram", ObLinkState::LinkLive)
+  let (on, _) = ob_next(obt_at(Platform::MacOS, f), late, ObEvent::ObPass)
+  debug_assert(on.step() == ObStep::ObMac && ob_next(on, late, ObEvent::ObBack).0.step() == ObStep::ObRouter)
+}
+
+test "onboarding flow: a new Space holds what the tools brought, less what was taken out" {
+  let f = obt_tools(obt_facts(), ["google", "github"])
+  debug_assert(obt_draft().widgets(f) == ["meetings", "gmail", "github", "weather"])
+  let less = ObDraft::{ ..obt_draft(), without: ["weather"] }
+  debug_assert(less.widgets(f) == ["meetings", "gmail", "github"])
+  // (another tool connected after that is in as well)
+  debug_assert(less.widgets(obt_tools(f, ["google", "github", "slack"])) == ["meetings", "gmail", "github", "slack"])
+}
+
+fn obt_row(id : String, state : ChannelState) -> ChannelRow {
+  ChannelRow::{ ..channel_row_new(id), state }
+}
+
+test "onboarding flow: a channel is linked only where its link works: not an old one, one refused, one not read, or a code" {
+  let now = fixture_now_ms
+  let of = fn(r : ChannelRow) -> ObLinkState {
+    match ob_channel_of(r, now) {
+      Some(c) => c.state
+      None => {
+        debug_assert(false, r.id + " is offered")
+        ObLinkState::LinkOpen
+      }
+    }
+  }
+  for id in ob_channel_ids {
+    debug_assert(of(channel_row_new(id)) == ObLinkState::LinkReading, id)
+    let off = obt_row(id, ChannelState::ChannelOff)
+    debug_assert(of(off) == ObLinkState::LinkOpen, id)
+    let on = ChannelRow::{ ..obt_row(id, ChannelState::ChannelLinked), linked: true }
+    debug_assert(of(on) == ObLinkState::LinkLive, id)
+    // (there is a link in the row, and it is of no use)
+    for issue in ["repair", "revoked"] {
+      debug_assert(of(ChannelRow::{ ..on, state: ChannelState::ChannelAttention, issue }) == ObLinkState::LinkRepair, id + " " + issue)
+    }
+    debug_assert(of(ChannelRow::{ ..on, issue: "unread" }) == ObLinkState::LinkUnread && of(ChannelRow::{ ..off, issue: "unread" }) == ObLinkState::LinkUnread, id)
+    debug_assert(of(ChannelRow::{ ..off, issue: "failed" }) == ObLinkState::LinkRefused, id)
+    // (its code or its page there to be used, then over)
+    let wait = ChannelRow::{ ..obt_row(id, ChannelState::ChannelPending), attempt: true, code: "CM-1", expires_ms: now + 1000L }
+    debug_assert(of(wait) == ObLinkState::LinkWaiting && of(ChannelRow::{ ..wait, linked: true, issue: "repair" }) == ObLinkState::LinkWaiting, id + ": linked anew")
+    debug_assert(of(ChannelRow::{ ..wait, expires_ms: now }) == ObLinkState::LinkExpired, id)
+    // (not set up on this server)
+    debug_assert(ob_channel_of(ChannelRow::{ ..off, usable: false }, now) is None && ob_channel_of(obt_row(id, ChannelState::ChannelUnavailable), now) is None, id)
+  }
+}
+
+test "onboarding flow: a channel is told with whose it is, and while it waits with what to send and where" {
+  let now = fixture_now_ms
+  let of = fn(r : ChannelRow) -> ObChannel { ob_channel_of(r, now).unwrap_or(ObChannel::new("")) }
+  let on = ChannelState::ChannelLinked
+  debug_assert(of(ChannelRow::{ ..obt_row("telegram", on), linked: true, who: "@lin", detail: "comma_bot" }).who == "@lin")
+  let chats = [SignalChat::{ id: "a", name: "Trip", group: true, bound_ms: 0L, number: "" }, SignalChat::{ id: "b", name: "Lin", group: false, bound_ms: 0L, number: "" }]
+  // (Signal: whoever wrote; a code of its own not used yet takes nothing from that)
+  let signal = ChannelRow::{ ..obt_row("signal", ChannelState::ChannelPending), linked: true, attempt: true, chats, code: "comma connect ABC", claims: [("c1", now + 600000L)] }
+  debug_assert(of(signal).state == ObLinkState::LinkLive && of(signal).who == "Lin")
+  // (a person Signal gives no name of: the group's stands for the link; and never the number, which is Comma's own)
+  let unnamed = SignalChat::{ id: "c", name: "", group: false, bound_ms: 0L, number: "+15550111" }
+  debug_assert(of(ChannelRow::{ ..signal, chats: [unnamed, chats[0]] }).who == "Trip")
+  let bare = of(ChannelRow::{ ..signal, chats: [unnamed] })
+  debug_assert((bare.state, bare.who) == (ObLinkState::LinkLive, ""), "linked, with nobody's number said to be theirs")
+  let wait = ChannelState::ChannelPending
+  let im = of(ChannelRow::{ ..obt_row("imessage", wait), attempt: true, code: "CM-1", detail: "+15550199", sender: "+15551234567", expires_ms: now + 600000L })
+  debug_assert((im.to, im.from, im.say, im.ends_ms) == ("+15550199", "+15551234567", "CM-1", now + 600000L))
+  let bot = of(ChannelRow::{ ..obt_row("telegram", wait), attempt: true, detail: "comma_bot" })
+  debug_assert((bot.state, bot.to, bot.say) == (ObLinkState::LinkWaiting, "@comma_bot", ""), "signed in to in the browser: nothing to send")
+  // (Signal's codes each have their own end: the newest is the one shown)
+  let two = of(ChannelRow::{ ..obt_row("signal", wait), attempt: true, code: "comma connect DEF", sender: "+15550111", detail: "+15550111", claims: [("c1", now - 1000L), ("c2", now + 600000L)] })
+  debug_assert((two.state, two.to, two.say, two.ends_ms) == (ObLinkState::LinkWaiting, "+15550111", "comma connect DEF", now + 600000L))
+  // (a claim left by an earlier run, whose words are not told again: there is nothing to send, so it may be asked for)
+  debug_assert(of(ChannelRow::{ ..obt_row("signal", wait), attempt: true, claims: [("c1", now + 600000L)] }).state == ObLinkState::LinkOpen)
+  // (a line several people share asks for the account; one that is full refuses)
+  let off = ChannelState::ChannelOff
+  debug_assert(of(ChannelRow::{ ..obt_row("imessage", off), refused: "imessage_handle_required" }).state == ObLinkState::LinkAccount)
+  let full = of(ChannelRow::{ ..obt_row("imessage", off), refused: "imessage_capacity_reached" })
+  debug_assert((full.state, full.why) == (ObLinkState::LinkRefused, "imessage_capacity_reached"), "refused, and why")
+}
+
+test "onboarding flow: what the app comes to know is told at once, each from where it is kept" {
+  let m = AppModel::new(tasks=[], chat=[], plugins=[])
+  let now = fixture_now_ms
+  let facts = signals::computed(fn(_) { m.onboarding_facts(true, now) })
+  let telegram = fn() -> ObChannel { facts.get().channel("telegram").unwrap_or(ObChannel::new("")) }
+  debug_assert(facts.get() == ObFacts::untold(), "nothing read: nothing said, not that there is nothing")
+  let plugin = fn(id : String, status : PluginStatus) -> Plugin { Plugin::{ ..fixture_plugins()[0], id, status, installed: status == PluginStatus::Connected } }
+  let _ = m.dispatch(AppAction::PluginsLoaded([plugin("github", PluginStatus::Connected), plugin("google", PluginStatus::Connected), plugin("slack", PluginStatus::NeedsSetup), plugin("jira", PluginStatus::Connected)]))
+  debug_assert(facts.get().tools == ObFact::FactKnown(["google", "github"]), "the offered ones that are connected, in their order")
+  let feed = fn(rows : Array[ChannelRow]) -> Unit {
+    let _ = m.dispatch(AppAction::More(MoreAct::Fed(MoreFeed::Channels(ChannelsFeed::{ ..channels_none, channels: rows }))))
+  }
+  let off = ChannelState::ChannelOff
+  feed([obt_row("signal", off), obt_row("telegram", off), obt_row("line", off)])
+  debug_assert(facts.get().channels == ObFact::FactKnown([ObChannel::new("telegram"), ObChannel::new("signal")]), "LINE is not one of them")
+  // (linked over in Telegram: said here with nothing pressed; then its link breaks)
+  let linked = ChannelRow::{ ..obt_row("telegram", ChannelState::ChannelLinked), linked: true, who: "@lin" }
+  feed([linked, obt_row("signal", off)])
+  debug_assert(facts.get().live("telegram") && facts.get().reached() && telegram().who == "@lin")
+  feed([ChannelRow::{ ..linked, state: ChannelState::ChannelAttention, issue: "repair" }, obt_row("signal", off)])
+  debug_assert(!facts.get().reached() && telegram().state == ObLinkState::LinkRepair)
+  feed([ChannelRow::{ ..obt_row("telegram", ChannelState::ChannelUnavailable), usable: false }])
+  debug_assert(facts.get().channels == ObFact::FactUnavailable, "a server that has set none up")
+  let g = PermStatus::PermGranted
+  let _ = m.dispatch(AppAction::HostPermissionsLoaded(obt_perms(g, g, g)))
+  debug_assert(facts.get().permissions == obt_allows(g, g, g) && m.onboarding_facts(false, now).permissions == ObFact::FactUnavailable)
+  // (every account's own Space is not one the person made)
+  let layout = HomeLayout::{ ..HomeLayout::first(), key: "ws", spaces: [HomeSpace::new("a", "", is_default=true)] }
+  let _ = m.dispatch(AppAction::Spaces(SpacesAct::SpacesRows(layout, true, 0, "dev")))
+  debug_assert(facts.get().spaces == ObFact::FactKnown(0))
+  let _ = m.dispatch(AppAction::Spaces(SpacesAct::SpacesRows(HomeLayout::{ ..layout, spaces: [layout.spaces[0], HomeSpace::new("b", "Launch")] }, true, 0, "dev")))
+  debug_assert(facts.get().spaces == ObFact::FactKnown(1))
+}
+
+test "onboarding resume: retain the step, channel and full custom Space, including escaped text" {
+  let theme = SpaceTheme::{ mode: SpaceThemeMode::ThemeDark, points: [(0.123456, 0.234567), (0.7, 0.9), (0.5, 0.1)], intensity: 0.5789, grain: 0.03125 }
+  let draft = ObDraft::{ name: "Studio \"雨\" \\ ☃\n", icon: "flag", theme, without: ["weather", "meetings"] }
+  let r = ObResume::{ steps: ob_all_steps, step: ObStep::ObMac, channel: "telegram", draft, space_id: "space-7" }
+  debug_assert(parse_ob_resume(r.to_json()) == Some(r))
+  debug_assert(parse_ob_resume(r.to_json().replace("[\"tools\"", "[\"future\",null,\"tools\"")) == Some(r))
+  debug_assert(parse_ob_resume(r.to_json().replace("\"mac\"", "\"future\"")) == None)
+}
+
+test "onboarding resume: broken data, missing Space identity or a step outside the row cannot resume" {
+  let r = ObResume::{ steps: [ObStep::ObSpace], step: ObStep::ObMac, channel: "", draft: obt_draft(), space_id: "space-7" }
+  for raw in ["", "{", "[]", "{}", r.to_json(), ObResume::{ ..r, steps: [], step: ObStep::ObSpace }.to_json(), ObResume::{ ..r, steps: ob_all_steps, space_id: "" }.to_json()] {
+    debug_assert(parse_ob_resume(raw) == None)
+  }
+}
+
+test "onboarding flow: accept an existing Space from another device only for this attempt" {
+  let f = obt_mac_facts()
+  let saving = ob_next(obt_at(Platform::Windows, f), f, ObEvent::ObMain).0
+  let ask = obt_ask(ob_space_ask, 1)
+  let (landed, effects) = ob_next(saving, f, ObEvent::ObSaved("hsp_other", true, ask, ""))
+  debug_assert(landed.space_id == "hsp_other" && landed.made() && effects == [ObFx::FxHome])
+  debug_assert(ob_next(saving, f, ObEvent::ObSaved("", true, ask, "")) == (saving, []))
+  let refused = ob_next(saving, f, ObEvent::ObSaved("", false, ask, "offline")).0
+  debug_assert(refused.asks == [] && refused.save == ObSaveState::SaveFailed("offline"))
+}
+
+test "onboarding flow: a direct account switch clears the old profile before the new one loads" {
+  let m = AppModel::new(account=Account::{ name: "Alice", email: "alice@example.com", workspace: "home" })
+  m.act(AppAction::AccountSwitched("alice"))
+  debug_assert(m.account.untracked().email == "alice@example.com")
+  m.act(AppAction::AccountSwitched("bob"))
+  debug_assert(m.account.untracked() == Account::{ name: "", email: "", workspace: "" })
+}
+
+test "onboarding return: Lark and Feishu are independent tool connections" {
+  let m = AppModel::new(tasks=[], chat=[], plugins=[])
+  let tools = signals::computed(fn(_) { m.onboarding_facts(false, fixture_now_ms).connected() })
+  for id in ["feishu", "lark"] {
+    let p = Plugin::{ ..fixture_plugins()[0], id, status: PluginStatus::Connected, installed: true }
+    let _ = m.dispatch(AppAction::PluginsLoaded([p]))
+    debug_assert(tools.get() == [id], id)
+  }
+}
+
+test "onboarding persistence: only selected integrations, in card order, once" {
+  let facts = ObFacts::{ ..ObFacts::untold(), tools: ObFact::FactKnown(["google", "github", "slack", "github", "linear", "notion", "feishu", "lark", "figma", "zoom", "monoid", "unknown"]) }
+  let draft = ObDraft::{ ..obt_draft(), without: ["slack"] }
+  debug_assert(draft.plugin_slugs(facts) == ["google", "github", "linear", "notion", "feishu", "lark", "figma", "zoom"])
+  let defaults = ObDraft::{ ..draft, without: ["gmail"] }
+  debug_assert(defaults.plugin_slugs(ObFacts::{ ..facts, tools: ObFact::FactKnown(["google", "monoid", "unknown"]) }) == [])
+}

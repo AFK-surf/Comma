@@ -41,6 +41,17 @@ type CardRun = {
 /** How long an answered card stays up before the next one takes its place. */
 const CARD_RUN_HANDOFF_MS = 700;
 
+/** Undo window before committing dock dismissals to the server. */
+const DISMISS_UNDO_MS = 3500;
+
+type PendingDismissBatch = {
+  conversationId: string | undefined;
+  cards: ChatAttentionCard[];
+  tasks: ChatCreatedTask[];
+  dismissQuestion: ((questionMessageId: string) => void | Promise<unknown>) | undefined;
+  dismissTasks: (targets: readonly (readonly [string, number])[]) => void;
+};
+
 /**
  * Binds this conversation's pending confirmation cards and created Tasks to
  * the dual-bubble dock above the composer.
@@ -141,47 +152,204 @@ export const ChatTaskDock = memo(function ChatTaskDock({
       ),
     [archive]
   );
+  const [pendingDismiss, setPendingDismiss] = useState<PendingDismissBatch | null>(
+    null
+  );
+  const pendingDismissRef = useRef<PendingDismissBatch | null>(null);
+  const undoTimerCancelRef = useRef<(() => void) | undefined>(undefined);
+
+  const flushBatch = useCallback((batch: PendingDismissBatch | null) => {
+    if (!batch) return;
+    const { dismissQuestion, dismissTasks } = batch;
+    if (dismissQuestion && batch.cards.length > 0) {
+      for (const card of batch.cards) {
+        const questionMessageId = card.questionMessageId ?? card.messageId;
+        if (!questionMessageId) continue;
+        try {
+          void Promise.resolve(dismissQuestion(questionMessageId)).catch(
+            () => undefined
+          );
+        } catch {
+          // Continue committing remaining staged items.
+        }
+      }
+    }
+    if (batch.tasks.length > 0) {
+      dismissTasks(
+        batch.tasks.map((task) => [task.conversationId, task.version] as const)
+      );
+    }
+  }, []);
+
+  const commitPendingDismiss = useCallback(() => {
+    undoTimerCancelRef.current?.();
+    undoTimerCancelRef.current = undefined;
+    const batch = pendingDismissRef.current;
+    pendingDismissRef.current = null;
+    setPendingDismiss(null);
+    flushBatch(batch);
+  }, [flushBatch]);
+
+  const stageDismiss = useCallback(
+    (
+      nextCards: readonly ChatAttentionCard[],
+      nextTasks: readonly ChatCreatedTask[]
+    ) => {
+      const validCards = nextCards.filter(
+        (card) => card.dismissible && (card.questionMessageId ?? card.messageId)
+      );
+      if (validCards.length === 0 && nextTasks.length === 0) return;
+      let prev = pendingDismissRef.current;
+      if (prev && prev.conversationId !== conversationId) {
+        undoTimerCancelRef.current?.();
+        undoTimerCancelRef.current = undefined;
+        pendingDismissRef.current = null;
+        flushBatch(prev);
+        prev = null;
+      }
+      const cardIds = new Set(prev?.cards.map((card) => card.id) ?? []);
+      const mergedCards = [...(prev?.cards ?? [])];
+      for (const card of validCards) {
+        if (!cardIds.has(card.id)) {
+          cardIds.add(card.id);
+          mergedCards.push(card);
+        }
+      }
+      const taskIds = new Set(prev?.tasks.map((task) => task.conversationId) ?? []);
+      const mergedTasks = [...(prev?.tasks ?? [])];
+      for (const task of nextTasks) {
+        if (!taskIds.has(task.conversationId)) {
+          taskIds.add(task.conversationId);
+          mergedTasks.push(task);
+        }
+      }
+      const merged: PendingDismissBatch = {
+        conversationId,
+        cards: mergedCards,
+        tasks: mergedTasks,
+        dismissQuestion: onDismissQuestion,
+        dismissTasks: dismissPanelTasks,
+      };
+      pendingDismissRef.current = merged;
+      setPendingDismiss(merged);
+      undoTimerCancelRef.current?.();
+      undoTimerCancelRef.current = uiClock.after(DISMISS_UNDO_MS, commitPendingDismiss);
+    },
+    [
+      commitPendingDismiss,
+      conversationId,
+      dismissPanelTasks,
+      flushBatch,
+      onDismissQuestion,
+    ]
+  );
+
+  const handleUndoDismiss = useCallback(() => {
+    undoTimerCancelRef.current?.();
+    undoTimerCancelRef.current = undefined;
+    pendingDismissRef.current = null;
+    setPendingDismiss(null);
+  }, []);
+
+  // Reconcile staged items against live conversation state so server-answered
+  // or removed items are neither counted in the Undo toast nor re-committed.
+  const activePending = useMemo(() => {
+    if (!pendingDismiss || pendingDismiss.conversationId !== conversationId) {
+      return null;
+    }
+    const liveCardById = new Map(
+      attentionCards.filter((card) => card.dismissible).map((card) => [card.id, card])
+    );
+    const liveTaskById = new Map(items.map((task) => [task.conversationId, task]));
+    const liveCards = pendingDismiss.cards
+      .map((card) => liveCardById.get(card.id))
+      .filter((card): card is ChatAttentionCard => card !== undefined);
+    const liveTasks = pendingDismiss.tasks
+      .map((task) => liveTaskById.get(task.conversationId))
+      .filter((task): task is ChatCreatedTask => task !== undefined);
+    if (liveCards.length === 0 && liveTasks.length === 0) return null;
+    return {
+      ...pendingDismiss,
+      cards: liveCards,
+      tasks: liveTasks,
+    };
+  }, [attentionCards, conversationId, items, pendingDismiss]);
+
+  useEffect(() => {
+    const current = pendingDismissRef.current;
+    if (!current || current.conversationId !== conversationId) return;
+    if (!activePending) {
+      undoTimerCancelRef.current?.();
+      undoTimerCancelRef.current = undefined;
+      pendingDismissRef.current = null;
+      setPendingDismiss(null);
+      return;
+    }
+    const sameCards =
+      activePending.cards.length === current.cards.length &&
+      activePending.cards.every((card, index) => card.id === current.cards[index]?.id);
+    const sameTasks =
+      activePending.tasks.length === current.tasks.length &&
+      activePending.tasks.every(
+        (task, index) =>
+          task.conversationId === current.tasks[index]?.conversationId &&
+          task.version === current.tasks[index]?.version
+      );
+    if (!sameCards || !sameTasks) {
+      pendingDismissRef.current = activePending;
+      setPendingDismiss(activePending);
+    }
+  }, [activePending, conversationId]);
+
+  // Flush any pending undo batch before switching conversations or unmounting
+  // so no staged dismissal is silently dropped.
+  useEffect(() => {
+    return () => {
+      commitPendingDismiss();
+    };
+  }, [commitPendingDismiss, conversationId]);
+
   const handleDismiss = useCallback(
     (task: ChatCreatedTask) => dismissPanelTask(task.conversationId, task.version),
     [dismissPanelTask]
   );
   const handleDismissAll = useCallback(
-    (tasks: readonly ChatCreatedTask[]) =>
-      dismissPanelTasks(
-        tasks.map((task) => [task.conversationId, task.version] as const)
-      ),
-    [dismissPanelTasks]
+    (tasks: readonly ChatCreatedTask[]) => stageDismiss([], tasks),
+    [stageDismiss]
   );
   const handleDismissCard = useMemo(
     () =>
       onDismissQuestion
-        ? (card: ChatAttentionCard) => {
-            if (!card.dismissible) return;
-            const questionMessageId = card.questionMessageId ?? card.messageId;
-            if (!questionMessageId) return;
-            void Promise.resolve(onDismissQuestion(questionMessageId)).catch(
-              () => undefined
-            );
-          }
+        ? (card: ChatAttentionCard) => stageDismiss([card], [])
         : undefined,
-    [onDismissQuestion]
+    [onDismissQuestion, stageDismiss]
   );
   const handleDismissAllCards = useMemo(
     () =>
       onDismissQuestion
-        ? (cards: readonly ChatAttentionCard[]) => {
-            for (const card of cards) {
-              if (!card.dismissible) continue;
-              const questionMessageId = card.questionMessageId ?? card.messageId;
-              if (!questionMessageId) continue;
-              void Promise.resolve(onDismissQuestion(questionMessageId)).catch(
-                () => undefined
-              );
-            }
-          }
+        ? (cards: readonly ChatAttentionCard[]) => stageDismiss(cards, [])
         : undefined,
-    [onDismissQuestion]
+    [onDismissQuestion, stageDismiss]
   );
+
+  const visibleAttentionCards = useMemo(() => {
+    if (!activePending || activePending.cards.length === 0) return attentionCards;
+    const hidden = new Set(activePending.cards.map((card) => card.id));
+    return attentionCards.filter((card) => !hidden.has(card.id));
+  }, [activePending, attentionCards]);
+
+  const visibleItems = useMemo(() => {
+    if (!activePending || activePending.tasks.length === 0) return items;
+    const hidden = new Set(activePending.tasks.map((task) => task.conversationId));
+    return items.filter((task) => !hidden.has(task.conversationId));
+  }, [activePending, items]);
+
+  const dismissUndo = useMemo(() => {
+    if (!activePending) return undefined;
+    const count = activePending.cards.length + activePending.tasks.length;
+    if (count === 0) return undefined;
+    return { count, onUndo: handleUndoDismiss };
+  }, [activePending, handleUndoDismiss]);
   const handleOpen = useCallback(
     (task: ChatCreatedTask, target: ChatTaskOpenTarget) => {
       const title = task.title || copy.chat_ref_task();
@@ -216,10 +384,10 @@ export const ChatTaskDock = memo(function ChatTaskDock({
   // is left; leaving the thread ends the run. Beside Router threads, only
   // cards inside folded threads open one; the rest are shown in the chat.
   const [run, setRun] = useState<CardRun>();
-  const cardsRef = useRef(attentionCards);
+  const cardsRef = useRef(visibleAttentionCards);
   useEffect(() => {
-    cardsRef.current = attentionCards;
-  }, [attentionCards]);
+    cardsRef.current = visibleAttentionCards;
+  }, [visibleAttentionCards]);
   const opensThread = useCallback(
     (card: ChatAttentionCard) =>
       card.messageId !== undefined &&
@@ -320,8 +488,9 @@ export const ChatTaskDock = memo(function ChatTaskDock({
 
   return (
     <ChatTaskPanel
-      attentionCards={attentionCards}
-      items={items}
+      attentionCards={visibleAttentionCards}
+      dismissUndo={dismissUndo}
+      items={visibleItems}
       onArchive={handleArchive}
       onDismiss={handleDismiss}
       onDismissAll={handleDismissAll}

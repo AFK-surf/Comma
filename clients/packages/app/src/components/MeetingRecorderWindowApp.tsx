@@ -1,3 +1,8 @@
+import {
+  coreErrorMessage,
+  requestFailure,
+  type RequestFailure,
+} from "@comma/core/request-failure";
 import { useCommaMessages } from "@comma/i18n/react";
 import { getNativeBridge, type AudioCaptureMicrophones } from "@comma/native-bridge";
 import { MeetingRecorder } from "@comma/ui/components/meeting-recorder";
@@ -18,7 +23,10 @@ export function MeetingRecorderWindowApp() {
   const call = useCall();
   const [devices, setDevices] = useState<AudioCaptureMicrophones["devices"]>([]);
   const [loading, setLoading] = useState(false);
-  const [microphoneError, setMicrophoneError] = useState<string>();
+  const [microphoneFailure, setMicrophoneError] = useState<RequestFailure>();
+  const microphoneError =
+    microphoneFailure &&
+    coreErrorMessage(microphoneFailure, m.ui_meeting_recorder_microphones_failed);
   const [icon, setIcon] = useState<{ bundle: string; url: string | null }>();
   const bundle =
     state.meeting?.kind === "native" ? state.meeting.bundleIdentifier : undefined;
@@ -100,8 +108,8 @@ export function MeetingRecorderWindowApp() {
     setMicrophoneError(undefined);
     try {
       setDevices((await bridge.audioCapture.microphones()).devices);
-    } catch {
-      setMicrophoneError(m.ui_meeting_recorder_microphones_failed());
+    } catch (failure) {
+      setMicrophoneError(requestFailure(failure));
     } finally {
       setLoading(false);
     }
@@ -116,11 +124,7 @@ export function MeetingRecorderWindowApp() {
         generation: state.generation,
       });
     } catch (failure) {
-      setMicrophoneError(
-        failure instanceof Error
-          ? failure.message
-          : m.ui_meeting_recorder_microphones_failed()
-      );
+      setMicrophoneError(requestFailure(failure));
     }
   };
   if (state.phase === "idle") return null;

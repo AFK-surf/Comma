@@ -43,6 +43,7 @@ pub struct HomeWidgetRow {
   pub col : Int
   pub title : String
   pub phase : String
+  pub seed_key : String
   pub placement_owner : String
   pub ui_ref : String
   pub ui : String
@@ -84,6 +85,63 @@ pub struct HomeRequest {
 }
 
 ///|
+pub fn home_update_space_request(id : String, fields : Array[(String, json::Json)], expected_revision~ : Option[Int64] = None) -> HomeRequest {
+  let body = fields.copy()
+  if expected_revision is Some(rev) {
+    body.push(("expected_revision", jint(rev)))
+  }
+  HomeRequest::{ verb: "PATCH", tail: "spaces/" + enc(id), body: encode(jobj(body)) }
+}
+
+///|
+/// Keep the same id on every attempt. Only the server resolves integrations to cards.
+pub fn home_onboarding_space_request(id : String, fields : Array[(String, json::Json)], plugin_slugs : Array[String], only_if_first_custom_space~ : Bool = true) -> HomeRequest {
+  let slugs : Array[json::Json] = []
+  for slug in plugin_slugs { slugs.push(jstr(slug)) }
+  let body = fields.copy()
+  body.push(("id", jstr(id)))
+  body.push(("onboarding", jobj([
+    ("plugin_slugs", json::Json::Array(slugs)),
+    ("only_if_first_custom_space", json::Json::Bool(only_if_first_custom_space)),
+  ])))
+  HomeRequest::{ verb: "POST", tail: "spaces", body: encode(jobj(body)) }
+}
+
+pub fn HomeRequest::is_home_onboarding(self : HomeRequest) -> Bool {
+  self.verb == "POST" && self.tail == "spaces" && kept_json(self.body).get("onboarding") is Some(json::Json::Object(_))
+}
+
+#derive(Eq)
+pub struct HomeWidgetOutcome {
+  pub seed_key : String
+  pub status : String
+  pub widget_id : String
+  pub reason : String
+}
+
+#derive(Eq)
+pub struct HomeSpaceCreated {
+  pub space : HomeSpaceRow
+  pub layout : Option[HomeLayoutRows]
+  pub already_exists : Bool
+  pub widget_outcomes : Array[HomeWidgetOutcome]
+}
+
+///|
+/// Older servers acknowledge only the space. A missing layout does not confirm widget placement.
+pub fn decode_home_space_created(v : json::Json) -> Option[HomeSpaceCreated] {
+  let space = match space_row(part_at(v, "space")) { Some(s) => s; None => return None }
+  let outcomes : Array[HomeWidgetOutcome] = []
+  for item in list_at(v, "widget_outcomes") {
+    outcomes.push(HomeWidgetOutcome::{
+      seed_key: text_at(item, "seed_key"), status: text_at(item, "status"),
+      widget_id: text_at(item, "widget_id"), reason: text_at(item, "reason"),
+    })
+  }
+  Some(HomeSpaceCreated::{ space, layout: decode_home_layout(part_at(v, "layout")), already_exists: true_at(v, "already_exists"), widget_outcomes: outcomes })
+}
+
+///|
 /// As much as the server keeps of a widget's page: how many things, how long a name, how much in one (UTF-8 bytes).
 pub let HOME_RECORDS_MAX : Int = 256
 
@@ -102,13 +160,85 @@ pub fn home_records_request(widget : String, records : Array[(String, String)]) 
 }
 
 ///|
+/// A collection POST with a client id and later edits of that row share one target.
+pub fn HomeRequest::write_target(self : HomeRequest) -> String {
+  if self.verb == "POST" && (self.tail == "spaces" || self.tail == "widgets") {
+    let id = text_at(kept_json(self.body), "id")
+    if id != "" { return self.tail + "/" + enc(id) }
+  }
+  self.tail
+}
+
+///|
+/// Accept only an acknowledgment for the requested Space. Another device may
+/// have won first creation and the response then names a different Space.
+pub fn HomeRequest::confirmed_space_revision(self : HomeRequest, space : json::Json) -> Option[Int64] {
+  let id = text_at(space, "id")
+  if id == "" || (self.verb != "PATCH" && self.verb != "POST") || self.write_target() != "spaces/" + enc(id) {
+    return None
+  }
+  home_layout_revision(space)
+}
+
+pub fn HomeRequest::expected_revision(self : HomeRequest) -> Option[Int64] {
+  revision_at(kept_json(self.body), "expected_revision")
+}
+
+///|
+/// The server lists all active Spaces in the reply, but only the requested
+/// Spaces receive the new revision. Keep their rows before SSE can echo it.
+pub fn HomeRequest::reorder_snapshot(self : HomeRequest, rows : HomeLayoutRows) -> Array[HomeSpaceRow] {
+  if self.verb != "POST" || self.tail != "spaces/reorder" { return [] }
+  let ids = texts_at(kept_json(self.body), "space_ids")
+  let before : Array[HomeSpaceRow] = []
+  for row in rows.spaces {
+    if ids.contains(row.id) { before.push(row) }
+  }
+  before
+}
+
+///|
+/// Return (target, previous revision, confirmed revision) only for moves
+/// that left the editable fields intact. The stream can precede HTTP.
+pub fn HomeLayoutRows::confirmed_reorder(self : HomeLayoutRows, before : Array[HomeSpaceRow], reply : json::Json) -> Array[(String, Int64, Int64)] {
+  let changes : Array[(String, Int64, Int64)] = []
+  for value in list_at(reply, "spaces") {
+    if space_row(value) is Some(row) &&
+      space_exists(before, row.id) is Some(pre) &&
+      row.revision > pre.revision &&
+      row.name == pre.name && row.icon == pre.icon && row.theme == pre.theme &&
+      space_exists(self.spaces, row.id) is Some(now) &&
+      (now.revision == pre.revision || now.revision == row.revision) {
+      changes.push(("spaces/" + enc(row.id), pre.revision, row.revision))
+    }
+  }
+  changes
+}
+
+///|
+/// Advance only an edit that shares the acknowledged base. Creation and undo
+/// establish the first revision of a new Space lifetime.
+pub fn HomeRequest::advance_space_edit(self : HomeRequest, base : Option[Int64], rev : Int64, created~ : Bool = false) -> HomeRequest {
+  if self.verb != "PATCH" || !self.tail.starts_with("spaces/") { return self }
+  let body = kept_json(self.body)
+  if !created && revision_at(body, "expected_revision") != base { return self }
+  let precondition = jobj([("expected_revision", jint(rev))])
+  HomeRequest::{ ..self, body: encode(json_over(body, precondition, deep=false)) }
+}
+
+///|
 /// The one write that sets what `self` and then `next` do; None where they are not both parts of the same thing. Each
 /// says only what it sets, so the later one's is on top.
 pub fn HomeRequest::joined(self : HomeRequest, next : HomeRequest) -> Option[HomeRequest] {
   if self.verb != next.verb || self.tail != next.tail || (self.verb != "PATCH" && self.verb != "PUT") {
     return None
   }
-  Some(HomeRequest::{ ..self, body: encode(json_over(kept_json(self.body), kept_json(next.body), deep=self.verb == "PUT")) })
+  let before = kept_json(self.body)
+  let after = kept_json(next.body)
+  if revision_at(before, "expected_revision") != revision_at(after, "expected_revision") {
+    return None
+  }
+  Some(HomeRequest::{ ..self, body: encode(json_over(before, after, deep=self.verb == "PUT")) })
 }
 
 // (`top`'s fields over `under`'s; `deep`: those of an object in both, one by one)
@@ -243,6 +373,7 @@ fn widget_row(v : json::Json) -> Option[HomeWidgetRow] {
     col: whole_at(v, "col").to_int(),
     title: text_at(v, "title"),
     phase: text_at(v, "phase"),
+    seed_key: text_at(v, "seed_key"),
     placement_owner: text_at(v, "placement_owner"),
     ui_ref: text_at(v, "ui_ref"),
     ui: kept_text(part_at(v, "ui_payload")),
@@ -318,7 +449,11 @@ fn put_widget(rows : Array[HomeWidgetRow], row : HomeWidgetRow, records~ : Bool 
 ///|
 /// Top-level numeric `revision` on a layout snapshot or event (`None` when omitted).
 pub fn home_layout_revision(v : json::Json) -> Option[Int64] {
-  match v.get("revision") {
+  revision_at(v, "revision")
+}
+
+fn revision_at(v : json::Json, key : String) -> Option[Int64] {
+  match v.get(key) {
     Some(json::Json::Int(n)) => Some(n)
     Some(json::Json::Float(f)) => Some(f.to_int64())
     _ => None
@@ -768,6 +903,7 @@ pub fn encode_home_layout(l : HomeLayoutRows) -> json::Json {
       ("col", jint(w.col.to_int64())),
       ("title", jstr(w.title)),
       ("phase", jstr(w.phase)),
+      ("seed_key", jstr(w.seed_key)),
       ("placement_owner", jstr(w.placement_owner)),
       ("ui_ref", jstr(w.ui_ref)),
       ("ui_payload", kept_json(w.ui)),

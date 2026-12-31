@@ -74,13 +74,13 @@ import {
   useInboxDeletedMarks,
   useInboxUnreadMarks,
 } from "./inboxDeletion";
-import { useInboxSyncToasts } from "./useInboxSyncToasts";
+import { useInboxSyncToasts, type InboxLoadError } from "./useInboxSyncToasts";
 import { usePublishTaskSequence, type TaskSequence } from "../tasks/taskSequence";
 import { InboxSectionTabs } from "./threads/InboxSectionTabs";
 import type { InboxSection } from "./threads/inboxSection";
 
 export interface InboxViewProps {
-  loadMoreError?: string | undefined;
+  loadMoreError?: InboxLoadError | undefined;
   loadMorePending?: boolean | undefined;
   onLoadMore?: (() => void) | undefined;
   result: ProductInboxListResult | null;
@@ -546,7 +546,7 @@ export function InboxView({
         </InboxList>
       ) : (
         <ScrollArea
-          className="min-h-0 flex-1"
+          className={cx("min-h-0 flex-1", homeSpaces && "comma-inbox-scroll")}
           contentClassName="flex min-h-full flex-col gap-lg px-md pb-md pt-lg"
           edgeEffect="mask"
           edgeMask={{ endSize: 24, startSize: 16 }}

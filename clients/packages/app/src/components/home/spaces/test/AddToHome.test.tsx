@@ -1,3 +1,4 @@
+import { renderWithLocale } from "../../../../test/renderWithLocale";
 import { visibleReplyThreadMessages } from "../../../chat/thread/replies/ReplyThreadOverlay";
 import { buildConversationLayout } from "../../../chat/thread/layout/conversationLayout";
 import { messageRelationships } from "../../../chat/thread/replies/messageRelationships";
@@ -33,7 +34,11 @@ import {
   readyHomeWidgets,
   resolveHomeWidgets,
 } from "../homeLayoutModel";
-import { projectHomeLayoutValue, useReaderHomeLayout } from "../useReaderHomeLayout";
+import {
+  isRealUiRef,
+  projectHomeLayoutValue,
+  useReaderHomeLayout,
+} from "../useReaderHomeLayout";
 
 beforeEach(() => localStorage.clear());
 
@@ -82,31 +87,29 @@ function show(
     layout = useReaderHomeLayout("ws", "u").layout;
     return null;
   };
-  render(
+  const { switchLocale: setLocale } = renderWithLocale(
     <HomeSpacesScope enabled={enabled}>
-      <CommaI18nProvider locale="en">
-        <CommaAuthContext value={{ userId: "u" } as CommaAuthContextValue}>
-          <CoreProvider client={client}>
-            <Home />
-            <AddToHome
-              groupId="g"
-              part={{
-                kind: "dynamic-ui",
-                uiRef: "ui-rates",
-                contentId: "c",
-                title: "Rates",
-                summary: "1.08",
-                version: 5,
-                conversationId: "cnv",
-                messageId: "m",
-                attachmentIndex: 0,
-              }}
-              workspaceId="ws"
-            />
-            <Toaster />
-          </CoreProvider>
-        </CommaAuthContext>
-      </CommaI18nProvider>
+      <CommaAuthContext value={{ userId: "u" } as CommaAuthContextValue}>
+        <CoreProvider client={client}>
+          <Home />
+          <AddToHome
+            groupId="g"
+            part={{
+              kind: "dynamic-ui",
+              uiRef: "ui-rates",
+              contentId: "c",
+              title: "Rates",
+              summary: "1.08",
+              version: 5,
+              conversationId: "cnv",
+              messageId: "m",
+              attachmentIndex: 0,
+            }}
+            workspaceId="ws"
+          />
+          <Toaster />
+        </CoreProvider>
+      </CommaAuthContext>
     </HomeSpacesScope>
   );
   const add = async () => {
@@ -115,13 +118,20 @@ function show(
     );
     return call.mock.calls.find(([name]) => name === "homeLayout.pinWidget")?.[1];
   };
-  return { add, call, layout: layout!, subscribe };
+  return { setLocale, add, call, layout: layout!, subscribe };
 }
 
 it("goes to the Space the reader is in, and asks nothing where there is one", async () => {
-  const { add } = show([first], "sp_first");
+  const { add, setLocale } = show([first], "sp_first");
   expect(screen.queryByTestId("home-widget-space")).toBeNull();
   expect(await add()).toMatchObject({ spaceId: "sp_first", uiRef: "ui-rates" });
+  const undo = await screen.findByRole("button", { name: "Undo" });
+  setLocale("zh-CN");
+  expect(screen.getByText("已把“Rates”放到“主页”")).toBeVisible();
+  expect(screen.getByRole("button", { name: "撤销" })).toBe(undo);
+  setLocale("en");
+  expect(screen.getByText("Added Rates to Home")).toBeVisible();
+  expect(screen.getByRole("button", { name: "Undo" })).toBe(undo);
 });
 
 it("starts at the Space the reader is in, and goes to the one they choose", async () => {
@@ -1298,4 +1308,17 @@ it("visibleReplyThreadMessages keeps follow-ups chained through a hidden widget-
     new Set(["m-widget"])
   );
   expect(visible.map((m) => m.messageId)).toEqual(["m-root", "m-follow", "m-reply"]);
+});
+
+it("isRealUiRef passes non-UUID uiRefs like ui-rates and blocks synthetic hwg_ fallback IDs", () => {
+  expect(isRealUiRef("ui-rates")).toBe(true);
+  expect(isRealUiRef("ui-rates", "hwg_00000000-0000-0000-0000-000000000001")).toBe(
+    true
+  );
+  expect(isRealUiRef("550e8400-e29b-41d4-a716-446655440000")).toBe(true);
+  expect(isRealUiRef("hwg_00000000-0000-0000-0000-000000000001")).toBe(false);
+  expect(isRealUiRef("hwg_monoid_seed")).toBe(false);
+  expect(isRealUiRef("same-id", "same-id")).toBe(false);
+  expect(isRealUiRef("")).toBe(false);
+  expect(isRealUiRef(undefined)).toBe(false);
 });

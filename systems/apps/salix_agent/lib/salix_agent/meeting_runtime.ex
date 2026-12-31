@@ -21,6 +21,8 @@ defmodule SalixAgent.MeetingRuntime do
   alias SalixStore.Agent, as: StoreAgent
   alias SalixStore.{AgentPGStore, Ids}
 
+  @stage_delivery_timeout_ms 15_000
+
   @doc "Ensure the hidden meeting agent record and state exist."
   @spec ensure_agent(map()) :: :ok | {:error, term()}
   def ensure_agent(request) when is_map(request) do
@@ -193,7 +195,8 @@ defmodule SalixAgent.MeetingRuntime do
                billing_context: request["billing_context"] || %{},
                created_at: request["now"]
              }
-           }
+           },
+           timeout: stage_delivery_timeout_ms()
          ) do
       {:ok, :committed, _targets} -> {:ok, :committed}
       {:ok, :duplicate} -> {:ok, :duplicate}
@@ -319,13 +322,22 @@ defmodule SalixAgent.MeetingRuntime do
     with {:ok, _head} <- StoreAgent.peek(agent_id) do
       case AgentActor.stage_delivery(
              agent_id,
-             meeting_delivery(session_id, source_id, event, billing_context, vfs_events, now)
+             meeting_delivery(session_id, source_id, event, billing_context, vfs_events, now),
+             timeout: stage_delivery_timeout_ms()
            ) do
         {:ok, :committed, _targets} -> {:ok, :created}
         {:ok, :duplicate} -> {:ok, :duplicate}
         {:error, _} = err -> err
       end
     end
+  end
+
+  defp stage_delivery_timeout_ms do
+    SystemsRuntime.get_env(
+      :salix_agent,
+      :meeting_stage_delivery_timeout_ms,
+      @stage_delivery_timeout_ms
+    )
   end
 
   defp meeting_delivery(session_id, source_id, event, billing_context, vfs_events, now) do

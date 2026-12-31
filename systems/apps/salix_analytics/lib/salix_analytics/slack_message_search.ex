@@ -6,6 +6,10 @@ defmodule SalixAnalytics.SlackMessageSearch do
   """
   alias SalixAnalytics.{SlackMessageSearchIndex, SlackSemanticIndex}
 
+  @hybrid_budget_ms 6_500
+  @hybrid_semantic_wait_ms 3_800
+  @hybrid_min_remaining_ms 500
+
   def active?, do: SlackSemanticIndex.active?()
 
   def candidates(scope, connects, request) do
@@ -39,6 +43,8 @@ defmodule SalixAnalytics.SlackMessageSearch do
     if filters.mode == :keyword do
       SlackMessageSearchIndex.candidates(scope, connects, request["query"], nil, filters, 200)
     else
+      deadline = SystemsClock.monotonic_time(:millisecond) + @hybrid_budget_ms
+
       with {:ok, vector} <- SlackSemanticIndex.embed(request["query"]) do
         if filters.mode == :semantic do
           SlackMessageSearchIndex.candidates(
@@ -50,27 +56,49 @@ defmodule SalixAnalytics.SlackMessageSearch do
             200
           )
         else
-          with {:ok, semantic} <-
-                 SlackMessageSearchIndex.candidates(
-                   scope,
-                   connects,
-                   request["query"],
-                   vector,
-                   %{filters | mode: :semantic},
-                   100
-                 ),
-               {:ok, keyword} <-
-                 SlackMessageSearchIndex.candidates(
-                   scope,
-                   connects,
-                   request["query"],
-                   nil,
-                   %{filters | mode: :keyword},
-                   100
-                 ) do
-            {:ok, fuse(semantic, keyword)}
-          end
+          hybrid_candidates(scope, connects, request["query"], vector, filters, deadline)
         end
+      end
+    end
+  end
+
+  defp hybrid_candidates(scope, connects, query, vector, filters, deadline) do
+    semantic_remaining = deadline - SystemsClock.monotonic_time(:millisecond)
+
+    if semantic_remaining < @hybrid_min_remaining_ms do
+      {:error, :semantic_unavailable}
+    else
+      semantic_wait = min(@hybrid_semantic_wait_ms, semantic_remaining)
+      semantic_exec = min(3, max(1, div(semantic_wait, 1_000)))
+
+      with {:ok, semantic} <-
+             SlackMessageSearchIndex.candidates(
+               scope,
+               connects,
+               query,
+               vector,
+               %{filters | mode: :semantic},
+               100,
+               max_execution_time: semantic_exec,
+               query_wait_ms: semantic_wait
+             ),
+           keyword_remaining when keyword_remaining >= @hybrid_min_remaining_ms <-
+             deadline - SystemsClock.monotonic_time(:millisecond),
+           {:ok, keyword} <-
+             SlackMessageSearchIndex.candidates(
+               scope,
+               connects,
+               query,
+               nil,
+               %{filters | mode: :keyword},
+               100,
+               max_execution_time: max(1, div(keyword_remaining, 1_000)),
+               query_wait_ms: keyword_remaining
+             ) do
+        {:ok, fuse(semantic, keyword)}
+      else
+        remaining when is_integer(remaining) -> {:error, :semantic_unavailable}
+        {:error, _} = error -> error
       end
     end
   end

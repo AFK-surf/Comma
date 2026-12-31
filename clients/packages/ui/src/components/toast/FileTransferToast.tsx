@@ -1,3 +1,4 @@
+import { useToastText } from "./useToastText";
 import { useCommaMessages } from "@comma/i18n/react";
 import { useEffect, useRef, type FocusEvent } from "react";
 import {
@@ -23,7 +24,7 @@ import {
   toastStatusIcon,
   toastTitleSmAction,
 } from "./styles";
-import type { ToastAction } from "./types";
+import type { ToastAction, ToastText } from "./types";
 
 export type FileTransferToastFileKind =
   | "image"
@@ -46,8 +47,8 @@ export interface FileTransferToastFile {
 export interface FileTransferToastProps {
   /** `offer` waits for a decision; `progress` is a transfer under way. */
   status: "offer" | "progress" | "success" | "error";
-  title: string;
-  description?: string;
+  title: ToastText;
+  description?: ToastText;
   files: readonly FileTransferToastFile[];
   /** Transferred fraction (0–1) while `status` is `progress`, when known. */
   progress?: number;
@@ -248,15 +249,16 @@ const useHold = (onHoldChange: ((held: boolean) => void) | undefined) => {
 /** A toast card for files arriving from another device, previewing their content. */
 export const FileTransferToast = ({
   actions,
-  description,
+  description: descriptionText,
   files,
   onClose,
   onHoldChange,
   progress,
   status,
   testId,
-  title,
+  title: titleText,
 }: FileTransferToastProps) => {
+  const { title, description } = useToastText(titleText, descriptionText);
   const hold = useHold(onHoldChange);
   return (
     <output

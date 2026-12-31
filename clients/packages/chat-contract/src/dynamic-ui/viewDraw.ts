@@ -279,24 +279,64 @@ export function viewDrawing() {
     Math.abs(value) >= 10_000 ||
     (Math.abs(value) >= 1000 && unit !== "" && unit !== "年");
 
-  /** About how wide `text` is, in ems of the text face. */
+  /** About how wide `text` is, in ems of the text face (calibrated for tabular digits/currency). */
   const textEms = (text: string): number =>
     Array.from(text).reduce((sum, ch) => {
       if ((ch.codePointAt(0) ?? 0) >= 0x1100) return sum + 1;
-      return sum + (" .,:;'|!°ilj".includes(ch) ? 0.3 : ch === "%" ? 0.85 : 0.62);
+      if (" .,:;'|!°ilj".includes(ch)) return sum + 0.32;
+      if (ch === "%") return sum + 0.88;
+      if ("0123456789$€£¥₩₹+-".includes(ch)) return sum + 0.65;
+      return sum + 0.62;
     }, 0);
 
-  const FIGURE_STEPS = [36, 30, 24, 20, 15] as const;
+  const FIGURE_STEPS = [36, 30, 24, 20, 18, 15, 13, 12] as const;
+
+  /**
+   * Width of a figure and its optional unit at `size` (fixed 4pt gap + fixed unit font size
+   * 15pt when main > 24pt else 13pt, plus 1.5pt safety margin). Supports an optional DOM/native
+   * `measureWidth` callback while keeping `viewDrawing` zero-DOM and pure.
+   */
+  function figureWidth(
+    value: string,
+    unit: string,
+    size: number,
+    measureWidth?: (text: string, fontSize: number, tabular: boolean) => number
+  ): number {
+    const valW = value
+      ? measureWidth
+        ? measureWidth(value, size, true)
+        : size * textEms(value)
+      : 0;
+    const unitFontSize = size > 24 ? 15 : 13;
+    const unitW = unit
+      ? 4 +
+        (measureWidth
+          ? measureWidth(unit, unitFontSize, false)
+          : unitFontSize * textEms(unit))
+      : 0;
+    return valW + unitW + 1.5;
+  }
 
   /** The largest type, up to `most`, a figure and its unit take one line of `room` in. */
   function figureSize(
     value: string,
     unit: string,
     room: number,
-    most: (typeof FIGURE_STEPS)[number]
+    most: (typeof FIGURE_STEPS)[number],
+    options?: {
+      minSize?: (typeof FIGURE_STEPS)[number];
+      measureWidth?: (text: string, fontSize: number, tabular: boolean) => number;
+    }
   ): (typeof FIGURE_STEPS)[number] {
-    const ems = textEms(value) + (unit ? textEms(unit) * 0.6 + 0.15 : 0);
-    return FIGURE_STEPS.find((size) => size <= most && size * ems <= room) ?? 15;
+    const minSize = options?.minSize ?? 15;
+    const measure = options?.measureWidth;
+    const found = FIGURE_STEPS.find(
+      (size) =>
+        size <= most &&
+        size >= minSize &&
+        figureWidth(value, unit, size, measure) <= room
+    );
+    return found ?? (most < minSize ? most : minSize);
   }
 
   /** The width a view's body is laid out for, in points. */
@@ -448,6 +488,7 @@ export function viewDrawing() {
     levelFigures,
     groupsFigure,
     textEms,
+    figureWidth,
     figureSize,
     VIEW_ROOM,
     stacksValues,

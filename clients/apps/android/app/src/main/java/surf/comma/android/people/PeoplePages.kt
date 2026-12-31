@@ -335,8 +335,9 @@ internal class PersonPage(private val tab: PeopleTab, private val model: PeopleM
                                     activity,
                                     activity.getString(R.string.ds_requests_delete_title),
                                     activity.getString(R.string.ds_requests_delete_description),
-                                    activity.getString(R.string.ds_requests_delete_request),
+                                    activity.getString(R.string.ds_requests_remove_confirm),
                                     destructive = true,
+                                    cancelLabel = activity.getString(R.string.ds_requests_keep_in_list),
                                 ) { model.scope.launch("taskRequests.hide", json("request" to requestId)) }.show()
                             }
                         }

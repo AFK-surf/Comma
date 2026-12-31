@@ -1257,11 +1257,23 @@ defmodule CommaWeb.Coding.Endpoints do
     json(conn, status, body)
   end
 
-  defp error(conn, {:error, {:runs_on, _reason, _source} = refusal}),
-    do: json(conn, 409, %{error: "refused", message: SalixIM.TaskPlacement.message(refusal)})
+  defp error(conn, {:error, {:runs_on, _reason, _source} = refusal}) do
+    locale = Comma.Locale.resolve(conn.assigns[:comma_user], conn)
 
-  defp error(conn, {:error, {:model, _reason} = refusal}),
-    do: json(conn, 409, %{error: "refused", message: SalixIM.TaskPlacement.message(refusal)})
+    json(conn, 409, %{
+      error: "refused",
+      message: SalixIM.TaskPlacement.user_message(refusal, locale: locale)
+    })
+  end
+
+  defp error(conn, {:error, {:model, _reason} = refusal}) do
+    locale = Comma.Locale.resolve(conn.assigns[:comma_user], conn)
+
+    json(conn, 409, %{
+      error: "refused",
+      message: SalixIM.TaskPlacement.user_message(refusal, locale: locale)
+    })
+  end
 
   defp error(conn, {:error, {:conflict, message}}),
     do: json(conn, 409, %{error: "conflict", message: message})

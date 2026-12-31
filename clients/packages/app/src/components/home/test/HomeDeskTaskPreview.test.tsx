@@ -337,7 +337,7 @@ describe("Home decision cards for Tasks waiting for review", () => {
     const onOpenSource = vi.fn();
     renderDeck(core, [reviewItem(task)], { onOpenSource });
     const card = screen.getByTestId("fp-card-task:pricing");
-    await user.click(within(card).getByRole("button", { name: "Details" }));
+    await user.click(within(card).getByRole("button", { name: "View task" }));
     expect(onOpenSource).toHaveBeenCalledWith(expect.objectContaining({ task }));
     expect(screen.getByTestId("fp-deck-sheet")).toBeVisible();
   });

@@ -95,7 +95,14 @@ test "billing words: refusals and a plan change's quote (P2-240, P2-241, P2-357)
   let q = comma_app_state::PlanQuote::{ plan: "max-monthly", effect: "upgrade", amount_minor: 8000L, currency: "usd", period_end_ms: 0L }
   debug_assert(quote_words(q, false) == "Pay $80.00 now to start a new monthly billing cycle today. After payment, remaining subscription credits from your current cycle are replaced with the full new plan allowance (credit packs and welcome credits stay). Any scheduled downgrade is cancelled.", "English upgrade terms")
   debug_assert(quote_words(q, true) == "立即支付 US$80.00 并从今日起开启新月度账期。付款成功后旧套餐本期剩余订阅积分将收回，并全额发放新套餐积分（已购充值包与礼金保留）；原定降档将被取消。", "Chinese upgrade terms")
-  debug_assert(quote_words(comma_app_state::PlanQuote::{ ..q, effect: "keep_current" }, false) == "Cancel the scheduled downgrade and keep your current plan.", "keep")
+  let keep_q = comma_app_state::PlanQuote::{ ..q, effect: "keep_current" }
+  debug_assert(quote_words(keep_q, false) == "Cancel the scheduled downgrade and keep your current plan.", "keep")
+  let max_row = comma_app_state::BillingPlanRow::{ key: "comma_max_monthly", name: "Comma Max", mode: "subscription", currency: "usd", amount_minor: 20000L, credits: 200000000L, period: "month", package_code: "comma_max", package_version: "v1", sale_multiplier: None }
+  debug_assert(billing_plan_display_name([max_row], None, "comma_max_monthly") == "Comma Max", "resolves catalog plan name")
+  debug_assert(billing_plan_display_name([], None, "comma_max_monthly") == "", "never leaks raw internal key")
+  debug_assert(plan_quote_title(q, "Comma Max") == "Switch to Comma Max?" && plan_quote_confirm(q, "Comma Max") == "Switch to Comma Max" && plan_quote_cancel(q) == "Keep current plan", "switch dialog copy with display name")
+  debug_assert(plan_quote_title(q, "") == "Switch plan?" && plan_quote_confirm(q, "") == "Switch plan", "switch dialog copy falls back without raw key")
+  debug_assert(plan_quote_title(keep_q, "Comma Max") == "Cancel scheduled downgrade?" && plan_quote_cancel(keep_q) == "Keep downgrade" && plan_quote_confirm(keep_q, "Comma Max") == "Cancel downgrade", "keep_current dialog copy keeps button semantics clear")
   debug_assert(list_words(["Acme", "Beta", "Core"], false) == "Acme, Beta, and Core" && list_words(["Acme", "Beta"], true) == "Acme和Beta", "organizations listed")
 }
 
@@ -147,7 +154,7 @@ test "Usage & billing: the plan card, the meter, the plans' badge and actions, a
   debug_assert(shows(t, "$20.00 / month · Active"), "the plan's price and status: \{joined(drawn_words(t))}")
   debug_assert(shows(t, "12,840 credits") && !shows(t, "64% left"), "overview shows the balance")
   debug_assert(shows(t, "Current plan") && shows(t, msg("settings_billing_change_plan")) && shows(t, msg("settings_add_credits")) && !shows(t, "$10.00"), "plan actions and collapsed packs")
-  debug_assert(shows(t, "Cancel renewal") && t.query(view::Role::Button, label=msg("settings_billing_buy_seats")) is None, "renewal controls without a seat purchase")
+  debug_assert(shows(t, msg("settings_billing_cancel_renewal")) && t.query(view::Role::Button, label=msg("settings_billing_buy_seats")) is None, "renewal controls without a seat purchase")
   match (t.query(view::Role::Button, label="Redeem"), t.query(view::Role::TextField, label="Redeem code")) {
     (Some(r), Some(f)) => {
       let (rx, _, rw, _) = r.rect
@@ -166,7 +173,7 @@ test "Usage & billing: the plan card, the meter, the plans' badge and actions, a
   debug_assert(sent(fx, comma_app_state::SettingsCmd::Checkout("credits-10")), "the pack checks out")
   let _ = settings_pop_subpage()
   t.run_for(200.0)
-  t.act(view::Role::Button, view::Action::Activate, label="Cancel renewal")
+  t.act(view::Role::Button, view::Action::Activate, label=msg("settings_billing_cancel_renewal"))
   t.run_for(100.0)
   debug_assert(sent(fx, comma_app_state::SettingsCmd::CancelRenewal), "the renewal cancelled")
   // (a portal refused: the plan card says why, red)
@@ -199,7 +206,7 @@ test "Usage & billing with only the monthly plan sold: no period switch and no p
   let annual = comma_app_state::BillingPlanRow::{ ..pb_pro, key: "pro-annual", amount_minor: 19200L, period: "year" }
   let kept = comma_app_state::SettingsFeed::{ ..pb_feed(), billing: Some(comma_app_state::BillingView::{ ..pb_feed().billing.unwrap_or(comma_app_state::billing_view_none), active: Some(annual), pack_expiries: ["2027-01-01 00:00 UTC"] }), plans: [personal] }
   let (_m2, t2, _fx2) = opened(comma_app_state::SettingsTab::UsageBilling, feed=kept)
-  debug_assert(shows(t2, "Cancel renewal") && shows(t2, msg("settings_manage")), "the plan card kept: \{joined(drawn_words(t2))}")
+  debug_assert(shows(t2, msg("settings_billing_cancel_renewal")) && shows(t2, msg("settings_manage")), "the plan card kept: \{joined(drawn_words(t2))}")
   debug_assert(!shows(t2, msg("settings_billing_plans")) && !shows(t2, msg("settings_billing_plans_empty")), "no empty list of plans")
   t2.act(view::Role::Button, view::Action::Activate, label=msg("settings_billing_view_details"))
   t2.run_for(200.0)
@@ -211,7 +218,7 @@ test "Usage & billing with only the monthly plan sold: no period switch and no p
 test "Usage & billing: a monthly subscriber to a plan no longer sold is offered no switch the server would refuse" {
   let personal = comma_app_state::BillingPlanRow::{ ..pb_pro, key: "comma_personal_monthly_v1", name: "Comma Personal", amount_minor: 990L, credits: 80000000L, package_code: "comma_personal", package_version: "2026-12-monthly" }
   let (_m, t, _fx) = opened(comma_app_state::SettingsTab::UsageBilling, feed=comma_app_state::SettingsFeed::{ ..pb_feed(), plans: [personal] })
-  debug_assert(shows(t, msg("settings_billing_change_plan")) && shows(t, msg("settings_billing_legacy_plan_note")) && shows(t, "Cancel renewal") && shows(t, msg("settings_manage")), "the plan kept, how to change it said: \{joined(drawn_words(t))}")
+  debug_assert(shows(t, msg("settings_billing_change_plan")) && shows(t, msg("settings_billing_legacy_plan_note")) && shows(t, msg("settings_billing_cancel_renewal")) && shows(t, msg("settings_manage")), "the plan kept, how to change it said: \{joined(drawn_words(t))}")
   debug_assert(!shows(t, msg("settings_billing_plans")) && t.query(view::Role::Button, label=msg("settings_billing_change_plan")) is None && !shows(t, "Subscribe"), "no switch offered")
   debug_assert(billing_error_words("plan_not_purchasable") == msg("settings_billing_error_plan_not_purchasable"), "a refused switch worded")
   t.dispose()

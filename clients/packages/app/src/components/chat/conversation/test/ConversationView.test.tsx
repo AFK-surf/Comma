@@ -1,3 +1,5 @@
+import { resolveChatMessageText } from "../chatMessageContextMenu";
+import { renderWithLocale } from "../../../../test/renderWithLocale";
 import { advance, flush } from "@comma/test-utils/fake-clock";
 import { testEpoch } from "@comma/test-utils/test-clock";
 import { createScriptedCore } from "@comma/test-utils/scripted-core";
@@ -350,7 +352,11 @@ describe("ConversationView", () => {
     const { defaultConversationBoardId } =
       await import("../../../whiteboard/engine/schema");
 
-    const attachment = { ...localImageAttachment(0), attachmentIndex: 0 };
+    const attachment = {
+      ...localImageAttachment(0),
+      fileName: undefined,
+      attachmentIndex: 0,
+    };
     const taskState = state({
       conversation: {
         id: "cnv_wb_rail",
@@ -403,7 +409,7 @@ describe("ConversationView", () => {
         )
       );
 
-      const img = await screen.findByRole("img", { name: attachment.fileName! });
+      const img = await screen.findByRole("img", { name: "Image" });
       fireEvent.contextMenu(img, { clientX: 100, clientY: 100 });
       fireEvent.click(
         await screen.findByRole("menuitem", { name: "Open in Whiteboard" })
@@ -413,6 +419,7 @@ describe("ConversationView", () => {
       await waitFor(() => expect(incoming).toHaveLength(1));
       expect(incoming[0]).toMatchObject({
         focusExistingOnly: true,
+        title: "",
         asset: expect.objectContaining({
           source_message_id: "msg_rail_img",
           source_attachment_index: 0,
@@ -1348,6 +1355,192 @@ describe("ConversationView", () => {
     await waitFor(() => expect(screen.queryByTestId("provider-quota")).toBeNull());
   });
 
+  it("translates mounted desktop notices and keeps only the recording card for worker instructions", async () => {
+    const prompt =
+      "Process this saved meeting recording in THIS Task. Do not create another Task.";
+    const recording = { messageType: "meeting_recording", brief: true };
+    const cloud = "Sending Robin to join the meeting…";
+    const rows = [
+      message("start", "assistant", "Meeting detected. Waiting for recording.", {
+        messageType: "meeting_context",
+      }),
+      message("audio", "user", prompt, {
+        ...recording,
+        attachments: [
+          {
+            blockType: "file" as const,
+            fileName: "Meeting.m4a",
+            title: "Meeting.m4a",
+            mimeType: "audio/mp4",
+            size: 2048,
+          },
+        ],
+      }),
+      message("fallback", "user", prompt, recording),
+      message("off", "user", "Meeting audio saved. Smart summary is off.", recording),
+      message("failed", "assistant", "Import failed", {
+        actorType: "system",
+        messageType: "meeting_recording_failed",
+      }),
+      message("cloud", "assistant", cloud, { messageType: "meeting_context" }),
+    ];
+    const { container, switchLocale } = renderWithLocale(
+      conversationTree(
+        <ConversationViewWithDraft
+          actions={createActions()}
+          state={state({ messages: rows })}
+        />
+      )
+    );
+    await screen.findByText("Meeting recording saved.");
+    const audio = containerArticle(container, "audio");
+    expect(audio).toHaveTextContent("Meeting.m4a");
+    expect(audio).not.toHaveTextContent("Meeting recording saved.");
+    expect(container).not.toHaveTextContent(prompt);
+    expect(container).toHaveTextContent("Meeting detected. Waiting for recording.");
+    expect(container).toHaveTextContent("Meeting audio saved. Smart summary is off.");
+    expect(container).toHaveTextContent("Could not import the meeting recording");
+    switchLocale("zh-CN");
+    await screen.findByText("会议录音已保存。");
+    expect(container).toHaveTextContent("检测到会议，等待开始录音。");
+    expect(container).toHaveTextContent("会议录音已保存，智能纪要已关闭。");
+    expect(container).toHaveTextContent("多次重试后仍无法从桌面设备导入会议录音。");
+    expect(container).toHaveTextContent(cloud);
+    expect(resolveChatMessageText(audio, rows)).toBe("会议录音已保存。");
+    expect(container).not.toHaveTextContent(prompt);
+  });
+
+  it.each([
+    ["en", "zh-CN", "timeout"],
+    ["zh-CN", "en", "timeout"],
+    ["en", "zh-CN", "too_many"],
+    ["zh-CN", "en", "too_many"],
+  ] as const)(
+    "refreshes the notification from %s to %s and back in place for %s",
+    async (from, to, code) => {
+      const { switchLocale } = renderWithLocale(
+        conversationTree(
+          <ConversationViewWithDraft
+            actions={createActions()}
+            state={state({
+              draftAttachments: [
+                {
+                  error: { code },
+                  id: "att",
+                  isImage: false,
+                  name: "notes.txt",
+                  path: undefined,
+                  size: 4,
+                  status: "failed",
+                },
+              ],
+            })}
+          />
+        ),
+        from
+      );
+      const notice = await screen.findByTestId("chat-upload-error");
+      const retry = within(notice).getByRole("button", {
+        name: from === "en" ? "Retry upload" : "重试上传",
+      });
+      for (const [index, lang] of [from, to, from].entries()) {
+        if (index > 0) switchLocale(lang);
+        const en = lang === "en";
+        expect(screen.getByTestId("chat-upload-error")).toBe(notice);
+        expect(notice).toHaveTextContent(
+          en ? "notes.txt upload failed" : "notes.txt 上传失败"
+        );
+        expect(notice).toHaveTextContent(
+          code === "too_many"
+            ? en
+              ? "A message can include up to 8 attachments"
+              : "一条消息最多包含 8 个附件"
+            : en
+              ? "Upload timed out"
+              : "上传超时"
+        );
+        expect(
+          within(notice).getByRole("button", { name: en ? "Retry upload" : "重试上传" })
+        ).toBe(retry);
+        expect(
+          within(notice).getByRole("button", {
+            name: en ? "Remove attachment" : "移除附件",
+          })
+        ).toBeVisible();
+      }
+      fireEvent.click(
+        within(notice).getByRole("button", {
+          name: from === "en" ? "Dismiss notification" : "关闭通知",
+        })
+      );
+      await waitFor(() => expect(screen.queryByTestId("chat-upload-error")).toBeNull());
+      for (const lang of [to, from]) {
+        switchLocale(lang);
+        await advance(600);
+        expect(screen.queryByTestId("chat-upload-error")).toBeNull();
+      }
+    }
+  );
+
+  it.each(["chat-upload-error", "chat-sync-warning"])(
+    "translates a live %s without reviving a closed one",
+    async (id) => {
+      const upload = id === "chat-upload-error";
+      const actions = createActions();
+      const { switchLocale: setLocale } = renderWithLocale(
+        conversationTree(
+          <ConversationViewWithDraft
+            actions={actions}
+            state={state(
+              upload
+                ? {
+                    draftAttachments: [
+                      {
+                        error: "Offline",
+                        id: "a",
+                        isImage: false,
+                        name: "spec.pdf",
+                        path: undefined,
+                        size: 4,
+                        status: "failed",
+                      },
+                    ],
+                  }
+                : { syncWarning: "suspect-empty" }
+            )}
+          />
+        )
+      );
+      const notice = await screen.findByTestId(id);
+      const button = within(notice).getByRole("button", {
+        name: upload ? "Retry upload" : "Retry now",
+      });
+      setLocale("zh-CN");
+      expect(screen.getByTestId(id)).toBe(notice);
+      expect(notice).toHaveTextContent(
+        upload ? "spec.pdf 上传失败" : "同步异常，内容可能不是最新。"
+      );
+      expect(
+        within(notice).getByRole("button", { name: upload ? "重试上传" : "立即重试" })
+      ).toBe(button);
+      setLocale("en");
+      expect(notice).toHaveTextContent(
+        upload
+          ? "spec.pdf upload failed"
+          : "Sync issue. This content may be out of date."
+      );
+      fireEvent.click(
+        within(notice).getByRole("button", { name: "Dismiss notification" })
+      );
+      await waitFor(() => expect(screen.queryByTestId(id)).toBeNull());
+      for (const language of ["zh-CN", "en"] as const) {
+        setLocale(language);
+        await act(() => vi.advanceTimersByTimeAsync(600));
+        expect(screen.queryByTestId(id)).toBeNull();
+      }
+    }
+  );
+
   it("only surfaces the sync-warning toast while the surface is active", async () => {
     const actions = createActions();
     const control: { setSurfaceActive?: (active: boolean) => void } = {};
@@ -2160,7 +2353,7 @@ describe("ConversationView", () => {
         "failed"
       );
       expect(card).toHaveTextContent(
-        "换一个模型，或在模型与 API 里启用能用它的账户；只有 API Key 能用它时，还要打开「允许按量付费（API Key）」。"
+        "换一个模型，或在模型与 API 里启用能用它的账户；只有 API Key 能用它时，还要打开“允许按量付费（API Key）”。"
       );
       expect(screen.queryByTestId("provider-quota")).toBeNull();
       fireEvent.click(within(card).getByRole("button", { name: "模型与 API" }));
@@ -2388,7 +2581,7 @@ describe("ConversationView", () => {
       </CommaI18nProvider>
     );
 
-    const status = await screen.findByText("请求太频繁，请稍后再试。");
+    const status = await screen.findByText("请求太频繁，稍后再试。");
     expect(screen.queryByText("error: model request failed.")).toBeNull();
     expect(status.closest('[data-slot="ai-activity"]')).toHaveAttribute(
       "data-status",
@@ -3628,6 +3821,27 @@ describe("ConversationView", () => {
     const link = await screen.findByRole("link", { name: "Open Inbox" });
     expect(fireEvent.click(link)).toBe(true);
     expect(onOpenInCommaBrowser).not.toHaveBeenCalled();
+  });
+
+  it("updates an open link menu when the locale changes", async () => {
+    const { switchLocale } = renderWithLocale(
+      conversationTree(
+        <ConversationViewWithDraft
+          actions={createActions()}
+          state={state({
+            messages: [
+              message("msg_link", "assistant", "[Open docs](https://example.com/docs)"),
+            ],
+          })}
+        />
+      )
+    );
+    const link = await screen.findByRole("link", { name: "Open docs" });
+    fireEvent.contextMenu(link, { clientX: 120, clientY: 80 });
+    expect(await screen.findByRole("menuitem", { name: "Copy Link" })).toBeVisible();
+    switchLocale("zh-CN");
+    expect(screen.getByRole("menuitem", { name: "复制链接" })).toBeVisible();
+    expect(screen.getByRole("link", { name: "Open docs" })).toBe(link);
   });
 
   it("opens a link context menu with external, Comma, and copy actions", async () => {
@@ -9926,7 +10140,11 @@ function failedImageAttachment(id: string, name: string) {
   };
 }
 
-function renderConversation(
+function renderConversation(...args: Parameters<typeof conversationTree>) {
+  return render(conversationTree(...args));
+}
+
+function conversationTree(
   element: ReactElement,
   wrap: (ui: ReactElement) => ReactNode = (ui) => ui
 ) {
@@ -9963,13 +10181,11 @@ function renderConversation(
     history: createMemoryHistory({ initialEntries: ["/"] }),
   });
 
-  return render(
-    wrap(
-      <>
-        <RouterProvider router={router} />
-        <Toaster />
-      </>
-    )
+  return wrap(
+    <>
+      <RouterProvider router={router} />
+      <Toaster />
+    </>
   );
 }
 

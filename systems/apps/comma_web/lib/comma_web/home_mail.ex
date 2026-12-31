@@ -1166,17 +1166,17 @@ defmodule CommaWeb.HomeMail do
     # The owner or the Router may have chosen this recheck, so the text does
     # not claim who asked for it.
     text =
-      case {locale, checked} do
-        {"zh-CN", true} ->
+      case {Comma.Locale.zh?(locale), checked} do
+        {true, true} ->
           "提醒你一下：#{linked_subject}。需要我帮忙就直接告诉我；如果已经处理好了，也跟我说一声。"
 
-        {"zh-CN", false} ->
+        {true, false} ->
           "提醒你一下：#{linked_subject}。我没能确认它现在的状态，可以先看看原文。需要我帮忙就直接告诉我。"
 
-        {_, true} ->
+        {false, true} ->
           "A reminder: #{linked_subject}. Tell me if you want help with it, or tell me it is handled."
 
-        {_, false} ->
+        {false, false} ->
           "A reminder: #{linked_subject}. I could not check its latest state, so take a look at the source. Tell me if you want help with it."
       end
 

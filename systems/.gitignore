@@ -60,6 +60,8 @@ docker-compose.local.yml
 
 # Native spinfoam runtime (built by mix compile / the release image).
 /apps/salix_agent/priv/spinfoam
+# Pinned monoid-link CLI binary (fetched by systems/native/monoid-link/fetch.sh).
+/apps/comma_web/priv/monoid-link
 # The Profiles' NIF (systems/profiles/nif; mix compile / the release image).
 /apps/salix_agent/priv/native
 

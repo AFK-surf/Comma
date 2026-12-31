@@ -82,6 +82,11 @@ defmodule SalixWeb.StationHostedTasks do
     end
   end
 
+  @impl true
+  def stillfail_stations(group_id) do
+    SalixEnv.StillfailDevices.list(group_id)
+  end
+
   # Every unenrolled computer with Tasks in the Group's index is checked
   # against its owner, so no page of the Group's devices hides one.
   @impl true

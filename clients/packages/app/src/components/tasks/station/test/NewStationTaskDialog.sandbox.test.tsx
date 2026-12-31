@@ -1,3 +1,4 @@
+import { renderWithLocale } from "../../../../test/renderWithLocale";
 import { createScriptedCore } from "@comma/test-utils/scripted-core";
 import { advance, flush } from "@comma/test-utils/fake-clock";
 import { act, cleanup, render, screen, within } from "@comma/test-utils/render";
@@ -131,7 +132,7 @@ it("closes at once on a coding Task, and its failure toast retries the same Task
     },
   });
   const onClose = vi.fn();
-  render(
+  const { switchLocale: setLocale } = renderWithLocale(
     <>
       {core.wrap(<NewStationTaskDialog onClose={onClose} workspace="w1" />)}
       <Toaster />
@@ -158,7 +159,15 @@ it("closes at once on a coding Task, and its failure toast retries the same Task
   await flush();
   // The window closed on the Task; its failure is a toast with a retry.
   expect(onClose).toHaveBeenCalledTimes(1);
-  await user().click(await screen.findByRole("button", { name: "Retry" }));
+  const retry = await screen.findByRole("button", { name: "Retry" });
+  setLocale("zh-CN");
+  expect(screen.getByText("请求过于频繁，稍后再试。")).toBeVisible();
+  expect(screen.getByRole("button", { name: "重试" })).toBe(retry);
+  setLocale("en");
+  expect(
+    screen.getByText("Too many requests right now. Try again in a moment.")
+  ).toBeVisible();
+  await user().click(retry);
   await flush();
   // Retrying makes the same Task again, as the window made it: the same words and key.
   const starts = core.sentTo("coding.start");

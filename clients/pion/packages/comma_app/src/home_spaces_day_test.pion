@@ -378,13 +378,12 @@ test "Team Workspace Home (#6904): its briefing read with no app connected offer
   m.act(comma_app_state::AppAction::RecommendationsLoaded(comma_app_state::RoutinesFeed::{ ..m.recommendations.get(), sources: [comma_app_state::RoutineSource::named("GitHub"), comma_app_state::RoutineSource::named("Slack")] }))
   t.run_for(600.0)
   debug_assert(t.query(view::Role::Button, label=msg("home_daily_connect_action")) is None, "legacy Connect apps starter stays absent: " + fr_words(t).join(" | "))
-  // (they are managed from the menu of the Space's own blank room)
+  // Space context menu exposes Space actions only (no Connected apps jump to Plugins).
   let (x, y, w, h) = t.get(view::Role::Group, label=msg("home_greet_panel")).rect
   t.right_click(x + w / 2.0, y + h - 90.0)
   t.run_for(300.0)
-  t.click(view::Role::MenuItem, label=msg("home_space_apps"))
-  t.run_for(300.0)
-  debug_assert(m.route.get() == comma_app_state::Route::Place(comma_app_state::Nav::Plugins), "Connected apps opens Plugins")
+  debug_assert(t.query(view::Role::MenuItem, label=msg("home_space_edit")) is Some(_), "Space menu opens with Edit layout")
+  debug_assert(t.query(view::Role::MenuItem, label="Connected apps") is None, "Connected apps removed from Space menu")
   t.dispose()
 }
 
@@ -425,7 +424,7 @@ test "Home Spaces: direct daily calendar row opens in-app browser while briefing
   t.dispose()
 }
 
-test "Home Spaces: parity gate: Connect apps opens Plugins; Invite member sends the core's invite" {
+test "Home Spaces: parity gate: Space menu omits Connected apps; Invite member sends the core's invite" {
   let m = comma_app_state::AppModel::new(tasks=[])
   spaces_on(m)
   hr_spaces_read(m)
@@ -435,9 +434,10 @@ test "Home Spaces: parity gate: Connect apps opens Plugins; Invite member sends 
   let (gx, gy, gw, gh) = t.get(view::Role::Group, label=msg("home_greet_panel")).rect
   t.right_click(gx + gw / 2.0, gy + gh - 90.0)
   t.run_for(300.0)
-  t.click(view::Role::MenuItem, label=msg("home_space_apps"))
-  t.run_for(300.0)
-  debug_assert(m.route.get() == comma_app_state::Route::Place(comma_app_state::Nav::Plugins), "Connected apps menu opens Plugins")
+  debug_assert(t.query(view::Role::MenuItem, label=msg("home_space_edit")) is Some(_), "Space menu opens with Edit layout")
+  debug_assert(t.query(view::Role::MenuItem, label=msg("home_space_rename")) is Some(_), "Space menu has Rename")
+  debug_assert(t.query(view::Role::MenuItem, label="Connected apps") is None, "Connected apps omitted from Space menu")
+  debug_assert(m.route.get() == comma_app_state::Route::Home, "Route stays on Home")
   t.dispose()
   let n = comma_app_state::AppModel::new()
   spaces_on(n)

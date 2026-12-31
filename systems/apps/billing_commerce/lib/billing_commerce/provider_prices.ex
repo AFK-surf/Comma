@@ -72,6 +72,11 @@ defmodule BillingCommerce.ProviderPrices do
     end
   end
 
+  @doc "Update sale metadata on a price obtained under the row lock."
+  def put_locked_sale_flag(price, purchasable) when is_boolean(purchasable) do
+    update_metadata(repo(%{}), Ecto.Adapters.SQL, price, %{"comma_purchasable" => purchasable})
+  end
+
   defp update_metadata(repo, sql, price, metadata) do
     merged = Map.merge(price.metadata, metadata)
 

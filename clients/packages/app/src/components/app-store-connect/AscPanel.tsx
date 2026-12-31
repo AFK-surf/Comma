@@ -82,9 +82,22 @@ export function AscPanel({
   const [country, setCountry] = useState("us");
   // It rises in once, when it opens (asc.css).
   const [entering, setEntering] = useState(true);
-  const { value: status } = useTopic(active ? { topic: "ascStatus", workspace } : null);
+  const { value: plugins } = useTopic(
+    active ? { topic: "plugins", workspace, prefer: "" } : null
+  );
+  const catalogReady =
+    plugins?.status === "ready" &&
+    (!workspace || !plugins.workspace || plugins.workspace === workspace);
+  const installed = catalogReady && plugins.installed.includes("app-store-connect");
+  const uninstalled = catalogReady && !plugins.installed.includes("app-store-connect");
+  const loadFailedFromCatalog = plugins?.status === "error";
+  const canSubscribeAsc = active && installed;
+  const { value: status } = useTopic(
+    canSubscribeAsc ? { topic: "ascStatus", workspace } : null,
+    { lingerMs: 0 }
+  );
   const { value } = useTopic(
-    active
+    canSubscribeAsc
       ? {
           topic: "ascView",
           workspace,
@@ -92,10 +105,11 @@ export function AscPanel({
           app: "",
           country: view === "aso" ? country : "",
         }
-      : null
+      : null,
+    { lingerMs: 0 }
   );
   const entry = ascViewEntry(view);
-  const ready = status?.status === "ready" ? status.data : undefined;
+  const ready = installed && status?.status === "ready" ? status.data : undefined;
   const apps = ready?.connected ? ready.apps : [];
   const appId = ready?.default_app_id ?? apps[0]?.id;
   const app = apps.find((a) => a.id === appId);
@@ -105,7 +119,12 @@ export function AscPanel({
       view,
       ...(view === "aso" ? { country } : {}),
     }).catch(() => undefined);
-  const problem: AscProblem | null = value?.status === "error" ? value.problem : null;
+  const problem: AscProblem | null =
+    uninstalled || (ready !== undefined && !ready.plugin_enabled)
+      ? "plugin_disabled"
+      : value?.status === "error"
+        ? value.problem
+        : null;
   useAscPreload(app?.icon_url);
   const reading = useShownReading(Boolean(value?.reading && value.data));
   // Coming back to a tab that could not read (the person went to sign in, or the read failed) reads it again.
@@ -113,13 +132,17 @@ export function AscPanel({
   useEffect(() => {
     const back = active && !wasActive.current;
     wasActive.current = active;
-    if (back && problem) refresh();
+    if (back && canSubscribeAsc && problem && problem !== "plugin_disabled") refresh();
     // oxlint-disable-next-line react-hooks/exhaustive-deps -- only a return to the tab reads again.
   }, [active]);
 
   const signIn = problem === "not_connected" || problem === "reauthorization_required";
   /** The view shows what it read (a later refresh that failed keeps it, and says so in the header). */
-  const showsData = Boolean(value?.data) && !signIn && problem !== "plugin_disabled";
+  const showsData =
+    Boolean(value?.data) &&
+    !signIn &&
+    problem !== "plugin_disabled" &&
+    !loadFailedFromCatalog;
   const staleAfterFailure = showsData && problem === "load_failed";
   const meta =
     !showsData || !value?.readAt
@@ -205,14 +228,6 @@ export function AscPanel({
             </AscAppNameContext.Provider>
           </div>
         </ScrollArea>
-      ) : !value || value.status === "loading" || value.reading ? (
-        <AscLoading label={entry.title(messages)} />
-      ) : signIn ? (
-        <AscConnect
-          again={problem === "reauthorization_required"}
-          onOpenTask={onOpenTask}
-          workspace={workspace}
-        />
       ) : problem === "plugin_disabled" ? (
         <AscStateMessage
           action={
@@ -226,6 +241,30 @@ export function AscPanel({
           }
           body={messages.asc_disabled()}
           title={messages.asc_shell_disabled_title()}
+        />
+      ) : loadFailedFromCatalog ? (
+        <AscStateMessage
+          action={
+            <Button
+              hierarchy="secondary-gray"
+              onPress={() =>
+                void call("plugins.refresh", { workspace }).catch(() => undefined)
+              }
+              size="medium"
+            >
+              {messages.asc_retry()}
+            </Button>
+          }
+          body={messages.asc_shell_load_failed_body()}
+          title={messages.asc_shell_load_failed_title()}
+        />
+      ) : !value || value.status === "loading" || value.reading ? (
+        <AscLoading label={entry.title(messages)} />
+      ) : signIn ? (
+        <AscConnect
+          again={problem === "reauthorization_required"}
+          onOpenTask={onOpenTask}
+          workspace={workspace}
         />
       ) : (
         <AscStateMessage

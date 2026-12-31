@@ -2,7 +2,7 @@
 // (`ascView`: TestFlight, ASO, App Review, Sales Reports, Xcode Cloud, App Information, In-App Purchases, App Clips).
 // Nothing is kept on the device: a view is read when a tab shows it and again on `asc.refresh` or after a change made
 // from it (`asc.act`). A view without an app names reads the account's status first, for its default app.
-// The New Tab page's launch readiness (`ascSummary`) is one line per view from the server's short-lived summary; it
+// The overview tab's launch readiness (`ascSummary`) is one line per view from the server's short-lived summary; it
 // is read while it shows, and again (past the server's cache) after a change, a refresh or a new default app.
 //
 // Bounds: one status read in flight per workspace; one summary read in flight per shown summary (one per workspace

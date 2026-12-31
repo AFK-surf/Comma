@@ -486,6 +486,334 @@ defmodule SalixMeetNative.RuntimeTest do
     for {name, captions} <- input, do: assert(Transcript.build(captions) == output[name], name)
   end
 
+  test "a caption or ASR received without prior joined status promotes admission and finishes done with artifacts" do
+    {runtime, session, _} = start()
+
+    FakeSession.emit(
+      session,
+      event(
+        "caption",
+        %{"text" => "admitted by caption", "final" => true},
+        "x/devices/2",
+        "captions"
+      )
+    )
+
+    assert %{
+             "event_id" => "mtg_1:in_meeting",
+             "joiner_event" => %{"type" => "status", "status" => "in_meeting"}
+           } = delivered()
+
+    assert %{"event_id" => "mtg_1:captions:1", "captions" => [%{"text" => "admitted by caption"}]} =
+             delivered()
+
+    FakeSession.emit(session, {:ended, :left})
+
+    assert %{"event_id" => "mtg_1:meeting_ended", "joiner_event" => %{"type" => "meeting_ended"}} =
+             delivered()
+
+    assert %{
+             "event_id" => "mtg_1:runtime:done",
+             "status" => "done",
+             "artifacts" => [%{"kind" => "transcript"}]
+           } = delivered()
+
+    ref = Process.monitor(runtime)
+    settle_receive({:DOWN, ^ref, :process, ^runtime, _})
+  end
+
+  test "a meet_asr caption received without prior joined status promotes admission and finishes done" do
+    {runtime, session, _} = start()
+
+    asr = %{
+      "speaker" => "Bob",
+      "text" => "asr evidence",
+      "timestamp" => 1_800_000_000,
+      "source" => "live"
+    }
+
+    send(runtime, {:meet_asr, asr})
+
+    assert %{
+             "event_id" => "mtg_1:in_meeting",
+             "joiner_event" => %{"type" => "status", "status" => "in_meeting"}
+           } = delivered()
+
+    assert %{"event_id" => "mtg_1:captions:1", "captions" => [^asr]} = delivered()
+
+    FakeSession.emit(session, {:ended, :left})
+    assert %{"event_id" => "mtg_1:meeting_ended"} = delivered()
+    assert %{"status" => "done", "artifacts" => [%{"kind" => "transcript"}]} = delivered()
+  end
+
+  test "reconnect attempt confirms admission by attempt_id on ASR evidence and cancels its knock timer" do
+    defmodule ReconnectKnockSession do
+      use GenServer
+
+      def start_link(opts), do: GenServer.start_link(__MODULE__, opts)
+      def emit(pid, msg), do: GenServer.cast(pid, {:emit, msg})
+
+      def start_reconnect_attempt(pid, attempt_id, knock_ms),
+        do: GenServer.call(pid, {:reconnect, attempt_id, knock_ms})
+
+      def confirm_admitted(pid, attempt_id),
+        do: GenServer.cast(pid, {:confirm_admitted, attempt_id})
+
+      def leave(pid), do: GenServer.call(pid, :leave)
+
+      @impl true
+      def init(opts) do
+        send(opts[:test_pid], {:reconnect_session, self()})
+        {:ok, %{subscriber: opts[:subscriber], attempt_id: 1, knock_timer: nil}}
+      end
+
+      @impl true
+      def handle_cast({:emit, msg}, state) do
+        send(state.subscriber, {:meet_native, self(), msg})
+        {:noreply, state}
+      end
+
+      def handle_cast({:confirm_admitted, id}, %{attempt_id: id} = state) do
+        if state.knock_timer, do: SystemsClock.cancel_timer(state.knock_timer)
+        send(state.subscriber, {:meet_native, self(), {:status, %{self: "joined"}}})
+        {:noreply, %{state | knock_timer: nil}}
+      end
+
+      def handle_cast({:confirm_admitted, _stale}, state), do: {:noreply, state}
+
+      @impl true
+      def handle_call({:reconnect, id, knock_ms}, _from, state) do
+        if state.knock_timer, do: SystemsClock.cancel_timer(state.knock_timer)
+        ref = SystemsClock.send_after(self(), {:knock_timeout, id}, knock_ms)
+        send(state.subscriber, {:meet_native, self(), {:status, {:attempt, id}}})
+        {:reply, :ok, %{state | attempt_id: id, knock_timer: ref}}
+      end
+
+      def handle_call(:leave, _from, state) do
+        send(state.subscriber, {:meet_native, self(), {:ended, :left}})
+        {:stop, :normal, :ok, state}
+      end
+
+      @impl true
+      def handle_info({:knock_timeout, id}, %{attempt_id: id} = state) do
+        send(state.subscriber, {:meet_native, self(), {:ended, :admission_timeout}})
+        {:stop, :normal, state}
+      end
+
+      def handle_info(_msg, state), do: {:noreply, state}
+    end
+
+    test_pid = self()
+
+    {:ok, runtime} =
+      Runtime.start_link(
+        request: %{
+          "meeting_id" => "mtg_reconnect",
+          "meet_url" => "https://meet.google.com/abc-defg-hij"
+        },
+        deliver: fn event ->
+          send(test_pid, {:delivered, event})
+          :ok
+        end,
+        session_module: ReconnectKnockSession,
+        session: [test_pid: test_pid]
+      )
+
+    settle_receive({:reconnect_session, session})
+
+    # First attempt joins normally.
+    ReconnectKnockSession.emit(session, {:status, {:attempt, 1}})
+    ReconnectKnockSession.emit(session, {:status, %{self: "joined"}})
+    assert %{"event_id" => "mtg_reconnect:in_meeting"} = delivered()
+
+    # Reconnect starts attempt 2 with a 2s knock timer (simulating CreateMeetingDevice decode failure).
+    :ok = ReconnectKnockSession.start_reconnect_attempt(session, 2, 2_000)
+
+    # Same-attempt (attempt 2) ASR evidence arrives while ever_joined? is already true;
+    # Runtime must confirm attempt 2 and cancel its knock timer.
+    send(
+      runtime,
+      {:meet_asr, %{"speaker" => "Bob", "text" => "still here", "timestamp" => 1_800_000_001}, 2}
+    )
+
+    assert %{"event_id" => "mtg_reconnect:captions:1"} = delivered()
+
+    # Advancing virtual clock past knock_timeout_ms must NOT trigger :admission_timeout.
+    SystemsClock.run_for(2_500)
+    assert Process.alive?(session)
+
+    assert :ok = Runtime.leave(runtime)
+    assert %{"event_id" => "mtg_reconnect:meeting_ended"} = delivered()
+    assert %{"status" => "done"} = delivered()
+  end
+
+  test "late ASR from previous attempt does not confirm admission or cancel knock timer for a new reconnect attempt" do
+    defmodule StaleAsrReconnectSession do
+      use GenServer
+
+      def start_link(opts), do: GenServer.start_link(__MODULE__, opts)
+      def emit(pid, msg), do: GenServer.cast(pid, {:emit, msg})
+
+      def start_reconnect_attempt(pid, attempt_id, knock_ms),
+        do: GenServer.call(pid, {:reconnect, attempt_id, knock_ms})
+
+      def confirm_admitted(pid, attempt_id),
+        do: GenServer.cast(pid, {:confirm_admitted, attempt_id})
+
+      def leave(pid), do: GenServer.call(pid, :leave)
+
+      @impl true
+      def init(opts) do
+        send(opts[:test_pid], {:stale_asr_session, self()})
+
+        {:ok,
+         %{
+           subscriber: opts[:subscriber],
+           test_pid: opts[:test_pid],
+           attempt_id: 1,
+           knock_timer: nil
+         }}
+      end
+
+      @impl true
+      def handle_cast({:emit, msg}, state) do
+        send(state.subscriber, {:meet_native, self(), msg})
+        {:noreply, state}
+      end
+
+      def handle_cast({:confirm_admitted, id}, %{attempt_id: id} = state) do
+        send(state.test_pid, {:confirmed_attempt, id})
+        if state.knock_timer, do: SystemsClock.cancel_timer(state.knock_timer)
+        send(state.subscriber, {:meet_native, self(), {:status, %{self: "joined"}}})
+        {:noreply, %{state | knock_timer: nil}}
+      end
+
+      def handle_cast({:confirm_admitted, _stale}, state), do: {:noreply, state}
+
+      @impl true
+      def handle_call({:reconnect, id, knock_ms}, _from, state) do
+        if state.knock_timer, do: SystemsClock.cancel_timer(state.knock_timer)
+        ref = SystemsClock.send_after(self(), {:knock_timeout, id}, knock_ms)
+        send(state.subscriber, {:meet_native, self(), {:status, {:attempt, id}}})
+        {:reply, :ok, %{state | attempt_id: id, knock_timer: ref}}
+      end
+
+      def handle_call(:leave, _from, state) do
+        send(state.subscriber, {:meet_native, self(), {:ended, :left}})
+        {:stop, :normal, :ok, state}
+      end
+
+      @impl true
+      def handle_info({:knock_timeout, id}, %{attempt_id: id} = state) do
+        send(state.subscriber, {:meet_native, self(), {:ended, :admission_timeout}})
+        {:stop, :normal, state}
+      end
+
+      def handle_info(_msg, state), do: {:noreply, state}
+    end
+
+    test_pid = self()
+
+    {:ok, runtime} =
+      Runtime.start_link(
+        request: %{
+          "meeting_id" => "mtg_stale_asr",
+          "meet_url" => "https://meet.google.com/abc-defg-hij"
+        },
+        deliver: fn event ->
+          send(test_pid, {:delivered, event})
+          :ok
+        end,
+        session_module: StaleAsrReconnectSession,
+        session: [test_pid: test_pid]
+      )
+
+    settle_receive({:stale_asr_session, session})
+
+    # Attempt 1 joins normally.
+    StaleAsrReconnectSession.emit(session, {:status, {:attempt, 1}})
+    StaleAsrReconnectSession.emit(session, {:status, %{self: "joined"}})
+    assert %{"event_id" => "mtg_stale_asr:in_meeting"} = delivered()
+
+    # Reconnect enters attempt 2 with a 2s knock timer.
+    :ok = StaleAsrReconnectSession.start_reconnect_attempt(session, 2, 2_000)
+
+    # Late ASR from attempt 1 arrives: caption is still recorded, but attempt 2 must NOT be confirmed.
+    send(
+      runtime,
+      {:meet_asr,
+       %{"speaker" => "Bob", "text" => "late from attempt 1", "timestamp" => 1_800_000_002}, 1}
+    )
+
+    assert %{"event_id" => "mtg_stale_asr:captions:1"} = delivered()
+    refute_received {:confirmed_attempt, 2}
+
+    # Advancing virtual clock past attempt 2's knock_timeout_ms triggers :admission_timeout.
+    SystemsClock.run_for(2_500)
+    assert %{"event_id" => "mtg_stale_asr:error"} = delivered()
+
+    assert %{
+             "event_id" => "mtg_stale_asr:runtime:failed",
+             "artifacts" => [%{"kind" => "transcript"}]
+           } = delivered()
+
+    ref = Process.monitor(runtime)
+    settle_receive({:DOWN, ^ref, :process, ^runtime, _})
+  end
+
+  test "explicit leave suppresses guest fallback when the exiting session fails login" do
+    defmodule FallbackSpySession do
+      use GenServer
+
+      def start_link(opts) do
+        send(opts[:spy_pid], :fallback_started)
+        GenServer.start_link(__MODULE__, opts)
+      end
+
+      def leave(pid), do: GenServer.call(pid, :leave)
+
+      @impl true
+      def init(opts), do: {:ok, opts}
+
+      @impl true
+      def handle_call(:leave, _from, state), do: {:stop, :normal, :ok, state}
+    end
+
+    test_pid = self()
+
+    {:ok, runtime} =
+      Runtime.start_link(
+        request: %{
+          "meeting_id" => "mtg_leave_fb",
+          "meet_url" => "https://meet.google.com/abc-defg-hij"
+        },
+        deliver: fn event ->
+          send(test_pid, {:delivered, event})
+          :ok
+        end,
+        session_module: FakeSession,
+        session: [test_pid: test_pid, manual_leave: true],
+        fallback: {FallbackSpySession, [spy_pid: test_pid]}
+      )
+
+    settle_receive({:fake_session, session, _})
+
+    leave_task = Task.async(fn -> Runtime.leave(runtime) end)
+    settle_receive({:fake_call, :leave})
+
+    # Old session exits with a login failure while explicit leave is in flight.
+    FakeSession.emit(session, {:ended, {:native, {:token_factory_status, 401}}})
+
+    assert :ok = Task.await(leave_task, :infinity)
+    refute_received :fallback_started
+    assert %{"event_id" => "mtg_leave_fb:error"} = delivered()
+    assert %{"event_id" => "mtg_leave_fb:runtime:failed"} = delivered()
+
+    ref = Process.monitor(runtime)
+    settle_receive({:DOWN, ^ref, :process, ^runtime, _})
+    if Process.alive?(session), do: GenServer.stop(session, :normal)
+  end
+
   defp write_audio do
     path =
       Path.join(

@@ -150,6 +150,23 @@ defmodule Comma.Workspaces do
   def get_by_group(_group_id), do: {:error, :not_found}
 
   @doc """
+  True only when `user_id` is the sole owner and member of a personal `standard`
+  Workspace. Shared, team, or multi-member Workspaces fail closed (`false`).
+  """
+  @spec personal_owner?(map() | nil, String.t() | nil) :: boolean()
+  def personal_owner?(%{"owner_user_id" => owner} = workspace, user_id)
+      when is_binary(user_id) and owner == user_id do
+    if Map.get(workspace, "kind", "standard") == "standard" do
+      members = workspace["members"] || []
+      Enum.map(members, & &1["user_id"]) in [[], [user_id]]
+    else
+      false
+    end
+  end
+
+  def personal_owner?(_workspace, _user_id), do: false
+
+  @doc """
   Whether an exact Salix Group is a Team Workspace's (`kind == "team"`). A Team
   Workspace has no legacy Cloud VM (its cloud machine work runs in L4ES
   sandboxes) while allowing a member to connect their own computers

@@ -364,7 +364,7 @@ fn org_general_category(c : view::View, f : Frame) -> Unit {
           })
         },
         actions=fn(a : view::View) {
-          let _ = comma_ui::dialog_action_node(a, fn() { msg("settings_profile_cancel") }, fn() {
+          let _ = comma_ui::dialog_action_node(a, fn() { if leave_blocked.get() { msg("settings_profile_cancel") } else { msg("team_settings_leave_stay") } }, fn() {
             leave_submitted.set(false)
             comma_ui::cause(fn() { leave_open.set(false) })
           })

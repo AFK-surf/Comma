@@ -120,7 +120,7 @@ export function MeetingRecorderHost({
         } else if (result.repairedCount > 0) {
           toast.success(
             messages.settings_meeting_recovery_repaired_toast({
-              count: String(result.repairedCount),
+              count: result.repairedCount,
             }),
             { id: "meeting-recovery-repaired" }
           );

@@ -17,6 +17,8 @@ defmodule SalixIM.Provider.Slack.MessageRead do
   stale mirror never serves a channel the bot left.
   """
 
+  require Logger
+
   import SalixIM.Provider.Util
 
   alias SalixIM.Provider.Slack.{API, Permalink, SearchQuery, ThreadHistory}
@@ -39,7 +41,7 @@ defmodule SalixIM.Provider.Slack.MessageRead do
   @search_text_chars 400
   @search_snippet_chars 360
   @search_snippet_lead 120
-  @search_params ~w(query count cursor sort sort_dir)
+  @search_params ~w(query count limit cursor sort sort_dir)
   @compact_page_size 30
   # Measured as the JSON string a Loop receives, so the page stays whole
   # inside the 16 KiB Loop tool reply (`SalixAgent.ScriptRun.bounded_envelope/4`).
@@ -84,11 +86,10 @@ defmodule SalixIM.Provider.Slack.MessageRead do
   @spec search(term(), map(), map()) :: {:ok, map()} | {:error, String.t()}
   def search(_tenant, connect, params) when is_map(connect) and is_map(params) do
     with :ok <- reject_unknown_search_params(params),
-         :ok <- reject_search_flags(params),
          {:ok, parsed} <- SearchQuery.parse(params["query"]),
-         {:ok, count} <- search_count(params["count"]),
-         {:ok, sort_dir} <- search_sort(params["sort"], params["sort_dir"]),
-         {:ok, cursor} <- decode_search_cursor(params["cursor"], sort_dir) do
+         {:ok, count} <- search_count(params),
+         {:ok, sort_dir} <- search_sort(params),
+         {:ok, cursor} <- decode_search_cursor_param(params, sort_dir) do
       after_us = date_us(parsed.after_date)
       opts = search_reader_opts(parsed, count, sort_dir, cursor)
 
@@ -465,51 +466,71 @@ defmodule SalixIM.Provider.Slack.MessageRead do
       |> Map.keys()
       |> Enum.map(&to_string/1)
       |> Enum.reject(&(&1 in @search_params))
+      |> Enum.sort()
 
     if extra == [],
       do: :ok,
-      else: {:error, "invalid_arguments"}
+      else:
+        {:error,
+         "unknown parameter(s): #{Enum.join(extra, ", ")}; supported: query, count (or limit), cursor, sort, sort_dir"}
   end
 
-  defp reject_search_flags(params) do
-    cond do
-      present?(params["page"]) -> {:error, "invalid_arguments"}
-      present?(params["highlight"]) -> {:error, "invalid_arguments"}
-      present?(params["backend"]) -> {:error, "invalid_arguments"}
-      str(params["cursor"]) == "*" -> {:error, "invalid_arguments"}
-      true -> :ok
+  defp search_count(params) do
+    has_count = Map.has_key?(params, "count")
+    has_limit = Map.has_key?(params, "limit")
+
+    case {has_count, has_limit} do
+      {false, false} ->
+        {:ok, @search_default}
+
+      {true, false} ->
+        parse_search_bound(params["count"], "count")
+
+      {false, true} ->
+        parse_search_bound(params["limit"], "limit")
+
+      {true, true} ->
+        with {:ok, count} <- parse_search_bound(params["count"], "count"),
+             {:ok, limit} <- parse_search_bound(params["limit"], "limit") do
+          if count == limit,
+            do: {:ok, count},
+            else: {:error, "pass either count or limit, not conflicting values"}
+        end
     end
   end
 
-  defp search_count(value) do
-    case int_or(value, 0) do
-      n when n <= 0 -> {:ok, @search_default}
-      n when n > @search_max -> {:ok, @search_max}
-      n -> {:ok, n}
+  defp parse_search_bound(value, _field) when is_integer(value) and value in 1..@search_max,
+    do: {:ok, value}
+
+  defp parse_search_bound(_value, field),
+    do: {:error, "#{field} must be an integer between 1 and #{@search_max}"}
+
+  defp search_sort(params) do
+    with :ok <- validate_sort(Map.fetch(params, "sort")),
+         {:ok, dir} <- validate_sort_dir(Map.fetch(params, "sort_dir")) do
+      {:ok, dir}
     end
   end
 
-  defp search_sort(sort, sort_dir) do
-    sort = String.downcase(str(sort))
-    dir = String.downcase(str(sort_dir))
+  defp validate_sort(:error), do: :ok
+  defp validate_sort({:ok, "timestamp"}), do: :ok
 
-    cond do
-      sort in ["score"] ->
-        {:error, "sort=score is not supported; sort is timestamp only"}
+  defp validate_sort({:ok, "score"}),
+    do: {:error, "sort=score is not supported; sort is timestamp only"}
 
-      sort not in ["", "timestamp"] ->
-        {:error, "invalid_arguments"}
+  defp validate_sort({:ok, other}),
+    do: {:error, ~s(invalid sort #{format_invalid_value(other)}; only "timestamp" is supported)}
 
-      dir not in ["", "asc", "desc"] ->
-        {:error, "invalid_arguments"}
+  defp validate_sort_dir(:error), do: {:ok, :desc}
+  defp validate_sort_dir({:ok, "asc"}), do: {:ok, :asc}
+  defp validate_sort_dir({:ok, "desc"}), do: {:ok, :desc}
 
-      dir == "asc" ->
-        {:ok, :asc}
+  defp validate_sort_dir({:ok, other}),
+    do: {:error, ~s(invalid sort_dir #{format_invalid_value(other)}; supported: "asc" or "desc")}
 
-      true ->
-        {:ok, :desc}
-    end
-  end
+  defp format_invalid_value(nil), do: "null"
+  defp format_invalid_value(value) when is_binary(value), do: ~s("#{value}")
+  defp format_invalid_value(value), do: inspect(value)
 
   defp search_reader_opts(parsed, count, sort_dir, cursor) do
     [
@@ -557,8 +578,18 @@ defmodule SalixIM.Provider.Slack.MessageRead do
     days * 86_400 * 1_000_000
   end
 
-  defp decode_search_cursor(nil, _sort_dir), do: {:ok, nil}
-  defp decode_search_cursor("", _sort_dir), do: {:ok, nil}
+  defp decode_search_cursor_param(params, sort_dir) do
+    case Map.fetch(params, "cursor") do
+      :error -> {:ok, nil}
+      {:ok, ""} -> {:ok, nil}
+      {:ok, value} -> decode_search_cursor(value, sort_dir)
+    end
+  end
+
+  defp decode_search_cursor("*", _sort_dir),
+    do:
+      {:error,
+       ~s(invalid cursor "*"; pass next_cursor from the previous page unchanged, or omit cursor on the first page)}
 
   defp decode_search_cursor(value, sort_dir) when is_binary(value) do
     dir = if(sort_dir == :asc, do: "a", else: "d")
@@ -572,11 +603,16 @@ defmodule SalixIM.Provider.Slack.MessageRead do
          true <- channel != "" do
       {:ok, %{ts_us: ts_us, channel_id: channel}}
     else
-      _invalid -> {:error, "invalid_arguments"}
+      _invalid ->
+        {:error,
+         "invalid cursor; pass next_cursor from the previous page unchanged (with the same sort_dir), or omit cursor on the first page"}
     end
   end
 
-  defp decode_search_cursor(_value, _sort_dir), do: {:error, "invalid_arguments"}
+  defp decode_search_cursor(_value, _sort_dir),
+    do:
+      {:error,
+       "invalid cursor; pass next_cursor from the previous page unchanged (with the same sort_dir), or omit cursor on the first page"}
 
   defp encode_search_cursor(nil, _sort_dir), do: ""
 
@@ -827,18 +863,49 @@ defmodule SalixIM.Provider.Slack.MessageRead do
     }
   end
 
-  defp present?(nil), do: false
-  defp present?(""), do: false
-  defp present?(_value), do: true
-
   defp search_error(:search_unavailable),
     do: "Slack search is unavailable (message index is not configured)"
 
   defp search_error(:invalid_slack_mirror_read), do: "Slack search is invalid"
   defp search_error(:invalid_slack_mirror_scope), do: "Slack search scope is invalid"
 
-  defp search_error({:read_over_budget, _detail}),
-    do: "Slack search is unavailable; narrow with in:, from:, after:, or a longer keyword"
+  defp search_error({:read_over_budget, detail}) do
+    {code, reason} = classify_over_budget_detail(detail)
+
+    Logger.warning(
+      "slack.search read over budget reason=#{reason}" <>
+        if(is_integer(code), do: " code=#{code}", else: "")
+    )
+
+    "Slack search is unavailable; narrow with in:, from:, after:, or a longer keyword"
+  end
 
   defp search_error(reason), do: "Slack search is unavailable (#{inspect(reason)})"
+
+  defp classify_over_budget_detail(%{code: code}) when is_integer(code),
+    do: {code, over_budget_reason(code)}
+
+  defp classify_over_budget_detail(%{"code" => code}) when is_integer(code),
+    do: {code, over_budget_reason(code)}
+
+  defp classify_over_budget_detail(atom)
+       when atom in [
+              :too_many_rows,
+              :timeout_exceeded,
+              :max_execution_time,
+              :too_slow,
+              :memory_limit_exceeded,
+              :too_many_bytes,
+              :over_budget
+            ],
+       do: {nil, Atom.to_string(atom)}
+
+  defp classify_over_budget_detail(_other), do: {nil, "over_budget"}
+
+  defp over_budget_reason(158), do: "too_many_rows"
+  defp over_budget_reason(159), do: "timeout_exceeded"
+  defp over_budget_reason(160), do: "too_slow"
+  defp over_budget_reason(241), do: "memory_limit_exceeded"
+  defp over_budget_reason(307), do: "too_many_bytes"
+  defp over_budget_reason(_code), do: "over_budget"
 end

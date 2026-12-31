@@ -52,7 +52,8 @@ defmodule CommaWeb.AdminPackageMultipliers do
       "billing_policy",
       target(attrs),
       &prepare_purchasable/1,
-      &execute_purchasable/2
+      &execute_purchasable/2,
+      {:package_sale, &reserve_purchasable/1}
     )
   end
 
@@ -75,38 +76,60 @@ defmodule CommaWeb.AdminPackageMultipliers do
     end
   end
 
-  defp execute_purchasable(command_id, {{code, version} = key, purchasable}) do
+  defp reserve_purchasable({{code, version} = key, _purchasable}) do
     with {:ok, lookup_key} <- Map.fetch(current_versions(), key),
-         {:ok, row} <- issuable_version(key) do
-      result =
-        ProviderPrices.with_locked_stripe_price(lookup_key, fn
-          %{package_code: ^code, package_version: ^version} = price ->
-            with :ok <-
-                   BillingStripe.update_purchasable(
-                     price.provider_price_id,
-                     purchasable,
-                     command_id
-                   ),
-                 {:ok, updated} <-
-                   BillingCommerce.put_provider_price(%{
-                     price
-                     | metadata: %{"comma_purchasable" => purchasable}
-                   }) do
-              {:ok, public_sale(row, updated)}
-            end
+         {:ok, _row} <- issuable_version(key),
+         [%{package_code: ^code, package_version: ^version} = price] <-
+           ProviderPrices.list_stripe_prices([lookup_key]) do
+      {:ok, %{"lookup_key" => lookup_key, "provider_price_id" => price.provider_price_id}}
+    else
+      :error -> {:error, :historical_package_version}
+      {:error, _} = error -> error
+      _ -> {:error, :provider_price_not_synced}
+    end
+  end
+
+  defp execute_purchasable(command_id, {{key, purchasable}, effect}) do
+    with :ok <-
+           BillingStripe.update_purchasable(effect["provider_price_id"], purchasable, command_id) do
+      {:ok, fn -> commit_purchasable(key, purchasable, effect) end}
+    end
+  end
+
+  defp commit_purchasable(
+         {code, version} = key,
+         purchasable,
+         %{"lookup_key" => lookup, "provider_price_id" => price_id}
+       ) do
+    started = SystemsClock.monotonic_time()
+
+    result =
+      with {:ok, %{data: [row]}} <- PackageCatalog.list_package_versions(%{version_key: key}) do
+        ProviderPrices.with_locked_stripe_price(lookup, fn
+          %{package_code: ^code, package_version: ^version, provider_price_id: ^price_id} = price ->
+            with {:ok, updated} <- ProviderPrices.put_locked_sale_flag(price, purchasable),
+                 do: {:ok, public_sale(row, updated)}
 
           _ ->
             {:error, :provider_price_not_synced}
         end)
-
-      with {:ok, public} <- result,
-           :ok <- Comma.Admin.record_receipt(command_id, %{"result" => public}) do
-        {:ok, public}
+      else
+        _ -> {:error, :billing_policy_unavailable}
       end
-    else
-      :error -> {:error, :historical_package_version}
-      {:error, _} = error -> error
-    end
+
+    outcome =
+      case result do
+        {:ok, _} -> :ok
+        {:error, _} -> :error
+      end
+
+    CommaProduct.Telemetry.emit_operation(
+      :admin_package_sale_writeback,
+      outcome,
+      SystemsClock.monotonic_time() - started
+    )
+
+    result
   end
 
   defp list_issuable_versions do
@@ -117,24 +140,22 @@ defmodule CommaWeb.AdminPackageMultipliers do
   end
 
   defp issuable_version({code, version} = key) do
-    with {:ok, %{data: rows}} <- list_issuable_versions() do
-      case Enum.find(rows, &({&1.package_code, &1.version} == key)) do
-        nil ->
-          case PackageCatalog.get_package_version(%{package_code: code, version: version}) do
-            {:error, :not_found} -> {:error, :provider_price_not_synced}
-            {:ok, _} -> {:error, :historical_package_version}
-          end
+    case PackageCatalog.list_package_versions(%{issuable_only?: true, version_key: key}) do
+      {:ok, %{data: [row]}} ->
+        case PackageCatalog.ensure_issuable(row, SystemsClock.utc_now()) do
+          :ok -> {:ok, row}
+          {:error, _} -> {:error, :historical_package_version}
+        end
 
-        row ->
-          case PackageCatalog.ensure_issuable(row, SystemsClock.utc_now()) do
-            :ok -> {:ok, row}
-            {:error, _} -> {:error, :historical_package_version}
-          end
-      end
+      {:ok, %{data: []}} ->
+        case PackageCatalog.get_package_version(%{package_code: code, version: version}) do
+          {:error, :not_found} -> {:error, :provider_price_not_synced}
+          {:ok, _} -> {:error, :historical_package_version}
+        end
+
+      {:error, _} ->
+        {:error, :billing_policy_unavailable}
     end
-  rescue
-    _error in [DBConnection.ConnectionError, Postgrex.Error] ->
-      {:error, :billing_policy_unavailable}
   end
 
   defp prepare(attrs) do
@@ -219,10 +240,14 @@ defmodule CommaWeb.AdminPackageMultipliers do
     do: PackageCatalog.put_multiplier_override(key, override, revision, command_id)
 
   defp current_versions do
+    purchasable = MapSet.new(PricingV1.purchasable_keys())
+
     personal =
-      PricingV1.purchasable_keys()
-      |> Enum.map(&PricingV1.version_for_key/1)
-      |> Map.new(&{{&1.package_code, &1.version}, &1.provider_lookup_key})
+      for version <- PricingV1.catalog().versions,
+          MapSet.member?(purchasable, version.provider_lookup_key),
+          into: %{} do
+        {{version.package_code, version.version}, version.provider_lookup_key}
+      end
 
     {code, version, lookup} = List.last(BillingCore.TeamsAccess.self_serve_seat_products())
     Map.put(personal, {code, version}, lookup)

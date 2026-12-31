@@ -531,7 +531,7 @@ export function TeamMemberExitDialog({
   const pause = kind === "pause";
   return (
     <ConfirmDialog
-      cancel={m.settings_profile_cancel()}
+      cancel={pause ? m.settings_profile_cancel() : m.team_settings_remove_keep()}
       confirm={
         pause ? m.team_settings_pause_confirm() : m.team_settings_remove_confirm()
       }

@@ -277,13 +277,17 @@ fn open_id(m : comma_app_state::AppModel) -> Option[String] {
   }
 }
 
-fn open_row(m : comma_app_state::AppModel, id : String) -> Unit {
+fn open_row(m : comma_app_state::AppModel, id : String) -> Bool {
   if wants_background_tab(m) {
-    m.act(comma_app_state::AppAction::WorkspaceTabs(comma_app_state::WorkspaceTabAct::OpenTarget(
+    open_background_tab_with_view(
+      m,
       comma_app_state::WorkspaceTabTarget::TabRoute(comma_app_state::Route::InboxOpen(id)),
-      true,
-    )))
-    return
+      comma_app_state::WorkspaceTabView::{
+        ..comma_app_state::WorkspaceTabView::default(),
+        inbox_section: Some(signals::untracked(fn() { m.rt_section() })),
+      },
+    )
+    return false
   }
   m.act(comma_app_state::AppAction::MarkRead(id))
   match signals::untracked(fn() { m.route.get() }) {
@@ -294,6 +298,7 @@ fn open_row(m : comma_app_state::AppModel, id : String) -> Unit {
       }
     _ => m.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::InboxOpen(id)))
   }
+  true
 }
 
 // (the notifications taken out, said in one notice: InboxView.tsx deleteItems' "3 notifications deleted". `ids` the
@@ -1391,8 +1396,19 @@ pub fn inbox_rail(
                 let face = fn(slot : view::View) { inbox_person_face(slot, m, t.assignee, fn() { people_avatar_of(m, person) }) }
                 // (people_joined -> /people?person=<id>; NOT in openingRowSelector so hover popover stays open: D05/D09)
                 let _ = inbox_row(row, t, fn() { false }, fn() { false }, fn() { match looks.get(id) { Some(x) => x.2; None => "" } }, fn() {
-                  m.act(comma_app_state::AppAction::OpenPeopleAt(person))
-                  on_row_open(false)
+                  if wants_background_tab(m) && signals::untracked(fn() { m.people_enabled() }) {
+                    open_background_tab_with_view(
+                      m,
+                      comma_app_state::WorkspaceTabTarget::TabRoute(comma_app_state::Route::Place(comma_app_state::Nav::People)),
+                      comma_app_state::WorkspaceTabView::{
+                        ..comma_app_state::WorkspaceTabView::default(),
+                        person_open: if person == "" { None } else { Some(person) },
+                      },
+                    )
+                  } else {
+                    m.act(comma_app_state::AppAction::OpenPeopleAt(person))
+                    on_row_open(false)
+                  }
                 }, avatar=face, badge=comma_ui::InboxBadge::{ icon: comma_icons::filled_people_circle, tone: comma_ui::InboxBadgeTone::InboxPink, shape: comma_ui::InboxBadgeShape::InboxDisc, spins: false }, subtitle=fn() { msg("people_joined_detail") }, layer=f.layer, actions=fn() {
                   // (InboxJoinedRowView's menu: Delete notification alone)
                   let no_tasks : Array[String] = []
@@ -1402,8 +1418,9 @@ pub fn inbox_rail(
               Some(InboxWindowRow::TaskEntry(t)) => {
                 let id = t.id
                 let press_task = fn() {
-                  open_row(m, id)
-                  on_row_open(true)
+                  if open_row(m, id) {
+                    on_row_open(true)
+                  }
                 }
                 // (InboxRow: who it is from, its status as the badge, and what its Worker last said, else where it stands;
                 // each read as the Task now is, the row kept)
@@ -1990,8 +2007,9 @@ fn inbox_request_row(
   let sf = signals::untracked(fn() { m.settings_feed.get() })
   let id = t.id
   let open = fn() {
-    open_row(m, id)
-    on_open()
+    if open_row(m, id) {
+      on_open()
+    }
   }
   if sent {
     let maybe_sent = sent_request(sf, rid)
@@ -2417,7 +2435,7 @@ fn RequestRun::problem(self : RequestRun, m : comma_app_state::AppModel) -> Stri
   if self.sandbox() {
     sandbox_problem()
   } else if self.station() != "" {
-    computer_problem(m.more.request_runs.get(), self.station())
+    computer_problem(m, m.more.request_runs.get(), self.station())
   } else {
     ""
   }
@@ -2929,8 +2947,8 @@ fn sent_request_pane(parent : view::View, f : Frame, r : comma_app_state::SentRe
   let asking = signals::signal(false)
   let menu_open = signals::signal(false)
   comma_ui::dialog_node(f.layer, asking, fn() { msg("task_requests_delete_title") }, description=fn() { msg("task_requests_delete_description") }, actions=fn(a : view::View) {
-    let _ = comma_ui::dialog_action_node(a, fn() { msg("people_cancel") }, fn() { comma_ui::cause(fn() { asking.set(false) }) })
-    let _ = comma_ui::dialog_action_node(a, fn() { msg("task_requests_delete") }, fn() {
+    let _ = comma_ui::dialog_action_node(a, fn() { msg("task_requests_keep_in_list") }, fn() { comma_ui::cause(fn() { asking.set(false) }) })
+    let _ = comma_ui::dialog_action_node(a, fn() { msg("task_requests_delete_request") }, fn() {
       comma_ui::cause(fn() { asking.set(false) })
       request_do(m, comma_app_state::SettingsCmd::HideSentRequest(r.id))
     }, hierarchy=comma_ui::Hierarchy::Destructive)
@@ -3060,8 +3078,9 @@ fn inbox_collab_row(
   }
   let face = fn(slot : view::View) { inbox_person_face(slot, m, t.assignee, fn() { people_avatar_of(m, host) }) }
   let _ = inbox_row(parent, t, selected, dot, when, fn() {
-    open_row(m, id)
-    on_open()
+    if open_row(m, id) {
+      on_open()
+    }
   }, avatar=face, badge=comma_ui::InboxBadge::{ icon: comma_icons::filled_people_group_2, tone: comma_ui::InboxBadgeTone::InboxPurple, shape: comma_ui::InboxBadgeShape::InboxDisc, spins: false }, subtitle=fn() { msg("people_invited_by", args=[("name", t.assignee)]) }, unified=true)
 }
 
@@ -3269,7 +3288,8 @@ fn inbox_collab_pane(parent : view::View, f : Frame, cid : String) -> Unit {
 /// (`white-space: nowrap`: each run of spaces, tabs and line breaks one space, none at either end); the line's end is
 /// cut with "…" where it does not fit, by the words' look (`max_lines=1`), never here.
 pub fn inbox_subtitle(text : String) -> String {
-  preview_line(text, text.length())
+  let line = meeting_excerpt(text)
+  preview_line(line, line.length())
 }
 
 // TaskRequestInbox.tsx CARD_EXIT, reversed for arrival.

@@ -1273,7 +1273,9 @@ it("shows explicit decode error with reconnect retry when first frame fails to d
     act(() => {
       mock.images.at(-1)?.emit("error");
     });
-    await screen.findByText("Failed to decode browser frame.");
+    await screen.findByText(
+      "Couldn’t show the browser view. Reload the page or try again."
+    );
     await userEvent.click(screen.getByRole("button", { name: "Reconnect" }));
     expect(core.sentTo("browserView.reconnect")).toHaveLength(1);
   } finally {

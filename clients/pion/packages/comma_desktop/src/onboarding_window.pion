@@ -23,7 +23,6 @@ import "comma_app"
 import "comma_app_state"
 import "comma_bridge"
 import "comma_host"
-import "comma_tokens"
 import "hostapi"
 import "signals"
 import "ui"
@@ -161,13 +160,9 @@ pub struct OnboardingSheet {
   // (the main window stepped aside for it)
   mut held_main : Bool
   mut was_front : Bool
-  // (the visible sheet window's root view, while mounted: hosts the exit timer since Window 0 stops pumping while hidden)
-  mut sheet_root : Option[view::View]
-  // (exit phase state: mouse pass-through applied once, timer scheduled on the visible sheet when available)
   mut exiting : Bool
-  mut exit_scheduled : Bool
-  mut exit_on_sheet : Bool
-  mut cancel_exit : () -> Unit
+  // (what asks each frame whether it is still open: there only while it is, `watches`)
+  mut watch : Option[Int]
   // (each opened, closed: what the tests read)
   pub mut opened : Int
   pub mut closed : Int
@@ -183,11 +178,8 @@ pub fn install_onboarding_sheet(bridge : comma_bridge::Bridge, ports~ : SheetPor
     bounds: (0.0, 0.0, 0.0, 0.0),
     held_main: false,
     was_front: true,
-    sheet_root: None,
     exiting: false,
-    exit_scheduled: false,
-    exit_on_sheet: false,
-    cancel_exit: fn() { () },
+    watch: None,
     opened: 0,
     closed: 0,
   }
@@ -210,37 +202,13 @@ fn sheet_wanted(o : Option[comma_app_state::Onboarding]) -> Bool {
   }
 }
 
-// (enter exit: stop intercepting pointer events immediately, and schedule close_now on the visible sheet window's
-// own View timeline so hidden Window 0 stopping its frame pump can never strand the transparent overlay)
-fn OnboardingSheet::begin_exit(self : OnboardingSheet, host_root : view::View, on_sheet~ : Bool = false) -> Unit {
-  if self.wid == 0 {
-    return
-  }
-  if !self.exiting {
-    self.exiting = true
-    (self.ports.ignores_mouse)(self.wid, true)
-  }
-  if self.exit_on_sheet {
-    return
-  }
-  let (target, is_sheet) = if on_sheet {
-    (host_root, true)
-  } else {
-    match self.sheet_root {
-      Some(sr) if sr.alive() => (sr, true)
-      _ => (host_root, false)
-    }
-  }
-  if !is_sheet && self.exit_scheduled {
-    return
-  }
-  (self.cancel_exit)()
-  self.exit_scheduled = true
-  self.exit_on_sheet = is_sheet
-  let m = self.bridge.model
-  self.cancel_exit = ui::after(target, comma_tokens::ms_dialog_exit + comma_tokens::ms_onboarding_exit, fn() {
-    if !sheet_wanted(signals::untracked(fn() { m.more.onboarding.get() })) {
-      self.close_now()
+// Either window can be the only one pumping frames. Apply each change once.
+fn OnboardingSheet::follow_leaving(self : OnboardingSheet, root : view::View, mounted~ : Int = 0) -> Unit {
+  let more = self.bridge.model.more
+  root.reacts(fn() { more.onboarding_v2_leaving.get() }, fn(leaving : Bool) {
+    if self.wid != 0 && (mounted == 0 || self.wid == mounted) && self.exiting != leaving && sheet_wanted(more.onboarding.untracked()) {
+      self.exiting = leaving
+      (self.ports.ignores_mouse)(self.wid, leaving)
     }
   })
 }
@@ -252,17 +220,13 @@ fn OnboardingSheet::handle_external_close(self : OnboardingSheet) -> Unit {
     return
   }
   let closed_wid = self.wid
-  (self.cancel_exit)()
-  self.cancel_exit = fn() { () }
   self.exiting = false
-  self.exit_scheduled = false
-  self.exit_on_sheet = false
-  self.sheet_root = None
   self.wid = 0
+  self.watches(false)
   self.closed = self.closed + 1
   clear_active_sheet_wid(closed_wid)
   let m = self.bridge.model
-  if sheet_wanted(signals::untracked(fn() { m.more.onboarding.get() })) {
+  if m.route.untracked() != comma_app_state::Route::Login && sheet_wanted(signals::untracked(fn() { m.more.onboarding.get() })) {
     comma_app::record_intro_done(m)
     self.bridge.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::OnboardingClose))
   }
@@ -282,10 +246,10 @@ pub fn OnboardingSheet::follow(self : OnboardingSheet, root : view::View) -> Uni
     } else if wanted {
       self.present()
     } else if self.wid != 0 {
-      // (its words leave, then the light lifts: onboardingExit after dialog-exit; anchored to sheet_root when mounted)
-      self.begin_exit(root, on_sheet=false)
+      self.close_now()
     }
   })
+  self.follow_leaving(root)
   root.reacts(fn() { ui::app_focused() }, fn(front : Bool) {
     if front && !self.was_front && self.wid != 0 {
       // (back from the browser or System Settings: over the main window again, fitted to its display)
@@ -294,24 +258,34 @@ pub fn OnboardingSheet::follow(self : OnboardingSheet, root : view::View) -> Uni
     }
     self.was_front = front
   }, at_start=false)
-  let _ = ui::on_before_frame(fn() {
-    // (closed by the system, not by the onboarding: converge state and bring the main window back)
-    if self.wid != 0 && !(self.ports.is_open)(self.wid) {
-      self.handle_external_close()
+  // (the tree may be made again, with the sheet open: it is followed from there then)
+  let _ = root.owns(fn() { self.watches(false) })
+}
+
+// (closed by the system, not by the onboarding: converge state and bring the main window back. Asked before each frame
+// while the sheet is open, by one listener, let go of with it)
+fn OnboardingSheet::watches(self : OnboardingSheet, on : Bool) -> Unit {
+  match self.watch {
+    Some(id) if !on => {
+      ui::remove_before_frame(id)
+      self.watch = None
     }
-  })
+    None if on => self.watch = Some(ui::on_before_frame(fn() {
+      if self.wid != 0 && !(self.ports.is_open)(self.wid) {
+        self.handle_external_close()
+      }
+    }))
+    _ => ()
+  }
 }
 
 ///|
 /// The sheet opened over the main window's display, or brought to the front where it is open; the main window steps
 /// aside.
 pub fn OnboardingSheet::present(self : OnboardingSheet) -> Unit {
-  (self.cancel_exit)()
-  self.cancel_exit = fn() { () }
   self.exiting = false
-  self.exit_scheduled = false
-  self.exit_on_sheet = false
   if self.wid != 0 {
+    self.watches(true)
     (self.ports.ignores_mouse)(self.wid, false)
     let _ = (self.ports.front)(self.wid)
     return
@@ -331,6 +305,7 @@ pub fn OnboardingSheet::present(self : OnboardingSheet) -> Unit {
     return
   }
   self.wid = wid
+  self.watches(true)
   self.bounds = b
   self.opened = self.opened + 1
   active_sheet.v = Some(self)
@@ -362,12 +337,8 @@ pub fn OnboardingSheet::fit(self : OnboardingSheet) -> Unit {
 ///|
 /// The sheet closed now, the main window back in front with the focus.
 pub fn OnboardingSheet::close_now(self : OnboardingSheet) -> Unit {
-  (self.cancel_exit)()
-  self.cancel_exit = fn() { () }
   self.exiting = false
-  self.exit_scheduled = false
-  self.exit_on_sheet = false
-  self.sheet_root = None
+  self.watches(false)
   if self.wid != 0 {
     let wid = self.wid
     self.wid = 0
@@ -395,17 +366,11 @@ fn OnboardingSheet::release_main(self : OnboardingSheet) -> Unit {
   }
 }
 
-// (the sheet's window: the onboarding over the desktop, the Dock's band read from its display; owns the exit close
-// timer on its own visible View timeline so it still fires after Window 0 stops pumping frames while hidden)
+// The visible sheet continues to follow Exit while the main window is hidden.
 fn OnboardingSheet::tree(self : OnboardingSheet, root : view::View) -> Unit {
   let m = self.bridge.model
   let mounted_wid = self.wid
-  self.sheet_root = Some(root)
-  let _ = root.owns(fn() {
-    if self.wid == mounted_wid {
-      self.sheet_root = None
-    }
-  })
+  self.follow_leaving(root, mounted=mounted_wid)
   let dock = signals::signal((0, 0.0))
   let read_dock = fn() {
     let d = comma_app::dock_band((self.ports.full)(self.wid), (self.ports.work)(self.wid))
@@ -416,10 +381,11 @@ fn OnboardingSheet::tree(self : OnboardingSheet, root : view::View) -> Unit {
   read_dock()
   root.reacts(fn() { (sheet_wanted(m.more.onboarding.get()), m.route.get() == comma_app_state::Route::Login) }, fn(now : (Bool, Bool)) {
     let (wanted, signed_out) = now
-    if signed_out {
+    if self.wid != mounted_wid {
+      return
+    }
+    if signed_out || !wanted {
       self.close_now()
-    } else if !wanted && self.wid != 0 {
-      self.begin_exit(root, on_sheet=true)
     }
   })
   root.reacts(fn() { ui::app_focused() }, fn(front : Bool) {
@@ -574,6 +540,10 @@ pub struct SoundPlayer {
   mut stream : Int
   mut started : Double
   mut sent : Int
+  // (what hands its packets over before each frame: there only while something plays, and only once there are frames to
+  // go on with (`follow`): a test's hands them over itself)
+  mut follows : Bool
+  mut hook : Option[Int]
   // (packets handed over: what the tests read)
   pub mut packets : Int
 }
@@ -581,7 +551,7 @@ pub struct SoundPlayer {
 ///|
 /// A player whose files are in `dir` (`sounds`: "" none), read on `worker` (its loop `sound_step`).
 pub fn SoundPlayer::new(worker : ui::Worker[SoundCmd, SoundEv], dir : String, ports~ : AudioPorts = audio_ports()) -> SoundPlayer {
-  let p = SoundPlayer::{ ports, worker, sounds: Map::new(), voices: [], gain: None, waiting_intro: None, stream: 0, started: 0.0, sent: 0, packets: 0 }
+  let p = SoundPlayer::{ ports, worker, sounds: Map::new(), voices: [], gain: None, waiting_intro: None, stream: 0, started: 0.0, sent: 0, follows: false, hook: None, packets: 0 }
   worker.bind(fn(ev : SoundEv) { p.said(ev) })
   if dir != "" && (ports.here)() {
     let _ = worker.send(SoundCmd::Load("intro", dir + "/onboarding-intro.wav"))
@@ -669,6 +639,7 @@ fn SoundPlayer::start(self : SoundPlayer, name : String, v : Double) -> Unit {
       }
       self.voices.push(Voice::{ name, samples: s, at: 0, gain: v * self.gain.unwrap_or(1.0), fade_at: 0.0, fade_ms: 0.0 })
       self.pump()
+      self.goes_on()
     }
     None => ()
   }
@@ -679,6 +650,7 @@ fn SoundPlayer::start(self : SoundPlayer, name : String, v : Double) -> Unit {
 pub fn SoundPlayer::stop(self : SoundPlayer) -> Unit {
   self.voices.clear()
   self.waiting_intro = None
+  self.goes_on()
   if self.stream != 0 {
     (self.ports.packet)(self.stream, Bytes::new(0))
     (self.ports.close)(self.stream)
@@ -745,13 +717,26 @@ pub fn SoundPlayer::pump(self : SoundPlayer) -> Unit {
 }
 
 ///|
-/// The player kept going on the main window's root: its packets each frame while one plays, a frame asked for till
-/// it ends.
+/// The player kept going by the app's frames: its packets before each while one plays, a frame asked for till it ends.
 pub fn SoundPlayer::follow(self : SoundPlayer) -> Unit {
-  let _ = ui::on_before_frame(fn() {
-    if self.voices.length() > 0 {
-      self.pump()
-      hostapi::request_frame_on()
+  self.follows = true
+  self.goes_on()
+}
+
+// (the one listener for that: there while a sound plays, let go of as the last one ends)
+fn SoundPlayer::goes_on(self : SoundPlayer) -> Unit {
+  match self.hook {
+    Some(id) if !self.playing() => {
+      ui::remove_before_frame(id)
+      self.hook = None
     }
-  })
+    None if self.follows && self.playing() => self.hook = Some(ui::on_before_frame(fn() {
+      self.pump()
+      if self.playing() {
+        hostapi::request_frame_on()
+      }
+      self.goes_on()
+    }))
+    _ => ()
+  }
 }

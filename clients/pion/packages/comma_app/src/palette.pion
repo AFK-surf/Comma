@@ -148,10 +148,18 @@ fn palette_groups_for(m : comma_app_state::AppModel, q : String) -> Array[comma_
   for c in m.palette_menus() { menus.push((c, msg(c.title_key()), english_of(c.title_key()))) }
   // (`canInvitePersonalMeetingBot`: a personal workspace)
   let meeting_bot = if m.personal_meetings_here.get() { Some((msg("search_palette_invite_meeting_bot"), english_of("search_palette_invite_meeting_bot"))) } else { None }
+  let mut has_asc = false
+  for p in m.plugins.get() {
+    if p.id == "app-store-connect" && p.status == comma_app_state::PluginStatus::Connected {
+      has_asc = true
+      break
+    }
+  }
+  let asc = if has_asc { Some((msg("asc_title"), english_of("asc_title"))) } else { None }
   let home : Array[(comma_app_state::HomeCommand, String, String)] = []
   for c in comma_app_state::home_commands() { home.push((c, msg(c.title_key()), english_of(c.title_key()))) }
   let on = fn(s : comma_app_state::Shortcut) { s != comma_app_state::Shortcut::NewTask || m.shortcut_on(s) }
-  comma_app_state::palette_groups(q, m.salix_tasks(), m.files.get(), shortcut_title, english=shortcut_english, menus~, meeting_bot~, home~, found=m.more.palette_found.get(), task_groups=m.more.task_groups.get(), current_group=m.more.current_group.get(), on~)
+  comma_app_state::palette_groups(q, m.salix_tasks(), m.files.get(), shortcut_title, english=shortcut_english, menus~, meeting_bot~, asc~, home~, found=m.more.palette_found.get(), task_groups=m.more.task_groups.get(), current_group=m.more.current_group.get(), on~)
 }
 
 ///|
@@ -327,6 +335,10 @@ fn row_look(m : comma_app_state::AppModel, e : comma_app_state::PaletteEntry, wo
       let t = msg("search_palette_invite_meeting_bot")
       RowLook::{ ..plain, icon: "VideoIcon", title: t, title_marks: marks(t) }
     }
+    comma_app_state::PaletteEntry::PaletteAsc => {
+      let t = msg("asc_title")
+      RowLook::{ ..plain, icon: "AppStoreConnectProviderLogo", title: t, title_marks: marks(t) }
+    }
     comma_app_state::PaletteEntry::PaletteHome(c) => {
       let t = msg(c.title_key())
       RowLook::{ ..plain, icon: "SquareGridCircleIcon", title: t, title_marks: marks(t) }
@@ -360,7 +372,12 @@ fn palette_row(parent : view::View, m : comma_app_state::AppModel, e : comma_app
       let _ = slot.width(view::Live::Is(Some(comma_tokens::space_xl))).height(view::Live::Is(Some(comma_tokens::space_xl))).margin(view::Live::Is((0.0, comma_tokens::space_xxs, 0.0, 0.0))).shrink(view::Live::Is(0.0)).lines_up(view::Live::Is(Some(view::Along::Middle))).lies_along(view::Live::Is(view::Lies::Middle))
       match look.status {
         Some(st) => { let _ = status_glyph_node(slot, st, comma_tokens::space_xl) }
-        None => { let _ = comma_ui::icon_node(slot, ic(look.icon), comma_tokens::space_xl, fn() { let c = comma_ui::colors(); if lit() { c.fg_secondary } else { c.fg_tertiary } }) }
+        None =>
+          if look.icon == "AppStoreConnectProviderLogo" {
+            let _ = comma_ui::brand_logo_node(slot, "AppStoreConnectProviderLogo", comma_ui::tw(4.0), ink=fn() { let c = comma_ui::colors(); if lit() { c.fg_secondary } else { c.fg_tertiary } })
+          } else {
+            let _ = comma_ui::icon_node(slot, ic(look.icon), comma_tokens::space_xl, fn() { let c = comma_ui::colors(); if lit() { c.fg_secondary } else { c.fg_tertiary } })
+          }
       }
     })
     let _ = r.box(fn(t : view::View) -> Unit {

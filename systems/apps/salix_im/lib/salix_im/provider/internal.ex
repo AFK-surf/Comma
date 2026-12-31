@@ -566,7 +566,7 @@ defmodule SalixIM.Provider.Internal do
     with :ok <-
            validate_param_keys(
              params,
-             ~w(source since created_by status attention waits_for device_id query limit cursor),
+             ~w(source since created_by participant exclude_archived status attention waits_for device_id query limit cursor),
              "im_api.internal.station_task.list"
            ),
          {:ok, opts} <- station_task_list_options(params) do
@@ -578,7 +578,12 @@ defmodule SalixIM.Provider.Internal do
           Keyword.put(opts, :owned_device_ids, owned)
         )
 
-      workspaces = stillfail_workspace_names(scope.group_id, rows)
+      {workspaces, stillfail_stations, station_status_unavailable?} =
+        if opts[:source] == "stillfail" do
+          stillfail_freshness(scope.group_id, opts[:device_id])
+        else
+          {stillfail_workspace_names(scope.group_id, rows), nil, false}
+        end
 
       tasks =
         Enum.map(rows, fn row ->
@@ -605,6 +610,8 @@ defmodule SalixIM.Provider.Internal do
 
       {:ok,
        %{"tasks" => tasks, "count" => length(tasks), "has_more" => more?}
+       |> maybe_put("stillfail_stations", stillfail_stations)
+       |> maybe_put("station_status_unavailable", if(station_status_unavailable?, do: true))
        |> maybe_put("next_cursor", if(more?, do: station_task_cursor(List.last(rows))))}
     end
   end
@@ -5024,10 +5031,15 @@ defmodule SalixIM.Provider.Internal do
     with {:ok, source} <- optional_text(params, "source"),
          true <- source in [nil, "stillfail"] || {:error, "source must be stillfail"},
          {:ok, created_by} <- optional_text(params, "created_by"),
+         {:ok, participant} <- station_task_participant(params),
+         {:ok, exclude_archived} <- station_task_exclude_archived(params),
          {:ok, status} <- optional_text(params, "status"),
          true <-
            status in [nil | @station_task_statuses] ||
              {:error, "status must be one of #{Enum.join(@station_task_statuses, ", ")}"},
+         true <-
+           not (exclude_archived == true and status == "archived") ||
+             {:error, "exclude_archived cannot be combined with status=archived"},
          {:ok, attention} <- optional_text(params, "attention"),
          true <-
            attention in [nil | @station_task_attentions] ||
@@ -5042,6 +5054,8 @@ defmodule SalixIM.Provider.Internal do
        [limit: limit]
        |> maybe_put_keyword(:source, source)
        |> maybe_put_keyword(:created_by, created_by)
+       |> maybe_put_keyword(:participant, participant)
+       |> maybe_put_keyword(:exclude_archived, if(exclude_archived == true, do: true))
        |> maybe_put_keyword(:status, status)
        |> maybe_put_keyword(:attention, attention)
        |> maybe_put_keyword(:waits_for, waits_for)
@@ -5049,6 +5063,37 @@ defmodule SalixIM.Provider.Internal do
        |> maybe_put_keyword(:query, query)
        |> maybe_put_keyword(:since, since)
        |> maybe_put_keyword(:after, after_row)}
+    end
+  end
+
+  defp station_task_participant(params) do
+    case Map.fetch(params, "participant") do
+      :error ->
+        {:ok, nil}
+
+      {:ok, nil} ->
+        {:ok, nil}
+
+      {:ok, value} when is_binary(value) ->
+        norm = value |> String.trim() |> String.downcase()
+
+        if norm == "" do
+          {:error, "participant must be a non-empty string"}
+        else
+          {:ok, norm}
+        end
+
+      {:ok, _other} ->
+        {:error, "participant must be a non-empty string"}
+    end
+  end
+
+  defp station_task_exclude_archived(params) do
+    case Map.fetch(params, "exclude_archived") do
+      :error -> {:ok, nil}
+      {:ok, nil} -> {:ok, nil}
+      {:ok, value} when is_boolean(value) -> {:ok, value}
+      {:ok, _other} -> {:error, "exclude_archived must be a boolean"}
     end
   end
 
@@ -5073,6 +5118,92 @@ defmodule SalixIM.Provider.Internal do
       names
     else
       _ -> %{}
+    end
+  end
+
+  defp stillfail_freshness(group_id, filter_device_id) do
+    sync_result = SalixStore.StationTaskIndex.stillfail_sync_times(group_id)
+    stations_result = StationHostedTasks.stillfail_stations(group_id)
+
+    case {stations_result, sync_result} do
+      {{:ok, stations}, {:ok, sync_times}} when is_list(stations) ->
+        workspaces =
+          Enum.reduce(stations, %{}, fn s, acc ->
+            name = get_in(s, ["workspace", "name"]) || s["name"]
+
+            if is_binary(s["id"]) and is_binary(name) and name != "",
+              do: Map.put(acc, s["id"], name),
+              else: acc
+          end)
+
+        filtered =
+          if is_binary(filter_device_id) and filter_device_id != "" do
+            Enum.filter(stations, &(&1["id"] == filter_device_id))
+          else
+            stations
+          end
+
+        freshness =
+          Enum.map(filtered, fn s ->
+            %{
+              "device_id" => s["id"],
+              "workspace_name" => workspaces[s["id"]],
+              "connected" => s["connected"] == true,
+              "last_synced_at" => Map.get(sync_times, s["id"])
+            }
+          end)
+
+        {workspaces, freshness, false}
+
+      {{:ok, stations}, {:error, _}} when is_list(stations) ->
+        workspaces =
+          Enum.reduce(stations, %{}, fn s, acc ->
+            name = get_in(s, ["workspace", "name"]) || s["name"]
+
+            if is_binary(s["id"]) and is_binary(name) and name != "",
+              do: Map.put(acc, s["id"], name),
+              else: acc
+          end)
+
+        filtered =
+          if is_binary(filter_device_id) and filter_device_id != "" do
+            Enum.filter(stations, &(&1["id"] == filter_device_id))
+          else
+            stations
+          end
+
+        freshness =
+          Enum.map(filtered, fn s ->
+            %{
+              "device_id" => s["id"],
+              "workspace_name" => workspaces[s["id"]],
+              "connected" => s["connected"] == true,
+              "last_synced_at" => nil
+            }
+          end)
+
+        {workspaces, freshness, true}
+
+      {_stations_error, {:ok, sync_times}} ->
+        fallback_entries =
+          sync_times
+          |> Enum.filter(fn {dev_id, _ts} ->
+            not (is_binary(filter_device_id) and filter_device_id != "") or
+              dev_id == filter_device_id
+          end)
+          |> Enum.map(fn {dev_id, ts} ->
+            %{
+              "device_id" => dev_id,
+              "workspace_name" => nil,
+              "connected" => nil,
+              "last_synced_at" => ts
+            }
+          end)
+
+        {%{}, fallback_entries, true}
+
+      {_stations_error, {:error, _}} ->
+        {%{}, [], true}
     end
   end
 

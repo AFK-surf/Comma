@@ -58,7 +58,7 @@ export function useMeetingRecordingRecovery({
       } else if (result.repairedCount > 0) {
         toast.success(
           m.settings_meeting_recovery_repaired_toast({
-            count: String(result.repairedCount),
+            count: result.repairedCount,
           }),
           { id: "meeting-recovery-repaired" }
         );

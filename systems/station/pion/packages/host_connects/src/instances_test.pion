@@ -966,7 +966,7 @@ test "cleanup v2 P1-2: finalize_connector_teardown handles shared-stop immediate
   let _ = fs::remove_all(w, tmp)
 }
 
-test "KR3 Stage-0A: relay_register stays signed with endpoint_id and never advertises mesh:true even when device_mode && device_mesh" (w : World) {
+test "KR3: relay_register stays signed with endpoint_id and advertises mesh:true by default when device_mode && device_mesh" (w : World) {
   let tmp = match fs::create_temp_dir(w, fs::temp_dir(w), "pion-stage0a-relay-") {
     Ok(p) => p
     Err(e) => panic("create_temp_dir failed: " + e.to_string())
@@ -1080,12 +1080,11 @@ test "KR3 Stage-0A: relay_register stays signed with endpoint_id and never adver
     json_get_str(params, "signature") == Some(expected_sig),
     "relay_register signature mismatch: " + reg_raw,
   )
-  match json_get_field(params, "mesh") {
-    None => ()
-    Some(json::JsonValue::JBool(false)) => ()
-    Some(_) => panic("relay_register must not advertise mesh:true until Pion mesh listener lands: " + reg_raw)
-  }
-  assert(!reg_raw.contains("\"mesh\":true"), "wire frame must not contain mesh:true: " + reg_raw)
+  assert(
+    json_get_bool(params, "mesh") == Some(true),
+    "relay_register must advertise mesh:true by default when device_mode && device_mesh: " + reg_raw,
+  )
+  assert(reg_raw.contains("\"mesh\":true"), "wire frame must contain mesh:true by default: " + reg_raw)
 
   let ok_reply = "{\"id\":\"" + reg_id + "\",\"type\":\"response\",\"result\":{\"ok\":true}}"
   assert(ws_send_server_msg(w, cfd, websocket::Message::Text(ok_reply)), "send relay_register response")
@@ -1096,6 +1095,183 @@ test "KR3 Stage-0A: relay_register stays signed with endpoint_id and never adver
   let _ = th.join()
   tcp_close(w, cfd)
   tcp_close(w, salix_fd)
+  let _ = fs::remove_all(w, tmp)
+}
+
+test "KR3 reconnect: bare relay_register ok:true clears prior gen mesh immediately and never overwrites higher-seq station_mesh RPC" (w : World) {
+  let tmp = match fs::create_temp_dir(w, fs::temp_dir(w), "pion-kr3-reconn-mesh-") {
+    Ok(p) => p
+    Err(e) => panic("create_temp_dir failed: " + e.to_string())
+  }
+  let data_dir = fs::join(tmp, "data")
+  let mesh_dir = fs::join(data_dir, "mesh")
+  match fs::create_dir_all(w, mesh_dir) {
+    Ok(()) => ()
+    Err(e) => panic("create_dir_all mesh failed: " + e.to_string())
+  }
+  let seed = Bytes::new(32)
+  let mut i = 0
+  while i < 32 {
+    seed.write_u8(i, i + 17)
+    i = i + 1
+  }
+  match fs::write_file(w, fs::join(mesh_dir, "secret.key"), seed) {
+    Ok(()) => ()
+    Err(e) => panic("write secret.key failed: " + e.to_string())
+  }
+
+  let salix_fd = tcp_listen(w, "127.0.0.1", 0)
+  assert(salix_fd >= 0, "salix listen failed")
+  let salix_port = tcp_local_port(w, salix_fd)
+
+  let proc_stop = AtomicInt::new(0)
+  let inst_stop = AtomicInt::new(0)
+  let wakers = waker_registry_new()
+  let cancels = request_cancel_registry_new()
+  let rc_ch : Channel[Int] = Channel::new(1)
+  let cfg = ConnectorConfig::{
+    ..default_connector_config(),
+    name: "kr3-reconn",
+    server: "http://127.0.0.1:" + salix_port.to_string(),
+    token: "tok-kr3-reconn",
+    root: tmp,
+    device_state_root: data_dir,
+    device_mode: true,
+    device_mesh: true,
+    reconnect: true,
+    min_backoff_ms: 20L,
+    max_backoff_ms: 50L,
+  }
+  let host_id = resolve_profile_host_id(cfg)
+  let data_hub = acquire_station_data_hub(resolve_station_data_dir(cfg))
+
+  let w_c = w
+  let ps_c = proc_stop
+  let ls_c = inst_stop
+  let wk_c = wakers
+  let cn_c = cancels
+  let rc_c = rc_ch
+  let job = fn() {
+    let code = run_connector_instance_isolated(w_c, cfg, ps_c, ls_c, wk_c, cn_c)
+    let _ = rc_c.send(code)
+  }
+  let th = match thread::start(move job) {
+    Ok(t) => t
+    Err(e) => panic("spawn connector failed: " + e.to_string())
+  }
+
+  let accept_and_get_relay_reg = fn(run_id : String, challenge : String) -> (Int, websocket::Decoder, String) {
+    let (cfd, _req_line, dec) = ws_accept_salix_bounded(w, salix_fd, 5000L)
+    let meta_raw = ws_recv_server_text(w, cfd, dec, 5000L)
+    assert(meta_raw.contains("\"type\":\"metadata\""), "expected metadata: " + meta_raw)
+    let connected_msg = "{\"type\":\"connected\",\"connector_run_id\":\"" +
+    run_id +
+    "\",\"relay_challenge\":\"" +
+    challenge +
+    "\",\"binary_streams\":true}"
+    assert(ws_send_server_msg(w, cfd, websocket::Message::Text(connected_msg)), "send connected")
+    let mut reg_id = ""
+    let mut tries = 0
+    while tries < 8 {
+      let frame = ws_recv_server_text(w, cfd, dec, 5000L)
+      if frame.contains("\"method\":\"relay_register\"") {
+        let parsed = match json::parse(frame) {
+          Ok(v) => v
+          Err(e) => panic("invalid relay_register JSON: " + e.to_string())
+        }
+        reg_id = json_get_str(parsed, "id").unwrap_or("")
+        break
+      }
+      tries = tries + 1
+    }
+    assert(reg_id != "", "expected relay_register id")
+    (cfd, dec, reg_id)
+  }
+
+  let sync_ws_barrier = fn(cfd : Int, dec : websocket::Decoder, req_id : String) {
+    // seq=-1 is strictly <= any post-connect seq (>= -1.0), so `heard` is a pure no-op
+    // while the WS read loop guarantees all prior frames (including `relay_register` response)
+    // have already finished updating `mesh_turn` & `data_hub.admissions`.
+    let sync_req = "{\"id\":\"" +
+    req_id +
+    "\",\"type\":\"request\",\"method\":\"station_mesh\",\"params\":{\"seq\":-1,\"mesh\":null}}"
+    assert(ws_send_server_msg(w, cfd, websocket::Message::Text(sync_req)), "send sync " + req_id)
+    let mut got_ok = false
+    let mut tries = 0
+    while tries < 8 {
+      let f = ws_recv_server_text(w, cfd, dec, 5000L)
+      if f.contains("\"id\":\"" + req_id + "\"") && f.contains("\"ok\":true") {
+        got_ok = true
+        break
+      }
+      tries = tries + 1
+    }
+    assert(got_ok, "expected sync response for " + req_id)
+  }
+
+  // Gen 1: relay_register replies with mesh_seq=0 and valid mesh facts.
+  let (cfd1, dec1, reg1_id) = accept_and_get_relay_reg("run-reconn-1", "chal-1")
+  let gen1_reply = "{\"id\":\"" +
+  reg1_id +
+  "\",\"type\":\"response\",\"result\":{\"ok\":true,\"mesh_seq\":0,\"mesh\":{\"workspace\":\"ws-gen1\",\"owner\":\"usr_owner\",\"relay_urls\":[]}}}"
+  assert(ws_send_server_msg(w, cfd1, websocket::Message::Text(gen1_reply)), "send gen1 relay_register response")
+  sync_ws_barrier(cfd1, dec1, "sm-gen1-sync")
+  match data_hub.admissions.facts_for_host(host_id) {
+    Some(f) => assert(f.workspace == "ws-gen1", "gen 1 mesh workspace mismatch: " + f.workspace)
+    None => panic("gen 1 mesh facts must be admitted")
+  }
+
+  // Disconnect gen 1 abruptly (within grace window); gen 2 replies with bare {"ok":true} (no mesh_seq/mesh).
+  tcp_close(w, cfd1)
+  let (cfd2, dec2, reg2_id) = accept_and_get_relay_reg("run-reconn-2", "chal-2")
+  let gen2_reply = "{\"id\":\"" + reg2_id + "\",\"type\":\"response\",\"result\":{\"ok\":true}}"
+  assert(ws_send_server_msg(w, cfd2, websocket::Message::Text(gen2_reply)), "send gen2 bare ok:true")
+  sync_ws_barrier(cfd2, dec2, "sm-gen2-sync")
+  match data_hub.admissions.facts_for_host(host_id) {
+    None => ()
+    Some(f) => panic("gen 2 bare ok:true must immediately clear gen 1 mesh admissions, got " + f.workspace)
+  }
+  assert(!data_hub.admissions.active(), "admissions must be inactive after gen 2 bare ok:true")
+
+  // Gen 3: higher-seq station_mesh RPC (seq=1) arrives BEFORE bare relay_register response (fallback seq=0).
+  tcp_close(w, cfd2)
+  let (cfd3, dec3, reg3_id) = accept_and_get_relay_reg("run-reconn-3", "chal-3")
+  let rpc_req = "{\"id\":\"sm-gen3-1\",\"type\":\"request\",\"method\":\"station_mesh\",\"params\":{\"seq\":1,\"mesh\":{\"workspace\":\"ws-gen3\",\"owner\":\"usr_owner\",\"relay_urls\":[]}}}"
+  assert(ws_send_server_msg(w, cfd3, websocket::Message::Text(rpc_req)), "send gen3 station_mesh seq=1")
+  let mut got_rpc_ok = false
+  let mut rpc_tries = 0
+  while rpc_tries < 8 {
+    let f = ws_recv_server_text(w, cfd3, dec3, 5000L)
+    if f.contains("\"id\":\"sm-gen3-1\"") && f.contains("\"ok\":true") {
+      got_rpc_ok = true
+      break
+    }
+    rpc_tries = rpc_tries + 1
+  }
+  assert(got_rpc_ok, "expected station_mesh seq=1 response")
+  match data_hub.admissions.facts_for_host(host_id) {
+    Some(f) => assert(f.workspace == "ws-gen3", "gen 3 seq=1 workspace mismatch: " + f.workspace)
+    None => panic("gen 3 seq=1 facts must be admitted")
+  }
+
+  // Now send the late bare relay_register response (fallback seq=0): must NOT overwrite seq=1.
+  let gen3_reply = "{\"id\":\"" + reg3_id + "\",\"type\":\"response\",\"result\":{\"ok\":true}}"
+  assert(ws_send_server_msg(w, cfd3, websocket::Message::Text(gen3_reply)), "send late gen3 bare ok:true")
+  sync_ws_barrier(cfd3, dec3, "sm-gen3-sync")
+  match data_hub.admissions.facts_for_host(host_id) {
+    Some(f) => assert(f.workspace == "ws-gen3", "late bare relay_register must not overwrite seq=1 facts: " + f.workspace)
+    None => panic("late bare relay_register erroneously cleared seq=1 facts")
+  }
+
+  // Set both proc_stop and inst_stop BEFORE closing cfd3/salix_fd so reconnect=true exits immediately.
+  proc_stop.store(1)
+  inst_stop.store(1)
+  wakers.wake_all()
+  tcp_close(w, salix_fd)
+  let _ = ws_send_server_msg(w, cfd3, websocket::Message::Close(Some(websocket::CloseFrame::new(1000, "done"))))
+  tcp_close(w, cfd3)
+  let _ = rc_ch.recv_timeout(5000L)
+  let _ = th.join()
   let _ = fs::remove_all(w, tmp)
 }
 

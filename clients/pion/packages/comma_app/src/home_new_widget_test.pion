@@ -1,0 +1,410 @@
+import "comma_app_state"
+import "comma_i18n"
+import "comma_tokens"
+import "comma_ui"
+import "ui"
+import "view"
+
+fn trailing_model(settled~ : Bool = true) -> comma_app_state::AppModel {
+  let m = comma_app_state::AppModel::new(tasks=[])
+  spaces_on(m)
+  let _ = m.dispatch(comma_app_state::AppAction::AccountSwitched("u-lin"))
+  if settled {
+    let _ = m.dispatch(comma_app_state::AppAction::RecommendationsLoaded(fr_feed([])))
+  }
+  m
+}
+
+fn trailing_rows(m : comma_app_state::AppModel, widgets : Array[comma_app_state::HomeWidget], space~ : String = "home", builtins~ : Bool = false) -> Unit {
+  let layout = comma_app_state::HomeLayout::{
+    ..comma_app_state::HomeLayout::first(),
+    key: "w",
+    dismissed: if builtins { [] } else { comma_app_state::home_builtins.copy() },
+    spaces: [comma_app_state::HomeSpace::new(space, "", is_default=true)],
+    widgets,
+  }
+  let _ = m.dispatch(comma_app_state::AppAction::Spaces(comma_app_state::SpacesAct::SpacesRows(layout, true, 0, "0f3c9a77")))
+}
+
+fn trailing_home(m : comma_app_state::AppModel) -> ui::Tester {
+  set_locale(comma_i18n::Locale::En)
+  comma_ui::set_dark(Some(false))
+  ui::set_pointing(None)
+  ui::Tester::tree(fn(root : view::View) {
+    follow_device_prefs(root, m)
+    app_frame(root, m, route_page)
+  }, w=1440.0, h=900.0, theme=comma_ui::ui_theme, platform=0, loc="home_new_widget_test.pion")
+}
+
+fn trailing_button(t : ui::Tester) -> (Double, Double, Double, Double) {
+  t.get(view::Role::Button, label=msg("home_widget_new")).rect
+}
+
+test "home trailing: only the saved Space offers New widget when its layout arrives" {
+  let m = trailing_model()
+  let t = trailing_home(m)
+  let connect = msg("home_daily_meetings_connect")
+  if !shows(t, connect) || shows(t, msg("home_widget_new")) {
+    abort("Meetings alone on the placeholder Home")
+  }
+
+  // The server assigns its own Space id. The placeholder still paints Meetings as the pager turns.
+  trailing_rows(m, [comma_app_state::home_builtin_widget("w", "meetings", "saved")], space="saved", builtins=true)
+  t.draw()
+  t.frame()
+  t.run_shown(700.0)
+  let meetings = hsp_rect(t, "Meetings")
+  let add = trailing_button(t)
+  if !shows(t, connect) || add.0 != meetings.0 || add.1 != meetings.1 + meetings.3 + comma_app_state::grid_gap {
+    abort("New widget stands below Meetings in the saved Space")
+  }
+  t.dispose()
+}
+
+test "home trailing: Meetings arrives after the layout in the same Space" {
+  let m = trailing_model(settled=false)
+  trailing_rows(m, [comma_app_state::home_builtin_widget("w", "meetings", "home")], builtins=true)
+  let t = trailing_home(m)
+  t.run_for(1000.0)
+  let first = trailing_button(t)
+  if shows(t, msg("home_daily_meetings_connect")) { abort("Meetings waits for the feed") }
+  let _ = m.dispatch(comma_app_state::AppAction::RecommendationsLoaded(fr_feed([])))
+  t.draw()
+  t.frame()
+  t.run_shown(600.0)
+  let meetings = hsp_rect(t, "Meetings")
+  let add = trailing_button(t)
+  if meetings.1 != first.1 || add.0 != first.0 || add.1 != meetings.1 + meetings.3 + comma_app_state::grid_gap {
+    abort("Meetings takes the first row and New widget moves below it")
+  }
+  t.dispose()
+}
+
+fn trailing_prefix(paired : Bool) -> Array[comma_app_state::HomeWidget] {
+  if paired { [hsp_page("rate", false, false, "Rate"), hsp_page("book", false, true, "Reading")] } else { [] }
+}
+
+test "home trailing: New widget gives the first column to an incoming small card" {
+  for paired in [false, true] {
+    let m = trailing_model()
+    let row = trailing_prefix(paired)
+    trailing_rows(m, row)
+    let t = trailing_home(m)
+    t.run_for(700.0)
+    let left = trailing_button(t)
+    let added = row.copy()
+    added.push(hsp_page("stand", false, false, "Standup"))
+    trailing_rows(m, added)
+    t.draw()
+    t.frame()
+    let right = trailing_button(t)
+    t.run_shown(600.0)
+    let card = hsp_rect(t, "Standup")
+    if card != left || right.0 != card.0 + card.2 + comma_app_state::grid_gap || right.1 != card.1 || trailing_button(t) != right {
+      abort("The new card and New widget stand side by side from the first frame")
+    }
+    t.dispose()
+  }
+}
+
+fn trailing_exit(t : ui::Tester) -> Unit {
+  // The menu lifts the fading card above the button. Check even the frames under its fading ground.
+  let exit_at = t.time() + comma_tokens::ms_state_swap_exit
+  while t.time() < exit_at {
+    let over = t.words_over_now()
+    if !over.is_empty() { abort(over.join(" | ")) }
+    t.frame()
+  }
+}
+
+test "home trailing: New widget slides left after the last small card leaves" {
+  for paired in [false, true] {
+    let m = trailing_model()
+    let cards = trailing_prefix(paired)
+    let w = hsp_page("stand", false, false, "Standup")
+    guard w.page is Some(p) else { abort("missing page") }
+    // A label long enough to reach the returning button during the exit fade.
+    cards.push(comma_app_state::HomeWidget::{ ..w, page: Some(comma_app_state::UiWidget::{ ..p, payload_json: hsp_page_json.replace("Starts at", "Next appointment") }) })
+    trailing_rows(m, cards)
+    let t = trailing_home(m)
+    t.run_for(700.0)
+    let left = hsp_rect(t, "Standup")
+    let right = trailing_button(t)
+    if paired {
+      hsp_menu(t, "Standup")
+      hsp_pick(t, "common_remove")
+    } else {
+      m.act(comma_app_state::AppAction::Spaces(comma_app_state::SpacesAct::SpacesRemove("stand", "Standup")))
+      t.draw()
+    }
+    trailing_exit(t)
+    t.run_shown(50.0)
+    let moving = trailing_button(t)
+    t.run_shown(600.0)
+    if moving.0 <= left.0 || moving.0 >= right.0 || moving.1 != left.1 || trailing_button(t) != left {
+      abort("New widget slides into the vacated cell in the same row")
+    }
+    t.dispose()
+  }
+}
+
+fn trailing_pair_with_loop(m : comma_app_state::AppModel) -> Array[comma_app_state::HomeWidget] {
+  let _ = m.dispatch(comma_app_state::AppAction::Clock(comma_app_state::fixture_now_ms))
+  m.tasks.set([comma_app_state::TaskItem::{ id: "loop", title: "Reading", state: comma_app_state::TaskState::Loops, assignee: "Lin", priority: 1, updated_ms: comma_app_state::fixture_now_ms, report: "Daily" }])
+  [hsp_page("rate", false, false, "Rate"), hsp_widget("book", comma_app_state::HomeWidgetKind::HomeLoop("loop", false), false, true, "Reading")]
+}
+
+fn trailing_update(m : comma_app_state::AppModel, widgets : Array[comma_app_state::HomeWidget]) -> Unit {
+  let layout = comma_app_state::HomeLayout::{ ..m.spaces_home.layout.get(), widgets }
+  m.act(comma_app_state::AppAction::Spaces(comma_app_state::SpacesAct::SpacesRows(layout, true, 0, "0f3c9a77")))
+}
+
+// Sample every frame, including the last one before the outgoing card disappears.
+fn trailing_wait(t : ui::Tester, from : (Double, Double, Double, Double), ms~ : Double = comma_tokens::ms_state_swap_exit) -> Unit {
+  let exit_at = t.time() + ms
+  let mut moved = false
+  while t.time() < exit_at - 0.001 {
+    t.frame()
+    let over = t.words_over_now()
+    if !over.is_empty() { abort(over.join(" | ")) }
+    if t.time() < exit_at - 0.001 && trailing_button(t) != from {
+      moved = true
+    }
+  }
+  if moved { abort("New widget moved while a card was fading") }
+}
+
+test "home trailing: New widget moves up to the right when a pair loses its second card" {
+  let m = trailing_model()
+  trailing_rows(m, trailing_pair_with_loop(m))
+  let t = trailing_home(m)
+  t.set_frame_period(1000.0 / 120.0)
+  t.run_for(700.0)
+  t.frame()
+  let right = hsp_rect(t, "Reading")
+  let below = trailing_button(t)
+  let checked = msg("home_widget_loop_checked", args=[("time", relative_words(comma_app_state::fixture_now_ms, comma_app_state::fixture_now_ms))])
+  if !shows(t, checked) { abort("The Loop footer must be visible") }
+  m.act(comma_app_state::AppAction::Spaces(comma_app_state::SpacesAct::SpacesRemove("book", "Reading")))
+  trailing_wait(t, below)
+  t.run_shown(50.0)
+  let moving = trailing_button(t)
+  t.run_shown(600.0)
+  if moving.0 <= below.0 || moving.0 >= right.0 || moving.1 >= below.1 || moving.1 <= right.1 || trailing_button(t) != right {
+    abort("New widget moves diagonally into the second card's cell")
+  }
+  t.dispose()
+}
+
+test "home trailing: New widget springs up as the page above gets shorter" {
+  let m = trailing_model()
+  let large = hsp_page("stand", true, false, "Standup")
+  trailing_rows(m, [large])
+  let t = trailing_home(m)
+  t.run_for(700.0)
+  let before = trailing_button(t)
+  guard large.page is Some(p) else { abort("missing page") }
+  let payload = "{\"version\":5,\"summary\":\"S\",\"view\":{\"type\":\"surface\",\"title\":\"Card\",\"children\":[{\"type\":\"text\",\"text\":\"Short\"}]}}"
+  trailing_rows(m, [comma_app_state::HomeWidget::{ ..large, page: Some(comma_app_state::UiWidget::{ ..p, payload_json: payload }) }])
+  t.draw()
+  t.frame()
+  let moving = trailing_button(t)
+  t.run_shown(600.0)
+  let after = trailing_button(t)
+  let page = hsp_rect(t, "Standup")
+  if moving.0 != before.0 || moving.1 >= before.1 || moving.1 <= after.1 || after.0 != before.0 || after.1 != page.1 + page.3 + comma_app_state::grid_gap {
+    abort("New widget moves smoothly up to the shorter page")
+  }
+  t.dispose()
+}
+
+test "home trailing: New widget waits for a full row to fade before moving up" {
+  for size in [comma_app_state::WidgetSize::Large, comma_app_state::WidgetSize::Medium] {
+    let m = trailing_model()
+    let page = hsp_page("stand", true, false, "Standup")
+    trailing_rows(m, [comma_app_state::HomeWidget::{ ..page, size }])
+    let t = trailing_home(m)
+    t.run_for(700.0)
+    let top = hsp_rect(t, "Standup")
+    let below = trailing_button(t)
+    m.act(comma_app_state::AppAction::Spaces(comma_app_state::SpacesAct::SpacesRemove("stand", "Standup")))
+    trailing_wait(t, below)
+    t.run_shown(50.0)
+    let moving = trailing_button(t)
+    t.run_shown(600.0)
+    let end = trailing_button(t)
+    if moving.0 != top.0 || moving.1 <= top.1 || moving.1 >= below.1 || end.0 != top.0 || end.1 != top.1 {
+      abort("New widget springs up to the old row")
+    }
+    t.dispose()
+  }
+}
+
+test "home trailing: removing a full row above a small card leaves its right column clear" {
+  let m = trailing_model()
+  let large = hsp_page("stand", true, false, "Standup")
+  let small = hsp_page("last", false, false, "Last")
+  trailing_rows(m, [large, small])
+  let t = trailing_home(m)
+  t.set_frame_period(1000.0 / 120.0)
+  t.run_for(700.0)
+  t.frame()
+  let top = hsp_rect(t, "Standup")
+  let below = trailing_button(t)
+  m.act(comma_app_state::AppAction::Spaces(comma_app_state::SpacesAct::SpacesRemove("stand", "Standup")))
+  trailing_wait(t, below)
+  t.run_shown(600.0)
+  let end = trailing_button(t)
+  if end.0 != below.0 || end.1 != top.1 { abort("The small card and New widget move to the first row") }
+  t.dispose()
+}
+
+test "home trailing: a second removal during the fade keeps both axes still" {
+  let m = trailing_model()
+  let pair = trailing_pair_with_loop(m)
+  let cards = pair.copy()
+  cards.push(hsp_page("last", false, false, "Last"))
+  trailing_rows(m, cards)
+  let t = trailing_home(m)
+  t.set_frame_period(1000.0 / 120.0)
+  t.run_for(700.0)
+  t.frame()
+  let right = hsp_rect(t, "Reading")
+  let below = trailing_button(t)
+  trailing_update(m, pair)
+  trailing_wait(t, below, ms=50.0)
+  m.act(comma_app_state::AppAction::Spaces(comma_app_state::SpacesAct::SpacesRemove("book", "Reading")))
+  trailing_wait(t, below)
+  t.run_shown(50.0)
+  let moving = trailing_button(t)
+  t.run_shown(600.0)
+  if moving.0 != right.0 || moving.1 <= right.1 || moving.1 >= below.1 || trailing_button(t) != right {
+    abort("New widget moved before the second exit ended or left the right column")
+  }
+  t.dispose()
+}
+
+test "home trailing: the button on a deleted Space fades in place" {
+  let m = trailing_model()
+  let w = hsp_page("stand", true, false, "Standup")
+  let layout = comma_app_state::HomeLayout::{
+    ..comma_app_state::HomeLayout::first(),
+    key: "w",
+    dismissed: comma_app_state::home_builtins.copy(),
+    spaces: [comma_app_state::HomeSpace::new("home", "", is_default=true), comma_app_state::HomeSpace::new("trip", "Kyoto trip")],
+    widgets: [comma_app_state::HomeWidget::{ ..w, space: "trip" }],
+  }
+  let _ = m.dispatch(comma_app_state::AppAction::Spaces(comma_app_state::SpacesAct::SpacesRows(layout, true, 0, "0f3c9a77")))
+  m.act(comma_app_state::AppAction::Spaces(comma_app_state::SpacesAct::SpacesOpen("trip")))
+  // Keep the real grid on screen without the pager's own translation.
+  set_locale(comma_i18n::Locale::En)
+  let width = 320.0
+  let t = ui::Tester::tree(fn(root : view::View) {
+    follow_device_prefs(root, m)
+    let layer = comma_ui::Layer::new()
+    comma_ui::layer_node(root, layer)
+    let f = Frame::{ model: m, layer }
+    let ink = SpaceInk::{ tokens: space_tokens(fn() { comma_app_state::SpaceTheme::plain() }) }
+    let collabs = HomeCollabs::new(root, m)
+    let meetings_data = MeetingsData::new(root, m, request_people=false)
+    let _ = root.box(fn(page : view::View) {
+      let _ = page.width(view::Live::Is(Some(width))).height(view::Live::Is(Some(800.0)))
+      let g = HomeGrid::new(page, f, "trip", ink, fn() { width }, SpaceDock::new(), collabs, meetings_data)
+      g.node(page)
+    })
+  }, w=600.0, h=800.0, theme=comma_ui::ui_theme, platform=0, loc="home_new_widget_test.pion")
+  t.set_frame_period(1000.0 / 120.0)
+  t.run_for(700.0)
+  t.frame()
+  let label = msg("home_widget_new")
+  let before = hsp_drawn_rect(t, label)
+  if before.2 <= 0.0 || m.spaces_home.active.get() != "trip" { abort("The Space is open") }
+  m.act(comma_app_state::AppAction::Spaces(comma_app_state::SpacesAct::SpacesDelete("trip")))
+  let exit_at = t.time() + comma_tokens::ms_state_swap_exit
+  let mut seen = false
+  let mut moved = false
+  while t.time() < exit_at - 0.001 {
+    t.frame()
+    let over = t.words_over_now()
+    if !over.is_empty() { abort(over.join(" | ")) }
+    for d in t.drawn() {
+      if d.words == label {
+        seen = true
+        if (d.x, d.y, d.w, d.h) != before { moved = true }
+      }
+    }
+  }
+  t.run_shown(300.0)
+  if !seen || moved || shows(t, label) || m.spaces_home.active.get() != "home" {
+    abort("New widget must stay where it was until it disappears with the Space")
+  }
+  t.dispose()
+}
+
+fn trailing_page(lines : Int) -> comma_app_state::HomeWidget {
+  let w = hsp_page("stand", true, false, "Standup")
+  guard w.page is Some(p) else { abort("missing page") }
+  let rows : Array[String] = []
+  for i in 0..<lines {
+    rows.push("{\"type\":\"text\",\"text\":\"Line \{i}\"}")
+  }
+  let payload = "{\"version\":5,\"summary\":\"S\",\"view\":{\"type\":\"surface\",\"title\":\"Card\",\"children\":[" + rows.join(",") + "]}}"
+  comma_app_state::HomeWidget::{ ..w, page: Some(comma_app_state::UiWidget::{ ..p, payload_json: payload }) }
+}
+
+test "home trailing: an incoming small card takes the first column as the row above shrinks" {
+  let m = trailing_model()
+  trailing_rows(m, [hsp_page("stand", true, false, "Standup")])
+  let t = trailing_home(m)
+  t.run_for(700.0)
+  let below = trailing_button(t)
+  let shorter = comma_app_state::HomeWidget::{ ..trailing_page(2), size: comma_app_state::WidgetSize::Medium }
+  trailing_update(m, [shorter, hsp_page("last", false, false, "Last")])
+  t.frame()
+  let right = trailing_button(t)
+  t.run_shown(600.0)
+  let left = hsp_rect(t, "Last")
+  let end = trailing_button(t)
+  if right.0 != left.0 + left.2 + comma_app_state::grid_gap || end.0 != right.0 || end.1 != left.1 || end.1 >= below.1 {
+    abort("New widget must yield the first column immediately")
+  }
+  t.dispose()
+}
+
+fn trailing_grows(lines : Int, later : Bool) -> Unit {
+  let m = trailing_model()
+  let small = hsp_page("last", false, false, "Last")
+  trailing_rows(m, [trailing_page(lines), small])
+  let t = trailing_home(m)
+  t.set_frame_period(1000.0 / 120.0)
+  t.run_for(700.0)
+  t.frame()
+  let left = hsp_rect(t, "Last")
+  let right = trailing_button(t)
+  let half = comma_tokens::ms_state_swap_exit / 2.0
+  if later {
+    trailing_update(m, [trailing_page(lines)])
+    trailing_wait(t, right, ms=half)
+  }
+  trailing_update(m, [trailing_page(lines + 1)])
+  trailing_wait(t, right, ms=if later { half } else { comma_tokens::ms_state_swap_exit })
+  t.run_shown(33.0)
+  let moving = trailing_button(t)
+  t.run_shown(600.0)
+  let top = hsp_rect(t, "Standup")
+  let end = trailing_button(t)
+  if moving.0 <= left.0 || moving.0 >= right.0 || moving.1 <= right.1 || moving.1 >= end.1 || end.0 != left.0 || end.1 != top.1 + top.3 + comma_app_state::grid_gap {
+    abort("The button must wait only for the remaining fade, then move smoothly to the new row")
+  }
+  t.dispose()
+}
+
+test "home trailing: the row above grows as the last card leaves" {
+  trailing_grows(2, false)
+  trailing_grows(1, false)
+}
+
+test "home trailing: a later height change keeps the remaining exit time" {
+  trailing_grows(2, true)
+  trailing_grows(1, true)
+}

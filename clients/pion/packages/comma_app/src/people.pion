@@ -474,8 +474,19 @@ fn person_rail(parent : view::View, f : Frame, add : AddPeople, on_open~ : () ->
             let name = shown_name(p)
             let chosen = fn() { m.person_open.get() == Some(id) && m.together.get() is None }
             let _ = plain_button(list, fn() { name }, fn() {
-              m.act(comma_app_state::AppAction::OpenPerson(Some(id)))
-              on_open()
+              if wants_background_tab(m) {
+                open_background_tab_with_view(
+                  m,
+                  comma_app_state::WorkspaceTabTarget::TabRoute(comma_app_state::Route::Place(comma_app_state::Nav::People)),
+                  comma_app_state::WorkspaceTabView::{
+                    ..comma_app_state::WorkspaceTabView::default(),
+                    person_open: Some(id),
+                  },
+                )
+              } else {
+                m.act(comma_app_state::AppAction::OpenPerson(Some(id)))
+                on_open()
+              }
             }, fn(r : view::View) {
               let hand = comma_ui::eased_by(r, fn() { comma_ui::lit(r, fn() { true }) }, comma_tokens::ms_state_change, comma_tokens::ease_smooth_out)
               let _ = r.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_md)).height(view::Live::Is(Some(comma_ui::tw(9.0)))).padding(view::Live::Is((comma_tokens::space_lg, 0.0, comma_tokens::space_lg, 0.0))).radius(view::Live::Is(comma_tokens::radius_md)).min_width(view::Live::Is(Some(0.0)))
@@ -803,6 +814,7 @@ fn person_tasks(parent : view::View, f : Frame, p : comma_app_state::PersonRow) 
   let archived_tasks : signals::Signal[Array[String]] = signals::signal([])
   let leaving_collabs : signals::Signal[Array[String]] = signals::signal([])
   let leave_of : signals::Ref[String] = signals::ref_new("")
+  let leave_title : signals::Ref[String] = signals::ref_new("")
   let leaving : signals::Signal[Bool] = signals::signal(false)
   let close_of : signals::Ref[String] = signals::ref_new("")
   let closing_collab : signals::Signal[Bool] = signals::signal(false)
@@ -1041,6 +1053,7 @@ fn person_tasks(parent : view::View, f : Frame, p : comma_app_state::PersonRow) 
                   } else if action == "leave" {
                     items.push(comma_ui::menu_item(msg("people_member_leave"), fn() {
                       leave_of.v = rid
+                      leave_title.v = row.title.trim(" \t\r\n").to_string()
                       comma_ui::cause(fn() { leaving.set(true) })
                     }, icon=ic("CircleMinusOutlineIcon"), danger=true))
                   } else if action == "close_collab" {
@@ -1080,15 +1093,15 @@ fn person_tasks(parent : view::View, f : Frame, p : comma_app_state::PersonRow) 
   })
   // (a decided request the account sent, deleted: asked again first)
   comma_ui::dialog_node(f.layer, deleting, fn() { msg("task_requests_delete_title") }, description=fn() { msg("task_requests_delete_description") }, actions=fn(a : view::View) {
-    let _ = comma_ui::dialog_action_node(a, fn() { msg("people_cancel") }, fn() { comma_ui::cause(fn() { deleting.set(false) }) })
-    let _ = comma_ui::dialog_action_node(a, fn() { msg("task_requests_delete") }, fn() {
+    let _ = comma_ui::dialog_action_node(a, fn() { msg("task_requests_keep_in_list") }, fn() { comma_ui::cause(fn() { deleting.set(false) }) })
+    let _ = comma_ui::dialog_action_node(a, fn() { msg("task_requests_delete_request") }, fn() {
       comma_ui::cause(fn() { deleting.set(false) })
       people_do(m, "", "", comma_app_state::SettingsCmd::HideSentRequest(delete_of.v))
     }, hierarchy=comma_ui::Hierarchy::Destructive)
   })
   // (leaving an active member collaboration: asked again first, PersonTasks.tsx #7080)
-  comma_ui::dialog_node(f.layer, leaving, fn() { msg("people_member_leave_title") }, description=fn() { msg("people_member_leave_description") }, actions=fn(a : view::View) {
-    let _ = comma_ui::dialog_action_node(a, fn() { msg("people_cancel") }, fn() { comma_ui::cause(fn() { leaving.set(false) }) })
+  comma_ui::dialog_node(f.layer, leaving, fn() { if leave_title.v != "" { msg("people_member_leave_title_named", args=[("title", leave_title.v)]) } else { msg("people_member_leave_title") } }, description=fn() { msg("people_member_leave_description") }, actions=fn(a : view::View) {
+    let _ = comma_ui::dialog_action_node(a, fn() { msg("people_member_leave_stay") }, fn() { comma_ui::cause(fn() { leaving.set(false) }) })
     let _ = comma_ui::dialog_action_node(a, fn() { msg("people_member_leave_confirm") }, fn() {
       comma_ui::cause(fn() { leaving.set(false) })
       let cid = leave_of.v
@@ -1362,8 +1375,9 @@ fn together_pane(parent : view::View, f : Frame, draft : () -> comma_app_state::
   }
   let nobody = fn() { faces().length() == 0 }
   let starting = fn() { draft().stage == comma_app_state::TogetherStage::TogetherStarting }
-  let words = ui::Field::new()
-  let typed = signals::signal("")
+  let init_words = signals::untracked(fn() { m.together_text.get() })
+  let words = ui::Field::new(text=init_words)
+  let typed = signals::signal(init_words)
   let start = fn() {
     let ws = signals::untracked(fn() { people_ws(m) })
     let ids = signals::untracked(with_ids)
@@ -1373,6 +1387,12 @@ fn together_pane(parent : view::View, f : Frame, draft : () -> comma_app_state::
     m.act(comma_app_state::AppAction::People(comma_app_state::PeopleAct::TogetherStart(words.text(), ws)))
   }
   let _ = parent.box(fn(page : view::View) -> Unit {
+    page.reacts(fn() { m.together_text.get() }, fn(s : String) {
+      if words.text() != s {
+        words.set(s)
+        typed.set(s)
+      }
+    }, at_start=false)
     let _ = page.fill().ground(view::Live::By(fn() { comma_ui::colors().main_panel_bg })).says(view::Live::Is(Some(view::said(view::Role::Group, label=msg("people_task_together")))))
     let _ = content_header(page, fn(h : view::View) {
       let _ = header_title(h, fn() { msg("people_task_together") })
@@ -1419,7 +1439,7 @@ fn together_pane(parent : view::View, f : Frame, draft : () -> comma_app_state::
           let _ = box_.box(fn(body : view::View) -> Unit {
             let fv = ui::field(body, words, placeholder=msg("people_compose_placeholder"), min_lines=3, max_lines=12, enter_sends=false, command_sends=true, submitted=fn(_s : String) { start() }, read_only_by=starting, edited=fn(s : String) {
               typed.set(s)
-              m.act(comma_app_state::AppAction::People(comma_app_state::PeopleAct::TogetherEdited))
+              m.act(comma_app_state::AppAction::People(comma_app_state::PeopleAct::TogetherTyped(s)))
             }, size_by=fn() { comma_tokens::type_small.size }, weight=comma_tokens::weight_regular, line=comma_tokens::type_small.line, colors_by=fn() { let c = comma_ui::colors(); (c.text_primary, c.text_placeholder, c.fg_brand_primary) })
             // (the first message is where the person starts)
             if !signals::untracked(starting) {

@@ -30,7 +30,7 @@
     <string name="ds_channels_save_number">Save number</string>
     <string name="ds_channels_send_to">Send to</string>
     <string name="ds_channels_signal_send">Send this command to the Signal number:</string>
-    <string name="ds_channels_status_failed">Couldn’t read the channel status</string>
+    <string name="ds_channels_status_failed">Couldn’t read the channel status. Try again.</string>
     <string name="ds_channels_verify">Verify</string>
     <string name="ds_channels_wechat_qr">Open the WeChat QR code</string>
     <string name="ds_compute">Compute resources</string>
@@ -62,7 +62,7 @@
     <string name="ds_screen_connecting">Connecting</string>
     <string name="ds_screen_devices">Simulators and devices</string>
     <string name="ds_screen_devices_none">No simulator or device is running.</string>
-    <string name="ds_screen_unreachable">This computer cannot be reached now.</string>
+    <string name="ds_screen_unreachable">This computer cannot be reached now. Check that it is online and try again.</string>
     <string name="ds_screen_home">Go to Home Screen</string>
     <string name="ds_confirm">Confirm</string>
     <string name="ds_connect">Connect</string>
@@ -84,7 +84,7 @@
     <string name="ds_drive_next">Next page</string>
     <string name="ds_drive_no_files">No files found</string>
     <string name="ds_drive_node_off">System Files and Task files are available here. Folders synced from a computer require that computer’s Drive node.</string>
-    <string name="ds_drive_open_failed">Couldn’t open this file</string>
+    <string name="ds_drive_open_failed">Couldn’t open this file. Try again.</string>
     <string name="ds_drive_open_preview">Open preview</string>
     <string name="ds_drive_page">%1$d / %2$d</string>
     <string name="ds_drive_previous">Previous page</string>
@@ -95,7 +95,7 @@
     <string name="ds_drive_task_files">Task Files</string>
     <string name="ds_drive_too_large">This file is too large to preview here.</string>
     <string name="ds_error_generic">Something went wrong. Try again.</string>
-    <string name="ds_error_load_page">Couldn’t load this page</string>
+    <string name="ds_error_load_page">Couldn’t load this page. Try again.</string>
     <string name="ds_error_no_workspace">Choose a workspace to use this page.</string>
     <string name="ds_error_other_workspace">This page is unavailable in the selected workspace.</string>
     <string name="ds_error_retry">%1$s Tap to retry.</string>
@@ -118,7 +118,7 @@
     <string name="ds_keys_disable">Disable key</string>
     <string name="ds_keys_enable">Enable key</string>
     <string name="ds_keys_expires">Expires</string>
-    <string name="ds_keys_load_failed">Couldn’t load API keys</string>
+    <string name="ds_keys_load_failed">Couldn’t load API keys. Try again.</string>
     <string name="ds_keys_name">Key name</string>
     <string name="ds_keys_new">New voice key</string>
     <string name="ds_keys_none">No voice agent API keys yet.</string>
@@ -164,8 +164,8 @@
     <string name="ds_meetings_link_header">Google Meet link</string>
     <string name="ds_meetings_link_invalid">Enter a Google Meet link or code, like abc-defg-hij.</string>
     <string name="ds_meetings_link_ready">Joins %1$s</string>
-    <string name="ds_meetings_list_failed">Could not load your meetings.</string>
-    <string name="ds_meetings_load_failed">Could not load cloud bot settings.</string>
+    <string name="ds_meetings_list_failed">Could not load your meetings. Try again.</string>
+    <string name="ds_meetings_load_failed">Could not load cloud bot settings. Try again.</string>
     <string name="ds_meetings_name">Bot name</string>
     <string name="ds_meetings_name_dialog_description">Leave blank to use the default name.</string>
     <string name="ds_meetings_none">No meetings yet.</string>
@@ -209,7 +209,7 @@
     <string name="ds_models_enabled">Enabled</string>
     <string name="ds_models_endpoint">Endpoint URL</string>
     <string name="ds_models_five_hour">5-hour allowance</string>
-    <string name="ds_models_load_failed">Couldn’t load model settings</string>
+    <string name="ds_models_load_failed">Couldn’t load model settings. Try again.</string>
     <string name="ds_models_model">Model</string>
     <string name="ds_models_name_optional">Name (optional)</string>
     <string name="ds_models_new_key">New API key</string>
@@ -254,13 +254,15 @@
     <string name="ds_plugins_code_rejected">That code didn’t work. Check that you pasted the whole code, then try again.</string>
     <string name="ds_plugins_colab_units">%1$s compute units left</string>
     <string name="ds_plugins_colab_vms">Running Colab VMs: %1$d</string>
-    <string name="ds_plugins_confirm_account">Confirm account</string>
+    <string name="ds_plugins_confirm_account">Connect this account?</string>
+    <string name="ds_plugins_confirm_account_named">Connect %1$s?</string>
+    <string name="ds_plugins_connect_account">Connect account</string>
     <string name="ds_plugins_connect">Connect plugin</string>
     <string name="ds_plugins_connect_failed">Couldn’t connect this plugin. Check its setup and try again.</string>
     <string name="ds_plugins_connected">Connected</string>
     <string name="ds_plugins_connection">Connection</string>
     <string name="ds_plugins_connection_failed">The connection did not finish. Try again.</string>
-    <string name="ds_plugins_load_failed">Couldn’t load plugins</string>
+    <string name="ds_plugins_load_failed">Couldn’t load plugins. Try again.</string>
     <string name="ds_plugins_needs_reconnect">Reconnect needed</string>
     <string name="ds_plugins_none">No plugins found</string>
     <string name="ds_plugins_refresh_accounts">Refresh accounts</string>
@@ -291,7 +293,7 @@
     <string name="ds_plugins_station_via">via %1$s</string>
     <string name="ds_plugins_station_waiting">Waiting for its line to be pasted</string>
     <string name="ds_plugins_stations">Workspaces</string>
-    <string name="ds_plugins_stations_load_failed">Couldn’t read the connected Monoid workspaces.</string>
+    <string name="ds_plugins_stations_load_failed">Couldn’t read the connected Monoid workspaces. Try again.</string>
     <string name="ds_plugins_stations_none">No workspaces are connected yet. Connect one to get a line to paste into its Monoid station.</string>
     <string name="ds_plugins_account_ending">Account ending in %1$s</string>
     <string name="ds_plugins_add_account">Add account</string>
@@ -323,10 +325,12 @@
     <string name="ds_requests_declined_by_someone">Someone declined your request</string>
     <string name="ds_requests_declined_by_you">You declined this request</string>
     <string name="ds_requests_declined_detail">No task was created.</string>
-    <string name="ds_requests_delete">Delete</string>
+    <string name="ds_requests_delete">Remove from list</string>
     <string name="ds_requests_delete_description">It will be removed from your lists across devices. The recipient\'s task is not affected.</string>
-    <string name="ds_requests_delete_request">Delete request</string>
-    <string name="ds_requests_delete_title">Delete this request?</string>
+    <string name="ds_requests_delete_request">Remove from list</string>
+    <string name="ds_requests_delete_title">Remove request from your list?</string>
+    <string name="ds_requests_remove_confirm">Remove request</string>
+    <string name="ds_requests_keep_in_list">Keep in list</string>
     <string name="ds_requests_enter_invite">Accept an invite</string>
     <string name="ds_requests_expired">Expired</string>
     <string name="ds_requests_from_person">From %1$s</string>
@@ -397,7 +401,7 @@
     <string name="ds_routines_auto_enable">Enable new sources automatically</string>
     <string name="ds_routines_briefing">Daily briefing</string>
     <string name="ds_routines_briefing_footer">The delivery time uses the time zone of the device where you change it.</string>
-    <string name="ds_routines_load_failed">Couldn’t load Briefing settings</string>
+    <string name="ds_routines_load_failed">Couldn’t load Briefing settings. Try again.</string>
     <string name="ds_routines_no_sources">Connect an app in Plugins to add a briefing source.</string>
     <string name="ds_routines_owner_only">Only the workspace owner can change proactive messages.</string>
     <string name="ds_routines_proactive">Proactive messages</string>
@@ -436,7 +440,7 @@
     <string name="ds_usage_grant_pack">Credit pack</string>
     <string name="ds_usage_grant_subscription">Subscription credits</string>
     <string name="ds_usage_grant_welcome">Welcome credits</string>
-    <string name="ds_usage_load_failed">Couldn’t load usage</string>
+    <string name="ds_usage_load_failed">Couldn’t load usage. Try again.</string>
     <string name="ds_usage_low">Credits are running low.</string>
     <string name="ds_usage_no_subscription">No active subscription</string>
     <string name="ds_usage_managed_by">Managed by %1$s</string>
@@ -525,6 +529,9 @@
     <string name="cft_link_linked">Linked to your personal Comma</string>
     <string name="cft_link_empty">No linked organizations</string>
     <string name="cft_link_remove_title">Unlink this organization?</string>
+    <string name="cft_link_remove_named_title">Unlink “%1$s”?</string>
+    <string name="cft_link_unlink_organization">Unlink organization</string>
+    <string name="cft_link_keep">Keep link</string>
     <string name="cft_swarm_running">Running</string>
     <string name="cft_swarm_completed">Completed</string>
     <string name="cft_swarm_failed">Failed</string>
@@ -538,7 +545,7 @@
     <string name="cft_swarm_sent_details">View request</string>
     <string name="cft_swarm_load_more">Load more Swarm requests</string>
     <string name="cft_swarm_request_whitelist_denied">This Swarm only takes requests from people with access to it. Ask a Swarm admin to add you under Access, then try again.</string>
-    <string name="cft_swarm_request_forbidden">You can\'t send requests to this Swarm now.</string>
+    <string name="cft_swarm_request_forbidden">You can\'t send requests to this Swarm right now. Refresh the target list and try again, or ask a Swarm admin for access.</string>
     <string name="cft_review_source">Company request · Needs your review</string>
     <string name="cft_review_visibility">Organization members in the original thread will be able to read your reply.</string>
     <string name="cft_review_draft">Reply draft</string>
@@ -580,6 +587,6 @@
     <string name="ds_upcoming_meeting_previous">Previous meeting</string>
     <string name="ds_upcoming_meeting_next">Next meeting</string>
     <string name="ds_upcoming_meeting_dismiss">Dismiss reminder</string>
-    <string name="ds_upcoming_meeting_open_failed">Could not open meeting link</string>
+    <string name="ds_upcoming_meeting_open_failed">Could not open meeting link. Try again.</string>
     <string name="ds_upcoming_meeting_bot_joined_toast">Invited %1$s to the meeting</string>
 </resources>

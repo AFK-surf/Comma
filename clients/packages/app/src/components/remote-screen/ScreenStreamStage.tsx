@@ -1,3 +1,4 @@
+import { messages as liveMessages } from "@comma/i18n";
 import { uiClock } from "@comma/ui/clock";
 import { useCommaMessages } from "@comma/i18n/react";
 import { Button } from "@comma/ui/components/Button";
@@ -546,24 +547,25 @@ export function ScreenStreamStage({
     return held.onCopied((clip) => {
       const done = () =>
         toast.success(
-          clip.type === "text"
-            ? messages.remote_screen_copied()
-            : messages.remote_screen_copied_image(),
+          () =>
+            clip.type === "text"
+              ? liveMessages.remote_screen_copied()
+              : liveMessages.remote_screen_copied_image(),
           { id: "remote-screen-copied" }
         );
       putClip(clip).then(done, () =>
-        toast.info(messages.remote_screen_copy_blocked(), {
+        toast.info(() => liveMessages.remote_screen_copy_blocked(), {
           id: "remote-screen-copied",
           actions: [
             {
-              label: messages.remote_screen_copy_here(),
+              label: () => liveMessages.remote_screen_copy_here(),
               onPress: () => void putClip(clip).then(done, () => undefined),
             },
           ],
         })
       );
     });
-  }, [control, messages, source.key, target, side]);
+  }, [control, source.key, target, side]);
 
   // The picture's size arrives with its first frame and changes as the app's windows do.
   useEffect(() => {

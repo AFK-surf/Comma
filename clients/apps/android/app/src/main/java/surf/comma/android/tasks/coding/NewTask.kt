@@ -640,11 +640,21 @@ class NewTaskForm(
 
     fun stillfailModelLabel(modelId: String): String = catalogModelNames[modelId] ?: modelId
 
+    private fun isRunnableStationProfile(profile: JSONObject): Boolean {
+        val id = profile.text("id") ?: return false
+        if (strings(profile.optJSONArray("runtimes")).isEmpty()) return false
+        if (id.startsWith("local-model-") && strings(profile.optJSONArray("models")).isEmpty() && profile.text("model").isNullOrEmpty()) {
+            return false
+        }
+        return true
+    }
+
     val runs: List<CodingRun>
         get() {
             if (!inSandbox) {
                 if (profilesStation != environmentId) return emptyList()
                 return stationProfiles.flatMap { profile ->
+                    if (!isRunnableStationProfile(profile)) return@flatMap emptyList()
                     val id = profile.text("id") ?: return@flatMap emptyList()
                     val runtime = strings(profile.optJSONArray("runtimes")).firstOrNull() ?: return@flatMap emptyList()
                     val name = profile.text("name") ?: StationRuntimes.label(runtime)
@@ -774,7 +784,10 @@ class NewTaskForm(
                     }
                 }
             }
-            mergedStations.any { it.id == preferred && it.online } -> preferred
+            mergedStations.any { it.id == preferred && it.online } -> {
+                autoPicked = true
+                preferred
+            }
             else -> {
                 autoPicked = true
                 firstReached
@@ -890,20 +903,21 @@ class NewTaskForm(
                 if (mine != profileGeneration || environmentId != initialStation) return
                 if (candidate != initialStation && autoPickedStation != candidate) return
                 val fetched = (answer as? JSONArray).objects()
-                val hasRuns = fetched.any { profile ->
-                    profile.text("id") != null && strings(profile.optJSONArray("runtimes")).isNotEmpty()
-                }
+                val hasRuns = fetched.any(::isRunnableStationProfile)
                 val stillAutoProbing = autoPickedStation == candidate && calls.workspaceKind != "team"
                 if (stillAutoProbing && !hasRuns) {
                     exhaustedAutoStations.add(candidate)
+                    val saved = choiceStore.read(calls.workspaceId)
                     val nextStation = mergedStations.firstOrNull { it.online && it.id != candidate && it.id !in exhaustedAutoStations }
                     if (nextStation != null) {
                         autoPickedStation = nextStation.id
                         candidate = nextStation.id
+                        if (saved != null) restoreSelections(nextStation.id, saved) else runId = ""
                         continue
                     }
                     autoPickedStation = null
                     environmentId = SALIX
+                    if (saved != null) restoreSelections(SALIX, saved) else cloudModelId = ""
                     stationProfiles = emptyList()
                     profilesStation = null
                     profilesLoaded = false

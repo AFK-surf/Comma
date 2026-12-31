@@ -56,4 +56,35 @@ defmodule SalixStore.HomeEvents do
   end
 
   def broadcast(_workspace_id, _event_type, _payload), do: :ok
+
+  @doc """
+  Broadcasts a Home layout event only to subscribers on the local node.
+  Used when each node serializes its own live snapshot read from a cluster-wide
+  invalidation signal so an older snapshot from one node can never overwrite a
+  newer state on another node.
+  """
+  @spec local_broadcast(String.t(), String.t(), map()) :: :ok
+  def local_broadcast(workspace_id, event_type, payload \\ %{})
+
+  def local_broadcast(workspace_id, event_type, payload)
+      when is_binary(workspace_id) and workspace_id != "" and is_binary(event_type) and
+             is_map(payload) do
+    if SystemsRuntime.Proc.whereis(@pubsub) do
+      message =
+        payload
+        |> Map.put("type", event_type)
+        |> Map.put("at", SystemsClock.system_time(:millisecond))
+
+      _ =
+        Phoenix.PubSub.local_broadcast(
+          @pubsub,
+          topic(workspace_id),
+          {:home_layout_changed, message}
+        )
+    end
+
+    :ok
+  end
+
+  def local_broadcast(_workspace_id, _event_type, _payload), do: :ok
 end

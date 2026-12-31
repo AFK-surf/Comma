@@ -112,7 +112,7 @@ test "tray chat dock D-a: compact idle and hover peek hide running bar and reser
   set_locale(comma_i18n::Locale::En)
   comma_ui::set_dark(Some(false))
   let last_text = "D-a last reply"
-  let dismiss_words = msg("chat_task_dismiss_all")
+  let dismiss_words = msg("chat_dock_dismiss_count", args=[("formattedCount", "3")])
   let p = tray_chat_placement_default
   let compact_comp_top = p.panel_y + TRAY_CHAT_HEADER_HEIGHT
 
@@ -180,7 +180,7 @@ test "tray chat dock D-b: expanded settled shows running bar, reserves its layou
   set_locale(comma_i18n::Locale::En)
   comma_ui::set_dark(Some(false))
   let last_text = "D-b last reply"
-  let dismiss_words = msg("chat_task_dismiss_all")
+  let dismiss_words = msg("chat_dock_dismiss_count", args=[("formattedCount", "3")])
   let p = tray_chat_placement_default
 
   let m = tray_chat_mac_model()
@@ -218,7 +218,7 @@ test "tray chat dock D-b: expanded settled shows running bar, reserves its layou
     t.press_at(bar_rect.0 + bar_rect.2 * 0.5, bar_rect.1 + bar_rect.3 * 0.5)
     t.release(bar_rect.0 + bar_rect.2 * 0.5, bar_rect.1 + bar_rect.3 * 0.5)
   })
-  t.run_for(100.0)
+  t.run_for(3600.0)
   let mut saw_dismiss = false
   for e in fx {
     match e {
@@ -240,7 +240,7 @@ test "tray chat dock D-c: expand and fold mid-flight scale over room and alpha c
   set_locale(comma_i18n::Locale::En)
   comma_ui::set_dark(Some(false))
   let last_text = "D-c last reply"
-  let dismiss_words = msg("chat_task_dismiss_all")
+  let dismiss_words = msg("chat_dock_dismiss_count", args=[("formattedCount", "3")])
   let p = tray_chat_placement_default
 
   let m = tray_chat_mac_model()
@@ -376,7 +376,7 @@ test "tray chat dock D-d: tasks arriving and clearing while compact peeking do n
   set_locale(comma_i18n::Locale::En)
   comma_ui::set_dark(Some(false))
   let last_text = "D-d last reply"
-  let dismiss_words = msg("chat_task_dismiss_all")
+  let dismiss_words = msg("chat_dock_dismiss_count", args=[("formattedCount", "3")])
   let p = tray_chat_placement_default
 
   let m = tray_chat_mac_model()
@@ -483,7 +483,7 @@ test "tray chat dock D-f: active voice call keeps running bar alpha at zero" {
   let prev_locale = signals::untracked(fn() { locale() })
   set_locale(comma_i18n::Locale::En)
   comma_ui::set_dark(Some(false))
-  let dismiss_words = msg("chat_task_dismiss_all")
+  let dismiss_words = msg("chat_dock_dismiss_count", args=[("formattedCount", "3")])
 
   let m = tray_call_model(msgs=r5_long_idle_messages("D-f last reply"))
   m.act(comma_app_state::AppAction::TasksLoaded(tray_dock_review_tasks()))

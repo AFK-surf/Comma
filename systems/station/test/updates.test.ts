@@ -507,7 +507,7 @@ describe("updates", { concurrency: true }, () => {
     t.after(() => unjoined.close());
     await unjoined.check();
     line = station(unjoined);
-    assert.equal(line.note, "还没加入 workspace，无从更新");
+    assert.equal(line.note, "还没加入工作区，无从更新");
     await assert.rejects(unjoined.update("nope", "zh"), (e: Error) => e.message === "没有 nope 这一项");
   });
 

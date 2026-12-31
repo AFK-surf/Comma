@@ -2,6 +2,12 @@ defmodule Comma.Locale do
   @moduledoc "Display language for the current viewer, independent of location."
 
   @spec normalize(String.t() | atom() | nil) :: String.t() | nil
+  def normalize("zh-CN"), do: "zh-CN"
+  def normalize("zh"), do: "zh-CN"
+  def normalize("en"), do: "en"
+  def normalize("en-US"), do: "en"
+  def normalize(nil), do: nil
+  def normalize(""), do: nil
   def normalize(value) when is_atom(value), do: normalize(Atom.to_string(value))
 
   def normalize(value) when is_binary(value) do

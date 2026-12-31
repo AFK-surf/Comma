@@ -2375,6 +2375,8 @@ export async function createElectronMainContext(
   const computeNode = new LocalSandboxService({
     dataDir: computeNodeDataDir,
     homeDir: computeNodeHome,
+    revealPath: deps.revealDownloadedFilePath,
+    openPath: deps.openDownloadedFilePath,
     clock,
     ...(isolatedTestSandbox
       ? {
@@ -2385,7 +2387,7 @@ export async function createElectronMainContext(
     onStateChanged: (state) => nativeEventBus.emit(computeNodeStateChangedEvent, state),
     log: (line) => deps.logger?.warn(line, { source: "compute-node" }),
   });
-  await computeNode.start();
+  void computeNode.start();
   const surfaces = new NativeSurfaceService({
     getNativeInfo: () => nativeInfo.info(),
     getNotchStatus: () => deps.notch.status(),
@@ -3053,7 +3055,7 @@ const unavailableBrowserSidebarProvider: BrowserSidebarProvider = {
     return { status: "unavailable" };
   },
   showPermissions() {
-    return { status: "unavailable" };
+    return { status: "unavailable", code: "runtime_unavailable" };
   },
   capture() {
     return { status: "unavailable" };
@@ -3069,6 +3071,7 @@ const unavailableBrowserSidebarProvider: BrowserSidebarProvider = {
   },
   inspect() {
     return {
+      code: "runtime_unavailable",
       reason: "Browser element inspection is unavailable in this runtime.",
       status: "unavailable",
     };

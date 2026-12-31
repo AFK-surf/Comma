@@ -238,8 +238,10 @@ function SwarmGovernanceSection({
       {asking !== null ? (
         <ConfirmDialog
           busy={busy}
+          cancelLabel={asking ? t.governanceKeepOff : t.governanceKeepOn}
           confirmLabel={asking ? t.governanceOnConfirm : t.governanceOffConfirm}
           description={asking ? t.governanceOnBody : t.governanceOffBody}
+          destructive={!asking}
           error={error}
           onClose={close}
           onConfirm={() => change(asking)}
@@ -497,6 +499,7 @@ function MemberImPolicySection({
       {confirmingDirectoryMatch ? (
         <ConfirmDialog
           busy={busyField !== null}
+          cancelLabel={t.memberImPolicyRequireDirectoryEmailConfirmCancel}
           confirmLabel={t.memberImPolicyRequireDirectoryEmailConfirmAction}
           description={t.memberImPolicyRequireDirectoryEmailConfirmBody}
           error={error}
@@ -1355,9 +1358,10 @@ function CliSection({
                   hierarchy="tertiary-gray"
                   onPress={() =>
                     confirm.ask({
-                      title: t.revokeTitle,
+                      title: t.revokeTitle(name),
                       description: t.revokeBody(name),
-                      confirmLabel: t.revoke,
+                      cancelLabel: t.keepSession,
+                      confirmLabel: t.revokeConfirm,
                       action: () => onRevoke(session.id),
                     })
                   }

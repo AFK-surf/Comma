@@ -112,7 +112,7 @@ test "dismissals: Dismiss all on the focus bar and in the expanded attention pop
   let dismiss_all_label = msg("chat_task_dismiss_all_aria", args=[("formattedCount", "2")])
   debug_assert(t.query(view::Role::Button, label=dismiss_all_label) is Some(_), "Dismiss all on collapsed focus bar")
   t.click(view::Role::Button, label=dismiss_all_label)
-  t.run_for(400.0)
+  t.run_for(3600.0)
   debug_assert(m.panel_task_dismissed("t1") && m.panel_task_dismissed("t2"), "collapsed focus bar dismissed both review tasks")
   debug_assert(!m.panel_task_dismissed("t3"), "running task untouched")
 
@@ -124,7 +124,7 @@ test "dismissals: Dismiss all on the focus bar and in the expanded attention pop
   debug_assert(t.query(view::Role::Button, label=msg("chat_dock_close")) is Some(_), "attention popover opened")
   // Popover is open: click Dismiss all and verify the popover closes (Close button gone) and both tasks are dismissed.
   t.click(view::Role::Button, label=dismiss_all_label)
-  t.run_for(400.0)
+  t.run_for(3600.0)
   debug_assert(m.panel_task_dismissed("t1") && m.panel_task_dismissed("t2"), "both review tasks dismissed from popover")
   debug_assert(t.query(view::Role::Button, label=msg("chat_dock_close")) is None, "popover closed after dismissing all")
   t.dispose()
@@ -160,7 +160,7 @@ test "dismissals: dismissible question cards expose Dismiss on focus bar, popove
   let q4_dismiss = msg("chat_question_dismiss_aria", args=[("title", "Send the weekly digest?")])
   debug_assert(t.query(view::Role::Button, label=q4_dismiss) is Some(_), "focus bar shows Dismiss for dismissible question")
   t.click(view::Role::Button, label=q4_dismiss)
-  t.run_for(400.0)
+  t.run_for(3600.0)
   debug_assert(m.card_state(q4).answer == comma_app_state::CardAnswer::Skipped, "focus bar Dismiss skips q4")
   debug_assert(m.card_state(q3).answer == comma_app_state::CardAnswer::Open, "q3 remains open")
   debug_assert(m.card_state(q_decide).answer == comma_app_state::CardAnswer::Open, "decide question remains open")
@@ -174,7 +174,7 @@ test "dismissals: dismissible question cards expose Dismiss on focus bar, popove
   let q2_dismiss = msg("chat_question_dismiss_aria", args=[("title", "Is this yours to handle?")])
   debug_assert(t.query(view::Role::Button, label=q2_dismiss) is Some(_), "hovered popover row exposes per-row Dismiss")
   t.click(view::Role::Button, label=q2_dismiss)
-  t.run_for(400.0)
+  t.run_for(3600.0)
   debug_assert(m.card_state(q2).answer == comma_app_state::CardAnswer::Skipped, "popover row Dismiss skips q2")
   debug_assert(m.card_state(q1).answer == comma_app_state::CardAnswer::Open, "q1 still open")
   debug_assert(m.card_state(q3).answer == comma_app_state::CardAnswer::Open, "q3 still open")
@@ -183,7 +183,7 @@ test "dismissals: dismissible question cards expose Dismiss on focus bar, popove
   let dismiss_all_q = msg("chat_question_dismiss_all_aria", args=[("formattedCount", "2")])
   debug_assert(t.query(view::Role::Button, label=dismiss_all_q) is Some(_), "popover header shows Dismiss all for 2 dismissible questions")
   t.click(view::Role::Button, label=dismiss_all_q)
-  t.run_for(400.0)
+  t.run_for(3600.0)
   debug_assert(m.card_state(q1).answer == comma_app_state::CardAnswer::Skipped, "Dismiss all skips q1")
   debug_assert(m.card_state(q3).answer == comma_app_state::CardAnswer::Skipped, "Dismiss all skips q3")
   debug_assert(m.card_state(q_decide).answer == comma_app_state::CardAnswer::Open, "Dismiss all keeps decide question open")
@@ -210,9 +210,17 @@ test "home resolution: no workspace and a refused read are said, each in the oth
   debug_assert(m.home_chat.get() == "provisioning", "the composer's placeholder follows it (compact_composer `placeholder_by`)")
 }
 
-test "briefing: wanting credits says the out-of-credits notice once a workspace" {
+test "briefing: only a server-confirmed run can raise a credit notice" {
   let m = comma_app_state::AppModel::new()
   let f = comma_app_state::RoutinesFeed::{ ..comma_app_state::routines_none, workspace: "ws_1", state: "error", last_error: "insufficient_credits" }
+  m.act(comma_app_state::AppAction::RecommendationsLoaded(f))
+  debug_assert(m.ui.notice.get() is None, "an old credit error stays in the briefing")
+  m.act(comma_app_state::AppAction::RefreshRecommendations)
+  m.act(comma_app_state::AppAction::RecommendationsLoaded(comma_app_state::RoutinesFeed::{ ..f, failure: "rate_limited" }))
+  debug_assert(m.ui.notice.get() is None, "a refused refresh stays in the briefing")
+
+  let running = comma_app_state::RoutinesFeed::{ ..f, state: "refreshing", last_error: "", server_refreshing: true }
+  m.act(comma_app_state::AppAction::RecommendationsLoaded(running))
   m.act(comma_app_state::AppAction::RecommendationsLoaded(f))
   match m.ui.notice.get() {
     Some(n) => debug_assert(n.key == "out-of-credits" && n.said == "recommendations_out_of_credits_title" && n.said_detail == "recommendations_out_of_credits_detail", "the briefing's words")
@@ -221,4 +229,8 @@ test "briefing: wanting credits says the out-of-credits notice once a workspace"
   let serial = match m.ui.notice.get() { Some(n) => n.serial; None => -1 }
   m.act(comma_app_state::AppAction::RecommendationsLoaded(comma_app_state::RoutinesFeed::{ ..f, summary: "again" }))
   debug_assert((match m.ui.notice.get() { Some(n) => n.serial; None => -2 }) == serial, "said once")
+
+  let restarted = comma_app_state::AppModel::new()
+  restarted.act(comma_app_state::AppAction::RecommendationsLoaded(f))
+  debug_assert(restarted.ui.notice.get() is None, "a restart does not replay the credit notice")
 }

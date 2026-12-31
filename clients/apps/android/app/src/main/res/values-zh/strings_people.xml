@@ -16,7 +16,7 @@
     <string name="people_enter_invite">输入对方的邀请链接</string>
     <string name="people_enter_invite_hint">粘贴对方发来的邀请链接</string>
     <string name="people_enter_invite_footer">邀请链接 7 天内可用一次。</string>
-    <string name="people_invite_own">这是你自己的邀请链接，请发给想一起合作的人。</string>
+    <string name="people_invite_own">这是你自己的邀请链接，发给想一起合作的人。</string>
     <string name="people_invite_from">%1$s 想把你加为伙伴。</string>
     <string name="people_next">下一步</string>
     <string name="people_accept">接受</string>
@@ -41,14 +41,14 @@
     <string name="people_email">邮箱</string>
     <string name="people_compose_placeholder">你们要一起做什么？</string>
     <string name="people_together_note">由你付费，开始后不能再加人。</string>
-    <string name="people_together_note_team">用量由你的公司工作空间承担，并计入你的个人月度上限；开始后仍可添加同事，新加入的人能看到之前的全部消息。</string>
+    <string name="people_together_note_team">用量由你的团队工作区承担，并计入你的个人月度上限；开始后仍可添加同事，新加入的人能看到之前的全部消息。</string>
     <string name="people_more_count">+%1$d</string>
     <string name="people_invite_email_note">我们会发邮件邀请对方，对方用该邮箱注册 Comma 后即可加入。</string>
     <string name="people_start">开始</string>
-    <string name="people_start_failed">没能开始，请稍后再试。</string>
+    <string name="people_start_failed">没能开始，稍后再试。</string>
     <string name="people_start_failed_credits">额度不足，没能开始。补充额度后再试。</string>
     <string name="people_start_failed_started">这个协作任务已经开始了。</string>
-    <string name="people_start_failed_input">没能开始：请检查成员和要说的话，再试一次。</string>
+    <string name="people_start_failed_input">没能开始：检查成员和要说的话，再试一次。</string>
     <string name="people_request_to">%1$s 的 Comma</string>
     <string name="people_request_title">标题</string>
     <string name="people_request_placeholder">要 TA 的 Comma 做什么？</string>

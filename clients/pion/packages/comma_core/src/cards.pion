@@ -576,7 +576,7 @@ fn Core::answer_card(self : Core, conv : String, answer : comma_protocol::Questi
   }
   // (a reply is awaited unless skipping dismisses the card or it is decided outside the conversation:
   // conversationChannel.ts:1273-1275)
-  if !card.dismiss_on_skip && !card.independent {
+  if !card.dismiss_on_skip && !card.independent && !(files.length() == 0 && comma_protocol::is_dismiss_answer(card, sent)) {
     self.await_reply(c, crid)
   }
   if self.conv_busy(conv, crid~) {

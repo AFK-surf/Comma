@@ -213,6 +213,7 @@ export const ChatPanelAudio = ({
   sourceKey,
   src,
 }: ChatPanelAudioProps) => {
+  const messages = useCommaMessages();
   const controller = useMediaPlaybackController({
     defaultCurrentTime,
     defaultPlaying,
@@ -230,7 +231,7 @@ export const ChatPanelAudio = ({
     controller,
     downloadController: download && downloadController,
     playerRef,
-    title: label ?? "Audio",
+    title: label ?? messages.ui_audio_title(),
   });
 
   return (
@@ -341,20 +342,20 @@ export const ChatPanelImage = ({
               <button
                 aria-label={
                   copyState === "copied"
-                    ? "Image copied"
+                    ? messages.drive_preview_copied_title()
                     : copyState === "error"
-                      ? "Copy image failed. Try again"
-                      : "Copy image"
+                      ? messages.media_copy_image_failed_try_again()
+                      : messages.drive_preview_copy_image()
                 }
                 className="chat-panel-image-action"
                 {...buttonPressFeedback}
                 onClick={() => void copyImage()}
                 title={
                   copyState === "copied"
-                    ? "Copied"
+                    ? messages.common_copied()
                     : copyState === "error"
-                      ? "Copy failed"
-                      : "Copy image"
+                      ? messages.media_copy_failed()
+                      : messages.drive_preview_copy_image()
                 }
                 type="button"
               >
@@ -372,9 +373,9 @@ export const ChatPanelImage = ({
             {showCopyButton ? (
               <span aria-live="polite" className="sr-only">
                 {copyState === "copied"
-                  ? "Image copied."
+                  ? messages.media_image_copied_feedback()
                   : copyState === "error"
-                    ? "Could not copy the image."
+                    ? messages.media_image_copy_error()
                     : ""}
               </span>
             ) : null}

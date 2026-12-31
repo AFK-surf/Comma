@@ -79,6 +79,7 @@ const providerBrandLogos: Record<string, ProviderBrandLogoComponent> = {
   linear: LinearProviderLogo,
   luckin: LuckinProviderLogo,
   meegle: MeegleProviderLogo,
+  monoid: StillfailProviderLogo,
   notion: NotionProviderLogo,
   outlook: OutlookProviderLogo,
   pixso: PixsoProviderLogo,

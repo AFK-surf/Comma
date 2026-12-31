@@ -480,7 +480,7 @@ describe("ParticipantStatusSlot", () => {
         expect(currentSummary(view.container)).toHaveTextContent(
           locale === "en"
             ? "Reviewing an update on “整理本周周报”"
-            : "正在处理「整理本周周报」的新进展"
+            : "正在处理“整理本周周报”的新进展"
         );
         const bubble = bubbleOf(view.container);
         expectStillRouterDisc(bubble);
@@ -536,7 +536,7 @@ describe("ParticipantStatusSlot", () => {
       );
       await vi.waitFor(() =>
         expect(currentSummary(view.container)).toHaveTextContent(
-          "正在等「整理本周周报」完成"
+          "正在等“整理本周周报”完成"
         )
       );
     });
@@ -548,7 +548,7 @@ describe("ParticipantStatusSlot", () => {
         slotView({ participantStatus: waiting, focus: focusOf("waiting", [failed]) })
       );
       expect(currentSummary(view.container)).toHaveTextContent(
-        "「整理本周周报」出错停下了"
+        "“整理本周周报”出错停下了"
       );
 
       view.rerender(
@@ -567,7 +567,7 @@ describe("ParticipantStatusSlot", () => {
       );
       await vi.waitFor(() =>
         expect(currentSummary(view.container)).toHaveTextContent(
-          "正在等「整理本周周报」完成"
+          "正在等“整理本周周报”完成"
         )
       );
     });
@@ -582,9 +582,7 @@ describe("ParticipantStatusSlot", () => {
       );
       const slot = screen.getByTestId("participant-status-slot");
       expect(slot).toHaveAttribute("data-active", "true");
-      expect(currentSummary(view.container)).toHaveTextContent(
-        "「整理本周周报」进行中"
-      );
+      expect(currentSummary(view.container)).toHaveTextContent("“整理本周周报”进行中");
       const bubble = bubbleOf(view.container);
       expect(bubble.querySelector(".comma-chat-thinking-logo")).toBeNull();
       expect(bubble.querySelectorAll("[data-worker-avatar]")).toHaveLength(1);
@@ -1062,7 +1060,7 @@ describe("ParticipantStatusSlot", () => {
       </CommaI18nProvider>
     );
     expect(view.getByRole("alert")).toHaveTextContent(
-      "ChatGPT 订阅账号需要重新授权。请在「设置 → 模型与 API」中重新授权，再重试消息。"
+      "ChatGPT 订阅账号需要重新授权。在“设置 → 模型与 API”中重新授权，再重试消息。"
     );
     expect(view.getByRole("alert")).not.toHaveTextContent(
       "private upstream diagnostic"

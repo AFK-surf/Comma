@@ -57,7 +57,12 @@ defmodule CommaWeb.HomeLayoutEndpoints do
            ),
          :ok <- HomeEvents.subscribe(group_id),
          {:ok, layout} <- HomeWidgets.get_layout(group_id) do
-      live_layout = HomeOnboarding.refresh_ephemeral_layout(layout, lazy_geo, locale: locale)
+      live_layout =
+        HomeOnboarding.refresh_ephemeral_layout(layout, lazy_geo,
+          locale: locale,
+          user: user,
+          group_id: group_id
+        )
       conn = put_resp_header(conn, "cache-control", "no-cache")
 
       SalixWeb.EventStream.open(conn, CommaWeb.EventStreams, fn conn ->
@@ -77,7 +82,7 @@ defmodule CommaWeb.HomeLayoutEndpoints do
               @auth_recheck_ms
             )
 
-            event_loop(conn, user, session, workspace_id, lazy_geo, locale)
+            event_loop(conn, user, session, workspace_id, group_id, lazy_geo, locale)
 
           {:error, _} ->
             conn
@@ -89,7 +94,34 @@ defmodule CommaWeb.HomeLayoutEndpoints do
     end
   end
 
-  def create_space(conn, workspace, params) do
+  def create_space(conn, workspace, params, user \\ nil)
+
+  def create_space(conn, workspace, %{"onboarding" => _} = params, user) do
+    locale = Comma.Locale.resolve(user, conn)
+
+    case HomeOnboarding.create_space(workspace, params, locale: locale) do
+      {:ok, {status, body}} ->
+        layout =
+          body["layout"]
+          |> HomeOnboarding.refresh_ephemeral_layout(fn -> Geo.from_conn(conn) end,
+            locale: locale
+          )
+          |> rewrite_layout_workspace_id(workspace["id"])
+
+        space = rewrite_workspace_id(body["space"], workspace["id"])
+
+        send_json(conn, if(status == :created, do: 201, else: 200), %{
+          body
+          | "space" => space,
+            "layout" => layout
+        })
+
+      {:error, reason} ->
+        send_error(conn, reason)
+    end
+  end
+
+  def create_space(conn, workspace, params, _user) do
     group_id = group_id!(workspace)
 
     case HomeSpaces.create(group_id, params || %{}) do
@@ -140,7 +172,7 @@ defmodule CommaWeb.HomeLayoutEndpoints do
     end
   end
 
-  def create_widget(conn, workspace, params) do
+  def create_widget(conn, workspace, params, user \\ nil) do
     group_id = group_id!(workspace)
     params = sanitize_http_widget_params(params || %{})
 
@@ -150,7 +182,14 @@ defmodule CommaWeb.HomeLayoutEndpoints do
            |> Map.take(@create_widget_allowed_keys)
            |> Map.put("placement_owner", "user"),
          {:ok, widget} <- HomeWidgets.create(group_id, attrs) do
-      send_json(conn, 201, %{"widget" => rewrite_workspace_id(widget, workspace["id"])})
+      projected =
+        HomeOnboarding.project_widget(widget, fn -> Geo.from_conn(conn) end,
+          locale: Comma.Locale.resolve(user, conn),
+          user: user,
+          group_id: group_id
+        )
+
+      send_json(conn, 201, %{"widget" => rewrite_workspace_id(projected, workspace["id"])})
     else
       {:error, reason} ->
         send_error(conn, reason)
@@ -159,14 +198,18 @@ defmodule CommaWeb.HomeLayoutEndpoints do
 
   def update_widget(conn, workspace, widget_id, params, user \\ nil) do
     locale = Comma.Locale.resolve(user, conn)
+    group_id = group_id!(workspace)
 
     project = fn widget ->
       widget
-      |> HomeOnboarding.project_widget(fn -> Geo.from_conn(conn) end, locale: locale)
+      |> HomeOnboarding.project_widget(fn -> Geo.from_conn(conn) end,
+        locale: locale,
+        user: user,
+        group_id: group_id
+      )
       |> rewrite_workspace_id(workspace["id"])
     end
 
-    group_id = group_id!(workspace)
     params = sanitize_http_widget_params(params || %{})
 
     with :ok <- reject_http_ownership_fields(params),
@@ -186,18 +229,25 @@ defmodule CommaWeb.HomeLayoutEndpoints do
   end
 
   # Ownership is authoritative on Loop/Schedule rows, never in state_json.
-  # Drop any legacy `state_json._owns_source` echoed back by clients on Undo/PATCH.
+  # Drop any legacy `state_json._owns_source` echoed back by clients on Undo/PATCH,
+  # and strip synthetic client-only `hwg_*` fallback ids accidentally echoed as `ui_ref`.
   defp sanitize_http_widget_params(params) when is_map(params) do
-    case Map.get(params, "state_json") do
-      %{} = state_json ->
-        if Map.has_key?(state_json, "_owns_source") do
-          Map.put(params, "state_json", Map.delete(state_json, "_owns_source"))
-        else
-          params
-        end
+    params =
+      case Map.get(params, "state_json") do
+        %{} = state_json ->
+          if Map.has_key?(state_json, "_owns_source") do
+            Map.put(params, "state_json", Map.delete(state_json, "_owns_source"))
+          else
+            params
+          end
 
-      _ ->
-        params
+        _ ->
+          params
+      end
+
+    case Map.get(params, "ui_ref") do
+      "hwg_" <> _ -> Map.delete(params, "ui_ref")
+      _ -> params
     end
   end
 
@@ -218,7 +268,9 @@ defmodule CommaWeb.HomeLayoutEndpoints do
       {:ok, %{widget: widget, records: records}} ->
         widget =
           HomeOnboarding.project_widget(widget, fn -> Geo.from_conn(conn) end,
-            locale: Comma.Locale.resolve(user, conn)
+            locale: Comma.Locale.resolve(user, conn),
+            user: user,
+            group_id: group_id
           )
 
         send_json(conn, 200, %{
@@ -246,6 +298,7 @@ defmodule CommaWeb.HomeLayoutEndpoints do
   def refresh_widget(conn, user, workspace, widget_id) do
     lazy_geo = fn -> Geo.from_conn(conn) end
     locale = Comma.Locale.resolve(user, conn)
+    group_id = group_id!(workspace)
 
     case HomeWidgetRefresh.refresh(workspace, widget_id,
            user: user,
@@ -256,7 +309,12 @@ defmodule CommaWeb.HomeLayoutEndpoints do
         projected =
           if body["mode"] == "onboarding",
             do: widget,
-            else: HomeOnboarding.project_widget(widget, lazy_geo, locale: locale)
+            else:
+              HomeOnboarding.project_widget(widget, lazy_geo,
+                locale: locale,
+                user: user,
+                group_id: group_id
+              )
 
         send_json(
           conn,
@@ -297,7 +355,9 @@ defmodule CommaWeb.HomeLayoutEndpoints do
           HomeOnboarding.refresh_ephemeral_layout(
             %{"widgets" => widgets},
             fn -> Geo.from_conn(conn) end,
-            locale: Comma.Locale.resolve(user, conn)
+            locale: Comma.Locale.resolve(user, conn),
+            user: user,
+            group_id: group_id
           )
 
         send_json(conn, 200, %{
@@ -309,6 +369,20 @@ defmodule CommaWeb.HomeLayoutEndpoints do
     end
   end
 
+  @doc false
+  def monoid_event_project_opts(event, base_opts) when is_map(event) and is_list(base_opts) do
+    cond do
+      is_list(event["monoid_stations"]) ->
+        Keyword.put(base_opts, :stations, event["monoid_stations"])
+
+      event["monoid_stations_unavailable"] == true ->
+        Keyword.merge(base_opts, stations: [], device_owner_emails: %{})
+
+      true ->
+        base_opts
+    end
+  end
+
   defp account_locale(user) do
     Comma.Accounts.locale(user["id"], nil)
   rescue
@@ -317,7 +391,7 @@ defmodule CommaWeb.HomeLayoutEndpoints do
     :exit, _ -> nil
   end
 
-  defp event_loop(conn, user, session, workspace_id, lazy_geo, initial_locale) do
+  defp event_loop(conn, user, session, workspace_id, group_id, lazy_geo, initial_locale) do
     receive do
       {SalixWeb.EventStream, :draining} ->
         conn
@@ -328,15 +402,23 @@ defmodule CommaWeb.HomeLayoutEndpoints do
       {:home_layout_changed, event} when is_map(event) ->
         locale = account_locale(user) || initial_locale
 
+        project_opts =
+          monoid_event_project_opts(event, locale: locale, user: user, group_id: group_id)
+
         payload =
           event
-          |> HomeOnboarding.refresh_ephemeral_layout(lazy_geo, locale: locale)
-          |> project_event_widget(lazy_geo, locale)
+          |> Map.delete("monoid_stations")
+          |> Map.delete("monoid_stations_unavailable")
+          |> HomeOnboarding.refresh_ephemeral_layout(lazy_geo, project_opts)
+          |> project_event_widget(lazy_geo, project_opts)
           |> rewrite_event_workspace_id(workspace_id)
 
         case chunk(conn, sse_event("layout_changed", payload)) do
-          {:ok, conn} -> event_loop(conn, user, session, workspace_id, lazy_geo, initial_locale)
-          {:error, _} -> conn
+          {:ok, conn} ->
+            event_loop(conn, user, session, workspace_id, group_id, lazy_geo, initial_locale)
+
+          {:error, _} ->
+            conn
         end
 
       :home_layout_heartbeat ->
@@ -348,7 +430,7 @@ defmodule CommaWeb.HomeLayoutEndpoints do
               @heartbeat_ms
             )
 
-            event_loop(conn, user, session, workspace_id, lazy_geo, initial_locale)
+            event_loop(conn, user, session, workspace_id, group_id, lazy_geo, initial_locale)
 
           {:error, _} ->
             conn
@@ -363,7 +445,7 @@ defmodule CommaWeb.HomeLayoutEndpoints do
             @auth_recheck_ms
           )
 
-          event_loop(conn, user, session, workspace_id, lazy_geo, initial_locale)
+          event_loop(conn, user, session, workspace_id, group_id, lazy_geo, initial_locale)
         else
           {:error, _reason} ->
             conn
@@ -390,8 +472,8 @@ defmodule CommaWeb.HomeLayoutEndpoints do
     end)
   end
 
-  defp project_event_widget(%{"widget" => widget} = event, geo, locale) do
-    Map.put(event, "widget", HomeOnboarding.project_widget(widget, geo, locale: locale))
+  defp project_event_widget(%{"widget" => widget} = event, geo, project_opts) do
+    Map.put(event, "widget", HomeOnboarding.project_widget(widget, geo, project_opts))
   end
 
   defp project_event_widget(event, _, _), do: event
@@ -430,18 +512,19 @@ defmodule CommaWeb.HomeLayoutEndpoints do
       lazy_geo = fn -> Geo.from_conn(conn) end
       locale = Comma.Locale.resolve(user, conn)
 
+      project_opts = [locale: locale, user: user, group_id: group_id]
+
       case HomeOnboarding.reconcile_layout(workspace, layout, lazy_geo,
              user: user,
              locale: locale
            ) do
         {:seeded, _} ->
           with {:ok, seeded_layout} <- HomeWidgets.get_layout(group_id) do
-            {:ok,
-             HomeOnboarding.refresh_ephemeral_layout(seeded_layout, lazy_geo, locale: locale)}
+            {:ok, HomeOnboarding.refresh_ephemeral_layout(seeded_layout, lazy_geo, project_opts)}
           end
 
         :noop ->
-          {:ok, HomeOnboarding.refresh_ephemeral_layout(layout, lazy_geo, locale: locale)}
+          {:ok, HomeOnboarding.refresh_ephemeral_layout(layout, lazy_geo, project_opts)}
       end
     end
   end

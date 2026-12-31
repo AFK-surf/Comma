@@ -248,6 +248,18 @@ defmodule SalixStore.OAuthAdaptersTest do
       assert {:error, :revocation_not_supported} = Lark.revoke(@app, refreshed)
     end
 
+    test "token_expired? matches 99991677 only on allowed Feishu and Lark hosts" do
+      assert Feishu.token_expired?("open.feishu.cn", 400, %{"code" => 99_991_677})
+      refute Feishu.token_expired?("open.feishu.cn", 401, %{"code" => 99_991_668})
+      refute Feishu.token_expired?("open.larksuite.com", 400, %{"code" => 99_991_677})
+      refute Feishu.token_expired?("evil.example.com", 400, %{"code" => 99_991_677})
+
+      assert Lark.token_expired?("open.larksuite.com", 400, %{"code" => 99_991_677})
+      refute Lark.token_expired?("open.larksuite.com", 401, %{"code" => 99_991_668})
+      refute Lark.token_expired?("open.feishu.cn", 400, %{"code" => 99_991_677})
+      refute Lark.token_expired?("evil.example.com", 400, %{"code" => 99_991_677})
+    end
+
     test "a refused refresh token needs a new sign-in" do
       start_mock!()
 

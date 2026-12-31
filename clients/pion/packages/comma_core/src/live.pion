@@ -75,7 +75,7 @@ enum LiveReq {
   UpcomingMeetingsRead(String, String, Int)
   // (epoch)
   HomeLayoutWrite(Int)
-  HomeWidgetRefresh(Int, String)
+  HomeWidgetRefresh(Int, Int, String)
   HomeLayoutSnapshot(Int, String)
   // (workspace, cursor)
   TasksMore(String, String)
@@ -141,7 +141,7 @@ enum LiveTimer {
   // (epoch)
   HomeLayoutWriteAgain(Int)
   HomeRecordsDue
-  HomeWidgetRefreshTimeout(Int, String)
+  HomeWidgetRefreshTimeout(Int, Int, String)
   // (feed key, incarnation)
   RequestsReconnect(String, Int)
   LocationReconnect
@@ -1152,7 +1152,7 @@ fn Core::on_live_timer(self : Core, t : LiveTimer) -> Unit {
     LiveTimer::HomeLayoutAgain => self.home_rows.again = None
     LiveTimer::HomeLayoutWriteAgain(epoch) => self.on_home_layout_write_again(epoch)
     LiveTimer::HomeRecordsDue => self.on_home_records_due()
-    LiveTimer::HomeWidgetRefreshTimeout(epoch, id) => self.on_home_widget_refresh_timeout(epoch, id)
+    LiveTimer::HomeWidgetRefreshTimeout(epoch, seq, id) => self.on_home_widget_refresh_timeout(epoch, seq, id)
     LiveTimer::UpcomingMeetingsPoll(epoch) => self.on_upcoming_meetings_timer(epoch)
     LiveTimer::StationsPoll(ws, plugin, gen) => self.on_stations_poll(ws, plugin, gen)
     LiveTimer::PluginCheck(number) => self.on_sign_in_timer(number)
@@ -1226,7 +1226,7 @@ fn Core::on_live_http(self : Core, gen : Int, req : LiveReq, r : HttpResult, tim
     LiveReq::RecRefresh(ws, epoch) => self.on_rec_refresh(gen, ws, epoch, r, timed_out)
     LiveReq::RecDismiss(ws, source_id, source_url, handled, settings_seq_before) => self.on_rec_dismiss(gen, ws, source_id, source_url, handled, settings_seq_before, r, timed_out)
     LiveReq::HomeLayoutWrite(epoch) => self.on_home_layout_write(gen, epoch, r, timed_out)
-    LiveReq::HomeWidgetRefresh(epoch, id) => self.on_home_widget_refresh(gen, epoch, id, r, timed_out)
+    LiveReq::HomeWidgetRefresh(epoch, seq, id) => self.on_home_widget_refresh(gen, epoch, seq, id, r, timed_out)
     LiveReq::HomeLayoutSnapshot(epoch, locale) => self.on_home_layout_snapshot(gen, epoch, locale, r, timed_out)
     LiveReq::UpcomingMeetingsRead(ws, group, epoch) => self.on_upcoming_meetings_read(gen, ws, group, epoch, r, timed_out)
     LiveReq::TasksMore(ws, cursor) => {

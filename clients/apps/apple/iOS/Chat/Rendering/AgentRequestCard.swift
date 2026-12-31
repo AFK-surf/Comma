@@ -112,7 +112,7 @@ private struct AgentRequestForm: View {
                             .buttonStyle(CommaButtonStyle())
                             .disabled(!canInstall(plugin))
                     } else if let input = request.input, input.fills {
-                        Button(input.kind == .app ? "Next" : input.kind == .paste ? "Submit" : "Save", action: fill)
+                        Button(input.kind == .app ? "Next" : input.kind == .paste ? "Send code" : "Save", action: fill)
                             .buttonStyle(CommaButtonStyle())
                             .disabled(!ready || filling)
                     } else {
@@ -159,7 +159,7 @@ private struct AgentRequestForm: View {
                 EmptyView()
             } else if input.kind == .paste {
                 field("Code from the page") {
-                    TextField("", text: $value).onSubmit(fill)
+                    TextField("", text: $value, prompt: Text(verbatim: "123456")).onSubmit(fill)
                 }
                 if let page = request.authorizationURL {
                     Link("Open the sign-in page", destination: page).font(.footnote)

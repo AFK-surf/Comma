@@ -1,0 +1,392 @@
+// Real `comma_core` + `comma_net` driver against a REAL pure-Pion `host_main` (`comma-station-pion`)
+// over direct loopback QUIC (`comma/mesh/1`) with real Ed25519 JWT verification & renewal,
+// real task creation, real follow-up chat, real `host_main` restart persistence, and offline check.
+//
+// Driven by `scripts/station-pion-smoke/run-core-pion-e2e.mjs` via environment variables:
+//   COMMA_API_URL             Mock Comma HTTP API base URL (http://127.0.0.1:<port>)
+//   COMMA_MESH_STATION_ID     Real host_main Ed25519 endpoint ID (64 hex chars)
+//   COMMA_MESH_STATION_ADDR   Real host_main bound direct UDP addr (127.0.0.1:<port>)
+//   COMMA_E2E_PHASE           "1" (initial + expired-JWT renew + task + follow-up) or
+//                             "2" (post-restart reopen + history check + follow-up + offline)
+//   COMMA_EXISTING_CONV       (Phase 2) conversation id from Phase 1 (`station:<id>:<thread>`)
+//   COMMA_E2E_EXPIRE_WAIT_MS  (Phase 1) ms to wait for short-lived real JWT #1 to expire (default 5500)
+
+fn run_pion_host_phase_1(
+  world : World,
+  api : String,
+  station : String,
+  at : String,
+  expire_wait_ms : Int,
+  failures : Array[String],
+) -> Int {
+  let info = comma_core::HostInfo::{
+    channel: comma_protocol::CommaChannel::Dev,
+    client: comma_protocol::ClientIdentity::{ kind: "electron", platform: "linux", version: Some("mesh-e2e-pion-host") },
+    client_kind: comma_protocol::ClientKind::Electron,
+    seed: comma_net::os_random_i64(),
+    google: false,
+    timezone: Some("UTC"),
+  }
+  let store = comma_store::MemoryStore::new()
+  let _ = store.put("comma.client-settings", "{\"devApi\":\"" + api + "\"}")
+  let core = comma_core::Core::new(info)
+  let tx : Channel[comma_net::NetEvent] = Channel::new(256)
+  let host = comma_net::NetHost::new(tx, comma_net::MemorySecretStore::new(), store)
+  host.set_mesh_on(true)
+  host.set_mesh_peers([(station, [at])])
+  let started = clock_now_ms(world)
+  let mut stage = 0
+  let mut conv = ""
+  let mut stage_at = started
+  let mut renewal_probe_req_id : Option[Int] = None
+  let trigger_wait : Channel[Int] = Channel::new(2)
+  let done_flag = AtomicInt::new(0)
+
+  scope(world, fn(s : Scope) -> Unit {
+    spawn(s, fn() -> Unit {
+      match trigger_wait.recv() {
+        Some(ms) => {
+          sleep_ms(world, ms)
+          if done_flag.load() == 0 {
+            let _ = tx.send(comma_net::NetEvent::Command(comma_core::CoreCmd::InvalidateStationProfiles("")))
+          }
+        }
+        None => ()
+      }
+    })
+    host.run(world, fn(ev : comma_net::NetEvent) -> Bool {
+      match comma_net::to_input(ev) {
+        None => return true
+        Some(input) => {
+          match input {
+            comma_core::Input::MeshDone(id, comma_core::MeshResult::MeshFailed(code, msg)) =>
+              match renewal_probe_req_id {
+                Some(target_id) if stage == 32 && target_id == id && (code == "credential_expired" || msg.contains("credential expired")) =>
+                  io_println("E2E_STAGE=phase1_credential_expired_observed req_id=" + id.to_string() + " code=" + code + " msg=" + msg)
+                _ => ()
+              }
+            comma_core::Input::MeshDone(id, comma_core::MeshResult::MeshRefused(code, msg)) =>
+              match renewal_probe_req_id {
+                Some(target_id) if stage == 32 && target_id == id && (code == "credential_expired" || msg.contains("credential expired")) =>
+                  io_println("E2E_STAGE=phase1_credential_expired_observed req_id=" + id.to_string() + " code=" + code + " msg=" + msg)
+                _ => ()
+              }
+            _ => ()
+          }
+          let effects = core.step(clock_now_ms(world), input)
+          let base = core.config().api_base_url
+          for e in effects {
+            if stage == 32 {
+              match renewal_probe_req_id {
+                None =>
+                  match e {
+                    comma_core::Effect::MeshAsk(id, r, _) =>
+                      if r.station == station && r.method == "GET" && r.path == "/overview" {
+                        renewal_probe_req_id = Some(id)
+                      }
+                    _ => ()
+                  }
+                Some(_) => ()
+              }
+            }
+            let _ = tx.send(comma_net::NetEvent::Call(comma_net::host_call(base, e)))
+          }
+        }
+      }
+      if clock_now_ms(world) - started > 90000L {
+        io_println("  FAIL phase 1 timed out at stage " + stage.to_string())
+        failures.push("phase 1 timeout at stage " + stage.to_string())
+        return false
+      }
+      let phase = core.session().phase_name()
+      if stage == 0 && phase == "signed_out" {
+        stage = 1
+        let _ = tx.send(comma_net::NetEvent::Command(comma_core::CoreCmd::RequestEmailCode("lin@example.com")))
+      } else if stage == 1 && core.auth().awaiting_code {
+        stage = 2
+        let _ = tx.send(comma_net::NetEvent::Command(comma_core::CoreCmd::VerifyEmailCode("424242")))
+      } else if stage == 2 && phase == "signed_in" && core.current_workspace() == Some("ws_1") {
+        io_println("1a. signed in; reading real Pion host_main profiles (JWT #1 short-lived)")
+        stage = 3
+        stage_at = clock_now_ms(world)
+        let _ = tx.send(comma_net::NetEvent::Command(comma_core::CoreCmd::ReadStationProfiles("", station)))
+      } else if stage == 3 {
+        match core.station_profiles_here(station) {
+          Some(v) =>
+            if !v.loading {
+              let ms = clock_now_ms(world) - stage_at
+              check(world, v.failed == "", "initial ReadStationProfiles succeeded (" + ms.to_string() + " ms, failed=\"" + v.failed + "\")", failures)
+              check(
+                world,
+                v.profiles.length() == 1 && v.profiles[0].id == "local-model-claude" && v.profiles[0].models == ["sonnet", "opus"],
+                "initial profile returned from real host_main config.json (count=" + v.profiles.length().to_string() + ")",
+                failures,
+              )
+              if v.failed != "" {
+                return false
+              }
+              io_println("E2E_STAGE=phase1_initial_profiles_ok")
+              stage = 31
+              stage_at = clock_now_ms(world)
+              io_println("1b. waiting " + expire_wait_ms.to_string() + " ms for real Ed25519 JWT #1 to expire, then renewing")
+              let _ = trigger_wait.try_send(expire_wait_ms)
+            }
+          None => ()
+        }
+      } else if stage == 31 {
+        let invalidated = match core.station_profiles_here(station) {
+          None => true
+          Some(v) => v.loading
+        }
+        if invalidated {
+          stage = 32
+          stage_at = clock_now_ms(world)
+          let _ = tx.send(comma_net::NetEvent::Command(comma_core::CoreCmd::ReadStationProfiles("", station)))
+        }
+      } else if stage == 32 {
+        match core.station_profiles_here(station) {
+          Some(v) =>
+            if !v.loading {
+              let ms = clock_now_ms(world) - stage_at
+              check(world, v.failed == "", "post-expiry ReadStationProfiles renewed & succeeded (" + ms.to_string() + " ms, failed=\"" + v.failed + "\")", failures)
+              check(
+                world,
+                v.profiles.length() == 1 && v.profiles[0].id == "local-model-claude" && v.profiles[0].models == ["sonnet", "opus"],
+                "renewed profile matches real host_main config.json (count=" + v.profiles.length().to_string() + ")",
+                failures,
+              )
+              if v.failed != "" {
+                return false
+              }
+              io_println("E2E_STAGE=phase1_renewed_profiles_ok")
+              stage = 4
+              stage_at = clock_now_ms(world)
+              io_println("2. StartStationTask on real Pion host_main")
+              let _ = tx.send(comma_net::NetEvent::Command(comma_core::CoreCmd::StartStationTask("key_pion_host_1", "", "Build the app", station, "claude", "local-model-claude", "opus", "", "")))
+            }
+          None => ()
+        }
+      } else if stage == 4 {
+        match core.started_task("key_pion_host_1") {
+          Some(comma_core::StartState::Started(group, c)) => {
+            check(world, group == "g_1" && c.starts_with("station:" + station + ":"), "StartStationTask -> Started: " + c, failures)
+            conv = c
+            io_println("E2E_CONV=" + conv)
+            stage = 5
+            stage_at = clock_now_ms(world)
+            io_println("3. OpenChat and wait for first message + Echo reply")
+            let _ = tx.send(comma_net::NetEvent::Command(comma_core::CoreCmd::OpenChat("g_1", conv)))
+          }
+          Some(comma_core::StartState::StartFailed(code, why)) => {
+            check(world, false, "StartStationTask failed: " + code + " " + why, failures)
+            return false
+          }
+          _ => ()
+        }
+      } else if stage == 5 {
+        match core.chat_view(conv) {
+          Some(v) =>
+            if !v.loading && texts(v).length() >= 2 {
+              check(world, texts(v) == ["Build the app", "Echo: Build the app"], "initial prompt & Echo reply: " + joined(texts(v)), failures)
+              stage = 6
+              stage_at = clock_now_ms(world)
+              io_println("4. SetComposer + Send follow-up message")
+              let _ = tx.send(comma_net::NetEvent::Command(comma_core::CoreCmd::SetComposer(conv, "Ship it")))
+              let _ = tx.send(comma_net::NetEvent::Command(comma_core::CoreCmd::Send(conv)))
+            }
+          None => ()
+        }
+      } else if stage == 6 {
+        match core.chat_view(conv) {
+          Some(v) =>
+            if texts(v).length() >= 4 && outgoing(v) == 0 {
+              check(
+                world,
+                texts(v) == ["Build the app", "Echo: Build the app", "Ship it", "Echo: Ship it"],
+                "follow-up & Echo reply: " + joined(texts(v)),
+                failures,
+              )
+              stage = 7
+              return false
+            }
+          None => ()
+        }
+      }
+      true
+    })
+    done_flag.store(1)
+    trigger_wait.close()
+  })
+  check(world, stage == 7, "phase 1 completed every stage (stage " + stage.to_string() + ")", failures)
+  if failures.length() == 0 {
+    io_println("phase 1: all held")
+    0
+  } else {
+    io_println("phase 1: " + failures.length().to_string() + " failed")
+    1
+  }
+}
+
+fn run_pion_host_phase_2(
+  world : World,
+  api : String,
+  station : String,
+  at : String,
+  existing_conv : String,
+  failures : Array[String],
+) -> Int {
+  let info = comma_core::HostInfo::{
+    channel: comma_protocol::CommaChannel::Dev,
+    client: comma_protocol::ClientIdentity::{ kind: "electron", platform: "linux", version: Some("mesh-e2e-pion-host") },
+    client_kind: comma_protocol::ClientKind::Electron,
+    seed: comma_net::os_random_i64(),
+    google: false,
+    timezone: Some("UTC"),
+  }
+  let store = comma_store::MemoryStore::new()
+  let _ = store.put("comma.client-settings", "{\"devApi\":\"" + api + "\"}")
+  let driver = comma_net::NetDriver::new(comma_core::Core::new(info), comma_net::MemorySecretStore::new(), store)
+  driver.set_mesh([(station, [at])])
+  let tx = driver.sender()
+  let started = clock_now_ms(world)
+  let mut stage = 0
+  let mut stage_at = started
+  let offline = "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
+
+  scope(world, fn(_s : Scope) -> Unit {
+    driver.run(world, fn(_u : String) -> Unit { () }, fn(core : comma_core::Core) -> Bool {
+      if clock_now_ms(world) - started > 90000L {
+        io_println("  FAIL phase 2 timed out at stage " + stage.to_string())
+        failures.push("phase 2 timeout at stage " + stage.to_string())
+        return false
+      }
+      let phase = core.session().phase_name()
+      if stage == 0 && phase == "signed_out" {
+        stage = 1
+        let _ = tx.send(comma_net::NetEvent::Command(comma_core::CoreCmd::RequestEmailCode("lin@example.com")))
+      } else if stage == 1 && core.auth().awaiting_code {
+        stage = 2
+        let _ = tx.send(comma_net::NetEvent::Command(comma_core::CoreCmd::VerifyEmailCode("424242")))
+      } else if stage == 2 && phase == "signed_in" && core.current_workspace() == Some("ws_1") {
+        io_println("5. post-restart ReadStationProfiles against restarted real Pion host_main")
+        stage = 3
+        stage_at = clock_now_ms(world)
+        let _ = tx.send(comma_net::NetEvent::Command(comma_core::CoreCmd::ReadStationProfiles("", station)))
+      } else if stage == 3 {
+        match core.station_profiles_here(station) {
+          Some(v) =>
+            if !v.loading {
+              let ms = clock_now_ms(world) - stage_at
+              check(world, v.failed == "", "post-restart ReadStationProfiles succeeded (" + ms.to_string() + " ms, failed=\"" + v.failed + "\")", failures)
+              check(
+                world,
+                v.profiles.length() == 1 && v.profiles[0].id == "local-model-claude" && v.profiles[0].models == ["sonnet", "opus"],
+                "post-restart profile intact (count=" + v.profiles.length().to_string() + ")",
+                failures,
+              )
+              if v.failed != "" {
+                return false
+              }
+              stage = 4
+              stage_at = clock_now_ms(world)
+              io_println("6. post-restart OpenChat on persisted task " + existing_conv)
+              let _ = tx.send(comma_net::NetEvent::Command(comma_core::CoreCmd::OpenChat("g_1", existing_conv)))
+            }
+          None => ()
+        }
+      } else if stage == 4 {
+        match core.chat_view(existing_conv) {
+          Some(v) =>
+            if !v.loading && texts(v).length() >= 4 {
+              check(
+                world,
+                texts(v) == ["Build the app", "Echo: Build the app", "Ship it", "Echo: Ship it"],
+                "persisted history intact with zero duplicates: " + joined(texts(v)),
+                failures,
+              )
+              stage = 5
+              stage_at = clock_now_ms(world)
+              io_println("7. post-restart SetComposer + Send follow-up")
+              let _ = tx.send(comma_net::NetEvent::Command(comma_core::CoreCmd::SetComposer(existing_conv, "After restart")))
+              let _ = tx.send(comma_net::NetEvent::Command(comma_core::CoreCmd::Send(existing_conv)))
+            }
+          None => ()
+        }
+      } else if stage == 5 {
+        match core.chat_view(existing_conv) {
+          Some(v) =>
+            if texts(v).length() >= 6 && outgoing(v) == 0 {
+              check(
+                world,
+                texts(v) == ["Build the app", "Echo: Build the app", "Ship it", "Echo: Ship it", "After restart", "Echo: After restart"],
+                "post-restart follow-up & Echo reply with zero duplicates: " + joined(texts(v)),
+                failures,
+              )
+              stage = 6
+              stage_at = clock_now_ms(world)
+              io_println("8. unreachable station -> machine_offline")
+              let _ = tx.send(comma_net::NetEvent::Command(comma_core::CoreCmd::ReadStationProfiles("", offline)))
+            }
+          None => ()
+        }
+      } else if stage == 6 {
+        match core.station_profiles_here(offline) {
+          Some(v) =>
+            if !v.loading {
+              check(
+                world,
+                v.failed == "machine_offline",
+                "offline station returned \"" + v.failed + "\" after " + (clock_now_ms(world) - stage_at).to_string() + " ms",
+                failures,
+              )
+              stage = 7
+              return false
+            }
+          None => ()
+        }
+      }
+      true
+    })
+  })
+  check(world, stage == 7, "phase 2 completed every stage (stage " + stage.to_string() + ")", failures)
+  if failures.length() == 0 {
+    io_println("phase 2: all held")
+    0
+  } else {
+    io_println("phase 2: " + failures.length().to_string() + " failed")
+    1
+  }
+}
+
+fn run_pion_host_e2e(world : World, api : String, phase : String) -> Int {
+  let station = env(world, "COMMA_MESH_STATION_ID")
+  let at = env(world, "COMMA_MESH_STATION_ADDR")
+  let existing_conv = env(world, "COMMA_EXISTING_CONV")
+  let expire_wait_ms = match env(world, "COMMA_E2E_EXPIRE_WAIT_MS").to_int() {
+    Some(n) if n > 0 => n
+    _ => 5500
+  }
+  let failures : Array[String] = []
+  if phase != "1" && phase != "2" {
+    io_println("invalid COMMA_E2E_PHASE (expected \"1\" or \"2\", got \"" + phase + "\")")
+    return 2
+  }
+  if api == "" || station == "" || at == "" {
+    io_println("missing COMMA_API_URL / COMMA_MESH_STATION_ID / COMMA_MESH_STATION_ADDR")
+    return 2
+  }
+  if !api.starts_with("http://127.0.0.1:") && !api.starts_with("http://localhost:") {
+    io_println("COMMA_API_URL must be a loopback http://127.0.0.1:<port> or http://localhost:<port> URL (got \"" + api + "\")")
+    return 2
+  }
+  io_println("comma_core <-> real pion host_main E2E (phase=" + phase + ") api=" + api + " station=" + station + " addr=" + at)
+  if phase == "2" {
+    if existing_conv == "" {
+      io_println("missing COMMA_EXISTING_CONV for phase 2")
+      return 2
+    }
+    run_pion_host_phase_2(world, api, station, at, existing_conv, failures)
+  } else {
+    run_pion_host_phase_1(world, api, station, at, expire_wait_ms, failures)
+  }
+}

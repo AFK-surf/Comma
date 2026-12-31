@@ -151,7 +151,7 @@ test "w4 P-411: app reset dialog latches failure description during cancel exit 
   let failed_desc = msg("settings_reset_unavailable")
   let default_desc = msg("settings_reset_description")
   debug_assert(w4_shows_any(t, failed_desc), "reset unavailable failure shown")
-  t.click(view::Role::Button, label=msg("settings_profile_cancel"))
+  t.click(view::Role::Button, label=msg("settings_reset_keep"))
   t.run_for(50.0)
   debug_assert(w4_shows_any(t, failed_desc) && !w4_shows_any(t, default_desc), "reset failure stays latched at 50ms exit")
   t.run_for(50.0)

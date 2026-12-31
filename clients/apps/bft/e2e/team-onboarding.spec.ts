@@ -276,7 +276,7 @@ test("S1a bot naming (desktop light & mobile 390x844 dark), S1b one-time code (d
   await expect(page.getByText("@northstar", { exact: true })).toBeVisible();
   await page.getByRole("button", { name: "继续" }).click();
   await expect(
-    page.getByRole("heading", { name: "让 Slack 创建「Northstar」" })
+    page.getByRole("heading", { name: "让 Slack 创建“Northstar”" })
   ).toBeVisible();
   await expect(page.getByRole("button", { name: "改名" })).toBeVisible();
   await expect(page.getByRole("link", { name: "去 Slack 生成授权码" })).toBeVisible();
@@ -338,7 +338,7 @@ test("S1a bot naming (desktop light & mobile 390x844 dark), S1b one-time code (d
   await mobileS1Page.locator('input[name="bot_name"]').fill("Northstar");
   await mobileS1Page.getByRole("button", { name: "继续" }).click();
   await expect(
-    mobileS1Page.getByRole("heading", { name: "让 Slack 创建「Northstar」" })
+    mobileS1Page.getByRole("heading", { name: "让 Slack 创建“Northstar”" })
   ).toBeVisible();
   await expect(
     mobileS1Page.getByRole("link", { name: "去 Slack 生成授权码" })
@@ -902,7 +902,7 @@ test("Track 7: S4 -> /stillfail?from=onboarding -> enable Router -> return to S4
     .locator("label")
     .filter({ has: page.getByRole("switch", { name: "用 Monoid 作为 Router" }) })
     .click();
-  await page.getByRole("dialog").getByRole("button", { name: "开启" }).click();
+  await page.getByRole("dialog").getByRole("button", { name: "设为 Router" }).click();
   await expect(page.getByText("已接管 Router")).toBeVisible();
   await expect(backBtn).not.toHaveCSS("background-color", bgBeforeRouter);
   await expect(backBtn).not.toHaveCSS("background-color", "rgba(0, 0, 0, 0)");

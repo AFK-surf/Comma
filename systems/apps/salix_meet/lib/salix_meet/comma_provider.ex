@@ -45,6 +45,9 @@ defmodule SalixMeet.CommaProvider do
       case find_active_meeting(source, url) do
         nil ->
           case Store.find_active_google_meet(source["group_id"], url) do
+            {:ok, existing_id, %{"runtime_liveness" => "unavailable"} = existing_state} ->
+              {:ok, reconciling_result(existing_id, existing_state)}
+
             {:ok, existing_id, existing_state} ->
               {:ok, already_in_meeting_result(existing_id, existing_state)}
 
@@ -52,8 +55,15 @@ defmodule SalixMeet.CommaProvider do
               join_new(source, url, settings, origin: router_origin(source))
           end
 
-        meeting_id ->
-          rejoin(source, url, meeting_id, settings)
+        {meeting_id, %{"runtime_liveness" => "unavailable"} = existing_state} ->
+          {:ok, reconciling_result(meeting_id, existing_state)}
+
+        {meeting_id, existing_state} ->
+          if finishing_or_left?(existing_state) do
+            {:ok, result(meeting_id, existing_state, false)}
+          else
+            rejoin(source, url, meeting_id, settings)
+          end
       end
     end
   end
@@ -78,6 +88,9 @@ defmodule SalixMeet.CommaProvider do
            SalixMeet.RuntimeDriver.configured?() || {:error, :meeting_runtime_not_configured},
          {:ok, url} <- validate_direct_meet_url(params["meet_url"]) do
       case Store.find_active_google_meet(source["group_id"], url) do
+        {:ok, existing_id, %{"runtime_liveness" => "unavailable"} = existing_state} ->
+          {:ok, reconciling_result(existing_id, existing_state)}
+
         {:ok, existing_id, existing_state} ->
           {:ok, already_in_meeting_result(existing_id, existing_state)}
 
@@ -103,31 +116,59 @@ defmodule SalixMeet.CommaProvider do
     end
   end
 
-  # A running Meeting is reused, and its join is asked again: once dispatched
-  # that changes nothing, and after a failed dispatch it is the store's gated
-  # retry. A Meeting that ended or gave up its join meanwhile gives way to a
-  # new one for this message.
+  # A running Meeting is reused, and its join is asked again asynchronously:
+  # once dispatched that changes nothing, and after a failed dispatch it is the
+  # store's gated retry. A Meeting that ended or gave up its join meanwhile
+  # gives way to a new one for this message.
   defp rejoin(source, url, meeting_id, settings) do
-    case request_meeting_join(meeting_id) do
-      :ok ->
-        state = read_state(meeting_id)
+    case Store.get(meeting_id) do
+      {:ok, doc, _etag} ->
+        state = stringify(doc["state"] || %{})
 
-        if personal_bot?(state) and state["status"] in ["provisioning", "joining"] do
-          _ = CommaChat.sync_live_status(trim(state["group_id"]), state, "joining")
+        cond do
+          state == %{} or state["status"] in RuntimeEvents.terminal_statuses() or
+              get_in(state, ["join_dispatch", "status"]) == "abandoned" ->
+            join_new(source, url, settings, origin: router_origin(source))
+
+          true ->
+            needs_dispatch? =
+              Store.join_retry_candidate?(doc) or
+                get_in(state, ["join_dispatch", "status"]) != "dispatched" or
+                SalixMeet.Meeting.pending_join_work?(doc)
+
+            dispatch_result =
+              if needs_dispatch? do
+                with {:ok, _updated_doc, _etag} <-
+                       Store.update_state_retrying(meeting_id, fn current ->
+                         Map.put(current || %{}, "pending_immediate_join", true)
+                       end) do
+                  request_meeting_join(meeting_id)
+                end
+              else
+                :ok
+              end
+
+            case dispatch_result do
+              :ok ->
+                if personal_bot?(state) and state["status"] in ["provisioning", "joining"] do
+                  _ = CommaChat.sync_live_status(trim(state["group_id"]), state, "joining")
+                end
+
+                {:ok, result(meeting_id, state, false)}
+
+              {:error, _} = error ->
+                if personal_bot?(state) do
+                  _ = CommaChat.sync_live_status(trim(state["group_id"]), state, "failed")
+                end
+
+                error
+            end
         end
 
-        {:ok, result(meeting_id, state, false)}
-
-      {:error, reason} when reason in [:terminal_meeting, :abandoned] ->
+      {:error, :not_found} ->
         join_new(source, url, settings, origin: router_origin(source))
 
       {:error, _} = error ->
-        state = read_state(meeting_id)
-
-        if personal_bot?(state) do
-          _ = CommaChat.sync_live_status(trim(state["group_id"]), state, "failed")
-        end
-
         error
     end
   end
@@ -144,13 +185,6 @@ defmodule SalixMeet.CommaProvider do
         :ok ->
           {:ok, result(meeting_id, state, created?)}
 
-        {:error, {:join_abandoned, {:already_in_meeting, existing_id}}} ->
-          if created? do
-            mark_join_failed(meeting_id, state, "already_in_meeting")
-          end
-
-          {:ok, already_in_meeting_result(existing_id, read_state(existing_id))}
-
         {:error, reason} = error ->
           if created? do
             if direct? do
@@ -164,12 +198,6 @@ defmodule SalixMeet.CommaProvider do
 
           error
       end
-    else
-      {:error, {:join_abandoned, {:already_in_meeting, existing_id}}} ->
-        {:ok, already_in_meeting_result(existing_id, read_state(existing_id))}
-
-      other ->
-        other
     end
   end
 
@@ -230,8 +258,39 @@ defmodule SalixMeet.CommaProvider do
   defp already_in_meeting_result(existing_id, existing_state) do
     state = stringify(existing_state || %{})
     task_id = get_in(state, ["comma_ref", "task_conversation_id"])
+    existing_status = trim(state["status"])
 
-    base = %{"status" => "already_in_meeting", "provider" => "comma"}
+    base =
+      cond do
+        state["runtime_liveness"] == "unavailable" ->
+          %{
+            "status" => "reconciling",
+            "runtime_liveness" => "unavailable",
+            "provider" => "comma"
+          }
+
+        finishing_or_left?(state) ->
+          %{
+            "status" => "processing",
+            "existing_status" => "processing",
+            "provider" => "comma"
+          }
+
+        pending_dispatch?(state) ->
+          %{
+            "status" => "already_joining",
+            "existing_status" => "provisioning",
+            "provider" => "comma"
+          }
+
+        true ->
+          %{"status" => "already_in_meeting", "provider" => "comma"}
+          |> then(fn map ->
+            if existing_status != "",
+              do: Map.put(map, "existing_status", existing_status),
+              else: map
+          end)
+      end
 
     base
     |> then(fn map ->
@@ -246,17 +305,47 @@ defmodule SalixMeet.CommaProvider do
     end)
   end
 
+  defp finishing_or_left?(state) do
+    state = stringify(state || %{})
+    trim(state["status"]) == "processing" or not is_nil(state["left_at"])
+  end
+
+  defp pending_dispatch?(state) do
+    state["status"] == "provisioning" and
+      get_in(state, ["join_dispatch", "status"]) != "dispatched"
+  end
+
+  defp reconciling_result(existing_id, existing_state) do
+    already_in_meeting_result(
+      existing_id,
+      Map.put(stringify(existing_state || %{}), "runtime_liveness", "unavailable")
+    )
+  end
+
   defp result(meeting_id, state, created?) do
     state = stringify(state || %{})
     task_id = get_in(state, ["comma_ref", "task_conversation_id"])
+    reconciling? = not created? and state["runtime_liveness"] == "unavailable"
+
+    status =
+      cond do
+        created? -> "joining"
+        state["status"] in RuntimeEvents.terminal_statuses() -> state["status"]
+        reconciling? -> "reconciling"
+        finishing_or_left?(state) -> "processing"
+        true -> "already_active"
+      end
 
     %{
       "meeting_id" => meeting_id,
-      "status" => if(created?, do: "joining", else: "already_active"),
+      "status" => status,
       "provider" => "comma",
       "bot_name" => state["bot_name"],
       "meet_url" => state["meet_url"]
     }
+    |> then(fn map ->
+      if reconciling?, do: Map.put(map, "runtime_liveness", "unavailable"), else: map
+    end)
     |> then(fn map ->
       if is_binary(task_id) and trim(task_id) != "",
         do: Map.put(map, "task_id", trim(task_id)),
@@ -399,6 +488,11 @@ defmodule SalixMeet.CommaProvider do
                "origin" => origin
              }
            }) do
+      state =
+        state
+        |> Map.put("pending_immediate_join", true)
+        |> Map.put("pending_start_notice", true)
+
       case Store.create_once(meeting_id, state: state) do
         {:ok, _doc, _etag} ->
           {:ok, meeting_id, state, true}
@@ -480,51 +574,45 @@ defmodule SalixMeet.CommaProvider do
     end
   end
 
-  # The join is asked for an existing Meeting of this message too, so a retry
-  # after a failed request reaches the runtime instead of stopping at the
-  # stored Meeting.
+  # The join is asked for an existing non-terminal Meeting of this message too,
+  # so a retry after a failed request reaches the runtime instead of stopping at
+  # the stored Meeting.
   defp start(meeting_id, state, created?) do
-    if created? do
-      _ = post_joining_status(state, meeting_id)
+    cond do
+      created? ->
+        if personal_bot?(state) do
+          _ = CommaChat.sync_live_status(trim(state["group_id"]), state, "joining")
+        end
 
-      if personal_bot?(state) do
-        _ = CommaChat.sync_live_status(trim(state["group_id"]), state, "joining")
-      end
+        request_meeting_join(meeting_id)
+
+      state["status"] in RuntimeEvents.terminal_statuses() ->
+        :ok
+
+      true ->
+        request_meeting_join(meeting_id)
+    end
+  end
+
+  @doc false
+  def deliver_start_notice(meeting_id, state)
+      when is_binary(meeting_id) and is_map(state) do
+    post_joining_status(stringify(state), meeting_id)
+  end
+
+  @doc false
+  def sync_failed_live_status(state) when is_map(state) do
+    state = stringify(state)
+
+    if personal_bot?(state) do
+      _ = CommaChat.sync_live_status(trim(state["group_id"]), state, "failed")
     end
 
-    request_meeting_join(meeting_id)
+    :ok
   end
 
   defp request_meeting_join(meeting_id) do
-    with :ok <- ensure_meeting_process(meeting_id), do: request_join(meeting_id, 5)
-  end
-
-  defp request_join(_meeting_id, 0), do: {:error, :meeting_join_not_leader}
-
-  defp request_join(meeting_id, attempts) do
-    case SalixMeet.Meeting.join(meeting_id) do
-      {:ok, _joined_at} ->
-        :ok
-
-      {:error, :join_in_progress} ->
-        :ok
-
-      {:error, reason} when reason in [:not_leader, :not_running] ->
-        SystemsClock.sleep(10)
-        request_join(meeting_id, attempts - 1)
-
-      {:error, _} = error ->
-        error
-    end
-  end
-
-  defp ensure_meeting_process(meeting_id) do
-    case SalixMeet.Application.start_meeting(meeting_id) do
-      {:ok, _pid} -> :ok
-      {:error, {:already_started, _pid}} -> :ok
-      {:error, {:already_present, _pid}} -> :ok
-      {:error, _} = error -> error
-    end
+    SalixMeet.Meeting.request_join_async(meeting_id)
   end
 
   defp find_active_meeting(source, url) do
@@ -533,9 +621,10 @@ defmodule SalixMeet.CommaProvider do
     else
       with {:ok, %{body: body}} <- S3.get(source_index_key(source, url)),
            {:ok, %{"meeting_id" => meeting_id}} <- Jason.decode(body),
-           {:ok, %{"state" => state}, _etag} <- Store.get(meeting_id),
-           true <- active_same_chat?(stringify(state), source, url) do
-        meeting_id
+           {:ok, %{"state" => state} = doc, _etag} <- Store.get(meeting_id),
+           true <- active_same_chat?(stringify(state), source, url),
+           {:active, live_state} <- Store.reconcile_active_meeting_liveness(meeting_id, doc) do
+        {meeting_id, live_state}
       else
         _ -> nil
       end
@@ -716,6 +805,7 @@ defmodule SalixMeet.CommaProvider do
   defp live_phase("in_meeting"), do: "in_meeting"
   defp live_phase("left"), do: "processing"
   defp live_phase("error"), do: "failed"
+  defp live_phase("already_in_meeting"), do: "failed"
   defp live_phase(other), do: other
 
   @doc "Terminal meeting publication used by `SalixMeet.ProviderDispatcher`."
@@ -1132,6 +1222,9 @@ defmodule SalixMeet.CommaProvider do
   defp status_text(%{"type" => "status", "status" => "left"}, lang),
     do: {"left", text(:left, lang)}
 
+  defp status_text(%{"type" => "status", "status" => "already_in_meeting"}, lang),
+    do: {"already_in_meeting", text(:already_in_meeting, lang)}
+
   defp status_text(%{"type" => "status", "status" => "error"} = event, lang),
     do: {"error", text({:join_error, first_nonblank([event["message"], event["error"]])}, lang)}
 
@@ -1166,6 +1259,9 @@ defmodule SalixMeet.CommaProvider do
   defp text(:in_meeting, _), do: "Joined the meeting."
   defp text(:left, "zh-CN"), do: "已离开会议，正在生成纪要…"
   defp text(:left, _), do: "Left the meeting. Preparing the notes…"
+
+  defp text(:already_in_meeting, "zh-CN"), do: "机器人已在这场会议中。"
+  defp text(:already_in_meeting, _), do: "Already in this meeting."
 
   # The runtime's reason is English, so the Chinese text leaves it out.
   defp text({:join_error, _reason}, "zh-CN"), do: "无法加入会议。请重新发送会议链接再试。"

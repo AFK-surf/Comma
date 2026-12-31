@@ -1,7 +1,8 @@
+import { initializeCommaI18n } from "@comma/i18n";
 import { act, renderHook, waitFor } from "@comma/test-utils/render";
 import { createScriptedCore } from "@comma/test-utils/scripted-core";
 import type { DriveSearchValue } from "@comma/core-client";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, onTestFinished } from "vitest";
 import { DriveStore } from "../driveStore";
 import { useDriveCatalogMentions } from "../useDriveCatalogMentions";
 
@@ -104,17 +105,38 @@ describe("Drive mentions in the composer", () => {
     expect(t.result.current.browse.more).toBe(false);
   });
 
+  it.each([
+    ["timeout", "请求超时，重试。"],
+    ["unavailable", "读取云盘时出错"],
+  ])("translates a Drive %s without a diagnostic", async (code, expected) => {
+    onTestFinished(() => {
+      initializeCommaI18n(["en"]);
+    });
+    initializeCommaI18n(["zh-CN"]);
+    const t = setup(() => ({
+      status: "error",
+      failure: { code },
+      revision: 0,
+      items: [],
+      more: false,
+    }));
+    act(() => t.result.current.onMenuQueryChange(""));
+    await waitFor(() => expect(t.result.current.error).toBe(expected));
+  });
+
   it("shows the core's failure, retries through it, and lets the search go when the menu closes", async () => {
     let value: DriveSearchValue = {
       status: "error",
-      reason: "node offline",
+      failure: { code: "timeout" },
       revision: 0,
       items: [],
       more: false,
     };
     const t = setup(() => value);
     act(() => t.result.current.onMenuQueryChange(""));
-    await waitFor(() => expect(t.result.current.error).toBe("node offline"));
+    await waitFor(() =>
+      expect(t.result.current.error).toBe("The request timed out. Try again.")
+    );
     expect(t.result.current.status).toBe("ready");
     act(() => t.result.current.retry());
     await waitFor(() => expect(t.calls).toEqual(["driveSearch.retry"]));

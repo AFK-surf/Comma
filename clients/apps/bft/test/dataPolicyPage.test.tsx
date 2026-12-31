@@ -144,7 +144,9 @@ describe("DataPolicyPage inbound whitelist", () => {
     ).toBeTruthy();
     expect(changeSpy).not.toHaveBeenCalled();
 
-    await user.click(within(dialog).getByRole("button", { name: "Turn off" }));
+    await user.click(
+      within(dialog).getByRole("button", { name: "Turn off protection" })
+    );
     expect(changeSpy).toHaveBeenCalledWith("acme", "prj_eng", {
       kind: "inbound_whitelist",
       restricted: true,

@@ -8,6 +8,7 @@ import { Context, Deferred, Effect, Layer, Option, Schema } from "effect";
 import {
   AdminApiError,
   AdminFetch,
+  AdminNetworkError,
   AdminResponseError,
   AdminSessionClosed,
   errorCode,
@@ -1564,9 +1565,13 @@ interface ModelControlApi {
   readonly listPackageMultipliers: Request<typeof Models.PackageMultipliers.Type>;
   resolveModel(plan: string, model: string): Request<Models.Resolution>;
   writeModelControl(
-    command: ModelControlCommand,
+    command: Exclude<ModelControlCommand, { kind: "purchasable" }>,
     metadata: AdminCommandMetadata
   ): Request<unknown>;
+  writePackagePurchasable(
+    command: Extract<ModelControlCommand, { kind: "purchasable" }>,
+    metadata: AdminCommandMetadata
+  ): Request<Models.PackageMultiplier>;
 }
 
 export type ModelControlCommand =
@@ -1643,17 +1648,28 @@ function modelControlApi(request: LenientRequest): ModelControlApi {
               credit_multipliers_override: command.override,
             },
           });
-        case "purchasable":
-          return request(`${multipliers}/purchasable`, Schema.Unknown, {
-            method: "PUT",
-            body: {
-              ...envelope,
-              package_code: command.row.package_code,
-              version: command.row.version,
-              purchasable: command.purchasable,
-            },
-          });
       }
     },
+    writePackagePurchasable: (command, metadata) =>
+      request(`${multipliers}/purchasable`, Models.PackageMultiplier, {
+        method: "PUT",
+        body: {
+          ...commandBody(metadata),
+          package_code: command.row.package_code,
+          version: command.row.version,
+          purchasable: command.purchasable,
+        },
+      }).pipe(
+        // One timer covers the request and response body. Stripe can take up to 12 seconds on the server.
+        Effect.timeoutOrElse({
+          duration: "20 seconds",
+          orElse: () =>
+            Effect.fail(
+              new AdminNetworkError({
+                message: messages.admin_models_sale_result_unknown(),
+              })
+            ),
+        })
+      ),
   };
 }

@@ -33,13 +33,26 @@ lane_start() {
 }
 
 lane_reap_next() {
-  local pids=("$@") n now
+  local pids=("$@") n now pid
   for n in "${!LANE_PID[@]}"; do
     if [ -z "${LANE_END[$n]:-}" ]; then pids+=("${LANE_PID[$n]}"); fi
   done
-  REAPED_PID= REAPED_RC=0 REAPED_LANE=
+  REAPED_PID='' REAPED_RC=0 REAPED_LANE=''
   [ "${#pids[@]}" -gt 0 ] || return 1
-  wait -n -p REAPED_PID "${pids[@]}" || REAPED_RC=$?
+  # Bash 5.2 can drop a reported job from wait -n's list but still keeps its status
+  # for wait PID. Collect it before wait -n can block on a slower sibling.
+  for pid in "${pids[@]}"; do
+    if ! kill -0 "$pid" 2> /dev/null; then pids=("$pid"); break; fi
+  done
+  if [ "${#pids[@]}" -gt 1 ]; then
+    wait -n -p REAPED_PID "${pids[@]}" || REAPED_RC=$?
+  fi
+  # Also covers all remaining jobs disappearing between the check and wait -n.
+  if [ -z "${REAPED_PID:-}" ]; then
+    REAPED_PID=${pids[0]}
+    REAPED_RC=0
+    wait "$REAPED_PID" || REAPED_RC=$?
+  fi
   now=$(date +%s)
   REAPED_LANE="${LANE_OF[$REAPED_PID]:-}"
   if [ -n "$REAPED_LANE" ]; then

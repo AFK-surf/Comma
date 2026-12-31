@@ -156,11 +156,16 @@ defmodule CommaWeb.Application do
           {SystemsRuntime.TaskSupervisor, name: CommaWeb.ProactiveEvidence.Tasks},
           CommaWeb.HomeWidgetRefresh
         ] ++
+        if(SystemsRuntime.get_env(:comma_web, :home_monoid_observer_enabled, true),
+          do: [CommaWeb.HomeMonoidObserver],
+          else: []
+        ) ++
         [{SystemsRuntime.TaskSupervisor, name: CommaWeb.LinearAgent.TaskSupervisor}] ++
         [
           {SystemsRuntime.TaskSupervisor,
            name: CommaWeb.IMessageGroupReply.Tasks, max_children: 16}
         ] ++
+        [CommaWeb.MonoidLink.Supervisor] ++
         [{SystemsRuntime.DynamicSupervisor, name: CommaWeb.ChannelLinkWatches}] ++
         CommaWeb.TelegramOIDC.child_specs() ++
         CommaWeb.IMessageRuntime.child_specs() ++

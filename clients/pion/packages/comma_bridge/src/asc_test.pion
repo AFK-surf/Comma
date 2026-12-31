@@ -2,7 +2,7 @@ import "comma_core"
 import "comma_app_state"
 import "comma_protocol"
 
-test "ASC New Tab subscribes only after installation, opens the returned task outside the list, and retries on return" {
+test "ASC overview tab subscribes only after installation, opens the returned task outside the list, and retries on return" {
   let (h, sigs, b) = ctw_rig()
   h.seed_credential("tok_1", "s_1", "u_1", "lin@example.com")
   h.start()
@@ -10,15 +10,21 @@ test "ASC New Tab subscribes only after installation, opens the returned task ou
   debug_assert(h.respond("GET", "/v1/comma/workspaces", 200, ctw_page([ctw_ws("ws_p", "Personal", "standard")])), "expected pending request")
   ctw_sync(h, sigs, b)
   let m = b.model
+  let catalog = "/v1/comma/workspaces/ws_p/plugins"
+  let base = catalog + "/app-store-connect/"
+  // Opening a blank New Tab never triggers OpenPlugins or any ASC request.
   b.act(comma_app_state::AppAction::SetSidebarTab(comma_app_state::SidebarTab::Browser))
   b.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::OpenBrowserTab("")))
   ctw_sync(h, sigs, b)
-  let catalog = "/v1/comma/workspaces/ws_p/plugins"
-  let base = catalog + "/app-store-connect/"
-  debug_assert(m.asc.get().workspace == "" && !h.has_request("GET", base), "hidden")
+  debug_assert(m.asc.get().workspace == "" && !h.has_request("GET", catalog) && !h.has_request("GET", base), "blank new tab makes no plugin or ASC requests")
+  // Explicitly opening the ASC overview tab subscribes to plugins and ASC status.
+  b.act(comma_app_state::AppAction::Sidebar(comma_app_state::SidebarAct::OpenAsc("ws_p", "")))
+  ctw_sync(h, sigs, b)
+  debug_assert(m.asc.get().workspace == "" && !h.has_request("GET", base), "hidden until catalog confirms installation")
   debug_assert(ctw_respond_exact(h, "GET", catalog, 200, ctw_page(["{\"id\":\"app-store-connect\",\"name\":\"ASC\",\"summary\":\"\",\"category\":\"apps\",\"installed\":true,\"locked\":false,\"mcps\":[],\"skills\":[]}"])), "catalog")
   ctw_sync(h, sigs, b)
   let page = m.sidebar_view().active()
+  debug_assert(page == "asc:ws_p:", "overview tab active")
   debug_assert(h.respond("GET", base + "status", 409, "{\"code\":\"reauthorization_required\"}"), "status")
   ctw_sync(h, sigs, b)
   debug_assert(m.asc.get().problem == Some(comma_protocol::AscProblem::Reauthorize), "expired")
@@ -47,12 +53,12 @@ test "ASC quick workspace switches, late answers, an uninstalled workspace" {
   debug_assert(h.respond("GET", "/v1/comma/workspaces", 200, ctw_page([ctw_ws("ws_p", "Personal", "standard"), ctw_ws("ws_q", "Other", "standard")])), "ws")
   ctw_sync(h, sigs, b)
   let m = b.model
-  let open = fn() {
+  let open = fn(ws : String) {
     b.act(comma_app_state::AppAction::SetSidebarTab(comma_app_state::SidebarTab::Browser))
-    b.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::OpenBrowserTab("")))
+    b.act(comma_app_state::AppAction::Sidebar(comma_app_state::SidebarAct::OpenAsc(ws, "")))
     ctw_sync(h, sigs, b)
   }
-  open()
+  open("ws_p")
   debug_assert(ctw_respond_exact(h, "GET", "/v1/comma/workspaces/ws_p/plugins", 200, ctw_page([asc_catalog_row])), "catalog p")
   ctw_sync(h, sigs, b)
   let mut old = 0
@@ -63,13 +69,13 @@ test "ASC quick workspace switches, late answers, an uninstalled workspace" {
   h.answer_id(old, 200, [], asc_ok.to_bytes())
   ctw_sync(h, sigs, b)
   debug_assert(m.asc.get().workspace == "", "nothing of p in q")
-  open()
+  open("ws_q")
   debug_assert(ctw_respond_exact(h, "GET", "/v1/comma/workspaces/ws_q/plugins", 200, ctw_page([asc_catalog_row.replace("\"installed\":true", "\"installed\":false")])), "catalog q")
   ctw_sync(h, sigs, b)
   debug_assert(!h.has_request("GET", "/v1/comma/workspaces/ws_q/plugins/app-store-connect") && m.asc.get().workspace == "", "not installed: nothing asked")
   h.cmd(comma_core::CoreCmd::SelectWorkspace("ws_p"))
   ctw_sync(h, sigs, b)
-  open()
+  open("ws_p")
   if h.has_request("GET", "/v1/comma/workspaces/ws_p/plugins") {
     debug_assert(ctw_respond_exact(h, "GET", "/v1/comma/workspaces/ws_p/plugins", 200, ctw_page([asc_catalog_row])), "catalog on return")
   }
@@ -125,5 +131,55 @@ test "ASC xcode cloud detail fetch, start build, rollback and workspace switch t
   h.cmd(comma_core::CoreCmd::SelectWorkspace("ws_q"))
   ctw_sync(h, sigs, b)
   debug_assert(m.asc.get().xc_details.is_empty() && m.asc.get().workspace == "", "cleared on ws switch")
+  b.assert_current()
+}
+
+test "ASC blank New Tab never requests ASC status even when plugin is installed" {
+  let (h, sigs, b) = ctw_rig()
+  h.seed_credential("tok_1", "s_1", "u_1", "lin@example.com")
+  h.start()
+  debug_assert(h.respond("GET", "/v1/comma/auth/session", 200, ctw_probe("s_1", "u_1", "lin@example.com")), "probe")
+  debug_assert(h.respond("GET", "/v1/comma/workspaces", 200, ctw_page([ctw_ws("ws_p", "Personal", "standard")])), "ws")
+  ctw_sync(h, sigs, b)
+  h.cmd(comma_core::CoreCmd::OpenPlugins)
+  debug_assert(ctw_respond_exact(h, "GET", "/v1/comma/workspaces/ws_p/plugins", 200, ctw_page([asc_catalog_row])), "catalog")
+  ctw_sync(h, sigs, b)
+  b.act(comma_app_state::AppAction::SetSidebarTab(comma_app_state::SidebarTab::Browser))
+  b.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::OpenBrowserTab("")))
+  ctw_sync(h, sigs, b)
+  debug_assert(b.model.asc.get().workspace == "", "no asc snapshot fed")
+  debug_assert(!h.has_request("GET", "/v1/comma/workspaces/ws_p/plugins/app-store-connect/"), "no ASC HTTP requests from blank New Tab")
+  b.assert_current()
+}
+
+test "ASC command palette cold-start on Home loads plugins on demand and opens overview tab" {
+  let (h, sigs, b) = ctw_rig()
+  h.seed_credential("tok_1", "s_1", "u_1", "lin@example.com")
+  h.start()
+  debug_assert(h.respond("GET", "/v1/comma/auth/session", 200, ctw_probe("s_1", "u_1", "lin@example.com")), "probe")
+  debug_assert(h.respond("GET", "/v1/comma/workspaces", 200, ctw_page([ctw_ws("ws_p", "Personal", "standard")])), "ws")
+  ctw_sync(h, sigs, b)
+  // Cold start on Home without visiting Plugins: zero plugin/ASC requests before opening palette.
+  debug_assert(!h.has_request("GET", "/v1/comma/workspaces/ws_p/plugins"), "no plugins fetch before palette")
+  debug_assert(!h.has_request("GET", "/v1/comma/workspaces/ws_p/plugins/app-store-connect/"), "no ASC fetch before palette")
+  // Opening command palette triggers OpenPlugins only (never ASC status).
+  b.act(comma_app_state::AppAction::OpenPalette)
+  ctw_sync(h, sigs, b)
+  debug_assert(ctw_respond_exact(h, "GET", "/v1/comma/workspaces/ws_p/plugins", 200, ctw_page([asc_catalog_row])), "catalog fetched on palette open")
+  debug_assert(!h.has_request("GET", "/v1/comma/workspaces/ws_p/plugins/app-store-connect/"), "still no ASC HTTP request while only browsing palette")
+  ctw_sync(h, sigs, b)
+  let mut has_asc = false
+  for p in b.model.plugins.get() {
+    if p.id == "app-store-connect" && p.status == comma_app_state::PluginStatus::Connected {
+      has_asc = true
+      break
+    }
+  }
+  debug_assert(has_asc, "m.plugins populated with installed app-store-connect")
+  // Choosing App Store Connect in palette opens asc:ws_p: beside Home and fetches ASC status.
+  b.act(comma_app_state::AppAction::PaletteChoose(comma_app_state::PaletteEntry::PaletteAsc))
+  ctw_sync(h, sigs, b)
+  debug_assert(b.model.right_sidebar_open.get() && b.model.sidebar_view().active() == "asc:ws_p:", "overview tab opened beside Home")
+  debug_assert(h.has_request("GET", "/v1/comma/workspaces/ws_p/plugins/app-store-connect/status"), "status requested after explicit open")
   b.assert_current()
 }

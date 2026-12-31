@@ -19,6 +19,7 @@ export {
   type CommaLocale,
   type CommaLocalePreference,
 } from "./locale";
+export { getLocale } from "./paraglide/runtime.js";
 export { initializeCommaI18n } from "./runtime";
 export { spacedMessage } from "./spacing";
 export {
@@ -33,4 +34,5 @@ export {
   type VisibleTaskStatusBucket,
   type TaskStatusBucket,
 } from "./task-status";
+export { meetingExcerpt } from "./meeting-excerpt";
 export * as messages from "#messages";

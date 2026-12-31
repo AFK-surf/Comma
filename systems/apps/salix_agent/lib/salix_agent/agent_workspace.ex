@@ -355,6 +355,16 @@ defmodule SalixAgent.AgentWorkspace do
     end
   end
 
+  @doc "The current workspace object token, without reading the snapshot."
+  def manifest_etag(agent_id) do
+    with {:ok, meta} <- S3.head(Keys.agent_workspace_state(agent_id)), do: {:ok, meta.etag}
+  end
+
+  @doc "The manifest and the token of the exact snapshot it came from."
+  def manifest_with_etag(agent_id) do
+    with {:ok, state, etag} <- read_state_for_update(agent_id), do: {:ok, state.vfs, etag}
+  end
+
   @doc "Return the current workspace manifest."
   @spec manifest(String.t()) :: {:ok, map()} | {:error, term()}
   def manifest(agent_id) do

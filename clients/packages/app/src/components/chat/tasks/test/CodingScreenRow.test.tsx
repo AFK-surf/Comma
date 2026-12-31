@@ -100,7 +100,7 @@ it("says why the screen did not open, each reason in its own words", async () =>
     code = next;
     await press();
   }
-  expect(toasts.error.mock.calls.map(([said]) => said)).toEqual([
+  expect(toasts.error.mock.calls.map(([said]) => said())).toEqual([
     "Only the person who started this task can view its screen.",
     "This sandbox has no screen to view.",
     "The screen opens while the session runs.",

@@ -192,6 +192,7 @@ export function RouteSidebarHandle({
         className="comma-route-sidebar-handle"
         data-comma-functional-cursor=""
         data-no-press-feedback
+        data-rail-seam=""
         data-testid={`${page}-sidebar-handle`}
         onPointerEnter={(event) => {
           if (event.pointerType !== "mouse" || event.buttons !== 0) return;

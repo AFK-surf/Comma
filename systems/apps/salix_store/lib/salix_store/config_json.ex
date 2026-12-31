@@ -74,7 +74,6 @@ defmodule SalixStore.ConfigJson do
                        impersonator_org_slug; legacy web.public_base_url is
                        accepted), mac_mini.*,
                        sourced_context.background_executor.enabled
-      agent_vmm connection_config.remote_connection.{gateway_endpoint,trust_bundle}
       vm          default_provider, providers.cloudflare.gateway_base_url,
                  providers.cloudflare.gateway_secret, providers.cloudflare.enabled
 
@@ -166,8 +165,6 @@ defmodule SalixStore.ConfigJson do
 
         # logging (salix_store) — JSONL diagnostic log path; absent = disabled
         {:salix_store, :log_file, str(json, ~w(log file))},
-        {:salix_store, :agent_vmm_connection_config,
-         object(json, ~w(agent_vmm connection_config))},
 
         # web (salix_web)
         {:salix_web, :port, int(json, ~w(web port))},

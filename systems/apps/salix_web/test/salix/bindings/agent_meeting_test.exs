@@ -278,7 +278,7 @@ defmodule Salix.Bindings.AgentMeetingTest do
     assert :counters.get(session_reads, 1) == 0
     refute whole =~ "meet_url_not_in_current_source"
     refute whole =~ "meeting_source_not_unique"
-    assert whole =~ "Feishu tenant app is not configured"
+    assert %{"status" => "joining", "provider" => "feishu"} = Jason.decode!(whole)
 
     # The same message cut short loses the link.
     cut = SalixAgent.ExternalToolCall.compact_origin(origin, 512)
@@ -530,5 +530,247 @@ defmodule Salix.Bindings.AgentMeetingTest do
                     }, source_message_id}
                  )
              })
+  end
+
+  test "Round 4 P1-4: Feishu create_once :exists race appends reuse trigger", %{
+    tenant_id: tenant_id,
+    group_id: group_id,
+    router_id: router_id
+  } do
+    connect_id = "feishu-exists-race"
+    meet_url = "https://meet.google.com/abc-defg-hij"
+
+    assert {:ok, _connect} =
+             CasRecord.create(Keys.ctl_im_connect(group_id, connect_id), %{
+               "tenant_id" => tenant_id,
+               "group_id" => group_id,
+               "connect_id" => connect_id,
+               "provider" => "feishu",
+               "status" => "connected"
+             })
+
+    meeting_id =
+      "mtg-" <>
+        (SalixStore.Crypto.hex([
+           "comma30-feishu-meeting-v1",
+           <<0>>,
+           tenant_id,
+           <<0>>,
+           group_id,
+           <<0>>,
+           connect_id,
+           <<0>>,
+           "oc_exists_race",
+           <<0>>,
+           "om_exists_race",
+           <<0>>,
+           meet_url
+         ])
+         |> binary_part(0, 24))
+
+    assert {:ok, _doc, _etag} =
+             SalixMeet.Store.create_once(meeting_id,
+               state: %{
+                 "provider" => "feishu",
+                 "tenant_id" => tenant_id,
+                 "group_id" => group_id,
+                 "connect_id" => connect_id,
+                 "feishu_ref" => %{
+                   "chat_id" => "oc_heal_index",
+                   "chat_type" => "group",
+                   "root_message_id" => "om_root_heal",
+                   "trigger_message_id" => "om_root_heal"
+                 },
+                 "meet_url" => meet_url,
+                 "status" => "provisioning",
+                 "pending_triggers" => [
+                   %{"type" => "meeting_trigger", "event_id" => "ev-existing"}
+                 ]
+               }
+             )
+
+    SystemsRuntime.put_env(:salix_meet, :runtime_driver, fn _doc -> {:error, :test_runtime} end)
+    source_message_id = "im_provider:feishu:#{connect_id}:om_exists_race"
+
+    assert {:ok,
+            %{"meeting_id" => ^meeting_id, "status" => "already_active", "provider" => "feishu"}} =
+             AgentMeeting.join(group_id, %{}, %{
+               "agent_id" => router_id,
+               "group_id" => group_id,
+               "role" => "router",
+               "acting" =>
+                 SalixStore.ActingPerson.encode(
+                   {:person,
+                    %{
+                      "provider" => "feishu",
+                      "agent_group_id" => group_id,
+                      "source_actor_type" => "provider_user",
+                      "source_message_id" => source_message_id,
+                      "source_text" => "加入会议 #{meet_url}",
+                      "provider_context" => %{
+                        "connect_id" => connect_id,
+                        "chat_id" => "oc_exists_race",
+                        "chat_type" => "group",
+                        "message_id" => "om_exists_race",
+                        "sender_type" => "user",
+                        "sender_open_id" => "ou_exists_race"
+                      }
+                    }, source_message_id}
+                 )
+             })
+
+    assert {:ok, %{"state" => state}, _etag} = SalixMeet.Store.get(meeting_id)
+    event_ids = Enum.map(SalixMeet.Meeting.pending_triggers(state), & &1["event_id"])
+    assert "ev-existing" in event_ids
+    assert length(event_ids) == 2
+  end
+
+  test "Round 5 P1-4: Feishu same-thread active google meet heals source index and appends reuse trigger",
+       %{
+         tenant_id: tenant_id,
+         group_id: group_id,
+         router_id: router_id
+       } do
+    connect_id = "feishu-heal-index"
+    meet_url = "https://meet.google.com/abc-defg-hij"
+
+    assert {:ok, _connect} =
+             CasRecord.create(Keys.ctl_im_connect(group_id, connect_id), %{
+               "tenant_id" => tenant_id,
+               "group_id" => group_id,
+               "connect_id" => connect_id,
+               "provider" => "feishu",
+               "status" => "connected"
+             })
+
+    meeting_id =
+      "mtg-" <>
+        (SalixStore.Crypto.hex([
+           "comma30-feishu-meeting-v1",
+           <<0>>,
+           tenant_id,
+           <<0>>,
+           group_id,
+           <<0>>,
+           connect_id,
+           <<0>>,
+           "oc_heal_index",
+           <<0>>,
+           "om_root_heal",
+           <<0>>,
+           meet_url
+         ])
+         |> binary_part(0, 24))
+
+    assert {:ok, _doc, _etag} =
+             SalixMeet.Store.create_once(meeting_id,
+               state: %{
+                 "provider" => "feishu",
+                 "tenant_id" => tenant_id,
+                 "group_id" => group_id,
+                 "connect_id" => connect_id,
+                 "feishu_ref" => %{
+                   "chat_id" => "oc_heal_index",
+                   "chat_type" => "group",
+                   "root_message_id" => "om_root_heal",
+                   "trigger_message_id" => "om_root_heal"
+                 },
+                 "meet_url" => meet_url,
+                 "status" => "provisioning",
+                 "pending_immediate_join" => true,
+                 "pending_triggers" => [%{"type" => "meeting_trigger", "event_id" => "ev-first"}]
+               }
+             )
+
+    assert {:ok, ^meeting_id, _} = SalixMeet.Store.find_active_google_meet(group_id, meet_url)
+
+    test_pid = self()
+
+    SystemsRuntime.put_env(:salix_meet, :runtime_driver, fn _doc ->
+      send(test_pid, {:join_worker, self()})
+
+      receive do
+        :release_feishu_heal -> {:ok, %{"status" => "joining"}}
+      end
+    end)
+
+    source_message_id = "im_provider:feishu:#{connect_id}:om_second_heal"
+
+    assert {:ok,
+            %{"meeting_id" => ^meeting_id, "status" => "already_active", "provider" => "feishu"}} =
+             AgentMeeting.join(group_id, %{}, %{
+               "agent_id" => router_id,
+               "group_id" => group_id,
+               "role" => "router",
+               "acting" =>
+                 SalixStore.ActingPerson.encode(
+                   {:person,
+                    %{
+                      "provider" => "feishu",
+                      "agent_group_id" => group_id,
+                      "source_actor_type" => "provider_user",
+                      "source_message_id" => source_message_id,
+                      "source_text" => "加入会议 #{meet_url}",
+                      "provider_context" => %{
+                        "connect_id" => connect_id,
+                        "chat_id" => "oc_heal_index",
+                        "chat_type" => "group",
+                        "root_message_id" => "om_root_heal",
+                        "message_id" => "om_second_heal",
+                        "sender_type" => "user",
+                        "sender_open_id" => "ou_heal"
+                      }
+                    }, source_message_id}
+                 )
+             })
+
+    worker_pid =
+      receive do
+        {:join_worker, pid} -> pid
+      end
+
+    try do
+      assert {:ok, %{"state" => state}, _etag} = SalixMeet.Store.get(meeting_id)
+      event_ids = Enum.map(SalixMeet.Meeting.pending_triggers(state), & &1["event_id"])
+      assert "ev-first" in event_ids
+      assert length(event_ids) == 2
+
+      # Source index is now healed: a different Meet URL in the same thread is rejected.
+      other_source_id = "im_provider:feishu:#{connect_id}:om_third_heal"
+
+      assert {:error, :meeting_thread_has_different_meeting} =
+               AgentMeeting.join(group_id, %{}, %{
+                 "agent_id" => router_id,
+                 "group_id" => group_id,
+                 "role" => "router",
+                 "acting" =>
+                   SalixStore.ActingPerson.encode(
+                     {:person,
+                      %{
+                        "provider" => "feishu",
+                        "agent_group_id" => group_id,
+                        "source_actor_type" => "provider_user",
+                        "source_message_id" => other_source_id,
+                        "source_text" => "加入会议 https://meet.google.com/xyz-uvwx-rst",
+                        "provider_context" => %{
+                          "connect_id" => connect_id,
+                          "chat_id" => "oc_heal_index",
+                          "chat_type" => "group",
+                          "root_message_id" => "om_root_heal",
+                          "message_id" => "om_third_heal",
+                          "sender_type" => "user",
+                          "sender_open_id" => "ou_heal"
+                        }
+                      }, other_source_id}
+                   )
+               })
+    after
+      ref = Process.monitor(worker_pid)
+      send(worker_pid, :release_feishu_heal)
+
+      receive do
+        {:DOWN, ^ref, :process, ^worker_pid, _} -> :ok
+      end
+    end
   end
 end

@@ -309,7 +309,7 @@ pub fn parse_screen_link(href : String) -> Option[(String, String)] {
 fn open_link_url(model : Option[comma_app_state::AppModel], href : String) -> Unit {
   match (parse_screen_link(href), model) {
     (Some((device, screen)), Some(m)) => {
-      m.act(comma_app_state::AppAction::Sidebar(comma_app_state::SidebarAct::OpenScreen(device, screen)))
+      m.act(comma_app_state::AppAction::Sidebar(comma_app_state::SidebarAct::OpenScreenIn(device, screen, wants_primary_mod(m))))
       return
     }
     (Some(_), None) => return
@@ -334,7 +334,7 @@ fn open_link_url(model : Option[comma_app_state::AppModel], href : String) -> Un
     return
   }
   match model {
-    Some(m) => m.act(if comma_app_state::link_tab_kind(href) != "" { comma_app_state::AppAction::Sidebar(comma_app_state::SidebarAct::OpenLink(href)) } else { comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::OpenExternal(href)) })
+    Some(m) => m.act(if comma_app_state::link_tab_kind(href) != "" { comma_app_state::AppAction::Sidebar(comma_app_state::SidebarAct::OpenLinkIn(href, "", wants_primary_mod(m))) } else { comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::OpenExternal(href)) })
     None => ()
   }
 }
@@ -2330,7 +2330,11 @@ pub fn message_node(parent : view::View, m : comma_app_state::Message, tasks : A
   let mut last_md = -1
   for i, p in m.parts {
     match p {
-      comma_app_state::Part::Said(_) => bubble_at = i
+      comma_app_state::Part::MeetingNotice(_) if agent => {
+        if first_md < 0 { first_md = i }
+        last_md = i
+      }
+      comma_app_state::Part::MeetingNotice(_) | comma_app_state::Part::Said(_) => bubble_at = i
       comma_app_state::Part::TaskMention(_, _, _) =>
         if i == 0 || !(m.parts[i - 1] is comma_app_state::Part::TaskMention(_, _, _)) {
           if agent {
@@ -2748,6 +2752,22 @@ pub fn message_node(parent : view::View, m : comma_app_state::Message, tasks : A
       }
       if in_tray && tray_part_doorway(msg_box, p, model, tasks, m.id, anchor) { continue }
       match p {
+        comma_app_state::Part::MeetingNotice(kind) => {
+          let label = fn() { meeting_notice_text(kind) }
+          let bubble = if agent {
+            agent_bubble(msg_box, fn(b : view::View) {
+              let _ = words_node(b, label, comma_tokens::type_small, fn() { comma_ui::colors().markdown_text_primary }, wrap=true)
+            })
+          } else {
+            user_bubble_node(msg_box, fn() { [text::plain(label())] }, tail~, tail_by?=tail_by, model?=model, other~, beside?=user_beside, colors_override=bubble_colors)
+          }
+          if agent {
+            anchor(bubble)
+            if at == first_md { first_bubble_view.v = Some(bubble) }
+          } else {
+            match anchor_out { Some(xs) => xs.push(bubble); None => () }
+          }
+        }
         comma_app_state::Part::Said(words) => {
           let ub = match raw {
             // (its mentions their icons and names: `userMessageContentWithMentions`)
@@ -3241,7 +3261,7 @@ fn message_actions(parent : view::View, a : RowActions, label : String, words : 
     let init_id = signals::untracked(a.now).id
     // (Send to collaboration is made for every message that may go and shown while its thread may send it on: the
     // Workspaces read later bring it, as `useCanForwardFrom` re-renders)
-    let fwd_btn : Option[view::View] = if a.forward && init_id != "" && a.thread != "" {
+    let fwd_btn : Option[view::View] = if a.forward && forwardable_body(signals::untracked(a.now)) && init_id != "" && a.thread != "" {
       Some(headless::button(box, fn() { msg("chat_forward_collaboration") }, fn(_v : view::View) {
         let cur_id = signals::untracked(a.now).id
         if cur_id != "" {
@@ -3643,6 +3663,7 @@ fn mine(msg_ : comma_app_state::Message) -> Bool {
   for p in msg_.parts {
     match p {
       comma_app_state::Part::Said(_)
+      | comma_app_state::Part::MeetingNotice(_)
       | comma_app_state::Part::Quote(_)
       | comma_app_state::Part::AttachedText(_, _)
       | comma_app_state::Part::WidgetReply(_, _, _, _, _)
@@ -9652,6 +9673,23 @@ pub fn compact_composer(parent : view::View, field : ui::Field, send : (String) 
         }
       }
     },
+    folders?=if in_tray || (model.is_some() && takes_folder_paths(thread)) {
+      Some(fn(ps : Array[ui::DroppedPath]) {
+        if in_tray && tray_composer_folders(shell, tray, ps, put_in) { return }
+        if model.is_some() {
+          if !signals::untracked(fn() { m.takes_files(thread) }) {
+            paste_words_alone(shell, put_in)
+            return
+          }
+          match composer_path_drop.v {
+            Some(take) => take(thread, ps)
+            None => append_composer_folder_paths(m, thread, dropped_folder_paths(ps))
+          }
+        }
+      })
+    } else {
+      None
+    },
     size_by=fn() { role.size },
     weight=comma_tokens::weight_regular,
     line=role.line,
@@ -9682,7 +9720,7 @@ pub fn compact_composer(parent : view::View, field : ui::Field, send : (String) 
   comma_ui::field_edit_menu_on(f, field, disabled=off)
   // (what an input method composes is keys too, though its words are none yet)
   f.reacts(fn() { (field.composing(), field.composed_said()) }, fn(now : (Bool, String)) -> Unit { if now.0 { tray_key_down(tray, m) } }, at_start=false)
-  if model.is_some() {
+  if model.is_some() && !m.view_only {
     register_composer_field(f, thread, field)
   }
   if model.is_some() {
@@ -10509,13 +10547,12 @@ pub fn composer_zone(parent : view::View, send : (String) -> Unit, above~ : (vie
   zone
 }
 
-// (ChatTaskPanel's focus bubble for a card, `.comma-chat-dock-focus`: `min-block-size: 3xl + lg`, `padding: xs xs xs md`,
-// 1px border-primary, rounded xl, ai-input-panel-bg-input (bg-primary under the pointer), shadow-xs; the whole bubble
-// reveals the card: its glyph (`size-xl`, a question's HelpCircleIcon in fg-warning-primary), its title (text-sm medium
-// primary, cut on one line) and its kind (text-sm quaternary); then its action named (`.comma-chat-dock-cta`: 3xl high,
-// `px-md`, 1px border-primary, rounded md, bg-primary (bg-secondary-hover under the pointer), text-xs medium primary) and,
-// with more waiting, `+N` (`.comma-chat-dock-more-btn`: 3xl high, `ps-md pe-xxs gap-xxs`, 1px border-primary, rounded md,
-// bg-primary, text-xs semibold secondary; bg-secondary-hover and primary under the pointer or open) with its chevron)
+// (ChatTaskPanel's focus bubble for a card, `.comma-chat-dock-focus`: `dock_bar_height` tall, `dock_control_inset`
+// (6pt) on top, bottom, and trailing edges, `dock_bar_radius` (12pt), ai-input-panel-bg-input (bg-primary under the
+// pointer), shadow-xs; the whole bubble reveals the card: its glyph (`size-xl`) and title (text-sm medium primary, cut
+// on one line); then `.comma-chat-dock-focus-actions` (`gap: dock_actions_gap` = 4pt) holding optional countdown,
+// optional dismiss, action CTA (`dock_control_height` tall, `dock_control_radius` = 6pt concentric with outer bubble),
+// and `+N` toggle with its chevron)
 fn attention_focus(slot : view::View, card : AttentionCard, rest : Int, reveal : () -> Unit, toggle : () -> Unit, open : () -> Bool, now : () -> Int64, dismiss~ : Option[() -> Unit] = None) -> Unit {
   let _ = slot.by_room(fn(inner : view::View, room : view::Room) -> Unit {
   let _ = inner.box(fn(b : view::View) -> Unit {
@@ -10524,15 +10561,15 @@ fn attention_focus(slot : view::View, card : AttentionCard, rest : Int, reveal :
     let hand = comma_ui::eased_by(b, fn() { main_lit.get() || comma_ui::lit(b, fn() { true }) || open() || b.focus_within() }, comma_tokens::ms_feedback_out, comma_tokens::ease_smooth_out)
     let main_hand = comma_ui::eased_by(b, fn() { main_lit.get() }, comma_tokens::ms_feedback_out, comma_tokens::ease_smooth_out)
     let _ = b
-    .min_height(view::Live::Is(Some(comma_tokens::space_3xl + comma_tokens::space_lg)))
+    .min_height(view::Live::Is(Some(dock_bar_height)))
     .row(view::Live::Is(true))
     .lines_up(view::Live::Is(Some(view::Along::Middle)))
     .gap(view::Live::Is(comma_tokens::space_sm))
     .grow(view::Live::Is(1.0))
     .shrink(view::Live::Is(1.0))
     .min_width(view::Live::Is(Some(0.0)))
-    .padding(view::Live::By(fn() { let line = comma_ui::default_border_width(b); (comma_tokens::space_md + line, comma_tokens::space_xs, comma_tokens::space_xs + line, comma_tokens::space_xs) }))
-    comma_ui::face(b, fn() { comma_tokens::radius_xl }, fn() { let c = comma_ui::colors(); comma_ui::mix(c.bg_primary, hand.shown(b), c.ai_input_panel_bg_input) }, edge=fn() { (comma_tokens::border_width_default, comma_ui::colors().border_primary) }, shadow=fn() { comma_ui::elevation(comma_tokens::shadow_xs, comma_tokens::shadow_dark_xs) })
+    .padding(view::Live::By(fn() { let line = comma_ui::default_border_width(b); (comma_tokens::space_md + line, comma_tokens::space_xs, dock_control_inset, comma_tokens::space_xs) }))
+    comma_ui::face(b, fn() { dock_bar_radius }, fn() { let c = comma_ui::colors(); comma_ui::mix(c.bg_primary, hand.shown(b), c.ai_input_panel_bg_input) }, edge=fn() { (comma_tokens::border_width_default, comma_ui::colors().border_primary) }, shadow=fn() { comma_ui::elevation(comma_tokens::shadow_xs, comma_tokens::shadow_dark_xs) })
     let action = attention_action_label(card.kind)
     // (the whole bubble reveals the card: its glyph and title, which give way as it narrows, and its action,
     // which keeps its width (`flex: none`); the action only names what the bubble does)
@@ -10547,79 +10584,60 @@ fn attention_focus(slot : view::View, card : AttentionCard, rest : Int, reveal :
         let _ = words_node(w, fn() { card.title }, comma_tokens::type_small, fn() { comma_ui::colors().text_primary }, weight=comma_tokens::weight_medium, max_lines=1)
       })
     }, hover_ground=false)
-    match dismiss {
-      Some(dis) => {
-        b.show(show_dismiss, fn(ds : view::View) -> Unit {
-          let _ = ds.shrink(view::Live::Is(0.0))
-          let _ = plain_button(ds, fn() { msg("chat_question_dismiss_aria", args=[("title", card.title)]) }, dis, fn(db : view::View) {
-            let dhand = comma_ui::eased_by(db, fn() { comma_ui::lit(db, fn() { true }) }, comma_tokens::ms_feedback_out, comma_tokens::ease_smooth_out)
-            let _ = db
-            .row(view::Live::Is(true))
-            .shrink(view::Live::Is(0.0))
-            .height(view::Live::Is(Some(comma_tokens::space_3xl)))
-            .padding(view::Live::Is((comma_tokens::space_sm, 0.0, comma_tokens::space_sm, 0.0)))
-            .radius(view::Live::Is(comma_tokens::radius_sm))
-            .lines_up(view::Live::Is(Some(view::Along::Middle)))
-            .lies_along(view::Live::Is(view::Lies::Middle))
-            .ground(view::Live::By(fn() { comma_ui::alpha(comma_ui::colors().bg_quaternary, dhand.shown(db)) }))
-            .ring(view::Live::By(fn() { if db.focus_shown() { (comma_ui::focus_ring_width(), 0.0, comma_ui::focus_ink_gray()) } else { (0.0, 0.0, 0L) } }))
-            let _ = words_node(db, fn() { msg("chat_question_dismiss") }, comma_tokens::type_mini, fn() {
-              let c = comma_ui::colors()
-              comma_ui::mix(c.text_primary, dhand.shown(db), c.text_tertiary)
-            }, weight=comma_tokens::weight_medium)
-          }, hover_ground=false)
-        })
-        let _ = plain_button(b, fn() { action }, reveal, fn(c : view::View) {
-          c.reacts(fn() { comma_ui::lit(c, fn() { true }) }, fn(v : Bool) { a_lit.set(v); main_lit.set(v || c_lit.get()) })
-          let _ = c.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_sm)).shrink(view::Live::Is(0.0)).radius(view::Live::Is(comma_tokens::radius_md))
-          match card.expires_at {
-            Some(at) => dock_countdown(c, at, now)
-            None => ()
-          }
-          let _ = c.box(fn(cta : view::View) -> Unit {
-            let _ = cta
-            .height(view::Live::Is(Some(comma_tokens::space_3xl)))
-            .shrink(view::Live::Is(0.0))
-            .padding(view::Live::Is((comma_tokens::space_md, 0.0, comma_tokens::space_md, 0.0)))
-            .lines_up(view::Live::Is(Some(view::Along::Middle)))
-            .lies_along(view::Live::Is(view::Lies::Middle))
-            comma_ui::face(cta, fn() { comma_tokens::radius_md }, fn() { let k = comma_ui::colors(); comma_ui::mix(k.bg_secondary_hover, main_hand.shown(cta), k.bg_primary) }, edge=fn() { (comma_tokens::border_width_default, comma_ui::colors().border_primary) })
-            let _ = words_node(cta, fn() { action }, comma_tokens::type_mini, fn() { comma_ui::colors().text_primary }, weight=comma_tokens::weight_medium)
-          })
-        }, hover_ground=false)
+    // (`.comma-chat-dock-focus-actions`: `gap: dock_actions_gap` (4pt), tighter than the 6pt concentric outer inset;
+    // order matches Web: optional countdown, optional dismiss, CTA, optional +N)
+    let _ = b.box(fn(actions : view::View) -> Unit {
+      let _ = actions.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(dock_actions_gap)).shrink(view::Live::Is(0.0))
+      match card.expires_at {
+        Some(at) => dock_countdown(actions, at, now)
+        None => ()
       }
-      None => {
-        let _ = plain_button(b, fn() { action }, reveal, fn(c : view::View) {
-          c.reacts(fn() { comma_ui::lit(c, fn() { true }) }, fn(v : Bool) { a_lit.set(v); main_lit.set(v || c_lit.get()) })
-          let _ = c.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_sm)).shrink(view::Live::Is(0.0)).radius(view::Live::Is(comma_tokens::radius_md))
-          // (`.comma-chat-dock-focus-actions`: a request's time left before its call to act (DockCountdown))
-          match card.expires_at {
-            Some(at) => dock_countdown(c, at, now)
-            None => ()
-          }
-          let _ = c.box(fn(cta : view::View) -> Unit {
-            let _ = cta
-            .height(view::Live::Is(Some(comma_tokens::space_3xl)))
-            .shrink(view::Live::Is(0.0))
-            .padding(view::Live::Is((comma_tokens::space_md, 0.0, comma_tokens::space_md, 0.0)))
-            .lines_up(view::Live::Is(Some(view::Along::Middle)))
-            .lies_along(view::Live::Is(view::Lies::Middle))
-            comma_ui::face(cta, fn() { comma_tokens::radius_md }, fn() { let k = comma_ui::colors(); comma_ui::mix(k.bg_secondary_hover, main_hand.shown(cta), k.bg_primary) }, edge=fn() { (comma_tokens::border_width_default, comma_ui::colors().border_primary) })
-            let _ = words_node(cta, fn() { action }, comma_tokens::type_mini, fn() { comma_ui::colors().text_primary }, weight=comma_tokens::weight_medium)
+      match dismiss {
+        Some(dis) =>
+          actions.show(show_dismiss, at_once=true, contents=true, fn(ds : view::View) -> Unit {
+            let _ = plain_button(ds, fn() { msg("chat_question_dismiss_aria", args=[("title", card.title)]) }, dis, fn(db : view::View) {
+              let dhand = comma_ui::eased_by(db, fn() { comma_ui::lit(db, fn() { true }) }, comma_tokens::ms_feedback_out, comma_tokens::ease_smooth_out)
+              let _ = db
+              .row(view::Live::Is(true))
+              .shrink(view::Live::Is(0.0))
+              .height(view::Live::Is(Some(dock_control_height)))
+              .padding(view::Live::Is((comma_tokens::space_sm, 0.0, comma_tokens::space_sm, 0.0)))
+              .radius(view::Live::Is(dock_control_radius))
+              .lines_up(view::Live::Is(Some(view::Along::Middle)))
+              .lies_along(view::Live::Is(view::Lies::Middle))
+              .ground(view::Live::By(fn() { comma_ui::alpha(comma_ui::colors().bg_quaternary, dhand.shown(db)) }))
+              .ring(view::Live::By(fn() { if db.focus_shown() { (comma_ui::focus_ring_width(), 0.0, comma_ui::focus_ink_gray()) } else { (0.0, 0.0, 0L) } }))
+              let _ = words_node(db, fn() { msg("chat_question_dismiss") }, comma_tokens::type_mini, fn() {
+                let c = comma_ui::colors()
+                comma_ui::mix(c.text_primary, dhand.shown(db), c.text_tertiary)
+              }, weight=comma_tokens::weight_medium).words_trim(view::Live::Is(true))
+            }, hover_ground=false)
           })
-        }, hover_ground=false)
+        None => ()
       }
-    }
-    if rest > 0 {
-      dock_more_button(b, rest, toggle, open)
-    }
+      let _ = plain_button(actions, fn() { action }, reveal, fn(cta : view::View) {
+        cta.reacts(fn() { comma_ui::lit(cta, fn() { true }) }, fn(v : Bool) { a_lit.set(v); main_lit.set(v || c_lit.get()) })
+        let _ = cta
+        .row(view::Live::Is(true))
+        .height(view::Live::Is(Some(dock_control_height)))
+        .shrink(view::Live::Is(0.0))
+        .padding(view::Live::By(fn() { let bw = comma_ui::default_border_width(cta); (comma_tokens::space_md + bw, 0.0, comma_tokens::space_md + bw, 0.0) }))
+        .lines_up(view::Live::Is(Some(view::Along::Middle)))
+        .lies_along(view::Live::Is(view::Lies::Middle))
+        comma_ui::face(cta, fn() { dock_control_radius }, fn() { let k = comma_ui::colors(); comma_ui::mix(k.bg_secondary_hover, main_hand.shown(cta), k.bg_primary) }, edge=fn() { (comma_tokens::border_width_default, comma_ui::colors().border_primary) })
+        let _ = words_node(cta, fn() { action }, comma_tokens::type_mini, fn() { comma_ui::colors().text_primary }, weight=comma_tokens::weight_medium).words_trim(view::Live::Is(true))
+      }, hover_ground=false)
+      if rest > 0 {
+        dock_more_button(actions, rest, toggle, open)
+      }
+    })
   })
   })
 }
 
 // (`+N` over what else waits, the focus bubble's toggle whether a card or a Task leads it (`.comma-chat-dock-more-btn`:
-// 3xl high, `ps-md pe-xxs gap-xxs` (the chevron's box is blank at its sides, so its end takes less), 1px
-// border-primary, rounded md as the action beside it, bg-primary, text-xs semibold secondary;
+// `dock_control_height` high, `ps-md pe-xxs gap-xxs` (the chevron's box is blank at its sides, so its end takes less),
+// border-primary, `dock_control_radius` concentric with the bubble, bg-primary, text-xs semibold secondary;
 // bg-secondary-hover and primary under the pointer or open) with its chevron (`.comma-chat-dock-chevron`: xl,
 // quaternary, turned over while open); read out as all that waits)
 fn dock_more_button(parent : view::View, rest : Int, toggle : () -> Unit, open : () -> Bool) -> Unit {
@@ -10630,12 +10648,12 @@ fn dock_more_button(parent : view::View, rest : Int, toggle : () -> Unit, open :
     .row(view::Live::Is(true))
     .gap(view::Live::Is(comma_tokens::space_xxs))
     .shrink(view::Live::Is(0.0))
-    .height(view::Live::Is(Some(comma_tokens::space_3xl)))
-    .padding(view::Live::Is((comma_tokens::space_md, 0.0, comma_tokens::space_xxs, 0.0)))
+    .height(view::Live::Is(Some(dock_control_height)))
+    .padding(view::Live::By(fn() { let bw = comma_ui::default_border_width(mb); (comma_tokens::space_md + bw, 0.0, comma_tokens::space_xxs + bw, 0.0) }))
     .lines_up(view::Live::Is(Some(view::Along::Middle)))
-    comma_ui::face(mb, fn() { comma_tokens::radius_md }, fn() { let k = comma_ui::colors(); comma_ui::mix(k.bg_secondary_hover, lit.shown(mb), k.bg_primary) }, edge=fn() { (comma_tokens::border_width_default, comma_ui::colors().border_primary) })
+    comma_ui::face(mb, fn() { dock_control_radius }, fn() { let k = comma_ui::colors(); comma_ui::mix(k.bg_secondary_hover, lit.shown(mb), k.bg_primary) }, edge=fn() { (comma_tokens::border_width_default, comma_ui::colors().border_primary) })
     let w = words_node(mb, fn() { "+\{rest}" }, comma_tokens::type_mini, fn() { let k = comma_ui::colors(); comma_ui::mix(k.text_primary, lit.shown(mb), k.text_secondary) }, weight=comma_tokens::weight_semibold)
-    let _ = w.words_tabular(view::Live::Is(Some(true)))
+    let _ = w.words_tabular(view::Live::Is(Some(true))).words_trim(view::Live::Is(true))
     mb.switch_by(open, fn(g : view::View, is_open : Bool) -> Unit {
       let _ = comma_ui::icon_node(g, ic(if is_open { "ChevronDownSmallIcon" } else { "ChevronTopSmallIcon" }), comma_tokens::space_xl, fn() { comma_ui::colors().text_quaternary })
     })
@@ -10748,7 +10766,7 @@ fn dock_countdown(parent : view::View, at : Int64, now : () -> Int64) -> Unit {
     v.show(fn() { left.get() > 0 }, fn(w : view::View) -> Unit {
       let _ = w.says(view::Live::By(fn() { Some(view::said(view::Role::Timer, label=comma_app_state::ask_clock(left.get()))) }))
       let t = words_node(w, fn() { comma_app_state::ask_clock(left.get()) }, comma_tokens::type_mini, fn() { let c = comma_ui::colors(); if left.get() <= 60 { c.text_error_primary } else { c.text_warning_primary } }, weight=comma_tokens::weight_medium)
-      let _ = t.words_tabular(view::Live::Is(Some(true)))
+      let _ = t.words_tabular(view::Live::Is(Some(true))).words_trim(view::Live::Is(true))
     }, at_once=true)
   })
 }
@@ -10763,6 +10781,180 @@ fn dock_countdown(parent : view::View, at : Int64, now : () -> Int64) -> Unit {
 /// cards waiting for the person (useChatAttentionCards.ts: its open questions): the first of them takes the focus bar
 /// before any Task, and its `+N` counts them with the settled Tasks; a press on one brings it into view (`reveal_card`).
 pub fn running_bar(parent : view::View, tasks : () -> Array[comma_app_state::DockTask], acts~ : DockActs = dock_acts_none, cards~ : () -> Array[AttentionCard] = fn() { [] }, reveal_card~ : (AttentionCard) -> Unit = fn(_c : AttentionCard) { () }, now~ : () -> Int64 = fn() { ui::wall_ms().to_int64() }, dismiss_card? : (AttentionCard) -> Unit, dismiss_all_cards? : (Array[AttentionCard]) -> Unit) -> view::View {
+  let staged_cards : signals::Signal[Array[AttentionCard]] = signals::signal([])
+  let staged_tasks : signals::Signal[Array[comma_app_state::DockTask]] = signals::signal([])
+  let undo_cancel : signals::Ref[() -> Unit] = signals::ref_new(fn() { () })
+  let undo_host : signals::Ref[Option[view::View]] = signals::ref_new(None)
+  let raw_cards = cards
+  let raw_tasks = tasks
+  let cards = fn() {
+    let staged = staged_cards.get()
+    if staged.length() == 0 {
+      raw_cards()
+    } else {
+      let out : Array[AttentionCard] = []
+      for c in raw_cards() {
+        let mut hide = false
+        for s in staged {
+          if s.id == c.id {
+            hide = true
+            break
+          }
+        }
+        if !hide {
+          out.push(c)
+        }
+      }
+      out
+    }
+  }
+  let tasks = fn() {
+    let staged = staged_tasks.get()
+    if staged.length() == 0 {
+      raw_tasks()
+    } else {
+      let out : Array[comma_app_state::DockTask] = []
+      for t in raw_tasks() {
+        let mut hide = false
+        for s in staged {
+          if s.item.id == t.item.id {
+            hide = true
+            break
+          }
+        }
+        if !hide {
+          out.push(t)
+        }
+      }
+      out
+    }
+  }
+  let live_staged_cards = fn() {
+    let staged = staged_cards.get()
+    if staged.length() == 0 {
+      return []
+    }
+    let live = raw_cards()
+    let out : Array[AttentionCard] = []
+    for s in staged {
+      for c in live {
+        if c.id == s.id && c.dismissible {
+          out.push(c)
+          break
+        }
+      }
+    }
+    out
+  }
+  let live_staged_tasks = fn() {
+    let staged = staged_tasks.get()
+    if staged.length() == 0 {
+      return []
+    }
+    let live = raw_tasks()
+    let out : Array[comma_app_state::DockTask] = []
+    for s in staged {
+      for t in live {
+        if t.item.id == s.item.id {
+          out.push(t)
+          break
+        }
+      }
+    }
+    out
+  }
+  let undo_count = fn() { live_staged_cards().length() + live_staged_tasks().length() }
+  let commit_staged = fn() {
+    (undo_cancel.v)()
+    undo_cancel.v = fn() { () }
+    let dcards = signals::untracked(live_staged_cards)
+    let dtasks = signals::untracked(live_staged_tasks)
+    staged_cards.set([])
+    staged_tasks.set([])
+    if dcards.length() == 0 && dtasks.length() == 0 {
+      return
+    }
+    if dcards.length() > 0 {
+      match dismiss_all_cards {
+        Some(f) => f(dcards)
+        None =>
+          match dismiss_card {
+            Some(f) => {
+              for c in dcards {
+                f(c)
+              }
+            }
+            None => ()
+          }
+      }
+    }
+    if dtasks.length() > 0 {
+      match acts.dismiss {
+        Some(f) => f(dtasks)
+        None => ()
+      }
+    }
+  }
+  let undo_staged = fn() {
+    (undo_cancel.v)()
+    undo_cancel.v = fn() { () }
+    staged_cards.set([])
+    staged_tasks.set([])
+  }
+  let stage_dismiss = fn(next_cards : Array[AttentionCard], next_tasks : Array[comma_app_state::DockTask]) {
+    if next_cards.length() == 0 && next_tasks.length() == 0 {
+      return
+    }
+    let prev_cards = signals::untracked(fn() { staged_cards.get() })
+    let merged_cards : Array[AttentionCard] = []
+    for c in prev_cards {
+      merged_cards.push(c)
+    }
+    for c in next_cards {
+      if !c.dismissible {
+        continue
+      }
+      let mut seen = false
+      for m in merged_cards {
+        if m.id == c.id {
+          seen = true
+          break
+        }
+      }
+      if !seen {
+        merged_cards.push(c)
+      }
+    }
+    let prev_tasks = signals::untracked(fn() { staged_tasks.get() })
+    let merged_tasks : Array[comma_app_state::DockTask] = []
+    for t in prev_tasks {
+      merged_tasks.push(t)
+    }
+    for t in next_tasks {
+      let mut seen = false
+      for m in merged_tasks {
+        if m.item.id == t.item.id {
+          seen = true
+          break
+        }
+      }
+      if !seen {
+        merged_tasks.push(t)
+      }
+    }
+    staged_cards.set(merged_cards)
+    staged_tasks.set(merged_tasks)
+    (undo_cancel.v)()
+    match undo_host.v {
+      Some(h) => {
+        undo_cancel.v = ui::after(h, 3500.0, fn() {
+          undo_cancel.v = fn() { () }
+          commit_staged()
+        })
+      }
+      None => commit_staged()
+    }
+  }
   let those = fn(keep : (comma_app_state::DockTask) -> Bool) {
     let out : Array[comma_app_state::DockTask] = []
     for t in tasks() {
@@ -10778,7 +10970,7 @@ pub fn running_bar(parent : view::View, tasks : () -> Array[comma_app_state::Doc
   let running_tasks = fn() { those(fn(t : comma_app_state::DockTask) { t.item.state == comma_app_state::TaskState::InProgress }) }
   let loop_tasks = fn() { those(fn(t : comma_app_state::DockTask) { t.item.state == comma_app_state::TaskState::Loops }) }
   let active_count = fn() { running_tasks().length() + loop_tasks().length() }
-  let has_bar = fn() { attention_count() > 0 || active_count() > 0 }
+  let has_bar = fn() { attention_count() > 0 || active_count() > 0 || undo_count() > 0 }
   let open = signals::signal(false)
   let attention_open = signals::signal(false)
   let close_active = fn() { comma_ui::cause(fn() { open.set(false) }) }
@@ -10811,37 +11003,10 @@ pub fn running_bar(parent : view::View, tasks : () -> Array[comma_app_state::Doc
     if dcards.length() == 0 && all_tasks.length() == 0 {
       return
     }
-    if dcards.length() > 0 {
-      match dismiss_all_cards {
-        Some(dis_all) => dis_all(dcards)
-        None =>
-          match dismiss_card {
-            Some(dis) => {
-              for c in dcards {
-                dis(c)
-              }
-            }
-            None => ()
-          }
-      }
-    }
-    if all_tasks.length() > 0 {
-      match acts.dismiss {
-        Some(clear) => clear(all_tasks)
-        None => ()
-      }
-    }
-    let remaining = signals::untracked(attention_count) - dcards.length() - all_tasks.length()
-    if remaining <= 1 {
-      close_attention()
-    }
+    stage_dismiss(dcards, all_tasks)
   }
   let dismiss_all_label = fn() {
-    if dismissible_cards().length() > 0 {
-      msg("chat_question_dismiss_all")
-    } else {
-      msg("chat_task_dismiss_all")
-    }
+    msg("chat_dock_dismiss_count", args=[("formattedCount", "\{dismissible_count()}")])
   }
   let dismiss_all_aria = fn(count : () -> Int) {
     let dc = dismissible_cards().length()
@@ -10865,9 +11030,9 @@ pub fn running_bar(parent : view::View, tasks : () -> Array[comma_app_state::Doc
       let _ = db
       .row(view::Live::Is(true))
       .shrink(view::Live::Is(0.0))
-      .height(view::Live::Is(Some(comma_tokens::space_3xl)))
+      .height(view::Live::Is(Some(dock_control_height)))
       .padding(view::Live::Is((comma_tokens::space_sm, 0.0, comma_tokens::space_sm, 0.0)))
-      .radius(view::Live::Is(comma_tokens::radius_sm))
+      .radius(view::Live::Is(dock_control_radius))
       .lines_up(view::Live::Is(Some(view::Along::Middle)))
       .lies_along(view::Live::Is(view::Lies::Middle))
       .ground(view::Live::By(fn() { comma_ui::alpha(comma_ui::colors().bg_quaternary, hand.shown(db)) }))
@@ -10875,7 +11040,7 @@ pub fn running_bar(parent : view::View, tasks : () -> Array[comma_app_state::Doc
       let _ = words_node(db, dismiss_all_label, comma_tokens::type_mini, fn() {
         let c = comma_ui::colors()
         comma_ui::mix(c.text_primary, hand.shown(db), c.text_tertiary)
-      }, weight=comma_tokens::weight_medium)
+      }, weight=comma_tokens::weight_medium).words_trim(view::Live::Is(true))
     }, hover_ground=false)
   }
   let toggle_active = fn() {
@@ -10927,7 +11092,25 @@ pub fn running_bar(parent : view::View, tasks : () -> Array[comma_app_state::Doc
     let _ = p.min_height(view::Live::Is(Some(comma_tokens::space_3xl + comma_tokens::space_lg))).row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_sm))
     comma_ui::face(p, fn() { comma_tokens::radius_xl }, fn() { comma_ui::colors().ai_input_panel_bg_input }, edge=fn() { (comma_tokens::border_width_default, comma_ui::colors().border_primary) }, shadow=fn() { comma_ui::elevation(comma_tokens::shadow_xs, comma_tokens::shadow_dark_xs) })
   }
+  let undo_bar = fn(parent_u : view::View) {
+    let _ = parent_u.box(fn(u : view::View) -> Unit {
+      bar(u)
+      let _ = u.padding(view::Live::Is((comma_tokens::space_md, 0.0, comma_tokens::space_sm, 0.0)))
+      let _ = words_node(u, fn() {
+        msg("chat_dock_dismiss_undo_notice", args=[("formattedCount", "\{undo_count()}")])
+      }, comma_tokens::type_mini, fn() { comma_ui::colors().text_secondary })
+      let _ = spring_node(u)
+      let _ = plain_button(u, fn() { msg("chat_dock_dismiss_undo") }, fn() {
+        comma_ui::cause(undo_staged)
+      }, fn(ub : view::View) {
+        let _ = ub.padding(view::Live::Is((comma_tokens::space_sm, comma_tokens::space_xs, comma_tokens::space_sm, comma_tokens::space_xs))).radius(view::Live::Is(comma_tokens::radius_sm))
+        let _ = words_node(ub, fn() { msg("chat_dock_dismiss_undo") }, comma_tokens::type_mini, fn() { comma_ui::colors().text_primary }, weight=comma_tokens::weight_semibold)
+      })
+    })
+  }
   let panel = parent.box(fn(host : view::View) -> Unit {
+    undo_host.v = Some(host)
+    let _ = host.owns(fn() { commit_staged() })
     host.reacts(active_count, fn(n : Int) -> Unit {
       if n == 0 && signals::untracked(fn() { open.get() }) {
         open.set(false)
@@ -10942,6 +11125,10 @@ pub fn running_bar(parent : view::View, tasks : () -> Array[comma_app_state::Doc
     host.show(has_bar, fn(slot : view::View) -> Unit {
       // (its `margin-block-end: md` as the slot's foot padding: it opens and closes with the panel's way, never at once)
       let _ = slot.padding(view::Live::Is((0.0, 0.0, 0.0, comma_tokens::space_md)))
+      // When all dock items were dismissed, render Undo inline at the exact 36px dock-bar height.
+      slot.show(fn() { undo_count() > 0 && attention_count() == 0 && active_count() == 0 }, at_once=true, fn(undo_slot : view::View) -> Unit {
+        undo_bar(undo_slot)
+      })
       let row = slot.box(fn(r : view::View) -> Unit {
         let _ = r
         .row(view::Live::Is(true))
@@ -10957,7 +11144,7 @@ pub fn running_bar(parent : view::View, tasks : () -> Array[comma_app_state::Doc
             Some((card, total)) => {
               let dis = if card.dismissible {
                 match dismiss_card {
-                  Some(f) => Some(fn() { f(card) })
+                  Some(_) => Some(fn() { stage_dismiss([card], []) })
                   None => None
                 }
               } else {
@@ -11000,8 +11187,8 @@ pub fn running_bar(parent : view::View, tasks : () -> Array[comma_app_state::Doc
         let _ = pill_wrap.shrink(view::Live::Is(0.0))
         let _ = plain_button(pill_wrap, pill_label, toggle_active, fn(b : view::View) {
           let hand = comma_ui::eased_by(b, fn() { comma_ui::lit(b, fn() { true }) || open.get() }, comma_tokens::ms_feedback_out, comma_tokens::ease_smooth_out)
-          let _ = b.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_sm)).min_height(view::Live::Is(Some(comma_tokens::space_3xl + comma_tokens::space_lg))).shrink(view::Live::Is(0.0)).padding(view::Live::By(fn() { let line = comma_ui::default_border_width(b); (comma_tokens::space_md + line, 0.0, comma_tokens::space_xs + line, 0.0) }))
-          comma_ui::face(b, fn() { comma_tokens::radius_xl }, fn() { let c = comma_ui::colors(); comma_ui::mix(c.bg_primary, hand.shown(b), c.ai_input_panel_bg_input) }, edge=fn() { (comma_tokens::border_width_default, comma_ui::colors().border_primary) }, shadow=fn() { comma_ui::elevation(comma_tokens::shadow_xs, comma_tokens::shadow_dark_xs) })
+          let _ = b.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_sm)).min_height(view::Live::Is(Some(dock_bar_height))).shrink(view::Live::Is(0.0)).padding(view::Live::By(fn() { let line = comma_ui::default_border_width(b); (comma_tokens::space_md + line, 0.0, comma_tokens::space_xs + line, 0.0) }))
+          comma_ui::face(b, fn() { dock_bar_radius }, fn() { let c = comma_ui::colors(); comma_ui::mix(c.bg_primary, hand.shown(b), c.ai_input_panel_bg_input) }, edge=fn() { (comma_tokens::border_width_default, comma_ui::colors().border_primary) }, shadow=fn() { comma_ui::elevation(comma_tokens::shadow_xs, comma_tokens::shadow_dark_xs) })
           // (`activePillIcon`: the loader turning while any of them runs (in progress, its Loop not stopped), else the
           // first one's own glyph, still)
           b.switch_by(fn() {
@@ -11031,7 +11218,7 @@ pub fn running_bar(parent : view::View, tasks : () -> Array[comma_app_state::Doc
             let _ = labels.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_md)).shrink(view::Live::Is(0.0))
             let label_words = fn(at : view::View, words : () -> String) {
               let pw = words_node(at, words, comma_tokens::type_small, fn() { let c = comma_ui::colors(); comma_ui::mix(c.text_primary, hand.shown(b), c.text_secondary) }, weight=comma_tokens::weight_medium)
-              let _ = pw.words_tabular(view::Live::Is(Some(true)))
+              let _ = pw.words_tabular(view::Live::Is(Some(true))).words_trim(view::Live::Is(true))
             }
             labels.show(fn() { running_tasks().length() > 0 }, fn(at : view::View) -> Unit { label_words(at, in_progress_label) })
             labels.show(fn() { loop_tasks().length() > 0 }, fn(at : view::View) -> Unit { label_words(at, loops_label) })
@@ -11135,9 +11322,33 @@ pub fn running_bar(parent : view::View, tasks : () -> Array[comma_app_state::Doc
               let _ = list_wrap.gap(view::Live::Is(comma_tokens::space_xs)).alpha(view::Live::By(fn() { comma_ui::words_share(e.shown(p)) }))
               body(list_wrap)
             })
+            p.show(fn() { undo_count() > 0 }, at_once=true, fn(uf : view::View) -> Unit {
+              let _ = uf
+              .row(view::Live::Is(true))
+              .lines_up(view::Live::Is(Some(view::Along::Middle)))
+              .padding(view::Live::Is((comma_tokens::space_xs, comma_tokens::space_xs, comma_tokens::space_xs, 0.0)))
+              let _ = words_node(uf, fn() {
+                msg("chat_dock_dismiss_undo_notice", args=[("formattedCount", "\{undo_count()}")])
+              }, comma_tokens::type_mini, fn() { comma_ui::colors().text_secondary })
+              let _ = spring_node(uf)
+              let _ = plain_button(uf, fn() { msg("chat_dock_dismiss_undo") }, fn() {
+                comma_ui::cause(undo_staged)
+              }, fn(ub : view::View) {
+                let _ = ub.padding(view::Live::Is((comma_tokens::space_sm, comma_tokens::space_xs, comma_tokens::space_sm, comma_tokens::space_xs))).radius(view::Live::Is(comma_tokens::radius_sm))
+                let _ = words_node(ub, fn() { msg("chat_dock_dismiss_undo") }, comma_tokens::type_mini, fn() { comma_ui::colors().text_primary }, weight=comma_tokens::weight_semibold)
+              })
+            })
           })
         })
       }
+      // Floating Undo toast above the dock bar when other items remain and no popover is open.
+      let undo_layer = l.holder(panel)
+      undo_layer.show(fn() { undo_count() > 0 && (attention_count() > 0 || active_count() > 0) && !attention_open.get() && !open.get() }, at_once=true, fn(wrap : view::View) -> Unit {
+        let _ = wrap.box(fn(p : view::View) -> Unit {
+          let _ = p.beside(panel.id(), side=view::Side::Top, along=view::Along::Start, offset=comma_tokens::space_xs)
+          undo_bar(p)
+        })
+      })
       // (`.comma-chat-dock-section`: `xxs` between its label and its list)
       let section = fn(at : view::View, when : () -> Bool, make : (view::View) -> Unit) {
         at.show(when, at_once=true, contents=true, fn(slot : view::View) -> Unit {
@@ -11181,7 +11392,7 @@ pub fn running_bar(parent : view::View, tasks : () -> Array[comma_app_state::Doc
                   let card = c
                   let dis = if card.dismissible {
                     match dismiss_card {
-                      Some(f) => Some(fn() { f(card) })
+                      Some(_) => Some(fn() { stage_dismiss([card], []) })
                       None => None
                     }
                   } else {
@@ -11389,14 +11600,70 @@ fn focused_composer_entry() -> Option[(String, ui::Field)] {
   None
 }
 
+// (a conversation's composer takes a folder's path in its words (CoreConversationChannel.ts); a new Task's, a question's
+// card and Quick Chat take files alone)
+pub fn takes_folder_paths(thread : String) -> Bool {
+  thread != "" && comma_app_state::takes_local_files(thread) && comma_app_state::quick_chat_thread_workspace(thread) is None
+}
+
+// (what JavaScript's `\s` is)
+let folder_path_spaces : Array[String] = [" ", "\t", "\n", "\u{b}", "\u{c}", "\r", "\u{a0}", "\u{1680}", "\u{2000}", "\u{2001}", "\u{2002}", "\u{2003}", "\u{2004}", "\u{2005}", "\u{2006}", "\u{2007}", "\u{2008}", "\u{2009}", "\u{200a}", "\u{2028}", "\u{2029}", "\u{202f}", "\u{205f}", "\u{3000}", "\u{feff}"]
+
+///|
+/// Appends dropped or pasted folder paths after `draft`'s words (CoreConversationChannel.ts `#writeFolderPaths`).
+pub fn draft_with_folder_paths(draft : String, folders : Array[String]) -> String {
+  let clean : Array[String] = []
+  for path in folders {
+    if path != "" { clean.push(path) }
+  }
+  if clean.length() == 0 { return draft }
+  let mut gap = if draft == "" { "" } else { " " }
+  for space in folder_path_spaces {
+    if draft.ends_with(space) { gap = "" }
+  }
+  draft + gap + clean.join(" ")
+}
+
+fn append_composer_folder_paths(m : comma_app_state::AppModel, thread : String, folders : Array[String]) -> Unit {
+  if folders.length() == 0 { return }
+  let draft = signals::untracked(fn() { m.draft_for(thread) })
+  let next = draft_with_folder_paths(draft, folders)
+  if next != draft {
+    m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::SetDraft(thread, next))))
+  }
+}
+
+fn dropped_folder_paths(ps : Array[ui::DroppedPath]) -> Array[String] {
+  let out : Array[String] = []
+  for p in ps {
+    out.push(p.path)
+  }
+  out
+}
+
 fn forward_composer_clip_got(m : comma_app_state::AppModel, got : ui::Clipboard) -> Unit {
   guard focused_composer_entry() is Some((thread, field)) else { return }
-  if got.files.length() > 0 && signals::untracked(fn() { m.takes_files(thread) }) {
+  let takes = signals::untracked(fn() { m.takes_files(thread) })
+  let mut took = false
+  if got.folders.length() > 0 && takes && takes_folder_paths(thread) {
+    let ps : Array[ui::DroppedPath] = []
+    for path in got.folders {
+      ps.push(ui::DroppedPath::{ path, dir: true, size: 0.0 })
+    }
+    match composer_path_drop.v {
+      Some(take) => take(thread, ps)
+      None => append_composer_folder_paths(m, thread, got.folders)
+    }
+    took = true
+  }
+  if got.files.length() > 0 && takes {
     match composer_files_drop.v {
       Some(take) => take(thread, got.files)
       None => attach_files(m, got.files, true, thread~)
     }
-  } else if got.text != "" {
+    took = true
+  }
+  if !took && got.text != "" {
     field.insert(got.text)
   }
 }
@@ -13351,10 +13618,16 @@ fn chat_file_card(parent : view::View, name : String, mime : String, size~ : Int
 
 ///|
 /// A message's file `key` previewed in the Chat Sidebar: the sidebar opened on it, its tab shown.
+/// When `⌘`/`Ctrl` is held and the sidebar is already open on an active tab, appends the file tab in the background
+/// without switching away from the currently active sidebar tab.
 pub fn preview_in_sidebar(m : comma_app_state::AppModel, key : String) -> Unit {
+  let bg = wants_primary_mod(m)
+  let keep_bg = bg && signals::untracked(fn() { m.right_sidebar_open.get() && m.sidebar_view().active() != "" })
   // (its tab made first: the sidebar opens on it, never on a New tab made for want of one)
-  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::PreviewOpen(key)))
-  m.act(comma_app_state::AppAction::SetSidebarTab(comma_app_state::SidebarTab::Files))
+  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::PreviewOpenIn(key, bg)))
+  if !keep_bg {
+    m.act(comma_app_state::AppAction::SetSidebarTab(comma_app_state::SidebarTab::Files))
+  }
 }
 
 ///|
@@ -13537,6 +13810,7 @@ fn message_words(msg_ : comma_app_state::Message) -> String {
   let out : Array[String] = []
   for p in msg_.parts {
     match p {
+      comma_app_state::Part::MeetingNotice(kind) => out.push(meeting_notice_text(kind))
       comma_app_state::Part::Said(w) => out.push(w)
       comma_app_state::Part::Quote(q) => out.push(q)
       comma_app_state::Part::AttachedText(_, txt) => out.push(txt)
@@ -13588,7 +13862,7 @@ pub fn message_menu(anchor : view::View, m : comma_app_state::AppModel, thread :
     // (a Router thread's message is Home's own: no Reply, as its composer is the thread's already, nor sent on)
     let in_router_thread = thread.starts_with(router_thread_scope)
     let reply = if thread != "" && !in_router_thread && signals::untracked(fn() { m.can_reply_to(thread, msg_.id) }) { msg("chat_reply") } else { "" }
-    let forward = if share is Some(_) { msg("chat_forward_share_image") } else if msg_.id != "" && thread != "home" && !in_router_thread && !signals::untracked(fn() { m.is_together(thread) }) { msg("chat_forward_collaboration") } else { "" }
+    let forward = if share is Some(_) { msg("chat_forward_share_image") } else if forwardable_body(msg_) && msg_.id != "" && thread != "home" && !in_router_thread && !signals::untracked(fn() { m.is_together(thread) }) { msg("chat_forward_collaboration") } else { "" }
     if words == "" && reply == "" && forward == "" {
       ui::leave_menu_to_host()
       return
@@ -16945,5 +17219,33 @@ fn dictation_error_text(why : String) -> String {
     msg("chat_dictation_failed")
   } else {
     msg("chat_dictation_mic_failed")
+  }
+}
+
+///|
+pub fn meeting_notice_text(kind : String) -> String {
+  match kind {
+    "awaiting_recording" => msg("meeting_context_awaiting_recording")
+    "recording_saved_summary_off" => msg("meeting_recording_saved_summary_off")
+    "recording_failed" => msg("meeting_recording_import_failed")
+    _ => msg("meeting_recording_saved")
+  }
+}
+
+///| Forwarding sends the server's original words by id. A recording's user file
+///| does not travel with them, and its worker instructions must stay private.
+fn forwardable_body(m : comma_app_state::Message) -> Bool {
+  if m.parts.is_empty() { return true }
+  match m.parts[0] {
+    comma_app_state::Part::MeetingNotice("recording_saved") | comma_app_state::Part::MeetingNotice("recording_attachment") => false
+    _ => true
+  }
+}
+
+///|
+fn meeting_excerpt(text : String) -> String {
+  match comma_protocol::meeting_excerpt_kind(text) {
+    Some(kind) => meeting_notice_text(kind)
+    None => text
   }
 }

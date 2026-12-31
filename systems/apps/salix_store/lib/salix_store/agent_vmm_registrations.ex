@@ -156,69 +156,14 @@ defmodule SalixStore.AgentVMMRegistrations do
   def retry_at_revision(id, revision, opts \\ []),
     do: retry(id, Keyword.put(opts, :expected_revision, revision))
 
-  def claim(id, ticket, identity, credential, opts \\ [])
+  @doc """
+  Legacy `:7443` registration claim is retired.
 
-  def claim(id, ticket, identity, credential, opts)
-      when is_binary(credential) and byte_size(credential) == 43 do
-    now = Keyword.get(opts, :now, SystemsClock.utc_now())
-
-    with {:ok, identity} <- normalize_identity(identity) do
-      Repo.transaction(fn ->
-        r = lock_owned_registration!(id)
-        if r.status == "revoked", do: Repo.rollback(:registration_revoked)
-
-        unless Regex.match?(~r/\A[A-Za-z0-9_-]{43}\z/, credential),
-          do: Repo.rollback(:invalid_candidate_credential)
-
-        commitment = identity_digest(identity)
-
-        cond do
-          is_binary(r.credential_hash) ->
-            unless secure_equal?(r.host_identity_digest, commitment) and
-                     r.device_id == identity.device_id and
-                     secure_equal?(r.credential_hash, digest(credential)),
-                   do: Repo.rollback(:host_identity_mismatch)
-
-            if AgentVMM.authorization_expired?(r, now), do: Repo.rollback(:authorization_expired)
-            current_owner!(r, opts)
-
-          not pending?(r) ->
-            Repo.rollback(:credential_reauthorization_required)
-
-          true ->
-            unless is_binary(ticket) and secure_equal?(r.ticket_secret_hash, digest(ticket)),
-              do: Repo.rollback(:invalid_ticket)
-
-            unless r.ticket_expires_at && DateTime.compare(r.ticket_expires_at, now) == :gt,
-              do: Repo.rollback(:ticket_expired)
-
-            current_owner!(r, opts)
-            if r.surface == "bft", do: require_unbound_owner!(r.environment_id, r.id, now)
-            ensure_binding!(r)
-
-            update!(r.id,
-              device_id: identity.device_id,
-              host_identity_digest: commitment,
-              credential_hash: digest(credential),
-              ticket_secret_hash: nil,
-              status: if(r.desired_enabled, do: "ready", else: "disabled"),
-              error_code: nil,
-              authorization_expires_at: DateTime.add(now, 7 * 86_400, :second),
-              updated_at: now
-            )
-        end
-
-        case SalixStore.AgentVMMConnectionConfig.issue(Repo.get!(Registration, id)) do
-          {:ok, config} -> config
-          {:error, reason} -> Repo.rollback(reason)
-        end
-      end)
-    end
-  rescue
-    _ -> {:error, :unavailable}
-  end
-
-  def claim(_, _, _, _, _), do: {:error, :invalid_request}
+  Pinned `agent-vmm-host` binaries reject non-v1 gateway configs; hosts must
+  upgrade and connect over `station_vmm` (`/v1/connect`).
+  """
+  def claim(_id, _ticket, _identity, _credential, _opts \\ []),
+    do: {:error, :legacy_gateway_retired}
 
   def revoke(id, opts \\ []) do
     Repo.transaction(fn ->
@@ -237,7 +182,7 @@ defmodule SalixStore.AgentVMMRegistrations do
   end
 
   def configure_registration(id, enabled, opts \\ []) do
-    SalixStore.AgentVMMCommandWakeups.transaction(fn ->
+    Repo.transaction(fn ->
       r = lock_owned_registration!(id)
       require_expected!(r, opts)
 
@@ -804,28 +749,6 @@ defmodule SalixStore.AgentVMMRegistrations do
        do: Repo.rollback(:authorization_changed)
   end
 
-  defp ensure_binding!(r) do
-    e =
-      Repo.one(
-        from(e in Compute.Environment, where: e.id == ^r.environment_id, lock: "FOR UPDATE")
-      )
-
-    unless (e && e.tenant_id == r.tenant_id) and e.desired_state == "ready",
-      do: Repo.rollback(:invalid_registration_environment)
-
-    case Compute.ensure_provider_binding(%{
-           id: new_id("provider"),
-           pool_id: e.pool_id,
-           environment_id: e.id,
-           provider: "agent_vmm",
-           provider_ref: r.id,
-           generation: e.generation
-         }) do
-      {:ok, _} -> :ok
-      {:error, reason} -> Repo.rollback(reason)
-    end
-  end
-
   defp require_unbound_owner!(env, own, now) do
     # An expired, never-bound ticket owns no work and releases occupancy once.
     Repo.update_all(
@@ -979,8 +902,6 @@ defmodule SalixStore.AgentVMMRegistrations do
        do: {:ok, %{device_id: d, root_public_key: k, root_key_revision: v}},
        else: {:error, :invalid_host_identity}
   end
-
-  defp normalize_identity(_), do: {:error, :invalid_host_identity}
 
   defp identity_digest(i),
     do:

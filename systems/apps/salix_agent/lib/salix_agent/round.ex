@@ -467,6 +467,12 @@ defmodule SalixAgent.Round do
 
       activation_delta =
         activation_delta
+        |> ContextProviders.with_loop_check(
+          session,
+          session_config.role,
+          source_message_ids,
+          activation_origins
+        )
         |> ContextProviders.with_interaction_reminder(
           session,
           session_config.tool_disclosure,
@@ -1459,11 +1465,10 @@ defmodule SalixAgent.Round do
         source_ids: host.source_message_ids
       })
 
+      turn_origins = current_turn_trusted_origins(state, host.source_message_ids)
+
       with "done" <- settled["outcome"],
-           %{} = task_loop <-
-             SalixAgent.Loops.TaskOwner.task_from_origins(
-               current_turn_trusted_origins(state, host.source_message_ids)
-             ) do
+           %{} = task_loop <- SalixAgent.Loops.TaskOwner.task_from_origins(turn_origins) do
         _ =
           SalixAgent.Loops.TaskOwner.quiet(
             task_loop,
@@ -1472,10 +1477,34 @@ defmodule SalixAgent.Round do
             host.source_message_ids
           )
       end
+
+      settle_home_widget_refreshes(host.context, turn_origins)
     end
 
     :ok
   end
+
+  # When a silent `home_widget_refresh` turn settles with `no_reply` without
+  # modifying the widget, broadcast a zero-PG-write `widget.refresh_settled`
+  # event so both `HomeWidgetRefresh` and connected clients release busy state
+  # immediately instead of waiting for fallback TTL expiry.
+  defp settle_home_widget_refreshes(%{group_id: group_id}, turn_origins)
+       when is_binary(group_id) and group_id != "" and is_list(turn_origins) do
+    turn_origins
+    |> Enum.filter(&(&1["home_widget_refresh"] == true))
+    |> Enum.map(& &1["target_widget_id"])
+    |> Enum.filter(&(is_binary(&1) and &1 != ""))
+    |> Enum.uniq()
+    |> Enum.each(fn widget_id ->
+      SalixStore.HomeEvents.broadcast(group_id, "widget.refresh_settled", %{
+        "workspace_id" => group_id,
+        "widget_id" => widget_id,
+        "outcome" => "settled"
+      })
+    end)
+  end
+
+  defp settle_home_widget_refreshes(_context, _turn_origins), do: :ok
 
   defp accepted_settlement?(result) when is_binary(result) do
     case Jason.decode(result) do

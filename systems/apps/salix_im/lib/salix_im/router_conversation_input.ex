@@ -13,6 +13,7 @@ defmodule SalixIM.RouterConversationInput do
   alias SalixIM.{
     ControlCommand,
     ConversationIds,
+    Locale,
     ModelMentionTask,
     RequestMention,
     ShareMention,
@@ -111,11 +112,7 @@ defmodule SalixIM.RouterConversationInput do
             {:error, reason}
 
           {:stale_card, _ref, question_id, binding} ->
-            locale =
-              case attrs["client_metadata"] do
-                %{"locale" => loc} when is_binary(loc) -> loc
-                _ -> nil
-              end
+            locale = Locale.from_attrs(attrs)
 
             case StationTaskQuestionSync.fold_stale_card(
                    group_id,
@@ -189,24 +186,31 @@ defmodule SalixIM.RouterConversationInput do
               silent_card_action? = dismiss_only? or scope_rule_only?
 
               # A message naming a model starts a Task with it instead of the Router's turn;
-              # one naming a person (and no model) sends them a Task request.
-              model_task =
-                if command? or station_handled? or silent_card_action? or pure_choice_answer?,
-                  do: :none,
-                  else: ModelMentionTask.parse(said_text(attrs["content"]), attrs["content"])
+              # one naming people for a shared task starts it with them; one naming a person
+              # (and no model or shared task) sends them a Task request.
+              # Fast-path: all three mention syntaxes contain "(comma:", so ordinary Home
+              # messages skip text re-extraction and all three PCRE regex passes.
+              mention_text =
+                if is_binary(attrs["content"]), do: attrs["content"], else: command_text
 
-              # One naming people for a shared task starts it with them (and sends no requests).
+              parse_mentions? =
+                not (command? or station_handled? or silent_card_action? or pure_choice_answer?) and
+                  :binary.match(mention_text, "(comma:") != :nomatch
+
+              model_task =
+                if parse_mentions?,
+                  do: ModelMentionTask.parse(mention_text, attrs["content"]),
+                  else: :none
+
               share =
-                if command? or station_handled? or silent_card_action? or pure_choice_answer? or
-                     model_task != :none,
-                   do: :none,
-                   else: ShareMention.parse(said_text(attrs["content"]), attrs["content"])
+                if parse_mentions? and model_task == :none,
+                  do: ShareMention.parse(mention_text, attrs["content"]),
+                  else: :none
 
               request =
-                if command? or station_handled? or silent_card_action? or pure_choice_answer? or
-                     model_task != :none or share != :none,
-                   do: :none,
-                   else: RequestMention.parse(said_text(attrs["content"]), attrs["content"])
+                if parse_mentions? and model_task == :none and share == :none,
+                  do: RequestMention.parse(mention_text, attrs["content"]),
+                  else: :none
 
               message =
                 user_message(
@@ -256,13 +260,19 @@ defmodule SalixIM.RouterConversationInput do
                          result,
                          read_message
                        ) do
+                  locale = Locale.from_attrs(attrs)
+
                   if command? and result["inserted"] do
-                    metadata = %{
-                      "provider" => "internal",
-                      "connect_id" => "internal",
-                      "conversation_id" => conversation["conversation_id"],
-                      "source_message_id" => result["message_id"]
-                    }
+                    metadata =
+                      %{
+                        "provider" => "internal",
+                        "connect_id" => "internal",
+                        "conversation_id" => conversation["conversation_id"],
+                        "source_message_id" => result["message_id"]
+                      }
+                      |> then(fn map ->
+                        if is_binary(locale), do: Map.put(map, "locale", locale), else: map
+                      end)
 
                     # The committed Message is the at-most-once receipt. Neither it nor
                     # the command reply is agent input, including after delivery recovery.
@@ -271,13 +281,19 @@ defmodule SalixIM.RouterConversationInput do
                         ControlCommand.respond(
                           conversation["router_agent_id"],
                           metadata,
-                          "Salix could not start this command. Please send it again shortly."
+                          if(Locale.zh?(locale),
+                            do: "暂时无法执行该命令，请稍后重试。",
+                            else:
+                              "Salix could not start this command. Please send it again shortly."
+                          )
                         )
 
                       {:ok, :command} ->
                         :ok
                     end
                   end
+
+                  locale_opts = [locale: locale]
 
                   with {:ok, mention} <- model_task,
                        true <- result["inserted"] == true do
@@ -286,7 +302,8 @@ defmodule SalixIM.RouterConversationInput do
                       conversation,
                       result["message_id"],
                       attrs["user_id"],
-                      mention
+                      mention,
+                      locale_opts
                     )
                   end
 
@@ -297,7 +314,8 @@ defmodule SalixIM.RouterConversationInput do
                       conversation,
                       result["message_id"],
                       requester(attrs),
-                      mention
+                      mention,
+                      locale_opts
                     )
                   end
 
@@ -308,7 +326,8 @@ defmodule SalixIM.RouterConversationInput do
                       conversation,
                       result["message_id"],
                       requester(attrs),
-                      mention
+                      mention,
+                      locale_opts
                     )
                   end
 
@@ -482,10 +501,6 @@ defmodule SalixIM.RouterConversationInput do
   end
 
   defp command_text(_), do: ""
-
-  # What the person wrote: the app sends its words as one string.
-  defp said_text(content) when is_binary(content), do: content
-  defp said_text(content), do: command_text(content)
 
   @router_title "Comma"
   @legacy_router_titles ["bridge chat"]
@@ -838,7 +853,8 @@ defmodule SalixIM.RouterConversationInput do
         {:ok, true} ->
           dismiss_opts = [
             scope: get_in(question_msg, ["metadata", "proactive_scope"]),
-            locale: get_in(question_msg, ["metadata", "proactive_locale"])
+            locale:
+              Locale.from_attrs(attrs) || get_in(question_msg, ["metadata", "proactive_locale"])
           ]
 
           case ConversationServer.dismiss_mail_interaction_for_question(
@@ -985,7 +1001,8 @@ defmodule SalixIM.RouterConversationInput do
          true <- trim(answer["other"]) == "",
          true <- attrs["reply_to_message_id"] == qid,
          :ok <- SalixIM.ConversationQuestion.admit_answer(answer, question_msg) do
-      locale = get_in(question_msg, ["metadata", "proactive_locale"]) || "en"
+      locale =
+        Locale.from_attrs(attrs) || get_in(question_msg, ["metadata", "proactive_locale"]) || "en"
 
       cond do
         answer["skipped"] == true ->

@@ -978,20 +978,20 @@ pub fn handle_mesh_thread_entries(
   }
 }
 
-/// Build the host-scoped entries page using a single batched `sessions_by_keys` prefetch
+/// Build the host-scoped entries array using a single batched `sessions_by_keys` prefetch
 /// and a single batched `entry_authors_by_ts` lookup (zero N+1 `get_session` queries).
-/// Returns `(page_json, session_batch_fetch_count)`.
-fn mesh_build_entries_page_with_stats(
+/// Shared by both `GET /threads/:id/entries` and SSE `event: thread` so wire entry JSON is 100% identical.
+fn mesh_build_entries_views_with_stats(
   store : station_store::Store,
   w : World,
   t : station_store::ThreadRow,
   found : Array[station_store::EntryRow],
-  last : Int64,
   viewer : station_mesh::Viewer,
   cfg : MeshReadConfig,
   host : String,
   is_en : Bool,
-) -> Result[(base_codec::Json, Int), station_store::StoreError] {
+  router_range : Option[(Int64, Int64)] = None,
+) -> Result[(Array[base_codec::Json], Int), station_store::StoreError] {
   let raw_members = store.thread_sessions(t.id)?
   let key_seen : Map[String, Bool] = Map::new()
   let prefetch_keys : Array[String] = []
@@ -1022,7 +1022,24 @@ fn mesh_build_entries_page_with_stats(
       members.push(m)
     }
   }
-  let requests = if found.length() > 0 { store.router_requests(t.id)? } else { Map::new() }
+  let requests : Map[Int64, Bool] = if found.length() > 0 {
+    match router_range {
+      Some((lo, hi)) => {
+        let out : Map[Int64, Bool] = Map::new()
+        match store.db().each_row_args(
+          "SELECT n FROM task_posts WHERE thread = ? AND session = 'task.say' AND n >= ? AND n <= ?",
+          [sql_db::SqlArg::I64(t.id), sql_db::SqlArg::I64(lo), sql_db::SqlArg::I64(hi)],
+          fn(cur : sql_db::RowCursor) { out.set(cur.raw_i64(0), true) },
+        ) {
+          Ok(_) => out
+          Err(e) => return Err(station_store::StoreError::{ code: "storage_error", message: e.message })
+        }
+      }
+      None => store.router_requests(t.id)?
+    }
+  } else {
+    Map::new()
+  }
   let agent_posts : Array[(Int64, String, Int64)] = []
   for e in found {
     if e.kind == "message" && e.author_kind == "agent" && sess_cache.belongs_to_host(store, e.author, host)? {
@@ -1047,9 +1064,106 @@ fn mesh_build_entries_page_with_stats(
       mesh_entry_view_json(e_scoped, an, requests.get(e.n) is Some(_), answers.get(e.n)),
     )
   }
+  Ok((views, sess_cache.db_fetches))
+}
+
+fn mesh_build_entries_page_with_stats(
+  store : station_store::Store,
+  w : World,
+  t : station_store::ThreadRow,
+  found : Array[station_store::EntryRow],
+  last : Int64,
+  viewer : station_mesh::Viewer,
+  cfg : MeshReadConfig,
+  host : String,
+  is_en : Bool,
+) -> Result[(base_codec::Json, Int), station_store::StoreError] {
+  let (views, db_fetches) = mesh_build_entries_views_with_stats(
+    store, w, t, found, viewer, cfg, host, is_en,
+  )?
   let page = base_codec::json_obj([
     ("last", base_codec::json_int64(last)),
     ("entries", base_codec::json_arr(views)),
   ])
-  Ok((page, sess_cache.db_fetches))
+  Ok((page, db_fetches))
+}
+
+enum MeshThreadRangeRead {
+  Skip
+  InvalidateCursor
+  Payload(String)
+}
+
+/// Directed readonly read of `[first_n, last_n]` for SSE `event: thread` in one `(host, viewer)` domain.
+/// - Enforces `store.thread_host_of(thread_id) == Some(host)` (foreign host or missing thread -> `Skip`).
+/// - If the thread belongs to `host` but was archived before this push was consumed (or committed
+///   entries are no longer in live `entries`), returns `InvalidateCursor` WITHOUT opening or
+///   decompressing any `.jsonl.zst` archive file so reconnecting clients strictly get `event: missed`.
+/// - Queries only `entries WHERE thread = ? AND n >= ? AND n <= ? ORDER BY n` (zero full-table scan).
+fn read_mesh_thread_entries_range(
+  w : World,
+  ctx : StationMeshHttpContext,
+  viewer : station_mesh::Viewer,
+  host : String,
+  is_en : Bool,
+  thread_id : Int64,
+  first_n : Int64,
+  last_n : Int64,
+  max_entries : Int,
+) -> Result[MeshThreadRangeRead, String] {
+  if thread_id <= 0L || first_n <= 0L || last_n < first_n {
+    return Ok(MeshThreadRangeRead::Skip)
+  }
+  if max_entries > 0 && last_n - first_n + 1L > max_entries.to_int64() {
+    return Ok(MeshThreadRangeRead::InvalidateCursor)
+  }
+  let store = match open_mesh_readonly_store(w, ctx) {
+    MeshStoreOpenResult::Missing => return Ok(MeshThreadRangeRead::Skip)
+    MeshStoreOpenResult::Failed(msg) => return Err(msg)
+    MeshStoreOpenResult::Opened(s) => s
+  }
+  let cfg = load_mesh_read_config(w, ctx)
+  let res = store.read_tx(fn() -> Result[MeshThreadRangeRead, station_store::StoreError] {
+    if store.thread_host_of(thread_id)? != Some(host) {
+      return Ok(MeshThreadRangeRead::Skip)
+    }
+    if store.is_thread_archived(thread_id)? {
+      return Ok(MeshThreadRangeRead::InvalidateCursor)
+    }
+    let t = match store.get_thread(thread_id)? {
+      Some(row) => row
+      None => return Ok(MeshThreadRangeRead::Skip)
+    }
+    let found = store.entries_between(w, thread_id, first_n, last_n)?
+    if found.length() == 0 {
+      return Ok(MeshThreadRangeRead::InvalidateCursor)
+    }
+    if max_entries > 0 && found.length() > max_entries {
+      return Ok(MeshThreadRangeRead::InvalidateCursor)
+    }
+    let (views, _) = mesh_build_entries_views_with_stats(
+      store,
+      w,
+      t,
+      found,
+      viewer,
+      cfg,
+      host,
+      is_en,
+      router_range = Some((first_n, last_n)),
+    )?
+    if views.length() == 0 {
+      return Ok(MeshThreadRangeRead::InvalidateCursor)
+    }
+    let payload = base_codec::json_obj([
+      ("id", base_codec::json_int64(thread_id)),
+      ("entries", base_codec::json_arr(views)),
+    ])
+    Ok(MeshThreadRangeRead::Payload(base_codec::json_stringify(payload)))
+  })
+  store.close(w)
+  match res {
+    Ok(v) => Ok(v)
+    Err(e) => Err(e.message)
+  }
 }

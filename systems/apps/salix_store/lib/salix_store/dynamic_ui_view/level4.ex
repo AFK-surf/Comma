@@ -31,7 +31,7 @@ defmodule SalixStore.DynamicUIView.Level4 do
 
     with :ok <- check(view),
          :ok <- DynamicUIView.validate(view, state, :drawn),
-         do: {:ok, view}
+         do: {:ok, DynamicUIView.normalize_icon_aliases(view)}
   end
 
   def validate(view, state), do: DynamicUIView.validate(view, state, :drawn)

@@ -1,7 +1,8 @@
-## "errors" domain — English identity (empty msgstr falls back to msgid).
+## "errors" domain — English overrides (empty msgstr falls back to msgid).
 msgid ""
 msgstr ""
 "Language: en\n"
+"Plural-Forms: nplurals=2; plural=(n != 1);\n"
 
 msgid "can't be blank"
 msgstr ""
@@ -29,15 +30,15 @@ msgstr ""
 
 msgid "should be at least %{count} character(s)"
 msgid_plural "should be at least %{count} character(s)"
-msgstr[0] ""
-msgstr[1] ""
+msgstr[0] "should be at least %{count} character"
+msgstr[1] "should be at least %{count} characters"
 
 msgid "should be at most %{count} character(s)"
 msgid_plural "should be at most %{count} character(s)"
-msgstr[0] ""
-msgstr[1] ""
+msgstr[0] "should be at most %{count} character"
+msgstr[1] "should be at most %{count} characters"
 
 msgid "should have %{count} item(s)"
 msgid_plural "should have %{count} item(s)"
-msgstr[0] ""
-msgstr[1] ""
+msgstr[0] "should have %{count} item"
+msgstr[1] "should have %{count} items"

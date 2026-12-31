@@ -62,7 +62,7 @@ fn history_participants(m : comma_app_state::AppModel, conv : String) -> Array[(
 }
 
 fn open_history(m : comma_app_state::AppModel, h : comma_app_state::HistoryTab) -> Unit {
-  m.act(comma_app_state::AppAction::Sidebar(comma_app_state::SidebarAct::OpenHistory(h)))
+  m.act(comma_app_state::AppAction::Sidebar(comma_app_state::SidebarAct::OpenHistoryIn(h, wants_primary_mod(m))))
 }
 
 // (the Router's name as the strip says it (RouterIdentityProvider `useRouterDisplayName`: `routerDisplayName(name,
@@ -592,18 +592,11 @@ fn browser_tab(page : view::View, f : Frame, at : Int, cur_url : () -> String, o
     // paints and around it)
     let _ = slot.fill().ground(view::Live::By(fn() { comma_ui::colors().main_panel_bg })).says(view::Live::Is(Some(view::said(view::Role::Group, label=msg("chat_browser_panel")))))
     if blank {
-      slot.switch_by(fn() { m.asc.get().workspace != "" }, fn(canvas : view::View, installed : Bool) -> Unit {
-        let _ = canvas.fill()
-        if installed {
-          asc_panel(canvas, f, "", "", fn() { field.text() })
-        } else {
-          let _ = canvas.lines_up(view::Live::Is(Some(view::Along::Middle))).lies_along(view::Live::Is(view::Lies::Middle)).padding(view::Live::Is((comma_ui::tw(6.0), comma_ui::tw(6.0), comma_ui::tw(6.0), comma_ui::tw(6.0))))
-          let _ = canvas.box(fn(p : view::View) -> Unit {
-            // BrowserNewTabPanel p: max-width 280px, line-height 19px.
-            let _ = p.max_width(view::Live::Is(Some(280.0))).lines_up(view::Live::Is(Some(view::Along::Middle)))
-            centered_words(p, msg("asc_shell_browser_empty"), role_of(comma_tokens::type_small.size, 19.0), fn() { comma_ui::colors().text_tertiary })
-          })
-        }
+      let _ = slot.lines_up(view::Live::Is(Some(view::Along::Middle))).lies_along(view::Live::Is(view::Lies::Middle)).padding(view::Live::Is((comma_ui::tw(6.0), comma_ui::tw(6.0), comma_ui::tw(6.0), comma_ui::tw(6.0))))
+      let _ = slot.box(fn(p : view::View) -> Unit {
+        // BrowserNewTabPanel p: max-width 280px, line-height 19px.
+        let _ = p.max_width(view::Live::Is(Some(280.0))).lines_up(view::Live::Is(Some(view::Along::Middle)))
+        centered_words(p, msg("asc_shell_browser_empty"), role_of(comma_tokens::type_small.size, 19.0), fn() { comma_ui::colors().text_tertiary })
       })
     } else if browser_port.v is Some(port) {
       // (the web view shown once; an address typed later is the host's to take it to)
@@ -834,6 +827,82 @@ pub fn chat_sidebar_node(parent : view::View, f : Frame) -> Unit {
   })
   let _ = parent.box(fn(panels : view::View) -> Unit {
     let _ = panels.fill()
+    // (Mini App panels stay mounted across tab switches up to `app_tabs_kept` so their web views and in-app state are
+    // preserved when switching between apps or visiting another sidebar tab)
+    let active_app = fn() -> Option[(String, comma_app_state::AppTab)] {
+      let v = shown.get()
+      match v.panel {
+        comma_app_state::SidebarPanel::PanelItem(comma_app_state::SidebarItem::SideMore(comma_app_state::SideTab::App(a))) => Some((v.host, a))
+        _ => None
+      }
+    }
+    let has_any_app = fn() -> Bool {
+      for i in shown.get().items {
+        match i {
+          comma_app_state::SidebarItem::SideMore(comma_app_state::SideTab::App(_)) => return true
+          _ => ()
+        }
+      }
+      false
+    }
+    panels.show(has_any_app, at_once=true, fn(app_layer : view::View) -> Unit {
+      let on_app = fn() { active_app() is Some(_) }
+      let _ = app_layer.fill().laid_nowhere(view::Live::By(fn() { !on_app() }))
+      let last_app : signals::Ref[Option[(String, String)]] = signals::ref_new(None)
+      app_layer.switch_by(fn() {
+        match active_app() {
+          Some((host, a)) => {
+            let k = Some((host, a.tab_id()))
+            last_app.v = k
+            k
+          }
+          None =>
+            match last_app.v {
+              Some((_, tid)) => {
+                let mut still_open = false
+                for i in shown.get().items {
+                  match i {
+                    comma_app_state::SidebarItem::SideMore(comma_app_state::SideTab::App(x)) if x.tab_id() == tid => {
+                      still_open = true
+                      break
+                    }
+                    _ => ()
+                  }
+                }
+                if still_open {
+                  last_app.v
+                } else {
+                  last_app.v = None
+                  None
+                }
+              }
+              None => None
+            }
+        }
+      }, fn(p : view::View, key : Option[(String, String)]) -> Unit {
+        let _ = p.fill()
+        match key {
+          Some((_, tab_id)) => {
+            let mut found : Option[comma_app_state::AppTab] = None
+            for i in signals::untracked(fn() { shown.get().items }) {
+              match i {
+                comma_app_state::SidebarItem::SideMore(comma_app_state::SideTab::App(x)) if x.tab_id() == tab_id => {
+                  found = Some(x)
+                  break
+                }
+                _ => ()
+              }
+            }
+            let tab = match found {
+              Some(x) => x
+              None => comma_app_state::AppTab::{ app: tab_id, workspace: "", name: "", version: 0L, collab_group: "", collab_task: "", share_link: false }
+            }
+            side_app_panel(p, f, tab)
+          }
+          None => ()
+        }
+      }, keeps=true, keeps_max=app_tabs_kept)
+    })
     // (a page gone to another address, a link read, changes opened at another file: the same tab's panel)
     let which = fn() {
       let v = shown.get()
@@ -844,34 +913,37 @@ pub fn chat_sidebar_node(parent : view::View, f : Frame) -> Unit {
       }
       (v.host, page)
     }
-    panels.switch_by(which, fn(p : view::View, k : (String, comma_app_state::SidebarPanel)) -> Unit {
-      let _ = p.fill()
-      let host = k.0
-      match k.1 {
-        comma_app_state::SidebarPanel::PanelEmpty => sidebar_empty(p, m)
-        comma_app_state::SidebarPanel::PanelItem(comma_app_state::SidebarItem::SideFile(key)) => preview_tab_panel(p, m, key, f.layer)
-        comma_app_state::SidebarPanel::PanelItem(comma_app_state::SidebarItem::SideHistory(h)) => session_history_panel(p, m, h)
-        comma_app_state::SidebarPanel::PanelItem(comma_app_state::SidebarItem::SidePage(page)) =>
-          browser_tab(p, f, page.id, fn() {
-            for i in shown.get().items {
-              match i {
-                comma_app_state::SidebarItem::SidePage(x) if x.id == page.id => return x.url
-                _ => ()
+    panels.show(fn() { active_app() is None }, at_once=true, fn(other : view::View) -> Unit {
+      let _ = other.fill()
+      other.switch_by(which, fn(p : view::View, k : (String, comma_app_state::SidebarPanel)) -> Unit {
+        let _ = p.fill()
+        let host = k.0
+        match k.1 {
+          comma_app_state::SidebarPanel::PanelEmpty => sidebar_empty(p, m)
+          comma_app_state::SidebarPanel::PanelItem(comma_app_state::SidebarItem::SideFile(key)) => preview_tab_panel(p, m, key, f.layer)
+          comma_app_state::SidebarPanel::PanelItem(comma_app_state::SidebarItem::SideHistory(h)) => session_history_panel(p, m, h)
+          comma_app_state::SidebarPanel::PanelItem(comma_app_state::SidebarItem::SidePage(page)) =>
+            browser_tab(p, f, page.id, fn() {
+              for i in shown.get().items {
+                match i {
+                  comma_app_state::SidebarItem::SidePage(x) if x.id == page.id => return x.url
+                  _ => ()
+                }
               }
-            }
-            ""
-          }, fn() { open_import_for(Some(page.id)) }, terminal=signals::untracked(fn() { m.terminal_of(page.id) }) != "")
-        comma_app_state::SidebarPanel::PanelItem(comma_app_state::SidebarItem::SideMore(t)) =>
-          side_tab_panel(p, f, t, fn() {
-            for i in shown.get().items {
-              match i {
-                comma_app_state::SidebarItem::SideMore(x) if x.id() == t.id() => return x
-                _ => ()
+              ""
+            }, fn() { open_import_for(Some(page.id)) }, terminal=signals::untracked(fn() { m.terminal_of(page.id) }) != "")
+          comma_app_state::SidebarPanel::PanelItem(comma_app_state::SidebarItem::SideMore(t)) =>
+            side_tab_panel(p, f, t, fn() {
+              for i in shown.get().items {
+                match i {
+                  comma_app_state::SidebarItem::SideMore(x) if x.id() == t.id() => return x
+                  _ => ()
+                }
               }
-            }
-            t
-          })
-      }
+              t
+            })
+        }
+      })
     })
   })
 }
@@ -996,7 +1068,7 @@ fn strip_moves(was : Array[StripTab], next : Array[StripTab]) -> Bool {
 // smooth-out); ← and → go round them, Home and End to its ends)
 fn sidebar_strip(strip : view::View, f : Frame, shown : signals::Signal[comma_app_state::SidebarView], room : () -> Double, span : signals::Signal[Double]) -> Unit {
   let m = f.model
-  let act = fn(a : comma_app_state::SidebarAct) { side_apps_closed(m, fn() { m.act(comma_app_state::AppAction::Sidebar(a)) }) }
+  let act = fn(a : comma_app_state::SidebarAct) { m.act(comma_app_state::AppAction::Sidebar(a)) }
   let laid = fn() { strip_tabs(m, shown.get(), room()) }
   let tabs : signals::Signal[Array[StripTab]] = signals::signal(signals::untracked(laid))
   let active : signals::Signal[String] = signals::signal(signals::untracked(fn() { shown.get() }).active())

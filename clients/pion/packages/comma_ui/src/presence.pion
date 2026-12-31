@@ -129,6 +129,7 @@ fn panel_divider(wrap : view::View, width : () -> Double, on_resize : (Double) -
     let _ = h
     .width(view::Live::Is(Some(comma_tokens::space_xl)))
     .shrink(view::Live::Is(0.0))
+    .wheel_passes()
     .cursor(view::Live::Is(Some(view::Cursor::ResizeX)))
     .focusable(view::Live::Is(true))
     // (`:focus-visible`: 2px border-brand, 2 in)

@@ -58,37 +58,104 @@ pub fn duv_text_ems(s : String) -> Double {
   sum
 }
 
-// (a figure's types, the largest first: `text-title-1`, `text-display-sm`, `text-title-2`, `text-title-3`, `text-md`)
+// (a figure's types, the largest first: `text-title-1`, `text-display-sm`, `text-title-2`, `text-title-3`,
+// `text-lg`, `text-md`, `text-sm`, `text-xs`, all aligned to `comma_tokens` with floor `type_mini` 12pt)
 fn duv_figure_roles() -> Array[comma_tokens::TypeRole] {
   let tight = comma_tokens::type_title2.tracking
-  // (on a line close to it, `leading-10`, `leading-8.5`, `leading-7`, `leading-6`, `leading-5`: digits hang nothing under
-  // their baseline, and a title's leading would part them from their label)
+  // (on a line close to it: digits hang nothing under their baseline, and a title's leading would part them from their label)
   let close = fn(role : comma_tokens::TypeRole, line : Double) -> comma_tokens::TypeRole { comma_tokens::TypeRole::{ ..role, tracking: tight, line: comma_ui::tw(line) } }
   [
     close(comma_tokens::type_title1, 10.0),
     close(comma_tokens::type_scale_display_sm, 8.5),
     close(comma_tokens::type_title2, 7.0),
     close(comma_tokens::type_title3, 6.0),
+    close(comma_tokens::type_large, 5.5),
     close(comma_tokens::type_regular, 5.0),
+    close(comma_tokens::type_small, 4.5),
+    close(comma_tokens::type_mini, 4.0),
   ]
 }
 
 fn duv_figure_role(size : Double) -> comma_tokens::TypeRole {
   let roles = duv_figure_roles()
   for r in roles {
+    if (r.size - size).abs() < 0.25 { return r }
+  }
+  if size > 0.0 && size < comma_tokens::type_mini.size {
+    return comma_tokens::TypeRole::{ size, line: (size * 1.25).ceil(), tracking: comma_tokens::type_title2.tracking }
+  }
+  for r in roles {
     if r.size <= size { return r }
   }
   roles[roles.length() - 1]
 }
 
+fn duv_figure_min_size(size : ViewSize) -> Double {
+  match size {
+    ViewSize::Small | ViewSize::Medium => comma_tokens::type_mini.size
+    ViewSize::Large => comma_tokens::type_small.size
+    _ => comma_tokens::type_regular.size
+  }
+}
+
+///|
+/// Real measured width of a metric figure + optional unit at `role` (with 1.5pt margin, tabular figures,
+/// and fixed 4pt gap + fixed unit font size `type_regular`/`type_small` matching rendering).
+pub fn duv_measure_figure_width(value : String, unit : String, role : comma_tokens::TypeRole, weight~ : Int = comma_tokens::weight_medium) -> Double {
+  let val_w = if value == "" {
+    0.0
+  } else {
+    let m = ui::measure_text_width(value, role.size, weight~, tracking=role.size * role.tracking, style_bits=hostapi::style_tabular)
+    if m > 0.0 { m } else { role.size * duv_text_ems(value) }
+  }
+  let unit_w = if unit == "" {
+    0.0
+  } else {
+    let u_role = if role.size > comma_tokens::type_title2.size { comma_tokens::type_regular } else { comma_tokens::type_small }
+    let um = ui::measure_text_width(unit, u_role.size, weight=comma_tokens::weight_medium, tracking=u_role.size * u_role.tracking)
+    comma_tokens::space_xs + (if um > 0.0 { um } else { u_role.size * duv_text_ems(unit) })
+  }
+  val_w + unit_w + 1.5
+}
+
+pub fn duv_figure_fits(value : String, unit : String, room : Double, size : Double, weight~ : Int = comma_tokens::weight_medium) -> Bool {
+  duv_measure_figure_width(value, unit, duv_figure_role(size), weight~) <= room
+}
+
+pub fn duv_figure_size_for(
+  value : String,
+  unit : String,
+  room : Double,
+  most : Double,
+  min_size~ : Double = comma_tokens::type_mini.size,
+  weight~ : Int = comma_tokens::weight_medium,
+  allow_extreme~ : Bool = false,
+) -> Double {
+  for r in duv_figure_roles() {
+    if r.size <= most && r.size >= min_size && duv_measure_figure_width(value, unit, r, weight~) <= room {
+      return r.size
+    }
+  }
+  let floor_sz = if most < min_size { most } else { min_size }
+  if allow_extreme && unit == "" && value != "" && room > 1.5 {
+    let w_floor = duv_measure_figure_width(value, "", duv_figure_role(floor_sz), weight~)
+    if w_floor > room {
+      let mut scaled = ((floor_sz * (room - 1.5)) / duv_max(1.0, w_floor - 1.5)).floor()
+      if scaled > floor_sz { scaled = floor_sz }
+      if scaled < 6.0 { scaled = 6.0 }
+      while scaled > 6.0 && duv_measure_figure_width(value, "", duv_figure_role(scaled), weight~) > room {
+        scaled -= 0.5
+      }
+      return scaled
+    }
+  }
+  floor_sz
+}
+
 ///|
 /// The largest type, up to `most`, a figure and its unit take one line of `room` in (viewTree.ts `figureSize`).
 pub fn duv_figure_size(value : String, unit : String, room : Double, most : Double) -> Double {
-  let ems = duv_text_ems(value) + (if unit == "" { 0.0 } else { duv_text_ems(unit) * 0.6 + 0.15 })
-  for r in duv_figure_roles() {
-    if r.size <= most && r.size * ems <= room { return r.size }
-  }
-  comma_tokens::type_regular.size
+  duv_figure_size_for(value, unit, room, most, min_size=comma_tokens::type_mini.size)
 }
 
 // (the width a view's body is laid out for: viewTree.ts `VIEW_ROOM`)

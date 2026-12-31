@@ -65,7 +65,7 @@ fn cph_drops(b : comma_bridge::Bridge) -> DropHost {
 }
 
 fn cph_pasted(files : Array[(String, Bytes)]) -> ClipSaid {
-  ClipSaid::{ text: "", png: Bytes::new(0), files, picture_problem: "" }
+  ClipSaid::{ text: "", png: Bytes::new(0), files, folders: [], picture_problem: "" }
 }
 
 test "camera photos: where the app makes JPEGs, one pasted, dropped or picked goes on the message as a .jpg, in its place" {

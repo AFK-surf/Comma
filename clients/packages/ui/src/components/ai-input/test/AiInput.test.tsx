@@ -1414,7 +1414,7 @@ describe("AiInput", () => {
 
     typeIntoRichEditor(editor, "@fix");
     expect(screen.getByTestId("ai-input-menu-searching")).toHaveTextContent(
-      "Searching..."
+      "Searching…"
     );
 
     fireEvent.keyDown(editor, { key: "Enter" });

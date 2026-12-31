@@ -94,6 +94,7 @@ pub enum RichCardAct {
   // Open a Mini App card in the right panel with its pinned version:
   // (app_id, version, conversation_id, collab_group, collab_task).
   OpenMiniAppCard(String, Int64, String, String, String)
+  OpenMiniAppCardIn(String, Int64, String, String, String, Bool)
   // Auto-probe a Mini App card when it enters the viewport: (app_id, version, collab_group, collab_task).
   ProbeMiniAppCard(String, Int64, String, String)
   // Record that a pinned Mini App version is unavailable or disabled: (app_id, version, "unavailable" | "disabled").
@@ -137,7 +138,6 @@ pub struct RichCardState {
   credit_warning : signals::Signal[Option[CreditWarningState]]
   mut credit_toast_key : String
   // The workspace whose briefing was last said to want credits ("" none).
-  mut briefing_credit_ws : String
 }
 
 pub fn RichCardState::new() -> RichCardState {
@@ -151,7 +151,6 @@ pub fn RichCardState::new() -> RichCardState {
     publishing_apps: [],
     credit_warning: signals::signal(None),
     credit_toast_key: "",
-    briefing_credit_ws: "",
   }
 }
 
@@ -362,11 +361,21 @@ fn AppModel::apply_rich(self : AppModel, act : RichCardAct) -> Array[Effect] {
       }
       none
     }
-    RichCardAct::OpenMiniAppCard(app_id, version, conversation_id, collab_group, collab_task) => {
+    RichCardAct::OpenMiniAppCard(app_id, version, conversation_id, collab_group, collab_task) =>
+      self.apply_rich(RichCardAct::OpenMiniAppCardIn(app_id, version, conversation_id, collab_group, collab_task, false))
+    RichCardAct::OpenMiniAppCardIn(app_id, version, conversation_id, collab_group, collab_task, bg) => {
       if app_id == "" || version <= 0L {
         return none
       }
-      self.app_running.set(Some(app_id))
+      let target_tab_id = (AppTab::{ app: app_id, workspace: "", name: "", version, collab_group, collab_task, share_link: false }).tab_id()
+      let keep_bg = bg &&
+        signals::untracked(fn() { self.right_sidebar_open.get() }) &&
+        self.sidebar_now().active() != "" &&
+        self.sidebar_now().active() != target_tab_id
+      if keep_bg {
+        return [Effect::RunMiniAppVersionIn(app_id, version, conversation_id, collab_group, collab_task, true)]
+      }
+      self.set_running_spec(Some(MiniAppSpec::versioned(app_id, version, collab_group, collab_task)))
       [Effect::RunMiniAppVersion(app_id, version, conversation_id, collab_group, collab_task)]
     }
     RichCardAct::ProbeMiniAppCard(app_id, version, collab_group, collab_task) => {

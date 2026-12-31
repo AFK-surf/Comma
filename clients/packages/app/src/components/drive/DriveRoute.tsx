@@ -1,3 +1,4 @@
+import { coreErrorMessage } from "@comma/core/request-failure";
 import { useApplicationMenu } from "../application-menu/useApplicationMenu";
 import { useCommaLocale, useCommaMessages } from "@comma/i18n/react";
 import { getNativeBridge } from "@comma/native-bridge";
@@ -93,18 +94,13 @@ export function DriveRoute() {
   const homeSpaces = useHomeSpacesEnabled();
   const call = useCall();
   const routerFloating = useOptionalRouterChatFloatingActions();
-  const transferDeps = useMemo(
-    () => ({ call, bridge, locale }),
-    [bridge, call, locale]
-  );
+  const transferDeps = useMemo(() => ({ call, bridge }), [bridge, call]);
   useDriveRefreshOnFocus(call, true);
   const nodeRejected = useCallback(
-    (title: string, error: unknown) => {
+    (title: () => string, error: unknown) => {
       toast.error(title, {
-        description:
-          error instanceof Error && error.message
-            ? error.message
-            : messages.drive_node_rejected_description(),
+        description: () =>
+          coreErrorMessage(error, messages.drive_node_rejected_description),
         id: "comma-drive-node-rejected",
         testId: "comma-drive-node-rejected",
       });
@@ -243,10 +239,13 @@ export function DriveRoute() {
         admitted.push({ data: blob, name: file.name, size: blob.size });
       }
       if (skipped > 0) {
-        toast.warning(messages.drive_ask_comma_skipped({ count: String(skipped) }), {
-          id: "comma-drive-ask-comma-skipped",
-          testId: "comma-drive-ask-comma-skipped",
-        });
+        toast.warning(
+          () => messages.drive_ask_comma_skipped({ count: String(skipped) }),
+          {
+            id: "comma-drive-ask-comma-skipped",
+            testId: "comma-drive-ask-comma-skipped",
+          }
+        );
       }
       if (admitted.length === 0) return;
 
@@ -297,7 +296,7 @@ export function DriveRoute() {
         });
       } catch (error) {
         if (!isStaleChatSessionError(error)) {
-          toast.error(messages.chat_unavailable(), {
+          toast.error(() => messages.chat_unavailable(), {
             id: "comma-drive-ask-comma-failed",
             testId: "comma-drive-ask-comma-failed",
           });
@@ -335,20 +334,22 @@ export function DriveRoute() {
         void call("drive.keepOffline", { files: [file.id], keepOffline })
           .then(() => {
             toast(
-              keepOffline
-                ? messages.drive_keep_offline_on_title()
-                : messages.drive_keep_offline_off_title(),
+              () =>
+                keepOffline
+                  ? messages.drive_keep_offline_on_title()
+                  : messages.drive_keep_offline_off_title(),
               {
-                description: keepOffline
-                  ? messages.drive_keep_offline_on_description({ name: file.name })
-                  : messages.drive_keep_offline_off_description({ name: file.name }),
+                description: () =>
+                  keepOffline
+                    ? messages.drive_keep_offline_on_description({ name: file.name })
+                    : messages.drive_keep_offline_off_description({ name: file.name }),
                 id: `comma-drive-keep-offline-${file.id}`,
                 testId: `comma-drive-keep-offline-${file.id}`,
               }
             );
           })
           .catch((error: unknown) =>
-            nodeRejected(messages.drive_keep_offline_failed_title(), error)
+            nodeRejected(messages.drive_keep_offline_failed_title, error)
           );
         return;
       }
@@ -389,8 +390,8 @@ export function DriveRoute() {
     } catch (error) {
       setDeleteTarget(undefined);
       // The Router changed a System Files entry since it was shown: the latest shows, and the user decides again.
-      toast.error(messages.drive_delete_failed_title(), {
-        description:
+      toast.error(() => messages.drive_delete_failed_title(), {
+        description: () =>
           (error as { code?: unknown } | null)?.code === "changed"
             ? messages.drive_delete_changed_description({ name: files[0]!.name })
             : messages.drive_node_rejected_description(),
@@ -406,8 +407,8 @@ export function DriveRoute() {
       return next.size === fileIds.size ? fileIds : next;
     });
     setDeleteTarget(undefined);
-    toast.success(messages.drive_delete_done_title(), {
-      description:
+    toast.success(() => messages.drive_delete_done_title(), {
+      description: () =>
         files.length === 1
           ? messages.drive_delete_done_one({ name: files[0]!.name })
           : messages.drive_delete_done_many({ count: String(files.length) }),
@@ -444,26 +445,29 @@ export function DriveRoute() {
         .then((counts) => {
           // A space this device publishes reports what it took in; one it
           // replicates is copied by the node as it goes, into its checkout.
-          const onDescription = counts
-            ? messages.drive_sync_space_on_description({ count: String(counts.adopt) })
-            : messages.drive_sync_space_on_replica_description({
-                path: `${driveSpacesRoot(snapshot.localSyncRoot)}/${space.id}`,
-              });
+          const onDescription = () =>
+            counts
+              ? messages.drive_sync_space_on_description({
+                  count: String(counts.adopt),
+                })
+              : messages.drive_sync_space_on_replica_description({
+                  path: `${driveSpacesRoot(snapshot.localSyncRoot)}/${space.id}`,
+                });
           toast(
-            synced
-              ? messages.drive_sync_space_on_title({ name: space.name })
-              : messages.drive_sync_space_off_title({ name: space.name }),
+            () =>
+              synced
+                ? messages.drive_sync_space_on_title({ name: space.name })
+                : messages.drive_sync_space_off_title({ name: space.name }),
             {
-              description: synced
-                ? onDescription
-                : messages.drive_sync_space_off_description(),
+              description: () =>
+                synced ? onDescription() : messages.drive_sync_space_off_description(),
               id: `comma-drive-space-sync-${space.id}`,
               testId: `comma-drive-space-sync-${space.id}`,
             }
           );
         })
         .catch((error: unknown) =>
-          nodeRejected(messages.drive_sync_failed_title(), error)
+          nodeRejected(messages.drive_sync_failed_title, error)
         );
     },
     [messages, nodeRejected, snapshot.localSyncRoot, syncSpace]
@@ -484,14 +488,15 @@ export function DriveRoute() {
           if (!added) return;
           store.selectSpace(added.space);
           setFolderPath([]);
-          toast.success(messages.drive_space_added_title({ name: added.name }), {
-            description: messages.drive_space_added_description({ path: added.path }),
+          toast.success(() => messages.drive_space_added_title({ name: added.name }), {
+            description: () =>
+              messages.drive_space_added_description({ path: added.path }),
             id: "comma-drive-space-added",
             testId: "comma-drive-space-added",
           });
         })
         .catch((error: unknown) =>
-          nodeRejected(messages.drive_space_add_failed_title(), error)
+          nodeRejected(messages.drive_space_add_failed_title, error)
         );
     },
     [call, messages, nodeActive, nodeRejected, selectedSpaceWritable, store]
@@ -504,17 +509,18 @@ export function DriveRoute() {
       if (!dialog) return;
       void call("drive.renameSpace", { space: dialog.space.id, name })
         .then(() => {
-          toast.success(messages.drive_folder_renamed_title(), {
-            description: messages.drive_space_renamed_description({
-              from: dialog.space.name,
-              to: name,
-            }),
+          toast.success(() => messages.drive_folder_renamed_title(), {
+            description: () =>
+              messages.drive_space_renamed_description({
+                from: dialog.space.name,
+                to: name,
+              }),
             id: "comma-drive-folder-renamed",
             testId: "comma-drive-folder-renamed",
           });
         })
         .catch((error: unknown) =>
-          nodeRejected(messages.drive_rename_failed_title(), error)
+          nodeRejected(messages.drive_rename_failed_title, error)
         );
     },
     [call, folderDialog, messages, nodeRejected]
@@ -530,7 +536,7 @@ export function DriveRoute() {
       }
       const mirrored = snapshot.spaces.filter((space) => space.synced === true);
       void Promise.all(mirrored.map((space) => syncSpace(space, false))).catch(
-        (error: unknown) => nodeRejected(messages.drive_sync_failed_title(), error)
+        (error: unknown) => nodeRejected(messages.drive_sync_failed_title, error)
       );
     },
     [messages, nodeRejected, snapshot.spaces, syncSpace]
@@ -541,11 +547,11 @@ export function DriveRoute() {
     void openDriveLocalRoot()
       .then((opened) => {
         if (!opened) {
-          nodeRejected(messages.drive_open_local_failed_title(), "");
+          nodeRejected(messages.drive_open_local_failed_title, "");
         }
       })
       .catch((error: unknown) =>
-        nodeRejected(messages.drive_open_local_failed_title(), error)
+        nodeRejected(messages.drive_open_local_failed_title, error)
       );
   }, [messages, nodeRejected, node]);
 
@@ -571,16 +577,17 @@ export function DriveRoute() {
             if (entry.spaceId === target.spaceId) closePreviewTab(entry.id);
         }
         setStopSharingTarget(undefined);
-        toast.success(messages.drive_stop_sharing_done_title(), {
-          description: messages.drive_stop_sharing_done_description({
-            name: target.name,
-          }),
+        toast.success(() => messages.drive_stop_sharing_done_title(), {
+          description: () =>
+            messages.drive_stop_sharing_done_description({
+              name: target.name,
+            }),
           id: "comma-drive-stop-sharing",
           testId: "comma-drive-stop-sharing",
         });
       })
       .catch((error: unknown) =>
-        nodeRejected(messages.drive_stop_sharing_failed_title(), error)
+        nodeRejected(messages.drive_stop_sharing_failed_title, error)
       );
   }, [
     call,
@@ -687,9 +694,9 @@ export function DriveRoute() {
   const onRevealTransfer = useCallback(
     (transfer: DriveTransfer) => {
       if (transfer.downloadRef === undefined) return;
-      revealDriveDownload(bridge, transfer.downloadRef, transfer.fileName, locale);
+      revealDriveDownload(bridge, transfer.downloadRef, transfer.fileName);
     },
-    [bridge, locale]
+    [bridge]
   );
 
   const openFilePicker = useCallback(() => {
@@ -754,22 +761,26 @@ export function DriveRoute() {
     })
       .then(() => {
         toast(
-          keepOffline
-            ? messages.drive_keep_offline_on_title()
-            : messages.drive_keep_offline_off_title(),
+          () =>
+            keepOffline
+              ? messages.drive_keep_offline_on_title()
+              : messages.drive_keep_offline_off_title(),
           {
-            description: keepOffline
-              ? messages.drive_keep_offline_on_many({ count: String(changing.length) })
-              : messages.drive_keep_offline_off_many({
-                  count: String(changing.length),
-                }),
+            description: () =>
+              keepOffline
+                ? messages.drive_keep_offline_on_many({
+                    count: String(changing.length),
+                  })
+                : messages.drive_keep_offline_off_many({
+                    count: String(changing.length),
+                  }),
             id: "comma-drive-keep-offline-selection",
             testId: "comma-drive-keep-offline-selection",
           }
         );
       })
       .catch((error: unknown) =>
-        nodeRejected(messages.drive_keep_offline_failed_title(), error)
+        nodeRejected(messages.drive_keep_offline_failed_title, error)
       );
   }, [call, messages, nodeRejected, selectedFiles, selectionKeptOffline]);
 
@@ -854,7 +865,7 @@ export function DriveRoute() {
         }
         onRetryNode={() =>
           void call("drive.restart", {}).catch((error: unknown) =>
-            nodeRejected(messages.drive_node_error_title(), error)
+            nodeRejected(messages.drive_node_error_title, error)
           )
         }
         onUploadFiles={openFilePicker}
@@ -995,7 +1006,7 @@ export function DriveRoute() {
           onClose={() => setSyncHistoryOpen(false)}
           onRetryFailures={() =>
             void call("drive.retrySync", {}).catch((error: unknown) =>
-              nodeRejected(messages.drive_sync_failed_title(), error)
+              nodeRejected(messages.drive_sync_failed_title, error)
             )
           }
         />
@@ -1017,22 +1028,23 @@ export function DriveRoute() {
               const failed = results.find((result) => result.status === "rejected");
               if (failed?.status === "rejected") throw failed.reason;
               setSyncPickerOpen(false);
-              toast.success(messages.drive_sync_started_title(), {
-                description: messages.drive_sync_started_description({
-                  count: String(selected.length),
-                  path: selected
-                    .map(
-                      (space) =>
-                        space.originPath ||
-                        `${driveSpacesRoot(snapshot.localSyncRoot)}/${space.id}`
-                    )
-                    .join(", "),
-                }),
+              toast.success(() => messages.drive_sync_started_title(), {
+                description: () =>
+                  messages.drive_sync_started_description({
+                    count: String(selected.length),
+                    path: selected
+                      .map(
+                        (space) =>
+                          space.originPath ||
+                          `${driveSpacesRoot(snapshot.localSyncRoot)}/${space.id}`
+                      )
+                      .join(", "),
+                  }),
                 id: "comma-drive-sync-started",
                 testId: "comma-drive-sync-started",
               });
             } catch (error) {
-              nodeRejected(messages.drive_sync_failed_title(), error);
+              nodeRejected(messages.drive_sync_failed_title, error);
             }
           }}
           sizeOf={(spaceId) =>

@@ -1609,7 +1609,10 @@ export class Plugins {
                   origin: "plugins",
                   plugin: target.plugin,
                   workspace: target.workspace,
-                  message: error.message,
+                  failure: {
+                    code: error.code,
+                    ...(error.status === undefined ? {} : { status: error.status }),
+                  },
                 })
               )
             ),

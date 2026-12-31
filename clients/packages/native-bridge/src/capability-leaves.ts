@@ -751,9 +751,25 @@ export interface BrowserSidebarInspectedElement {
   text?: string | undefined;
 }
 
+const browserSidebarInspectUnavailableCodeSchema = z.enum([
+  "page_unavailable",
+  "page_changed",
+  "composer_unavailable",
+  "composer_activation_failed",
+  "composer_closed",
+  "runtime_unavailable",
+]);
+export type BrowserSidebarInspectUnavailableCode = z.infer<
+  typeof browserSidebarInspectUnavailableCodeSchema
+>;
+
 export type BrowserSidebarInspectResult =
   | { status: "cancelled" }
-  | { reason: string; status: "unavailable" }
+  | {
+      code?: BrowserSidebarInspectUnavailableCode | undefined;
+      reason: string;
+      status: "unavailable";
+    }
   | {
       element: BrowserSidebarInspectedElement;
       inspectionId: string;
@@ -1658,6 +1674,10 @@ export const connectorRuntimeScopeSnapshotSchema = z
   .object({
     revision: z.number().int().nonnegative(),
     scopes: z.array(connectorScopeStateSchema).max(3),
+    legacyCliStationId: z
+      .string()
+      .regex(/^[0-9a-f]{64}$/)
+      .optional(),
   })
   .strict();
 export const connectorSetScopeInputSchema = connectorScopeTargetSchema.extend({
@@ -1913,6 +1933,7 @@ export const browserSidebarInspectResultSchema = z.discriminatedUnion("status", 
   z.object({ status: z.literal("cancelled") }).strict(),
   z
     .object({
+      code: browserSidebarInspectUnavailableCodeSchema.optional(),
       reason: z.string().min(1).max(1_000),
       status: z.literal("unavailable"),
     })
@@ -4768,6 +4789,7 @@ export const browserSidebarInspectCapability = defineNativeCapability({
   sessionAdmissionRationale:
     "Selects bounded public DOM context from a sandboxed local WebContentsView owned by the current caller window without reading Session state or authenticated transport.",
   webFallback: {
+    code: "runtime_unavailable",
     reason: "Browser element inspection is unavailable in this runtime.",
     status: "unavailable",
   },
@@ -5110,6 +5132,28 @@ export const sitePermissionMenuActCapability = defineNativeCapability({
   webFallback: undefined,
 });
 
+const browserSidebarPageMenuUnavailableCodeSchema = z.enum([
+  "tab_unavailable",
+  "runtime_unavailable",
+  "menu_unavailable",
+  "permissions_unreadable",
+]);
+export type BrowserSidebarPageMenuUnavailableCode = z.infer<
+  typeof browserSidebarPageMenuUnavailableCodeSchema
+>;
+export const browserSitePermissionsResultSchema = z
+  .object({
+    status: z.enum(["opened", "unavailable"]),
+    code: browserSidebarPageMenuUnavailableCodeSchema.optional(),
+    reason: z.string().optional(),
+    /** The page action chosen in the menu, for the caller window to perform. */
+    picked: browserPageMenuItemSchema.optional(),
+  })
+  .strict();
+export type BrowserSitePermissionsResult = z.infer<
+  typeof browserSitePermissionsResultSchema
+>;
+
 export const browserSidebarShowPermissionsCapability = defineNativeCapability({
   bridge: { method: "showPermissions", namespace: "browserSidebar" },
   channel: "comma:browser-sidebar:show-permissions",
@@ -5121,14 +5165,7 @@ export const browserSidebarShowPermissionsCapability = defineNativeCapability({
   },
   id: "browserSidebar.showPermissions",
   input: browserSitePermissionsInputSchema,
-  output: z
-    .object({
-      status: z.enum(["opened", "unavailable"]),
-      reason: z.string().optional(),
-      /** The page action chosen in the menu, for the caller window to perform. */
-      picked: browserPageMenuItemSchema.optional(),
-    })
-    .strict(),
+  output: browserSitePermissionsResultSchema,
   permission: "browser-sidebar.control",
   sessionAdmission: "local_only",
   sessionAdmissionRationale:
@@ -5136,6 +5173,7 @@ export const browserSidebarShowPermissionsCapability = defineNativeCapability({
   mock: { status: "unavailable" },
   webFallback: {
     status: "unavailable",
+    code: "runtime_unavailable",
     reason: "Website permissions require the desktop app.",
   },
 });
@@ -5782,6 +5820,24 @@ export const computeNodeStateSchema = z.strictObject({
   desiredEnabled: z.boolean(),
   downloadPercent: z.number().int().min(0).max(100).optional(),
   usedBytes: z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER).optional(),
+  runtimeBytes: z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER).optional(),
+  stateBytes: z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER).optional(),
+  cacheBytes: z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER).optional(),
+  runningSandboxes: z
+    .number()
+    .int()
+    .nonnegative()
+    .max(Number.MAX_SAFE_INTEGER)
+    .optional(),
+  imageCount: z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER).optional(),
+  carrierPid: z.number().int().positive().max(Number.MAX_SAFE_INTEGER).optional(),
+  cpus: z.number().int().positive().max(64).optional(),
+  memoryBytes: z.number().int().positive().max(Number.MAX_SAFE_INTEGER).optional(),
+  errorCode: z
+    .enum(["download_failed", "prepare_failed", "stopped_unexpectedly", "start_failed"])
+    .catch("start_failed")
+    .optional(),
+  // Diagnostic detail only. The renderer translates errorCode.
   errorReason: z.string().min(1).max(512).optional(),
   revision: z.number().int().min(1).max(Number.MAX_SAFE_INTEGER),
 });
@@ -5874,6 +5930,25 @@ export const computeNodeRefreshCapability = defineNativeCapability({
   sessionAdmission: "local_only",
   sessionAdmissionRationale: "Refreshes managed local sandbox state and disk usage.",
   webFallback: unavailableComputeNodeState,
+});
+
+export const computeNodeOpenLogsCapability = defineNativeCapability({
+  bridge: { method: "openLogs", namespace: "computeNode" },
+  channel: "comma:compute-node:open-logs",
+  handler: {
+    exportName: "ComputeNodeProvider",
+    member: "openLogs",
+    module: "../../../apps/electron/src/main/modules/native/index",
+    provider: "computeNode",
+  },
+  id: "computeNode.openLogs",
+  input: z.void(),
+  mock: undefined,
+  output: z.void(),
+  permission: "compute-node.read",
+  sessionAdmission: "local_only",
+  sessionAdmissionRationale: "Opens the managed local sandbox logs on this device.",
+  webFallback: undefined,
 });
 
 export const computeNodeClearCacheCapability = defineNativeCapability({
@@ -9098,6 +9173,7 @@ export const nativeCapabilityRegistry = [
   computeNodeStateCapability,
   computeNodeConfigureCapability,
   computeNodeRefreshCapability,
+  computeNodeOpenLogsCapability,
   computeNodeClearCacheCapability,
   computeNodeRetryCapability,
   chatPickAttachmentsCapability,

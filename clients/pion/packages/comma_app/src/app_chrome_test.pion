@@ -77,7 +77,7 @@ fn beside_chat(state : comma_app_state::TaskState, carded~ : Bool = true) -> com
     threads=[("t-app", if !carded { [] } else { [comma_app_state::Message::{ id: "m-app", from: "Worker", at_ms: comma_app_state::fixture_now_ms - 5000L, parts: [comma_app_state::Part::Card(comma_app_state::Card::MiniApp(card))] }] })],
   )
   m.apps.set([comma_app_state::MiniApp::{ id: "a-standup", name: "Standup Board", state: "Live", about: "Daily", runnable: true }])
-  m.act(comma_app_state::AppAction::Sidebar(comma_app_state::SidebarAct::OpenApp(comma_app_state::AppTab::{ app: "a-standup", workspace: "", name: "Standup Board" })))
+  m.act(comma_app_state::AppAction::Sidebar(comma_app_state::SidebarAct::OpenApp(comma_app_state::AppTab::{ app: "a-standup", workspace: "", name: "Standup Board", version: 0L, collab_group: "", collab_task: "", share_link: false })))
   m
 }
 

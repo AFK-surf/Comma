@@ -45,7 +45,7 @@ describe("proposalLabels", () => {
 
   it("says what an Apply is doing instead, whatever the source", () => {
     expect(proposalLabels("en").subtitle("linear", "T", "applying")).toBe(
-      "Creating Task…"
+      "Creating task…"
     );
     expect(proposalLabels("zh").subtitle("linear", "T", "applying")).toBe(
       "正在创建任务…"
@@ -75,7 +75,7 @@ describe("proposalLabels", () => {
     expect(zh.subtitle("slack", "R", undefined, "demo")).toBe(
       "根据 Slack 讨论生成的交互原型"
     );
-    expect(en.subtitle("slack", "R", "applying", "image")).toBe("Creating Task…");
+    expect(en.subtitle("slack", "R", "applying", "image")).toBe("Creating task…");
     expect(zh.subtitle("slack", "R", "created", "demo")).toBe("任务已创建");
   });
 });

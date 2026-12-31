@@ -177,11 +177,12 @@ defmodule SalixStore.OAuth.Adapters.LarkSuite do
   def credential_host_allowed?(_region, _host), do: false
 
   @impl_refused_codes ["99991665", "99991668"]
+  @impl_expired_codes ["99991677"]
 
   @doc """
   True when Feishu/Lark's own API host explicitly refuses the user access token
   as invalid/revoked (`99991665` / `99991668`), requiring reauthorization.
-  Expired tokens (`99991677`) are refreshable and not treated as refused.
+  Expired tokens (`99991677`) are refreshable and handled by `token_expired?/4`.
   """
   @spec token_refused?(region(), String.t(), integer(), term()) :: boolean()
   def token_refused?(region, host, _status, %{"code" => code}) do
@@ -189,6 +190,17 @@ defmodule SalixStore.OAuth.Adapters.LarkSuite do
   end
 
   def token_refused?(_region, _host, _status, _body), do: false
+
+  @doc """
+  True when Feishu/Lark's own API host reports the user access token as expired
+  (`99991677`), which should force a refresh when a refresh token is present.
+  """
+  @spec token_expired?(region(), String.t(), integer(), term()) :: boolean()
+  def token_expired?(region, host, _status, %{"code" => code}) do
+    credential_host_allowed?(region, host) and to_string(code) in @impl_expired_codes
+  end
+
+  def token_expired?(_region, _host, _status, _body), do: false
 
   defp allowed_hosts(region) do
     override_host =

@@ -136,6 +136,7 @@ pub struct StatusTracker {
   pub path : String
   pub server : String
   pub mut acked_scope : String
+  pub mut auth_latched : Bool
   pub mut current : StatusRecord
 }
 
@@ -144,6 +145,7 @@ pub fn status_tracker_new(path : String, server : String, initial_scope : String
     path: path,
     server: server,
     acked_scope: initial_scope,
+    auth_latched: false,
     current: StatusRecord::{
       state: "starting",
       conn_scope: initial_scope,
@@ -277,6 +279,10 @@ fn persist_status(w : World, path : String, rec : StatusRecord) -> Unit {
   }
 }
 
+pub fn StatusTracker::clear_auth_latch(self : StatusTracker) -> Unit {
+  self.auth_latched = false
+}
+
 /// Update connection state without advancing the scope acknowledgement (scope only
 /// advances when `record_metadata_sent` is called after metadata reaches the wire).
 pub fn StatusTracker::update_state(
@@ -291,10 +297,20 @@ pub fn StatusTracker::update_state(
   now_sec : Int64,
 ) -> Unit {
   let prev = self.current
-  let is_connected = state == "connected"
+  let is_auth_err = state == "auth_required" || error_class == "auth"
+  if is_auth_err {
+    self.auth_latched = true
+  } else if state == "connected" || state == "stopped" || state == "stopping" || state == "starting" {
+    self.auth_latched = false
+  }
+  let keep_auth = self.auth_latched && (state == "connecting" || state == "reconnecting")
+  let effective_state = if keep_auth { "auth_required" } else { state }
+  let is_connected = effective_state == "connected"
   let next_last_connected = if is_connected { now_sec } else { prev.last_connected_at }
   let next_err_class = if is_connected {
     ""
+  } else if keep_auth && !is_auth_err {
+    "auth"
   } else if error_message != "" || error_class != "" {
     error_class
   } else {
@@ -302,6 +318,8 @@ pub fn StatusTracker::update_state(
   }
   let next_err_msg = if is_connected {
     ""
+  } else if keep_auth && !is_auth_err {
+    if prev.last_error_message != "" { prev.last_error_message } else { error_message }
   } else if error_message != "" {
     error_message
   } else {
@@ -322,7 +340,7 @@ pub fn StatusTracker::update_state(
     prev.reconnect_backoff_ms
   }
   self.current = StatusRecord::{
-    state: state,
+    state: effective_state,
     conn_scope: self.acked_scope,
     server: self.server,
     connector_run_id: identity.run_id,

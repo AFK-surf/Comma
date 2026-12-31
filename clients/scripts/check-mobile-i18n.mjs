@@ -7,6 +7,21 @@ import { fileURLToPath } from "node:url";
 const apps = fileURLToPath(new URL("../apps/", import.meta.url));
 const read = (path) => readFileSync(path, "utf8");
 
+// Inspect values only. English source keys and message IDs are not translations.
+function hasEnglishDriveTerm(value) {
+  if (typeof value === "string") {
+    const text = value.replace(/\b(?:Google|iCloud|WeCom)\s+Drive\b/g, "");
+    return /\b(?:Drive|System\s+Files)\b/.test(text);
+  }
+  return Object.values(value ?? {}).some(hasEnglishDriveTerm);
+}
+
+export function checkChineseTerms(messages, source) {
+  return Object.entries(messages)
+    .filter(([, value]) => hasEnglishDriveTerm(value))
+    .map(([key]) => `${source}: use 云盘 or 系统文件 in ${key}`);
+}
+
 function translated(locale) {
   if (locale?.stringUnit?.value?.trim()) return true;
   const forms = Object.values(locale?.variations?.plural ?? {});
@@ -17,6 +32,61 @@ const symbol = /^[a-z][a-z0-9]*(?:_[a-z0-9]+)+(?:\s+%(?:@|lld))*$/;
 const lookup =
   /(?:localized:\s*|(?:LocalizedStringKey|LocalizedStringResource|Text|Label|Button|Toggle|Link|Picker|Section|navigationTitle|accessibilityLabel|NSLocalizedString)\(\s*)"([a-z][a-z0-9]*(?:_[a-z0-9]+)+(?:\s+\\\([^"\n]*?\))*)"/g;
 
+function localeValues(locale) {
+  const values = [];
+  if (typeof locale?.stringUnit?.value === "string") {
+    values.push(locale.stringUnit.value);
+  }
+  for (const form of Object.values(locale?.variations?.plural ?? {})) {
+    if (typeof form?.stringUnit?.value === "string") {
+      values.push(form.stringUnit.value);
+    }
+  }
+  return values;
+}
+
+function checkEnglishWording(values, source, key) {
+  const errors = [];
+  for (const value of values) {
+    if (value.includes("...")) {
+      errors.push(
+        `${source}: use single-character ellipsis (…) instead of ... in ${key}`
+      );
+    }
+    if (/\(s\)/.test(value)) {
+      errors.push(`${source}: avoid (s) pseudo-plural in ${key}`);
+    }
+  }
+  return errors;
+}
+
+function checkChineseWording(values, source, key) {
+  const errors = [];
+  for (const value of values) {
+    if (value.includes("...")) {
+      errors.push(
+        `${source}: use single-character ellipsis (…) instead of ... in ${key}`
+      );
+    }
+    if (/[「」]/.test(value)) {
+      errors.push(`${source}: use “” instead of 「」 in ${key}`);
+    }
+    const stripped = value
+      .replace(/%(?:\d+\$)?[@lds]/g, "")
+      .replace(/https?:\/\/\S+/g, "")
+      .replace(/\d+,\d{3}/g, "");
+    if (/[\p{Script=Han}”」）],\s*|,\s*[\p{Script=Han}“（]/u.test(stripped)) {
+      errors.push(
+        `${source}: use full-width comma (，) between Chinese characters in ${key}`
+      );
+    }
+    if (/请(输入|填写|选择|确认|点击)/u.test(stripped)) {
+      errors.push(`${source}: avoid redundant '请' before action verb in ${key}`);
+    }
+  }
+  return errors;
+}
+
 export function checkApple(catalog, sources) {
   const { strings, sourceLanguage } = JSON.parse(catalog);
   if (sourceLanguage !== "en") throw new Error("Expected English source language");
@@ -24,15 +94,23 @@ export function checkApple(catalog, sources) {
   const symbols = new Set();
   if (!Object.keys(strings).length) errors.push("Empty Apple catalog");
   for (const [key, entry] of Object.entries(strings)) {
+    const en = entry.localizations?.en;
+    const zh = entry.localizations?.["zh-Hans"];
+    errors.push(...checkChineseTerms({ [key]: zh }, "zh-Hans"));
+    const enValues = localeValues(en);
+    if (enValues.length === 0 && !symbol.test(key)) enValues.push(key);
+    errors.push(...checkEnglishWording(enValues, "Apple en", key));
+    if (/\(s\)/.test(key) && !enValues.some((v) => /\(s\)/.test(v))) {
+      errors.push(`Apple en: avoid (s) pseudo-plural in ${key}`);
+    }
+    errors.push(...checkChineseWording(localeValues(zh), "Apple zh-Hans", key));
     if (!/[\p{L}\p{N}]/u.test(key)) continue;
     if (symbol.test(key)) {
       // Swift determines argument types at compile time. Check the name and arity here.
       symbols.add(key.replaceAll("%lld", "%@"));
-      if (!translated(entry.localizations?.en))
-        errors.push(`Missing English for ${key}`);
+      if (!translated(en)) errors.push(`Missing English for ${key}`);
     }
-    if (!translated(entry.localizations?.["zh-Hans"]))
-      errors.push(`Missing zh-Hans for ${key}`);
+    if (!translated(zh)) errors.push(`Missing zh-Hans for ${key}`);
   }
   for (const [path, source] of sources) {
     for (const [, key] of source.matchAll(lookup)) {
@@ -50,6 +128,7 @@ import json, pathlib, sys, xml.etree.ElementTree as ET
 root = pathlib.Path(sys.argv[1])
 errors = []
 fixed = {}
+chinese = {}
 
 def resources(folder):
     entries = {}
@@ -68,8 +147,10 @@ def resources(folder):
                 target = fixed
             parts = [item] if item.tag == "string" else list(item)
             values = ["".join(part.itertext()).strip() for part in parts]
+            if folder.startswith("values-zh"):
+                chinese[f"{folder}/{path.name}: {key}"] = values
             target[key] = " ".join(values) if all(values) else ""
-    if not entries:
+    if not entries and folder in ("values", "values-zh"):
         errors.append(f"No strings in {folder}")
     return entries
 
@@ -77,7 +158,9 @@ if (root / "values-en").exists():
     errors.append("Remove values-en and keep English in values")
 en = resources("values")
 zh = resources("values-zh")
-print(json.dumps([en, zh, fixed, errors], ensure_ascii=False))
+for folder in sorted(root.glob("values-zh-*")):
+    resources(folder.name)
+print(json.dumps([en, zh, fixed, chinese, errors], ensure_ascii=False))
 `;
 
 function placeholders(value) {
@@ -88,12 +171,17 @@ function placeholders(value) {
 }
 
 export function checkAndroid(res) {
-  const [en, zh, fixed, errors] = JSON.parse(
+  const [en, zh, fixed, chinese, errors] = JSON.parse(
     execFileSync("python3", ["-c", parseResources, res], { encoding: "utf8" })
   );
+  errors.push(...checkChineseTerms(chinese, "Android"));
   for (const [key, value] of Object.entries({ ...en, ...fixed })) {
     if (!value) errors.push(`Empty default ${key}`);
     if (/\p{Script=Han}/u.test(value)) errors.push(`Chinese in default ${key}`);
+    errors.push(...checkEnglishWording([value], "Android values", key));
+  }
+  for (const [key, values] of Object.entries(chinese)) {
+    errors.push(...checkChineseWording(values, "Android", key));
   }
   for (const key of new Set([...Object.keys(en), ...Object.keys(zh)])) {
     if (!(key in en)) errors.push(`Missing English ${key}`);
@@ -139,6 +227,10 @@ function* swiftSources(root) {
 if (process.argv[1] === fileURLToPath(import.meta.url)) {
   const apple = join(apps, "apple");
   const errors = [
+    ...checkChineseTerms(
+      JSON.parse(read(join(apps, "../shared/i18n/messages/zh-CN.json"))),
+      "zh-CN.json"
+    ),
     ...checkApple(
       read(join(apple, "Resources/Localizable.xcstrings")),
       swiftSources(apple)

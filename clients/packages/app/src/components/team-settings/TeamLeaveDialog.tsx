@@ -84,7 +84,7 @@ export function TeamLeaveDialog({
     <Dialog
       actions={[
         {
-          label: m.settings_profile_cancel(),
+          label: m.team_settings_leave_stay(),
           hierarchy: "secondary-gray",
           onPress: onClose,
         },

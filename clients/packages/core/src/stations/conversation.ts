@@ -455,7 +455,16 @@ export class StationConversations
   prefillDraft(
     input: In<"prefillDraft">
   ): Effect.Effect<ChatCommandReceipt, CoreError> {
-    return Effect.sync(() => this.setDraft(input));
+    return Effect.sync(() => {
+      const at = this.#leased(input);
+      const existing = this.#composer.draft(at).text;
+      if (existing.includes(input.draft)) return this.#receipt(at);
+      this.#composer.setText(
+        at,
+        existing.trim() ? `${existing}\n\n${input.draft}` : input.draft
+      );
+      return this.#receipt(at);
+    });
   }
 
   /** A send reserves nothing here: what is written is taken as it sends. */

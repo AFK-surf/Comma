@@ -18,6 +18,13 @@ Full chat offers at most four follow-ups of ≤ 12 graphemes (longer ones are dr
 
 Router and Worker selectors are independent; a new Workspace has no Worker. The Router name is 1–40 characters. Creating a custom model selects nothing. A provider failure leaves manual entry and an error, never a silent funded fallback ([Billing and models](billing-models.md)).
 
+Agent `web.search` defaults to Exa in all environments.
+Set `SALIX_WEB_SEARCH_PROVIDER=vertex_grounding` for Google Search through Vertex AI or `exa` for Exa.
+Use `provider` to select `"google"` or `"exa"` for one search.
+Only Exa accepts `type`, `include_text` and `max_age_hours`.
+Each request uses one provider. Proactive watches, Proactive research and iMessage group replies use Exa.
+Mini Apps use Exa and reject other providers before they send the query.
+
 ## Collaboration products
 
 Comma Workspaces and BFT Projects apply their own membership and product access checks.

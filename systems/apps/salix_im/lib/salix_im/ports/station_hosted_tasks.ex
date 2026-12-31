@@ -64,12 +64,22 @@ defmodule SalixIM.Ports.StationHostedTasks do
               {:ok, %{String.t() => String.t()}} | {:error, term()}
 
   @doc """
+  Live metadata of the Group's still.fail stations (`SalixEnv.StillfailDevices.list/1`):
+  one bounded read used for workspace names and online/offline freshness.
+  """
+  @callback stillfail_stations(group_id :: String.t()) :: {:ok, [map()]} | {:error, term()}
+
+  @doc """
   Device IDs of unenrolled personal desktop computers whose station-hosted
   Tasks are visible to `viewer_user_id` in `scope`.
   """
   @callback owned_device_ids(scope :: map(), viewer_user_id :: String.t() | nil) :: [String.t()]
 
-  @optional_callbacks workspace_names: 1, owned_device_ids: 2, say: 7, read_file: 6
+  @optional_callbacks workspace_names: 1,
+                      stillfail_stations: 1,
+                      owned_device_ids: 2,
+                      say: 7,
+                      read_file: 6
 
   @doc "The Router's name for a station-hosted Task."
   def ref(station_id, thread), do: @prefix <> station_id <> ":" <> thread
@@ -117,6 +127,20 @@ defmodule SalixIM.Ports.StationHostedTasks do
         if function_exported?(module, :workspace_names, 1),
           do: module.workspace_names(group_id),
           else: {:ok, %{}}
+    end
+  end
+
+  def stillfail_stations(group_id) do
+    case SystemsRuntime.get_env(:salix_im, :station_hosted_tasks_mod) do
+      nil ->
+        {:error, :station_hosted_tasks_not_configured}
+
+      module ->
+        SystemsRuntime.Proc.ensure_loaded?(module)
+
+        if function_exported?(module, :stillfail_stations, 1),
+          do: module.stillfail_stations(group_id),
+          else: {:ok, []}
     end
   end
 

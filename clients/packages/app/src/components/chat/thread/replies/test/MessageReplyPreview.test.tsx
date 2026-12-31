@@ -38,6 +38,33 @@ function renderPreview(props: {
 }
 
 describe("MessageReplyPreview", () => {
+  it.each([
+    [
+      " Meeting detected. Waiting for recording. ",
+      "Meeting detected. Waiting for recording.",
+    ],
+    [" Process this saved meeting recording in THIS Task.", "Meeting recording saved."],
+    [
+      " Meeting audio saved. Smart summary is off. ",
+      "Meeting audio saved. Smart summary is off.",
+    ],
+    [
+      " Could not import the meeting recording from the desktop device after retries.",
+      "Keep Comma open on the recording device",
+    ],
+    ["Sending Robin to join the meeting…", "Sending Robin to join the meeting…"],
+  ])("maps off-window reply excerpts: %s", (text, expected) => {
+    const { container } = renderPreview({
+      preview: {
+        role: "user",
+        actorType: "user",
+        messageId: "origin-1",
+        text,
+      },
+    });
+    expect(container).toHaveTextContent(expected);
+  });
+
   it("renders server replyPreview text when target is off-window and still triggers reveal on click", async () => {
     const { getByRole, reveal } = renderPreview({
       preview: {

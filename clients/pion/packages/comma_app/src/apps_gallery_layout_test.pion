@@ -14,20 +14,31 @@ fn apps_at(w : Double, h : Double) -> (comma_app_state::AppModel, ui::Tester) {
   (m, t)
 }
 
+// (whether the close button itself or its glyph is visibly drawn within `rect`)
+fn drawn_in(t : ui::Tester, rect : (Double, Double, Double, Double)) -> Bool {
+  for d in t.drawn() {
+    if d.alpha > 0.5 && d.x >= rect.0 - 0.5 && d.x + d.w <= rect.0 + rect.2 + 0.5 && d.y >= rect.1 - 0.5 && d.y + d.h <= rect.1 + rect.3 + 0.5 {
+      return true
+    }
+  }
+  false
+}
+
 test "apps P1-032: the running app's tab shows its × as the pointer comes to its name; the × closes the app" {
   let (m, t) = apps_at(1440.0, 900.0)
   let a = m.apps.get()[0]
   m.act(comma_app_state::AppAction::RunApp(Some(a.id)))
   t.run_for(400.0)
   let close = "Close " + a.name
-  debug_assert(t.query(view::Role::Button, label=close) is None, "no × at rest")
+  let close_btn = t.get(view::Role::Button, label=close)
+  debug_assert(!drawn_in(t, close_btn.rect), "× hidden at rest")
   let tab = t.get(view::Role::Tab, label=a.name).rect
   t.move_to(tab.0 + comma_tokens::space_md + 24.0, tab.1 + tab.3 / 2.0)
   t.run_for(16.0)
-  debug_assert(t.query(view::Role::Button, label=close) is Some(_), "its × within a frame")
+  debug_assert(drawn_in(t, t.get(view::Role::Button, label=close).rect), "its × visible within a frame")
   t.click(view::Role::Button, label=close)
   t.run_for(300.0)
-  debug_assert(m.app_running.get() == None, "closed")
+  debug_assert(m.app_running.get() == None && !m.right_sidebar_open.get(), "closed")
   t.dispose()
 }
 
@@ -61,7 +72,7 @@ fn drawn_rect(t : ui::Tester, words : String) -> (Double, Double, Double, Double
 fn gallery_column(t : ui::Tester, id : String) -> (Double, Double) {
   let title = drawn_rect(t, msg("mini_apps_title"))
   let panel = t.get(view::Role::Group, label="web-view-host:" + id).rect
-  (title.0 - comma_tokens::space_md, panel.0 - comma_tokens::space_xl)
+  (title.0 - comma_tokens::space_md, panel.0 - comma_app_state::split_panel_gap - comma_tokens::space_xl)
 }
 
 test "apps P2-003: beside a running app at 960 the header stays in the column; a column of 280 has cards its width, one of 560 two a row lined up with its sides" {

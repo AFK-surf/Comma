@@ -273,7 +273,14 @@ export class StationChats {
               return Effect.fail(CoreError.invalid("bytes are not base64"));
             }
             if (bytes.length > UPLOAD_MAX_BYTES)
-              return Effect.fail(CoreError.invalid("The file is larger than 8 MB."));
+              return Effect.fail(
+                new CoreError(
+                  "invalid_params",
+                  "The file is larger than 8 MB.",
+                  undefined,
+                  { attachment: { code: "too_large" } }
+                )
+              );
             return this.#stations.ask(
               workspace,
               station,

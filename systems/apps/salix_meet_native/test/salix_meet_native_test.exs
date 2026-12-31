@@ -213,4 +213,91 @@ defmodule SalixMeetNativeTest do
     ref = Process.monitor(pid)
     settle_receive({:DOWN, ^ref, :process, ^pid, _})
   end
+
+  test "runtime keeps global registration while terminal callback is draining and releases on exit" do
+    test = self()
+    meeting_id = "drain-hold-#{SystemsRuntime.Proc.unique_integer([:positive])}"
+    request = %{"meeting_id" => meeting_id, "meet_url" => "https://meet.google.com/hld-drn-abc"}
+
+    deliver = fn event ->
+      send(test, {:deliver_started, self(), event})
+
+      if event["type"] == "meeting_runtime_update" and event["status"] == "done" do
+        receive do
+          :release_terminal -> :ok
+        end
+      else
+        :ok
+      end
+    end
+
+    opts = [
+      deliver: deliver,
+      session_module: FakeSession,
+      session: [test_pid: test]
+    ]
+
+    assert {:ok, pid, :started} = SalixMeetNative.join(request, opts)
+    settle_receive({:fake_session, session, _})
+    FakeSession.emit(session, {:status, %{self: "joined"}})
+    settle_receive({:deliver_started, _, %{"joiner_event" => %{"status" => "in_meeting"}}})
+
+    FakeSession.emit(session, {:ended, :left})
+    settle_receive({:deliver_started, _, %{"joiner_event" => %{"type" => "meeting_ended"}}})
+
+    settle_receive(
+      {:deliver_started, deliver_pid, %{"type" => "meeting_runtime_update", "status" => "done"}}
+    )
+
+    # While terminal upload is in flight, global registration stays alive so
+    # session_status reports :live and leave/1 is idempotent :ok (never :not_found),
+    # while retry join/2 refuses to reuse the draining runtime.
+    assert SalixMeetNative.session_status(meeting_id) == {:ok, :live}
+    assert SalixMeetNative.join_status(meeting_id) == {:ok, :draining}
+    assert SalixMeetNative.leave(meeting_id) == :ok
+    assert SalixMeetNative.join(request, opts) == {:error, :runtime_draining}
+    assert Process.alive?(pid)
+
+    ref = Process.monitor(pid)
+    deliver_ref = Process.monitor(deliver_pid)
+    send(deliver_pid, :release_terminal)
+
+    receive do
+      {:DOWN, ^deliver_ref, :process, ^deliver_pid, :normal} -> :ok
+    end
+
+    settle_receive({:DOWN, ^ref, :process, ^pid, :normal})
+    assert SalixMeetNative.session_status(meeting_id) == {:ok, :none}
+    assert SalixMeetNative.join_status(meeting_id) == {:ok, :none}
+  end
+
+  test "runtime refuses join reuse immediately upon receiving :drain" do
+    test = self()
+    meeting_id = "early-drain-#{SystemsRuntime.Proc.unique_integer([:positive])}"
+    request = %{"meeting_id" => meeting_id, "meet_url" => "https://meet.google.com/drn-erl-yab"}
+
+    opts = [
+      deliver: fn event ->
+        send(test, {:delivered, event})
+        :ok
+      end,
+      session_module: FakeSession,
+      session: [test_pid: test, manual_leave: true]
+    ]
+
+    assert {:ok, pid, :started} = SalixMeetNative.join(request, opts)
+    settle_receive({:fake_session, session, _})
+    assert SalixMeetNative.join_status(meeting_id) == {:ok, :active}
+
+    send(pid, :drain)
+    settle_until(fn -> :sys.get_state(pid).draining? end)
+
+    assert SalixMeetNative.session_status(meeting_id) == {:ok, :live}
+    assert SalixMeetNative.join_status(meeting_id) == {:ok, :draining}
+    assert SalixMeetNative.join(request, opts) == {:error, :runtime_draining}
+
+    ref = Process.monitor(pid)
+    FakeSession.emit(session, {:ended, :left})
+    settle_receive({:DOWN, ^ref, :process, ^pid, :normal})
+  end
 end

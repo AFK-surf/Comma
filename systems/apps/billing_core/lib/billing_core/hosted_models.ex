@@ -148,6 +148,18 @@ defmodule BillingCore.HostedModels do
     end
   end
 
+  @doc "Read the policy rows that exist for the given keys."
+  def get_many(keys, opts \\ []) do
+    case query(
+           opts,
+           "SELECT key, policy, revision, updated_at, updated_by_command_id FROM #{@table} WHERE key = ANY($1)",
+           [keys]
+         ) do
+      {:ok, rows} -> {:ok, Map.new(rows, fn [key | _] = row -> {key, record(row)} end)}
+      {:error, _} -> {:error, :hosted_model_policy_unavailable}
+    end
+  end
+
   @doc """
   Write one policy row if its revision is still `expected_revision`. With
   `expected_revision: nil` the row must not exist yet. Answers the new row,

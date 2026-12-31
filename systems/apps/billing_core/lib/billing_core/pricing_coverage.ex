@@ -1,6 +1,6 @@
 defmodule BillingCore.PricingCoverage do
   @moduledoc """
-  Pricing coverage checks for LLM and media routes.
+  Pricing coverage checks for LLM routes.
 
   Reuses `BillingCore.Pricing.catalog_identities/2`,
   `BillingCore.Pricing.component_candidates/1`, and
@@ -122,93 +122,6 @@ defmodule BillingCore.PricingCoverage do
              required_components: required,
              complete?: missing == []
            }}
-        end
-    end
-  end
-
-  @doc """
-  Check active prices for an image, video, audio, or 3D route.
-
-  Pass the meter's required `{component, meter_unit}` pairs as
-  `:required_components`. The time, repo, and in-memory catalog options work
-  as in `check_llm_route/3`. Coverage verifies presence, not the price amount.
-  """
-  @spec check_media_route(String.t(), String.t(), String.t(), keyword()) ::
-          {:ok, coverage_result()} | {:error, :pricing_lookup_unavailable}
-  def check_media_route(kind, provider, sku, opts)
-      when kind in ~w(image video audio 3d) and is_binary(provider) and is_binary(sku) do
-    [_ | _] = required = opts |> Keyword.fetch!(:required_components) |> Enum.uniq()
-    at = opts[:at] || SystemsClock.utc_now()
-
-    lookups =
-      Enum.map(required, fn {component, meter_unit} ->
-        %{
-          resource_kind: kind,
-          provider: provider,
-          sku: sku,
-          component: component,
-          meter_unit: meter_unit
-        }
-      end)
-
-    with {:ok, priced} <- priced_media_components(lookups, at, opts) do
-      missing = lookups -- priced
-
-      {:ok,
-       %{
-         priced_components: priced |> Enum.map(& &1.component) |> Enum.uniq() |> Enum.sort(),
-         missing_components: missing |> Enum.map(& &1.component) |> Enum.uniq(),
-         required_components: lookups |> Enum.map(& &1.component) |> Enum.uniq(),
-         complete?: missing == []
-       }}
-    end
-  end
-
-  defp priced_media_components(lookups, at, opts) do
-    case Keyword.fetch(opts, :catalog) do
-      {:ok, catalog} ->
-        account_id = opts[:billing_account_id] || ""
-
-        {:ok,
-         Enum.filter(
-           lookups,
-           &match?({:ok, _}, Pricing.resolve_component(catalog, account_id, &1, at))
-         )}
-
-      :error ->
-        statement = """
-        SELECT provider, sku, component, meter_unit
-        FROM meter_pricing_catalog
-        WHERE resource_kind = $1
-          AND (provider, sku) IN (SELECT * FROM unnest($2::text[], $3::text[]))
-          AND (component, meter_unit) IN (SELECT * FROM unnest($4::text[], $5::text[]))
-          AND effective_at <= $6
-          AND (expires_at IS NULL OR expires_at > $6)
-        """
-
-        [route | _] = lookups
-
-        {providers, skus} =
-          route.provider |> Pricing.catalog_identities(route.sku) |> Enum.unzip()
-
-        components = Enum.map(lookups, & &1.component)
-        units = Enum.map(lookups, & &1.meter_unit)
-
-        case query(opts, statement, [route.resource_kind, providers, skus, components, units, at]) do
-          {:ok, rows} ->
-            active = MapSet.new(rows)
-
-            priced =
-              Enum.filter(lookups, fn lookup ->
-                Enum.any?(Pricing.component_candidates(lookup), fn {p, s, c} ->
-                  MapSet.member?(active, [p, s, c, lookup.meter_unit])
-                end)
-              end)
-
-            {:ok, priced}
-
-          {:error, _reason} ->
-            {:error, :pricing_lookup_unavailable}
         end
     end
   end

@@ -109,7 +109,7 @@ defmodule SalixStore.TriageProductRuntime do
               res =
                 apply_context_candidate(project_id, agent_id, obligation_id, item, locked_set)
 
-              {item.idx, res}
+              {item.idx, explain_stale(res, project_id, item.supersedes_entry_id)}
             end)
             |> Enum.sort_by(&elem(&1, 0))
             |> Enum.map(&elem(&1, 1))
@@ -147,6 +147,71 @@ defmodule SalixStore.TriageProductRuntime do
 
   def record_group_triage_context(_project_id, _agent_id, _batch_id, _candidates, _opts),
     do: {:error, :invalid}
+
+  @doc "Moves the next check of a due follow-up without changing its evidence."
+  @spec defer_due_follow_up(String.t(), String.t(), String.t(), term(), String.t() | nil) ::
+          {:ok, map()} | {:error, :invalid | :not_due | :unavailable}
+  def defer_due_follow_up(pid, aid, eid, next_check_at, note) do
+    with true <- nonempty?(pid) and nonempty?(aid) and nonempty?(eid) and byte_size(eid) <= 256,
+         {:ok, next} <- parse_next_check_at(next_check_at),
+         {:ok, note} <- normalize_resolution_note(note) do
+      Repo.transaction(fn ->
+        with [{"follow_up", key}] <-
+               lookup_supersede_lock_subjects!(pid, [%{supersedes_entry_id: eid}]),
+             :ok <- lock_subject_xact!(pid, "follow_up", key),
+             %{entry_id: ^eid} <- lock_active_context!(pid, "follow_up", key),
+             %{entry_id: ^eid, kind: "follow_up"} = target <- lock_active_for_update!(eid) do
+          defer_locked_follow_up!(pid, aid, target, next, note)
+        else
+          [{kind, _key}] when kind != "follow_up" -> Repo.rollback(:not_due)
+          _ -> explain_stale(stale_ignored(eid), pid, eid)
+        end
+      end)
+    else
+      _ -> {:error, :invalid}
+    end
+  rescue
+    _ -> {:error, :unavailable}
+  catch
+    :exit, _ -> {:error, :unavailable}
+  end
+
+  defp defer_locked_follow_up!(pid, aid, target, next, note) do
+    now = SystemsClock.utc_now()
+
+    if is_nil(target.next_check_at) or DateTime.compare(target.next_check_at, now) == :gt,
+      do: Repo.rollback(:not_due)
+
+    if DateTime.compare(next, now) != :gt or
+         DateTime.compare(next, DateTime.add(now, 90, :day)) == :gt,
+       do: Repo.rollback(:invalid)
+
+    # Derive the new identity from the schedule, but keep the locked evidence verbatim.
+    item = prepare_context_candidate(pid, Map.put(target.payload, "next_check_at", next), 0)
+
+    payload =
+      Map.merge(target.payload, %{
+        "entry_id" => item.entry_id,
+        "last_checked_at" => DateTime.to_iso8601(now),
+        "last_checked_by" => aid
+      })
+
+    payload =
+      if note,
+        do: Map.put(payload, "last_checked_note", note),
+        else: Map.delete(payload, "last_checked_note")
+
+    case replace_context_entries(target, pid, aid, item, payload) do
+      %{"disposition" => "superseded"} = result ->
+        result
+        |> Map.delete("superseded_entry_ids")
+        |> Map.put("disposition", "deferred")
+        |> Map.put("next_check_at", DateTime.to_iso8601(next))
+
+      ignored ->
+        explain_stale(ignored, pid, target.entry_id)
+    end
+  end
 
   @doc "Marks an active `project`-scoped context entry as `resolved` (idempotent on resolved/superseded)."
   @spec resolve_project_context(String.t(), String.t(), String.t(), keyword()) ::
@@ -1102,6 +1167,50 @@ defmodule SalixStore.TriageProductRuntime do
   defp stale_ignored(id),
     do: %{"entry_id" => id, "state" => "ignored", "disposition" => "stale_ignored"}
 
+  defp explain_stale(%{"disposition" => "stale_ignored"} = result, pid, target) do
+    id = result["entry_id"]
+    {state, next, active} = stale_target(pid, target || id, MapSet.new())
+
+    {reason, direct} =
+      cond do
+        is_nil(target) or state == "active" -> {"stale_or_unverified_source", nil}
+        state == "superseded" -> {"target_superseded", next}
+        state == "resolved" -> {"target_resolved", nil}
+        true -> {"target_not_found", nil}
+      end
+
+    # The destination can have a newer watermark than the explicit target.
+    occupied = state == "active" and id != active and find_active_by_id!(pid, id) != nil
+    active = if occupied, do: id, else: active
+    details = %{"reason" => reason, "superseded_by" => direct, "active_entry_id" => active}
+    Map.merge(result, Map.reject(details, fn {_, value} -> is_nil(value) end))
+  end
+
+  defp explain_stale(result, _, _), do: result
+
+  defp stale_target(pid, id, seen) do
+    sql = """
+    SELECT t.state, t.superseded_by, (
+      SELECT a.entry_id FROM triage_context_entries a
+      WHERE a.project_id = t.project_id AND a.kind = t.kind
+        AND a.subject_key = t.subject_key AND a.state = 'active'
+        AND a.payload->>'knowledge_scope' = 'project'
+      ORDER BY a.updated_at DESC, a.entry_id DESC LIMIT 1
+    ) FROM triage_context_entries t WHERE t.project_id = $1 AND t.entry_id = $2
+      AND t.kind IN ('project_fact', 'decision', 'follow_up')
+      AND t.payload->>'knowledge_scope' = 'project' LIMIT 1
+    """
+
+    [state, next, active] = List.first(Repo.query!(sql, [pid, id]).rows, [nil, nil, nil])
+
+    if state == "superseded" and nonempty?(next) and MapSet.size(seen) < 8 and next not in seen do
+      {found, _, successor} = stale_target(pid, next, MapSet.put(seen, id))
+      {state, found && next, successor || active}
+    else
+      {state, nil, active}
+    end
+  end
+
   defp can_supersede?(active, evidence_ts, supersedes_entry_id) do
     case {evidence_ts, active_evidence_watermark(active)} do
       {{:ok, in_ms}, {:ok, act_ms}} ->
@@ -1448,15 +1557,15 @@ defmodule SalixStore.TriageProductRuntime do
   defp lock_active_for_update!(entry_id) do
     case Repo.query(
            """
-           SELECT entry_id, kind, value_key, payload
+           SELECT entry_id, kind, value_key, payload, next_check_at
            FROM triage_context_entries
            WHERE entry_id = $1 AND state = 'active'
            FOR UPDATE
            """,
            [entry_id]
          ) do
-      {:ok, %{rows: [[id, kind, value_key, payload]]}} ->
-        %{entry_id: id, kind: kind, value_key: value_key, payload: payload}
+      {:ok, %{rows: [[id, kind, value_key, payload, next]]}} ->
+        %{entry_id: id, kind: kind, value_key: value_key, payload: payload, next_check_at: next}
 
       {:ok, %{rows: []}} ->
         nil

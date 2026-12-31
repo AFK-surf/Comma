@@ -161,7 +161,9 @@ test("Workflow Checks runs each assigned script suite once", async (t) => {
     "../scripts/prompt-ab-compare.test.mjs", // standalone prompt-ab-compare.mjs
     "../scripts/prompt-ab-run.test.mjs", // standalone prompt-ab-run.mjs
   ];
-  const files = readdirSync(join(root, "scripts")).filter((name) => name.endsWith(".test.mjs"));
+  const files = readdirSync(join(root, "scripts"), { recursive: true })
+    .map((name) => name.replaceAll("\\", "/"))
+    .filter((name) => name.endsWith(".test.mjs"));
   assert.deepEqual([...inputs("node "), ...elsewhere].sort(), files.map((name) => `../scripts/${name}`).sort());
   assert.deepEqual(inputs("python ").sort(), [
     ".github/scripts/test_android*.py",

@@ -1,3 +1,4 @@
+import { renderWithLocale } from "./renderWithLocale";
 import type { DriveFile, DriveValue } from "@comma/core/contract";
 import { act, fireEvent, render, screen, waitFor } from "@comma/test-utils/render";
 import { installNativeBridgeMock } from "@comma/test-utils/native-bridge";
@@ -85,6 +86,28 @@ beforeEach(() => {
 });
 
 describe("Drive uses the shared file reader", () => {
+  it("translates a failed read without retrying it", async () => {
+    read = () => {
+      throw new Error("Offline");
+    };
+    installNativeBridgeMock({ platform: "electron", os: "macos" });
+    const { switchLocale } = renderWithLocale(
+      core.wrap(
+        <DrivePreviewPanel
+          fileId={file.id}
+          panelId="drive-preview"
+          onOpenBrowser={onOpenBrowser}
+        />
+      )
+    );
+    expect(await screen.findByRole("alert")).toHaveTextContent(
+      "Could not preview this file."
+    );
+    switchLocale("zh-CN");
+    expect(screen.getByRole("alert")).toHaveTextContent("无法预览此文件。");
+    expect(core.sentTo("drive.read")).toHaveLength(1);
+  });
+
   it("opens the read file from the common toolbar under StrictMode without reading it again", async () => {
     const saveDownload = vi.fn(async () => saved);
     const openDownload = vi.fn(async () => ({ status: "opened" as const }));
@@ -159,12 +182,26 @@ describe("Drive uses the shared file reader", () => {
       os: "macos",
       synchronicity: { openStream },
     });
-    renderPreview();
+    const { switchLocale } = renderWithLocale(
+      core.wrap(
+        <DrivePreviewPanel
+          fileId={file.id}
+          panelId="drive-preview"
+          onOpenBrowser={onOpenBrowser}
+        />
+      )
+    );
     await waitFor(() =>
       expect(
         screen.getByTestId("file-preview-content").querySelector("audio")
       ).toHaveAttribute("src", streamUrl)
     );
+    const audio = screen.getByTestId("file-preview-content").querySelector("audio");
+    switchLocale("zh-CN");
+    expect(screen.getByTestId("file-preview-content").querySelector("audio")).toBe(
+      audio
+    );
+    expect(openStream).toHaveBeenCalledOnce();
     expect(openStream).toHaveBeenCalledWith(
       expect.objectContaining({ path: "recording.m4a", space: "space" })
     );

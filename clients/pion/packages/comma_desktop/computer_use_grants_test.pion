@@ -58,6 +58,10 @@ fn FakeCu::ports(self : FakeCu) -> CuPorts {
   }
 }
 
+fn cu_told(accessibility : Bool, screen_recording : Bool, some~ : Bool = false) -> CuGrants {
+  CuGrants::{ accessibility, screen_recording, chosen_apps_only: some }
+}
+
 fn cu_why[T](r : Result[T, String]) -> String {
   match r {
     Ok(_) => ""
@@ -67,7 +71,7 @@ fn cu_why[T](r : Result[T, String]) -> String {
 
 test "M-34 helper: its grants are read by its own app, installed first, and what it wrote is put away" {
   let f = fake_cu()
-  debug_assert(cu_read_grants(f.ports()) == Ok((true, false)), "as the helper says them")
+  debug_assert(cu_read_grants(f.ports()) == Ok(cu_told(true, false, some=true)), "as the helper says them")
   debug_assert(f.ran == [
     [cu_app + "/Contents/MacOS/CommaComputerUseDaemon", "--prepare-app"],
     ["/usr/bin/open", "-n", "-g", "-W", "--stdout", "/mock/p/status.json", "--stderr", "/mock/p/stderr", cu_own, "--args", "--permissions-status"],
@@ -75,7 +79,10 @@ test "M-34 helper: its grants are read by its own app, installed first, and what
   debug_assert(f.files == ["made", "read /mock/p/status.json", "gone /mock/p"], "read before it is put away")
   // (gone before `open` could wait for it: it has answered)
   f.opened = cu_ran(1, stderr=" Unable to block on applications (initial call to kevent() failed: No such process)\n")
-  debug_assert(cu_read_grants(f.ports()) == Ok((true, false)), "ended at once: its answer stands")
+  debug_assert(cu_read_grants(f.ports()) == Ok(cu_told(true, false, some=true)), "ended at once: its answer stands")
+  // (a helper from before macOS 27.3)
+  f.wrote = Some("{\"ok\":true,\"permissions\":{\"accessibility\":true,\"screenRecording\":true}}\n")
+  debug_assert(cu_read_grants(f.ports()) == Ok(cu_told(true, true)), "nothing said of chosen apps: none")
 }
 
 test "M-34 helper: no answer is an error, never a grant, and leaves nothing behind" {
@@ -206,13 +213,13 @@ struct CuRig {
   workers : Array[ui::Worker[CuCmd, CuEv]]
 }
 
-fn cu_rig(attached~ : Bool = true) -> CuRig {
+fn cu_rig(attached~ : Bool = true, notices_settings~ : () -> Bool = fn() { true }) -> CuRig {
   let b = signed_in_bridge()
   let sys = fake_os()
   // (Comma's own grants, which are not the helper's)
   sys.granted.push(hostapi::SystemPermission::Accessibility.to_int())
   sys.granted.push(hostapi::SystemPermission::ScreenRecording.to_int())
-  let o = install_os_system(b, ports=sys.ports(), mac=true)
+  let o = install_os_system(b, ports=OsPorts::{ ..sys.ports(), notices_settings }, mac=true)
   b.on_shell(fn(e : comma_app_state::Effect) { let _ = o.effect(e) })
   let t = ui::Tester::tree(fn(root : view::View) { o.follow(root) })
   t.app_state(true, true)
@@ -249,7 +256,7 @@ fn CuRig::read(self : CuRig) -> Unit {
   self.act(comma_app_state::AppAction::ReadHostPermissions)
 }
 
-fn CuRig::says(self : CuRig, got : Result[(Bool, Bool), String]) -> Unit {
+fn CuRig::says(self : CuRig, got : Result[CuGrants, String]) -> Unit {
   self.answer[self.answer.length() - 1](CuEv::Grants(got))
   self.t.frame(ms=16.0)
 }
@@ -298,15 +305,19 @@ test "M-34 grants: Accessibility and Screen Recording are the helper's, never Co
   debug_assert(r.reads == 0 && r.grants_are(cu_wait, cu_wait) && r.row() == "", "nobody looks at them: no helper run, nothing made up")
   r.read()
   debug_assert(r.reads == 1 && r.grants_are(cu_wait, cu_wait, reading=true), "asked of the helper")
-  r.says(Ok((true, false)))
+  r.says(Ok(cu_told(true, false)))
   debug_assert(r.grants_are(cu_yes, cu_no) && r.row() == "", "one of the two: the row is not granted")
   r.read()
   debug_assert(r.grants_are(cu_yes, cu_no, reading=true), "read again: the last answer meanwhile")
-  r.says(Ok((true, true)))
+  r.says(Ok(cu_told(true, true)))
   debug_assert(r.grants_are(cu_yes, cu_yes) && r.row() == "true", "both")
   r.read()
-  r.says(Ok((false, false)))
-  debug_assert(r.grants_are(cu_no, cu_no) && r.row() == "", "taken back in System Settings")
+  r.says(Ok(cu_told(false, true, some=true)))
+  debug_assert(r.grants_are(cu_no, cu_yes) && r.hp().chosen_apps_only && r.row() == "", "Accessibility for some apps alone: said, and not granted")
+  r.read()
+  debug_assert(r.hp().chosen_apps_only, "read again: the last answer meanwhile")
+  r.says(Ok(cu_told(false, false)))
+  debug_assert(r.grants_are(cu_no, cu_no) && !r.hp().chosen_apps_only && r.row() == "", "taken back in System Settings")
   debug_assert(r.sys.prompted.length() == 0 && r.sys.panes.length() == 0, "the system asked for nothing in Comma's name")
   r.t.dispose()
 }
@@ -318,7 +329,7 @@ test "M-34 grants: a read that fails is said, tried again, and never takes an an
   debug_assert(r.grants_are(cu_unread, cu_unread), "no answer yet: not readable")
   r.read()
   debug_assert(r.reads == 2 && r.grants_are(cu_wait, cu_wait, reading=true), "tried again: being read")
-  r.says(Ok((true, false)))
+  r.says(Ok(cu_told(true, false)))
   debug_assert(r.grants_are(cu_yes, cu_no), "read")
   r.read()
   r.says(Err("ComputerUse permissions failed with code 1: Command stopped."))
@@ -332,7 +343,7 @@ test "M-34 grants: one read at a time; the system's own refreshes run no helper"
   r.read()
   r.read()
   debug_assert(r.reads == 1, "asked again while it reads: that one")
-  r.says(Ok((false, false)))
+  r.says(Ok(cu_told(false, false)))
   r.back()
   r.t.post(hostapi::system_channel, "{\"permission_changed\":0}")
   r.t.frame(ms=16.0)
@@ -393,10 +404,107 @@ test "M-34 grants: without a helper's threads, or once they are closed, nothing 
   for w in r.workers {
     w.close()
   }
-  r.answer[0](CuEv::Grants(Ok((true, true))))
+  r.answer[0](CuEv::Grants(Ok(cu_told(true, true))))
   r.t.frame(ms=16.0)
   debug_assert(!r.grants_are(cu_yes, cu_yes), "answered after the quit: nobody hears")
   r.act(comma_app_state::AppAction::RequestHostPermission("accessibility"))
   debug_assert(r.told("accessibility") == (1, false) && r.pending() == "", "nothing opened")
+  r.t.dispose()
+}
+
+test "v2 return during a helper read follows the stale chosen-apps answer once" {
+  let r = cu_rig()
+  let grant = fn() {
+    let facts = comma_app_state::ObFacts::{ ..comma_app_state::ObFacts::untold(), permissions: comma_app_state::ObFact::FactKnown(r.hp()) }
+    comma_app_state::ob_grant(facts, "accessibility")
+  }
+  r.read()
+  r.back()
+  r.read()
+  r.read()
+  debug_assert(r.reads == 1, "no parallel read")
+  r.says(Ok(cu_told(false, true, some=true)))
+  debug_assert(grant() == comma_app_state::ObGrant::GrantPartly, "the stale answer is partial")
+  debug_assert(r.reads == 2 && r.hp().reading, "one fresh read after returning")
+  r.says(Ok(cu_told(true, true)))
+  debug_assert(r.reads == 2 && !r.hp().reading && grant() == comma_app_state::ObGrant::GrantGiven && r.row() == "true", "full access, no polling")
+  r.t.dispose()
+}
+
+test "v2 return from privacy panes never asks the helper to open again" {
+  let notices = signals::ref_new(0)
+  let r = cu_rig(notices_settings=fn() { notices.v = notices.v + 1; true })
+  r.act(comma_app_state::AppAction::RequestHostPermission("screenRecording"))
+  debug_assert(r.opens == ["screenRecording"] && r.sys.panes.length() == 0, "Allow opens the helper")
+  r.shows(0)
+  r.read()
+  r.says(Ok(cu_told(true, true, some=true)))
+  debug_assert(r.hp().chosen_apps_only && r.row() == "", "limited access is not full access")
+  for id in ["accessibility", "screenRecording", "notifications"] {
+    r.act(comma_app_state::AppAction::OpenHostPermissionSettings(id))
+    debug_assert(r.pending() == id && r.told(id).1, "pane opened")
+    r.back()
+    debug_assert(r.pending() == "", "back in Comma")
+  }
+  debug_assert(r.sys.panes == [hostapi::SystemPermission::Accessibility.to_int(), hostapi::SystemPermission::ScreenRecording.to_int()] && notices.v == 1, "each opens its own pane")
+  debug_assert(r.opens == ["screenRecording"] && r.sys.prompted.length() == 0 && r.reads == 1, "no extra prompts or unsolicited reads")
+  r.sys.opens = false
+  r.act(comma_app_state::AppAction::OpenHostPermissionSettings("accessibility"))
+  debug_assert(r.pending() == "" && r.told("accessibility") == (2, false), "failed to open, not pending")
+  r.t.dispose()
+}
+
+test "v2 return still rereads after a failed probe, without polling" {
+  let r = cu_rig()
+  r.read()
+  r.back()
+  r.read()
+  r.back()
+  r.read()
+  r.says(Err("helper unavailable"))
+  debug_assert(r.reads == 2 && r.hp().reading, "two returns collapse to one retry")
+  r.says(Ok(cu_told(true, true)))
+  r.back()
+  debug_assert(r.reads == 2 && r.grants_are(cu_yes, cu_yes), "no grants page asking, no more reads")
+  r.t.dispose()
+}
+
+test "grants v2 return keeps reading through a stale reply or error" {
+  for failed in [false, true] {
+    let r = cu_rig()
+    r.read()
+    r.back()
+    r.read()
+    let seen : Array[comma_app_state::HostPermissions] = []
+    let stop = signals::effect(fn() { seen.push(r.b.model.host_permissions.get()) })
+    // Effects may batch both answers into one frame. Count the dispatches too.
+    let before = r.b.model.rev.untracked()
+    if failed { r.says(Err("old probe")) } else { r.says(Ok(cu_told(false, true, some=true))) }
+    stop()
+    debug_assert(r.b.model.rev.untracked() == before + 1, "only the still-reading snapshot is dispatched")
+    debug_assert(r.reads == 2 && r.hp().reading && seen.length() > 0)
+    for hp in seen {
+      debug_assert(hp.reading, "no settled pulse between probes")
+      if failed {
+        let facts = comma_app_state::ObFacts::{ ..comma_app_state::ObFacts::untold(), permissions: comma_app_state::ObFact::FactKnown(hp) }
+        debug_assert(hp.accessibility == comma_app_state::PermStatus::PermChecking && comma_app_state::ob_grant(facts, "accessibility") == comma_app_state::ObGrant::GrantChecking, "no unreadable flash")
+      }
+    }
+    r.says(Ok(cu_told(true, true)))
+    debug_assert(r.grants_are(cu_yes, cu_yes))
+    r.t.dispose()
+  }
+}
+
+test "grants v2 return Computer Use settings opens only the missing pane" {
+  let r = cu_rig()
+  for partial in [true, false] {
+    r.read()
+    r.says(Ok(cu_told(true, partial, some=partial)))
+    r.act(comma_app_state::AppAction::OpenHostPermissionSettings("computerUse"))
+    debug_assert(r.pending() == "computerUse" && r.told("computerUse").1, "opened the missing pane")
+    r.back()
+  }
+  debug_assert(r.sys.panes == [hostapi::SystemPermission::Accessibility.to_int(), hostapi::SystemPermission::ScreenRecording.to_int()] && r.opens.length() == 0)
   r.t.dispose()
 }

@@ -1,0 +1,132 @@
+// The onboarding (onboarding_v2.pion) in a real window, to be looked at or recorded off the screen, and the script that
+// goes through it there. main.pion asks for either before it draws any picture.
+//
+//   COMMA_DUMP_OB_SCRIPT=<path>  the film's whole way through, written there for INVAR_DRIVE: the welcome, its button, the
+//                                four steps, Home, then 1.5 s of rest. One script does for light and dark.
+//   COMMA_DUMP_OB_HZ=120         for a display of 120 frames a second (else 60): a script's pointer takes a step a frame
+//   COMMA_LIVE_OB=light|dark     the window, 1440 × 900, with a desktop drawn in it, light or dark whatever the machine is
+//                                set to; what its frames cost, by the real clock, on stderr as it ends (a script's `exit`
+//                                or `quit`, or ⌘Q)
+//   COMMA_LIVE_HAND=1            a pointer drawn in it: a script moves none of the system's
+//   COMMA_LIVE_SHEET=1           over the real desktop instead: a clear window from under the menu bar to the display's
+//                                foot, as the app's (a script for it says `window 1` first, and its own size's places)
+//
+// Its faces are the pictures': COMMA_SHOTS_FONT and COMMA_SHOTS_MONO.
+
+import "comma_app"
+import "comma_i18n"
+import "comma_ui"
+import "film"
+import "hostapi"
+import "ui"
+import "view"
+
+// (what each frame cost, and how long after the one before it came; a longer pause than `ob_live_rest` is no late frame:
+// nothing moved)
+let ob_live_rest : Double = 80.0
+
+struct ObLivePace {
+  cost : ObShotCost
+  gaps : Array[Int]
+  gpu : Array[Int]
+  mut at : Double
+  mut said : Bool
+}
+
+fn ObLivePace::takes(self : ObLivePace, s : ui::FrameStats) -> Unit {
+  self.cost.takes(s)
+  let gap = s.frame_at_ms - self.at
+  if self.at >= 0.0 && gap < ob_live_rest {
+    self.gaps.push((gap * 1000.0).round().to_int())
+  }
+  self.at = s.frame_at_ms
+  if s.gpu_ms >= 0.0 {
+    self.gpu.push((s.gpu_ms * 1000.0).round().to_int())
+  }
+}
+
+fn ObLivePace::says(self : ObLivePace, world : World, name : String) -> Unit {
+  if self.said {
+    return
+  }
+  self.said = true
+  let hz = hostapi::display_hz()
+  let period = 1000000.0 / (if hz > 0.0 { hz } else { 60.0 })
+  let mut late = 0
+  let mut moving = 0
+  for g in self.gaps {
+    moving += g
+    if g.to_double() > 1.5 * period {
+      late += 1
+    }
+  }
+  io_eprintln("LIVE \{name}: display_hz=\{hz} moving_s=\{moving / 1000000} from_frame_to_frame_ms n=\{self.gaps.length()} \{ob_shot_spread(self.gaps)} late=\{late} | gpu_ms n=\{self.gpu.length()} \{ob_shot_spread(self.gpu)}")
+  self.cost.says("live \{name}", to=fn(line : String) { io_eprintln(line) })
+}
+
+///|
+/// What main.pion ends with where the environment asks for the window or the script; None where it asks for neither.
+fn onboarding_v2_live(world : World) -> Option[Int] {
+  let path = ui::env("COMMA_DUMP_OB_SCRIPT")
+  if path != "" {
+    let hz = if ui::env("COMMA_DUMP_OB_HZ") == "120" { 120.0 } else { 60.0 }
+    let ok = film::write_file_string(path, ob_shot_film(hz~) + "\nwait 1500\nexit\n")
+    io_eprintln("onboarding: \{path} \{if ok { "written" } else { "not written" }}")
+    return Some(if ok { 0 } else { 1 })
+  }
+  let mode = ui::env("COMMA_LIVE_OB")
+  if mode != "light" && mode != "dark" {
+    return None
+  }
+  if ui::env("COMMA_SHOTS_FONT") == "" || ui::env("COMMA_SHOTS_MONO") == "" {
+    io_eprintln("onboarding: COMMA_SHOTS_FONT or COMMA_SHOTS_MONO is not said: the system's own face stands in for it")
+  }
+  let dark = mode == "dark"
+  let hand = ui::env("COMMA_LIVE_HAND") == "1"
+  comma_ui::set_dark(Some(dark))
+  comma_ui::set_theme(None)
+  comma_app::set_locale(comma_i18n::Locale::En)
+  // (Home goes by the system's light or dark and by the machine's time zone: here both are the pictures', or the same
+  // window has one look by day and another at dusk, and its meetings are at night a few time zones on)
+  let machine = hostapi::host()
+  machine.system_dark = fn() -> Bool { dark }
+  machine.utc_offset_min = fn(_at : Double) -> Int { 0 }
+  hostapi::set_dark(dark)
+  let pace = ObLivePace::{ cost: ObShotCost::{ moved: [], laid: [], long: [], first: -1.0 }, gaps: [], gpu: [], at: -1.0, said: false }
+  let _ = ui::on_frame_stats(fn(s : ui::FrameStats) { pace.takes(s) })
+  // (a script's end leaves without asking the app; a person's ⌘Q asks it)
+  ui::enable_drive()
+  ui::trace_steps(fn(line : String, moment : ui::StepMoment) {
+    if moment == ui::StepMoment::Began && (line == "exit" || line == "quit") {
+      pace.says(world, mode)
+    }
+  })
+  hostapi::set_before_quit(fn() -> Bool {
+    pace.says(world, mode)
+    true
+  })
+  if ui::env("COMMA_LIVE_SHEET") == "1" {
+    ob_live_sheet(dark, hand)
+  } else {
+    hostapi::window_setup(ob_shot_w, ob_shot_h, ob_shot_w, ob_shot_h, inset=false)
+    ui::run("Comma", ob_shot_scene(ob_shot_w, ob_shot_h, dark, ob_shot_draft(false), hand~), theme=comma_ui::ui_theme)
+  }
+  Some(0)
+}
+
+// (the app's own sheet, comma_desktop onboarding_window.pion: the first window only opens it, and steps aside)
+fn ob_live_sheet(dark : Bool, hand : Bool) -> Unit {
+  ui::set_window_tree(fn(wid : Int, _what : String) -> (view::View) -> Unit {
+    let (full, work) = (ui::screen_full_bounds(wid), ui::screen_work_area(wid))
+    ob_shot_scene(full.2, full.1 + full.3 - work.1, dark, ob_shot_draft(false), hand~, bare=true, dock=comma_app::dock_band(full, work))
+  })
+  ui::run("Comma", fn(root : view::View) {
+    let _ = ui::after(root, 200.0, fn() {
+      let (full, work) = (ui::screen_full_bounds(0), ui::screen_work_area(0))
+      let wid = ui::window_open_here("{\"what\":\"onboarding:sheet\",\"role\":\"onboarding\",\"title\":\"Comma\",\"borderless\":true,\"clear\":true,\"level\":\"main_menu\",\"stepDownOnResign\":true,\"ignoresMouseEvents\":false,\"x\":\{full.0},\"y\":\{work.1},\"w\":\{full.2},\"h\":\{full.1 + full.3 - work.1}}")
+      if wid > 0 {
+        hostapi::window_set_visible(0, false)
+      }
+    })
+  }, theme=comma_ui::ui_theme)
+}

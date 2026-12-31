@@ -8,7 +8,32 @@ defmodule SalixWeb.Dashboard.PlatformModelsLiveTest do
 
   alias SalixAgent.{AccountPool, PlatformModels}
 
+  defmodule Prices do
+    def quote(
+          %{
+            resource_kind: "audio",
+            provider: "openrouter",
+            sku: "paid-audio",
+            component: "model_seconds",
+            meter_unit: "second"
+          },
+          _at
+        ),
+        do: {:ok, %{usd_micros_per_unit: Decimal.new(1)}}
+
+    def quote(_route, _at), do: {:error, :missing_pricing}
+  end
+
   setup do
+    previous = SystemsRuntime.get_env(:salix_agent, :media_billing_mod)
+    SystemsRuntime.put_env(:salix_agent, :media_billing_mod, Prices)
+
+    on_exit(fn ->
+      if previous,
+        do: SystemsRuntime.put_env(:salix_agent, :media_billing_mod, previous),
+        else: SystemsRuntime.delete_env(:salix_agent, :media_billing_mod)
+    end)
+
     platform = AccountPool.platform_tenant()
 
     on_exit(fn ->
@@ -86,6 +111,32 @@ defmodule SalixWeb.Dashboard.PlatformModelsLiveTest do
     |> render_submit()
 
     assert render(view) =~ "Could not save"
+  end
+
+  test "only a priced or cleared transcription tier can be saved", %{conn: conn, profile: profile} do
+    {:ok, view, _html} = live(conn, "/dash/platform-model")
+
+    save = fn id, model ->
+      view
+      |> form("#platform-models-form", %{
+        "tiers" => %{"transcription" => %{"profile_id" => id, "model" => model}}
+      })
+      |> render_submit()
+    end
+
+    save.(profile["id"], "unpriced-audio")
+    assert render(view) =~ "transcription model needs an active positive price"
+    refute PlatformModels.configured?("transcription")
+
+    save.(profile["id"], "paid-audio")
+    assert render(view) =~ "Platform model saved."
+
+    assert {:ok, %{"provider" => "openrouter", "model" => "paid-audio"}} =
+             PlatformModels.llm("transcription")
+
+    save.("", "")
+    assert render(view) =~ "Platform model saved."
+    refute PlatformModels.configured?("transcription")
   end
 
   test "the platform route table routes to models the platform's keys serve", %{conn: conn} do

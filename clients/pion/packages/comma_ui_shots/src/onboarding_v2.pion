@@ -1,0 +1,462 @@
+// The onboarding, second version (comma_app onboarding_v2.pion), on a 1440 × 900 desktop at 2x, light and dark. Its host
+// is acted here: a sign-in, a phone, a grant and the server answer after a while, as the real ones would, into the app's
+// own model, where the onboarding reads all of it; Home on it is the real one, on a model of made-up people.
+//
+//   onboarding-v2-{00-light,01-welcome,02-split,03-settle,10-tools,11-growing,12-connected,20-router,21-answered,22-telegram,23-signal,24-linked,30-see,31-act,32-tell,33-told,40-space,41-glacier,42-peony,43-midnight,50-leaving,51-home}-{light,dark}.png
+//   onboarding-v2-{tools,router,mac,space}-zh-light.png   onboarding-v2-{tools,router,mac,space}-small-light.png (1180 × 760)
+//   onboarding-v2-{tools,router,mac,space}-large-light.png (the window zoomed 1.3 times)
+//   onboarding-v2-{tools,router,mac,space}-wide-light.png (1920 × 1080)
+//   onboarding-v2-{checking,partly,unsaved}-light.png (a grant still being read, Accessibility for chosen apps alone, a Space refused)
+//   onboarding-v2-{picked,unnamed}-light.png (the last grant asked for first, a Space whose name was taken out)
+//   onboarding-v2-windows-light.png (iMessage being linked on a PC: three steps, its own keys)
+//   onboarding-v2-{light,dark}.mp4, onboarding-v2-in-{light,dark}.mp4 (the opening alone)   (COMMA_SHOTS_FILM=1)
+// In a window of its own instead: onboarding_v2_live.pion.
+
+import "comma_app"
+import "comma_app_state"
+import "comma_i18n"
+import "comma_icons"
+import "comma_tokens"
+import "comma_ui"
+import "film"
+import "paint"
+import "signals"
+import "ui"
+import "view"
+
+let ob_shot_w : Double = 1440.0
+
+let ob_shot_h : Double = 900.0
+
+fn ob_shot_page(id : String, title : String, payload : String) -> Option[comma_app_state::UiWidget] {
+  spaces_page(id, title, "", payload)
+}
+
+fn ob_shot_payload(id : String) -> (String, String) {
+  let zh = comma_app::locale() == comma_i18n::Locale::ZhCn
+  let say = fn(en : String, cn : String) -> String { if zh { cn } else { en } }
+  let metric = fn(title : String, icon : String, value : String, unit : String, label : String, caption : String) -> (String, String) {
+    (title, "{\"version\":5,\"summary\":\"\{title}\",\"view\":{\"type\":\"surface\",\"title\":\"\{title}\",\"icon\":\"\{icon}\",\"children\":[{\"type\":\"metric\",\"value\":\"\{value}\",\"unit\":\"\{unit}\",\"label\":\"\{label}\",\"caption\":\"\{caption}\"}]}}")
+  }
+  match id {
+    "gmail" => metric(say("To answer", "待回邮件"), "gmail", "4", say("mails", "封"), say("Lin, Kai and 2 more", "Lin、Kai 和另外 2 人"), say("Since yesterday", "昨天起"))
+    "github" => metric(say("Reviews", "待看 review"), "github", "2", say("open", "个"), say("Waiting on you", "在等你"), "#418, #421")
+    "weather" => {
+      let (city, sky) = (say("Tokyo", "东京"), say("Clouds", "多云"))
+      (city, "{\"version\":5,\"summary\":\"\{city} 26°\",\"view\":{\"type\":\"surface\",\"title\":\"\{city}\",\"icon\":\"partly-cloudy\",\"children\":[{\"type\":\"gauge\",\"value\":26,\"min\":21,\"max\":29,\"valueText\":\"26°\",\"label\":\"\{sky}\",\"ends\":[\"21°\",\"29°\"]}]}}")
+    }
+    _ => metric(say("Next holiday", "下个假日"), "calendar", "12", say("days", "天"), say("Marine Day", "海之日"), say("Mon, Jul 15", "7月15日 周一"))
+  }
+}
+
+fn ob_shot_widget(id : String, space : String, beside : Bool, title : String, payload : String) -> comma_app_state::HomeWidget {
+  comma_app_state::HomeWidget::{ ..spaces_widget(id, space, comma_app_state::HomeWidgetKind::HomePage, false, beside, title), page: ob_shot_page(id, title, payload), page_ms: comma_app_state::fixture_now_ms }
+}
+
+// (a new account's Home, as home_onboarding.ex seeds it: the weather and the next holiday)
+fn ob_shot_model(w : Double, h : Double, platform : comma_app_state::Platform) -> comma_app_state::AppModel {
+  let m = comma_app_state::AppModel::new(w~, h~, tasks=[], platform~)
+  shot_home_desk(m, 139)
+  let _ = m.dispatch(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Loaded(comma_app_state::SettingsFeed::{ ..m.settings_feed.untracked(), home_spaces_enabled: true })))
+  let _ = m.dispatch(comma_app_state::AppAction::Clock(comma_app_state::fixture_now_ms))
+  let (sky, degrees) = ob_shot_payload("weather")
+  let (holiday, days) = ob_shot_payload("holiday")
+  let widgets = [
+    ob_shot_widget("home-weather", "home", false, sky, degrees),
+    ob_shot_widget("home-holiday", "home", true, holiday, days),
+  ]
+  // (no card that asks for a calendar beside a step that does)
+  let layout = comma_app_state::HomeLayout::{ key: "w", dismissed: ["meetings"], dismissed_loops: [], spaces: [comma_app_state::HomeSpace::new("home", "", is_default=true)], widgets }
+  let _ = m.dispatch(comma_app_state::AppAction::Spaces(comma_app_state::SpacesAct::SpacesRows(layout, true, 0, "0f3c9a77")))
+  m
+}
+
+fn ob_shot_meetings(m : comma_app_state::AppModel) -> Unit {
+  let now = comma_app_state::fixture_now_ms
+  let zh = comma_app::locale() == comma_i18n::Locale::ZhCn
+  let meeting = fn(id : String, title : String, from : Int, till : Int, app : String) {
+    comma_app_state::UpcomingMeetingItem::{ id, occurrence_key: id + ":1", title, start_ms: now + from.to_int64() * 60000L, end_ms: now + till.to_int64() * 60000L, meeting_url: "https://meet.google.com/abc-defg-hij", meeting_platform: app, html_link: "", source_toolkit: "googlecalendar", bot_eligible: true, attendee_count: 3, attendees: [("Lin Park", "lin@example.com"), ("Kai Ito", "kai@example.com"), ("Ana Ruiz", "ana@example.com")] }
+  }
+  m.act(comma_app_state::AppAction::UpcomingMeetingsLoaded(comma_app_state::UpcomingMeetingsFeed::{ calendar_connected: true, meetings: [meeting("review", if zh { "设计评审" } else { "Design review" }, 74, 119, "google_meet"), meeting("plan", if zh { "发布排期" } else { "Launch planning" }, 170, 230, "zoom")], loading: false, error: false }))
+}
+
+struct ObShotHost {
+  m : comma_app_state::AppModel
+  // (what goes otherwise than asked: "partly" Accessibility for chosen apps alone, "unsaved" the Space refused, "" nothing)
+  trouble : String
+  flow : signals::Signal[comma_app_state::ObFlow]
+  at : signals::Ref[Option[(comma_app::ObHost, view::View)]]
+  // (the Space being made with what will stand on it, as Home shows it: till it is made the app has none of it)
+  drawn : signals::Signal[Option[(comma_app_state::HomeSpace, Array[comma_app_state::HomeWidget])]]
+}
+
+fn ObShotHost::facts(self : ObShotHost) -> comma_app_state::ObFacts {
+  self.m.onboarding_facts(self.m.platform == comma_app_state::Platform::MacOS, comma_app_state::fixture_now_ms)
+}
+
+fn ObShotHost::layout(self : ObShotHost, change : (comma_app_state::HomeLayout) -> comma_app_state::HomeLayout) -> Unit {
+  comma_ui::cause(fn() { self.m.spaces_home.layout.set(change(self.m.spaces_home.layout.untracked())) })
+}
+
+// (the tools the app has read, those of `ids` connected)
+fn ob_shot_tools(m : comma_app_state::AppModel, ids : Array[String], acting~ : Array[(String, comma_app_state::PluginActivity)] = []) -> Unit {
+  let list : Array[comma_app_state::Plugin] = []
+  for id in comma_app_state::ob_tool_ids {
+    let installed = ids.contains(id)
+    list.push(comma_app_state::Plugin::{ ..comma_app_state::fixture_plugins()[0], id, name: id, installed, status: if installed { comma_app_state::PluginStatus::Connected } else { comma_app_state::PluginStatus::NeedsSetup } })
+  }
+  m.act(comma_app_state::AppAction::PluginsFed(list, comma_app_state::PluginsFeed::{ load: comma_app_state::PluginsLoad::PluginsReady, acting }))
+}
+
+// (a channel as the server would tell of it: made-up numbers, names and codes)
+fn ob_shot_channel(id : String, state : comma_app_state::ChannelState) -> comma_app_state::ChannelRow {
+  let line = "+1 (555) 010-0142"
+  let row = comma_app_state::ChannelRow::{ ..comma_app_state::channel_row_new(id), state }
+  match (state, id) {
+    (comma_app_state::ChannelState::ChannelLinked, _) => comma_app_state::ChannelRow::{ ..row, linked: true, who: if id == "telegram" { "@lin_park" } else { "+1 (555) 010-0187" } }
+    (comma_app_state::ChannelState::ChannelPending, "telegram") => comma_app_state::ChannelRow::{ ..row, attempt: true, detail: "comma_example_bot" }
+    (comma_app_state::ChannelState::ChannelPending, "signal") => comma_app_state::ChannelRow::{ ..row, attempt: true, detail: line, sender: line, code: "comma connect 7QX204" }
+    (comma_app_state::ChannelState::ChannelPending, _) => comma_app_state::ChannelRow::{ ..row, attempt: true, detail: line, code: "comma connect 8F3K20" }
+    _ => row
+  }
+}
+
+// (all three of them set up on this server, `id` as it now stands)
+fn ob_shot_channels(m : comma_app_state::AppModel, id : String, state : comma_app_state::ChannelState) -> Unit {
+  let had = m.more.channels.untracked().channels
+  let channels : Array[comma_app_state::ChannelRow] = []
+  for each in comma_app_state::ob_channel_ids {
+    let mut row = ob_shot_channel(each, if each == id { state } else { comma_app_state::ChannelState::ChannelOff })
+    for r in had {
+      if r.id == each && each != id {
+        row = r
+      }
+    }
+    channels.push(row)
+  }
+  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::Channels(comma_app_state::ChannelsFeed::{ ..comma_app_state::channels_none, channels }))))
+}
+
+// (a tool is connected: its widget is being made, then it is there; Google also brings the day's meetings)
+fn ObShotHost::grows(self : ObShotHost, id : String) -> Unit {
+  let (title, payload) = ob_shot_payload(id)
+  let nth = signals::untracked(fn() { self.facts().connected().length() })
+  let made = "home-" + id
+  self.layout(fn(l) {
+    let widgets = l.widgets.copy()
+    widgets.push(comma_app_state::HomeWidget::{ ..ob_shot_widget(made, "home", nth % 2 == 0, title, payload), page: None, asked: Some(comma_app_state::HomeWidgetAsk::new(title, title, comma_app_state::fixture_now_ms)) })
+    comma_app_state::HomeLayout::{ ..l, widgets }
+  })
+  match self.at.v {
+    Some((_, root)) => {
+      let _ = ui::after(root, 1500.0, fn() {
+        self.layout(fn(l) {
+          let widgets : Array[comma_app_state::HomeWidget] = []
+          for w in l.widgets {
+            widgets.push(if w.id == made { ob_shot_widget(made, "home", nth % 2 == 0, title, payload) } else { w })
+          }
+          comma_app_state::HomeLayout::{ ..l, widgets }
+        })
+      }, later=true)
+    }
+    None => ()
+  }
+}
+
+fn ObShotHost::carry(self : ObShotHost, x : comma_app_state::ObFx) -> Unit {
+  guard self.at.v is Some((host, root)) else { return }
+  let later = fn(ms : Double, f : () -> Unit) { let _ = ui::after(root, ms, fn() { comma_ui::cause(f) }, later=true) }
+  let tell = fn(e : comma_app_state::ObEvent) { comma_app::onboarding_v2_tell(self.flow, host, e) }
+  match x {
+    comma_app_state::ObFx::FxConnect(ask) => {
+      let id = ask.id
+      tell(comma_app_state::ObEvent::ObAnswered(ask, true))
+      let feed = self.m.plugins_feed.untracked()
+      if feed.waits(id) { return }
+      let acting = feed.acting.copy()
+      acting.push((id, comma_app_state::PluginActivity::PluginAuthorizing))
+      self.m.act(comma_app_state::AppAction::PluginsFed(self.m.plugins.untracked(), comma_app_state::PluginsFeed::{ ..feed, acting }))
+      later(1100.0, fn() {
+        let list = signals::untracked(fn() { self.facts().connected() }).copy()
+        list.push(id)
+        let rest : Array[(String, comma_app_state::PluginActivity)] = []
+        for x in self.m.plugins_feed.untracked().acting {
+          if x.0 != id { rest.push(x) }
+        }
+        ob_shot_tools(self.m, list, acting=rest)
+        let _ = ui::after(root, 620.0, fn() {
+          if id == "google" {
+            ob_shot_meetings(self.m)
+            self.layout(fn(l) {
+              let widgets = l.widgets.copy()
+              widgets.push(spaces_widget("home-meet", "home", comma_app_state::HomeWidgetKind::HomeBuiltin("meetings"), true, false, ""))
+              comma_app_state::HomeLayout::{ ..l, widgets }
+            })
+          }
+          self.grows(if id == "google" { "gmail" } else { id })
+        }, later=true)
+      })
+    }
+    comma_app_state::ObFx::FxAllow(ask) => later(360.0, fn() {
+      let p = self.m.host_permissions.untracked()
+      let g = comma_app_state::PermStatus::PermGranted
+      let partly = ask.id == "accessibility" && self.trouble == "partly"
+      self.m.act(comma_app_state::AppAction::HostPermissionsLoaded(match ask.id {
+        "screenRecording" => comma_app_state::HostPermissions::{ ..p, screen_recording: g }
+        "accessibility" => comma_app_state::HostPermissions::{ ..p, accessibility: g, chosen_apps_only: partly }
+        _ => comma_app_state::HostPermissions::{ ..p, notifications: g }
+      }))
+      tell(comma_app_state::ObEvent::ObAnswered(ask, !partly))
+    })
+    // (what the channel gives to link it by, then, for the first, someone who does it)
+    comma_app_state::ObFx::FxLink(ask, _) => {
+      later(420.0, fn() {
+        ob_shot_channels(self.m, ask.id, comma_app_state::ChannelState::ChannelPending)
+        tell(comma_app_state::ObEvent::ObAnswered(ask, true))
+      })
+      if ask.id == "imessage" {
+        later(2100.0, fn() { ob_shot_channels(self.m, ask.id, comma_app_state::ChannelState::ChannelLinked) })
+      }
+    }
+    // (made, the app has it as it was drawn, and open, before that is told)
+    comma_app_state::ObFx::FxMake(space, ask, _) => later(180.0, fn() {
+      let ok = self.trouble != "unsaved"
+      match self.drawn.untracked() {
+        Some((made, widgets)) if ok => {
+          self.layout(fn(l) { l.with_space(made, widgets) })
+          self.m.act(comma_app_state::AppAction::Spaces(comma_app_state::SpacesAct::SpacesOpen(space)))
+        }
+        _ => ()
+      }
+      tell(comma_app_state::ObEvent::ObSaved(space, ok, ask, ""))
+    })
+    _ => ()
+  }
+}
+
+// (the draft as Home will have it: a Space of its own, and on it what its tools bring)
+fn ObShotHost::preview(self : ObShotHost, d : Option[comma_app_state::ObDraft]) -> Unit {
+  let id = self.flow.untracked().space_id
+  self.drawn.set(match d {
+    Some(d) => {
+      let widgets : Array[comma_app_state::HomeWidget] = []
+      let mut small = 0
+      for w in d.widgets(signals::untracked(fn() { self.facts() })) {
+        if w == "meetings" {
+          widgets.push(spaces_widget(id + "-meet", id, comma_app_state::HomeWidgetKind::HomeBuiltin("meetings"), true, false, ""))
+        } else {
+          let (title, payload) = ob_shot_payload(w)
+          widgets.push(ob_shot_widget(id + "-" + w, id, small % 2 == 1, title, payload))
+          small += 1
+        }
+      }
+      Some((comma_app_state::HomeSpace::{ ..comma_app_state::HomeSpace::new(id, d.name, icon=d.icon), theme: d.theme }, widgets))
+    }
+    None => None
+  })
+}
+
+// (a desktop to come up over: a plain picture, the menu bar, the Dock with apps this account has)
+fn ob_shot_desktop(root : view::View, w : Double, h : Double, dark : Bool) -> Unit {
+  let _ = root.box(fn(d : view::View) -> Unit {
+    let _ = d.over(.Is(true)).points(.Is(false))
+    .gradient(.Is(Some(paint::linear_gradient(from=if dark { 0x1B2436FFL } else { 0x4A86F2FFL }, to=if dark { 0x3A2F45FFL } else { 0xA9CCFFFFL }))))
+    let _ = d.box(fn(bar : view::View) -> Unit {
+      let ink = if dark { 0xFFFFFFFFL } else { 0x101318FFL }
+      let _ = bar.over(.Is(true), edges=(Some(0.0), Some(0.0), Some(0.0), None)).height(.Is(Some(30.0))).padding(.Is((20.0, 0.0, 16.0, 0.0))).row(.Is(true)).gap(.Is(20.0)).lines_up(.Is(Some(view::Along::Middle)))
+      for i, s in ["Comma", "File", "Edit", "View", "Window"] {
+        let _ = comma_ui::text_node(bar, fn() { s }, role=comma_tokens::type_small, weight=if i == 0 { 600 } else { 450 }, ink=fn() { ink }, one_line=true)
+      }
+      let _ = comma_app::spring_node(bar)
+      let _ = comma_ui::text_node(bar, fn() { "Wed Jul 3  9:41" }, role=comma_tokens::type_small, ink=fn() { ink }, one_line=true)
+    })
+    let apps = ["GoogleProviderLogo", "SlackProviderLogo", "GithubProviderLogo", "LinearProviderLogo", "NotionProviderLogo", "FigmaProviderLogo", "TelegramProviderLogo", "ZoomProviderLogo"]
+    let dw = (apps.length() + 1).to_double() * 58.0 + 14.0
+    let _ = d.box(fn(dock : view::View) -> Unit {
+      let _ = dock.over(.Is(true), edges=(Some((w - dw) / 2.0), Some(h - 78.0), None, None)).width(.Is(Some(dw))).height(.Is(Some(70.0))).radius(.Is(22.0)).ground(.Is(if dark { 0xFFFFFF26L } else { 0xFFFFFF66L })).edge(.Is((0.5, 0xFFFFFF55L))).row(.Is(true)).gap(.Is(8.0)).padding(.Is((11.0, 10.0, 11.0, 10.0)))
+      for a in apps {
+        let _ = dock.box(fn(tile : view::View) -> Unit {
+          let _ = tile.width(.Is(Some(50.0))).height(.Is(Some(50.0))).radius(.Is(12.0)).ground(.Is(0xFFFFFFFFL)).lines_up(.Is(Some(view::Along::Middle))).lies_along(.Is(view::Lies::Middle))
+          let _ = comma_ui::brand_logo_node(tile, a, 28.0, ink=fn() { 0x101318FFL })
+        })
+      }
+      let key = "mem:comma-dock-icon"
+      ui::add_image(key, comma_icons::comma_app_icon_png())
+      let _ = dock.box(fn(tile : view::View) -> Unit { let _ = tile.width(.Is(Some(50.0))).height(.Is(Some(50.0))).radius(.Is(12.0)).clips(.Is(true)).image(.Is(Some((key, "", 0)))).image_contains(.Is(true)).image_fades(.Is(false)) })
+    })
+  })
+}
+
+// (`bare`: over whatever is behind the window, with the Dock where `dock` says)
+fn ob_shot_scene(w : Double, h : Double, dark : Bool, draft : comma_app_state::ObDraft, trouble~ : String = "", hand~ : Bool = false, platform~ : comma_app_state::Platform = comma_app_state::Platform::MacOS, bare~ : Bool = false, dock~ : (Int, Double) = (1, 78.0)) -> (view::View) -> Unit {
+  fn(root : view::View) {
+    comma_app::set_web_views(None)
+    let (ww, wh) = (if w > 1300.0 { 1200.0 } else { w - 80.0 }, if h > 860.0 { 776.0 } else { h - 90.0 })
+    let m = ob_shot_model(ww, wh, platform)
+    let mac = platform == comma_app_state::Platform::MacOS
+    let u = comma_app_state::PermStatus::PermUnknown
+    ob_shot_tools(m, [])
+    ob_shot_channels(m, "", comma_app_state::ChannelState::ChannelOff)
+    m.act(comma_app_state::AppAction::HostPermissionsLoaded(comma_app_state::HostPermissions::{ ..comma_app_state::host_permissions_default, available: true, screen_recording: if trouble == "checking" { comma_app_state::PermStatus::PermChecking } else { u }, accessibility: u, notifications: u }))
+    let known = signals::untracked(fn() { m.onboarding_facts(mac, comma_app_state::fixture_now_ms) })
+    let flow = signals::signal(comma_app_state::ob_start(platform, known, draft, "space-1"))
+    let sim = ObShotHost::{ m, trouble, flow, at: signals::ref_new(None), drawn: signals::signal(None) }
+    let host = comma_app::ObHost::{
+      facts: fn() { sim.facts() },
+      now_ms: fn() { comma_app_state::fixture_now_ms },
+      carry: fn(x) { sim.carry(x) },
+      window: ((w - ww) / 2.0, 38.0, ww, wh),
+      keys: if mac { comma_app::ObKeys::KeysSystem } else { comma_app::ObKeys::KeysOwn },
+      dock: fn() { dock },
+      home: fn(v : view::View) { comma_app::onboarding_home_preview_node(v, m, traffic_lights=mac, draws=fn() { sim.drawn.get() }) },
+      found: ["google", "github", "slack"],
+      preview: fn(d) { sim.preview(d) },
+    }
+    sim.at.v = Some((host, root))
+    if !bare {
+      ob_shot_desktop(root, w, h, dark)
+    }
+    comma_app::onboarding_v2_node(root, m, w, h, flow, host)
+    if hand {
+      ob_shot_hand(root)
+    }
+  }
+}
+
+fn ob_shot_draft(zh : Bool) -> comma_app_state::ObDraft {
+  comma_app_state::ObDraft::{ name: if zh { "新品发布" } else { "Launch" }, icon: "zap", theme: comma_app::ob_theme("plain"), without: [] }
+}
+
+// (in a still the pointer has left what it pressed)
+fn ob_shot_let_go(script : String) -> String {
+  let out : Array[String] = []
+  for line in script.split("\n") {
+    out.push(line.to_string())
+    if line.starts_with("tap ") {
+      out.push("move 8 450")
+    }
+  }
+  out.join("\n")
+}
+
+// (off the welcome, once its button is there, and into the first step)
+fn ob_shot_begins(zh : Bool) -> String {
+  "wait 4700\ntap =\{if zh { "开始" } else { "Start" }}\nwait 3400\n"
+}
+
+fn onboarding_v2_shots(dir : String, wanted : (String) -> Bool) -> Int {
+  let mut failed = 0
+  let said = fn(path : String, ok : Bool) -> Int {
+    film::say("shots: \{path} \{if ok { "ok" } else { "failed" }}")
+    if ok { 0 } else { 1 }
+  }
+  let en = ob_shot_begins(false)
+  let tools = "tap =Google\nwait 3600\ntap =GitHub\nwait 3800\n"
+  let look = "tap =Continue\nwait 4300\n"
+  let router = look + "tap Link iMessage\nwait 4200\n"
+  let see = "tap =Continue\nwait 3700\n"
+  let act = "tap Allow Screen Recording\nwait 360\n"
+  let answered = "wait 3600"
+  let tell = "tap Allow Accessibility\nwait 360\n"
+  let space = "tap Allow Notifications\nwait 1200\ntap =Continue\nwait 1900\n"
+  let theme = "tap Glacier\nwait 1200\n"
+  let pics = [
+    ("00-light", "wait 2900"),
+    ("01-welcome", "wait 6100"),
+    ("02-split", "wait 4700\ntap =Start\nwait 560"),
+    ("03-settle", "wait 4700\ntap =Start\nwait 1000"),
+    ("10-tools", en),
+    ("11-growing", en + "tap =Google\nwait 2500"),
+    ("12-connected", en + tools),
+    ("20-router", en + tools + "tap =Continue\nwait 3300"),
+    ("21-answered", en + tools + look + "tap Link iMessage\nwait 1800"),
+    ("22-telegram", en + tools + look + "wait 1300\ntap =Telegram\nwait 500\ntap Link Telegram\nwait 1300"),
+    ("23-signal", en + tools + look + "wait 1300\ntap =Signal\nwait 500\ntap Link Signal\nwait 1300"),
+    ("24-linked", en + tools + router),
+    ("30-see", en + tools + router + see),
+    ("31-act", en + tools + router + see + act + answered),
+    ("32-tell", en + tools + router + see + act + answered + "\n" + tell + "wait 2500"),
+    ("33-told", en + tools + router + see + act + answered + "\n" + tell + "wait 2500\ntap Allow Notifications\nwait 1200"),
+    ("40-space", en + tools + router + see + act + tell + space),
+    ("41-glacier", en + tools + router + see + act + tell + space + theme),
+    ("42-peony", en + tools + router + see + act + tell + space + "tap Peony\nwait 1200\n"),
+    ("43-midnight", en + tools + router + see + act + tell + space + "tap Midnight\nwait 1200\n"),
+    ("50-leaving", en + tools + router + see + act + tell + space + theme + "tap Open Home\nwait 560"),
+    ("51-home", en + tools + router + see + act + tell + space + theme + "tap Open Home\nwait 1800"),
+  ]
+  for dark in [false, true] {
+    let mode = if dark { "dark" } else { "light" }
+    comma_ui::set_dark(Some(dark))
+    comma_ui::set_theme(None)
+    comma_app::set_locale(comma_i18n::Locale::En)
+    for p in pics {
+      let file = "onboarding-v2-\{p.0}-\{mode}"
+      if wanted(file) {
+        let path = "\{dir}/\{file}.png"
+        failed += said(path, film::picture(ob_shot_scene(ob_shot_w, ob_shot_h, dark, ob_shot_draft(false)), path~, w=ob_shot_w, h=ob_shot_h, scale=2.0, dark~, script=ob_shot_let_go(p.1), at=0.0, theme=comma_ui::ui_theme))
+      }
+    }
+    if !dark {
+      failed += ob_shot_more(dir, wanted, said)
+    }
+    if !comma_ui_shots_film() {
+      continue
+    }
+    let file = "onboarding-v2-\{mode}"
+    for take in [(file, ob_shot_film()), ("onboarding-v2-in-\{mode}", ob_shot_opening())] {
+      if wanted(take.0) {
+        let out = "\{dir}/\{take.0}.mp4"
+        failed += said(out, ob_shot_film_made(ob_shot_scene(ob_shot_w, ob_shot_h, dark, ob_shot_draft(false), hand=true), take.1, out, take.0, ob_shot_w, ob_shot_h, dark))
+      }
+    }
+  }
+  failed
+}
+
+// (in Chinese, in a small window, with the window zoomed 1.3 times, on a large screen: every step, light; then what goes
+// wrong, or another way round)
+fn ob_shot_more(dir : String, wanted : (String) -> Bool, said : (String, Bool) -> Int) -> Int {
+  let mut failed = 0
+  let steps = fn(zh : Bool) -> Array[(String, String)] {
+    let first = ob_shot_begins(zh) + "tap =Google\nwait 3600\n"
+    let next = if zh { "tap =继续\nwait 2200\n" } else { "tap =Continue\nwait 2200\n" }
+    let pass = if zh { "tap =以后再说\nwait 2200\n" } else { "tap =Not now\nwait 2200\n" }
+    let link = if zh { "wait 2100\ntap 连接 iMessage\nwait 1800\n" } else { "wait 2100\ntap Link iMessage\nwait 1800\n" }
+    let allow = if zh { "tap 允许屏幕录制\nwait 1200\ntap 允许辅助功能\nwait 1200\ntap 允许通知\nwait 1200\n" } else { "tap Allow Screen Recording\nwait 1200\ntap Allow Accessibility\nwait 1200\ntap Allow Notifications\nwait 1200\n" }
+    [("tools", first), ("router", first + next + link), ("mac", first + next + pass + "wait 1200\n"), ("space", first + next + pass + allow + next)]
+  }
+  let zoom = 1.3
+  for look in [("zh", true, ob_shot_w, ob_shot_h, 2.0), ("small", false, 1180.0, 760.0, 2.0), ("large", false, (ob_shot_w / zoom).floor(), (ob_shot_h / zoom).floor(), 2.0 * zoom), ("wide", false, 1920.0, 1080.0, 1.5)] {
+    let (name, zh, w, h, scale) = look
+    comma_app::set_locale(if zh { comma_i18n::Locale::ZhCn } else { comma_i18n::Locale::En })
+    for p in steps(zh) {
+      let file = "onboarding-v2-\{p.0}-\{name}-light"
+      if wanted(file) {
+        let path = "\{dir}/\{file}.png"
+        failed += said(path, film::picture(ob_shot_scene(w, h, false, ob_shot_draft(zh)), path~, w~, h~, scale~, dark=false, script=ob_shot_let_go(p.1), at=0.0, theme=comma_ui::ui_theme))
+      }
+    }
+  }
+  comma_app::set_locale(comma_i18n::Locale::En)
+  let first = ob_shot_begins(false) + "tap =Google\nwait 3600\n"
+  let mac = first + "tap =Continue\nwait 2200\ntap =Not now\nwait 2600\n"
+  let space = mac + "tap =Not now\nwait 2200\n"
+  for p in [
+    // (a grant is said to be looked up for as long as that may take, 1.2 seconds)
+    ("checking", first + "tap =Continue\nwait 2200\ntap =Not now\nwait 1000\n"),
+    ("partly", mac + "tap Allow Screen Recording\nwait 4600\ntap Allow Accessibility\nwait 2600\n"),
+    ("unsaved", space + "tap Glacier\nwait 900\ntap Open Home\nwait 900\n"),
+    ("picked", mac + "tap =Notifications\nwait 2800\n"),
+    // (its field pressed where nothing on the stage says the same)
+    ("unnamed", space + "tapxy 260 384\nwait 100\nclear\nmove 8 450\nwait 700\n"),
+    ("windows", first + "tap =Continue\nwait 4300\ntap Link iMessage\nwait 1800\n"),
+  ] {
+    let platform = if p.0 == "windows" { comma_app_state::Platform::Windows } else { comma_app_state::Platform::MacOS }
+    let file = "onboarding-v2-\{p.0}-light"
+    if wanted(file) {
+      let path = "\{dir}/\{file}.png"
+      failed += said(path, film::picture(ob_shot_scene(ob_shot_w, ob_shot_h, false, ob_shot_draft(false), trouble=p.0, platform~), path~, w=ob_shot_w, h=ob_shot_h, scale=2.0, dark=false, script=ob_shot_let_go(p.1), at=0.0, theme=comma_ui::ui_theme))
+    }
+  }
+  failed
+}

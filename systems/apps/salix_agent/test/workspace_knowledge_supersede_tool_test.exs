@@ -170,6 +170,9 @@ defmodule SalixAgent.WorkspaceKnowledgeSupersedeToolTest do
 
     assert attempt_b["disposition"] == "stale_ignored"
     assert attempt_b["state"] == "ignored"
+    assert attempt_b["reason"] == "target_not_found"
+    refute Map.has_key?(attempt_b, "active_entry_id")
+    refute Map.has_key?(attempt_b, "superseded_by")
     refute Map.has_key?(attempt_b, "superseded_entry_id")
 
     found_a = WorkspaceKnowledge.search(%{"limit" => 10}, ctx_a) |> Jason.decode!()
@@ -181,7 +184,8 @@ defmodule SalixAgent.WorkspaceKnowledgeSupersedeToolTest do
   end
 
   test "cross-kind supersede between follow_up and decision via supersedes_entry_id", %{
-    ctx_a: ctx_a
+    ctx_a: ctx_a,
+    ctx_b: ctx_b
   } do
     now_ms = SystemsClock.system_time(:millisecond)
     base_ms = now_ms - 60_000
@@ -240,6 +244,65 @@ defmodule SalixAgent.WorkspaceKnowledgeSupersedeToolTest do
     found = WorkspaceKnowledge.search(%{"query" => "Beta rollout"}, ctx_a) |> Jason.decode!()
     assert [%{"entry_id" => id, "kind" => "follow_up", "next_check_at" => _}] = found["entries"]
     assert id == fu2["entry_id"]
+
+    old = fu["entry_id"]
+    direct = dec["entry_id"]
+    args = %{"entry_id" => old, "next_check_at" => next_ms}
+
+    correction = %{
+      "kind" => "follow_up",
+      "subject" => "Beta rollout",
+      "value" => "Check logs",
+      "next_check_at" => next_ms,
+      "supersedes_entry_id" => old,
+      "sources" => [%{"ref" => "feishu://imc1/oc_1/om_fu4", "timestamp" => base_ms + 15_000}]
+    }
+
+    record = WorkspaceKnowledge.record(correction, ctx_a) |> Jason.decode!()
+    defer = WorkspaceKnowledge.defer(args, ctx_a) |> Jason.decode!()
+    assert record["entry_id"] == id
+    assert defer["entry_id"] == old
+
+    for receipt <- [record, defer] do
+      assert %{
+               "disposition" => "stale_ignored",
+               "state" => "ignored",
+               "reason" => "target_superseded",
+               "superseded_by" => ^direct,
+               "active_entry_id" => ^id
+             } = receipt
+    end
+
+    for receipt <- [
+          WorkspaceKnowledge.record(correction, ctx_b),
+          WorkspaceKnowledge.defer(args, ctx_b)
+        ] do
+      assert Jason.decode!(receipt) |> Map.drop(["subject"]) ==
+               %{
+                 "disposition" => "stale_ignored",
+                 "state" => "ignored",
+                 "reason" => "target_not_found",
+                 "entry_id" => old
+               }
+    end
+
+    WorkspaceKnowledge.resolve(%{"entry_id" => id}, ctx_a)
+    resolved = WorkspaceKnowledge.defer(%{args | "entry_id" => id}, ctx_a) |> Jason.decode!()
+    assert resolved["reason"] == "target_resolved"
+    refute Map.has_key?(resolved, "active_entry_id")
+
+    reopened =
+      WorkspaceKnowledge.record(Map.delete(correction, "supersedes_entry_id"), ctx_a)
+      |> Jason.decode!()
+
+    assert reopened["disposition"] == "created"
+
+    for previous <- [id, old] do
+      receipt =
+        WorkspaceKnowledge.defer(%{args | "entry_id" => previous}, ctx_a) |> Jason.decode!()
+
+      assert receipt["active_entry_id"] == reopened["entry_id"]
+    end
   end
 
   test "record/2 merge_entry_ids atomically deduplicates without sources, supports appending a new source, validates bounds/mutual-exclusion, and isolates projects",

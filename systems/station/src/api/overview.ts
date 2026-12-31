@@ -7,6 +7,7 @@ import { mask } from "../accounts/index.ts";
 import { INSTANCE_HOST, RUNTIMES } from "../accounts/sources.ts";
 import { isRuntimeKind } from "../agents/runtime.ts";
 import type { Cloud } from "../cloud/state.ts";
+import { resolveOverviewConnectorState } from "../connector/status.ts";
 import type { Viewer } from "../mesh/credential.ts";
 import { platform } from "../platform/index.ts";
 import type { Lang } from "../ops/i18n.ts";
@@ -63,6 +64,8 @@ function diskRoom(path: string): unknown {
   }
 }
 
+export { resolveOverviewConnectorState };
+
 export async function overview(d: OverviewDeps, viewer: Viewer, lang: Lang, host: string | null = null, runnableProfiles = false): Promise<unknown> {
   const raw = d.config() ?? {};
   const sessions = d.store.listSessions();
@@ -108,6 +111,7 @@ export async function overview(d: OverviewDeps, viewer: Viewer, lang: Lang, host
     automaticDecisions: d.accounts?.automaticDecisionsView(viewer) ?? null,
     viewer: { via: "mesh", ...viewer },
     mesh: meshStatus(d.cloud),
+    connectorState: resolveOverviewConnectorState(d.hub.config().dataDir, host),
     connects,
     profiles: d.accounts?.profilesView(host, { installedOnly, ...(installed ? { installed } : {}) }) ?? [],
     footprint: null,

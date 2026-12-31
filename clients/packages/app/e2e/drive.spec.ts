@@ -169,9 +169,9 @@ test.describe("Drive sessions", () => {
       .locator('nav[aria-label="Primary"]')
       .getByRole("link", { name: "Drive" })
       .click();
-    await expect(page.getByTestId("drive-route")).toBeVisible();
-    // The header row is the toolbar itself.
-    await expect(page.getByRole("heading", { level: 1 })).toHaveCount(0);
+    const drive = page.getByTestId("drive-route");
+    await expect(drive).toBeVisible();
+    await expect(drive.getByRole("heading", { level: 1 })).toHaveText("Drive");
 
     // The web reads the Workspace's Drive: no device copies to pick, no folder
     // to sync, nothing to add.

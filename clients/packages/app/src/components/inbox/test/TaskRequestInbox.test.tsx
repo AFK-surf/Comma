@@ -749,17 +749,17 @@ it("follows a request the person sent as the Task it asked for, and raises its r
     "https://example.com/report"
   );
 
-  // The title's overflow menu offers a server-backed Delete request action with confirmation.
+  // The title's overflow menu offers a server-backed Remove request action with confirmation.
   await user().click(screen.getByTestId("inbox-sent-request-actions"));
   await flush();
-  await user().click(screen.getByRole("menuitem", { name: "Delete request" }));
+  await user().click(screen.getByRole("menuitem", { name: "Remove request" }));
   await flush();
-  expect(screen.getByText("Delete this request?")).toBeTruthy();
+  expect(screen.getByText("Remove request from your list?")).toBeTruthy();
   expect(core.sent).not.toContainEqual([
     "taskRequests.hide",
     { request: "trq_9", workspace: "w1" },
   ]);
-  await user().click(screen.getByRole("button", { name: "Delete" }));
+  await user().click(screen.getByRole("button", { name: "Remove request" }));
   await flush();
   expect(core.sent).toContainEqual([
     "taskRequests.hide",

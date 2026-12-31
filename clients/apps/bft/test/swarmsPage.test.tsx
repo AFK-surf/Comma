@@ -247,7 +247,7 @@ describe("Agent Swarm requests under strict governance", () => {
     );
     const confirm = await screen.findByRole("dialog");
     expect(confirm).toHaveTextContent(t.approveBody("Contracts review", "Ada Park"));
-    await user.click(within(confirm).getByRole("button", { name: t.approve }));
+    await user.click(within(confirm).getByRole("button", { name: t.approveConfirm }));
 
     expect(
       await within(queue).findByText(t.approved("Contracts review"))
@@ -290,7 +290,7 @@ describe("Agent Swarm requests under strict governance", () => {
       })
     );
     const approve = await screen.findByRole("dialog");
-    await user.click(within(approve).getByRole("button", { name: t.approve }));
+    await user.click(within(approve).getByRole("button", { name: t.approveConfirm }));
     expect(await within(approve).findByRole("alert")).toHaveTextContent(
       t.requestErrors["lead_not_member"] ?? ""
     );

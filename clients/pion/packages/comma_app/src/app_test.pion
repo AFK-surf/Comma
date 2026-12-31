@@ -211,7 +211,7 @@ test "Login: real keyboard typing enables Continue and types the 6-digit OTP" {
   m.on_effect(fn(e : comma_app_state::Effect) { effects.push(e) })
   let t = page(m)
   t.run_for(400.0)
-  let _ = t.drive("tap Your email address\ntype lin@example.com\ntap Continue with email")
+  let _ = t.drive("tap name@example.com\ntype lin@example.com\ntap Continue with email")
   debug_assert(m.email.get() == "lin@example.com", "email typed live into model: \{m.email.get()}")
   debug_assert(effects.contains(comma_app_state::Effect::RequestCode("lin@example.com")), "Continue button enabled and submitted")
   m.act(comma_app_state::AppAction::CodeSent("lin@example.com"))

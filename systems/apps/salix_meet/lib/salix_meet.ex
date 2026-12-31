@@ -140,7 +140,7 @@ defmodule SalixMeet do
       task =
         SystemsRuntime.TaskSupervisor.async_nolink(SalixMeet.TaskSupervisor, fn ->
           Context.run(context, fn ->
-            do_get_group_meeting_bounded(group_id, meeting_id)
+            do_get_group_meeting_bounded(group_id, meeting_id, deadline_ms)
           end)
         end)
 
@@ -157,12 +157,12 @@ defmodule SalixMeet do
 
   def get_group_meeting_bounded(_group_id, _meeting_id, _opts), do: {:error, :invalid}
 
-  defp do_get_group_meeting_bounded(group_id, meeting_id) do
+  defp do_get_group_meeting_bounded(group_id, meeting_id, deadline_ms) do
     if MeetingGroupProjectionReadiness.ready?() do
       with {:ok, ^group_id} <- MeetingGroupProjections.fetch_group(meeting_id),
            {:ok, doc, _etag} <- Store.get_indexed(meeting_id),
            [meeting] <- group_meeting_record(doc, group_id) do
-        {:ok, meeting}
+        {:ok, maybe_attach_runtime_liveness(meeting, doc, deadline_ms)}
       else
         {:ok, _other_group} -> {:error, :not_found}
         {:error, :not_found} -> {:error, :not_found}
@@ -171,6 +171,37 @@ defmodule SalixMeet do
       end
     else
       {:error, :meeting_source_unsealed}
+    end
+  end
+
+  defp maybe_attach_runtime_liveness(meeting, doc, deadline_ms) do
+    if Store.native_runtime_dispatched?(doc) do
+      state = doc["state"] || %{}
+      probe_timeout_ms = min(250, max(50, div(deadline_ms, 4)))
+
+      liveness =
+        try do
+          case SalixMeet.Ports.MeetingDispatch.session_status(%{
+                 "meeting_id" => doc["id"],
+                 "group_id" => state["group_id"],
+                 "connect_id" => state["connect_id"],
+                 "runtime_source" => state["runtime_source"],
+                 "native_node" => state["native_node"],
+                 "timeout_ms" => probe_timeout_ms
+               }) do
+            {:ok, :live} -> "live"
+            {:ok, :none} -> "none"
+            _ -> "unavailable"
+          end
+        rescue
+          _ -> "unavailable"
+        catch
+          _, _ -> "unavailable"
+        end
+
+      Map.put(meeting, "runtime_liveness", liveness)
+    else
+      meeting
     end
   end
 
@@ -263,9 +294,10 @@ defmodule SalixMeet do
 
     if state["group_id"] == group_id do
       status =
-        if state["status"] in ["provisioning", "joining"] and state["join_phase"] == "waiting_room",
-          do: "waiting_room",
-          else: state["status"]
+        if state["status"] in ["provisioning", "joining"] and
+             state["join_phase"] == "waiting_room",
+           do: "waiting_room",
+           else: state["status"]
 
       [
         %{

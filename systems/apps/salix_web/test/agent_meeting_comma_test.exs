@@ -128,6 +128,17 @@ defmodule Salix.Bindings.AgentMeetingCommaTest do
              AgentMeeting.join(group_id, %{}, context)
 
     assert {:ok, %{"status" => "already_active"}} = AgentMeeting.join(group_id, %{}, context)
+
+    assert settle_until(fn ->
+             with [_ | _] <- RuntimeDriver.calls(),
+                  {:ok, messages} <-
+                    Conversations.list_group_conversation_messages(group_id, conversation_id) do
+               Enum.any?(messages, &(&1["actor_type"] == "agent"))
+             else
+               _ -> false
+             end
+           end)
+
     assert [%{"id" => ^meeting_id, "state" => state}] = RuntimeDriver.calls()
     assert state["comma_ref"]["user_id"] == "usr_sender"
     assert state["runtime_policy"]["join_as"] == "guest"
@@ -198,6 +209,10 @@ defmodule Salix.Bindings.AgentMeetingCommaTest do
     # Re-sending the same link in the same Telegram chat reuses the active meeting.
     assert {:ok, %{"status" => "already_active", "meeting_id" => ^meeting_id}} =
              AgentMeeting.join(group_id, %{}, context)
+
+    assert settle_until(fn ->
+             Enum.any?(RecordingCommaChat.channel_replies(), &(&1.kind == :joining))
+           end)
 
     assert [%{kind: :joining, channel_origin: origin, text: joining_text}] =
              RecordingCommaChat.channel_replies()

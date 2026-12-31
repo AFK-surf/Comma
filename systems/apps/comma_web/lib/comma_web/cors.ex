@@ -5,6 +5,7 @@ defmodule CommaWeb.CORS do
 
   @allowed_headers "authorization,content-type,if-match,if-none-match,range,x-comma-session-transport,x-comma-session-lifecycle-version,x-comma-expected-auth-session-id,x-comma-client,x-comma-client-capabilities,x-comma-app-via,x-comma-app-method,x-comma-app-version,x-whiteboard-conn-id"
   @allowed_methods "GET,POST,PATCH,PUT,DELETE,OPTIONS"
+  @monoid_link_allowed_headers "Authorization, Content-Type"
   @exposed_headers "accept-ranges,content-range,etag,retry-after,x-comma-bundle-digest,x-comma-app-version"
 
   def init(opts), do: opts
@@ -37,7 +38,43 @@ defmodule CommaWeb.CORS do
         conn
 
       true ->
-        first_party_call(conn)
+        case request_origin(conn) do
+          {origin, true}
+          when is_binary(origin) ->
+            if CommaWeb.ClientSurface.monoid_link_path?(conn.request_path) and
+                 CommaWeb.ClientSurface.monoid_link_origin?(origin) and
+                 not allowed_origin?(origin) do
+              monoid_link_bearer_call(conn, origin)
+            else
+              first_party_call(conn)
+            end
+
+          _other ->
+            first_party_call(conn)
+        end
+    end
+  end
+
+  defp monoid_link_bearer_call(conn, origin) do
+    if web_cookie_authority_request?(conn) do
+      reject(conn, :web_cookie_origin_not_allowed)
+    else
+      conn =
+        conn
+        |> assign(:comma_client_surface, :monoid_link_bearer)
+        |> put_resp_header("access-control-allow-origin", origin)
+        |> put_resp_header("vary", "origin")
+
+      if conn.method == "OPTIONS" do
+        conn
+        |> put_resp_header("access-control-allow-methods", @allowed_methods)
+        |> put_resp_header("access-control-allow-headers", @monoid_link_allowed_headers)
+        |> put_resp_header("access-control-max-age", "600")
+        |> send_resp(204, "")
+        |> halt()
+      else
+        conn
+      end
     end
   end
 

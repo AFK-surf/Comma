@@ -32,3 +32,83 @@ test "P-705: the desktop's paste key puts the words copied with a file in Home's
   debug_assert(value == "some words" && b.model.attachments_for("home").length() == 0 && clip.attached == 0, value)
   t.dispose()
 }
+
+test "desktop paste: copied folder writes its path into Home composer via ⌘V (focused, unfocused, mixed, and field fallback)" {
+  comma_app::set_locale(comma_i18n::Locale::En)
+  let b = signed_in_bridge()
+  let clips : Array[comma_host::ClipboardHost] = []
+  let t = ui::Tester::tree(fn(root : view::View) {
+    let clip = comma_host::install_clipboard(b)
+    clips.push(clip)
+    comma_bridge::render_app(root, b)
+    let _ = comma_host::install_drops(root, b)
+    install_desktop_keys(root, b, ui::mod_cmd, clip~)
+  }, w=1440.0, h=900.0, dark=false, theme=comma_ui::ui_theme, platform=0)
+  t.run_shown(300.0)
+  let label = comma_app::msg("chat_composer_placeholder")
+  let field_val = fn() { t.get(view::Role::TextField, label=label).value }
+  let settle_paste = fn() {
+    t.frame(ms=50.0)
+    t.frame(ms=50.0)
+    t.run_shown(150.0)
+  }
+
+  // Focused Home composer: ⌘V with a copied folder writes its full path after existing words, not the bare folder name.
+  b.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::SetDraft("home", "Look at"))))
+  t.run_shown(100.0)
+  t.click(view::Role::TextField, label=label)
+  t.run_shown(150.0)
+  t.clipboard_gives_files([], text="project", folders=["/Users/lin/project"])
+  t.key(ui::key_of_char('v'), mods=ui::mod_cmd)
+  settle_paste()
+  debug_assert(field_val() == "Look at /Users/lin/project", "focused ⌘V writes folder path: " + field_val())
+  debug_assert(b.model.attachments_for("home").length() == 0 && clips[0].attached == 0, "no attachment for folder")
+
+  // Mixed paste (file + folder): attaches the file and appends the folder path.
+  t.clipboard_gives_files([("notes.md", "hello".to_bytes())], text="notes.md\nother", folders=["/Users/lin/other"])
+  t.key(ui::key_of_char('v'), mods=ui::mod_cmd)
+  settle_paste()
+  debug_assert(field_val() == "Look at /Users/lin/project /Users/lin/other", "mixed ⌘V appends folder path: " + field_val())
+  debug_assert(b.model.attachments_for("home").length() == 1 && clips[0].attached == 1, "mixed ⌘V attaches file once")
+
+  // Unfocused Home: ⌘V with a copied folder still writes its path into Home's draft.
+  t.key(ui::key_escape)
+  t.run_shown(100.0)
+  t.clipboard_gives_files([], text="unfocused", folders=["/Users/lin/unfocused"])
+  t.key(ui::key_of_char('v'), mods=ui::mod_cmd)
+  settle_paste()
+  debug_assert(field_val() == "Look at /Users/lin/project /Users/lin/other /Users/lin/unfocused", "unfocused ⌘V writes folder path: " + field_val())
+
+  // Home with no chat ready: falls back to pasting the words copied with the folder.
+  t.click(view::Role::TextField, label=label)
+  t.run_shown(100.0)
+  b.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::SetDraft("home", ""))))
+  b.act(comma_app_state::AppAction::HomeChatSaid("loading"))
+  t.run_shown(100.0)
+  t.clipboard_gives_files([], text="project", folders=["/Users/lin/project"])
+  t.key(ui::key_of_char('v'), mods=ui::mod_cmd)
+  t.frame(ms=16.0)
+  t.clipboard_gives_files([], text="project", folders=["/Users/lin/project"])
+  t.run_shown(250.0)
+  debug_assert(field_val() == "project", "loading Home falls back to folder name text: " + field_val())
+  t.dispose()
+
+  // Direct ui::field path (clip=None fallback, e.g. context menu / secondary surface): still writes folder path, not bare name.
+  let b2 = signed_in_bridge()
+  let t2 = ui::Tester::tree(fn(root : view::View) {
+    comma_bridge::render_app(root, b2)
+    let _ = comma_host::install_drops(root, b2)
+    install_desktop_keys(root, b2, ui::mod_cmd)
+  }, w=1440.0, h=900.0, dark=false, theme=comma_ui::ui_theme, platform=0)
+  t2.run_shown(300.0)
+  t2.click(view::Role::TextField, label=label)
+  t2.run_shown(150.0)
+  t2.clipboard_gives_files([], text="direct", folders=["/Users/lin/direct"])
+  t2.key(ui::key_of_char('v'), mods=ui::mod_cmd)
+  t2.frame(ms=50.0)
+  t2.frame(ms=50.0)
+  t2.run_shown(150.0)
+  let v2 = t2.get(view::Role::TextField, label=label).value
+  debug_assert(v2 == "/Users/lin/direct" && b2.model.attachments_for("home").length() == 0, "field folders callback writes path: " + v2)
+  t2.dispose()
+}

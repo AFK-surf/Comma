@@ -51,10 +51,27 @@ fn app_meta(a : comma_app_state::MiniApp) -> String {
   if a.about == "" { a.state } else if a.state == "" { a.about } else { a.state + " · " + a.about }
 }
 
+fn open_app_click(m : comma_app_state::AppModel, id : String) -> Unit {
+  if wants_background_tab(m) {
+    open_background_tab_with_view(
+      m,
+      comma_app_state::WorkspaceTabTarget::TabRoute(comma_app_state::Route::Place(comma_app_state::Nav::Apps)),
+      comma_app_state::WorkspaceTabView::{
+        ..comma_app_state::WorkspaceTabView::default(),
+        apps_view: Some(m.apps_view.untracked()),
+        app_running: Some(id),
+        app_spec: Some(comma_app_state::MiniAppSpec::auto(id)),
+      },
+    )
+  } else {
+    m.act(comma_app_state::AppAction::RunApp(Some(id)))
+  }
+}
+
 // (a press on an app (AppEntry's `press`): it runs beside the page, or, where it cannot run, its settings open)
 fn press_app(m : comma_app_state::AppModel, a : comma_app_state::MiniApp, settings : (String) -> Unit) -> Unit {
   if a.runnable {
-    m.act(comma_app_state::AppAction::RunApp(Some(a.id)))
+    open_app_click(m, a.id)
   } else {
     settings(a.id)
   }
@@ -76,7 +93,7 @@ fn entry_actions(wrap : view::View, layer : comma_ui::Layer, m : comma_app_state
     }
     let more = comma_ui::button_node(o, fn() { msg("mini_app_actions") }, fn() { comma_ui::cause(fn() { open.set(!signals::untracked(fn() { open.get() })) }) }, hierarchy=if list { comma_ui::Hierarchy::TertiaryGray } else { comma_ui::Hierarchy::SecondaryGray }, size=comma_ui::Size::Small, leading=ic("MoreHorizontalIcon"), icon_only=true)
     comma_ui::menu_node(layer, more, open, fn() {
-      let rows = [comma_ui::menu_item(msg("mini_app_open"), fn() { m.act(comma_app_state::AppAction::RunApp(Some(id))) }, disabled=!a.runnable)]
+      let rows = [comma_ui::menu_item(msg("mini_app_open"), fn() { open_app_click(m, id) }, disabled=!a.runnable)]
       if app_windows() {
         rows.push(comma_ui::menu_item(msg("mini_app_open_in_window"), fn() {
           m.act(comma_app_state::AppAction::RunApp(Some(id)))
@@ -344,66 +361,6 @@ fn gallery(parent : view::View, layer : comma_ui::Layer, m : comma_app_state::Ap
   })
 }
 
-///|
-/// A Mini App running in `parent` as the Chat Sidebar shows it (SidebarMiniApp / MiniAppChrome in RightSidebar): its
-/// tab in the strip (`h-7 rounded-lg bg-secondary px-md gap-sm`: the app's glyph, its name, its × under the pointer)
-/// and New tab, which adds a tab of its own beside the app's (ChatSidebar's `addBrowserTab`), the app running on; under
-/// it the app (`app_body`), its settings asked through `settings`, its Report through `report`, its menu in `layer`.
-pub fn app_container(parent : view::View, m : comma_app_state::AppModel, a : comma_app_state::MiniApp, layer~ : comma_ui::Layer, settings~ : (String) -> Unit, report~ : (String, String) -> Unit) -> Unit {
-  // (a new tab in the strip, and whether it is the one shown)
-  let new_tab : signals::Signal[Bool] = signals::signal(false)
-  let on_new : signals::Signal[Bool] = signals::signal(false)
-  let _ = parent.box(fn(p : view::View) -> Unit {
-    let _ = p.fill().ground(view::Live::By(fn() { comma_ui::colors().main_panel_bg }))
-    // (the tab strip: `px-md pt-sm gap-xs`)
-    let _ = p.box(fn(strip : view::View) -> Unit {
-      let _ = strip.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_xs)).padding(view::Live::Is((comma_tokens::space_md, comma_tokens::space_sm, comma_tokens::space_md, 0.0))).shrink(view::Live::Is(0.0))
-      // (the apps open as tabs, in the order opened (SidebarMiniApp's tabs): the one shown is the app run; a press
-      // shows another, its × closes it)
-      let _ = strip.box(fn(tabs : view::View) -> Unit {
-        let _ = tabs.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_xs)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
-        tabs.switch_by(fn() { app_tabs(m, a.id) }, fn(row : view::View, ids : Array[String]) -> Unit {
-          let _ = row.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_xs))
-          for id in ids {
-            strip_tab(row, fn() { app_name(m, id) }, ic("SquareGridCircleIcon"), fn() { !on_new.get() && m.app_running.get() == Some(id) }, fn() {
-              comma_ui::cause(fn() { on_new.set(false) })
-              if signals::untracked(fn() { m.app_running.get() }) != Some(id) {
-                m.act(comma_app_state::AppAction::RunApp(Some(id)))
-              }
-            }, fn() { close_app_tab(m, id) })
-          }
-        })
-      })
-      strip.show(fn() { new_tab.get() }, fn(nt : view::View) -> Unit {
-        strip_tab(nt, fn() { msg("chat_browser_new_tab") }, ic("GlobeIcon"), fn() { on_new.get() }, fn() { comma_ui::cause(fn() { on_new.set(true) }) }, fn() {
-          comma_ui::cause(fn() {
-            new_tab.set(false)
-            on_new.set(false)
-          })
-        })
-      })
-      // (New tab: a tab of its own, shown; the app's stays and runs on)
-      let _ = comma_ui::icon_button_node(strip, ic("PlusIcon"), fn() { msg("chat_browser_new_tab") }, fn() {
-        comma_ui::cause(fn() {
-          new_tab.set(true)
-          on_new.set(true)
-        })
-      }, size=comma_ui::Size::Small)
-    })
-    p.switch_by(fn() { on_new.get() }, fn(body : view::View, blank : Bool) -> Unit {
-      let _ = body.fill()
-      if blank {
-        // (the new tab's page: nothing opened in it yet)
-        let _ = body.lines_up(view::Live::Is(Some(view::Along::Middle))).lies_along(view::Live::Is(view::Lies::Middle)).gap(view::Live::Is(comma_tokens::space_sm)).says(view::Live::Is(Some(view::said(view::Role::Group, label="apps-new-tab"))))
-        let _ = comma_ui::icon_node(body, ic("GlobeIcon"), comma_tokens::space_4xl, fn() { comma_ui::colors().fg_quaternary })
-        let _ = words_node(body, fn() { msg("chat_browser_new_tab") }, comma_tokens::type_small, fn() { comma_ui::colors().text_tertiary })
-      } else {
-        app_body(body, m, a, layer, settings, report)
-      }
-    })
-  })
-}
-
 // (the apps open as tabs: the host's, else the app shown alone; "" none shown)
 fn app_tabs(m : comma_app_state::AppModel, shown : String) -> Array[String] {
   let alone = match m.app_running.get() {
@@ -431,29 +388,43 @@ fn app_name(m : comma_app_state::AppModel, id : String) -> String {
   }
 }
 
-// (a tab's ×: its app closed through the host, the next tab shown; no host, nothing runs then)
+// (a tab's ×: its app closed through the host, the next tab shown; no host, the next open app tab or none runs)
 fn close_app_tab(m : comma_app_state::AppModel, id : String) -> Unit {
   match apps_source.v {
     Some(s) => (s.close_tab)(id)
-    None => m.act(comma_app_state::AppAction::RunApp(None))
+    None => {
+      m.act(comma_app_state::AppAction::Sidebar(comma_app_state::SidebarAct::CloseApp(id)))
+      let (showing_app_after, panel_app) = match m.sidebar_now().panel {
+        comma_app_state::SidebarPanel::PanelItem(comma_app_state::SidebarItem::SideMore(comma_app_state::SideTab::App(a))) if a.app != "" =>
+          (true, Some(a.app))
+        _ => (false, None)
+      }
+      let next = match panel_app {
+        Some(aid) => Some(aid)
+        None => {
+          let mut fallback : Option[String] = None
+          for t in signals::untracked(fn() { m.sidebar.tabs.get() }) {
+            match t {
+              comma_app_state::SideTab::App(a) if a.app != id => fallback = Some(a.app)
+              _ => ()
+            }
+          }
+          fallback
+        }
+      }
+      if !showing_app_after {
+        if m.app_running.untracked() == Some(id) {
+          let next_spec = match next {
+            Some(nid) => Some(comma_app_state::MiniAppSpec::auto(nid))
+            None => None
+          }
+          m.act(comma_app_state::AppAction::FallbackAppSpec(next_spec))
+        }
+      } else {
+        m.act(comma_app_state::AppAction::RunApp(next))
+      }
+    }
   }
-}
-
-// (a tab of the strip: its glyph, its words, its × under the pointer (labelled Close <words>); `bg-secondary` while
-// shown; a press shows it)
-fn strip_tab(parent : view::View, words : () -> String, glyph : comma_icons::Icon, shown : () -> Bool, choose : () -> Unit, close : () -> Unit) -> Unit {
-  let _ = parent.box(fn(tab : view::View) -> Unit {
-    let _ = tab.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_sm)).height(view::Live::Is(Some(comma_ui::tw(7.0)))).padding(view::Live::Is((comma_tokens::space_md, 0.0, comma_tokens::space_xs, 0.0))).radius(view::Live::Is(comma_tokens::radius_lg))
-    .ground(view::Live::By(fn() { if shown() { comma_ui::colors().bg_secondary } else { 0L } }))
-    .says(view::Live::By(fn() { Some(view::said(view::Role::Tab, label=words(), selected=shown())) }))
-    .on_press(choose)
-    let _ = comma_ui::icon_node(tab, glyph, comma_tokens::space_xl, fn() { comma_ui::colors().fg_secondary })
-    let _ = words_node(tab, words, comma_tokens::type_small, fn() { comma_ui::colors().text_primary }, max_lines=1)
-    // (its × under the pointer, as a sidebar tab's)
-    tab.show(fn() { tab.pointed_in() || ui::pointing() == ui::Pointing::Finger }, fn(x : view::View) -> Unit {
-      let _ = comma_ui::icon_button_node(x, ic("XIcon"), fn() { msg("common_close_named", args=[("name", words())]) }, close, size=comma_ui::Size::Small)
-    })
-  })
 }
 
 // (the running app (SidebarMiniApp): its header and its page; or, while it runs in a window of its own, the in-window
@@ -565,11 +536,10 @@ fn app_actions(bar : view::View, layer : comma_ui::Layer, m : comma_app_state::A
 }
 
 ///|
-/// Apps in `parent`: the gallery, or the app running.
+/// Apps in `parent`: the gallery; apps opened from here run in the global Chat Sidebar (`"place:apps"`).
 pub fn apps_page(parent : view::View, f : Frame) -> Unit {
   let m = f.model
-  // (the app whose settings show over the page (AppsRoute's `chosen`), and whether they do: asked from a card's menu
-  // or the running app's)
+  // (the app whose settings show over the page (AppsRoute's `chosen`), and whether they do: asked from a card's menu)
   let settings_open = signals::signal(false)
   let settings_for = signals::signal("")
   let settings = fn(id : String) {
@@ -579,53 +549,13 @@ pub fn apps_page(parent : view::View, f : Frame) -> Unit {
       settings_open.set(true)
     })
   }
-  let report = report_dialog(f.layer, m, parent)
-  // (an app opened runs beside the gallery, in the panel at the Chat Sidebar's place and width (AppsRoute's
-  // `openBeside`: the sidebar's app tab), its 0.5px border-primary edge between; the gallery made once, its scroll and
-  // search kept as apps open and close beside it)
-  let beside = fn() {
-    match m.app_running.get() {
-      // (an app not in the list runs where the host keeps it as a tab: a collaboration's)
-      Some(id) => comma_app_state::find_app(m.apps.get(), id) != None || (match apps_source.v { Some(s) => (s.tabs)().contains(id); None => false })
-      None => false
-    }
-  }
-  let _ = parent.box(fn(v : view::View) -> Unit {
-    let _ = v.fill().row(view::Live::Is(true))
-    let _ = v.box(fn(g : view::View) -> Unit {
-      let _ = g.fill().says(view::Live::Is(Some(view::said(view::Role::Group, label="apps-gallery"))))
-      // (the panel takes its room beside the gallery and gives it back in one step (RightSidebar.tsx): what the gallery
-      // holds is laid out anew at its width in that frame)
-      let _ = g.lays_anew(view::Live::By(fn() { m.route_width() - (if beside() { m.clamped_sidebar_width() } else { 0.0 }) }))
-      gallery(g, f.layer, m, settings)
-    })
-    comma_ui::side_panel_node(
-      v,
-      beside,
-      fn() { m.clamped_sidebar_width() },
-      fn(side : view::View) {
-        let _ = side.fill()
-        let _ = side.box(fn(rule : view::View) -> Unit {
-          let _ = rule.over(view::Live::Is(true), edges=(Some(0.0), Some(0.0), None, Some(0.0))).width(view::Live::Is(Some(comma_tokens::border_width_0_5))).points(view::Live::Is(false)).ground(view::Live::By(fn() { comma_ui::colors().border_primary }))
-        })
-        // (each tab's app kept as another is shown, its page and what was typed in it there when shown again: as many
-        // as run at once (MINI_APP_MAX_RUNNING))
-        side.switch_by(fn() { m.app_running.get() }, fn(host : view::View, run_id : Option[String]) -> Unit {
-          let _ = host.fill()
-          match run_id {
-            Some(id) =>
-              match comma_app_state::find_app(signals::untracked(fn() { m.apps.get() }), id) {
-                Some(a) => app_container(host, m, a, layer=f.layer, settings~, report~)
-                // (an app not in the list, a collaboration's: as the host names it)
-                None => app_container(host, m, comma_app_state::MiniApp::{ id, name: signals::untracked(fn() { app_name(m, id) }), state: "", about: "", runnable: true }, layer=f.layer, settings~, report~)
-              }
-            None => ()
-          }
-        }, keeps=true, keeps_max=app_tabs_kept)
-      },
-      resize=fn(w : Double) { m.act(comma_app_state::AppAction::ResizeSidebar(w)) },
-      max_width=fn() { m.max_sidebar_width() },
-    )
+  let _ = parent.box(fn(g : view::View) -> Unit {
+    let _ = g.fill().says(view::Live::Is(Some(view::said(view::Role::Group, label="apps-gallery"))))
+    // (the Chat Sidebar takes its room beside the gallery and gives it back in one step (RightSidebar.tsx): what the
+    // gallery holds is laid out anew at its width in that frame; the gallery itself is made once so its scroll and
+    // search stay as apps open and close beside it)
+    let _ = g.lays_anew(view::Live::By(fn() { m.route_width() }))
+    gallery(g, f.layer, m, settings)
   })
   app_link_page(parent, m)
   app_settings_dialog(f.layer, m, settings_open, settings_for, parent)
@@ -1119,7 +1049,7 @@ fn app_settings_dialog(layer : comma_ui::Layer, m : comma_app_state::AppModel, o
     if signals::untracked(fn() { app_tabs(m, "").contains(app) }) {
       close_app_tab(m, app)
     }
-    m.act(comma_app_state::AppAction::Sidebar(comma_app_state::SidebarAct::CloseTab("app:" + app)))
+    m.act(comma_app_state::AppAction::Sidebar(comma_app_state::SidebarAct::CloseApp(app)))
   }
   comma_ui::dialog_node(layer, open, owner=owner, fn() { match read() { AppSettingsRead::SettingsReady(s) => s.name; _ => msg("mini_app_settings") } }, description=fn() { match read() { AppSettingsRead::SettingsReady(s) => s.line; _ => "" } }, width=comma_tokens::dialog_width_preview, body=fn(b : view::View) {
     let _ = b.says(view::Live::Is(Some(view::said(view::Role::Group, label="mini-app-settings"))))
@@ -1173,7 +1103,7 @@ fn app_settings_dialog(layer : comma_ui::Layer, m : comma_app_state::AppModel, o
   })
   // (Delete confirmed: Delete <name>?, what it does, Cancel and Delete (destructive))
   comma_ui::dialog_node(layer, deleting, owner=owner, fn() { msg("mini_app_delete_title", args=[("name", name_now())]) }, description=fn() { msg("mini_app_delete_description") }, actions=fn(f : view::View) {
-    let _ = comma_ui::dialog_action_node(f, fn() { msg("mini_app_cancel") }, fn() { comma_ui::cause(fn() { deleting.set(false) }) })
+    let _ = comma_ui::dialog_action_node(f, fn() { msg("mini_app_delete_keep") }, fn() { comma_ui::cause(fn() { deleting.set(false) }) })
     let _ = comma_ui::dialog_action_node(f, fn() { msg("mini_app_delete_confirm") }, fn() {
       let app = signals::untracked(fn() { id.get() })
       comma_ui::cause(fn() { deleting.set(false) })

@@ -153,7 +153,13 @@ defmodule BridgeForTeams.ProactiveReflection do
       {has_activity?, _ctx} = has_non_reflection_activity?(ctx, since, ms)
 
       trigger_result =
-        fetch_trigger_follow_ups(project.id, now, since, first_of_day?, context_store)
+        fetch_trigger_follow_ups(
+          project.id,
+          now,
+          since,
+          first_of_day? or has_activity?,
+          context_store
+        )
 
       case trigger_result do
         {:error, _reason} when not has_activity? ->
@@ -223,54 +229,53 @@ defmodule BridgeForTeams.ProactiveReflection do
     not is_integer(last_wake_ms) or last_wake_ms < day_start_ms
   end
 
-  defp fetch_trigger_follow_ups(project_id, %DateTime{} = now, since_ms, first_of_day?, store) do
-    base = [
+  defp fetch_trigger_follow_ups(project_id, now, since_ms, include_overdue?, store) do
+    due_opts = [
       kinds: ["follow_up"],
       knowledge_scopes: ~w(project),
       due_before: now,
       limit: @wake_digest_max_follow_ups
     ]
 
-    opts =
-      if first_of_day?,
-        do: base,
-        else: Keyword.put(base, :due_after, DateTime.from_unix!(since_ms, :millisecond))
+    window = Keyword.put(due_opts, :due_after, DateTime.from_unix!(since_ms, :millisecond))
 
-    query_active_context(project_id, opts, store)
+    case query_active_context(project_id, window, store) do
+      {:ok, []} when include_overdue? ->
+        query_active_context(project_id, due_opts, store)
+
+      {:ok, [_ | _] = entries} ->
+        {:ok, append_follow_ups(entries, project_id, due_opts, store)}
+
+      other ->
+        other
+    end
   end
 
-  defp merge_digest_follow_ups(due_follow_ups, project_id, %DateTime{} = now, context_store) do
-    if length(due_follow_ups) >= @wake_digest_max_follow_ups do
-      Enum.take(due_follow_ups, @wake_digest_max_follow_ups)
+  defp merge_digest_follow_ups(due_follow_ups, project_id, now, store) do
+    upcoming_opts = [
+      kinds: ["follow_up"],
+      knowledge_scopes: ~w(project),
+      due_after: DateTime.add(now, 1, :microsecond),
+      due_before: DateTime.add(now, @one_day_seconds, :second),
+      limit: @wake_follow_ups_limit
+    ]
+
+    append_follow_ups(due_follow_ups, project_id, upcoming_opts, store)
+  end
+
+  defp append_follow_ups(entries, project_id, opts, store) do
+    if length(entries) >= @wake_digest_max_follow_ups do
+      entries
     else
-      upcoming_opts = [
-        kinds: ["follow_up"],
-        knowledge_scopes: ~w(project),
-        due_after: now,
-        due_before: DateTime.add(now, @one_day_seconds, :second),
-        limit: @wake_follow_ups_limit
-      ]
+      case query_active_context(project_id, opts, store) do
+        {:ok, extras} ->
+          (entries ++ extras)
+          |> Enum.uniq_by(&follow_up_entry_id/1)
+          |> Enum.take(@wake_digest_max_follow_ups)
 
-      upcoming =
-        case query_active_context(project_id, upcoming_opts, context_store) do
-          {:ok, entries} -> entries
-          {:error, _reason} -> []
-        end
-
-      seen_ids =
-        due_follow_ups
-        |> Enum.map(&follow_up_entry_id/1)
-        |> Enum.reject(&(&1 == ""))
-        |> MapSet.new()
-
-      extras =
-        Enum.reject(upcoming, fn entry ->
-          id = follow_up_entry_id(entry)
-          id != "" and MapSet.member?(seen_ids, id)
-        end)
-
-      (due_follow_ups ++ extras)
-      |> Enum.take(@wake_digest_max_follow_ups)
+        {:error, _reason} ->
+          entries
+      end
     end
   end
 
@@ -707,7 +712,7 @@ defmodule BridgeForTeams.ProactiveReflection do
   defp build_unified_prompt(slot_start_iso, digest, first_of_day?, has_monoid?) do
     daily_block =
       if first_of_day? do
-        "\n\nFirst reflection of the day: step back across the past week for places where the team went in circles or where outcomes overturned earlier assumptions. Distill repeatable, proven procedures into slim Swarm skills (`skill.create`), keeping changing owners, rules, and follow-ups in unified memory (`knowledge.*`)."
+        "\n\nFirst reflection of the day: step back across the past week for places where the team went in circles or where outcomes overturned earlier assumptions. For a proven, repeatable procedure, check `/.runtime/skills/index.md` for a matching Swarm skill. Read it with `fs.read_file`. If editable, use `fs.edit_file` at the same path to keep one concise procedure. Re-read and merge after a conflict. Use `skill.create` only if no skill matches. Never duplicate a read-only skill. Keep changing owners, rules, and follow-ups in unified memory (`knowledge.*`)."
       else
         ""
       end
@@ -721,8 +726,8 @@ defmodule BridgeForTeams.ProactiveReflection do
     Look for gaps between two things nobody has looked at together: a promise met with silence, a recent human correction contradicting an active task or old habit, recurring friction, or conflicting facts across channels.#{daily_block}
 
     Act proportionally to what you verify:
-    - When you can resolve or advance something real right now, push unclaimed gaps to a 90%-ready deliverable, draft, or diagnosis (delegating execution when no external approval is required rather than stopping at suggestions) and send the Router one concise handoff (`im_api.internal.send_message`) with the smallest decision needed; skip duplicate work if a teammate already claimed or answered in the same thread unless new risk or contradictory evidence needs a brief update. Preserve who actually said or relayed each fact rather than flattening a teammate's relay into a direct customer quote. For verified multi-item alert/status briefings, comparisons, or long deliverables, hand off structured verified facts (rather than a pre-formatted plain-text wall) so the Router can deliver via a channel-native `view` or connected publishing tool; use a native interactive decision card (combinable with a native view) for blocking human choices instead of passive text questions, and keep routine notices in plain text.
-    - When an open item needs a later check, ask the Router to record or update a `follow_up` with a concrete next check time. When an existing follow-up is confirmed done or cancelled and needs no external message, only ask the Router to resolve it—do not include optional channel reply drafts.
+    - When you can resolve or advance something real right now, push unclaimed gaps to a 90%-ready verified deliverable—an applicable patch or finished file when code or an artifact can be prepared in an authorized environment, never stopping at diagnosis or asking permission to start (delegating execution when no external approval is required) and send the Router one concise handoff (`im_api.internal.send_message`) with the smallest decision needed; skip duplicate work if a teammate already claimed or answered in the same thread unless new risk or contradictory evidence needs a brief update. Preserve who actually said or relayed each fact rather than flattening a teammate's relay into a direct customer quote. For verified multi-item alert/status briefings, comparisons, or long deliverables, hand off structured verified facts (rather than a pre-formatted plain-text wall) so the Router can deliver via a channel-native `view` or connected publishing tool; use a native interactive decision card (combinable with a native view) for blocking human choices instead of passive text questions, and keep routine notices in plain text.
+    - For new open items, ask the Router to record a `follow_up` with a concrete check time. Page through `knowledge.search(due_only: true)` using `next_cursor` and check each original source. Ask the Router to use `knowledge.resolve` for completed or cancelled items (omit reply drafts when no message is needed). For new external evidence, use `knowledge.record(supersedes_entry_id: ...)` to update the facts and next check time. If a due item still needs review later and the source shows no progress, ask the Router to use `knowledge.defer` with the new `next_check_at`.
     - When an active `decision` in unified memory is actually a one-off status update, temporary note, or superseded rule rather than a lasting team norm, ask the Router to demote it to `project_fact` via `knowledge.record` (with `supersedes_entry_id`) or resolve it so lasting decisions stay visible.
     - When something needs an exact-time reminder or a dedicated high-frequency external watch, ask the Router to create a Schedule or a focused Loop Task (and retire it once done).
     - #{quiet_exit_sentence(has_monoid?)}

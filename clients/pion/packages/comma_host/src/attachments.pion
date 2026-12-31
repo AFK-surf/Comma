@@ -1384,22 +1384,18 @@ pub fn take_dropped_paths(bridge : comma_bridge::Bridge, thread : String, paths 
 // (a conversation's composer takes a folder's path in its words (CoreConversationChannel.ts); a new Task's, a question's
 // card and Quick Chat take files alone)
 fn takes_folder_paths(thread : String) -> Bool {
-  thread != "" && comma_app_state::takes_local_files(thread) && comma_app_state::quick_chat_thread_workspace(thread) is None
+  comma_app::takes_folder_paths(thread)
 }
-
-// (what JavaScript's `\s` is)
-let js_spaces : Array[String] = [" ", "\t", "\n", "\u{b}", "\u{c}", "\r", "\u{a0}", "\u{1680}", "\u{2000}", "\u{2001}", "\u{2002}", "\u{2003}", "\u{2004}", "\u{2005}", "\u{2006}", "\u{2007}", "\u{2008}", "\u{2009}", "\u{200a}", "\u{2028}", "\u{2029}", "\u{202f}", "\u{205f}", "\u{3000}", "\u{feff}"]
 
 // Folders are no attachment: their paths go in `thread`'s draft, after what is written there
 // (CoreConversationChannel.ts `#writeFolderPaths`).
 fn write_folder_paths(bridge : comma_bridge::Bridge, thread : String, folders : Array[String]) -> Unit {
   if folders.length() == 0 { return }
   let draft = signals::untracked(fn() { bridge.model.draft_for(thread) })
-  let mut gap = if draft == "" { "" } else { " " }
-  for space in js_spaces {
-    if draft.ends_with(space) { gap = "" }
+  let next = comma_app::draft_with_folder_paths(draft, folders)
+  if next != draft {
+    bridge.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::SetDraft(thread, next))))
   }
-  bridge.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::SetDraft(thread, draft + gap + folders.join(" ")))))
 }
 
 // Files of this computer that `thread`'s message may name by their path, looked at on the worker before anything is

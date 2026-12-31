@@ -33,11 +33,10 @@ const start = (
   const sent: Sent[] = [];
   const dispose = runtimeBootstrap("", cardEngine, dynamicUiLevel, viewDrawing);
   disposers.push(dispose);
-  const port = {
+  const port = Object.assign(new EventTarget(), {
     postMessage: (message: Sent) => sent.push(message),
-    addEventListener: () => {},
     start: () => {},
-  };
+  });
   const init = new Event("message");
   Object.defineProperties(init, {
     source: { value: window },
@@ -64,7 +63,7 @@ const start = (
     },
   });
   window.dispatchEvent(init);
-  return { sent, root: document.querySelector(".wc-root")!, dispose };
+  return { port, sent, root: document.querySelector(".wc-root")!, dispose };
 };
 
 const dispatchCancelableLinkEvents = () => {
@@ -268,7 +267,7 @@ describe("the frame runtime's declarative views", () => {
   });
 
   it("shows the diff legend in the host's words", () => {
-    const { root } = start(
+    const { root, port } = start(
       {
         type: "diff",
         segments: [
@@ -278,7 +277,18 @@ describe("the frame runtime's declarative views", () => {
       },
       { copy: { diffRemoved: "删除", diffAdded: "新增" } }
     );
-    expect(root.querySelector(".dv-legend")?.textContent).toBe("删除新增");
+    const legend = root.querySelector(".dv-legend")!;
+    expect(legend.textContent).toBe("删除新增");
+    port.dispatchEvent(
+      new MessageEvent("message", {
+        data: {
+          type: "locale",
+          locale: "en",
+          copy: { diffRemoved: "Removed", diffAdded: "Added" },
+        },
+      })
+    );
+    expect(legend.textContent).toBe("RemovedAdded");
   });
 
   it("fails a view whose drawing grows past the node budget", () => {

@@ -104,63 +104,19 @@ defmodule BridgeForTeamsWeb.ProjectComputeController do
 
   def agent_vmm_install_command(conn, params) do
     conn = put_resp_header(conn, "cache-control", "no-store")
-    request_id = conn |> get_req_header("idempotency-key") |> List.first()
-    user = ProjectScope.current_user(conn)
 
     with {:ok, org} <- ProjectScope.require_org(params["org"]),
          :ok <- ProjectScope.authorize_org_for_conn(conn, org, "member"),
          {:ok, project} <- ProjectScope.require_project_for_conn(conn, org, params["project"]),
-         :ok <- ProjectScope.authorize_project_for_conn(conn, project, :write),
-         {:ok, base_url} <-
-           SalixStore.AgentVMMRegistrations.Headless.delivery(
-             SystemsRuntime.get_env(:salix_web, :public_base_url)
-           ),
-         {:ok, descriptor} <-
-           Compute.request_agent_vmm_headless_install(
-             org,
-             project,
-             user,
-             %{"request_id" => request_id},
-             fn ->
-               with :ok <- ProjectScope.authorize_org_for_conn(conn, org, "member"),
-                    :ok <- ProjectScope.authorize_project_for_conn(conn, project, :write),
-                    do: :ok
-             end
-           ),
-         {:ok, command} <-
-           SalixStore.AgentVMMRegistrations.Headless.command(
-             descriptor,
-             base_url
-           ) do
-      send_ok(conn, command)
+         :ok <- ProjectScope.authorize_project_for_conn(conn, project, :write) do
+      send_error(
+        conn,
+        410,
+        "client_upgrade_required",
+        "Legacy Agent VMM install commands are retired; upgrade the host.",
+        %{}
+      )
     else
-      {:error, :install_delivery_unavailable} ->
-        send_error(
-          conn,
-          503,
-          "install_delivery_unavailable",
-          "The install delivery URL is unavailable.",
-          %{}
-        )
-
-      {:error, {:operation_exists, _}} ->
-        send_error(
-          conn,
-          409,
-          "registration_not_retryable",
-          "Check the existing install operation.",
-          %{}
-        )
-
-      {:error, :scope_host_bound} ->
-        send_error(
-          conn,
-          409,
-          "scope_host_bound",
-          "This project already has an authorized Compute Host.",
-          %{}
-        )
-
       error ->
         send_project_error(conn, error, "Could not create the Linux install command.")
     end
@@ -248,27 +204,31 @@ defmodule BridgeForTeamsWeb.ProjectComputeController do
                   }),
                 do: :ok
          end,
-         :ok <- authorize.(),
-         {:ok, result} <-
-           Compute.credential_recovery(
-             org,
-             project,
-             user,
-             session,
-             params["registration_id"],
-             action,
-             params,
-             authorize
-           ) do
-      if action == :challenge do
-        json(conn, result)
+         :ok <- authorize.() do
+      if action == :replace do
+        send_error(
+          conn,
+          410,
+          "client_upgrade_required",
+          "Legacy Agent VMM gateway is retired; upgrade the host.",
+          %{}
+        )
       else
-        case SalixStore.AgentVMMConnectionConfig.issue(%{
-               id: result.id,
-               environment_id: result.environment_id
-             }) do
-          {:ok, config} -> json(conn, Map.put(config, :registration, result))
-          error -> send_project_error(conn, error, "Credential recovery is unavailable.")
+        case Compute.credential_recovery(
+               org,
+               project,
+               user,
+               session,
+               params["registration_id"],
+               action,
+               params,
+               authorize
+             ) do
+          {:ok, result} ->
+            json(conn, result)
+
+          error ->
+            send_project_error(conn, error, "Credential recovery is unavailable.")
         end
       end
     else

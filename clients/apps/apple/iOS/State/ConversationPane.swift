@@ -538,9 +538,38 @@ final class ConversationPane {
     func showError(_ value: String) { error = value; errorOrigin = .local; errorRevision += 1 }
     private func showAttachmentError(_ value: String) { error = value; errorOrigin = .attachment; errorRevision += 1 }
 
-    static func uploadFailureMessage(_ raw: String?) -> String {
-        let trimmed = raw?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        return trimmed.isEmpty ? String(localized: "The file could not be uploaded.") : trimmed
+    static func uploadFailureMessage(_ failure: ChatDraftAttachment.Failure?) -> String {
+        switch failure {
+        case .picker(let raw):
+            let text = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !text.isEmpty { return text }
+        case .core(let code, let limit):
+            switch code {
+            case "too_large":
+                guard let bytes = limit, bytes > 0 else { break }
+                let mib = 1024 * 1024
+                let size: String
+                if bytes.isMultiple(of: mib) {
+                    size = String(bytes / mib)
+                } else if bytes.isMultiple(of: 1_000_000) {
+                    size = String(bytes / 1_000_000)
+                } else {
+                    size = String(Double(bytes) / 1_000_000)
+                }
+                return String(localized: "The file exceeds the \(size) MB limit")
+            case "timeout": return String(localized: "Upload timed out")
+            case "network": return String(localized: "Network error, couldn’t upload")
+            case "station_size": return String(localized: "This file is larger than 8 MB.")
+            case "too_many": return String(localized: "A message can include up to 8 attachments")
+            case "unsupported": return String(localized: "This file type is not supported")
+            case "server_unsupported": return String(localized: "This server does not support attachment uploads")
+            case "bad_response": return String(localized: "The server sent an invalid response.")
+            case "admission": return String(localized: "The attachment could not be added.")
+            default: break
+            }
+        case nil: break
+        }
+        return String(localized: "The file could not be uploaded.")
     }
 
     func present(_ failure: any Error, as origin: ErrorOrigin = .request) {

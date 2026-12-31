@@ -220,6 +220,10 @@ defmodule SalixWeb.Connect do
             )
         end
 
+        if reason in [:unauthorized, :connector_credential_revoked] do
+          SalixEnv.ConnectorTokens.reconcile_deleted_device_station(tenant_id, group_id, meta)
+        end
+
         status = registry_error_status(reason)
 
         if workload = Map.get(scope, :workload) do

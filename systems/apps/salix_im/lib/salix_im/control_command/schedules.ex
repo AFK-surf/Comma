@@ -13,7 +13,7 @@ defmodule SalixIM.ControlCommand.Schedules do
 
   require Logger
 
-  alias SalixIM.{Conversations, GroupDirectory}
+  alias SalixIM.{Conversations, GroupDirectory, Locale}
   alias SalixIM.Ports.{GroupSchedules, Organizations}
   alias SalixStore.Ids
 
@@ -50,8 +50,9 @@ defmodule SalixIM.ControlCommand.Schedules do
   Render the chat-safe summary of public Schedules and Background Loops for
   `group_id`.
   """
-  @spec render(String.t(), String.t() | nil) :: String.t()
-  def render(group_id, router_agent_id \\ nil) when is_binary(group_id) do
+  @spec render(String.t(), String.t() | nil, keyword()) :: String.t()
+  def render(group_id, router_agent_id \\ nil, opts \\ []) when is_binary(group_id) do
+    zh? = Locale.zh?(opts[:locale])
     dashboard_url = safe_dashboard_url(group_id)
 
     case GroupDirectory.list_group_agents(group_id) do
@@ -69,7 +70,8 @@ defmodule SalixIM.ControlCommand.Schedules do
           loops_res,
           heartbeat_ids,
           active_agent_ids,
-          dashboard_url
+          dashboard_url,
+          zh?
         )
 
       {:error, reason} ->
@@ -77,7 +79,12 @@ defmodule SalixIM.ControlCommand.Schedules do
           "salix control command schedules agent list failed group_id=#{group_id} reason=#{inspect(reason)}"
         )
 
-        append_dashboard("Schedules are unavailable right now.", dashboard_url)
+        msg =
+          if zh?,
+            do: "暂时无法获取定时任务列表。",
+            else: "Schedules are unavailable right now."
+
+        append_dashboard(msg, dashboard_url, zh?)
     end
   end
 
@@ -105,13 +112,19 @@ defmodule SalixIM.ControlCommand.Schedules do
          {:error, l_reason},
          _hb_ids,
          _active_agent_ids,
-         dashboard_url
+         dashboard_url,
+         zh?
        ) do
     Logger.warning(
       "salix control command schedules unavailable schedules=#{inspect(s_reason)} loops=#{inspect(l_reason)}"
     )
 
-    append_dashboard("Schedules are unavailable right now.", dashboard_url)
+    msg =
+      if zh?,
+        do: "暂时无法获取定时任务列表。",
+        else: "Schedules are unavailable right now."
+
+    append_dashboard(msg, dashboard_url, zh?)
   end
 
   defp format_results(
@@ -120,28 +133,35 @@ defmodule SalixIM.ControlCommand.Schedules do
          loops_res,
          heartbeat_ids,
          active_agent_ids,
-         dashboard_url
+         dashboard_url,
+         zh?
        ) do
     {pub_schedules, priv_schedules, schedules_warning} =
       case schedules_res do
         {:ok, list} when is_list(list) ->
-          {pub, priv} = classify_schedules(list, heartbeat_ids, active_agent_ids)
+          {pub, priv} = classify_schedules(list, heartbeat_ids, active_agent_ids, zh?)
           {pub, priv, nil}
 
         {:error, reason} ->
           Logger.warning("salix control command schedules read failed: #{inspect(reason)}")
-          {[], 0, "Schedules could not be read right now."}
+
+          {[], 0, if(zh?, do: "暂时无法读取定时任务。", else: "Schedules could not be read right now.")}
       end
 
     {pub_loops, priv_loops, loops_warning} =
       case loops_res do
         {:ok, list} when is_list(list) ->
-          {pub, priv} = classify_loops(list, active_agent_ids)
+          {pub, priv} = classify_loops(list, active_agent_ids, zh?)
           {pub, priv, nil}
 
         {:error, reason} ->
           Logger.warning("salix control command loops read failed: #{inspect(reason)}")
-          {[], 0, "Background Loops could not be read right now."}
+
+          {[], 0,
+           if(zh?,
+             do: "暂时无法读取后台循环。",
+             else: "Background Loops could not be read right now."
+           )}
       end
 
     private_count = priv_schedules + priv_loops
@@ -156,59 +176,90 @@ defmodule SalixIM.ControlCommand.Schedules do
         shown != [] ->
           header =
             cond do
+              schedules_warning != nil and zh? -> "后台循环（公开 #{length(sorted)} 项）"
               schedules_warning != nil -> "Background Loops (#{length(sorted)} public)"
+              loops_warning != nil and zh? -> "定时任务（公开 #{length(sorted)} 项）"
               loops_warning != nil -> "Schedules (#{length(sorted)} public)"
+              zh? -> "定时任务与后台循环（公开 #{length(sorted)} 项）"
               true -> "Schedules & Loops (#{length(sorted)} public)"
             end
 
-          items = Enum.map(shown, &format_item(&1, task_titles))
-          more = if overflow > 0, do: ["(+#{overflow} more in dashboard)"], else: []
+          items = Enum.map(shown, &format_item(&1, task_titles, zh?))
+
+          more =
+            cond do
+              overflow > 0 and zh? -> ["（控制台还有 +#{overflow} 项）"]
+              overflow > 0 -> ["(+#{overflow} more in dashboard)"]
+              true -> []
+            end
+
           [header | items] ++ more
 
         schedules_warning != nil ->
-          if private_count > 0,
-            do: ["No public background loops found."],
-            else: ["No active public background loops found."]
+          cond do
+            private_count > 0 and zh? -> ["未找到公开的后台循环。"]
+            private_count > 0 -> ["No public background loops found."]
+            zh? -> ["当前没有运行中的公开后台循环。"]
+            true -> ["No active public background loops found."]
+          end
 
         loops_warning != nil ->
-          if private_count > 0,
-            do: ["No public schedules found."],
-            else: ["No active public schedules found."]
+          cond do
+            private_count > 0 and zh? -> ["未找到公开的定时任务。"]
+            private_count > 0 -> ["No public schedules found."]
+            zh? -> ["当前没有运行中的公开定时任务。"]
+            true -> ["No active public schedules found."]
+          end
 
         private_count > 0 ->
-          ["No public schedules or loops in this Swarm."]
+          if zh?,
+            do: ["当前分组没有公开的定时任务或后台循环。"],
+            else: ["No public schedules or loops in this Swarm."]
 
         true ->
-          ["No active schedules or loops in this Swarm."]
+          if zh?,
+            do: ["当前分组没有运行中的定时任务或后台循环。"],
+            else: ["No active schedules or loops in this Swarm."]
       end
 
     warning_lines = Enum.reject([schedules_warning, loops_warning], &is_nil/1)
 
     private_lines =
       if private_count > 0 do
-        hidden_label =
-          cond do
-            schedules_warning != nil -> plural(private_count, "loop", "loops")
-            loops_warning != nil -> plural(private_count, "schedule", "schedules")
-            true -> plural(private_count, "schedule/loop", "schedules/loops")
-          end
+        if zh? do
+          hidden_label =
+            cond do
+              schedules_warning != nil -> "后台循环"
+              loops_warning != nil -> "定时任务"
+              true -> "定时任务/后台循环"
+            end
 
-        [
-          "#{private_count} private #{hidden_label} hidden — " <>
-            "open Schedules in the dashboard to view yours."
-        ]
+          ["已隐藏 #{private_count} 项私密#{hidden_label} — 请在控制台的定时任务页面查看你自己的项目。"]
+        else
+          hidden_label =
+            cond do
+              schedules_warning != nil -> plural(private_count, "loop", "loops")
+              loops_warning != nil -> plural(private_count, "schedule", "schedules")
+              true -> plural(private_count, "schedule/loop", "schedules/loops")
+            end
+
+          [
+            "#{private_count} private #{hidden_label} hidden — " <>
+              "open Schedules in the dashboard to view yours."
+          ]
+        end
       else
         []
       end
 
     (body_lines ++ warning_lines ++ private_lines)
     |> Enum.join("\n")
-    |> append_dashboard(dashboard_url)
+    |> append_dashboard(dashboard_url, zh?)
   end
 
   # ---- fail-closed classification ----
 
-  defp classify_schedules(schedules, heartbeat_ids, active_agent_ids) do
+  defp classify_schedules(schedules, heartbeat_ids, active_agent_ids, zh?) do
     Enum.reduce(schedules, {[], 0}, fn schedule, {public, private_count} ->
       cond do
         not is_map(schedule) ->
@@ -224,7 +275,7 @@ defmodule SalixIM.ControlCommand.Schedules do
           {public, private_count}
 
         public_schedule?(schedule) ->
-          {[normalize_schedule(schedule) | public], private_count}
+          {[normalize_schedule(schedule, zh?) | public], private_count}
 
         true ->
           {public, private_count + 1}
@@ -280,7 +331,7 @@ defmodule SalixIM.ControlCommand.Schedules do
     end
   end
 
-  defp classify_loops(loops, active_agent_ids) do
+  defp classify_loops(loops, active_agent_ids, zh?) do
     Enum.reduce(loops, {[], 0}, fn loop, {public, private_count} ->
       cond do
         not is_map(loop) ->
@@ -293,7 +344,7 @@ defmodule SalixIM.ControlCommand.Schedules do
           {public, private_count}
 
         public_loop?(loop) ->
-          {[normalize_loop(loop) | public], private_count}
+          {[normalize_loop(loop, zh?) | public], private_count}
 
         true ->
           {public, private_count + 1}
@@ -332,7 +383,7 @@ defmodule SalixIM.ControlCommand.Schedules do
 
   # ---- normalization & sorting ----
 
-  defp normalize_schedule(schedule) do
+  defp normalize_schedule(schedule, zh?) do
     status = normalize_status(schedule["status"], "active")
 
     next_ms =
@@ -346,13 +397,13 @@ defmodule SalixIM.ControlCommand.Schedules do
       task_id: schedule_task_id(schedule),
       raw_name: schedule["name"],
       deliver_to_values: extract_deliver_to_values(schedule["deliver_to"]),
-      cadence: schedule_cadence(schedule),
+      cadence: schedule_cadence(schedule, zh?),
       status: status,
       next_ms: next_ms
     }
   end
 
-  defp normalize_loop(loop) do
+  defp normalize_loop(loop, zh?) do
     status = normalize_status(loop["status"], "active")
     next_ms = if status == "active" and is_integer(loop["next_run_at"]), do: loop["next_run_at"]
 
@@ -363,7 +414,7 @@ defmodule SalixIM.ControlCommand.Schedules do
       task_id: nonblank(loop["task_conversation_id"]),
       raw_name: loop["name"],
       deliver_to_values: extract_deliver_to_values(loop["deliver_to"]),
-      cadence: loop_cadence(loop),
+      cadence: loop_cadence(loop, zh?),
       status: status,
       next_ms: next_ms
     }
@@ -506,31 +557,40 @@ defmodule SalixIM.ControlCommand.Schedules do
 
   # ---- formatting (4 safe fields only: public label, cadence, status, next UTC) ----
 
-  defp format_item(item, task_titles) do
-    name = item_name(item, task_titles)
+  defp format_item(item, task_titles, zh?) do
+    name = item_name(item, task_titles, zh?)
 
     next_part =
       case format_utc(item.next_ms) do
         nil -> ""
-        utc -> " · next " <> utc
+        utc -> if(zh?, do: " · 下次 ", else: " · next ") <> utc
       end
 
-    "• #{name} — #{item.cadence} · #{item.status}#{next_part}"
+    "• #{name} — #{item.cadence} · #{status_label(item.status, zh?)}#{next_part}"
   end
 
-  defp item_name(%{kind: :loop, deliver_to_values: :unsafe_target}, _task_titles),
-    do: "Background loop"
+  defp status_label("active", true), do: "运行中"
+  defp status_label("paused", true), do: "已暂停"
+  defp status_label("pending", true), do: "待启动"
+  defp status_label("failed", true), do: "失败"
+  defp status_label(_status, true), do: "状态未知"
+  defp status_label(status, false) when status in ~w(active paused pending failed), do: status
+  defp status_label(_status, false), do: "unknown"
 
-  defp item_name(%{kind: :schedule, deliver_to_values: :unsafe_target}, _task_titles),
-    do: "Scheduled task"
+  defp item_name(%{kind: :loop, deliver_to_values: :unsafe_target}, _task_titles, zh?),
+    do: if(zh?, do: "后台循环", else: "Background loop")
+
+  defp item_name(%{kind: :schedule, deliver_to_values: :unsafe_target}, _task_titles, zh?),
+    do: if(zh?, do: "定时任务", else: "Scheduled task")
 
   defp item_name(
          %{kind: :loop, raw_name: raw_name, task_id: task_id, deliver_to_values: forbidden},
-         task_titles
+         task_titles,
+         zh?
        ) do
     safe_public_label(raw_name, forbidden) ||
       safe_public_label(task_titles[task_id], forbidden) ||
-      "Background loop"
+      if(zh?, do: "后台循环", else: "Background loop")
   end
 
   defp item_name(
@@ -541,18 +601,20 @@ defmodule SalixIM.ControlCommand.Schedules do
            raw_name: raw_name,
            deliver_to_values: forbidden
          },
-         task_titles
+         task_titles,
+         zh?
        ) do
     safe_public_label(task_titles[task_id], forbidden) ||
       safe_public_label(raw_name, forbidden) ||
-      "Scheduled task"
+      if(zh?, do: "定时任务", else: "Scheduled task")
   end
 
   defp item_name(
          %{kind: :schedule, raw_name: raw_name, deliver_to_values: forbidden},
-         _task_titles
+         _task_titles,
+         zh?
        ) do
-    safe_public_label(raw_name, forbidden) || "Scheduled task"
+    safe_public_label(raw_name, forbidden) || if(zh?, do: "定时任务", else: "Scheduled task")
   end
 
   defp safe_public_label(value, forbidden_values) when is_binary(value) do
@@ -595,47 +657,49 @@ defmodule SalixIM.ControlCommand.Schedules do
     String.replace(value, ~r/\s+/u, " ")
   end
 
-  defp schedule_cadence(%{"interval_minutes" => mins}) when is_integer(mins) and mins > 0,
-    do: format_interval(mins)
+  defp schedule_cadence(%{"interval_minutes" => mins}, zh?) when is_integer(mins) and mins > 0,
+    do: format_interval(mins, zh?)
 
-  defp schedule_cadence(%{"cron" => expr} = schedule) when is_binary(expr) and expr != "" do
+  defp schedule_cadence(%{"cron" => expr} = schedule, _zh?) when is_binary(expr) and expr != "" do
     tz = nonblank(schedule["timezone"]) || "UTC"
     "#{String.trim(expr)} (#{tz})"
   end
 
-  defp schedule_cadence(%{"run_at" => run_at}) when is_integer(run_at), do: "Once"
-  defp schedule_cadence(_schedule), do: "Scheduled"
+  defp schedule_cadence(%{"run_at" => run_at}, zh?) when is_integer(run_at),
+    do: if(zh?, do: "单次", else: "Once")
 
-  defp loop_cadence(%{"trigger" => %{"every_minutes" => mins}})
+  defp schedule_cadence(_schedule, zh?), do: if(zh?, do: "定时任务", else: "Scheduled")
+
+  defp loop_cadence(%{"trigger" => %{"every_minutes" => mins}}, zh?)
        when is_integer(mins) and mins > 0,
-       do: format_interval(mins)
+       do: format_interval(mins, zh?)
 
-  defp loop_cadence(%{"trigger" => %{"cron" => expr} = trigger})
+  defp loop_cadence(%{"trigger" => %{"cron" => expr} = trigger}, _zh?)
        when is_binary(expr) and expr != "" do
     tz = nonblank(trigger["timezone"]) || "UTC"
     "#{String.trim(expr)} (#{tz})"
   end
 
-  defp loop_cadence(%{"trigger" => %{"events" => ev}}) when is_binary(ev) and ev != "",
-    do: "Event-triggered"
+  defp loop_cadence(%{"trigger" => %{"events" => ev}}, zh?) when is_binary(ev) and ev != "",
+    do: if(zh?, do: "事件触发", else: "Event-triggered")
 
-  defp loop_cadence(%{"product_event" => ev}) when is_binary(ev) and ev != "",
-    do: "Event-triggered"
+  defp loop_cadence(%{"product_event" => ev}, zh?) when is_binary(ev) and ev != "",
+    do: if(zh?, do: "事件触发", else: "Event-triggered")
 
-  defp loop_cadence(_loop), do: "Background loop"
+  defp loop_cadence(_loop, zh?), do: if(zh?, do: "后台循环", else: "Background loop")
 
-  defp format_interval(mins) when rem(mins, 1440) == 0 do
+  defp format_interval(mins, zh?) when rem(mins, 1440) == 0 do
     days = div(mins, 1440)
-    "Every #{days} #{plural(days, "day", "days")}"
+    if zh?, do: "每 #{days} 天", else: "Every #{days} #{plural(days, "day", "days")}"
   end
 
-  defp format_interval(mins) when rem(mins, 60) == 0 do
+  defp format_interval(mins, zh?) when rem(mins, 60) == 0 do
     hours = div(mins, 60)
-    "Every #{hours} #{plural(hours, "hour", "hours")}"
+    if zh?, do: "每 #{hours} 小时", else: "Every #{hours} #{plural(hours, "hour", "hours")}"
   end
 
-  defp format_interval(mins) do
-    "Every #{mins} #{plural(mins, "minute", "minutes")}"
+  defp format_interval(mins, zh?) do
+    if zh?, do: "每 #{mins} 分钟", else: "Every #{mins} #{plural(mins, "minute", "minutes")}"
   end
 
   defp format_utc(ms) when is_integer(ms) do
@@ -700,14 +764,14 @@ defmodule SalixIM.ControlCommand.Schedules do
     end
   end
 
-  defp append_dashboard(text, url) when is_binary(url) do
+  defp append_dashboard(text, url, zh?) when is_binary(url) do
     case String.trim(url) do
       "" -> text
-      trimmed -> text <> "\nDashboard: " <> trimmed
+      trimmed -> text <> if(zh?, do: "\n控制台：", else: "\nDashboard: ") <> trimmed
     end
   end
 
-  defp append_dashboard(text, _url), do: text
+  defp append_dashboard(text, _url, _zh?), do: text
 
   defp plural(1, singular, _plural), do: singular
   defp plural(_count, _singular, plural), do: plural

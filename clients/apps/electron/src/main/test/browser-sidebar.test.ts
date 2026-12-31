@@ -2797,8 +2797,43 @@ describe("NativeBrowserSidebarService", () => {
     });
   });
 
-  it("settles inspection when the isolated composer renderer is destroyed", async () => {
-    const harness = await createHarness();
+  it("identifies a missing tab and a page that changed during inspection", async () => {
+    const { service, views } = await createHarness();
+    const sessionId = "host-a";
+    await expect(service.showPermissions({ sessionId })).resolves.toMatchObject({
+      status: "unavailable",
+      code: "tab_unavailable",
+    });
+    await expect(
+      service.inspect({ action: "start", sessionId })
+    ).resolves.toMatchObject({
+      status: "unavailable",
+      code: "page_unavailable",
+    });
+    await service.open({
+      sessionId,
+      bounds: { height: 720, width: 420, x: 860, y: 40 },
+      url: "https://example.com/start",
+    });
+    views[0]!.webContents.executeJavaScript.mockRejectedValueOnce(
+      new Error("Page changed")
+    );
+    await expect(
+      service.inspect({ action: "start", sessionId })
+    ).resolves.toMatchObject({
+      status: "unavailable",
+      code: "page_changed",
+    });
+  });
+
+  it.each([
+    "composer_unavailable",
+    "composer_activation_failed",
+    "composer_closed",
+  ] as const)("settles inspection with %s", async (code) => {
+    const harness = await createHarness({
+      withComposer: code !== "composer_unavailable",
+    });
     await harness.service.open({
       sessionId: "host-a",
       bounds: { height: 720, width: 420, x: 860, y: 40 },
@@ -2819,20 +2854,31 @@ describe("NativeBrowserSidebarService", () => {
     });
 
     const result = harness.service.inspect({ action: "start", sessionId: "host-a" });
-    const composer = await harness.composerCreated;
-    const focused = nextFocus(composer.webContents);
-    composer.emitStateChange("console-message", {
-      message: `${browserInspectionComposerConsolePrefix}${JSON.stringify({ height: 76, type: "layout" })}`,
-    });
-    await focused;
-    expect(composer.webContents.focus).toHaveBeenCalledOnce();
-    composer.webContents.close({ waitForBeforeUnload: false });
-
+    if (code !== "composer_unavailable") {
+      const composer = await harness.composerCreated;
+      const focused = nextFocus(composer.webContents);
+      if (code === "composer_activation_failed")
+        composer.webContents.executeJavaScript.mockRejectedValueOnce(
+          new Error("Activation failed")
+        );
+      composer.emitStateChange("console-message", {
+        message: `${browserInspectionComposerConsolePrefix}${JSON.stringify({ height: 76, type: "layout" })}`,
+      });
+      await focused;
+      expect(composer.webContents.focus).toHaveBeenCalledOnce();
+      if (code === "composer_closed")
+        composer.webContents.close({ waitForBeforeUnload: false });
+    }
     await expect(result).resolves.toEqual({
-      reason: "The element composer closed before the prompt was sent.",
+      code,
+      reason:
+        code === "composer_closed"
+          ? "The element composer closed before the prompt was sent."
+          : expect.any(String),
       status: "unavailable",
     });
-    expect(harness.owner.children).toEqual([harness.views[0]]);
+    if (code !== "composer_activation_failed")
+      expect(harness.owner.children).toEqual([harness.views[0]]);
   });
 
   it("returns from a dismissed selection to selection mode until bare Escape exits", async () => {
@@ -3913,6 +3959,7 @@ describe("NativeBrowserSidebarService", () => {
 
 async function createHarness({
   clock,
+  withComposer = true,
   dropWebContentsFromViewOnDestroy,
   loadNavigation,
   onClientCloseTabRequested,
@@ -3921,6 +3968,7 @@ async function createHarness({
   withAgentControlOverlay,
 }: {
   clock?: MainClock | undefined;
+  withComposer?: boolean;
   dropWebContentsFromViewOnDestroy?: boolean | undefined;
   loadNavigation?: ((url: string) => Promise<unknown>) | undefined;
   onClientCloseTabRequested?:
@@ -3991,7 +4039,7 @@ async function createHarness({
   const service = new NativeBrowserSidebarService({
     clock,
     createView,
-    createComposerView,
+    createComposerView: withComposer ? createComposerView : undefined,
     composerUrl: "assets://./#/browser-inspection-composer",
     ...(withAgentControlOverlay
       ? {

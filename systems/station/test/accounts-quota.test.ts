@@ -13,7 +13,35 @@ describe("allowances and renewing", { concurrency: true }, () => {
     let p = await provider(() => ({ status: 403, body: { error: { message: "This organization has been disabled." } } }));
     const blocked = await claudeUsage(p.base, "t", "zh");
     assert.equal(blocked.state, "blocked");
-    assert.ok(blocked.detail!.includes("This organization has been disabled"));
+    assert.equal(
+      blocked.detail,
+      "Anthropic 拒绝了这个账号（403）：This organization has been disabled。检查账号凭据或重新登录。",
+    );
+    const blockedEn = await claudeUsage(p.base, "t", "en");
+    assert.equal(
+      blockedEn.detail,
+      "Anthropic refused this account (403): This organization has been disabled. Check the account credentials or sign in again.",
+    );
+    await p.close();
+    p = await provider(() => ({ status: 403, body: { error: { message: "   " } } }));
+    assert.equal(
+      (await claudeUsage(p.base, "t", "zh")).detail,
+      "Anthropic 拒绝了这个账号（403）。检查账号凭据或重新登录。",
+    );
+    assert.equal(
+      (await claudeUsage(p.base, "t", "en")).detail,
+      "Anthropic refused this account (403). Check the account credentials or sign in again.",
+    );
+    await p.close();
+    p = await provider(() => ({ status: 403, body: { error: { message: "  Account suspended!  " } } }));
+    assert.equal(
+      (await claudeUsage(p.base, "t", "zh")).detail,
+      "Anthropic 拒绝了这个账号（403）：Account suspended。检查账号凭据或重新登录。",
+    );
+    assert.equal(
+      (await claudeUsage(p.base, "t", "en")).detail,
+      "Anthropic refused this account (403): Account suspended. Check the account credentials or sign in again.",
+    );
     await p.close();
     p = await provider(() => ({ status: 401, body: { error: { message: "OAuth token has expired" } } }));
     const expired = await claudeUsage(p.base, "t", "zh");

@@ -203,7 +203,7 @@ defmodule SalixIM.SlackMirrorServeTest do
     SystemsRuntime.put_env(:salix_im, :slack_message_mirror_mod, Mirror)
     SystemsRuntime.put_env(:salix_im, :slack_message_mirror_reader_mod, BulkReader)
 
-    pages = search_all(%{"query" => "deploy", "count" => 200}, [])
+    pages = search_all(%{"query" => "deploy", "count" => 50}, [])
 
     assert_received {:bulk_search, _scope, opts}
     assert opts[:limit] == 50
@@ -286,17 +286,144 @@ defmodule SalixIM.SlackMirrorServeTest do
     assert actual_paged == expected_paged
 
     # Explicit unknown keys from the caller (including "__tool_call_id" and "foo") stay rejected
-    assert {:error, "invalid_arguments"} =
+    assert {:error, err_internal} =
              Slack.call(scope_with_id, %{}, connect(), "slack.search", %{
                "query" => "deploy",
                "__tool_call_id" => "caller_injected"
              })
 
-    assert {:error, "invalid_arguments"} =
+    assert err_internal =~ "unknown parameter(s): __tool_call_id"
+    assert err_internal =~ "supported: query, count (or limit), cursor, sort, sort_dir"
+
+    assert {:error, err_foo} =
              Slack.call(scope_with_id, %{}, connect(), "slack.search", %{
                "query" => "deploy",
                "foo" => "bar"
              })
+
+    assert err_foo =~ "unknown parameter(s): foo"
+    assert err_foo =~ "supported: query, count (or limit), cursor, sort, sort_dir"
+  end
+
+  test "slack.search accepts limit alias and returns actionable diagnostics for invalid parameters" do
+    SystemsRuntime.put_env(:salix_im, :slack_message_mirror_mod, Mirror)
+    SystemsRuntime.put_env(:salix_im, :slack_message_mirror_reader_mod, Reader)
+
+    assert {:ok, _page} =
+             Slack.call(%{}, connect(), "slack.search", %{"query" => "deploy", "limit" => 10})
+
+    assert_received {:mirror_search, _scope, opts}
+    assert opts[:limit] == 10
+
+    assert {:ok, _page} =
+             Slack.call(%{}, connect(), "slack.search", %{
+               "query" => "deploy",
+               "count" => 10,
+               "limit" => 10
+             })
+
+    assert_received {:mirror_search, _scope, opts_same}
+    assert opts_same[:limit] == 10
+
+    assert {:error, "pass either count or limit, not conflicting values"} =
+             Slack.call(%{}, connect(), "slack.search", %{
+               "query" => "deploy",
+               "count" => 10,
+               "limit" => 20
+             })
+
+    for bad <- [
+          %{"query" => "deploy", "count" => 0},
+          %{"query" => "deploy", "count" => 51},
+          %{"query" => "deploy", "count" => nil},
+          %{"query" => "deploy", "count" => "10"},
+          %{"query" => "deploy", "limit" => -1},
+          %{"query" => "deploy", "limit" => 200},
+          %{"query" => "deploy", "limit" => nil},
+          %{"query" => "deploy", "limit" => "10"}
+        ] do
+      assert {:error, err} = Slack.call(%{}, connect(), "slack.search", bad)
+      assert err =~ "must be an integer between 1 and 50"
+      refute err == "invalid_arguments"
+    end
+
+    assert {:error, "sort=score is not supported; sort is timestamp only"} =
+             Slack.call(%{}, connect(), "slack.search", %{"query" => "deploy", "sort" => "score"})
+
+    for bad_sort <- ["relevance", "TIMESTAMP", nil] do
+      assert {:error, sort_err} =
+               Slack.call(%{}, connect(), "slack.search", %{
+                 "query" => "deploy",
+                 "sort" => bad_sort
+               })
+
+      assert sort_err =~ "invalid sort"
+      assert sort_err =~ ~s(only "timestamp" is supported)
+    end
+
+    for bad_dir <- ["up", "ASC", nil] do
+      assert {:error, dir_err} =
+               Slack.call(%{}, connect(), "slack.search", %{
+                 "query" => "deploy",
+                 "sort_dir" => bad_dir
+               })
+
+      assert dir_err =~ "invalid sort_dir"
+      assert dir_err =~ ~s(supported: "asc" or "desc")
+    end
+
+    for bad_cursor <- ["*", "not-a-valid-cursor", nil] do
+      assert {:error, cur_err} =
+               Slack.call(%{}, connect(), "slack.search", %{
+                 "query" => "deploy",
+                 "cursor" => bad_cursor
+               })
+
+      assert cur_err =~ "invalid cursor"
+      refute cur_err == "invalid_arguments"
+    end
+
+    assert {:error, chan_err} =
+             Slack.call(%{}, connect(), "slack.search", %{
+               "query" => "deploy",
+               "channel" => "C123"
+             })
+
+    assert chan_err =~ "unknown parameter(s): channel"
+    assert chan_err =~ "supported: query, count (or limit), cursor, sort, sort_dir"
+
+    assert {:error, terms_err} =
+             Slack.call(%{}, connect(), "slack.search", %{
+               "query" => "a b c d e f g h i"
+             })
+
+    assert terms_err == "too many search terms (max 8)"
+  end
+
+  defmodule OverBudgetReader do
+    @moduledoc false
+    def search(_scope, _opts),
+      do:
+        {:error,
+         {:read_over_budget,
+          %{code: 159, message: "Code: 159. DB::Exception: Timeout exceeded for PRIVATE_TERM"}}}
+  end
+
+  test "slack.search logs over-budget code and reason without leaking raw exception body" do
+    SystemsRuntime.put_env(:salix_im, :slack_message_mirror_mod, Mirror)
+    SystemsRuntime.put_env(:salix_im, :slack_message_mirror_reader_mod, OverBudgetReader)
+
+    log =
+      ExUnit.CaptureLog.capture_log(fn ->
+        assert {:error, msg} = Slack.call(%{}, connect(), "slack.search", %{"query" => "deploy"})
+        assert msg =~ "narrow with in:, from:, after:, or a longer keyword"
+      end)
+
+    assert log =~ "slack.search read over budget"
+    assert log =~ "reason=timeout_exceeded"
+    assert log =~ "code=159"
+    refute log =~ "PRIVATE_TERM"
+    refute log =~ "DB::Exception"
   end
 
   defp search_all(params, acc) do

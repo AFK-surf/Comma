@@ -165,6 +165,41 @@ defmodule CommaWeb.ProactiveImplicitWatchTest do
     row
   end
 
+  test "watch previews, loop checks and research keep Exa when the Agent uses Google", f do
+    owner = self()
+
+    base =
+      SalixIM.TestSupport.BanditServer.serve_plug!(fn conn, _ ->
+        send(owner, :exa)
+
+        Req.Test.json(conn, %{
+          results: [%{title: "News", url: "https://example.org", text: "update"}]
+        })
+      end)
+
+    SystemsRuntime.Test.shared()
+    SystemsRuntime.Test.put_env(:salix_agent, :web_search_provider, :vertex_grounding)
+    SystemsRuntime.Test.put_env(:salix_agent, :exa_base_url, base)
+    SystemsRuntime.Test.put_env(:salix_agent, :exa_api_key, "test-exa-key")
+    row = insert_watch!(f, "search", [])
+    source = row["config"]["source"]
+    assert {:ok, preview} = ProactiveWatch.read(source, f.ctx)
+    assert_received :exa
+
+    loop = Map.merge(f.ctx, %{loop_id: row["id"], incarnation: row["incarnation"] || 0})
+
+    assert {:ok, %{"content" => content}} =
+             SalixAgent.Loops.Capabilities.call(loop, "web.search", source["arguments"])
+
+    assert content == ProactiveWatch.project_result(row, "web.search", preview["text"])
+    assert_received :exa
+
+    snap = %{pool_docs: [], station_docs: [], memory_docs: [], slack_grant: nil}
+    env = CommaWeb.ProactiveResearch.from_runtime(f.workspace, f.ctx, %{sources: []}, nil, snap)
+    assert [%{"url" => "https://example.org"}] = env.web_search.("news")
+    assert_received :exa
+  end
+
   describe "official host verification and safe query sanitization" do
     test "classifies official primary portals vs secondary repost hosts" do
       assert ProactiveWatch.official_source_url?("https://www.hzsc.com.cn/detail?id=20261130")

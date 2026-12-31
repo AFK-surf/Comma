@@ -15,7 +15,7 @@ defmodule CommaWeb.ProactiveMorningBriefTest do
     digit_pairs: "Use 12 34 56 to confirm.",
     formatted_digits: "Use **1 2 3** **4 5 6** to confirm."
   ]
-  @brief_codes ~r/ab12cd|ef34gh|1 2 3[\s*]+4 5 6|1-2-3-4-5-6|12[ -]34[ -]56|\b(?:123456|654321)\b/i
+  @brief_codes ~r/PIN: 12 34|PIN 123-4|A7 B9 K2|code: 4829|(?<!\d)482910(?!\d)|A7B9K2|ab12cd|ef34gh|1 2 3[\s*]+4 5 6|1-2-3-4-5-6|12[ -]34[ -]56|\b(?:123456|654321)\b/i
 
   setup_all do
     unless SystemsRuntime.Proc.whereis(BillingCore.Repo), do: start_supervised!(BillingCore.Repo)
@@ -157,6 +157,74 @@ defmodule CommaWeb.ProactiveMorningBriefTest do
       }
     end
 
+    for mode <- [:three, :four, :timeout] do
+      @tag :human_brief
+      test "a return brief keeps three actions and a meeting (#{mode})", c do
+        {:ok, _, ctx, home} = HomeMail.context(c.owner, %{}, c.workspace["default_group_id"])
+        now = DateTime.add(c.at, 22, :hour)
+        ms = DateTime.to_unix(now, :millisecond)
+
+        {:ok, conv} = Conversations.get_group_conversation_record(ctx.group_id, home)
+        window = %{"until_ms" => ms - 60_000, "from_ms" => ms - 172_800_000}
+
+        metadata =
+          Map.put(conv["metadata"] || %{}, "proactive", %{
+            c.owner["id"] => %{"quiet_window" => window}
+          })
+
+        assert {:ok, _} =
+                 ConversationServer.update_group_conversation(ctx.group_id, home, %{
+                   "metadata" => metadata
+                 })
+
+        reason =
+          String.duplicate("details ", 10) <> "deleted in 7 days unless you start Cloud Shell"
+
+        for key <- ~w(one two three), do: c.insert.("github", key, %{"reason" => reason})
+        c.insert.("gmail", "one", %{})
+        event = c.insert.("outlook", "two", %{"outcome" => "routed"})
+
+        Repo.update!(
+          Ecto.Changeset.change(event,
+            title: "Planning",
+            url: "https://example.org/planning",
+            facts: %{
+              "start" => "2026-12-25T11:00:00Z",
+              "end" => "2026-12-25T12:00:00Z",
+              "attendeeCount" => 4,
+              "attendeesSummary" => "a@x.com, b@x.com, , zanwei"
+            }
+          )
+        )
+
+        llm = fn [_, input], _ ->
+          data = Jason.decode!(input.content)
+          assert [meeting] = data["meetingsToday"]
+          assert meeting["attendees"] == "zanwei"
+          assert Enum.count(data["pendingDecisions"], &(&1["summary"] == reason)) == 3
+
+          actions =
+            Enum.take(data["pendingDecisions"], if(unquote(mode) == :three, do: 3, else: 4))
+
+          if unquote(mode) == :timeout,
+            do: {:error, :timeout},
+            else: {:ok, selected(Enum.map(actions ++ [meeting], & &1["id"]))}
+        end
+
+        c = Map.merge(c, %{now: now, home: home})
+        assert {:ok, :delivered} = deliver_review(c, llm_fn: llm)
+        brief = posted_brief(c)
+        text = hd(brief["content"])["text"]
+        assert length(brief["metadata"]["proactive_router_context"]["items"]) == 4
+        assert text =~ "https://example.org/planning"
+        refute text =~ ", ,"
+
+        if unquote(mode) == :timeout,
+          do: assert(text =~ "Welcome back"),
+          else: assert(text =~ "Before lunch:")
+      end
+    end
+
     @tag collected_at: ~U[2026-12-29 10:00:00.000000Z]
     test "the Home brief keeps an expiring service, a meeting and a direct request without closing omitted guidance",
          c do
@@ -218,14 +286,14 @@ defmodule CommaWeb.ProactiveMorningBriefTest do
         ids = [actions[renewal.url]["id"], meeting["id"], actions[reply.url]["id"]]
 
         {:ok,
-         %{
-           "show" => ids,
-           "closes" => [],
-           "points" => [
-             %{"id" => hd(ids), "text" => "请确认是否续费。"},
-             %{"id" => List.last(ids), "text" => "请确认是否续费。"}
-           ]
-         }}
+         draft(
+           [
+             {hd(ids), "[订阅](item:#{hd(ids)})今天到期，你还打算续吗？"},
+             {meeting["id"], "11 点有两个人参加[视频导出方案评审](item:#{meeting["id"]})。"},
+             {List.last(ids), "[导出文件](item:#{List.last(ids)})要留透明背景吗？"}
+           ],
+           "早，有三件事。"
+         )}
       end
 
       assert {:ok, :delivered} =
@@ -241,9 +309,9 @@ defmodule CommaWeb.ProactiveMorningBriefTest do
       brief = posted_brief(%{workspace: c.workspace, home: home})
       text = hd(brief["content"])["text"]
       assert String.length(text) > 900 and visible_length(text) < 900
-      assert text =~ "1. 云笺：你的订阅即将到期 — 订阅今天到期。请确认是否续费。"
-      assert text =~ "2. 11:00 #{event.title}（Lin、Kai）"
-      assert text =~ "3. Kai：#{reply.title} — #{reply.attention["reason"]}"
+      assert text =~ "- [订阅](#{renewal.url})今天到期，你还打算续吗？"
+      assert text =~ "- 11 点有两个人参加[视频导出方案评审](#{event.url})"
+      assert text =~ "- [导出文件](#{reply.url})要留透明背景吗？"
       refute text =~ guide.title
       assert Repo.reload!(thread).status == "open"
       assert [] == brief["metadata"]["proactive_router_context"]["open_threads"]
@@ -258,6 +326,10 @@ defmodule CommaWeb.ProactiveMorningBriefTest do
         {kind, reason} <-
           [
             paired_code: "Code: 12-34-56",
+            grouped_pin: "PIN: 12 34",
+            split_pin: "PIN 123-4",
+            grouped_mixed: "PIN: A7 B9 K2",
+            pin: "Use PIN 482910",
             spaced: "OTP: 1 2 3 4 5 6",
             repeated_space: "OTP: 1 2 3  4 5 6",
             mixed_space: "OTP: 1 2 3 \t4 5 6",
@@ -296,7 +368,7 @@ defmodule CommaWeb.ProactiveMorningBriefTest do
           assert Enum.sort(Enum.map(rows, & &1["url"])) == Enum.sort(urls)
 
           case unquote(mode) do
-            :selected -> {:ok, %{"show" => Enum.map(rows, & &1["id"]), "closes" => []}}
+            :selected -> {:ok, selected(Enum.map(rows, & &1["id"]))}
             :timeout -> {:error, :timeout}
           end
         end
@@ -311,9 +383,61 @@ defmodule CommaWeb.ProactiveMorningBriefTest do
 
         for {item, n} <- Enum.with_index(router["items"], 1) do
           assert item["number"] == n
-          assert text =~ "Review the plan [Source](#{item["url"]})"
+          assert text =~ "[Review the plan](#{item["url"]})"
         end
       end
+    end
+
+    @tag :human_brief
+    test "long Chinese summaries keep all 240 graphemes after punctuation", c do
+      home = c.home.("https://example.org/notice")
+
+      for prefix <- ["", "提醒："] do
+        reason = prefix <> String.duplicate("请查收", 90)
+
+        conv =
+          put_in(home, ["metadata", "mail_interactions", "key", "decision"], %{"reason" => reason})
+
+        assert [item] = c.review.(c.profile, conv).pending_decisions
+        assert item["summary"] == String.slice(reason, 0, 240)
+      end
+    end
+
+    @tag :human_brief
+    test "plain login notices retain the account, date, location and IP", c do
+      reason = "账号 alpha17 于 2026-12-29 22:03:43 从东京新 IP 192.0.2.18 登录，尚未确认。"
+      home = c.home.("https://example.org/login")
+      path = ["metadata", "mail_interactions", "key"]
+
+      conv =
+        home
+        |> put_in(path ++ ["subject"], "New login")
+        |> put_in(path ++ ["decision"], %{"reason" => reason})
+
+      assert [%{"summary" => ^reason}] = c.review.(c.profile, conv).pending_decisions
+    end
+
+    @tag :human_brief
+    test "login codes in raw decisions cannot authorize a source or leak into fallback", c do
+      {:ok, _, _, home} = HomeMail.context(c.owner, %{}, c.workspace["default_group_id"])
+      c = Map.merge(c, %{home: home, now: DateTime.add(c.at, 22, :hour)})
+      secret = c.insert.("github", "one", %{"reason" => "Use code A7B9K2 to sign in."})
+      short = c.insert.("github", "three", %{"reason" => "code: 4829"})
+      control = c.insert.("github", "two", %{"reason" => "2026 code review for #9805"})
+
+      llm = fn [_, input], _ ->
+        refute input.content =~ @brief_codes
+        assert [%{"url" => url}] = Jason.decode!(input.content)["pendingDecisions"]
+        assert url == control.url
+        {:error, :timeout}
+      end
+
+      assert {:ok, :delivered} = deliver_review(c, llm_fn: llm)
+      brief = posted_brief(c)
+      assert hd(brief["content"])["text"] =~ "2026 code review for #9805"
+      refute Jason.encode!(brief) =~ @brief_codes
+      refute hd(brief["content"])["text"] =~ short.url
+      refute hd(brief["content"])["text"] =~ secret.url
     end
 
     test "version names survive in quiet actions, safe reasons and meetings", c do
@@ -341,8 +465,8 @@ defmodule CommaWeb.ProactiveMorningBriefTest do
       assert {:ok, :delivered} = deliver_review(c, use_llm: false)
       brief = posted_brief(c)
       text = hd(brief["content"])["text"]
-      assert text =~ "React18 / React19 — #{reason} [Source](#{row.url})"
-      assert text =~ "11:00 Code review for React18 / React19 [Source](#{meeting.url})"
+      assert text =~ "[React18 / React19](#{row.url}) — #{reason}"
+      assert text =~ "11:00 [Code review for React18 / React19](#{meeting.url})"
       assert length(brief["metadata"]["proactive_router_context"]["items"]) == 2
     end
 
@@ -351,6 +475,9 @@ defmodule CommaWeb.ProactiveMorningBriefTest do
       entry = ["metadata", "mail_interactions", "key"]
 
       for {heading, reason} <- [
+            {"Verify account", "PIN: 12 34"},
+            {"Verify account", "PIN 123-4"},
+            {"Verify account", "code: 4829"},
             {"Verify account", "Use 123456 today."},
             {"Verify account", "Use 1-2-3-4-5-6 today."},
             {"Verify account", "Use AB12CD today."},
@@ -364,7 +491,6 @@ defmodule CommaWeb.ProactiveMorningBriefTest do
         conv = put_in(home, entry ++ ["decision"], %{"reason" => reason})
         assert [item] = c.review.(c.profile, conv).pending_decisions
         assert %{"title" => ^heading, "url" => ^url, "summary" => ""} = item
-        assert is_nil(item["_point_source"])
       end
     end
 
@@ -377,12 +503,7 @@ defmodule CommaWeb.ProactiveMorningBriefTest do
         [action] = Jason.decode!(user.content)["pendingDecisions"]
         refute user.content =~ ~r/AB12CD|EF34GH/
 
-        {:ok,
-         %{
-           "show" => [action["id"]],
-           "closes" => [],
-           "points" => [%{"id" => action["id"], "text" => "OTP: AB12CD."}]
-         }}
+        {:ok, draft([{action["id"], "[Verify](item:#{action["id"]}) OTP: AB12CD."}])}
       end
 
       assert {:ok, :delivered} = deliver_review(c, llm_fn: llm)
@@ -501,6 +622,36 @@ defmodule CommaWeb.ProactiveMorningBriefTest do
       assert Repo.reload!(thread).status == "open"
     end
 
+    @tag :human_brief
+    test "a changed thread invalidates prose even when only its shared decision was selected",
+         c do
+      row = c.insert.("github", "one", %{})
+      thread = c.thread.(row)
+      Repo.update!(Ecto.Changeset.change(thread, quote: "Send the draft"))
+      {:ok, _, _, home} = HomeMail.context(c.owner, %{}, c.workspace["default_group_id"])
+      c = Map.merge(c, %{home: home, now: DateTime.add(c.at, 22, :hour)})
+
+      llm = fn [_, user], _ ->
+        ledger = Jason.decode!(user.content)
+        assert [%{"quote" => "Send the draft"}] = ledger["openThreads"]
+        assert [%{"id" => id}] = ledger["pendingDecisions"]
+        Repo.update!(Ecto.Changeset.change(thread, quote: "Wait for approval"))
+
+        {:ok, draft([{id, "Send [the draft](item:#{id}) today."}])}
+      end
+
+      assert {:ok, :delivered} = deliver_review(c, llm_fn: llm)
+      brief = posted_brief(c)
+      text = hd(brief["content"])["text"]
+      refute text =~ "the draft"
+      assert length(String.split(text, row.url)) == 2
+
+      assert [%{"number" => 1, "kind" => "act", "id" => "pending_decisions-1", "url" => url}] =
+               brief["metadata"]["proactive_router_context"]["items"]
+
+      assert url == row.url
+    end
+
     for {state, show, expected} <- [
           {:unchanged, [:meeting, :thread], [:meeting, :action]},
           {:unchanged, [:meeting, :thread, :action], [:meeting, :action]},
@@ -565,7 +716,8 @@ defmodule CommaWeb.ProactiveMorningBriefTest do
               do: [%{"id" => thread.id, "evidence_url" => update.url}],
               else: []
 
-          {:ok, %{"show" => Enum.map(unquote(show), &Map.fetch!(ids, &1)), "closes" => closes}}
+          {:ok,
+           Map.put(selected(Enum.map(unquote(show), &Map.fetch!(ids, &1))), "closes", closes)}
         end
 
         result = deliver_review(c, llm_fn: llm)
@@ -591,6 +743,101 @@ defmodule CommaWeb.ProactiveMorningBriefTest do
                    Regex.scan(~r/\]\(([^)]+)\)/, hd(brief["content"])["text"]),
                    &List.last/1
                  ) == expected
+        end
+      end
+    end
+
+    for kind <- ~w(act home_active), via <- [:decision, :thread], valid <- [true, false] do
+      @tag :human_brief
+      @tag :linked_coverage
+      test "linked #{kind} via #{via} with valid sentence #{valid} on delivery and retry", c do
+        {:ok, _, ctx, home} = HomeMail.context(c.owner, %{}, c.workspace["default_group_id"])
+        c = Map.merge(c, %{home: home, ctx: ctx, now: DateTime.add(c.at, 22, :hour)})
+        row = c.insert.("github", "one", %{})
+
+        thread =
+          Repo.update!(
+            Ecto.Changeset.change(c.thread.(row),
+              due_on: ~D[2026-12-25],
+              evidence_at: c.at,
+              next_recheck_at: c.at
+            )
+          )
+
+        if unquote(kind) == "home_active",
+          do: present_decision!(c, "one", row.url, true, "github")
+
+        # This requested but unshown thread shares only the URL.
+        assert {:ok, :ok} =
+                 OpenThreads.upsert_assigned(
+                   c.profile.id,
+                   %{
+                     source_id: "outlook",
+                     toolkit: "outlook",
+                     thread_key: "other",
+                     summary: "Another review",
+                     url: row.url,
+                     due_on: thread.due_on
+                   },
+                   now: c.at
+                 )
+
+        other = Repo.get_by!(Comma.Data.OpenThread, profile_id: c.profile.id, thread_key: "other")
+
+        meeting = c.insert.("outlook", "three", %{"outcome" => "routed"})
+
+        Repo.update!(
+          Ecto.Changeset.change(meeting,
+            facts: %{
+              "start" => "2026-12-25T09:00:00Z",
+              "end" => "2026-12-25T10:00:00Z",
+              "attendeeCount" => 2
+            }
+          )
+        )
+
+        llm = fn [_, user], _ ->
+          ledger = Jason.decode!(user.content)
+          assert [decision] = ledger["pendingDecisions"]
+          assert decision["kind"] == unquote(kind)
+          assert [event] = ledger["meetingsToday"]
+
+          assert Enum.sort(Enum.map(ledger["openThreads"], & &1["id"])) ==
+                   Enum.sort([thread.id, other.id])
+
+          id = if unquote(via) == :thread, do: thread.id, else: decision["id"]
+          sentence = if unquote(valid), do: "Check [the plan](item:#{id})."
+
+          {:ok,
+           draft(
+             [
+               {id, sentence},
+               {other.id, nil},
+               {event["id"], "Join [planning](item:#{event["id"]}) at nine."}
+             ],
+             "This morning."
+           )}
+        end
+
+        assert {:ok, :delivered} = deliver_review(c, llm_fn: llm)
+        versions = if unquote(valid), do: [OpenThreads.review_version(thread)], else: []
+        due = if unquote(valid), do: ~U[2026-12-26 00:00:00.000000Z], else: thread.next_recheck_at
+        urls = if unquote(valid), do: [row.url, meeting.url], else: [meeting.url]
+
+        for retry <- [false, true] do
+          if retry do
+            Repo.update!(Ecto.Changeset.change(Repo.reload!(thread), next_recheck_at: c.at))
+            assert {:ok, :already_delivered} = deliver_review(c, use_llm: false)
+          end
+
+          metadata = posted_brief(c)["metadata"]
+          items = metadata["proactive_router_context"]["items"]
+          assert Enum.map(items, & &1["url"]) == urls
+          if unquote(valid), do: assert(hd(items)["kind"] == unquote(kind))
+          assert metadata["proactive_thread_versions"] == versions
+          assert %{status: "open", next_recheck_at: ^due} = Repo.reload!(thread)
+          assert Repo.reload!(other).status == "open"
+          assert Repo.reload!(other).next_recheck_at == other.next_recheck_at
         end
       end
     end
@@ -638,7 +885,7 @@ defmodule CommaWeb.ProactiveMorningBriefTest do
               do: Enum.map(ledger["openThreads"], & &1["id"]),
               else: []
 
-          {:ok, %{"show" => [action["id"] | others], "closes" => []}}
+          {:ok, selected([action["id"] | others])}
         end
 
         if unquote(scenario) == :reminder_first do
@@ -664,10 +911,10 @@ defmodule CommaWeb.ProactiveMorningBriefTest do
 
         case unquote(scenario) do
           :full_coverage ->
-            assert length(items) == 12
+            assert length(items) == 5
             assert hd(items)["url"] == row.url
             versions = brief["metadata"]["proactive_thread_versions"]
-            assert length(versions) == 12
+            assert length(versions) == 5
             assert version in versions
 
             by_id =
@@ -676,7 +923,11 @@ defmodule CommaWeb.ProactiveMorningBriefTest do
                 &{&1.id, OpenThreads.review_version(&1)}
               )
 
-            assert versions == [version | Enum.map(tl(items), &Map.fetch!(by_id, &1["id"]))]
+            assert versions == [
+                     version | Enum.map(tl(items), &Map.fetch!(by_id, &1["id"]))
+                   ]
+
+            assert Enum.all?(tl(versions), &(&1 in Map.values(by_id)))
 
           :brief_first ->
             assert [^version] = brief["metadata"]["proactive_thread_versions"]
@@ -943,7 +1194,7 @@ defmodule CommaWeb.ProactiveMorningBriefTest do
         assert url == row.url
         SystemsRuntime.Proc.send(self(), :reviewed_off_page)
         Repo.update!(Ecto.Changeset.change(row, fingerprint: "v2"))
-        {:ok, %{"show" => [item["id"]], "message" => "", "closes" => []}}
+        {:ok, selected([item["id"]])}
       end
 
       assert {:ok, :empty} =
@@ -1162,6 +1413,441 @@ defmodule CommaWeb.ProactiveMorningBriefTest do
       {:ok, owner: owner, workspace: workspace, profile: profile, now: now, home: home, ctx: ctx}
     end
 
+    for mode <- [:disabled, :timeout, :invalid] do
+      @tag :human_brief
+      test "a source PIN stays out of Home and repaired Router context on #{mode}", c do
+        url = "https://example.org/access"
+        present_decision!(c, "access", url, true, "shared", nil, "PIN: 12 34")
+        c = %{c | now: SystemsClock.utc_now()}
+        control = assign!(c.profile, "control", nil, c.now)
+        Repo.update!(Ecto.Changeset.change(control, summary: "Plan for 2026 and PR #9770"))
+        secret = assign!(c.profile, "private", nil, c.now)
+        Repo.update!(Ecto.Changeset.change(secret, summary: "PIN: 7351"))
+
+        llm = fn [_, user], _ ->
+          refute user.content =~ ~r/PIN:|(?<!\d)7351(?!\d)/
+          [%{"id" => id}] = Jason.decode!(user.content)["pendingDecisions"]
+
+          case unquote(mode) do
+            :disabled ->
+              flunk("unexpected review")
+
+            :timeout ->
+              {:error, :timeout}
+
+            :invalid ->
+              {:ok,
+               draft(
+                 [
+                   {id, "Review [PIN: 12 34](item:#{id})."},
+                   {control.id, "Read [Plan](item:#{control.id}) for 2026 and PR #9770."}
+                 ],
+                 "Two things."
+               )}
+          end
+        end
+
+        assert {:error, {:router_context_failed, _}} =
+                 deliver_review(c,
+                   use_llm: unquote(mode) != :disabled,
+                   llm_fn: llm,
+                   ctx_fn: fn _, _, _, _ -> {:error, :offline} end
+                 )
+
+        assert {:ok, :already_delivered} = deliver_review(c, use_llm: false)
+        brief = posted_brief(c)
+        text = hd(brief["content"])["text"]
+        assert text =~ url
+        assert text =~ "for 2026 and PR #9770"
+
+        {:ok, messages} =
+          Conversations.list_group_conversation_messages(c.workspace["default_group_id"], c.home)
+
+        event =
+          Enum.find(
+            messages,
+            &(get_in(&1, ["metadata", "event_type"]) == "proactive_morning_brief_posted")
+          )
+
+        router = Jason.decode!(hd(event["content"])["text"])
+        assert router["text"] == text
+        assert router["items"] == brief["metadata"]["proactive_router_context"]["items"]
+        refute Jason.encode!([text, brief["metadata"], router]) =~ ~r/PIN:|(?<!\d)7351(?!\d)/
+      end
+    end
+
+    @tag :human_brief
+    test "the year of a code review survives source screening", c do
+      row = assign!(c.profile, "review", nil, c.now)
+      Repo.update!(Ecto.Changeset.change(row, summary: "The 2026 code review starts today."))
+      assert {:ok, :delivered} = deliver_review(c, use_llm: false)
+      assert hd(posted_brief(c)["content"])["text"] =~ "2026 code review"
+    end
+
+    for {name, locale, draft, accept} <- [
+          {:year, "en", "The 2026 [code review](item:A) starts today.", true},
+          {:version, "en", "Your [React19 migration](item:A) starts today.", true},
+          {:mixed, "zh-CN", "你的 [React19 迁移](item:A) 今天开始。", true},
+          {:short, "zh-CN", "看看[计划](item:A)。", true},
+          {:place, "en", "Your [Los Angeles meeting](item:A) starts today.", true},
+          {:name, "en", "Meet [王伟](item:A) at noon.", true},
+          {:wrong_body, "zh-CN", "Please review [方案](item:A) today.", false},
+          {:pin, "en", "Your [review](item:A) PIN: 2026.", false},
+          {:otp, "en", "Use [React19](item:A) as your OTP.", false},
+          {:account, "en", "Review [login](item:A) for alpha17 in 2026.", true},
+          {:login, "en", "Check [login](item:A) for React19 on 2026-12-31 at 12:34.", true},
+          {:mixed_login_no_hint, "en", "Your [login](item:A) needs aB12Cd.", false},
+          {:mixed_login, "en", "Your [login](item:A) needs PIN Abcd12.", false},
+          {:mixed_code, "en", "Your [login](item:A) needs code aB12Cd.", false}
+        ] do
+      @tag :human_brief
+      test "message language and code context: #{name}", c do
+        a = assign!(c.profile, "migration", nil, c.now)
+        message = String.replace(unquote(draft), "item:A", "item:" <> a.id)
+        llm = fn _, _ -> {:ok, draft([{a.id, message}])} end
+
+        assert {:ok, :delivered} =
+                 ProactiveMorningBrief.deliver(
+                   c.workspace,
+                   c.profile,
+                   %{id: "review", trigger: "schedule"},
+                   unquote(locale),
+                   now: c.now,
+                   llm_fn: llm
+                 )
+
+        text = hd(posted_brief(c)["content"])["text"]
+
+        if unquote(accept),
+          do: assert(text == String.replace(unquote(draft), "item:A", a.url)),
+          else: assert(text =~ "[#{a.summary}](#{a.url})")
+      end
+    end
+
+    @tag :human_brief
+    test "due review preserves short source text and the 100 character limit through screening",
+         c do
+      seed_healthy_source_states!(c.profile.id, ["shared"], c.now)
+
+      [short, long, private] =
+        for {key, summary} <- [
+              {"brackets", "[]"},
+              {"long", String.duplicate("details ", 25)},
+              {"address", "person@example.org"}
+            ] do
+          row = assign!(c.profile, key, ~D[2026-12-18], c.now)
+          Repo.update!(Ecto.Changeset.change(row, summary: summary))
+        end
+
+      llm = fn _, _ -> {:ok, %{"closes" => []}} end
+
+      assert {:ok, %{threads: threads, today: today}} =
+               ProactiveMorningBrief.review_due_threads(c.workspace, c.profile, "en",
+                 now: c.now,
+                 screen_limit: 3,
+                 llm_fn: llm
+               )
+
+      matters = Map.new(threads, &{&1["id"], ProactiveCheck.due_matter(&1, c.profile, today)})
+      assert matters[short.id]["title"] == "[]"
+      assert matters[long.id]["title"] =~ "details"
+
+      assert matters[private.id]["title"] == "Follow-up"
+      refute inspect(matters) =~ "person@example.org"
+
+      for row <- [short, long, private] do
+        matter = matters[row.id]
+        assert matter["url"] == row.url
+        assert String.length(matter["title"]) in 1..100
+        assert matter["excerpt"] == matter["title"]
+        assert matter["priorAttention"]["decisionNeeded"] == matter["title"]
+      end
+    end
+
+    @tag :human_brief
+    test "one review writes localized prose in display order with server links and Home numbers",
+         c do
+      [a, b, d | _] = for n <- 1..10, do: assign!(c.profile, "note-#{n}", nil, c.now)
+
+      llm = fn [_, user], opts ->
+        assert opts[:max_tokens] == 8_192
+        assert opts[:timeout_ms] == 45_000
+        assert ProactiveMorningBrief.timeout(%Oban.Job{}) > opts[:timeout_ms]
+        send(self(), :reviewed)
+        assert Jason.decode!(user.content)["outputLanguage"] == "zh-CN"
+
+        {:ok,
+         draft(
+           [
+             {b.id, "先定下2026年的[版本](item:#{b.id})吧。"},
+             {a.id, "[清单](item:#{a.id})上还差你的签字。"},
+             {d.id, "别忘了告诉团队[交接时间](item:#{d.id})。"}
+           ],
+           "早，发布前还有三件事。"
+         )}
+      end
+
+      assert {:ok, :delivered} =
+               ProactiveMorningBrief.deliver(
+                 c.workspace,
+                 c.profile,
+                 %{id: "daily", trigger: "schedule"},
+                 "zh-CN",
+                 now: c.now,
+                 llm_fn: llm
+               )
+
+      assert_received :reviewed
+      refute_received :reviewed
+      brief = posted_brief(c)
+      text = hd(brief["content"])["text"]
+
+      assert text ==
+               "早，发布前还有三件事。\n\n- 先定下2026年的[版本](#{b.url})吧。\n- [清单](#{a.url})上还差你的签字。\n- 别忘了告诉团队[交接时间](#{d.url})。"
+
+      assert Enum.map(
+               brief["metadata"]["proactive_router_context"]["items"],
+               &{&1["number"], &1["id"], &1["url"]}
+             ) ==
+               [{1, b.id, b.url}, {2, a.id, a.url}, {3, d.id, d.url}]
+    end
+
+    @tag :human_brief
+    test "a single sentence keeps years and pull request numbers without a template", c do
+      a = assign!(c.profile, "release", nil, c.now)
+
+      llm = fn _, _ ->
+        {:ok,
+         draft([{a.id, "Your 2026 security review is waiting on [PR #9805](item:#{a.id})."}])}
+      end
+
+      assert {:ok, :delivered} = deliver_review(c, llm_fn: llm)
+      brief = posted_brief(c)
+
+      assert hd(brief["content"])["text"] ==
+               "Your 2026 security review is waiting on [PR #9805](#{a.url})."
+
+      assert [%{"number" => 1, "id" => id, "summary" => summary}] =
+               brief["metadata"]["proactive_router_context"]["items"]
+
+      assert {id, summary} == {a.id, a.summary}
+    end
+
+    for {name, bad} <- [
+          wrong: "Send [it](item:wrong).",
+          missing: "Send it.",
+          duplicate: "Read [it](item:A) and [it](item:A).",
+          direct: "Send [it](https://example.org/other).",
+          blank: "Read [](item:A).",
+          generic: "Read [Source](item:A).",
+          image: "See ![it](item:A).",
+          extra: "Send [it](item:A) item:A",
+          slack: "Send [it](item:A) U12345678",
+          email: "Mail [it](item:A) to user@example.org",
+          url: "Read [it](item:A) www.example.org",
+          control: "Read [it](item:A)\nnow.",
+          marker: "Read [it](item:A) {comma:send}",
+          ellipsis: "Read [it](item:A)…",
+          split: "Use [it](item:A) **123** **456**",
+          otp: "Read [it](item:A) 123456",
+          pin: "Use PIN 482910 with [it](item:A).",
+          grouped: "Use PIN: 12 34 with [it](item:A).",
+          grouped_mixed: "Use PIN A7 B9 K2 with [it](item:A).",
+          split_pin: "Enter PIN 123-4 for [it](item:A).",
+          short: "Enter code: 4829 for [it](item:A).",
+          login: "Use code A7B9K2 to sign in [here](item:A).",
+          encoded: "Read [it](item:A) &#49;&#50;&#51;&#52;"
+        ] do
+      @tag :human_brief
+      test "only the unsafe sentence falls back for #{name}", c do
+        [a, b] = for key <- ~w(first second), do: assign!(c.profile, key, nil, c.now)
+        bad = String.replace(unquote(bad), "item:A", "item:#{a.id}")
+
+        llm = fn _, _ ->
+          {:ok, draft([{a.id, bad}, {b.id, "Meet [王伟](item:#{b.id}) at noon."}], "Before lunch.")}
+        end
+
+        assert {:ok, :delivered} = deliver_review(c, llm_fn: llm)
+        brief = posted_brief(c)
+
+        assert hd(brief["content"])["text"] ==
+                 "Before lunch.\n\n- [#{a.summary}](#{a.url})\n- Meet [王伟](#{b.url}) at noon."
+
+        refute inspect(brief["metadata"]["proactive_router_context"]) =~
+                 ~r/(?<!\d)482910(?!\d)|A7B9K2/
+      end
+    end
+
+    @tag :human_brief
+    test "a word inside a source name does not change the English sentence", c do
+      meeting = assign!(c.profile, "meeting", nil, c.now)
+      Repo.update!(Ecto.Changeset.change(meeting, summary: "特别会议"))
+      reply = draft([{meeting.id, "Join [the special meeting](item:#{meeting.id}) at noon."}])
+      assert {:ok, :delivered} = deliver_review(c, llm_fn: fn _, _ -> {:ok, reply} end)
+
+      assert hd(posted_brief(c)["content"])["text"] ==
+               "Join [the special meeting](#{meeting.url}) at noon."
+    end
+
+    @tag :human_brief
+    test "the fallback date does not turn a login notice into a code", c do
+      row = assign!(c.profile, "login", ~D[2026-12-18], c.now)
+      Repo.update!(Ecto.Changeset.change(row, summary: "Review login"))
+      assert {:ok, :delivered} = deliver_review(c, use_llm: false)
+      assert hd(posted_brief(c)["content"])["text"] =~ "[Review login](#{row.url}) [2026-12-18]"
+    end
+
+    for linked <- [true, false] do
+      @tag :human_brief
+      test "a row without a source rejects only its own invented link #{linked}", c do
+        a = assign!(c.profile, "first", nil, c.now)
+        b = assign!(c.profile, "second", nil, c.now)
+        Repo.update!(Ecto.Changeset.change(b, url: "http://example.org/invalid"))
+        line = if unquote(linked), do: "Send [the notes](item:#{b.id}).", else: "Send the notes."
+
+        llm = fn _, _ ->
+          {:ok, draft([{a.id, "Review [the plan](item:#{a.id})."}, {b.id, line}], "Two things.")}
+        end
+
+        assert {:ok, :delivered} = deliver_review(c, llm_fn: llm)
+        brief = posted_brief(c)
+        text = hd(brief["content"])["text"]
+        assert text =~ "Review [the plan](#{a.url})."
+        assert text =~ if(unquote(linked), do: b.summary, else: line)
+
+        assert Enum.map(
+                 brief["metadata"]["proactive_router_context"]["items"],
+                 &{&1["number"], &1["url"]}
+               ) == [{1, a.url}, {2, nil}]
+      end
+    end
+
+    @tag :human_brief
+    test "a fresh thread forces a complete deterministic re-render", c do
+      a = assign!(c.profile, "first", nil, c.now)
+
+      llm = fn _, _ ->
+        assign!(c.profile, "second", nil, c.now)
+
+        {:ok, draft([{a.id, "You only need [this](item:#{a.id})."}])}
+      end
+
+      assert {:ok, :delivered} = deliver_review(c, llm_fn: llm)
+      text = hd(posted_brief(c)["content"])["text"]
+      refute text =~ "You only need"
+      assert text =~ "[Review release first]"
+      assert text =~ "[Review release second]"
+    end
+
+    @tag :human_brief
+    test "a malformed selection stays eligible when its neighbor is delivered", c do
+      [a, b] = for key <- ~w(first second), do: assign!(c.profile, key, ~D[2026-12-18], c.now)
+      reply = draft([{a.id, nil}, {b.id, "Check [the plan](item:#{b.id})."}])
+      assert {:ok, :delivered} = deliver_review(c, llm_fn: fn _, _ -> {:ok, reply} end)
+      brief = posted_brief(c)
+      assert hd(brief["content"])["text"] == "Check [the plan](#{b.url})."
+      assert brief["metadata"]["proactive_thread_versions"] == [OpenThreads.review_version(b)]
+      assert {:ok, :already_delivered} = deliver_review(c, use_llm: false)
+      assert [pending] = OpenThreads.due_for_recheck(c.profile, c.now)
+      assert pending.id == a.id
+      assert pending.next_recheck_at == a.next_recheck_at
+    end
+
+    @tag :human_brief
+    test "only deliberate omissions and visible items defer due reminders", c do
+      rows = for n <- 1..7, do: assign!(c.profile, "task-#{n}", ~D[2026-12-18], c.now)
+      requested = Enum.take(rows, 6)
+      clipped = List.last(requested)
+      shown = Enum.take(rows, 5)
+      llm = fn _, _ -> {:ok, selected(Enum.map(requested, & &1.id))} end
+      assert {:ok, :delivered} = deliver_review(c, llm_fn: llm)
+      brief = posted_brief(c)
+      text = hd(brief["content"])["text"]
+      assert length(Regex.scan(~r/^- /m, text)) == 5
+      for row <- shown, do: assert(text =~ "[Review the plan](#{row.url})")
+      refute text =~ clipped.url
+      refute text =~ List.last(rows).url
+
+      assert Enum.map(brief["metadata"]["proactive_router_context"]["items"], & &1["id"]) ==
+               Enum.map(shown, & &1.id)
+
+      assert Enum.sort(brief["metadata"]["proactive_thread_versions"]) ==
+               Enum.sort(Enum.map(rows -- [clipped], &OpenThreads.review_version/1))
+
+      assert {:ok, :already_delivered} = deliver_review(c, use_llm: false)
+      assert [pending] = OpenThreads.due_for_recheck(c.profile, c.now)
+      assert pending.id == clipped.id
+      assert pending.next_recheck_at == clipped.next_recheck_at
+      for row <- rows, do: assert(Repo.reload!(row).status == "open")
+    end
+
+    for cap <- [:away, :length] do
+      @tag :human_brief
+      test "the #{cap} limit does not cool a requested due thread", c do
+        rows = for n <- 1..4, do: assign!(c.profile, "task-#{n}", ~D[2026-12-18], c.now)
+
+        if unquote(cap) == :away do
+          ms = DateTime.to_unix(c.now, :millisecond)
+          {:ok, conv} = Conversations.get_group_conversation_record(c.ctx.group_id, c.home)
+          window = %{"until_ms" => ms - 60_000, "from_ms" => ms - 172_800_000}
+
+          metadata =
+            Map.put(conv["metadata"] || %{}, "proactive", %{
+              c.owner["id"] => %{"quiet_window" => window}
+            })
+
+          assert {:ok, _} =
+                   ConversationServer.update_group_conversation(c.ctx.group_id, c.home, %{
+                     "metadata" => metadata
+                   })
+        end
+
+        prefix = if unquote(cap) == :length, do: String.duplicate("detail ", 31), else: ""
+
+        reply =
+          draft(Enum.map(rows, &{&1.id, prefix <> "Check [the plan](item:#{&1.id})."}), "Today.")
+
+        assert {:ok, :delivered} = deliver_review(c, llm_fn: fn _, _ -> {:ok, reply} end)
+        brief = posted_brief(c)
+        assert length(brief["metadata"]["proactive_router_context"]["items"]) == 3
+        assert length(brief["metadata"]["proactive_thread_versions"]) == 3
+        assert [pending] = OpenThreads.due_for_recheck(c.profile, c.now)
+        assert pending.id == List.last(rows).id
+      end
+    end
+
+    @tag :human_brief
+    test "undated promises stay eligible for fourteen days with complete conditions", c do
+      summaries = [
+        String.duplicate("details ", 11) <> "still lacks gemini-4-neon and gemini-4-helium",
+        String.duplicate("details ", 10) <> "deleted in 7 days unless you start Cloud Shell",
+        String.duplicate("details ", 29) <> "unconditionally tomorrow"
+      ]
+
+      for {s, n} <- Enum.with_index(summaries) do
+        row = assign!(c.profile, "note-#{n}", nil, DateTime.add(c.now, -5, :day))
+        Repo.update!(Ecto.Changeset.change(row, kind: "promised", summary: s))
+      end
+
+      old = assign!(c.profile, "expired", nil, DateTime.add(c.now, -15, :day))
+      Repo.update!(Ecto.Changeset.change(old, kind: "promised"))
+
+      sections =
+        ProactiveMorningBrief.gather_sections(
+          c.profile,
+          %{},
+          c.now,
+          DateTime.to_unix(c.now, :millisecond),
+          c.now,
+          "Etc/UTC"
+        )
+
+      assert Enum.sort(Enum.map(sections.review_open_threads, & &1["summary"])) ==
+               Enum.sort(
+                 Enum.take(summaries, 2) ++ [String.trim(String.duplicate("details ", 29))]
+               )
+    end
+
     @tag :slice2_r1
     test "an old brief cannot correct a revised thread", c do
       t = assign!(c.profile, "version", ~D[2026-12-18], c.now)
@@ -1236,60 +1922,56 @@ defmodule CommaWeb.ProactiveMorningBriefTest do
           Map.new(Jason.decode!(user.content)["openThreads"], &{&1["id"], &1["counterpart"]})
 
         assert Enum.map(ids, &by_id[&1]) == ["#release", "Dana"]
-        {:ok, %{"show" => ids, "closes" => []}}
+
+        {:ok,
+         draft(
+           [
+             {hd(ids), "Check [the post](item:#{hd(ids)}) in #release."},
+             {List.last(ids), "Dana sent [the draft](item:#{List.last(ids)})."}
+           ],
+           "Two reviews."
+         )}
       end
 
       assert {:ok, :delivered} = deliver_review(c, llm_fn: llm)
       brief = posted_brief(c)
       text = hd(brief["content"])["text"]
-      assert text =~ "1. #release: Review release slack"
-      assert text =~ "2. Dana: Review release mail"
+      assert text =~ "in #release."
+      assert text =~ "Dana sent [the draft]"
       items = brief["metadata"]["proactive_router_context"]["items"]
       assert Enum.map(items, & &1["counterpart"]) == ["#release", "Dana"]
       refute inspect(brief) =~ ~r/C12345678|d@example.org/
     end
 
-    test "unsafe, partial or ambiguous points fall back to the original rows", c do
-      cases = [
-        {"Please do not approve.", "approve."},
-        {"Read docs.example.org", "Read docs.example.org"},
-        {"Check status", "[Confirm](https://example.org/other)\n2. U12345678"},
-        {"Do this once", "Do this once"},
-        {String.duplicate("长", 57), String.duplicate("长", 57)},
-        {"Do not let Acme Inc. approve the transfer.", "approve the transfer."},
-        {"Only if Acme Inc. agrees, release the funds.", "agrees, release the funds."},
-        {String.pad_trailing("Read https://example.com/", 227, "a") <> "。Send payment",
-         "Send payment"},
-        {String.duplicate("先", 236) <> "。付款！", "付款！"},
-        {"请勿回复“收到！立即转账！”", "立即转账！"},
-        {"First… then approve.", "First… then approve."},
-        {"Only... if requested", "Only... if requested"}
-      ]
+    @tag :human_brief
+    test "a sensitive opening gets a neutral replacement without losing sound sentences", c do
+      rows = for key <- ~w(first second), do: assign!(c.profile, key, nil, c.now)
+      reply = %{selected(Enum.map(rows, & &1.id)) | "intro" => "Use PIN 482910 to sign in."}
+      assert {:ok, :delivered} = deliver_review(c, llm_fn: fn _, _ -> {:ok, reply} end)
+      brief = posted_brief(c)
+      refute Jason.encode!(brief) =~ ~r/(?<!\d)482910(?!\d)/
+      assert hd(brief["content"])["text"] =~ "On your radar today:"
 
-      rows =
-        for {{quote, point}, n} <- Enum.with_index(cases, 1) do
-          t = assign!(c.profile, "request-#{n}", ~D[2026-12-18], c.now)
-          Repo.update!(Ecto.Changeset.change(t, quote: quote, counterpart: "Robin"))
-          %{"id" => t.id, "text" => point}
-        end
+      for row <- rows,
+          do: assert(hd(brief["content"])["text"] =~ "Please [Review the plan](#{row.url}).")
+    end
 
-      ids = Enum.map(rows, & &1["id"])
+    test "a repeated ID cannot assign two drafts to a single source", c do
+      t = assign!(c.profile, "request", nil, c.now)
+      other = assign!(c.profile, "other", nil, c.now)
 
       llm = fn _, _ ->
-        {:ok, %{"show" => ids, "closes" => [], "points" => [Enum.at(rows, 3) | rows]}}
+        {:ok, selected([t.id, t.id])}
       end
 
       assert {:ok, :delivered} = deliver_review(c, llm_fn: llm)
-      brief = posted_brief(c)
-      assert Enum.map(brief["metadata"]["proactive_router_context"]["items"], & &1["id"]) == ids
-      text = hd(brief["content"])["text"]
-
-      for {_, n} <- Enum.with_index(rows, 1) do
-        assert text =~ "#{n}. Robin: Review release request-#{n} [2026-12-18] [Source]"
-      end
+      text = hd(posted_brief(c)["content"])["text"]
+      assert text =~ "[#{t.summary}](#{t.url})"
+      assert text =~ "[#{other.summary}](#{other.url})"
+      refute text =~ "Before lunch:"
     end
 
-    test "ambiguous codes and OTP hints cannot enter a brief through an exact point", c do
+    test "ambiguous codes and OTP hints cannot enter a brief through a rewritten summary", c do
       single = assign!(c.profile, "private", nil, c.now)
       Repo.update!(Ecto.Changeset.change(single, quote: "OTP: AB12CD."))
 
@@ -1312,7 +1994,7 @@ defmodule CommaWeb.ProactiveMorningBriefTest do
               ) do
           t = assign!(c.profile, "notes-#{n}", nil, c.now)
           Repo.update!(Ecto.Changeset.change(t, quote: quote))
-          %{"id" => t.id, "text" => point}
+          %{"id" => t.id, "title" => "Slide review", "summary" => point}
         end
 
       ids = Enum.map(points, & &1["id"])
@@ -1328,7 +2010,7 @@ defmodule CommaWeb.ProactiveMorningBriefTest do
         )
 
       for item <- sections.open_threads do
-        refute inspect(Map.take(item, ["_quote", "_point_source"])) =~ ~r/AB12CD|EF34GH/
+        refute inspect(item["_quote"]) =~ ~r/AB12CD|EF34GH/
       end
 
       llm = fn [_, user], _ ->
@@ -1337,14 +2019,25 @@ defmodule CommaWeb.ProactiveMorningBriefTest do
         assert Enum.sort(Enum.map(Jason.decode!(user.content)["openThreads"], & &1["id"])) ==
                  Enum.sort(ids)
 
-        {:ok, %{"show" => ids, "points" => points, "closes" => []}}
+        chosen = Enum.take(points, -5)
+
+        {:ok,
+         draft(
+           Enum.map(chosen, fn item ->
+             {item["id"], "Read [Slide review](item:#{item["id"]}) #{item["summary"]}"}
+           end),
+           "Before lunch:"
+         )}
       end
 
       assert {:ok, :delivered} = deliver_review(c, llm_fn: llm)
       brief = posted_brief(c)
       text = hd(brief["content"])["text"]
-      assert text =~ "9. Review release notes-9 — Please send the slides."
-      assert Enum.map(brief["metadata"]["proactive_router_context"]["items"], & &1["id"]) == ids
+      assert text =~ "Please send the slides."
+
+      assert Enum.map(brief["metadata"]["proactive_router_context"]["items"], & &1["id"]) ==
+               Enum.take(ids, -5)
+
       refute text =~ ~r/AB12CD|EF34GH|OTP/
       refute inspect(brief["metadata"]["proactive_router_context"]) =~ ~r/AB12CD|EF34GH|OTP/
     end
@@ -1364,18 +2057,13 @@ defmodule CommaWeb.ProactiveMorningBriefTest do
           assert id == t.id
           refute user.content =~ @brief_codes
 
-          {:ok,
-           %{
-             "show" => [id],
-             "points" => [%{"id" => id, "text" => unquote(quote)}],
-             "closes" => []
-           }}
+          {:ok, draft([{id, "Use [Confirm](item:#{id}) " <> unquote(quote)}])}
         end
 
         assert {:ok, :delivered} = deliver_review(c, llm_fn: llm)
         brief = posted_brief(c)
         text = hd(brief["content"])["text"]
-        assert text =~ "1. #{t.summary} [Source](#{t.url})"
+        assert text =~ "1. [#{t.summary}](#{t.url})"
         refute text =~ @brief_codes
         router = brief["metadata"]["proactive_router_context"]
         assert [%{"number" => 1, "url" => url, "id" => id}] = router["items"]
@@ -1390,7 +2078,7 @@ defmodule CommaWeb.ProactiveMorningBriefTest do
       Repo.update!(Ecto.Changeset.change(t, summary: summary))
 
       assert {:ok, :delivered} = deliver_review(c, use_llm: false)
-      assert hd(posted_brief(c)["content"])["text"] =~ "1. #{summary} [Source](#{t.url})"
+      assert hd(posted_brief(c)["content"])["text"] =~ "1. [#{summary}](#{t.url})"
     end
 
     test "a thread keeps its title and source without an unsafe name or quote", c do
@@ -1409,17 +2097,12 @@ defmodule CommaWeb.ProactiveMorningBriefTest do
         assert item["id"] == t.id
         refute user.content =~ ~r/AB12CD|EF34GH/
 
-        {:ok,
-         %{
-           "show" => [t.id],
-           "points" => [%{"id" => t.id, "text" => "Use AB12CD today."}],
-           "closes" => []
-         }}
+        {:ok, draft([{t.id, "[Verify account](item:#{t.id}) Use AB12CD today."}])}
       end
 
       assert {:ok, :delivered} = deliver_review(c, llm_fn: llm)
       brief = posted_brief(c)
-      assert hd(brief["content"])["text"] =~ "1. Verify account [Source](#{t.url})"
+      assert hd(brief["content"])["text"] =~ "1. [Verify account](#{t.url})"
       refute inspect(brief) =~ ~r/AB12CD|EF34GH/
     end
 
@@ -1442,7 +2125,10 @@ defmodule CommaWeb.ProactiveMorningBriefTest do
     test "malformed closes do not cool threads outside the selection", c do
       shown = assign!(c.profile, "shown", ~D[2026-12-18], c.now)
       hidden = assign!(c.profile, "hidden", ~D[2026-12-18], c.now)
-      llm = fn _, _ -> {:ok, %{"message" => "", "show" => [shown.id], "closes" => [nil]}} end
+
+      llm = fn _, _ ->
+        {:ok, %{selected([shown.id]) | "closes" => [nil]}}
+      end
 
       assert {:ok, :delivered} = deliver_review(c, llm_fn: llm)
       text = hd(posted_brief(c)["content"])["text"]
@@ -1457,7 +2143,7 @@ defmodule CommaWeb.ProactiveMorningBriefTest do
       hidden = assign!(c.profile, "hidden", ~D[2026-12-18], c.now)
 
       llm = fn _, _ ->
-        {:ok, %{"show" => [shown.id]}}
+        {:ok, Map.delete(selected([shown.id]), "closes")}
       end
 
       assert {:ok, :delivered} = deliver_review(c, llm_fn: llm)
@@ -1683,10 +2369,9 @@ defmodule CommaWeb.ProactiveMorningBriefTest do
       open = assign!(profile, "open", ~D[2026-12-18], now)
       url = insert_confirmation!(profile, now)
 
-      llm = fn [system, user], _ ->
-        schema = review_schema(system)
-        assert %{"closes" => [%{"id" => _, "reason" => _, "evidence_url" => _}]} = schema
-        assert map_size(schema) == 1
+      llm = fn [_, user], opts ->
+        assert opts[:max_tokens] == 4_096
+        assert opts[:timeout_ms] == 15_000
 
         assert %{"openThreads" => [_, _], "recentActivity" => [%{"url" => ^url}]} =
                  Jason.decode!(user.content)
@@ -1752,12 +2437,14 @@ defmodule CommaWeb.ProactiveMorningBriefTest do
 
         {:ok,
          %{
-           "points" => [
-             %{"id" => risk.id, "text" => "approve the transfer!"},
-             %{"id" => promise.id, "text" => "I will send the notes"}
-           ],
-           "show" => [risk.id, finished.id, promise.id],
-           "closes" => [%{"id" => finished.id, "evidence_url" => url}]
+           draft(
+             [
+               {risk.id, "[Transfer](item:#{risk.id}): Do not approve yet."},
+               {promise.id, "You promised to [send the notes](item:#{promise.id}) yesterday."}
+             ],
+             "Two loose ends:"
+           )
+           | "closes" => [%{"id" => finished.id, "evidence_url" => url}]
          }}
       end
 
@@ -1767,9 +2454,12 @@ defmodule CommaWeb.ProactiveMorningBriefTest do
       assert [] = OpenThreads.due_for_recheck(c.profile, c.now)
       brief = posted_brief(c)
       text = hd(brief["content"])["text"]
-      assert text =~ "[Source](#{risk.url})"
-      assert text =~ "2. Send notes — I will send the notes"
-      refute text =~ "approve the transfer!"
+      assert text =~ "[Transfer](#{risk.url})"
+
+      assert text =~
+               "- You promised to [send the notes](#{promise.url}) yesterday."
+
+      assert text =~ "Do not approve yet."
       assert text =~ promise.url
       refute text =~ missed.url
       refute text =~ finished.url
@@ -1789,7 +2479,7 @@ defmodule CommaWeb.ProactiveMorningBriefTest do
 
       llm = fn [_, user], _ ->
         [decision] = Jason.decode!(user.content)["pendingDecisions"]
-        {:ok, %{"show" => [b.id, decision["id"], a.id], "closes" => []}}
+        {:ok, selected([b.id, decision["id"], a.id])}
       end
 
       assert {:ok, :delivered} = deliver_review(%{c | now: SystemsClock.utc_now()}, llm_fn: llm)
@@ -1824,7 +2514,7 @@ defmodule CommaWeb.ProactiveMorningBriefTest do
         assert threads[first.id]["counterpart"] == "Dana"
         assert is_nil(threads[last.id]["counterpart"])
         refute user.content =~ "@example.org"
-        {:ok, %{"show" => [first.id, omitted.id, last.id], "closes" => []}}
+        {:ok, draft(for(t <- [first, omitted, last], do: {t.id, "Read this."}), "Before lunch.")}
       end
 
       assert {:error, {:router_context_failed, _}} =
@@ -1839,7 +2529,9 @@ defmodule CommaWeb.ProactiveMorningBriefTest do
       stored = brief["metadata"]["proactive_router_context"]
       assert Enum.map(stored["items"], & &1["id"]) == [first.id, last.id]
       refute inspect(stored) =~ omitted.id
-      assert length(brief["metadata"]["proactive_thread_versions"]) == 3
+      assert length(brief["metadata"]["proactive_thread_versions"]) == 2
+      assert [pending] = OpenThreads.due_for_recheck(c.profile, c.now)
+      assert pending.id == omitted.id
 
       {:ok, messages} =
         Conversations.list_group_conversation_messages(c.workspace["default_group_id"], c.home)
@@ -1851,8 +2543,9 @@ defmodule CommaWeb.ProactiveMorningBriefTest do
         )
 
       repaired = Jason.decode!(hd(event["content"])["text"])
+      assert repaired["text"] == text
       assert repaired["items"] == stored["items"]
-      assert one =~ "Dana: Review release first"
+      assert one =~ "Dana: [Review release first]"
       refute inspect({text, stored, repaired}) =~ "@example.org"
       refute inspect(repaired) =~ omitted.url
     end
@@ -1874,7 +2567,7 @@ defmodule CommaWeb.ProactiveMorningBriefTest do
         end
 
       ids = Enum.map(rows, & &1.id)
-      llm = fn _, _ -> {:ok, %{"show" => ids, "message" => "", "closes" => []}} end
+      llm = fn _, _ -> {:ok, selected(ids)} end
       assert {:ok, :delivered} = deliver_review(c, llm_fn: llm)
       brief = posted_brief(c)
       text = hd(brief["content"])["text"]
@@ -1886,8 +2579,7 @@ defmodule CommaWeb.ProactiveMorningBriefTest do
       assert Enum.map(items, & &1["id"]) == ids
       assert Enum.map(items, & &1["number"]) == [1, 2, 3, 4, 5]
 
-      assert Regex.scan(~r/^([0-9]+)\. /m, text, capture: :all_but_first) ==
-               Enum.map(1..5, &[to_string(&1)])
+      assert length(Regex.scan(~r/^- /m, text)) == 5
     end
 
     @tag :daily_list
@@ -1896,7 +2588,7 @@ defmodule CommaWeb.ProactiveMorningBriefTest do
       Repo.update!(Ecto.Changeset.change(t, summary: "www.example.org Review\\"))
       assert {:ok, :delivered} = deliver_review(c, use_llm: false)
       text = hd(posted_brief(c)["content"])["text"]
-      assert text =~ "1. Review [2026-12-18] [Source](#{t.url})"
+      assert text =~ "1. [Review](#{t.url}) [2026-12-18]"
 
       assert {:error, :unverified_brief_url} =
                ProactiveMorningBrief.verify_brief_text("www.example.org", MapSet.new())
@@ -1973,7 +2665,7 @@ defmodule CommaWeb.ProactiveMorningBriefTest do
 
       brief = posted_brief(c)
       text = hd(brief["content"])["text"]
-      assert text =~ "Follow-up [Source](#{url})"
+      assert text =~ "[Follow-up](#{url})"
       refute text =~ "alice"
 
       assert [%{"number" => 1, "url" => ^url, "irreversible" => true}] =
@@ -1989,7 +2681,7 @@ defmodule CommaWeb.ProactiveMorningBriefTest do
                deliver_review(%{c | now: SystemsClock.utc_now()}, use_llm: false)
 
       brief = posted_brief(c)
-      assert hd(brief["content"])["text"] =~ "#{subject} [Source](#{url})"
+      assert hd(brief["content"])["text"] =~ "[#{subject}](#{url})"
 
       assert [%{"number" => 1, "url" => ^url, "irreversible" => true}] =
                brief["metadata"]["proactive_router_context"]["items"]
@@ -2044,7 +2736,7 @@ defmodule CommaWeb.ProactiveMorningBriefTest do
 
     test "an empty selection stands without message text", c do
       t = assign!(c.profile, "session", ~D[2026-12-15], DateTime.add(c.now, -5, :day))
-      llm = fn _, _ -> {:ok, %{"show" => [], "closes" => []}} end
+      llm = fn _, _ -> {:ok, selected([])} end
       assert {:ok, :empty} = deliver_review(c, llm_fn: llm)
       assert Repo.reload!(t).status == "open"
       assert [pending] = OpenThreads.due_for_recheck(c.profile, c.now)
@@ -2057,7 +2749,7 @@ defmodule CommaWeb.ProactiveMorningBriefTest do
       llm = fn _, _ ->
         t = assign!(c.profile, "notes", ~D[2026-12-18], c.now)
         Repo.update!(Ecto.Changeset.change(t, kind: "promised", summary: "Share the notes"))
-        {:ok, %{"show" => [], "message" => "", "closes" => []}}
+        {:ok, selected([])}
       end
 
       assert {:ok, :delivered} = deliver_review(c, llm_fn: llm)
@@ -2081,12 +2773,7 @@ defmodule CommaWeb.ProactiveMorningBriefTest do
           )
         )
 
-        {:ok,
-         %{
-           "points" => [%{"id" => t.id, "text" => "I will send Alpha"}],
-           "show" => [t.id],
-           "closes" => []
-         }}
+        {:ok, draft([{t.id, "I will send [Alpha](item:#{t.id})."}])}
       end
 
       assert {:ok, :delivered} = deliver_review(c, llm_fn: llm)
@@ -2102,12 +2789,12 @@ defmodule CommaWeb.ProactiveMorningBriefTest do
       blank = assign!(c.profile, "blank", nil, c.now)
       Repo.update!(Ecto.Changeset.change(blank, summary: "[]", url: "http://example.org/invalid"))
       kept = assign!(c.profile, "kept", nil, c.now)
-      llm = fn _, _ -> {:ok, %{"show" => [blank.id, kept.id], "closes" => []}} end
+      llm = fn _, _ -> {:ok, selected([blank.id, kept.id])} end
       assert {:ok, :delivered} = deliver_review(c, llm_fn: llm)
       brief = posted_brief(c)
       assert [item] = brief["metadata"]["proactive_router_context"]["items"]
       assert item["number"] == 1 and item["id"] == kept.id
-      assert hd(brief["content"])["text"] =~ "1. #{kept.summary} [Source](#{kept.url})"
+      assert hd(brief["content"])["text"] == "Please [Review the plan](#{kept.url})."
     end
 
     @tag :slice3a_fix
@@ -2238,7 +2925,7 @@ defmodule CommaWeb.ProactiveMorningBriefTest do
           Ecto.Changeset.change(t, summary: "Confirm the new slot", due_on: ~D[2026-12-18])
         )
 
-        {:ok, %{"show" => [], "closes" => [], "message" => ""}}
+        {:ok, selected([])}
       end
 
       assert {:ok, :delivered} = deliver_review(c, llm_fn: llm)
@@ -2332,11 +3019,6 @@ defmodule CommaWeb.ProactiveMorningBriefTest do
     url
   end
 
-  defp review_schema(system) do
-    [json] = Regex.run(~r/\{.*\}/s, system.content)
-    Jason.decode!(json)
-  end
-
   defp assert_last_read_skips(c, change) do
     now = SystemsClock.utc_now()
     assign!(c.profile, "late-change", DateTime.to_date(now), now)
@@ -2423,8 +3105,8 @@ defmodule CommaWeb.ProactiveMorningBriefTest do
 
     text = hd(posted_brief(c)["content"])["text"]
     shown = Enum.filter(threads, &String.contains?(text, "(#{&1.url})"))
-    assert length(shown) in 1..9
-    assert text =~ "1. Release engineering: Review release long-"
+    assert length(shown) == 5
+    assert text =~ "1. Release engineering: [Review release long-"
     pending = OpenThreads.due_for_recheck(c.profile, c.now)
 
     assert Enum.sort(Enum.map(pending, & &1.id)) ==
@@ -2435,7 +3117,7 @@ defmodule CommaWeb.ProactiveMorningBriefTest do
     assert byte_size(text) <= 8192
 
     text
-    |> String.replace(~r/\[(Source|原文)\]\([^)]+\)/, "\\1")
+    |> String.replace(~r/\[([^\]]+)\]\([^)]+\)/, "\\1")
     |> String.replace("**", "")
     |> String.length()
   end
@@ -2460,6 +3142,21 @@ defmodule CommaWeb.ProactiveMorningBriefTest do
       result = if :atomics.add_get(calls, 1, 1) == 2, do: action.()
       {:ok, result != :deny}
     end
+  end
+
+  defp selected(ids) do
+    draft(
+      Enum.map(ids, &{&1, "Please [Review the plan](item:#{&1})."}),
+      if(length(ids) > 1, do: "Before lunch:", else: "")
+    )
+  end
+
+  defp draft(pairs, intro \\ "") do
+    %{
+      "intro" => intro,
+      "items" => Enum.map(pairs, fn {id, text} -> %{"id" => id, "text" => text} end),
+      "closes" => []
+    }
   end
 
   defp deliver_review(c, opts) do
@@ -3006,7 +3703,7 @@ defmodule CommaWeb.ProactiveMorningBriefTest do
       good_llm = fn [_, user], _opts ->
         [thread] = Jason.decode!(user.content)["openThreads"]
 
-        {:ok, %{"show" => [thread["id"]], "message" => "Share launch checklist", "closes" => []}}
+        {:ok, draft([{thread["id"], "Share launch checklist"}])}
       end
 
       assert {:ok, :delivered} =
@@ -3026,7 +3723,7 @@ defmodule CommaWeb.ProactiveMorningBriefTest do
         Enum.find(msgs, &(get_in(&1, ["metadata", "proactive_morning_brief"]) == true))
 
       text = Enum.find(brief_msg["content"], &(&1["type"] == "text"))["text"]
-      assert text =~ "1. Share launch checklist with Maya"
+      assert text =~ "1. [Share launch checklist with Maya]"
       assert text =~ "https://acme.slack.com/archives/C09999999/p1795000000000100"
 
       # Multi-member team workspace is skipped (personal brief stays sole-owner only).
@@ -4005,7 +4702,7 @@ defmodule CommaWeb.ProactiveMorningBriefTest do
             String.replace(text, "No link", "[x]()"),
             String.replace(text, "[Source](#{a})", "[](#{a})"),
             String.replace(text, "[Source](#{a})", "Missing"),
-            String.replace(text, "[Source](#{a})", "[Source](#{a}) elsewhere"),
+            String.replace(text, "[Source](#{a})", "[Broken\\](#{a}) elsewhere"),
             "1. [Source](#{b})\n2. No link\n3. [Source](#{a})",
             String.replace(text, "2.", "3."),
             String.replace(text, "No link", "[Source](#{a})"),
@@ -4014,6 +4711,63 @@ defmodule CommaWeb.ProactiveMorningBriefTest do
           ] do
         assert {:error, :unverified_brief_row} = verify.(invalid)
       end
+    end
+
+    @tag :human_brief
+    test "complete names and Unicode word boundaries survive projection" do
+      first = String.duplicate("A", 40)
+      next = String.duplicate("B", 25)
+
+      sections = %{
+        pending_decisions: [
+          %{"title" => "Report", "summary" => String.duplicate("word ", 47) <> "παράδειγμα"}
+        ],
+        meetings: [%{"title" => "Planning", "attendees" => first <> ", " <> next}],
+        open_threads: [],
+        brief_only_items: []
+      }
+
+      assert {:ok, text} =
+               ProactiveMorningBrief.render_deterministic(sections, "2026-12-18", false)
+
+      assert text =~ "Planning (#{first})"
+      refute text =~ "παρά"
+    end
+
+    @tag :human_brief
+    test "fallback preserves action, meeting, names and whole words ahead of undated chat" do
+      sections = %{
+        pending_decisions: [
+          %{
+            "title" => "Check account",
+            "summary" => String.duplicate("word ", 19) <> "unless notified",
+            "url" => "https://example.org/account"
+          }
+        ],
+        meetings: [
+          %{
+            "title" => "Planning",
+            "time" => "11:00",
+            "attendees" => "a@example.org, b@example.org, , Lee <lee@example.org>, Sam",
+            "url" => "https://example.org/meet"
+          },
+          %{"title" => "Review", "time" => "12:00", "attendees" => "a@example.org, b@example.org"}
+        ],
+        open_threads: for(n <- 1..10, do: %{"kind" => "promised", "summary" => "Chat #{n}"}),
+        brief_only_items: []
+      }
+
+      assert {:ok, text} =
+               ProactiveMorningBrief.render_deterministic(sections, "2026-12-18", false)
+
+      assert text =~ "[Check account](https://example.org/account)"
+      assert text =~ "11:00 [Planning](https://example.org/meet) (Lee, Sam)"
+      assert text =~ "12:00 Review"
+      refute text =~ ~r/\(,|（,|@|Review ?[（(]|unles\b|Source/
+      refute text =~ "…"
+      assert text =~ "unless notified"
+      assert text =~ "Tell me which item"
+      assert length(Regex.scan(~r/^\d+\. /m, text)) == 5
     end
 
     test "a second selected thread fits before a second verbose decision" do
@@ -4105,7 +4859,7 @@ defmodule CommaWeb.ProactiveMorningBriefTest do
       assert rendered =~ "Pending decision"
       assert rendered =~ "10:30"
       assert rendered =~ "Arc is sunsetting"
-      assert rendered =~ "Nightly build digest"
+      refute rendered =~ "Nightly build digest"
       refute String.ends_with?(rendered, ":")
     end
 
@@ -7415,7 +8169,7 @@ defmodule CommaWeb.ProactiveMorningBriefTest do
             title:
               case limit do
                 :visible -> String.pad_trailing("Architecture Review #{n}", 80, "x")
-                :bytes -> "Architecture Review #{n}A" <> String.duplicate("\u0301", 560)
+                :bytes -> "Architecture Review #{n}A" <> String.duplicate("\u0301", 568)
               end,
             excerpt: "Sync",
             relationship: "your_recent_inbox_and_upcoming_events",
@@ -7423,7 +8177,7 @@ defmodule CommaWeb.ProactiveMorningBriefTest do
               "start" => %{"dateTime" => "2026-12-22T10:00:00Z"},
               "end" => %{"dateTime" => "2026-12-22T11:00:00Z"},
               "attendeeCount" => 4,
-              "attendeesSummary" => String.pad_trailing("Alex, Sam, Pat", 60, "y")
+              "attendeesSummary" => String.pad_trailing("Alex, Sam, Pat, Taylor ", 60, "y")
             },
             fingerprint: "v3:mtg_long_1",
             baseline: false,

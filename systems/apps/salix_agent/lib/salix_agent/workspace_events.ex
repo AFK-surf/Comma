@@ -33,7 +33,8 @@ defmodule SalixAgent.WorkspaceEvents do
          not Keyword.get(opts, :store_result, false) do
       {:ok, put_result_events(result, session_events)}
     else
-      with {:ok, tool_call_id} <- tool_call_id(result),
+      with :ok <- validate_skill_actor(skill_events, agent_id),
+           {:ok, tool_call_id} <- tool_call_id(result),
            operation_id <- operation_id(source, agent_id, session_id, tool_call_id),
            operation_result <- workspace_operation_result(result, tool_call_id, session_events),
            {:ok, committed_result} <-
@@ -43,7 +44,7 @@ defmodule SalixAgent.WorkspaceEvents do
                operation_result,
                workspace_events,
                skill_events,
-               opts
+               Keyword.put(opts, :skill_actor, agent_id)
              ) do
         {:ok,
          result
@@ -75,7 +76,8 @@ defmodule SalixAgent.WorkspaceEvents do
     if Keyword.get(opts, :store_result, false) do
       {workspace_events, skill_events, session_events} = split_events(result_events(result))
 
-      with {:ok, tool_call_id} <- tool_call_id(result),
+      with :ok <- validate_skill_actor(skill_events, agent_id),
+           {:ok, tool_call_id} <- tool_call_id(result),
            operation_id <- operation_id(source, agent_id, session_id, tool_call_id),
            operation_result <- workspace_operation_result(result, tool_call_id, session_events),
            {:ok, prepared} <-
@@ -86,7 +88,7 @@ defmodule SalixAgent.WorkspaceEvents do
                operation_result,
                workspace_events,
                skill_events,
-               opts
+               Keyword.put(opts, :skill_actor, agent_id)
              ) do
         case prepared do
           {:committed, committed_result} ->
@@ -153,6 +155,28 @@ defmodule SalixAgent.WorkspaceEvents do
     result
     |> Map.delete("events")
     |> Map.put(:events, events)
+  end
+
+  # The session identifies the actor. Control-plane events and migration
+  # upserts have no place in tool results, including mixed storage batches.
+  defp validate_skill_actor([], _), do: :ok
+
+  defp validate_skill_actor(events, agent_id) do
+    valid? =
+      is_binary(agent_id) and agent_id != "" and
+        Enum.all?(events, fn
+          %{"type" => "skill_create", "skill" => %{"created_by_agent_id" => ^agent_id}} = event ->
+            event["mode"] != "upsert"
+
+          %{"type" => type, "created_by_agent_id" => ^agent_id}
+          when type in ["skill_delete", "skill_file_write", "skill_file_delete"] ->
+            true
+
+          _ ->
+            false
+        end)
+
+    if valid?, do: :ok, else: {:error, :invalid_skill_actor}
   end
 
   defp commit_skill_operation(_operation_id, result, [], _opts), do: {:ok, result}

@@ -23,6 +23,7 @@ fn settings_devices_pages() -> Array[(String, Double, Double, Int)] {
     // This Mac's page with its sandbox (ready, its storage, Sandbox settings and Disconnect), Disconnect's confirmation
     // naming the workspace, and Sandbox settings' uninstall confirming what it deletes (1340-1342)
     ("39-settings-device-sandbox", 1440.0, 900.0, 1340),
+    ("39-settings-device-sandbox-expanded", 1440.0, 900.0, 1351),
     ("39-settings-device-sandbox-disconnect", 1440.0, 900.0, 1341),
     ("39-settings-device-sandbox-uninstall", 1440.0, 900.0, 1342),
     // This Mac's binding gone: Recover looks for its earlier connections (1343), one chosen shows its facts (1344)
@@ -86,7 +87,7 @@ fn settings_devices_state(m : comma_app_state::AppModel, which : Int) -> Unit {
         let _ = m.dispatch(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Dialog(comma_app_state::SettingsDialog::AddDevice)))
       }
     }
-    188 | 189 | 1340 | 1341 | 1342 | 1343 | 1344 | 1345 | 1346 | 1347 | 1348 | 1349 | 1350 | 9991 => {
+    188 | 189 | 1340 | 1341 | 1342 | 1343 | 1344 | 1345 | 1346 | 1347 | 1348 | 1349 | 1350 | 1351 | 9991 => {
       let _ = m.dispatch(comma_app_state::AppAction::OpenSettings(comma_app_state::SettingsTab::Devices))
       let _ = m.dispatch(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::DevicesLoaded(shot_devices())))
       if which == 9991 {
@@ -170,7 +171,9 @@ fn settings_devices_script(name : String) -> String {
   if said != "" {
     return said
   }
-  if name == "39-settings-device-sandbox" {
+  if name == "39-settings-device-sandbox-expanded" {
+    "tap " + comma_app::msg("settings_devices_open", args=[("name", "Lin MacBook Pro")]) + "\nwait 600\nwheel 700\nwait 300\ntap " + comma_app::msg("compute_sandbox_details") + "\nwait 100\nwheel 700"
+  } else if name == "39-settings-device-sandbox" {
     "tap " + comma_app::msg("settings_devices_open", args=[("name", "Lin MacBook Pro")]) + "\nwait 600\nwheel 700\nwait 600"
   } else if name.starts_with("39-settings-workload-") {
     "tap " + comma_app::msg("settings_devices_open", args=[("name", "Release build box")]) + "\nwait 700" + (if name.ends_with("delete") { "\ntap " + comma_app::msg("compute_delete_shell") + "\nwait 700" } else { "" })
@@ -188,10 +191,23 @@ fn settings_devices_script(name : String) -> String {
 // (this Mac's managed local sandbox across its 5 states for shots 1340-1344)
 fn shot_compute_port(which : Int) -> comma_app::ComputePort {
   let state = match which {
-    1340 => comma_app::LocalSandboxState::{ status: comma_app::LocalSandboxStatus::Ready, eligible: true, download_percent: 100, used_bytes: 1800000000L, error_reason: "" }
-    1341 => comma_app::LocalSandboxState::{ status: comma_app::LocalSandboxStatus::Preparing, eligible: true, download_percent: 64, used_bytes: 0L, error_reason: "" }
-    1342 => comma_app::LocalSandboxState::{ status: comma_app::LocalSandboxStatus::Migrating, eligible: true, download_percent: 0, used_bytes: 0L, error_reason: "" }
-    1343 => comma_app::LocalSandboxState::{ status: comma_app::LocalSandboxStatus::Error, eligible: true, download_percent: 0, used_bytes: 0L, error_reason: "" }
+    1340 | 1351 => comma_app::LocalSandboxState::{
+      ..comma_app::local_sandbox_disabled(),
+      status: comma_app::LocalSandboxStatus::Ready,
+      download_percent: 100,
+      used_bytes: 1800000000L,
+      runtime_bytes: 1250000000L,
+      state_bytes: 450000000L,
+      cache_bytes: 100000000L,
+      carrier_pid: 4832,
+      cpus: 4,
+      memory_bytes: 4294967296L,
+      running_sandboxes: 2,
+      image_count: 3,
+    }
+    1341 => comma_app::LocalSandboxState::{ ..comma_app::local_sandbox_disabled(), status: comma_app::LocalSandboxStatus::Preparing, download_percent: 64 }
+    1342 => comma_app::LocalSandboxState::{ ..comma_app::local_sandbox_disabled(), status: comma_app::LocalSandboxStatus::Migrating }
+    1343 => comma_app::LocalSandboxState::{ ..comma_app::local_sandbox_disabled(), status: comma_app::LocalSandboxStatus::Error }
     _ => comma_app::local_sandbox_disabled(eligible=true)
   }
   comma_app::ComputePort::{
@@ -204,6 +220,7 @@ fn shot_compute_port(which : Int) -> comma_app::ComputePort {
     clear_cache: fn() { () },
     retry: fn() { () },
     refresh: fn() { () },
+    open_logs: fn() { () },
   }
 }
 

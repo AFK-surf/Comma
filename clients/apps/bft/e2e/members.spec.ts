@@ -87,7 +87,7 @@ test("a role change is confirmed first and sends the CSRF token", async ({ page 
   await page.getByRole("button", { name: "Role of Priya Raman" }).click();
   await page.getByRole("option", { name: /^Admin/ }).click();
 
-  const dialog = page.getByRole("dialog", { name: "Change role" });
+  const dialog = page.getByRole("dialog", { name: "Change role for Priya Raman?" });
   await expect(dialog).toContainText(
     "Priya Raman will become Admin (currently Member)."
   );
@@ -114,7 +114,7 @@ test("cancelling a role change sends nothing", async ({ page }) => {
   const requests = await openMembers(page, "owner");
   await page.getByRole("button", { name: "Role of Ada Admin" }).click();
   await page.getByRole("option", { name: /^Owner/ }).click();
-  const dialog = page.getByRole("dialog", { name: "Change role" });
+  const dialog = page.getByRole("dialog", { name: "Change role for Ada Admin?" });
   await expect(dialog).toContainText("Ada Admin will become Owner");
   await dialog.getByRole("button", { name: /Cancel/ }).click();
   await expect(dialog).toBeHidden();
@@ -149,7 +149,9 @@ test("removal is confirmed first and the server's refusal is shown", async ({
   );
 
   await page.getByRole("button", { name: "Remove Priya Raman" }).click();
-  const dialog = page.getByRole("dialog", { name: "Remove member" });
+  const dialog = page.getByRole("dialog", {
+    name: "Remove Priya Raman from Acme Robotics?",
+  });
   await expect(dialog).toContainText("Priya Raman will lose access to Acme Robotics.");
   expect(writes(requests)).toEqual([]);
   await dialog.getByRole("button", { name: /Remove member/ }).click();

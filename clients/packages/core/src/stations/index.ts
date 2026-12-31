@@ -188,7 +188,7 @@ const ownComputersSchema = lazySchema(() =>
           device_kind: z.string().max(64).nullish(),
         })
       )
-      .max(50),
+      .max(114),
   })
 );
 
@@ -261,6 +261,20 @@ const linkFailure = (error: HostError) =>
     ? new CoreError("unauthorized", error.message)
     : new CoreError("unreachable", error.message);
 
+/** Keep a station's explanation separate from the diagnostic for a missing answer. */
+function stationRejection(status: number, reason: unknown): CoreError {
+  const explanation =
+    typeof reason === "string" && status >= 400 && status < 500
+      ? { message: reason }
+      : undefined;
+  return new CoreError(
+    status === 403 ? "forbidden" : `http_${status}`,
+    typeof reason === "string" ? reason : `The station answered ${status}.`,
+    status,
+    explanation
+  );
+}
+
 /** A station's link before the device heard from it. */
 const CONNECTING: Link = { state: "connecting" };
 /** A listed station the control plane says is offline: not dialled until it says it is online. */
@@ -283,9 +297,11 @@ const sameStations = (a: ReadonlySet<string> | null, b: ReadonlySet<string> | nu
     ? a === b
     : a.size === b.size && [...a].every((id) => b.has(id));
 
+type OverviewHealth = { authRequired: boolean; noModels: boolean };
+
 /** A listed station's row, made once for the same listing and link. */
 const stationRow = madeOnce(
-  (s: ListedStation, link: Link): StationRow => ({
+  (s: ListedStation, link: Link, health: OverviewHealth | undefined): StationRow => ({
     id: s.id,
     name: s.name,
     version: s.version,
@@ -293,15 +309,25 @@ const stationRow = madeOnce(
     enrolledAt: s.enrolled_at ?? null,
     enrolledBy: s.enrolled_by ?? null,
     link,
+    ...(health?.authRequired ? { connectorAuthRequired: true } : {}),
+    ...(health?.noModels ? { noModels: true } : {}),
   })
 );
 
 const ownComputer = madeOnce(
-  (link: Link, id: string, name: string | undefined, deviceId: string | undefined) => ({
+  (
+    link: Link,
+    id: string,
+    name: string | undefined,
+    deviceId: string | undefined,
+    health: OverviewHealth | undefined
+  ) => ({
     id,
     ...(name !== undefined ? { name } : {}),
     ...(deviceId !== undefined ? { deviceId } : {}),
     link,
+    ...(health?.authRequired ? { connectorAuthRequired: true } : {}),
+    ...(health?.noModels ? { noModels: true } : {}),
   })
 );
 
@@ -316,6 +342,7 @@ export class Stations {
   /** The stations whose screens have a view open, by workspace, with how many (`holdComputer`). */
   readonly #held = new Map<string, Map<string, number>>();
   readonly #links = new Map<string, Link>();
+  readonly #overviewHealth = new Map<string, OverviewHealth>();
   readonly #credentialLock = Semaphore.makeUnsafe(1);
   /** Stations that refused a newly issued credential and have admitted none since (`#admitted`). */
   readonly #refusing = new Set<string>();
@@ -343,6 +370,7 @@ export class Stations {
       this.#closeMesh();
       this.#refusing.clear();
       this.#links.clear();
+      this.#overviewHealth.clear();
       this.#held.clear();
       this.#home = { loading: false, error: undefined };
       const shown = [...this.#shown].map(
@@ -691,7 +719,8 @@ export class Stations {
         stationRow(
           s,
           this.#links.get(stationLink(workspace, s.id)) ??
-            (s.online ? CONNECTING : OFFLINE)
+            (s.online ? CONNECTING : OFFLINE),
+          this.#overviewHealth.get(stationLink(workspace, s.id))
         )
       ),
       ...(shown && shown.ownComputers.length > 0
@@ -702,7 +731,8 @@ export class Stations {
                   (c.connected ? CONNECTING : OFFLINE),
                 c.id,
                 c.name,
-                c.deviceId
+                c.deviceId,
+                this.#overviewHealth.get(stationLink(workspace, c.id))
               )
             ),
           }
@@ -785,6 +815,26 @@ export class Stations {
     );
   }
 
+  /** Records `/overview` Connector auth and runnable-model health for `(workspace, station)`. */
+  noteOverviewStatus(
+    workspace: string,
+    station: string,
+    authRequired: boolean,
+    noModels: boolean
+  ): void {
+    const key = stationLink(workspace, station);
+    const prev = this.#overviewHealth.get(key);
+    if (!authRequired && !noModels) {
+      if (!prev) return;
+      this.#overviewHealth.delete(key);
+      this.#changed(workspace);
+      return;
+    }
+    if (prev?.authRequired === authRequired && prev.noModels === noModels) return;
+    this.#overviewHealth.set(key, { authRequired, noModels });
+    this.#changed(workspace);
+  }
+
   /** A view of `station`'s screen is asked for: linked now, with its relay socket, whether or not the list has come. */
   linkOwnComputer(workspace: string, station: string): void {
     const shown = this.#shown.get(workspace);
@@ -813,7 +863,12 @@ export class Stations {
             if (!shown || account.closed) return;
             const byId = new Map<string, OwnComputer>();
             for (const d of devices) {
-              if (!d.station_id || d.device_kind === "stillfail") continue;
+              if (
+                !d.station_id ||
+                d.device_kind === "stillfail" ||
+                d.device_id?.startsWith("station_")
+              )
+                continue;
               const connected =
                 d.status === undefined || d.status === null || d.status === "connected";
               const name = d.name?.trim() || d.alias?.trim() || undefined;
@@ -1382,15 +1437,7 @@ export class Stations {
                 );
           if (response.status < 200 || response.status >= 300) {
             const said = (value as { error?: unknown } | undefined)?.error;
-            return yield* Effect.fail(
-              new CoreError(
-                response.status === 403 ? "forbidden" : `http_${response.status}`,
-                typeof said === "string"
-                  ? said
-                  : `The station answered ${response.status}.`,
-                response.status
-              )
-            );
+            return yield* Effect.fail(stationRejection(response.status, said));
           }
           return value;
         })
@@ -1526,15 +1573,7 @@ export class Stations {
         JSON.parse(new TextDecoder().decode(bytes))
       ).pipe(Effect.orElseSucceed(() => undefined));
       const error = (said as { error?: unknown } | undefined)?.error;
-      return yield* Effect.fail(
-        new CoreError(
-          response.status === 403 ? "forbidden" : `http_${response.status}`,
-          typeof error === "string"
-            ? error
-            : `The station answered ${response.status}.`,
-          response.status
-        )
-      );
+      return yield* Effect.fail(stationRejection(response.status, error));
     });
   }
 

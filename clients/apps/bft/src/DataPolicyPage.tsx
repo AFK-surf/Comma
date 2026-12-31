@@ -589,6 +589,7 @@ function InboundWhitelist({
       {turningOff ? (
         <ConfirmDialog
           busy={busy}
+          cancelLabel={t.keepProtectionOn}
           confirmLabel={t.turnOffConfirm}
           description={
             turningOff === "deny_external"

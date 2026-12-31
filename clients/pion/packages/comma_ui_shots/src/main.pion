@@ -22,7 +22,7 @@ import "hostapi"
 import "ui"
 import "view"
 
-fn main() -> Int {
+fn main(world : World) -> Int {
   host::install()
   comma_ui::set_lines_as_web(true)
   let dir = if ui::env("COMMA_SHOTS") == "" { "shots" } else { ui::env("COMMA_SHOTS") }
@@ -39,6 +39,8 @@ fn main() -> Int {
   // pairs are the motion itself, and the command palette's list and preview fading in over Home's deck add theirs; the
   // pictures are taken once it has settled)
   ui::words_over_known([("", 8)])
+  // (the onboarding in a real window, or the script that goes through it there: onboarding_v2_live.pion)
+  if onboarding_v2_live(world) is Some(code) { return code }
   let only : Array[String] = []
   if ui::env("COMMA_SHOTS_ONLY") != "" {
     for part in ui::env("COMMA_SHOTS_ONLY").split(",") {
@@ -148,6 +150,7 @@ fn main() -> Int {
   failed += workspace_tabs_shots(dir, wanted)
   failed += space_theme_shots(dir, wanted)
   failed += home_spaces_shots(dir, wanted)
+  failed += onboarding_v2_shots(dir, wanted)
   let pages = shot_pages()
   // (two pictures on one page number would render as one another: refused before any is drawn)
   let fault = match shot_pages_fault(pages) {
@@ -169,9 +172,8 @@ fn main() -> Int {
       let path = "\{dir}/\{name}-\{mode}.png"
       speak_for(name)
       let script = shot_script(name, which)
-      // (the onboarding's light dims in over onboarding-dim and its intro parts settle after 880+700 ms: taken once settled)
       // (51-drive-node-*: the Comma mark's hold, its zoom done, `sharedCycle`)
-      let at = if which >= 330 && which <= 337 { 2600.0 } else if which == 228 { 3800.0 } else if which == 230 { 5000.0 } else if which == 229 { 1150.0 } else if which == 201 || which == 10156 { 0.0 } else if which == 143 || (which >= 180 && which <= 184) || (which >= 195 && which <= 200) { comma_tokens::ms_onboarding_dim + 2000.0 } else { 1500.0 }
+      let at = if which >= 330 && which <= 337 { 2600.0 } else if which == 228 { 3800.0 } else if which == 230 { 5000.0 } else if which == 229 { 1150.0 } else if which == 10156 { 0.0 } else { 1500.0 }
       let ok = film::picture(fn(root : view::View) { app_page(root, which, w, h) }, path=path, w=w, h=h, scale=2.0, dark=dark, script=script, at~, theme=comma_ui::ui_theme)
       film::say("shots: \{path} \{if ok { "ok" } else { "failed" }}")
       if !ok {
@@ -202,7 +204,7 @@ fn shot_script(name : String, which : Int) -> String {
 // which `shot_scripts_fault` holds)
 fn shot_scripts(name : String, which : Int) -> Array[(String, String)] {
   [
-    ("onboarding_script", onboarding_script(name)),
+    ("generated_ui_script", generated_ui_script(name)),
     ("screens_script", screens_script(name, which)),
     ("settings_script", settings_script(name, which)),
     ("wave45a_script", wave45a_script(name)),
@@ -263,7 +265,6 @@ fn shot_pages() -> Array[(String, Double, Double, Int)] {
     settings_pages(),
     chat_rich_card_pages(),
     plugins_mac_pages(),
-    onboarding_sheet_pages(),
     settings_devices_pages(),
     local_hold_pages(),
     onboarding_pages(),

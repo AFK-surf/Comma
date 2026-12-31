@@ -112,7 +112,7 @@ test "browser M-28: the page menu holds Electron's rows in its order, under the 
   p.done()
   let p = page_menu("https://meet.example.com/abc", zh=true)
   debug_assert(p.rows() == ["麦克风 允许", "摄像头 询问", "- 重置权限", "重新加载此页面", "- 系统麦克风设置…", "系统摄像头设置…", "- 导入登录状态", "在默认浏览器中打开", "截图发给 Agent"], "in Chinese: \{p.rows().join(" | ")}")
-  debug_assert(shows(p.t, "此网站") && shows(p.t, "权限更改后，请重新加载已打开的标签页。"), "and over them")
+  debug_assert(shows(p.t, "此网站") && shows(p.t, "权限更改后，重新加载已打开的标签页。"), "and over them")
   p.press("麦克风 允许")
   debug_assert(p.rows() == ["返回", "- 询问", "允许*", "阻止"], "a device's page: \{p.rows().join(" | ")}")
   set_locale(comma_i18n::Locale::En)

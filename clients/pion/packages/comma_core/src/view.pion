@@ -254,13 +254,13 @@ fn Core::history_rows(self : Core, c : ChatState, fold_replies : Bool) -> Array[
   // (the messages read around one it did not hold come first, those it holds left out (useReplyHistory.ts
   // `historyPrefix`))
   for m in c.context {
-    if !comma_protocol::hidden_runtime_message(m) && !holds_message(c.messages, m.message_id) {
+    if !comma_protocol::hidden_runtime_message(m) && !holds_message(c.messages, m.message_id) && !silent_answer(m, c.messages, omit_empty_text=false) && !silent_answer(m, c.context, omit_empty_text=false) {
       rows.push(ChatRow::Message(m))
     }
   }
   for m in c.messages {
     // (the runtime's notes for a Task's Router or Worker are never shown to a person: #6515)
-    if !comma_protocol::hidden_runtime_message(m) {
+    if !comma_protocol::hidden_runtime_message(m) && !silent_answer(m, c.messages, omit_empty_text=false) {
       rows.push(ChatRow::Message(m))
     }
   }
@@ -269,6 +269,16 @@ fn Core::history_rows(self : Core, c : ChatState, fold_replies : Bool) -> Array[
     // `visibleMainPending`)
     if fold_replies && (c.reply_for.contains(s.client_request_id) || s.client_request_id.starts_with("question-answer:")) {
       continue
+    }
+    if !(s.status is SendStatus::Failed(_)) && s.client_request_id.starts_with("question-answer:") {
+      match self.live.card_answers.get(s.client_request_id) {
+        Some(ans) =>
+          match question_in(c, ans.question_message_id) {
+            Some(card) if card.independent || comma_protocol::is_dismiss_answer(card, ans) => continue
+            _ => ()
+          }
+        None => ()
+      }
     }
     match s.status {
       // Accepted sends stay shown until the canonical message arrives (same turn, no jump).

@@ -324,26 +324,23 @@ test "chat sidebar: tabs open it, its width held to 320 and to the route's minim
   debug_assert(n.route_width() == 1000.0 - left_rail_width - 4.0, "closed, it takes nothing (4px window gutter)")
 }
 
-test "chat sidebar: Apps dual panels (app_running + right_sidebar_open) share room so gallery stays >= 240pt" {
+test "chat sidebar: Apps uses the single global ChatSidebar and preserves gallery >= 240pt" {
   let m = AppModel::new(w=2560.0, route=Route::Place(Nav::Apps))
   let _ = m.dispatch(AppAction::SetSidebarTab(SidebarTab::Files))
   let _ = m.dispatch(AppAction::ResizeSidebar(1400.0))
   debug_assert(m.sidebar_width.get() == 1400.0 && m.clamped_sidebar_width() == 1400.0, "single panel at 1400pt")
-  // Open a Mini App alongside the already-open right sidebar: both share the 2264pt spare room (1132pt each).
+  // Opening a Mini App on Apps opens a SideTab::App inside the same single global ChatSidebar.
   let _ = m.dispatch(AppAction::RunApp(Some("app-1")))
-  debug_assert(m.max_sidebar_width() == 1132.0, "dual-panel max is 1132pt: \{m.max_sidebar_width()}")
-  debug_assert(m.clamped_sidebar_width() == 1132.0, "dual-panel drawn width clamps to 1132pt: \{m.clamped_sidebar_width()}")
-  debug_assert(m.route_width() - m.clamped_sidebar_width() == default_primary_content_min_width, "Apps gallery keeps 240pt min: \{m.route_width() - m.clamped_sidebar_width()}")
-  // Closing one panel restores the pre-dragged 1400pt width and single-panel max.
+  debug_assert(m.right_sidebar_open.get() && m.sidebar_view().active() == "app:app-1", "app opens in global ChatSidebar")
+  debug_assert(m.max_sidebar_width() == 2264.0, "single-panel max stays 2264pt: \{m.max_sidebar_width()}")
+  debug_assert(m.clamped_sidebar_width() == 1400.0, "drawn width stays 1400pt: \{m.clamped_sidebar_width()}")
+  // Resizing past the single-panel cap clamps so the Apps gallery keeps its 240pt minimum.
+  let _ = m.dispatch(AppAction::ResizeSidebar(3000.0))
+  debug_assert(m.sidebar_width.get() == 2264.0 && m.clamped_sidebar_width() == 2264.0, "single-panel resize clamps to 2264pt: \{m.sidebar_width.get()}")
+  debug_assert(m.route_width() == default_primary_content_min_width, "Apps gallery keeps 240pt min: \{m.route_width()}")
+  // Closing the running app removes its SideTab::App and closes the sidebar when no other tabs remain.
   let _ = m.dispatch(AppAction::RunApp(None))
-  debug_assert(m.clamped_sidebar_width() == 1400.0 && m.max_sidebar_width() == 2264.0, "back to single panel restores 1400pt and 2264pt max")
-  // Re-open dual panels and try resizing past the dual-panel cap.
-  let _ = m.dispatch(AppAction::RunApp(Some("app-1")))
-  let _ = m.dispatch(AppAction::ResizeSidebar(2000.0))
-  debug_assert(m.sidebar_width.get() == 1132.0 && m.clamped_sidebar_width() == 1132.0, "dual-panel resize clamps to 1132pt: \{m.sidebar_width.get()}")
-  // Closing right_sidebar_open leaves only app_running (single panel) and restores single-panel max.
-  let _ = m.dispatch(AppAction::ToggleRightSidebar)
-  debug_assert(!m.right_sidebar_open.get() && m.max_sidebar_width() == 2264.0, "single panel after closing right sidebar")
+  debug_assert(!m.right_sidebar_open.get() && m.sidebar_view().items.length() == 0, "closing last app tab closes ChatSidebar")
 }
 
 test "chat sidebar: wide -> narrow -> wide window resize shrinks drawn width then restores chosen width" {

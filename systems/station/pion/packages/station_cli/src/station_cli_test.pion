@@ -706,7 +706,7 @@ test "node-pion cross-read parity: cloud.json, station.json, presence offline, z
   let r_zh = run_status_with_ports(w, dir, env, false, alive_ports)
   assert(r_zh.exit_code == 0, "zh status ok: " + r_zh.stderr)
   assert(r_zh.stdout.contains("station：在运行（pid 9999，版本 0.1.99）"), "zh running: " + r_zh.stdout)
-  assert(r_zh.stdout.contains("workspace：Node WS（ws_node）"), "zh ws: " + r_zh.stdout)
+  assert(r_zh.stdout.contains("工作区：Node WS（ws_node）"), "zh ws: " + r_zh.stdout)
   assert(r_zh.stdout.contains("在线：否（dns failed）"), "zh offline why: " + r_zh.stdout)
 
   let r_ch = run_channel_with_ports(w, dir, ["channel"], env, false, ports)

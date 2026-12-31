@@ -87,6 +87,7 @@ test "local models bridge refresh set_endpoint disable and async local connector
   let empty_local = comma_core::StationProfilesView::{
     loading: false,
     failed: "",
+    connector_auth_required: false,
     profiles: [comma_protocol::StationProfile::{ id: "local-model-codex", name: "Local", runtimes: ["codex"], model: None, models: [], efforts: [] }],
   }
   debug_assert(computer_runs("st_local", Some(empty_local)).runs.length() == 0, "empty local-model-* yields 0 runs")
@@ -541,5 +542,53 @@ test "local file preview: Bridge loads local:lfi1_ via hook, falls back without 
   debug_assert(
     signals::untracked(fn() { r.b.model.media_of(key4) }) == Some(comma_app_state::MediaState::MediaHere(png, "image/png")),
     "chat_more_from_core preserves MediaHere for local:lfi1_",
+  )
+}
+
+test "dual online stations prefetch /overview for non-selected CLI station and populate auth_required + no_models facts" {
+  let hold = NtHold::{ on: false }
+  let r = nt_run(hold, [], mesh=false)
+  let h = r.app.host
+  hold.on = true
+  h.core.set_station_mesh(true)
+  r.b.set_local_device("dev_local")
+  r.b.act(comma_app_state::AppAction::OpenNewTask)
+  r.b.sync()
+
+  // Enrolled orphaned CLI station (`st_cli`) is returned ahead of own built-in computer (`st_local`, `dev_local`).
+  let stations_json = "{\"stations\":[{\"id\":\"st_cli\",\"name\":\"Lin Mac\",\"version\":\"1.2.0\",\"online\":true,\"enrolled_at\":1720000000,\"enrolled_by\":\"u_demo\"}],\"own_computers\":[{\"id\":\"st_local\",\"name\":\"Lin Mac\",\"device_id\":\"dev_local\",\"online\":true}]}"
+  debug_assert(h.respond("GET", ws_demo_path + "/stations", 200, stations_json), "stations answered")
+  debug_assert(h.respond("GET", ws_demo_path + "/devices?limit=50", 200, "{\"devices\":[{\"device_id\":\"dev_local\",\"name\":\"Lin Mac\",\"status\":\"connected\",\"station_id\":\"st_local\",\"station_online\":true}],\"next_cursor\":null}"), "devices answered")
+  r.b.sync()
+  cold_link(h)
+  r.b.sync()
+
+  // `This computer` (`st_local`) is hoisted to index 0 and chosen, while `Bridge` prefetches `/overview` for BOTH stations!
+  debug_assert(nt_target(r.b.model) == Some(comma_app_state::NewTaskTarget::TargetComputer("st_local")), "hoisted This computer selected")
+  let mut asked_local = false
+  let mut asked_cli = false
+  for a in h.mesh_asks.copy() {
+    if a.1.path == "/overview" && a.1.station == "st_local" {
+      asked_local = true
+      let ok_body = "{\"connectorState\":null,\"profiles\":[{\"id\":\"work\",\"name\":\"Work\",\"runtimes\":[\"codex\"],\"model\":\"gpt-5.4\",\"models\":[\"gpt-5.4\"]}]}"
+      h.mesh_done(a.0, comma_core::MeshResult::MeshAnswered(200, [], ok_body.to_bytes()))
+    } else if a.1.path == "/overview" && a.1.station == "st_cli" {
+      asked_cli = true
+      let bad_body = "{\"connectorState\":\"auth_required\",\"profiles\":[]}"
+      h.mesh_done(a.0, comma_core::MeshResult::MeshAnswered(200, [], bad_body.to_bytes()))
+    }
+  }
+  debug_assert(asked_local && asked_cli, "both st_local and non-selected st_cli prefetched /overview")
+  r.b.sync()
+
+  let facts = signals::untracked(fn() { r.b.model.new_task_machine_facts.get() })
+  debug_assert(facts.length() == 2, "2 machine facts populated")
+  debug_assert(
+    facts[0] == comma_app_state::NewTaskMachineFact::{ id: "st_local", is_local: true, auth_required: false, no_models: false },
+    "st_local marked is_local with healthy models",
+  )
+  debug_assert(
+    facts[1] == comma_app_state::NewTaskMachineFact::{ id: "st_cli", is_local: false, auth_required: true, no_models: true },
+    "non-selected st_cli marked auth_required + no_models from prefetched /overview",
   )
 }

@@ -1,7 +1,7 @@
 // Home's left column (comma_app home_spaces.pion): its Spaces, the cards standing in each, the menus over them, a Space
 // and a widget made in place, the decisions opened beside the page, and a new account's first widgets. Light and dark:
 //
-//   home-spaces-{plain,many,theme,menu,menu-top,menu-small,menu-foot,space-menu,plus,new-space,new-widget,reply,reply-page,decide,decide-title,decide-ask,making,making-theme,first,small,edit,open,open-meetings,chat}-{light,dark}.png
+//   home-spaces-{plain,hover,many,theme,menu,menu-top,menu-small,menu-foot,space-menu,plus,new-space,new-widget,reply,reply-page,decide,decide-title,decide-ask,making,making-theme,first,small,edit,open,open-meetings,chat}-{light,dark}.png
 //   home-spaces-meet-{on,soon,bare,none}-{large,small}-{light,dark}.png   (one going on, one due, one nobody is named in, no calendar)
 //   home-spaces-{push,switch,drag,resize,ask,land}-{light,dark}.mp4   (COMMA_SHOTS_FILM=1)
 
@@ -124,7 +124,7 @@ fn spaces_model(name : String, dark : Bool) -> comma_app_state::AppModel {
   spaces(comma_app_state::SpacesAct::SpacesRows(if name == "many" { spaces_many(layout) } else { layout }, true, 0, "0f3c9a77"))
   match name {
     "many" => spaces(comma_app_state::SpacesAct::SpacesOpen("more-12"))
-    "theme" => spaces(comma_app_state::SpacesAct::SpacesOpen("launch"))
+    "theme" | "hover-theme" => spaces(comma_app_state::SpacesAct::SpacesOpen("launch"))
     "empty" => spaces(comma_app_state::SpacesAct::SpacesOpen("trip"))
     "new-widget" => writes("")
     "reply" => writes("home-meet")
@@ -273,6 +273,7 @@ fn spaces_script(name : String) -> String {
   // (the reminder of the meeting that is due stands over the page: put away, but in a new account, which has none)
   let first = if name == "first" || name.starts_with("meet-") { "" } else { "tap " + comma_app::msg("upcoming_meeting_dismiss") + "\nwait 400\n" }
   first + match name {
+    "hover" | "hover-theme" => "move 125 590\nwait 500"
     "menu" => "rightclick TOKYO\nwait 700"
     "menu-top" | "menu-small" => "rightclick Meetings\nwait 700"
     "menu-foot" => "rightclick Daily Standup\nwait 700"
@@ -314,7 +315,7 @@ fn home_spaces_shots(dir : String, wanted : (String) -> Bool) -> Int {
         }
       }
     }
-    for name in ["plain", "empty", "many", "theme", "theme-pick", "icon-pick", "icon-pick-filled", "icon-pick-emoji", "menu", "menu-top", "menu-small", "menu-foot", "space-menu", "plus", "new-space", "new-widget", "reply", "reply-page", "decide", "decide-title", "decide-ask", "making", "making-theme", "first", "small", "edit", "open", "open-meetings", "chat", "logo-top", "three-sizes", "three-sizes-menu", "meet-on-large", "meet-on-small", "meet-soon-large", "meet-soon-small", "meet-bare-large", "meet-bare-small", "meet-none-large", "meet-none-small"] {
+    for name in ["plain", "hover", "hover-theme", "empty", "many", "theme", "theme-pick", "icon-pick", "icon-pick-filled", "icon-pick-emoji", "menu", "menu-top", "menu-small", "menu-foot", "space-menu", "plus", "new-space", "new-widget", "reply", "reply-page", "decide", "decide-title", "decide-ask", "making", "making-theme", "first", "small", "edit", "open", "open-meetings", "chat", "logo-top", "three-sizes", "three-sizes-menu", "meet-on-large", "meet-on-small", "meet-soon-large", "meet-soon-small", "meet-bare-large", "meet-bare-small", "meet-none-large", "meet-none-small"] {
       let file = "home-spaces-\{name}-\{mode}"
       if wanted(file) {
         let path = "\{dir}/\{file}.png"
@@ -329,6 +330,8 @@ fn home_spaces_shots(dir : String, wanted : (String) -> Bool) -> Int {
       ("push", new_space + "tap " + comma_app::msg("people_cancel") + "\nwait 1000\n" + new_space + "type Weekend\nwait 500\ntap =" + comma_app::msg("home_space_create") + "\nwait 1300\ntap to decide\nmove 800 200\nwait 1200\nkey esc\nwait 900"),
       ("drag", "drag 125 590 166 0 520\nwait 900\ndrag 125 590 40 -260 620\nwait 1200"),
       ("resize", "rightclick 今天\nwait 350\ntap " + comma_app::msg("home_widget_size_small") + "\nwait 1000\nrightclick TOKYO\nwait 350\ntap " + comma_app::msg("home_widget_size_large") + "\nwait 1000\nrightclick Meetings\nwait 350\ntap " + comma_app::msg("common_remove") + "\nwait 900\ntap " + comma_app::msg("home_review_undo") + "\nwait 1200"),
+      // (by its corner: larger, given up midway, larger, and small again)
+      ("pull", "move 125 590\nwait 500\ndrag 202 650 60 0 500\nwait 700\nmove 190 640\nwait 300\ndrag 202 650 168 20 700\nwait 900\nmove 350 700\nwait 300\ndrag 367 727 -170 0 700\nwait 1000"),
       ("switch", "swipe -260 260\nwait 900\nswipe -260 260\nwait 900\nswipe 260 260\nwait 900"),
       ("ask", "rightclick TOKYO\nwait 900\ntap " + comma_app::msg("home_widget_reply") + "\nwait 1100\ntype Add the humidity\nwait 500\nkey esc\nwait 900\ntap " + comma_app::msg("home_space_add") + "\nwait 400\ntap " + comma_app::msg("home_widget_new") + "\nwait 1200\ntype Track my USD to JPY rate\nwait 400\nkey enter\nwait 1800"),
       // (a widget being made, for a while, and its page coming)

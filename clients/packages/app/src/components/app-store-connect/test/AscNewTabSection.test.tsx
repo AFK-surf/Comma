@@ -1,7 +1,11 @@
 import { fireEvent, render, screen, within } from "@comma/test-utils/render";
 import { flush } from "@comma/test-utils/fake-clock";
 import { createScriptedCore } from "@comma/test-utils/scripted-core";
-import type { AscStatusValue, AscSummaryValue } from "@comma/core/contract";
+import type {
+  AscStatusValue,
+  AscSummaryValue,
+  PluginsValue,
+} from "@comma/core/contract";
 import { describe, expect, it, vi } from "vitest";
 import { AscHandOffContext } from "../AscKit";
 import { AscNewTabSection } from "../AscNewTabSection";
@@ -39,11 +43,19 @@ function setup(summaryValue: AscSummaryValue | undefined) {
   const subscribed: Record<string, unknown>[] = [];
   const core = createScriptedCore({
     values: (topic) =>
-      topic.topic === "ascStatus"
-        ? status
-        : topic.topic === "ascSummary"
-          ? summaryValue
-          : undefined,
+      topic.topic === "plugins"
+        ? ({
+            status: "ready",
+            workspace: WS,
+            installed: ["app-store-connect"],
+            plugins: [],
+            categories: [],
+          } satisfies PluginsValue)
+        : topic.topic === "ascStatus"
+          ? status
+          : topic.topic === "ascSummary"
+            ? summaryValue
+            : undefined,
     onSubscribe: (topic) => subscribed.push(topic),
   });
   const handOff = vi.fn(async (_text: string) => undefined);
@@ -55,7 +67,6 @@ function setup(summaryValue: AscSummaryValue | undefined) {
           installedIn={WS}
           onOpen={onOpen}
           onOpenTask={() => undefined}
-          query=""
         />
       </AscHandOffContext.Provider>
     )
@@ -63,7 +74,7 @@ function setup(summaryValue: AscSummaryValue | undefined) {
   return { handOff, onOpen, subscribed };
 }
 
-describe("the New Tab page's App Store Connect launch readiness", () => {
+describe("the App Store Connect overview launch readiness", () => {
   it("says what needs the person, queues it to open, and hands all of it to Comma in one place", async () => {
     const { handOff, onOpen, subscribed } = setup(summary);
     await flush();

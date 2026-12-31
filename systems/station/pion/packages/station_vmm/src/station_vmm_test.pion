@@ -604,11 +604,19 @@ test "direct dom0 RPC dispatch: real URL image import, lease-held workspace/buil
     }
   }
 
-  // 1. Fake stubs MUST be rejected (not in is_vmm_method and rejected by dispatch).
-  assert(!is_vmm_method("vmm.image.list"), "vmm.image.list must not be advertised")
-  assert(!is_vmm_method("vmm.volume.list"), "vmm.volume.list must not be advertised")
+  // 1. Implemented list methods are advertised; unimplemented stubs MUST be rejected.
+  assert(is_vmm_method("vmm.image.list"), "vmm.image.list must be advertised")
+  assert(is_vmm_method("vmm.volume.list"), "vmm.volume.list must be advertised")
   assert(!is_vmm_method("vmm.process.write"), "vmm.process.write must not be advertised")
   assert(!is_vmm_method("vmm.process.stop"), "vmm.process.stop must not be advertised")
+  assert(
+    dispatch_vmm_request(w, Some(svc), "r-img-list", "vmm.image.list", json::JsonValue::JObj([])).is_ok(),
+    "vmm.image.list must succeed via vmm.sqlite",
+  )
+  assert(
+    dispatch_vmm_request(w, Some(svc), "r-vol-list", "vmm.volume.list", json::JsonValue::JObj([])).is_ok(),
+    "vmm.volume.list must succeed via vmm.sqlite",
+  )
   assert(
     dispatch_vmm_request(
       w,
@@ -933,4 +941,62 @@ test "canonicalize_endpoint_path skips fs::canonicalize for Windows named pipe p
     canonicalize_endpoint_path(w, "//./pipe/test_pipe") == Ok("//./pipe/test_pipe"),
     "forward-slash named pipe path must be returned as-is",
   )
+}
+
+test "vmm.image.list and vmm.volume.list persist and query real vmm.sqlite rows" (w : World) {
+  let dir = make_temp_dir(w, "img_vol_list")
+  let (host1, _) = match open_with_reset(w, dir, false) {
+    Ok(p) => p
+    Err(e) => {
+      assert(false, "open_with_reset failed: " + e)
+      panic("unreachable")
+    }
+  }
+  assert(is_vmm_method("vmm.image.list"), "vmm.image.list must be recognized")
+  assert(is_vmm_method("vmm.volume.list"), "vmm.volume.list must be recognized")
+
+  let imgs0 = list_installed_images(host1).unwrap_or([])
+  assert(imgs0.length() == 0, "expected 0 images initially")
+  let vols0 = list_volumes(host1, "").unwrap_or([])
+  assert(vols0.length() == 0, "expected 0 volumes initially")
+
+  assert(
+    record_installed_image(host1, "ghcr.io/comma/shell:v1", "sha256:abcd", "linux/arm64").is_ok(),
+    "record_installed_image must succeed",
+  )
+  assert(
+    record_volume(host1, "scope-a", "vol-1", "10001", "10001", "493").is_ok(),
+    "record_volume must succeed",
+  )
+  assert(
+    record_volume(host1, "scope-b", "vol-2", "10001", "10001", "493").is_ok(),
+    "record_volume scope-b must succeed",
+  )
+  close(w, host1)
+
+  // Reopen pool to confirm durability in vmm.sqlite.
+  let (host2, _) = match open_with_reset(w, dir, false) {
+    Ok(p) => p
+    Err(e) => {
+      assert(false, "reopen failed: " + e)
+      panic("unreachable")
+    }
+  }
+  let imgs1 = list_installed_images(host2).unwrap_or([])
+  assert(imgs1.length() == 1, "expected 1 persisted image")
+  assert(imgs1[0].reference == "ghcr.io/comma/shell:v1", "image reference mismatch")
+  assert(imgs1[0].digest == "sha256:abcd", "image digest mismatch")
+  assert(imgs1[0].platform == "linux/arm64", "image platform mismatch")
+
+  let vols_a = list_volumes(host2, "scope-a").unwrap_or([])
+  assert(vols_a.length() == 1 && vols_a[0].volume_id == "vol-1", "scope-a volume list mismatch")
+  let vols_all = list_volumes(host2, "").unwrap_or([])
+  assert(vols_all.length() == 2, "expected 2 total volumes")
+
+  assert(delete_volume_record(host2, "scope-a", "vol-1").is_ok(), "delete_volume_record must succeed")
+  let vols_a_after = list_volumes(host2, "scope-a").unwrap_or([])
+  assert(vols_a_after.length() == 0, "expected 0 scope-a volumes after delete")
+
+  close(w, host2)
+  let _ = fs::remove_all(w, dir)
 }

@@ -51,7 +51,7 @@ defmodule CommaWeb.PersonalMeetingPort do
       lang = attrs["language"] || "en"
 
       initial_text =
-        if lang == "zh-CN",
+        if Comma.Locale.zh?(lang),
           do: "正在派遣 #{attrs["bot_name"]} 加入会议…",
           else: "Sending #{attrs["bot_name"]} to join the meeting…"
 
@@ -394,34 +394,48 @@ defmodule CommaWeb.PersonalMeetingPort do
     if slug == "", do: meeting_id, else: slug
   end
 
-  defp live_subtitle("joining", bot_name, "zh-CN"), do: truncate("#{bot_name} 正在加入会议", 100)
-  defp live_subtitle("joining", bot_name, _), do: truncate("#{bot_name} is joining", 100)
-  defp live_subtitle("waiting_room", bot_name, "zh-CN"), do: truncate("#{bot_name} 正在等待准入", 100)
+  defp live_subtitle(phase, bot_name, lang),
+    do: localized_live_subtitle(phase, bot_name, Comma.Locale.zh?(lang))
 
-  defp live_subtitle("waiting_room", bot_name, _),
+  defp localized_live_subtitle("joining", bot_name, true),
+    do: truncate("#{bot_name} 正在加入会议", 100)
+
+  defp localized_live_subtitle("joining", bot_name, false),
+    do: truncate("#{bot_name} is joining", 100)
+
+  defp localized_live_subtitle("waiting_room", bot_name, true),
+    do: truncate("#{bot_name} 正在等待准入", 100)
+
+  defp localized_live_subtitle("waiting_room", bot_name, false),
     do: truncate("#{bot_name} waiting for host", 100)
 
-  defp live_subtitle("in_meeting", bot_name, "zh-CN"), do: truncate("#{bot_name} 正在录制会议", 100)
-  defp live_subtitle("in_meeting", bot_name, _), do: truncate("#{bot_name} recording", 100)
-  defp live_subtitle("processing", _bot_name, "zh-CN"), do: "正在生成会议纪要"
-  defp live_subtitle("processing", _bot_name, _), do: "Preparing meeting notes"
-  defp live_subtitle("done", _bot_name, "zh-CN"), do: "会议纪要已生成"
-  defp live_subtitle("done", _bot_name, _), do: "Meeting notes ready"
-  defp live_subtitle("cancelled", _bot_name, "zh-CN"), do: "会议已取消"
-  defp live_subtitle("cancelled", _bot_name, _), do: "Meeting cancelled"
-  defp live_subtitle("failed", _bot_name, "zh-CN"), do: "未能完成会议录制"
-  defp live_subtitle("failed", _bot_name, _), do: "Meeting recording failed"
-  defp live_subtitle(_phase, bot_name, _), do: truncate(bot_name, 100)
+  defp localized_live_subtitle("in_meeting", bot_name, true),
+    do: truncate("#{bot_name} 正在录制会议", 100)
 
-  defp live_compact("joining", "zh-CN"), do: "加入中"
-  defp live_compact("joining", _), do: "Joining"
-  defp live_compact("waiting_room", "zh-CN"), do: "等待准入"
-  defp live_compact("waiting_room", _), do: "Lobby"
-  defp live_compact("in_meeting", "zh-CN"), do: "录制中"
-  defp live_compact("in_meeting", _), do: "Recording"
-  defp live_compact("processing", "zh-CN"), do: "整理中"
-  defp live_compact("processing", _), do: "Notes"
-  defp live_compact(_phase, _), do: "Meet"
+  defp localized_live_subtitle("in_meeting", bot_name, false),
+    do: truncate("#{bot_name} recording", 100)
+
+  defp localized_live_subtitle("processing", _bot_name, true), do: "正在生成会议纪要"
+  defp localized_live_subtitle("processing", _bot_name, false), do: "Preparing meeting notes"
+  defp localized_live_subtitle("done", _bot_name, true), do: "会议纪要已生成"
+  defp localized_live_subtitle("done", _bot_name, false), do: "Meeting notes ready"
+  defp localized_live_subtitle("cancelled", _bot_name, true), do: "会议已取消"
+  defp localized_live_subtitle("cancelled", _bot_name, false), do: "Meeting cancelled"
+  defp localized_live_subtitle("failed", _bot_name, true), do: "未能完成会议录制"
+  defp localized_live_subtitle("failed", _bot_name, false), do: "Meeting recording failed"
+  defp localized_live_subtitle(_phase, bot_name, _zh?), do: truncate(bot_name, 100)
+
+  defp live_compact(phase, lang), do: localized_live_compact(phase, Comma.Locale.zh?(lang))
+
+  defp localized_live_compact("joining", true), do: "加入中"
+  defp localized_live_compact("joining", false), do: "Joining"
+  defp localized_live_compact("waiting_room", true), do: "等待准入"
+  defp localized_live_compact("waiting_room", false), do: "Lobby"
+  defp localized_live_compact("in_meeting", true), do: "录制中"
+  defp localized_live_compact("in_meeting", false), do: "Recording"
+  defp localized_live_compact("processing", true), do: "整理中"
+  defp localized_live_compact("processing", false), do: "Notes"
+  defp localized_live_compact(_phase, _zh?), do: "Meet"
 
   defp present(value) when is_binary(value) do
     case String.trim(value) do

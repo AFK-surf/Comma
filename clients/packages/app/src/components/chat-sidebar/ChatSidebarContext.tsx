@@ -195,16 +195,16 @@ export type ChatSidebarAgentBrowserPage = {
   participantId?: string | undefined;
 };
 
-/** An App Store Connect view of a workspace as a tab: one tab per view. */
+/** An App Store Connect overview (`view === undefined`) or view of a workspace as a tab. */
 export type ChatSidebarAscPage = {
   id: string;
   workspaceId: string;
-  view: AscViewName;
+  view?: AscViewName | undefined;
 };
 
-/** An App Store Connect view's tab id: one tab per workspace and view. */
-export const ascPageId = (workspaceId: string, view: AscViewName) =>
-  JSON.stringify([workspaceId, view]);
+/** An App Store Connect tab id: one tab per workspace and view (empty string for overview). */
+export const ascPageId = (workspaceId: string, view?: AscViewName) =>
+  JSON.stringify([workspaceId, view ?? ""]);
 
 /** A Figma-grade whiteboard tab beside the chat: `id` is `boardId`. */
 export type ChatSidebarWhiteboardPage = {
@@ -356,15 +356,10 @@ export type ChatSidebarContextValue = {
   openMailPreview: (host: ChatSidebarHost, preview: ChatSidebarMailPreview) => void;
   /** Docks an agent's browser as a tab (or shows its tab), and opens the sidebar. */
   openAgentBrowser: (host: ChatSidebarHost, page: ChatSidebarAgentBrowserPage) => void;
-  /**
-   * Opens (or returns to) an App Store Connect view's tab. From a New Tab page (`replacing`, its browser page id), the
-   * view takes that tab's place, as a page opened from it would.
-   */
-  openAscPage: (
-    host: ChatSidebarHost,
-    target: Omit<ChatSidebarAscPage, "id">,
-    replacing?: string
-  ) => void;
+  /** Opens (or returns to) an App Store Connect overview or view tab. */
+  openAscPage: (host: ChatSidebarHost, target: Omit<ChatSidebarAscPage, "id">) => void;
+  /** Opens (or returns to) an App Store Connect overview or view tab in the active host, if any. */
+  openAscInActiveHost: (target: Omit<ChatSidebarAscPage, "id">) => boolean;
   registerHost: (
     host: ChatSidebarHost,
     options?: { commaCenter?: boolean | undefined; owner?: object | undefined }
@@ -505,6 +500,16 @@ export const appsSidebarHost: ChatSidebarHost = {
   groupId: "__global__",
   workspaceId: "__global__",
 };
+
+/**
+ * Plugins is not a conversation: App Store Connect tabs opened from Plugins hang off a per-workspace host so tabs
+ * opened in one Workspace are not shared with another.
+ */
+export const pluginsSidebarHost = (workspaceId: string): ChatSidebarHost => ({
+  conversationId: `__global_plugins__:${workspaceId}`,
+  groupId: "__global__",
+  workspaceId: "__global__",
+});
 
 /** Tasks is not a conversation, so Monoid pages opened from the board hang off one shared host. */
 export const tasksSidebarHost: ChatSidebarHost = {
@@ -1974,27 +1979,16 @@ export function ChatSidebarProvider({ children }: { children: ReactNode }) {
   );
 
   const openAscPage = useCallback<ChatSidebarContextValue["openAscPage"]>(
-    (host, target, replacing) => {
+    (host, target) => {
       setRegistry((current) => {
         const id = ascPageId(target.workspaceId, target.view);
         const sessions = updateSidebarSession(current.sessions, host, (session) => {
           const existing = session.ascPages ?? [];
           const shown = existing.some((page) => page.id === id);
-          // The New Tab page it was opened from had no address: nothing of it is lost.
-          const browserPages = replacing
-            ? session.browserPages.filter(
-                (page) => page.id !== replacing || Boolean(page.url)
-              )
-            : session.browserPages;
           return {
             ...session,
             activeSurface: "asc",
             activeAscPageId: id,
-            activeBrowserPageId:
-              session.activeBrowserPageId === replacing
-                ? browserPages.at(-1)?.id
-                : session.activeBrowserPageId,
-            browserPages,
             ascPages: shown ? existing : [...existing, { ...target, id }],
           };
         });
@@ -2007,6 +2001,18 @@ export function ChatSidebarProvider({ children }: { children: ReactNode }) {
       });
     },
     []
+  );
+
+  const openAscInActiveHost = useCallback<
+    ChatSidebarContextValue["openAscInActiveHost"]
+  >(
+    (target) => {
+      const host = getActiveHost();
+      if (!host) return false;
+      openAscPage(host, target);
+      return true;
+    },
+    [getActiveHost, openAscPage]
   );
 
   const selectAscPage = useCallback<ChatSidebarContextValue["selectAscPage"]>(
@@ -2331,6 +2337,7 @@ export function ChatSidebarProvider({ children }: { children: ReactNode }) {
       openMailPreview,
       openAgentBrowser,
       openAscPage,
+      openAscInActiveHost,
       openWhiteboard,
       openWidgetPage,
       registerHost,
@@ -2394,6 +2401,7 @@ export function ChatSidebarProvider({ children }: { children: ReactNode }) {
       openMailPreview,
       openAgentBrowser,
       openAscPage,
+      openAscInActiveHost,
       openWhiteboard,
       openWidgetPage,
       registerHost,

@@ -298,9 +298,17 @@ struct PhonePluginDetailView: View {
         .task(id: plugin?.toolGroups == true && plugin?.installed == true) {
             if plugin?.toolGroups == true && plugin?.installed == true { await sources.followGroups() }
         }
-        .alert("Confirm account", isPresented: Binding(get: { sources.confirmation != nil }, set: { _ in })) {
+        .alert(
+            {
+                let identity = sources.confirmation?.object?.string("identity")?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                return identity.isEmpty
+                    ? String(localized: "Connect this account?")
+                    : String(localized: "Connect \(identity)?")
+            }(),
+            isPresented: Binding(get: { sources.confirmation != nil }, set: { _ in })
+        ) {
             Button("Cancel", role: .cancel) { Task { await sources.run("plugin.sources.cancel") } }
-            Button("Confirm") { Task { await sources.run("plugin.sources.confirm") } }
+            Button("Connect account") { Task { await sources.run("plugin.sources.confirm") } }
         } message: { Text(sources.confirmation?.object?.string("identity") ?? "") }
         .confirmationDialog(
             disconnectingStation?.workspace.map { String(localized: "Disconnect \($0)?") } ?? String(localized: "Disconnect workspace?"),

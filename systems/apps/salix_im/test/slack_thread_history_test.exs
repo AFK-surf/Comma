@@ -117,4 +117,192 @@ defmodule SalixIM.SlackThreadHistoryTest do
 
     refute inspect(message) =~ "private.example"
   end
+
+  test "full_summary surfaces pure Block Kit alert text without exposing raw blocks" do
+    message = %{
+      "ts" => "8.1",
+      "text" => "",
+      "bot_id" => "B_ALERT",
+      "blocks" => [
+        %{
+          "type" => "header",
+          "text" => %{"type" => "plain_text", "text" => "Deploy Backlog Alert"}
+        },
+        %{
+          "type" => "section",
+          "text" => %{"type" => "mrkdwn", "text" => "comma-deploy-http-v8 backlog: 32"}
+        }
+      ]
+    }
+
+    summary = ThreadHistory.summary(message)
+    assert summary["text"] =~ "Deploy Backlog Alert"
+    assert summary["text"] =~ "comma-deploy-http-v8 backlog: 32"
+    refute Map.has_key?(summary, "blocks")
+  end
+
+  test "full_summary does not duplicate mirrored rich_text and appends extra block text to fallback" do
+    mirrored = %{
+      "ts" => "8.2",
+      "user" => "U1",
+      "text" => "hello from client",
+      "blocks" => [
+        %{
+          "type" => "rich_text",
+          "elements" => [
+            %{
+              "type" => "rich_text_section",
+              "elements" => [%{"type" => "text", "text" => "hello from client"}]
+            }
+          ]
+        }
+      ]
+    }
+
+    assert ThreadHistory.summary(mirrored)["text"] == "hello from client"
+
+    with_fallback = %{
+      "ts" => "8.3",
+      "bot_id" => "B_ALERT",
+      "text" => "Alert triggered",
+      "blocks" => [
+        %{
+          "type" => "section",
+          "text" => %{"type" => "mrkdwn", "text" => "comma-deploy-http-v8 backlog: 32"}
+        }
+      ]
+    }
+
+    assert ThreadHistory.summary(with_fallback)["text"] ==
+             "Alert triggered\ncomma-deploy-http-v8 backlog: 32"
+  end
+
+  test "full_summary excludes task_card, table, message_mention, msg unfurl, and signed files.slack.com URLs" do
+    message = %{
+      "ts" => "8.4",
+      "text" => "",
+      "blocks" => [
+        %{
+          "type" => "task_card",
+          "task_id" => "t1",
+          "title" => "TaskCardTitle",
+          "status" => "complete",
+          "output" => %{"type" => "rich_text", "elements" => []}
+        },
+        %{
+          "type" => "table",
+          "rows" => [
+            [
+              %{"type" => "raw_text", "text" => "TableCellHeader"},
+              %{"type" => "raw_text", "text" => "TableCellVal"}
+            ]
+          ]
+        },
+        %{
+          "type" => "rich_text",
+          "elements" => [
+            %{
+              "type" => "rich_text_section",
+              "elements" => [
+                %{"type" => "text", "text" => "visible body "},
+                %{
+                  "type" => "message_mention",
+                  "url" => "https://comma.slack.com/archives/C_SRC/p1700000000000100"
+                },
+                %{
+                  "type" => "link",
+                  "url" => "https://files.slack.com/files-pri/T1-F1/secret.png?t=signed_tok",
+                  "text" => "secret.png"
+                }
+              ]
+            }
+          ]
+        }
+      ],
+      "attachments" => [
+        %{
+          "is_msg_unfurl" => true,
+          "channel_id" => "C_SRC",
+          "ts" => "1700000000.000100",
+          "text" => "UnfurledDuplicateBody"
+        },
+        %{
+          "text" => "RegularAttachmentNote",
+          "image_url" => "https://files.slack.com/files-pri/T1-F2/thumb.png?t=signed_thumb"
+        }
+      ]
+    }
+
+    summary = ThreadHistory.summary(message)
+    assert summary["text"] =~ "visible body"
+    assert summary["text"] =~ "secret.png"
+    assert summary["text"] =~ "RegularAttachmentNote"
+    refute summary["text"] =~ "TaskCardTitle"
+    refute summary["text"] =~ "TableCellHeader"
+    refute summary["text"] =~ "UnfurledDuplicateBody"
+    refute summary["text"] =~ "files.slack.com"
+    refute summary["text"] =~ "signed_tok"
+    refute summary["text"] =~ "signed_thumb"
+    refute summary["text"] =~ "p1700000000000100"
+    refute Map.has_key?(summary, "blocks")
+  end
+
+  test "full_summary keeps attachment fields while excluding actions/control values and scrubs mrkdwn/bare files.slack.com URLs" do
+    message = %{
+      "ts" => "8.5",
+      "text" => "",
+      "blocks" => [
+        %{
+          "type" => "section",
+          "text" => %{
+            "type" => "mrkdwn",
+            "text" =>
+              "Check <https://files.slack.com/files-pri/T1-F1/out.log?t=xoxe-secret|out.log> " <>
+                "<https://files.slack.com/files-pri/T1-F1/raw.log?t=xoxe-2|https://files.slack.com/files-pri/T1-F1/raw.log?t=xoxe-2> " <>
+                "<https://files.slack.com/files-pri/T1-F1/a.png?t=xoxe-3> " <>
+                "https://files.slack.com/files-pri/T1-F1/b.png?t=xoxe-4 " <>
+                "and https://deploy.internal/run/9790"
+          },
+          "accessory" => %{
+            "type" => "button",
+            "text" => %{"type" => "plain_text", "text" => "AccessoryBtn"},
+            "value" => "hidden_acc"
+          }
+        },
+        %{
+          "type" => "actions",
+          "elements" => [
+            %{
+              "type" => "button",
+              "text" => %{"type" => "plain_text", "text" => "ActionBtn"},
+              "value" => "hidden_act"
+            }
+          ]
+        }
+      ],
+      "attachments" => [
+        %{
+          "text" => "发布完成",
+          "fields" => [%{"title" => "环境", "value" => "staging"}],
+          "actions" => [
+            %{"type" => "button", "text" => "查看", "value" => "internal_route_42"}
+          ]
+        }
+      ]
+    }
+
+    summary = ThreadHistory.summary(message)
+    assert summary["text"] =~ "发布完成"
+    assert summary["text"] =~ "环境"
+    assert summary["text"] =~ "staging"
+    assert summary["text"] =~ "out.log"
+    assert summary["text"] =~ "https://deploy.internal/run/9790"
+    refute summary["text"] =~ "internal_route_42"
+    refute summary["text"] =~ "hidden_acc"
+    refute summary["text"] =~ "hidden_act"
+    refute summary["text"] =~ "AccessoryBtn"
+    refute summary["text"] =~ "ActionBtn"
+    refute summary["text"] =~ "files.slack.com"
+    refute summary["text"] =~ "xoxe-"
+  end
 end

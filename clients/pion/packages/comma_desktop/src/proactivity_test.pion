@@ -200,7 +200,7 @@ test "proactivity FileCardHost wire contract: golden showProposals parity and ge
   debug_assert(zh.subtitle("linear", ProposalLane::LaneT, None) == "来自 Linear 工单的任务", "zh Linear T subtitle")
   debug_assert(zh.subtitle("github", ProposalLane::LaneT, Some(ProposalItemState::Applying)) == "正在创建任务…", "zh applying")
   debug_assert(zh.subtitle("github", ProposalLane::LaneT, Some(ProposalItemState::Created)) == "任务已创建", "zh created")
-  debug_assert(zh.apply_failed("source_revoked") == "访问权限已撤销", "zh source_revoked")
+  debug_assert(zh.apply_failed("source_revoked") == "访问权限已撤销，前往“插件”重新连接。", "zh source_revoked")
 
   // Host -> Main strict parsing
   debug_assert(parse_file_card_host_line("{\"type\":\"ready\"}") == Some(FileCardHostMessage::Ready), "ready parses")
@@ -1382,8 +1382,8 @@ test "proactivity failed apply: terminal errors clear primary action label, tran
   let cases : Array[(String, String)] = [
     ("source_revoked", ""),
     ("source_closed", ""),
-    ("network", "Create Task"),
-    ("permission_unverifiable", "Create Task"),
+    ("network", "Create task"),
+    ("permission_unverifiable", "Create task"),
   ]
   for pair in cases {
     let err_code = pair.0

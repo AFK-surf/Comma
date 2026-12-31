@@ -109,6 +109,8 @@ defmodule SalixStore.WorkspaceKnowledgeSupersedeTest do
                 "entries" => [
                   %{
                     "entry_id" => ^current_id,
+                    "reason" => "stale_or_unverified_source",
+                    "active_entry_id" => ^current_id,
                     "state" => "ignored",
                     "disposition" => "stale_ignored"
                   }
@@ -184,6 +186,7 @@ defmodule SalixStore.WorkspaceKnowledgeSupersedeTest do
                 "entries" => [
                   %{
                     "state" => "ignored",
+                    "reason" => "target_not_found",
                     "disposition" => "stale_ignored"
                   }
                 ]
@@ -315,6 +318,8 @@ defmodule SalixStore.WorkspaceKnowledgeSupersedeTest do
               "entries" => [
                 %{
                   "entry_id" => ^newer_dest_id,
+                  "reason" => "stale_or_unverified_source",
+                  "active_entry_id" => ^newer_dest_id,
                   "state" => "ignored",
                   "disposition" => "stale_ignored"
                 }
@@ -482,6 +487,8 @@ defmodule SalixStore.WorkspaceKnowledgeSupersedeTest do
                 "entries" => [
                   %{
                     "entry_id" => ^new_s2_id,
+                    "reason" => "stale_or_unverified_source",
+                    "active_entry_id" => ^new_s2_id,
                     "state" => "ignored",
                     "disposition" => "stale_ignored"
                   }
@@ -510,6 +517,8 @@ defmodule SalixStore.WorkspaceKnowledgeSupersedeTest do
               "entries" => [
                 %{
                   "entry_id" => ^new_s2_id,
+                  "reason" => "stale_or_unverified_source",
+                  "active_entry_id" => ^new_s2_id,
                   "state" => "ignored",
                   "disposition" => "stale_ignored"
                 }

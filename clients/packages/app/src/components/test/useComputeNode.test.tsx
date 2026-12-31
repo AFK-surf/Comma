@@ -9,6 +9,7 @@ const mock = {
   listener: undefined as ((state: ComputeNodeState) => void) | undefined,
   configure: vi.fn(),
   refresh: vi.fn(),
+  openLogs: vi.fn(),
   clearCache: vi.fn(),
   retry: vi.fn(),
   get: vi.fn(),
@@ -17,6 +18,7 @@ const mock = {
 beforeEach(() => {
   mock.configure.mockReset();
   mock.refresh.mockReset();
+  mock.openLogs.mockReset();
   mock.clearCache.mockReset();
   mock.retry.mockReset();
   mock.get.mockReset();
@@ -25,6 +27,7 @@ beforeEach(() => {
     computeNode: {
       configure: mock.configure,
       refresh: mock.refresh,
+      openLogs: mock.openLogs,
       clearCache: mock.clearCache,
       retry: mock.retry,
     },
@@ -147,4 +150,18 @@ it("reports unavailable in the web runtime", async () => {
   await act(async () => {});
   expect(result.current.available).toBe(false);
   expect(result.current.loading).toBe(false);
+});
+
+it("opens local logs without changing the observed state", async () => {
+  const ready = sandboxState({ status: "ready", carrierPid: 42, runningSandboxes: 2 });
+  mock.get.mockResolvedValueOnce(ready);
+  mock.openLogs.mockResolvedValueOnce(undefined);
+  const { result } = renderHook(() => useComputeNode());
+  await act(async () => {});
+  await act(async () => {
+    await result.current.openLogs();
+  });
+  expect(mock.openLogs).toHaveBeenCalledOnce();
+  expect(result.current.state).toEqual(ready);
+  expect(result.current.pending).toBe(false);
 });

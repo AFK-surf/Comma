@@ -643,6 +643,9 @@ export class Recommendations {
       failure: shown?.failure ?? null,
       discovering: shown?.discovering ?? false,
       refreshing: shown?.refreshing ?? false,
+      ...(shown?.serverRefreshing && shown.envelope?.state === "refreshing"
+        ? { serverRefreshing: true as const }
+        : {}),
     };
   }
 

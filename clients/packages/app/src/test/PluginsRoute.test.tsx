@@ -1,3 +1,4 @@
+import { renderWithLocale } from "./renderWithLocale";
 import userEvent from "@testing-library/user-event";
 import { CommaI18nProvider } from "@comma/i18n/react";
 import {
@@ -40,6 +41,12 @@ import type { ReactNode } from "react";
 import { useOnboardingPlugins } from "../components/onboarding/useOnboardingPlugins";
 import { PluginNotices } from "../components/plugins/pluginInstall";
 import { PluginsRoute } from "../components/plugins/PluginsRoute";
+import {
+  ChatSidebarProvider,
+  ascPageId,
+  pluginsSidebarHost,
+  useChatSidebar,
+} from "../components/chat-sidebar/ChatSidebarContext";
 
 const harness = vi.hoisted(() => ({
   navigate: vi.fn(),
@@ -1286,7 +1293,7 @@ describe("PluginsRoute", () => {
     expect(subscribed).not.toContainEqual(
       expect.objectContaining({ topic: "pluginToolGroups" })
     );
-    expect(screen.queryByText("Couldn’t read which tools are on.")).toBeNull();
+    expect(screen.queryByText("Couldn’t load tool settings. Try again.")).toBeNull();
   });
 
   describe("installed plugins list", () => {
@@ -1454,6 +1461,79 @@ describe("PluginsRoute", () => {
     });
   });
 
+  it.each([
+    ["en", "zh-CN"],
+    ["zh-CN", "en"],
+  ] as const)(
+    "updates the same plugin error and retry action from %s to %s",
+    async (from, to) => {
+      script.catalog = {
+        status: "error",
+        workspace: WS,
+        error: {
+          code: "timeout",
+          message: "GET /v1/comma/workspaces/:id/plugins took too long",
+        },
+      };
+      answers["plugins.refresh"] = () => null;
+      const { switchLocale } = renderWithLocale(
+        inWindow(
+          <>
+            <Toaster />
+            <PluginsRoute />
+          </>
+        ),
+        from
+      );
+      await flush();
+      const error = screen.getByTestId("plugins-load-error");
+      const title = { en: "Couldn’t load plugins.", "zh-CN": "无法加载插件。" };
+      const reason = {
+        en: "The request timed out. Try again.",
+        "zh-CN": "请求超时，重试。",
+      };
+      expect(error).toHaveTextContent(title[from]);
+      expect(error).toHaveTextContent(reason[from]);
+      expect(error).not.toHaveTextContent(/GET \/v1|took too long/);
+      switchLocale(to);
+      await flush();
+      expect(screen.getByTestId("plugins-load-error")).toBe(error);
+      expect(error).toHaveTextContent(title[to]);
+      expect(error).toHaveTextContent(reason[to]);
+      await setupUser().click(
+        within(error).getByRole("button", { name: to === "en" ? "Retry" : "重试" })
+      );
+      expect(core.sentTo("plugins.refresh")).toEqual([{ workspace: WS }]);
+    }
+  );
+
+  it("does not reopen a dismissed plugin error when the locale changes", async () => {
+    script.catalog = {
+      status: "error",
+      workspace: WS,
+      error: { code: "failed", message: "offline" },
+    };
+    const { switchLocale } = renderWithLocale(
+      inWindow(
+        <>
+          <Toaster />
+          <PluginsRoute />
+        </>
+      )
+    );
+    await flush();
+    const error = screen.getByTestId("plugins-load-error");
+    await setupUser().click(
+      within(error).getByRole("button", { name: "Dismiss notification" })
+    );
+    await advance(300);
+    await advance(300);
+    expect(screen.queryByTestId("plugins-load-error")).toBeNull();
+    switchLocale("zh-CN");
+    await flush();
+    expect(screen.queryByTestId("plugins-load-error")).toBeNull();
+  });
+
   it("shows a retryable error when the catalog request fails", async () => {
     // The core says why its read failed (core test: "says why a first read
     // failed, and reads again every 10 s until it can").
@@ -1477,7 +1557,8 @@ describe("PluginsRoute", () => {
 
     const errorToast = screen.getByTestId("plugins-load-error");
     expect(errorToast).toHaveTextContent("Couldn’t load plugins.");
-    expect(errorToast).toHaveTextContent("offline");
+    expect(errorToast).toHaveTextContent("The request failed. Try again.");
+    expect(errorToast).not.toHaveTextContent("offline");
     await user.click(
       within(errorToast).getByRole("button", { name: "Dismiss notification" })
     );
@@ -2844,5 +2925,60 @@ describe("PluginsRoute Google Colab", () => {
         "Suggests keywords, text and screenshots for your App Store page."
       )
     ).toBeVisible();
+  });
+
+  it("opens App Store Connect overview tab in the right sidebar from installed plugin detail", async () => {
+    const ascPlugin: CommaPlugin = {
+      id: "app-store-connect",
+      name: "App Store Connect",
+      brand: "app-store-connect",
+      category: "Developer",
+      summary: "A better App Store page for your iOS app",
+      description: "Manage App Store Connect releases and ASO.",
+      installed: true,
+      locked: false,
+      mcps: [],
+      skills: [],
+    };
+    say({
+      catalog: [...(script.catalog as readonly CommaPlugin[]), ascPlugin],
+    });
+
+    let sidebar!: ReturnType<typeof useChatSidebar>;
+    function SidebarProbe() {
+      sidebar = useChatSidebar();
+      return null;
+    }
+
+    render(
+      <ChatSidebarProvider>
+        <PluginsRoute />
+        <SidebarProbe />
+      </ChatSidebarProvider>
+    );
+    await flush();
+
+    await press(
+      screen.getByRole("button", { name: "View App Store Connect plugin details" })
+    );
+    await flush();
+
+    const openButton = screen.getByRole("button", {
+      name: "Open App Store Connect",
+    });
+    expect(openButton).toBeVisible();
+    await press(openButton);
+    await flush();
+
+    expect(sidebar.isOpen).toBe(true);
+    expect(sidebar.activeHost).toEqual(pluginsSidebarHost(WS));
+    expect(sidebar.activeSession?.activeSurface).toBe("asc");
+    expect(sidebar.activeSession?.activeAscPageId).toBe(ascPageId(WS));
+    expect(sidebar.activeSession?.ascPages).toEqual([
+      {
+        id: ascPageId(WS),
+        workspaceId: WS,
+      },
+    ]);
   });
 });

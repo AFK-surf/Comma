@@ -534,6 +534,81 @@ defmodule CommaWeb.TaskRequestTest do
     assert reply =~ "Could not send it to mention-stranger:"
   end
 
+  test "Home request mention answers in zh-CN when the sender's profile or request locale is Chinese" do
+    owner = person("mention-owner-zh", workspace: true)
+    other = person("mention-other-zh", workspace: true)
+    stranger = person("mention-stranger-zh", workspace: true)
+    sender = person("mention-sender-zh", workspace: true)
+    %{grant_id: grant_id} = grant!(owner, sender, %{})
+    %{grant_id: others} = grant!(other, sender, %{})
+    %{grant_id: theirs} = grant!(owner, stranger, %{})
+    grant_credits!(sender.workspace)
+    group = sender.workspace["default_group_id"]
+    Mock.script([])
+
+    home =
+      req(sender, :post, "/v1/comma/groups/#{group}/assistant-chat", json: %{})
+      |> expect_status(200)
+      |> Map.fetch!("id")
+
+    # Even before a saved profile locale, Accept-Language: zh-CN localizes the Router receipt.
+    http(
+      [
+        {"authorization", "Bearer " <> sender.token},
+        {"accept-language", "zh-CN,zh;q=0.9"}
+      ],
+      :post,
+      "/v1/comma/groups/#{group}/conversations/#{home}/messages",
+      json: %{
+        "client_request_id" => "mention-zh-accept-1",
+        "message" => %{
+          "type" => "text",
+          "text" => "[mention-owner-zh](comma:request/#{grant_id}) 给我做一个香港的天气插件"
+        }
+      }
+    )
+    |> expect_status(202)
+
+    settle()
+
+    {:ok, messages} =
+      SalixIM.Conversations.list_group_conversation_messages(group, home, limit: 20)
+
+    assert %{"content" => [%{"text" => first_reply}]} =
+             messages |> Enum.reject(&(&1["actor_type"] == "system")) |> List.last()
+
+    assert first_reply == "已向 mention-owner-zh 发送请求，由对方决定是否及如何执行。"
+
+    # With profile locale saved as zh-CN, requests without Accept-Language still answer in Chinese.
+    req(sender, :patch, "/v1/comma/me/profile", json: %{"locale" => "zh-CN"})
+    |> expect_status(200)
+
+    req(sender, :post, "/v1/comma/groups/#{group}/conversations/#{home}/messages",
+      json: %{
+        "client_request_id" => "mention-zh-multi-2",
+        "message" => %{
+          "type" => "text",
+          "text" =>
+            "[mention-owner-zh](comma:request/#{grant_id}) [mention-other-zh](comma:request/#{others}) " <>
+              "[mention-stranger-zh](comma:request/#{theirs}) 帮我看下进展"
+        }
+      }
+    )
+    |> expect_status(202)
+
+    settle()
+
+    {:ok, messages} =
+      SalixIM.Conversations.list_group_conversation_messages(group, home, limit: 20)
+
+    assert %{"content" => [%{"text" => multi_reply}]} =
+             messages |> Enum.reject(&(&1["actor_type"] == "system")) |> List.last()
+
+    assert multi_reply ==
+             "已向 mention-owner-zh、mention-other-zh 发送请求，由各方自行决定是否及如何执行。" <>
+               "未能发送给 mention-stranger-zh：你已无法再向对方发送请求。"
+  end
+
   test "the owner can hand a request to their Router instead of making a Task" do
     owner = person("router-owner", workspace: true)
     sender = person("router-sender")

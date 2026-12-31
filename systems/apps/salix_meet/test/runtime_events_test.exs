@@ -319,4 +319,296 @@ defmodule SalixMeet.RuntimeEventsTest do
       assert Store.join_retry_candidate?(doc)
     end
   end
+
+  describe "caption-driven admission and timestamp normalization" do
+    test "non-blank caption promotes joining to active, normalizes ms timestamps, and preserves valid joined_at" do
+      meeting_id = "caption-promote-#{SystemsRuntime.Proc.unique_integer([:positive])}"
+
+      assert {:ok, _doc, _etag} =
+               Store.create_once(meeting_id,
+                 state: %{
+                   "status" => "joining",
+                   "join_phase" => "waiting_room"
+                 }
+               )
+
+      caption_update = %{
+        "type" => "meeting_runtime_update",
+        "meeting_id" => meeting_id,
+        "captions" => [
+          %{
+            "speaker" => "Alice",
+            "text" => "Let's start the review.",
+            "timestamp" => 1_750_000_100_000
+          },
+          %{
+            "speaker" => "Bob",
+            "text" => "Agreed.",
+            "timestamp" => 1_750_000_160_000
+          }
+        ]
+      }
+
+      apply_event!(caption_update, "caption-batch-1")
+
+      assert {:ok, doc, _etag} = Store.get(meeting_id)
+      assert doc["state"]["status"] == "active"
+      assert doc["state"]["join_phase"] == "in_meeting"
+      assert doc["state"]["joined_at"] == 1_750_000_100
+
+      assert Enum.map(doc["state"]["captions"], & &1["timestamp"]) == [
+               1_750_000_100,
+               1_750_000_160
+             ]
+
+      # A late in_meeting with a millisecond timestamp must not overwrite valid unix-second joined_at.
+      late_in_meeting = %{
+        "type" => "joiner_event",
+        "meeting_id" => meeting_id,
+        "joiner_event" => %{
+          "type" => "status",
+          "status" => "in_meeting",
+          "timestamp" => 1_750_000_999_000
+        }
+      }
+
+      apply_event!(late_in_meeting, "late-in-meeting")
+      assert {:ok, doc2, _etag} = Store.get(meeting_id)
+      assert doc2["state"]["joined_at"] == 1_750_000_100
+    end
+
+    test "has_recorded_content? distinguishes real content from blank/outgoing/unreadable/denied" do
+      assert RuntimeEvents.has_recorded_content?(%{
+               "captions" => [%{"speaker" => "A", "text" => "hello"}]
+             })
+
+      assert RuntimeEvents.has_recorded_content?(%{
+               "chats" => [%{"direction" => "incoming", "text" => "notes"}]
+             })
+
+      assert RuntimeEvents.has_recorded_content?(%{
+               "artifacts" => %{"transcript" => %{"path" => "/meetings/m1/transcript.txt"}}
+             })
+
+      refute RuntimeEvents.has_recorded_content?(%{
+               "captions" => [%{"speaker" => "A", "text" => "   "}]
+             })
+
+      refute RuntimeEvents.has_recorded_content?(%{
+               "chats" => [%{"direction" => "outgoing", "text" => "bot message"}]
+             })
+
+      refute RuntimeEvents.has_recorded_content?(%{
+               "artifacts" => %{
+                 "transcript" => %{"url" => "https://example.com/t.txt", "data_b64" => "YQ=="}
+               }
+             })
+
+      refute RuntimeEvents.has_recorded_content?(%{
+               "reason_code" => "admission_denied",
+               "captions" => [%{"speaker" => "A", "text" => "hello"}]
+             })
+    end
+
+    test "mixed-version cancelled update upgrades to done when meeting already has recorded content" do
+      meeting_id = "mtg-mixed-cancel-#{SystemsRuntime.Proc.unique_integer([:positive])}"
+
+      assert {:ok, _doc, _etag} =
+               Store.create_once(meeting_id,
+                 state: %{
+                   "group_id" => "group-mixed",
+                   "status" => "joining",
+                   "captions" => [
+                     %{
+                       "speaker" => "Alice",
+                       "text" => "Important decision",
+                       "timestamp" => 1_750_000_200
+                     }
+                   ]
+                 }
+               )
+
+      cancelled_update = %{
+        "type" => "meeting_runtime_update",
+        "meeting_id" => meeting_id,
+        "status" => "cancelled"
+      }
+
+      apply_event!(cancelled_update, "old-pod-cancel")
+
+      assert {:ok, doc, _etag} = Store.get(meeting_id)
+      assert doc["state"]["status"] == "done"
+      assert doc["state"]["joined_at"] == 1_750_000_200
+    end
+
+    test "late in_meeting or waiting_room after processing or done does not notify or regress status" do
+      prev_notifier = SystemsRuntime.get_env(:salix_meet, :meeting_status_notifier_mod)
+
+      defmodule RecordingStatusNotifier do
+        @behaviour SalixMeet.Ports.MeetingStatusNotifier
+        @impl true
+        def notify(meeting_id, _state, event) do
+          if pid = SystemsRuntime.get_env(:salix_meet, :late_notice_test_pid) do
+            send(pid, {:notified, meeting_id, event})
+          end
+
+          :ok
+        end
+      end
+
+      SystemsRuntime.put_env(:salix_meet, :meeting_status_notifier_mod, RecordingStatusNotifier)
+      SystemsRuntime.put_env(:salix_meet, :late_notice_test_pid, self())
+
+      on_exit(fn ->
+        if is_nil(prev_notifier),
+          do: SystemsRuntime.delete_env(:salix_meet, :meeting_status_notifier_mod),
+          else: SystemsRuntime.put_env(:salix_meet, :meeting_status_notifier_mod, prev_notifier)
+
+        SystemsRuntime.delete_env(:salix_meet, :late_notice_test_pid)
+      end)
+
+      for initial_status <- ["processing", "done"],
+          late_status <- ["in_meeting", "waiting_room"] do
+        meeting_id =
+          "mtg-late-notice-#{initial_status}-#{late_status}-#{SystemsRuntime.Proc.unique_integer([:positive])}"
+
+        assert {:ok, _doc, _etag} =
+                 Store.create_once(meeting_id,
+                   state: %{
+                     "group_id" => "group-late",
+                     "status" => initial_status,
+                     "join_phase" => "completed"
+                   }
+                 )
+
+        late_event = %{
+          "type" => "joiner_event",
+          "meeting_id" => meeting_id,
+          "joiner_event" => %{
+            "type" => "status",
+            "status" => late_status,
+            "timestamp" => 1_750_000_300
+          }
+        }
+
+        apply_event!(late_event, "late-#{late_status}-#{initial_status}")
+
+        assert {:ok, doc, _etag} = Store.get(meeting_id)
+        assert doc["state"]["status"] == initial_status
+        assert doc["state"]["join_phase"] == "completed"
+        refute_received {:notified, ^meeting_id, _}
+      end
+    end
+
+    test "post-admission joiner error + runtime failed with recorded captions upgrades to done and preserves error" do
+      prev_rs = SystemsRuntime.get_env(:salix_meet, :router_summary_mod)
+      SystemsRuntime.put_env(:salix_meet, :router_summary_mod, __MODULE__)
+
+      on_exit(fn ->
+        if is_nil(prev_rs),
+          do: SystemsRuntime.delete_env(:salix_meet, :router_summary_mod),
+          else: SystemsRuntime.put_env(:salix_meet, :router_summary_mod, prev_rs)
+      end)
+
+      meeting_id = "mtg-post-admit-fail-#{SystemsRuntime.Proc.unique_integer([:positive])}"
+      now_s = SystemsClock.system_time(:second)
+
+      assert {:ok, _doc, _etag} =
+               Store.create_once(meeting_id,
+                 state: %{
+                   "group_id" => "group-post-admit",
+                   "provider" => "slack",
+                   "status" => "active",
+                   "joined_at" => now_s - 600,
+                   "captions" => [
+                     %{
+                       "speaker" => "Alice",
+                       "text" => "Important decision",
+                       "timestamp" => now_s - 300
+                     }
+                   ]
+                 }
+               )
+
+      apply_event!(
+        %{
+          "type" => "joiner_event",
+          "meeting_id" => meeting_id,
+          "joiner_event" => %{
+            "type" => "status",
+            "status" => "error",
+            "reason_code" => "admission_timeout",
+            "message" => "reconnect knock timed out"
+          }
+        },
+        "post-admit-joiner-error"
+      )
+
+      assert {:ok, mid_doc, _etag} = Store.get(meeting_id)
+      assert mid_doc["state"]["status"] == "processing"
+      assert mid_doc["state"]["join_phase"] == "error"
+      assert mid_doc["state"]["error"] == "reconnect knock timed out"
+
+      apply_event!(
+        %{
+          "type" => "meeting_runtime_update",
+          "meeting_id" => meeting_id,
+          "status" => "failed",
+          "reason_code" => "admission_timeout",
+          "error" => "reconnect knock timed out",
+          "artifacts" => [
+            %{"kind" => "transcript", "path" => "/meetings/#{meeting_id}/transcript.txt"}
+          ]
+        },
+        "post-admit-runtime-failed"
+      )
+
+      assert {:ok, final_doc, _etag} = Store.get(meeting_id)
+      assert final_doc["state"]["status"] == "done"
+      assert final_doc["state"]["error"] == "reconnect knock timed out"
+      assert final_doc["state"]["reason_code"] == "admission_timeout"
+      assert SalixMeet.RouterSummary.enabled?(final_doc["state"])
+    end
+
+    test "pre-admission failure without recorded content stays failed and is not RouterSummary enabled" do
+      meeting_id = "mtg-pre-admit-fail-#{SystemsRuntime.Proc.unique_integer([:positive])}"
+
+      assert {:ok, _doc, _etag} =
+               Store.create_once(meeting_id,
+                 state: %{
+                   "group_id" => "group-pre-admit",
+                   "status" => "joining"
+                 }
+               )
+
+      apply_event!(
+        %{
+          "type" => "joiner_event",
+          "meeting_id" => meeting_id,
+          "joiner_event" => %{
+            "type" => "status",
+            "status" => "error",
+            "reason_code" => "admission_timeout",
+            "message" => "no admit within 10m"
+          }
+        },
+        "pre-admit-joiner-error"
+      )
+
+      apply_event!(
+        %{
+          "type" => "meeting_runtime_update",
+          "meeting_id" => meeting_id,
+          "status" => "failed",
+          "reason_code" => "admission_timeout",
+          "error" => "no admit within 10m"
+        },
+        "pre-admit-runtime-failed"
+      )
+
+      assert {:ok, final_doc, _etag} = Store.get(meeting_id)
+      assert final_doc["state"]["status"] == "failed"
+      refute SalixMeet.RouterSummary.enabled?(final_doc["state"])
+    end
+  end
 end

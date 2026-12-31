@@ -1243,115 +1243,25 @@ defmodule CommaWeb.RouterTest do
       |> put_req_header("idempotency-key", "comma-install-#{suffix}")
       |> call()
 
-    body = expect_json(created, 200)
+    assert created.status == 410
     assert get_resp_header(created, "cache-control") == ["no-store"]
-    assert body["registration"]["status"] == "processing"
-    assert body["descriptor"]["registration_id"] == body["registration"]["id"]
-    assert is_binary(body["descriptor"]["ticket"])
 
-    assert {:error, :no_pending_registration} =
-             SalixStore.AgentVMMRegistrations.deliver_next(
-               "comma_main_device",
-               "another-device"
-             )
-
-    assert {:ok, delivered} =
-             SalixStore.AgentVMMRegistrations.deliver_next(
-               "comma_main_device",
-               session["id"]
-             )
-
-    assert delivered.registration.id == body["registration"]["id"]
+    assert Jason.decode!(created.resp_body) == %{
+             "error" => %{"code" => "client_upgrade_required"}
+           }
 
     fetched =
       :get
-      |> conn(path <> "/#{body["registration"]["id"]}")
+      |> conn(path <> "/reg-retired")
       |> put_req_header("authorization", "Bearer #{session["token"]}")
       |> call()
 
-    fetched_body = expect_json(fetched, 200)
+    assert fetched.status == 410
     assert get_resp_header(fetched, "cache-control") == ["no-store"]
-    refute fetched.resp_body =~ delivered.ticket
-    assert fetched_body["registration"]["delivery_target_id"] == session["id"]
-    assert fetched_body["registration"]["work_activity"] == "unknown"
 
-    # A Comma session is valid on the product surface, but never a tenant API key.
-    tenant_response =
-      :get
-      |> conn("/v1/compute-node/work-activity/#{body["registration"]["id"]}")
-      |> put_req_header("authorization", "Bearer #{session["token"]}")
-      |> SalixWeb.Router.call(SalixWeb.Router.init([]))
-
-    assert tenant_response.status == 401
-
-    SystemsRuntime.Test.put_env(
-      :salix_store,
-      :agent_vmm_connection_config,
-      SalixStore.AgentVMMConnectionConfigFixtures.catalog()
-    )
-
-    assert {:ok, _connection_config} =
-             SalixStore.AgentVMMRegistrations.claim(
-               body["registration"]["id"],
-               delivered.ticket,
-               %{
-                 device_id: "activity-device-#{suffix}",
-                 root_public_key: <<2, 0::256>>,
-                 root_key_revision: 1
-               },
-               String.duplicate("a", 43)
-             )
-
-    activity_response =
-      :get
-      |> conn(path <> "/#{body["registration"]["id"]}")
-      |> put_req_header("authorization", "Bearer #{session["token"]}")
-      |> call()
-      |> expect_json(200)
-
-    assert activity_response["registration"]["work_activity"] == "idle"
-
-    other_session = admin_session!(user)
-
-    same_subject_read =
-      :get
-      |> conn(path <> "/#{body["registration"]["id"]}")
-      |> put_req_header("authorization", "Bearer #{other_session["token"]}")
-      |> call()
-      |> expect_json(200)
-
-    assert same_subject_read["registration"]["id"] == body["registration"]["id"]
-
-    other_user =
-      :post
-      |> json_conn("/v1/comma/admin/users", %{"email" => "other-compute-#{suffix}@example.com"})
-      |> admin_auth()
-      |> call()
-      |> expect_json(201)
-
-    other_workspace = create_ready_workspace!(other_user["id"], "Other Compute Workspace")
-
-    foreign_path =
-      "/v1/comma/workspaces/#{other_workspace["id"]}/compute-nodes/agent-vmm/registrations"
-
-    foreign_session = admin_session!(other_user)
-
-    foreign_retry =
-      :post
-      |> json_conn(foreign_path <> "/#{body["registration"]["id"]}/retry", %{})
-      |> put_req_header("authorization", "Bearer #{foreign_session["token"]}")
-      |> call()
-
-    assert foreign_retry.status == 404
-
-    foreign_read =
-      :get
-      |> conn(foreign_path <> "/#{body["registration"]["id"]}")
-      |> put_req_header("authorization", "Bearer #{foreign_session["token"]}")
-      |> call()
-
-    assert foreign_read.status == 404
-    refute foreign_read.resp_body =~ "work_activity"
+    assert Jason.decode!(fetched.resp_body) == %{
+             "error" => %{"code" => "client_upgrade_required"}
+           }
   end
 
   test "restricted sessions cannot list or revoke the user's real sessions" do

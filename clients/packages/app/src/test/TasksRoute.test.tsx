@@ -1,3 +1,4 @@
+import { renderWithLocale } from "./renderWithLocale";
 import type { CoreClient } from "@comma/core-client";
 import { CoreProvider } from "@comma/core-client";
 import {
@@ -1096,6 +1097,29 @@ describe("TasksRoute", () => {
     );
   });
 
+  it("updates the open label filter without new tasks", async () => {
+    const projection = createProductInboxProjectionHarness({
+      initial: {
+        activeWorkspaceId: "w1",
+        source: "live-sync",
+        items: [taskInboxItem("task-one", "Morning digest")],
+      },
+    });
+    installNativeBridgeMock({ platform: "electron" });
+    const { switchLocale } = renderTasksRoute(
+      projection.controller,
+      "/tasks?view=board",
+      workLabels()
+    );
+    await flush();
+    await user().click(screen.getByRole("button", { name: "Filter tasks" }));
+    await user().click(screen.getByRole("menuitem", { name: "Label" }));
+    const option = await screen.findByRole("menuitemcheckbox", { name: /No label/ });
+    expect(option).toBeVisible();
+    switchLocale("zh-CN");
+    expect(screen.getByRole("menuitemcheckbox", { name: /无标签/ })).toBe(option);
+  });
+
   it("filters Scheduled and On updates cards separately through chips and the menu", async () => {
     const projection = createProductInboxProjectionHarness({
       initial: {
@@ -1884,7 +1908,11 @@ function renderTasksRoute(
   initialEntry = "/tasks",
   // By default the core has not read the Group's label catalog.
   labels = labelsCore()
-): { router: AnyRouter; unmount: () => void } {
+): {
+  router: AnyRouter;
+  unmount: () => void;
+  switchLocale: (locale: "en" | "zh-CN") => void;
+} {
   delegateScriptedCore(productInboxController, labels.client);
   const auth = createTestCommaAuthValue();
   const rootRoute = createRootRoute({
@@ -1916,8 +1944,10 @@ function renderTasksRoute(
     history: createMemoryHistory({ initialEntries: [initialEntry] }),
   });
 
-  const { unmount } = render(<RouterProvider router={router} />);
-  return { router, unmount };
+  const { unmount, switchLocale } = renderWithLocale(
+    <RouterProvider router={router} />
+  );
+  return { router, unmount, switchLocale };
 }
 
 function taskFixture(): TaskViewModel {

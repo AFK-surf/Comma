@@ -1,0 +1,565 @@
+// The phone of the Router's step (onboarding_v2_demos.pion): an iPhone in its own points, stood where Home's cards are, and
+// one conversation in it as each of the three apps shows it, with its own bars, ground, bubbles and ticks. Each app's page
+// is laid out once and whole; a channel picked crosses over to its page, and what is said moves the thread up by its own
+// height, laying nothing out.
+
+import "comma_app_state"
+import "comma_tokens"
+import "comma_ui"
+import "paint"
+import "signals"
+import "text"
+import "ui"
+import "ui_svg"
+import "view"
+
+// (an iPhone 17 Pro in its points: a 402 × 874 screen with corners of 62, the island 126 × 37 at 14, the bar at its foot
+// 139 × 5 at 8. Round it its glass and its metal)
+let ob_phone : (Double, Double) = (402.0, 874.0)
+
+let ob_phone_rim : Double = 15.0
+
+let ob_phone_corner : Double = 62.0
+
+// (its first controls stand under the status bar, 62 down; the message field's foot stands over the home bar)
+let ob_phone_top : Double = 62.0
+
+let ob_phone_field : (Double, Double) = (798.0, 42.0)
+
+let ob_phone_side : Double = 16.0
+
+// (iOS's text styles, in its points: Body 17/22, Footnote 13/18, Caption 11/13. Set a little closer than Comma's own)
+fn ob_ios(size : Double, line : Double) -> comma_tokens::TypeRole {
+  comma_tokens::TypeRole::{ size, line, tracking: -0.018 }
+}
+
+fn ob_ios_ink() -> Int64 {
+  if comma_ui::is_dark() { 0xFFFFFFFFL } else { 0x000000FFL }
+}
+
+// (iOS's secondary label)
+fn ob_ios_soft() -> Int64 {
+  if comma_ui::is_dark() { 0xEBEBF599L } else { 0x3C3C4399L }
+}
+
+// (what a phone's app is painted on)
+fn ob_ios_paper() -> Int64 {
+  if comma_ui::is_dark() { 0x000000FFL } else { 0xFFFFFFFFL }
+}
+
+///|
+/// The phone on the board: up from under the stage as its step comes and down again; past the Mac's window and back it goes
+/// with Comma's, nearer to the eye and so a little faster.
+fn ObStage::phone(self : ObStage, b : view::View) -> Unit {
+  let up = comma_ui::Eased::new(0.0)
+  b.reacts(fn() { self.shown_step() }, fn(step : Option[comma_app_state::ObStep]) {
+    match step {
+      Some(comma_app_state::ObStep::ObRouter) =>
+        if ob_still() || self.strip.shown(b) > 0.0 {
+          up.put(1.0)
+        } else {
+          up.go(b, 1.0, ob_camera_ms, comma_tokens::ease_surface_smooth_out, delay=ob_camera_ms * 0.12)
+        }
+      Some(comma_app_state::ObStep::ObMac) => ()
+      Some(comma_app_state::ObStep::ObSpace) => up.put(0.0)
+      _ => up.go(b, 0.0, ob_camera_ms * 0.55, comma_tokens::ease_light_sweep)
+    }
+  })
+  let (w, h) = (ob_phone.0 + 2.0 * ob_phone_rim, ob_phone.1 + 2.0 * ob_phone_rim)
+  let (x, y) = (ob_phone_at.0, ob_phone_at.1 + (self.f.room.1 - ob_board.1) / 2.0)
+  // (from out of sight under the stage)
+  let under = self.f.room.1 - y + comma_tokens::space_7xl
+  let _ = b
+  .alpha(.By(fn() { if up.shown(b) > 0.0 && self.strip.shown(b) < 1.0 { 1.0 } else { 0.0 } }))
+  .drawn_off(.By(fn() { (-1.12 * self.strip.shown(b) * self.reach(b), (1.0 - up.shown(b)) * under * self.f.k) }), exact=true)
+  let _ = b.box(fn(p : view::View) -> Unit {
+    let _ = p.over(.Is(true), edges=(Some(x), Some(y), None, None)).width(.Is(Some(w))).height(.Is(Some(h))).points(.Is(false)).scale(.Is(ob_card_w / w), about=view::Pivot::At(0.0, 0.0))
+    ob_phone_body(p, w, h)
+    let _ = p.box(fn(s : view::View) -> Unit {
+      let _ = s.over(.Is(true), edges=(Some(ob_phone_rim), Some(ob_phone_rim), None, None)).width(.Is(Some(ob_phone.0))).height(.Is(Some(ob_phone.1))).points(.Is(false))
+      .clips(.Is(true)).radius(.Is(ob_phone_corner)).ground(.By(ob_ios_paper))
+      for i, id in comma_app_state::ob_channel_ids {
+        // (the one looked at with the phone; the others after it, or as they are picked)
+        let due = signals::computed(fn(_) { ob_wears(self.now.channel.get()) == id || self.built.get() >= 3 + i })
+        s.show(fn() { due.get() }, fn(page : view::View) -> Unit {
+          let _ = page.over(.Is(true)).points(.Is(false)).group_alpha(.By(fn() { self.page_seen(page, i) }))
+          self.phone_page(page, id)
+        })
+      }
+      ob_phone_status(s)
+    })
+  })
+}
+
+// (where its body stands on the board: over the column of Home's cards, from under the window's bar down; on a taller
+// stage lower by half of what is more, as the conversation beside it (`ObStage::talk_off`))
+let ob_phone_at : (Double, Double) = (44.0 + ob_card_x, 104.0)
+
+// (how much of page `i` there is over those under it, so that crossing over one never lets through what is under both)
+fn ObStage::page_seen(self : ObStage, v : view::View, i : Int) -> Double {
+  let mine = self.worn[i].shown(v)
+  if mine <= 0.0 {
+    return 0.0
+  }
+  let mut all = mine
+  for j in 0..<i {
+    all += self.worn[j].shown(v)
+  }
+  mine / all
+}
+
+// --- Its body -------------------------------------------------------------------------------------------------------
+
+fn ob_phone_body(p : view::View, w : Double, h : Double) -> Unit {
+  let r = ob_phone_corner + ob_phone_rim
+  let night = fn(dark : Int64, light : Int64) -> Int64 { if comma_ui::is_dark() { dark } else { light } }
+  // (its keys: the action button, louder, softer; the side button across from them)
+  for key in [(true, 178.0, 34.0), (true, 242.0, 64.0), (true, 322.0, 64.0), (false, 272.0, 104.0)] {
+    let (left, top, len) = key
+    ob_box(p, if left { -2.5 } else { w - 3.5 }, top, 6.0, len, fn(k) {
+      let _ = k.radius(.Is(comma_tokens::radius_xxs)).ground(.By(fn() { night(0x54555BFFL, 0x9C9EA6FFL) })).edge(.By(fn() { (comma_tokens::border_width_0_5, night(0xFFFFFF33L, 0x0000003DL)) }))
+    })
+  }
+  // (the metal: brushed, lit from above on the left)
+  ob_box(p, 0.0, 0.0, w, h, fn(m) {
+    comma_ui::face(m, fn() { r }, fn() { night(0x54555AFFL, 0xC3C5CBFFL) }, radius=r,
+      gradient=fn() { Some(paint::linear_gradient(from=night(0x7D7F86FFL, 0xDCDDE2FFL), to=night(0x3A3B40FFL, 0x9DA0A8FFL), angle=152.0)) },
+      edge=fn() { (comma_tokens::border_width_0_5, night(0x000000FFL, 0x00000052L)) },
+      insets=fn() { [paint::inset_shadow(color=night(0xFFFFFF52L, 0xFFFFFFFFL), spread=1.0, blur=0.5), paint::inset_shadow(color=night(0x00000066L, 0x00000029L), dy=-1.5, blur=2.0)] },
+      shadow=fn() { if comma_ui::is_dark() { ob_phone_shadow_dark } else { ob_phone_shadow_light } })
+  })
+  // (the seam, the glass, and the light along the glass's edge)
+  let lip = 5.0
+  ob_box(p, lip, lip, w - 2.0 * lip, h - 2.0 * lip, fn(g) {
+    let _ = g.radius(.Is(r - lip)).ground(.Is(0x060607FFL)).edge(.By(fn() { (comma_tokens::border_width_default, night(0x000000FFL, 0x1C1D20FFL)) }))
+  })
+  ob_box(p, lip + 1.5, lip + 1.5, w - 2.0 * lip - 3.0, h - 2.0 * lip - 3.0, fn(g) { let _ = g.radius(.Is(r - lip - 1.5)).edge(.Is((comma_tokens::border_width_0_5, 0xFFFFFF29L))) })
+}
+
+let ob_phone_shadow_light : Array[comma_tokens::ShadowLayer] = [
+  comma_tokens::ShadowLayer::{ x: 0.0, y: 48.0, blur: 80.0, spread: -24.0, color: 0x10182847L },
+  comma_tokens::ShadowLayer::{ x: 0.0, y: 16.0, blur: 32.0, spread: -10.0, color: 0x10182824L },
+  comma_tokens::ShadowLayer::{ x: 0.0, y: 2.0, blur: 5.0, spread: 0.0, color: 0x1018281FL },
+]
+
+let ob_phone_shadow_dark : Array[comma_tokens::ShadowLayer] = [
+  comma_tokens::ShadowLayer::{ x: 0.0, y: 48.0, blur: 88.0, spread: -20.0, color: 0x000000B8L },
+  comma_tokens::ShadowLayer::{ x: 0.0, y: 14.0, blur: 30.0, spread: -8.0, color: 0x0000007AL },
+]
+
+// (iOS's own three marks: the bars, the waves, the battery)
+let ob_ios_bars : String = "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 20 13\" fill=\"currentColor\"><rect x=\"0\" y=\"8.2\" width=\"3.4\" height=\"4.4\" rx=\"1.05\"/><rect x=\"5.3\" y=\"5.9\" width=\"3.4\" height=\"6.7\" rx=\"1.05\"/><rect x=\"10.6\" y=\"3.2\" width=\"3.4\" height=\"9.4\" rx=\"1.05\"/><rect x=\"15.9\" y=\"0.4\" width=\"3.4\" height=\"12.2\" rx=\"1.05\"/></svg>"
+
+let ob_ios_waves : String = "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 18 13\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"2.3\" stroke-linecap=\"butt\"><path d=\"M1.1 4.7A11.2 11.2 0 0 1 16.9 4.7\"/><path d=\"M4 7.8A7 7 0 0 1 14 7.8\"/><path d=\"M9 12.6L6.3 9.8A3.8 3.8 0 0 1 11.7 9.8Z\" fill=\"currentColor\" stroke=\"none\"/></svg>"
+
+fn ob_phone_status(s : view::View) -> Unit {
+  let middle = 33.0
+  ob_box(s, 34.0, middle - 11.0, 72.0, 22.0, fn(t) {
+    let _ = t.lines_up(.Is(Some(view::Along::Middle)))
+    let _ = words_node(t, fn() { "9:41" }, ob_ios(17.0, 22.0), ob_ios_ink, weight=comma_tokens::weight_semibold, tabular=true)
+  })
+  // (the island, and the camera in it)
+  ob_box(s, (ob_phone.0 - 126.0) / 2.0, 14.0, 126.0, 37.0, fn(i) {
+    let _ = i.radius(.Is(18.5)).ground(.Is(0x000000FFL))
+    ob_box(i, 126.0 - 25.0, 12.5, 12.0, 12.0, fn(c) { let _ = c.radius(.Is(6.0)).ground(.Is(0x0C0E16FFL)).edge(.Is((1.0, 0x1A1D29FFL))) })
+    ob_box(i, 126.0 - 21.5, 16.0, 5.0, 5.0, fn(c) { let _ = c.radius(.Is(2.5)).ground(.Is(0x1B2442FFL)) })
+  })
+  let x = 298.0
+  ob_box(s, x, middle - 6.5, 20.0, 13.0, fn(i) { let _ = ui_svg::svg_node(i, .Is(ob_ios_bars), width=20.0, height=13.0, tint=.By(ob_ios_ink)) })
+  ob_box(s, x + 25.0, middle - 6.8, 18.0, 13.0, fn(i) { let _ = ui_svg::svg_node(i, .Is(ob_ios_waves), width=18.0, height=13.0, tint=.By(ob_ios_ink)) })
+  ob_box(s, x + 49.0, middle - 6.5, 25.0, 13.0, fn(i) {
+    let _ = i.radius(.Is(4.2)).edge(.By(fn() { (1.0, comma_ui::alpha(ob_ios_ink(), 0.36)) }))
+    ob_box(i, 2.0, 2.0, 21.0, 9.0, fn(f) { let _ = f.radius(.Is(2.6)).ground(.By(ob_ios_ink)) })
+  })
+  ob_box(s, x + 75.0, middle - 2.1, 1.6, 4.2, fn(i) { let _ = i.radius(.Is(0.8)).ground(.By(fn() { comma_ui::alpha(ob_ios_ink(), 0.4) })) })
+  ob_box(s, (ob_phone.0 - 139.0) / 2.0, ob_phone.1 - 13.0, 139.0, 5.0, fn(i) { let _ = i.radius(.Is(2.5)).ground(.By(ob_ios_ink)) })
+}
+
+// --- The three apps -------------------------------------------------------------------------------------------------
+
+// (a control of iOS's that floats over what scrolls under it)
+fn ob_ios_glass(p : view::View, x : Double, y : Double, w : Double, h : Double, body : (view::View) -> Unit) -> Unit {
+  ob_box(p, x, y, w, h, fn(g) {
+    let _ = g.row(.Is(true)).lines_up(.Is(Some(view::Along::Middle))).lies_along(.Is(view::Lies::Middle))
+    comma_ui::face(g, fn() { h / 2.0 }, fn() { if comma_ui::is_dark() { 0x1E1F21FFL } else { 0xFFFFFFFFL } }, radius=h / 2.0, edge=fn() { (comma_tokens::border_width_0_5, if comma_ui::is_dark() { 0xFFFFFF29L } else { 0x00000014L }) },
+      shadow=fn() { if comma_ui::is_dark() { [] } else { [comma_tokens::ShadowLayer::{ x: 0.0, y: 3.0, blur: 14.0, spread: -2.0, color: 0x0000001AL }] } })
+    body(g)
+  })
+}
+
+fn ob_ios_icon(g : view::View, name : String, side : Double, ink~ : () -> Int64 = ob_ios_ink) -> Unit {
+  let _ = comma_ui::icon_node(g, ic(name), side, ink, stroke=1.7)
+}
+
+let ob_ios_back : String = "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 12 20\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"2.3\" stroke-linecap=\"round\" stroke-linejoin=\"round\"><path d=\"M9.8 1.8L1.9 10L9.8 18.2\"/></svg>"
+
+let ob_ios_on : String = "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 7 12\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"1.9\" stroke-linecap=\"round\" stroke-linejoin=\"round\"><path d=\"M1.3 1.3L5.6 6L1.3 10.7\"/></svg>"
+
+// (Telegram's sticker: a leaf of one, its foot turned up at the right)
+let ob_ios_sticker : String = "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"1.7\" stroke-linecap=\"round\" stroke-linejoin=\"round\"><path d=\"M20.4 12.4V9.4A5.8 5.8 0 0 0 14.6 3.6H9.4A5.8 5.8 0 0 0 3.6 9.4V14.6A5.8 5.8 0 0 0 9.4 20.4H12.4L20.4 12.4H17A4.6 4.6 0 0 0 12.4 17V20.4\"/></svg>"
+
+// (sent, and read)
+let ob_ios_ticks : String = "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 16 9\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"1.5\" stroke-linecap=\"round\" stroke-linejoin=\"round\"><path d=\"M1 5.1L3.9 7.9L10 1.1\"/><path d=\"M7.2 7L8.1 7.9L14.4 1.1\"/></svg>"
+
+fn ob_ios_back_node(g : view::View) -> Unit {
+  let _ = ui_svg::svg_node(g, .Is(ob_ios_back), width=11.0, height=18.5, tint=.By(ob_ios_ink)).margin(.Is((0.0, 0.0, 2.0, 0.0)))
+}
+
+// (Comma, as someone one writes to)
+fn ob_ios_face(p : view::View, x : Double, y : Double, side : Double) -> Unit {
+  ob_box(p, x, y, side, side, fn(a) {
+    let _ = a.radius(.Is(side / 2.0)).ground(.By(fn() { if comma_ui::is_dark() { 0xF6F6F7FFL } else { 0x131416FFL } })).lines_up(.Is(Some(view::Along::Middle))).lies_along(.Is(view::Lies::Middle))
+    let _ = comma_mark_node(a, side * 0.58, fn() { if comma_ui::is_dark() { 0x131416FFL } else { 0xFFFFFFFFL } })
+  })
+}
+
+// (how far down an app's bars at the head go: iMessage's to the foot of the name under the face)
+fn ob_phone_bars(id : String) -> Double {
+  if id == "imessage" { ob_phone_name + 28.0 } else { ob_phone_top + 44.0 }
+}
+
+// (iMessage's face, a little over the line of the other controls; and its name, clear of it: the mark is seen whole)
+let ob_phone_face : (Double, Double) = (ob_phone_top - 2.0, 52.0)
+
+let ob_phone_name : Double = ob_phone_face.0 + ob_phone_face.1 + 2.0
+
+///|
+/// One app's page: its ground, the thread, and its bars at the head and the foot of it.
+fn ObStage::phone_page(self : ObStage, page : view::View, id : String) -> Unit {
+  let (w, h) = ob_phone
+  let (field, field_h) = ob_phone_field
+  let side = ob_phone_side
+  let ink = ob_ios_ink
+  let _ = page.ground(.By(fn() { if id == "telegram" { if comma_ui::is_dark() { 0x0E1621FFL } else { 0xDFE9F1FFL } } else { ob_ios_paper() } }))
+  if id == "telegram" {
+    ob_telegram_paper(page)
+  }
+  self.thread(page, id)
+  ob_ios_glass(page, side, ob_phone_top, 44.0, 44.0, ob_ios_back_node)
+  let t = self.talk
+  let placeholder = fn(g : view::View, words : String) {
+    let _ = words_node(g, fn() { words }, ob_ios(17.0, 22.0), ob_ios_soft, max_lines=1)
+    let _ = spring_node(g)
+  }
+  match id {
+    "telegram" => {
+      let wide = 176.0
+      ob_ios_glass(page, (w - wide) / 2.0, ob_phone_top, wide, 44.0, fn(g) {
+        let _ = g.row(.Is(false))
+        let _ = words_node(g, fn() { "Comma" }, ob_ios(16.0, 19.0), ink, weight=comma_tokens::weight_semibold)
+        // (while it writes: the one word gone before the other comes)
+        let _ = g.box(fn(l : view::View) -> Unit {
+          let writes = fn(v : view::View) -> Double { let at = t.shown(v); ob_part(at, ob_dots.0, 240.0) * (1.0 - ob_part(at, ob_dots.1, 240.0)) }
+          let _ = l.lines_up(.Is(Some(view::Along::Middle)))
+          for i, says in [msg("onboarding_v2_phone_bot"), msg("onboarding_v2_phone_typing")] {
+            let _ = l.box(fn(x : view::View) -> Unit {
+              let _ = x.over(.Is(i == 1)).lines_up(.Is(Some(view::Along::Middle))).lies_along(.Is(view::Lies::Middle)).alpha(.By(fn() { ob_turn(writes(x), i) }))
+              let _ = words_node(x, fn() { says }, ob_ios(12.0, 15.0), fn() { if i == 1 { 0x3390ECFFL } else { ob_ios_soft() } }, max_lines=1)
+            })
+          }
+        })
+      })
+      ob_ios_face(page, w - side - 44.0, ob_phone_top, 44.0)
+      ob_ios_glass(page, side, field, field_h, field_h, fn(g) { ob_ios_icon(g, "PaperclipIcon", 22.0) })
+      ob_ios_glass(page, side + field_h + 8.0, field, w - 2.0 * (side + field_h + 8.0), field_h, fn(g) {
+        let _ = g.padding(.Is((16.0, 0.0, 12.0, 0.0)))
+        placeholder(g, msg("onboarding_v2_phone_message"))
+        let _ = ui_svg::svg_node(g, .Is(ob_ios_sticker), width=21.0, height=21.0, tint=.By(ob_ios_soft))
+      })
+      ob_ios_glass(page, w - side - field_h, field, field_h, field_h, fn(g) { ob_ios_icon(g, "MicrophoneIcon", 22.0) })
+    }
+    "signal" => {
+      ob_ios_face(page, side + 56.0, ob_phone_top + 3.0, 38.0)
+      ob_box(page, side + 104.0, ob_phone_top, 140.0, 44.0, fn(n) {
+        let _ = n.row(.Is(true)).gap(.Is(6.0)).lines_up(.Is(Some(view::Along::Middle)))
+        let _ = words_node(n, fn() { "Comma" }, ob_ios(17.0, 22.0), ink, weight=comma_tokens::weight_semibold)
+        let _ = ui_svg::svg_node(n, .Is(ob_ios_on), width=6.5, height=11.0, tint=.By(ob_ios_soft))
+      })
+      ob_ios_glass(page, w - side - 96.0, ob_phone_top, 96.0, 44.0, fn(g) {
+        let _ = g.gap(.Is(20.0))
+        ob_ios_icon(g, "VideoIcon", 23.0)
+        ob_ios_icon(g, "CallIcon", 21.0)
+      })
+      ob_ios_glass(page, side, field, field_h, field_h, fn(g) { ob_ios_icon(g, "PlusIcon", 21.0) })
+      ob_ios_glass(page, side + field_h + 8.0, field, w - 2.0 * side - field_h - 8.0, field_h, fn(g) {
+        let _ = g.padding(.Is((16.0, 0.0, 13.0, 0.0))).gap(.Is(16.0))
+        placeholder(g, msg("onboarding_v2_phone_signal_message"))
+        ob_ios_icon(g, "CameraIcon", 22.0, ink=ob_ios_soft)
+        ob_ios_icon(g, "MicrophoneIcon", 21.0, ink=ob_ios_soft)
+      })
+    }
+    _ => {
+      // (who it is: over the name, as iOS sets it)
+      let (top, face) = ob_phone_face
+      ob_ios_face(page, (w - face) / 2.0, top, face)
+      let name = 98.0
+      ob_ios_glass(page, (w - name) / 2.0, ob_phone_name, name, 28.0, fn(g) {
+        let _ = g.gap(.Is(5.0))
+        let _ = words_node(g, fn() { "Comma" }, ob_ios(14.0, 18.0), ink, weight=comma_tokens::weight_semibold)
+        let _ = ui_svg::svg_node(g, .Is(ob_ios_on), width=5.0, height=9.0, tint=.By(ob_ios_soft))
+      })
+      ob_ios_glass(page, w - side - 44.0, ob_phone_top, 44.0, 44.0, fn(g) { ob_ios_icon(g, "VideoIcon", 23.0) })
+      ob_ios_glass(page, side, field, field_h, field_h, fn(g) { ob_ios_icon(g, "PlusIcon", 21.0) })
+      ob_ios_glass(page, side + field_h + 8.0, field, w - 2.0 * side - field_h - 8.0, field_h, fn(g) {
+        let _ = g.padding(.Is((16.0, 0.0, 13.0, 0.0)))
+        placeholder(g, "iMessage")
+        ob_ios_icon(g, "MicrophoneIcon", 21.0, ink=ob_ios_soft)
+      })
+    }
+  }
+  let _ = h
+}
+
+// (Telegram's own wallpaper: small drawings, a few of them turned, hardly there)
+fn ob_telegram_paper(page : view::View) -> Unit {
+  let names = ["RocketIcon", "CatIcon", "DonutIcon", "GuitarIcon", "PlanetIcon", "SailboatIcon", "CactusIcon", "GiftIcon", "MushroomIcon", "KiteIcon", "CameraIcon", "IceCreamIcon", "WhaleIcon", "CrownIcon", "HotAirBalloonIcon", "PizzaIcon", "CometIcon", "FlowerIcon", "AirplaneIcon", "OwlIcon", "HeartIcon", "GlassesIcon", "FoxIcon", "AnchorIcon"]
+  let step = (78.0, 82.0)
+  for i in 0..<60 {
+    let (row, col) = (i / 6, i % 6)
+    let x = 6.0 + col.to_double() * step.0 + (if row % 2 == 1 { -36.0 } else { 0.0 })
+    let y = 34.0 + row.to_double() * step.1 + (if col % 2 == 1 { 18.0 } else { 0.0 })
+    let side = [27.0, 32.0, 24.0, 30.0][(i * 7) % 4]
+    ob_box(page, x, y, side, side, fn(d) {
+      let _ = comma_ui::icon_node(d, ic(names[(i * 5) % names.length()]), side, fn() { if comma_ui::is_dark() { 0xFFFFFF0FL } else { 0x3F6F931FL } }, stroke=1.4).turn(.Is([-0.32, 0.18, 0.4, -0.12, 0.0][(i * 3) % 5]))
+    })
+  }
+}
+
+// --- The thread -----------------------------------------------------------------------------------------------------
+
+// (it writes: from, till, on the talk's clock)
+let ob_dots : (Double, Double) = (1900.0, 4150.0)
+
+// (one thing said on the phone: whether it is one's own; when, on the talk's clock, below 0 it was there before; the time
+// in it, and the day over it where one starts)
+struct ObLine {
+  mine : Bool
+  words : String
+  at : Double
+  time : String
+  day : String
+}
+
+// (the oldest first: as much of it as fills the screen before anything is said)
+fn ob_thread() -> Array[ObLine] {
+  let (said, taken, _, _, answer, time) = ob_talk_words()
+  // (a bubble here is narrower than what is said in it, and Chinese may be broken anywhere: it is at the end of a clause)
+  let by_clause = fn(words : String) -> String { words.replace("，", "，\n") }
+  let was = fn(mine : Bool, words : String, time : String, day : String) -> ObLine { ObLine::{ mine, words, at: -1.0, time, day } }
+  [
+    was(true, msg("onboarding_v2_phone_car"), "7:52", msg("onboarding_v2_phone_monday", args=[("time", "7:52")])),
+    was(false, msg("onboarding_v2_phone_car_done"), "7:52", ""),
+    was(true, msg("onboarding_v2_phone_missed"), "11:05", msg("onboarding_v2_phone_monday", args=[("time", "11:05")])),
+    was(false, msg("onboarding_v2_phone_missed_done"), "11:05", ""),
+    was(true, msg("onboarding_v2_phone_photos"), "11:06", ""),
+    was(false, msg("onboarding_v2_phone_photos_done"), "11:06", ""),
+    was(false, msg("onboarding_v2_phone_moved"), "15:40", msg("onboarding_v2_phone_yesterday", args=[("time", "15:40")])),
+    was(true, msg("onboarding_v2_phone_perfect"), "15:41", ""),
+    was(false, msg("onboarding_v2_phone_morning"), "8:30", msg("onboarding_v2_phone_today", args=[("time", "8:30")])),
+    ObLine::{ mine: true, words: by_clause(said), at: 300.0, time, day: msg("onboarding_v2_phone_today", args=[("time", time)]) },
+    ObLine::{ mine: false, words: taken, at: 1500.0, time, day: "" },
+    ObLine::{ mine: false, words: by_clause(answer), at: ob_dots.1, time, day: "" },
+  ]
+}
+
+///|
+/// The conversation in one app's look, its foot over the message field. What is not said yet is laid out already and the
+/// thread stands lower by its height; as it is said the thread goes up to where it is whole.
+fn ObStage::thread(self : ObStage, page : view::View, id : String) -> Unit {
+  let t = self.talk
+  let lines = ob_thread()
+  let come = 420.0
+  // (the dots' own room, where they are shown as a bubble)
+  let dots = if id == "telegram" { 0.0 } else { 46.0 }
+  let share = fn(now : Double, h : Double, at : Double) -> Double {
+    let all = ob_part(now, at, come)
+    if at < ob_dots.1 || dots <= 0.0 || h <= 0.0 {
+      all
+    } else {
+      let some = ob_part(now, ob_dots.0, come) * dots / h
+      if all > some { all } else { some }
+    }
+  }
+  // (it is seen from the bars at the head down to the message field, and goes softly at both)
+  let head = ob_phone_bars(id)
+  let soft = comma_tokens::space_lg
+  let foot = ob_phone_field.0 - soft
+  let _ = page.box(fn(port : view::View) -> Unit {
+    let _ = port.over(.Is(true), edges=(Some(0.0), Some(head), Some(0.0), Some(ob_phone.1 - ob_phone_field.0))).clips(.Is(true)).fades(.Is((0.0, soft, 0.0, soft))).points(.Is(false))
+    let parts : Array[(view::View, Double)] = []
+    let tall = fn(v : view::View) -> Double { match v.laid_size_told() { Some(size) => size.1; None => 0.0 } }
+    // (how much lower it stands at `now` for what is not said yet)
+    let down = fn(now : Double) -> Double {
+      let mut all = 0.0
+      for p in parts {
+        if p.1 >= 0.0 {
+          let h = tall(p.0)
+          all += h * (1.0 - share(now, h, p.1))
+        }
+      }
+      all
+    }
+    let _ = port.box(fn(col : view::View) -> Unit {
+      let _ = col.over(.Is(true), edges=(Some(0.0), None, Some(0.0), Some(soft)))
+      for i, line in lines {
+        let (mine, at, day) = (line.mine, line.at, line.day)
+        let _ = col.box(fn(part : view::View) -> Unit {
+          let near = i + 1 < lines.length() && lines[i + 1].mine == mine && lines[i + 1].day == ""
+          let _ = part.padding(.Is((0.0, 0.0, 0.0, if near { 3.0 } else { 14.0 })))
+          parts.push((part, at))
+          if day != "" {
+            let d = ob_day(part, id, day)
+            if at >= 0.0 {
+              let _ = d.alpha(.By(fn() { ob_part(t.shown(d), at, 180.0) }))
+            }
+          }
+          let _ = part.box(fn(b : view::View) -> Unit {
+            if at >= 0.0 {
+              let _ = b.group_alpha(.By(fn() { ob_part(t.shown(b), at + (if mine { 0.0 } else { 40.0 }), 180.0) }))
+              .scale(.By(fn() { 0.94 + 0.06 * ob_part(t.shown(b), at, come) }), about=view::Pivot::At(if mine { 1.0 } else { 0.0 }, 1.0))
+            }
+            ob_ios_bubble(b, id, mine, line.words, line.time, !near)
+          })
+          if mine && at >= 0.0 && id == "imessage" {
+            let _ = part.box(fn(d : view::View) -> Unit {
+              let _ = d.lines_up(.Is(Some(view::Along::End))).padding(.Is((0.0, 8.0, ob_phone_side + 12.0, 0.0))).alpha(.By(fn() { ob_part(t.shown(d), at + 520.0, 200.0) }))
+              let _ = words_node(d, fn() { msg("onboarding_v2_phone_delivered") }, ob_ios(11.0, 13.0), ob_ios_soft, weight=comma_tokens::weight_medium)
+            })
+          }
+          if at >= ob_dots.1 && dots > 0.0 {
+            ob_box(part, ob_phone_side, 0.0, 62.0, 36.0, fn(x) {
+              let _ = x.alpha(.By(fn() { let c = t.shown(x); ob_part(c, ob_dots.0 + 60.0, 180.0) * (1.0 - ob_part(c, ob_dots.1 - 60.0, 110.0)) }))
+              .radius(.Is(18.0)).ground(.By(fn() { ob_ios_heard(id).0 })).row(.Is(true)).gap(.Is(5.0)).lines_up(.Is(Some(view::Along::Middle))).lies_along(.Is(view::Lies::Middle))
+              for n in 0..<3 {
+                let _ = x.box(fn(d : view::View) -> Unit {
+                  let _ = d.width(.Is(Some(8.0))).height(.Is(Some(8.0))).radius(.Is(4.0)).ground(.By(ob_ios_soft))
+                  .alpha(.By(fn() { let p = t.shown(d) / 900.0 - n.to_double() * 0.18; let u = p - p.floor(); 0.4 + 0.6 * (if u < 0.5 { 1.0 - (u * 4.0 - 1.0).abs() } else { 0.0 }) }))
+                })
+              }
+            })
+          }
+        })
+      }
+      // (what follows its parts is told of those there are as it is said: so once all of them are)
+      let _ = col.drawn_off(.By(fn() { (0.0, down(t.shown(col))) }), exact=true)
+      // (no line is left cut by the bars: one that something said takes up to them goes as that comes, whole. What was up
+      // there before anything was is not seen at all)
+      let turns = [-come, ob_dots.0]
+      for p in parts {
+        if p.1 >= 0.0 {
+          turns.push(p.1)
+        }
+      }
+      for i, p in parts {
+        if p.1 < 0.0 {
+          let v = p.0
+          let _ = v.group_alpha(.By(fn() {
+            let mut top = foot - head
+            for j in i..<parts.length() {
+              top -= tall(parts[j].0)
+            }
+            let now = t.shown(v)
+            let mut gone = 0.0
+            for turn in turns {
+              let so_far = ob_part(now, turn, ob_line_goes_ms)
+              if so_far > gone && top + down(turn + come) < 0.0 {
+                gone = so_far
+              }
+            }
+            1.0 - gone
+          }))
+        }
+      }
+    })
+  })
+}
+
+// (how long a line takes to go)
+let ob_line_goes_ms : Double = 260.0
+
+// (what is heard in an app: its ground, its ink)
+fn ob_ios_heard(id : String) -> (Int64, Int64) {
+  match (id, comma_ui::is_dark()) {
+    ("telegram", true) => (0x1F2C3AFFL, 0xFFFFFFFFL)
+    ("telegram", false) => (0xFFFFFFFFL, 0x000000FFL)
+    (_, true) => (0x26262AFFL, 0xFFFFFFFFL)
+    _ => (0xE9E9EBFFL, 0x000000FFL)
+  }
+}
+
+// (when: a line of its own on iMessage and Signal, a capsule on Telegram's wallpaper)
+fn ob_day(part : view::View, id : String, words : String) -> view::View {
+  part.box(fn(d : view::View) -> Unit {
+    let _ = d.lines_up(.Is(Some(view::Along::Middle))).padding(.Is((0.0, 8.0, 0.0, 14.0)))
+    let _ = d.box(fn(c : view::View) -> Unit {
+      if id == "telegram" {
+        let _ = c.padding(.Is((9.0, 3.0, 9.0, 3.0))).radius(.Is(comma_tokens::radius_full)).ground(.By(fn() { if comma_ui::is_dark() { 0x1B2733FFL } else { 0x7C98ADCCL } }))
+      }
+      let _ = words_node(c, fn() { words }, ob_ios(12.0, 16.0), fn() { if id == "telegram" { 0xFFFFFFFFL } else { ob_ios_soft() } }, weight=comma_tokens::weight_medium)
+    })
+  })
+}
+
+// (a tail as each app draws it, in a 26 × 20 box whose foot is the bubble's and which stands out past its side by this
+// much: iMessage's leaves the corner and comes down to a point beside it; Telegram's is the corner itself, drawn out)
+let ob_ios_tail_out : Double = 6.0
+
+fn ob_ios_tail(id : String, mine : Bool) -> String {
+  let d = if id == "telegram" {
+    "M20 0V5C20 11.6 21.9 16.4 25.5 18.9C26.2 19.4 25.9 20 25.1 20H0V0Z"
+  } else {
+    "M20 0V6C20 12.6 21.8 17.3 26 19.7C21.6 20.6 17.6 19.5 14.8 17C12.6 19 9.6 20 6 20H0V0Z"
+  }
+  let turned = if mine { "" } else { " transform=\"matrix(-1 0 0 1 26 0)\"" }
+  "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 26 20\" fill=\"currentColor\"><path d=\"\{d}\"\{turned}/></svg>"
+}
+
+///|
+/// One bubble as the app draws it: iMessage's with its tail and nothing in it but the words; Telegram's and Signal's with
+/// the time in it after the last word, and the ticks of what one said oneself.
+fn ob_ios_bubble(parent : view::View, id : String, mine : Bool, words : String, time : String, last : Bool) -> Unit {
+  let ground = fn() { if mine { ob_sent_colors(id).0 } else { ob_ios_heard(id).0 } }
+  let ink = fn() { if mine { ob_sent_colors(id).1 } else { ob_ios_heard(id).1 } }
+  let (pad_x, pad_top, pad_foot, corner, side) = match id {
+    "telegram" => (12.0, 7.0, 7.0, 18.0, 10.0)
+    "signal" => (13.0, 8.0, 8.0, 19.0, ob_phone_side)
+    _ => (14.0, 8.0, 8.0, 19.0, ob_phone_side)
+  }
+  let (role, small) = (ob_ios(17.0, 22.0), ob_ios(11.0, 14.0))
+  let (tick, apart) = (15.0, 4.0)
+  // (the time stands in the line after the last word, or under it where that is full: its room is a box of the words' own)
+  let says = if id == "imessage" {
+    [text::span(words)]
+  } else {
+    let room = ui::measure_text_width(time, small.size, weight=comma_tokens::weight_regular).ceil() + (if mine { apart + tick } else { 0.0 }) + apart
+    [text::span(words + " "), text::span(time, drawing=Some(text::InlineDrawing::{ width: room / role.size, height: 0.0, baseline: 0.0, paths: [], words: [] }))]
+  }
+  let _ = parent.box(fn(row : view::View) -> Unit {
+    let _ = row.row(.Is(true)).lies_along(.Is(if mine { view::Lies::End } else { view::Lies::Start })).padding(.Is((side, 0.0, side, 0.0)))
+    let _ = row.box(fn(b : view::View) -> Unit {
+      let _ = b.max_width(.Is(Some(ob_phone.0 * 0.74))).min_width(.Is(Some(2.0 * corner + 6.0))).padding(.Is((pad_x, pad_top, pad_x, pad_foot))).radius(.Is(corner)).ground(.By(ground))
+      if last && id != "signal" {
+        let _ = b.box(fn(t : view::View) -> Unit {
+          let out = Some(-ob_ios_tail_out)
+          let _ = t.over(.Is(true), edges=(if mine { None } else { out }, None, if mine { out } else { None }, Some(0.0))).points(.Is(false))
+          let _ = ui_svg::svg_node(t, .Is(ob_ios_tail(id, mine)), width=26.0, height=20.0, tint=.By(ground))
+        })
+      }
+      let _ = b.box(fn(w : view::View) -> Unit {
+        let _ = w.shrink(.Is(1.0)).min_width(.Is(Some(0.0))).words_runs(.Is(says), look=comma_ui::words_in(role, wrap=true)).ink(.By(ink))
+      })
+      if id != "imessage" {
+        let _ = b.box(fn(t : view::View) -> Unit {
+          let soft = fn() { comma_ui::alpha(ink(), if mine { 0.72 } else { 0.46 }) }
+          // (Telegram's own by night are lit)
+          let ticks = fn() { if id == "telegram" && comma_ui::is_dark() { 0x9ED6FFFFL } else { soft() } }
+          let _ = t.over(.Is(true), edges=(None, None, Some(pad_x - 1.0), Some(pad_foot - 2.0))).row(.Is(true)).gap(.Is(apart)).lines_up(.Is(Some(view::Along::Middle)))
+          let _ = words_node(t, fn() { time }, small, soft, max_lines=1)
+          if mine {
+            let _ = ui_svg::svg_node(t, .Is(ob_ios_ticks), width=tick, height=8.5, tint=.By(ticks))
+          }
+        })
+      }
+    })
+  })
+}

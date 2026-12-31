@@ -243,6 +243,7 @@ pub struct RecommendationsView {
   pub failure : Option[String]
   pub discovering : Bool
   pub refreshing : Bool
+  pub server_refreshing : Bool
   pub dismiss_failed_seq : Int
   pub dismiss_settled_seq : Int
 }
@@ -293,7 +294,7 @@ pub fn Core::recommendations(self : Core) -> RecommendationsView {
     }
     None => None
   }
-  RecommendationsView::{ workspace: r.workspace, envelope, failure: r.failure, discovering: r.discovering, refreshing: r.manual_refresh.is_active(), dismiss_failed_seq: r.dismiss_failed_seq, dismiss_settled_seq: r.dismiss_settled_seq }
+  RecommendationsView::{ workspace: r.workspace, envelope, failure: r.failure, discovering: r.discovering, refreshing: r.manual_refresh.is_active(), server_refreshing: r.server_refreshing && r.failure != Some("rate_limited"), dismiss_failed_seq: r.dismiss_failed_seq, dismiss_settled_seq: r.dismiss_settled_seq }
 }
 
 // The workspace a showing reads ("" asked: the current one).

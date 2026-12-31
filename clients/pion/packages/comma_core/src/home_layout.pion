@@ -21,6 +21,8 @@ struct HomeLayoutState {
   mut ws : String
   mut locale : String
   mut locale_dirty : Bool
+  mut authoritative_snapshot : Bool
+  mut onboarding_result : Option[comma_protocol::HomeSpaceCreated]
   mut awaiting_locale_snapshot : Bool
   mut lease : Int
   mut rows : Option[comma_protocol::HomeLayoutRows]
@@ -37,6 +39,10 @@ struct HomeLayoutState {
   // (a server that keeps no layout is not asked again)
   mut absent : Bool
   mut writes : Array[comma_protocol::HomeRequest]
+  // Until settled, the UI still edits the original revision. Track only our
+  // own acknowledgments (shown revision, confirmed revision), never SSE rows.
+  mut space_edits : Map[String, (Option[Int64], Int64)]
+  mut writing_spaces : Array[comma_protocol::HomeSpaceRow]
   mut writing : Bool
   // Layout revision when the current in-flight write started (gates synthetic 404 DELETE).
   mut writing_base_rev : Int64
@@ -50,12 +56,14 @@ struct HomeLayoutState {
   mut tries : Int
   mut failures : Int
   mut refreshing : Array[String]
+  mut refresh_seq : Int
+  mut refresh_seqs : Map[String, Int]
   mut refresh_failures : Int
   mut ver : Int
 }
 
 fn new_home_layout_state() -> HomeLayoutState {
-  HomeLayoutState::{ open: false, ws: "", locale: "", locale_dirty: false, awaiting_locale_snapshot: false, lease: 0, rows: None, max_seen_revision: 0L, dismissed_revisions: Map::new(), dismissed_loop_revisions: Map::new(), reader: comma_protocol::SseReader::new(), stream: None, again: None, lost: 0, absent: false, writes: [], writing: false, writing_base_rev: 0L, reconciling: false, records: Map::new(), records_due: None, epoch: 0, tries: 0, failures: 0, refreshing: [], refresh_failures: 0, ver: 0 }
+  HomeLayoutState::{ open: false, authoritative_snapshot: false, onboarding_result: None, ws: "", locale: "", locale_dirty: false, awaiting_locale_snapshot: false, lease: 0, rows: None, max_seen_revision: 0L, dismissed_revisions: Map::new(), dismissed_loop_revisions: Map::new(), reader: comma_protocol::SseReader::new(), stream: None, again: None, lost: 0, absent: false, writes: [], space_edits: Map::new(), writing_spaces: [], writing: false, writing_base_rev: 0L, reconciling: false, records: Map::new(), records_due: None, epoch: 0, tries: 0, failures: 0, refreshing: [], refresh_seq: 0, refresh_seqs: Map::new(), refresh_failures: 0, ver: 0 }
 }
 
 ///|
@@ -65,6 +73,8 @@ fn new_home_layout_state() -> HomeLayoutState {
 pub struct HomeLayoutView {
   pub workspace : String
   pub rows : Option[comma_protocol::HomeLayoutRows]
+  pub authoritative_snapshot : Bool
+  pub onboarding_result : Option[comma_protocol::HomeSpaceCreated]
   pub settled : Bool
   pub failures : Int
   pub refreshing : Array[String]
@@ -86,7 +96,7 @@ pub enum HomeLayoutCmd {
 // (as often as what is done in the pages is sent, at most)
 let RECORDS_EVERY_MS : Int64 = 300L
 
-let WIDGET_REFRESH_TIMEOUT_MS : Int64 = 45000L
+let WIDGET_REFRESH_TIMEOUT_MS : Int64 = 48000L
 
 pub fn Core::version_home_layout(self : Core) -> Int {
   self.home_rows.ver
@@ -94,7 +104,7 @@ pub fn Core::version_home_layout(self : Core) -> Int {
 
 pub fn Core::home_layout(self : Core) -> HomeLayoutView {
   let h = self.home_rows
-  HomeLayoutView::{ workspace: h.ws, rows: h.rows, settled: h.writes.length() == 0 && !h.writing && !h.reconciling, failures: h.failures, refreshing: h.refreshing.copy(), refresh_failures: h.refresh_failures }
+  HomeLayoutView::{ workspace: h.ws, authoritative_snapshot: h.authoritative_snapshot, onboarding_result: h.onboarding_result, rows: h.rows, settled: h.writes.length() == 0 && !h.writing && !h.reconciling, failures: h.failures, refreshing: h.refreshing.copy(), refresh_failures: h.refresh_failures }
 }
 
 ///|
@@ -125,7 +135,11 @@ fn Core::home_layout_cmd(self : Core, c : HomeLayoutCmd) -> Unit {
 }
 
 // (a change of what the last write waiting changes goes with it, unless that one is on its way)
-fn HomeLayoutState::wait_for(self : HomeLayoutState, r : comma_protocol::HomeRequest) -> Unit {
+fn HomeLayoutState::wait_for(self : HomeLayoutState, asked : comma_protocol::HomeRequest) -> Unit {
+  let r = match self.space_edits.get(asked.tail) {
+    Some((base, rev)) => asked.advance_space_edit(base, rev)
+    None => asked
+  }
   let last = self.writes.length() - 1
   if last > 0 || (last == 0 && !self.writing) {
     if self.writes[last].joined(r) is Some(both) {
@@ -133,6 +147,7 @@ fn HomeLayoutState::wait_for(self : HomeLayoutState, r : comma_protocol::HomeReq
       return
     }
   }
+  if r.is_home_onboarding() { self.onboarding_result = None }
   self.writes.push(r)
 }
 
@@ -369,6 +384,7 @@ fn Core::observe_home_layout(self : Core) -> Unit {
     h.locale = locale
     h.locale_dirty = false
     h.awaiting_locale_snapshot = true
+    h.invalidate_snapshot()
     h.lost = 0
     h.absent = false
   }
@@ -395,6 +411,9 @@ fn Core::close_home_reader(self : Core) -> Unit {
 fn Core::let_home_layout_go(self : Core) -> Unit {
   let h = self.home_rows
   self.close_home_reader()
+  h.authoritative_snapshot = false
+  h.onboarding_result = None
+  h.ver += 1
   match h.records_due {
     Some(id) => self.cancel_timer(id)
     None => ()
@@ -408,9 +427,12 @@ fn Core::let_home_layout_go(self : Core) -> Unit {
     h.ver += 1
   }
   h.writes = []
+  h.space_edits = Map::new()
+  h.writing_spaces = []
   h.writing = false
   if h.refreshing.length() > 0 {
     h.refreshing = []
+    h.refresh_seqs.clear()
     h.ver += 1
   }
   h.writing_base_rev = 0L
@@ -480,6 +502,13 @@ fn Core::on_home_layout_ended(self : Core) -> Unit {
   self.home_layout_lost(true)
 }
 
+fn HomeLayoutState::invalidate_snapshot(self : HomeLayoutState) -> Unit {
+  if self.authoritative_snapshot {
+    self.authoritative_snapshot = false
+    self.ver += 1
+  }
+}
+
 fn Core::home_layout_lost(self : Core, ended : Bool) -> Unit {
   let h = self.home_rows
   match h.stream {
@@ -487,6 +516,7 @@ fn Core::home_layout_lost(self : Core, ended : Bool) -> Unit {
     None => ()
   }
   h.stream = None
+  h.invalidate_snapshot()
   let waits = comma_protocol::AGENT_REQUESTS_RETRY_MS
   h.again = Some(self.set_timer(Timer::Live(LiveTimer::HomeLayoutAgain), waits[h.lost]))
   if h.lost + 1 < waits.length() {
@@ -540,6 +570,10 @@ fn Core::keep_home_snapshot(self : Core, raw : json::Json, rows : comma_protocol
     base
   } else {
     comma_protocol::HomeLayoutRows::{ ..base, dismissed: merged_dismissed, dismissed_loops: merged_dismissed_loops }
+  }
+  if !h.authoritative_snapshot && (stream || (!h.awaiting_locale_snapshot && h.again is None)) {
+    h.authoritative_snapshot = true
+    h.ver += 1
   }
   self.reconcile_refreshing_on_snapshot(h.rows, merged)
   if replacing { h.awaiting_locale_snapshot = false }
@@ -597,6 +631,7 @@ fn Core::send_home_write(self : Core) -> Unit {
   }
   let w = h.writes[0]
   let body = if w.body == "" { None } else { Some(comma_protocol::kept_json(w.body)) }
+  h.writing_spaces = match h.rows { Some(rows) => w.reorder_snapshot(rows); None => [] }
   h.writing_base_rev = match h.rows { Some(rows) => rows.revision; None => h.max_seen_revision }
   if self.live_request(w.verb, comma_protocol::home_layout_path(h.ws, w.tail), body, LiveReq::HomeLayoutWrite(h.epoch)) {
     h.writing = true
@@ -605,12 +640,21 @@ fn Core::send_home_write(self : Core) -> Unit {
   }
 }
 
-// A write not taken: drop the failed write and any dependent writes in the same batch without severing the healthy
-// `/home/events` SSE stream, then fetch one authoritative `GET /layout` snapshot to reconcile state. `settled` stays
-// false while reconciliation is in flight so stale `h.kept` never overwrites the UI.
-fn Core::home_write_refused(self : Core, reconcile~ : Bool = true) -> Unit {
+// A conflict invalidates edits to that resource only. Pause independent writes
+// until GET /layout reconciles the rows, keeping the healthy SSE stream open.
+fn Core::home_write_refused(self : Core, reconcile~ : Bool = true, conflict~ : Bool = false) -> Unit {
   let h = self.home_rows
-  h.writes = []
+  h.writing_spaces = []
+  let remaining : Array[comma_protocol::HomeRequest] = []
+  if conflict && h.writes.length() > 0 {
+    let target = h.writes[0].write_target()
+    h.space_edits.remove(target)
+    for w in h.writes {
+      if w.write_target() != target { remaining.push(w) }
+    }
+  }
+  h.writes = remaining
+  if remaining.length() == 0 { h.space_edits = Map::new() }
   h.tries = 0
   h.failures += 1
   if reconcile && h.ws != "" && !h.absent && !h.reconciling {
@@ -619,6 +663,7 @@ fn Core::home_write_refused(self : Core, reconcile~ : Bool = true) -> Unit {
     }
   }
   h.ver += 1
+  if !h.reconciling && h.writes.length() > 0 { self.send_home_write() }
 }
 
 fn Core::on_home_layout_snapshot(self : Core, gen : Int, epoch : Int, locale : String, r : HttpResult, timed_out : Bool) -> Unit {
@@ -689,22 +734,65 @@ fn Core::on_home_layout_write(self : Core, gen : Int, epoch : Int, r : HttpResul
         None => None
       }
       self.home_write_done(synth)
+    } else if h.writes.length() > 0 && h.writes[0].is_home_onboarding() {
+      // The stage offers an explicit retry with the same id. No optimistic
+      // Space to roll back, and no background retry racing the next attempt.
+      self.home_write_refused(conflict=true, reconcile=false)
     } else if passing && h.tries < waits.length() {
       // (each write says the whole of what it sets, so one that may have come through is sent again)
       h.writing = true
       self.set_live_timer(LiveTimer::HomeLayoutWriteAgain(h.epoch), waits[h.tries])
       h.tries += 1
     } else {
-      self.home_write_refused(reconcile=!passing && e.status != Some(401) && e.status != Some(403))
+      self.home_write_refused(conflict=e.status == Some(409), reconcile=!passing && e.status != Some(401) && e.status != Some(403))
     }
   })
+}
+
+// The UI keeps editing the shown revision until all writes settle. Advance
+// both the edits already queued and those arriving later in the same batch.
+fn HomeLayoutState::advance_space_writes(self : HomeLayoutState, target : String, base : Option[Int64], rev : Int64, created~ : Bool = false) -> Unit {
+  let shown = match self.space_edits.get(target) {
+    Some((first, last)) if base == Some(last) => first
+    _ => base
+  }
+  self.space_edits.set(target, (shown, rev))
+  for i, pending in self.writes {
+    if pending.tail == target {
+      self.writes[i] = pending.advance_space_edit(base, rev, created=created)
+    }
+  }
 }
 
 fn Core::home_write_done(self : Core, v : Option[json::Json]) -> Unit {
   let h = self.home_rows
   h.tries = 0
+  let onboarding = h.writes.length() > 0 && h.writes[0].is_home_onboarding()
   if h.writes.length() > 0 {
-    let _ = h.writes.remove(0)
+    let done = h.writes.remove(0)
+    if h.writes.length() == 0 {
+      h.space_edits = Map::new()
+    } else if done.verb == "DELETE" {
+      h.space_edits.remove(done.tail)
+    } else if v is Some(reply) && reply.get("space") is Some(space) && done.confirmed_space_revision(space) is Some(rev) {
+      h.advance_space_writes(done.write_target(), done.expected_revision(), rev, created=done.verb == "POST")
+    } else if h.writing_spaces.length() > 0 && v is Some(reply) && h.rows is Some(rows) {
+      for change in rows.confirmed_reorder(h.writing_spaces, reply) {
+        let (target, pre, rev) = change
+        if h.space_edits.get(target) is Some((_, last)) && last != pre { continue }
+        h.advance_space_writes(target, Some(pre), rev)
+      }
+    }
+  }
+  h.writing_spaces = []
+  if onboarding && v is Some(reply) {
+    h.onboarding_result = comma_protocol::decode_home_space_created(reply)
+    if h.onboarding_result is Some(result) && result.layout is Some(layout) && reply.get("layout") is Some(raw) {
+      self.keep_home_snapshot(raw, layout)
+      h.ver += 1
+      self.send_home_write()
+      return
+    }
   }
   match (h.rows, v) {
     (Some(rows), Some(v)) => self.keep_home_layout(rows.after(v))
@@ -740,7 +828,7 @@ fn HomeLayoutState::clear_refreshing(self : HomeLayoutState, id : String) -> Boo
 fn Core::clear_refreshing_from_event(self : Core, v : json::Json) -> Unit {
   let h = self.home_rows
   let kind = match v.get("type") { Some(json::Json::Str(s)) => s; _ => "" }
-  if kind != "widget.updated" && kind != "widget.state_updated" && kind != "widget.ui_refreshed" && kind != "widget.deleted" {
+  if kind != "widget.updated" && kind != "widget.state_updated" && kind != "widget.ui_refreshed" && kind != "widget.deleted" && kind != "widget.refresh_settled" {
     return
   }
   let wid = match v.get("widget_id") {
@@ -767,16 +855,19 @@ fn Core::request_home_widget_refresh(self : Core, widget_id : String) -> Unit {
     return
   }
   h.refreshing.push(widget_id)
+  h.refresh_seq += 1
+  let seq = h.refresh_seq
+  h.refresh_seqs.set(widget_id, seq)
   h.ver += 1
   let tail = "widgets/" + comma_protocol::enc(widget_id) + "/refresh"
-  if !self.live_request("POST", comma_protocol::home_layout_path(h.ws, tail), Some(comma_protocol::jobj([])), LiveReq::HomeWidgetRefresh(h.epoch, widget_id)) {
+  if !self.live_request("POST", comma_protocol::home_layout_path(h.ws, tail), Some(comma_protocol::jobj([])), LiveReq::HomeWidgetRefresh(h.epoch, seq, widget_id)) {
     let _ = h.clear_refreshing(widget_id)
     h.refresh_failures += 1
     h.ver += 1
   }
 }
 
-fn Core::on_home_widget_refresh(self : Core, gen : Int, epoch : Int, widget_id : String, r : HttpResult, timed_out : Bool) -> Unit {
+fn Core::on_home_widget_refresh(self : Core, gen : Int, epoch : Int, seq : Int, widget_id : String, r : HttpResult, timed_out : Bool) -> Unit {
   let h = self.home_rows
   if epoch != h.epoch {
     return
@@ -793,11 +884,17 @@ fn Core::on_home_widget_refresh(self : Core, gen : Int, epoch : Int, widget_id :
         _ => ()
       }
       h.ver += 1
-    } else {
-      self.set_live_timer(LiveTimer::HomeWidgetRefreshTimeout(h.epoch, widget_id), WIDGET_REFRESH_TIMEOUT_MS)
+    } else if h.refreshing.contains(widget_id) && h.refresh_seqs.get(widget_id) == Some(seq) {
+      let timeout_ms = match v.get("remaining_ms") {
+        Some(json::Json::Int(ms)) if ms > 0L && ms < WIDGET_REFRESH_TIMEOUT_MS => ms
+        _ => WIDGET_REFRESH_TIMEOUT_MS
+      }
+      self.set_live_timer(LiveTimer::HomeWidgetRefreshTimeout(h.epoch, seq, widget_id), timeout_ms)
     }
   }, fn(_e : comma_protocol::ApiError) {
-    let _ = h.clear_refreshing(widget_id)
+    if h.refresh_seqs.get(widget_id) == Some(seq) {
+      let _ = h.clear_refreshing(widget_id)
+    }
     h.refresh_failures += 1
     h.ver += 1
   })
@@ -847,9 +944,9 @@ fn Core::reconcile_refreshing_on_snapshot(self : Core, prev : Option[comma_proto
   }
 }
 
-fn Core::on_home_widget_refresh_timeout(self : Core, epoch : Int, widget_id : String) -> Unit {
+fn Core::on_home_widget_refresh_timeout(self : Core, epoch : Int, seq : Int, widget_id : String) -> Unit {
   let h = self.home_rows
-  if epoch == h.epoch && h.clear_refreshing(widget_id) {
+  if epoch == h.epoch && h.refresh_seqs.get(widget_id) == Some(seq) && h.clear_refreshing(widget_id) {
     h.ver += 1
   }
 }

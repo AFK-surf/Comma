@@ -13,8 +13,9 @@ import {
   createRouter,
 } from "@tanstack/react-router";
 import { afterEach, describe, expect, it } from "vitest";
-import { userEvent } from "vitest/browser";
+import { commands, userEvent } from "vitest/browser";
 import { useRouterThreadActions } from "../../router-threads/useRouterThreads";
+import { RouteSplit } from "../../shell/RouteSplit";
 import { commaInboxConversationRailWidth } from "../../shellGeometry";
 import { groupInboxItems } from "../InboxGroup";
 import { InboxList, inboxThreadEntry, type InboxListEntry } from "../InboxList";
@@ -63,32 +64,43 @@ const thread = (
     ...more,
   });
 
-function Rows({ entries }: { entries: InboxListEntry[] }) {
+function Rows({ entries, split }: { entries: InboxListEntry[]; split: boolean }) {
   const actions = useRouterThreadActions(target);
+  const list = (
+    <InboxList
+      groups={groupInboxItems(entries, "en", testEpoch)}
+      label="Inbox"
+      onDeleteItem={() => undefined}
+      onMarkReadItem={() => undefined}
+      onMarkUnreadItem={() => undefined}
+      onOpenItem={() => undefined}
+      renderRequest={() => null}
+      renderThread={(row) => (
+        <InboxThreadRow
+          actions={actions}
+          selected={false}
+          summary={row.summary}
+          target={target}
+        />
+      )}
+      seenMarks={new Map()}
+      selectedConversationId={undefined}
+      unreadMarks={new Map()}
+    />
+  );
+  if (split)
+    return (
+      <div style={{ display: "flex", width: 1200, height: 440 }}>
+        <RouteSplit page="inbox" label="Inbox" canvasPage={null} sidebar={list}>
+          <div />
+        </RouteSplit>
+      </div>
+    );
   return (
     <aside
       style={{ display: "flex", height: 900, width: commaInboxConversationRailWidth }}
     >
-      <InboxList
-        groups={groupInboxItems(entries, "en", testEpoch)}
-        label="Inbox"
-        onDeleteItem={() => undefined}
-        onMarkReadItem={() => undefined}
-        onMarkUnreadItem={() => undefined}
-        onOpenItem={() => undefined}
-        renderRequest={() => null}
-        renderThread={(row) => (
-          <InboxThreadRow
-            actions={actions}
-            selected={false}
-            summary={row.summary}
-            target={target}
-          />
-        )}
-        seenMarks={new Map()}
-        selectedConversationId={undefined}
-        unreadMarks={new Map()}
-      />
+      {list}
     </aside>
   );
 }
@@ -126,12 +138,14 @@ const mixedRows = (): InboxListEntry[] => [
 ];
 
 /** The rows, rendered once the route has loaded. */
-async function renderRows(entries: InboxListEntry[] = mixedRows()) {
+async function renderRows(entries: InboxListEntry[] = mixedRows(), split = false) {
   const core = createScriptedCore({
     values: (topic) =>
       topic.topic === "workspace" ? resolvedWorkspace(target.workspaceId) : undefined,
   });
-  const rootRoute = createRootRoute({ component: () => <Rows entries={entries} /> });
+  const rootRoute = createRootRoute({
+    component: () => <Rows entries={entries} split={split} />,
+  });
   const router = createRouter({
     routeTree: rootRoute,
     history: createMemoryHistory({ initialEntries: ["/"] }),
@@ -478,3 +492,31 @@ function pixel(colour: string) {
 
 const lightness = ([red, green, blue]: number[]) =>
   (0.2126 * red! + 0.7152 * green! + 0.0722 * blue!) / 255;
+
+it("keeps the Inbox scrollbar at the divider and the rows inside the sidebar inset", async () => {
+  await renderRows(
+    [...mixedRows(), ...Array.from({ length: 32 }, (_, i) => task(String(i), i + 10))],
+    true
+  );
+  const sidebar = screen.getByTestId("inbox-sidebar");
+  const thumb = sidebar.querySelector<HTMLElement>('[data-slot="scroll-area-thumb"]')!;
+  const viewport = screen.getByLabelText("Inbox", {
+    selector: '[data-slot="scroll-area-viewport"]',
+  });
+  const edge = sidebar.getBoundingClientRect().right;
+  const box = thumb.getBoundingClientRect();
+  expect(box.height).toBeGreaterThan(0);
+  const row = rowOf("Task t_plain").getBoundingClientRect();
+  // The divider overlaps the sidebar. The thumb must drag even at its outer edge.
+  const x = box.right - 1;
+  const y = box.top + box.height / 2;
+  await commands.mouseMove(x, y);
+  expect(edge - box.right).toBe(2);
+  expect(row.left - sidebar.getBoundingClientRect().left).toBe(4);
+  expect(edge - row.right).toBe(12);
+  await commands.mouseDown();
+  await commands.mouseMove(x, y + 60, 4);
+  await commands.mouseUp();
+  expect(viewport.scrollTop).toBeGreaterThan(0);
+  expect(sidebar.getBoundingClientRect().right).toBe(edge);
+});

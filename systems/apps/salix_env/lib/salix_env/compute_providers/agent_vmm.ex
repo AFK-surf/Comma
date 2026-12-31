@@ -29,7 +29,19 @@ defmodule SalixEnv.ComputeProviders.AgentVMM do
 
   @impl true
   def allocate(allocation, workload, _opts) do
-    enqueue(allocation, workload, "allocation.ensure", "desired_state", %{})
+    case Repo.get(Compute.Allocation, field(allocation, :id)) do
+      nil ->
+        {:error, :not_found}
+
+      current ->
+        case allocation_connection(current) do
+          {:ok, %{transport: :station_vmm, connection_epoch: epoch}} ->
+            allocate_station_vmm(current, epoch)
+
+          _ ->
+            enqueue(current, workload, "allocation.ensure", "desired_state", %{})
+        end
+    end
   end
 
   @impl true
@@ -56,7 +68,7 @@ defmodule SalixEnv.ComputeProviders.AgentVMM do
   end
 
   @impl true
-  def release(allocation, _opts) do
+  def release(allocation, opts) do
     case Repo.get(Compute.Allocation, field(allocation, :id)) do
       nil ->
         {:error, :not_found}
@@ -65,9 +77,15 @@ defmodule SalixEnv.ComputeProviders.AgentVMM do
         {:error, :allocation_released}
 
       current ->
-        case Compute.release_obligation(current.id, current.generation) do
-          {:ok, command} -> {:ok, %{outcome: :pending, command: command}}
-          {:error, _} = error -> error
+        case allocation_connection(current) do
+          {:ok, %{transport: :station_vmm}} ->
+            release_station_vmm(current, opts)
+
+          _ ->
+            case Compute.release_obligation(current.id, current.generation) do
+              {:ok, command} -> {:ok, %{outcome: :pending, command: command}}
+              {:error, _} = error -> error
+            end
         end
     end
   end
@@ -83,6 +101,9 @@ defmodule SalixEnv.ComputeProviders.AgentVMM do
 
         current.status != "ready" ->
           {:error, :allocation_not_ready}
+
+        match?({:ok, %{transport: :station_vmm}}, allocation_connection(current)) ->
+          {:ok, %{outcome: :succeeded, resource: current}}
 
         true ->
           enqueue_runtime_session(current, workload)
@@ -194,7 +215,12 @@ defmodule SalixEnv.ComputeProviders.AgentVMM do
                "expected_instance_id" => instance_id,
                "quiesce_request_id" => quiesce_request_id,
                "timeout_seconds" => 30
-             },
+             }
+             |> then(fn m ->
+               if is_map(container["boot"]) and map_size(container["boot"]) > 0,
+                 do: Map.put(m, "boot", container["boot"]),
+                 else: m
+             end),
              field(workload, :id)
            ),
          {:ok, listed} <-
@@ -231,7 +257,7 @@ defmodule SalixEnv.ComputeProviders.AgentVMM do
 
   defp reconcile_image(allocation, workload, image_metadata, session) do
     cond do
-      not authority_covers_image_import?(session.expires_at) ->
+      not authority_covers_image_import?(session) ->
         refresh_runtime_session(allocation, workload)
 
       true ->
@@ -332,7 +358,7 @@ defmodule SalixEnv.ComputeProviders.AgentVMM do
 
   defp reconcile_missing_container_image(allocation, workload, image_metadata, session) do
     cond do
-      not authority_covers_image_import?(session.expires_at) ->
+      not authority_covers_image_import?(session) ->
         refresh_runtime_session(allocation, workload)
 
       true ->
@@ -863,57 +889,65 @@ defmodule SalixEnv.ComputeProviders.AgentVMM do
     end
   end
 
-  # A provider Host session is scoped to one allocation actor namespace. After
-  # a Workload generation changes, that namespace can therefore contain the
-  # new deterministic container ID and containers from older generations of
-  # this Workload only. Converge one remote mutation per reconcile pass before
-  # publishing readiness for the current generation.
+  # A provider Host session can share a group scope across multiple workloads.
+  # After a Workload generation changes, converge only containers belonging to
+  # older generations of THIS Workload (never touching sibling workloads in the
+  # same group), passing each superseded container's own boot payload.
   defp reconcile_superseded_container(allocation, workload) do
-    if field(workload, :generation) == 1 do
+    if field(workload, :generation) <= 1 do
       {:ok, :converged}
     else
       expected_id = container_id(workload)
+      prior_ids = superseded_container_ids(allocation, workload, expected_id)
 
       with {:ok, listed} <-
              AgentVMMHostClient.provider_call(:container_list, %{}, field(workload, :id)),
            {:ok, containers} <- validated_containers(listed, expected_id) do
-        case Enum.find(containers, &(&1["id"] != expected_id)) do
+        case Enum.find(containers, &MapSet.member?(prior_ids, &1["id"])) do
           nil ->
             {:ok, :converged}
 
           %{"state" => state} = container when state in ["running", "CONTAINER_STATE_RUNNING"] ->
+            stop_args =
+              %{
+                "request_id" =>
+                  operation_request_id(
+                    "superseded-stop:" <>
+                      container["id"] <> ":" <> container["generation_id"],
+                    workload
+                  ),
+                "container_id" => container["id"],
+                "timeout_seconds" => 30
+              }
+              |> maybe_put_container_boot(container["boot"])
+
             with {:ok, _response} <-
                    AgentVMMHostClient.provider_call(
                      :container_stop,
-                     %{
-                       "request_id" =>
-                         operation_request_id(
-                           "superseded-stop:" <>
-                             container["id"] <> ":" <> container["generation_id"],
-                           workload
-                         ),
-                       "container_id" => container["id"],
-                       "timeout_seconds" => 30
-                     },
+                     stop_args,
                      field(workload, :id)
                    ) do
               {:ok, allocation}
             end
 
           container ->
+            delete_args =
+              %{
+                "request_id" =>
+                  operation_request_id(
+                    "superseded-delete:" <>
+                      container["id"] <> ":" <> container["generation_id"],
+                    workload
+                  ),
+                "container_id" => container["id"],
+                "expected_generation_id" => container["generation_id"]
+              }
+              |> maybe_put_container_boot(container["boot"])
+
             with {:ok, _response} <-
                    AgentVMMHostClient.provider_call(
                      :container_delete,
-                     %{
-                       "request_id" =>
-                         operation_request_id(
-                           "superseded-delete:" <>
-                             container["id"] <> ":" <> container["generation_id"],
-                           workload
-                         ),
-                       "container_id" => container["id"],
-                       "expected_generation_id" => container["generation_id"]
-                     },
+                     delete_args,
                      field(workload, :id)
                    ),
                  {:ok, allocation} <- clear_deleted_container_facts(allocation, container["id"]) do
@@ -923,6 +957,29 @@ defmodule SalixEnv.ComputeProviders.AgentVMM do
       end
     end
   end
+
+  defp superseded_container_ids(allocation, workload, expected_id) do
+    workload_id = field(workload, :id)
+    generation = field(workload, :generation)
+
+    prior_gen_ids =
+      if is_integer(generation) and generation > 1 do
+        for gen <- 1..(generation - 1), do: container_id_for_generation(workload_id, gen)
+      else
+        []
+      end
+
+    recorded_id = get_in(allocation.provider_observation || %{}, ["current_container", "id"])
+
+    (prior_gen_ids ++ [recorded_id])
+    |> Enum.filter(&(is_binary(&1) and &1 != "" and &1 != expected_id))
+    |> MapSet.new()
+  end
+
+  defp maybe_put_container_boot(args, boot) when is_map(boot) and map_size(boot) > 0,
+    do: Map.put(args, "boot", boot)
+
+  defp maybe_put_container_boot(args, _boot), do: args
 
   defp validated_containers(response, expected_id) do
     containers = if response == %{}, do: [], else: response["containers"]
@@ -1028,11 +1085,12 @@ defmodule SalixEnv.ComputeProviders.AgentVMM do
   defp normalize_container_state(_), do: {:error, :invalid_container_state}
 
   defp container_id(workload) do
+    container_id_for_generation(field(workload, :id), field(workload, :generation))
+  end
+
+  defp container_id_for_generation(workload_id, generation) do
     digest =
-      :crypto.hash(
-        :sha256,
-        field(workload, :id) <> ":" <> Integer.to_string(field(workload, :generation))
-      )
+      :crypto.hash(:sha256, workload_id <> ":" <> Integer.to_string(generation))
       |> Base.encode16(case: :lower)
 
     # Agent VMM prefixes the external ID with `container-<96-bit namespace>-`
@@ -1172,7 +1230,7 @@ defmodule SalixEnv.ComputeProviders.AgentVMM do
   end
 
   defp enqueue_registration_command(allocation, insert) do
-    SalixStore.AgentVMMCommandWakeups.transaction(fn ->
+    Repo.transaction(fn ->
       binding = Repo.get!(Compute.ProviderBinding, allocation.provider_binding_id)
       pool = Repo.get!(Compute.Pool, binding.pool_id)
 
@@ -1190,9 +1248,6 @@ defmodule SalixEnv.ComputeProviders.AgentVMM do
 
       case insert.() do
         {:ok, command, status} ->
-          if status in [:created, :reissued],
-            do: SalixStore.AgentVMMCommandWakeups.pending(registration.id)
-
           %{command: command, sequence_status: status}
 
         {:error, reason} ->
@@ -1254,16 +1309,179 @@ defmodule SalixEnv.ComputeProviders.AgentVMM do
     end
   end
 
-  defp connection_epoch(allocation) do
+  defp allocation_connection(allocation) do
     case Repo.get(Compute.ProviderBinding, allocation.provider_binding_id) do
-      %Compute.ProviderBinding{provider_ref: registration_id} ->
-        with {:ok, connection} <- AgentVMM.current_connection(registration_id),
-             do: SalixStore.ComputeContract.connection_epoch(connection.connection_epoch)
+      %Compute.ProviderBinding{provider_ref: registration_id} when is_binary(registration_id) ->
+        AgentVMM.current_connection(registration_id)
 
-      nil ->
+      _ ->
         {:error, :not_found}
     end
   end
+
+  defp allocate_station_vmm(allocation, epoch) do
+    case Compute.observe_allocation(
+           allocation.id,
+           allocation.revision,
+           allocation.generation,
+           "ready",
+           "succeeded",
+           %{
+             "allocation_revision" => max(allocation.revision, 1),
+             "allocation_state" => "ready",
+             "station_vmm_epoch" => epoch
+           },
+           merge_provider_observation: true
+         ) do
+      {:ok, updated} -> {:ok, %{outcome: :succeeded, resource: updated}}
+      {:error, _} = error -> error
+    end
+  end
+
+  defp release_station_vmm(allocation, opts) do
+    workload = resolve_release_workload(allocation, opts)
+
+    case cleanup_station_vmm_container(allocation, workload) do
+      :ok ->
+        with {:ok, released} <-
+               Compute.observe_allocation(
+                 allocation.id,
+                 allocation.revision,
+                 allocation.generation,
+                 "released",
+                 "succeeded",
+                 %{
+                   "allocation_revision" => max(allocation.revision, 1),
+                   "allocation_state" => "released"
+                 },
+                 retired_generation_release: true,
+                 merge_provider_observation: true
+               ) do
+          Repo.update_all(
+            from(c in Compute.Command,
+              where:
+                c.allocation_id == ^allocation.id and c.kind == "allocation.release" and
+                  c.status in ["pending", "admitted", "executing"]
+            ),
+            set: [
+              status: "succeeded",
+              outcome: "succeeded",
+              next_attempt_at: nil,
+              updated_at: SystemsClock.utc_now()
+            ]
+          )
+
+          {:ok, %{outcome: :succeeded, resource: released}}
+        end
+
+      :pending ->
+        {:ok, %{outcome: :pending, resource: allocation}}
+    end
+  end
+
+  defp resolve_release_workload(allocation, opts) do
+    case Keyword.get(opts, :workload_id) do
+      id when is_binary(id) and id != "" ->
+        Repo.get(Compute.Workload, id)
+
+      _ ->
+        Repo.one(from(w in Compute.Workload, where: w.allocation_id == ^allocation.id, limit: 1))
+    end
+  end
+
+  defp cleanup_station_vmm_container(allocation, %Compute.Workload{} = workload) do
+    observation = allocation.provider_observation || %{}
+
+    with {:ok, containers} <- discover_station_vmm_release_containers(workload, observation),
+         :ok <- destroy_station_vmm_release_containers(workload.id, containers) do
+      :ok
+    else
+      {:error, _reason} -> :pending
+    end
+  end
+
+  defp cleanup_station_vmm_container(_allocation, nil), do: :ok
+
+  defp discover_station_vmm_release_containers(workload, observation) do
+    case AgentVMMHostClient.provider_call(:container_list, %{}, workload.id, nil,
+           settlement: true
+         ) do
+      {:ok, listed} when is_map(listed) ->
+        expected_ids =
+          [container_id(workload), get_in(observation, ["current_container", "id"])]
+          |> Enum.filter(&(is_binary(&1) and &1 != ""))
+          |> Enum.uniq()
+
+        matched_live =
+          listed["containers"]
+          |> List.wrap()
+          |> Enum.filter(fn entry ->
+            is_map(entry) and is_binary(entry["id"]) and entry["id"] in expected_ids
+          end)
+          |> Enum.map(fn entry ->
+            %{id: entry["id"], boot: if(is_map(entry["boot"]), do: entry["boot"], else: nil)}
+          end)
+
+        recorded =
+          case get_in(observation, ["current_container", "id"]) do
+            cid when is_binary(cid) and cid != "" ->
+              if Enum.any?(matched_live, &(&1.id == cid)) do
+                []
+              else
+                boot = get_in(observation, ["current_container", "boot"])
+                [%{id: cid, boot: if(is_map(boot), do: boot, else: nil)}]
+              end
+
+            _ ->
+              []
+          end
+
+        {:ok, matched_live ++ recorded}
+
+      {:error, reason} ->
+        {:error, reason}
+    end
+  end
+
+  defp destroy_station_vmm_release_containers(workload_id, containers) do
+    Enum.reduce_while(containers, :ok, fn %{id: cid, boot: boot}, :ok ->
+      args =
+        %{"container_id" => cid, "force" => true}
+        |> then(fn m ->
+          if is_map(boot) and map_size(boot) > 0, do: Map.put(m, "boot", boot), else: m
+        end)
+
+      case AgentVMMHostClient.provider_call(:container_delete, args, workload_id, nil,
+             settlement: true
+           ) do
+        {:ok, _} -> {:cont, :ok}
+        {:error, {:gateway_error, %{"code" => "not_found"}}} -> {:cont, :ok}
+        {:error, reason} -> {:halt, {:error, reason}}
+      end
+    end)
+  end
+
+  defp connection_epoch(allocation) do
+    with {:ok, connection} <- allocation_connection(allocation),
+         do: SalixStore.ComputeContract.connection_epoch(connection.connection_epoch)
+  end
+
+  defp authority_covers_image_import?(%AgentVMM.Session{
+         transport: :station_vmm,
+         lease_expires_at: %DateTime{} = lease_expires_at,
+         expires_at: %DateTime{} = auth_expires_at
+       }) do
+    now = SystemsClock.utc_now()
+
+    DateTime.compare(lease_expires_at, now) == :gt and
+      DateTime.compare(
+        auth_expires_at,
+        DateTime.add(now, AgentVMMHostClient.image_import_authority_seconds(), :second)
+      ) == :gt
+  end
+
+  defp authority_covers_image_import?(%AgentVMM.Session{expires_at: expires_at}),
+    do: authority_covers_image_import?(expires_at)
 
   defp authority_covers_image_import?(%DateTime{} = expires_at) do
     DateTime.compare(

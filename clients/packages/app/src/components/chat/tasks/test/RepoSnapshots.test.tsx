@@ -197,7 +197,7 @@ it("says when a repository's branches could not be read, and reads them again on
   await user().click(screen.getByTestId("task-panel-snapshot-import"));
   await settle();
   expect(screen.getByTestId("repo-snapshot-branches-failed")).toHaveTextContent(
-    "Couldn't load this repository's branches."
+    "Couldn’t load branches for this repository. Try again."
   );
   expect(screen.getByRole("button", { name: /Import snapshot/ })).toBeDisabled();
 

@@ -272,12 +272,12 @@ describe("createCommaStatusTray", () => {
       "Draft Q3 plan && budget",
       "Task 2",
       // The whole list is one click away.
-      "More...",
+      "More tasks",
       "---",
-      "Settings... [Super+,]",
+      "Settings… [Super+,]",
       "---",
       "# Comma 1.2.3",
-      "Check for Updates...",
+      "Check for updates",
       "---",
       "Quit Comma",
     ]);
@@ -442,12 +442,12 @@ describe("helperStatusTrayHost", () => {
             kind: "item",
             title: "Summarize every customer interview from last week & plan",
           },
-          { id: "more-tasks", kind: "item", title: "More..." },
+          { id: "more-tasks", kind: "item", title: "More tasks" },
           { kind: "separator" },
-          { id: "settings", kind: "item", title: "Settings...", shortcut: "⌥⌘ J" },
+          { id: "settings", kind: "item", title: "Settings…", shortcut: "⌥⌘ J" },
           { kind: "separator" },
           { kind: "header", title: "Comma 1.2.3" },
-          { id: "check-updates", kind: "item", title: "Check for Updates..." },
+          { id: "check-updates", kind: "item", title: "Check for updates" },
           { kind: "separator" },
           { id: "quit", kind: "item", title: "Quit Comma", shortcut: "⌘ Q" },
         ],
@@ -594,7 +594,7 @@ describe("the usage block", () => {
         kind: "item",
         title: "Refresh",
       },
-      { id: "usage:settings", kind: "item", title: "Usage settings..." },
+      { id: "usage:settings", kind: "item", title: "Usage settings" },
     ]);
 
     select("usage:refresh");
@@ -718,7 +718,7 @@ describe("the usage block", () => {
       { kind: "header", title: "Comma usage" },
       { detail: "None left", id: "usage:comma", kind: "meter", title: "Credits" },
       { detail: "Updating…", id: "usage:refresh", kind: "item", title: "Refresh" },
-      { id: "usage:settings", kind: "item", title: "Usage settings..." },
+      { id: "usage:settings", kind: "item", title: "Usage settings" },
     ]);
 
     // A self-hosted instance's credits have no limit.

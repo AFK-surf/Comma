@@ -76,7 +76,7 @@ defmodule SalixWeb.OAuthFlow do
          {:ok, fields} <- secret_fields(provider, params["fields"]),
          :ok <- app_source_owner(opts),
          {:ok, app} <- require_app(tenant_id, provider, Keyword.get(opts, :app_source)),
-         {:ok, scopes, exact_scopes?} <-
+         {:ok, scopes, exact_scopes?, app_unavailable_scopes} <-
            resolve_authorization_scopes(
              provider,
              group_id,
@@ -111,6 +111,8 @@ defmodule SalixWeb.OAuthFlow do
             "alias" => alias_name,
             "fields" => fields,
             "scopes" => scopes,
+            "app_unavailable_scopes" => app_unavailable_scopes,
+            "app_client_id" => app["client_id"],
             "code_verifier" => verifier,
             "redirect_uri" => redirect_uri,
             "redirect_after" => redirect_after,
@@ -451,6 +453,17 @@ defmodule SalixWeb.OAuthFlow do
         do: Map.put(rec, "verification_method", verification_method),
         else: rec
     end)
+    |> then(fn rec ->
+      case clean_scopes(auth["app_unavailable_scopes"]) do
+        [_ | _] = unavailable -> Map.put(rec, "app_unavailable_scopes", unavailable)
+        _ -> Map.delete(rec, "app_unavailable_scopes")
+      end
+    end)
+    |> then(fn rec ->
+      if present?(auth["app_client_id"]),
+        do: Map.put(rec, "app_client_id", auth["app_client_id"]),
+        else: rec
+    end)
   end
 
   defp preserve_member_provenance(
@@ -712,8 +725,15 @@ defmodule SalixWeb.OAuthFlow do
            AuthState.get(state),
          {:ok, app} <- own_app(tenant, provider, client_id, client_secret),
          {:ok, adapter} <- lookup_adapter(provider),
-         {:ok, scopes, exact_scopes?} <- negotiate_submitted_app_scopes(provider, app, auth) do
-      if exact_scopes?, do: _ = AuthState.update_scopes(state, scopes)
+         {:ok, scopes, exact_scopes?, app_unavailable_scopes} <-
+           negotiate_submitted_app_scopes(provider, app, auth) do
+      if exact_scopes?,
+        do:
+          _ =
+            AuthState.update_scopes(state, scopes,
+              app_unavailable_scopes: app_unavailable_scopes,
+              app_client_id: app["client_id"]
+            )
 
       challenge =
         Base.url_encode64(:crypto.hash(:sha256, auth["code_verifier"]), padding: false)
@@ -838,17 +858,39 @@ defmodule SalixWeb.OAuthFlow do
          {:ok, desired} <- member_device_desired_scopes(scopes, disabled_caps),
          disabled_only = ScopeCatalog.disabled_only_scopes(disabled_caps),
          baseline = ScopeCatalog.member_baseline_scopes() -- disabled_only,
-         {:ok, %{effective: effective}} <-
+         {:ok, %{effective: effective, source: scope_source, app_user_scopes: app_user_scopes}} <-
            AppScopes.negotiate_user_scopes(provider, app, desired,
              baseline: baseline,
              fallback_mode: :baseline_cap,
              include_offline_access: false
            ) do
+      unavailable = AppScopes.unavailable_member_baseline_scopes(scope_source, app_user_scopes)
+
       case SalixStore.OAuth.LarkDevice.begin(provider, app, effective) do
+        {:ok, begun} ->
+          {:ok,
+           Map.merge(begun, %{
+             requested_scopes: effective,
+             app_unavailable_scopes: unavailable,
+             app_client_id: app["client_id"]
+           })}
+
         {:error, {:device_refused, _}} = refused ->
           if effective -- baseline != [] do
             AppScopes.invalidate(provider, app["client_id"])
-            SalixStore.OAuth.LarkDevice.begin(provider, app, baseline)
+
+            case SalixStore.OAuth.LarkDevice.begin(provider, app, baseline) do
+              {:ok, begun} ->
+                {:ok,
+                 Map.merge(begun, %{
+                   requested_scopes: baseline,
+                   app_unavailable_scopes: [],
+                   app_client_id: app["client_id"]
+                 })}
+
+              other ->
+                other
+            end
           else
             refused
           end
@@ -881,19 +923,36 @@ defmodule SalixWeb.OAuthFlow do
         device_code,
         source,
         comma_member,
-        alias_name
+        alias_name,
+        opts \\ []
       )
-      when provider in ~w(feishu lark) and is_map(source) and is_map(comma_member) do
+      when provider in ~w(feishu lark) and is_map(source) and is_map(comma_member) and
+             is_list(opts) do
     with {:ok, app} <- require_app(tenant_id, provider, source) do
       case SalixStore.OAuth.LarkDevice.poll(provider, app, device_code) do
         {:ok, %{"tokens" => tokens, "account" => account}} ->
           if present?(app["owner_open_id"]) and
                account["provider_account_id"] == app["owner_open_id"] do
+            expected_client_id = Keyword.get(opts, :app_client_id)
+
+            same_app? =
+              not present?(expected_client_id) or expected_client_id == app["client_id"]
+
+            requested_scopes =
+              if same_app?, do: clean_scopes(Keyword.get(opts, :requested_scopes, [])), else: []
+
+            app_unavailable_scopes =
+              if same_app?,
+                do: clean_scopes(Keyword.get(opts, :app_unavailable_scopes, [])),
+                else: []
+
             auth = %{
               "tenant" => tenant_id,
               "group_id" => group_id,
               "alias" => alias_name,
-              "scopes" => [],
+              "scopes" => requested_scopes,
+              "app_unavailable_scopes" => app_unavailable_scopes,
+              "app_client_id" => app["client_id"],
               "comma_member" => comma_member,
               "verification_method" => "device_directory_email",
               "owner" => SalixAgent.Principal.encode!({:comma_user, comma_member["user_id"]}),
@@ -1430,14 +1489,20 @@ defmodule SalixWeb.OAuthFlow do
         end)
 
       case AppScopes.resolve_and_negotiate(provider, app, negotiate_opts) do
-        {:ok, %{effective: effective}} -> {:ok, effective, true}
-        {:error, _} = err -> err
+        {:ok, %{effective: effective, source: source} = res} ->
+          unavailable =
+            AppScopes.unavailable_member_baseline_scopes(source, Map.get(res, :app_user_scopes))
+
+          {:ok, effective, true, unavailable}
+
+        {:error, _} = err ->
+          err
       end
     end
   end
 
   defp resolve_authorization_scopes(_provider, _group_id, _alias_name, _app, params, _opts) do
-    {:ok, clean_scopes(params["scopes"]), false}
+    {:ok, clean_scopes(params["scopes"]), false, []}
   end
 
   defp negotiate_submitted_app_scopes(provider, app, auth) when provider in ~w(feishu lark) do
@@ -1464,8 +1529,14 @@ defmodule SalixWeb.OAuthFlow do
              disabled_capabilities: disabled_caps,
              existing_scopes: existing
            ) do
-        {:ok, %{effective: effective}} -> {:ok, effective, true}
-        {:error, {_kind, msg}} -> {:error, msg}
+        {:ok, %{effective: effective, source: source} = res} ->
+          unavailable =
+            AppScopes.unavailable_member_baseline_scopes(source, Map.get(res, :app_user_scopes))
+
+          {:ok, effective, true, unavailable}
+
+        {:error, {_kind, msg}} ->
+          {:error, msg}
       end
     else
       {:error, {_kind, msg}} -> {:error, msg}
@@ -1473,7 +1544,7 @@ defmodule SalixWeb.OAuthFlow do
   end
 
   defp negotiate_submitted_app_scopes(_provider, _app, auth),
-    do: {:ok, auth["scopes"], false}
+    do: {:ok, auth["scopes"], false, []}
 
   defp team_disabled_capabilities(group_id) do
     case OrgPolicy.for_group(group_id) do

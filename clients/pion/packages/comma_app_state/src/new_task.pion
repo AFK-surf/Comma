@@ -684,6 +684,7 @@ fn AppModel::new_task_act(self : AppModel, a : AppAction) -> Array[Effect] {
               NewTaskTarget::TargetRepo(_, _, _) => return self.choose_sandbox_run(id, "")
               _ => ()
             }
+            self.new_task_exhausted_to_cloud = false
             self.new_task_cloud_effort.set("")
             let next = NewTaskDraft::{ ..d, model: Some(id), stage: NewTaskStage::NewTaskEditing }
             self.new_task.set(Some(next))
@@ -697,6 +698,7 @@ fn AppModel::new_task_act(self : AppModel, a : AppAction) -> Array[Effect] {
       match draft {
         Some(d) =>
           if editing {
+            self.new_task_exhausted_to_cloud = false
             self.new_task_cloud_effort.set(if id == "" { "" } else { effort })
             let next = NewTaskDraft::{ ..d, model: Some(id), stage: NewTaskStage::NewTaskEditing }
             self.new_task.set(Some(next))
@@ -758,6 +760,7 @@ fn AppModel::new_task_act(self : AppModel, a : AppAction) -> Array[Effect] {
             }
             self.new_task_remembered_place_holds_for.set("")
             self.new_task_auto_computer = ""
+            self.new_task_exhausted_to_cloud = false
             self.new_task_exhausted_auto.clear()
             self.new_task.set(Some(NewTaskDraft::{ ..d, target: target.unwrap_or(d.target), model: restored_model }))
             if kept is None {

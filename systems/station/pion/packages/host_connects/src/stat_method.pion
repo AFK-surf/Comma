@@ -691,7 +691,12 @@ pub fn dispatch_request_with_stream_and_cancel_and_prereserved(
     }
   }
   if method == "station_mesh" {
-    let res = execute_station_mesh_for_flag(proc_table.mesh_turn, snap.device_mode && cfg.device_mesh, conn_gen, params)
+    let mesh_enabled = should_advertise_device_mesh(
+      snap.device_mode,
+      cfg.device_mesh,
+      env_get(w, "COMMA_STATION_MESH_EXPERIMENTAL"),
+    )
+    let res = execute_station_mesh_for_flag(proc_table.mesh_turn, mesh_enabled, conn_gen, params)
     return DispatchOutcome::{
       reply: host_runtime::response_message(id, res),
       metadata_update: None,

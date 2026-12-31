@@ -192,6 +192,8 @@ export interface DeviceSettingsProps {
   cloud?: DeviceSettingsItem | undefined;
   /** What runs on the devices (Shells), rows after the online computers and the Cloud VM. */
   workloads?: readonly DeviceSettingsWorkload[];
+  /** An advisory banner above the top-level device list (e.g. a duplicate standalone CLI station on this computer). */
+  notice?: ReactNode | undefined;
   /** Under the list: a Shell being created, a failed read of them, their pages. */
   workloadsFooter?: ReactNode;
   /** The device whose page shows instead of the list. */
@@ -737,6 +739,9 @@ export function DeviceSettings(props: DeviceSettingsProps) {
               ) : null}
             </header>
             <div className="comma-devices__list">
+              {props.notice ? (
+                <p className="comma-devices__notice">{props.notice}</p>
+              ) : null}
               {/* A later page shows its progress at the end of the list. */}
               {props.loading && !props.hasMore && !rows.length && (
                 <output className="comma-devices__notice">{props.loadingLabel}</output>

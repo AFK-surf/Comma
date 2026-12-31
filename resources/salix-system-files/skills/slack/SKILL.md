@@ -7,10 +7,12 @@ requires_capability: im_connect:slack
 
 ## Messaging
 
-- Lead with the conclusion. Write normal messages in standard Markdown with `<@USER_ID>` and `<#CHANNEL_ID>` mentions; never send raw Block Kit JSON.
-- For structured briefings, alert summaries, multi-metric or status lists, and comparison tables, prefer the declarative `view` parameter paired with a short `text` summary (keep short replies in plain Markdown; keep decisions on `question` and never use `button.action.request`). Example `view`: `{"type":"surface","title":"Summary","children":[{"type":"kv","items":[{"label":"Status","value":"OK"}]},{"type":"table","columns":["Item","State"],"rows":[["api","healthy"]]}]}`
-- When a person must choose or supply a value, attach the `question` parameter on `slack.post_channel_message` or `slack.reply_message`:
-  - At most one decision per message.
-  - Keep option labels short and self-contained (1–3 short options without `detail` render as one-click buttons).
-  - When one person owns the decision, set `assignee` to that person alone.
+- Lead with the conclusion. Use standard Markdown with `<@USER_ID>` and `<#CHANNEL_ID>` mentions. Never send raw Block Kit JSON.
+- Use plain `text` alone for short replies and routine updates. For structured briefings, metric comparisons and tables, prefer a declarative `view` with short notification `text`.
+- Reserve `question` for a blocking human decision or missing value. Never ask to start work you can already do. Never use `button.action.request` for decisions.
+  - Use `type: "options"` for choices and `type: "text"` for a value only the person can supply.
+  - For one-click buttons, use 1 to 3 single-select options without `detail` (put option trade-offs in `view` or `text`; setting `detail` switches Slack to radio buttons). Keep each label self-contained and at most 24 characters.
+  - Ask one question per message. If one person owns the decision, set `assignee` to that person alone.
+  - Send `view` and `question` together in the same `slack.post_channel_message` or `slack.reply_message` call when the decision needs context. Example message fields:
+    `{"text":"Choose a release window","view":{"type":"kv","items":[{"label":"Checks","value":"Passed"}]},"question":{"type":"options","options":[{"label":"Today"},{"label":"Tomorrow"}]}}`
 - When the same item progresses, runs, or closes, update its ordinary status or progress top-level message in place with `slack.update_message` instead of posting follow-up noise (do not overwrite a message carrying an unanswered `question` card). Send a thread reply only when you need to notify someone again.

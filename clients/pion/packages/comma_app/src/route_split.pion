@@ -422,22 +422,22 @@ pub fn route_split(
         .offset(view::Live::By(fn() { (if room().single { 0.0 } else { -comma_tokens::space_md * split.folded_by(side) }, 0.0) }))
         .scale(view::Live::By(fn() { if room().single { 1.0 } else { 1.0 - (1.0 - rail_fold_scale) * split.folded_by(side) } }), about=view::Pivot::At(0.0, 0.5))
         .says(view::Live::By(fn() { Some(view::said(view::Role::Group, label=label())) }))
-        comma_ui::in_chrome(fn() { sidebar(side, split) })
+        on_chrome(side, fn() { sidebar(side, split) })
       })
     })
     // (the rail's edge: from under the window bar to the window's foot, eased out at both ends, there as far as the sidebar
     // is)
-    let _ = comma_ui::in_chrome(fn() { host.box(fn(line : view::View) -> Unit {
+    let _ = on_chrome(host, fn() { host.box(fn(line : view::View) -> Unit {
       let _ = line
       .over(view::Live::Is(true), edges=(Some(0.0), Some(0.0), None, Some(-comma_tokens::space_xs)))
       .width(view::Live::Is(Some(comma_tokens::border_width_0_5)))
       .points(view::Live::Is(false))
-      .alpha(view::Live::By(fn() { if room().single { if shown() { 1.0 } else { 0.0 } } else { rail_fold_alpha(split.fold.shown(line)) } }))
+      .alpha(view::Live::By(fn() { (if room().single { if shown() { 1.0 } else { 0.0 } } else { rail_fold_alpha(split.fold.shown(line)) }) * onboarding_look.get(line).rail }))
       .fades(view::Live::Is((0.0, rail_line_fade, 0.0, rail_line_fade)))
       let _ = line.box(fn(ink : view::View) -> Unit { let _ = ink.fill().ground(view::Live::By(fn() { comma_ui::colors().border_primary })) })
     }) })
     let _ = host.box(fn(card : view::View) -> Unit {
-      let _ = card.fill().min_width(view::Live::Is(Some(0.0))).laid_nowhere(view::Live::By(fn() { room().single && shown() }))
+      let _ = card.fill().min_width(view::Live::Is(Some(0.0))).laid_nowhere(view::Live::By(fn() { room().single && shown() })).group_alpha(view::Live::By(fn() { onboarding_look.get(host).canvas }))
       let _ = card.lays_anew(view::Live::By(fn() { route() - split.taken(route(), card) }))
       comma_ui::in_app_theme(fn() {
         panel_card(card, fn(inner : view::View) {
@@ -450,20 +450,21 @@ pub fn route_split(
     // reader looks for the way back. The handle under the pointer that pressed it glides off with it: what the pointer is
     // over is left as it is until the fold rests or the pointer moves)
     host.opens_steady(fn() { going(host) })
+    // Center the handle on the canvas panel's leading edge while expanded, and settle flush at x=0 when folded.
+    let seam_at = fn(v : view::View) -> Double {
+      let x = split.taken(route(), v) + lead(v) - (split_handle_hit_width / 2.0) * (1.0 - split.folded_by(v))
+      if x < 0.0 { 0.0 } else { x }
+    }
     host.show(fn() { !room().single && !room().crowded }, at_once=true, fn(seam : view::View) -> Unit {
       let _ = seam
       .over(view::Live::Is(true), edges=(Some(0.0), Some(0.0), None, Some(0.0)))
       .width(view::Live::Is(Some(split_handle_hit_width)))
-      .drawn_off(view::Live::By(fn() {
-        // Center the handle on the canvas panel's leading edge while expanded, and settle flush at x=0 when folded.
-        let x = split.taken(route(), seam) + lead(seam) - (split_handle_hit_width / 2.0) * (1.0 - split.folded_by(seam))
-        (if x < 0.0 { 0.0 } else { x }, 0.0)
-      }))
+      .drawn_off(view::Live::By(fn() { (seam_at(seam), 0.0) }))
       // (made again as it turns: folded it stands over the canvas, open on the chrome)
       seam.switch_by(folded, fn(hs : view::View, is_folded : Bool) -> Unit {
         let _ = hs.fill().row(view::Live::Is(true))
-        let make = fn() { split_handle_node(hs, f, split, !is_folded, label, route, rail_content=track, pointer_scope=host, active~) }
-        if is_folded { make() } else { comma_ui::in_chrome(make) }
+        let make = fn() { split_handle_node(hs, f, split, !is_folded, label, route, rail_content=track, pointer_scope=host, at=fn() { seam_at(seam) }, active~) }
+        if is_folded { make() } else { on_chrome(hs, make) }
       })
     })
   })
@@ -541,6 +542,7 @@ fn split_handle_node(
   route : () -> Double,
   rail_content~ : view::View,
   pointer_scope~ : view::View,
+  at~ : () -> Double,
   active~ : () -> Bool,
 ) -> Unit {
   let m = f.model
@@ -551,9 +553,11 @@ fn split_handle_node(
     .fill()
     .lines_up(view::Live::Is(Some(view::Along::Middle)))
     .lies_along(view::Live::Is(view::Lies::Middle))
+    .wheel_passes()
     .focusable(view::Live::Is(true))
     .cursor(view::Live::Is(Some(if expanded { view::Cursor::ResizeX } else { view::Cursor::Hand })))
     .says(view::Live::By(fn() { Some(view::said(view::Role::Button, label=name(), expanded=expanded)) }))
+    .takes(fn(w : Double, tall : Double, _at : Double) { seam_beside_grips(h, at(), w, tall) })
     let resizing : signals::Signal[Bool] = signals::signal(false)
     let down : signals::Signal[Bool] = signals::signal(false)
     let region_hint : signals::Signal[Bool] = signals::signal(false)
@@ -562,7 +566,7 @@ fn split_handle_node(
     let idle_cancel : signals::Ref[() -> Unit] = signals::ref_new(fn() { () })
     // (nothing lies over the page)
     let interactive = h.memo_by(fn() -> Bool {
-      if !active() {
+      if !active() || m.view_only {
         return false
       }
       m.settings.get() is None &&
@@ -887,6 +891,14 @@ fn split_handle_node(
         }
       })
     }
-    comma_ui::tooltip_node(f.layer, h, fn() { msg(if expanded { "home_panel_click_to_collapse" } else { "home_panel_click_to_expand" }) }, side=view::Side::Right, supporting=fn() { if expanded { msg("shell_sidebar_drag_to_resize") } else { "" } }, disabled=fn() { resizing.get() })
+    comma_ui::pointer_tip_node(
+      f.layer,
+      h,
+      fn() { msg(if expanded { "home_panel_click_to_collapse" } else { "home_panel_click_to_expand" }) },
+      side=view::Side::Right,
+      supporting=fn() { if expanded { msg("shell_sidebar_drag_to_resize") } else { "" } },
+      disabled=fn() { resizing.get() },
+      drawn_by=fn() { (at(), 0.0) },
+    )
   })
 }

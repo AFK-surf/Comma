@@ -339,6 +339,20 @@ fn initialize_classified(db : VmmDatabase) -> Result[Unit, PoolInitError] {
     Ok(_) => ()
     Err(e) => return Err(map_sqlite_init_err(e))
   }
+  match query(
+    db,
+    "CREATE TABLE IF NOT EXISTS installed_images (reference TEXT PRIMARY KEY NOT NULL, digest TEXT NOT NULL, platform TEXT NOT NULL)",
+  ) {
+    Ok(_) => ()
+    Err(e) => return Err(map_sqlite_init_err(e))
+  }
+  match query(
+    db,
+    "CREATE TABLE IF NOT EXISTS volumes (scope_id TEXT NOT NULL, volume_id TEXT NOT NULL, owner_uid TEXT NOT NULL, owner_gid TEXT NOT NULL, mode TEXT NOT NULL, PRIMARY KEY(scope_id, volume_id))",
+  ) {
+    Ok(_) => ()
+    Err(e) => return Err(map_sqlite_init_err(e))
+  }
   Ok(())
 }
 
@@ -2166,4 +2180,127 @@ pub fn EmbeddedVmmHost::reconcile_after_restart(
       None => Err("Embedded VMM host is closed")
     }
   })
+}
+
+pub struct InstalledImageRecord {
+  pub reference : String
+  pub digest : String
+  pub platform : String
+}
+
+pub struct VolumeRecord {
+  pub scope_id : String
+  pub volume_id : String
+  pub owner_uid : String
+  pub owner_gid : String
+  pub mode : String
+}
+
+pub fn record_installed_image(
+  host : VmmHost,
+  reference : String,
+  digest : String,
+  platform : String,
+) -> Result[Unit, String] {
+  if reference == "" || digest == "" {
+    return Err("reference and digest are required")
+  }
+  let plat = if platform != "" { platform } else { "linux/arm64" }
+  transaction(host.db, fn() {
+    let _ = query(
+      host.db,
+      "INSERT INTO installed_images (reference, digest, platform) VALUES (?, ?, ?) ON CONFLICT(reference) DO UPDATE SET digest=excluded.digest, platform=excluded.platform",
+      [reference, digest, plat],
+    )?
+    Ok(())
+  })
+}
+
+pub fn list_installed_images(host : VmmHost) -> Result[Array[InstalledImageRecord], String] {
+  let rows = query(
+    host.db,
+    "SELECT reference, digest, platform FROM installed_images ORDER BY reference",
+  )?
+  let out : Array[InstalledImageRecord] = []
+  for row in rows {
+    if row.length() >= 3 {
+      out.push(
+        InstalledImageRecord::{
+          reference: row[0],
+          digest: row[1],
+          platform: row[2],
+        },
+      )
+    }
+  }
+  Ok(out)
+}
+
+pub fn record_volume(
+  host : VmmHost,
+  scope_id : String,
+  volume_id : String,
+  owner_uid : String,
+  owner_gid : String,
+  mode : String,
+) -> Result[Unit, String] {
+  if scope_id == "" || volume_id == "" {
+    return Err("scope_id and volume_id are required")
+  }
+  transaction(host.db, fn() {
+    let _ = query(
+      host.db,
+      "INSERT INTO volumes (scope_id, volume_id, owner_uid, owner_gid, mode) VALUES (?, ?, ?, ?, ?) ON CONFLICT(scope_id, volume_id) DO UPDATE SET owner_uid=excluded.owner_uid, owner_gid=excluded.owner_gid, mode=excluded.mode",
+      [scope_id, volume_id, owner_uid, owner_gid, mode],
+    )?
+    Ok(())
+  })
+}
+
+pub fn delete_volume_record(
+  host : VmmHost,
+  scope_id : String,
+  volume_id : String,
+) -> Result[Unit, String] {
+  if scope_id == "" || volume_id == "" {
+    return Err("scope_id and volume_id are required")
+  }
+  transaction(host.db, fn() {
+    let _ = query(
+      host.db,
+      "DELETE FROM volumes WHERE scope_id = ? AND volume_id = ?",
+      [scope_id, volume_id],
+    )?
+    Ok(())
+  })
+}
+
+pub fn list_volumes(host : VmmHost, scope_id : String) -> Result[Array[VolumeRecord], String] {
+  let rows = if scope_id != "" {
+    query(
+      host.db,
+      "SELECT scope_id, volume_id, owner_uid, owner_gid, mode FROM volumes WHERE scope_id = ? ORDER BY volume_id",
+      [scope_id],
+    )?
+  } else {
+    query(
+      host.db,
+      "SELECT scope_id, volume_id, owner_uid, owner_gid, mode FROM volumes ORDER BY scope_id, volume_id",
+    )?
+  }
+  let out : Array[VolumeRecord] = []
+  for row in rows {
+    if row.length() >= 5 {
+      out.push(
+        VolumeRecord::{
+          scope_id: row[0],
+          volume_id: row[1],
+          owner_uid: row[2],
+          owner_gid: row[3],
+          mode: row[4],
+        },
+      )
+    }
+  }
+  Ok(out)
 }

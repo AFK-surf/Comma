@@ -5,6 +5,22 @@ defmodule SalixIM.Provider.Slack.ThreadHistory do
 
   alias SalixIM.Provider.Slack.{MessageReferences, Permalink, TableBlocks, TaskCards}
 
+  @skipped_block_types ~w(
+    table task_card actions input message_mention button overflow checkboxes radio_buttons
+    datepicker timepicker datetimepicker workflow_button static_select external_select
+    users_select conversations_select channels_select multi_static_select
+    multi_external_select multi_users_select multi_conversations_select
+    multi_channels_select plain_text_input email_text_input url_text_input
+    number_input rich_text_input file_input
+  )
+  @skipped_block_keys ~w(
+    actions accessory element option options initial_option initial_options
+    option_groups confirm dispatch_action_config
+  )
+  @block_text_keys ~w(text alt_text title subtitle body subtext description fallback status)
+  @attachment_text_keys ~w(pretext author_name title text footer fallback)
+  @max_block_text_chars 64_000
+
   @spec result(map(), keyword()) :: map()
   def result(response, opts \\ []) when is_map(response) do
     summary_opts = Keyword.take(opts, [:channel_id, :base_url, :keep_channel, :compact])
@@ -156,6 +172,7 @@ defmodule SalixIM.Provider.Slack.ThreadHistory do
     # visible output links. Tables keep their cells as Markdown. Raw blocks,
     # actions and private file URLs stay out.
     base
+    |> maybe_put_block_text(message)
     |> maybe_put_channel(message, opts)
     |> maybe_put_permalink(message, opts)
     |> maybe_put_reactions(message["reactions"])
@@ -163,6 +180,177 @@ defmodule SalixIM.Provider.Slack.ThreadHistory do
     |> maybe_put_tables(TableBlocks.from_message(message))
     |> maybe_put_source_references(MessageReferences.from_message(message))
     |> maybe_put_task_cards(TaskCards.from_message(message))
+  end
+
+  defp maybe_put_block_text(base, message) do
+    raw_blocks = message["blocks"]
+    raw_attachments = message["attachments"]
+
+    if (is_list(raw_blocks) and raw_blocks != []) or
+         (is_list(raw_attachments) and raw_attachments != []) do
+      base_text = if is_binary(base["text"]), do: base["text"], else: ""
+
+      extra =
+        (block_fragments(raw_blocks) ++ attachment_fragments(raw_attachments))
+        |> Enum.map(&(&1 |> scrub_private_file_urls() |> String.trim()))
+        |> Enum.reject(&(&1 == ""))
+        |> then(fn fragments ->
+          if base_text == "",
+            do: fragments,
+            else: Enum.reject(fragments, &String.contains?(base_text, &1))
+        end)
+        |> Enum.uniq()
+        |> Enum.join("\n")
+        |> String.slice(0, @max_block_text_chars)
+
+      case extra do
+        "" ->
+          base
+
+        _ ->
+          Map.put(base, "text", if(base_text == "", do: extra, else: base_text <> "\n" <> extra))
+      end
+    else
+      base
+    end
+  end
+
+  defp block_fragments(list) when is_list(list), do: Enum.flat_map(list, &block_fragments/1)
+
+  defp block_fragments(%{"type" => type}) when type in @skipped_block_types, do: []
+
+  defp block_fragments(%{"type" => "user", "user_id" => id}) when is_binary(id) and id != "",
+    do: ["<@#{id}>"]
+
+  defp block_fragments(%{"type" => "channel", "channel_id" => id})
+       when is_binary(id) and id != "",
+       do: ["<##{id}>"]
+
+  defp block_fragments(%{"type" => "usergroup", "usergroup_id" => id})
+       when is_binary(id) and id != "",
+       do: ["<!subteam^#{id}>"]
+
+  defp block_fragments(%{"type" => "broadcast", "range" => range})
+       when is_binary(range) and range != "",
+       do: ["<!#{range}>"]
+
+  defp block_fragments(%{"type" => "emoji", "name" => name}) when is_binary(name) and name != "",
+    do: [":#{name}:"]
+
+  defp block_fragments(%{"type" => "link"} = link) do
+    url = if is_binary(link["url"]), do: String.trim(link["url"]), else: ""
+    text = if is_binary(link["text"]), do: String.trim(link["text"]), else: ""
+
+    cond do
+      private_file_url?(url) ->
+        if text != "" and not private_file_url?(text), do: [text], else: []
+
+      text != "" ->
+        [text]
+
+      url != "" ->
+        [url]
+
+      true ->
+        []
+    end
+  end
+
+  defp block_fragments(%{} = map) do
+    direct =
+      Enum.flat_map(@block_text_keys, fn key ->
+        case Map.get(map, key) do
+          value when is_binary(value) -> [value]
+          _ -> []
+        end
+      end)
+
+    nested =
+      map
+      |> Map.keys()
+      |> Enum.sort()
+      |> Enum.flat_map(fn key ->
+        cond do
+          key in @skipped_block_keys ->
+            []
+
+          true ->
+            case Map.get(map, key) do
+              value when is_map(value) or is_list(value) -> block_fragments(value)
+              _ -> []
+            end
+        end
+      end)
+
+    direct ++ nested
+  end
+
+  defp block_fragments(_other), do: []
+
+  defp attachment_fragments(list) when is_list(list) do
+    list
+    |> Enum.reject(&match?(%{"is_msg_unfurl" => true}, &1))
+    |> Enum.flat_map(&attachment_entry_fragments/1)
+  end
+
+  defp attachment_fragments(_other), do: []
+
+  defp attachment_entry_fragments(%{} = att) do
+    direct =
+      Enum.flat_map(@attachment_text_keys, fn key ->
+        case Map.get(att, key) do
+          value when is_binary(value) -> [value]
+          _ -> []
+        end
+      end)
+
+    fields =
+      case att["fields"] do
+        list when is_list(list) ->
+          Enum.flat_map(list, fn
+            %{} = field ->
+              Enum.flat_map(["title", "value"], fn key ->
+                case Map.get(field, key) do
+                  value when is_binary(value) -> [value]
+                  _ -> []
+                end
+              end)
+
+            _ ->
+              []
+          end)
+
+        _ ->
+          []
+      end
+
+    blocks =
+      case att["blocks"] do
+        list when is_list(list) -> block_fragments(list)
+        _ -> []
+      end
+
+    direct ++ fields ++ blocks
+  end
+
+  defp attachment_entry_fragments(_other), do: []
+
+  defp private_file_url?(str) when is_binary(str),
+    do: String.contains?(String.downcase(str), "files.slack.com")
+
+  defp scrub_private_file_urls(text) when is_binary(text) do
+    text
+    |> then(fn str ->
+      Regex.replace(
+        ~r/<https?:\/\/[^|>]*files\.slack\.com[^|>]*\|([^>]+)>/iu,
+        str,
+        fn _full, label ->
+          if private_file_url?(label), do: "", else: label
+        end
+      )
+    end)
+    |> String.replace(~r/<https?:\/\/[^>]*files\.slack\.com[^>]*>/iu, "")
+    |> String.replace(~r/https?:\/\/\S*files\.slack\.com\S*/iu, "")
   end
 
   defp maybe_put_channel(base, message, opts) do

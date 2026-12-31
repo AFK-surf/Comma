@@ -1,3 +1,4 @@
+import { initializeCommaI18n } from "@comma/i18n";
 // The icons under a device's picture ask the core and say what came of it: only what the station lists shows, a screenshot
 // can go on to Ask Comma, a recording's movie is saved when it stops, a refusal says the station's words.
 import type { ListedScreen } from "@comma/core-client";
@@ -70,6 +71,7 @@ beforeEach(() =>
   }))
 );
 afterEach(() => {
+  initializeCommaI18n(["en"]);
   cleanup();
   calls.length = 0;
   answers.clear();
@@ -77,6 +79,21 @@ afterEach(() => {
 });
 
 describe("the debug icons", () => {
+  it("keeps the install size explanation in the current language without asking the station", async () => {
+    bar();
+    const file = new File([], "large.ipa");
+    Object.defineProperty(file, "size", { value: 1024 ** 3 + 1 });
+    fireEvent.change(await screen.findByTestId("remote-screen-debug-file"), {
+      target: { files: [file] },
+    });
+    expect(toasts.error).toHaveBeenCalledTimes(1);
+    const { description } = toasts.error.mock.calls[0]![1];
+    initializeCommaI18n(["zh-CN"]);
+    expect(description()).toBe("文件太大，无法从这里安装。");
+    initializeCommaI18n(["en"]);
+    expect(description()).toBe("That file is too large to install from here.");
+    expect(calls.some((call) => call.name === "devices.installScreenApp")).toBe(false);
+  });
   it("are named by tooltip, and only what the station lists", () => {
     bar({
       screen: {
@@ -133,12 +150,16 @@ describe("the debug icons", () => {
 
   it("say the station's words when it refuses", async () => {
     answers.set("devices.screenDebug:restart", () => {
-      throw new Error("only a view in Control may do that");
+      throw Object.assign(new Error("The station answered 403."), {
+        code: "forbidden",
+        status: 403,
+        detail: { message: "only a view in Control may do that" },
+      });
     });
     bar();
     fireEvent.click(button(/restart app/i));
     await waitFor(() => expect(toasts.error).toHaveBeenCalled());
-    expect(toasts.error.mock.calls[0]![1].description).toBe(
+    expect(toasts.error.mock.calls[0]![1].description()).toBe(
       "only a view in Control may do that"
     );
   });
@@ -154,10 +175,11 @@ describe("the debug icons", () => {
     await waitFor(() => expect(toasts.success).toHaveBeenCalled());
     const options = toasts.success.mock.calls[0]![1];
     expect(options.description).toBe("shot.png");
-    expect(options.actions.map((a: { label: string }) => a.label)).toEqual([
-      "Ask Comma",
-      "Show in Finder",
-    ]);
+    expect(
+      options.actions.map((a: { label: string | (() => string) }) =>
+        typeof a.label === "function" ? a.label() : a.label
+      )
+    ).toEqual(["Ask Comma", "Show in Finder"]);
     options.actions[0].onPress();
     const blob = (onAskComma.mock.calls[0] as unknown as [Blob])[0];
     expect([blob.size, blob.type]).toEqual([2, "image/png"]);

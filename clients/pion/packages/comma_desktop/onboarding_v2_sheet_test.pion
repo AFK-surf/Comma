@@ -1,0 +1,86 @@
+import "comma_app"
+import "comma_app_state"
+import "comma_ui"
+import "ui"
+import "view"
+
+fn v2_sheet(scr : FakeScreens) -> OnboardingSheet {
+  let b = signed_in_bridge(platform=comma_app_state::Platform::MacOS)
+  b.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::OnboardingBeginDesktop(true, true)))
+  let s = install_onboarding_sheet(b, ports=scr.ports())
+  s.present()
+  s
+}
+
+fn v2_sheet_tree(s : OnboardingSheet) -> ui::Tester {
+  let t = ui::Tester::tree(fn(root : view::View) { s.tree(root) }, w=1512.0, h=949.0, theme=comma_ui::ui_theme)
+  t.run_for(4500.0)
+  t
+}
+
+test "sheet: v2 passes clicks immediately and hands off exactly once on the visible stage timeline" {
+  let scr = fake_screens()
+  let s = v2_sheet(scr)
+  let m = s.bridge.model
+  let rev = m.onboarding_handoff_rev.untracked()
+  let t = v2_sheet_tree(s)
+  t.click(view::Role::Button, label=comma_app::msg("onboarding_close"))
+  t.frame(ms=16.0)
+  debug_assert(scr.clicks == [false, true] && scr.closed == [] && scr.mains == [false])
+  debug_assert(comma_app::onboarding_completed(m) && sheet_wanted(m.more.onboarding.untracked()))
+  t.run_for(900.0)
+  debug_assert(scr.closed == [] && m.onboarding_handoff_rev.untracked() == rev)
+  t.run_for(420.0)
+  debug_assert(scr.closed == [3] && scr.mains == [false, true] && s.watch is None)
+  debug_assert(m.onboarding_handoff_rev.untracked() == rev + 1)
+  t.dispose()
+  comma_app::set_onboarding_windowed(false)
+}
+
+test "sheet: v2 logout preserves progress, quit preserves progress and keeps main hidden, external close records completion and releases main" {
+  for reason in ["quit", "logout", "external"] {
+    let scr = fake_screens()
+    let s = v2_sheet(scr)
+    let m = s.bridge.model
+    let key = "onboardingResume:" + m.user_id.untracked()
+    let t = v2_sheet_tree(s)
+    t.click(view::Role::Button, label=comma_app::msg("onboarding_intro_start"))
+    t.run_for(2000.0)
+    let raw = m.pref(key, "")
+    debug_assert(comma_app_state::parse_ob_resume(raw) is Some(_) && !comma_app::onboarding_completed(m))
+    if reason == "quit" {
+      s.close_for_quit()
+      debug_assert(scr.mains == [false] && !comma_app::onboarding_completed(m) && m.pref(key, "") == raw)
+    } else if reason == "logout" {
+      m.act(comma_app_state::AppAction::SignedOut)
+      t.frame(ms=16.0)
+      debug_assert(scr.mains == [false, true] && m.pref("onboardingCompletedUserIds", "") == "" && m.pref(key, "") == raw)
+    } else {
+      scr.live = false
+      s.handle_external_close()
+      debug_assert(scr.mains == [false, true] && comma_app::onboarding_completed(m) && m.pref(key, "") == "")
+      debug_assert(!sheet_wanted(m.more.onboarding.untracked()))
+    }
+    debug_assert(s.wid == 0 && s.watch is None)
+    t.dispose()
+    comma_app::set_onboarding_windowed(false)
+  }
+}
+
+test "sheet: v2 a hundred account changes and closes release every before-frame listener" {
+  let scr = fake_screens()
+  let s = v2_sheet(scr)
+  let t = ui::Tester::tree(fn(_ : view::View) { () })
+  for i in 0..<100 {
+    s.bridge.model.act(comma_app_state::AppAction::AccountSwitched(if i % 2 == 0 { "alice" } else { "bob" }))
+    s.present()
+    let before = scr.asked
+    t.frame(ms=16.0)
+    debug_assert(scr.asked == before + 1)
+    s.close_now()
+    t.frame(ms=16.0)
+    debug_assert(s.watch is None && scr.asked == before + 1)
+  }
+  t.dispose()
+  comma_app::set_onboarding_windowed(false)
+}

@@ -17,6 +17,7 @@ import { AppCommandPalette } from "./AppCommandPalette";
 
 type AppShortcutRunner = (id: AppShortcutId) => void;
 type FilePreviewOpener = ChatSidebarActions["openFilePreview"];
+type AscOpener = ChatSidebarActions["openAscInActiveHost"];
 
 type CommandPaletteContextValue = {
   /**
@@ -42,6 +43,12 @@ type CommandPaletteContextValue = {
    * sidebar sits below this provider, in the product layout.
    */
   provideFilePreview: (open: FilePreviewOpener) => () => void;
+  /**
+   * Lends the palette the Chat Sidebar's App Store Connect overview opener for
+   * as long as the returned release stands, so choosing App Store Connect opens
+   * it beside the active chat or page.
+   */
+  provideAscOpener: (open: AscOpener) => () => void;
   toggle: () => void;
 };
 
@@ -100,6 +107,17 @@ export function CommandPaletteProvider({ children }: { children: ReactNode }) {
     setFilePreview(entry);
     return () => setFilePreview((current) => (current === entry ? undefined : current));
   }, []);
+  const [ascOpener, setAscOpener] = useState<{ open: AscOpener }>();
+  const provideAscOpener = useCallback((openAsc: AscOpener) => {
+    const entry = { open: openAsc };
+    setAscOpener(entry);
+    return () => setAscOpener((current) => (current === entry ? undefined : current));
+  }, []);
+  const openAscOverview = useMemo(
+    () =>
+      ascOpener ? (workspaceId: string) => ascOpener.open({ workspaceId }) : undefined,
+    [ascOpener]
+  );
   const paletteElement = useMemo(
     () =>
       guest ? null : (
@@ -110,10 +128,19 @@ export function CommandPaletteProvider({ children }: { children: ReactNode }) {
             open={isOpen}
             {...(shortcutRunner ? { runShortcut: shortcutRunner.run } : {})}
             {...(filePreview ? { openFilePreview: filePreview.open } : {})}
+            {...(openAscOverview ? { openAsc: openAscOverview } : {})}
           />
         </ChatConsumerBoundary>
       ),
-    [closeAfterAction, filePreview, guest, handleOpenChange, isOpen, shortcutRunner]
+    [
+      closeAfterAction,
+      filePreview,
+      guest,
+      handleOpenChange,
+      isOpen,
+      openAscOverview,
+      shortcutRunner,
+    ]
   );
   const value = useMemo(
     () => ({
@@ -122,6 +149,7 @@ export function CommandPaletteProvider({ children }: { children: ReactNode }) {
       isOpen,
       open,
       paletteElement,
+      provideAscOpener,
       provideFilePreview,
       provideShortcutRunner,
       toggle,
@@ -132,6 +160,7 @@ export function CommandPaletteProvider({ children }: { children: ReactNode }) {
       isOpen,
       open,
       paletteElement,
+      provideAscOpener,
       provideFilePreview,
       provideShortcutRunner,
       toggle,
@@ -169,4 +198,10 @@ export function useProvideCommandPaletteShortcutRunner(run: AppShortcutRunner) {
 export function useProvideCommandPaletteFilePreview(openPreview: FilePreviewOpener) {
   const { provideFilePreview } = useCommandPalette();
   useEffect(() => provideFilePreview(openPreview), [openPreview, provideFilePreview]);
+}
+
+/** Offers the palette the Chat Sidebar's App Store Connect overview opener while mounted. */
+export function useProvideCommandPaletteAscOpener(openAsc: AscOpener) {
+  const { provideAscOpener } = useCommandPalette();
+  useEffect(() => provideAscOpener(openAsc), [openAsc, provideAscOpener]);
 }

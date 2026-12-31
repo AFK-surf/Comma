@@ -8,6 +8,7 @@ import {
   useSyncExternalStore,
   type ReactNode,
 } from "react";
+import { messages as liveMessages } from "@comma/i18n";
 import { useCommaI18n, useCommaMessages } from "@comma/i18n/react";
 import {
   sessionExpectation,
@@ -69,9 +70,9 @@ export function CommaAuthGate({
   useEffect(
     () =>
       guest?.subscribeImported(() => {
-        toast.success(messages.auth_guest_chat_imported());
+        toast.success(liveMessages.auth_guest_chat_imported());
       }),
-    [guest, messages]
+    [guest]
   );
 
   // OAuth IdP round trip (RFC §5, PR 7): the API's authorize endpoint
@@ -215,11 +216,11 @@ export function CommaAuthGate({
     if (previous !== undefined && previous !== signedInUserId && signedInEmail) {
       toast.info(
         asked
-          ? messages.auth_account_switched_to({ email: signedInEmail })
-          : messages.auth_account_switched({ email: signedInEmail })
+          ? liveMessages.auth_account_switched_to({ email: signedInEmail })
+          : liveMessages.auth_account_switched({ email: signedInEmail })
       );
     }
-  }, [messages, signedInEmail, signedInUserId, snapshot.phase]);
+  }, [signedInEmail, signedInUserId, snapshot.phase]);
 
   const contextValue = useMemo<CommaAuthContextValue | undefined>(() => {
     if (snapshot.phase !== "signed_in" || !sessionTransport) {

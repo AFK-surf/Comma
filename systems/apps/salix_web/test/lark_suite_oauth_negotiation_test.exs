@@ -169,9 +169,129 @@ defmodule SalixWeb.LarkSuiteOAuthNegotiationTest do
                )
 
       assert begun.device_code == "dc-retry-ok"
+      assert begun.requested_scopes == ScopeCatalog.member_baseline_scopes()
+      assert begun.app_unavailable_scopes == []
       [first, second] = Agent.get(attempts, & &1)
       assert "im:message" in first
       refute "im:message" in second
+    end
+
+    test "#{provider}: device flow carries app_unavailable_scopes from begin to poll across cold ETS",
+         %{tenant_id: tenant_id, group_id: group_id} do
+      provider = @provider
+      omitted = "calendar:calendar:readonly"
+      app_enabled = ScopeCatalog.member_baseline_scopes() -- [omitted]
+      connect_id = "#{provider}-owner-dev"
+
+      {:ok, _} =
+        SalixStore.CasRecord.create(
+          SalixStore.Keys.ctl_im_connect(group_id, connect_id),
+          %{
+            "tenant_id" => tenant_id,
+            "group_id" => group_id,
+            "connect_id" => connect_id,
+            "provider" => provider,
+            "status" => "connected",
+            "owner_only" => true,
+            "owner_open_id" => "ou_lin_dev",
+            "app_id" => "cli_#{provider}",
+            "app_secret" => "sec_#{provider}"
+          }
+        )
+
+      app_source = %{
+        "kind" => "lark_im_connect",
+        "group_id" => group_id,
+        "connect_id" => connect_id
+      }
+
+      plug = fn conn, _opts ->
+        body =
+          case conn.request_path do
+            "/device" ->
+              %{
+                "device_code" => "dc-cold-ets",
+                "user_code" => "USER-1",
+                "verification_uri_complete" => "https://example.com/verify",
+                "expires_in" => 300,
+                "interval" => 5
+              }
+
+            "/token" ->
+              %{
+                "code" => 0,
+                "access_token" => "u-dev-tok",
+                "refresh_token" => "u-dev-ref",
+                "expires_in" => 7200,
+                "scope" => Enum.join(app_enabled, " ")
+              }
+
+            "/user_info" ->
+              %{"code" => 0, "data" => %{"open_id" => "ou_lin_dev", "name" => "Lin"}}
+          end
+
+        conn
+        |> Plug.Conn.put_resp_content_type("application/json")
+        |> Plug.Conn.send_resp(200, Jason.encode!(body))
+      end
+
+      server =
+        start_supervised!(
+          {Bandit, plug: plug, ip: {127, 0, 0, 1}, port: 0},
+          id: :"dev_cold_ets_bandit_#{provider}"
+        )
+
+      {:ok, {_ip, port}} = ThousandIsland.listener_info(server)
+      base = "http://127.0.0.1:#{port}"
+
+      SystemsRuntime.put_env(:salix_store, :oauth_endpoint_overrides, %{
+        provider => %{
+          "device_authorization_url" => base <> "/device",
+          "device_token_url" => base <> "/token",
+          "api_url" => base <> "/user_info"
+        }
+      })
+
+      SystemsRuntime.put_env(:salix_store, :lark_app_scopes_fn, fn ^provider, _app ->
+        {:ok, MapSet.new(app_enabled)}
+      end)
+
+      assert {:ok, begun} =
+               OAuthFlow.begin_member_device(
+                 tenant_id,
+                 provider,
+                 ScopeCatalog.desired_member_scopes(),
+                 app_source,
+                 group_id: group_id
+               )
+
+      assert begun.app_unavailable_scopes == [omitted]
+      assert begun.app_client_id == "cli_#{provider}"
+
+      # Simulate polling on another node with cold ETS and no outbound scope probe.
+      AppScopes.reset_cache()
+
+      SystemsRuntime.put_env(:salix_store, :lark_app_scopes_fn, fn _provider, _app ->
+        raise "poll_member_device must not probe app scopes over HTTP"
+      end)
+
+      assert {:ok, %{"connection_id" => conn_id}} =
+               OAuthFlow.poll_member_device(
+                 tenant_id,
+                 group_id,
+                 provider,
+                 begun.device_code,
+                 app_source,
+                 %{"user_id" => "usr_lin", "workspace_id" => "ws_lin"},
+                 "#{provider}-member",
+                 requested_scopes: begun.requested_scopes,
+                 app_unavailable_scopes: begun.app_unavailable_scopes,
+                 app_client_id: begun.app_client_id
+               )
+
+      assert {:ok, conn_rec} = SalixStore.OAuth.get(conn_id)
+      assert conn_rec["app_unavailable_scopes"] == [omitted]
+      assert conn_rec["app_client_id"] == begun.app_client_id
     end
 
     test "#{provider}: incremental reauthorization preserves existing granted scopes for same owner",

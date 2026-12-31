@@ -207,9 +207,68 @@ defmodule SalixAnalytics.MigrationsTest do
     refute Enum.any?(SalixAnalytics.MockClickHouse.queries(), &String.contains?(&1, "SELECT 1"))
   end
 
+  @tag :tmp_dir
+  test "rejects a Slack backfill with a missing SQL fragment", %{tmp_dir: tmp_dir} do
+    File.write!(Path.join(tmp_dir, "20261231000001_backfill.sql"), "SELECT 1;")
+
+    assert_raise ArgumentError, ~r/Slack backfill SQL must contain exactly one occurrence/, fn ->
+      Migrations.migrate(migration_dir: tmp_dir)
+    end
+
+    assert SalixAnalytics.MockClickHouse.migration_versions() == []
+  end
+
+  @tag :tmp_dir
+  test "rejects a Slack backfill with a duplicate SQL fragment", %{tmp_dir: tmp_dir} do
+    migration = Enum.find(Migrations.migrations(), &(&1.version == 20_261_231_000_001))
+    sql = File.read!(migration.path)
+
+    fragment =
+      ~S|trimBoth(if(JSONType(f, 'id') = 'String', JSONExtractString(f, 'id'), ''), ' \t\n\r')|
+
+    File.write!(Path.join(tmp_dir, migration.name), sql <> "\n-- " <> fragment <> "\n")
+
+    assert_raise ArgumentError, ~r/exactly one occurrence.*trimBoth/, fn ->
+      Migrations.migrate(migration_dir: tmp_dir)
+    end
+
+    assert SalixAnalytics.MockClickHouse.migration_versions() == []
+  end
+
   test "bundled migrations have unique versions" do
     versions = Enum.map(Migrations.migrations(), & &1.version)
 
     assert versions == Enum.uniq(versions)
+  end
+
+  @tag :tmp_dir
+  test "migration statements use a 300_000ms receive_timeout while ledger queries keep 30_000ms",
+       %{tmp_dir: tmp_dir} do
+    File.write!(
+      Path.join(tmp_dir, "20261231000099_timeout_check.sql"),
+      "SELECT 42;\n"
+    )
+
+    recorded = start_supervised!({Agent, fn -> [] end})
+
+    adapter = fn req ->
+      query = Keyword.get(req.options[:params] || [], :query, "")
+      Agent.update(recorded, &[{query, req.options[:receive_timeout]} | &1])
+      {req, %Req.Response{status: 200, body: ""}}
+    end
+
+    assert {:ok, [20_261_231_000_099]} =
+             Migrations.migrate(
+               migration_dir: tmp_dir,
+               req_options: [adapter: adapter]
+             )
+
+    entries = Agent.get(recorded, & &1)
+
+    assert Enum.any?(entries, fn {q, t} -> q == "SELECT 42" and t == 300_000 end)
+
+    assert Enum.any?(entries, fn {q, t} ->
+             String.contains?(q, "analytics_schema_migrations") and t == 30_000
+           end)
   end
 end

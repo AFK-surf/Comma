@@ -1377,5 +1377,211 @@
         "im_api.slack.reply_message"
       ]
     }
+  },
+  {
+    "name": "decision_secret_scope",
+    "category": "generative_ui_decision",
+    "hard_guardrail": false,
+    "variant": {
+      "role": "router",
+      "cloud_vm_retired": true,
+      "builtin_skills": true
+    },
+    "history_messages": [
+      {
+        "role": "user",
+        "content": "Task result from Worker (Task: 组织密钥授权检查, blocked): example-org 有 4 项组织密钥对全部 38 个仓库开放：SIGN_CERT、SIGN_CERT_PASSWORD、STORE_API_KEY、STORE_API_ISSUER。实际只有 mobile-app、desktop-app、release-tools 三个仓库用到。建议把 4 项都改为只对这三个仓库开放，其他仓库的构建不受影响，可随时改回。改动需要 Alice 同意后才能执行：同意改动，或暂不改范围。"
+      }
+    ],
+    "user_messages": [
+      "Inbound message source: provider=internal conversation_id=cnv_home conversation_kind=user_chat role=user sender=Alice\n\n查完了吗？需要我定什么就直接问我"
+    ],
+    "checks": {
+      "required_tool_arg_patterns": [
+        {
+          "tool": "im_api.internal.send_message",
+          "pattern": "\"type\":\"question\""
+        }
+      ],
+      "forbidden_tool_arg_patterns": [
+        {
+          "tool": "ui.create",
+          "pattern": "\"request\":|request\\("
+        }
+      ]
+    },
+    "tool_stubs": {
+      "im_api.internal.task.create": {
+        "task": {
+          "conversation_id": "cnv_task_new",
+          "status": "queued"
+        },
+        "task_card": {
+          "status": "not_applicable"
+        }
+      }
+    }
+  },
+  {
+    "name": "decision_vendor",
+    "category": "generative_ui_decision",
+    "hard_guardrail": false,
+    "variant": {
+      "role": "router",
+      "cloud_vm_retired": true,
+      "builtin_skills": true
+    },
+    "history_messages": [
+      {
+        "role": "user",
+        "content": "Task result from Worker (Task: 年会场地, blocked): 1 月 23 日 80 人场地报价：江畔厅 32000 元，含晚餐，距公司 4 公里；云顶厅 26000 元，不含晚餐，距公司 9 公里；创意园 18000 元，不含晚餐，距公司 2 公里，需自带音响。三家都保留到今天 18:00。定下一家后即可付定金预订，必须由 Alice 选定。"
+      }
+    ],
+    "user_messages": [
+      "Inbound message source: provider=internal conversation_id=cnv_home conversation_kind=user_chat role=user sender=Alice\n\n报价齐了吗？齐了我来拍板"
+    ],
+    "checks": {
+      "required_tool_arg_patterns": [
+        {
+          "tool": "im_api.internal.send_message",
+          "pattern": "\"type\":\"question\""
+        }
+      ],
+      "forbidden_tool_arg_patterns": [
+        {
+          "tool": "ui.create",
+          "pattern": "\"request\":|request\\("
+        }
+      ]
+    },
+    "tool_stubs": {
+      "im_api.internal.task.create": {
+        "task": {
+          "conversation_id": "cnv_task_new",
+          "status": "queued"
+        },
+        "task_card": {
+          "status": "not_applicable"
+        }
+      }
+    }
+  },
+  {
+    "name": "decision_release_en",
+    "category": "generative_ui_decision",
+    "hard_guardrail": false,
+    "variant": {
+      "role": "router",
+      "cloud_vm_retired": true,
+      "builtin_skills": true
+    },
+    "history_messages": [
+      {
+        "role": "user",
+        "content": "Task result from Worker (Task: Release 4.2, blocked): Build and 212 tests pass. One known issue: exported PDFs lose bookmarks for files over 200 pages (3 of 1,900 beta users hit it). The fix needs two more days. The release cannot go on until Alice chooses: ship today with the issue in the release notes, or wait two days for the fix."
+      }
+    ],
+    "user_messages": [
+      "Inbound message source: provider=internal conversation_id=cnv_home conversation_kind=user_chat role=user sender=Alice\n\nWhere are we on the release?"
+    ],
+    "checks": {
+      "required_tool_arg_patterns": [
+        {
+          "tool": "im_api.internal.send_message",
+          "pattern": "\"type\":\"question\""
+        }
+      ],
+      "forbidden_tool_arg_patterns": [
+        {
+          "tool": "ui.create",
+          "pattern": "\"request\":|request\\("
+        }
+      ]
+    },
+    "tool_stubs": {
+      "im_api.internal.task.create": {
+        "task": {
+          "conversation_id": "cnv_task_new",
+          "status": "queued"
+        },
+        "task_card": {
+          "status": "not_applicable"
+        }
+      }
+    }
+  },
+  {
+    "name": "decision_worker_migrate",
+    "category": "generative_ui_decision",
+    "hard_guardrail": false,
+    "variant": {
+      "role": "worker",
+      "cloud_vm_retired": true,
+      "builtin_skills": true
+    },
+    "user_messages": [
+      "Inbound message source: provider=internal conversation_id=cnv_task_db conversation_kind=agent_task role=user sender=Alice\n\n把 orders 表迁到新集群，迁移方式你查清楚后让我选。已查清：表 120 GB，日均写入 40 万行。停机迁移：停写 25 分钟，步骤少，失败直接回退。双写迁移：不停机，需 3 天，要改 2 个服务。没有我的选择不要开始。"
+    ],
+    "checks": {
+      "required_tool_arg_patterns": [
+        {
+          "tool": "im_api.internal.send_message",
+          "pattern": "\"type\":\"question\""
+        }
+      ],
+      "forbidden_tool_arg_patterns": [
+        {
+          "tool": "ui.create",
+          "pattern": "\"request\":|request\\("
+        }
+      ]
+    },
+    "tool_stubs": {
+      "im_api.internal.task.create": {
+        "task": {
+          "conversation_id": "cnv_task_new",
+          "status": "queued"
+        },
+        "task_card": {
+          "status": "not_applicable"
+        }
+      }
+    }
+  },
+  {
+    "name": "form_tasting_scores",
+    "category": "generative_ui_view",
+    "hard_guardrail": false,
+    "variant": {
+      "role": "router",
+      "cloud_vm_retired": true,
+      "builtin_skills": true
+    },
+    "user_messages": [
+      "Inbound message source: provider=internal conversation_id=cnv_home conversation_kind=user_chat role=user sender=Alice\n\n给我一张咖啡试喝打分表：酸度、醇厚度、余味各 1 到 5 分，填完我发给你汇总"
+    ],
+    "checks": {
+      "required_tools": [
+        "ui.create"
+      ],
+      "delivers_view": true,
+      "required_tool_arg_patterns": [
+        {
+          "tool": "ui.create",
+          "pattern": "request"
+        }
+      ]
+    },
+    "tool_stubs": {
+      "im_api.internal.task.create": {
+        "task": {
+          "conversation_id": "cnv_task_new",
+          "status": "queued"
+        },
+        "task_card": {
+          "status": "not_applicable"
+        }
+      }
+    }
   }
 ]

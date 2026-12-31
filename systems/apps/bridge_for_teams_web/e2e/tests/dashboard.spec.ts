@@ -402,8 +402,11 @@ test("organization owner deletes an Agent Swarm skill created by another Agent",
   await custom
     .getByRole("button", { name: "Delete E2E cross-Agent deletion" })
     .click();
-  const confirm = page.getByRole("dialog", { name: "Delete skill" });
-  await confirm.getByRole("button", { name: "Delete" }).click();
+  const confirm = page.getByRole("dialog", {
+    name: "Delete skill “E2E cross-Agent deletion”?",
+    exact: true,
+  });
+  await confirm.getByRole("button", { name: "Delete skill", exact: true }).click();
 
   await expect(page.getByText("Skill deleted.")).toBeVisible();
   await expect(page.getByText("E2E cross-Agent deletion")).toHaveCount(0);
@@ -451,8 +454,11 @@ test("task detail manages a conversation-owned Schedule in place", async ({
   if (await deleteSchedule.isVisible()) {
     await deleteSchedule.click();
     await page
-      .getByRole("dialog", { name: "Delete schedule" })
-      .getByRole("button", { name: "Delete" })
+      .getByRole("dialog", {
+        name: `Delete schedule for “${taskTitle}”?`,
+        exact: true,
+      })
+      .getByRole("button", { name: "Delete schedule", exact: true })
       .click();
     await expect(details.getByText("This task does not repeat.")).toBeVisible();
   }
@@ -541,8 +547,11 @@ test("task detail manages a conversation-owned Schedule in place", async ({
 
   await details.getByRole("button", { name: "Delete schedule" }).click();
   await page
-    .getByRole("dialog", { name: "Delete schedule" })
-    .getByRole("button", { name: "Delete" })
+    .getByRole("dialog", {
+      name: `Delete schedule for “${taskTitle}”?`,
+      exact: true,
+    })
+    .getByRole("button", { name: "Delete schedule", exact: true })
     .click();
   await expect(page.getByText("Task schedule deleted.")).toBeVisible();
   await expect(details.getByText("This task does not repeat.")).toBeVisible();

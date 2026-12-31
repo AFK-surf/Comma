@@ -380,17 +380,24 @@ describe("AppSettingsRoute", () => {
     renderSettings();
     await user.click(screen.getByRole("button", { name: "Meeting" }));
     expect(screen.getByRole("button", { name: /^Reminder/ })).toBeInTheDocument();
-    const hide = screen.getByRole("switch", { name: /Hide recorder notch/ });
+    const show = screen.getByRole("switch", {
+      name: /Show floating recorder during meetings/,
+    });
     const summary = screen.getByRole("switch", { name: /Smart summary/ });
-    expect(hide).not.toBeChecked();
+    expect(show).toBeChecked();
     expect(summary).toBeChecked();
-    await user.click(hide);
+    await user.click(show);
     await user.click(summary);
     await flush();
     expect(readStoredClientSettings()).toMatchObject({
       meetingStartRecording: "reminder",
       meetingHideRecorder: true,
       meetingSmartSummary: false,
+    });
+    await user.click(show);
+    await flush();
+    expect(readStoredClientSettings()).toMatchObject({
+      meetingHideRecorder: false,
     });
   });
   it("gates every Meeting control while a client-settings write is in flight", async () => {
@@ -432,7 +439,9 @@ describe("AppSettingsRoute", () => {
     await user.click(screen.getByRole("button", { name: "Meeting" }));
 
     const start = screen.getByRole("button", { name: /^Reminder/ });
-    const hide = screen.getByRole("switch", { name: /Hide recorder notch/ });
+    const hide = screen.getByRole("switch", {
+      name: /Show floating recorder during meetings/,
+    });
     const summary = screen.getByRole("switch", { name: /Smart summary/ });
     await user.click(hide);
 
@@ -1293,70 +1302,87 @@ describe("AppSettingsRoute", () => {
     );
   });
 
-  it("opens the crop dialog before uploading a chosen avatar", async () => {
-    const inputClick = vi.spyOn(HTMLInputElement.prototype, "click");
-    // The avatar image is read through the session's API, not the core.
-    vi.stubGlobal(
-      "fetch",
-      vi.fn(async (input: RequestInfo | URL) => {
-        const url = new URL(input.toString(), "https://api.example");
-        if (!url.pathname.startsWith("/v1/comma/me/avatar/"))
-          throw new Error(`Unexpected request: ${url.pathname}`);
-        return new Response("existing-avatar", {
-          headers: { "content-type": "image/png" },
-          status: 200,
-        });
-      })
-    );
-    const core = createScriptedCore({
-      values: (topic): ProfileValue | undefined =>
-        topic.topic === "profile"
-          ? {
-              status: "ready",
-              profile: {
-                avatar_id: "avt_existing",
-                email: "ada@example.com",
-                id: "usr_ada",
-                name: "Ada",
-              },
-            }
-          : undefined,
-    });
+  it.each(["en", "zh-CN"] as const)(
+    "opens the crop dialog before uploading a chosen avatar in %s",
+    async (locale) => {
+      onTestFinished(() => {
+        initializeCommaI18n(["en"]);
+      });
+      localStorage.setItem(
+        commaClientSettingsStorageKey,
+        JSON.stringify({ ...defaultCommaClientSettings, localePreference: locale })
+      );
+      const zh = locale === "zh-CN";
+      const choose = zh ? "选择图片" : "Choose image";
+      const crop = zh ? "裁切头像" : "Crop avatar";
+      const inputClick = vi.spyOn(HTMLInputElement.prototype, "click");
+      // The avatar image is read through the session's API, not the core.
+      vi.stubGlobal(
+        "fetch",
+        vi.fn(async (input: RequestInfo | URL) => {
+          const url = new URL(input.toString(), "https://api.example");
+          if (!url.pathname.startsWith("/v1/comma/me/avatar/"))
+            throw new Error(`Unexpected request: ${url.pathname}`);
+          return new Response("existing-avatar", {
+            headers: { "content-type": "image/png" },
+            status: 200,
+          });
+        })
+      );
+      const core = createScriptedCore({
+        values: (topic): ProfileValue | undefined =>
+          topic.topic === "profile"
+            ? {
+                status: "ready",
+                profile: {
+                  avatar_id: "avt_existing",
+                  email: "ada@example.com",
+                  id: "usr_ada",
+                  name: "Ada",
+                },
+              }
+            : undefined,
+      });
 
-    renderProfileSettings(defaultAuth(), core);
+      renderProfileSettings(defaultAuth(), core);
 
-    await user.click(screen.getByRole("button", { name: "Profile" }));
-    await flush();
-    const avatarButton = screen.getByRole("button", {
-      name: "Choose image",
-    });
-    expect(avatarButton.querySelector(".comma-user-avatar")).toBeInTheDocument();
-    expect(screen.queryByRole("button", { name: "Remove" })).not.toBeInTheDocument();
-    await user.click(avatarButton);
-    expect(inputClick).toHaveBeenCalledOnce();
+      await user.click(
+        screen.getByRole("button", { name: zh ? "个人资料" : "Profile" })
+      );
+      await flush();
+      const avatarButton = screen.getByRole("button", {
+        name: choose,
+      });
+      expect(avatarButton.querySelector(".comma-user-avatar")).toBeInTheDocument();
+      expect(
+        screen.queryByRole("button", { name: zh ? "移除" : "Remove" })
+      ).not.toBeInTheDocument();
+      await user.click(avatarButton);
+      expect(inputClick).toHaveBeenCalledOnce();
 
-    await flush();
-    const fileInput = screen.getByLabelText("Choose image", {
-      selector: 'input[type="file"]',
-    });
-    // Files between the old 100 KB bound and 2 MB are now accepted.
-    const avatar = new File([new Uint8Array(1024 * 1024)], "avatar.png", {
-      type: "image/png",
-    });
-    await user.upload(fileInput, avatar);
+      await flush();
+      const fileInput = screen.getByLabelText(choose, {
+        selector: 'input[type="file"]',
+      });
+      // Files between the old 100 KB bound and 2 MB are now accepted.
+      const avatar = new File([new Uint8Array(1024 * 1024)], "avatar.png", {
+        type: "image/png",
+      });
+      await user.upload(fileInput, avatar);
 
-    await flush();
-    const cropDialog = screen.getByRole("dialog", { name: "Crop avatar" });
-    expect(cropDialog).toBeInTheDocument();
-    expect(core.sentTo("profile.uploadAvatar")).toEqual([]);
+      await flush();
+      const cropDialog = screen.getByRole("dialog", { name: crop });
+      expect(
+        within(cropDialog).getByRole("slider", { name: zh ? "缩放" : "Zoom" })
+      ).toBeInTheDocument();
+      expect(core.sentTo("profile.uploadAvatar")).toEqual([]);
 
-    await user.click(screen.getByRole("button", { name: /Cancel/ }));
-    await flush();
-    expect(
-      screen.queryByRole("dialog", { name: "Crop avatar" })
-    ).not.toBeInTheDocument();
-    expect(core.sentTo("profile.uploadAvatar")).toEqual([]);
-  });
+      await user.click(screen.getByRole("button", { name: zh ? /取消/ : /Cancel/ }));
+      await flush();
+      expect(screen.queryByRole("dialog", { name: crop })).not.toBeInTheDocument();
+      expect(core.sentTo("profile.uploadAvatar")).toEqual([]);
+    }
+  );
 
   it.each([
     { platform: "MacIntel", os: "macos", key: "Cmd" },

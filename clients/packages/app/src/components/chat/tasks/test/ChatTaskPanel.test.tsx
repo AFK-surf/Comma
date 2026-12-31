@@ -1313,7 +1313,7 @@ describe("chat task panel", () => {
 
     // Collapsed focus bar with 2+ settled tasks offers one-click Dismiss all beside +N without opening the popover.
     const focusDismissAll = screen.getByTestId("chat-dock-focus-dismiss-all");
-    expect(focusDismissAll).toHaveTextContent("Dismiss all");
+    expect(focusDismissAll).toHaveTextContent("Dismiss 2");
     expect(focusDismissAll).toHaveAccessibleName("Dismiss all 2 tasks");
     await user.click(focusDismissAll);
     expect(onDismissAll).toHaveBeenCalledExactlyOnceWith([reviewA, reviewB]);
@@ -1330,7 +1330,7 @@ describe("chat task panel", () => {
     await user.click(screen.getByTestId("chat-dock-attention-toggle"));
     expect(screen.queryByTestId("chat-dock-focus-dismiss-all")).toBeNull();
     const dismissAllButton = screen.getByTestId("chat-dock-attention-dismiss-all");
-    expect(dismissAllButton).toHaveTextContent("Dismiss all");
+    expect(dismissAllButton).toHaveTextContent("Dismiss 2");
     expect(dismissAllButton).toHaveAccessibleName("Dismiss all 2 tasks");
     await user.click(screen.getByRole("button", { name: "Close" }));
     expect(screen.queryByTestId("chat-dock-attention-popover")).toBeNull();
@@ -1474,7 +1474,7 @@ describe("chat task panel", () => {
 
     // Popover header Dismiss all covers only dismissible questions and closes popover when <=1 item remains.
     const dismissAllQuestions = screen.getByTestId("chat-dock-attention-dismiss-all");
-    expect(dismissAllQuestions).toHaveTextContent("Dismiss all");
+    expect(dismissAllQuestions).toHaveTextContent("Dismiss 2");
     expect(dismissAllQuestions).toHaveAccessibleName("Dismiss all 2 questions");
     await user.click(dismissAllQuestions);
     expect(onDismissAllCards).toHaveBeenCalledExactlyOnceWith([

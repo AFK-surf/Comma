@@ -382,6 +382,7 @@ pub fn message_plain_words(msg_ : comma_app_state::Message) -> String {
   let out : Array[String] = []
   for i, p in msg_.parts {
     let src = match p {
+      comma_app_state::Part::MeetingNotice(kind) => { out.push(meeting_notice_text(kind)); continue }
       comma_app_state::Part::Said(w) => { out.push(w); continue }
       comma_app_state::Part::Markdown(w) => w
       comma_app_state::Part::TaskMention(_, _, _) => {

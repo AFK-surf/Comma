@@ -4921,6 +4921,329 @@ defmodule CommaWeb.RecommendationMemberSourceTest do
     assert {:ok, %{"subject" => _}} = Provider.read(:access, gh_anchor, gh_scope)
   end
 
+  test "Feishu and Lark 99991677 refreshes and retries GET instead of poisoning refreshable grants; missing refresh_token and 99991668 mark reauthorization_required",
+       ctx do
+    future_exp = SystemsClock.system_time(:millisecond) + 5_400_000
+    prev_overrides = SystemsRuntime.get_env(:salix_store, :oauth_endpoint_overrides)
+
+    on_exit(fn ->
+      SystemsRuntime.put_env(:salix_store, :oauth_endpoint_overrides, prev_overrides)
+    end)
+
+    for provider <- ~w(feishu lark) do
+      {:ok, _} =
+        Salix.Control.OAuthApps.put("tenant", provider, %{
+          "client_id" => "cli_test_#{provider}",
+          "client_secret" => "sec_test_#{provider}"
+        })
+
+      source = lark_source(ctx, provider)
+
+      {:ok, expected} =
+        CommaWeb.RecommendationMemberIdentity.resolve(ctx.workspace, "user", source)
+
+      token_plug = fn conn, _opts ->
+        conn
+        |> Plug.Conn.put_resp_content_type("application/json")
+        |> Plug.Conn.send_resp(
+          200,
+          Jason.encode!(%{
+            "code" => 0,
+            "access_token" => "fresh-tok-#{provider}",
+            "refresh_token" => "fresh-ref-#{provider}",
+            "expires_in" => 7200
+          })
+        )
+      end
+
+      server =
+        start_supervised!(
+          {Bandit, plug: token_plug, ip: {127, 0, 0, 1}, port: 0},
+          id: :"lark_refresh_bandit_#{provider}"
+        )
+
+      {:ok, {_ip, port}} = ThousandIsland.listener_info(server)
+
+      merged_overrides =
+        Map.update(
+          prev_overrides || %{},
+          provider,
+          %{"token_url" => "http://127.0.0.1:#{port}/token"},
+          &Map.put(&1, "token_url", "http://127.0.0.1:#{port}/token")
+        )
+
+      SystemsRuntime.put_env(:salix_store, :oauth_endpoint_overrides, merged_overrides)
+
+      # 1. With refresh_token and future expires_at, 99991677 expires local expires_at,
+      #    refreshes via token_url, and retries the GET transparently with the fresh token.
+      {:ok, existing} = SalixStore.OAuth.get("conn-1")
+
+      :ok =
+        SalixStore.OAuth.put(
+          "conn-1",
+          Map.merge(existing, %{
+            "refresh_token" => "refresh-tok-#{provider}",
+            "expires_at" => future_exp,
+            "status" => "active"
+          })
+        )
+
+      Req.Test.stub(__MODULE__, fn conn ->
+        case Plug.Conn.get_req_header(conn, "authorization") do
+          ["Bearer fresh-tok-" <> _] ->
+            if String.ends_with?(conn.request_path, "/user_info") do
+              im_data(conn, %{"open_id" => "ou_me", "tenant_key" => "tk"})
+            else
+              im_data(conn, %{"items" => []})
+            end
+
+          _ ->
+            conn
+            |> Plug.Conn.put_status(400)
+            |> Req.Test.json(%{"code" => 99_991_677, "msg" => "token expired"})
+        end
+      end)
+
+      assert {:ok, %{"items" => []}} =
+               CommaWeb.RecommendationOAuthSource.member_lark_get(
+                 ctx.workspace,
+                 "user",
+                 source,
+                 expected,
+                 "/im/v1/chats",
+                 [],
+                 retry: false
+               )
+
+      assert {:ok, %{"status" => "active", "access_token" => fresh_tok}} =
+               SalixStore.OAuth.get("conn-1")
+
+      assert fresh_tok == "fresh-tok-#{provider}"
+
+      # 2. Without refresh_token, 99991677 marks reauthorization_required.
+      :ok =
+        SalixStore.OAuth.put(
+          "conn-1",
+          existing
+          |> Map.delete("refresh_token")
+          |> Map.merge(%{"expires_at" => future_exp, "status" => "active"})
+        )
+
+      assert {:error, _} =
+               CommaWeb.RecommendationOAuthSource.member_lark_get(
+                 ctx.workspace,
+                 "user",
+                 source,
+                 expected,
+                 "/im/v1/chats",
+                 [],
+                 retry: false
+               )
+
+      assert {:ok, %{"status" => "reauthorization_required"}} = SalixStore.OAuth.get("conn-1")
+
+      # 3. Revoked token code 99991668 always marks reauthorization_required even with refresh_token.
+      SystemsRuntime.put_env(:salix_store, :oauth_endpoint_overrides, prev_overrides)
+
+      :ok =
+        SalixStore.OAuth.put(
+          "conn-1",
+          Map.merge(existing, %{
+            "refresh_token" => "refresh-tok-#{provider}",
+            "expires_at" => future_exp,
+            "status" => "active"
+          })
+        )
+
+      Req.Test.stub(__MODULE__, fn conn ->
+        if String.ends_with?(conn.request_path, "/user_info") do
+          im_data(conn, %{"open_id" => "ou_me", "tenant_key" => "tk"})
+        else
+          conn
+          |> Plug.Conn.put_status(401)
+          |> Req.Test.json(%{"code" => 99_991_668, "msg" => "invalid access token"})
+        end
+      end)
+
+      assert {:error, {:member_provider_error, "99991668"}} =
+               CommaWeb.RecommendationOAuthSource.member_lark_get(
+                 ctx.workspace,
+                 "user",
+                 source,
+                 expected,
+                 "/im/v1/chats",
+                 [],
+                 retry: false
+               )
+
+      assert {:ok, %{"status" => "reauthorization_required"}} = SalixStore.OAuth.get("conn-1")
+    end
+  end
+
+  defmodule ThrottledConnectedAccountComposioStub do
+    def get(_tenant), do: {:ok, %{}}
+
+    def get_connected_account(_settings, id, opts) do
+      agent = SystemsRuntime.fetch_env!(:comma_web, :throttled_connected_account_agent)
+      ts = SystemsClock.monotonic_time(:millisecond)
+
+      attempt =
+        Agent.get_and_update(agent, fn state ->
+          next = state.attempts + 1
+          entry = %{attempt: next, ts: ts, error_mode: opts[:error_mode]}
+          {next, %{state | attempts: next, calls: state.calls ++ [entry]}}
+        end)
+
+      if attempt == 1 do
+        {:error, {:http, 429}}
+      else
+        {:ok,
+         %{
+           "id" => id,
+           "user_id" => "group",
+           "toolkit" => %{"slug" => "gmail"},
+           "status" => "ACTIVE"
+         }}
+      end
+    end
+
+    def create_proxy_session(_settings, _group, _id, "gmail", opts) do
+      agent = SystemsRuntime.fetch_env!(:comma_web, :throttled_connected_account_agent)
+      Agent.update(agent, &Map.put(&1, :session_error_mode, opts[:error_mode]))
+      {:ok, "sess-429"}
+    end
+
+    def proxy_execute(_settings, "sess-429", %{"endpoint" => endpoint}, _opts) do
+      if String.ends_with?(endpoint, "/profile") do
+        {:ok, %{"status" => 200, "data" => %{"emailAddress" => "alex@example.com"}}}
+      else
+        {:error, {:member_provider_http, 404}}
+      end
+    end
+
+    def delete_proxy_session(_settings, _session), do: :ok
+  end
+
+  test "RecommendationMemberRead.request waits at least 1000ms on 429 and skips retry when budget cannot hold full backoff" do
+    {:ok, agent} = Agent.start_link(fn -> [] end)
+
+    # 1. Normal budget: interval from end of attempt 1 to start of attempt 2 is >= 1000ms.
+    deadline = CommaWeb.RecommendationMemberRead.deadline(10_000)
+
+    assert {:ok, :recovered} =
+             CommaWeb.RecommendationMemberRead.request(deadline, fn ->
+               started = SystemsClock.monotonic_time(:millisecond)
+               SystemsClock.sleep(50)
+               finished = SystemsClock.monotonic_time(:millisecond)
+
+               count =
+                 Agent.get_and_update(agent, fn calls ->
+                   next = calls ++ [{started, finished}]
+                   {length(next), next}
+                 end)
+
+               if count == 1, do: {:error, {:http, 429}}, else: {:ok, :recovered}
+             end)
+
+    assert [{_s1, e1}, {s2, _e2}] = Agent.get(agent, & &1)
+    assert s2 - e1 >= 1_000
+
+    # 2. Exact boundary: remaining == delay + spent (50ms spent, 1000ms delay, 1050ms remaining).
+    Agent.update(agent, fn _ -> [] end)
+    exact_deadline = SystemsClock.monotonic_time(:millisecond) + 1_100
+
+    assert {:ok, :exact_recovered} =
+             CommaWeb.RecommendationMemberRead.request(exact_deadline, fn ->
+               started = SystemsClock.monotonic_time(:millisecond)
+
+               attempt =
+                 Agent.get_and_update(agent, fn calls ->
+                   n = length(calls) + 1
+                   {n, calls}
+                 end)
+
+               if attempt == 1, do: SystemsClock.sleep(50)
+               finished = SystemsClock.monotonic_time(:millisecond)
+               Agent.update(agent, &(&1 ++ [{started, finished}]))
+
+               if attempt == 1, do: {:error, {:http, 429}}, else: {:ok, :exact_recovered}
+             end)
+
+    assert [{_es1, ee1}, {es2, _ee2}] = Agent.get(agent, & &1)
+    assert es2 - ee1 >= 1_000
+
+    # 3. Tight budget with spent == 0 and remaining <= 1000ms (including exact 1000ms):
+    #    does NOT retry or burn the remaining budget into :member_read_deadline.
+    for budget <- [500, 1_000] do
+      Agent.update(agent, fn _ -> [] end)
+      tight_deadline = SystemsClock.monotonic_time(:millisecond) + budget
+
+      assert {:error, {:http, 429}} =
+               CommaWeb.RecommendationMemberRead.request(tight_deadline, fn ->
+                 ts = SystemsClock.monotonic_time(:millisecond)
+                 Agent.update(agent, &(&1 ++ [ts]))
+                 {:error, {:http, 429}}
+               end)
+
+      assert length(Agent.get(agent, & &1)) == 1
+    end
+
+    # 4. Exhausted deadline (remaining <= 0): does NOT retry.
+    Agent.update(agent, fn _ -> [] end)
+    exhausted_deadline = SystemsClock.monotonic_time(:millisecond)
+
+    assert {:error, :member_read_deadline} =
+             CommaWeb.RecommendationMemberRead.request(exhausted_deadline, fn ->
+               Agent.update(agent, &(&1 ++ [:called]))
+               {:error, {:http, 429}}
+             end)
+
+    assert Agent.get(agent, & &1) == []
+  end
+
+  test "RecommendationComposioMemberSource passes error_mode: :structured and retries 429 on get_connected_account",
+       ctx do
+    {:ok, agent} =
+      Agent.start_link(fn -> %{attempts: 0, calls: [], session_error_mode: nil} end)
+
+    previous =
+      for key <- [:composio_client_mod, :composio_settings_mod],
+          do: {key, SystemsRuntime.get_env(:salix_web, key)}
+
+    for {key, _} <- previous,
+        do: SystemsRuntime.put_env(:salix_web, key, ThrottledConnectedAccountComposioStub)
+
+    SystemsRuntime.put_env(:comma_web, :throttled_connected_account_agent, agent)
+
+    on_exit(fn ->
+      for {key, value} <- previous do
+        if is_nil(value),
+          do: SystemsRuntime.delete_env(:salix_web, key),
+          else: SystemsRuntime.put_env(:salix_web, key, value)
+      end
+
+      SystemsRuntime.delete_env(:comma_web, :throttled_connected_account_agent)
+    end)
+
+    assert {:ok, %{"subject" => %{"provider_mailbox" => "alex@example.com"}}} =
+             CommaWeb.RecommendationComposioMemberSource.identify(
+               ctx.workspace,
+               "gmail",
+               "ca_gmail_429"
+             )
+
+    state = Agent.get(agent, & &1)
+    assert state.attempts == 2
+    assert state.session_error_mode == :structured
+
+    assert [
+             %{attempt: 1, ts: t1, error_mode: :structured},
+             %{attempt: 2, ts: t2, error_mode: :structured}
+           ] = state.calls
+
+    assert t2 - t1 >= 1_000
+  end
+
   defp github_issue(id, assignee),
     do: %{
       "id" => id,

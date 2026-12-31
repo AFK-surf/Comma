@@ -1678,3 +1678,256 @@ pub fn Store::set_read(self : Store, viewer : String, thread : Int64, n : Int64)
   }
   self.read_position(viewer, thread)
 }
+
+// ── card marks (dismissed / closed_cards) ──
+
+/// Record that `viewer` dismissed the pending card or need at `(thread, n)`.
+/// Scoped strictly to `viewer`; idempotent via `INSERT OR IGNORE`.
+pub fn Store::dismiss(self : Store, viewer : String, thread : Int64, n : Int64) -> Result[Unit, StoreError] {
+  match self.db.run_args(
+    "INSERT OR IGNORE INTO dismissed (viewer, thread, n, at) VALUES (?, ?, ?, ?)",
+    [
+      sql_db::SqlArg::Str(viewer),
+      sql_db::SqlArg::I64(thread),
+      sql_db::SqlArg::I64(n),
+      sql_db::SqlArg::I64(self.now()),
+    ],
+  ) {
+    Ok(_) => Ok(())
+    Err(e) => Err(sql_err(e))
+  }
+}
+
+/// Match a closing option (`action == "close"`) on a single-select `options` card.
+/// When any closing option carries a non-empty `id`, a non-empty `option_id` decides alone
+/// (never falling back to `label`); otherwise trimmed `option` matches trimmed `label`.
+/// Returns the matched option's trimmed label.
+pub fn match_close_card_option(
+  card : base_codec::Json,
+  option : String,
+  option_id : Option[String],
+) -> Option[String] {
+  match base_codec::json_get(card, "type") {
+    Some(base_codec::Json::Str(t)) if t == "options" => ()
+    _ => return None
+  }
+  match base_codec::json_get(card, "multiple") {
+    Some(base_codec::Json::Bool(true)) => return None
+    _ => ()
+  }
+  let opts = match base_codec::json_get(card, "options") {
+    Some(base_codec::Json::Arr(xs)) => xs
+    _ => return None
+  }
+  let closers : Array[(String, Option[String])] = []
+  let mut any_id = false
+  for o in opts {
+    match base_codec::json_get(o, "action") {
+      Some(base_codec::Json::Str(act)) if act == "close" => ()
+      _ => continue
+    }
+    let lbl = match base_codec::json_get(o, "label") {
+      Some(base_codec::Json::Str(s)) => s.trim()
+      _ => ""
+    }
+    if lbl == "" {
+      continue
+    }
+    let oid = match base_codec::json_get(o, "id") {
+      Some(base_codec::Json::Str(s)) if s.trim() != "" => {
+        any_id = true
+        Some(s.trim())
+      }
+      _ => None
+    }
+    closers.push((lbl, oid))
+  }
+  let want_id = match option_id {
+    Some(s) if s.trim() != "" => Some(s.trim())
+    _ => None
+  }
+  let want_label = option.trim()
+  if any_id {
+    match want_id {
+      Some(id) => {
+        for c in closers {
+          if c.1 == Some(id) {
+            return Some(c.0)
+          }
+        }
+        return None
+      }
+      None => ()
+    }
+  }
+  if want_label == "" {
+    return None
+  }
+  for c in closers {
+    if c.0 == want_label {
+      return Some(c.0)
+    }
+  }
+  None
+}
+
+/// Close pending card `(thread, n)` inside an active transaction without writing any message or
+/// delivery (never wakes the agent). Returns `Ok(false)` when the card is missing, invalid,
+/// already closed, superseded, answered by a person, or its agent is still composing.
+pub fn db_close_card_in_tx(
+  d : sql_db::Db,
+  thread : Int64,
+  n : Int64,
+  viewer : String,
+  option : String,
+  option_id : Option[String],
+  now : Int64,
+  is_en : Bool,
+) -> Result[Bool, StoreError] {
+  if db_is_thread_archived(d, thread)? {
+    return Ok(false)
+  }
+  let mut found = false
+  let mut card_col : Option[String] = None
+  let mut options_col : Option[String] = None
+  match d.each_row_args(
+    "SELECT card, options FROM entries WHERE thread = ? AND n = ? AND kind = 'message' LIMIT 1",
+    [sql_db::SqlArg::I64(thread), sql_db::SqlArg::I64(n)],
+    fn(cur : sql_db::RowCursor) {
+      found = true
+      card_col = cur.opt_str(0)
+      options_col = cur.opt_str(1)
+    },
+  ) {
+    Ok(_) => ()
+    Err(e) => return Err(sql_err(e))
+  }
+  if !found {
+    return Ok(false)
+  }
+  let card = match card_of(card_col, options_col) {
+    Some(c) => c
+    None => return Ok(false)
+  }
+  let matched_label = match match_close_card_option(card, option, option_id) {
+    Some(lbl) => lbl
+    None => return Ok(false)
+  }
+  let mut already_closed = false
+  match d.each_row_args(
+    "SELECT 1 FROM closed_cards WHERE thread = ? AND n = ? LIMIT 1",
+    [sql_db::SqlArg::I64(thread), sql_db::SqlArg::I64(n)],
+    fn(_cur : sql_db::RowCursor) {
+      already_closed = true
+    },
+  ) {
+    Ok(_) => ()
+    Err(e) => return Err(sql_err(e))
+  }
+  if already_closed {
+    return Ok(false)
+  }
+  let mut latest_found = false
+  let mut latest_n = 0L
+  let mut asked_author = ""
+  let mut asked_at = 0L
+  match d.each_row_args(
+    "SELECT n, author, at FROM entries WHERE thread = ? AND kind = 'message' AND (card IS NOT NULL OR options IS NOT NULL) ORDER BY n DESC LIMIT 1",
+    [sql_db::SqlArg::I64(thread)],
+    fn(cur : sql_db::RowCursor) {
+      latest_found = true
+      latest_n = cur.raw_i64(0)
+      asked_author = cur.str(1)
+      asked_at = cur.raw_i64(2)
+    },
+  ) {
+    Ok(_) => ()
+    Err(e) => return Err(sql_err(e))
+  }
+  if !latest_found || latest_n != n {
+    return Ok(false)
+  }
+  let mut answered = false
+  match d.each_row_args(
+    "SELECT 1 FROM entries WHERE thread = ? AND kind = 'message' AND author_kind = 'person' AND n > ? LIMIT 1",
+    [sql_db::SqlArg::I64(thread), sql_db::SqlArg::I64(n)],
+    fn(_cur : sql_db::RowCursor) {
+      answered = true
+    },
+  ) {
+    Ok(_) => ()
+    Err(e) => return Err(sql_err(e))
+  }
+  if answered {
+    return Ok(false)
+  }
+  let mut composing = false
+  match d.each_row_args(
+    "SELECT ended_at IS NULL FROM turns WHERE session_key = ? ORDER BY started_at DESC, rowid DESC LIMIT 1",
+    [sql_db::SqlArg::Str(asked_author)],
+    fn(cur : sql_db::RowCursor) {
+      composing = cur.is_one(0)
+    },
+  ) {
+    Ok(_) => ()
+    Err(e) => return Err(sql_err(e))
+  }
+  if composing {
+    return Ok(false)
+  }
+  match d.run_args(
+    "INSERT INTO closed_cards (thread, n, viewer, at) VALUES (?, ?, ?, ?)",
+    [
+      sql_db::SqlArg::I64(thread),
+      sql_db::SqlArg::I64(n),
+      sql_db::SqlArg::Str(viewer),
+      sql_db::SqlArg::I64(now),
+    ],
+  ) {
+    Ok(_) => ()
+    Err(e) => return Err(sql_err(e))
+  }
+  // Aligned with Node `store.ts:1665-1674` and Monoid `cards.pion:437-470`:
+  // a pending card is defined as (non-archived thread + latest card entry + not in `closed_cards`
+  // + no subsequent person message + card author has no running turn `ended_at IS NULL`).
+  // A pending card left by a `final` turn may still be closed, so `UPDATE turns` matching 0 rows
+  // is valid. Uses `ORDER BY started_at DESC, rowid DESC LIMIT 1` (aligned with `task_index.pion:462`)
+  // to break same-millisecond ties deterministically.
+  let chosen_need = if is_en {
+    "Chose “" + matched_label + "”"
+  } else {
+    "用户选择“" + matched_label + "”"
+  }
+  match d.run_args(
+    "UPDATE turns SET declared = 'final', need = ?5, wait_seconds = NULL WHERE id = (SELECT id FROM turns WHERE session_key = ?1 ORDER BY started_at DESC, rowid DESC LIMIT 1) AND declared IN ('block', 'need_help', 'need_human', 'need_decision') AND ended_at IS NOT NULL AND ((about_thread = ?2 AND about_n = ?3) OR (about_n IS NULL AND thread = ?2 AND started_at <= ?4))",
+    [
+      sql_db::SqlArg::Str(asked_author),
+      sql_db::SqlArg::I64(thread),
+      sql_db::SqlArg::I64(n),
+      sql_db::SqlArg::I64(asked_at),
+      sql_db::SqlArg::Str(chosen_need),
+    ],
+  ) {
+    Ok(_) => ()
+    Err(e) => return Err(sql_err(e))
+  }
+  Ok(true)
+}
+
+pub fn Store::close_card(
+  self : Store,
+  viewer : String,
+  thread : Int64,
+  n : Int64,
+  option : String,
+  option_id~ : Option[String] = None,
+  is_en~ : Bool = false,
+) -> Result[Bool, StoreError] {
+  let now = self.now()
+  self.db.tx_err(
+    fn(d : sql_db::Db) -> Result[Bool, StoreError] {
+      db_close_card_in_tx(d, thread, n, viewer, option, option_id, now, is_en)
+    },
+    sql_err,
+  )
+}

@@ -1,3 +1,4 @@
+import { useCommaMessages } from "@comma/i18n/react";
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { SettingsPanel } from "../settings-panel";
 import { useLatestCallback } from "../settings-panel/settingsIdentity";
@@ -116,12 +117,12 @@ const searchResultContext = (result: SettingsSearchResult, query: string) => {
 
 export const SettingsPage = ({
   activeCategoryId,
-  ariaLabel = "Settings",
+  ariaLabel: ariaLabelProp,
   className,
-  contentAriaLabel = "Settings content",
+  contentAriaLabel: contentAriaLabelProp,
   defaultActiveCategoryId,
   emptySearchDescription,
-  emptySearchTitle = "No settings found",
+  emptySearchTitle: emptySearchTitleProp,
   onActiveCategoryChange,
   onCategoryPrepare,
   onLayoutChange,
@@ -132,6 +133,10 @@ export const SettingsPage = ({
   searchPlaceholder,
   searchQuery,
 }: SettingsPageProps) => {
+  const m = useCommaMessages();
+  const ariaLabel: string = ariaLabelProp ?? m.settings_title();
+  const contentAriaLabel: string = contentAriaLabelProp ?? m.shell_settings_content();
+  const emptySearchTitle: string = emptySearchTitleProp ?? m.settings_search_empty();
   const fallbackCategoryId =
     defaultActiveCategoryId ?? registry.categories[0]?.id ?? "";
   const [localActiveCategoryId, setLocalActiveCategoryId] =

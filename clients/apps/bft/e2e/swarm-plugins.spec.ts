@@ -512,10 +512,11 @@ test("reconnect keeps the credential; disconnect and a refusal say so in place",
   await expect(page.getByText("Connected", { exact: true }).first()).toBeVisible();
 
   await page.getByRole("button", { name: "Disconnect Linear OAuth" }).click();
+  const disconnect = page.getByRole("dialog", { name: "Disconnect “Linear OAuth”?" });
   await expect(
-    managed.getByText(/Disconnecting removes this credential from the plugin/)
+    disconnect.getByText(/Disconnecting removes this credential from the plugin/)
   ).toBeVisible();
-  await managed.getByRole("button", { name: "Disconnect" }).click();
+  await disconnect.getByRole("button", { name: "Disconnect account" }).click();
   await expect(page.getByText("Connection disconnected.")).toBeVisible();
 
   await page.getByRole("button", { name: "Connect Linear via Composio" }).click();

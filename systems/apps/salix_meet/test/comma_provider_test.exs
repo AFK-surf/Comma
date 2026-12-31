@@ -1,4 +1,5 @@
 defmodule SalixMeet.CommaProviderTest do
+  require SystemsRuntime.Proc
   use SystemsClock.Case, async: false
   use SalixAgent.TestSupport.Settle, scope: ["Elixir.SalixMeet"]
 
@@ -12,13 +13,17 @@ defmodule SalixMeet.CommaProviderTest do
 
     def join(doc) do
       Agent.update(__MODULE__, &[doc | &1])
-      SystemsRuntime.get_env(:salix_meet, :comma_test_join_result, :ok)
+
+      case SystemsRuntime.get_env(:salix_meet, :comma_test_join_result, :ok) do
+        fun when is_function(fun, 1) -> fun.(doc)
+        other -> other
+      end
     end
 
     def calls, do: Agent.get(__MODULE__, &Enum.reverse/1)
   end
 
-  # The runtime answers that no bot runs, which permits the store's join retry.
+  # The runtime answers configurable session_status for join retry tests.
   defmodule NoSession do
     @behaviour SalixMeet.Ports.MeetingDispatch
 
@@ -29,7 +34,47 @@ defmodule SalixMeet.CommaProviderTest do
     def send_chat(_payload), do: {:error, :not_configured}
 
     @impl true
-    def session_status(_payload), do: {:ok, :none}
+    def session_status(_payload),
+      do: {:ok, SystemsRuntime.get_env(:salix_meet, :comma_test_session_status, :none)}
+  end
+
+  defmodule SecondReadFaultS3 do
+    @moduledoc false
+    @key :comma_second_read_fault_s3
+
+    def arm(target_key, backend) do
+      :persistent_term.put(@key, %{
+        key: target_key,
+        backend: backend,
+        counter: :atomics.new(1, signed: false)
+      })
+    end
+
+    def disarm do
+      :persistent_term.erase(@key)
+    end
+
+    def get(key, opts \\ []) do
+      case :persistent_term.get(@key, nil) do
+        %{key: ^key, backend: backend, counter: counter} ->
+          if :atomics.add_get(counter, 1, 1) == 2 do
+            {:error, :s3_read_timeout}
+          else
+            backend.get(key, opts)
+          end
+
+        %{backend: backend} ->
+          backend.get(key, opts)
+      end
+    end
+
+    def put(key, body, opts \\ []), do: backend().put(key, body, opts)
+    def put_if_absent(key, body, opts \\ []), do: backend().put_if_absent(key, body, opts)
+    def cas_put(key, body, etag, opts \\ []), do: backend().cas_put(key, body, etag, opts)
+    def delete(key, opts \\ []), do: backend().delete(key, opts)
+    def list(prefix, opts \\ []), do: backend().list(prefix, opts)
+
+    defp backend, do: :persistent_term.get(@key).backend
   end
 
   defmodule Chat do
@@ -43,6 +88,11 @@ defmodule SalixMeet.CommaProviderTest do
     end
 
     def post(group_id, conversation_id, agent_id, key, text) do
+      case SystemsRuntime.get_env(:salix_meet, :comma_test_post_hook) do
+        fun when is_function(fun, 2) -> fun.(key, text)
+        _ -> :ok
+      end
+
       Agent.update(__MODULE__, fn state ->
         if Enum.any?(state.posts, &(&1.key == key)) do
           state
@@ -193,6 +243,8 @@ defmodule SalixMeet.CommaProviderTest do
     assert {:ok, %{"meeting_id" => meeting_id, "status" => "joining"}} =
              CommaProvider.join_from_router(source, %{})
 
+    assert settle_until(fn -> length(RuntimeDriver.calls()) == 1 end)
+
     assert {:ok, %{"status" => "already_active"}} = CommaProvider.join_from_router(source, %{})
 
     assert [join] = RuntimeDriver.calls()
@@ -207,9 +259,36 @@ defmodule SalixMeet.CommaProviderTest do
     assert joining.conversation == source["conversation_id"]
   end
 
+  test "join_from_router returns immediately while RuntimeDriver.join is blocked on a barrier",
+       %{source: source} do
+    test_pid = SystemsRuntime.Proc.self()
+
+    SystemsRuntime.put_env(:salix_meet, :comma_test_join_result, fn doc ->
+      SystemsRuntime.Proc.send(test_pid, {:join_blocked, SystemsRuntime.Proc.self(), doc["id"]})
+
+      SystemsRuntime.Proc.receive do
+        :release -> :ok
+      end
+    end)
+
+    assert {:ok, %{"meeting_id" => meeting_id, "status" => "joining"}} =
+             CommaProvider.join_from_router(source, %{})
+
+    settle_receive({:join_blocked, worker_pid, ^meeting_id})
+    SystemsRuntime.Proc.send(worker_pid, :release)
+
+    assert settle_until(fn ->
+             case Store.get(meeting_id) do
+               {:ok, %{"state" => %{"join_dispatch" => %{"status" => "dispatched"}}}, _} -> true
+               _ -> false
+             end
+           end)
+  end
+
   test "a later message with the same Meet reuses the running meeting until it ends",
        %{source: source} do
     {:ok, %{"meeting_id" => first}} = CommaProvider.join_from_router(source, %{})
+    assert settle_until(fn -> length(RuntimeDriver.calls()) == 1 end)
 
     again = %{
       source
@@ -238,7 +317,7 @@ defmodule SalixMeet.CommaProviderTest do
              CommaProvider.join_from_router(elsewhere_other, %{})
 
     assert other != first
-    assert length(RuntimeDriver.calls()) == 2
+    assert settle_until(fn -> length(RuntimeDriver.calls()) == 2 end)
     assert length(Chat.posts()) == 2
 
     runtime_status(first, %{"status" => "left"}, "left-1")
@@ -253,19 +332,35 @@ defmodule SalixMeet.CommaProviderTest do
   test "a later message retries a join the runtime refused instead of reusing the stuck meeting",
        %{source: source} do
     SystemsRuntime.put_env(:salix_meet, :comma_test_join_result, {:error, :runtime_busy})
-    assert {:error, {:join_failed, _reason}} = CommaProvider.join_from_router(source, %{})
-    assert [%{"id" => first}] = RuntimeDriver.calls()
+
+    assert {:ok, %{"meeting_id" => first, "status" => "joining"}} =
+             CommaProvider.join_from_router(source, %{})
+
+    assert settle_until(fn ->
+             case Store.get(first) do
+               {:ok, %{"state" => %{"status" => "failed"}}, _} -> true
+               _ -> false
+             end
+           end)
+
+    assert [%{"id" => ^first}] = RuntimeDriver.calls()
 
     SystemsRuntime.put_env(:salix_meet, :comma_test_join_result, :ok)
     again = %{source | "message_id" => "msg-2"}
 
-    assert {:ok, %{"meeting_id" => ^first, "status" => "already_active"}} =
+    assert {:ok, %{"meeting_id" => second, "status" => "joining"}} =
              CommaProvider.join_from_router(again, %{})
 
-    assert [%{"id" => ^first}, %{"id" => ^first}] = RuntimeDriver.calls()
+    refute second == first
 
-    assert {:ok, %{"state" => %{"join_dispatch" => %{"status" => "dispatched"}}}, _} =
-             Store.get(first)
+    assert settle_until(fn ->
+             case Store.get(second) do
+               {:ok, %{"state" => %{"join_dispatch" => %{"status" => "dispatched"}}}, _} -> true
+               _ -> false
+             end
+           end)
+
+    assert [%{"id" => ^first}, %{"id" => ^second}] = RuntimeDriver.calls()
 
     assert {:ok, %{"status" => "already_active"}} = CommaProvider.join_from_router(again, %{})
     assert length(RuntimeDriver.calls()) == 2
@@ -283,6 +378,10 @@ defmodule SalixMeet.CommaProviderTest do
 
   test "the chat shows waiting, joined and the reason the runtime reports", %{source: source} do
     {:ok, %{"meeting_id" => meeting_id}} = CommaProvider.join_from_router(source, %{})
+
+    assert settle_until(fn ->
+             Enum.any?(Chat.posts(), &(&1.key == "meeting:#{meeting_id}:joining"))
+           end)
 
     for {status, n} <- Enum.with_index(~w(waiting_room in_meeting in_meeting)) do
       runtime_status(meeting_id, %{"status" => status}, "s-#{n}")
@@ -316,6 +415,7 @@ defmodule SalixMeet.CommaProviderTest do
     assert Chat.posts() == []
 
     assert {:ok, _} = CommaProvider.join_from_router(source, %{"meet_url" => explicit})
+    assert settle_until(fn -> length(RuntimeDriver.calls()) == 1 end)
     assert [%{"state" => %{"meet_url" => ^explicit}}] = RuntimeDriver.calls()
   end
 
@@ -332,6 +432,10 @@ defmodule SalixMeet.CommaProviderTest do
 
   test "the finished meeting's notes go back to the original chat", %{source: source} do
     {:ok, %{"meeting_id" => meeting_id}} = CommaProvider.join_from_router(source, %{})
+
+    assert settle_until(fn ->
+             Enum.any?(Chat.posts(), &(&1.key == "meeting:#{meeting_id}:joining"))
+           end)
 
     {:ok, _, _} =
       Store.update_state_retrying(meeting_id, fn state ->
@@ -398,6 +502,8 @@ defmodule SalixMeet.CommaProviderTest do
             %{"meeting_id" => meeting_id, "status" => "joining", "bot_name" => "Lin's Comma"}} =
              CommaProvider.join_personal(Map.put(source, "conversation_id", ""), params)
 
+    assert settle_until(fn -> length(RuntimeDriver.calls()) == 1 end)
+
     assert {:ok, %{"state" => state}, _} = Store.get(meeting_id)
     assert state["bot_name"] == "Lin's Comma"
     assert state["caption_language"] == "en-US"
@@ -450,6 +556,10 @@ defmodule SalixMeet.CommaProviderTest do
 
     assert {:ok, %{"task_id" => "cnv1_meeting_task_99"}} =
              CommaProvider.join_from_router(source, %{})
+
+    assert settle_until(fn ->
+             Enum.any?(Chat.posts(), &(&1.conversation == source["conversation_id"]))
+           end)
 
     origin_post = Enum.find(Chat.posts(), &(&1.conversation == source["conversation_id"]))
 
@@ -643,13 +753,21 @@ defmodule SalixMeet.CommaProviderTest do
     SystemsRuntime.put_env(:salix_meet, :comma_test_join_result, {:error, :runtime_busy})
     direct_source = Map.put(source, "conversation_id", "")
 
-    assert {:error, {:join_failed, _}} =
+    assert {:ok, %{"meeting_id" => failed_id, "status" => "joining"}} =
              CommaProvider.join_personal(direct_source, %{
                "meet_url" => "https://meet.google.com/ret-ryme-now",
                "client_request_id" => "req-fail-1"
              })
 
-    assert Enum.any?(Chat.live_statuses(), &(&1.phase == "failed"))
+    assert settle_until(fn ->
+             case Store.get(failed_id) do
+               {:ok, %{"state" => %{"status" => "failed"}}, _} ->
+                 Enum.any?(Chat.live_statuses(), &(&1.phase == "failed"))
+
+               _ ->
+                 false
+             end
+           end)
 
     SystemsRuntime.put_env(:salix_meet, :comma_test_join_result, :ok)
 
@@ -831,6 +949,323 @@ defmodule SalixMeet.CommaProviderTest do
     assert {:ok,
             %{"state" => %{"delivery" => %{"comma_notes" => "sent", "status" => "published"}}}, _} =
              Store.get(meeting_id)
+  end
+
+  test "P1-5: join_from_router returns immediately even when CommaChat.post start notice blocks",
+       %{source: source} do
+    test_pid = SystemsRuntime.Proc.self()
+
+    SystemsRuntime.put_env(:salix_meet, :comma_test_post_hook, fn key, _text ->
+      if String.ends_with?(key, ":joining") do
+        SystemsRuntime.Proc.send(test_pid, {:joining_post_entered, SystemsRuntime.Proc.self()})
+
+        SystemsRuntime.Proc.receive do
+          :release_joining_post -> :ok
+        end
+      else
+        :ok
+      end
+    end)
+
+    on_exit(fn -> SystemsRuntime.delete_env(:salix_meet, :comma_test_post_hook) end)
+
+    # Must return immediately without waiting for CommaChat.post!
+    assert {:ok, %{"meeting_id" => meeting_id, "status" => "joining"}} =
+             CommaProvider.join_from_router(source, %{})
+
+    settle_receive({:joining_post_entered, worker_pid})
+
+    SystemsRuntime.Proc.send(worker_pid, :release_joining_post)
+
+    assert settle_until(fn ->
+             Enum.any?(Chat.posts(), &(&1.key == "meeting:#{meeting_id}:joining"))
+           end)
+  end
+
+  test "P1-5 & P1-6: pending_immediate_join dedupes Google Meet before JoinDispatch runs and start notice is async",
+       %{source: source} do
+    assert {:ok, _doc, _etag} =
+             Store.create_once("mtg-pending-dedup",
+               state: %{
+                 "provider" => "comma",
+                 "tenant_id" => source["tenant_id"],
+                 "group_id" => source["group_id"],
+                 "meet_url" => "https://meet.google.com/abc-defg-hij",
+                 "status" => "provisioning",
+                 "pending_immediate_join" => true
+               }
+             )
+
+    # Even before JoinDispatch claims the outbox, find_active_google_meet dedupes it.
+    assert {:ok, "mtg-pending-dedup", _state} =
+             Store.find_active_google_meet(
+               source["group_id"],
+               "https://meet.google.com/abc-defg-hij"
+             )
+
+    # Another conversation trying to join the same pending Google Meet immediately gets already_joining.
+    other_source =
+      source
+      |> Map.put("conversation_id", SalixStore.Ids.new_conversation_id())
+      |> Map.put("message_id", "msg-other-chat")
+
+    assert {:ok,
+            %{
+              "status" => "already_joining",
+              "existing_status" => "provisioning",
+              "meeting_id" => "mtg-pending-dedup"
+            }} =
+             CommaProvider.join_from_router(other_source, %{})
+  end
+
+  test "P1-6: rejoin retries a Store.join_retry_candidate? meeting", %{source: source} do
+    assert {:ok, %{"meeting_id" => meeting_id, "status" => "joining"}} =
+             CommaProvider.join_from_router(source, %{})
+
+    assert settle_until(fn ->
+             case Store.get(meeting_id) do
+               {:ok, %{"state" => state}, _} ->
+                 get_in(state, ["join_dispatch", "status"]) == "dispatched"
+
+               _ ->
+                 false
+             end
+           end)
+
+    # Simulate a failed join_dispatch that is a retry candidate.
+    assert {:ok, _doc, _etag} =
+             Store.update_state_retrying(meeting_id, fn state ->
+               state
+               |> Map.put("status", "provisioning")
+               |> Map.put("join_dispatch", %{
+                 "status" => "failed",
+                 "attempt_count" => 1,
+                 "completed_at" => SystemsClock.system_time(:millisecond) - 10_000,
+                 "last_error" => ":transient"
+               })
+               |> Map.delete("pending_immediate_join")
+             end)
+
+    assert {:ok, %{"meeting_id" => ^meeting_id, "status" => "already_active"}} =
+             CommaProvider.join_from_router(source, %{})
+
+    assert settle_until(fn ->
+             case Store.get(meeting_id) do
+               {:ok, %{"state" => state}, _} ->
+                 state["pending_immediate_join"] == true or
+                   get_in(state, ["join_dispatch", "status"]) == "dispatched"
+
+               _ ->
+                 false
+             end
+           end)
+  end
+
+  test "Round 3 #4: aged dispatched join_retry_candidate converges on :live and re-dispatches once on :none",
+       %{source: source} do
+    on_exit(fn -> SystemsRuntime.delete_env(:salix_meet, :comma_test_session_status) end)
+
+    assert {:ok, %{"meeting_id" => meeting_id, "status" => "joining"}} =
+             CommaProvider.join_from_router(source, %{})
+
+    assert settle_until(fn ->
+             case Store.get(meeting_id) do
+               {:ok, %{"state" => state}, _} ->
+                 get_in(state, ["join_dispatch", "status"]) == "dispatched" and
+                   not Map.has_key?(state, "pending_immediate_join")
+
+               _ ->
+                 false
+             end
+           end)
+
+    initial_calls = length(RuntimeDriver.calls())
+    stale_ms = SystemsClock.system_time(:millisecond) - 180_000
+
+    # Make it an aged dispatched retry candidate (no joined_at, >120s).
+    assert {:ok, _doc, _etag} =
+             Store.update_state_retrying(meeting_id, fn state ->
+               state
+               |> Map.put("status", "joining")
+               |> Map.delete("joined_at")
+               |> Map.put("join_dispatch", %{
+                 "status" => "dispatched",
+                 "attempt_count" => 1,
+                 "completed_at" => stale_ms,
+                 "claimed_at" => stale_ms
+               })
+             end)
+
+    # Case A: session_status == :live -> converges without re-dispatching RuntimeDriver.join.
+    SystemsRuntime.put_env(:salix_meet, :comma_test_session_status, :live)
+
+    assert {:ok, %{"meeting_id" => ^meeting_id, "status" => "already_active"}} =
+             CommaProvider.join_from_router(source, %{})
+
+    assert settle_until(fn ->
+             case Store.get(meeting_id) do
+               {:ok, %{"state" => state}, _} ->
+                 not Map.has_key?(state, "pending_immediate_join")
+
+               _ ->
+                 false
+             end
+           end)
+
+    assert length(RuntimeDriver.calls()) == initial_calls
+
+    # Case B: session_status == :none -> re-dispatches RuntimeDriver.join exactly once.
+    SystemsRuntime.put_env(:salix_meet, :comma_test_session_status, :none)
+
+    assert {:ok, _doc, _etag} =
+             Store.update_state_retrying(meeting_id, fn state ->
+               state
+               |> Map.put("status", "joining")
+               |> Map.delete("joined_at")
+               |> Map.put("join_dispatch", %{
+                 "status" => "dispatched",
+                 "attempt_count" => 1,
+                 "completed_at" => stale_ms,
+                 "claimed_at" => stale_ms
+               })
+             end)
+
+    assert {:ok, %{"meeting_id" => ^meeting_id, "status" => "already_active"}} =
+             CommaProvider.join_from_router(source, %{})
+
+    assert settle_until(fn ->
+             length(RuntimeDriver.calls()) == initial_calls + 1 and
+               case Store.get(meeting_id) do
+                 {:ok, %{"state" => state}, _} ->
+                   get_in(state, ["join_dispatch", "status"]) == "dispatched" and
+                     not Map.has_key?(state, "pending_immediate_join")
+
+                 _ ->
+                   false
+               end
+           end)
+  end
+
+  test "returns reconciling instead of already_in_meeting or already_active when runtime_liveness is unavailable",
+       %{source: source} do
+    meet_url = "https://meet.google.com/rec-onci-lin"
+    existing_id = "meet-reconciling-#{SystemsRuntime.Proc.unique_integer([:positive])}"
+
+    assert {:ok, _doc, _etag} =
+             Store.create_once(existing_id,
+               state: %{
+                 "provider" => "comma",
+                 "tenant_id" => source["tenant_id"],
+                 "group_id" => source["group_id"],
+                 "status" => "active",
+                 "meet_url" => meet_url,
+                 "runtime_liveness" => "unavailable",
+                 "comma_ref" => %{
+                   "conversation_id" => "conv-existing",
+                   "router_agent_id" => source["agent_id"]
+                 }
+               }
+             )
+
+    other_conv_source =
+      source
+      |> Map.put("conversation_id", "conv-other")
+      |> Map.put("message_id", "msg-other")
+      |> Map.put("text", "join #{meet_url}")
+
+    assert {:ok,
+            %{
+              "meeting_id" => ^existing_id,
+              "status" => "reconciling",
+              "runtime_liveness" => "unavailable",
+              "provider" => "comma"
+            }} = CommaProvider.join_from_router(other_conv_source, %{})
+  end
+
+  test "returns processing instead of already_in_meeting or already_active when meeting is processing or left",
+       %{source: source} do
+    meet_url = "https://meet.google.com/pro-cess-ing"
+    source = Map.put(source, "text", "join #{meet_url}")
+
+    assert {:ok, %{"meeting_id" => meeting_id, "status" => "joining"}} =
+             CommaProvider.join_from_router(source, %{})
+
+    assert settle_until(fn -> length(RuntimeDriver.calls()) == 1 end)
+
+    assert {:ok, _doc, _etag} =
+             Store.update_state_retrying(meeting_id, fn state ->
+               state
+               |> Map.put("status", "processing")
+               |> Map.put("left_at", 1_700_000_000)
+             end)
+
+    # Same-conversation reuse returns processing (not already_active).
+    same_conv = Map.put(source, "message_id", "msg-same-processing")
+
+    assert {:ok,
+            %{
+              "meeting_id" => ^meeting_id,
+              "status" => "processing",
+              "provider" => "comma"
+            }} = CommaProvider.join_from_router(same_conv, %{})
+
+    # Cross-conversation dedupe returns processing (not already_in_meeting).
+    other_conv =
+      source
+      |> Map.put("conversation_id", SalixStore.Ids.new_conversation_id())
+      |> Map.put("message_id", "msg-other-processing")
+
+    assert {:ok,
+            %{
+              "meeting_id" => ^meeting_id,
+              "status" => "processing",
+              "existing_status" => "processing",
+              "provider" => "comma"
+            }} = CommaProvider.join_from_router(other_conv, %{})
+  end
+
+  test "rejoin propagates transient Store.get error instead of creating a duplicate meeting or overwriting index",
+       %{source: source} do
+    meet_url = "https://meet.google.com/rej-oine-err"
+    source = Map.put(source, "text", "join #{meet_url}")
+
+    assert {:ok, %{"meeting_id" => meeting_id, "status" => "joining"}} =
+             CommaProvider.join_from_router(source, %{})
+
+    assert settle_until(fn -> length(RuntimeDriver.calls()) == 1 end)
+
+    prev_s3 = SystemsRuntime.get_env(:salix_store, :s3_backend)
+    prev_status = SystemsRuntime.get_env(:salix_meet, :comma_test_session_status)
+    SystemsRuntime.put_env(:salix_meet, :comma_test_session_status, :live)
+    SecondReadFaultS3.arm(Keys.meet_state(meeting_id), prev_s3 || SalixStore.S3.Memory)
+    SystemsRuntime.put_env(:salix_store, :s3_backend, SecondReadFaultS3)
+
+    on_exit(fn ->
+      SecondReadFaultS3.disarm()
+
+      if is_nil(prev_s3),
+        do: SystemsRuntime.delete_env(:salix_store, :s3_backend),
+        else: SystemsRuntime.put_env(:salix_store, :s3_backend, prev_s3)
+
+      if is_nil(prev_status),
+        do: SystemsRuntime.delete_env(:salix_meet, :comma_test_session_status),
+        else: SystemsRuntime.put_env(:salix_meet, :comma_test_session_status, prev_status)
+    end)
+
+    retry_source = Map.put(source, "message_id", "msg-rejoin-transient-err")
+    assert {:error, :s3_read_timeout} = CommaProvider.join_from_router(retry_source, %{})
+
+    # Must not have created a second meeting or overwritten the source index.
+    assert length(RuntimeDriver.calls()) == 1
+
+    if is_nil(prev_s3),
+      do: SystemsRuntime.delete_env(:salix_store, :s3_backend),
+      else: SystemsRuntime.put_env(:salix_store, :s3_backend, prev_s3)
+
+    SecondReadFaultS3.disarm()
+
+    assert {:ok, %{"meeting_id" => ^meeting_id, "status" => "already_active"}} =
+             CommaProvider.join_from_router(retry_source, %{})
   end
 
   defp runtime_status(meeting_id, status, source_id) do

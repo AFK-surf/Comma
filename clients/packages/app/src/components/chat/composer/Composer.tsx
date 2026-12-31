@@ -1,3 +1,4 @@
+import { coreErrorMessage } from "@comma/core/request-failure";
 import { commaProductMarkPathData } from "@comma/config";
 import { isReducedMotionEnabled } from "@comma/ui/tokens";
 import {
@@ -754,13 +755,14 @@ export const Composer = memo(function Composer({
         const blob = await entry.read();
         onAttachFiles?.([{ data: blob, name: entry.file.name, size: blob.size }]);
       } catch (error) {
-        toast.error(messages.chat_menu_drive_attach_failed({ name: entry.file.name }), {
-          ...(error instanceof Error && error.message
-            ? { description: error.message }
-            : {}),
-          id: driveAttachErrorToastId,
-          testId: "chat-drive-attach-error",
-        });
+        toast.error(
+          () => messages.chat_menu_drive_attach_failed({ name: entry.file.name }),
+          {
+            description: () => coreErrorMessage(error),
+            id: driveAttachErrorToastId,
+            testId: "chat-drive-attach-error",
+          }
+        );
       }
     },
     [driveAttachErrorToastId, messages, onAttachFiles]

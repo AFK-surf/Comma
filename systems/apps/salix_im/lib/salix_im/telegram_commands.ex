@@ -23,7 +23,7 @@ defmodule SalixIM.TelegramCommands do
   @workers %{"newgpttask" => "Codex", "newclaudetask" => "Claude"}
 
   @command ~r/\A\/(newgpttask|newclaudetask)(?:@([A-Za-z0-9_]+))?(?:\s+(.*))?\z/si
-  @addressed_command ~r/\A\/[A-Za-z0-9_]+@([A-Za-z0-9_]+)(?:\s|\z)/
+  @addressed_command ~r/\A\/[A-Za-z0-9_]+@([A-Za-z0-9_]+)(?![A-Za-z0-9_])/
 
   @doc """
   Writes the task commands to the bot of a connect. Returns `:error` on a
@@ -89,6 +89,26 @@ defmodule SalixIM.TelegramCommands do
   def expand_message_text(_connect, _update, raw_text), do: raw_text
 
   @doc """
+  Whether `text` is a slash command that addresses this bot in a group chat:
+  either one of this bot's registered task commands (bare or `@this_bot`,
+  except on Comma product connects which register none) or any slash command
+  explicitly targeting `@this_bot` (`/command@this_bot`).
+
+  Unknown bare slash commands (`/order_lookup 123`, `/status`, `/help`) return
+  `false` so commands intended for other bots in the same group do not wake
+  this bot.
+  """
+  @spec addressed_to_bot?(map(), String.t()) :: boolean()
+  def addressed_to_bot?(connect, text) when is_map(connect) and is_binary(text) do
+    trimmed = String.trim(text)
+
+    registered_task_command_for_bot?(connect, trimmed) or
+      explicitly_addressed_command_for_bot?(connect, trimmed)
+  end
+
+  def addressed_to_bot?(_connect, _text), do: false
+
+  @doc """
   Whether `text` is a slash command addressed to another bot
   (`/command@other_bot`). Such a command in a group does not wake this bot.
   """
@@ -102,11 +122,41 @@ defmodule SalixIM.TelegramCommands do
 
   def for_other_bot_command?(_connect, _text), do: false
 
+  defp registered_task_command_for_bot?(connect, trimmed) do
+    with true <- connect["managed_by"] != "comma_product",
+         [_all, _command | rest] <- Regex.run(@command, trimmed) do
+      case Enum.at(rest, 0, "") do
+        "" -> true
+        target -> for_this_bot?(connect, target)
+      end
+    else
+      _other -> false
+    end
+  end
+
+  defp explicitly_addressed_command_for_bot?(connect, trimmed) do
+    case Regex.run(@addressed_command, trimmed) do
+      [_all, target] -> for_this_bot?(connect, target)
+      _none -> false
+    end
+  end
+
+  defp for_this_bot?(_connect, ""), do: false
+
+  defp for_this_bot?(connect, target) do
+    username = bot_username(connect)
+    username != "" and String.downcase(target) == String.downcase(username)
+  end
+
   defp for_other_bot?(_connect, ""), do: false
 
   defp for_other_bot?(connect, target) do
-    username = text(connect["bot_username"])
+    username = bot_username(connect)
     username != "" and String.downcase(target) != String.downcase(username)
+  end
+
+  defp bot_username(connect) do
+    connect["bot_username"] |> text() |> String.trim_leading("@")
   end
 
   defp expand(worker, command, content) do

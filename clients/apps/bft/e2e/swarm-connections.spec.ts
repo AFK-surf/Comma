@@ -1418,8 +1418,8 @@ test("a Slack connect runs its calendar checks, and is disabled and deleted from
   // Enable answered with the same mock; open the delete instead.
   await slack.getByRole("button", { name: "Actions for imc1_slack" }).click();
   await page.getByRole("menuitem", { name: "Delete" }).click();
-  const confirm = page.getByRole("dialog", { name: "Delete connect" });
-  await confirm.getByRole("button", { name: "Delete" }).click();
+  const confirm = page.getByRole("dialog", { name: "Delete connection “imc1_slack”?" });
+  await confirm.getByRole("button", { name: "Delete connection" }).click();
   await expect(page.getByText("Connect deleted.")).toBeVisible();
 
   expect(
@@ -1458,8 +1458,8 @@ test("Signal shows a one-time code once and disconnects a chat after confirming"
 
   await signal.getByRole("button", { name: "Disconnect Support rota" }).click();
   await page
-    .getByRole("dialog", { name: "Disconnect Signal chat" })
-    .getByRole("button", { name: "Disconnect" })
+    .getByRole("dialog", { name: "Disconnect Signal chat “Support rota”?" })
+    .getByRole("button", { name: "Disconnect chat" })
     .click();
   await expect(page.getByText("Signal chat disconnected.")).toBeVisible();
   expect(writes(requests).map((request) => request.path)).toEqual([
@@ -1692,8 +1692,8 @@ test("an account and a Composio toolkit are disconnected after confirming", asyn
   await accounts.getByRole("button", { name: "Actions for Notion · Docs" }).click();
   await page.getByRole("menuitem", { name: "Disconnect" }).click();
   await page
-    .getByRole("dialog", { name: "Disconnect account" })
-    .getByRole("button", { name: "Disconnect" })
+    .getByRole("dialog", { name: "Disconnect “Notion · Docs”?" })
+    .getByRole("button", { name: "Disconnect account" })
     .click();
   await expect(page.getByText("Account disconnected.")).toBeVisible();
 
@@ -1701,8 +1701,8 @@ test("an account and a Composio toolkit are disconnected after confirming", asyn
     .getByRole("button", { name: "Disconnect Notion from Composio" })
     .click();
   await page
-    .getByRole("dialog", { name: "Disconnect account" })
-    .getByRole("button", { name: "Disconnect" })
+    .getByRole("dialog", { name: "Disconnect “Notion”?" })
+    .getByRole("button", { name: "Disconnect account" })
     .click();
 
   await expect
@@ -1769,8 +1769,8 @@ test("Tailscale gives the admin a login link and disconnects after confirming", 
 
   await tailscale.getByRole("button", { name: "Disconnect" }).click();
   await page
-    .getByRole("dialog", { name: "Disconnect Tailscale" })
-    .getByRole("button", { name: "Disconnect" })
+    .getByRole("dialog", { name: "Disconnect Tailscale?" })
+    .getByRole("button", { name: "Disconnect Tailscale" })
     .click();
   await expect(page.getByText("Tailscale disconnected.")).toBeVisible();
   expect(

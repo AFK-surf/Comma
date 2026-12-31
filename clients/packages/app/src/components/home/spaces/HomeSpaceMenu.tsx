@@ -5,7 +5,6 @@ import { uiClock } from "@comma/ui/clock";
 import {
   ArrowRightIcon,
   ArrowUndoIcon,
-  ArrowUpRightIcon,
   ChevronRightSmallIcon,
   EditBigIcon,
   LayoutGridIcon,
@@ -64,7 +63,6 @@ export interface HomeSpaceMenuActions {
   changeIcon: (space: HomeSpaceRecord) => void;
   rename: (space: HomeSpaceRecord) => void;
   deleteSpace: (space: HomeSpaceRecord) => void;
-  apps?: (() => void) | undefined;
   /** Turns the composer to the widget. */
   reply?: ((widget: HomeWidgetRecord) => void) | undefined;
   /** Asks Comma to bring what the widget shows up to date. */
@@ -81,6 +79,7 @@ export function HomeSpaceMenu({
   editing,
   isOpen,
   onOpenChange,
+  refreshingWidgetIds,
   spaces,
   state,
 }: {
@@ -89,6 +88,7 @@ export function HomeSpaceMenu({
   editing: string | undefined;
   isOpen: boolean;
   onOpenChange: (open: boolean) => void;
+  refreshingWidgetIds?: ReadonlySet<string> | undefined;
   spaces: readonly HomeSpaceRecord[];
   state: HomeMenuState;
 }) {
@@ -161,12 +161,6 @@ export function HomeSpaceMenu({
               {messages.home_space_delete()}
             </MenuItem>
           )}
-          {actions.apps ? <MenuSeparator /> : null}
-          {actions.apps ? (
-            <MenuItem icon={<ArrowUpRightIcon />} id="apps" onAction={actions.apps}>
-              {messages.home_space_apps()}
-            </MenuItem>
-          ) : null}
         </Menu>
       ) : (
         <WidgetMenu
@@ -174,6 +168,7 @@ export function HomeSpaceMenu({
           afterMenu={afterMenu}
           close={close}
           editing={editing === target.widget.spaceId}
+          refreshing={refreshingWidgetIds?.has(target.widget.id) === true}
           spaces={spaces}
           target={target}
         />
@@ -187,6 +182,7 @@ function WidgetMenu({
   afterMenu,
   close,
   editing,
+  refreshing,
   spaces,
   target: { sized, updatedAt, widget },
 }: {
@@ -194,6 +190,7 @@ function WidgetMenu({
   afterMenu: (run: () => void) => void;
   close: () => void;
   editing: boolean;
+  refreshing: boolean;
   spaces: readonly HomeSpaceRecord[];
   target: Extract<HomeMenuTarget, { kind: "widget" }>;
 }) {
@@ -203,8 +200,12 @@ function WidgetMenu({
   const others = spaces.filter((space) => space.id !== widget.spaceId);
   const { edit } = actions;
   const reply = isMaking(widget) ? undefined : actions.reply;
+  const isPureTaskCard =
+    (widget.kind === "loop_ui" || widget.kind === "schedule_ui") && !widget.ui;
   const refresh =
-    isMaking(widget) || widget.kind === "builtin" ? undefined : actions.refresh;
+    isMaking(widget) || widget.kind === "builtin" || isPureTaskCard
+      ? undefined
+      : actions.refresh;
   const share = isMaking(widget) ? undefined : actions.share;
   const hasTopActions = Boolean(reply || refresh || share);
   return (
@@ -238,7 +239,10 @@ function WidgetMenu({
             <MenuItem
               icon={<ReloadIcon />}
               id="refresh"
-              onAction={() => refresh(widget)}
+              isDisabled={refreshing}
+              onAction={() => {
+                if (!refreshing) refresh(widget);
+              }}
             >
               {messages.home_widget_refresh()}
             </MenuItem>

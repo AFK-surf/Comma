@@ -11,6 +11,7 @@ import { AgentRequestCardsContext } from "../../chat/requests/useAgentRequests";
 import {
   ThreadFileSourceContext,
   ThreadRequestMessageIdContext,
+  WidgetActionsRowContext,
 } from "../../chat/thread/threadContexts";
 import type { AnchoredTail } from "../../chat/thread/turns/useAnchoredTails";
 import {
@@ -437,6 +438,7 @@ function HomeDynamicUiSlotLoaded({
   const { widgets } = useHomeLayout(layout);
   const findRequestMessageId = useContext(ThreadRequestMessageIdContext);
   const awaitingContext = useContext(ThreadHomeWidgetAwaitingContext);
+  const [row, setRow] = useState<HTMLElement | null>(null);
   if (
     isDynamicUiHiddenInChat(
       part,
@@ -450,8 +452,11 @@ function HomeDynamicUiSlotLoaded({
   }
   return (
     <>
-      {children}
-      <AddPage groupId={groupId} layout={layout} part={part} />
+      <WidgetActionsRowContext value={row}>{children}</WidgetActionsRowContext>
+      <div className="comma-widget-actions">
+        <div className="contents" ref={setRow} />
+        <AddPage groupId={groupId} layout={layout} part={part} />
+      </div>
     </>
   );
 }
@@ -544,16 +549,23 @@ function AddPage({
         },
       },
     });
-    toast(messages.home_widget_added({ title, space: name }), {
-      id: "home-layout",
-      actions: [
-        {
-          label: messages.home_review_undo(),
-          onPress: () =>
-            layout.dispatch({ type: "widget.remove", id, at: uiClock.now() }),
-        },
-      ],
-    });
+    toast(
+      () =>
+        messages.home_widget_added({
+          title: part.title ?? messages.home_widget_menu(),
+          space: space.name || messages.nav_home(),
+        }),
+      {
+        id: "home-layout",
+        actions: [
+          {
+            label: () => messages.home_review_undo(),
+            onPress: () =>
+              layout.dispatch({ type: "widget.remove", id, at: uiClock.now() }),
+          },
+        ],
+      }
+    );
   };
   const targetName = space.name || messages.nav_home();
   const homeName = messages.nav_home();

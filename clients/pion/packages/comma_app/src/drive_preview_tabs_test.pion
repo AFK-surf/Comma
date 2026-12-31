@@ -188,7 +188,7 @@ test "P2-317 Drive preview: a 600 KB Markdown file shows its first 256 KB said c
   // (a read that hangs: loading)
   m.act(comma_app_state::AppAction::PreviewFile(Some("p-slow")))
   t.run_for(500.0)
-  debug_assert(shows(t, msg("file_preview_loading")), "loading while it is read")
+  debug_assert(t.query(view::Role::Status, label=msg("file_preview_loading")) is Some(_) && !shows(t, msg("file_preview_loading")), "loading while it is read")
   // (a read the server failed: said, with Retry, which reads it again)
   m.act(comma_app_state::AppAction::PreviewFile(Some("p-bad")))
   t.run_for(500.0)

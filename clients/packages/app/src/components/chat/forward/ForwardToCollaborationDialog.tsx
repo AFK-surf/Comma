@@ -171,13 +171,14 @@ export function ForwardToCollaborationDialog({
   ) => {
     onClose();
     toast.success(
-      newIn
-        ? m.collab_forward_started_toast({ title })
-        : m.collab_forward_sent_toast({ title }),
+      () =>
+        newIn
+          ? m.collab_forward_started_toast({ title })
+          : m.collab_forward_sent_toast({ title }),
       {
         actions: [
           {
-            label: m.collab_forward_open(),
+            label: () => m.collab_forward_open(),
             onPress: () =>
               void navigate(
                 openTaskTarget({

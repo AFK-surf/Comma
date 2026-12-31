@@ -37,8 +37,9 @@ struct WatchConversationView: View {
                         Button { confirmingCancel = true } label: {
                             Label { Text("Cancel task") } icon: { CentralIcon("central-circle-x", relativeTo: .body) }
                         }
-                        .confirmationDialog("Cancel this task?", isPresented: $confirmingCancel) {
+                        .confirmationDialog(cancelDialogTitle, isPresented: $confirmingCancel, titleVisibility: .visible) {
                             Button("Cancel task", role: .destructive) { Task { await pane.setStatus(.cancelled) } }
+                            Button("Keep task", role: .cancel) {}
                         }
                     }
                 }
@@ -86,6 +87,13 @@ struct WatchConversationView: View {
     }
 
     private let composerID = "composer"
+
+    private var cancelDialogTitle: String {
+        let title = (pane.conversation?.title ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        return title.isEmpty
+            ? String(localized: "Cancel this task?")
+            : String(localized: "Cancel “\(title)”?")
+    }
 
     /// A link straight into the system text entry, which carries Cancel at its top left and, through the
     /// submit label, Send at its top right. A TextField would draw its own rounded field inside the glass.

@@ -1,7 +1,7 @@
 import { createScriptedCore } from "@comma/test-utils/scripted-core";
 import { advance, flush } from "@comma/test-utils/fake-clock";
 import { act, render, screen, within } from "@comma/test-utils/render";
-import { toast } from "@comma/ui/components/toast";
+import { Toaster, toast } from "@comma/ui/components/toast";
 import userEvent from "@testing-library/user-event";
 import { setInteractionModality } from "react-aria/private/interactions/useFocusVisible";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
@@ -143,7 +143,7 @@ it("offers the review only where a sandbox returned a change to a snapshot", asy
 });
 
 it("shows the server's diff and the CI notice, and opens what was reviewed with the person's own account", async () => {
-  const success = vi.spyOn(toast, "success");
+  render(<Toaster />);
   const core = await renderPanel(team([change]), (name) => {
     if (name === "collaborations.previewRepoSnapshotPr") return preview();
     if (name === "collaborations.createRepoSnapshotPr")
@@ -207,12 +207,9 @@ it("shows the server's diff and the CI notice, and opens what was reviewed with 
     },
   ]);
   expect(screen.queryByTestId("repo-snapshot-pr-dialog")).toBeNull();
-  expect(success).toHaveBeenCalledWith(
-    "Pull request #42 opened",
-    expect.objectContaining({
-      actions: [expect.objectContaining({ label: "Open PR" })],
-    })
-  );
+  const notice = await screen.findByTestId("repo-snapshot-pr-opened");
+  expect(notice).toHaveTextContent("Pull request #42 opened");
+  expect(within(notice).getByRole("button", { name: "Open PR" })).toBeVisible();
 });
 
 it("holds the pull request until the person confirms the files not shown whole", async () => {

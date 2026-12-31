@@ -57,6 +57,8 @@ defmodule SalixMeetNative.Session do
   def participants(pid), do: SystemsClock.call(pid, :participants, 5_000)
   def status(pid), do: SystemsClock.call(pid, :status, 5_000)
   def leave(pid), do: SystemsClock.call(pid, :leave, 15_000)
+  def confirm_admitted(pid), do: GenServer.cast(pid, :confirm_admitted)
+  def confirm_admitted(pid, attempt_id), do: GenServer.cast(pid, {:confirm_admitted, attempt_id})
 
   @impl true
   def init(opts) do
@@ -94,9 +96,10 @@ defmodule SalixMeetNative.Session do
       Logger.info("meet native: attempt #{total} (consecutive #{consecutive})")
       status(state, :resolving_space)
       task = Task.async(fn -> bootstrap_native(state) end)
+      attempt = new_attempt(task, :bootstrap)
+      status(state, {:attempt, attempt.id})
 
-      {:noreply,
-       %{state | total: total, consecutive: consecutive, attempt: new_attempt(task, :bootstrap)}}
+      {:noreply, %{state | total: total, consecutive: consecutive, attempt: attempt}}
     end
   end
 
@@ -183,6 +186,24 @@ defmodule SalixMeetNative.Session do
   def handle_call(_request, _from, state), do: {:reply, {:error, :not_connected}, state}
 
   @impl true
+  def handle_cast(
+        :confirm_admitted,
+        %{attempt: %{self_state: st, ending: nil}} = state
+      )
+      when st != "joined",
+      do: {:noreply, self_state_changed(state, "joined")}
+
+  def handle_cast(
+        {:confirm_admitted, attempt_id},
+        %{attempt: %{id: attempt_id, self_state: st, ending: nil}} = state
+      )
+      when st != "joined",
+      do: {:noreply, self_state_changed(state, "joined")}
+
+  def handle_cast(:confirm_admitted, state), do: {:noreply, state}
+  def handle_cast({:confirm_admitted, _attempt_id}, state), do: {:noreply, state}
+
+  @impl true
   def handle_info({ref, result}, %{attempt: %{task: %Task{ref: ref}, step: step}} = state) do
     Process.demonitor(ref, [:flush])
     step_result(put_attempt(state, task: nil), step, result)
@@ -210,7 +231,28 @@ defmodule SalixMeetNative.Session do
       ) do
     Logger.info("meet native: join completion #{mode} #{inspect(result)}")
     task_field = if mode == :gated, do: :gated_task, else: :prereq_task
-    {:noreply, put_attempt(state, [{task_field, nil}])}
+    state = put_attempt(state, [{task_field, nil}])
+
+    state =
+      case result do
+        :joined
+        when state.attempt.self_state != "joined" and is_nil(state.attempt.ending) ->
+          self_state_changed(state, "joined")
+
+        {:left_lobby, js} when is_nil(state.attempt.ending) ->
+          case self_status(js) do
+            st when is_binary(st) and st != "" and st != state.attempt.self_state ->
+              self_state_changed(state, st)
+
+            _ ->
+              state
+          end
+
+        _ ->
+          state
+      end
+
+    {:noreply, state}
   end
 
   def handle_info({:timer, attempt_id, name}, %{attempt: %{id: attempt_id}} = state),
@@ -489,7 +531,11 @@ defmodule SalixMeetNative.Session do
           if self_state == "joined", do: state, else: complete_join_if_gated(state)
 
         :error ->
-          state
+          Logger.warning(
+            "meet native: failed to decode CreateMeetingDevice response, arming knock timer"
+          )
+
+          arm_knock_timer(state)
       end
 
     state
@@ -671,6 +717,14 @@ defmodule SalixMeetNative.Session do
 
           _ ->
             state
+        end
+
+      %Event{type: "caption", payload: %{"text" => text}} when is_binary(text) ->
+        if String.trim(text) != "" and state.attempt.self_state != "joined" and
+             is_nil(state.attempt.ending) do
+          self_state_changed(state, "joined")
+        else
+          state
         end
 
       _ ->

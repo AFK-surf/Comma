@@ -9,7 +9,10 @@ import type {
   ConnectorRuntimeScopeSnapshot,
   NativeStateBridge,
 } from "@comma/native-bridge";
-import { useCommaConnectorScope } from "../components/useCommaConnectorScope";
+import {
+  useCommaConnectorScope,
+  useCommaConnectorState,
+} from "../components/useCommaConnectorScope";
 
 function ScopeConsumer() {
   const scope = useCommaConnectorScope(true);
@@ -68,7 +71,10 @@ function createConnectorRuntimeState(initial: ConnectorRuntimeScopeSnapshot) {
 }
 
 describe("useCommaConnectorScope", () => {
-  afterEach(() => vi.unstubAllGlobals());
+  afterEach(() => {
+    Reflect.deleteProperty(globalThis, "commaNative");
+    vi.unstubAllGlobals();
+  });
   it("changes Connector scope for only the explicit active workspace", async () => {
     const connectorState = createConnectorRuntimeState({
       revision: 1,
@@ -199,5 +205,100 @@ describe("useCommaConnectorScope", () => {
 
     expect(screen.getByRole("switch", { name: "Connector scope" })).toBeDisabled();
     expect(scope).not.toHaveBeenCalled();
+  });
+
+  it("resets ready and deviceId synchronously on workspace transition and offers read-only useCommaConnectorState without calling scope", async () => {
+    const connectorState = createConnectorRuntimeState({
+      revision: 1,
+      scopes: [
+        {
+          available: true,
+          scope: "",
+          workspaceId: "w1",
+          deviceId: "dev_w1",
+        },
+        {
+          available: true,
+          scope: "local_file_read",
+          workspaceId: "w2",
+          deviceId: "dev_w2",
+        },
+      ],
+      legacyCliStationId: "c".repeat(64),
+    });
+    const scope = vi.fn(async ({ workspaceId }: { workspaceId: string }) => ({
+      available: true,
+      scope: "" as const,
+      workspaceId,
+    }));
+    installNativeBridgeMock({
+      connectorRuntime: {
+        scope,
+        setScope: vi.fn(),
+        state: connectorState.state,
+      },
+      platform: "electron",
+    });
+
+    const snapshots: Array<{
+      ws: string;
+      ready: boolean;
+      deviceId: string | undefined;
+    }> = [];
+    function ReadOnlyProbe({ ws }: { ws: string }) {
+      const value = useCommaConnectorState(true, ws);
+      snapshots.push({ ws, ready: value.ready, deviceId: value.deviceId });
+      return (
+        <output data-testid="ro-probe">
+          {`${ws}:${String(value.ready)}:${value.deviceId ?? "none"}:${value.legacyCliStationId ?? "none"}`}
+        </output>
+      );
+    }
+    function ScopeProbe({ ws }: { ws: string }) {
+      const value = useCommaConnectorScope(true, ws);
+      snapshots.push({ ws, ready: value.ready, deviceId: value.deviceId });
+      return (
+        <output data-testid="scope-probe">
+          {`${ws}:${String(value.ready)}:${value.deviceId ?? "none"}:${value.legacyCliStationId ?? "none"}`}
+        </output>
+      );
+    }
+
+    const core = createScriptedCore({});
+    const roView = render(core.wrap(<ReadOnlyProbe ws="w1" />));
+    await flush();
+    expect(scope).not.toHaveBeenCalled();
+    expect(screen.getByTestId("ro-probe")).toHaveTextContent(
+      `w1:true:dev_w1:${"c".repeat(64)}`
+    );
+
+    snapshots.length = 0;
+    roView.rerender(core.wrap(<ReadOnlyProbe ws="w2" />));
+    // Synchronous render on workspace switch must NEVER leak w1's ready=true or dev_w1!
+    expect(snapshots[0]).toEqual({ ws: "w2", ready: false, deviceId: undefined });
+    await flush();
+    expect(scope).not.toHaveBeenCalled();
+    expect(screen.getByTestId("ro-probe")).toHaveTextContent(
+      `w2:true:dev_w2:${"c".repeat(64)}`
+    );
+    roView.unmount();
+
+    const scopeView = render(core.wrap(<ScopeProbe ws="w1" />));
+    await flush();
+    expect(scope).toHaveBeenCalledTimes(1);
+    expect(scope).toHaveBeenCalledWith({ workspaceId: "w1" });
+    expect(screen.getByTestId("scope-probe")).toHaveTextContent(
+      `w1:true:dev_w1:${"c".repeat(64)}`
+    );
+
+    snapshots.length = 0;
+    scopeView.rerender(core.wrap(<ScopeProbe ws="w2" />));
+    expect(snapshots[0]).toEqual({ ws: "w2", ready: false, deviceId: undefined });
+    await flush();
+    expect(scope).toHaveBeenCalledTimes(2);
+    expect(scope).toHaveBeenLastCalledWith({ workspaceId: "w2" });
+    expect(screen.getByTestId("scope-probe")).toHaveTextContent(
+      `w2:true:dev_w2:${"c".repeat(64)}`
+    );
   });
 });

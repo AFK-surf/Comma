@@ -678,4 +678,148 @@ defmodule CommaWeb.HomeLayoutEndpointsTest do
       assert current["view_rev"] == 1
     end
   end
+
+  test "HTTP undo of deleted app:monoid strips client-echoed personal ui_payload, state_json, and synthetic hwg_ ui_ref before DB persistence" do
+    tenant_id = SalixStore.Ids.new_tenant_id()
+    group_id = SalixStore.Ids.new_group_id(tenant_id)
+    ws = %{"id" => "wsp1_undo_monoid_#{SystemsRuntime.Proc.unique_integer([:positive])}", "default_group_id" => group_id}
+    dev_id = "dev_undo_http_#{SystemsRuntime.Proc.unique_integer([:positive])}"
+
+    assert {:ok, _} = SalixStore.StillfailStations.register(tenant_id, group_id, dev_id)
+
+    assert {:ok, %{station: st}} =
+             SalixStore.StillfailStations.claim_workspace(tenant_id, group_id, dev_id, "ws_http")
+
+    assert {:ok, _} =
+             SalixStore.StationTaskIndex.apply_page(st, dev_id, %{
+               "epoch" => "ep-1",
+               "reset" => true,
+               "since" => 0,
+               "through" => 1,
+               "rows" => [
+                 %{
+                   "rev" => 1,
+                   "thread" => "t-http-secret",
+                   "task" => "HTTP Secret",
+                   "title" => "HTTP Member A Private Deal",
+                   "status" => "in_progress",
+                   "created_by" => "alice@example.com",
+                   "waits_for" => ["alice@example.com"],
+                   "attention" => "need",
+                   "url" => "https://app.monoid.build/o/ws/st/http-secret",
+                   "created_at" => 1_700_000_001_000,
+                   "last_activity_at" => 1_700_000_500_000
+                 }
+               ]
+             })
+
+    assert {:ok, [seeded]} = Comma.HomeOnboarding.seed_monoid_if_connected(ws)
+    widget_id = seeded["id"]
+    user_a = %{"id" => "usr_alice", "email" => "alice@example.com"}
+
+    # Step 1: Member A GET /home/layout receives projected private session
+    get_conn =
+      conn(:get, "/v1/comma/workspaces/#{ws["id"]}/home/layout")
+      |> HomeLayoutEndpoints.get_layout(ws, user_a)
+
+    assert get_conn.status == 200
+    layout = Jason.decode!(get_conn.resp_body)
+    monoid_a = Enum.find(layout["widgets"], &(&1["id"] == widget_id))
+    assert Jason.encode!(monoid_a["ui_payload"]) =~ "HTTP Member A Private Deal"
+
+    # Step 2: Member A deletes the widget
+    del_conn =
+      conn(:delete, "/v1/comma/workspaces/#{ws["id"]}/home/widgets/#{widget_id}")
+      |> HomeLayoutEndpoints.delete_widget(ws, widget_id)
+
+    assert del_conn.status == 200
+
+    # Step 3: Member A clicks Undo -> POST /home/widgets echoing synthetic hwg_ ui_ref + personal payload
+    undo_conn =
+      conn(:post, "/v1/comma/workspaces/#{ws["id"]}/home/widgets")
+      |> HomeLayoutEndpoints.create_widget(
+        ws,
+        %{
+          "id" => widget_id,
+          "space_id" => seeded["space_id"],
+          "kind" => "custom_ui",
+          "size" => "medium",
+          "title" => "Monoid",
+          "phase" => "pinned",
+          "ui_ref" => widget_id,
+          "ui_payload" => monoid_a["ui_payload"],
+          "state_json" => monoid_a["state_json"]
+        },
+        user_a
+      )
+
+    assert undo_conn.status == 201
+
+    # Step 4: Inspect raw DB row directly -> zero personal data persisted
+    raw_row = SalixStore.Repo.get!(SalixStore.HomeWidgets.Row, widget_id)
+    assert is_nil(raw_row.ui_ref)
+    refute Jason.encode!(raw_row.ui_payload) =~ "HTTP Member A Private Deal"
+    refute Jason.encode!(raw_row.ui_payload) =~ "http-secret"
+    assert raw_row.ui_payload == seeded["ui_payload"]
+    assert raw_row.state_json["needsYou"] in [nil, 0]
+    assert raw_row.state_json["sessionCount"] in [nil, 0]
+  end
+
+  test "widgets.reordered event projects viewer's zh-CN Monoid sessions instead of falling back to empty DB seed template" do
+    tenant_id = SalixStore.Ids.new_tenant_id()
+    group_id = SalixStore.Ids.new_group_id(tenant_id)
+    ws = %{"id" => "wsp1_reorder_monoid_#{SystemsRuntime.Proc.unique_integer([:positive])}", "default_group_id" => group_id}
+    dev_id = "dev_reorder_#{SystemsRuntime.Proc.unique_integer([:positive])}"
+
+    assert {:ok, _} = SalixStore.StillfailStations.register(tenant_id, group_id, dev_id)
+
+    assert {:ok, %{station: st}} =
+             SalixStore.StillfailStations.claim_workspace(tenant_id, group_id, dev_id, "ws_reord")
+
+    assert {:ok, _} =
+             SalixStore.StationTaskIndex.apply_page(st, dev_id, %{
+               "epoch" => "ep-1",
+               "reset" => true,
+               "since" => 0,
+               "through" => 1,
+               "rows" => [
+                 %{
+                   "rev" => 1,
+                   "thread" => "t-zh-reorder",
+                   "task" => "Reorder Task",
+                   "title" => "确认灰度发布窗口",
+                   "status" => "in_progress",
+                   "created_by" => "lin@example.com",
+                   "waits_for" => ["lin@example.com"],
+                   "attention" => "need",
+                   "created_at" => 1_700_000_001_000,
+                   "last_activity_at" => 1_700_000_500_000
+                 }
+               ]
+             })
+
+    assert {:ok, [seeded]} = Comma.HomeOnboarding.seed_monoid_if_connected(ws)
+    user = %{"id" => "usr_lin", "email" => "lin@example.com"}
+
+    reorder_event = %{
+      "type" => "widgets.reordered",
+      "widgets" => [seeded]
+    }
+
+    project_opts =
+      HomeLayoutEndpoints.monoid_event_project_opts(reorder_event,
+        locale: "zh-CN",
+        user: user,
+        group_id: group_id,
+        stations: [%{"id" => dev_id, "connected" => true, "workspace" => %{"name" => "Acme Lab"}}]
+      )
+
+    projected =
+      Comma.HomeOnboarding.refresh_ephemeral_layout(reorder_event, nil, project_opts)
+
+    [monoid_widget] = projected["widgets"]
+    assert Jason.encode!(monoid_widget["ui_payload"]) =~ "确认灰度发布窗口"
+    assert monoid_widget["state_json"]["needsYou"] == 1
+    refute Jason.encode!(monoid_widget["ui_payload"]) =~ "No active sessions"
+  end
 end

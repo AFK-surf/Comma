@@ -109,3 +109,6 @@ export const ThreadKeepMessageMountedContext = createContext<
 >(undefined);
 
 export const ComposerDocksVeiledContext = createContext(false);
+
+/** The row under a widget that its host's own actions stand in; the widget puts its proposal's action there. */
+export const WidgetActionsRowContext = createContext<HTMLElement | null>(null);

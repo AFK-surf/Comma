@@ -9,7 +9,7 @@
 // - P1-2: shutdown-window synchronization barrier proving zero dropped accepted requests on `StationTasksHubGuard::stop`.
 // - P1-4: idempotency TTL measured from completion time (599999ms hit vs 600000ms expire).
 // - P1-7: >1,000,000 B oversize body rejected with 413 before idempotency / write queue.
-// - P1-C: AUTO unarchive visibility set + 501 `attachments_not_implemented` on non-empty `files`/`attachments`.
+// - P1-C: AUTO unarchive visibility set + 400 on unstaged `files`/`attachments`.
 // - P2: failure priority (404/409 before empty-message 400 and archive preload) & `tasks_elsewhere` / `task_runs`.
 // - Production E2E: real `acquire_station_data_hub` + `start_station_tasks_hub` + `run_station_mesh_http_loop`
 //   + `poll_ms = 0` `GET /events` SSE + fake CLI (`POST /sessions` -> `POST /threads/:id/messages` ->
@@ -226,13 +226,15 @@ fn mw_count_i64(d : sql_db::Db, sql : String, args : Array[sql_db::SqlArg]) -> I
   out
 }
 
-/// P1-2: Isolate real-hub unit tests from host `~/.codex` / real `codex` binary.
+/// P1-2: Isolate real-hub unit tests from host `~/.codex` and real `codex`/`claude`/`agy` binaries.
 fn mw_isolate_hub_clis(w : World, tmp : String, hub : StationDataHub) -> Unit {
   let fake_home = fs::join(tmp, "isolated_home")
   assert(station_sys::mkdir_p(fake_home), "mkdir isolated_home")
-  let fake_codex = sp5c_write_py_script(w, tmp, "fake_codex_noop", "import sys\nsys.exit(0)\n")[0]
+  let fake_noop = sp5c_write_py_script(w, tmp, "fake_cli_noop", "import sys\nsys.exit(0)\n")[0]
   hub.set_test_machine_home(Some(fake_home))
-  hub.set_test_codex_bin(Some(fake_codex))
+  hub.set_test_codex_bin(Some(fake_noop))
+  hub.set_test_claude_bin(Some(fake_noop))
+  hub.set_test_agy_bin(Some(fake_noop))
 }
 
 test "station_mesh_idem: Monoid ring eviction (old+fresh coexist, <=32/step), caps (16/17, 16MiB, 2048/2049), 5xx skip flag=1, P1-3 ReplyCh settle, P1-7 sweep" (w : World) {

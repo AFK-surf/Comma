@@ -1,3 +1,4 @@
+import { renderWithLocale } from "../../../../test/renderWithLocale";
 import { TASK_TURN_FAILED, type ChatMessage } from "@comma/core/chat";
 import { CommaI18nProvider } from "@comma/i18n/react";
 import { advance } from "@comma/test-utils/fake-clock";
@@ -108,6 +109,38 @@ describe("TaskTurnFailedCard", () => {
 
     await user.click(screen.getByRole("button", { name: "换模型" }));
     expect(openSwitch).toHaveBeenCalledTimes(1);
+  });
+
+  it("refreshes a failed runtime update without retrying", async () => {
+    const user = userEvent.setup({ advanceTimers: vi.advanceTimersByTime });
+    const message = failedMessage({
+      turnFailed: {
+        reason: "failed",
+        error: CLAUDE_OUTDATED_DETAIL,
+        code: "claude_code_version_too_old",
+      },
+    });
+    const updateRuntime = vi.fn(async () => {
+      throw Object.assign(new Error("GET /v1/ took too long"), { code: "timeout" });
+    });
+    const { switchLocale } = renderWithLocale(
+      <TaskTurnFailureContext.Provider
+        value={{
+          failedMessageId: "msg_failed",
+          openSwitch: vi.fn(),
+          updateRuntime,
+          readRuntimeUpdate: vi.fn(),
+        }}
+      >
+        <TaskTurnFailedCard message={message} />
+      </TaskTurnFailureContext.Provider>,
+      "zh-CN"
+    );
+    await user.click(screen.getByRole("button", { name: "更新 Claude Code" }));
+    const detail = await screen.findByText("请求超时，重试。");
+    switchLocale("en");
+    expect(detail).toHaveTextContent("The request timed out. Try again.");
+    expect(updateRuntime).toHaveBeenCalledTimes(1);
   });
 
   it("reveals the copy fallback when in-app update fails", async () => {

@@ -25,6 +25,7 @@ import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
+import surf.comma.android.media.AttachmentFailure
 import surf.comma.android.auth.ConversationScope
 import surf.comma.android.core.CoreApi
 import surf.comma.android.core.CoreError
@@ -872,7 +873,12 @@ internal class ChatViewReader(private val scope: ConversationScope, private val 
                 "uploaded" -> DraftAttachmentStatus.UPLOADED
                 "failed" -> DraftAttachmentStatus.FAILED
                 else -> DraftAttachmentStatus.UPLOADING
-            }, json.string("path"), json.string("error"), json.optBoolean("isImage"))
+            }, json.string("path"), attachmentFailure(json), json.optBoolean("isImage"))
+    }
+
+    private fun attachmentFailure(row: JSONObject): AttachmentFailure? {
+        val failure = row.optJSONObject("error") ?: return row.string("error")?.let { AttachmentFailure.Picker(it) }
+        return AttachmentFailure.Core(failure.string("code") ?: return null, failure.optLongOrNull("limit"))
     }
 
     private fun objects(array: JSONArray?): List<JSONObject> =

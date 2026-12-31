@@ -236,6 +236,61 @@ export function widgetSizeIn(size: HomeWidgetSize, width: number, content = 0) {
   };
 }
 
+/** Past the smallest and the largest a widget gives way less. */
+const stiffness = 0.2;
+const stretched = (value: number, least: number, most: number) =>
+  value < least
+    ? least - (least - value) * stiffness
+    : value > most
+      ? most + (value - most) * stiffness
+      : value;
+/** Content this little higher than a cell says nothing of a pull up or down. */
+const leastRise = 32;
+
+/**
+ * A widget pulled to `width` by `height`: how large it is drawn, the size it
+ * takes if let go there (`small`, `medium`, or `large`), and how far that is
+ * from a size it rests at (`soft`, 1 midway).
+ */
+export function sizeWidget(
+  gridWidth: number,
+  from: HomeWidgetSize,
+  content: number,
+  width: number,
+  height: number
+): { width: number; height: number; size: HomeWidgetSize; soft: number } {
+  const cell = widgetCell(gridWidth);
+  const hSmall = widgetMaxHeight("small", gridWidth);
+  const hMedium = widgetMaxHeight("medium", gridWidth);
+  const hLarge = widgetMaxHeight("large", gridWidth);
+  const fromH = widgetSizeIn(from, gridWidth, content).height;
+  const minH = Math.min(hSmall, fromH);
+  const maxH = Math.max(hLarge, fromH);
+  const across = stretched(width, cell, gridWidth);
+  const down = stretched(height, minH, maxH);
+  const shortH = from === "medium" ? fromH : hMedium;
+  const tallH = from === "large" ? fromH : hLarge;
+  const canRise = tallH - shortH >= leastRise;
+  const u = clamp(0, (across - cell) / Math.max(1, gridWidth - cell), 1);
+  const v = canRise
+    ? clamp(0, (down - shortH) / Math.max(1, tallH - shortH), 1)
+    : from === "large"
+      ? 1
+      : 0;
+  let size: HomeWidgetSize;
+  if (u > 0.5) size = v > 0.5 ? "large" : "medium";
+  else if (v > 0.5) size = from === "large" ? "small" : "large";
+  else size = "small";
+  const softU = 1 - Math.abs(u - 0.5) * 2;
+  const softV = canRise ? 1 - Math.abs(v - 0.5) * 2 : 0;
+  return {
+    width: across,
+    height: down,
+    size,
+    soft: Math.max(softU, softV),
+  };
+}
+
 export interface WidgetLayout {
   readonly rects: ReadonlyMap<string, WidgetRect>;
   readonly height: number;

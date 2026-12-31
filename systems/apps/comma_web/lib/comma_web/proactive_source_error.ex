@@ -62,10 +62,8 @@ defmodule CommaWeb.ProactiveSourceError do
     quota_exhausted
   )
 
-  @billing_cancel_tokens ~w(
+  @billing_cooldown_reasons ~w(
     insufficient_credits
-    model_not_in_plan
-    hosted_model_policy_conflict
     account_inactive
     missing_account
     sandbox_restricted
@@ -73,6 +71,9 @@ defmodule CommaWeb.ProactiveSourceError do
   )
 
   @provider_cancel_tokens ~w(
+    model_not_in_plan
+    hosted_model_policy_conflict
+    pricing_unavailable
     permanent_provider_error
     provider_unavailable
     transport_error
@@ -158,9 +159,26 @@ defmodule CommaWeb.ProactiveSourceError do
 
   def billing_denied?(_reason), do: false
 
-  @doc "Whether an Oban job's recorded `errors` list reflects a billing-denied cancel."
+  @doc "Whether a billing refusal should start or extend the funding cooldown."
+  def billing_cooldown_denial?(:insufficient_credits), do: true
+
+  def billing_cooldown_denial?({:billing_unavailable, decision}) when is_map(decision),
+    do:
+      billing_cooldown_denial?(
+        {:billing_unavailable, Map.get(decision, :reason) || Map.get(decision, "reason")}
+      )
+
+  def billing_cooldown_denial?({:billing_unavailable, code}),
+    do: code in @billing_cooldown_reasons
+
+  def billing_cooldown_denial?({:provider_unavailable, code, _retry_after_ms}),
+    do: code in @billing_cooldown_reasons
+
+  def billing_cooldown_denial?(_reason), do: false
+
+  @doc "Whether an Oban job's recorded `errors` list reflects a funding denial."
   @spec billing_cancel_errors?(term()) :: boolean()
-  def billing_cancel_errors?(errors), do: error_list_matches?(errors, @billing_cancel_tokens)
+  def billing_cancel_errors?(errors), do: error_list_matches?(errors, @billing_cooldown_reasons)
 
   @doc "Whether an Oban job's recorded `errors` list reflects a non-billing provider failure."
   @spec provider_cancel_errors?(term()) :: boolean()

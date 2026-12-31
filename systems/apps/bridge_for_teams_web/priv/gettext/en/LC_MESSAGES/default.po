@@ -30,7 +30,7 @@ msgstr "Coverage refresh is unavailable."
 
 #: lib/bridge_for_teams_web/controllers/dashboard_api_controller.ex
 msgid "Group coverage is unavailable."
-msgstr "Group coverage is unavailable."
+msgstr "Group coverage is temporarily unavailable. Try again shortly."
 
 msgid "Agent"
 msgstr ""
@@ -84,69 +84,69 @@ msgid "Continue with SSO"
 msgstr ""
 
 msgid "Could not archive the agent."
-msgstr ""
+msgstr "Could not archive the agent. Try again."
 
 #: lib/bridge_for_teams_web/controllers/dashboard_projects.ex:59
 msgid "Could not create the Agent Swarm. Please try again."
 msgstr ""
 
 msgid "Could not create the agent."
-msgstr ""
+msgstr "Could not create the agent. Try again."
 
 msgid "Could not remove access."
-msgstr ""
+msgstr "Could not remove access. Try again."
 
 msgid "Could not save the configuration."
-msgstr ""
+msgstr "Could not save the configuration. Try again."
 
 msgid "Could not send the message."
-msgstr ""
+msgstr "Could not send the message. Try again."
 
 msgid "Could not update access role."
-msgstr ""
+msgstr "Could not update access role. Try again."
 
 msgid "Could not update access."
-msgstr ""
+msgstr "Could not update access. Try again."
 
 msgid "Could not update the IM connect."
-msgstr ""
+msgstr "Could not update the IM connect. Check the settings and try again."
 
 #: lib/bridge_for_teams_web/controllers/dashboard_members.ex
 msgid "Couldn't add %{email}."
-msgstr ""
+msgstr "Couldn't add %{email}. Check the address and try again."
 
 #: lib/bridge_for_teams_web/controllers/dashboard_projects.ex:48
 msgid "Couldn't create the Agent Swarm."
-msgstr ""
+msgstr "Couldn't create the Agent Swarm. Try again."
 
 #: lib/bridge_for_teams_web/controllers/dashboard_members.ex
 msgid "Couldn't remove member."
-msgstr ""
+msgstr "Couldn't remove member. Try again."
 
 #: lib/bridge_for_teams_web/controllers/dashboard_settings.ex
 msgid "Couldn't remove the OAuth app (%{reason})."
-msgstr ""
+msgstr "Couldn't remove the OAuth app (%{reason}). Try again."
 
 #: lib/bridge_for_teams_web/controllers/dashboard_settings.ex
 msgid "Couldn't save the OAuth app (%{reason})."
-msgstr ""
+msgstr "Couldn't save the OAuth app (%{reason}). Check the settings and try again."
 
 #: lib/bridge_for_teams_web/controllers/dashboard_settings.ex
 msgid "Couldn't save the SSO connection."
-msgstr ""
+msgstr "Couldn't save the SSO connection. Check the settings and try again."
 
 #: lib/bridge_for_teams_web/controllers/dashboard_plugins.ex:57
 #: lib/bridge_for_teams_web/controllers/dashboard_plugins.ex:58
 msgid "Couldn't save the plugin."
-msgstr ""
+msgstr "Couldn't save the plugin. Check the settings and try again."
 
 #: lib/bridge_for_teams_web/controllers/dashboard_settings.ex
 msgid "Couldn't update organization."
-msgstr ""
+msgstr "Couldn't update organization. Try again."
 
 #: lib/bridge_for_teams_web/controllers/dashboard_members.ex
 msgid "Couldn't update role."
-msgstr ""
+msgstr "Couldn't update role. Try again."
 
 #: lib/bridge_for_teams_web/dashboard/controllers/auth_html.ex:247
 #: lib/bridge_for_teams_web/dashboard/controllers/auth_html.ex:393
@@ -228,10 +228,10 @@ msgid "Plugins are unavailable right now. Retry shortly."
 msgstr ""
 
 msgid "Salix is unavailable. Retry shortly."
-msgstr ""
+msgstr "Service is temporarily unavailable. Try again shortly."
 
 msgid "Salix timed out. Retry shortly."
-msgstr ""
+msgstr "The service timed out. Try again shortly."
 
 #: lib/bridge_for_teams_web/dashboard/controllers/auth_html.ex:26
 msgid "Sign in"
@@ -317,18 +317,18 @@ msgstr ""
 
 #: lib/bridge_for_teams_web/controllers/dashboard_runners.ex
 msgid "Couldn't revoke the runner API key (%{reason})."
-msgstr ""
+msgstr "Couldn't revoke the runner API key (%{reason}). Try again."
 
 #: lib/bridge_for_teams_web/controllers/dashboard_runners.ex
 msgid "Couldn't rotate the runner API key (%{reason})."
-msgstr ""
+msgstr "Couldn't rotate the runner API key (%{reason}). Try again."
 
 msgid "Choose a model from the list before saving."
 msgstr ""
 
 #: lib/bridge_for_teams_web/controllers/dashboard_settings.ex
 msgid "Couldn't save the model settings."
-msgstr ""
+msgstr "Couldn't save the model settings. Check the settings and try again."
 
 #: lib/bridge_for_teams_web/controllers/dashboard_settings.ex
 msgid "The default model must be one of the allowed models."
@@ -352,7 +352,7 @@ msgid "Only Agent Swarm admins can manage connected accounts."
 msgstr ""
 
 msgid "Salix is unavailable right now. Retry shortly."
-msgstr ""
+msgstr "Service is temporarily unavailable. Try again shortly."
 
 msgid "That platform isn't configured for your organization yet."
 msgstr ""
@@ -367,7 +367,7 @@ msgid "We couldn't connect that account. Please try again."
 msgstr ""
 
 msgid "Could not delete the schedule."
-msgstr ""
+msgstr "Could not delete the schedule. Try again."
 
 msgid "Only Agent Swarm admins can manage schedules."
 msgstr ""
@@ -379,14 +379,14 @@ msgid "Agent Swarm \"%{name}\" archived."
 msgstr ""
 
 msgid "Could not archive the Agent Swarm."
-msgstr ""
+msgstr "Could not archive the Agent Swarm. Try again."
 
 msgid "Could not rename the Agent Swarm."
-msgstr ""
+msgstr "Could not rename the Agent Swarm. Try again."
 
 msgid ""
 "Couldn't verify the Agent Swarm state. Salix is unavailable — retry shortly."
-msgstr ""
+msgstr "Couldn't verify the Agent Swarm state. Service is temporarily unavailable. Try again shortly."
 
 msgid "Only Agent Swarm admins can archive this Agent Swarm."
 msgstr ""
@@ -441,11 +441,11 @@ msgid ""
 msgstr ""
 
 msgid "Could not run Feishu checks."
-msgstr ""
+msgstr "Could not run Feishu checks. Check the settings and try again."
 
 #: lib/bridge_for_teams_web/controllers/dashboard_settings.ex
 msgid "Could not run SSO checks."
-msgstr ""
+msgstr "Could not run SSO checks. Check the settings and try again."
 
 #: lib/bridge_for_teams_web/controllers/dashboard_settings.ex
 msgid "Could not save the Feishu app. Check the App ID and secret."
@@ -456,11 +456,11 @@ msgstr ""
 
 #: lib/bridge_for_teams_web/controllers/dashboard_cli_login.ex
 msgid "Could not update this CLI login request."
-msgstr ""
+msgstr "Could not update this CLI login request. Try again."
 
 #: lib/bridge_for_teams_web/controllers/dashboard_settings.ex
 msgid "Couldn't remove the Feishu app (%{reason})."
-msgstr ""
+msgstr "Couldn't remove the Feishu app (%{reason}). Try again."
 
 msgid "Create an Agent Swarm first to connect accounts."
 msgstr ""
@@ -552,7 +552,7 @@ msgstr ""
 
 #: lib/bridge_for_teams_web/dashboard/controllers/auth_html.ex:202
 msgid "Signing you in..."
-msgstr ""
+msgstr "Signing you in…"
 
 #: lib/bridge_for_teams_web/controllers/dashboard_cli_login.ex
 msgid "This CLI login has expired."
@@ -614,14 +614,14 @@ msgid "Agent Swarms exist, but no runner is connected."
 msgstr ""
 
 msgid "Could not disconnect the device."
-msgstr ""
+msgstr "Could not disconnect the device. Try again."
 
 msgid "Could not rebind the runtime."
-msgstr ""
+msgstr "Could not rebind the runtime. Try again."
 
 #: lib/bridge_for_teams_web/controllers/dashboard_runners.ex
 msgid "Couldn't create the runner install command (%{reason})."
-msgstr ""
+msgstr "Couldn't create the runner install command (%{reason}). Try again."
 
 msgid "Device not found."
 msgstr ""
@@ -683,11 +683,11 @@ msgstr ""
 
 #: lib/bridge_for_teams_web/controllers/dashboard_settings.ex
 msgid "Couldn't remove the Composio settings (%{reason})."
-msgstr ""
+msgstr "Couldn't remove the Composio settings (%{reason}). Try again."
 
 #: lib/bridge_for_teams_web/controllers/dashboard_settings.ex
 msgid "Couldn't save the Composio settings (%{reason})."
-msgstr ""
+msgstr "Couldn't save the Composio settings (%{reason}). Check the settings and try again."
 
 msgid "My Swarm"
 msgstr ""
@@ -734,10 +734,10 @@ msgstr ""
 
 #: lib/bridge_for_teams_web/controllers/dashboard_plugins.ex:36
 msgid "Could not load plugins."
-msgstr ""
+msgstr "Could not load plugins. Try again."
 
 msgid "Could not update plugin state."
-msgstr ""
+msgstr "Could not update plugin state. Try again."
 
 msgid "Create an Agent Swarm agent first."
 msgstr ""
@@ -820,7 +820,7 @@ msgid "Choose an agent for this task."
 msgstr ""
 
 msgid "Could not create the task."
-msgstr ""
+msgstr "Could not create the task. Try again."
 
 msgid "Only Agent Swarm admins can manage tasks."
 msgstr ""
@@ -835,11 +835,11 @@ msgid "Cloud computer enabled for this Agent Swarm."
 msgstr ""
 
 msgid "Couldn't update the cloud computer setting."
-msgstr ""
+msgstr "Couldn't update the cloud computer setting. Try again."
 
 #: lib/bridge_for_teams_web/controllers/dashboard_runners.ex
 msgid "Couldn't remove the runner (%{reason})."
-msgstr ""
+msgstr "Couldn't remove the runner (%{reason}). Try again."
 
 #: lib/bridge_for_teams_web/dashboard/schedule_presentation.ex:271
 msgid "%{period} %{hour} o'clock"
@@ -973,10 +973,10 @@ msgid "noon"
 msgstr ""
 
 msgid "Could not save the task schedule."
-msgstr ""
+msgstr "Could not save the task schedule. Check the settings and try again."
 
 msgid "Could not update the task schedule."
-msgstr ""
+msgstr "Could not update the task schedule. Check the settings and try again."
 
 msgid "Connection disconnected."
 msgstr ""
@@ -1004,13 +1004,13 @@ msgid "Compute environment updated."
 msgstr ""
 
 msgid "Could not delete the device."
-msgstr ""
+msgstr "Could not delete the device. Try again."
 
 msgid "Could not run Slack calendar checks."
-msgstr ""
+msgstr "Could not run Slack calendar checks. Check the settings and try again."
 
 msgid "Could not update Compute environment."
-msgstr ""
+msgstr "Could not update Compute environment. Try again."
 
 msgid "Device deleted."
 msgstr ""
@@ -1051,7 +1051,7 @@ msgstr ""
 
 #: lib/bridge_for_teams_web/controllers/dashboard_triage.ex:279
 msgid "This organization is not connected to Salix yet."
-msgstr ""
+msgstr "This organization is not connected to the workspace service yet. Try again shortly or contact your administrator."
 
 #: lib/bridge_for_teams_web/controllers/dashboard_triage.ex:165
 msgid ""
@@ -1101,14 +1101,14 @@ msgid ""
 "Salix could not be reached, so the switch was not changed. This is a "
 "transient fault, not a missing connect — the state below was re-read; try "
 "again."
-msgstr ""
+msgstr "The service could not be reached, so the switch was not changed. The state below was re-read; try again."
 
 #: lib/bridge_for_teams_web/controllers/dashboard_triage.ex:285
 msgid ""
 "Salix did not answer in time, so the result is unconfirmed: the change may "
 "or may not have landed. The state below was re-read after the attempt — "
 "check it before retrying."
-msgstr ""
+msgstr "The service did not answer in time, so the result is unconfirmed. The state below was re-read — check it before trying again."
 
 #: lib/bridge_for_teams_web/controllers/dashboard_triage.ex:735
 msgid ""
@@ -1127,7 +1127,7 @@ msgid ""
 msgstr ""
 
 msgid "Could not switch the canonical Router session."
-msgstr "Could not switch the canonical Router session."
+msgstr "Could not switch the canonical Router session. Try again."
 
 msgid "Only Agent Swarm admins can switch the Router session."
 msgstr "Only Agent Swarm admins can switch the Router session."
@@ -1149,7 +1149,7 @@ msgstr ""
 #: lib/bridge_for_teams_web/controllers/dashboard_runners.ex
 #, elixir-autogen, elixir-format
 msgid "Server release is unavailable."
-msgstr ""
+msgstr "Server release is temporarily unavailable. Try again shortly."
 
 #: lib/bridge_for_teams_web/controllers/dashboard_triage.ex:779
 #, elixir-autogen, elixir-format
@@ -1283,7 +1283,7 @@ msgstr ""
 #: lib/bridge_for_teams_web/controllers/dashboard_settings.ex
 #, elixir-autogen, elixir-format
 msgid "Couldn't save the Signal number (%{reason})."
-msgstr ""
+msgstr "Couldn't save the Signal number (%{reason}). Check the number and try again."
 
 #: lib/bridge_for_teams_web/controllers/dashboard_settings.ex
 #, elixir-autogen, elixir-format
@@ -1343,12 +1343,12 @@ msgstr ""
 #: lib/bridge_for_teams_web/controllers/dashboard_data_policy.ex
 #, elixir-autogen, elixir-format
 msgid "That change could not be saved."
-msgstr ""
+msgstr "That change could not be saved. Try again."
 
 #: lib/bridge_for_teams_web/controllers/dashboard_data_policy.ex
 #, elixir-autogen, elixir-format
 msgid "These settings could not be read just now. Nothing has changed."
-msgstr ""
+msgstr "These settings could not be read just now. Nothing has changed. Refresh and try again."
 
 #: lib/bridge_for_teams_web/controllers/dashboard_model_accounts.ex
 msgid "Could not complete this operation. Refresh the page and try again."
@@ -1404,7 +1404,7 @@ msgstr ""
 
 #: lib/bridge_for_teams_web/controllers/dashboard_swarm_tasks.ex
 msgid "Could not load more tasks. Salix is unavailable — retry shortly."
-msgstr ""
+msgstr "Couldn't load more tasks. Service is temporarily unavailable. Try again shortly."
 
 #: lib/bridge_for_teams_web/controllers/dashboard_swarm_settings.ex
 msgid "This page of access grants is no longer available."
@@ -1420,7 +1420,7 @@ msgstr ""
 
 #: lib/bridge_for_teams_web/controllers/dashboard_swarm_agents.ex
 msgid "Could not load more agents. Salix is unavailable — retry shortly."
-msgstr ""
+msgstr "Couldn't load more agents. Service is temporarily unavailable. Try again shortly."
 
 #: lib/bridge_for_teams_web/controllers/dashboard_swarm_agents.ex
 msgid "Agent creation accepted. Refresh the list after provisioning."
@@ -1487,11 +1487,11 @@ msgstr ""
 
 #: lib/bridge_for_teams_web/controllers/dashboard_swarm_devices.ex
 msgid "Could not create the Shell workload."
-msgstr ""
+msgstr "Could not create the Shell workload. Try again."
 
 #: lib/bridge_for_teams_web/controllers/dashboard_swarm_devices.ex
 msgid "Could not create the device connection."
-msgstr ""
+msgstr "Could not create the device connection. Try again."
 
 #: lib/bridge_for_teams_web/controllers/dashboard_swarm_devices.ex
 msgid "Device connection request created."
@@ -1523,7 +1523,7 @@ msgstr ""
 
 #: lib/bridge_for_teams_web/controllers/dashboard_swarm_connections.ex
 msgid "Couldn't create a Signal code."
-msgstr ""
+msgstr "Couldn't create a Signal code. Try again."
 
 #: lib/bridge_for_teams_web/controllers/dashboard_swarm_connections.ex
 msgid "Signal chat disconnected."
@@ -1531,7 +1531,7 @@ msgstr ""
 
 #: lib/bridge_for_teams_web/controllers/dashboard_swarm_connections.ex
 msgid "Couldn't disconnect the Signal chat."
-msgstr ""
+msgstr "Couldn't disconnect the Signal chat. Try again."
 
 #: lib/bridge_for_teams_web/controllers/dashboard_swarm_connections.ex
 msgid "Only project admins can do this."
@@ -1567,7 +1567,7 @@ msgstr ""
 
 #: lib/bridge_for_teams_web/controllers/dashboard_swarm_task_detail.ex:622
 msgid "Could not load this task. Salix is unavailable — retry shortly."
-msgstr ""
+msgstr "Couldn't load this task. Service is temporarily unavailable. Try again shortly."
 
 #: lib/bridge_for_teams_web/controllers/dashboard_swarm_task_detail.ex:158
 msgid "Enter the command this schedule runs."
@@ -1583,7 +1583,7 @@ msgstr ""
 
 #: lib/bridge_for_teams_web/controllers/dashboard_swarm_task_detail.ex
 msgid "Could not complete the task. Salix is unavailable — retry shortly."
-msgstr ""
+msgstr "Couldn't complete the task. Service is temporarily unavailable. Try again shortly."
 
 #: lib/bridge_for_teams_web/controllers/dashboard_swarm_task_detail.ex
 msgid "This task cannot be completed here."
@@ -1667,7 +1667,7 @@ msgstr ""
 
 #: lib/bridge_for_teams_web/controllers/dashboard_swarm_devices.ex
 msgid "Couldn't update the runner."
-msgstr ""
+msgstr "Couldn't update the runner. Try again."
 
 #: lib/bridge_for_teams_web/station_notice.ex
 msgid "This device has no station, so it cannot take tasks. Install the station on it with the command from Add computer."
@@ -1745,7 +1745,7 @@ msgstr ""
 #: lib/bridge_for_teams_web/controllers/dashboard_swarm_connections.ex
 #, elixir-autogen, elixir-format
 msgid "Could not run Lark checks."
-msgstr ""
+msgstr "Could not run Lark checks. Retry shortly."
 
 #: lib/bridge_for_teams_web/dashboard/controllers/auth_html.ex:80
 #, elixir-autogen, elixir-format
@@ -1775,7 +1775,7 @@ msgstr ""
 #: lib/bridge_for_teams_web/controllers/dashboard_swarm_settings.ex
 #, elixir-autogen, elixir-format
 msgid "Could not save the default Task model."
-msgstr ""
+msgstr "Could not save the default Task model. Try again."
 
 #: lib/bridge_for_teams_web/controllers/dashboard_swarm_settings.ex
 #, elixir-autogen, elixir-format
@@ -1795,7 +1795,7 @@ msgstr ""
 #: lib/bridge_for_teams_web/controllers/dashboard_swarm_settings.ex
 #, elixir-autogen, elixir-format
 msgid "Could not save the default place to run Tasks."
-msgstr ""
+msgstr "Could not save the default place to run Tasks. Try again."
 
 #: lib/bridge_for_teams_web/controllers/dashboard_swarm_settings.ex
 #, elixir-autogen, elixir-format
@@ -1818,7 +1818,7 @@ msgstr ""
 #: lib/bridge_for_teams_web/controllers/dashboard_swarm_settings.ex
 #, elixir-autogen, elixir-format
 msgid "Choose Salix, a sandbox, the Cloud VM or a station that takes Tasks."
-msgstr ""
+msgstr "Choose the hosted runtime, a sandbox, the Cloud VM, or a station that takes Tasks."
 
 #: lib/bridge_for_teams_web/controllers/dashboard_swarm_tasks.ex
 #, elixir-autogen, elixir-format
@@ -1833,7 +1833,7 @@ msgstr ""
 #: lib/bridge_for_teams_web/controllers/dashboard_swarm_tasks.ex
 #, elixir-autogen, elixir-format
 msgid "Choose Salix, a sandbox, the Cloud VM or a station of this swarm."
-msgstr ""
+msgstr "Choose the hosted runtime, a sandbox, the Cloud VM, or a station of this swarm."
 
 #: lib/bridge_for_teams_web/controllers/dashboard_swarm_tasks.ex
 #, elixir-autogen, elixir-format
@@ -1858,7 +1858,7 @@ msgstr ""
 #: lib/bridge_for_teams_web/controllers/dashboard_swarm_tasks.ex
 #, elixir-autogen, elixir-format
 msgid "Could not create the task. Salix is unavailable — retry shortly."
-msgstr ""
+msgstr "Couldn't create the task. Service is temporarily unavailable. Try again shortly."
 
 #: lib/bridge_for_teams_web/controllers/dashboard_swarm_tasks.ex
 #, elixir-autogen, elixir-format
@@ -1897,11 +1897,11 @@ msgstr ""
 
 #: lib/bridge_for_teams_web/controllers/dashboard_swarm_stillfail.ex
 msgid "Salix cannot answer this yet."
-msgstr ""
+msgstr "Service is temporarily unavailable. Try again shortly."
 
 #: lib/bridge_for_teams_web/controllers/dashboard_swarm_stillfail.ex
 msgid "Salix did not answer: %{reason}"
-msgstr ""
+msgstr "The service did not respond (%{reason}). Try again shortly."
 
 #: lib/bridge_for_teams_web/controllers/dashboard_swarm_devices.ex
 msgid "Enter a device name of at most 63 bytes."
@@ -1909,11 +1909,11 @@ msgstr ""
 
 #: lib/bridge_for_teams_web/controllers/dashboard_swarm_devices.ex
 msgid "Couldn't create the device credentials."
-msgstr ""
+msgstr "Couldn't create the device credentials. Try again."
 
 #: lib/bridge_for_teams_web/controllers/dashboard_swarm_devices.ex
 msgid "Couldn't create the install command."
-msgstr ""
+msgstr "Couldn't create the install command. Try again."
 
 #: lib/bridge_for_teams_web/controllers/dashboard_swarm_devices.ex
 msgid "The device can now run operations."
@@ -1929,11 +1929,11 @@ msgstr ""
 
 #: lib/bridge_for_teams_web/controllers/dashboard_swarm_devices.ex
 msgid "Couldn't refresh the devices."
-msgstr ""
+msgstr "Couldn't refresh the devices. Retry shortly."
 
 #: lib/bridge_for_teams_web/controllers/dashboard_swarm_devices.ex
 msgid "Couldn't change the device's access."
-msgstr ""
+msgstr "Couldn't change the device's access. Try again."
 
 #: lib/bridge_for_teams_web/controllers/dashboard_swarm_devices.ex
 msgid "Choose whether to allow operations."
@@ -2052,7 +2052,7 @@ msgstr ""
 #: lib/bridge_for_teams_web/controllers/dashboard_projects.ex
 #, elixir-autogen, elixir-format
 msgid "Could not create the department."
-msgstr ""
+msgstr "Could not create the department. Try again."
 
 #: lib/bridge_for_teams_web/controllers/dashboard_projects.ex
 #, elixir-autogen, elixir-format
@@ -2062,12 +2062,12 @@ msgstr ""
 #: lib/bridge_for_teams_web/controllers/dashboard_projects.ex
 #, elixir-autogen, elixir-format
 msgid "Could not update the department."
-msgstr ""
+msgstr "Could not update the department. Try again."
 
 #: lib/bridge_for_teams_web/controllers/dashboard_projects.ex
 #, elixir-autogen, elixir-format
 msgid "Could not delete the department."
-msgstr ""
+msgstr "Could not delete the department. Try again."
 
 #: lib/bridge_for_teams_web/controllers/dashboard_projects.ex
 #, elixir-autogen, elixir-format
@@ -2117,7 +2117,7 @@ msgstr ""
 #: lib/bridge_for_teams_web/controllers/dashboard_swarm_settings.ex
 #, elixir-autogen, elixir-format
 msgid "Could not save cross-Swarm search permissions."
-msgstr ""
+msgstr "Could not save cross-Swarm search permissions. Try again."
 
 #: lib/bridge_for_teams_web/controllers/dashboard_swarm_connections.ex
 #, elixir-autogen, elixir-format
@@ -2622,7 +2622,7 @@ msgstr ""
 
 #: lib/bridge_for_teams_web/controllers/dashboard_members.ex
 msgid "Couldn't bind Comma workspace."
-msgstr ""
+msgstr "Couldn't bind Comma workspace. Try again."
 
 #: lib/bridge_for_teams_web/controllers/dashboard_members.ex
 msgid "Binding not found."
@@ -2630,7 +2630,7 @@ msgstr ""
 
 #: lib/bridge_for_teams_web/controllers/dashboard_members.ex
 msgid "Couldn't unbind Comma workspace."
-msgstr ""
+msgstr "Couldn't unbind Comma workspace. Try again."
 
 #: lib/bridge_for_teams_web/controllers/dashboard_members.ex
 msgid "Only organization admins can manage Comma workspace invitations."
@@ -2638,11 +2638,11 @@ msgstr ""
 
 #: lib/bridge_for_teams_web/controllers/dashboard_members.ex
 msgid "Couldn't resend the invitation."
-msgstr ""
+msgstr "Couldn't resend the invitation. Try again."
 
 #: lib/bridge_for_teams_web/controllers/dashboard_members.ex
 msgid "Couldn't withdraw the invitation."
-msgstr ""
+msgstr "Couldn't withdraw the invitation. Try again."
 
 #: lib/bridge_for_teams_web/controllers/dashboard_members.ex
 msgid "This member has no pending invitation. Reload the page."
@@ -2670,7 +2670,7 @@ msgstr ""
 
 #: lib/bridge_for_teams_web/controllers/dashboard_members.ex
 msgid "Couldn't update credit cap."
-msgstr ""
+msgstr "Couldn't update credit cap. Try again."
 
 #: lib/bridge_for_teams_web/controllers/dashboard_personal_links.ex
 msgid "This link request is no longer valid. Start again from Comma."
@@ -2686,7 +2686,7 @@ msgstr ""
 
 #: lib/bridge_for_teams_web/controllers/dashboard_personal_links.ex
 msgid "This could not be done just now. Nothing has changed."
-msgstr ""
+msgstr "This could not be done just now. Nothing has changed. Try again shortly."
 
 #: lib/bridge_for_teams_web/controllers/dashboard_personal_links.ex
 msgid "Linking a personal Comma account is not available yet."
@@ -2886,7 +2886,7 @@ msgstr ""
 #: lib/bridge_for_teams_web/controllers/dashboard_swarm_stillfail.ex
 #, elixir-autogen, elixir-format
 msgid "Couldn't change the Monoid takeover."
-msgstr ""
+msgstr "Couldn't change the Monoid takeover. Try again."
 
 #: lib/bridge_for_teams_web/controllers/dashboard_swarm_stillfail.ex
 #, elixir-autogen, elixir-format
@@ -2923,7 +2923,7 @@ msgstr ""
 
 #: lib/bridge_for_teams_web/controllers/dashboard_swarm_tasks.ex
 msgid "Could not change the schedule."
-msgstr ""
+msgstr "Could not change the schedule. Try again."
 
 #: lib/bridge_for_teams_web/controllers/dashboard_swarm_loops.ex
 msgid "Only Agent Swarm admins can manage Loops."
@@ -2959,7 +2959,7 @@ msgstr ""
 
 #: lib/bridge_for_teams_web/controllers/dashboard_swarm_loops.ex
 msgid "Could not update the Loop."
-msgstr ""
+msgstr "Could not update the Loop. Try again."
 
 #: lib/bridge_for_teams_web/controllers/dashboard_swarm_loops.ex
 msgid "When its program decides"
@@ -3027,7 +3027,7 @@ msgstr ""
 
 #: lib/bridge_for_teams_web/controllers/dashboard_operators.ex
 msgid "Couldn't create the AI colleague."
-msgstr ""
+msgstr "Couldn't create the AI colleague. Try again."
 
 #: lib/bridge_for_teams_web/controllers/dashboard_operators.ex
 msgid "AI colleague not found."
@@ -3106,13 +3106,13 @@ msgid "Reload the skill and try again."
 msgstr ""
 
 msgid "Could not run Slack bot checks."
-msgstr ""
+msgstr "Could not run Slack bot checks. Retry shortly."
 
 msgid "Complete the Slack OAuth install before listing public channels."
 msgstr ""
 
 msgid "Slack channel listing is not available on this Salix runtime."
-msgstr ""
+msgstr "Slack channel listing is not available on this runtime. Try again later or contact your administrator."
 
 msgid "Select at most 10 Slack channels per batch."
 msgstr ""
@@ -3124,7 +3124,7 @@ msgid "Complete the Slack OAuth install before joining channels."
 msgstr ""
 
 msgid "Slack channel join is not available on this Salix runtime."
-msgstr ""
+msgstr "Slack channel join is not available on this runtime. Try again later or contact your administrator."
 
 msgid "Slack channel listing is temporarily unavailable. Retry shortly."
 msgstr ""
@@ -3154,4 +3154,19 @@ msgid "An active plan is required to restore this built-in schedule."
 msgstr ""
 
 msgid "Could not restore the built-in schedule."
-msgstr ""
+msgstr "Could not restore the built-in schedule. Try again."
+
+msgid "Salix did not answer. Try again in a moment."
+msgstr "The service did not respond. Try again in a moment."
+
+msgid "Couldn't disconnect Tailscale."
+msgstr "Couldn't disconnect Tailscale. Try again."
+
+msgid "Couldn't save the Tailscale settings."
+msgstr "Couldn't save the Tailscale settings. Check the settings and try again."
+
+msgid "Worker configuration is unavailable."
+msgstr "Worker configuration is temporarily unavailable. Try again shortly."
+
+msgid "Unable to initialize the team's default Swarm right now."
+msgstr "Unable to initialize the team's default Swarm right now. Try again shortly."

@@ -5,7 +5,7 @@ import { Dialog } from "@comma/ui/components/dialog";
 import { InputField } from "@comma/ui/components/input";
 import { toast } from "@comma/ui/components/toast";
 import { Toggle } from "@comma/ui/components/toggle";
-import { useEffect, useState } from "react";
+import { useEffect, useEffectEvent, useState } from "react";
 
 type Change =
   | { usb: boolean }
@@ -42,17 +42,22 @@ export function ScreenPhonesDialog({
   const [busy, setBusy] = useState(false);
   const [address, setAddress] = useState("");
 
+  const showLoadError = useEffectEvent(() =>
+    toast(messages.remote_screen_phones_failed(), { intent: "error" })
+  );
   useEffect(() => {
     let live = true;
     void call("devices.listScreens", { workspace, device })
       .then((answer) => {
         if (live) setPhones(answer.phones ?? { usb: false, list: [] });
       })
-      .catch(() => toast(messages.remote_screen_phones_failed(), { intent: "error" }));
+      .catch(() => {
+        if (live) showLoadError();
+      });
     return () => {
       live = false;
     };
-  }, [call, device, messages, workspace]);
+  }, [call, device, workspace]);
 
   const change = (what: Change) => {
     setBusy(true);

@@ -75,6 +75,12 @@ const unchanged = new Map([
   ["team_settings_invite_email_placeholder", "name@example.com"], // Literal input format
   ["personal_meeting_bot_url_placeholder", "https://meet.google.com/abc-defg-hij"], // Literal input format
   ["asc_tf_invite_placeholder", "name@example.com"], // Literal input format
+  ["auth_email_placeholder", "name@example.com"], // Literal input format
+  ["auth_email_address_placeholder", "name@example.com"], // Literal input format
+  ["collab_guest_otp_email_placeholder", "name@example.com"], // Literal input format
+  ["chat_browser_address_placeholder", "https://example.com"], // Literal input format
+  ["settings_redeem_placeholder", "COMMA-XXXX-XXXX"], // Literal input format
+  ["agent_request_login_code_placeholder", "123456"], // Literal input format
   ["asc_title", "App Store Connect"], // Apple service
   ["asc_view_xcode_cloud", "Xcode Cloud"], // Apple service
   ["asc_view_app_clips", "App Clip"], // Apple feature
@@ -107,6 +113,64 @@ if (
 )
   throw new Error("Language check self-test failed.");
 
+function punctuationIssue(locale, value) {
+  for (const text of strings(value)) {
+    if (text.includes("...")) {
+      return "uses ASCII '...' instead of single-character ellipsis '…'";
+    }
+    if (locale === "zh-CN") {
+      if (/[「」]/.test(text)) {
+        return "uses corner quotes 「」 instead of Simplified Chinese curved quotes “”";
+      }
+      const stripped = text.replace(/\{[^}]*\}/g, "").replace(/\d,\d{3}/g, "");
+      if (/[\p{Script=Han}”」）],\s*|,\s*[\p{Script=Han}“（]/u.test(stripped)) {
+        return "uses ASCII comma ',' in Chinese text instead of full-width '，'";
+      }
+      if (/请(输入|填写|选择|确认|点击)/u.test(stripped)) {
+        return "uses redundant '请' before action verb in Chinese text";
+      }
+    }
+  }
+  return null;
+}
+if (
+  !punctuationIssue("en", "Loading...") ||
+  punctuationIssue("en", "Loading…") ||
+  !punctuationIssue("zh-CN", "搜索中...") ||
+  !punctuationIssue("zh-CN", "删除「任务」？") ||
+  punctuationIssue("zh-CN", "删除“任务”？") ||
+  !punctuationIssue("zh-CN", "连接已断开,会自动重试。") ||
+  !punctuationIssue("zh-CN", "“插件”, 重新连接") ||
+  !punctuationIssue("zh-CN", "已完成, 下一步") ||
+  !punctuationIssue("zh-CN", "请输入有效的邮箱地址。") ||
+  !punctuationIssue("zh-CN", "请选择一个模型。") ||
+  punctuationIssue("zh-CN", "输入有效的邮箱地址。") ||
+  punctuationIssue("zh-CN", "连接已断开，会自动重试。") ||
+  punctuationIssue("zh-CN", "共 1,000 条记录") ||
+  punctuationIssue("zh-CN", [{ match: { other: "共 {count} 项" } }])
+)
+  throw new Error("Punctuation check self-test failed.");
+
+function zhWorkspaceIssue(key, value) {
+  if (key.startsWith("admin_")) return null;
+  for (const text of strings(value)) {
+    const stripped = text.replace(/\{[^}]*\}/g, "").replace(/Condensed Workspace/g, "");
+    if (/\bworkspace\b/i.test(stripped)) {
+      return "uses bare English 'Workspace' in Chinese UI text instead of '工作区' / '团队工作区'";
+    }
+  }
+  return null;
+}
+if (
+  !zhWorkspaceIssue("demo", "从你的 Team Workspace 选择") ||
+  !zhWorkspaceIssue("demo", "credits 会加到当前 workspace。") ||
+  !zhWorkspaceIssue("demo", "使用本 Workspace 的账号与额度。") ||
+  zhWorkspaceIssue("demo", "将加入 {workspace} 的“{chat}”") ||
+  zhWorkspaceIssue("demo", "启用 Condensed Workspace") ||
+  zhWorkspaceIssue("admin_demo", "Team Workspace")
+)
+  throw new Error("Chinese workspace check self-test failed.");
+
 const source = entries(catalogs[0]);
 const sourceKeys = [...source.keys()].toSorted();
 
@@ -125,6 +189,16 @@ for (const [index, locale] of locales.entries()) {
     const values = strings(value);
     if (locale === "zh-CN" && wrongLanguage(key, source.get(key), value))
       throw new Error("Check the English and Chinese translations for " + key);
+    const issue = punctuationIssue(locale, value);
+    if (issue) {
+      throw new Error(`${locale}.${key} ${issue}.`);
+    }
+    if (locale === "zh-CN") {
+      const wsIssue = zhWorkspaceIssue(key, value);
+      if (wsIssue) {
+        throw new Error(`${locale}.${key} ${wsIssue}.`);
+      }
+    }
     if (values.length === 0 || values.some((text) => !text.trim())) {
       throw new Error(`${locale}.${key} is empty.`);
     }

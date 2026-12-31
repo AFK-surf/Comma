@@ -45,6 +45,32 @@ defmodule SalixIM.ConversationQuestion do
   def answer_block(_content), do: nil
 
   @doc """
+  Whether a user `question_answer` block purely dismisses or closes `question`
+  (no free-text `other`, and either `skipped: true` on a `skip_behavior: "dismiss"`
+  question or every picked choice has `action: "close"`).
+  """
+  @spec dismiss_answer?(term(), term()) :: boolean()
+  def dismiss_answer?(answer, question) when is_map(answer) and is_map(question) do
+    if other_given?(answer) do
+      false
+    else
+      cond do
+        answer["skipped"] == true ->
+          question["skip_behavior"] == "dismiss"
+
+        is_list(answer["choice_ids"]) and answer["choice_ids"] != [] ->
+          by_id = Map.new(question["choices"] || [], &{&1["id"], &1})
+          Enum.all?(answer["choice_ids"], &(get_in(by_id, [&1, "action"]) == "close"))
+
+        true ->
+          false
+      end
+    end
+  end
+
+  def dismiss_answer?(_answer, _question), do: false
+
+  @doc """
   Shape checks for stored and incoming content. They run on reads too, so they
   only cover what a normalized block always satisfies.
   """

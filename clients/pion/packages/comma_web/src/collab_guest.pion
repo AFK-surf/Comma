@@ -2185,14 +2185,23 @@ pub fn render_collab_guest(root : view::View, app : CollabGuestApp) -> Unit {
       let _ = dlg.width(view::Live::Is(Some(comma_ui::tw(96.0)))).gap(view::Live::Is(comma_tokens::space_lg)).padding(view::Live::Is((comma_tokens::space_xl, comma_tokens::space_xl, comma_tokens::space_xl, comma_tokens::space_xl)))
       comma_ui::face(dlg, fn() { comma_tokens::radius_xl }, fn() { comma_ui::colors().bg_primary }, edge=fn() { (comma_tokens::border_width_0_5, comma_ui::colors().border_primary) }, shadow=fn() { comma_ui::elevation(comma_tokens::shadow_lg, comma_tokens::shadow_dark_lg) })
       let _ = dlg.box(fn(t : view::View) -> Unit {
-        let _ = t.words(view::Live::Is(comma_app::msg("collab_guest_leave_confirm_title")), look=comma_ui::words_in(comma_tokens::type_scale_text_md, weight=comma_tokens::weight_semibold, wrap=true)).ink(view::Live::By(fn() { comma_ui::colors().text_primary }))
+        let leave_title = match app.task_data.get() {
+          Some(d) => d.task.title.trim(" \t\r\n").to_string()
+          None => ""
+        }
+        let title_text = if leave_title != "" {
+          comma_app::msg("collab_guest_leave_confirm_title_named", args=[("title", leave_title)])
+        } else {
+          comma_app::msg("collab_guest_leave_confirm_title")
+        }
+        let _ = t.words(view::Live::Is(title_text), look=comma_ui::words_in(comma_tokens::type_scale_text_md, weight=comma_tokens::weight_semibold, wrap=true)).ink(view::Live::By(fn() { comma_ui::colors().text_primary }))
       })
       let _ = dlg.box(fn(b : view::View) -> Unit {
         let _ = b.words(view::Live::Is(comma_app::msg("collab_guest_leave_confirm_body")), look=comma_ui::words_in(comma_tokens::type_small, wrap=true)).ink(view::Live::By(fn() { comma_ui::colors().text_tertiary }))
       })
       let _ = dlg.box(fn(acts : view::View) -> Unit {
         let _ = acts.row(view::Live::Is(true)).lies_along(view::Live::Is(view::Lies::End)).gap(view::Live::Is(comma_tokens::space_sm))
-        let _ = comma_ui::button_node(acts, fn() { comma_app::msg("collab_guest_cancel") }, fn() { if !app.leaving.get() { app.leave_open.set(false) } }, hierarchy=comma_ui::Hierarchy::SecondaryGray, size=comma_ui::Size::Medium)
+        let _ = comma_ui::button_node(acts, fn() { comma_app::msg("collab_guest_leave_stay") }, fn() { if !app.leaving.get() { app.leave_open.set(false) } }, hierarchy=comma_ui::Hierarchy::SecondaryGray, size=comma_ui::Size::Medium)
         let _ = comma_ui::button_node(acts, fn() { comma_app::msg("collab_guest_leave_confirm_action") }, fn() { app.confirm_leave() }, hierarchy=comma_ui::Hierarchy::Primary, size=comma_ui::Size::Medium, disabled=fn() { app.leaving.get() })
       })
     })

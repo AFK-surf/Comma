@@ -118,9 +118,10 @@ export function SwarmSkillsPage({
 
   const remove = (skill: BftSwarmSkill) =>
     confirm.ask({
-      title: t.deleteTitle,
+      title: t.deleteTitle(skill.name),
       description: t.deleteBody(skill.name),
-      confirmLabel: t.delete,
+      cancelLabel: t.keepSkill,
+      confirmLabel: t.deleteConfirm,
       action: () =>
         api.deleteSkill(org, project, skill.id).then(({ notice }) => notify(notice)),
     });

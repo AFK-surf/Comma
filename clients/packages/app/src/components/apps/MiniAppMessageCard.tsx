@@ -1,3 +1,4 @@
+import { coreErrorMessage } from "@comma/core/request-failure";
 import type { ChatMessagePart } from "@comma/chat-contract";
 import { useCall, type MiniAppVia, type MiniAppVisibility } from "@comma/core-client";
 import { taskStatusBucket } from "@comma/i18n";
@@ -365,9 +366,11 @@ export function PublishDialog({
       version,
       visibility,
     }).then(
-      () => toast.success(messages.mini_app_published()),
-      (error: { message?: string }) =>
-        toast.error(messages.mini_app_publish_failed({ reason: error.message ?? "" }))
+      () => toast.success(() => messages.mini_app_published()),
+      (error: unknown) =>
+        toast.error(() =>
+          messages.mini_app_publish_failed({ reason: coreErrorMessage(error) })
+        )
     );
   };
   return (

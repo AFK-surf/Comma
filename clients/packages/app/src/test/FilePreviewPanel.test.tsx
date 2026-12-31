@@ -1,3 +1,4 @@
+import { renderWithLocale } from "./renderWithLocale";
 import { act, fireEvent, render, screen, waitFor } from "@comma/test-utils/render";
 import { installNativeBridgeMock } from "@comma/test-utils/native-bridge";
 import { createScriptedCore } from "@comma/test-utils/scripted-core";
@@ -73,6 +74,35 @@ afterEach(() => {
 });
 
 describe("selected file preview ownership", () => {
+  it("keeps pending and displayed file bytes when the language changes", async () => {
+    const bytes = deferred<FileBytes>();
+    const core = coreWith(() => bytes.promise);
+    const { switchLocale } = renderWithLocale(panel(core));
+    await waitFor(() => expect(core.sentTo("files.readRange")).toHaveLength(1));
+    switchLocale("zh-CN");
+    expect(core.cancelledTo("files.readRange")).toEqual([]);
+    await act(async () => bytes.resolve(text("Project notes")));
+    const content = await screen.findByText("Project notes");
+    switchLocale("en");
+    expect(screen.getByText("Project notes")).toBe(content);
+    expect(core.sentTo("files.readRange")).toHaveLength(1);
+    expect(registry.beginAttempt).toHaveBeenCalledOnce();
+  });
+  it("translates a whole-file error without reloading the image", async () => {
+    const core = coreWith(() =>
+      Promise.reject({ code: "too_large", message: "Too large" })
+    );
+    const { switchLocale } = renderWithLocale(
+      panel(core, { ...file, fileName: "photo.png", mimeType: "image/png" })
+    );
+    expect(
+      await screen.findByText("This file exceeds the 10 MB preview limit.")
+    ).toBeVisible();
+    switchLocale("zh-CN");
+    expect(screen.getByText("此文件超过 10 MB 的预览限制。")).toBeVisible();
+    expect(core.sentTo("files.read")).toHaveLength(1);
+  });
+
   it("reads the head of a text file it shows, addressed to the original worker attachment, and drops late data when selection changes", async () => {
     const first = deferred<FileBytes>();
     const second = deferred<FileBytes>();

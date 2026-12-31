@@ -389,7 +389,7 @@ function AppSettings({
         <Dialog
           actions={[
             {
-              label: messages.mini_app_cancel(),
+              label: messages.mini_app_delete_keep(),
               hierarchy: "secondary-gray",
               onPress: () => setDeleting(false),
             },

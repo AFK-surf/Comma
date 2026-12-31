@@ -45,6 +45,7 @@ pub struct TurnFailure {
 pub enum Part {
   // The person's own words (a bubble).
   Said(String)
+  MeetingNotice(String)
   // A quoted passage the person replied with (`Quoted from this conversation:`).
   Quote(String)
   // An attached text block (source, text) the person attached (`Attached text from …:`).

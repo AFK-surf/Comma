@@ -348,7 +348,10 @@ fn office_read_node(parent : view::View, name : String, data : Bytes, draw : (vi
       got.set(Some(said.doc()))
     }
   })
-  parent.switch_by(fn() { got.get() is Some(_) }, fn(slot : view::View, _here : Bool) -> Unit {
+  parent.switch_by(fn() { got.get() is Some(_) }, fn(slot : view::View, here : Bool) -> Unit {
+    if !here {
+      let _ = slot.grow(view::Live::Is(1.0))
+    }
     draw(slot, signals::untracked(fn() { got.get() }))
   })
 }

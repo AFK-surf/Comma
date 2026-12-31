@@ -97,6 +97,17 @@ defmodule CommaWeb.AdminHostedModelsTest do
              ~w(package:comma_personal package:comma_plus package:comma_pro package:comma_ultra
                 class:team_workspace class:personal_free class:cft)
 
+    assert %{"key" => "package:comma_plus", "policy" => nil, "revision" => nil} in overview[
+             "policies"
+           ]
+
+    for %{"key" => key, "policy" => policy, "revision" => revision} <- overview["policies"] do
+      case BillingCore.HostedModels.get(key) do
+        {:ok, row} -> assert {policy, revision} == {row.policy, row.revision}
+        {:error, :not_found} -> assert {policy, revision} == {nil, nil}
+      end
+    end
+
     assert overview["preset"]["default_model"] == "deepseek-flash"
 
     assert %{"platform_served" => true} =
@@ -682,8 +693,30 @@ defmodule CommaWeb.AdminHostedModelsTest do
       send(self(), {:stripe_price_update, id, params, opts})
 
       case opts[:api_key] do
-        "sk_test_sale_failure" -> {:error, :timeout}
-        "sk_test_sale" -> {:ok, %{id: id}}
+        "sk_test_sale_failure" ->
+          {:error,
+           %Stripe.Error{
+             source: :stripe,
+             code: :invalid_request_error,
+             message: "Invalid price",
+             extra: %{http_status: 400}
+           }}
+
+        "sk_test_sale_timeout" ->
+          {:error, :timeout}
+
+        "sk_test_sale_blocked" ->
+          refute Comma.Repo.in_transaction?()
+          refute BillingCore.Repo.in_transaction?()
+          owner = SystemsRuntime.get_env(:billing_stripe, :sale_test_owner)
+          send(owner, {:sale_started, self(), id, params})
+
+          receive do
+            :finish_sale -> {:ok, %{id: id}}
+          end
+
+        "sk_test_sale" ->
+          {:ok, %{id: id}}
       end
     end
   end
@@ -805,13 +838,109 @@ defmodule CommaWeb.AdminHostedModelsTest do
     refute_received {:stripe_price_update, _, _, _}
     SystemsRuntime.put_env(:billing_stripe, :secret_key, "sk_test_sale_failure")
 
-    assert %{"error" => "stripe_price_update_failed"} =
-             put!(admin, path, sale_attrs(version, true), 503)
+    rejected = sale_attrs(version, true)
 
+    assert %{"error" => "stripe_price_update_failed"} = put!(admin, path, rejected, 503)
     assert_received {:stripe_price_update, ^price_id, _, _}
+
+    assert %{"error" => "admin_command_already_failed"} = put!(admin, path, rejected, 409)
+    refute_received {:stripe_price_update, _, _, _}
 
     assert [%{metadata: %{"comma_purchasable" => false, "keep" => "local"}}] =
              BillingCommerce.ProviderPrices.list_stripe_prices([version.provider_lookup_key])
+  end
+
+  @tag epoch: ~U[2027-01-11 00:00:00Z]
+  test "opposite sale commands cannot overtake an in-flight Stripe update", %{admin: admin} do
+    pricing = Comma.Billing.PricingV1
+    assert {:ok, _} = BillingCommerce.sync_local_pricing_catalog(pricing.catalog())
+    version = pricing.version_for_key(hd(pricing.purchasable_keys()))
+    price_id = seed_sale_price(version)
+    path = "/v1/comma/admin/billing/package-multipliers/purchasable"
+    disable = sale_attrs(version, false)
+
+    configure_sale_stripe("sk_test_sale_blocked")
+    SystemsRuntime.put_env(:billing_stripe, :sale_test_owner, self())
+
+    enabling =
+      SystemsRuntime.Task.async(fn -> put!(admin, path, sale_attrs(version, true), 200) end)
+
+    remote =
+      receive do
+        {:sale_started, pid, ^price_id, %{metadata: %{"comma_purchasable" => "true"}}} -> pid
+      end
+
+    assert %{"error" => "admin_command_in_progress"} = put!(admin, path, disable, 409)
+    refute_received {:stripe_price_update, _, _, _}
+    send(remote, :finish_sale)
+    assert %{"purchasable" => true} = SystemsRuntime.Task.await(enabling, :infinity)
+
+    SystemsRuntime.put_env(:billing_stripe, :secret_key, "sk_test_sale")
+    assert %{"purchasable" => false} = put!(admin, path, disable, 200)
+
+    assert_received {:stripe_price_update, ^price_id,
+                     %{metadata: %{"comma_purchasable" => "false"}}, _}
+
+    assert [%{metadata: %{"comma_purchasable" => false}}] =
+             BillingCommerce.ProviderPrices.list_stripe_prices([version.provider_lookup_key])
+  end
+
+  @tag epoch: ~U[2027-01-11 00:00:00Z]
+  test "Stripe timeout preserves the reservation and the original idempotency key", %{
+    admin: admin
+  } do
+    pricing = Comma.Billing.PricingV1
+    assert {:ok, _} = BillingCommerce.sync_local_pricing_catalog(pricing.catalog())
+    version = pricing.version_for_key(hd(pricing.purchasable_keys()))
+    price_id = seed_sale_price(version)
+    path = "/v1/comma/admin/billing/package-multipliers/purchasable"
+    enable = sale_attrs(version, true)
+    disable = sale_attrs(version, false)
+    configure_sale_stripe("sk_test_sale_timeout")
+
+    assert %{"error" => "stripe_price_update_timed_out"} = put!(admin, path, enable, 504)
+    assert_received {:stripe_price_update, ^price_id, patch, opts}
+
+    assert %{"error" => "admin_command_in_progress"} = put!(admin, path, disable, 409)
+    refute_received {:stripe_price_update, _, _, _}
+
+    assert [%{metadata: %{"comma_purchasable" => false}}] =
+             BillingCommerce.ProviderPrices.list_stripe_prices([version.provider_lookup_key])
+
+    SystemsRuntime.put_env(:billing_stripe, :secret_key, "sk_test_sale")
+    assert %{"purchasable" => true} = put!(admin, path, enable, 200)
+    assert_received {:stripe_price_update, ^price_id, ^patch, retry}
+    assert retry[:headers] == opts[:headers]
+
+    assert %{"purchasable" => true} = put!(admin, path, enable, 200)
+    refute_received {:stripe_price_update, _, _, _}
+
+    assert %{"purchasable" => false} = put!(admin, path, disable, 200)
+  end
+
+  @tag epoch: ~U[2027-01-11 00:00:00Z]
+  test "an aged unknown sale requires reconciliation without sending another update", %{
+    admin: admin
+  } do
+    pricing = Comma.Billing.PricingV1
+    assert {:ok, _} = BillingCommerce.sync_local_pricing_catalog(pricing.catalog())
+    version = pricing.version_for_key(hd(pricing.purchasable_keys()))
+    price_id = seed_sale_price(version)
+    path = "/v1/comma/admin/billing/package-multipliers/purchasable"
+    enable = sale_attrs(version, true)
+    configure_sale_stripe("sk_test_sale_timeout")
+
+    assert %{"error" => "stripe_price_update_timed_out"} = put!(admin, path, enable, 504)
+    assert_received {:stripe_price_update, ^price_id, _, _}
+
+    SystemsClock.advance(23 * 60 * 60 * 1_000)
+
+    assert %{"error" => "stripe_price_reconciliation_required"} = put!(admin, path, enable, 503)
+
+    assert %{"error" => "admin_command_in_progress"} =
+             put!(admin, path, sale_attrs(version, false), 409)
+
+    refute_received {:stripe_price_update, _, _, _}
   end
 
   defp configure_sale_stripe(key) do
@@ -1061,6 +1190,111 @@ defmodule CommaWeb.AdminHostedModelsTest do
 
     assert revision == free["revision"] + 1
     assert defaults == get!(admin, path)
+  end
+
+  test "platform defaults require active media prices for model updates and transcription",
+       %{admin: admin, platform: platform} do
+    previous = SystemsRuntime.get_env(:salix_agent, :media_billing_mod)
+    SystemsRuntime.put_env(:salix_agent, :media_billing_mod, Comma.Billing.AgentMedia)
+
+    on_exit(fn ->
+      if previous,
+        do: SystemsRuntime.put_env(:salix_agent, :media_billing_mod, previous),
+        else: SystemsRuntime.delete_env(:salix_agent, :media_billing_mod)
+    end)
+
+    path = "/v1/comma/admin/models/platform-defaults"
+
+    save = fn attrs, status ->
+      put!(
+        admin,
+        path,
+        Map.merge(attrs, %{
+          "reason" => "Update media test defaults",
+          "idempotency_key" => "media-test-defaults-#{n()}",
+          "confirmation" => "update-platform-defaults:platform"
+        }),
+        status
+      )
+    end
+
+    platform_image = %{
+      "provider" => "openai_images",
+      "model" => "legacy-unpriced-image",
+      "provider_config" => %{"base_url" => "https://example.com"}
+    }
+
+    assert {:ok, _} = SalixAgent.MediaSettings.put(%{"image_config" => platform_image})
+
+    assert %{"error" => "missing_pricing"} =
+             save.(%{"media_defaults" => %{"image" => "unpriced-image"}}, 422)
+
+    assert {:ok, %{"image_config" => ^platform_image}} = SalixAgent.MediaSettings.get()
+
+    assert %{"media_defaults" => %{"3d" => "unpriced-3d"}} =
+             save.(%{"media_defaults" => %{"3d" => "unpriced-3d"}}, 200)
+
+    {:ok, profile} =
+      AccountPool.create(platform, %{
+        "credential_kind" => "provider_api_key",
+        "source" => "openrouter",
+        "api_key" => "sk-or-v1-media-test-0123456789"
+      })
+
+    entry = %{"profile_id" => profile["id"], "model" => "media-test-audio"}
+
+    for data <- [
+          %{"tiers" => %{"transcription" => entry}},
+          %{"media_defaults" => %{"audio" => entry}}
+        ] do
+      assert %{"error" => "missing_pricing"} = save.(data, 422)
+      refute SalixAgent.PlatformModels.configured?("transcription")
+    end
+
+    image_prices =
+      for component <- ~w(image:low image:medium image:high),
+          do: {"image", "openai", "media-test-image", component, "image"}
+
+    for {kind, provider, sku, component, unit} <-
+          image_prices ++ [{"audio", "openrouter", "media-test-audio", "model_seconds", "second"}] do
+      Ecto.Adapters.SQL.query!(
+        BillingCore.Repo,
+        """
+        INSERT INTO meter_pricing_catalog
+          (id, resource_kind, provider, sku, component, meter_unit, usd_micros_per_unit,
+           credits_per_usd, effective_at, version)
+        VALUES ($3 || ':' || $4, $1, $2, $3, $4, $5, 1000, 1000000, '2026-09-01 00:00:00Z', 'media-test')
+        """,
+        [kind, provider, sku, component, unit]
+      )
+    end
+
+    assert %{"media_defaults" => %{"image" => "media-test-image"}} =
+             save.(%{"media_defaults" => %{"image" => "media-test-image"}}, 200)
+
+    assert {:ok,
+            %{
+              "image_config" => %{
+                "provider" => "openai_images",
+                "provider_config" => %{"base_url" => "https://example.com"}
+              }
+            }} =
+             SalixAgent.MediaSettings.get()
+
+    assert %{"tiers" => %{"transcription" => ^entry}} =
+             save.(%{"tiers" => %{"transcription" => entry}}, 200)
+
+    assert %{"media_defaults" => %{"audio" => nil}} =
+             save.(%{"tiers" => %{"transcription" => nil}}, 200)
+
+    assert %{"media_defaults" => %{"audio" => ^entry}} =
+             save.(%{"media_defaults" => %{"audio" => entry}}, 200)
+
+    assert %{"media_defaults" => %{"audio" => nil}} =
+             save.(%{"media_defaults" => %{"audio" => nil}}, 200)
+
+    assert %{"media_defaults" => %{"image" => nil}} =
+             save.(%{"media_defaults" => %{"image" => nil}}, 200)
   end
 
   defp price!(provider, sku, component, expires_at \\ nil) do

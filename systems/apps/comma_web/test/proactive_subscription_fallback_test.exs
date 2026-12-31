@@ -121,7 +121,7 @@ defmodule CommaWeb.ProactiveSubscriptionFallbackTest do
     assert %{since_at: ^latest, streak: 1} =
              ProactiveCheck.billing_cooldown_state(profile.id, now)
 
-    assert %{"kind" => "billing", "stalled_seconds" => 30} =
+    assert %{"kind" => "billing", "reason" => "insufficient_credits", "stalled_seconds" => 30} =
              Cooldowns.proactive_health(%{}, profile.id, now)
 
     insert_proactive_job!(profile.id, "completed", %{completed_at: now})

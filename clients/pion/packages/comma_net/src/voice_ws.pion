@@ -397,7 +397,7 @@ fn VoiceCallSlot::attach(self : VoiceCallSlot, conn_id : Int, q : VoiceOutboundQ
   self.conn.with_lock(fn(arr : Array[(Int, VoiceOutboundQueue)]) -> Bool {
     q.mu.with_lock(fn(state : OutboundState) -> Bool {
       if self.revoked.load() != 0 || state.aborted || state.closing || q.intr.fired() ||
-        (deadline_us > 0L && now_us() >= deadline_us) {
+      (deadline_us > 0L && now_us() >= deadline_us) {
         return false
       }
       state.established = true
@@ -847,10 +847,10 @@ fn VoiceRttProbe::new() -> VoiceRttProbe {
 
 fn VoiceRttProbe::enabled(slot : VoiceCallSlot, out_q : VoiceOutboundQueue) -> Bool {
   slot.subprotocol == comma_protocol::VOICE_SUBPROTOCOL &&
-    !slot.text_only &&
-    slot.revoked.load() == 0 &&
-    !out_q.is_closing() &&
-    !out_q.is_aborted()
+  !slot.text_only &&
+  slot.revoked.load() == 0 &&
+  !out_q.is_closing() &&
+  !out_q.is_aborted()
 }
 
 fn VoiceRttProbe::maybe_ping(self : VoiceRttProbe, slot : VoiceCallSlot, out_q : VoiceOutboundQueue, now_ms : Int64) -> Unit {
@@ -973,17 +973,17 @@ fn dispatch_ws_step(
       if slot.revoked.load() == 0 && slot.subprotocol == comma_protocol::VOICE_SUBPROTOCOL {
         match comma_protocol::decode_voice_server_frame(text) {
           Some(comma_protocol::VoiceServerFrame::OutputClear) =>
-            if !slot.text_only {
-              stream.low = -1
-              send_voice_audio(slot.call_gen, VoiceAudioCmd::Clear(slot.call_gen))
-            }
+          if !slot.text_only {
+            stream.low = -1
+            send_voice_audio(slot.call_gen, VoiceAudioCmd::Clear(slot.call_gen))
+          }
           // Nothing plays a text-only call's audio: its marks are played at once.
           Some(comma_protocol::VoiceServerFrame::OutputMark(name)) =>
-            if slot.text_only {
-              let _ = out_q.push_control(VoiceOutMsg::Text(comma_protocol::encode_voice_output_played(name)))
-            } else {
-              send_voice_audio(slot.call_gen, VoiceAudioCmd::Mark(slot.call_gen, name))
-            }
+          if slot.text_only {
+            let _ = out_q.push_control(VoiceOutMsg::Text(comma_protocol::encode_voice_output_played(name)))
+          } else {
+            send_voice_audio(slot.call_gen, VoiceAudioCmd::Mark(slot.call_gen, name))
+          }
           _ => ()
         }
       }
@@ -1106,19 +1106,19 @@ fn run_voice_ws_conn(
     ""
   }
   let req = "GET " + target + " HTTP/1.1\r\n" +
-    "Host: " + origin.host_header() + "\r\n" +
-    "Upgrade: websocket\r\n" +
-    "Connection: Upgrade\r\n" +
-    "Sec-WebSocket-Key: " + client_key + "\r\n" +
-    "Sec-WebSocket-Version: 13\r\n" +
-    sub_hdr +
-    auth_hdr + "\r\n"
+  "Host: " + origin.host_header() + "\r\n" +
+  "Upgrade: websocket\r\n" +
+  "Connection: Upgrade\r\n" +
+  "Sec-WebSocket-Key: " + client_key + "\r\n" +
+  "Sec-WebSocket-Version: 13\r\n" +
+  sub_hdr +
+  auth_hdr + "\r\n"
 
   match transport {
     VoiceTransport::Duplex(d) =>
-      run_duplex_ws(w, s, d, req, expected_accept, first_frame, hs_deadline_us, hs_done, conn_id, slot, intr, out_q, events, subprotocol~)
+    run_duplex_ws(w, s, d, req, expected_accept, first_frame, hs_deadline_us, hs_done, conn_id, slot, intr, out_q, events, subprotocol~)
     VoiceTransport::MacTls(sc) =>
-      run_mactls_ws(w, s, sc, req, expected_accept, first_frame, hs_deadline_us, hs_done, conn_id, slot, intr, out_q, events, subprotocol~)
+    run_mactls_ws(w, s, sc, req, expected_accept, first_frame, hs_deadline_us, hs_done, conn_id, slot, intr, out_q, events, subprotocol~)
   }
 }
 
@@ -1378,20 +1378,20 @@ fn run_duplex_ws(
         }
         Ok(None) => break
         Ok(Some(step)) =>
-          match dispatch_ws_step(stream, step, conn_id, slot, out_q, events, probe=Some(rtt_probe), now_ms=clock_monotonic_us() / 1000L) {
-            Some((opt_code, reason)) => {
-              close_code = opt_code.unwrap_or(1005)
-              close_reason = reason
-              // RFC 6455 §5.5.1: echo Close frame; if peer sent empty Close (`None`), echo empty Close (NEVER 1005!).
-              if !sent_close {
-                let f = ws_encode_client_frame_seeded(0x8, ws_close_payload(opt_code), os_random_i64())
-                let _ = duplex_write_all_bounded(d, f, clock_monotonic_us() + 200000L, intr)
-                sent_close = true
-              }
-              done = true
+        match dispatch_ws_step(stream, step, conn_id, slot, out_q, events, probe=Some(rtt_probe), now_ms=clock_monotonic_us() / 1000L) {
+          Some((opt_code, reason)) => {
+            close_code = opt_code.unwrap_or(1005)
+            close_reason = reason
+            // RFC 6455 §5.5.1: echo Close frame; if peer sent empty Close (`None`), echo empty Close (NEVER 1005!).
+            if !sent_close {
+              let f = ws_encode_client_frame_seeded(0x8, ws_close_payload(opt_code), os_random_i64())
+              let _ = duplex_write_all_bounded(d, f, clock_monotonic_us() + 200000L, intr)
+              sent_close = true
             }
-            None => ()
+            done = true
           }
+          None => ()
+        }
       }
     }
     if done || peer_eof || out_q.is_aborted() {
@@ -1627,14 +1627,14 @@ fn run_mactls_ws(
           }
           Ok(None) => break
           Ok(Some(step)) =>
-            match dispatch_ws_step(stream, step, conn_id, slot, out_q, events, probe=Some(rtt_probe), now_ms=clock_monotonic_us() / 1000L) {
-              Some((opt_code, reason)) => {
-                close_info.with_lock(fn(a : Array[(Int, String)]) -> Unit { a.push((opt_code.unwrap_or(1005), reason)) })
-                let _ = out_q.push_control(VoiceOutMsg::Close(opt_code))
-                done = true
-              }
-              None => ()
+          match dispatch_ws_step(stream, step, conn_id, slot, out_q, events, probe=Some(rtt_probe), now_ms=clock_monotonic_us() / 1000L) {
+            Some((opt_code, reason)) => {
+              close_info.with_lock(fn(a : Array[(Int, String)]) -> Unit { a.push((opt_code.unwrap_or(1005), reason)) })
+              let _ = out_q.push_control(VoiceOutMsg::Close(opt_code))
+              done = true
             }
+            None => ()
+          }
         }
       }
       if done || out_q.is_aborted() || intr.fired() {
@@ -1927,13 +1927,13 @@ pub fn run_voice_wss_tls_e2e(w : World) -> Result[Unit, String] {
       while srv_saw_close.load() == 0 {
         match dec.next_event() {
           Ok(Some(WsParseStep::Frame(WsFrame::Binary(b)))) =>
-            if b.length() == 960 {
-              let _ = srv_pcm_count.fetch_add(1)
-            }
+          if b.length() == 960 {
+            let _ = srv_pcm_count.fetch_add(1)
+          }
           Ok(Some(WsParseStep::Frame(WsFrame::Text(t)))) =>
-            if t.contains("\"session.end\"") {
-              srv_saw_end.store(1)
-            }
+          if t.contains("\"session.end\"") {
+            srv_saw_end.store(1)
+          }
           Ok(Some(WsParseStep::Frame(WsFrame::Closed(1000, _)))) => {
             srv_saw_close.store(1)
             let _ = comma_tls::test_tls_write(w, conn, ws_encode_server_frame(0x8, ws_close_payload(Some(1000))))
@@ -2144,9 +2144,9 @@ pub fn run_ws_tls_post_handshake_101_timeout_e2e(w : World) -> Result[Unit, Stri
       Ok(conn) => {
         match conn.recv(w) {
           Ok(WsFrame::Text(txt)) =>
-            if txt != "recovered-after-101-timeout" {
-              errs.with_lock(fn(a : Array[String]) -> Unit { a.push("unexpected recovery text: " + txt) })
-            }
+          if txt != "recovered-after-101-timeout" {
+            errs.with_lock(fn(a : Array[String]) -> Unit { a.push("unexpected recovery text: " + txt) })
+          }
           Ok(_) => errs.with_lock(fn(a : Array[String]) -> Unit { a.push("unexpected non-text recovery frame") })
           Err(e) => errs.with_lock(fn(a : Array[String]) -> Unit { a.push("recovery recv failed: " + e) })
         }
@@ -2169,6 +2169,72 @@ pub fn run_ws_tls_post_handshake_101_timeout_e2e(w : World) -> Result[Unit, Stri
   Ok(())
 }
 
+// Stop each loopback server before its scope joins. Close the listener
+// after the join. Each handler alone closes its client socket.
+struct VoiceE2eServer {
+  lfd : Int
+  port : Int
+  done : AtomicInt
+  clients : Mutex[Map[Int, comma_tls::Interrupt]]
+}
+
+fn VoiceE2eServer::listen(w : World, name : String) -> Result[VoiceE2eServer, String] {
+  let lfd = tcp_listen(w, "127.0.0.1", 0)
+  if lfd < 0 { return Err(name + " listen failed") }
+  let port = tcp_local_port(w, lfd)
+  if port <= 0 || !tcp_set_nonblock(w, lfd, true) {
+    tcp_close(w, lfd)
+    return Err(name + " listener setup failed")
+  }
+  Ok(VoiceE2eServer::{ lfd, port, done: AtomicInt::new(0), clients: Mutex::new(Map::new()) })
+}
+
+fn VoiceE2eServer::accept(self : VoiceE2eServer, w : World) -> Int {
+  // Recheck stop even if the wake connection fails or disappears before accept.
+  while self.done.load() == 0 {
+    if !comma_tls::plain_readable(self.lfd, 100) { continue }
+    let fd = tcp_accept_nb(w, self.lfd)
+    if fd == -2 { continue } // Would block.
+    if fd < 0 { break }
+    // Handlers use blocking reads. Register each socket before starting one.
+    let intr = comma_tls::Interrupt::new()
+    if tcp_set_nonblock(w, fd, false) && intr.attach(fd) &&
+    self.clients.with_lock(fn(cs : Map[Int, comma_tls::Interrupt]) -> Bool {
+      if self.done.load() != 0 { return false }
+      cs.set(fd, intr)
+      true
+    }) {
+      return fd
+    }
+    comma_tls::plain_close(w, fd, intr)
+    break
+  }
+  -1
+}
+
+fn VoiceE2eServer::close_client(self : VoiceE2eServer, w : World, fd : Int) -> Unit {
+  self.clients.with_lock(fn(cs : Map[Int, comma_tls::Interrupt]) -> Unit {
+    if cs.get(fd) is Some(intr) { intr.detach() }
+    cs.remove(fd)
+  })
+  tcp_close(w, fd)
+}
+
+fn VoiceE2eServer::stop(self : VoiceE2eServer, w : World, wake~ : Bool = true) -> Unit {
+  self.done.store(1)
+  self.clients.with_lock(fn(cs : Map[Int, comma_tls::Interrupt]) -> Unit {
+    for fd in cs.keys() {
+      if cs.get(fd) is Some(intr) { intr.fire() }
+    }
+  })
+  if wake {
+    let intr = comma_tls::Interrupt::new()
+    if comma_tls::plain_connect_timeout(w, "127.0.0.1", self.port, 200, intr) is Ok(fd) {
+      comma_tls::plain_close(w, fd, intr)
+    }
+  }
+}
+
 ///|
 /// Real full-chain Core + NetHost + real playout cursor + automatic Core `session.resume` + graceful hangup +
 /// slow-handshake abort E2E (runs on both Linux and Windows CI and in `comma_net/e2e`).
@@ -2181,23 +2247,23 @@ pub fn run_voice_ws_e2e_checks(w : World) -> Result[Unit, String] {
     mgr.close_call(false)
   })
   // 1. Slow-handshake abort check: server accepts TCP and stays silent; hangup must NOT deadlock and must NOT start audio.
-  let slow_lfd = tcp_listen(w, "127.0.0.1", 0)
-  if slow_lfd < 0 {
-    return Err("slow listen failed")
-  }
-  let slow_port = tcp_local_port(w, slow_lfd)
+  let slow = VoiceE2eServer::listen(w, "slow")?
+  let slow_port = slow.port
   let slow_starts = AtomicInt::new(0)
-  let slow_done = AtomicInt::new(0)
+  let slow_accepted = AtomicInt::new(0)
+  let request : Channel[Bool] = Channel::new(1)
+  let mut saw_request = false
   scope(w, fn(s : Scope) -> Unit {
     spawn(s, fn() -> Unit {
-      let cfd = tcp_accept(w, slow_lfd)
+      let cfd = slow.accept(w)
       if cfd >= 0 {
-        // Hold open until client closes.
-        while tcp_read(w, cfd, 64).length() > 0 && slow_done.load() == 0 {
-          sleep_ms(w, 10)
-        }
-        tcp_close(w, cfd)
+        slow_accepted.store(1)
+        // Wait for the actual upgrade request. Never send a 101 response.
+        request.send(tcp_read(w, cfd, 64).length() > 0)
+        while tcp_read(w, cfd, 4096).length() > 0 {}
+        slow.close_client(w, cfd)
       }
+      request.close()
     })
     let evs : Channel[NetEvent] = Channel::new(16)
     let slow_audio_ch : Channel[VoiceAudioCmd] = Channel::new(16)
@@ -2211,38 +2277,30 @@ pub fn run_voice_ws_e2e_checks(w : World) -> Result[Unit, String] {
       }
     })
     let mgr = VoiceSocketManager::new(override_ch=Some(slow_audio_ch))
-    let t0 = clock_monotonic_us()
     mgr.open(w, s, evs, 1, 1, "ws://127.0.0.1:" + slow_port.to_string() + "/slow", "salix_vk_slow", "{\"type\":\"session.start\"}")
-    sleep_ms(w, 40)
+    saw_request = request.recv_timeout(2000L) is Ok(Some(true))
     mgr.close_call(false)
     slow_audio_ch.close()
-    let dt_ms = (clock_monotonic_us() - t0) / 1000L
-    slow_done.store(1)
-    if dt_ms > 2000L {
-      tcp_close(w, slow_lfd)
-    }
+    slow.stop(w, wake=slow_accepted.load() == 0)
   })
-  tcp_close(w, slow_lfd)
+  tcp_close(w, slow.lfd)
+  if !saw_request { return Err("slow server did not receive the upgrade request before cancellation") }
   if slow_starts.load() != 0 {
     return Err("audio must NOT start before WS upgrade completes")
   }
 
   // 1b. Proxy CONNECT deadline check: stalled proxy accepts TCP and never answers CONNECT; MUST time out cleanly!
-  let px_lfd = tcp_listen(w, "127.0.0.1", 0)
-  if px_lfd < 0 {
-    return Err("proxy listen failed")
-  }
-  let px_port = tcp_local_port(w, px_lfd)
-  let px_done = AtomicInt::new(0)
+  let px = VoiceE2eServer::listen(w, "proxy")?
+  let px_port = px.port
+  let px_accepted = AtomicInt::new(0)
   let px_err : Mutex[Array[String]] = Mutex::new([])
   scope(w, fn(s : Scope) -> Unit {
     spawn(s, fn() -> Unit {
-      let cfd = tcp_accept(w, px_lfd)
+      let cfd = px.accept(w)
       if cfd >= 0 {
-        while px_done.load() == 0 {
-          sleep_ms(w, 10)
-        }
-        tcp_close(w, cfd)
+        px_accepted.store(1)
+        while tcp_read(w, cfd, 4096).length() > 0 {}
+        px.close_client(w, cfd)
       }
     })
     let intr = comma_tls::Interrupt::new()
@@ -2253,18 +2311,18 @@ pub fn run_voice_ws_e2e_checks(w : World) -> Result[Unit, String] {
         let o = Origin::{ scheme: "https", host: "voice.example.com", port: 443 }
         match tunnel_through_deadline(w, fd, p, o, dl, intr) {
           Err(why) =>
-            if why != "handshake_timeout" {
-              px_err.with_lock(fn(a : Array[String]) -> Unit { a.push("unexpected CONNECT err: " + why) })
-            }
+          if why != "handshake_timeout" {
+            px_err.with_lock(fn(a : Array[String]) -> Unit { a.push("unexpected CONNECT err: " + why) })
+          }
           Ok(_) => px_err.with_lock(fn(a : Array[String]) -> Unit { a.push("stalled CONNECT unexpectedly succeeded") })
         }
         comma_tls::plain_close(w, fd, intr)
       }
       Err(e) => px_err.with_lock(fn(a : Array[String]) -> Unit { a.push("proxy connect failed: " + e) })
     }
-    px_done.store(1)
+    px.stop(w, wake=px_accepted.load() == 0)
   })
-  tcp_close(w, px_lfd)
+  tcp_close(w, px.lfd)
   let px_errs : Array[String] = []
   px_err.with_lock(fn(a : Array[String]) -> Unit { for e in a { px_errs.push(e) } })
   if px_errs.length() > 0 {
@@ -2272,14 +2330,10 @@ pub fn run_voice_ws_e2e_checks(w : World) -> Result[Unit, String] {
   }
 
   // 2. Full Core + NetHost + real playout cursor + automatic Core `session.resume` + graceful hangup E2E!
-  let lfd = tcp_listen(w, "127.0.0.1", 0)
-  if lfd < 0 {
-    return Err("e2e listen failed")
-  }
-  let port = tcp_local_port(w, lfd)
+  let srv = VoiceE2eServer::listen(w, "e2e")?
+  let port = srv.port
   let base = "http://127.0.0.1:" + port.to_string()
   let ws_url = "ws://127.0.0.1:" + port.to_string() + "/v1/voice/sessions"
-  let stop_srv = AtomicInt::new(0)
   let ws_conns = AtomicInt::new(0)
   let srv_saw_resume = AtomicInt::new(0)
   let srv_saw_played_m1 = AtomicInt::new(0)
@@ -2299,20 +2353,16 @@ pub fn run_voice_ws_e2e_checks(w : World) -> Result[Unit, String] {
   scope(w, fn(s : Scope) -> Unit {
     // Scripted HTTP + WS server handling auth/workspaces/mint/delete AND two WS connections (drop -> auto-resume -> graceful end).
     spawn(s, fn() -> Unit {
-      while stop_srv.load() == 0 {
-        let fd = tcp_accept(w, lfd)
+      while true {
+        let fd = srv.accept(w)
         if fd < 0 { break }
-        if stop_srv.load() != 0 {
-          tcp_close(w, fd)
-          break
-        }
         spawn(s, fn() -> Unit {
           let raw : Array[Byte] = []
           let mut hend = -1
           while hend < 0 {
             let chunk = tcp_read(w, fd, 16384)
             if chunk.length() == 0 {
-              tcp_close(w, fd)
+              srv.close_client(w, fd)
               return
             }
             let cb = chunk.to_bytes()
@@ -2356,10 +2406,10 @@ pub fn run_voice_ws_e2e_checks(w : World) -> Result[Unit, String] {
               while !got_p1 {
                 match dec.next_event() {
                   Ok(Some(WsParseStep::Frame(WsFrame::Text(t)))) =>
-                    if t.contains("\"output.played\"") && t.contains("\"m1\"") {
-                      srv_saw_played_m1.store(1)
-                      got_p1 = true
-                    }
+                  if t.contains("\"output.played\"") && t.contains("\"m1\"") {
+                    srv_saw_played_m1.store(1)
+                    got_p1 = true
+                  }
                   Ok(Some(_)) => ()
                   Ok(None) => {
                     let ch = tcp_read(w, fd, 16384)
@@ -2374,17 +2424,17 @@ pub fn run_voice_ws_e2e_checks(w : World) -> Result[Unit, String] {
               let _ = tcp_write(w, fd, bytes_concat(pcm, bytes_concat(m2, clr)).to_string())
               sleep_ms(w, 30)
               // Abrupt TCP drop without Close frame -> Core must auto-resume!
-              tcp_close(w, fd)
+              srv.close_client(w, fd)
             } else {
               // Connection 2: expect automatic `session.resume`, reply `session.started(resumed:true)`, then verify graceful `session.end`!
               let mut got_resume = false
               while !got_resume {
                 match dec.next_event() {
                   Ok(Some(WsParseStep::Frame(WsFrame::Text(t)))) =>
-                    if t.contains("\"session.resume\"") && t.contains("\"rt-e2e\"") {
-                      srv_saw_resume.store(1)
-                      got_resume = true
-                    }
+                  if t.contains("\"session.resume\"") && t.contains("\"rt-e2e\"") {
+                    srv_saw_resume.store(1)
+                    got_resume = true
+                  }
                   Ok(Some(_)) => ()
                   Ok(None) => {
                     let ch = tcp_read(w, fd, 16384)
@@ -2419,7 +2469,7 @@ pub fn run_voice_ws_e2e_checks(w : World) -> Result[Unit, String] {
                   Err(_) => break
                 }
               }
-              tcp_close(w, fd)
+              srv.close_client(w, fd)
             }
             return
           }
@@ -2430,7 +2480,7 @@ pub fn run_voice_ws_e2e_checks(w : World) -> Result[Unit, String] {
               fd,
               "HTTP/1.1 " + status + "\r\ncontent-type: application/json\r\ncontent-length: " + body.length().to_string() + "\r\nconnection: close\r\n\r\n" + body,
             )
-            tcp_close(w, fd)
+            srv.close_client(w, fd)
           }
           if path.contains("/auth/email/login") {
             reply_json("200 OK", "{\"challenge_id\":\"ch_vc\",\"expires_in\":600}")
@@ -2538,9 +2588,16 @@ pub fn run_voice_ws_e2e_checks(w : World) -> Result[Unit, String] {
         sleep_ms(w, 10)
       }
     })
-    // Timeout guard thread to prevent CI hangs on unexpected failure.
+    // Idle can precede both server observations. Neither one has to cause
+    // another core step, so the existing timeout guard also checks completion.
+    let idle = AtomicInt::new(0)
     spawn(s, fn() -> Unit {
       while stop_play.load() == 0 {
+        if idle.load() == 1 && srv_saw_end.load() == 1 && srv_saw_key_delete.load() == 1 {
+          stage.store(5)
+          tx.send(NetEvent::Quit)
+          return
+        }
         if clock_monotonic_us() >= deadline_us {
           fail_msg.with_lock(fn(a : Array[String]) -> Unit { a.push("e2e timed out at stage " + stage.load().to_string()) })
           tx.send(NetEvent::Quit)
@@ -2575,20 +2632,17 @@ pub fn run_voice_ws_e2e_checks(w : World) -> Result[Unit, String] {
         }
         stage.store(4)
         let _ = tx.send(NetEvent::Command(comma_core::CoreCmd::VoiceCall(comma_core::VoiceCallCmd::HangUp)))
-      } else if st == 4 && vc.phase == comma_core::VoiceCallPhase::Idle && srv_saw_end.load() == 1 && srv_saw_key_delete.load() == 1 {
-        stage.store(5)
-        return false
+      } else if st == 4 {
+        idle.store(if vc.phase == comma_core::VoiceCallPhase::Idle { 1 } else { 0 })
       }
       true
     })
     stop_play.store(1)
     register_voice_audio(None)
     e2e_audio_ch.close()
-    stop_srv.store(1)
-    let wake = tcp_connect(w, "127.0.0.1", port)
-    if wake >= 0 { tcp_close(w, wake) }
+    srv.stop(w)
   })
-  tcp_close(w, lfd)
+  tcp_close(w, srv.lfd)
 
   let errs : Array[String] = []
   fail_msg.with_lock(fn(a : Array[String]) -> Unit { for e in a { errs.push(e) } })
@@ -2604,10 +2658,40 @@ pub fn run_voice_ws_e2e_checks(w : World) -> Result[Unit, String] {
   Ok(())
 }
 
+test "voice E2E server stops with an incomplete request and no next dial" (w : World) {
+  let srv = match VoiceE2eServer::listen(w, "test") {
+    Ok(server) => server
+    Err(e) => abort(e)
+  }
+  let peer = tcp_connect(w, "127.0.0.1", srv.port)
+  assert(peer >= 0 && tcp_write(w, peer, "G") == 1, "partial request")
+  let ready : Channel[Bool] = Channel::new(2)
+  let ended : Channel[Bool] = Channel::new(2)
+  scope(w, fn(s : Scope) -> Unit {
+    spawn(s, fn() -> Unit {
+      let fd = srv.accept(w)
+      ready.send(fd >= 0 && tcp_read(w, fd, 1) == "G")
+      let eof = tcp_read(w, fd, 1) == ""
+      srv.close_client(w, fd)
+      ended.send(eof)
+    })
+    assert(ready.recv_timeout(2000L) == Ok(Some(true)), "handler received the first byte")
+    spawn(s, fn() -> Unit {
+      ready.send(true)
+      ended.send(srv.accept(w) < 0)
+    })
+    assert(ready.recv_timeout(2000L) == Ok(Some(true)), "next accept started")
+    srv.stop(w)
+    for _ in 0..<2 {
+      assert(ended.recv_timeout(2000L) == Ok(Some(true)), "stop released both accept and read")
+    }
+  })
+  tcp_close(w, peer)
+  tcp_close(w, srv.lfd)
+}
+
 test "voice wss tls duplex and full Core+NetHost loopback e2e" {
-  // Note: `test` blocks in Pion don't receive `World`; `comma_net/e2e/src/main.pion` runs both real network E2Es
-  // on Linux CI, and we test isolated VoiceCallSlot + non-blocking VoiceOutboundQueue invariants right here on
-  // all platforms (Linux + Windows CI)!
+  // The full network checks run in comma_net/e2e. Check the slot and queue in isolation here.
   let intr1 = comma_tls::Interrupt::new()
   let q1 = VoiceOutboundQueue::new(intr1)
   let slot1 = VoiceCallSlot::new(1)

@@ -1,5 +1,6 @@
 import "comma_app_state"
 import "comma_i18n"
+import "comma_tokens"
 import "comma_ui"
 import "ui"
 import "view"
@@ -139,33 +140,42 @@ test "S5 Point to Ask holds its bounds through a second turn after collapse" {
   }
 }
 
-test "S5 Onboarding keeps a single visible question from launch through card mount" {
+test "S5 Onboarding reveals one Tools heading, in place with reduced motion" {
   set_locale(comma_i18n::Locale::En)
   for reduced in [false, true] {
-    let m = comma_app_state::AppModel::new(platform=comma_app_state::Platform::MacOS, tasks=[])
-    mac_onboarding(m)
-    let t = ui::Tester::tree(fn(root : view::View) { onboarding_sheet_tree(root, m) }, w=1440.0, h=900.0, theme=comma_ui::ui_theme, platform=0)
-    t.set_reduce_motion(reduced)
-    t.run_for(4000.0)
+    let m = obh_model("alice")
+    let env = if reduced { [("INVAR_REDUCE_MOTION", "1")] } else { [] }
+    let t = ui::Tester::tree(fn(root : view::View) { onboarding_sheet_tree(root, m) }, w=1440.0, h=900.0, theme=comma_ui::ui_theme, platform=0, env~)
+    t.run_for(4500.0)
     t.click(view::Role::Button, label=msg("onboarding_intro_start"))
-    let q = msg("onboarding_question_apps")
+    let q = msg("onboarding_v2_tools_title")
     let path : Array[Double] = []
-    for i in 0..<720 {
+    for i in 0..<110 {
       t.frame(ms=16.0)
       let ds = rtg_drawn(t, q)
-      if ds.length() == 0 && path.length() == 0 { continue }
-      debug_assert(ds.length() == 1 && ds[0].1 > 0.0, "bubble missing or doubled at \{i}")
+      if !reduced && ds.length() == 0 && path.length() == 0 { continue }
+      debug_assert(ds.length() == 1, "heading missing or doubled at \{i}")
       path.push(ds[0].0)
-      if t.query(view::Role::Group, label=q) is Some(_) { break }
     }
-    debug_assert(path.length() > 0 && t.query(view::Role::Group, label=q) is Some(_), "card reached")
-    t.run_for(200.0)
-    let end = s5_word(t, q).1
+    debug_assert(path.length() > 0)
+    debug_assert(rtg_drawn(t, q)[0].1 > 0.99, "Tools fully visible")
+    t.run_for(300.0)
+    let y = rtg_y(t, q)
     if reduced {
-      debug_assert((path[0] - end).abs() < 1.0, "reduced question starts in place")
+      for pos in path { debug_assert((pos - y).abs() <= 0.51) }
     } else {
-      debug_assert(path[0] - end > 300.0, "flight from launchpad")
-      s5_path(path, path[0], end, false, "question")
+      // ob_comes lifts the heading by one space_lg. The first visible frame is already in motion.
+      let travel = path[0] - y
+      debug_assert(travel >= 8.0 && travel <= comma_tokens::space_lg, "Tools travels \{travel}")
+      let mut prev = path[0]
+      let mut between = 0
+      for i, pos in path {
+        debug_assert(pos <= prev + 0.05 && pos >= y - 0.05, "Tools reversed at \{i}")
+        debug_assert(prev - pos <= travel * 0.45, "Tools jumped at \{i}")
+        if pos < path[0] - 0.05 && pos > y + 0.05 { between += 1 }
+        prev = pos
+      }
+      debug_assert(between >= 6 && (prev - y).abs() <= 0.5, "Tools settled after \{between} intermediate frames")
     }
     t.dispose()
   }

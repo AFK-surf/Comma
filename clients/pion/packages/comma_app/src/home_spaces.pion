@@ -295,7 +295,7 @@ fn column_insets(v : view::View, top~ : Double = 0.0, foot~ : Double = 0.0, text
 fn HomeColumn::head(self : HomeColumn, stage : view::View) -> Unit {
   let m = self.f.model
   let _ = stage.box(fn(head : view::View) -> Unit {
-    let _ = head.shrink(view::Live::Is(0.0))
+    let _ = head.shrink(view::Live::Is(0.0)).group_alpha(view::Live::By(fn() { onboarding_look.get(stage).column }))
     column_insets(head, text=true)
     let _ = words_node(head, fn() { greeting_date(m.clock.get(), locale() == comma_i18n::Locale::ZhCn) }, comma_tokens::type_scale_text_sm, fn() { self.ink.tertiary() }, tabular=true)
     let _ = head.box(fn(t : view::View) -> Unit {
@@ -631,7 +631,7 @@ fn HomeColumn::pages(self : HomeColumn, stage : view::View, way : comma_ui::Ease
         m.spaces_home.pane.get() != comma_app_state::SpacesPane::PaneWidgets ||
         m.route.get() != comma_app_state::Route::Home
       })
-      comma_ui::theme_scope(space_theme_scope(fn() { home_theme_shown(m, id) }), fn() { self.page(page, id) })
+      comma_ui::theme_scope(onboarding_card_scope(page, space_theme_scope(fn() { home_theme_shown(m, id) })), fn() { self.page(page, id) })
     }, at_once=true)
     self.pager.follows_hand(track, self.rest)
   })
@@ -700,7 +700,6 @@ fn HomeColumn::space_menu_rows(self : HomeColumn, id : String) -> Array[comma_ui
   if !s.is_default {
     out.push(row(msg("home_space_delete"), "TrashCanIcon", fn() { self.act(comma_app_state::SpacesAct::SpacesDelete(id)) }, false, true))
   }
-  out.push(row(msg("home_space_apps"), "ArrowUpRightIcon", fn() { connect_apps(m) }, true, false))
   out
 }
 
@@ -776,6 +775,7 @@ fn HomeColumn::bar(self : HomeColumn, side : view::View) -> Unit {
     .height(view::Live::Is(Some(bar_high)))
     .shrink(view::Live::Is(0.0))
     .width(view::Live::By(fn() { Some((self.rest)()) }))
+    .group_alpha(view::Live::By(fn() { onboarding_look.get(side).column }))
     .says(view::Live::By(fn() { Some(view::said(view::Role::Group, label=msg("home_space_region"))) }))
     column_insets(bar, top=bar_top)
     let making = fn() { h.pane.get() == comma_app_state::SpacesPane::PaneNewSpace }
@@ -909,7 +909,17 @@ fn HomeColumn::bar_icon(self : HomeColumn, v : view::View, s : signals::Signal[c
   }, fn(a, b) { a == b })
   let alone = v.memo_by(fn() { h.layout.get().spaces.length() < 2 }, fn(a, b) { a == b })
   let menu_open = signals::signal(false)
-  let anchor = plain_button(v, fn() { space_name(s.get()) }, fn() { self.act(comma_app_state::SpacesAct::SpacesOpen(id)) }, fn(b : view::View) {
+  let anchor = plain_button(v, fn() { space_name(s.get()) }, fn() {
+    if wants_background_tab(m) {
+      open_background_tab_with_view(
+        m,
+        comma_app_state::WorkspaceTabTarget::TabRoute(comma_app_state::Route::Home),
+        comma_app_state::WorkspaceTabView::{ ..comma_app_state::WorkspaceTabView::default(), home_space: id },
+      )
+    } else {
+      self.act(comma_app_state::SpacesAct::SpacesOpen(id))
+    }
+  }, fn(b : view::View) {
     let hand = comma_ui::eased_by(b, fn() { comma_ui::lit(b, fn() { true }) }, comma_tokens::ms_feedback_in, comma_tokens::ease_smooth_out)
     let _ = b
     .width(view::Live::By(fn() { Some(if dot() && !alone() { bar_dot_hit } else { bar_hit }) }))

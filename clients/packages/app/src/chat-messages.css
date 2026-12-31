@@ -647,11 +647,16 @@
  */
 .comma-chat-user-mention--command {
   display: inline-flex;
-  align-items: center;
+  max-width: 100%;
+  /* Keep the pill's baseline on its label (matching .comma-inline-task and
+     aiInputRichToken) so surrounding prose aligns to the label rather than the
+     icon box's bottom edge; pull back the 1px vertical padding so the 20px
+     pill hugs the 20px bubble line without inflating single-line bubbles. */
+  align-items: baseline;
   gap: var(--spacing-xs);
-  height: 20px;
-  padding: 0 7px 0 5px;
+  margin-block: -1px;
   margin-inline-end: 3px;
+  padding: 1px 7px 1px 5px;
   border-radius: var(--radius-sm);
   background-color: color-mix(
     in srgb,
@@ -674,6 +679,7 @@
   width: 13px;
   height: 13px;
   flex: none;
+  align-self: center;
 }
 
 .comma-chat-user-mention--command .comma-chat-user-mention-icon svg {
@@ -682,6 +688,7 @@
 }
 
 .comma-chat-user-mention--command .comma-chat-user-mention-label {
+  min-width: 0;
   font-weight: var(--font-weight-medium);
 }
 

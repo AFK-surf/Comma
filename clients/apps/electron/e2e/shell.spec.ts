@@ -918,59 +918,35 @@ test(
     await signIn({ email: SHELL_E2E_EMAIL, userId: shellSessionStub.userId });
     const bar = appWindow.getByTestId("comma-window-bar");
     const slot = appWindow.getByTestId("comma-native-window-controls");
-    const readBackInset = () =>
-      bar.evaluate((element) => {
-        const back = element.querySelector('button[aria-label="Back"]')!;
-        return Math.round(
-          back.getBoundingClientRect().left - element.getBoundingClientRect().left
-        );
-      });
-    const setFullScreen = (fullScreen: boolean) =>
-      setElectronWindowFullScreen(app, appWindow, fullScreen);
+    const toggle = bar.getByTestId("comma-page-sidebar-toggle");
+    const back = bar.getByRole("button", { name: "Back", exact: true });
+    const readControls = async () => {
+      const frame = (await bar.boundingBox())!;
+      const first = (await toggle.boundingBox())!;
+      const history = (await back.boundingBox())!;
+      return {
+        inset: first.x - frame.x,
+        historyGap: history.x - (first.x + first.width),
+      };
+    };
 
-    await expect(slot).toHaveCount(1);
-    const windowedInset = await readBackInset();
-    expect(windowedInset).toBeGreaterThan(64);
+    await expect(slot).toBeVisible();
+    await expect(toggle).toBeVisible();
+    await expect(back).toBeVisible();
+    const windowed = await readControls();
+    expect(windowed).toEqual({ inset: 86, historyGap: 8 });
 
-    const waitForBackInset = (expected: number) =>
-      bar.evaluate(
-        (element, target) =>
-          new Promise<number>((done) => {
-            const read = () => {
-              const back = element.querySelector('button[aria-label="Back"]');
-              if (!back) return -1;
-              return Math.round(
-                back.getBoundingClientRect().left - element.getBoundingClientRect().left
-              );
-            };
-            const check = () => {
-              const inset = read();
-              if (inset !== target) return;
-              resizeObserver.disconnect();
-              mutationObserver.disconnect();
-              done(inset);
-            };
-            const resizeObserver = new ResizeObserver(check);
-            resizeObserver.observe(element);
-            const mutationObserver = new MutationObserver(check);
-            mutationObserver.observe(element, {
-              attributes: true,
-              childList: true,
-              subtree: true,
-            });
-            check();
-          }),
-        expected
-      );
-    // macOS hides the lights in full screen, so history takes their place at
-    // the trailing flank's inset; leaving restores the slot.
-    await setFullScreen(true);
-    await expect(slot).toHaveCount(0);
-    expect(await waitForBackInset(12)).toBe(12);
-
-    await setFullScreen(false);
-    await expect(slot).toHaveCount(1);
-    expect(await waitForBackInset(windowedInset)).toBe(windowedInset);
+    // Without the lights, the 24px sidebar toggle centers over the 44px rail.
+    // The Back button follows it in both window modes.
+    await setElectronWindowFullScreen(app, appWindow, true);
+    try {
+      await expect(slot).toHaveCount(0);
+      expect(await readControls()).toEqual({ inset: 10, historyGap: 8 });
+    } finally {
+      await setElectronWindowFullScreen(app, appWindow, false);
+    }
+    await expect(slot).toBeVisible();
+    expect(await readControls()).toEqual(windowed);
   }
 );
 

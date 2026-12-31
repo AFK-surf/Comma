@@ -50,18 +50,6 @@ COPY systems/profiles/nif/src profiles/nif/src
 RUN cargo build --release --locked --manifest-path profiles/nif/Cargo.toml \
     && cp profiles/nif/target/release/libcomma_profiles_nif.so /comma_profiles_nif.so
 
-# ---- Agent VMM worker builder ----------------------------------------------
-# One process per Salix node for the node's Agent VMM Host connections
-# (SalixStore.AgentVMM.Worker). Only the worker ships: the test Host stays out
-# of the image. The protos are compiled in the build script, without protoc.
-FROM rust:1.95.0-slim-trixie AS salix-vmm-worker-builder
-WORKDIR /src
-COPY systems/gateway/salix-vmm-worker/Cargo.toml systems/gateway/salix-vmm-worker/Cargo.lock systems/gateway/salix-vmm-worker/build.rs ./
-COPY systems/gateway/salix-vmm-worker/proto proto
-COPY systems/gateway/salix-vmm-worker/src src
-RUN cargo build --release --locked --bin salix_vmm_worker \
-    && cp target/release/salix_vmm_worker /salix_vmm_worker
-
 # ---- Tailcat gateway builder ----------------------------------------------
 # One process per Salix node for outbound SSH over Tailcat
 # (SalixAgent.Tailcat.Gateway). Only the gateway command ships; the test peer
@@ -98,6 +86,16 @@ RUN apt-get update -y && apt-get install -y --no-install-recommends ca-certifica
 WORKDIR /src
 COPY systems/native/spinfoam/SPINFOAM_VERSION systems/native/spinfoam/SHA256SUMS systems/native/spinfoam/fetch.sh ./native/spinfoam/
 RUN ./native/spinfoam/fetch.sh OUT=/out/spinfoam
+
+# ---- monoid-link fetcher ----------------------------------------------------
+# The pinned monoid-link CLI used by CommaWeb.MonoidLink to join E2EE rooms
+# without booting a Cloud VM.
+FROM debian:trixie-slim AS monoid-link-fetcher
+RUN apt-get update -y && apt-get install -y --no-install-recommends ca-certificates curl \
+    && rm -rf /var/lib/apt/lists/*
+WORKDIR /src
+COPY systems/native/monoid-link/MONOID_LINK_VERSION systems/native/monoid-link/SHA256SUMS systems/native/monoid-link/fetch.sh ./native/monoid-link/
+RUN ./native/monoid-link/fetch.sh OUT=/out/monoid-link
 
 # The locked SILK v3 decoder (systems/runtime-images/runtime-dependencies.lock.json,
 # the one the Cloud VM images build): audio.transcribe decodes WeChat and QQ
@@ -295,9 +293,9 @@ COPY systems/config config
 COPY systems/apps apps
 COPY --from=subscription-worker-builder /subscription_worker apps/salix_agent/priv/subscription_worker
 COPY --from=tailcat-gateway-builder /tailcat_gateway apps/salix_agent/priv/tailcat_gateway
-COPY --from=salix-vmm-worker-builder /salix_vmm_worker apps/salix_store/priv/salix_vmm_worker
 COPY --from=tailnet-gateway-builder /tailnet_gateway apps/salix_agent/priv/tailnet_gateway
 COPY --from=spinfoam-fetcher /out/spinfoam apps/salix_agent/priv/spinfoam
+COPY --from=monoid-link-fetcher /out/monoid-link apps/comma_web/priv/monoid-link
 COPY --from=profiles-nif-builder /comma_profiles_nif.so apps/salix_agent/priv/native/comma_profiles_nif.so
 # CommaWeb.RecommendationRuntime embeds the versioned recommendation template
 # catalog at compile time. Keep the repository-level catalog as the SSOT and

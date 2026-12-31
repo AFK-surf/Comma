@@ -21,6 +21,7 @@ import {
   SlackProviderLogo,
   type ProviderBrandLogoProps,
 } from "./ProviderBrandLogos";
+import { StillfailProviderLogo } from "./StillfailProviderLogo";
 import { StripeProviderLogo } from "./StripeProviderLogo";
 import { TelegramProviderLogo } from "./TelegramProviderLogo";
 import { WeChatProviderLogo } from "./WeChatProviderLogo";
@@ -51,4 +52,5 @@ export const viewBrandLogos = {
   dropbox: DropboxProviderLogo,
   hubspot: HubSpotProviderLogo,
   jira: JiraProviderLogo,
+  monoid: StillfailProviderLogo,
 } satisfies Record<string, ComponentType<ProviderBrandLogoProps>>;

@@ -94,6 +94,9 @@ defmodule SalixAgent.Tools.Media do
     require_workspace_output!(cfg, output)
     enforce_proactive_image_gate!(ctx, cfg)
 
+    quality =
+      media_tier!(cfg, blank_nil(arg(args, "quality")), "quality", ~w(low medium high), "medium")
+
     inputs = read_input_images(ctx, args["input_image_paths"] || args[:input_image_paths] || [])
 
     opts =
@@ -101,7 +104,7 @@ defmodule SalixAgent.Tools.Media do
         config: cfg,
         size: blank_nil(arg(args, "size")),
         aspect_ratio: blank_nil(arg(args, "aspect_ratio")),
-        quality: blank_nil(arg(args, "quality")),
+        quality: quality,
         format: blank_nil(first_arg(args, ["format"]) || "jpeg"),
         image_size: blank_nil(arg(args, "image_size")),
         input_images: inputs
@@ -110,7 +113,7 @@ defmodule SalixAgent.Tools.Media do
 
     subscription? = match?(%{"provider_config" => %{"account_pool" => "codex"}}, cfg)
 
-    job = acquire_media!(ctx, cfg, "image", "image", "image", 1, @image_timeout_ms)
+    job = acquire_media!(ctx, cfg, "image", "image:#{quality}", "image", 1, @image_timeout_ms)
 
     finish_media!(job, fn ->
       result =
@@ -184,12 +187,21 @@ defmodule SalixAgent.Tools.Media do
     cfg = hosted_config!(ctx, "video_config")
     require_workspace_output!(cfg, output)
 
+    resolution =
+      media_tier!(
+        cfg,
+        blank_nil(arg(args, "resolution")),
+        "resolution",
+        ~w(480p 720p 1080p),
+        "720p"
+      )
+
     inputs = read_input_images(ctx, input_paths)
 
     opts =
       [
         config: cfg,
-        resolution: blank_nil(arg(args, "resolution")),
+        resolution: resolution,
         ratio: blank_nil(arg(args, "ratio")),
         duration: int_or_nil(args["duration"] || args[:duration]),
         seed: int_or_nil(args["seed"] || args[:seed]),
@@ -202,7 +214,17 @@ defmodule SalixAgent.Tools.Media do
     duration = opts[:duration] || 5
     unless duration > 0, do: raise("video duration must be positive")
     opts = Keyword.put(opts, :duration, duration)
-    job = acquire_media!(ctx, cfg, "video", "video_second", "second", duration, @video_timeout_ms)
+
+    job =
+      acquire_media!(
+        ctx,
+        cfg,
+        "video",
+        "video_second:#{resolution}",
+        "second",
+        duration,
+        @video_timeout_ms
+      )
 
     async? = VideoGen.asynchronous?(opts)
 
@@ -307,6 +329,20 @@ defmodule SalixAgent.Tools.Media do
       end
     else
       {:error, _} = error -> {:pending, error}
+    end
+  end
+
+  defp media_tier!(cfg, value, name, allowed, default) do
+    if MediaBilling.tenant_funded?(cfg) do
+      value
+    else
+      tier = String.downcase(value || default)
+
+      unless tier in allowed do
+        raise "platform-paid #{name} must be one of: #{Enum.join(allowed, ", ")}"
+      end
+
+      tier
     end
   end
 

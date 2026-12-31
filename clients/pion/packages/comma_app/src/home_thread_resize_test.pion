@@ -309,6 +309,70 @@ test "home thread resize: a route narrowing under a held drag draws the thread w
   t2.dispose()
 }
 
+test "home thread resize: leading seam anchors pointer tip, dismisses reactively on press, and passes wheel scroll" {
+  let (m, t, _fx) = htr_open(1440.0, 900.0)
+  // Populate long thread replies (auto-pinned to bottom) so the thread pane scrolls underneath its leading resize seam
+  let replies : Array[comma_app_state::Message] = []
+  for i in 0..<32 {
+    replies.push(comma_app_state::Message::{
+      id: "u-q4-r-\{i}",
+      from: "Comma",
+      at_ms: comma_app_state::fixture_now_ms + i.to_int64() * 1000L,
+      parts: [comma_app_state::Part::Markdown("Thread reply line \{i} with quarterly breakdown details across segments.")],
+    })
+  }
+  m.act(comma_app_state::AppAction::RouterThreads(comma_app_state::RtAct::Pane(Some(comma_app_state::ThreadPane::{ ..htr_pane(), replies }))))
+  t.run_shown(300.0)
+
+  let sep = t.get(view::Role::Separator, label=msg("shell_sidebar_drag_to_resize")).rect
+  let hx = sep.0 + sep.2 * 0.5
+  let hy = 610.0
+  let tip_lbl = msg("shell_sidebar_drag_to_resize")
+
+  // 1) Hover seam at y=610: pointer tip opens 14pt left of seam, vertically centered at y=610
+  t.move_to(hx, hy)
+  t.run_shown(380.0)
+  let tip = t.get(view::Role::Tooltip, label=tip_lbl).rect
+  debug_assert(tip.0 + tip.2 <= hx - 10.0, "thread seam tooltip stands left of seam x=\{hx}: \{tip.0}..+\{tip.2}")
+  debug_assert(((tip.1 + tip.3 * 0.5) - hy).abs() <= 6.0, "thread seam tooltip centers on pointer y=\{hy}: cy=\{tip.1 + tip.3 * 0.5}")
+
+  // 2) Pressing in place (`holding` signal = true, pointer still on seam) dismisses the tooltip reactively on the next frame
+  t.press_at(hx, hy)
+  t.frame(ms=16.0)
+  debug_assert(t.query(view::Role::Tooltip, label=tip_lbl) is None, "pressing thread resize seam in place hides pointer tip immediately")
+  t.hold_move(hx - 12.0, hy)
+  t.release(hx - 12.0, hy)
+  t.run_shown(250.0)
+
+  // 3) Wheel scrolling upward (`-140`) on the thread half of the seam passes through (`wheel_passes`) to scroll the bottom-pinned thread replies
+  let sep2 = t.get(view::Role::Separator, label=tip_lbl).rect
+  let wx = sep2.0 + sep2.2 - 2.0
+  let mut found_before = false
+  let mut before_y = 0.0
+  for d in t.drawn() {
+    if d.words.starts_with("Thread reply line 28 ") {
+      found_before = true
+      before_y = d.y
+      break
+    }
+  }
+  debug_assert(found_before, "reply line 28 must be drawn in bottom-pinned thread pane before upward wheel")
+  t.move_to(wx, 480.0)
+  t.wheel(wx, 480.0, -140.0)
+  t.run_shown(250.0)
+  let mut found_after = false
+  let mut after_y = before_y
+  for d in t.drawn() {
+    if d.words.starts_with("Thread reply line 28 ") {
+      found_after = true
+      after_y = d.y
+      break
+    }
+  }
+  debug_assert(found_after && after_y > before_y + 30.0, "upward wheel on thread resize seam scrolls underlying thread replies downward: \{before_y} -> \{after_y}")
+  t.dispose()
+}
+
 // ---- the dock's cards kept in the chat beside Router threads
 
 fn htr_question(id : String, prompt : String) -> comma_app_state::Part {

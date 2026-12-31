@@ -27,6 +27,12 @@ pub struct TogetherDraft {
 }
 
 ///|
+/// Deep copy of a `TogetherDraft` (copies its `with` and `emails` arrays).
+pub fn TogetherDraft::copy(self : TogetherDraft) -> TogetherDraft {
+  TogetherDraft::{ ..self, with: self.with.copy(), emails: self.emails.copy() }
+}
+
+///|
 /// What People's Task together asks of the model.
 #derive(Eq)
 pub enum PeopleAct {
@@ -42,6 +48,8 @@ pub enum PeopleAct {
   TogetherStart(String, String)
   // The words changed or the notice closed: what went wrong goes until the next try.
   TogetherEdited
+  // The composer text changed: kept in-memory per tab and clears any refused banner.
+  TogetherTyped(String)
   // Cancel: back to the first person it was with, else to nothing.
   TogetherCancel
   // The core's answer for the key: made (the Task), or refused (the words).
@@ -100,6 +108,7 @@ pub fn AppModel::people_act(self : AppModel, a : PeopleAct) -> Array[Effect] {
         return none
       }
       self.together.set(Some(TogetherDraft::{ with: ids, emails: [], key: self.together_key(), stage: TogetherStage::TogetherEditing, inviting: by_email }))
+      self.together_text.set("")
       none
     }
     PeopleAct::TogetherWith(ids, emails) =>
@@ -167,11 +176,26 @@ pub fn AppModel::people_act(self : AppModel, a : PeopleAct) -> Array[Effect] {
           }
         None => none
       }
+    PeopleAct::TogetherTyped(words) => {
+      self.together_text.set(words)
+      match draft {
+        Some(d) =>
+          match d.stage {
+            TogetherStage::TogetherRefused(_) => {
+              self.together.set(Some(TogetherDraft::{ ..d, stage: TogetherStage::TogetherEditing }))
+              none
+            }
+            _ => none
+          }
+        None => none
+      }
+    }
     PeopleAct::TogetherCancel =>
       match draft {
         Some(d) =>
           if d.stage != TogetherStage::TogetherStarting {
             self.together.set(None)
+            self.together_text.set("")
             self.person_open.set(if d.with.length() > 0 { Some(d.with[0]) } else { None })
             none
           } else {
@@ -179,29 +203,28 @@ pub fn AppModel::people_act(self : AppModel, a : PeopleAct) -> Array[Effect] {
           }
         None => none
       }
-    PeopleAct::TogetherStarted(key, conv) =>
+    PeopleAct::TogetherStarted(key, conv) => {
+      let on_people = !self.workspace_tabs_active_here() || signals::untracked(fn() { self.route.get() }) == Route::Place(Nav::People)
       match draft {
-        Some(d) =>
-          if d.key == key && d.stage == TogetherStage::TogetherStarting {
-            self.together.set(None)
-            let view = signals::untracked(fn() { self.tasks_view.get() })
-            self.go(Route::Tasks(view, None, Some(conv)))
-            none
-          } else {
-            none
-          }
-        None => none
+        Some(d) if on_people && d.key == key && d.stage == TogetherStage::TogetherStarting => {
+          self.together.set(None)
+          self.together_text.set("")
+          let view = signals::untracked(fn() { self.tasks_view.get() })
+          self.go(Route::Tasks(view, None, Some(conv)))
+          none
+        }
+        _ => self.workspace_tabs_complete_together(key, Ok(conv))
       }
-    PeopleAct::TogetherFailed(key, why) =>
+    }
+    PeopleAct::TogetherFailed(key, why) => {
+      let on_people = !self.workspace_tabs_active_here() || signals::untracked(fn() { self.route.get() }) == Route::Place(Nav::People)
       match draft {
-        Some(d) =>
-          if d.key == key && d.stage == TogetherStage::TogetherStarting {
-            self.together.set(Some(TogetherDraft::{ ..d, stage: TogetherStage::TogetherRefused(why) }))
-            none
-          } else {
-            none
-          }
-        None => none
+        Some(d) if on_people && d.key == key && d.stage == TogetherStage::TogetherStarting => {
+          self.together.set(Some(TogetherDraft::{ ..d, stage: TogetherStage::TogetherRefused(why) }))
+          none
+        }
+        _ => self.workspace_tabs_complete_together(key, Err(why))
       }
+    }
   }
 }

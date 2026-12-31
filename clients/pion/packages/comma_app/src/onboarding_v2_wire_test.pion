@@ -1,0 +1,237 @@
+// The drawing of Comma's window (onboarding_v2_wire.pion) against the app it is of. At the end of the onboarding each line
+// gives way to the real thing where it stands, so each is where the app has that, to half a point: in any window, whoever
+// draws its keys, however its rail is ordered. What the app moves or adds in its bar or its rail is missed here.
+
+import "comma_app_state"
+import "comma_tokens"
+import "comma_ui"
+import "signals"
+import "ui"
+import "view"
+
+fn ob_wire_metric(title : String, icon : String, value : String, unit : String, label : String, caption : String) -> String {
+  "{\"version\":5,\"summary\":\"\{title}\",\"view\":{\"type\":\"surface\",\"title\":\"\{title}\",\"icon\":\"\{icon}\",\"children\":[{\"type\":\"metric\",\"value\":\"\{value}\",\"unit\":\"\{unit}\",\"label\":\"\{label}\",\"caption\":\"\{caption}\"}]}}"
+}
+
+// (Home at the onboarding's end: what a new account has, what Google and GitHub brought, and a second Space)
+fn ob_wire_model(w : Double, h : Double) -> comma_app_state::AppModel {
+  let m = hsp_model(w~, h~)
+  let page = fn(id : String, beside : Bool, title : String, payload : String) -> comma_app_state::HomeWidget {
+    let was = hsp_page(id, false, beside, title)
+    match was.page {
+      Some(p) => comma_app_state::HomeWidget::{ ..was, page: Some(comma_app_state::UiWidget::{ ..p, payload_json: payload }) }
+      None => was
+    }
+  }
+  let layout = comma_app_state::HomeLayout::{
+    key: "w",
+    dismissed: [],
+    dismissed_loops: [],
+    spaces: [comma_app_state::HomeSpace::new("home", "", is_default=true), comma_app_state::HomeSpace::new("launch", "Launch", icon="zap")],
+    widgets: [
+      page("weather", false, "Tokyo", "{\"version\":5,\"summary\":\"Tokyo 26\",\"view\":{\"type\":\"surface\",\"title\":\"Tokyo\",\"icon\":\"partly-cloudy\",\"children\":[{\"type\":\"gauge\",\"value\":26,\"min\":21,\"max\":29,\"valueText\":\"26\",\"label\":\"Clouds\",\"ends\":[\"21\",\"29\"]}]}}"),
+      page("holiday", true, "Next holiday", ob_wire_metric("Next holiday", "calendar", "12", "days", "Marine Day", "Mon, Jul 15")),
+      hsp_widget("meet", comma_app_state::HomeWidgetKind::HomeBuiltin("meetings"), true, false, ""),
+      page("gmail", false, "To answer", ob_wire_metric("To answer", "gmail", "12", "mails", "Lin, Kai and 2 more", "Since yesterday")),
+      page("github", true, "Reviews", ob_wire_metric("Reviews", "github", "12", "open", "Waiting on you", "#418, #421")),
+    ],
+  }
+  let _ = m.dispatch(comma_app_state::AppAction::Spaces(comma_app_state::SpacesAct::SpacesRows(layout, true, 0, "0f3c9a77")))
+  let now = comma_app_state::fixture_now_ms
+  let meeting = fn(id : String, title : String, from : Int, till : Int, app : String) {
+    comma_app_state::UpcomingMeetingItem::{ id, occurrence_key: id + ":1", title, start_ms: now + from.to_int64() * 60000L, end_ms: now + till.to_int64() * 60000L, meeting_url: "https://meet.google.com/abc-defg-hij", meeting_platform: app, html_link: "", source_toolkit: "googlecalendar", bot_eligible: true, attendee_count: 3, attendees: [("Lin Park", "lin@example.com"), ("Kai Ito", "kai@example.com"), ("Ana Ruiz", "ana@example.com")] }
+  }
+  let _ = m.dispatch(comma_app_state::AppAction::UpcomingMeetingsLoaded(comma_app_state::UpcomingMeetingsFeed::{ calendar_connected: true, meetings: [meeting("review", "Design review", 74, 119, "google_meet"), meeting("plan", "Launch planning", 170, 230, "zoom")], loading: false, error: false }))
+  m
+}
+
+// (what is seen of a window: the middle of each picture; each box, by its left, its top, how wide and how high; of those
+// the ones that are only a line; and each line of words, from where to where and how far down its middle is)
+struct ObSeen {
+  icons : Array[(Double, Double)]
+  boxes : Array[(Double, Double, Double, Double)]
+  rings : Array[(Double, Double, Double, Double)]
+  words : Array[(Double, Double, Double)]
+}
+
+fn ob_seen_in(t : ui::Tester) -> ObSeen {
+  let out = ObSeen::{ icons: [], boxes: [], rings: [], words: [] }
+  for d in t.drawn() {
+    if dof_seen(d) < 0.02 {
+      continue
+    }
+    if d.image is Some(_) {
+      out.icons.push((d.x + d.w / 2.0, d.y + d.h / 2.0))
+    }
+    if d.words != "" {
+      out.words.push((d.x, d.x + d.w, d.y + d.h / 2.0))
+    }
+    let line = d.edge.0 > 0.0 && (d.edge.1 & 0xFFL) > 0L
+    if line {
+      out.rings.push((d.x, d.y, d.w, d.h))
+    }
+    if line || (d.ground & 0xFFL) > 0L {
+      out.boxes.push((d.x, d.y, d.w, d.h))
+    }
+    for r in d.rects {
+      out.boxes.push((d.x + r.x, d.y + r.y, r.w, r.h))
+    }
+  }
+  out
+}
+
+// (the app in a window of its own, `own`: with its keys drawn by it)
+fn ob_wire_app(m : comma_app_state::AppModel, w : Double, h : Double, keys : ObKeys) -> ObSeen {
+  let t = ui::Tester::tree(fn(root : view::View) {
+    onboarding_look.provide_is(root, ObLook::{ ..ob_look_whole, keys: keys == ObKeys::KeysOwn })
+    app_root(root, m, traffic_lights=keys == ObKeys::KeysSystem, workspace_tabs=true)
+  }, w~, h~, scale=2.0, theme=comma_ui::ui_theme)
+  t.run_for(1500.0)
+  let seen = ob_seen_in(t)
+  // (what a field says while nothing is in it is the field's own)
+  for field in t.all(view::Role::TextField) {
+    let (x, y, fw, fh) = field.rect
+    seen.words.push((x, x + fw, y + fh / 2.0))
+  }
+  t.dispose()
+  seen
+}
+
+// (its drawing alone, as it is `leave` of the way into Home)
+fn ob_wire_drawing(m : comma_app_state::AppModel, w : Double, h : Double, keys : ObKeys, leave : Double) -> ObSeen {
+  let facts = ob_perf_facts(comma_app_state::Platform::MacOS)
+  let resume = Some(comma_app_state::ObResume::{ steps: comma_app_state::ob_all_steps, step: comma_app_state::ObStep::ObTools, channel: "", draft: ob_perf_draft, space_id: "space-1" })
+  let flow = signals::signal(comma_app_state::ob_start(comma_app_state::Platform::MacOS, facts, ob_perf_draft, "space-1", resume~))
+  let host = ObHost::{ facts: fn() { facts }, now_ms: fn() { ob_perf_now }, carry: fn(_x) { () }, window: (0.0, 0.0, w, h), keys, dock: fn() { (1, 78.0) }, home: fn(_v) { () }, found: [], preview: fn(_d) { () } }
+  let t = ui::Tester::tree(fn(root : view::View) {
+    let _ = root.box(fn(win : view::View) -> Unit {
+      let _ = win.over(.Is(true))
+      let s = ObStage::new(win, own_layer(root, None), m, ob_frame(1440.0, 900.0), flow, host)
+      s.leave.put(leave)
+      s.wire_comma(win)
+    })
+  }, w~, h~, scale=2.0, theme=comma_ui::ui_theme)
+  t.run_for(100.0)
+  let seen = ob_seen_in(t)
+  t.dispose()
+  seen
+}
+
+fn ob_near(a : Double, b : Double) -> Bool {
+  (a - b).abs() <= 0.5
+}
+
+fn ob_has(all : Array[(Double, Double)], x : Double, y : Double) -> Bool {
+  for p in all {
+    if ob_near(p.0, x) && ob_near(p.1, y) {
+      return true
+    }
+  }
+  false
+}
+
+fn ob_middles(boxes : Array[(Double, Double, Double, Double)]) -> Array[(Double, Double)] {
+  let out : Array[(Double, Double)] = []
+  for b in boxes {
+    out.push((b.0 + b.2 / 2.0, b.1 + b.3 / 2.0))
+  }
+  out
+}
+
+// (what of the drawing of `m`'s window is not where the app has it)
+fn ob_wire_wrong(world : World, m : comma_app_state::AppModel, w : Double, h : Double, keys : ObKeys, what : String) -> Array[String] {
+  let wrong : Array[String] = []
+  let app = ob_wire_app(m, w, h, keys)
+  let lines = ob_wire_drawing(m, w, h, keys, 0.0)
+  // (at the window's own size, as it gives way: before that it goes on past the stage)
+  let closed = ob_wire_drawing(m, w, h, keys, ob_covered)
+  let (mids, held) = (ob_middles(app.boxes), ob_middles(lines.boxes))
+  let at = fn(x : Double, y : Double) -> String { "(\{(x * 10.0).round() / 10.0}, \{(y * 10.0).round() / 10.0})" }
+  // (the conversation drawn in the canvas is nobody's; and macOS draws its lights itself)
+  let field = ob_field_at((0.0, 0.0, w, h), comma_tokens::border_width_0_5).1
+  let own = fn(x : Double, top : Double, foot : Double) -> Bool { x > ob_canvas_x && top > ob_canvas_y && foot < field || keys == ObKeys::KeysSystem && foot < ob_canvas_y && x < comma_ui::desktop_traffic_lights_inset + comma_ui::desktop_traffic_lights_width }
+  let mut icons = 0
+  for p in lines.icons {
+    if own(p.0, p.1, p.1) {
+      continue
+    }
+    icons += 1
+    if !ob_has(app.icons, p.0, p.1) {
+      wrong.push("\{what}: an icon at \{at(p.0, p.1)} the app has not")
+    }
+  }
+  // (and each of the bar's, the rail's and the row of Spaces' is there)
+  for p in app.icons {
+    if (p.1 < ob_canvas_y || p.0 < ob_rail_end || p.0 < ob_canvas_x && p.1 > h - bar_high) && !ob_has(lines.icons, p.0, p.1) && !ob_has(held, p.0, p.1) {
+      wrong.push("\{what}: the app's icon at \{at(p.0, p.1)} is not drawn")
+    }
+  }
+  let mut rings = 0
+  for b in closed.rings {
+    let (x, y) = (b.0 + b.2 / 2.0, b.1 + b.3 / 2.0)
+    // (the window's own line is the system's; the dial is no box, its words are held below)
+    if own(b.0, b.1, b.1 + b.3) || b.2 == w && b.3 == h || b.2 == 78.0 {
+      continue
+    }
+    rings += 1
+    let mut there = false
+    for a in app.boxes {
+      if ob_near(a.0, b.0) && ob_near(a.1, b.1) && ob_near(a.0 + a.2, b.0 + b.2) && ob_near(a.1 + a.3, b.1 + b.3) {
+        there = true
+      }
+    }
+    // (a face or an app's mark is drawn smaller than it is, so they stand clear of each other)
+    if !there && !(b.2 <= 30.0 && (ob_has(mids, x, y) || ob_has(app.icons, x, y))) {
+      wrong.push("\{what}: a ring at \{at(b.0, b.1)}, \{b.2} by \{b.3}, the app has not")
+    }
+  }
+  // (a bar stands for a line of words: on its line, from where it begins, to where it ends, or in its middle)
+  let mut bars = 0
+  for b in lines.boxes {
+    let y = b.1 + b.3 / 2.0
+    if lines.rings.contains(b) || own(b.0, b.1, b.1 + b.3) || b.2 <= 1.0 {
+      continue
+    }
+    bars += 1
+    let mut there = false
+    for a in app.words {
+      if (a.2 - y).abs() <= 1.0 && ((a.0 - b.0).abs() <= 1.0 || (a.1 - b.0 - b.2).abs() <= 1.0 || ((a.0 + a.1) / 2.0 - b.0 - b.2 / 2.0).abs() <= 1.0) {
+        there = true
+      }
+    }
+    // (or for the day's hours)
+    for a in app.boxes {
+      if ob_near(a.0, b.0) && ob_near(a.1 + a.3 / 2.0, y) && ob_near(a.2, b.2) {
+        there = true
+      }
+    }
+    if !there {
+      wrong.push("\{what}: a bar at \{at(b.0, y)}, \{b.2} long, over no words of the app's")
+    }
+  }
+  io_println("WIRE \{what}: \{icons} icons, \{rings} rings, \{bars} bars, \{wrong.length()} out of place")
+  debug_assert(icons >= 18 && rings >= 14 && bars >= 24, "all of it is looked at: \{icons}, \{rings}, \{bars}")
+  wrong
+}
+
+test "onboarding v2 wire: each line of the drawing stands where the app has what it stands for" (world : World) {
+  let wrong : Array[String] = []
+  for size in [(1200.0, 776.0), (1027.0, 776.0), (900.0, 776.0), (1680.0, 1000.0)] {
+    let (w, h) = size
+    for kind in [(ObKeys::KeysSystem, "macOS's lights"), (ObKeys::KeysOwn, "its own keys"), (ObKeys::KeysNone, "no keys")] {
+      let (keys, who) = kind
+      for said in ob_wire_wrong(world, ob_wire_model(w, h), w, h, keys, "\{w} by \{h}, \{who}") {
+        wrong.push(said)
+      }
+    }
+  }
+  debug_assert(wrong.length() == 0, wrong.join("\n"))
+}
+
+test "onboarding v2 wire: its rail is the one this person has" (world : World) {
+  let m = ob_wire_model(1200.0, 776.0)
+  sep_pref(m, "peopleEnabled", "true")
+  sep_pref(m, rail_order_pref, "nav_inbox,nav_tasks,nav_home")
+  let wrong = ob_wire_wrong(world, m, 1200.0, 776.0, ObKeys::KeysSystem, "Home third, and People")
+  debug_assert(wrong.length() == 0, wrong.join("\n"))
+}

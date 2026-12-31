@@ -1,3 +1,4 @@
+import { renderWithLocale } from "../../../../test/renderWithLocale";
 import { advance } from "@comma/test-utils/fake-clock";
 import { createScriptedCore } from "@comma/test-utils/scripted-core";
 /* eslint-disable unicorn/require-post-message-target-origin -- TestPort models MessagePort, which has no target origin. */
@@ -317,7 +318,40 @@ describe("DynamicUiWidget host boundary", () => {
     expect(updates).toEqual([]);
   });
 
-  it("keeps proposals inert until the user adds them to the composer", async () => {
+  it("puts a native view's request in the composer by the reader's one press", async () => {
+    const draft = vi.fn();
+    render(
+      <DynamicUiDraftContext.Provider value={draft}>
+        <DynamicUiWidget
+          content={{
+            version: 4,
+            summary: "Access",
+            view: {
+              type: "surface",
+              children: [
+                {
+                  type: "button",
+                  label: "Submit",
+                  action: { request: "Limit access" },
+                },
+              ],
+            },
+          }}
+          groupId="group"
+          live
+          part={{ ...part, version: 4 }}
+          workspaceId="workspace"
+        />
+      </DynamicUiDraftContext.Provider>
+    );
+    fireEvent.click(await screen.findByRole("button", { name: "Submit" }));
+    expect(draft).toHaveBeenCalledOnce();
+    expect(draft.mock.calls[0]![0]).toContain("Limit access");
+    expect(draft.mock.calls[0]![2]).toBeTruthy();
+    expect(screen.queryByRole("button", { name: /Add to input/i })).toBeNull();
+  });
+
+  it("keeps a frame's proposals inert until the user adds them to the composer", async () => {
     const draft = vi.fn();
     const compiled = compileMessageMarkdown(
       [{ kind: "markdown", text: "Current weather" }, part],
@@ -345,7 +379,8 @@ describe("DynamicUiWidget host boundary", () => {
     expect(draft).toHaveBeenCalledOnce();
     expect(draft).toHaveBeenCalledWith(
       expect.stringContaining("comma:task/task-one"),
-      "message-one"
+      "message-one",
+      undefined
     );
     expect(screen.queryByRole("button", { name: /Add to/i })).toBeNull();
   });
@@ -633,6 +668,49 @@ describe("DynamicUiWidget host boundary", () => {
     expect(view.container.querySelector("iframe")).toBeNull();
     expect(screen.getByTestId("dynamic-ui-widget").style.minHeight).toBe("");
     expect(widgetReads).toHaveLength(0);
+  });
+
+  it.each([
+    ["en", "zh-CN"],
+    ["zh-CN", "en"],
+  ] as const)("updates the live channel from %s to %s", async (from, to) => {
+    const view = renderWithLocale(
+      widgetCore.wrap(
+        <DynamicUiWidget part={part} live groupId="group" workspaceId="workspace" />
+      ),
+      from
+    );
+    await waitFor(() => expect(view.container.querySelector("iframe")).not.toBeNull());
+    const frame = view.container.querySelector("iframe")!;
+    const { port } = await connect(frame);
+    const commands: unknown[] = [];
+    port.addEventListener("message", (event) =>
+      commands.push((event as MessageEvent).data)
+    );
+    view.switchLocale(to);
+    expect(commands).toContainEqual({
+      type: "locale",
+      locale: to,
+      copy: expect.objectContaining(
+        to === "zh-CN"
+          ? {
+              checklistProgress: "已完成 {done}/{total}",
+              partFailed: "这部分无法显示",
+              diffRemoved: "删除",
+              diffAdded: "新增",
+            }
+          : {
+              checklistProgress: "{done} of {total} done",
+              partFailed: "This part couldn’t be shown",
+              diffRemoved: "Removed",
+              diffAdded: "Added",
+            }
+      ),
+    });
+    expect(commands).not.toContainEqual({ type: "stop" });
+    act(() => port.postMessage({ type: "height", value: 420 }));
+    expect(view.container.querySelector("iframe")).toBe(frame);
+    expect(frame.style.height).toBe("420px");
   });
 
   it("preserves the iframe and its live channel across window visibility changes", async () => {

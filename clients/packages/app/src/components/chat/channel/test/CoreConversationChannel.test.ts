@@ -105,7 +105,6 @@ function open(
     conversationId: "cnv_1",
     groupId: "grp_1",
     ...(initialState ? { initialState } : {}),
-    locale: "en",
     session: testProductLease,
     workspaceId: "wsp_1",
   });
@@ -168,7 +167,6 @@ describe("a window's channel on a conversation", () => {
       client: core.client,
       conversationId: "cnv_1",
       groupId: "grp_1",
-      locale: "en",
       scope: "main",
       session: testProductLease,
       workspaceId: "wsp_1",
@@ -399,7 +397,7 @@ describe("a window's channel on a conversation", () => {
     channel.attachFiles([file("notes.txt")]);
     await flush();
     const [failed] = channel.getSnapshot().draftAttachments;
-    expect(failed).toMatchObject({ status: "failed", error: "The draft is full." });
+    expect(failed).toMatchObject({ status: "failed", error: { code: "admission" } });
 
     refuse = false;
     channel.retryAttachment(failed!.id);

@@ -3394,7 +3394,7 @@ describe("meeting recording multipart upload (P1)", () => {
       occurrenceId: "occ-zh-missing",
       status: "error",
       archive: "missing",
-      error: "会议 Task 还没有生成总结文件。请在 Task 中继续处理后重试。",
+      error: "会议 Task 还没有生成总结文件。在 Task 中继续处理后重试。",
       workspaceId: "ws-team",
     });
 

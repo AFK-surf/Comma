@@ -409,3 +409,140 @@ test "people add: Core -> Bridge -> UI invalid invite link, exit fade latch, cle
   t.dispose()
   r.b.assert_current()
 }
+
+test "people together: switching to Home WorkspaceTab while TogetherStarting settles in-place without hijacking active tab" {
+  let r = pg_people()
+  let m = r.b.model
+  m.set_workspace_tabs_enabled(true)
+  debug_assert(r.host.respond("GET", pg_grants, 200, "[" + pg_grant("g1", "u_a", "Ann") + "]"), "grants read")
+  debug_assert(r.host.respond("GET", pg_targets, 200, "{\"data\":[]}"), "targets read")
+  page_rest_of(r.host)
+  (r.settle)()
+
+  let tab_people = m.workspace_tabs.active_id.get()
+  r.b.act(comma_app_state::AppAction::People(comma_app_state::PeopleAct::TogetherOpen(["u_a"], false)))
+  r.b.act(comma_app_state::AppAction::People(comma_app_state::PeopleAct::TogetherTyped("Plan the launch")))
+  r.b.act(comma_app_state::AppAction::People(comma_app_state::PeopleAct::TogetherStart("Plan the launch", "ws_1")))
+  (r.settle)()
+
+  // Open a Home tab and switch to it BEFORE the collaboration POST finishes.
+  r.b.act(comma_app_state::AppAction::WorkspaceTabs(comma_app_state::WorkspaceTabAct::OpenTarget(
+    comma_app_state::WorkspaceTabTarget::TabRoute(comma_app_state::Route::Home),
+    false,
+  )))
+  (r.settle)()
+  let tab_home = m.workspace_tabs.active_id.get()
+  debug_assert(tab_home != tab_people && m.route.get() == comma_app_state::Route::Home, "switched to Home tab")
+
+  // Now the core receives 201 Created for the background People tab's TogetherStart.
+  let path = "/v1/comma/workspaces/ws_1/collaborations"
+  debug_assert(r.host.respond("POST", path, 201, "{\"task\":{\"id\":\"t_bg_together\",\"group_id\":\"g_1\"}}"), "bg started")
+  (r.settle)()
+
+  // Active Home tab MUST remain untouched!
+  debug_assert(
+    m.workspace_tabs.active_id.get() == tab_home && m.route.get() == comma_app_state::Route::Home,
+    "active Home tab was not hijacked when background TogetherStarting succeeded",
+  )
+  // Switching back to Tab 1 lands directly on the newly created collaboration Task with draft cleared.
+  r.b.act(comma_app_state::AppAction::WorkspaceTabs(comma_app_state::WorkspaceTabAct::Select(tab_people)))
+  (r.settle)()
+  debug_assert(
+    m.together.get() is None && m.together_text.get() == "",
+    "background People tab cleared together draft on success",
+  )
+  match m.route.get() {
+    comma_app_state::Route::Tasks(_, _, Some(tid)) => debug_assert(tid == "t_bg_together", "Tab 1 updated to t_bg_together")
+    _ => debug_assert(false, "Tab 1 target did not update to Tasks(t_bg_together)")
+  }
+
+  // Second case: StartFailed while user is on Home tab updates the background People tab to TogetherRefused and preserves draft text.
+  r.b.act(comma_app_state::AppAction::WorkspaceTabs(comma_app_state::WorkspaceTabAct::OpenTarget(
+    comma_app_state::WorkspaceTabTarget::TabRoute(comma_app_state::Route::Place(comma_app_state::Nav::People)),
+    false,
+  )))
+  (r.settle)()
+  let tab_people_fail = m.workspace_tabs.active_id.get()
+  r.b.act(comma_app_state::AppAction::People(comma_app_state::PeopleAct::TogetherOpen(["u_a"], false)))
+  r.b.act(comma_app_state::AppAction::People(comma_app_state::PeopleAct::TogetherTyped("Keep this draft text")))
+  r.b.act(comma_app_state::AppAction::People(comma_app_state::PeopleAct::TogetherStart("Keep this draft text", "ws_1")))
+  (r.settle)()
+  r.b.act(comma_app_state::AppAction::WorkspaceTabs(comma_app_state::WorkspaceTabAct::Select(tab_home)))
+  (r.settle)()
+  debug_assert(m.route.get() == comma_app_state::Route::Home, "back on Home tab before failure arrives")
+
+  debug_assert(r.host.respond("POST", path, 429, "{\"error\":\"invite_daily_limit_reached\",\"limit\":20,\"retry_after_seconds\":3600}"), "bg refused")
+  (r.settle)()
+  debug_assert(
+    m.workspace_tabs.active_id.get() == tab_home && m.route.get() == comma_app_state::Route::Home,
+    "active Home tab was not affected when background TogetherStarting failed",
+  )
+  r.b.act(comma_app_state::AppAction::WorkspaceTabs(comma_app_state::WorkspaceTabAct::Select(tab_people_fail)))
+  (r.settle)()
+  match m.together.get() {
+    Some(d) =>
+      debug_assert(
+        d.stage == comma_app_state::TogetherStage::TogetherRefused(comma_app::msg("people_start_failed_invite_daily_limit")) &&
+          m.together_text.get() == "Keep this draft text",
+        "background People tab preserved draft text and showed TogetherRefused",
+      )
+    None => debug_assert(false, "background People tab lost TogetherDraft on failure")
+  }
+  r.b.assert_current()
+}
+
+test "people together: pinned People tab preserves pinned target and spawns unpinned background tab on TogetherStarted" {
+  let r = pg_people()
+  let m = r.b.model
+  m.set_workspace_tabs_enabled(true)
+  debug_assert(r.host.respond("GET", pg_grants, 200, "[" + pg_grant("g1", "u_a", "Ann") + "]"), "grants read")
+  debug_assert(r.host.respond("GET", pg_targets, 200, "{\"data\":[]}"), "targets read")
+  page_rest_of(r.host)
+  (r.settle)()
+
+  let tab_people = m.workspace_tabs.active_id.get()
+  r.b.act(comma_app_state::AppAction::WorkspaceTabs(comma_app_state::WorkspaceTabAct::TogglePin(tab_people)))
+  (r.settle)()
+  r.b.act(comma_app_state::AppAction::People(comma_app_state::PeopleAct::TogetherOpen(["u_a"], false)))
+  r.b.act(comma_app_state::AppAction::People(comma_app_state::PeopleAct::TogetherTyped("Plan pinned offsite")))
+  r.b.act(comma_app_state::AppAction::People(comma_app_state::PeopleAct::TogetherStart("Plan pinned offsite", "ws_1")))
+  (r.settle)()
+
+  // Switch to an unpinned Home tab while the collaboration POST is in flight.
+  r.b.act(comma_app_state::AppAction::WorkspaceTabs(comma_app_state::WorkspaceTabAct::OpenTarget(
+    comma_app_state::WorkspaceTabTarget::TabRoute(comma_app_state::Route::Home),
+    false,
+  )))
+  (r.settle)()
+  let tab_home = m.workspace_tabs.active_id.get()
+  debug_assert(tab_home != tab_people && m.route.get() == comma_app_state::Route::Home, "switched to Home tab")
+
+  // Core returns 201 Created for the pinned People tab's TogetherStart.
+  let path = "/v1/comma/workspaces/ws_1/collaborations"
+  debug_assert(r.host.respond("POST", path, 201, "{\"task\":{\"id\":\"t_pinned_together\",\"group_id\":\"g_1\"}}"), "pinned bg started")
+  (r.settle)()
+
+  debug_assert(
+    m.workspace_tabs.active_id.get() == tab_home && m.route.get() == comma_app_state::Route::Home,
+    "active Home tab stayed active when pinned People tab's TogetherStart completed",
+  )
+  let tabs = m.workspace_tabs.tabs.get()
+  debug_assert(tabs.length() == 3, "strip now has pinned People + Home + spawned Task tab: \{tabs.length()}")
+  let pinned_tab = tabs[0]
+  debug_assert(
+    pinned_tab.id == tab_people &&
+      pinned_tab.pinned &&
+      pinned_tab.target == comma_app_state::WorkspaceTabTarget::TabRoute(comma_app_state::Route::Place(comma_app_state::Nav::People)) &&
+      pinned_tab.view.together is None &&
+      pinned_tab.view.together_text == "",
+    "pinned People tab preserved pinned=true and People target while clearing draft",
+  )
+  let spawned = tabs[tabs.length() - 1]
+  debug_assert(!spawned.pinned && spawned.id != tab_people && spawned.id != tab_home, "spawned tab is unpinned normal tab")
+  match spawned.target {
+    comma_app_state::WorkspaceTabTarget::TabRoute(comma_app_state::Route::Tasks(_, _, Some(tid))) =>
+      debug_assert(tid == "t_pinned_together", "spawned tab points to t_pinned_together")
+    _ => debug_assert(false, "spawned tab target is not Tasks(t_pinned_together)")
+  }
+  r.b.assert_current()
+}

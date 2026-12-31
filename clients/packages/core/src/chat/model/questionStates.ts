@@ -37,28 +37,24 @@ export function createQuestionStates() {
     if (lastServer?.server === server && lastServer.transcript === transcript)
       return lastServer.output;
     const states = new Map<string, ChatQuestionState>();
-    const independentQuestionIds = new Set<string>();
+    const questionsById = new Map<string, ChatQuestionPart>();
     for (const message of transcript) {
       const question = questionOf(message);
       if (question) {
         states.set(question.messageId, question.state);
-        if (question.independent) independentQuestionIds.add(question.messageId);
+        questionsById.set(question.messageId, question);
       }
     }
     for (const message of server) {
       const question = questionOf(message);
-      if (question?.independent) independentQuestionIds.add(question.messageId);
+      if (question) questionsById.set(question.messageId, question);
     }
-    const output = finalizeVisibleMessages(
-      server,
-      independentQuestionIds,
-      (message) => {
-        const question = questionOf(message);
-        const state = question && states.get(question.messageId);
-        if (!question || !state) return message;
-        return withState(message, question, state, derived);
-      }
-    );
+    const output = finalizeVisibleMessages(server, questionsById, (message) => {
+      const question = questionOf(message);
+      const state = question && states.get(question.messageId);
+      if (!question || !state) return message;
+      return withState(message, question, state, derived);
+    });
     lastServer = { server, transcript, output };
     return lastServer.output;
   }
@@ -81,7 +77,7 @@ export function createQuestionStates() {
 
     const explicitAnswers = new Map<string, ChatMessage>();
     const directReplies = new Map<string, ChatMessage>();
-    const independentQuestionIds = new Set<string>();
+    const questionsById = new Map<string, ChatQuestionPart>();
     const registerDecider = (message: ChatMessage) => {
       if (message.role !== "user") return;
       const answer = anyAnswerOf(message);
@@ -95,7 +91,7 @@ export function createQuestionStates() {
     };
     for (const message of messages) {
       const question = questionOf(message);
-      if (question?.independent) independentQuestionIds.add(question.messageId);
+      if (question) questionsById.set(question.messageId, question);
       registerDecider(message);
     }
     if (externalDeciders && externalDeciders.length > 0) {
@@ -154,7 +150,7 @@ export function createQuestionStates() {
     }
 
     const withStates = updated ?? messages;
-    lastOutput = omitSilentQuestionAnswers(withStates, independentQuestionIds);
+    lastOutput = omitSilentQuestionAnswers(withStates, questionsById);
     return lastOutput;
   }
 
@@ -167,9 +163,21 @@ export function createQuestionStates() {
  * rendering a standalone bubble or cross-thread reply line at the bottom of the
  * chat would mislead the reader).
  */
+export function isSilentDismissQuestionAnswer(
+  answer: ChatQuestionAnswerPart,
+  question: ChatQuestionPart
+): boolean {
+  if (answer.other !== undefined && answer.other.trim() !== "") return false;
+  if (answer.skipped) return question.skipBehavior === "dismiss";
+  if (answer.choiceIds.length === 0) return false;
+  return answer.choiceIds.every(
+    (id) => question.choices.find((choice) => choice.id === id)?.action === "close"
+  );
+}
+
 export function isSilentQuestionAnswerMessage(
   message: ChatMessage,
-  independentQuestionIds?: ReadonlySet<string>
+  silentQuestions?: ReadonlySet<string> | ReadonlyMap<string, ChatQuestionPart>
 ): boolean {
   if (message.role !== "user" || message.delivery === "failed") return false;
   const answer = anyAnswerOf(message);
@@ -178,7 +186,18 @@ export function isSilentQuestionAnswerMessage(
   if ((message.attachments?.length ?? 0) > 0 || (message.refs?.length ?? 0) > 0) {
     return false;
   }
-  if (independentQuestionIds?.has(answer.questionMessageId)) return true;
+  if (message.silentQuestionAnswer === true) return true;
+  if (silentQuestions instanceof Map) {
+    const question = silentQuestions.get(answer.questionMessageId);
+    if (
+      question &&
+      (question.independent || isSilentDismissQuestionAnswer(answer, question))
+    ) {
+      return true;
+    }
+  } else if (silentQuestions?.has(answer.questionMessageId)) {
+    return true;
+  }
   return (
     message.text.trim() === "" &&
     (message.parts ?? []).every((part) => part.kind === "question-answer")
@@ -191,12 +210,12 @@ function isBackgroundStationMessage(message: ChatMessage): boolean {
 
 function omitSilentQuestionAnswers(
   messages: ChatMessage[],
-  independentQuestionIds: ReadonlySet<string>
+  questionsById: ReadonlyMap<string, ChatQuestionPart>
 ): ChatMessage[] {
   let filtered: ChatMessage[] | undefined;
   for (let index = 0; index < messages.length; index += 1) {
     const message = messages[index]!;
-    if (isSilentQuestionAnswerMessage(message, independentQuestionIds)) {
+    if (isSilentQuestionAnswerMessage(message, questionsById)) {
       filtered ??= messages.slice(0, index);
     } else if (filtered) {
       filtered.push(message);
@@ -207,13 +226,13 @@ function omitSilentQuestionAnswers(
 
 function finalizeVisibleMessages(
   messages: ChatMessage[],
-  independentQuestionIds: ReadonlySet<string>,
+  questionsById: ReadonlyMap<string, ChatQuestionPart>,
   transform: (message: ChatMessage) => ChatMessage
 ): ChatMessage[] {
   let output: ChatMessage[] | undefined;
   for (let index = 0; index < messages.length; index += 1) {
     const message = messages[index]!;
-    if (isSilentQuestionAnswerMessage(message, independentQuestionIds)) {
+    if (isSilentQuestionAnswerMessage(message, questionsById)) {
       output ??= messages.slice(0, index);
       continue;
     }

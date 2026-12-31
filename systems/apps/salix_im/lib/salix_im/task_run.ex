@@ -147,6 +147,87 @@ defmodule SalixIM.TaskRun do
   def refusal_message({:conflict, message}) when is_binary(message), do: message
   def refusal_message(_other), do: nil
 
+  @doc """
+  Localizes a `task_run_refused` reason/message pair for human-facing Comma UIs.
+  Returns `message` unchanged for English callers or when a station provided its
+  own custom explanation.
+  """
+  @spec user_refusal_message(atom(), String.t(), keyword()) :: String.t()
+  def user_refusal_message(reason, message, opts \\ []) do
+    if SalixIM.Locale.zh?(opts[:locale]) do
+      user_refusal_message_zh(reason, message)
+    else
+      message
+    end
+  end
+
+  defp user_refusal_message_zh(:station_refused, message)
+       when is_binary(message) and message != "",
+       do: message
+
+  defp user_refusal_message_zh(:station_outdated, _message),
+    do: "目标设备版本过旧，请更新后再试。"
+
+  defp user_refusal_message_zh(:device_offline, _message),
+    do: "目标设备当前离线，请待设备上线后重试。"
+
+  defp user_refusal_message_zh(:device_not_found, _message),
+    do: "未找到目标设备，请检查设备连接状态。"
+
+  defp user_refusal_message_zh(:device_needs_access, _message),
+    do: "目标设备尚未开启任务访问权限，请在设备设置中授权后重试。"
+
+  defp user_refusal_message_zh(:device_needs_station, _message),
+    do: "目标设备尚未就绪，请检查客户端连接状态后重试。"
+
+  defp user_refusal_message_zh(:sandbox_not_running, _message),
+    do: "任务沙箱当前未运行，请先向任务发送一条消息将其唤醒后再切换。"
+
+  defp user_refusal_message_zh(:task_running, _message),
+    do: "任务当前正在运行中，请待本轮结束后再切换。"
+
+  defp user_refusal_message_zh(:model_not_allowed, _message),
+    do: "组织策略不允许使用该模型，请选择其他模型或联系管理员开启。"
+
+  defp user_refusal_message_zh(:model_not_served, _message),
+    do: "当前工作区没有可用账号支持该模型，请连接相应账号或更换其他模型。"
+
+  defp user_refusal_message_zh(:pay_per_use_required, _message),
+    do: "该模型仅支持按量付费 API Key，请选择订阅可用的模型或启用按量付费。"
+
+  defp user_refusal_message_zh(:not_on_station, _message),
+    do: "当前所选设备不支持该模型，请更换模型或执行环境。"
+
+  defp user_refusal_message_zh(:not_in_sandbox, _message),
+    do: "当前沙箱环境没有支持该模型的可用账号，请更换模型或执行环境。"
+
+  defp user_refusal_message_zh(:not_on_stillfail, _message),
+    do: "当前 Monoid 工作区不支持该模型，请更换模型或使用默认设置。"
+
+  defp user_refusal_message_zh(:sandbox_limit, _message),
+    do: "当前工作区已达到同时运行沙箱的上限，请先结束其他任务或稍后再试。"
+
+  defp user_refusal_message_zh(:sandbox_unavailable, _message),
+    do: "当前工作区未开启沙箱环境。"
+
+  defp user_refusal_message_zh(:billing_unavailable, _message),
+    do: "工作区额度或计费状态不可用，请检查后重试。"
+
+  defp user_refusal_message_zh(:billing_error, _message),
+    do: "计费服务暂时不可用，请稍后再试。"
+
+  defp user_refusal_message_zh(:cloud_vm_disabled, _message),
+    do: "当前工作区没有可用的云端虚拟机。"
+
+  defp user_refusal_message_zh(:cloud_vm_retired, _message),
+    do: "该工作区的云端虚拟机已停用，请在设置中更新默认执行环境。"
+
+  defp user_refusal_message_zh(:cloud_vm_not_running, _message),
+    do: "云端虚拟机未能及时启动，请稍后再试。"
+
+  defp user_refusal_message_zh(_reason, _message),
+    do: "当前无法切换执行环境或模型，请检查配置后重试。"
+
   defp validate_router_model_policy({:router, _agent_id}, group, %{runs_on: nil} = placement) do
     SalixIM.TaskModelSelection.validate_explicit(group, %{
       "runs_on" => nil,

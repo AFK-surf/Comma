@@ -9,6 +9,7 @@
 
 import { uiClock, type CancelUiTimer } from "@comma/ui/clock";
 import { isReducedMotionEnabled } from "@comma/ui/tokens";
+import { whiteboardMediaTitle } from "../mediaTitle";
 import { easeSmoothOut, viewportWorldBounds, worldToScreen } from "./camera";
 import { computeFailedCardLabelLayout } from "./geometry";
 import type { WhiteboardEngine } from "./fsm";
@@ -1302,7 +1303,7 @@ export class WhiteboardRenderer {
       ctx.textBaseline = "middle";
       const displayTitle = truncateText(
         ctx,
-        node.title || (node.kind === "video" ? "Video" : "Image"),
+        whiteboardMediaTitle(node.title, node.kind),
         maxTitleW
       );
       ctx.fillText(displayTitle, titleX, labelY);

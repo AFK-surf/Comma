@@ -456,7 +456,7 @@ pub fn new_task_dialog(f : Frame) -> Unit {
                     })
                   }
                 })
-              }, label=msg("station_task_machine"), width=comma_ui::PopupWidth::PopupSm, ground_first=true)
+              }, label=msg("station_task_machine"), width=comma_ui::PopupWidth::PopupMd, ground_first=true)
             }
           })
           let _ = spring_node(head)
@@ -1706,10 +1706,22 @@ fn composer_place_row(
     let _ = btn.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_sm)).height(view::Live::Is(Some(comma_tokens::space_4xl))).padding(view::Live::Is((comma_tokens::space_sm, 0.0, comma_tokens::space_sm, 0.0))).radius(view::Live::Is(comma_tokens::radius_lg)).ground(view::Live::By(fn() { if !disabled && comma_ui::lit(btn, fn() { !disabled }) { comma_ui::colors().bg_secondary_hover } else { 0L } })).cursor(view::Live::By(fn() { comma_ui::interactive_cursor(disabled=fn() { disabled }) }))
     let ink = fn() { if disabled { comma_ui::colors().text_quaternary } else if checked { comma_ui::colors().text_primary } else { comma_ui::colors().text_secondary } }
     place_glyph(btn, icon, ink)
-    let _ = words_node(btn, fn() { label }, comma_tokens::type_small, fn() { if disabled { comma_ui::colors().text_quaternary } else { comma_ui::colors().text_primary } }, weight=comma_tokens::weight_medium, max_lines=1)
-    if note != "" {
-      let _ = words_node(btn, fn() { note }, comma_tokens::type_mini, fn() { comma_ui::colors().text_quaternary }, max_lines=1)
-    }
+    let _ = btn.box(fn(tr : view::View) -> Unit {
+      let _ = tr.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Start))).gap(view::Live::Is(comma_tokens::space_sm)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
+      let _ = tr.box(fn(w : view::View) -> Unit {
+        let _ = w.shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0))).words(view::Live::Is(label), look=comma_ui::words_in(comma_tokens::type_small, weight=comma_tokens::weight_medium, max_lines=1)).ink(view::Live::By(fn() { if disabled { comma_ui::colors().text_quaternary } else { comma_ui::colors().text_primary } })).allow_ellipsis(view::Live::Is(true))
+      })
+      if note != "" {
+        let _ = tr.box(fn(n : view::View) -> Unit {
+          let _ = n.shrink(view::Live::Is(0.0)).max_width(view::Live::Is(Some(comma_ui::tw(52.0)))).margin(view::Live::By(fn() {
+            let b_lead = ui::line_baseline(comma_tokens::type_small.line, size=comma_tokens::type_small.size, weight=comma_tokens::weight_medium)
+            let b_note = ui::line_baseline(comma_tokens::type_mini.line, size=comma_tokens::type_mini.size, weight=comma_tokens::weight_regular)
+            let dy = if b_lead > b_note { b_lead - b_note } else { 0.0 }
+            (0.0, dy, 0.0, 0.0)
+          })).words(view::Live::Is(note), look=comma_ui::words_in(comma_tokens::type_mini, max_lines=1)).ink(view::Live::By(fn() { comma_ui::colors().text_quaternary })).allow_ellipsis(view::Live::Is(true))
+        })
+      }
+    })
     let _ = spring_node(btn)
     if checked {
       let _ = comma_ui::icon_node(btn, ic("CheckIcon"), comma_tokens::space_xl, fn() { comma_ui::colors().text_primary })
@@ -1985,13 +1997,33 @@ fn place_rows(m : comma_app_state::AppModel, request~ : Bool = false) -> Array[P
     }
     n
   }
+  let facts = m.new_task_machine_facts.get()
+  let legacy_cli = m.legacy_cli_station_id.get()
   for s in stations {
     if !s.online {
       continue
     }
     let notes : Array[String] = []
-    if twins(s.name) > 1 {
+    let mut fact : Option[comma_app_state::NewTaskMachineFact] = None
+    for f in facts {
+      if f.id == s.id {
+        fact = Some(f)
+      }
+    }
+    let is_local = match fact { Some(f) => f.is_local; None => false }
+    let is_legacy_cli = !is_local && legacy_cli != "" && s.id == legacy_cli
+    if is_local {
+      notes.push(msg("remote_screen_this_computer"))
+    } else if is_legacy_cli {
+      notes.push(msg("station_task_machine_legacy_cli"))
+    }
+    if twins(s.name) > 1 && !is_local && !is_legacy_cli {
       notes.push(short_device_id(s.id))
+    }
+    match fact {
+      Some(f) if f.no_models && !m.workspace_team.get() =>
+        notes.push(if f.auth_required { msg("station_task_machine_auth_expired") } else { msg("station_task_machine_no_models") })
+      _ => ()
     }
     out.push(PlaceItem::{ key: "station:" + s.id, section: mine, label: s.name, chip: s.name, note: join_notes(notes), icon: "MacbookIcon", checked: false, act: PlaceAct::Choose(comma_app_state::NewTaskTarget::TargetComputer(s.id)) })
   }
@@ -2229,7 +2261,7 @@ fn place_problem(m : comma_app_state::AppModel) -> String {
   match target_now(m) {
     comma_app_state::NewTaskTarget::TargetRepo(_, _, _) => sandbox_problem()
     comma_app_state::NewTaskTarget::TargetComputer(_) if m.workspace_team.get() => ""
-    comma_app_state::NewTaskTarget::TargetComputer(station) => computer_problem(m.new_task_computer.get(), station)
+    comma_app_state::NewTaskTarget::TargetComputer(station) => computer_problem(m, m.new_task_computer.get(), station)
     _ => ""
   }
 }
@@ -2249,7 +2281,7 @@ fn sandbox_problem() -> String {
   }
 }
 
-fn computer_problem(c : comma_app_state::NewTaskComputerRuns, station : String) -> String {
+fn computer_problem(m : comma_app_state::AppModel, c : comma_app_state::NewTaskComputerRuns, station : String) -> String {
   if c.station != station {
     ""
   } else if c.failed != "" {
@@ -2259,6 +2291,15 @@ fn computer_problem(c : comma_app_state::NewTaskComputerRuns, station : String) 
       c.failed
     }
   } else if !c.loading && c.runs.length() == 0 {
+    let legacy_cli = m.legacy_cli_station_id.get()
+    if legacy_cli != "" && station == legacy_cli {
+      return msg("station_task_legacy_cli_station_problem")
+    }
+    for f in m.new_task_machine_facts.get() {
+      if f.id == station && f.auth_required {
+        return msg("station_task_connector_auth_required")
+      }
+    }
     msg("station_task_no_models")
   } else {
     ""

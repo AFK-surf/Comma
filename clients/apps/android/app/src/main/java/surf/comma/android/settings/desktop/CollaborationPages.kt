@@ -262,8 +262,9 @@ internal class TaskRequestsPage(ctx: SettingsContext) : WorkspacePage(ctx, R.str
                             activity,
                             activity.getString(R.string.ds_requests_delete_title),
                             activity.getString(R.string.ds_requests_delete_description),
-                            activity.getString(R.string.ds_requests_delete_request),
+                            activity.getString(R.string.ds_requests_remove_confirm),
                             destructive = true,
+                            cancelLabel = activity.getString(R.string.ds_requests_keep_in_list),
                         ) { model.scope.launch("taskRequests.hide", json("request" to id)) }.show()
                     }
                 }
@@ -278,11 +279,20 @@ internal class TaskRequestsPage(ctx: SettingsContext) : WorkspacePage(ctx, R.str
         }).ifEmpty { if (loaded) listOf(activity.infoRow(activity.getString(R.string.ds_requests_sent_empty))) else emptyList() })
         cftLinks.isVisible = model.feed.value?.has("cftPersonalLinks") == true
         val organizationRows = model.rows("cftPersonalLinks").map { link ->
-            activity.describedRow(link.string("org_name").orEmpty(), activity.getString(R.string.cft_link_linked),
+            val orgName = link.string("org_name").orEmpty().trim()
+            activity.describedRow(orgName, activity.getString(R.string.cft_link_linked),
                 control = activity.inlineButton(activity.getString(R.string.ds_requests_unlink), destructive = true) {
                     val org = link.string("org_id") ?: return@inlineButton
-                    ConfirmDialog(activity, activity.getString(R.string.cft_link_remove_title), "", activity.getString(R.string.ds_requests_unlink),
-                        destructive = true) { model.scope.launch("taskRequests.unlinkCft", json("org" to org), workspaceParameter = false) }.show()
+                    val title = if (orgName.isNotEmpty()) activity.getString(R.string.cft_link_remove_named_title, orgName)
+                        else activity.getString(R.string.cft_link_remove_title)
+                    ConfirmDialog(
+                        activity,
+                        title,
+                        "",
+                        activity.getString(R.string.cft_link_unlink_organization),
+                        destructive = true,
+                        cancelLabel = activity.getString(R.string.cft_link_keep),
+                    ) { model.scope.launch("taskRequests.unlinkCft", json("org" to org), workspaceParameter = false) }.show()
                 })
         }.ifEmpty { listOf(activity.infoRow(activity.getString(R.string.cft_link_empty))) }
         val webHost = MiniAppLinks.webHost(Uri.parse(BuildConfig.BACKEND_BASE_URL))
@@ -619,8 +629,9 @@ internal class RequestDetailPage(ctx: SettingsContext, private val model: TaskRe
                     activity,
                     activity.getString(R.string.ds_requests_delete_title),
                     activity.getString(R.string.ds_requests_delete_description),
-                    activity.getString(R.string.ds_requests_delete_request),
+                    activity.getString(R.string.ds_requests_remove_confirm),
                     destructive = true,
+                    cancelLabel = activity.getString(R.string.ds_requests_keep_in_list),
                 ) {
                     model.scope.launch("taskRequests.hide", json("request" to id)) { ctx.back() }
                 }.show()

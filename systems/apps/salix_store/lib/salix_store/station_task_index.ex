@@ -230,6 +230,222 @@ defmodule SalixStore.StationTaskIndex do
   def list_for_owner(_group_id, _owner_email, _device_emails, _limit), do: []
 
   @doc """
+  Lists up to `limit` non-archived/non-cancelled `still.fail` session rows in
+  `group_id` scoped strictly to `viewer_email` (created by, participating in,
+  or waiting on `viewer_email`, or matching a bound `%{device_id => owner_email}`
+  alias on that exact `device_id`). Ordered by actionability (`attention ==
+  "need"` waiting on the viewer -> `status == "in_progress"` -> other recent)
+  then `last_activity_at` descending. Fails closed (`[]`) when `viewer_email`
+  is missing or blank.
+  """
+  @spec list_stillfail_for_viewer(String.t(), String.t() | nil, map(), pos_integer()) :: [map()]
+  def list_stillfail_for_viewer(group_id, viewer_email, device_owner_emails \\ %{}, limit \\ 24) do
+    summary_and_recent_stillfail_for_viewer(group_id, viewer_email, device_owner_emails, limit).items
+  end
+
+  @stillfail_card_fields ~w(station_id device_id thread title status attention waits_for note url last_activity_at)a
+
+  @doc """
+  Returns full viewer-scoped aggregate counts (`needs_you`, `failed`, `running`,
+  `total`) and the top `limit` (default 8) recent `still.fail` rows for the
+  preset Monoid Home widget.
+
+  - Counts run over the entire viewer-visible non-archived/non-cancelled set
+    (never truncated by `limit`).
+  - `needs_you` and top-priority ordering require `COALESCE(r.attention = 'need'
+    AND <waits_for_match>, false)` so `NULL` attention never sorts ahead of
+    true matches and rows waiting on teammates are never miscounted.
+  - Ordering prioritizes waiting-on-viewer (0), then `in_progress` (1), then
+    all other recent rows (2) by `last_activity_at DESC`, so old failed rows
+    cannot drown out active running sessions.
+  - Fails closed with zero counts and `items: []` when `viewer_email` is blank.
+  """
+  @spec summary_and_recent_stillfail_for_viewer(
+          String.t(),
+          String.t() | nil,
+          map(),
+          pos_integer()
+        ) :: %{
+          needs_you: non_neg_integer(),
+          failed: non_neg_integer(),
+          running: non_neg_integer(),
+          total: non_neg_integer(),
+          items: [map()]
+        }
+  def summary_and_recent_stillfail_for_viewer(
+        group_id,
+        viewer_email,
+        device_owner_emails \\ %{},
+        limit \\ 8
+      )
+
+  def summary_and_recent_stillfail_for_viewer(group_id, viewer_email, device_owner_emails, limit)
+      when is_binary(group_id) and group_id != "" and is_binary(viewer_email) and
+             is_map(device_owner_emails) and is_integer(limit) and limit > 0 do
+    norm_viewer = viewer_email |> String.trim() |> String.downcase()
+
+    if norm_viewer == "" do
+      %{needs_you: 0, failed: 0, running: 0, total: 0, items: []}
+    else
+      viewer_cond = build_viewer_cond(norm_viewer, device_owner_emails)
+      wait_match = build_wait_cond(norm_viewer, device_owner_emails)
+      is_waiting_expr = dynamic([r], coalesce(r.attention == "need" and ^wait_match, false))
+      capped = min(max(limit, 1), @max_list)
+
+      base_query =
+        from(r in Row,
+          join: f in StillfailStations.Station,
+          on:
+            r.station_id == fragment("'stillfail-' || ?", f.device_id) and
+              r.group_id == coalesce(f.source_group_id, f.group_id) and
+              r.tenant_id == f.tenant_id,
+          where: f.group_id == ^group_id,
+          where: r.status not in ["archived", "cancelled"],
+          where: ^viewer_cond,
+          select: map(r, ^@stillfail_card_fields),
+          select_merge: ^%{is_waiting: is_waiting_expr}
+        )
+
+      rows =
+        from(s in subquery(base_query),
+          order_by: [
+            desc: s.is_waiting,
+            asc:
+              fragment(
+                "CASE WHEN ? = 'in_progress' THEN 0 WHEN ? = 'failed' THEN 1 ELSE 2 END",
+                s.status,
+                s.attention
+              ),
+            desc: s.last_activity_at,
+            asc: s.station_id,
+            asc: s.thread
+          ],
+          limit: ^capped,
+          select: %{
+            station_id: s.station_id,
+            device_id: s.device_id,
+            thread: s.thread,
+            title: s.title,
+            status: s.status,
+            attention: s.attention,
+            waits_for: s.waits_for,
+            note: s.note,
+            url: s.url,
+            last_activity_at: s.last_activity_at,
+            total_count: fragment("COUNT(*) OVER ()"),
+            needs_you_count: fragment("COUNT(*) FILTER (WHERE ?) OVER ()", s.is_waiting),
+            failed_count: fragment("COUNT(*) FILTER (WHERE ? = 'failed') OVER ()", s.attention),
+            running_count: fragment("COUNT(*) FILTER (WHERE ? = 'in_progress') OVER ()", s.status)
+          }
+        )
+        |> Repo.all()
+
+      case rows do
+        [] ->
+          %{needs_you: 0, failed: 0, running: 0, total: 0, items: []}
+
+        [first | _] ->
+          %{
+            needs_you: first.needs_you_count || 0,
+            failed: first.failed_count || 0,
+            running: first.running_count || 0,
+            total: first.total_count || 0,
+            items: Enum.map(rows, &Map.take(&1, @stillfail_card_fields))
+          }
+      end
+    end
+  end
+
+  def summary_and_recent_stillfail_for_viewer(_group_id, _viewer_email, _device_owner_emails, _limit),
+    do: %{needs_you: 0, failed: 0, running: 0, total: 0, items: []}
+
+  defp build_viewer_cond(norm_viewer, device_owner_emails) do
+    Enum.reduce(device_owner_emails, participant_match_dynamic(norm_viewer), fn
+      {dev_id, dev_email}, acc
+      when is_binary(dev_id) and dev_id != "" and is_binary(dev_email) ->
+        norm_dev = dev_email |> String.trim() |> String.downcase()
+
+        if norm_dev == "" do
+          acc
+        else
+          dev_match = participant_match_dynamic(norm_dev)
+          dynamic([r], ^acc or (r.device_id == ^dev_id and ^dev_match))
+        end
+
+      _other, acc ->
+        acc
+    end)
+  end
+
+  defp build_wait_cond(norm_viewer, device_owner_emails) do
+    Enum.reduce(device_owner_emails, dynamic([r], ^norm_viewer in r.waits_for), fn
+      {dev_id, dev_email}, acc
+      when is_binary(dev_id) and dev_id != "" and is_binary(dev_email) ->
+        norm_dev = dev_email |> String.trim() |> String.downcase()
+
+        if norm_dev == "" do
+          acc
+        else
+          dynamic([r], ^acc or (r.device_id == ^dev_id and ^norm_dev in r.waits_for))
+        end
+
+      _other, acc ->
+        acc
+    end)
+  end
+
+  defp participant_match_dynamic(norm_email)
+       when is_binary(norm_email) and norm_email != "" do
+    dynamic(
+      [r],
+      fragment("lower(btrim(?))", r.created_by) == ^norm_email or
+        ^norm_email in r.participants or
+        ^norm_email in r.waits_for
+    )
+  end
+
+  @doc """
+  Returns `{:ok, %{device_id => unix_ms | nil}}` of the last task-index sync
+  (`index_synced_at`) for each `still.fail` station registered in `group_id`
+  (bounded single indexed query), or `{:error, reason}` if the lookup fails.
+  Stations that have never synced a task index page map to `nil`.
+  """
+  @spec stillfail_sync_times(String.t()) ::
+          {:ok, %{String.t() => integer() | nil}} | {:error, term()}
+  def stillfail_sync_times(group_id) when is_binary(group_id) and group_id != "" do
+    rows =
+      from(f in StillfailStations.Station,
+        left_join: owner in StillfailStations.Station,
+        on:
+          owner.id == fragment("'stillfail-' || ?", f.device_id) and
+            owner.tenant_id == f.tenant_id,
+        where: f.group_id == ^group_id,
+        select: {f.device_id, coalesce(owner.index_synced_at, f.index_synced_at)}
+      )
+      |> Repo.all()
+
+    map =
+      Enum.reduce(rows, %{}, fn
+        {device_id, %DateTime{} = synced_at}, acc when is_binary(device_id) ->
+          Map.put(acc, device_id, DateTime.to_unix(synced_at, :millisecond))
+
+        {device_id, nil}, acc when is_binary(device_id) ->
+          Map.put(acc, device_id, nil)
+
+        _, acc ->
+          acc
+      end)
+
+    {:ok, map}
+  rescue
+    e -> {:error, e.__struct__}
+  catch
+    :exit, reason -> {:error, reason}
+  end
+
+  def stillfail_sync_times(_group_id), do: {:ok, %{}}
+
+  @doc """
   Whether the Group currently holds any Task index rows from unenrolled
   personal desktop computers (not present in `salix_stations` or
   `salix_stillfail_stations`). Lets callers skip Registry scans when a Group
@@ -314,34 +530,69 @@ defmodule SalixStore.StationTaskIndex do
     limit = min(max(Keyword.get(opts, :limit, 100), 1), @max_list)
     owned = normalize_owned_device_ids(Keyword.get(opts, :owned_device_ids, []))
 
-    rows =
-      from([r, s, f] in active(owned),
-        where: r.group_id == ^group_id,
-        order_by: [desc: r.last_activity_at, asc: r.station_id, asc: r.thread],
-        limit: ^(limit + 1),
-        select:
-          map(r, [
-            :station_id,
-            :device_id,
-            :thread,
-            :title,
-            :status,
-            :created_by,
-            :created_at,
-            :last_activity_at,
-            :runtime,
-            :model,
-            :labels,
-            :attention,
-            :waits_for,
-            :participants,
-            :note,
-            :url,
-            :router
-          ])
-      )
-      |> page_filter(opts)
-      |> Repo.all()
+    base_query =
+      if Keyword.get(opts, :source) == "stillfail" do
+        from(r in Row,
+          join: f in StillfailStations.Station,
+          on:
+            r.station_id == fragment("'stillfail-' || ?", f.device_id) and
+              r.group_id == coalesce(f.source_group_id, f.group_id) and
+              r.tenant_id == f.tenant_id,
+          where: f.group_id == ^group_id,
+          order_by: [desc: r.last_activity_at, asc: r.station_id, asc: r.thread],
+          limit: ^(limit + 1),
+          select:
+            map(r, [
+              :station_id,
+              :device_id,
+              :thread,
+              :title,
+              :status,
+              :created_by,
+              :created_at,
+              :last_activity_at,
+              :runtime,
+              :model,
+              :labels,
+              :attention,
+              :waits_for,
+              :participants,
+              :note,
+              :url,
+              :router
+            ])
+        )
+        |> page_filter(Keyword.delete(opts, :source))
+      else
+        from([r, s, f] in active(owned),
+          where: r.group_id == ^group_id,
+          order_by: [desc: r.last_activity_at, asc: r.station_id, asc: r.thread],
+          limit: ^(limit + 1),
+          select:
+            map(r, [
+              :station_id,
+              :device_id,
+              :thread,
+              :title,
+              :status,
+              :created_by,
+              :created_at,
+              :last_activity_at,
+              :runtime,
+              :model,
+              :labels,
+              :attention,
+              :waits_for,
+              :participants,
+              :note,
+              :url,
+              :router
+            ])
+        )
+        |> page_filter(opts)
+      end
+
+    rows = Repo.all(base_query)
 
     {Enum.take(rows, limit), length(rows) > limit}
   end
@@ -381,7 +632,24 @@ defmodule SalixStore.StationTaskIndex do
         where(q, [r], r.last_activity_at >= ^since)
 
       {:created_by, who}, q when is_binary(who) ->
-        where(q, [r], r.created_by == ^who)
+        if String.contains?(who, "@") do
+          norm = who |> String.trim() |> String.downcase()
+          where(q, [r], fragment("lower(btrim(?))", r.created_by) == ^norm)
+        else
+          where(q, [r], r.created_by == ^who)
+        end
+
+      {:participant, who}, q when is_binary(who) ->
+        norm = who |> String.trim() |> String.downcase()
+
+        if norm == "" do
+          where(q, [r], false)
+        else
+          where(q, ^participant_match_dynamic(norm))
+        end
+
+      {:exclude_archived, true}, q ->
+        where(q, [r], r.status != "archived")
 
       {:status, status}, q when is_binary(status) ->
         where(q, [r], r.status == ^status)
@@ -390,7 +658,13 @@ defmodule SalixStore.StationTaskIndex do
         where(q, [r], r.attention == ^attention)
 
       {:waits_for, who}, q when is_binary(who) ->
-        where(q, [r], ^String.downcase(who) in r.waits_for)
+        norm = who |> String.trim() |> String.downcase()
+
+        if norm == "" do
+          where(q, [r], false)
+        else
+          where(q, [r], ^norm in r.waits_for)
+        end
 
       {:device_id, device}, q when is_binary(device) ->
         where(q, [r], r.device_id == ^device)
@@ -561,8 +835,19 @@ defmodule SalixStore.StationTaskIndex do
               do: page.through,
               else: max(page.through, station.index_through || 0)
 
+          changes =
+            if kind == StillfailStations.Station do
+              [
+                index_epoch: page.epoch,
+                index_through: through,
+                index_synced_at: SystemsClock.timestamp(:utc_datetime_usec)
+              ]
+            else
+              [index_epoch: page.epoch, index_through: through]
+            end
+
           station
-          |> Ecto.Changeset.change(index_epoch: page.epoch, index_through: through)
+          |> Ecto.Changeset.change(changes)
           |> Repo.update!()
           |> held()
         else

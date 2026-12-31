@@ -44,7 +44,8 @@ defmodule CommaWeb.HomeWidgetRefreshTest do
   test "bound Loop widget triggers zero-LLM immediate tick and deduplicates concurrent clicks", %{
     group_id: group_id,
     space: space,
-    workspace: workspace
+    workspace: workspace,
+    user: user
   } do
     loop_id = "loop_abc_#{SystemsRuntime.Proc.unique_integer([:positive])}"
     now = SystemsClock.system_time(:millisecond)
@@ -60,7 +61,7 @@ defmodule CommaWeb.HomeWidgetRefreshTest do
                "trigger" => %{"every_minutes" => 5},
                "status" => "active",
                "incarnation" => 1,
-               "config" => %{},
+               "config" => %{"supports_widget_refresh" => true},
                "checkpoint" => %{},
                "created_at" => now,
                "updated_at" => now
@@ -74,22 +75,35 @@ defmodule CommaWeb.HomeWidgetRefreshTest do
         "loop_id" => loop_id
       })
 
-    # First: exercise the REAL unmocked SalixAgent.Loops.deliver_external_event/3 contract
-    assert {:ok, :queued, real_body} =
-             HomeWidgetRefresh.refresh(workspace, widget["id"], now_ms: 1_700_000_000_000)
+    # First: exercise the REAL unmocked SalixAgent.Loops.poke_event/3 contract.
+    # Because no Spinfoam object is resident in this unit test, poke_event returns
+    # {:error, :not_resident} with ZERO Postgres pending_events writes and falls back
+    # to silent background refresh cleanly.
+    assert {:ok, :queued, fallback_body} =
+             HomeWidgetRefresh.refresh(workspace, widget["id"],
+               user: user,
+               deliver_fn: fn _, payload, _ ->
+                 send(self(), {:fallback_prompt, payload.content})
+                 {:ok, :created}
+               end,
+               now_ms: 1_700_000_000_000
+             )
 
-    assert real_body["status"] == "queued"
-    assert real_body["mode"] == "loop"
-    assert real_body["deduped"] == false
-    assert real_body["loop_id"] == loop_id
+    assert fallback_body["status"] == "queued"
+    assert fallback_body["mode"] == "background"
+    assert fallback_body["deduped"] == false
     assert HomeWidgetRefresh.inflight?(group_id, widget["id"], 1_700_000_000_100)
+    assert_received {:fallback_prompt, prompt_text}
+    assert String.contains?(prompt_text, loop_id)
+    {:ok, untouched_loop} = Loops.get(loop_id)
+    assert (untouched_loop["pending_events"] || %{}) == %{}
 
     # Second concurrent click is coalesced without calling trigger again
     parent = self()
 
     trigger_fn = fn got_group_id, got_loop_id, event ->
       send(parent, {:loop_triggered, got_group_id, got_loop_id, event})
-      :ok
+      {:ok, :poked}
     end
 
     assert {:ok, :in_progress, body2} =
@@ -102,33 +116,40 @@ defmodule CommaWeb.HomeWidgetRefreshTest do
     assert body2["deduped"] == true
     refute_received {:loop_triggered, _, _, _}
 
-    # Expired lock is atomically taken over via select_replace CAS and passes full event envelope
+    # Expired lock is atomically taken over via select_replace CAS and passes ephemeral event envelope
     assert {:ok, :queued, body3} =
              HomeWidgetRefresh.refresh(workspace, widget["id"],
                loop_trigger: trigger_fn,
                now_ms: 1_700_000_070_000
              )
 
+    assert body3["mode"] == "loop"
+    assert body3["loop_id"] == loop_id
     assert body3["deduped"] == false
 
     assert_received {:loop_triggered, ^group_id, ^loop_id,
                      %{
                        "event_id" => "widget_refresh:" <> _,
                        "topic" => "home_widget.refresh",
-                       "payload" => %{"widget_id" => wid, "source" => "home_widget_refresh"}
+                       "payload" => %{
+                         "widget_id" => wid,
+                         "source" => "home_widget_refresh",
+                         "ephemeral" => true
+                       }
                      }}
 
     assert wid == widget["id"]
 
-    # PubSub broadcast clears inflight state without reverse coupling in SalixStore.HomeEvents
+    # PubSub broadcast clears inflight state AND unsubscribes idle group (no PubSub leak)
     HomeEvents.broadcast(group_id, "widget.updated", %{
       "workspace_id" => group_id,
       "widget_id" => widget["id"]
     })
 
     # Synchronize with GenServer mailbox
-    _ = :sys.get_state(HomeWidgetRefresh)
+    state = :sys.get_state(HomeWidgetRefresh)
     refute HomeWidgetRefresh.inflight?(group_id, widget["id"], 1_700_000_070_100)
+    refute MapSet.member?(state.subscribed_groups, group_id)
   end
 
   test "manual weather refresh respects nested locale when top-level options are absent",
@@ -210,7 +231,10 @@ defmodule CommaWeb.HomeWidgetRefreshTest do
     assert payload.content =~ "> target_widget_id: #{widget["id"]}"
     assert payload.content =~ "> widget_action: refresh"
     assert is_map(payload[:trusted_origin])
-    assert delivery_opts[:source_message_id] == "widget_refresh:#{widget["id"]}:1700000200000"
+
+    assert delivery_opts[:source_message_id] ==
+             "widget_refresh:#{widget["id"]}:rev#{widget["revision"]}:#{div(1_700_000_200_000, 15_000)}"
+
     assert delivery_opts[:session_check] == :staging
     assert delivery_opts[:create] == false
     assert delivery_opts[:surface] == "comma"
@@ -330,7 +354,7 @@ defmodule CommaWeb.HomeWidgetRefreshTest do
                "trigger" => %{"every_minutes" => 5},
                "status" => "active",
                "incarnation" => 1,
-               "config" => %{},
+               "config" => %{"supports_widget_refresh" => true},
                "checkpoint" => %{},
                "created_at" => now,
                "updated_at" => now
@@ -344,15 +368,17 @@ defmodule CommaWeb.HomeWidgetRefreshTest do
         "loop_id" => loop_id
       })
 
-    assert {:error, :conflict} =
+    # Non-active Loop (paused/pending/failed/ended) falls back to silent background refresh
+    assert {:ok, :queued, %{"status" => "queued", "mode" => "background"}} =
              HomeWidgetRefresh.refresh(workspace, loop_widget["id"],
+               user: user,
                loop_trigger: fn _, _, _ -> {:error, {:not_active, "paused"}} end,
+               deliver_fn: fn _, _, _ -> {:ok, :created} end,
                now_ms: 1_700_001_000_000
              )
 
-    refute HomeWidgetRefresh.inflight?(group_id, loop_widget["id"], 1_700_001_000_100)
+    HomeWidgetRefresh.clear(group_id, loop_widget["id"])
 
-    # Pending Loop falls back to background custom refresh instead of 409 Conflict
     assert {:ok, :queued, %{"status" => "queued", "mode" => "background"}} =
              HomeWidgetRefresh.refresh(workspace, loop_widget["id"],
                user: user,
@@ -363,6 +389,53 @@ defmodule CommaWeb.HomeWidgetRefreshTest do
 
     HomeWidgetRefresh.clear(group_id, loop_widget["id"])
 
+    # Legacy/custom Loop without supports_widget_refresh falls back to silent background refresh
+    # and NEVER delivers an unackable home_widget.refresh event to the Loop mailbox.
+    legacy_loop_id = "loop_legacy_#{SystemsRuntime.Proc.unique_integer([:positive])}"
+
+    assert {:ok, _} =
+             Loops.create(%{
+               "id" => legacy_loop_id,
+               "agent_id" => "agt_loop_#{legacy_loop_id}",
+               "tenant_id" => "ten_refresh_test",
+               "group_id" => group_id,
+               "session_id" => "ses_loop_#{legacy_loop_id}",
+               "name" => "Legacy Loop",
+               "trigger" => %{"every_minutes" => 5},
+               "status" => "active",
+               "incarnation" => 1,
+               "config" => %{},
+               "checkpoint" => %{},
+               "created_at" => now,
+               "updated_at" => now
+             })
+
+    {:ok, legacy_widget} =
+      HomeWidgets.create(group_id, %{
+        "space_id" => space["id"],
+        "kind" => "custom_ui",
+        "title" => "Legacy Loop Card",
+        "loop_id" => legacy_loop_id
+      })
+
+    parent = self()
+
+    assert {:ok, :queued, %{"status" => "queued", "mode" => "background"}} =
+             HomeWidgetRefresh.refresh(workspace, legacy_widget["id"],
+               user: user,
+               loop_trigger: fn _, _, _ ->
+                 send(parent, :unexpected_loop_trigger)
+                 :ok
+               end,
+               deliver_fn: fn _, _, _ -> {:ok, :created} end,
+               now_ms: 1_700_001_000_750
+             )
+
+    refute_received :unexpected_loop_trigger
+    {:ok, legacy_loop} = Loops.get(legacy_loop_id)
+    assert (legacy_loop["pending_events"] || %{}) == %{}
+    HomeWidgetRefresh.clear(group_id, legacy_widget["id"])
+
     assert {:error, :unavailable} =
              HomeWidgetRefresh.refresh(workspace, loop_widget["id"],
                loop_trigger: fn _, _, _ -> {:error, :mailbox_full} end,
@@ -370,6 +443,128 @@ defmodule CommaWeb.HomeWidgetRefreshTest do
              )
 
     refute HomeWidgetRefresh.inflight?(group_id, loop_widget["id"], 1_700_001_001_100)
+
+    # Stale incarnation falls back cleanly to background refresh
+    assert {:ok, :queued, %{"status" => "queued", "mode" => "background"}} =
+             HomeWidgetRefresh.refresh(workspace, loop_widget["id"],
+               user: user,
+               loop_trigger: fn _, _, _ -> {:error, :stale_incarnation} end,
+               deliver_fn: fn _, _, _ -> {:ok, :created} end,
+               now_ms: 1_700_001_001_200
+             )
+
+    HomeWidgetRefresh.clear(group_id, loop_widget["id"])
+
+    # Busy Spinfoam host maps honestly to 503 unavailable without double-writing
+    assert {:error, :unavailable} =
+             HomeWidgetRefresh.refresh(workspace, loop_widget["id"],
+               loop_trigger: fn _, _, _ -> {:error, :busy} end,
+               now_ms: 1_700_001_001_300
+             )
+
+    refute HomeWidgetRefresh.inflight?(group_id, loop_widget["id"], 1_700_001_001_400)
+
+    # Pure task-status loop_ui row without loop_id or ui_payload is rejected (not overwritten via :custom)
+    {:ok, pure_task_widget} =
+      HomeWidgets.create(group_id, %{
+        "space_id" => space["id"],
+        "kind" => "loop_ui",
+        "title" => "Pure Task Card"
+      })
+
+    assert {:error, :not_found} =
+             HomeWidgetRefresh.refresh(workspace, pure_task_widget["id"],
+               user: user,
+               now_ms: 1_700_001_001_500
+             )
+
+    # Loop killed solely by legacy unacked home_widget.refresh events self-heals to active on refresh,
+    # while a Loop that failed for another reason stays failed.
+    stale_failed_id = "loop_stale_fail_#{SystemsRuntime.Proc.unique_integer([:positive])}"
+
+    assert {:ok, _} =
+             Loops.create(%{
+               "id" => stale_failed_id,
+               "agent_id" => "agt_loop_#{stale_failed_id}",
+               "tenant_id" => "ten_refresh_test",
+               "group_id" => group_id,
+               "session_id" => "ses_loop_#{stale_failed_id}",
+               "name" => "Stale Failed Loop",
+               "trigger" => %{"every_minutes" => 60},
+               "status" => "failed",
+               "failure" => "Event acknowledgement deadline exceeded",
+               "pending_events" => %{
+                 "widget_refresh:old:1" => %{
+                   "event_id" => "widget_refresh:old:1",
+                   "topic" => "home_widget.refresh",
+                   "payload" => %{}
+                 }
+               },
+               "incarnation" => 1,
+               "config" => %{},
+               "checkpoint" => %{},
+               "created_at" => now,
+               "updated_at" => now
+             })
+
+    {:ok, stale_widget} =
+      HomeWidgets.create(group_id, %{
+        "space_id" => space["id"],
+        "kind" => "custom_ui",
+        "title" => "Stale Loop Card",
+        "loop_id" => stale_failed_id
+      })
+
+    assert {:ok, :queued, %{"mode" => "background"}} =
+             HomeWidgetRefresh.refresh(workspace, stale_widget["id"],
+               user: user,
+               deliver_fn: fn _, _, _ -> {:ok, :created} end,
+               now_ms: 1_700_001_001_600
+             )
+
+    {:ok, recovered_loop} = Loops.get(stale_failed_id)
+    assert recovered_loop["status"] == "active"
+    assert recovered_loop["failure"] == nil
+    assert recovered_loop["pending_events"] == %{}
+
+    real_failed_id = "loop_real_fail_#{SystemsRuntime.Proc.unique_integer([:positive])}"
+
+    assert {:ok, _} =
+             Loops.create(%{
+               "id" => real_failed_id,
+               "agent_id" => "agt_loop_#{real_failed_id}",
+               "tenant_id" => "ten_refresh_test",
+               "group_id" => group_id,
+               "session_id" => "ses_loop_#{real_failed_id}",
+               "name" => "Real Failed Loop",
+               "trigger" => %{"every_minutes" => 60},
+               "status" => "failed",
+               "failure" => "program fault",
+               "pending_events" => %{},
+               "incarnation" => 1,
+               "config" => %{},
+               "checkpoint" => %{},
+               "created_at" => now,
+               "updated_at" => now
+             })
+
+    {:ok, real_failed_widget} =
+      HomeWidgets.create(group_id, %{
+        "space_id" => space["id"],
+        "kind" => "custom_ui",
+        "title" => "Real Failed Card",
+        "loop_id" => real_failed_id
+      })
+
+    assert {:ok, :queued, %{"mode" => "background"}} =
+             HomeWidgetRefresh.refresh(workspace, real_failed_widget["id"],
+               user: user,
+               deliver_fn: fn _, _, _ -> {:ok, :created} end,
+               now_ms: 1_700_001_001_700
+             )
+
+    {:ok, still_failed_loop} = Loops.get(real_failed_id)
+    assert still_failed_loop["status"] == "failed"
 
     {:ok, custom_widget} =
       HomeWidgets.create(group_id, %{
@@ -608,5 +803,48 @@ defmodule CommaWeb.HomeWidgetRefreshTest do
       assert pin_res["widget"]["id"] == widget["id"]
       assert pin_res["widget"]["title"] == expected_title
     end
+  end
+
+  test "deduped refresh returns remaining_ms and widget.refresh_settled clears inflight lock and PubSub subscription immediately",
+       %{
+         group_id: group_id,
+         space: space,
+         workspace: workspace,
+         user: user
+       } do
+    {:ok, widget} =
+      HomeWidgets.create(group_id, %{
+        "space_id" => space["id"],
+        "kind" => "custom_ui",
+        "title" => "Feishu"
+      })
+
+    assert {:ok, :queued, %{"status" => "queued", "deduped" => false}} =
+             HomeWidgetRefresh.refresh(workspace, widget["id"],
+               user: user,
+               deliver_fn: fn _, _, _ -> {:ok, :queued} end,
+               now_ms: 1_700_003_000_000
+             )
+
+    assert HomeWidgetRefresh.inflight?(group_id, widget["id"], 1_700_003_005_000)
+
+    # Second click 10s later reports remaining_ms == 35_000 (45_000 - 10_000)
+    assert {:ok, :in_progress, %{"deduped" => true, "remaining_ms" => 35_000}} =
+             HomeWidgetRefresh.refresh(workspace, widget["id"],
+               user: user,
+               deliver_fn: fn _, _, _ -> flunk("must not re-deliver while deduped") end,
+               now_ms: 1_700_003_010_000
+             )
+
+    # Zero-PG-write widget.refresh_settled event clears inflight lock and unsubscribes idle group immediately
+    HomeEvents.broadcast(group_id, "widget.refresh_settled", %{
+      "workspace_id" => group_id,
+      "widget_id" => widget["id"],
+      "outcome" => "settled"
+    })
+
+    state = :sys.get_state(HomeWidgetRefresh)
+    refute HomeWidgetRefresh.inflight?(group_id, widget["id"], 1_700_003_010_100)
+    refute MapSet.member?(state.subscribed_groups, group_id)
   end
 end

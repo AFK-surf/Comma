@@ -125,6 +125,7 @@ defmodule CommaWeb.StationMcp do
     knowledge.search
     memory.search
     knowledge.record
+    knowledge.defer
     knowledge.resolve
     loop.quiet
   )

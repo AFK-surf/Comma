@@ -1,3 +1,9 @@
+import {
+  attachmentErrorMessage,
+  attachmentUploadFailure,
+  type AttachmentError,
+  type AttachmentFailure,
+} from "./attachmentFailure";
 import { baseLocale, type CommaLocale } from "@comma/i18n";
 import * as commaMessages from "@comma/i18n/messages";
 import {
@@ -161,7 +167,7 @@ export type AttachmentTranscoder = (
 ) => Effect.Effect<AttachmentUploadInput, unknown>;
 
 export type DraftAttachment = {
-  error: string | undefined;
+  error: AttachmentError | undefined;
   id: string;
   isImage: boolean;
   name: string;
@@ -564,6 +570,7 @@ export type ConversationChannelOptions = {
   /** Seeded state; `initialState.serverMessages` must hold canonical server rows, never `getSnapshot().serverMessages`. */
   initialState?: ConversationChannelState;
   locale?: CommaLocale;
+  getLocale?: () => CommaLocale;
   onCanonicalMessagesAppended?: (input: {
     conversation: CommaConversation;
     messages: readonly ChatMessage[];
@@ -581,9 +588,6 @@ export type ConversationChannelOptions = {
 };
 
 type Listener = () => void;
-
-/** Why an upload failed, as the person reads it. */
-type UploadFailure = { message: string };
 
 /** What wakes a channel's connection (`kick`: restart the poll under way, or poll if none is). */
 type ConnectionInput = "now" | "refresh" | "restart" | "kick";
@@ -624,7 +628,7 @@ export class ConversationChannel {
     | undefined;
   private readonly getClientDeviceId: (() => string | undefined) | undefined;
   private readonly env: ConversationChannelEnv;
-  private readonly locale: CommaLocale;
+  private readonly getLocale: () => CommaLocale;
   private readonly onCanonicalMessagesAppended:
     | ((input: {
         conversation: CommaConversation;
@@ -756,7 +760,8 @@ export class ConversationChannel {
     this.api = options.api;
     this.findExternalQuestion = options.findExternalQuestion;
     this.getClientDeviceId = options.getClientDeviceId;
-    this.locale = options.locale ?? baseLocale;
+    const locale = options.locale ?? baseLocale;
+    this.getLocale = options.getLocale ?? (() => locale);
     this.groupId = options.groupId;
     this.workspaceId = options.workspaceId;
     this.conversationId = options.conversationId;
@@ -1043,7 +1048,6 @@ export class ConversationChannel {
       const validationError = validateAttachment(
         file,
         projectedCount,
-        this.locale,
         this.env.transcodeAttachment !== undefined
       );
       const attachment: DraftAttachment = {
@@ -1207,11 +1211,8 @@ export class ConversationChannel {
     }
   }
 
-  /** Why a message with `count` files already cannot take another, in the channel's locale; undefined when it can. */
-  private tooManyAttachments(count: number) {
-    return count >= MAX_ATTACHMENTS_PER_MESSAGE
-      ? commaMessages.chat_too_many_attachments({}, { locale: this.locale })
-      : undefined;
+  private tooManyAttachments(count: number): AttachmentFailure | undefined {
+    return count >= MAX_ATTACHMENTS_PER_MESSAGE ? { code: "too_many" } : undefined;
   }
 
   /** Removes an attachment from the draft, or from question card `questionMessageId`. */
@@ -1275,7 +1276,6 @@ export class ConversationChannel {
       attachments.filter(
         (attachment) => attachment.id !== id && !isLocalAttachment(attachment)
       ).length,
-      this.locale,
       this.env.transcodeAttachment !== undefined
     );
     this.setAttachmentsOf(
@@ -1348,8 +1348,8 @@ export class ConversationChannel {
     // and iOS has no ListFormat.
     const words = answer.skipped
       ? question.skipBehavior === "dismiss"
-        ? commaMessages.chat_question_dismiss_reply({}, { locale: this.locale })
-        : commaMessages.chat_question_skip_reply({}, { locale: this.locale })
+        ? commaMessages.chat_question_dismiss_reply({}, { locale: this.getLocale() })
+        : commaMessages.chat_question_skip_reply({}, { locale: this.getLocale() })
       : [
           picked.length === 1
             ? (picked[0]!.reply ?? picked[0]!.label)
@@ -1358,7 +1358,7 @@ export class ConversationChannel {
                 .join(
                   commaMessages.chat_question_choice_separator(
                     {},
-                    { locale: this.locale }
+                    { locale: this.getLocale() }
                   )
                 ),
           other,
@@ -1389,7 +1389,17 @@ export class ConversationChannel {
       status: "sending",
       text,
     };
-    if (question.skipBehavior !== "dismiss" && !question.independent) {
+    const closesSilently =
+      other === undefined &&
+      attachments.length === 0 &&
+      (answer.skipped
+        ? question.skipBehavior === "dismiss"
+        : picked.length > 0 && picked.every((choice) => choice.action === "close"));
+    if (
+      question.skipBehavior !== "dismiss" &&
+      !closesSilently &&
+      !question.independent
+    ) {
       this.beginLocalReplyWait(clientRequestId);
     }
     const firstObservedSequence = this.nextObservationSequence();
@@ -1522,7 +1532,6 @@ export class ConversationChannel {
       const invalid = validateAttachment(
         file,
         draftUploads.length + ownUploads.length,
-        this.locale,
         this.env.transcodeAttachment !== undefined
       );
       if (invalid) continue;
@@ -1793,7 +1802,7 @@ export class ConversationChannel {
           }
           const failed = {
             ...current,
-            error: sendErrorDetail(error, this.locale),
+            error: sendErrorDetail(error, this.getLocale()),
             failureAction: sendFailureAction(error),
             status: "failed" as const,
           };
@@ -1855,8 +1864,7 @@ export class ConversationChannel {
         );
         if (failed) {
           return yield* new ChatError(
-            failed.error ??
-              commaMessages.chat_upload_failed({}, { locale: this.locale })
+            attachmentErrorMessage(failed.error, this.getLocale())
           );
         }
         if (
@@ -1867,7 +1875,7 @@ export class ConversationChannel {
         ) {
           // Nothing uploads any more (the channel stopped): nothing would end the wait.
           return yield* new ChatError(
-            commaMessages.chat_upload_failed({}, { locale: this.locale })
+            commaMessages.chat_upload_failed({}, { locale: this.getLocale() })
           );
         }
         yield* this.changed();
@@ -2060,26 +2068,16 @@ export class ConversationChannel {
       const file = this.attachmentFiles.get(id);
       if (!file) return Effect.void;
       const transcode = this.env.transcodeAttachment;
-      const source: Effect.Effect<AttachmentUploadInput, UploadFailure> =
+      const source: Effect.Effect<AttachmentUploadInput, AttachmentFailure> =
         !isTranscodedImageAttachment(file.name)
           ? Effect.succeed(file)
           : transcode
             ? transcode(file).pipe(
                 // A decoder failure is not an upload outcome the server named; the
                 // user retries or removes the file either way.
-                Effect.mapError(() => ({
-                  message: commaMessages.chat_upload_failed(
-                    {},
-                    { locale: this.locale }
-                  ),
-                }))
+                Effect.mapError((): AttachmentFailure => ({ code: "upload" }))
               )
-            : Effect.fail({
-                message: commaMessages.chat_unsupported_attachment(
-                  {},
-                  { locale: this.locale }
-                ),
-              });
+            : Effect.fail({ code: "unsupported" } as const);
       return source.pipe(
         Effect.flatMap((ready) =>
           this.settleUploaded(
@@ -2091,10 +2089,10 @@ export class ConversationChannel {
             MAX_ATTACHMENT_BYTES
           )
         ),
-        Effect.catch((failure: UploadFailure) =>
+        Effect.catch((failure: AttachmentFailure) =>
           Effect.sync(() => {
             if (!this.holdsFile(id)) return;
-            this.settleUpload(id, { error: failure.message, status: "failed" });
+            this.settleUpload(id, { error: failure, status: "failed" });
           })
         )
       );
@@ -2125,7 +2123,7 @@ export class ConversationChannel {
         onFailure: (error) => {
           if (!this.holdsFile(id)) return;
           this.settleUpload(id, {
-            error: uploadErrorMessage(error, this.locale, limit),
+            error: attachmentUploadFailure(error, limit),
             status: "failed",
             refused: uploadRefused(error) ? true : undefined,
           });
@@ -4760,25 +4758,39 @@ export function normalizeServerMessages(
     string,
     { replyTo: string | undefined; threadRoot: string | undefined }
   >();
+  // A streamed reply can refer to a switch from an earlier page, even on the onlyNewer path.
+  if (rawMessages.some((m) => m.reply_to_message_id || m.thread_root_message_id)) {
+    for (const message of previous) {
+      if (message.actorType === "system" && message.messageType === TASK_RUN_SWITCHED) {
+        rememberHiddenTarget(
+          message.messageId,
+          message.replyToMessageId,
+          message.threadRootMessageId
+        );
+      }
+    }
+  }
   for (const message of rawMessages) {
     if (
       !message.platform_message &&
       message.actor_type === "system" &&
-      isHiddenTaskWatchMessage(message.metadata?.message_type)
+      (isHiddenTaskWatchMessage(message.metadata?.message_type) ||
+        message.metadata?.message_type === TASK_RUN_SWITCHED)
     ) {
-      const replyTo =
-        message.reply_to_message_id &&
-        message.reply_to_message_id !== message.message_id
-          ? message.reply_to_message_id
-          : undefined;
-      const threadRoot =
-        message.thread_root_message_id &&
-        message.thread_root_message_id !== message.message_id
-          ? message.thread_root_message_id
-          : replyTo;
-      hiddenWatchReplies.set(message.message_id, { replyTo, threadRoot });
+      rememberHiddenTarget(
+        message.message_id,
+        message.reply_to_message_id,
+        message.thread_root_message_id
+      );
     }
   }
+
+  function rememberHiddenTarget(id: string, reply?: string, root?: string) {
+    const replyTo = reply && reply !== id ? reply : undefined;
+    const threadRoot = root && root !== id ? root : replyTo;
+    hiddenWatchReplies.set(id, { replyTo, threadRoot });
+  }
+
   const normalizedTail = rawMessages.flatMap((message) => {
     const platformMessage = message.platform_message;
     if (
@@ -4889,6 +4901,9 @@ export function normalizeServerMessages(
       ...(milestones ? { milestones } : {}),
       ...(routerRequest(message, conversationKind)
         ? { routerRequest: true as const }
+        : {}),
+      ...(message.metadata?.silent_question_answer === true
+        ? { silentQuestionAnswer: true as const }
         : {}),
       ...(endsTurn(message) ? { endsTurn: true as const } : {}),
       ...(continuesTurn(message, messageType) ? { continuesTurn: true as const } : {}),
@@ -5160,6 +5175,7 @@ function sameMessage(a: ChatMessage, b: ChatMessage) {
     sameTurnFailed(a.turnFailed, b.turnFailed) &&
     a.brief === b.brief &&
     a.routerRequest === b.routerRequest &&
+    a.silentQuestionAnswer === b.silentQuestionAnswer &&
     a.endsTurn === b.endsTurn &&
     a.continuesTurn === b.continuesTurn &&
     a.proactiveReceiptEligible === b.proactiveReceiptEligible &&
@@ -6281,38 +6297,20 @@ function refusesAttachment(file: AttachmentUploadInput, transcodesImages: boolea
   );
 }
 
-/** A byte limit as a person reads it: `10 MB`, `512 MB`. */
-function formatLimit(bytes: number) {
-  return bytes % (1024 * 1024) === 0
-    ? `${bytes / (1024 * 1024)} MB`
-    : `${bytes / 1_000_000} MB`;
-}
-
-/** Why `file` cannot go with a message that has `projectedCount` files already, in `locale`; undefined when it can. */
+/** Validate before uploading. Keep the limit in bytes until the failure is displayed. */
 export function validateAttachment(
   file: AttachmentUploadInput,
   projectedCount: number,
-  locale: CommaLocale,
   transcodesImages: boolean
-): string | undefined {
-  if (projectedCount >= MAX_ATTACHMENTS_PER_MESSAGE) {
-    return commaMessages.chat_too_many_attachments({}, { locale });
-  }
-
-  if (file.size > MAX_ATTACHMENT_BYTES) {
-    return commaMessages.chat_attachment_too_large(
-      { limit: formatLimit(MAX_ATTACHMENT_BYTES) },
-      { locale }
-    );
-  }
-
+): AttachmentFailure | undefined {
+  if (projectedCount >= MAX_ATTACHMENTS_PER_MESSAGE) return { code: "too_many" };
+  if (file.size > MAX_ATTACHMENT_BYTES)
+    return { code: "too_large", limit: MAX_ATTACHMENT_BYTES };
   if (
     !isAllowedAttachment(file.name) &&
     !(transcodesImages && isTranscodedImageAttachment(file.name))
-  ) {
-    return commaMessages.chat_unsupported_attachment({}, { locale });
-  }
-
+  )
+    return { code: "unsupported" };
   return undefined;
 }
 
@@ -6320,14 +6318,14 @@ export function validateAttachment(
 function awaitedRequest(serverMessages: readonly ChatMessage[]) {
   const last = serverMessages.at(-1);
   if (!last || !asksRouter(last)) return undefined;
-  const independentQuestionIds = new Set<string>();
+  const questionsById = new Map<string, ChatQuestionPart>();
   for (const message of serverMessages) {
     const question = message.parts?.find((part) => part.kind === "question");
-    if (question?.kind === "question" && question.independent) {
-      independentQuestionIds.add(question.messageId);
+    if (question?.kind === "question") {
+      questionsById.set(question.messageId, question);
     }
   }
-  if (isSilentQuestionAnswerMessage(last, independentQuestionIds)) return undefined;
+  if (isSilentQuestionAnswerMessage(last, questionsById)) return undefined;
   return last;
 }
 
@@ -6954,7 +6952,9 @@ function sendErrorDetail(error: unknown, locale: CommaLocale) {
     return undefined;
   }
 
-  return error instanceof Error ? error.message : undefined;
+  return error instanceof Error && !(error instanceof CoreError)
+    ? error.message
+    : undefined;
 }
 
 function sendFailureAction(error: unknown): "billing" | "model" | undefined {
@@ -6968,36 +6968,6 @@ function sendFailureAction(error: unknown): "billing" | "model" | undefined {
 /** An upload the server turned away for what the file is: sending it again is turned away again. */
 function uploadRefused(error: unknown) {
   return error instanceof CommaApiError && [404, 413, 415].includes(error.status);
-}
-
-function uploadErrorMessage(error: unknown, locale: CommaLocale, limit: number) {
-  if (error instanceof CommaApiError) {
-    if (error.status === 404) {
-      return commaMessages.chat_server_unsupported_attachment({}, { locale });
-    }
-    if (error.status === 413) {
-      return commaMessages.chat_attachment_too_large(
-        { limit: formatLimit(limit) },
-        { locale }
-      );
-    }
-    if (error.status === 415) {
-      return commaMessages.chat_unsupported_attachment({}, { locale });
-    }
-  }
-
-  if (error instanceof CoreError) {
-    if (error.code === "timeout") {
-      return commaMessages.chat_upload_timed_out({}, { locale });
-    }
-    if (error.code === "network") {
-      return commaMessages.chat_upload_network_failed({}, { locale });
-    }
-  }
-
-  return error instanceof Error
-    ? error.message
-    : commaMessages.chat_upload_failed({}, { locale });
 }
 
 function stringValue(value: unknown) {

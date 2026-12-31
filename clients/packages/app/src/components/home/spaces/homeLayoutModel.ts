@@ -51,6 +51,8 @@ export interface HomeWidgetRecord {
   /** On the row of the Regular widget before it. */
   readonly beside?: boolean | undefined;
   readonly title?: string | undefined;
+  readonly seedKey?: string | undefined;
+  readonly viewRev?: number | undefined;
   readonly builtin?: HomeBuiltinWidget | undefined;
   /** The Loop's or schedule's Task conversation. */
   readonly loopId?: string | undefined;

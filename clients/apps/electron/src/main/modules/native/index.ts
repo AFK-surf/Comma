@@ -193,6 +193,7 @@ export interface ComputeNodeProvider {
   state(input: void): Promise<ComputeNodeState> | ComputeNodeState;
   configure(input: ComputeNodeConfigureInput): Promise<ComputeNodeState>;
   refresh(input: void): Promise<ComputeNodeState>;
+  openLogs(input: void): Promise<void>;
   clearCache(input: void): Promise<ComputeNodeState>;
   retry(input: void): Promise<ComputeNodeState>;
 }

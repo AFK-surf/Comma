@@ -5131,33 +5131,37 @@ defmodule SalixIM.ProviderHTTP do
   end
 
   # A bot with privacy mode off, or a group admin, receives every group
-  # message. Only a private chat, an @mention, a command, or a reply to the bot
+  # message. Only a private chat, an @mention, one of this bot's commands (or a
+  # slash command explicitly addressed to `@this_bot`), or a reply to the bot
   # wakes the Router; for unwatched groups, other group traffic (an automated
-  # broadcast every few minutes) is kept as context without a round of its own,
-  # so it never queues ahead of the people the Router serves, while watched
-  # groups route it directly to GroupTriage instead of enqueueing `context_only`
-  # to the Router. A command for another bot (`/command@other_bot`) does not
-  # wake this one.
+  # broadcast every few minutes, or bare slash commands meant for other bots)
+  # is kept as context without a round of its own, so it never queues ahead of
+  # the people the Router serves, while watched groups route it directly to
+  # GroupTriage instead of enqueueing `context_only` to the Router.
   defp telegram_addressed_to_bot?(connect, message) do
     chat = message["chat"] || %{}
     text = first_nonblank([message["text"], message["caption"]])
-    username = trim(connect["bot_username"])
+    username = connect["bot_username"] |> trim() |> String.trim_leading("@")
     bot_id = trim(connect["bot_user_id"])
 
     entities =
       List.wrap(message["entities"]) ++ List.wrap(message["caption_entities"])
 
     trim(chat["type"]) == "private" or
-      (String.starts_with?(text, "/") and
-         not SalixIM.TelegramCommands.for_other_bot_command?(connect, text)) or
-      (username != "" and
-         String.contains?(String.downcase(text), "@" <> String.downcase(username))) or
+      SalixIM.TelegramCommands.addressed_to_bot?(connect, text) or
+      telegram_mentions_username?(text, username) or
       (bot_id != "" and
          Enum.any?(entities, fn entity ->
            is_map(entity) and entity["type"] == "text_mention" and
              trim(get_in(entity, ["user", "id"])) == bot_id
          end)) or
       (bot_id != "" and trim(get_in(message, ["reply_to_message", "from", "id"])) == bot_id)
+  end
+
+  defp telegram_mentions_username?(_text, ""), do: false
+
+  defp telegram_mentions_username?(text, username) do
+    Regex.match?(~r/(?<![A-Za-z0-9_])@#{Regex.escape(username)}(?![A-Za-z0-9_])/i, text)
   end
 
   @doc false

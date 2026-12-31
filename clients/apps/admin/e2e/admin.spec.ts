@@ -2725,6 +2725,15 @@ for (const width of [1280, 360]) {
       await page.getByRole("tab", { name: tab }).click();
       const panel = page.getByRole("tabpanel");
       await expect(panel).toBeVisible();
+      if (tab === "Plans") {
+        const hosted = panel.getByRole("region", { name: "Hosted models" });
+        // A section can clip its first button without widening the panel.
+        for (const name of [/^Personal\b/, "Limit models", "Save hosted models"]) {
+          await expect(hosted.getByRole("button", { name })).toBeInViewport({
+            ratio: 1,
+          });
+        }
+      }
       const bounds = await panel.boundingBox();
       expect(bounds?.x).toBeGreaterThanOrEqual(0);
       expect((bounds?.x ?? 0) + (bounds?.width ?? 0)).toBeLessThanOrEqual(width);

@@ -170,3 +170,15 @@ test "question deciders: rot_slice goes round from where it left" {
   debug_assert(s1 == ["a", "b"] && s2 == ["c", "d"] && s3 == ["e", "a"] && n3 == 1, "round")
   debug_assert(rot_slice(ids, 0, 2) == ([], 0) && rot_slice([], 3, 2) == ([], 0), "none")
 }
+
+test "silent_answer: dismiss skip and action=close choice are silent while decide skip stays visible" {
+  let q_dismiss = qd_msg("{\"message_id\":\"qd\",\"seq\":1,\"kind\":\"message\",\"actor_type\":\"agent\",\"agent_id\":\"ag_1\",\"content\":[{\"type\":\"question\",\"prompt\":\"Follow up?\",\"skip_behavior\":\"dismiss\",\"multi_select\":false,\"allow_other\":true,\"choices\":[{\"id\":\"act\",\"label\":\"Do it\"},{\"id\":\"close_opt\",\"label\":\"Dismiss\",\"action\":\"close\"}]}]}")
+  let q_decide = qd_question("qdec", 2)
+  let a_dismiss_skip = qd_msg("{\"message_id\":\"ad1\",\"seq\":3,\"kind\":\"message\",\"actor_type\":\"user\",\"reply_to_message_id\":\"qd\",\"content\":[{\"type\":\"text\",\"text\":\"Dismissed.\"},{\"type\":\"question_answer\",\"question_message_id\":\"qd\",\"choice_ids\":[],\"skipped\":true}]}")
+  let a_close_pick = qd_msg("{\"message_id\":\"ad2\",\"seq\":4,\"kind\":\"message\",\"actor_type\":\"user\",\"reply_to_message_id\":\"qd\",\"content\":[{\"type\":\"text\",\"text\":\"Dismiss\"},{\"type\":\"question_answer\",\"question_message_id\":\"qd\",\"choice_ids\":[\"close_opt\"],\"skipped\":false}]}")
+  let a_decide_skip = qd_msg("{\"message_id\":\"ad3\",\"seq\":5,\"kind\":\"message\",\"actor_type\":\"user\",\"reply_to_message_id\":\"qdec\",\"content\":[{\"type\":\"text\",\"text\":\"Skip this question. You decide.\"},{\"type\":\"question_answer\",\"question_message_id\":\"qdec\",\"choice_ids\":[],\"skipped\":true}]}")
+  let all = [q_dismiss, q_decide, a_dismiss_skip, a_close_pick, a_decide_skip]
+  debug_assert(silent_answer(a_dismiss_skip, all, omit_empty_text=false), "dismiss skip is silent")
+  debug_assert(silent_answer(a_close_pick, all, omit_empty_text=false), "action=close choice is silent")
+  debug_assert(!silent_answer(a_decide_skip, all, omit_empty_text=false), "decide skip stays visible")
+}

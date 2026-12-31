@@ -83,10 +83,10 @@ test "attachments: a message takes eight uploads and fifty files from this compu
 test "clipboard: a pasted picture or files attach; words alone do not; no picture is not claimed copied (clipboard-image)" {
   let b = signed_in()
   let held : Array[ClipSaid] = [
-    ClipSaid::{ text: "", png: png(), files: [], picture_problem: "" },
-    ClipSaid::{ text: "just words", png: Bytes::new(0), files: [], picture_problem: "" },
-    ClipSaid::{ text: "", png: png(), files: [("notes.md", bytes_of(5)), ("plan.pdf", bytes_of(9))], picture_problem: "" },
-    ClipSaid::{ text: "", png: Bytes::new(0), files: [], picture_problem: "too_large" },
+    ClipSaid::{ text: "", png: png(), files: [], folders: [], picture_problem: "" },
+    ClipSaid::{ text: "just words", png: Bytes::new(0), files: [], folders: [], picture_problem: "" },
+    ClipSaid::{ text: "", png: png(), files: [("notes.md", bytes_of(5)), ("plan.pdf", bytes_of(9))], folders: [], picture_problem: "" },
+    ClipSaid::{ text: "", png: Bytes::new(0), files: [], folders: [], picture_problem: "too_large" },
   ]
   let put : Array[Bytes] = []
   let clip = install_clipboard(b, port=fake_clip_port(held, put))
@@ -488,8 +488,8 @@ test "P1-301 host: FilesHost runs fit_image & FitPath on background worker, bind
 test "P1-301 review: delayed paste keeps original thread and discards on workspace switch or sign-out" {
   let b = signed_in()
   let clip = install_clipboard(b, port=fake_clip_port([
-    ClipSaid::{ text: "", png: Bytes::new(0), files: [("fixture.txt", bytes_of(5))], picture_problem: "" },
-    ClipSaid::{ text: "", png: Bytes::new(0), files: [("stale.txt", bytes_of(5))], picture_problem: "" },
+    ClipSaid::{ text: "", png: Bytes::new(0), files: [("fixture.txt", bytes_of(5))], folders: [], picture_problem: "" },
+    ClipSaid::{ text: "", png: Bytes::new(0), files: [("stale.txt", bytes_of(5))], folders: [], picture_problem: "" },
   ], []))
   debug_assert(b.model.thread_now() == "home" && clip.paste(), "paste started on home")
   b.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Chat("another-thread")))
@@ -703,7 +703,7 @@ test "P1-301 R3: explicit composer owns its paperclip answer and focused compose
   let b = signed_in()
   let field = ui::Field::new()
   let clip = install_clipboard(b, port=fake_clip_port([
-    ClipSaid::{ text: "", png: Bytes::new(0), files: [("pasted.txt", bytes_of(5))], picture_problem: "" },
+    ClipSaid::{ text: "", png: Bytes::new(0), files: [("pasted.txt", bytes_of(5))], folders: [], picture_problem: "" },
   ], []))
   let t = ui::Tester::tree(fn(root : view::View) {
     let _ = root.fill()
@@ -1890,4 +1890,39 @@ test "P-650: an archived Task's message takes no file or path let go on the wind
   let_go()
   debug_assert(count() == 2, "restored: both, \{count()}")
   t.dispose()
+}
+
+test "clipboard: copied folders write their paths into the draft, alongside files when mixed, and never attach icons" {
+  let b = signed_in()
+  let draft = fn(thread : String) { signals::untracked(fn() { b.model.draft_for(thread) }) }
+  let write = fn(words : String) { b.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::SetDraft("home", words)))) }
+  let held : Array[ClipSaid] = [
+    ClipSaid::{ text: "project", png: png(), files: [], folders: ["/Users/lin/project", "/Users/lin/My folder"], picture_problem: "" },
+    ClipSaid::{ text: "notes.md\nother", png: Bytes::new(0), files: [("notes.md", bytes_of(5))], folders: ["/Users/lin/other"], picture_problem: "too_large" },
+    ClipSaid::{ text: "stale", png: Bytes::new(0), files: [], folders: ["/Users/lin/stale"], picture_problem: "" },
+  ]
+  let clip = install_clipboard(b, port=fake_clip_port(held, []))
+  write("Look at")
+  debug_assert(clip.paste(), "folder read starts")
+  clip.pump()
+  debug_assert(draft("home") == "Look at /Users/lin/project /Users/lin/My folder", "folder paths appended: " + draft("home"))
+  debug_assert(attached(b).length() == 0 && clip.attached == 0 && clip.refused == 0, "folders attach nothing and ignore icon png")
+
+  debug_assert(clip.paste(), "mixed folder+file read starts")
+  clip.pump()
+  debug_assert(draft("home") == "Look at /Users/lin/project /Users/lin/My folder /Users/lin/other", "mixed folder path appended: " + draft("home"))
+  debug_assert(attached(b) == ["notes.md"] && clip.attached == 1 && clip.refused == 0, "mixed file attached without too_large refusal")
+
+  // Workspace switch while clipboard read is in flight discards stale folders.
+  debug_assert(clip.paste(), "stale read starts")
+  b.model.ui.workspace_id.set("ws-other")
+  clip.pump()
+  debug_assert(draft("home") == "Look at /Users/lin/project /Users/lin/My folder /Users/lin/other", "workspace switch drops stale folder paste")
+
+  // Non-conversation composers (New Task, question card, Quick Chat) take files alone, never folder paths.
+  let ws = signals::untracked(fn() { b.model.ui.workspace_id.get() })
+  for thread in [comma_app_state::new_task_thread, comma_app_state::card_thread("q1"), comma_app_state::quick_chat_thread_for(ws)] {
+    clip.take_for(thread, ClipSaid::{ text: "dir", png: png(), files: [], folders: ["/Users/lin/dir"], picture_problem: "" })
+    debug_assert(draft(thread) == "", "non-conversation composer ignores folder paths: " + thread)
+  }
 }

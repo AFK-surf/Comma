@@ -74,7 +74,7 @@ export function useComputeNode() {
   }, [available, bridge, apply]);
 
   const run = useCallback(
-    async (action: () => Promise<ComputeNodeState>) => {
+    async (action: () => Promise<ComputeNodeState | void>) => {
       if (!available || !bridge || pendingRef.current) return;
       pendingCount.current += 1;
       pendingRef.current = true;
@@ -82,7 +82,7 @@ export function useComputeNode() {
       setError(null);
       try {
         const next = await action();
-        if (active.current) apply(next);
+        if (next) apply(next);
       } catch {
         if (active.current) setError(mRef.current.compute_action_failed());
       } finally {
@@ -105,6 +105,10 @@ export function useComputeNode() {
     () => run(() => bridge!.computeNode.refresh()),
     [bridge, run]
   );
+  const openLogs = useCallback(
+    () => run(() => bridge!.computeNode.openLogs()),
+    [bridge, run]
+  );
   const clearCache = useCallback(
     () => run(() => bridge!.computeNode.clearCache()),
     [bridge, run]
@@ -122,6 +126,7 @@ export function useComputeNode() {
     error,
     configure,
     refresh,
+    openLogs,
     clearCache,
     retry,
   };

@@ -6,7 +6,12 @@ import type {
   UpcomingMeetingItem,
   UpcomingMeetingPlatform,
 } from "@comma/core/contract";
-import { formatRelativeTime, type CommaLocale } from "@comma/i18n";
+import {
+  meetingExcerpt,
+  resolveLocale,
+  formatRelativeTime,
+  type CommaLocale,
+} from "@comma/i18n";
 import { useCommaLocale, useCommaMessages } from "@comma/i18n/react";
 import type {
   RecommendationEnvelope,
@@ -38,7 +43,10 @@ import type { TaskViewModel } from "../tasks/useWorkspaceTasks";
 import { HomeCalendarConnectMenu } from "./HomeCalendarConnectMenu";
 import type { HomeReviewItem } from "./homeReviewModels";
 import type { WidgetPosterPayload } from "../chat/share-image/renderWidgetPosterCanvas";
-import type { HomeLayoutAdapter } from "./spaces/homeLayoutAdapter";
+import {
+  useHomeRefreshingIds,
+  type HomeLayoutAdapter,
+} from "./spaces/homeLayoutAdapter";
 import {
   isMaking,
   type HomeSpaceRecord,
@@ -542,7 +550,10 @@ export function buildHomeDeskReminders({
     .toSorted((left, right) => right.updatedAt - left.updatedAt)
     .map((task) => {
       const meta =
-        task.latestAgentText?.trim() || task.lastMessage?.content?.trim() || undefined;
+        meetingExcerpt(
+          task.latestAgentText?.trim() || task.lastMessage?.content,
+          resolveLocale([locale])
+        ) || undefined;
       return {
         id: `todo:task:${task.id}`,
         kind: "workspace_task",
@@ -563,8 +574,10 @@ export function buildHomeDeskReminders({
       const meta =
         task.loopStop?.text ||
         task.loopStanding?.text ||
-        task.latestAgentText?.trim() ||
-        task.lastMessage?.content?.trim() ||
+        meetingExcerpt(
+          task.latestAgentText?.trim() || task.lastMessage?.content,
+          resolveLocale([locale])
+        ) ||
         undefined;
       const metaTitle = task.loopStop ? undefined : task.loopStanding?.title;
       return {
@@ -666,9 +679,10 @@ export function buildHomeDeskReminders({
     const meta =
       names.length > 0
         ? names.join(", ")
-        : task.latestAgentText?.trim() ||
-          task.lastMessage?.content?.trim() ||
-          undefined;
+        : meetingExcerpt(
+            task.latestAgentText?.trim() || task.lastMessage?.content,
+            resolveLocale([locale])
+          ) || undefined;
     const otherCount =
       task.togetherCount !== undefined
         ? skippedSelf
@@ -993,6 +1007,7 @@ export const HomeDeskReminders = memo(function HomeDeskReminders({
               <DynamicUiLinkContext.Provider value={onOpenUrl}>
                 <WidgetPage
                   answers={widget.answers}
+                  homeLayout={homeLayout}
                   id={widget.id}
                   onAnswers={(answers) => homeLayout.keepAnswers(widget.id, answers)}
                   onExpand={onOpenWidget && (() => onOpenWidget(widget))}
@@ -1196,7 +1211,6 @@ export const HomeDeskReminders = memo(function HomeDeskReminders({
       draftKey={own.key}
       layout={homeLayout}
       loops={loops}
-      onConnectApps={onConnectApps}
       onAsk={onAsk}
       strip={
         running.length > 0 ? (
@@ -1216,6 +1230,7 @@ export const HomeDeskReminders = memo(function HomeDeskReminders({
 /** The page Comma made. The card keeps its skeleton until it is read. */
 function WidgetPage({
   answers,
+  homeLayout,
   id,
   onAnswers,
   onExpand,
@@ -1226,6 +1241,7 @@ function WidgetPage({
   workspaceId,
 }: {
   answers: HomeWidgetRecord["answers"];
+  homeLayout: HomeLayoutAdapter;
   id: string;
   onAnswers: (answers: NonNullable<HomeWidgetRecord["answers"]>) => void;
   onExpand: (() => void) | undefined;
@@ -1236,6 +1252,8 @@ function WidgetPage({
   workspaceId: string;
 }) {
   const { hue } = useSpaceChromeLook();
+  const refreshingIds = useHomeRefreshingIds(homeLayout);
+  const refreshing = refreshingIds.has(id);
   // The widget's own read (DynamicUiWidget); the two share it.
   const { value, error } = useTopic(
     payload
@@ -1266,7 +1284,7 @@ function WidgetPage({
       workspaceId={workspaceId}
       {...(onExpand ? { onExpand } : {})}
       {...(onPrompt ? { onPrompt } : {})}
-      {...(onRefresh ? { onRefresh } : {})}
+      {...(onRefresh ? { onRefresh, refreshing } : {})}
     />
   );
 }
@@ -1309,9 +1327,10 @@ export function buildWidgetPosterPayload({
     if (!loop) return undefined;
     const { latestAgentText, loop: standing, loopStanding, loopStop } = loop.task;
     const summary =
-      latestAgentText?.trim() ||
-      loop.task.lastMessage?.content?.trim() ||
-      messages.home_widget_loop_waiting();
+      meetingExcerpt(
+        latestAgentText?.trim() || loop.task.lastMessage?.content,
+        locale
+      ) || messages.home_widget_loop_waiting();
     const checked = standing?.lastWakeAt;
     const statusText = loopStop
       ? loopStop.text
@@ -1550,9 +1569,10 @@ function LoopFace({
   return (
     <>
       <p className="comma-widget-text">
-        {latestAgentText?.trim() ||
-          loop.task.lastMessage?.content?.trim() ||
-          messages.home_widget_loop_waiting()}
+        {meetingExcerpt(
+          latestAgentText?.trim() || loop.task.lastMessage?.content,
+          locale
+        ) || messages.home_widget_loop_waiting()}
       </p>
       <div
         className="comma-widget-foot"
@@ -1759,7 +1779,7 @@ function HomeDailyCollabRow({
           actions={[
             {
               hierarchy: "secondary-gray",
-              label: messages.people_cancel(),
+              label: messages.people_member_leave_stay(),
               onPress: () => setConfirmingLeave(false),
             },
             {
@@ -1776,7 +1796,11 @@ function HomeDailyCollabRow({
           onOpenChange={(open) => {
             if (!open) setConfirmingLeave(false);
           }}
-          title={messages.people_member_leave_title()}
+          title={
+            collab.title.trim()
+              ? messages.people_member_leave_title_named({ title: collab.title.trim() })
+              : messages.people_member_leave_title()
+          }
         />
       ) : null}
       {confirmingClose && hostedCollabTask ? (

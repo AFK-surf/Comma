@@ -235,7 +235,7 @@ test "Home's connected apps: one per app by its id (dedupeSourcesByApp), two app
     }
     Err(_) => abort("json")
   }
-  let feed = routines_feed(comma_core::RecommendationsView::{ workspace: "ws_p", envelope: Some(env), failure: None, discovering: false, refreshing: false, dismiss_failed_seq: 0, dismiss_settled_seq: 0 })
+  let feed = routines_feed(comma_core::RecommendationsView::{ workspace: "ws_p", envelope: Some(env), failure: None, discovering: false, refreshing: false, server_refreshing: false, dismiss_failed_seq: 0, dismiss_settled_seq: 0 })
   let ids : Array[String] = []
   for x in feed.sources {
     ids.push(x.app_id)
@@ -285,7 +285,7 @@ test "Home's briefing: the page a row opens is read through the connection its o
     }
     Err(_) => abort("json")
   }
-  let feed = routines_feed(comma_core::RecommendationsView::{ workspace: "ws_p", envelope: Some(env), failure: None, discovering: false, refreshing: false, dismiss_failed_seq: 0, dismiss_settled_seq: 0 })
+  let feed = routines_feed(comma_core::RecommendationsView::{ workspace: "ws_p", envelope: Some(env), failure: None, discovering: false, refreshing: false, server_refreshing: false, dismiss_failed_seq: 0, dismiss_settled_seq: 0 })
   debug_assert(feed.cards.length() == 1 && feed.cards[0].items.length() == rows.length(), "every row read")
   for i, r in rows {
     let got = comma_app_state::routine_review("Mail", feed.cards[0].items[i]).action_connection_id
@@ -305,7 +305,7 @@ test "Home's briefing: the summary's links reach the model with the app of the s
     }
     Err(_) => abort("json")
   }
-  let feed = routines_feed(comma_core::RecommendationsView::{ workspace: "ws_p", envelope: Some(env), failure: None, discovering: false, refreshing: false, dismiss_failed_seq: 0, dismiss_settled_seq: 0 })
+  let feed = routines_feed(comma_core::RecommendationsView::{ workspace: "ws_p", envelope: Some(env), failure: None, discovering: false, refreshing: false, server_refreshing: false, dismiss_failed_seq: 0, dismiss_settled_seq: 0 })
   debug_assert(feed.known_sources.length() == 2 && feed.sources.length() == 1, "every source known, one turned on")
   debug_assert(feed.summary_links.length() == 1, "one link: \{feed.summary_links.length()}")
   let l = feed.summary_links[0]

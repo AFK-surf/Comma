@@ -637,7 +637,7 @@ describe("TeamOnboardingPage — S1 single-token default, error handling & S2a/S
       // 502 slack_unavailable -> MUST stay in S1b with retryable error (never switch to S2b)
       mode = "502_unavail";
       await user.click(screen.getByRole("button", { name: "立即创建" }));
-      await screen.findByText("没建成，请稍后再试。");
+      await screen.findByText("没建成，稍后再试。");
       expect(screen.queryByLabelText(/Client Secret/)).toBeNull();
       expect(screen.getByRole("button", { name: "立即创建" })).toBeEnabled();
 
@@ -781,7 +781,7 @@ describe("TeamOnboardingPage — S1 single-token default, error handling & S2a/S
 
       // Default name "Comma" -> click "继续" -> S1b -> switch to manual 4 keys
       await user.click(screen.getByRole("button", { name: "继续" }));
-      await screen.findByRole("heading", { name: "让 Slack 创建「Comma」" });
+      await screen.findByRole("heading", { name: "让 Slack 创建“Comma”" });
 
       await user.click(
         screen.getByRole("button", { name: "公司不允许粘贴？改用手动填 4 个密钥" })

@@ -119,7 +119,7 @@ test "P1-094: mini app message card auto-probes, opens pinned version, shows ove
     }
   }
   debug_assert(opened_v3, "clicking mini app card emitted RunMiniAppVersion(a-standup, 3)")
-  debug_assert(m.sidebar_view().active() == "app:a-standup" && t.query(view::Role::Group, label="mini-app-chrome:a-standup") is Some(_), "the app beside the chat, in the sidebar: " + m.sidebar_view().active())
+  debug_assert(m.sidebar_view().active() == "app:a-standup@v3" && t.query(view::Role::Group, label="mini-app-chrome:a-standup") is Some(_), "the app beside the chat, in the sidebar: " + m.sidebar_view().active())
 
   // Overflow `...` menu contains Settings, Publish (real review_version=7), and Report (P1-9).
   t.click(view::Role::Button, label=msg("mini_app_actions"), within=t.get(view::Role::Group, label="Standup Board"))

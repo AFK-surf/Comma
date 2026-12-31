@@ -159,12 +159,29 @@ test "new task place: auto-picked local computer with 0 runs tries next online c
   let _ = m3.dispatch(AppAction::NewTaskComputerRunsLoaded(NewTaskComputerRuns::{ station: "st_empty", loading: false, failed: "", runs: [] }))
   debug_assert(ntp_target(m3) == Some(ntp_comp("st_empty")), "manual pick stays on st_empty")
 
-  // 4. Remembered online computer with 0 runs is not overwritten.
+  // 4. Remembered online computer with 0 runs falls back non-destructively to next online computer / TargetCloud
+  //    and clears `new_task_remembered_place_holds_for` so a `/new-task` card does not auto-submit onto the fallback.
   let m4 = ntp_open("station:st_empty")
-  let _ = m4.dispatch(AppAction::NewTaskPlacesKnown(Some([("st_empty", true)]), false))
-  debug_assert(ntp_target(m4) == Some(ntp_comp("st_empty")), "remembered online computer selected")
-  let _ = m4.dispatch(AppAction::NewTaskComputerRunsLoaded(NewTaskComputerRuns::{ station: "st_empty", loading: false, failed: "", runs: [] }))
-  debug_assert(ntp_target(m4) == Some(ntp_comp("st_empty")), "remembered online computer stays selected")
+  let _ = m4.dispatch(AppAction::NewTaskPlacesKnown(Some([("st_empty", true), ("st_ready", true)]), false))
+  debug_assert(ntp_target(m4) == Some(ntp_comp("st_empty")), "remembered online computer probed first")
+  debug_assert(m4.new_task_remembered_place_holds_for.get() != "", "remembered place initially holds")
+  let fx4 = m4.dispatch(AppAction::NewTaskComputerRunsLoaded(NewTaskComputerRuns::{ station: "st_empty", loading: false, failed: "", runs: [] }))
+  debug_assert(ntp_target(m4) == Some(ntp_comp("st_ready")) && fx4 == [], "remembered 0-model computer advances to st_ready without persisting")
+  debug_assert(m4.new_task_remembered_place_holds_for.get() == "", "fallback clears remembered_place_holds_for")
+  let fx4b = m4.dispatch(AppAction::NewTaskComputerRunsLoaded(NewTaskComputerRuns::{ station: "st_ready", loading: false, failed: "", runs: [] }))
+  debug_assert(ntp_target(m4) == Some(NewTaskTarget::TargetCloud) && fx4b == [], "falls back to TargetCloud when all online computers have 0 runs")
+
+  // 5. Settings › General `/new-task` choice editor (`new_task_choices_for`) preserves the remembered online computer
+  //    even when it has 0 runs, so the user can inspect and edit their saved default.
+  let m5 = AppModel::new(route=Route::Home)
+  m5.new_task_stays = true
+  let _ = m5.dispatch(AppAction::OpenSettings(SettingsTab::General))
+  let _ = m5.dispatch(AppAction::NewTaskChoices(true))
+  debug_assert(m5.new_task_for.get() == new_task_choices_for, "choices editor active")
+  let _ = m5.dispatch(AppAction::NewTaskRestore("station:st_empty", ""))
+  let _ = m5.dispatch(AppAction::NewTaskPlacesKnown(Some([("st_empty", true), ("st_ready", true)]), false))
+  let _ = m5.dispatch(AppAction::NewTaskComputerRunsLoaded(NewTaskComputerRuns::{ station: "st_empty", loading: false, failed: "", runs: [] }))
+  debug_assert(ntp_target(m5) == Some(ntp_comp("st_empty")), "choices editor preserves remembered computer even with 0 runs")
 }
 
 test "new task place: switching task -> request -> task preserves auto-fallback on empty runs without bouncing manual selection" {
@@ -186,4 +203,28 @@ test "new task place: switching task -> request -> task preserves auto-fallback 
   let _ = m2.dispatch(AppAction::NewTaskComputerRunsLoaded(NewTaskComputerRuns::{ station: "st_empty", loading: false, failed: "", runs: [] }))
   let _ = m2.dispatch(AppAction::NewTaskKind("task"))
   debug_assert(ntp_target(m2) == Some(ntp_comp("st_empty")), "manual pick stays on st_empty")
+}
+
+test "new task place: cold-start fallback to TargetCloud promotes to This computer when it comes online later, unless user manually committed to Cloud" {
+  // 1. Orphan `st_empty` online first -> 0 runs -> falls back to TargetCloud -> `st_local` (`This computer`) comes online -> promotes to `st_local`.
+  let m1 = ntp_open("station:st_empty")
+  let _ = m1.dispatch(AppAction::NewTaskPlacesKnown(Some([("st_empty", true)]), false))
+  let _ = m1.dispatch(AppAction::NewTaskComputerRunsLoaded(NewTaskComputerRuns::{ station: "st_empty", loading: false, failed: "", runs: [] }))
+  debug_assert(ntp_target(m1) == Some(NewTaskTarget::TargetCloud), "exhausted to TargetCloud while st_local not yet connected")
+  let _ = m1.dispatch(AppAction::NewTaskPlacesKnown(Some([("st_local", true), ("st_empty", true)]), false))
+  debug_assert(ntp_target(m1) == Some(ntp_comp("st_local")), "promotes to newly arrived st_local")
+
+  // 2. Explicitly saved `salix` (Cloud) does NOT promote when `st_local` comes online.
+  let m2 = ntp_open("salix")
+  let _ = m2.dispatch(AppAction::NewTaskPlacesKnown(Some([]), false))
+  let _ = m2.dispatch(AppAction::NewTaskPlacesKnown(Some([("st_local", true)]), false))
+  debug_assert(ntp_target(m2) == Some(NewTaskTarget::TargetCloud), "explicitly saved Cloud stays on Cloud")
+
+  // 3. Manual cloud model pick cancels late promotion.
+  let m3 = ntp_open("")
+  let _ = m3.dispatch(AppAction::NewTaskPlacesKnown(Some([("st_empty", true)]), false))
+  let _ = m3.dispatch(AppAction::NewTaskComputerRunsLoaded(NewTaskComputerRuns::{ station: "st_empty", loading: false, failed: "", runs: [] }))
+  let _ = m3.dispatch(AppAction::NewTaskModel("claude-sonnet-4-6"))
+  let _ = m3.dispatch(AppAction::NewTaskPlacesKnown(Some([("st_local", true), ("st_empty", true)]), false))
+  debug_assert(ntp_target(m3) == Some(NewTaskTarget::TargetCloud), "manual cloud model pick stays on Cloud")
 }

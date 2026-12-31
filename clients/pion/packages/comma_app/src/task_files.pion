@@ -763,6 +763,7 @@ pub fn task_files_section(p : view::View, f : Frame, id : String) -> Unit {
   let doc_importing = signals::signal(false)
   let reviewing = signals::signal(false)
   let removing : signals::Signal[String] = signals::signal("")
+  let removing_title : signals::Signal[String] = signals::signal("")
   let asks_remove = signals::signal(false)
   let read = fn() { m.ask_work(comma_app_state::WorkCmd::ReadFiles(id)) }
   let _ = p.at_moment(0.0, read)
@@ -781,9 +782,16 @@ pub fn task_files_section(p : view::View, f : Frame, id : String) -> Unit {
   doc_import_dialog(p, f, id, doc_importing)
   change_dialog(p, f, id, reviewing)
   gone_with_workspace(p, m, asks_remove, fn() { () })
-  comma_ui::dialog_node(f.layer, asks_remove, fn() { msg("doc_snapshot_remove_title") }, owner=p, description=fn() { msg("doc_snapshot_remove_description") }, actions=fn(a : view::View) {
-    let _ = comma_ui::dialog_action_node(a, fn() { msg("doc_import_cancel") }, fn() { comma_ui::cause(fn() { asks_remove.set(false) }) })
-    let _ = comma_ui::dialog_action_node(a, fn() { msg("doc_snapshot_remove") }, fn() {
+  comma_ui::dialog_node(f.layer, asks_remove, fn() {
+    let t = removing_title.get().trim().to_string()
+    if t != "" {
+      msg("doc_snapshot_remove_title_named", args=[("title", t)])
+    } else {
+      msg("doc_snapshot_remove_title")
+    }
+  }, owner=p, description=fn() { msg("doc_snapshot_remove_description") }, actions=fn(a : view::View) {
+    let _ = comma_ui::dialog_action_node(a, fn() { msg("doc_snapshot_remove_keep") }, fn() { comma_ui::cause(fn() { asks_remove.set(false) }) })
+    let _ = comma_ui::dialog_action_node(a, fn() { msg("doc_snapshot_remove_confirm") }, fn() {
       comma_ui::cause(fn() { asks_remove.set(false) })
       m.ask_work(comma_app_state::WorkCmd::RemoveDoc(id, signals::untracked(fn() { removing.get() })))
     }, hierarchy=comma_ui::Hierarchy::Destructive)
@@ -860,6 +868,7 @@ pub fn task_files_section(p : view::View, f : Frame, id : String) -> Unit {
             if d.removable {
               rows.push(comma_ui::menu_item(msg("doc_snapshot_remove"), fn() {
                 removing.set(d.slug)
+                removing_title.set(d.title)
                 comma_ui::cause(fn() { asks_remove.set(true) })
               }, divided=true, danger=true))
             }

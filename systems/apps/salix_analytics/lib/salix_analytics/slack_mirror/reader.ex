@@ -50,10 +50,11 @@ defmodule SalixAnalytics.SlackMirror.Reader do
   @thread_option_keys [:limit, :max_bytes]
   @serve_option_keys [:limit, :cursor, :oldest, :latest, :inclusive]
   @default_serve_limit 100
-  @serve_row_keys @thread_row_keys
+  @serve_row_keys @thread_row_keys ++ ["observed_ts_us"]
   @pin_keys ~w(message_ts_us message_ts pinned_by pinned_ts version deleted)
   @metadata_keys ~w(message_ts_us message_ts deleted metadata)
   @payload_lookup_keys ~w(message_ts_us payload observed_ts_us)
+  @payload_lookup_keys_with_version ~w(message_ts_us version payload observed_ts_us)
   @reaction_row_keys ~w(message_ts_us user_id reaction version deleted)
   @reaction_pair_keys ~w(channel_id message_ts_us user_id reaction version deleted)
 
@@ -534,7 +535,8 @@ defmodule SalixAnalytics.SlackMirror.Reader do
            ClickHouseRead.run(
              &search_sql(&1, parsed),
              search_binds(scope, parsed),
-             query: "slack_mirror_search"
+             query: "slack_mirror_search",
+             settings: [do_not_merge_across_partitions_select_final: 1]
            ),
          {:ok, normalized} <- normalize_search_rows(rows, scope, parsed.channel_id) do
       page = Enum.take(normalized, parsed.limit)
@@ -1125,7 +1127,16 @@ defmodule SalixAnalytics.SlackMirror.Reader do
   defp decode_tail(_rows), do: {:error, :invalid_slack_mirror_row}
 
   defp valid_row?(row, scope, keys) when is_map(row) do
-    exact_keys?(row, keys) and
+    keys_ok? =
+      if keys == @serve_row_keys do
+        exact_keys?(row, @thread_row_keys) or
+          (exact_keys?(row, @serve_row_keys) and valid_uint?(row["observed_ts_us"]))
+      else
+        exact_keys?(row, keys) and
+          (not Enum.member?(keys, "observed_ts_us") or valid_uint?(row["observed_ts_us"]))
+      end
+
+    keys_ok? and
       Enum.all?(@scope_keys, &(row[&1] == scope[&1])) and
       valid_uint?(row["message_ts_us"]) and valid_uint?(row["version"]) and
       is_boolean(row["deleted"]) and
@@ -1328,7 +1339,7 @@ defmodule SalixAnalytics.SlackMirror.Reader do
   end
 
   defp slack_object(row, stored, reactions, pin, metadata) do
-    payload = decode_json(payload_bytes(stored)) || decode_json(row["payload"]) || %{}
+    {payload, reaction_cut} = select_payload_and_cut(row, stored)
 
     message =
       payload
@@ -1339,13 +1350,30 @@ defmodule SalixAnalytics.SlackMirror.Reader do
       |> put_if_present("text", row["text"])
 
     message
-    |> overlay_reactions(reactions, observed_ts_us(stored))
+    |> overlay_reactions(reactions, reaction_cut)
     |> overlay_pin(pin, row["channel_id"])
     |> overlay_metadata(metadata)
   end
 
+  defp select_payload_and_cut(row, stored) do
+    stored_allowed? =
+      is_map(stored) and
+        (not Map.has_key?(stored, "version") or stored["version"] >= row["version"] or
+           (row["payload"] in [nil, ""] and row["deleted"] != true))
+
+    with true <- stored_allowed?,
+         %{} = stored_payload <- decode_json(payload_bytes(stored)) do
+      {stored_payload, observed_ts_us(stored)}
+    else
+      _ ->
+        case decode_json(row["payload"]) do
+          %{} = row_payload -> {row_payload, observed_ts_us(row)}
+          _ -> {%{}, 0}
+        end
+    end
+  end
+
   defp payload_bytes(%{"payload" => payload}), do: payload
-  defp payload_bytes(payload) when is_binary(payload), do: payload
   defp payload_bytes(_stored), do: nil
 
   defp observed_ts_us(%{"observed_ts_us" => ts}) when is_integer(ts) and ts > 0, do: ts
@@ -1550,7 +1578,11 @@ defmodule SalixAnalytics.SlackMirror.Reader do
 
   defp valid_payload_lookup?(rows, keys) when is_list(rows) do
     Enum.all?(rows, fn row ->
-      exact_keys?(row, @payload_lookup_keys) and row["message_ts_us"] in keys and
+      keys_ok? =
+        exact_keys?(row, @payload_lookup_keys) or
+          (exact_keys?(row, @payload_lookup_keys_with_version) and valid_uint?(row["version"]))
+
+      keys_ok? and row["message_ts_us"] in keys and
         is_binary(row["payload"]) and valid_uint?(row["observed_ts_us"])
     end)
   end
@@ -1624,7 +1656,7 @@ defmodule SalixAnalytics.SlackMirror.Reader do
       tenant_id, workspace_id, channel_id, message_ts_us, message_ts, thread_ts,
       version, deleted, actor_kind, actor_id, actor_label, subtype, text,
       #{ingest_at_iso8601_sql("ingest_at")} AS ingest_at,
-      payload
+      payload, observed_ts_us
     FROM #{database}.slack_messages FINAL
     WHERE tenant_id = {tenant_id:String}
       AND workspace_id = {workspace_id:String}
@@ -1650,7 +1682,7 @@ defmodule SalixAnalytics.SlackMirror.Reader do
       tenant_id, workspace_id, channel_id, message_ts_us, message_ts, thread_ts,
       version, deleted, actor_kind, actor_id, actor_label, subtype, text,
       #{ingest_at_iso8601_sql("ingest_at")} AS ingest_at,
-      payload
+      payload, observed_ts_us
     FROM #{database}.slack_messages FINAL
     WHERE tenant_id = {tenant_id:String}
       AND workspace_id = {workspace_id:String}
@@ -1701,7 +1733,7 @@ defmodule SalixAnalytics.SlackMirror.Reader do
 
   defp payload_lookup_sql(database, key_count) do
     """
-    SELECT message_ts_us, payload, observed_ts_us
+    SELECT message_ts_us, version, payload, observed_ts_us
     FROM #{database}.slack_message_payloads FINAL
     WHERE tenant_id = {tenant_id:String}
       AND workspace_id = {workspace_id:String}
@@ -1821,23 +1853,18 @@ defmodule SalixAnalytics.SlackMirror.Reader do
       m.tenant_id, m.workspace_id, m.channel_id, m.message_ts_us, m.message_ts, m.thread_ts,
       m.version, m.deleted, m.actor_kind, m.actor_id, m.actor_label, m.subtype, m.text,
       #{ingest_at_iso8601_sql("m.ingest_at")} AS ingest_at,
-      m.payload
+      m.payload, m.observed_ts_us
     FROM #{database}.slack_messages AS m FINAL
-    LEFT JOIN #{database}.slack_message_payloads AS p FINAL ON
-      p.tenant_id = m.tenant_id
-      AND p.workspace_id = m.workspace_id
-      AND p.channel_id = m.channel_id
-      AND p.message_ts_us = m.message_ts_us
-    WHERE m.tenant_id = {tenant_id:String}
+    PREWHERE m.tenant_id = {tenant_id:String}
       AND m.workspace_id = {workspace_id:String}
-      AND m.deleted = false
       AND ({has_channel:UInt8} = 0 OR m.channel_id = {channel_id:String})
-      AND ({has_actor:UInt8} = 0 OR m.actor_id = {actor_id:String})
-      AND ({has_file:UInt8} = 0 OR m.file_count > 0)
       AND ({has_after:UInt8} = 0 OR (
             m.event_date >= {after_date:Date} AND m.message_ts_us >= {after_us:UInt64}))
       AND ({has_before:UInt8} = 0 OR (
             m.event_date < {before_date:Date} AND m.message_ts_us < {before_us:UInt64}))
+    WHERE m.deleted = false
+      AND ({has_actor:UInt8} = 0 OR m.actor_id = {actor_id:String})
+      AND ({has_file:UInt8} = 0 OR m.file_count > 0)
       AND #{term_predicates(parsed.groups, length(parsed.exclude_patterns))}
       AND ({has_cursor:UInt8} = 0 OR
            (m.message_ts_us, m.channel_id) #{compare}
@@ -1880,7 +1907,7 @@ defmodule SalixAnalytics.SlackMirror.Reader do
       else
         excludes =
           0..(exclude_count - 1)
-          |> Enum.map_join(" AND ", fn i -> "NOT #{content_match(offset + i)}" end)
+          |> Enum.map_join(" AND ", fn i -> "NOT #{exclude_match(offset + i)}" end)
 
         " AND #{excludes}"
       end
@@ -1896,7 +1923,7 @@ defmodule SalixAnalytics.SlackMirror.Reader do
         group =
           terms
           |> Enum.with_index(offset)
-          |> Enum.map_join(" AND ", fn {_term, index} -> candidate_match(index) end)
+          |> Enum.map_join(" AND ", fn {term, index} -> term_match(term, index) end)
 
         {acc ++ ["(#{group})"], offset + length(terms)}
       end)
@@ -1904,33 +1931,31 @@ defmodule SalixAnalytics.SlackMirror.Reader do
     {"(#{Enum.join(parts, " OR ")})", offset}
   end
 
-  # Positive recall may match serialized blocks JSON so a row whose
-  # projection columns are still empty remains a candidate. Exclusion must
-  # not reuse that predicate: `type` / `section` / `mrkdwn` live in the
-  # envelope, not in the message, and NOT-ing them drops every Block Kit
-  # post.
-  defp candidate_match(index) do
-    "(#{projected_text_match(index)} OR JSONExtractRaw(p.payload, 'blocks') ILIKE {term_#{index}:String})"
+  defp term_match(term, index) do
+    or_clause =
+      "(lowerUTF8(m.text) LIKE {term_#{index}:String} OR lowerUTF8(m.body_text) LIKE {term_#{index}:String})"
+
+    if unanchored_like_pattern?(term) do
+      "(concat(lowerUTF8(m.text), lowerUTF8(m.body_text)) LIKE {term_#{index}:String} AND #{or_clause})"
+    else
+      or_clause
+    end
   end
 
-  defp content_match(index) do
-    "(#{projected_text_match(index)} OR #{extracted_block_text_sql()} ILIKE {term_#{index}:String})"
+  defp unanchored_like_pattern?(pattern) when is_binary(pattern) and byte_size(pattern) >= 2 do
+    if String.starts_with?(pattern, "%") and String.ends_with?(pattern, "%") do
+      prefix = binary_part(pattern, 0, byte_size(pattern) - 1)
+      trailing_backslashes = byte_size(prefix) - byte_size(String.trim_trailing(prefix, "\\"))
+      rem(trailing_backslashes, 2) == 0
+    else
+      false
+    end
   end
 
-  defp projected_text_match(index) do
-    "m.text ILIKE {term_#{index}:String} OR m.body_text ILIKE {term_#{index}:String} OR p.text ILIKE {term_#{index}:String} OR p.body_text ILIKE {term_#{index}:String} OR JSONExtractString(p.payload, 'text') ILIKE {term_#{index}:String}"
-  end
+  defp unanchored_like_pattern?(_), do: false
 
-  defp extracted_block_text_sql do
-    # JSON-decoded string values of Block Kit content keys at any depth.
-    # `([^"]*)` stops at the first escaped quote and misses `Deploy "secret"`.
-    haystack =
-      "concat(ifNull(JSONExtractRaw(p.payload, 'blocks'), ''), ifNull(JSONExtractRaw(p.payload, 'attachments'), ''))"
-
-    pattern =
-      ~S{"(?:text|alt_text|title|subtitle|body|subtext|description|label|hint|placeholder|fallback|pretext|status)":"((?:[^"\\\\]|\\\\.)*)"}
-
-    "arrayStringConcat(arrayMap(x -> JSONExtractString(concat('{\"v\":\"', x, '\"}'), 'v'), extractAll(#{haystack}, '#{pattern}')), ' ')"
+  defp exclude_match(index) do
+    "(lowerUTF8(m.text) LIKE {term_#{index}:String} OR lowerUTF8(m.body_text) LIKE {term_#{index}:String})"
   end
 
   defp search_binds(scope, parsed) do
@@ -1956,7 +1981,7 @@ defmodule SalixAnalytics.SlackMirror.Reader do
       cursor_channel_id: parsed.cursor_channel_id || ""
     ] ++
       Enum.with_index(terms, fn pattern, index ->
-        {String.to_atom("term_#{index}"), pattern}
+        {String.to_atom("term_#{index}"), String.downcase(pattern)}
       end)
   end
 
@@ -1980,7 +2005,11 @@ defmodule SalixAnalytics.SlackMirror.Reader do
   defp normalize_search_rows(_rows, _scope, _channel_id), do: {:error, :invalid_slack_mirror_row}
 
   defp valid_search_row?(row, scope, channel_id) when is_map(row) do
-    exact_keys?(row, @serve_row_keys) and
+    keys_ok? =
+      exact_keys?(row, @thread_row_keys) or
+        (exact_keys?(row, @serve_row_keys) and valid_uint?(row["observed_ts_us"]))
+
+    keys_ok? and
       row["tenant_id"] == scope["tenant_id"] and
       row["workspace_id"] == scope["workspace_id"] and
       (is_nil(channel_id) or row["channel_id"] == channel_id) and
@@ -2085,7 +2114,7 @@ defmodule SalixAnalytics.SlackMirror.Reader do
 
   defp payload_pair_sql(database, pair_count) do
     """
-    SELECT channel_id, message_ts_us, payload, observed_ts_us
+    SELECT channel_id, message_ts_us, version, payload, observed_ts_us
     FROM #{database}.slack_message_payloads FINAL
     WHERE tenant_id = {tenant_id:String}
       AND workspace_id = {workspace_id:String}
@@ -2131,7 +2160,12 @@ defmodule SalixAnalytics.SlackMirror.Reader do
     allowed = MapSet.new(pairs)
 
     Enum.all?(rows, fn row ->
-      exact_keys?(row, ~w(channel_id message_ts_us payload observed_ts_us)) and
+      keys_ok? =
+        exact_keys?(row, ~w(channel_id message_ts_us payload observed_ts_us)) or
+          (exact_keys?(row, ~w(channel_id message_ts_us version payload observed_ts_us)) and
+             valid_uint?(row["version"]))
+
+      keys_ok? and
         {row["channel_id"], row["message_ts_us"]} in allowed and
         is_binary(row["payload"]) and valid_uint?(row["observed_ts_us"])
     end)

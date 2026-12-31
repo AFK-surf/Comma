@@ -88,7 +88,10 @@ describe("DeclarativeUiView (native React renderer)", () => {
     expect(screen.getByText("Boil 60s per side")).toBeTruthy();
 
     fireEvent.click(screen.getByRole("button", { name: "Order" }));
-    expect(onRequest).toHaveBeenCalledWith("Buy flour for 4 bagels");
+    expect(onRequest).toHaveBeenCalledWith(
+      "Buy flour for 4 bagels",
+      expect.any(String)
+    );
 
     act(() => clock.advance(1000));
     expect(onSaveState).toHaveBeenLastCalledWith({ servings: 4, showTip: true });
@@ -422,7 +425,10 @@ describe("DeclarativeUiView in a Home tile", () => {
     rerender(drawAt(payload, "expanded", { onExpand, onRequest }));
     expect(screen.queryByRole("button", { name: "Open" })).toBeNull();
     fireEvent.click(screen.getByRole("button", { name: "Send" }));
-    expect(onRequest).toHaveBeenCalledWith("Saved\nchoice: a\nsure: 3");
+    expect(onRequest).toHaveBeenCalledWith(
+      "Saved\nchoice: a\nsure: 3",
+      expect.any(String)
+    );
   });
 
   it("shows no choice as made until the person makes one", () => {
@@ -1380,5 +1386,104 @@ describe("DeclarativeUiView in a Home tile", () => {
     expect(onRefresh).toHaveBeenCalledTimes(1);
     expect(onRequest).not.toHaveBeenCalled();
     shownView.unmount();
+  });
+
+  it("auto-folds narrow 4-col pure-Metric Grid to 2x2, caps Small Grids to 2 cols, and never applies text-ellipsis to figures", () => {
+    const fourCol: DeclarativeUiPayload = {
+      version: 5,
+      summary: "Revenue Breakdown",
+      view: {
+        type: "surface",
+        title: "Revenue Breakdown",
+        children: [
+          {
+            type: "grid",
+            cols: 4,
+            children: [
+              { type: "metric", label: "Gross", value: "$123,456.78" },
+              { type: "metric", label: "ARR", value: "$1,234,567" },
+              { type: "metric", label: "Refunds", value: "-$42,890" },
+              { type: "metric", label: "Net MRR", value: "$98,765" },
+            ],
+          },
+        ],
+      },
+    };
+
+    const largeView = render(
+      <DeclarativeUiView
+        payload={fourCol}
+        size="large"
+        locale="en"
+        onSaveState={() => {}}
+        onRequest={() => {}}
+        onOpenLink={() => {}}
+        onError={() => {}}
+      />
+    );
+    const gridEl = largeView.container.querySelector(
+      "[style*='grid-template-columns']"
+    ) as HTMLElement | null;
+    expect(gridEl?.style.gridTemplateColumns).toBe("repeat(2, minmax(0, 1fr))");
+    expect(largeView.getByText("$123,456.78")).toBeTruthy();
+    expect(largeView.getByText("$1,234,567")).toBeTruthy();
+    largeView.unmount();
+
+    const smallView = render(
+      <DeclarativeUiView
+        payload={{
+          version: 5,
+          summary: "Daily Sales",
+          view: {
+            type: "surface",
+            title: "Daily Sales",
+            children: [
+              {
+                type: "grid",
+                cols: 3,
+                children: [
+                  { type: "metric", label: "Orders", value: 12580 },
+                  { type: "metric", label: "Revenue", value: 2280, unit: "$" },
+                  { type: "metric", label: "Conv", value: "18.4%" },
+                ],
+              },
+            ],
+          },
+        }}
+        size="small"
+        locale="en"
+        onSaveState={() => {}}
+        onRequest={() => {}}
+        onOpenLink={() => {}}
+        onError={() => {}}
+      />
+    );
+    const smallGrid = smallView.container.querySelector(
+      "[style*='grid-template-columns']"
+    ) as HTMLElement | null;
+    expect(smallGrid?.style.gridTemplateColumns).toBe("repeat(2, minmax(0, 1fr))");
+    smallView.unmount();
+  });
+
+  it("computeVisibleBudget deterministically budgets groups, strips trailing dividers, and counts hidden items", async () => {
+    const { computeVisibleBudget } = await import("../DeclarativeUiView");
+    const plan = computeVisibleBudget(
+      [60, 1, 90, 1, 90],
+      [false, true, false, true, false],
+      210,
+      12,
+      20
+    );
+    expect(plan.keptFlags).toEqual([true, true, true, false, false]);
+    expect(plan.hiddenCount).toBe(1);
+    const fitsAll = computeVisibleBudget(
+      [60, 1, 80, 1],
+      [false, true, false, true],
+      260,
+      12,
+      20
+    );
+    expect(fitsAll.keptFlags).toEqual([true, true, true, false]);
+    expect(fitsAll.hiddenCount).toBe(0);
   });
 });

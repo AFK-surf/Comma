@@ -1,7 +1,7 @@
 // Deterministic unit and real-loopback E2E tests for KR3 Batch 0:
 // - `station_mesh_http.pion`: `GET /overview` + strict `eligible_task_profiles` isolation + `workspace_was`
 //   + `/screens/*` 404 + 501 fallback + corrupted config 500 + idempotent headers
-// - `should_advertise_device_mesh`: `COMMA_STATION_MESH_EXPERIMENTAL` default-off gate
+// - `should_advertise_device_mesh`: default-on when `device_mode && device_mesh`, with `COMMA_STATION_MESH_EXPERIMENTAL=0` kill-switch
 // - Production `SalixMeshBridge` + `StationMeshTransport` + `run_station_mesh_http_loop` UDP loopback E2E
 
 import "base_codec"
@@ -301,24 +301,41 @@ fn test_connector_msg_params(msg : host_runtime::ConnectorMessage) -> json::Json
   }
 }
 
-test "station_mesh_http 5: should_advertise_device_mesh defaults false and requires COMMA_STATION_MESH_EXPERIMENTAL=1" {
-  assert(!should_advertise_device_mesh(true, true, None), "default None must be false")
-  assert(!should_advertise_device_mesh(true, true, Some("")), "empty string must be false")
-  assert(!should_advertise_device_mesh(true, true, Some("0")), "0 must be false")
-  assert(!should_advertise_device_mesh(true, true, Some("true")), "non-1 string must be false")
-  assert(!should_advertise_device_mesh(false, true, Some("1")), "device_mode=false must be false")
-  assert(!should_advertise_device_mesh(true, false, Some("1")), "device_mesh=false must be false")
+test "station_mesh_http 5: should_advertise_device_mesh defaults true for device_mode && device_mesh with COMMA_STATION_MESH_EXPERIMENTAL=0 kill-switch" {
+  // 1. Default (unset env) + device_mode=true, device_mesh=true -> true.
+  assert(should_advertise_device_mesh(true, true, None), "default None must be true")
+  assert(should_advertise_device_mesh(true, true, Some("")), "empty string must be true")
+  assert(should_advertise_device_mesh(true, true, Some("true")), "non-0 string must be true")
+  // 2. device_mesh=false -> false.
+  assert(!should_advertise_device_mesh(true, false, None), "device_mesh=false with None must be false")
+  assert(!should_advertise_device_mesh(true, false, Some("1")), "device_mesh=false with 1 must be false")
+  // 3. device_mode=false -> false.
+  assert(!should_advertise_device_mesh(false, true, None), "device_mode=false with None must be false")
+  assert(!should_advertise_device_mesh(false, true, Some("1")), "device_mode=false with 1 must be false")
+  // 4. Emergency kill-switch COMMA_STATION_MESH_EXPERIMENTAL=0 -> false.
+  assert(!should_advertise_device_mesh(true, true, Some("0")), "0 kill-switch must be false")
+  // 5. Legacy opt-in COMMA_STATION_MESH_EXPERIMENTAL=1 -> true.
   assert(should_advertise_device_mesh(true, true, Some("1")), "device_mode && device_mesh && 1 must be true")
 
-  let msg_off = build_relay_register_message("r1", "ep1", "sig1", should_advertise_device_mesh(true, true, None))
-  match json_get_field(test_connector_msg_params(msg_off), "mesh") {
-    None => ()
-    Some(_) => panic("mesh field must be omitted when experimental flag is unset")
-  }
-  let msg_on = build_relay_register_message("r2", "ep1", "sig1", should_advertise_device_mesh(true, true, Some("1")))
+  let msg_default = build_relay_register_message("r1", "ep1", "sig1", should_advertise_device_mesh(true, true, None))
   assert(
-    json_get_bool(test_connector_msg_params(msg_on), "mesh") == Some(true),
-    "mesh:true must be set when experimental flag is 1",
+    json_get_bool(test_connector_msg_params(msg_default), "mesh") == Some(true),
+    "mesh:true must be set by default when device_mode && device_mesh",
+  )
+  let msg_kill = build_relay_register_message("r2", "ep1", "sig1", should_advertise_device_mesh(true, true, Some("0")))
+  match json_get_field(test_connector_msg_params(msg_kill), "mesh") {
+    None => ()
+    Some(_) => panic("mesh field must be omitted when COMMA_STATION_MESH_EXPERIMENTAL=0")
+  }
+  let msg_mesh_off = build_relay_register_message("r3", "ep1", "sig1", should_advertise_device_mesh(true, false, None))
+  match json_get_field(test_connector_msg_params(msg_mesh_off), "mesh") {
+    None => ()
+    Some(_) => panic("mesh field must be omitted when device_mesh=false")
+  }
+  let msg_compat = build_relay_register_message("r4", "ep1", "sig1", should_advertise_device_mesh(true, true, Some("1")))
+  assert(
+    json_get_bool(test_connector_msg_params(msg_compat), "mesh") == Some(true),
+    "mesh:true must be set when legacy COMMA_STATION_MESH_EXPERIMENTAL=1 is set",
   )
 }
 
@@ -762,4 +779,59 @@ test "station_mesh_http 9: duplicate profile id in config.json returns 500" (w :
     json_get_str(body, "error") == Some("duplicate profile id in station config"),
     "expected duplicate profile id in station config error",
   )
+}
+
+test "station_mesh_http 10: StatusTracker latches auth_required across transient retries and GET /overview projects connectorState" (w : World) {
+  let tmp = match fs::create_temp_dir(w, fs::temp_dir(w), "mesh-http-auth-") {
+    Ok(d) => d
+    Err(e) => panic("create_temp_dir failed: " + e.to_string())
+  }
+  let instances_dir = fs::join(tmp, "connector/instances")
+  let _ = fs::create_dir_all(w, instances_dir)
+  let _ = fs::write_file(w, fs::join(tmp, "config.json"), "{\"profiles\":[]}".to_bytes())
+  let dev_cfg = fs::join(instances_dir, "device.json")
+  let _ = fs::write_file(w, dev_cfg, "{\"comma\":{\"workspace_id\":\"ws-a\"},\"connector\":{\"connector_token\":\"tok\"}}".to_bytes())
+
+  let tracker = status_tracker_new(dev_cfg + ".status.json", "https://api.comma.test", "")
+  tracker.update_state(w, "auth_required", empty_status_identity(), "auth", "station authentication failed (403): revoked", 2000L, false, 100L)
+  // Transient redial ("connecting" -> transport "reconnecting") must keep auth_required latched.
+  tracker.update_state(w, "connecting", empty_status_identity(), "", "", 0L, false, 101L)
+  tracker.update_state(w, "reconnecting", empty_status_identity(), "server", "connection reset by peer", 4000L, false, 102L)
+  assert(tracker.current.state == "auth_required", "expected auth_required to stay latched, got " + tracker.current.state)
+  assert(tracker.current.last_error_class == "auth", "expected auth error class preserved, got " + tracker.current.last_error_class)
+  assert(tracker.current.consecutive_failures == 2, "expected consecutive_failures == 2")
+
+  let ctx = StationMeshHttpContext::{ data_dir: tmp, config_lock: Mutex::new(()) }
+  let reply_auth = dispatch_station_mesh_http(
+    w,
+    ctx,
+    mesh_http_test_req("GET", "/overview", Some("salix:device"), "ws-a", false),
+  )
+  let (st_a, _, body_a) = mesh_http_expect_buffered(reply_auth)
+  assert(st_a == 200, "overview must return 200")
+  assert(json_get_str(body_a, "connectorState") == Some("auth_required"), "overview must project connectorState == auth_required")
+
+  // Unconfigured sibling host must never read device.json's status or accept traversal.
+  let reply_other = dispatch_station_mesh_http(
+    w,
+    ctx,
+    mesh_http_test_req("GET", "/overview", Some("salix:ws-other"), "ws-a", false),
+  )
+  let (_, _, body_other) = mesh_http_expect_buffered(reply_other)
+  assert(json_get_str(body_other, "connectorState") is None, "unconfigured host must have null connectorState")
+
+  // Token renewal clears the latch and connected clears connectorState.
+  tracker.clear_auth_latch()
+  tracker.update_state(w, "connecting", empty_status_identity(), "", "", 0L, false, 103L)
+  assert(tracker.current.state == "connecting", "clear_auth_latch must allow connecting")
+  tracker.update_state(w, "connected", empty_status_identity(), "", "", 0L, false, 104L)
+  let reply_ok = dispatch_station_mesh_http(
+    w,
+    ctx,
+    mesh_http_test_req("GET", "/overview", Some("salix:device"), "ws-a", false),
+  )
+  let (_, _, body_ok) = mesh_http_expect_buffered(reply_ok)
+  assert(json_get_str(body_ok, "connectorState") is None, "connected instance must have null connectorState")
+
+  let _ = fs::remove_all(w, tmp)
 }

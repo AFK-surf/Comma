@@ -878,10 +878,6 @@ defmodule SalixIM.Provider.Slack do
     MessageRead.search(tenant, connect, params)
   end
 
-  def call(_agent_id, _tenant, connect, "slack.semantic_search", params) do
-    SalixIM.Provider.Slack.SemanticSearch.search(connect, params)
-  end
-
   def call(agent_id, tenant, connect, "slack.fetch_file", params) do
     with :ok <- require_params(params, ["file_id"]),
          {:ok, token} <- slack_token(tenant, connect),

@@ -1,0 +1,1398 @@
+// The onboarding's left column (onboarding_v2.pion): what a step is, in two short lines; what for, in one; one list; one
+// button. Every step stands on the same lines, so from one to the next only the words change. What the stage shows is not
+// said here as well.
+
+import "comma_app_state"
+import "comma_icons"
+import "comma_tokens"
+import "comma_ui"
+import "dmath"
+import "qrcode"
+import "signals"
+import "ui"
+import "view"
+
+// --- Where it all stands ----------------------------------------------------------------------------------------------
+
+// (the title: `text-[44px] leading-12`, `text-4xl leading-10` where the screen is short)
+fn ObFrame::title(self : ObFrame) -> comma_tokens::TypeRole {
+  let size = comma_ui::tw(if self.tight { 9.0 } else { 11.0 })
+  comma_tokens::TypeRole::{ size, line: size + comma_tokens::space_xs, tracking: ob_tight() }
+}
+
+// (the line under it)
+fn ObFrame::says(self : ObFrame) -> comma_tokens::TypeRole {
+  if self.tight { comma_tokens::type_regular } else { comma_tokens::type_large }
+}
+
+// (how far down the column the title starts)
+fn ObFrame::words_at(self : ObFrame) -> Double {
+  self.h * (if self.tight { 0.16 } else { 0.2 })
+}
+
+// (from the title to its line, and from that to the list)
+fn ObFrame::words_gap(self : ObFrame) -> (Double, Double) {
+  if self.tight { (comma_tokens::space_lg, comma_tokens::space_3xl) } else { (comma_tokens::space_xl, comma_tokens::space_5xl) }
+}
+
+// (where the list starts: under two lines of title and one of what for)
+fn ObFrame::list_at(self : ObFrame) -> Double {
+  let (near, far) = self.words_gap()
+  self.words_at() + 2.0 * self.title().line + near + self.says().line + far
+}
+
+// (a row of the list: `h-13`, `h-12`)
+fn ObFrame::row_h(self : ObFrame) -> Double {
+  comma_ui::tw(if self.tight { 12.0 } else { 13.0 })
+}
+
+// (how many of a list's `n` rows stand beside each other, from `top` down: one; two where, with `under` of room under them,
+// they would come down to the button. What may have to be said over that (`ObStage::trouble`) has its line in it)
+fn ObFrame::across(self : ObFrame, top : Double, n : Int, under~ : Double = comma_tokens::space_5xl) -> Int {
+  if top + n.to_double() * self.row_h() + under > self.foot_at() { 2 } else { 1 }
+}
+
+// (where the `i`th of them stands from the list's corner, and how wide it is)
+fn ObFrame::row_at(self : ObFrame, across : Int, i : Int) -> (Double, Double, Double) {
+  let gap = comma_tokens::space_4xl
+  let w = (self.column - gap * (across - 1).to_double()) / across.to_double()
+  ((i % across).to_double() * (w + gap), (i / across).to_double() * self.row_h(), w)
+}
+
+// (the one button: `h-11`, as wide for every label, so what stands beside it stays where it is; and how far down it is)
+let ob_main_h : Double = comma_ui::tw(11.0)
+
+let ob_main_w : Double = comma_ui::tw(72.0)
+
+// (a code to be scanned: `size-29`, `size-25`; and as it stands under the channels, on its white, with air round it)
+fn ObFrame::code_side(self : ObFrame) -> Double {
+  comma_ui::tw(if self.tight { 25.0 } else { 29.0 })
+}
+
+fn ObFrame::code_room(self : ObFrame) -> Double {
+  comma_tokens::space_3xl + self.code_side() + 2.0 * ob_code_pad + comma_tokens::space_lg
+}
+
+let ob_code_pad : Double = comma_tokens::space_lg
+
+fn ObFrame::foot_at(self : ObFrame) -> Double {
+  self.h - self.pad * 0.75 - ob_main_h
+}
+
+// (the column's parts come in one after another, this far apart)
+let ob_stagger_ms : Double = 45.0
+
+// (and each takes this long: not quite half of what the camera takes)
+let ob_part_ms : Double = 420.0
+
+///|
+/// Comes in after `at` others of its step: up a little and into sight, once. `whole`: as one picture, and out of sight as
+/// one where it is let go of slowly (`View::going`), so that no ground of it is seen without what stands on it.
+fn ob_comes(v : view::View, at : Int, wait : Double, whole~ : Bool = false) -> Unit {
+  let e = comma_ui::Eased::new(0.0)
+  e.go(v, 1.0, ob_part_ms, comma_tokens::ease_surface_smooth_out, delay=wait + at.to_double() * ob_stagger_ms)
+  let _ = v.drawn_off(.By(fn() { (0.0, (1.0 - e.shown(v)) * comma_tokens::space_lg) }), exact=true)
+  if whole {
+    let _ = v.group_alpha(.By(fn() { e.shown(v) * (1.0 - v.going()) }))
+  } else {
+    let _ = v.alpha(.By(fn() { e.shown(v) }))
+  }
+}
+
+///|
+/// The column: its steps, one shown at a time, between a head and a foot that stay. It is under the stage, which
+/// uncovers it.
+fn ObStage::steps(self : ObStage, all : view::View) -> Unit {
+  let f = self.f
+  let _ = all.box(fn(col : view::View) -> Unit {
+    let _ = col
+    .over(.Is(true), edges=(Some(0.0), Some(0.0), None, None))
+    .width(.Is(Some(f.left)))
+    .height(.Is(Some(f.h)))
+    // (whole from the start of the split: it stands under the stage, which uncovers it and goes back over it)
+    .alpha(.By(fn() { self.page(col) }))
+    .presses(.By(fn() { self.phase() == comma_app_state::ObPhase::ObAsking }))
+    // (nor is there anything to be told of under the welcome)
+    .hides(.By(fn() { self.phase() == comma_app_state::ObPhase::ObEntering }))
+    // (the first step comes in as the stage's edge goes over it; one come back to, with all of it)
+    let first = signals::ref_new(true)
+    // (which of them there are is known as the first comes)
+    for step in comma_app_state::ob_all_steps {
+      // (the step it is at, until Home alone is left: the stage goes back over it as it stands)
+      let here = signals::computed(fn(_) { self.now.step.get() == Some(step) })
+      col.show(fn() { here.get() }, leave=comma_tokens::ms_dialog_exit, fn(v : view::View) -> Unit {
+        let on = comma_ui::eased_by(v, fn() { here.get() }, comma_tokens::ms_dialog_exit, comma_tokens::ease_smooth_out)
+        let _ = v
+        .over(.Is(true), edges=(Some(f.pad), Some(f.words_at()), None, None))
+        .width(.Is(Some(f.column)))
+        .alpha(.By(fn() { on.shown(v) }))
+        let wait = if !first.v { comma_tokens::ms_dialog_exit } else if self.back { 0.0 } else { ob_split_ms * 0.25 }
+        first.v = false
+        match step {
+          comma_app_state::ObStep::ObTools => self.tools(v, wait)
+          comma_app_state::ObStep::ObRouter => self.router(v, wait)
+          comma_app_state::ObStep::ObMac => self.mac(v, wait)
+          comma_app_state::ObStep::ObSpace => self.space(v, wait)
+        }
+      })
+    }
+    self.head(col)
+    self.foot(col)
+  })
+}
+
+// --- The head and the foot --------------------------------------------------------------------------------------------
+
+///|
+/// One line: the mark (ObStage::mark), the way back and how far along it is; at the far side the sound, and the way out
+/// of all of it.
+fn ObStage::head(self : ObStage, col : view::View) -> Unit {
+  let f = self.f
+  let side = ob_mark_small
+  let _ = col.box(fn(r : view::View) -> Unit {
+    let _ = r
+    .over(.Is(true), edges=(Some(f.pad), Some(f.pad * 0.75), Some(f.pad), None))
+    .height(.Is(Some(side)))
+    .row(.Is(true))
+    .lines_up(.Is(Some(view::Along::Middle)))
+    let _ = gap_node(r, w=side + comma_tokens::space_md)
+    let _ = r.box(fn(slot : view::View) -> Unit {
+      let _ = slot.width(.Is(Some(side))).height(.Is(Some(side))).shrink(.Is(0.0))
+      ob_there(slot, fn() { self.now.at.get() > 0 }, fn(b : view::View) {
+        ob_sign(b, fn() { msg("shell_back") }, fn() { self.tell(comma_app_state::ObEvent::ObBack) }, fn(s, ink) { let _ = comma_ui::icon_node(s, ic("ChevronLeftSmallIcon"), comma_tokens::space_2xl, ink) })
+      })
+    })
+    let _ = gap_node(r, w=comma_tokens::space_xs)
+    self.along(r)
+    let _ = spring_node(r)
+    let quiet = fn() { self.sound.volume.get() <= 0.0 }
+    ob_sign(r, fn() { if quiet() { msg("onboarding_sound_unmute") } else { msg("onboarding_sound_mute") } }, fn() { self.sound.toggle_muted() }, fn(s, ink) {
+      s.switch_by(quiet, fn(g : view::View, off : Bool) -> Unit { let _ = comma_ui::icon_node(g, if off { ic("VolumeOffIcon") } else { ic("VolumeFullIcon") }, comma_tokens::space_xl, ink) })
+    })
+    let _ = gap_node(r, w=comma_tokens::space_lg)
+    ob_quiet(r, fn() { msg("onboarding_name_skip") }, fn() { self.tell(comma_app_state::ObEvent::ObSkipAll) })
+  })
+}
+
+// (a bar for each step, dark as far as it has come. At the entrance the mark comes across their place to its own: each is
+// there once it has passed)
+fn ObStage::along(self : ObStage, r : view::View) -> Unit {
+  let left = self.f.pad + 2.0 * ob_mark_small + comma_tokens::space_md + comma_tokens::space_xs
+  let _ = r.box(fn(slot : view::View) -> Unit {
+    slot.switch_by(fn() { self.now.steps.get().length() }, fn(bars : view::View, count : Int) -> Unit {
+      let _ = bars.row(.Is(true)).gap(.Is(comma_tokens::space_xs))
+      .says(.By(fn() { Some(view::said(view::Role::Group, label=msg("onboarding_v2_step_of", args=[("at", (self.now.at.get() + 1).to_string()), ("count", count.to_string())]))) }))
+      for i in 0..<count {
+        let _ = bars.box(fn(b : view::View) -> Unit {
+          let on = comma_ui::eased_by(b, fn() { self.now.at.get() >= i }, ob_camera_ms * 0.5, comma_tokens::ease_surface_smooth_out)
+          let _ = b
+          .width(.Is(Some(comma_tokens::space_xl)))
+          .height(.Is(Some(comma_tokens::space_xxs)))
+          .radius(.Is(comma_tokens::radius_full))
+          .ground(.By(fn() { let c = comma_ui::colors(); comma_ui::mix(c.text_primary, on.shown(b), c.border_primary) }))
+          .alpha(.By(fn() { ob_part(left + i.to_double() * (comma_tokens::space_xl + comma_tokens::space_xs) - self.mark_end(b), 0.0, comma_tokens::space_4xl) }))
+        })
+      }
+    })
+  })
+}
+
+// (there while `when`: it fades in and out in its place)
+fn ob_there(parent : view::View, when : () -> Bool, body : (view::View) -> Unit) -> Unit {
+  parent.show(when, leave=comma_tokens::ms_state_change, fn(b : view::View) -> Unit {
+    let on = comma_ui::Eased::new(0.0)
+    b.reacts(when, fn(there : Bool) { on.go(b, if there { 1.0 } else { 0.0 }, comma_tokens::ms_state_change, comma_tokens::ease_smooth_out) })
+    let _ = b.alpha(.By(fn() { on.shown(b) }))
+    body(b)
+  })
+}
+
+// (a control that is only its sign, and one that only says its words: lit under the hand)
+fn ob_sign(parent : view::View, label : () -> String, press : () -> Unit, draw : (view::View, () -> Int64) -> Unit) -> Unit {
+  let _ = plain_button(parent, label, press, hover_ground=false, fn(b : view::View) {
+    let hand = comma_ui::eased_by(b, fn() { comma_ui::lit(b, fn() { true }) }, comma_tokens::ms_feedback_in, comma_tokens::ease_smooth_out)
+    let _ = b.width(.Is(Some(ob_mark_small))).height(.Is(Some(ob_mark_small))).shrink(.Is(0.0)).radius(.Is(comma_tokens::radius_sm)).lines_up(.Is(Some(view::Along::Middle))).lies_along(.Is(view::Lies::Middle))
+    draw(b, fn() { let c = comma_ui::colors(); comma_ui::mix(c.text_primary, hand.shown(b), c.text_tertiary) })
+  })
+}
+
+fn ob_quiet(parent : view::View, label : () -> String, press : () -> Unit) -> Unit {
+  let _ = plain_button(parent, label, press, hover_ground=false, fn(b : view::View) {
+    let hand = comma_ui::eased_by(b, fn() { comma_ui::lit(b, fn() { true }) }, comma_tokens::ms_feedback_in, comma_tokens::ease_smooth_out)
+    let _ = b.height(.Is(Some(comma_ui::Size::Normal.height()))).shrink(.Is(0.0)).row(.Is(true)).lines_up(.Is(Some(view::Along::Middle)))
+    let _ = words_node(b, label, comma_tokens::type_small, fn() { let c = comma_ui::colors(); comma_ui::mix(c.text_primary, hand.shown(b), c.text_tertiary) }, weight=comma_tokens::weight_medium, max_lines=1)
+  })
+}
+
+///|
+/// The foot: the one button, always here; beside it, where it asks for something, the way on without; and over it, what
+/// is in the way.
+fn ObStage::foot(self : ObStage, col : view::View) -> Unit {
+  let f = self.f
+  let trouble = signals::computed(fn(_) { self.trouble() })
+  let is_there = fn() { trouble.get().0 != "" }
+  // (as it was, while it goes)
+  let told = comma_ui::latched(is_there, fn() { trouble.get() })
+  ob_there(col, is_there, fn(e : view::View) {
+    let _ = e
+    .over(.Is(true), edges=(Some(f.pad), None, Some(f.pad), Some(f.h - f.foot_at() + comma_tokens::space_lg)))
+    .says(.By(fn() { Some(view::said(view::Role::Status, label=told().0)) }))
+    let _ = words_node(e, fn() { told().0 }, comma_tokens::type_small, fn() { let c = comma_ui::colors(); if told().1 { c.text_error_primary } else { c.text_secondary } }, wrap=true, max_lines=2)
+  })
+  let _ = col.box(fn(r : view::View) -> Unit {
+    let _ = r
+    .over(.Is(true), edges=(Some(f.pad), Some(f.foot_at()), Some(f.pad), None))
+    .height(.Is(Some(ob_main_h)))
+    .row(.Is(true))
+    .gap(.Is(comma_tokens::space_2xl))
+    .lines_up(.Is(Some(view::Along::Middle)))
+    let _ = r.box(fn(slot : view::View) -> Unit {
+      let _ = slot.width(.Is(Some(ob_main_w))).height(.Is(Some(ob_main_h))).shrink(.Is(0.0))
+      let first = signals::ref_new(true)
+      self.main(slot, false, first)
+      self.main(slot, true, first)
+    })
+    ob_there(r, fn() { self.passes() }, fn(n : view::View) { ob_quiet(n, fn() { msg("onboarding_v2_not_now") }, fn() { self.tell(comma_app_state::ObEvent::ObPass) }) })
+  })
+}
+
+// (what is in the way of the step, in one line, and whether something went wrong: what its row says of itself is not said
+// a second time)
+fn ObStage::trouble(self : ObStage) -> (String, Bool) {
+  let facts = self.facts.get()
+  match self.now.step.get() {
+    Some(comma_app_state::ObStep::ObTools) if facts.tools == comma_app_state::ObFact::FactFailed => (msg("onboarding_v2_tools_unread"), true)
+    Some(comma_app_state::ObStep::ObRouter) if facts.channels == comma_app_state::ObFact::FactFailed => (msg("onboarding_v2_channels_unread"), true)
+    // (iMessage's server alone says why)
+    Some(comma_app_state::ObStep::ObRouter) =>
+      match facts.channel(self.now.channel.get()) {
+        Some(c) if c.id == "imessage" && self.link_state(c.id) == comma_app_state::ObLinkState::LinkRefused => (imessage_refusal(c.why), true)
+        _ => ("", false)
+      }
+    Some(comma_app_state::ObStep::ObMac) =>
+      match self.now.grant.get() {
+        Some(id) if comma_app_state::ob_grant(facts, id) == comma_app_state::ObGrant::GrantPartly => (msg("onboarding_v2_chosen_apps_only"), false)
+        _ => ("", false)
+      }
+    Some(comma_app_state::ObStep::ObSpace) =>
+      match self.now.save.get() {
+        comma_app_state::ObSaveState::SaveFailed(why) => (if why != "" { why } else { msg("onboarding_v2_not_saved") }, true)
+        comma_app_state::ObSaveState::SaveUnknown => (msg("onboarding_v2_save_unknown"), false)
+        comma_app_state::ObSaveState::SaveIdle if facts.spaces == comma_app_state::ObFact::FactFailed => (msg("onboarding_v2_spaces_unread"), true)
+        _ => ("", false)
+      }
+    _ => ("", false)
+  }
+}
+
+// (whether the Space was tried and is not known to be there)
+fn ObStage::unsaved(self : ObStage) -> Bool {
+  match self.now.save.get() {
+    comma_app_state::ObSaveState::SaveFailed(_) | comma_app_state::ObSaveState::SaveUnknown => true
+    _ => false
+  }
+}
+
+// (whether the way on without what the step asks for stands beside the button: not once the button is that itself)
+fn ObStage::passes(self : ObStage) -> Bool {
+  match self.said.get() {
+    comma_app_state::ObButton::ButtonChecking(_) => !self.long.get()
+    act => act.asks() || self.unsaved()
+  }
+}
+
+// (how long the app is given to say how something stands, and the server to answer for the Space, before the button goes
+// on without that)
+let ob_checks_ms : Double = 1200.0
+
+let ob_makes_ms : Double = 3000.0
+
+// (whether there is nothing to press: something it needs is not written yet, or it is about to be known what it would do.
+// `long`: that takes too long)
+fn ob_stands_still(act : comma_app_state::ObButton, long : Bool) -> Bool {
+  match act {
+    comma_app_state::ObButton::ButtonUnnamed(_) => true
+    comma_app_state::ObButton::ButtonChecking(_) => !long
+    _ => false
+  }
+}
+
+// (whether the button stands back: it goes on without what the step is for)
+fn ob_stands_back(act : comma_app_state::ObButton, long : Bool) -> Bool {
+  match act {
+    comma_app_state::ObButton::ButtonSkip | comma_app_state::ObButton::ButtonWaiting(_) => true
+    comma_app_state::ObButton::ButtonChecking(_) => long
+    _ => false
+  }
+}
+
+///|
+/// The one button in one of its two looks, the brand's or (`back`) the quiet one. One goes over into the other in the time
+/// the light takes: the quiet one comes and goes over the other, whose words are gone before its own are there. `first`:
+/// none has been here yet, so it does not come, it is there.
+fn ObStage::main(self : ObStage, slot : view::View, back : Bool, first : signals::Ref[Bool]) -> Unit {
+  let act = fn() { self.said.get() }
+  let mine = signals::computed(fn(_) { ob_stands_back(self.said.get(), self.long.get()) == back })
+  slot.show(fn() { mine.get() }, leave=ob_part_ms, fn(b : view::View) -> Unit {
+    let on = comma_ui::Eased::new(if first.v { 1.0 } else { 0.0 })
+    first.v = false
+    b.reacts(fn() { mine.get() }, fn(there : Bool) { on.go(b, if there { 1.0 } else { 0.0 }, ob_part_ms, comma_tokens::ease_surface_smooth_out) })
+    let _ = b.over(.Is(true)).presses(.By(fn() { mine.get() })).hides(.By(fn() { !mine.get() }))
+    if back {
+      let _ = b.group_alpha(.By(fn() { on.shown(b) }))
+    }
+    // (what it said last, and was, while it goes; and while what it started is not under way for long enough to be a wait)
+    let so = fn() { mine.get() && self.now.act.get() == act() }
+    let label = comma_ui::latched(so, fn() { self.main_says(act()) })
+    let still = comma_ui::latched(so, fn() { ob_stands_still(act(), self.long.get()) })
+    let words = fn(v : view::View) -> Double { ob_part(on.shown(v), 0.5, 0.5, ease=fn(s) { s }) }
+    let ink = fn() { let c = comma_ui::colors(); comma_ui::alpha(if back { c.button_secondary_fg } else { c.button_primary_fg }, words(b)) }
+    let _ = comma_ui::button_node(b, label, fn() { self.press_main() }, hierarchy=if back { comma_ui::Hierarchy::SecondaryGray } else { comma_ui::Hierarchy::Primary }, size=comma_ui::Size::Large, height=ob_main_h, words=comma_tokens::type_regular, full_width=true, corner=comma_tokens::radius_full, disabled=still, rest_ink=ink, hover_ink=ink, adornment=fn(k : view::View) { self.main_keys(k, back, still, words) })
+  })
+}
+
+fn ObStage::main_says(self : ObStage, act : comma_app_state::ObButton) -> String {
+  match act {
+    comma_app_state::ObButton::ButtonSkip => msg("onboarding_v2_not_now")
+    comma_app_state::ObButton::ButtonNext => msg("onboarding_continue")
+    comma_app_state::ObButton::ButtonAllow(id) => msg("onboarding_permissions_allow_named", args=[("permission", ob_grant_name(id))])
+    // (after the Space there is only Home)
+    comma_app_state::ObButton::ButtonChecking(id) => if !self.long.get() { msg("onboarding_v2_checking") } else if id == comma_app_state::ob_space_ask { msg("onboarding_v2_home_now") } else { msg("onboarding_v2_go_on_without") }
+    comma_app_state::ObButton::ButtonRetry(_) => msg("onboarding_v2_try_again")
+    comma_app_state::ObButton::ButtonSettings(_) => msg("settings_permission_open_settings")
+    comma_app_state::ObButton::ButtonWaiting(_) => msg("onboarding_v2_go_on_without")
+    comma_app_state::ObButton::ButtonLink(id) => self.link_says(id)
+    comma_app_state::ObButton::ButtonUnnamed(id) if id != comma_app_state::ob_space_ask => self.link_says(id)
+    comma_app_state::ObButton::ButtonMake | comma_app_state::ObButton::ButtonUnnamed(_) => if self.unsaved() { msg("onboarding_v2_try_again") } else { msg("onboarding_v2_open_home") }
+    comma_app_state::ObButton::ButtonMaking => if self.long.get() { msg("onboarding_v2_home_now") } else { msg("onboarding_v2_open_home") }
+  }
+}
+
+// (the button's keys, at its far end: they stay where they are whatever its words are, and take no room from those, which
+// stand in the middle of the whole button. Gone while there is nothing to press (`still`); a turning mark in their place
+// once the Space has been on its way long enough to be waited for)
+fn ObStage::main_keys(self : ObStage, b : view::View, back : Bool, still : () -> Bool, words : (view::View) -> Double) -> Unit {
+  let ink = fn() { let c = comma_ui::colors(); if back { c.text_quaternary } else { comma_ui::alpha(c.button_primary_fg, 0.66) } }
+  let keys = if self.m.platform == comma_app_state::Platform::MacOS { "⌘↵" } else { "Ctrl ↵" }
+  let gone = comma_ui::eased_by(b, still, comma_tokens::css_button_state_duration, comma_tokens::css_button_state_easing)
+  let _ = b.box(fn(t : view::View) -> Unit {
+    let _ = t.over(.Is(true), edges=(None, Some(0.0), Some(comma_tokens::space_2xl), Some(0.0))).points(.Is(false)).lies_along(.Is(view::Lies::Middle))
+    let late = signals::signal(false)
+    let making = fn() { self.now.save.get() == comma_app_state::ObSaveState::SaveSaving }
+    t.reacts(making, fn(on : Bool) {
+      if on {
+        let _ = ui::after(t, ob_wait_shows_ms, fn() { if signals::untracked(making) { late.set(true) } }, later=true)
+      } else {
+        late.set(false)
+      }
+    })
+    let k = words_node(t, fn() { keys }, comma_tokens::type_small, ink, weight=comma_tokens::weight_medium)
+    let _ = k.alpha(.By(fn() { if late.get() { 0.0 } else { words(k) * (1.0 - gone.shown(k)) } }))
+    t.show(fn() { late.get() }, fn(w : view::View) -> Unit {
+      let _ = w.over(.Is(true)).lines_up(.Is(Some(view::Along::Middle))).lies_along(.Is(view::Lies::Middle))
+      spins(comma_ui::icon_node(w, ic("LoadingCircleIcon"), comma_tokens::space_xl, ink))
+    })
+  })
+}
+
+// (a wait shorter than this is not said)
+let ob_wait_shows_ms : Double = 400.0
+
+// --- The words and the list -------------------------------------------------------------------------------------------
+
+// (what a step is, in two lines; what for, in one)
+fn ObStage::heading(self : ObStage, v : view::View, wait : Double, title : () -> String, says : () -> String) -> Unit {
+  let f = self.f
+  let (near, far) = f.words_gap()
+  let _ = v.box(fn(h : view::View) -> Unit {
+    ob_comes(h, 0, wait)
+    let _ = h.gap(.Is(near)).padding(.Is((0.0, 0.0, 0.0, far)))
+    // (letters this large stand in from where their box starts: out by as much, they are in line with what is under them)
+    let _ = words_node(h, title, f.title(), fn() { comma_ui::colors().text_primary }, weight=comma_tokens::weight_semibold, wrap=true).margin(.Is((-comma_tokens::space_xxs, 0.0, 0.0, 0.0)))
+    let _ = words_node(h, says, f.says(), fn() { comma_ui::colors().text_tertiary }, wrap=true)
+  })
+}
+
+// (what stands at the end of a row)
+#derive(Eq)
+enum ObEnd {
+  EndBare
+  // To be asked for.
+  EndAdd
+  // Not there, or not picked.
+  EndOpen
+  // On its way.
+  EndTurns
+  // There, by the word of the app or the system.
+  EndDone
+  // Picked.
+  EndPicked
+  // Not enough of it: the system's settings alone change that.
+  EndShort
+}
+
+// (one row of a step's list: its mark, its name, how it stands where that has to be said, what stands at its end)
+struct ObEntry {
+  mark : (view::View) -> Unit
+  name : () -> String
+  note : () -> String
+  end : () -> ObEnd
+  // (None: it is there to be read)
+  press : Option[() -> Unit]
+  // (whether the stage is showing it)
+  lit : () -> Bool
+  // (left out: it stands back)
+  faint : () -> Bool
+  // (for one that is picked or not, as it is read out)
+  picked : Option[() -> Bool]
+  // (what it has at its end of its own)
+  tail : Option[(view::View) -> Unit]
+}
+
+fn ObEntry::of(name : () -> String, mark : (view::View) -> Unit) -> ObEntry {
+  ObEntry::{ mark, name, note: fn() { "" }, end: fn() { ObEnd::EndBare }, press: None, lit: fn() { false }, faint: fn() { false }, picked: None, tail: None }
+}
+
+// (how much of its ground a row has: under the hand, and while the stage shows it)
+struct ObGround {
+  hand : comma_ui::Eased
+  on : comma_ui::Eased
+}
+
+fn ObGround::shown(self : ObGround, v : view::View) -> Double {
+  let (on, hand) = (self.on.shown(v), 0.7 * self.hand.shown(v))
+  if on > hand { on } else { hand }
+}
+
+// (where `id` is in `ids`; the first place where it is not)
+fn ob_index(ids : Array[String], id : String) -> Int {
+  for i, x in ids {
+    if x == id {
+      return i
+    }
+  }
+  0
+}
+
+///|
+/// The rows for `ids`, from `top` down the column: one under another; two by two where they would come down to the button
+/// (with `under` of room under them: ObFrame::across), and then without what they say of how they stand.
+/// `ids` may be told of more, or of less, while the list is looked at: a row that comes then comes in where it stands, and
+/// those after it go over to where they stand from then on.
+fn ObStage::list(self : ObStage, v : view::View, wait : Double, top : Double, ids : () -> Array[String], entry : (String) -> ObEntry, from~ : Int = 1, under~ : Double = comma_tokens::space_5xl) -> Unit {
+  let f = self.f
+  let ids = v.memo_by(ids, fn(a, b) { a == b })
+  let across = fn() { f.across(top, ids().length(), under~) }
+  // (a row draws the line under it by its own ground and the next one's)
+  let grounds : Map[String, ObGround] = Map::new()
+  let ground = fn(id : String) -> ObGround {
+    match grounds.get(id) {
+      Some(g) => g
+      None => {
+        let g = ObGround::{ hand: comma_ui::Eased::new(0.0), on: comma_ui::Eased::new(0.0) }
+        grounds.set(id, g)
+        g
+      }
+    }
+  }
+  let first = signals::ref_new(true)
+  let _ = v.box(fn(all : view::View) -> Unit {
+    let _ = all.height(.By(fn() { let n = ids().length(); Some(if n > 0 { f.row_at(across(), n - 1).1 + f.row_h() } else { 0.0 }) }))
+    all.each(ids, fn(id : String) -> String { id }, fn(slot : view::View, item : signals::Signal[String]) -> Unit {
+      let id = item.untracked()
+      let row = entry(id)
+      if id == ob_here {
+        // Keep this row visually static. A click after Tab or editing returns the practice keys.
+        let _ = slot.on_press(fn() { (self.refocus_shortcut.v)() })
+      }
+      let g = ground(id)
+      g.on.put(if signals::untracked(row.lit) { 1.0 } else { 0.0 })
+      let at = slot.memo_by(fn() { f.row_at(across(), ob_index(ids(), id)) }, fn(a, b) { a == b })
+      let come = comma_ui::Eased::new(0.0)
+      let comes = fn(delay : Double) { come.put(0.0); come.go(slot, 1.0, ob_part_ms, comma_tokens::ease_surface_smooth_out, delay~) }
+      let line = signals::untracked(fn() { from + ob_index(ids(), id) / across() })
+      // (told of late, it comes once those that stood there are out of its way)
+      comes(if first.v { wait + line.to_double() * ob_stagger_ms } else { ob_part_ms * 0.4 })
+      // (over to another place from wherever it is; as wide as it was no more, it comes in there anew)
+      let went = comma_ui::Eased::new(1.0)
+      let off = signals::ref_new((0.0, 0.0))
+      let stood = signals::ref_new(signals::untracked(at))
+      slot.reacts(at, fn(now : (Double, Double, Double)) {
+        let (was, left) = (stood.v, 1.0 - went.shown(slot))
+        stood.v = now
+        if was.2 != now.2 {
+          went.put(1.0)
+          comes(0.0)
+        } else {
+          off.v = (was.0 + off.v.0 * left - now.0, was.1 + off.v.1 * left - now.1)
+          went.put(0.0)
+          went.go(slot, 1.0, ob_part_ms, comma_tokens::ease_surface_smooth_out)
+        }
+      }, at_start=false)
+      let _ = slot
+      .over_at(.By(fn() { let (x, y, _) = at(); (Some(x), Some(y), None, None) }))
+      .width(.By(fn() { Some(at().2) }))
+      .height(.Is(Some(f.row_h())))
+      .alpha(.By(fn() { come.shown(slot) }))
+      .drawn_off(.By(fn() { let left = 1.0 - went.shown(slot); (off.v.0 * left, off.v.1 * left + (1.0 - come.shown(slot)) * comma_tokens::space_lg) }), exact=true)
+      // (a line under it where another stands there, but where the ground of either of the two is)
+      ob_row(slot, fn() { at().2 }, f.row_h(), fn() { across() == 1 }, row, g, fn(d : view::View) -> Double {
+        let (list, under) = (ids(), ob_index(ids(), id) + across())
+        if under >= list.length() {
+          return 0.0
+        }
+        let (a, b) = (g.shown(d), ground(list[under]).shown(d))
+        1.0 - (if a > b { a } else { b })
+      })
+    }, at_once=true)
+    first.v = false
+  })
+}
+
+// (a row, all of it pressed where there is something to press; `whole`: it has the column to itself)
+fn ob_row(slot : view::View, w : () -> Double, h : Double, whole : () -> Bool, row : ObEntry, ground : ObGround, parts : (view::View) -> Double) -> Unit {
+  let gap = comma_ui::tw(3.5)
+  let body = fn(r : view::View) -> Unit {
+    r.reacts(fn() { row.press is Some(_) && comma_ui::lit(r, fn() { true }) }, fn(on : Bool) { ground.hand.go(r, if on { 1.0 } else { 0.0 }, comma_tokens::ms_feedback_in, comma_tokens::ease_smooth_out) }, at_start=false)
+    r.reacts(row.lit, fn(on : Bool) { ground.on.go(r, if on { 1.0 } else { 0.0 }, comma_tokens::ms_state_change, comma_tokens::ease_smooth_out) }, at_start=false)
+    let faint = comma_ui::eased_by(r, row.faint, comma_tokens::ms_state_change, comma_tokens::ease_smooth_out)
+    let _ = r.width(.By(fn() { Some(w()) })).height(.Is(Some(h))).shrink(.Is(0.0)).row(.Is(true)).lines_up(.Is(Some(view::Along::Middle))).gap(.Is(gap)).radius(.Is(comma_tokens::radius_xl))
+    match row.picked {
+      Some(on) => { let _ = r.says_over(fn(said : view::Said) -> view::Said { view::Said::{ ..said, pressed: Some(on()) } }) }
+      None => ()
+    }
+    // (its ground reaches past the column on both sides: its mark stays in line with the title)
+    let _ = r.box(fn(g : view::View) -> Unit {
+      let _ = g.over(.Is(true), edges=(Some(-comma_tokens::space_lg), Some(0.0), Some(-comma_tokens::space_lg), Some(0.0))).points(.Is(false)).radius(.Is(comma_tokens::radius_xl)).ground(.By(fn() { comma_ui::alpha(comma_ui::colors().bg_tertiary, ground.shown(g)) }))
+    })
+    let _ = r.box(fn(m : view::View) -> Unit {
+      let _ = m.width(.Is(Some(comma_tokens::space_3xl))).shrink(.Is(0.0)).lines_up(.Is(Some(view::Along::Middle))).alpha(.By(fn() { 1.0 - 0.6 * faint.shown(m) }))
+      (row.mark)(m)
+    })
+    // (its name is there whole: an account after it is cut short where there is no room for both)
+    let _ = r.box(fn(t : view::View) -> Unit {
+      let _ = t.grow(.Is(1.0)).shrink(.By(fn() { if whole() { 0.0 } else { 1.0 } })).min_width(.Is(Some(0.0)))
+      let _ = words_node(t, row.name, comma_tokens::type_regular, fn() { let c = comma_ui::colors(); comma_ui::mix(c.text_quaternary, faint.shown(t), c.text_primary) }, weight=comma_tokens::weight_medium, max_lines=1)
+    })
+    let _ = r.box(fn(n : view::View) -> Unit {
+      let _ = n.shrink(.Is(1.0)).min_width(.Is(Some(0.0)))
+      n.switch_by(fn() { if whole() { (row.note)() } else { "" } }, fn(x : view::View, says : String) -> Unit {
+        if says != "" {
+          let come = comma_ui::Eased::new(0.0)
+          come.go(x, 1.0, comma_tokens::ms_icon_swap, comma_tokens::ease_smooth_out)
+          let _ = x.alpha(.By(fn() { come.shown(x) }))
+          let _ = words_node(x, fn() { says }, comma_tokens::type_small, fn() { comma_ui::colors().text_tertiary }, max_lines=1)
+        }
+      })
+    })
+    match row.tail {
+      Some(tail) => tail(r)
+      None => {
+        let _ = r.box(fn(e : view::View) -> Unit {
+          let side = comma_ui::tw(5.0)
+          let _ = e.width(.Is(Some(side))).height(.Is(Some(side))).shrink(.Is(0.0))
+          e.switch_by(row.end, fn(x : view::View, end : ObEnd) -> Unit { ob_end(x, end, side, fn(n) { ground.hand.shown(n) }) })
+        })
+      }
+    }
+    let _ = r.box(fn(d : view::View) -> Unit {
+      let _ = d.over(.Is(true), edges=(Some(comma_tokens::space_3xl + gap), None, Some(0.0), Some(0.0))).height(.Is(Some(comma_tokens::border_width_0_5))).points(.Is(false)).ground(.By(fn() { comma_ui::alpha(comma_ui::colors().border_primary, parts(d)) }))
+    })
+  }
+  match row.press {
+    Some(press) => { let _ = plain_button(slot, row.name, press, hover_ground=false, body) }
+    None => { let _ = slot.box(body) }
+  }
+}
+
+fn ob_end(x : view::View, end : ObEnd, side : Double, hand : (view::View) -> Double) -> Unit {
+  let c = fn() { comma_ui::colors() }
+  let small = comma_ui::tw(4.5)
+  let _ = x.width(.Is(Some(side))).height(.Is(Some(side))).lines_up(.Is(Some(view::Along::Middle))).lies_along(.Is(view::Lies::Middle))
+  match end {
+    ObEnd::EndBare => ()
+    ObEnd::EndAdd => { let _ = comma_ui::icon_node(x, ic("PlusIcon"), small, fn() { comma_ui::mix(c().text_primary, hand(x), c().text_quaternary) }) }
+    ObEnd::EndOpen => {
+      let _ = x.box(fn(o : view::View) -> Unit {
+        let _ = o.width(.Is(Some(small))).height(.Is(Some(small))).radius(.Is(small / 2.0)).edge(.By(fn() { (1.5, comma_ui::mix(c().text_quaternary, hand(o), comma_ui::mix(c().text_quaternary, 0.35, c().border_primary))) }))
+      })
+    }
+    ObEnd::EndTurns => spins(comma_ui::icon_node(x, ic("LoadingCircleIcon"), small, fn() { c().text_tertiary }))
+    _ => {
+      let pop = comma_ui::Eased::new(0.6)
+      pop.spring(x, 1.0, 420.0, 0.6)
+      let _ = x.scale(.By(fn() { pop.shown(x) })).alpha(.By(fn() { comma_ui::seen_at(pop.shown(x)) }))
+      let _ = comma_ui::icon_node(x, if end == ObEnd::EndShort { comma_icons::filled_exclamation_circle } else { ic("CircleCheckFilledIcon") }, side, fn() {
+        match end {
+          ObEnd::EndDone => c().fg_success_primary
+          ObEnd::EndShort => c().fg_warning_primary
+          _ => c().text_primary
+        }
+      })
+    }
+  }
+}
+
+// --- Tools ----------------------------------------------------------------------------------------------------------
+
+fn ob_tool_look(id : String) -> (String, String) {
+  match id {
+    "google" => ("GoogleProviderLogo", "Google")
+    "github" => ("GithubProviderLogo", "GitHub")
+    "slack" => ("SlackProviderLogo", "Slack")
+    "linear" => ("LinearProviderLogo", "Linear")
+    "notion" => ("NotionProviderLogo", "Notion")
+    "lark" => ("FeishuProviderLogo", "Lark")
+    _ => ("FeishuProviderLogo", msg("task_panel_origin_feishu"))
+  }
+}
+
+// (the tools, those found on this computer first)
+fn ObStage::tool_order(self : ObStage) -> Array[String] {
+  // Feishu and Lark share one of the six rows. Both can still supply a Space widget.
+  let local = ob_found(self.m)
+  let connected = self.facts.get().connected()
+  let plugins = self.m.plugins.get()
+  let lark = !connected.contains("feishu") && (connected.contains("lark") ||
+    (local.contains("lark") && !local.contains("feishu")) ||
+    (comma_app_state::find_plugin(plugins, "lark").is_some() && comma_app_state::find_plugin(plugins, "feishu").is_none()))
+  let hidden = if lark { "feishu" } else { "lark" }
+  let out : Array[String] = []
+  for ids in [local, self.host.found, comma_app_state::ob_tool_ids] {
+    for id in ids {
+      if id != hidden && comma_app_state::ob_tool_ids.contains(id) && !out.contains(id) {
+        out.push(id)
+      }
+    }
+  }
+  out
+}
+
+fn ObStage::tools(self : ObStage, v : view::View, wait : Double) -> Unit {
+  self.heading(v, wait, fn() { msg("onboarding_v2_tools_title") }, fn() { msg("onboarding_v2_tools_body") })
+  self.list(v, wait, self.f.list_at(), fn() { self.tool_order() }, fn(id) {
+    let (logo, name) = ob_tool_look(id)
+    let on = fn() { self.facts.get().connected().contains(id) }
+    // The live host acknowledges dispatch immediately. The feed owns the request from then on.
+    let activity = fn() -> Option[comma_app_state::PluginActivity] {
+      match self.m.more.plugin_install.get() {
+        Some(f) if f.workspace == self.m.ui.workspace_id.get() && ascii_lower(f.plugin_id) == id =>
+          return Some(comma_app_state::PluginActivity::PluginInstalling)
+        _ => ()
+      }
+      for x in self.m.plugins_feed.get().acting {
+        if ascii_lower(x.0) == id { return Some(x.1) }
+      }
+      None
+    }
+    let installing = fn() { activity() == Some(comma_app_state::PluginActivity::PluginInstalling) }
+    let browser = fn() {
+      match activity() {
+        Some(comma_app_state::PluginActivity::PluginInstalling) => false
+        Some(comma_app_state::PluginActivity::PluginAuthorizing) | Some(comma_app_state::PluginActivity::PluginVerifying) => true
+        _ => self.waits(id)
+      }
+    }
+    let failed = fn() { self.failed(id) || self.m.plugin_install_failed.get().contains((self.m.ui.workspace_id.get(), id)) }
+    ObEntry::{
+      ..ObEntry::of(fn() { name }, fn(m) { let _ = comma_ui::brand_logo_node(m, logo, comma_tokens::space_3xl) }),
+      note: fn() { if on() || installing() { "" } else if browser() { msg("onboarding_v2_in_browser") } else if failed() { msg("onboarding_v2_not_connected") } else { "" } },
+      end: fn() {
+        if on() { ObEnd::EndDone } else if installing() || browser() { ObEnd::EndTurns }
+        else if failed() || self.facts.get().tools is comma_app_state::ObFact::FactKnown(_) { ObEnd::EndAdd }
+        else { ObEnd::EndBare }
+      },
+      press: Some(fn() { if !signals::untracked(on) && !signals::untracked(installing) { self.asks(id) } }),
+    }
+  })
+}
+
+///|
+/// A tool just connected goes over to where its widget is about to grow: its mark leaves its row and lands there. Those
+/// that were connected before the app could say so have been there all along.
+fn ObStage::flights(self : ObStage, all : view::View) -> Unit {
+  let f = self.f
+  let seen : signals::Ref[Option[Array[String]]] = signals::ref_new(None)
+  let going : signals::Signal[Array[(String, Int)]] = signals::signal([])
+  all.reacts(fn() { self.facts.get().tools }, fn(tools : comma_app_state::ObFact[Array[String]]) {
+    guard tools is comma_app_state::ObFact::FactKnown(now) else { return }
+    guard seen.v is Some(had) else {
+      seen.v = Some(now.copy())
+      return
+    }
+    for id in now {
+      if had.contains(id) {
+        continue
+      }
+      had.push(id)
+      if self.now.shown.untracked() == Some(comma_app_state::ObStep::ObTools) && !ui::reduced_motion() && f.stage.2 > 0.0 {
+        let list = going.untracked().copy()
+        list.push((id, had.length() - 1))
+        going.set(list)
+        let _ = ui::after(all, ob_flight_ms, fn() { going.set(ob_kept(going.untracked(), fn(g) { g.0 != id })) }, later=true)
+      }
+    }
+  })
+  for id in comma_app_state::ob_tool_ids {
+    all.show(fn() { ob_kept(going.get(), fn(g) { g.0 == id }).length() > 0 }, fn(b : view::View) -> Unit {
+      let order = signals::untracked(fn() { self.tool_order() })
+      if !order.contains(id) { return }
+      let i = ob_index(order, id)
+      let mine = ob_kept(going.untracked(), fn(g) { g.0 == id })
+      let nth = if mine.length() > 0 { mine[0].1 } else { 0 }
+      let go = comma_ui::Eased::new(0.0)
+      go.go(b, 1.0, ob_flight_ms, ob_linear)
+      let side = comma_tokens::space_3xl
+      let (x, y, _) = f.row_at(f.across(f.list_at(), order.length()), i)
+      let (x0, y0) = (f.pad + x, f.list_at() + y + (f.row_h() - side) / 2.0)
+      // (Home's grid: the meetings across it first, then the small ones two by two)
+      let small = ob_cards_y + 1.5 * ob_card_side + ob_card_gap + ob_meet_h + ob_card_gap
+      let (hx, hy) = if id == "google" { (ob_card_x + ob_card_w / 2.0, ob_cards_y + ob_card_side + ob_card_gap + ob_meet_h / 2.0) } else { (ob_card_x + ob_card_side / 2.0 + (if nth % 2 == 1 { ob_card_side + ob_card_gap } else { 0.0 }), small + (nth / 2).to_double() * (ob_card_side + ob_card_gap)) }
+      let (cx, cy, ck) = ob_pose(f, Some(comma_app_state::ObStep::ObTools), self.host.window)
+      let foot = f.stage.1 + f.stage.3 - side
+      let (x1, y1) = (cx + hx * ck - side / 2.0, if cy + hy * ck > foot { foot - side / 2.0 } else { cy + hy * ck - side / 2.0 })
+      let _ = b
+      .over(.Is(true), edges=(Some(0.0), Some(0.0), None, None))
+      .width(.Is(Some(side)))
+      .height(.Is(Some(side)))
+      .points(.Is(false))
+      .drawn_off(.By(fn() {
+        // (along its own row first, and down where the list has ended: thrown, not dragged over the others)
+        let t = go.shown(b)
+        let (a, c) = (ob_part(t, 0.0, 1.0, ease=ob_ease), ob_part(t, 0.0, 1.0, ease=ob_calm))
+        (ob_between(x0, x1, a), ob_between(y0, y1, c) - dmath::sin(c * 3.141592653589793) * comma_tokens::space_3xl)
+      }), exact=true)
+      .scale(.By(fn() { 1.0 + 0.5 * dmath::sin(ob_part(go.shown(b), 0.0, 1.0, ease=ob_calm) * 3.141592653589793) }))
+      .alpha(.By(fn() { 1.0 - ob_part(go.shown(b), 0.86, 0.14) }))
+      let _ = comma_ui::brand_logo_node(b, ob_tool_look(id).0, side)
+    })
+  }
+}
+
+// (those of `list` that `keep`)
+fn ob_kept[T](list : Array[T], keep : (T) -> Bool) -> Array[T] {
+  let out : Array[T] = []
+  for x in list {
+    if keep(x) {
+      out.push(x)
+    }
+  }
+  out
+}
+
+let ob_flight_ms : Double = 760.0
+
+// --- The Router -----------------------------------------------------------------------------------------------------
+
+fn ob_channel_look(id : String) -> (String, String) {
+  match id {
+    "telegram" => ("TelegramProviderLogo", "Telegram")
+    "signal" => ("SignalProviderLogo", "Signal")
+    _ => ("IMessageProviderLogo", "iMessage")
+  }
+}
+
+///|
+/// The Router's step: everywhere it can be reached. A channel is looked at with a press (the phone on the stage shows it)
+/// and linked only by the button; this computer needs nothing but its keys. Each says how it stands as the app has it:
+/// linked over there, on the phone, it is linked here.
+fn ObStage::router(self : ObStage, v : view::View, wait : Double) -> Unit {
+  self.heading(v, wait, fn() { msg("onboarding_v2_router_title") }, fn() { msg("onboarding_v2_router_body") })
+  self.list(v, wait, self.f.list_at(), fn() {
+    let ids : Array[String] = []
+    for c in self.facts.get().offers() {
+      ids.push(c.id)
+    }
+    if self.shortcut() != "" {
+      ids.push(ob_here)
+    }
+    ids
+  }, fn(id) {
+    if id == ob_here {
+      return self.here()
+    }
+    let (logo, name) = ob_channel_look(id)
+    let stands = signals::computed(fn(_) { self.link_state(id) })
+    let looked = fn() { self.now.channel.get() == id }
+    // (whose it is: the account it is linked as; and while it is under way, the one it has to be sent from)
+    let of = fn(who : (comma_app_state::ObChannel) -> String) -> String { match self.facts.get().channel(id) { Some(c) => who(c); None => "" } }
+    ObEntry::{
+      ..ObEntry::of(fn() { name }, fn(m) { let _ = comma_ui::brand_logo_node(m, logo, comma_tokens::space_3xl) }),
+      note: fn() {
+        match stands.get() {
+          comma_app_state::ObLinkState::LinkLive => { let who = of(fn(c) { c.who }); if who != "" { who } else { msg("onboarding_apps_connected") } }
+          comma_app_state::ObLinkState::LinkWaiting => of(fn(c) { c.from })
+          comma_app_state::ObLinkState::LinkExpired => msg("onboarding_v2_timed_out")
+          comma_app_state::ObLinkState::LinkRepair => msg("onboarding_v2_repair")
+          comma_app_state::ObLinkState::LinkRefused => msg("onboarding_v2_not_linked")
+          comma_app_state::ObLinkState::LinkUnread => msg("onboarding_v2_unread")
+          _ => ""
+        }
+      },
+      end: fn() {
+        match stands.get() {
+          comma_app_state::ObLinkState::LinkLive => ObEnd::EndDone
+          comma_app_state::ObLinkState::LinkReading | comma_app_state::ObLinkState::LinkWaiting => ObEnd::EndTurns
+          comma_app_state::ObLinkState::LinkOpen | comma_app_state::ObLinkState::LinkAccount => ObEnd::EndBare
+          _ => ObEnd::EndShort
+        }
+      },
+      press: Some(fn() { self.tell(comma_app_state::ObEvent::ObLooked(id)) }),
+      lit: looked,
+      picked: Some(looked),
+    }
+  }, under=self.f.code_room())
+  self.linking(v)
+}
+
+// (how the channel `id` stands: as the app says, and between its being asked for and the app's word on that, by the ask)
+fn ObStage::link_state(self : ObStage, id : String) -> comma_app_state::ObLinkState {
+  let state = match self.facts.get().channel(id) {
+    Some(c) => c.state
+    None => return comma_app_state::ObLinkState::LinkReading
+  }
+  match state {
+    comma_app_state::ObLinkState::LinkLive | comma_app_state::ObLinkState::LinkReading | comma_app_state::ObLinkState::LinkWaiting => state
+    _ if self.waits(id) => comma_app_state::ObLinkState::LinkWaiting
+    comma_app_state::ObLinkState::LinkOpen if self.failed(id) => comma_app_state::ObLinkState::LinkRefused
+    _ => state
+  }
+}
+
+// (what linking it is called, by that)
+fn ObStage::link_says(self : ObStage, id : String) -> String {
+  let name = ob_channel_look(id).1
+  match self.link_state(id) {
+    comma_app_state::ObLinkState::LinkRepair => msg("onboarding_v2_relink_named", args=[("channel", name)])
+    comma_app_state::ObLinkState::LinkExpired | comma_app_state::ObLinkState::LinkRefused => msg("onboarding_v2_try_again")
+    _ => msg("onboarding_v2_link_named", args=[("channel", name)])
+  }
+}
+
+// (this computer among the channels, by a name none of them has: nothing of it is linked, its keys are all it takes)
+let ob_here : String = "here"
+
+fn ObStage::shortcut(self : ObStage) -> String {
+  if onboarding_shortcut_supported(self.m.platform) {
+    self.m.pref(comma_app_state::open_comma_pref, comma_app_state::open_comma_default)
+  } else {
+    ""
+  }
+}
+
+fn ob_shortcut_keys(platform : comma_app_state::Platform, accel : String) -> (Int, String) {
+  let mut mods = 0
+  let mut main = ""
+  for cap in comma_app_state::accel_caps(accel, platform) {
+    let bit = mod_bit_for_cap(cap)
+    if bit == 0 { main = cap } else { mods = mods | bit }
+  }
+  (mods, main)
+}
+
+fn ob_shortcut_needs_key_catcher(platform : comma_app_state::Platform, accel : String) -> Bool {
+  let (mods, main) = ob_shortcut_keys(platform, accel)
+  if main == "" { return false }
+  match platform {
+    comma_app_state::Platform::Windows => win_shortcut_needs_key_catcher(mods, main)
+    comma_app_state::Platform::MacOS => (mods & ui::mod_cmd) != 0 && (main == "V" || main == "v")
+    _ => false
+  }
+}
+
+// Let every other chord bubble. In particular Ctrl+Alt (AltGr) is not plain Alt.
+fn ObStage::practice(self : ObStage, k : view::Key) -> Bool {
+  let (mods, main) = ob_shortcut_keys(self.m.platform, signals::untracked(fn() { self.shortcut() }))
+  let win = self.m.platform == comma_app_state::Platform::Windows
+  if main == "" || k.mods != mods || !key_code_matches_main_cap(k.code, k.mods, main, win_ctrl_edit=win, mac_cmd_edit=self.m.platform == comma_app_state::Platform::MacOS) {
+    return false
+  }
+  comma_ui::cause(fn() { self.practiced.set(true) })
+  true
+}
+
+fn ObStage::here(self : ObStage) -> ObEntry {
+  let mac = self.m.platform == comma_app_state::Platform::MacOS
+  ObEntry::{
+    ..ObEntry::of(fn() { if mac { msg("onboarding_v2_this_mac") } else { msg("onboarding_v2_this_computer") } }, fn(m) { let _ = comma_ui::icon_node(m, ic("MacbookIcon"), ob_sign_side, fn() { comma_ui::colors().text_primary }) }),
+    tail: Some(fn(r) {
+      r.switch_by(fn() { self.shortcut() }, fn(caps : view::View, accel : String) -> Unit {
+        let _ = caps.row(.Is(true)).gap(.Is(comma_tokens::space_xs)).shrink(.Is(0.0))
+        let _ = caps.box(fn(e : view::View) -> Unit {
+          let side = comma_ui::tw(5.0)
+          let _ = e.width(.Is(Some(side))).height(.Is(Some(side))).shrink(.Is(0.0))
+          e.switch_by(fn() { if self.practiced.get() { ObEnd::EndDone } else { ObEnd::EndBare } }, fn(x : view::View, end : ObEnd) -> Unit {
+            if end == ObEnd::EndDone {
+              let _ = x.says(.Is(Some(view::said(view::Role::Status, label=msg("onboarding_shortcut_done_title")))))
+            }
+            ob_end(x, end, side, fn(_) { 0.0 })
+          })
+        })
+        for cap in comma_app_state::accel_caps(accel, self.m.platform) {
+          ob_cap(caps, cap)
+        }
+      })
+    }),
+  }
+}
+
+// (an icon among the marks of a list, a little smaller than a logo is)
+let ob_sign_side : Double = comma_ui::tw(5.5)
+
+// (what stands under the channels, for the one looked at)
+#derive(Eq)
+enum ObPanel {
+  PanelNone
+  // iMessage's line, and the words to send it.
+  PanelCode(String, String)
+  // Telegram's sign-in, in the browser.
+  PanelBrowser
+  // Signal's line, and the words to send it.
+  PanelLine(String, String)
+  // Whose account iMessage is to be linked for.
+  PanelAccount
+  // Another one is linked already: this one may be too.
+  PanelToo
+}
+
+fn ObStage::panel(self : ObStage) -> ObPanel {
+  let facts = self.facts.get()
+  guard facts.channel(self.now.channel.get()) is Some(c) else { return ObPanel::PanelNone }
+  match c.state {
+    comma_app_state::ObLinkState::LinkWaiting =>
+      match c.id {
+        "telegram" => ObPanel::PanelBrowser
+        "signal" if c.say != "" => ObPanel::PanelLine(c.to, c.say)
+        "imessage" if c.say != "" && c.to != "" => ObPanel::PanelCode(c.to, c.say)
+        _ => ObPanel::PanelNone
+      }
+    comma_app_state::ObLinkState::LinkAccount => ObPanel::PanelAccount
+    comma_app_state::ObLinkState::LinkOpen | comma_app_state::ObLinkState::LinkExpired | comma_app_state::ObLinkState::LinkRepair | comma_app_state::ObLinkState::LinkRefused if facts.reached() && !self.waits(c.id) => ObPanel::PanelToo
+    _ => ObPanel::PanelNone
+  }
+}
+
+///|
+/// What is left for the person to do about the channel looked at. Nothing before it is asked for, and nothing once it is
+/// linked, whether or not anything was pressed here.
+fn ObStage::linking(self : ObStage, v : view::View) -> Unit {
+  let _ = v.box(fn(area : view::View) -> Unit {
+    // (one goes where it stands, over what is under the list, and the next is made once it is gone)
+    area.pick(fn() { self.panel() }, fn(x : view::View, panel : ObPanel) -> Unit {
+      if panel == ObPanel::PanelNone {
+        return
+      }
+      let _ = x.over(.Is(true), edges=(Some(0.0), Some(comma_tokens::space_3xl), Some(0.0), None))
+      ob_comes(x, 0, 0.0, whole=true)
+      self.linked_by(x, panel)
+    }, leave_of=fn(was, _) { if was == ObPanel::PanelNone { 0.0 } else { comma_tokens::ms_state_change } })
+  })
+}
+
+// (each its own way (channels.pion): iMessage's code is scanned, or opened in Messages on a Mac; Telegram is signed in to
+// in the browser; Signal is sent one line that works once)
+fn ObStage::linked_by(self : ObStage, x : view::View, panel : ObPanel) -> Unit {
+  let says = fn(p : view::View, words : () -> String) { let _ = words_node(p, words, comma_tokens::type_regular, fn() { comma_ui::colors().text_primary }, weight=comma_tokens::weight_medium, max_lines=1) }
+  // (a link's words stand `px-0.5` in from where it starts: out by as much, they are in line with the words over it)
+  let link = fn(p : view::View, words : () -> String, press : () -> Unit, out : Bool) {
+    let trailing = if out { Some(ic("ArrowUpRightIcon")) } else { None }
+    let _ = comma_ui::button_node(p, words, press, hierarchy=comma_ui::Hierarchy::LinkColor, size=comma_ui::Size::Medium, words=comma_tokens::type_small, trailing?=trailing).margin(.Is((-comma_tokens::space_xxs, 0.0, 0.0, 0.0)))
+  }
+  match panel {
+    ObPanel::PanelNone => ()
+    ObPanel::PanelCode(to, say) => {
+      let url = messages_link(to, say)
+      let _ = x.row(.Is(true)).gap(.Is(comma_tokens::space_2xl)).lines_up(.Is(Some(view::Along::Middle)))
+      self.code(x, url)
+      let _ = x.box(fn(t : view::View) -> Unit {
+        let _ = t.gap(.Is(comma_tokens::space_xs)).lines_up(.Is(Some(view::Along::Start)))
+        says(t, fn() { msg("onboarding_v2_scan") })
+        if self.m.platform == comma_app_state::Platform::MacOS {
+          link(t, fn() { msg("settings_imessage_open_messages") }, fn() { channels_open(self.m, url) }, true)
+        }
+      })
+    }
+    ObPanel::PanelBrowser => {
+      let _ = x.gap(.Is(comma_tokens::space_xs)).lines_up(.Is(Some(view::Along::Start)))
+      says(x, fn() { msg("onboarding_v2_continue_in_browser") })
+      // (its page was closed, or lost among the others: it is asked for again, and what the first would answer is nobody's)
+      link(x, fn() { msg("onboarding_v2_open_again") }, fn() { self.asks("telegram") }, true)
+    }
+    ObPanel::PanelLine(to, say) => {
+      let _ = x.gap(.Is(comma_tokens::space_lg))
+      says(x, fn() { msg("onboarding_v2_send_to", args=[("to", to)]) })
+      self.copied(x, say)
+    }
+    ObPanel::PanelAccount => self.asks_account(x)
+    ObPanel::PanelToo => {
+      let _ = x.lines_up(.Is(Some(view::Along::Start)))
+      let words = comma_ui::latched(fn() { self.panel() == ObPanel::PanelToo }, fn() {
+        let id = self.now.channel.get()
+        if self.link_state(id) == comma_app_state::ObLinkState::LinkOpen { msg("onboarding_v2_link_too") } else { self.link_says(id) }
+      })
+      link(x, words, fn() { self.asks(self.now.channel.untracked()) }, false)
+    }
+  }
+}
+
+// (a code to scan: dark on white in both looks, for phones read it so)
+fn ObStage::code(self : ObStage, parent : view::View, url : String) -> Unit {
+  let _ = parent.box(fn(q : view::View) -> Unit {
+    let _ = q.shrink(.Is(0.0)).padding(.Is((ob_code_pad, ob_code_pad, ob_code_pad, ob_code_pad)))
+    comma_ui::face(q, fn() { comma_tokens::radius_2xl }, fn() { comma_tokens::palette_alpha_white100 }, radius=comma_tokens::radius_2xl, edge=fn() { (comma_tokens::border_width_0_5, comma_ui::colors().border_primary) }, shadow=fn() { comma_ui::elevation(comma_tokens::shadow_xs, comma_tokens::shadow_dark_xs) })
+    qr_code_node(q, fn() { url }, self.f.code_side(), fn() { msg("onboarding_v2_code_label") }, ec=qrcode::EcLevel::M)
+  })
+}
+
+// (as tall as what else stands under the channels: `h-11`)
+let ob_line_h : Double = comma_ui::tw(11.0)
+
+// (a line to be sent elsewhere, and the button that takes it along)
+fn ObStage::copied(self : ObStage, parent : view::View, line : String) -> Unit {
+  let _ = parent.box(fn(f : view::View) -> Unit {
+    let done = signals::signal(false)
+    let attempt = signals::ref_new(0)
+    let _ = f.row(.Is(true)).lines_up(.Is(Some(view::Along::Middle))).gap(.Is(comma_tokens::space_xs)).height(.Is(Some(ob_line_h))).padding(.Is((comma_tokens::space_xl, 0.0, comma_tokens::space_md, 0.0)))
+    comma_ui::face(f, fn() { comma_tokens::radius_xl }, fn() { comma_ui::colors().bg_secondary }, radius=comma_tokens::radius_xl, edge=fn() { (comma_tokens::border_width_0_5, comma_ui::colors().border_primary) })
+    let _ = words_node(f, fn() { line }, comma_tokens::type_regular, fn() { comma_ui::colors().text_primary }, weight=comma_tokens::weight_medium, max_lines=1, tabular=true)
+    let _ = spring_node(f)
+    let _ = f.box(fn(k : view::View) -> Unit {
+      k.switch_by(fn() { done.get() }, fn(b : view::View, copied : Bool) -> Unit {
+        let says = fn() { if copied { msg("common_copied") } else { msg("settings_signal_copy_message") } }
+        let copy = comma_ui::icon_button_node(b, ic(if copied { "CheckIcon" } else { "CopyIcon" }), says, fn() {
+          attempt.v += 1
+          let n = attempt.v
+          ui::clipboard_set_then(line, fn(ok : Bool) {
+            if !f.alive() || attempt.v != n { return }
+            comma_ui::cause(fn() {
+              done.set(ok)
+              if ok {
+                let _ = ui::after(f, ob_copied_ms, fn() {
+                  if attempt.v == n { done.set(false) }
+                }, later=true)
+              }
+            })
+          })
+        }, size=comma_ui::Size::Medium)
+        comma_ui::tooltip_node(self.layer, copy, says)
+      })
+    })
+  })
+}
+
+///|
+/// Whose account iMessage is to be linked for, where its line is one several people share: the server knows it by who
+/// writes. Written, it is the button's to go on with; where another channel is linked already, and the button goes on to
+/// the next step, its own.
+fn ObStage::asks_account(self : ObStage, x : view::View) -> Unit {
+  let _ = x.gap(.Is(comma_ui::tw(1.5)))
+  let label = fn() { msg("settings_imessage_handle_label") }
+  let held = fn() { self.waits("imessage") }
+  // (what is written, as the server takes it; "" it is no account yet)
+  let given = fn() -> String { let h = imessage_handle(self.account.text()); if imessage_handle_ok(h) { h } else { "" } }
+  // (the server's word on the account it refused; else, once it is left so for a while, that it is none yet)
+  let amiss = signals::signal(false)
+  let wrong = fn() -> String {
+    let refused = match self.facts.get().channel("imessage") {
+      Some(c) if self.failed("imessage") => imessage_refusal(c.why)
+      _ => ""
+    }
+    if refused != "" { refused } else if amiss.get() { msg("settings_imessage_handle_invalid") } else { "" }
+  }
+  let stops = signals::ref_new(fn() { () })
+  let edited = fn(_s : String) {
+    (stops.v)()
+    stops.v = fn() { () }
+    let account = signals::untracked(given)
+    comma_ui::cause(fn() { amiss.set(false) })
+    self.tell(comma_app_state::ObEvent::ObAccount(account))
+    if account == "" && self.account.text() != "" {
+      stops.v = ui::after(x, ob_typed_ms, fn() { comma_ui::cause(fn() { amiss.set(true) }) }, later=true)
+    }
+  }
+  let send = fn() {
+    if signals::untracked(given) == "" {
+      comma_ui::cause(fn() { amiss.set(self.account.text() != "") })
+    } else if self.facts.untracked().reached() {
+      self.asks("imessage")
+    } else {
+      self.press_main()
+    }
+  }
+  let _ = words_node(x, label, comma_tokens::type_small, fn() { comma_ui::colors().text_secondary }, weight=comma_tokens::weight_medium, max_lines=1)
+  let _ = x.box(fn(line : view::View) -> Unit {
+    let _ = line.padding(.Is((comma_tokens::space_xl, 0.0, comma_tokens::space_md, 0.0))).gap(.Is(comma_tokens::space_xs))
+    let t = self.writes(line, ob_line_h, self.account, label, fn() { "name@example.com" }, edited, fn() { self.entered(send) }, held~, wrong=fn() { wrong() != "" })
+    // (asked for by a press just now, it is written in at once)
+    if signals::untracked(fn() { self.waits("imessage") || self.failed("imessage") }) {
+      let _ = t.ask_focus()
+    }
+    ob_there(line, fn() { self.facts.get().reached() && given() != "" && !held() }, fn(b : view::View) {
+      ob_sign(b, fn() { self.link_says("imessage") }, send, fn(s, ink) { let _ = comma_ui::icon_node(s, ic("ArrowRightIcon"), comma_tokens::space_xl, ink) })
+    })
+  })
+  let is_wrong = fn() { wrong() != "" }
+  let told = comma_ui::latched(is_wrong, wrong)
+  ob_there(x, is_wrong, fn(e : view::View) {
+    let _ = e.says(.By(fn() { Some(view::said(view::Role::Status, label=told())) }))
+    let _ = words_node(e, told, comma_tokens::type_small, fn() { comma_ui::colors().text_error_primary }, wrap=true, max_lines=3)
+  })
+}
+
+// (what is written is left alone for so long before it is said to be no account)
+let ob_typed_ms : Double = 1200.0
+
+// (how long a copy is said for)
+let ob_copied_ms : Double = 1600.0
+
+// (a key: `h-6 min-w-6`)
+fn ob_cap(parent : view::View, cap : String) -> Unit {
+  let _ = parent.box(fn(k : view::View) -> Unit {
+    let side = comma_ui::tw(6.0)
+    let _ = k.height(.Is(Some(side))).min_width(.Is(Some(side))).padding(.Is((comma_tokens::space_xs, 0.0, comma_tokens::space_xs, 0.0))).lines_up(.Is(Some(view::Along::Middle))).lies_along(.Is(view::Lies::Middle))
+    comma_ui::face(k, fn() { comma_tokens::radius_sm }, fn() { comma_ui::colors().bg_popup_primary }, radius=comma_tokens::radius_sm, edge=fn() { (comma_tokens::border_width_0_5, comma_ui::colors().border_primary) }, shadow=fn() { comma_ui::elevation(comma_tokens::shadow_xs, comma_tokens::shadow_dark_xs) })
+    let sign = words_node(k, fn() { cap }, comma_tokens::type_small, fn() { comma_ui::colors().text_secondary }, weight=comma_tokens::weight_medium)
+    // (a comma hangs from its line: up by what brings its foot to where the other signs' feet are. Any higher, in the very
+    // middle, it would be taken for an apostrophe)
+    if cap == "," {
+      let _ = sign.drawn_off(.Is((0.0, -2.5)))
+    }
+  })
+}
+
+// --- The Mac --------------------------------------------------------------------------------------------------------
+
+fn ob_grant_name(id : String) -> String {
+  match id {
+    "screenRecording" => msg("onboarding_permissions_screen_recording")
+    "accessibility" => msg("onboarding_permissions_accessibility")
+    _ => msg("onboarding_permissions_notifications")
+  }
+}
+
+fn ObStage::mac(self : ObStage, v : view::View, wait : Double) -> Unit {
+  self.heading(v, wait, fn() { msg("onboarding_v2_mac_title") }, fn() { msg("onboarding_v2_mac_body") })
+  self.list(v, wait, self.f.list_at(), fn() { comma_app_state::ob_mac_grants }, fn(id) {
+    let part = ob_grant_at(id)
+    let mark = ["EyeIcon", "WindowCursorIcon", "BellIcon"][part]
+    let stands = signals::computed(fn(_) { comma_app_state::ob_grant(self.facts.get(), id) })
+    // (the one asked for; with none left to ask for, the one the stage tells of)
+    let lit = fn() { match self.now.grant.get() { Some(asked) => asked == id; None => self.part.get() == part } }
+    ObEntry::{
+      ..ObEntry::of(fn() { ob_grant_name(id) }, fn(m) { let _ = comma_ui::icon_node(m, ic(mark), ob_sign_side, fn() { comma_ui::colors().text_primary }) }),
+      note: fn() {
+        match stands.get() {
+          // (said over the button where that is about it)
+          comma_app_state::ObGrant::GrantPartly => if self.now.grant.get() == Some(id) { "" } else { msg("onboarding_v2_some_apps") }
+          comma_app_state::ObGrant::GrantRefused => msg("onboarding_v2_off")
+          comma_app_state::ObGrant::GrantUnread => msg("onboarding_v2_unread")
+          _ => ""
+        }
+      },
+      end: fn() {
+        match stands.get() {
+          comma_app_state::ObGrant::GrantGiven => ObEnd::EndDone
+          comma_app_state::ObGrant::GrantChecking => ObEnd::EndTurns
+          _ if self.waits(id) => ObEnd::EndTurns
+          comma_app_state::ObGrant::GrantWanted => ObEnd::EndOpen
+          _ => ObEnd::EndShort
+        }
+      },
+      // (pressed, it is the one asked for: by the button, as ever. Asked for already, or given, it is told again)
+      press: Some(fn() {
+        if self.now.grant.untracked() != Some(id) && comma_app_state::ob_grant_open(self.facts.untracked(), id) {
+          self.tell(comma_app_state::ObEvent::ObPicked(id))
+        } else {
+          comma_ui::cause(fn() { self.play(part) })
+        }
+      }),
+      lit,
+      picked: Some(lit),
+    }
+  })
+}
+
+// --- The Space ------------------------------------------------------------------------------------------------------
+
+let ob_icons : Array[String] = ["zap", "star", "code", "brush", "book", "airplane", "target", "globe"]
+
+let ob_themes : Array[String] = ["plain", "glacier", "wisteria", "peony", "honey", "sage", "seaglass", "dusk", "midnight"]
+
+fn ObStage::draws(self : ObStage, change : (comma_app_state::ObDraft) -> comma_app_state::ObDraft) -> Unit {
+  self.tell(comma_app_state::ObEvent::ObDraws(change(self.flow.untracked().draft)))
+}
+
+///|
+/// The Space's step: its name with its icon, its colours, its widgets. The stage shows it as it is made, so nothing here
+/// says what a thing is for.
+fn ObStage::space(self : ObStage, v : view::View, wait : Double) -> Unit {
+  self.heading(v, wait, fn() { msg("onboarding_v2_space_title") }, fn() { msg("onboarding_v2_space_body") })
+  let field_h = comma_ui::tw(12.0)
+  let gap = if self.f.tight { comma_tokens::space_xl } else { comma_tokens::space_3xl }
+  self.name(v, wait, field_h)
+  self.colours(v, wait, gap)
+  // (what is left out, told only to what it is about)
+  let out : signals::Keyed[String] = signals::keyed()
+  v.reacts(fn() { self.now.draft.get().without }, fn(ids : Array[String]) { out.set(ids) })
+  self.list(v, wait, self.f.list_at() + field_h + gap + swatch_size + comma_tokens::space_lg, fn() { comma_app_state::ob_offered(self.facts.get()) }, from=3, fn(id) {
+    let logo = ob_widget_look(id).0
+    let in_it = fn() { !out.has(id) }
+    ObEntry::{
+      ..ObEntry::of(fn() { ob_widget_look(id).1 }, fn(m) {
+        if logo == "" {
+          let _ = comma_ui::icon_node(m, ic("SunIcon"), ob_sign_side, fn() { comma_ui::colors().text_primary })
+        } else {
+          let _ = comma_ui::brand_logo_node(m, logo, ob_sign_side)
+        }
+      }),
+      end: fn() { if in_it() { ObEnd::EndPicked } else { ObEnd::EndOpen } },
+      press: Some(fn() {
+        self.draws(fn(d) {
+          let without = ob_kept(d.without, fn(w) { w != id })
+          if without.length() == d.without.length() {
+            without.push(id)
+          }
+          comma_app_state::ObDraft::{ ..d, without }
+        })
+      }),
+      faint: fn() { !in_it() },
+      picked: Some(in_it),
+    }
+  })
+}
+
+// (its name, and before it the icon it wears, pressed for another)
+fn ObStage::name(self : ObStage, v : view::View, wait : Double, h : Double) -> Unit {
+  let _ = v.box(fn(line : view::View) -> Unit {
+    ob_comes(line, 1, wait)
+    let inside = comma_tokens::space_md
+    let _ = line.padding(.Is((inside, 0.0, comma_tokens::space_xl, 0.0))).gap(.Is(comma_tokens::space_sm))
+    self.icon(line, h - 2.0 * inside)
+    let says = fn() { msg("home_space_name") }
+    let _ = self.writes(line, h, ui::Field::new(text=self.flow.untracked().draft.name), says, says, fn(s : String) { self.draws(fn(d) { comma_app_state::ObDraft::{ ..d, name: s } }) }, fn() { self.entered(fn() { self.press_main() }) }, max_length=comma_app_state::home_space_name_limit,
+      // (on its way, it is what was sent)
+      held=fn() { self.now.save.get() == comma_app_state::ObSaveState::SaveSaving })
+  })
+}
+
+///|
+/// A line to write in, in `line`, `h` tall, after what is in that already: focused, and told that it is `wrong`, as the
+/// app's own fields are (input.pion). `says` its name, `hint` what stands in it empty; `held`: it is read, not written.
+/// Its field's node.
+fn ObStage::writes(self : ObStage, line : view::View, h : Double, field : ui::Field, says : () -> String, hint : () -> String, edited : (String) -> Unit, send : () -> Unit, max_length~ : Int = 0, held~ : () -> Bool = fn() { false }, wrong~ : () -> Bool = fn() { false }) -> view::View {
+  let c = fn() { comma_ui::colors() }
+  let typed : signals::Ref[Option[view::View]] = signals::ref_new(None)
+  let made = signals::signal(false)
+  let writing = fn() { made.get() && (match typed.v { Some(t) => t.focused(); None => false }) }
+  let _ = line.row(.Is(true)).lines_up(.Is(Some(view::Along::Middle))).height(.Is(Some(h)))
+  comma_ui::face(line, fn() { comma_tokens::radius_xl }, fn() { c().bg_popup_primary }, radius=comma_tokens::radius_xl, edge=fn() {
+    match (wrong(), writing()) {
+      (true, true) => (2.0, c().border_error_solid)
+      (true, false) => (comma_tokens::border_width_default, c().border_error)
+      (false, true) => (2.0, c().border_brand)
+      (false, false) => (comma_tokens::border_width_default, c().border_primary)
+    }
+  }, shadow=fn() { comma_ui::elevation(comma_tokens::shadow_xs, comma_tokens::shadow_dark_xs) })
+  let _ = line.ring(.By(fn() { if writing() { (comma_ui::focus_ring_width(), 0.0, if wrong() { comma_ui::focus_ink_error() } else { comma_ui::focus_ink_brand() }) } else { (0.0, 0.0, 0L) } }))
+  let t = ui::field(line, field, label_by=says, placeholder_by=hint, max_length~, enter_sends=true, read_only_by=held, edited~,
+    submitted=fn(_s : String) { send() },
+    size_by=fn() { comma_tokens::type_regular.size }, weight=comma_tokens::weight_medium, line=comma_tokens::type_regular.line,
+    colors_by=fn() { (c().text_primary, c().text_placeholder, c().fg_brand_primary) })
+  let _ = t.grow(.Is(1.0)).shrink(.Is(1.0)).basis(.Is(Some(0.0))).min_width(.Is(Some(0.0))).focusable(.Is(true), keys=0).cursor(.Is(Some(view::Cursor::IBeam)))
+  comma_ui::field_edit_menu_on(t, field, layer=self.layer, read_only=held)
+  typed.v = Some(t)
+  made.set(true)
+  t
+}
+
+// (the icon, as the app's own Spaces are given one: a few of them in a popover)
+fn ObStage::icon(self : ObStage, line : view::View, side : Double) -> Unit {
+  let c = fn() { comma_ui::colors() }
+  let open = signals::signal(false)
+  let icon = fn() { self.now.draft.get().icon }
+  let b = plain_button(line, fn() { msg("home_space_icon") }, fn() { comma_ui::cause(fn() { open.set(!open.untracked()) }) }, hover_ground=false, fn(b : view::View) {
+    let hand = comma_ui::eased_by(b, fn() { comma_ui::lit(b, fn() { true }) || open.get() }, comma_tokens::ms_feedback_in, comma_tokens::ease_smooth_out)
+    let _ = b.width(.Is(Some(side))).height(.Is(Some(side))).shrink(.Is(0.0)).lines_up(.Is(Some(view::Along::Middle))).lies_along(.Is(view::Lies::Middle)).radius(.Is(comma_tokens::radius_sm)).ground(.By(fn() { comma_ui::alpha(c().bg_tertiary, hand.shown(b)) }))
+    b.switch_by(icon, fn(n : view::View, name : String) -> Unit { space_icon_view(n, name, false, comma_tokens::space_2xl, fn() { c().text_primary }, filled=false) })
+  })
+  let (each, a_row, gap, inset) = (comma_ui::tw(9.0), 4, comma_tokens::space_xxs, comma_tokens::space_sm)
+  comma_ui::popup_node(self.layer, b, open, fn(p : view::View) {
+    let _ = p.gap(.Is(gap))
+    let icon_is = p.selected(fn() { Some(icon()) })
+    for row in 0..<((ob_icons.length() + a_row - 1) / a_row) {
+      let _ = p.box(fn(r : view::View) -> Unit {
+        let _ = r.row(.Is(true)).gap(.Is(gap))
+        for i in (row * a_row)..<(row * a_row + a_row) {
+          if i >= ob_icons.length() {
+            continue
+          }
+          let name = ob_icons[i]
+          let _ = plain_button(r, fn() { name }, fn() {
+            self.draws(fn(d) { comma_app_state::ObDraft::{ ..d, icon: name } })
+            comma_ui::cause(fn() { open.set(false) })
+          }, hover_ground=false, fn(k : view::View) {
+            let on = comma_ui::eased_by(k, fn() { icon_is(name) || comma_ui::lit(k, fn() { true }) }, comma_tokens::ms_feedback_in, comma_tokens::ease_smooth_out)
+            let _ = k.width(.Is(Some(each))).height(.Is(Some(each))).lines_up(.Is(Some(view::Along::Middle))).lies_along(.Is(view::Lies::Middle)).radius(.Is(comma_tokens::radius_sm)).ground(.By(fn() { comma_ui::alpha(c().bg_tertiary, on.shown(k)) }))
+            space_icon_view(k, name, false, comma_ui::tw(4.5), fn() { if icon_is(name) { c().text_primary } else { c().text_secondary } }, filled=false)
+          })
+        }
+      })
+    }
+  }, label=msg("home_space_icon"), px=each * a_row.to_double() + gap * (a_row - 1).to_double() + 2.0 * inset, inset~, radius=comma_tokens::radius_xl, shadow=fn() { comma_ui::elevation(comma_tokens::shadow_lg, comma_tokens::shadow_dark_lg) }, offset=comma_tokens::space_md, scrollable=false)
+}
+
+// (its colours, across the whole of the column; a ring stands off the one it wears)
+fn ObStage::colours(self : ObStage, v : view::View, wait : Double, gap : Double) -> Unit {
+  let c = fn() { comma_ui::colors() }
+  let theme_is = v.selected(fn() { comma_app_state::preset_of(self.now.draft.get().theme.points) })
+  let _ = v.box(fn(row : view::View) -> Unit {
+    ob_comes(row, 2, wait)
+    let _ = row.row(.Is(true)).lies_along(.Is(view::Lies::Between)).padding(.Is((comma_tokens::space_xs, gap, comma_tokens::space_xs, comma_tokens::space_lg)))
+    for name in ob_themes {
+      let at = ob_preset_at(name)
+      let preset = comma_app_state::space_theme_presets[at]
+      let _ = plain_button(row, fn() { preset_label(at) }, fn() { self.draws(fn(d) { comma_app_state::ObDraft::{ ..d, theme: ob_theme(name) } }) }, hover_ground=false, fn(dot : view::View) {
+        let on = comma_ui::eased_by(dot, fn() { theme_is(at) }, comma_tokens::ms_state_change, comma_tokens::ease_smooth_out)
+        let _ = dot.width(.Is(Some(swatch_size))).height(.Is(Some(swatch_size))).shrink(.Is(0.0)).radius(.Is(swatch_size / 2.0))
+        .says_over(fn(said : view::Said) -> view::Said { view::Said::{ ..said, pressed: Some(theme_is(at)) } })
+        comma_ui::press_scale(dot, 0.92)
+        let _ = dot.box(fn(fill : view::View) -> Unit {
+          let _ = fill.over(.Is(true)).points(.Is(false)).radius(.Is(swatch_size / 2.0))
+          swatch_ground(fill, preset, fn() { c().bg_quaternary })
+        })
+        outline_node(dot, 0.0, comma_tokens::border_width_0_5, swatch_size / 2.0, fn() { 0x0000001AL }, fn() { true })
+        outline_node(dot, 3.5, 1.5, swatch_size / 2.0, fn() { comma_ui::alpha(c().text_primary, on.shown(dot)) }, fn() { true })
+      })
+    }
+  })
+}
+
+// (a widget's mark and name, as its card on Home is headed)
+fn ob_widget_look(id : String) -> (String, String) {
+  match id {
+    "meetings" => ("GoogleCalendarProviderLogo", msg("onboarding_v2_widget_meetings"))
+    "gmail" => ("GmailProviderLogo", msg("onboarding_v2_widget_mail"))
+    "github" => ("GithubProviderLogo", msg("onboarding_v2_widget_reviews"))
+    "weather" => ("", msg("onboarding_v2_widget_weather"))
+    "figma" => ("", "Figma")
+    "zoom" => ("", "Zoom")
+    "monoid" => ("", "Monoid")
+    "lark" => ("FeishuProviderLogo", "Lark")
+    _ => ob_tool_look(id)
+  }
+}
+
+fn ob_preset_at(name : String) -> Int {
+  for i, p in comma_app_state::space_theme_presets {
+    if p.name == name {
+      return i
+    }
+  }
+  0
+}
+
+///|
+/// The preset `name` as a Space wears it.
+pub fn ob_theme(name : String) -> comma_app_state::SpaceTheme {
+  comma_app_state::SpaceTheme::plain().with_preset(comma_app_state::space_theme_presets[ob_preset_at(name)])
+}

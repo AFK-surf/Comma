@@ -187,15 +187,16 @@ fn ui_widget_card(parent : view::View, m : comma_app_state::AppModel, w : comma_
       if hidden {
         return
       }
-      let _ = ui_widget_node(slot, m, w)
       if w.content_id == "" {
+        let _ = ui_widget_node(slot, m, w)
         return
       }
       let offered = slot.memo_by(fn() {
         h.ready.get() && m.home_widget_of_page(w.content_id) is None && !m.home_awaits(w.message_id)
       }, fn(a, b) { a == b })
-      slot.show(offered, at_once=true, fn(foot : view::View) -> Unit {
-      let _ = foot.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).margin(view::Live::Is((0.0, comma_tokens::space_xs, 0.0, 0.0)))
+      let _ = ui_widget_node(slot, m, w, actions=UiWidgetActions::{ shown: offered, made: fn(row : view::View) {
+      row.show(offered, at_once=true, fn(foot : view::View) -> Unit {
+      let _ = foot.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle)))
       // (the Space picked, else the one open)
       let chosen = signals::signal("")
       let target = fn() -> String {
@@ -275,7 +276,8 @@ fn ui_widget_card(parent : view::View, m : comma_app_state::AppModel, w : comma_
           None => ()
         }
       })
-    })
+      })
+      } })
     })
   })
 }

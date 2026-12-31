@@ -293,36 +293,39 @@ export function RunnersPage({
       {pending?.kind === "rotate" ? (
         <ConfirmDialog
           busy={busy}
+          cancelLabel={t.keepCurrentKey}
           confirmLabel={t.rotateConfirm}
           description={t.rotateBody(runnerName(pending.runner))}
           error={error}
           onClose={close}
           onConfirm={confirm}
-          title={t.rotateTitle}
+          title={t.rotateTitle(runnerName(pending.runner))}
         />
       ) : null}
       {pending?.kind === "revoke" ? (
         <ConfirmDialog
           busy={busy}
+          cancelLabel={t.keepKey}
           confirmLabel={t.revokeConfirm}
           description={t.revokeBody(runnerName(pending.runner))}
           destructive
           error={error}
           onClose={close}
           onConfirm={confirm}
-          title={t.revokeTitle}
+          title={t.revokeTitle(runnerName(pending.runner))}
         />
       ) : null}
       {pending?.kind === "remove" ? (
         <ConfirmDialog
           busy={busy}
+          cancelLabel={t.keepRunner}
           confirmLabel={t.removeConfirm}
           description={t.removeBody(runnerName(pending.runner))}
           destructive
           error={error}
           onClose={close}
           onConfirm={confirm}
-          title={t.removeTitle}
+          title={t.removeTitle(runnerName(pending.runner))}
         />
       ) : null}
       {pending?.kind === "issued" ? (

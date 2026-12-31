@@ -894,7 +894,8 @@ defmodule CommaWeb.ProactiveFreeRouterBillingTest do
 
     assert {:ok, 1} = PlatformRouter.apply(tenant_id)
 
-    refute ProactiveCheck.billing_recovered?(workspace)
+    assert {:error, :insufficient_credits} =
+             ProactiveCheck.Cooldowns.billing_recovery(workspace)
 
     assert_received {:before_llm_call, deduct_fact_1,
                      {:error, {:billing_unavailable, %{reason: "insufficient_credits"}}}}
@@ -967,7 +968,8 @@ defmodule CommaWeb.ProactiveFreeRouterBillingTest do
     {:ok, _} = PlatformRouter.put(tenant_id, %{"model" => "gpt-5.6-sol", "billing" => "record"})
     assert {:ok, 1} = PlatformRouter.apply(tenant_id)
 
-    refute ProactiveCheck.billing_recovered?(workspace)
+    assert {:error, {:billing_unavailable, "model_not_in_plan"}} =
+             ProactiveCheck.Cooldowns.billing_recovery(workspace)
 
     assert_received {:admit_model, restricted_fact,
                      {:error, {:billing_unavailable, %{reason: "model_not_in_plan"}}}}

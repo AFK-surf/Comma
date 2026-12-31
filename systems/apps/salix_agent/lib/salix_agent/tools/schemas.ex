@@ -214,29 +214,60 @@ defmodule SalixAgent.Tools.Schemas do
           "type" => "string",
           "description" => "Specific and relevant search query for up-to-date web information"
         },
+        "provider" => %{
+          "type" => "string",
+          "enum" => ["exa", "google"],
+          "description" =>
+            "Exa returns original URLs for web.read_pages. Google Search returns one answer with display-only citations. Omit to use the deployment default."
+        },
+        "type" => %{
+          "type" => "string",
+          "enum" => ["auto", "deep", "deep-lite", "fast"],
+          "description" =>
+            "Exa only. Use deep only if a focused search misses important sources and a broader search could help."
+        },
+        "include_text" => %{
+          "type" => "array",
+          "minItems" => 1,
+          "maxItems" => 1,
+          "items" => %{"type" => "string", "minLength" => 1},
+          "description" =>
+            "Exa only. Require one phrase (1 to 100 UTF-8 bytes after trimming, no control characters)."
+        },
+        "max_age_hours" => %{
+          "type" => "integer",
+          "minimum" => -1,
+          "maximum" => 8760,
+          "description" =>
+            "Exa only. Maximum cache age in hours. Use 0 for a live fetch or -1 for cache only."
+        },
         "limit" => %{
           "type" => "integer",
           "minimum" => 1,
           "maximum" => 10,
-          "description" => "Maximum number of results (default 5)."
+          "description" =>
+            "Requested sources (default 5). Google Search keeps all citations together, so the count can differ."
         },
         "include_domains" => %{
           "type" => "array",
           "minItems" => 1,
           "maxItems" => 10,
           "items" => %{"type" => "string", "maxLength" => 253},
-          "description" => "Restrict results to these DNS hostnames, without schemes or paths."
+          "description" =>
+            "DNS hostnames only. Google Search uses site: query operators and can cite other domains."
         },
         "exclude_domains" => %{
           "type" => "array",
           "minItems" => 1,
           "maxItems" => 10,
           "items" => %{"type" => "string", "maxLength" => 253},
-          "description" => "Exclude these DNS hostnames. Do not combine with include_domains."
+          "description" =>
+            "DNS hostnames to exclude. Google Search uses -site: query operators without filtering individual citations. Do not combine with include_domains."
         },
         "start_published_date" => %{
           "type" => "string",
-          "description" => "Published since YYYY-MM-DD UTC or ISO 8601 with time zone."
+          "description" =>
+            "YYYY-MM-DD UTC or ISO 8601 with time zone. Google Search uses after: with the UTC date. Check publication dates."
         }
       },
       "required" => ["query"]

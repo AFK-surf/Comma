@@ -4,7 +4,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { spawnSync, execFileSync } from "node:child_process";
-import { mkdtempSync, writeFileSync, chmodSync, existsSync, readFileSync, rmSync, openSync, closeSync } from "node:fs";
+import { mkdtempSync, writeFileSync, chmodSync, existsSync, readFileSync, readdirSync, rmSync, openSync, closeSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -32,9 +32,16 @@ cat "${dir}/hold"
 // pipe, so a process it left cannot keep this test waiting)
 function sh(dir, cap, script) {
   const out = openSync(join(dir, "out"), "w");
-  const r = spawnSync("bash", ["-c", `export RUNNER_TEMP="${dir}" JOB_START_EPOCH=$(( $(date +%s) - 10 )) SOFT_CAP=${cap} PION_CAS_NO_SAVE=false; . "${lanes}"; ${script}`], { stdio: ["ignore", out, out] });
+  const r = spawnSync("bash", ["-c", `set -euo pipefail
+    export RUNNER_TEMP="${dir}" JOB_START_EPOCH=$(( $(date +%s) - 10 )) SOFT_CAP=${cap} PION_CAS_NO_SAVE=false
+    . "${lanes}"
+    ${script}`], { stdio: ["ignore", out, out] });
   closeSync(out);
-  return { status: r.status, out: readFileSync(join(dir, "out"), "utf8") };
+  const output = readFileSync(join(dir, "out"), "utf8");
+  if (r.error) throw r.error;
+  assert.equal(r.status, 0, output);
+  assert.doesNotMatch(output, /no such job|unbound variable/);
+  return { out: output };
 }
 
 function alive(pid) {
@@ -51,10 +58,11 @@ function pidOf(dir, name) {
 }
 
 function cleanup(dir) {
-  for (const f of ["cut.child", "left.child", "a.child", "b.child", "hold.child", "group"]) {
+  for (const f of readdirSync(dir).filter((name) => name.endsWith(".child"))) {
     try {
       const pid = Number(readFileSync(join(dir, f), "utf8"));
-      process.kill(f === "group" ? -pid : pid, "SIGKILL");
+      if (!Number.isSafeInteger(pid) || pid <= 0) continue;
+      process.kill(pid, "SIGKILL");
     } catch {}
   }
   rmSync(dir, { recursive: true, force: true });
@@ -68,6 +76,73 @@ test("a lane cut at the cap leaves nothing of its group and is said to have reac
   assert.match(r.out, /the stand-in ended with status (124|137) as it reached the 12s cap this job gives its lanes, after running \ds: it gives no test result\. Whether this run's progress was saved/);
   assert.match(r.out, /groups ended/);
   assert.equal(alive(pidOf(dir, "cut.child")), false, "the stand-in's child still runs");
+});
+
+test("lanes cut together at the cap are all accounted for after Bash has reported their deaths", { skip: !linux }, (t) => {
+  const { dir, pionc } = setup();
+  t.after(() => cleanup(dir));
+  const r = sh(dir, 12, `
+    lane_start good "${dir}/good.out" - "${pionc}" good exit 0
+    for n in web harness desktop; do lane_start "$n" "${dir}/$n.out" - "${pionc}" "$n"; done
+    # Let Bash observe all three deaths before the next wait, without consuming their statuses.
+    for pid in "\${LANE_PID[@]}"; do tail --pid="$pid" -s 0.02 -f /dev/null; done
+    while lane_reap_next; do
+      [[ $REAPED_PID == "\${LANE_PID[$REAPED_LANE]}" ]]
+      echo "reaped $REAPED_LANE $REAPED_RC"
+    done
+    for n in web harness desktop; do lane_failed "$n"; said "$n" "$n"; done
+    if lane_failed good; then exit 1; fi
+    lanes_ended
+    echo "groups ended"
+  `);
+  assert.equal(r.out.match(/^reaped /gm)?.length, 4);
+  assert.match(r.out, /reaped good 0\n/);
+  assert.equal(alive(pidOf(dir, "good.child")), false, "the successful lane left a child");
+  for (const n of ["web", "harness", "desktop"]) {
+    assert.match(r.out, new RegExp(`reaped ${n} (124|137)\\n`));
+    assert.match(r.out, new RegExp(`${n} ended with status (124|137) as it reached the 12s cap`));
+    assert.equal(alive(pidOf(dir, n + ".child")), false, n);
+  }
+  assert.match(r.out, /groups ended/);
+});
+
+test("an already finished extra pid is returned before a blocked lane, with each status intact", { skip: !linux }, (t) => {
+  const { dir } = setup();
+  t.after(() => cleanup(dir));
+  sh(dir, 15, `
+    lane_start slow "${dir}/slow.out" - cat "${dir}/hold"
+    exec 3> "${dir}/hold"
+    (exit 17) & extra=$!
+    wait "$extra" || [[ $? == 17 ]]
+    lane_reap_next "$extra"
+    [[ $REAPED_PID == "$extra" && -z $REAPED_LANE && $REAPED_RC == 17 ]]
+    exec 3>&-
+    lane_reap_next
+    [[ $REAPED_LANE == slow && $REAPED_RC == 0 ]]
+    lanes_ended
+  `);
+});
+
+test("an extra pid and lanes finishing together keep distinct success and failure statuses", { skip: !linux }, (t) => {
+  const { dir } = setup();
+  t.after(() => cleanup(dir));
+  const r = sh(dir, 30, `
+    (exit 0) & apt=$!
+    lane_start good "${dir}/good.out" - true
+    lane_start bad "${dir}/bad.out" - bash -c 'exit 127'
+    for pid in "$apt" "\${LANE_PID[@]}"; do tail --pid="$pid" -s 0.02 -f /dev/null; done
+    jobs > /dev/null
+    extra=("$apt")
+    while lane_reap_next "\${extra[@]}"; do
+      if [[ -z $REAPED_LANE ]]; then [[ $REAPED_PID == "$apt" ]]; extra=(); fi
+      echo "reaped \${REAPED_LANE:-apt} $REAPED_RC"
+    done
+    lane_failed bad
+    said bad bad
+    lanes_ended
+  `);
+  assert.deepEqual(r.out.match(/^reaped .+$/gm)?.sort(), ["reaped apt 0", "reaped bad 127", "reaped good 0"]);
+  assert.match(r.out, /bad failed \(exit 127\)/);
 });
 
 test("what a lane left running in its group when it ended is ended when it is reaped", { skip: !linux }, (t) => {
@@ -105,9 +180,18 @@ test("a lane is not started when the cap has passed at the check before it", { s
 });
 
 test("every started lane is in the permit's check, its group not taken for ended while a process is in it", { skip: !linux }, (t) => {
-  const { dir, pionc } = setup();
+  const { dir } = setup();
   t.after(() => cleanup(dir));
-  const r = sh(dir, 300, `lane_start hold "${dir}/hold.out" - "${pionc}" hold; echo "\${LANE_PID[hold]}" > "${dir}/group"; until [ -s "${dir}/hold.child" ]; do :; done; lanes_ended; echo "rc=$?"`);
+  const r = sh(dir, 20, `
+    lane_start hold "${dir}/hold.out" - cat "${dir}/hold"
+    exec 3> "${dir}/hold"
+    rc=0
+    lanes_ended || rc=$?
+    echo "rc=$rc"
+    exec 3>&-
+    lane_reap_next
+    lanes_ended
+  `);
   assert.match(r.out, /hold: pgrep -g \d+ exit 0/);
   assert.match(r.out, /rc=1/);
 });

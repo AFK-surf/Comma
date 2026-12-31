@@ -49,7 +49,7 @@ test "page sound: the main window closed silences its Mini App, generated UI and
   let w = comma_app_state::UiWidget::{ id: "ui:m:0", message_id: "m", thread: "home", title: "", summary: "s", content_id: "c1", state_key: "k", payload_json: "{}", origin_task_id: "" }
   ps_follows("HTML preview", fn(slot : view::View) { mount_html_preview(slot, "att:1", "<h1>hi</h1>".to_bytes()) })
   ps_follows("generated UI", fn(slot : view::View) {
-    mount_dynamic_ui(slot, comma_app::DynamicUiMount::{ widget: w, saved: fn() { ("", "") }, scheme: fn() { "dark" }, locale: "en", time_zone: "", told: fn(_t : comma_app::DynamicUiTold) { () } })
+    mount_dynamic_ui(slot, comma_app::DynamicUiMount::{ widget: w, saved: fn() { ("", "") }, scheme: fn() { "dark" }, locale: fn() { "en" }, time_zone: "", told: fn(_t : comma_app::DynamicUiTold) { () } })
   })
   // (the app running, as its page goes with it otherwise)
   let b = signed_in()
@@ -79,7 +79,7 @@ test "page sound: a page mounted once the main window is closed starts silent" {
   let w = comma_app_state::UiWidget::{ id: "ui:m:0", message_id: "m", thread: "home", title: "", summary: "s", content_id: "c1", state_key: "k", payload_json: "{}", origin_task_id: "" }
   ps_starts_silent("HTML preview", fn(slot : view::View) { mount_html_preview(slot, "att:1", "<h1>hi</h1>".to_bytes()) })
   ps_starts_silent("generated UI", fn(slot : view::View) {
-    mount_dynamic_ui(slot, comma_app::DynamicUiMount::{ widget: w, saved: fn() { ("", "") }, scheme: fn() { "dark" }, locale: "en", time_zone: "", told: fn(_t : comma_app::DynamicUiTold) { () } })
+    mount_dynamic_ui(slot, comma_app::DynamicUiMount::{ widget: w, saved: fn() { ("", "") }, scheme: fn() { "dark" }, locale: fn() { "en" }, time_zone: "", told: fn(_t : comma_app::DynamicUiTold) { () } })
   })
 }
 

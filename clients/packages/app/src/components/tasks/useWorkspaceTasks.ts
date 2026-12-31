@@ -1,3 +1,4 @@
+import { getLocale } from "@comma/i18n";
 import { useTaskArchive, useTaskClose, archiveDisabledReason } from "./useTaskArchive";
 import { useCommaMessages } from "@comma/i18n/react";
 import { useCommaLocale } from "@comma/i18n/react";
@@ -74,13 +75,13 @@ export interface WorkspaceTasksState {
   activeGroupId: string | undefined;
   activeWorkspaceId: string | undefined;
   loadMore: () => Promise<void>;
-  loadMoreState: { error?: string; pending: boolean };
+  loadMoreState: { error?: () => string; pending: boolean };
   loading: boolean;
   result: ProductInboxListResult | null | undefined;
   retryTasks: () => void;
-  taskLoadError: string | undefined;
+  taskLoadError: (() => string) | undefined;
   /** Why the list on show is the one this device kept: its last read failed. Said once for the list, not per Task. */
-  taskSyncError: string | undefined;
+  taskSyncError: (() => string) | undefined;
   tasks: TaskViewModel[];
 }
 
@@ -99,7 +100,7 @@ export function useWorkspaceTasks({
   const activeWorkspaceId = preference || undefined;
   const selectWorkspace = useSelectWorkspace();
   const [loadMoreState, setLoadMoreState] = useState<{
-    error?: string;
+    error?: () => string;
     pending: boolean;
   }>({ pending: false });
   const projection = useProductInboxProjection({
@@ -201,28 +202,32 @@ export function useWorkspaceTasks({
     } catch (error) {
       // The core says why with the list's own error code.
       setLoadMoreState({
-        error: productInboxErrorMessage(
-          (error as { code?: string }).code,
-          locale,
-          (error as { status?: number }).status
-        ),
+        error: () =>
+          productInboxErrorMessage(
+            (error as { code?: string }).code,
+            getLocale(),
+            (error as { status?: number }).status
+          ),
         pending: false,
       });
     }
-  }, [activeWorkspaceId, loadMoreState.pending, locale, refresh, result]);
+  }, [activeWorkspaceId, loadMoreState.pending, refresh, result]);
 
   const retryTasks = useCallback(() => {
     setLoadMoreState({ pending: false });
     void refresh({ workspaceId: activeWorkspaceId }).catch(() => undefined);
   }, [activeWorkspaceId, refresh]);
+  const code = result?.errorCode;
+  const status = result?.errorStatus;
+  const errorText = useCallback(
+    () => productInboxErrorMessage(code, getLocale(), status),
+    [code, status]
+  );
   const taskLoadError =
     result?.source === "error" || result?.source === "unavailable"
-      ? productInboxErrorMessage(result.errorCode, locale, result.errorStatus)
+      ? errorText
       : undefined;
-  const taskSyncError =
-    result?.source === "cache" && result.errorCode
-      ? productInboxErrorMessage(result.errorCode, locale, result.errorStatus)
-      : undefined;
+  const taskSyncError = result?.source === "cache" && code ? errorText : undefined;
 
   return {
     activeGroupId,

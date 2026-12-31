@@ -993,7 +993,7 @@ export class Chat {
           }
         : {}),
     } as ConstructorParameters<typeof ChatCoordinator>[0];
-    // Read when a conversation opens: the language can change (`chat.locale`).
+    // Retained conversations also read the current language after a `chat.locale` call.
     Object.defineProperty(options, "locale", {
       enumerable: true,
       get: () => this.#locale,
@@ -1218,8 +1218,13 @@ export class Chat {
             size: i.bytes.byteLength,
           };
           // The window holds the count to its Task's message; each file is checked as the composer's are.
-          const invalid = validateAttachment(file, 0, this.#locale, false);
-          if (invalid) return Effect.fail(CoreError.invalid(invalid));
+          const invalid = validateAttachment(file, 0, false);
+          if (invalid)
+            return Effect.fail(
+              new CoreError("invalid_params", "Invalid attachment", undefined, {
+                attachment: invalid,
+              })
+            );
           return c()
             .resolveWorkspaceChat(i.workspaceId)
             .pipe(

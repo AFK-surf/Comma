@@ -224,9 +224,9 @@ pub struct FileCardLabels {
 ///|
 pub fn file_card_labels(locale : String) -> FileCardLabels {
   if comma_protocol::ascii_lower(locale).starts_with("zh") {
-    FileCardLabels::{ is_zh: true, attach: "应用", copy: "复制文件", dismiss: "关闭", attach_unavailable: "内容已变，请复制或拖入", sent_in_call: "通话中发来", sample_image_name: "截屏 2026-12-10 14.32.png", sample_file_name: "Q4 复盘.pdf" }
+    FileCardLabels::{ is_zh: true, attach: "添加附件", copy: "复制文件", dismiss: "关闭", attach_unavailable: "内容已变，复制或拖入", sent_in_call: "通话中发来", sample_image_name: "截屏 2026-12-10 14.32.png", sample_file_name: "Q4 复盘.pdf" }
   } else {
-    FileCardLabels::{ is_zh: false, attach: "Apply", copy: "Copy", dismiss: "Dismiss", attach_unavailable: "Changed — copy or drag in", sent_in_call: "Sent during call", sample_image_name: "Screenshot 2026-12-10 at 14.32.png", sample_file_name: "Q4 Review.pdf" }
+    FileCardLabels::{ is_zh: false, attach: "Attach", copy: "Copy file", dismiss: "Dismiss", attach_unavailable: "Changed — copy or drag in", sent_in_call: "Sent during call", sample_image_name: "Screenshot 2026-12-10 at 14.32.png", sample_file_name: "Q4 Review.pdf" }
   }
 }
 

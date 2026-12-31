@@ -57,6 +57,7 @@ import {
   rulerMarkSpan,
   type TrimDragPart,
 } from "./engine/videoTimeline";
+import { whiteboardMediaTitle } from "./mediaTitle";
 import {
   whiteboardFloatingSurfaceClasses,
   whiteboardRaisedShadowClasses,
@@ -515,7 +516,7 @@ export const VideoEditorBar = memo(function VideoEditorBar({
             className="max-w-[108px] min-w-0 truncate text-sm font-medium text-primary"
             data-testid="whiteboard-video-editor-title"
           >
-            {title}
+            {whiteboardMediaTitle(title, "video")}
           </span>
           <BarDivider />
         </>

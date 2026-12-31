@@ -4,7 +4,13 @@ defmodule SalixAnalytics.SlackSemanticJob do
   an old executor has been rescued: old completion cannot remove a new job.
   """
   use Oban.Worker, max_attempts: 20
-  alias SalixAnalytics.{SlackSemanticIndex, SlackMessageSearchIndexer, SlackSemanticQueue}
+
+  alias SalixAnalytics.{
+    SlackMessageSearchIndex,
+    SlackMessageSearchIndexer,
+    SlackSemanticIndex,
+    SlackSemanticQueue
+  }
 
   @impl true
   def perform(%Oban.Job{args: args} = job) do
@@ -117,8 +123,9 @@ defmodule SalixAnalytics.SlackSemanticJob do
   end
 
   defp enumerate(scope, timestamp, live, cancelled) do
-    with {:ok, rows} <- SlackSemanticIndex.source_document(scope, timestamp) do
+    with {:ok, rows} <- SlackMessageSearchIndex.source(scope, timestamp, 0, 0) do
       rows
+      |> Enum.reject(&(&1["deleted"] == true))
       |> Enum.flat_map(fn row ->
         files = row["source_files"] || "[]"
         if byte_size(files) <= 65536, do: Jason.decode!(files), else: []

@@ -34,6 +34,7 @@ defmodule SalixAgent.LoopsAgentOutageTest do
   end
 
   setup_all do
+    Repo.query!("WITH _a AS (DELETE FROM agent_loop_acks) DELETE FROM agent_loops")
     SystemsRuntime.put_env(:salix_agent, :loops_sweep, true)
     SystemsRuntime.Proc.send(Reconciler, :sweep)
     _ = :sys.get_state(Reconciler)

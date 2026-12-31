@@ -105,7 +105,7 @@ test "Drive: the image and the Word document previewed from their bytes; the typ
   m.act(comma_app_state::AppAction::OpenDrivePath(["reports"]))
   m.act(comma_app_state::AppAction::PreviewFile(Some("f-q4")))
   t.run_for(400.0)
-  debug_assert(seen(t, msg("file_preview_loading")), "loading: \{all_words(t)}")
+  debug_assert(t.query(view::Role::Status, label=msg("file_preview_loading")) is Some(_) && !seen(t, msg("file_preview_loading")), "loading: \{all_words(t)}")
   bytes.set("f-q4", sample_docx())
   m.act(surface(comma_app_state::SurfaceAct::FilesRead))
   t.run_for(400.0)

@@ -32,6 +32,7 @@ export const {
   tightUnit,
   groupsFigure,
   textEms,
+  figureWidth,
   figureSize,
   VIEW_ROOM,
   stacksValues,
@@ -115,6 +116,7 @@ export const VIEW_BRANDS = [
   "dropbox",
   "hubspot",
   "jira",
+  "monoid",
 ] as const;
 export type ViewGlyph = (typeof VIEW_ICONS)[number];
 export type ViewBrand = (typeof VIEW_BRANDS)[number];

@@ -22,8 +22,18 @@ defmodule BillingStripe.PriceSync do
           ]
 
       case config.api.update_price(price_id, params, opts) do
-        {:ok, _price} -> :ok
-        {:error, _reason} -> {:error, :stripe_price_update_failed}
+        {:ok, _price} ->
+          :ok
+
+        {:error, %Stripe.Error{source: :stripe, extra: %{http_status: status}}}
+        when status in [400, 401, 402, 403, 404, 422] ->
+          {:error, :stripe_price_update_failed}
+
+        {:error, :timeout} ->
+          {:error, :stripe_price_update_timed_out}
+
+        {:error, _reason} ->
+          {:error, :stripe_price_update_uncertain}
       end
     end
   end

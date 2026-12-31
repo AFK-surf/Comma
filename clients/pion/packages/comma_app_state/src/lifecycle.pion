@@ -447,18 +447,29 @@ pub fn PreviewTabs::new() -> PreviewTabs {
 ///|
 /// A file opened: its tab (one per file) becomes the active one; past 32 the oldest goes.
 pub fn PreviewTabs::open(self : PreviewTabs, key : String) -> PreviewTabs {
+  self.open_in(key, background=false)
+}
+
+///|
+/// A file opened, optionally in the background: adds `key` to the strip and protects both `key` and any existing
+/// active tab from eviction when trimming to `PREVIEW_TABS_MAX`.
+pub fn PreviewTabs::open_in(self : PreviewTabs, key : String, background~ : Bool = false) -> PreviewTabs {
   let tabs = self.tabs.copy()
   if !tabs.contains(key) {
     tabs.push(key)
   }
+  let mut over = if tabs.length() > PREVIEW_TABS_MAX { tabs.length() - PREVIEW_TABS_MAX } else { 0 }
   let kept : Array[String] = []
-  let drop = if tabs.length() > PREVIEW_TABS_MAX { tabs.length() - PREVIEW_TABS_MAX } else { 0 }
-  for i, t in tabs {
-    if i >= drop {
+  for t in tabs {
+    let protect = t == key || (background && self.active == Some(t))
+    if over > 0 && !protect {
+      over -= 1
+    } else {
       kept.push(t)
     }
   }
-  PreviewTabs::{ tabs: kept, active: Some(key) }
+  let active = if background && self.active is Some(_) { self.active } else { Some(key) }
+  PreviewTabs::{ tabs: kept, active }
 }
 
 ///|
@@ -711,9 +722,11 @@ pub struct Onboarding {
   pub speaker : String
   // True for the full 6-step desktop onboarding flow; false for the web intro card.
   pub desktop : Bool
+  // Started explicitly from Settings, even for an account that finished before.
+  pub replay : Bool
 }
 
-pub fn Onboarding::new(permissions : Bool, shortcut : Bool, stored_name : String) -> Onboarding {
+pub fn Onboarding::new(permissions : Bool, shortcut : Bool, stored_name : String, replay~ : Bool = false) -> Onboarding {
   Onboarding::{
     items: onboarding_items(permissions),
     phase: OnboardingPhase::Intro,
@@ -722,10 +735,11 @@ pub fn Onboarding::new(permissions : Bool, shortcut : Bool, stored_name : String
     shortcut,
     speaker: onboarding_assistant_name(stored_name),
     desktop: false,
+    replay,
   }
 }
 
-pub fn Onboarding::new_desktop(permissions : Bool, shortcut : Bool, stored_name : String) -> Onboarding {
+pub fn Onboarding::new_desktop(permissions : Bool, shortcut : Bool, stored_name : String, replay~ : Bool = false) -> Onboarding {
   Onboarding::{
     items: onboarding_items(permissions),
     phase: OnboardingPhase::Intro,
@@ -734,6 +748,7 @@ pub fn Onboarding::new_desktop(permissions : Bool, shortcut : Bool, stored_name 
     shortcut,
     speaker: onboarding_assistant_name(stored_name),
     desktop: true,
+    replay,
   }
 }
 

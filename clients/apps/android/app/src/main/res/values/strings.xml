@@ -1,5 +1,5 @@
 <resources>
-    <string name="title_conversations">CHATS</string>
+    <string name="title_conversations">Conversations</string>
     <string name="photo_more_count" translatable="false">+%1$d</string>
 <plurals name="photo_count">
         <item quantity="one">%d photo</item>
@@ -57,6 +57,15 @@
     <string name="composer_attach_dropped">Limit is %1$d. Not added: %2$d</string>
     <string name="composer_attach_too_large">Choose a file smaller than 512 MB</string>
     <string name="composer_camera_unavailable">No camera app available</string>
+    <string name="composer_upload_timeout">Upload timed out. Check your connection and try again.</string>
+    <string name="composer_upload_network">Couldn’t upload because of a network error. Check your connection and try again.</string>
+    <string name="composer_upload_too_large">The file exceeds the %1$s MB limit</string>
+    <string name="composer_upload_station_size">This file is larger than 8 MB.</string>
+    <string name="composer_upload_too_many">A message can include up to 8 attachments</string>
+    <string name="composer_upload_unsupported">This file type is not supported</string>
+    <string name="composer_upload_server_unsupported">This server does not support attachment uploads</string>
+    <string name="composer_upload_bad_response">Couldn’t complete the upload. Try again.</string>
+    <string name="composer_upload_admission">Couldn’t add this attachment. Try again or choose another file.</string>
     <string name="composer_uploads_pending">Attachments are still uploading</string>
     <string name="composer_attachment_remove">Remove attachment</string>
     <string name="composer_attachment_retry">Upload failed. Tap to retry</string>

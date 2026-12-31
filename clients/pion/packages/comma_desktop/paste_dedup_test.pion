@@ -25,7 +25,7 @@ fn paste_clip_for(b : comma_bridge::Bridge, count : Int) -> comma_host::Clipboar
   let held : Array[comma_host::ClipSaid] = []
   let img = png_sample()
   for _i in 0..<count {
-    held.push(comma_host::ClipSaid::{ text: "", png: img, files: [], picture_problem: "" })
+    held.push(comma_host::ClipSaid::{ text: "", png: img, files: [], folders: [], picture_problem: "" })
   }
   comma_host::install_clipboard(b, port=comma_host::fake_clip_port(held, []))
 }

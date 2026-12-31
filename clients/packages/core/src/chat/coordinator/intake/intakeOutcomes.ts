@@ -84,7 +84,7 @@ function attachmentIntakeFailureRows(
   return Array.from({ length: count }, (_, errorIndex) => {
     const error = failure.outcome.errors?.[errorIndex];
     return {
-      error: error?.message ?? "The selected file could not be attached.",
+      error: error?.message ?? { code: "admission" as const },
       id: intakeFailureAttachmentId(intakeId, errorIndex),
       isImage: error?.isImage ?? false,
       name: error?.name ?? "Selected file",

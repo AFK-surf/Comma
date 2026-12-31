@@ -90,12 +90,17 @@ defmodule SalixMeet.Delivery do
     case Store.claim_terminal_work(
            meeting_id,
            node,
-           Keyword.take(opts, [:now, :reclaim_after_ms])
+           Keyword.merge(
+             Keyword.take(opts, [:now, :reclaim_after_ms]),
+             return_doc_on_not_claimable: true
+           )
          ) do
       {:ok, :delivery, doc, _etag, claim} ->
+        _ = SalixMeet.Meeting.resume_pending_join(meeting_id, doc)
         publish_claimed_observed(meeting_id, doc, claim)
 
-      {:ok, :activation, %{"state" => state}, _etag, claim} ->
+      {:ok, :activation, %{"state" => state} = doc, _etag, claim} ->
+        _ = SalixMeet.Meeting.resume_pending_join(meeting_id, doc)
         activate_claimed(meeting_id, stringify(state || %{}), claim)
 
       {:ok, :activation, _doc, _etag, claim} ->
@@ -103,7 +108,12 @@ defmodule SalixMeet.Delivery do
 
       {:error, {:not_terminal, doc}} ->
         SalixMeet.LarkBot.resume(meeting_id, doc)
+        _ = SalixMeet.Meeting.resume_pending_join(meeting_id, doc)
         watchdog_check(meeting_id, doc, opts)
+
+      {:error, {:not_claimable, doc}} ->
+        _ = SalixMeet.Meeting.resume_pending_join(meeting_id, doc)
+        :not_claimable
 
       {:error, :not_claimable} ->
         :not_claimable
@@ -151,24 +161,193 @@ defmodule SalixMeet.Delivery do
     now_s = opts[:watchdog_now_s] || SystemsClock.system_time(:second)
     cutoff_s = opts[:watchdog_cutoff_s] || Store.watchdog_cutoff_s()
 
-    case Store.watchdog_eligibility(doc, now_s, cutoff_s) do
-      {:eligible, _deadline} ->
-        watchdog_decide(meeting_id, stringify(doc["state"] || %{}), now_s, opts)
+    if Store.native_runtime_dispatched?(doc) do
+      native_liveness_check(meeting_id, doc, now_s, cutoff_s, opts)
+    else
+      case Store.watchdog_eligibility(doc, now_s, cutoff_s) do
+        {:eligible, _deadline} ->
+          watchdog_decide(meeting_id, stringify(doc["state"] || %{}), now_s, opts)
 
-      :no_anchor ->
-        # Eligible-shaped but unterminalizable: no timestamp anchor at all.
-        # This is the stuck population the alert watches.
-        Salix.Telemetry.emit_operation(
-          "salix_meet",
-          "meeting_stuck_nonterminal",
-          "system",
-          "retained",
-          0
+        :no_anchor ->
+          # Eligible-shaped but unterminalizable: no timestamp anchor at all.
+          # This is the stuck population the alert watches.
+          Salix.Telemetry.emit_operation(
+            "salix_meet",
+            "meeting_stuck_nonterminal",
+            "system",
+            "retained",
+            0
+          )
+
+          :skipped
+
+        _verdict ->
+          :skipped
+      end
+    end
+  end
+
+  defp native_liveness_check(meeting_id, doc, now_s, cutoff_s, opts) do
+    state = stringify(doc["state"] || %{})
+
+    case canonical_slack_thread_owner(meeting_id, state) do
+      :current_or_unindexed ->
+        native_liveness_probe_decide(meeting_id, state, now_s, cutoff_s, opts)
+
+      {:duplicate, canonical_meeting_id} ->
+        if match?({:eligible, _}, Store.watchdog_eligibility(doc, now_s, cutoff_s)) do
+          retire_duplicate_slack_meeting(meeting_id, canonical_meeting_id, state, now_s, opts)
+        else
+          :skipped
+        end
+
+      {:error, reason} ->
+        Logger.warning(
+          "meeting watchdog Slack thread owner lookup failed meeting=#{meeting_id}: " <>
+            inspect(reason)
         )
+
+        emit_watchdog("error")
+        :skipped
+    end
+  end
+
+  defp native_liveness_probe_decide(meeting_id, state, now_s, cutoff_s, opts) do
+    pre_liveness = runtime_liveness(meeting_id, state)
+
+    if pre_liveness == :live and
+         is_integer(state["last_seen_live_at"]) and
+         now_s - state["last_seen_live_at"] <= 30 and
+         is_nil(state["runtime_unavailable_since"]) do
+      :skipped
+    else
+      node = opts[:node] || to_string(node())
+      cas_opts = watchdog_cas_opts(opts, now_s)
+
+      case Store.claim_native_liveness_probe(meeting_id, node, cas_opts) do
+        {:ok, generation, fresh_doc} ->
+          native_liveness_act(meeting_id, fresh_doc, now_s, cutoff_s, generation, opts)
+
+        {:error, :probe_held} ->
+          :skipped
+
+        {:error, :not_native_dispatched} ->
+          :skipped
+
+        {:error, reason} ->
+          Logger.warning(
+            "meeting native liveness probe claim failed meeting=#{meeting_id}: #{inspect(reason)}"
+          )
+
+          emit_watchdog("error")
+          :skipped
+      end
+    end
+  end
+
+  defp native_liveness_act(meeting_id, fresh_doc, now_s, cutoff_s, generation, opts) do
+    fresh_state = stringify(fresh_doc["state"] || %{})
+    past_cutoff? = match?({:eligible, _}, Store.watchdog_eligibility(fresh_doc, now_s, cutoff_s))
+    dispatch_gen = get_in(fresh_state, ["join_dispatch", "generation"])
+
+    case runtime_liveness(meeting_id, fresh_state) do
+      :live ->
+        case Store.refresh_native_liveness(meeting_id, now_s, generation) do
+          {:ok, _doc, _etag} ->
+            emit_watchdog("retained")
+
+          {:error, :fenced} ->
+            :ok
+
+          {:error, reason} ->
+            Logger.warning(
+              "meeting native liveness refresh failed meeting=#{meeting_id}: #{inspect(reason)}"
+            )
+
+            emit_watchdog("error")
+        end
 
         :skipped
 
-      _verdict ->
+      :none ->
+        converge_native_lost(meeting_id, fresh_state, now_s, generation, :none,
+          expected_dispatch_generation: dispatch_gen
+        )
+
+      answer when answer in [:unavailable, :unavailable_idempotent] ->
+        grace_s =
+          Keyword.get(
+            opts,
+            :native_unavailable_grace_s,
+            SystemsRuntime.get_env(:salix_meet, :native_unavailable_grace_s, 60)
+          )
+
+        unavailable_since = fresh_state["runtime_unavailable_since"]
+
+        if past_cutoff? or
+             (is_integer(unavailable_since) and now_s - unavailable_since >= grace_s) do
+          converge_native_lost(meeting_id, fresh_state, now_s, generation, answer,
+            expected_dispatch_generation: dispatch_gen,
+            require_unavailable_grace_s: grace_s,
+            cutoff_s: cutoff_s
+          )
+        else
+          case Store.mark_native_runtime_unavailable(meeting_id, now_s, generation) do
+            {:ok, _doc, _etag} ->
+              :skipped
+
+            {:error, :fenced} ->
+              :skipped
+
+            {:error, reason} ->
+              Logger.warning(
+                "meeting native unavailable mark failed meeting=#{meeting_id}: #{inspect(reason)}"
+              )
+
+              emit_watchdog("error")
+              :skipped
+          end
+        end
+    end
+  end
+
+  defp converge_native_lost(meeting_id, state, now_s, generation, liveness, extra_opts) do
+    opts =
+      [
+        generation: generation,
+        now_s: now_s,
+        expected_native_node: state["native_node"]
+      ] ++ extra_opts
+
+    case Store.converge_native_runtime_lost(meeting_id, opts) do
+      {:ok, :retryable, _doc, _etag} ->
+        Logger.warning(
+          "meeting watchdog marked native runtime retryable meeting=#{meeting_id} " <>
+            "liveness=#{liveness}"
+        )
+
+        emit_watchdog("retained")
+        :skipped
+
+      {:ok, outcome_status, _doc, _etag} ->
+        Logger.warning(
+          "meeting watchdog converged native runtime meeting=#{meeting_id} " <>
+            "liveness=#{liveness} status=#{outcome_status}"
+        )
+
+        emit_watchdog("ok")
+        :watchdog_terminalized
+
+      {:error, reason}
+      when reason in [:fenced, :already_terminal, :native_node_changed, :grace_not_elapsed] ->
+        :skipped
+
+      {:error, reason} ->
+        Logger.warning(
+          "meeting native runtime convergence failed meeting=#{meeting_id}: #{inspect(reason)}"
+        )
+
+        emit_watchdog("error")
         :skipped
     end
   end
@@ -178,9 +357,7 @@ defmodule SalixMeet.Delivery do
   # lost global lease could both probe, and an `unavailable` answer landing
   # its CAS first would permanently terminalize a meeting whose other probe
   # had just confirmed a live bot. Only the claim holder probes; both
-  # decision writes are fenced on the claimed generation. The whole
-  # sequence is checked as tla/salix/MeetingWatchdogProbe.tla
-  # (NoKillOverCurrentLiveAnswer / NoKillAfterAnchor / EventuallySettled).
+  # decision writes are fenced on the claimed generation.
   defp watchdog_decide(meeting_id, state, now_s, opts) do
     case canonical_slack_thread_owner(meeting_id, state) do
       :current_or_unindexed ->
@@ -462,7 +639,9 @@ defmodule SalixMeet.Delivery do
            "meeting_id" => meeting_id,
            "group_id" => state["group_id"],
            "connect_id" => state["connect_id"],
-           "runtime_source" => state["runtime_source"]
+           "runtime_source" => state["runtime_source"],
+           "native_node" => state["native_node"],
+           "timeout_ms" => 1_500
          }) do
       {:ok, answer} when answer in [:live, :none, :unavailable, :unavailable_idempotent] ->
         answer

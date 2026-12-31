@@ -435,14 +435,180 @@ defmodule SalixStore.ComputeWorkloadDeletion do
     deletion = workload.deletion
     previous = Repo.get(Compute.Command, deletion["host_request_id"])
 
-    current_connection =
-      match?(
-        {:ok, _},
-        SalixStore.AgentVMM.current_connection(deletion["registration_id"])
-      )
+    case SalixStore.AgentVMM.current_connection(deletion["registration_id"]) do
+      {:ok, %{transport: :station_vmm}} ->
+        dispose_station_vmm(allocation, workload, observation)
 
-    enqueue_disposal(allocation, workload, observation, deletion, previous, current_connection)
+      {:ok, _} ->
+        enqueue_disposal(allocation, workload, observation, deletion, previous, true)
+
+      _ ->
+        enqueue_disposal(allocation, workload, observation, deletion, previous, false)
+    end
   end
+
+  defp dispose_station_vmm(allocation, workload, observation) do
+    with {:ok, containers_to_delete} <- discover_station_vmm_containers(workload, observation),
+         {:ok, volumes_to_delete} <- discover_station_vmm_volumes(workload, observation),
+         :ok <- dispose_station_vmm_containers(workload, containers_to_delete),
+         :ok <- dispose_station_vmm_volumes(workload, volumes_to_delete) do
+      settle_allocation!(allocation, workload)
+      finish(workload, "station_vmm_disposal")
+      {:ok, %{outcome: :succeeded}}
+    else
+      {:error, reason} ->
+        waiting(workload, "cleaning", station_vmm_disposal_error(reason))
+    end
+  end
+
+  defp discover_station_vmm_containers(workload, observation) do
+    case SalixStore.AgentVMMHostClient.provider_call(
+           :container_list,
+           %{},
+           workload.id,
+           nil,
+           settlement: true
+         ) do
+      {:ok, listed} when is_map(listed) ->
+        expected_ids = expected_container_ids(workload, observation)
+        live_entries = List.wrap(listed["containers"])
+
+        matched_live =
+          live_entries
+          |> Enum.filter(fn entry ->
+            is_map(entry) and is_binary(entry["id"]) and entry["id"] in expected_ids
+          end)
+          |> Enum.map(fn entry ->
+            %{id: entry["id"], boot: if(is_map(entry["boot"]), do: entry["boot"], else: nil)}
+          end)
+
+        recorded =
+          case get_in(observation, ["current_container", "id"]) do
+            cid when is_binary(cid) and cid != "" ->
+              if Enum.any?(matched_live, &(&1.id == cid)) do
+                []
+              else
+                boot = get_in(observation, ["current_container", "boot"])
+                [%{id: cid, boot: if(is_map(boot), do: boot, else: nil)}]
+              end
+
+            _ ->
+              []
+          end
+
+        {:ok, matched_live ++ recorded}
+
+      {:error, reason} ->
+        {:error, reason}
+    end
+  end
+
+  defp discover_station_vmm_volumes(workload, observation) do
+    case SalixStore.AgentVMMHostClient.provider_call(
+           :volume_list,
+           %{},
+           workload.id,
+           nil,
+           settlement: true
+         ) do
+      {:ok, listed} when is_map(listed) ->
+        expected_ids = expected_volume_ids(workload, observation)
+        live_vols = List.wrap(listed["volumes"])
+
+        matched_live =
+          live_vols
+          |> Enum.map(fn v -> is_map(v) and (v["id"] || v["volume_id"]) end)
+          |> Enum.filter(&(is_binary(&1) and &1 in expected_ids))
+
+        recorded = workload_volume_ids(workload, observation)
+        {:ok, Enum.uniq(matched_live ++ recorded)}
+
+      {:error, reason} ->
+        {:error, reason}
+    end
+  end
+
+  defp dispose_station_vmm_containers(workload, containers) do
+    Enum.reduce_while(containers, :ok, fn %{id: container_id, boot: boot}, :ok ->
+      args =
+        %{"container_id" => container_id, "force" => true}
+        |> then(fn m ->
+          if is_map(boot) and map_size(boot) > 0, do: Map.put(m, "boot", boot), else: m
+        end)
+
+      case SalixStore.AgentVMMHostClient.provider_call(
+             :container_delete,
+             args,
+             workload.id,
+             nil,
+             settlement: true
+           ) do
+        {:ok, _} -> {:cont, :ok}
+        {:error, {:gateway_error, %{"code" => "not_found"}}} -> {:cont, :ok}
+        {:error, reason} -> {:halt, {:error, reason}}
+      end
+    end)
+  end
+
+  defp dispose_station_vmm_volumes(workload, volume_ids) do
+    Enum.reduce_while(volume_ids, :ok, fn volume_id, :ok ->
+      case SalixStore.AgentVMMHostClient.provider_call(
+             :volume_delete,
+             %{"volume_id" => volume_id},
+             workload.id,
+             nil,
+             settlement: true
+           ) do
+        {:ok, _} -> {:cont, :ok}
+        {:error, {:gateway_error, %{"code" => "not_found"}}} -> {:cont, :ok}
+        {:error, reason} -> {:halt, {:error, reason}}
+      end
+    end)
+  end
+
+  defp expected_container_ids(workload, observation) do
+    digest =
+      :crypto.hash(:sha256, "#{workload.id}:#{workload.generation}")
+      |> Base.encode16(case: :lower)
+
+    deterministic_id = "salix-" <> binary_part(digest, 0, 32)
+    observed_id = get_in(observation, ["current_container", "id"])
+
+    [deterministic_id, observed_id]
+    |> Enum.filter(&(is_binary(&1) and &1 != ""))
+    |> Enum.uniq()
+  end
+
+  defp expected_volume_ids(workload, observation) do
+    digest =
+      :crypto.hash(:sha256, "provider_state:" <> workload.id)
+      |> Base.encode16(case: :lower)
+
+    deterministic_vol = "salix-vol-" <> binary_part(digest, 0, 52)
+    Enum.uniq([deterministic_vol | workload_volume_ids(workload, observation)])
+  end
+
+  defp workload_volume_ids(workload, observation) do
+    spec_reqs = get_in(workload.spec || %{}, ["volume_requirements"]) || []
+    container_vols = get_in(observation, ["current_container", "volumes"]) || []
+
+    obs_ids =
+      List.wrap(observation["volume_ids"]) ++ List.wrap(observation["workspace_volume_id"])
+
+    (Enum.map(spec_reqs, &(&1["volume_id"] || &1["id"])) ++
+       Enum.map(container_vols, &(&1["volume_id"] || &1["id"])) ++
+       obs_ids)
+    |> Enum.filter(&(is_binary(&1) and &1 != ""))
+    |> Enum.uniq()
+  end
+
+  defp station_vmm_disposal_error({:gateway_error, %{"code" => code}}) when is_binary(code),
+    do: "station_vmm_disposal_failed:" <> code
+
+  defp station_vmm_disposal_error(reason) when is_atom(reason),
+    do: "station_vmm_disposal_failed:" <> Atom.to_string(reason)
+
+  defp station_vmm_disposal_error(_reason), do: "station_vmm_disposal_failed"
 
   defp enqueue_disposal(
          allocation,
@@ -507,9 +673,6 @@ defmodule SalixStore.ComputeWorkloadDeletion do
                  }
                }
              }) do
-        if command.status == "pending",
-          do: SalixStore.AgentVMMCommandWakeups.pending(binding.provider_ref)
-
         save(
           workload,
           Map.merge(deletion, %{

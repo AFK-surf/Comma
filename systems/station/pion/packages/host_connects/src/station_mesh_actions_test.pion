@@ -1039,16 +1039,27 @@ test "Batch 2a-2B 7: P1-4 mixed-host replay, P1-5 pre-commit validation rollback
   assert(st_cb == 200, "create B failed: " + body_cb)
   let made_b = mw_decode_made(body_cb)
 
-  // Post a message to thread A so `firstText` and `participants` are populated.
-  let (st_msg, _, _) = mw_reply_status_body(
-    dispatch_station_mesh_http(w, ctx, mw_make_req(3L, "POST", "/threads/" + made_a.thread.to_string() + "/messages", Some("salix:inst-a"), "member", "{\"text\":\"hello summary text\"}")),
-  )
-  assert(st_msg == 200, "post msg failed")
-
   let db = match sql_db::Db::attach(fs::join(tmp, "station.db"), wait_ms=2000) {
     Ok(d) => d
     Err(e) => panic("attach failed: " + e.message)
   }
+
+  // Seed an already-delivered message on thread A so `firstText` and `participants` are populated
+  // without waking a background TaskEngine turn that would race with subsequent `/run` calls.
+  assert(
+    db.run_args(
+      "INSERT INTO entries (thread, n, kind, author_kind, author, text, at) VALUES (?, 1, 'message', 'person', 'lin@example.com', 'hello summary text', 100)",
+      [sql_db::SqlArg::I64(made_a.thread)],
+    ) is Ok(_),
+    "seed summary entry",
+  )
+  assert(
+    db.run_args(
+      "INSERT INTO deliveries (thread, n, session, delivered_at) VALUES (?, 1, ?, 100)",
+      [sql_db::SqlArg::I64(made_a.thread), sql_db::SqlArg::Str(made_a.key)],
+    ) is Ok(_),
+    "seed summary delivery",
+  )
 
   // P2-2: Insert a turn and a running watch job for session A, archive & unarchive session A, verify summary fields!
   assert(
@@ -1238,7 +1249,7 @@ test "Batch 2a-2B 7: P1-4 mixed-host replay, P1-5 pre-commit validation rollback
   )
   assert(
     db.run_args(
-      "INSERT INTO deliveries (thread, n, session) VALUES (?, 99, ?)",
+      "INSERT INTO deliveries (thread, n, session, delivered_at) VALUES (?, 99, ?, 50)",
       [sql_db::SqlArg::I64(made_a.thread), sql_db::SqlArg::Str(made_b.key)],
     ) is Ok(_),
     "seed cross-host delivery for made_b on host-A thread",
@@ -1272,7 +1283,7 @@ test "Batch 2a-2B 7: P1-4 mixed-host replay, P1-5 pre-commit validation rollback
       ),
     ),
   )
-  assert(st_mh_r1 == 200, "P1-4: mixed-host /run first call must return 200, got " + st_mh_r1.to_string())
+  assert(st_mh_r1 == 200, "P1-4: mixed-host /run first call must return 200, got " + st_mh_r1.to_string() + " " + body_mh_r1)
   assert(body_mh_r1.contains(made_a.key) && !body_mh_r1.contains(made_b.key), "P1-1: host A /run view must not leak foreign member made_b")
   let (st_mh_r2, _, _) = mw_reply_status_body(
     dispatch_station_mesh_http(

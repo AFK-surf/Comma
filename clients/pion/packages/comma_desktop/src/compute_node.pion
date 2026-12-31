@@ -19,6 +19,8 @@
 
 import "comma_app"
 import "comma_host"
+import "crypto"
+import "fs"
 import "json"
 import "proc"
 import "signals"
@@ -38,6 +40,7 @@ pub enum ComputeCmd {
   ClearCache
   Retry
   Refresh
+  OpenLogs
   StopForReset(Channel[Bool])
 }
 
@@ -55,10 +58,14 @@ pub struct SandboxPorts {
   pub is_macos : Bool
   pub eligible : Bool
   pub uid : Int
+  pub self_pid : Int
   pub home : String
   pub data_dir : String
+  pub runtime_release : String
   // kind: "file" | "dir" | "socket" | "symlink" | "none"
   pub fs_kind : (String) -> String
+  pub fs_realpath : (String) -> Option[String]
+  pub read_carrier_pid_file : (String) -> Option[String]
   pub fs_read : (String) -> Option[String]
   pub fs_write : (String, String) -> Bool
   pub fs_list : (String) -> Option[Array[String]]
@@ -70,14 +77,18 @@ pub struct SandboxPorts {
   pub run_cmd : (String, Array[String], Int) -> Result[String, Int]
   pub pid_alive : (Int) -> Bool
   pub sleep_ms : (Int) -> Unit
+  pub quitting : () -> Bool
   // Prepares `<vmm_dir>` runtime (carrier binary + Guest bundle), invoking progress(0..100).
-  pub prepare_runtime : (String, (Int) -> Unit) -> Result[Unit, String]
+  pub prepare_runtime : (String, (Int) -> Unit) -> Result[Unit, (comma_app::LocalSandboxErrorCode, String)]
   // Spawns the managed carrier child process; returns an opaque handle > 0 on success.
-  pub spawn_carrier : (String, Array[String]) -> Result[Int64, String]
-  // Checks whether a previously spawned carrier handle is still running (reaps exited handles).
-  pub is_carrier_alive : (Int64) -> Bool
+  pub spawn_carrier : (String, Array[String], String) -> Result[Int64, String]
+  // None while the child runs, Some(exit detail) once reaped.
+  pub poll_carrier_exit : (Int64) -> Option[String]
   // Gracefully stops a previously spawned carrier handle.
-  pub stop_carrier : (Int64) -> Unit
+  pub stop_carrier : (Int64) -> Bool
+  pub carrier_pid : (Int64) -> Int
+  pub read_vmm_counts : (String) -> (Int, Int)
+  pub open_logs : (String, Bool) -> Unit
 }
 
 ///|
@@ -262,8 +273,19 @@ pub fn run_cutover_if_needed(ports : SandboxPorts, on_migrating : () -> Unit) ->
 }
 
 ///|
+/// Keep the carrier and local station on the same socket, with margin below Darwin's SUN_LEN.
+pub fn carrier_socket_path(vmm_dir : String, uid : Int) -> String {
+  let direct = vmm_dir + "/carrier.sock"
+  if direct.to_bytes().length() <= 100 {
+    return direct
+  }
+  let digest = crypto::sha256_hex(vmm_dir.to_bytes())
+  "/tmp/comma-vmm-" + uid.to_string() + "-" + digest.slice(0, 12).to_string() + "/carrier.sock"
+}
+
+///|
 /// Builds the CLI arguments for the managed `agent-vmm-carrier` child process.
-pub fn carrier_args(vmm_dir : String) -> Array[String] {
+pub fn carrier_args(vmm_dir : String, uid : Int) -> Array[String] {
   [
     "--memory-bytes",
     sandbox_memory_bytes.to_string(),
@@ -274,7 +296,9 @@ pub fn carrier_args(vmm_dir : String) -> Array[String] {
     "--instance",
     vmm_dir + "/instance",
     "--socket",
-    vmm_dir + "/carrier.sock",
+    carrier_socket_path(vmm_dir, uid),
+    "--serial-log",
+    vmm_dir + "/serial.log",
   ]
 }
 
@@ -295,6 +319,7 @@ pub struct LocalSandboxController {
   pub vmm_dir : String
   mut enabled : Bool
   mut carrier_handle : Int64
+  mut carrier_may_own_socket : Bool
   mut state : comma_app::LocalSandboxState
   emit : (comma_app::LocalSandboxState) -> Unit
 }
@@ -308,6 +333,7 @@ pub fn LocalSandboxController::new(
     vmm_dir: ports.data_dir + "/vmm",
     enabled: false,
     carrier_handle: 0L,
+    carrier_may_own_socket: false,
     state: comma_app::local_sandbox_disabled(eligible=ports.eligible),
     emit,
   }
@@ -331,11 +357,8 @@ pub fn LocalSandboxController::start(self : LocalSandboxController) -> Unit {
   }
   let (_, inherited) = run_cutover_if_needed(self.ports, fn() {
     self.publish(comma_app::LocalSandboxState::{
+      ..comma_app::local_sandbox_disabled(),
       status: comma_app::LocalSandboxStatus::Migrating,
-      eligible: true,
-      download_percent: 0,
-      used_bytes: 0L,
-      error_reason: "",
     })
   })
   self.enabled = inherited
@@ -346,76 +369,291 @@ pub fn LocalSandboxController::start(self : LocalSandboxController) -> Unit {
   }
 }
 
+fn LocalSandboxController::fail(self : LocalSandboxController, code : comma_app::LocalSandboxErrorCode, reason : String) -> Unit {
+  let last = if code == comma_app::LocalSandboxErrorCode::StoppedUnexpectedly {
+    self.state
+  } else {
+    comma_app::local_sandbox_disabled(eligible=self.ports.eligible)
+  }
+  self.publish(comma_app::LocalSandboxState::{
+    ..last,
+    carrier_pid: 0,
+    running_sandboxes: 0,
+    status: comma_app::LocalSandboxStatus::Error,
+    error_code: code,
+    error_reason: reason,
+  })
+}
+
+fn private_carrier_socket_dir(ports : SandboxPorts, path : String) -> Bool {
+  (ports.fs_kind)(path) == "dir" &&
+  (match (ports.run_cmd)("/usr/bin/stat", ["-f", "%u:%Lp", path], 1000) {
+    Ok(out) => out.trim().to_string() == ports.uid.to_string() + ":700"
+    Err(_) => false
+  })
+}
+
+fn carrier_pid_matches(ports : SandboxPorts, pid : Int) -> Bool {
+  if pid <= 0 || !(ports.pid_alive)(pid) {
+    return false
+  }
+  match (ports.run_cmd)("/bin/ps", ["-p", pid.to_string(), "-o", "comm="], 1000) {
+    Ok(out) => {
+      let parts = out.trim().to_string().split("/")
+      parts[parts.length() - 1].to_string() == "agent-vmm-carrier"
+    }
+    Err(_) => false
+  }
+}
+
+fn LocalSandboxController::remove_carrier_socket(self : LocalSandboxController) -> Unit {
+  let socket = carrier_socket_path(self.vmm_dir, self.ports.uid)
+  let dir = socket.slice(0, socket.length() - "/carrier.sock".length()).to_string()
+  if (dir == self.vmm_dir || private_carrier_socket_dir(self.ports, dir)) &&
+    (self.ports.fs_kind)(socket) == "socket" {
+    let _ = (self.ports.fs_remove_file)(socket)
+  }
+}
+
+fn LocalSandboxController::find_orphan_carrier_pids(self : LocalSandboxController, candidates : Array[Int]) -> Unit {
+  let ports = self.ports
+  let instance = self.vmm_dir + "/instance"
+  if (ports.fs_kind)(instance + "/carrier.lock") != "file" || (ports.quitting)() {
+    return
+  }
+  let canonical = (ports.fs_realpath)(instance).unwrap_or(instance)
+  let output = match (ports.run_cmd)("/bin/ps", ["-ww", "-u", ports.uid.to_string(), "-o", "pid=,args="], 1000) {
+    Ok(out) => out
+    Err(_) => return
+  }
+  // ps joins arguments with spaces. Match the full path, including inner spaces.
+  let raw_arg = " --instance " + instance + " "
+  let canonical_arg = " --instance " + canonical + " "
+  for row in output.split("\n") {
+    let line = row.trim().to_string()
+    let mut end = 0
+    while end < line.length() {
+      let c = line.code_unit_at(end)
+      if c == 32 || c == 9 { break }
+      end = end + 1
+    }
+    if end == line.length() { continue }
+    let pid = parse_vmm_count(line.slice(0, end).to_string()).unwrap_or(0)
+    if pid <= 0 || pid == ports.self_pid || candidates.contains(pid) { continue }
+    let args = " " + line.slice(end, line.length()).trim().to_string() + " "
+    if args.contains(raw_arg) || args.contains(canonical_arg) {
+      candidates.push(pid)
+    }
+  }
+}
+
+fn LocalSandboxController::clear_stale_carrier(self : LocalSandboxController) -> Bool {
+  let ports = self.ports
+  let path = self.vmm_dir + "/carrier.pid"
+  let recorded = (ports.read_carrier_pid_file)(path)
+  let recorded_pid = parse_vmm_count(recorded.unwrap_or("").trim().to_string()).unwrap_or(0)
+  let candidates : Array[Int] = []
+  if recorded_pid > 0 && recorded_pid != ports.self_pid {
+    candidates.push(recorded_pid)
+  }
+  self.find_orphan_carrier_pids(candidates)
+  let mut remove_socket = false
+  for pid in candidates {
+    if (ports.quitting)() { return false }
+    if pid == recorded_pid && !(ports.pid_alive)(pid) {
+      remove_socket = true
+      continue
+    }
+    if !carrier_pid_matches(ports, pid) { continue }
+    for step in [("-TERM", 2000), ("-KILL", 500)] {
+      if step.0 == "-KILL" && !carrier_pid_matches(ports, pid) { break }
+      if (ports.quitting)() { return false }
+      let _ = (ports.run_cmd)("/bin/kill", [step.0, pid.to_string()], 1000)
+      let mut waited = 0
+      while waited < step.1 && !(ports.quitting)() && (ports.pid_alive)(pid) {
+        (ports.sleep_ms)(50)
+        waited = waited + 50
+      }
+      if (ports.quitting)() { return false }
+    }
+    if (ports.pid_alive)(pid) { return false }
+    remove_socket = true
+  }
+  if recorded is Some(_) {
+    let _ = (ports.fs_remove_file)(path)
+  }
+  if remove_socket {
+    self.remove_carrier_socket()
+  }
+  true
+}
+
+fn LocalSandboxController::remove_carrier_files(self : LocalSandboxController) -> Unit {
+  let path = self.vmm_dir + "/carrier.pid"
+  if (self.ports.fs_kind)(path) == "file" {
+    let _ = (self.ports.fs_remove_file)(path)
+  }
+  if self.carrier_may_own_socket {
+    self.remove_carrier_socket()
+  }
+  self.carrier_may_own_socket = false
+}
+
+fn carrier_error_reason(log : String, exit : String) -> String {
+  let fallback = "Local sandbox stopped unexpectedly"
+  let lines = log.split("\n")
+  let mut i = lines.length()
+  while i > 0 {
+    i = i - 1
+    let line = lines[i].trim().to_string()
+    let clean = StringBuilder::new()
+    let mut length = 0
+    for c in utf16::scalars(line) {
+      let n = c.to_int()
+      if length < 240 && n >= 32 && !(n >= 127 && n <= 159) &&
+        !(n >= 8234 && n <= 8238) && !(n >= 8294 && n <= 8297) {
+        clean.write_char(c)
+        length = length + 1
+      }
+    }
+    let text = clean.to_string().trim().to_string()
+    if text != "" && !text.starts_with("Usage:") && !text.starts_with("For more information, try") {
+      return fallback + exit + ": " + text
+    }
+  }
+  fallback + exit
+}
+
+fn LocalSandboxController::carrier_exited(self : LocalSandboxController, code : comma_app::LocalSandboxErrorCode, exit : String) -> Unit {
+  self.carrier_handle = 0L
+  self.remove_carrier_files()
+  let path = self.vmm_dir + "/carrier.log"
+  let log = if (self.ports.fs_kind)(path) == "file" {
+    match (self.ports.run_cmd)("/usr/bin/tail", ["-c", "8192", path], 1000) {
+      Ok(out) => out
+      Err(_) => ""
+    }
+  } else {
+    ""
+  }
+  self.fail(code, carrier_error_reason(log, exit))
+}
+
 fn LocalSandboxController::ensure_and_start_carrier(self : LocalSandboxController) -> Unit {
+  if (self.ports.quitting)() {
+    return
+  }
   if self.carrier_handle > 0L {
-    if (self.ports.is_carrier_alive)(self.carrier_handle) {
-      self.publish(comma_app::LocalSandboxState::{
-        status: comma_app::LocalSandboxStatus::Ready,
-        eligible: true,
-        download_percent: 100,
-        used_bytes: (self.ports.fs_dir_size)(self.vmm_dir),
-        error_reason: "",
-      })
+    if (self.ports.poll_carrier_exit)(self.carrier_handle).is_none() {
+      self.publish_ready()
       return
     }
     self.carrier_handle = 0L
+    self.remove_carrier_files()
   }
-  let _ = (self.ports.fs_mkdir)(self.vmm_dir)
-  let _ = (self.ports.fs_mkdir)(self.vmm_dir + "/instance")
+  let instance = self.vmm_dir + "/instance"
+  if !(self.ports.fs_mkdir)(self.vmm_dir) || !(self.ports.fs_mkdir)(instance) || (self.ports.fs_kind)(instance) != "dir" {
+    self.fail(comma_app::LocalSandboxErrorCode::PrepareFailed, "Failed to create sandbox directories in " + self.vmm_dir)
+    return
+  }
   let bin = carrier_binary_path(self.ports, self.vmm_dir)
   let bundle = self.vmm_dir + "/bundle"
-  if (self.ports.fs_kind)(bin) != "file" || (self.ports.fs_kind)(bundle) != "dir" {
+  let installed_release = (self.ports.fs_read)(self.vmm_dir + "/runtime-release.json")
+  if (self.ports.fs_kind)(bin) != "file" || (self.ports.fs_kind)(bundle) != "dir" ||
+    !sandbox_runtime_current(self.ports.runtime_release, installed_release) {
     self.publish(comma_app::LocalSandboxState::{
+      ..comma_app::local_sandbox_disabled(),
       status: comma_app::LocalSandboxStatus::Preparing,
-      eligible: true,
-      download_percent: 0,
-      used_bytes: 0L,
-      error_reason: "",
     })
     match (self.ports.prepare_runtime)(self.vmm_dir, fn(pct : Int) {
       let clamped = if pct < 0 { 0 } else if pct > 100 { 100 } else { pct }
       self.publish(comma_app::LocalSandboxState::{
+        ..comma_app::local_sandbox_disabled(),
         status: comma_app::LocalSandboxStatus::Preparing,
-        eligible: true,
         download_percent: clamped,
-        used_bytes: 0L,
-        error_reason: "",
       })
     }) {
       Ok(_) => ()
-      Err(why) => {
-        self.publish(comma_app::LocalSandboxState::{
-          status: comma_app::LocalSandboxStatus::Error,
-          eligible: true,
-          download_percent: 0,
-          used_bytes: 0L,
-          error_reason: why,
-        })
+      Err((code, why)) => {
+        self.fail(code, why)
         return
       }
     }
   }
+  if (self.ports.quitting)() {
+    return
+  }
+  let socket = carrier_socket_path(self.vmm_dir, self.ports.uid)
+  let socket_dir = socket.slice(0, socket.length() - "/carrier.sock".length()).to_string()
+  if socket_dir != self.vmm_dir {
+    if (self.ports.fs_kind)(socket_dir) == "none" {
+      let _ = (self.ports.run_cmd)("/bin/mkdir", ["-m", "700", socket_dir], 1000)
+    }
+    if !private_carrier_socket_dir(self.ports, socket_dir) {
+      self.fail(comma_app::LocalSandboxErrorCode::StartFailed, "Sandbox socket directory must be private and owned by this user")
+      return
+    }
+  }
+  let stale_cleared = self.clear_stale_carrier()
+  if (self.ports.quitting)() {
+    return
+  }
+  if !stale_cleared {
+    self.fail(comma_app::LocalSandboxErrorCode::StartFailed, "Previous sandbox carrier did not exit")
+    return
+  }
+  let log = self.vmm_dir + "/carrier.log"
+  if !(self.ports.fs_write)(log, "") {
+    self.fail(comma_app::LocalSandboxErrorCode::StartFailed, "Failed to create sandbox carrier log")
+    return
+  }
+  // A socket left in place by an unrelated PID cannot prove this child is ready or be removed at its exit.
+  self.carrier_may_own_socket = (self.ports.fs_kind)(socket) == "none"
   let resolved_bin = carrier_binary_path(self.ports, self.vmm_dir)
-  match (self.ports.spawn_carrier)(resolved_bin, carrier_args(self.vmm_dir)) {
+  if (self.ports.quitting)() {
+    return
+  }
+  match (self.ports.spawn_carrier)(resolved_bin, carrier_args(self.vmm_dir, self.ports.uid), log) {
     Ok(h) => {
       self.carrier_handle = h
-      self.publish(comma_app::LocalSandboxState::{
-        status: comma_app::LocalSandboxStatus::Ready,
-        eligible: true,
-        download_percent: 100,
-        used_bytes: (self.ports.fs_dir_size)(self.vmm_dir),
-        error_reason: "",
-      })
+      let pid = (self.ports.carrier_pid)(h)
+      if pid > 0 && !(self.ports.fs_write)(self.vmm_dir + "/carrier.pid", pid.to_string() + "\n") {
+        self.stop_carrier()
+        self.fail(comma_app::LocalSandboxErrorCode::StartFailed, "Failed to record sandbox carrier PID")
+        return
+      }
+      // One bounded startup wait on the sandbox worker. Slow setup may continue after the deadline.
+      let mut waited = 0
+      while true {
+        if (self.ports.quitting)() {
+          self.stop_carrier()
+          return
+        }
+        let socket_kind = (self.ports.fs_kind)(socket)
+        let socket_ready = socket_kind == "socket" && self.carrier_may_own_socket
+        if socket_kind == "none" {
+          self.carrier_may_own_socket = true
+        }
+        match (self.ports.poll_carrier_exit)(h) {
+          Some(exit) => {
+            self.carrier_exited(comma_app::LocalSandboxErrorCode::StartFailed, exit)
+            return
+          }
+          None => ()
+        }
+        if socket_ready || waited >= 2000 {
+          break
+        }
+        (self.ports.sleep_ms)(50)
+        waited = waited + 50
+      }
+      if (self.ports.quitting)() {
+        self.stop_carrier()
+        return
+      }
+      self.publish_ready(verify_start=true)
     }
-    Err(why) => {
-      self.publish(comma_app::LocalSandboxState::{
-        status: comma_app::LocalSandboxStatus::Error,
-        eligible: true,
-        download_percent: 0,
-        used_bytes: 0L,
-        error_reason: why,
-      })
-    }
+    Err(why) => self.fail(comma_app::LocalSandboxErrorCode::StartFailed, why)
   }
 }
 
@@ -438,15 +676,7 @@ pub fn LocalSandboxController::disable(self : LocalSandboxController) -> Unit {
 pub fn LocalSandboxController::clear_cache(self : LocalSandboxController) -> Unit {
   safe_remove_non_symlink(self.ports, self.vmm_dir + "/cache")
   safe_remove_non_symlink(self.ports, self.vmm_dir + "/instance/cache")
-  if self.enabled && self.carrier_handle > 0L {
-    self.publish(comma_app::LocalSandboxState::{
-      status: comma_app::LocalSandboxStatus::Ready,
-      eligible: true,
-      download_percent: 100,
-      used_bytes: (self.ports.fs_dir_size)(self.vmm_dir),
-      error_reason: "",
-    })
-  }
+  self.refresh()
 }
 
 pub fn LocalSandboxController::retry(self : LocalSandboxController) -> Unit {
@@ -458,35 +688,124 @@ pub fn LocalSandboxController::retry(self : LocalSandboxController) -> Unit {
   self.ensure_and_start_carrier()
 }
 
-pub fn LocalSandboxController::refresh(self : LocalSandboxController) -> Unit {
-  if self.carrier_handle > 0L && !(self.ports.is_carrier_alive)(self.carrier_handle) {
-    self.carrier_handle = 0L
-    safe_remove_non_symlink(self.ports, self.vmm_dir + "/carrier.sock")
-    if self.enabled {
-      self.publish(comma_app::LocalSandboxState::{
-        status: comma_app::LocalSandboxStatus::Error,
-        eligible: self.ports.eligible,
-        download_percent: 0,
-        used_bytes: 0L,
-        error_reason: "Local sandbox stopped unexpectedly",
-      })
-    }
-    return
+fn LocalSandboxController::check_carrier_exit(self : LocalSandboxController) -> Bool {
+  if self.carrier_handle <= 0L {
+    return false
   }
-  if self.state.status == comma_app::LocalSandboxStatus::Ready {
-    self.publish(comma_app::LocalSandboxState::{
-      ..self.state,
-      used_bytes: (self.ports.fs_dir_size)(self.vmm_dir),
-    })
+  match (self.ports.poll_carrier_exit)(self.carrier_handle) {
+    Some(exit) => {
+      if self.enabled {
+        self.carrier_exited(comma_app::LocalSandboxErrorCode::StoppedUnexpectedly, exit)
+      } else {
+        self.carrier_handle = 0L
+        self.remove_carrier_files()
+      }
+      true
+    }
+    None => false
+  }
+}
+
+pub fn LocalSandboxController::refresh(self : LocalSandboxController) -> Unit {
+  let _ = self.check_carrier_exit()
+  if self.state.status == comma_app::LocalSandboxStatus::Ready ||
+    self.state.status == comma_app::LocalSandboxStatus::Error {
+    self.publish(self.observe(self.state))
+  }
+}
+
+fn LocalSandboxController::observe(self : LocalSandboxController, state : comma_app::LocalSandboxState) -> comma_app::LocalSandboxState {
+  let dir = self.vmm_dir
+  let size = self.ports.fs_dir_size
+  let (running_sandboxes, image_count) = (self.ports.read_vmm_counts)(dir)
+  let instance = dir + "/instance"
+  let instance_bytes = size(instance)
+  let instance_cache = if (self.ports.fs_kind)(instance) == "dir" { size(instance + "/cache") } else { 0L }
+  comma_app::LocalSandboxState::{
+    ..state,
+    used_bytes: size(dir),
+    runtime_bytes: size(dir + "/agent-vmm-carrier") + size(dir + "/bundle"),
+    state_bytes: (if instance_bytes > instance_cache { instance_bytes - instance_cache } else { 0L }) + size(dir + "/pool"),
+    cache_bytes: size(dir + "/cache") + instance_cache,
+    carrier_pid: if self.carrier_handle > 0L { (self.ports.carrier_pid)(self.carrier_handle) } else { 0 },
+    cpus: sandbox_cpus,
+    memory_bytes: sandbox_memory_bytes,
+    running_sandboxes: if state.error_code == comma_app::LocalSandboxErrorCode::StoppedUnexpectedly { 0 } else { running_sandboxes },
+    image_count,
+  }
+}
+
+fn LocalSandboxController::publish_ready(self : LocalSandboxController, verify_start~ : Bool = false) -> Unit {
+  let next = self.observe(comma_app::LocalSandboxState::{
+    ..comma_app::local_sandbox_disabled(),
+    status: comma_app::LocalSandboxStatus::Ready,
+    download_percent: 100,
+  })
+  if verify_start {
+    match (self.ports.poll_carrier_exit)(self.carrier_handle) {
+      Some(exit) => {
+        self.carrier_exited(comma_app::LocalSandboxErrorCode::StartFailed, exit)
+        return
+      }
+      None => ()
+    }
+  }
+  self.publish(next)
+}
+
+fn parse_vmm_count(text : String) -> Option[Int] {
+  if text == "" {
+    return None
+  }
+  let mut result = 0L
+  for i in 0..<text.length() {
+    let digit = text.code_unit_at(i) - '0'.to_int()
+    if digit < 0 || digit > 9 {
+      return None
+    }
+    result = result * 10L + digit.to_int64()
+    if result > 2147483647L {
+      return None
+    }
+  }
+  Some(result.to_int())
+}
+
+fn parse_vmm_counts(output : String) -> (Int, Int) {
+  let parts = output.trim().to_string().split("|")
+  if parts.length() != 2 {
+    return (0, 0)
+  }
+  match (parse_vmm_count(parts[0].to_string()), parse_vmm_count(parts[1].to_string())) {
+    (Some(running), Some(images)) => (running, images)
+    _ => (0, 0)
+  }
+}
+
+pub fn LocalSandboxController::open_logs(self : LocalSandboxController) -> Unit {
+  if self.ports.eligible {
+    let dir = self.vmm_dir
+    let carrier = dir + "/carrier.log"
+    let serial = dir + "/serial.log"
+    let carrier_exists = (self.ports.fs_kind)(carrier) == "file"
+    if self.state.status == comma_app::LocalSandboxStatus::Error &&
+      carrier_exists && (self.ports.fs_dir_size)(carrier) > 0L {
+      (self.ports.open_logs)(carrier, true)
+    } else if (self.ports.fs_kind)(serial) == "file" && (self.ports.fs_dir_size)(serial) > 0L {
+      (self.ports.open_logs)(serial, true)
+    } else if carrier_exists {
+      (self.ports.open_logs)(carrier, true)
+    } else if (self.ports.fs_kind)(dir) == "dir" {
+      (self.ports.open_logs)(dir, false)
+    }
   }
 }
 
 pub fn LocalSandboxController::stop_carrier(self : LocalSandboxController) -> Unit {
-  if self.carrier_handle > 0L {
-    (self.ports.stop_carrier)(self.carrier_handle)
+  if self.carrier_handle > 0L && (self.ports.stop_carrier)(self.carrier_handle) {
     self.carrier_handle = 0L
+    self.remove_carrier_files()
   }
-  safe_remove_non_symlink(self.ports, self.vmm_dir + "/carrier.sock")
 }
 
 // --- Desktop host wiring (`main.pion` entrypoints) ------------------------------------------------------------------
@@ -557,7 +876,18 @@ pub fn compute_node_host(mac : Bool, account~ : () -> String = fn() { "" }) -> O
         let _ = ch.send(ComputeCmd::Retry)
       }
     },
-    refresh: fn() { let _ = ch.send(ComputeCmd::Refresh) },
+    refresh: fn() {
+      if !signals::untracked(fn() { pending.get() }) {
+        pending.set(true)
+        let _ = ch.send(ComputeCmd::Refresh)
+      }
+    },
+    open_logs: fn() {
+      if !signals::untracked(fn() { pending.get() }) {
+        pending.set(true)
+        let _ = ch.send(ComputeCmd::OpenLogs)
+      }
+    },
   }))
   compute_thread_ref.v = Some((worker, ch, quit, started, done))
   Some(ComputeNodeThread::{ ch, ctx, quit, started, done })
@@ -597,6 +927,28 @@ pub fn compute_node_close() -> Unit {
   }
 }
 
+// Keep the append-only descriptors on the same inode while discarding old carrier output.
+fn trim_carrier_log(w : World, path : String) -> Unit {
+  let limit = 1048576L
+  match fs::lstat(w, path) {
+    Ok(st) if st.kind == fs::FileKind::File && st.nlink == 1L && st.size > limit => ()
+    _ => return
+  }
+  let opts = fs::OpenOptions::{ ..fs::open_options(), append: true, nofollow: true, nonblock: true }
+  let file = match fs::open(w, path, opts) { Ok(f) => f; Err(_) => return }
+  match fs::file_metadata(w, file) {
+    Ok(st) if st.kind == fs::FileKind::File && st.nlink == 1L && st.size > limit => {
+      let tail = Bytes::new(8192)
+      if fs::read_at(w, file, st.size - 8192L, tail) == Ok(8192) &&
+        fs::set_len(w, file, 0L) is Ok(_) {
+        let _ = fs::write_all(w, file, tail)
+      }
+    }
+    _ => ()
+  }
+  let _ = fs::close(w, file)
+}
+
 fn host_fs_kind(w : World, path : String) -> String {
   let k = ls_fs_kind(path)
   if k.starts_with("file:") {
@@ -604,10 +956,10 @@ fn host_fs_kind(w : World, path : String) -> String {
   } else if k == "dir" {
     "dir"
   } else if k == "other" {
-    // Distinguish symlinks (`S_IFLNK`) from Unix domain sockets (`S_IFSOCK`).
-    match macos_run_bounded_command(w, ["/bin/test", "-L", path], 1000L) {
-      Some(_) => "symlink"
-      None => "socket"
+    match fs::lstat(w, path) {
+      Ok(st) if st.kind == fs::FileKind::Symlink => "symlink"
+      Ok(st) if (st.raw_mode & 0xf000) == 0xc000 => "socket"
+      _ => "other"
     }
   } else {
     "none"
@@ -634,26 +986,165 @@ fn host_remove_dir_recursive(w : World, path : String) -> Bool {
   ls_fs_rmdir_empty(path)
 }
 
-fn host_dir_size(w : World, path : String) -> Int64 {
-  match host_fs_kind(w, path) {
-    "file" => {
-      let s = ls_fs_size(path)
-      if s > 0L { s } else { 0L }
-    }
-    "dir" => {
-      let mut total = 0L
-      match ls_fs_list_dir_whole(path) {
-        Some(entries) => {
-          for entry in entries {
-            total = total + host_dir_size(w, path + "/" + entry)
-          }
-        }
-        None => ()
-      }
-      total
-    }
-    _ => 0L
+extern "C" fn comma_fs_allocated_bytes(path : Ptr) -> Int64
+
+fn host_dir_size(path : String) -> Int64 {
+  let kind = ls_fs_kind(path)
+  if kind.starts_with("file:") {
+    let size = unsafe { comma_fs_allocated_bytes(path.as_cstr()) }
+    let _ = path.length()
+    return size
   }
+  if kind != "dir" { return 0L }
+  let mut total = 0L
+  match ls_fs_list_dir_whole(path) {
+    Some(entries) => {
+      for entry in entries {
+        total = total + host_dir_size(path + "/" + entry)
+      }
+    }
+    None => ()
+  }
+  total
+}
+
+let pinned_runtime_release_id : String = "agent-vmm-87c1b8856883b45f4ec461d0d9bfd9ee05e69e32"
+let pinned_runtime_path : String = "agent-vmm-host/releases/52832762024-1/Agent-VMM-Host.zip"
+let pinned_runtime_sha256 : String = "1df0c3a8658ec07e33c99424de675cb7cbae6254b5f564cd390d4cadaa497448"
+
+fn sandbox_runtime_url(feed_base : String, override_url : String) -> String {
+  if override_url != "" {
+    return override_url
+  }
+  let mut base = feed_base.trim().to_string()
+  while base.ends_with("/") {
+    base = base.slice(0, base.length() - 1).to_string()
+  }
+  if base == "" { "" } else { base + "/" + pinned_runtime_path }
+}
+
+fn sandbox_runtime_release(override_url : String, sha256 : String, has_bundle : Bool, has_feed : Bool) -> String {
+  if override_url != "" {
+    "custom:" + crypto::sha256_hex((override_url + "\n" + sha256).to_bytes())
+  } else if has_bundle {
+    "bundled:" + pinned_runtime_release_id
+  } else if has_feed {
+    pinned_runtime_release_id
+  } else {
+    ""
+  }
+}
+
+fn sandbox_runtime_marker(release : String) -> String {
+  "{\"release_id\":\"" + release + "\"}"
+}
+
+fn sandbox_runtime_current(release : String, installed : Option[String]) -> Bool {
+  if release == "" {
+    return true
+  }
+  match installed {
+    Some(text) => text.trim().to_string() == sandbox_runtime_marker(release)
+    None => false
+  }
+}
+
+fn sandbox_runtime_layout(kind : (String) -> String, root : String) -> Option[(String, String)] {
+  let app = root + "/Agent VMM Host.app/Contents"
+  let app_bin = app + "/Helpers/agent-vmm-carrier"
+  let guest = app + "/Resources/Guest"
+  if kind(app_bin) == "file" && kind(guest) == "dir" {
+    return Some((app_bin, guest))
+  }
+  let bundle = root + "/bundle"
+  let direct = root + "/agent-vmm-carrier"
+  let nested = root + "/bin/agent-vmm-carrier"
+  if kind(bundle) != "dir" {
+    None
+  } else if kind(direct) == "file" {
+    Some((direct, bundle))
+  } else if kind(nested) == "file" {
+    Some((nested, bundle))
+  } else {
+    None
+  }
+}
+
+fn download_sandbox_runtime(
+  w : World,
+  url : String,
+  sha256 : String,
+  release : String,
+  vmm_dir : String,
+  stage : String,
+  on_progress : (Int) -> Unit,
+) -> Result[Unit, (comma_app::LocalSandboxErrorCode, String)] {
+  let archive = stage + "/archive"
+  let extracted = stage + "/extracted"
+  on_progress(15)
+  match macos_run_bounded_command(w, ["/usr/bin/curl", "-fsSL", "--connect-timeout", "30", "-o", archive, url], 300000L) {
+    None => return Err((comma_app::LocalSandboxErrorCode::DownloadFailed, "Failed to download sandbox runtime image"))
+    Some(_) => ()
+  }
+  if sha256 != "" {
+    match macos_run_bounded_command(w, ["/usr/bin/shasum", "-a", "256", archive], 30000L) {
+      Some(out) => {
+        let parts = out.trim().to_string().split(" ")
+        let actual = if parts.length() > 0 { utf16::to_lower(parts[0].trim().to_string()) } else { "" }
+        if actual != sha256 {
+          return Err((comma_app::LocalSandboxErrorCode::PrepareFailed, "Sandbox runtime archive SHA-256 mismatch"))
+        }
+      }
+      None => return Err((comma_app::LocalSandboxErrorCode::PrepareFailed, "Failed to verify sandbox runtime archive checksum"))
+    }
+  }
+  on_progress(75)
+  let path = url.split("?")[0].split("#")[0]
+  let extract = if utf16::to_lower(path).ends_with(".zip") {
+    ["/usr/bin/ditto", "-xk", archive, extracted]
+  } else {
+    ["/usr/bin/tar", "-xzf", archive, "-C", extracted]
+  }
+  if !fs_mkdir_private(extracted) || macos_run_bounded_command(w, extract, 120000L) is None {
+    return Err((comma_app::LocalSandboxErrorCode::PrepareFailed, "Failed to extract sandbox runtime image"))
+  }
+  let (bin, guest) = match sandbox_runtime_layout(fn(path) { host_fs_kind(w, path) }, extracted) {
+    Some(layout) => layout
+    None => return Err((comma_app::LocalSandboxErrorCode::PrepareFailed, "Sandbox runtime archive missing binary or bundle"))
+  }
+  install_sandbox_runtime(w, vmm_dir, bin, guest, release, on_progress)
+}
+
+fn install_sandbox_runtime(
+  w : World,
+  vmm_dir : String,
+  bin : String,
+  guest : String,
+  release : String,
+  on_progress : (Int) -> Unit,
+) -> Result[Unit, (comma_app::LocalSandboxErrorCode, String)] {
+  let marker = vmm_dir + "/runtime-release.json"
+  let bundle = vmm_dir + "/bundle"
+  if host_fs_kind(w, marker) != "none" && !ls_fs_remove(marker) {
+    return Err((comma_app::LocalSandboxErrorCode::PrepareFailed, "Failed to clear sandbox runtime release marker"))
+  }
+  let removed = match host_fs_kind(w, bundle) {
+    "dir" => host_remove_dir_recursive(w, bundle)
+    "none" => true
+    _ => ls_fs_remove(bundle)
+  }
+  if !removed || ls_fs_rename_dir(guest, bundle) != 0 {
+    return Err((comma_app::LocalSandboxErrorCode::PrepareFailed, "Failed to install sandbox guest bundle"))
+  }
+  if !ls_fs_rename(bin, vmm_dir + "/agent-vmm-carrier") {
+    let _ = host_remove_dir_recursive(w, bundle)
+    return Err((comma_app::LocalSandboxErrorCode::PrepareFailed, "Failed to install sandbox carrier"))
+  }
+  if release != "" && !(fs_write(w, marker, sandbox_runtime_marker(release) + "\n") is Ok(_)) {
+    return Err((comma_app::LocalSandboxErrorCode::PrepareFailed, "Failed to record sandbox runtime release"))
+  }
+  on_progress(100)
+  Ok(())
 }
 
 fn compute_eligible(w : World) -> Bool {
@@ -674,19 +1165,41 @@ pub fn compute_node_worker_run(
   thread.started.store(1)
   let children : Map[Int64, proc::Child] = Map::new()
   let mut next_handle = 1L
-  let runtime_url = env_get(w, "COMMA_VMM_RUNTIME_URL").unwrap_or("").trim().to_string()
-  let runtime_sha256 = utf16::to_lower(env_get(w, "COMMA_VMM_RUNTIME_SHA256").unwrap_or("").trim().to_string())
-  let bundled_vmm = {
-    let res = resources_dir(w)
-    if res != "" { res + "/vmm" } else { "" }
+  let override_url = env_get(w, "COMMA_VMM_RUNTIME_URL").unwrap_or("").trim().to_string()
+  let runtime_url = sandbox_runtime_url(build_info(w).feed_base, override_url)
+  let runtime_sha256 = if override_url == "" {
+    pinned_runtime_sha256
+  } else {
+    utf16::to_lower(env_get(w, "COMMA_VMM_RUNTIME_SHA256").unwrap_or("").trim().to_string())
   }
+  let bundled = {
+    let res = resources_dir(w)
+    if override_url == "" && res != "" {
+      sandbox_runtime_layout(fn(path) { host_fs_kind(w, path) }, res + "/vmm")
+    } else {
+      None
+    }
+  }
+  let release = sandbox_runtime_release(override_url, runtime_sha256, bundled is Some(_), runtime_url != "")
   let ports = SandboxPorts::{
     is_macos: desktop_os() == DesktopOs::MacOS,
     eligible: desktop_os() == DesktopOs::MacOS && compute_eligible(w),
     uid: unsafe { comma_proc_uid() },
+    self_pid: unsafe { comma_proc_pid() },
     home: user_home(w),
     data_dir: place.dir,
+    runtime_release: release,
     fs_kind: fn(path : String) -> String { host_fs_kind(w, path) },
+    fs_realpath: fn(path : String) -> Option[String] {
+      match fs::canonicalize_existing(w, path) { Ok(real) => Some(real); Err(_) => None }
+    },
+    read_carrier_pid_file: fn(path : String) -> Option[String] {
+      match fs::lstat(w, path) {
+        Ok(st) if st.kind == fs::FileKind::File && st.uid == unsafe { comma_proc_uid() } && st.nlink == 1L =>
+          if st.size <= 32L { Some(ls_fs_read_text(path).unwrap_or("")) } else { Some("") }
+        _ => None
+      }
+    },
     fs_read: ls_fs_read_text,
     fs_write: fn(path : String, text : String) -> Bool {
       let b = text.to_bytes()
@@ -702,115 +1215,65 @@ pub fn compute_node_worker_run(
       let _ = path.length()
       rc == 0
     },
-    fs_dir_size: fn(path : String) -> Int64 { host_dir_size(w, path) },
+    fs_dir_size: host_dir_size,
     run_cmd: fn(file : String, args : Array[String], timeout_ms : Int) -> Result[String, Int] {
       let argv : Array[String] = [file]
       for a in args {
         argv.push(a)
       }
-      match macos_run_bounded_command(w, argv, timeout_ms.to_int64()) {
+      // The process list is larger than the other command outputs.
+      let max_bytes = if file == "/bin/ps" && args[0] == "-ww" { 1048576 } else { 65536 }
+      match macos_run_bounded_command(w, argv, timeout_ms.to_int64(), max_bytes~) {
         Some(out) => Ok(out)
         None => Err(1)
       }
     },
-    pid_alive: fn(pid : Int) -> Bool {
-      if pid <= 0 {
-        return false
-      }
-      match macos_run_bounded_command(w, ["/bin/kill", "-0", pid.to_string()], 1000L) {
-        Some(_) => true
-        None => false
-      }
-    },
+    pid_alive: fn(pid : Int) -> Bool { proc::pid_alive(w, pid) },
     sleep_ms: fn(ms : Int) -> Unit { unsafe { comma_sleep_ms(ms) } },
-    prepare_runtime: fn(vmm_dir : String, on_progress : (Int) -> Unit) -> Result[Unit, String] {
-      let bin_ok = host_fs_kind(w, vmm_dir + "/agent-vmm-carrier") == "file" ||
-        host_fs_kind(w, vmm_dir + "/bin/agent-vmm-carrier") == "file"
-      let bundle_ok = host_fs_kind(w, vmm_dir + "/bundle") == "dir"
-      if bin_ok && bundle_ok {
-        on_progress(100)
-        return Ok(())
-      }
-      if bundled_vmm != "" {
-        let bundled_bin = if host_fs_kind(w, bundled_vmm + "/agent-vmm-carrier") == "file" {
-          bundled_vmm + "/agent-vmm-carrier"
-        } else if host_fs_kind(w, bundled_vmm + "/bin/agent-vmm-carrier") == "file" {
-          bundled_vmm + "/bin/agent-vmm-carrier"
-        } else {
-          ""
+    quitting: fn() { thread.quit.load() != 0 },
+    prepare_runtime: fn(vmm_dir : String, on_progress : (Int) -> Unit) -> Result[Unit, (comma_app::LocalSandboxErrorCode, String)] {
+      if !(bundled is Some(_)) {
+        if runtime_url == "" {
+          return Err((comma_app::LocalSandboxErrorCode::PrepareFailed, "Sandbox runtime image is not ready in " + vmm_dir))
         }
-        if bundled_bin != "" && host_fs_kind(w, bundled_vmm + "/bundle") == "dir" {
-          let _ = fs_mkdir_private(vmm_dir)
+        if !runtime_url.starts_with("https://") {
+          return Err((comma_app::LocalSandboxErrorCode::DownloadFailed, "Sandbox runtime URL must use HTTPS"))
+        }
+      }
+      let stage = vmm_dir + "/.runtime-stage-" + compute_uuid()
+      if !fs_mkdir_private(stage) {
+        return Err((comma_app::LocalSandboxErrorCode::PrepareFailed, "Failed to create sandbox runtime staging directory"))
+      }
+      let result = match bundled {
+        Some((bundled_bin, bundled_guest)) => {
           on_progress(40)
-          let cp_bin = macos_run_bounded_command(w, ["/bin/cp", "-f", bundled_bin, vmm_dir + "/agent-vmm-carrier"], 30000L)
-          let cp_bundle = macos_run_bounded_command(w, ["/bin/cp", "-Rf", bundled_vmm + "/bundle", vmm_dir + "/bundle"], 60000L)
-          let _ = ls_fs_chmod_exec(vmm_dir + "/agent-vmm-carrier")
-          match (cp_bin, cp_bundle) {
-            (Some(_), Some(_)) => {
-              on_progress(100)
-              return Ok(())
+          let bin = stage + "/agent-vmm-carrier"
+          let guest = stage + "/bundle"
+          match macos_run_bounded_command(w, ["/bin/cp", "-p", bundled_bin, bin], 30000L) {
+            Some(_) => match macos_run_bounded_command(w, ["/bin/cp", "-Rp", bundled_guest, guest], 60000L) {
+              Some(_) => install_sandbox_runtime(w, vmm_dir, bin, guest, release, on_progress)
+              None => Err((comma_app::LocalSandboxErrorCode::PrepareFailed, "Failed to copy bundled sandbox guest"))
             }
-            _ => return Err("Failed to copy bundled sandbox runtime")
+            None => Err((comma_app::LocalSandboxErrorCode::PrepareFailed, "Failed to copy bundled sandbox carrier"))
           }
         }
+        None => download_sandbox_runtime(w, runtime_url, runtime_sha256, release, vmm_dir, stage, on_progress)
       }
-      if runtime_url == "" {
-        return Err("Sandbox runtime image is not ready in " + vmm_dir)
-      }
-      if !runtime_url.starts_with("https://") {
-        return Err("Sandbox runtime URL must use HTTPS")
-      }
-      let archive = vmm_dir + "/.runtime-download.tar.gz"
-      on_progress(15)
-      match macos_run_bounded_command(w, ["/usr/bin/curl", "-fsSL", "-o", archive, runtime_url], 120000L) {
-        None => {
-          let _ = ls_fs_remove(archive)
-          return Err("Failed to download sandbox runtime image")
-        }
-        Some(_) => ()
-      }
-      if runtime_sha256 != "" {
-        match macos_run_bounded_command(w, ["/usr/bin/shasum", "-a", "256", archive], 30000L) {
-          Some(out) => {
-            let parts = out.trim().to_string().split(" ")
-            let actual = if parts.length() > 0 { utf16::to_lower(parts[0].trim().to_string()) } else { "" }
-            if actual != runtime_sha256 {
-              let _ = ls_fs_remove(archive)
-              return Err("Sandbox runtime archive SHA-256 mismatch")
-            }
-          }
-          None => {
-            let _ = ls_fs_remove(archive)
-            return Err("Failed to verify sandbox runtime archive checksum")
-          }
-        }
-      }
-      on_progress(75)
-      match macos_run_bounded_command(w, ["/usr/bin/tar", "-xzf", archive, "-C", vmm_dir], 120000L) {
-        None => {
-          let _ = ls_fs_remove(archive)
-          return Err("Failed to extract sandbox runtime image")
-        }
-        Some(_) => ()
-      }
-      let _ = ls_fs_remove(archive)
-      on_progress(95)
-      let ready_bin = host_fs_kind(w, vmm_dir + "/agent-vmm-carrier") == "file" ||
-        host_fs_kind(w, vmm_dir + "/bin/agent-vmm-carrier") == "file"
-      let ready_bundle = host_fs_kind(w, vmm_dir + "/bundle") == "dir"
-      if ready_bin && ready_bundle {
-        on_progress(100)
-        Ok(())
-      } else {
-        Err("Sandbox runtime archive missing binary or bundle in " + vmm_dir)
-      }
+      let _ = host_remove_dir_recursive(w, stage)
+      result
     },
-    spawn_carrier: fn(bin : String, args : Array[String]) -> Result[Int64, String] {
+    spawn_carrier: fn(bin : String, args : Array[String], log : String) -> Result[Int64, String] {
       let argv : Array[String] = [bin]
       for a in args {
         argv.push(a)
       }
-      match proc::child_spawn(w, argv, proc::spawn_options()) {
+      let opts = proc::SpawnOptions::{
+        ..proc::spawn_options(),
+        stdin: proc::Stdio::Null,
+        stdout: proc::Stdio::Append(log),
+        stderr: proc::Stdio::Append(log),
+      }
+      match proc::child_spawn_inherit(w, argv, opts) {
         Ok(child) => {
           let h = next_handle
           next_handle = next_handle + 1L
@@ -820,28 +1283,57 @@ pub fn compute_node_worker_run(
         Err(_) => Err("Failed to launch local sandbox carrier")
       }
     },
-    is_carrier_alive: fn(h : Int64) -> Bool {
+    poll_carrier_exit: fn(h : Int64) -> Option[String] {
       match children.get(h) {
         Some(c) =>
           match proc::child_try_wait(w, c) {
-            Ok(Some(_)) => {
+            Ok(Some(status)) => {
               proc::child_close(w, c)
               let _ = children.remove(h)
-              false
+              match status {
+                proc::ExitStatus::Exited(code) => Some(" (exit " + code.to_string() + ")")
+                proc::ExitStatus::Signaled(signal) => Some(" (signal " + signal.to_string() + ")")
+              }
             }
-            _ => true
+            _ => None
           }
-        None => false
+        None => Some("")
       }
     },
-    stop_carrier: fn(h : Int64) -> Unit {
+    carrier_pid: fn(h : Int64) -> Int {
+      match children.get(h) {
+        Some(child) => proc::child_pid(child)
+        None => 0
+      }
+    },
+    read_vmm_counts: fn(dir : String) -> (Int, Int) {
+      let pool = dir + "/pool"
+      let db = pool + "/vmm.sqlite"
+      if host_fs_kind(w, pool) != "dir" || host_fs_kind(w, db) != "file" {
+        return (0, 0)
+      }
+      let query = "SELECT (SELECT COUNT(*) FROM observations WHERE phase = 'running'), (SELECT COUNT(*) FROM installed_images);"
+      match macos_run_bounded_command(w, ["/usr/bin/sqlite3", "-batch", "-init", "/dev/null", "-readonly", "-cmd", ".timeout 200", db, query], 2000L) {
+        Some(out) => parse_vmm_counts(out)
+        None => (0, 0)
+      }
+    },
+    open_logs: fn(path : String, reveal : Bool) -> Unit {
+      let argv = if reveal { ["/usr/bin/open", "-R", path] } else { ["/usr/bin/open", path] }
+      let _ = macos_run_bounded_command(w, argv, 2000L)
+    },
+    stop_carrier: fn(h : Int64) -> Bool {
       match children.get(h) {
         Some(c) => {
-          let _ = proc::child_terminate(w, c, 2000)
+          if proc::child_terminate(w, c, 2000) is Err(_) {
+            return false
+          }
           proc::child_close(w, c)
           let _ = children.remove(h)
+          trim_carrier_log(w, place.dir + "/vmm/carrier.log")
+          true
         }
-        None => ()
+        None => true
       }
     },
   }
@@ -850,7 +1342,22 @@ pub fn compute_node_worker_run(
   })
   ctl.start()
   while thread.quit.load() == 0 {
-    match thread.ch.recv() {
+    let cmd = if ctl.carrier_handle > 0L {
+      // One local child and log check per second while the sandbox runs.
+      match thread.ch.recv_timeout(1000L) {
+        Ok(value) => value
+        Err(_) => {
+          trim_carrier_log(w, ctl.vmm_dir + "/carrier.log")
+          if ctl.check_carrier_exit() {
+            ctl.publish(ctl.observe(ctl.state))
+          }
+          continue
+        }
+      }
+    } else {
+      thread.ch.recv()
+    }
+    match cmd {
       Some(ComputeCmd::Enable) => {
         ctl.enable()
         thread.ctx.emit(ComputeEv::Done)
@@ -869,6 +1376,11 @@ pub fn compute_node_worker_run(
       }
       Some(ComputeCmd::Refresh) => {
         ctl.refresh()
+        thread.ctx.emit(ComputeEv::Done)
+      }
+      Some(ComputeCmd::OpenLogs) => {
+        ctl.open_logs()
+        thread.ctx.emit(ComputeEv::Done)
       }
       Some(ComputeCmd::StopForReset(ack)) => {
         ctl.disable()

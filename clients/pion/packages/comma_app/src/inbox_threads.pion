@@ -89,7 +89,15 @@ fn inbox_section_tab(parent : view::View, m : comma_app_state::AppModel, s : com
   }
   let label = fn() { if dot() { msg(key) + ", " + msg("router_thread_unread") } else { msg(key) } }
   let _ = plain_button(parent, label, fn() {
-    m.act(comma_app_state::AppAction::RouterThreads(comma_app_state::RtAct::InboxSection(s)))
+    if wants_background_tab(m) {
+      open_background_tab_with_view(
+        m,
+        comma_app_state::WorkspaceTabTarget::TabRoute(comma_app_state::Route::Place(comma_app_state::Nav::Inbox)),
+        comma_app_state::WorkspaceTabView::{ ..comma_app_state::WorkspaceTabView::default(), inbox_section: Some(s) },
+      )
+    } else {
+      m.act(comma_app_state::AppAction::RouterThreads(comma_app_state::RtAct::InboxSection(s)))
+    }
   }, fn(b : view::View) {
     let _ = b
     .row(view::Live::Is(true))
@@ -223,10 +231,14 @@ pub fn inbox_thread_row(
   let when = fn() { relative_words(live().bar.last_reply_at_ms, m.clock.get()) }
   let _ = inbox_row(parent, inbox_thread_item(first), selected, unread, when, fn() {
     if wants_background_tab(m) {
-      m.act(comma_app_state::AppAction::WorkspaceTabs(comma_app_state::WorkspaceTabAct::OpenTarget(
+      open_background_tab_with_view(
+        m,
         comma_app_state::WorkspaceTabTarget::TabRoute(comma_app_state::Route::InboxOpen(comma_app_state::inbox_thread_id(root))),
-        true,
-      )))
+        comma_app_state::WorkspaceTabView::{
+          ..comma_app_state::WorkspaceTabView::default(),
+          inbox_section: Some(signals::untracked(fn() { m.rt_section() })),
+        },
+      )
     } else {
       m.act(comma_app_state::AppAction::RouterThreads(comma_app_state::RtAct::InboxOpen(root)))
       on_open()
@@ -370,8 +382,9 @@ pub fn inbox_said_row(
   let task_title = fn() { let x = comma_app_state::squish(live().title); if x == "" { msg("inbox_task_untitled") } else { x } }
   let where_ = fn() { msg("inbox_row_collab_in") + " " + task_title() }
   let _ = inbox_row(parent, t, selected, unread, when, fn() {
-    open_row(m, id)
-    on_row_open(true)
+    if open_row(m, id) {
+      on_row_open(true)
+    }
   }, avatar=fn(slot : view::View) {
     // (their face follows who last spoke: their name's initials, their picture)
     slot.switch_by(fn() { let (_, who, name) = said(); inbox_speaker_face_name(m, who, name) }, fn(s : view::View, face_name : String) -> Unit {

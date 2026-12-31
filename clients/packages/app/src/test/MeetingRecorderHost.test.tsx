@@ -9,7 +9,9 @@ import {
   within,
 } from "@comma/test-utils/render";
 import { createScriptedCore } from "@comma/test-utils/scripted-core";
-import { toast } from "@comma/ui/components/toast";
+import { messages } from "@comma/i18n";
+import { renderWithLocale } from "./renderWithLocale";
+import { toast, Toaster, type ToastText } from "@comma/ui/components/toast";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { CommaAuthContext } from "../components/auth-context";
 import { MeetingRecorderHost } from "../components/MeetingRecorderHost";
@@ -36,6 +38,8 @@ const meeting = {
   since: 1,
   status: "active" as const,
 };
+const toastText = (value: ToastText) => (typeof value === "function" ? value() : value);
+
 const recording = {
   channels: 1,
   sampleRate: 16000,
@@ -56,7 +60,10 @@ const capture = {
   status: "recording" as const,
 };
 const task = { groupId: "group-1", taskId: "task-1", workspaceId: "ws-1" };
-afterEach(() => vi.restoreAllMocks());
+afterEach(() => {
+  vi.restoreAllMocks();
+  act(() => toast.dismissAll());
+});
 
 /** The core's meeting recorder as a test scripts it: what it shows, and the calls the UI makes. */
 function setup(phase: MeetingRecorderValue["phase"] = "detected") {
@@ -181,9 +188,9 @@ describe("shared meeting recorder surfaces", () => {
     });
     await waitFor(() => expect(h.saved).toHaveBeenCalled());
     expect(named(h.calls, "meetingRecorder.acknowledgeSaved")).toEqual([]);
-    expect(h.saved.mock.calls.at(-1)![1]!.actions?.map((a) => a.label)).toEqual([
-      "Show in Drive",
-    ]);
+    expect(
+      h.saved.mock.calls.at(-1)![1]!.actions?.map(({ label }) => toastText(label))
+    ).toEqual(["Show in Drive"]);
     await h.show({
       saved: { receiptId: 1, recording, smartSummary: true, summary: "queued", task },
     });
@@ -193,7 +200,7 @@ describe("shared meeting recorder surfaces", () => {
       ])
     );
     const options = h.saved.mock.calls.at(-1)![1]!;
-    expect(options.actions?.map((action) => action.label)).toEqual([
+    expect(options.actions?.map(({ label }) => toastText(label))).toEqual([
       "Check the summary",
       "Show in Drive",
     ]);
@@ -204,6 +211,45 @@ describe("shared meeting recorder surfaces", () => {
       params: { conversationId: "task-1", groupId: "group-1", workspaceId: "ws-1" },
       to: "/tasks/$workspaceId/$groupId/$conversationId",
     });
+  });
+
+  it("translates the failed retry in place without submitting another retry", async () => {
+    const retry = Promise.withResolvers<void>();
+    const receipt: MeetingRecorderValue = {
+      clientVisible: true,
+      phase: "idle",
+      revision: 1,
+      generation: 3,
+      meeting: null,
+      capture,
+      saved: { receiptId: 1, recording, archive: "error" },
+    };
+    const core = createScriptedCore({
+      values: (topic) => (topic.topic === "meetingRecorder" ? receipt : undefined),
+      calls: (name) =>
+        name === "meetingRecorder.retryTaskSync" ? retry.promise : null,
+    });
+    const { switchLocale } = renderWithLocale(
+      core.wrap(
+        <CommaAuthContext.Provider value={createTestCommaAuthValue()}>
+          <MeetingRecorderHost />
+          <Toaster />
+        </CommaAuthContext.Provider>
+      )
+    );
+    const saved = await screen.findByTestId("meeting-recording-saved");
+    fireEvent.click(within(saved).getByRole("button", { name: "Retry" }));
+    switchLocale("zh-CN");
+    await act(async () => retry.reject(new Error("Offline")));
+    const failure = await screen.findByText(
+      messages.recording_summary_failed(undefined, { locale: "zh-CN" })
+    );
+    switchLocale("en");
+    expect(
+      screen.getByText(messages.recording_summary_failed(undefined, { locale: "en" }))
+    ).toBe(failure);
+    expect(screen.getByTestId("meeting-recording-saved")).toBe(saved);
+    expect(core.sentTo("meetingRecorder.retryTaskSync")).toEqual([{}]);
   });
 
   it("retries a failed submission while keeping the Task and Drive", async () => {
@@ -223,7 +269,7 @@ describe("shared meeting recorder surfaces", () => {
     });
     await waitFor(() => expect(failed).toHaveBeenCalled());
     const options = failed.mock.calls.at(-1)![1]!;
-    expect(options.actions?.map((action) => action.label)).toEqual([
+    expect(options.actions?.map(({ label }) => toastText(label))).toEqual([
       "Check the summary",
       "Retry",
       "Show in Drive",
@@ -243,20 +289,18 @@ describe("shared meeting recorder surfaces", () => {
     const saved = { recording, smartSummary: true, summary: "queued" as const, task };
     await h.show({ saved: { ...saved, receiptId: 1, archive: "missing" } });
     await waitFor(() => expect(failed).toHaveBeenCalledTimes(1));
-    expect(failed.mock.calls[0]![0]).toBe(
+    expect(toastText(failed.mock.calls[0]![0])).toBe(
       "The meeting Task has no summary files yet. Continue the Task, then retry."
     );
-    expect(failed.mock.calls[0]![1]!.actions?.map((a) => a.label)).toEqual([
-      "Check the summary",
-      "Retry",
-      "Show in Drive",
-    ]);
+    expect(
+      failed.mock.calls[0]![1]!.actions?.map(({ label }) => toastText(label))
+    ).toEqual(["Check the summary", "Retry", "Show in Drive"]);
     await h.show({ saved: { ...saved, receiptId: 2, archive: "error" } });
     await waitFor(() => expect(failed).toHaveBeenCalledTimes(2));
-    expect(failed.mock.calls[1]![0]).toMatch(/could not be saved to Drive/);
+    expect(toastText(failed.mock.calls[1]![0])).toMatch(/could not be saved to Drive/);
     await h.show({ saved: { ...saved, receiptId: 3, archive: "pending" } });
     await waitFor(() => expect(failed).toHaveBeenCalledTimes(3));
-    expect(failed.mock.calls[2]![0]).toBe(
+    expect(toastText(failed.mock.calls[2]![0])).toBe(
       "The meeting Task is still preparing its summary files. Retry later."
     );
     expect(named(h.calls, "meetingRecorder.acknowledgeSaved")).toEqual([]);
@@ -397,8 +441,8 @@ describe("shared meeting recorder surfaces", () => {
     });
     await waitFor(() => expect(h.saved).toHaveBeenCalled());
     const doneCall = h.saved.mock.calls.at(-1)!;
-    expect(doneCall[0]).toBe("Meeting files saved to this device.");
-    expect(doneCall[1]!.actions?.map((a) => a.label)).toEqual([
+    expect(toastText(doneCall[0])).toBe("Meeting files saved to this device.");
+    expect(doneCall[1]!.actions?.map(({ label }) => toastText(label))).toEqual([
       "Check the summary",
       "Open folder",
     ]);
@@ -420,6 +464,8 @@ describe("shared meeting recorder surfaces", () => {
       },
     });
     await waitFor(() => expect(failed).toHaveBeenCalled());
-    expect(failed.mock.calls.at(-1)![0]).toMatch(/could not be saved to this device/);
+    expect(toastText(failed.mock.calls.at(-1)![0])).toMatch(
+      /could not be saved to this device/
+    );
   });
 });

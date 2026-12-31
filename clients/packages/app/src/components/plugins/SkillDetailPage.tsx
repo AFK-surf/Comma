@@ -123,7 +123,7 @@ export function SkillDetailPage({
         fileName: `${skill.skill_id}.md`,
       },
       show,
-      { bridge, downloadRef: downloadRef.current, locale }
+      { bridge, downloadRef: downloadRef.current }
     );
   };
   const copyMarkdown = async () => {

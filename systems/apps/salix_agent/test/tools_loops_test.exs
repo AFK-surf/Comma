@@ -44,6 +44,8 @@ defmodule SalixAgent.Tools.LoopsTest do
     SalixStore.Repo.query!("WITH _a AS (DELETE FROM agent_loop_acks) DELETE FROM agent_loops")
 
     on_exit(fn ->
+      SalixStore.Repo.query!("WITH _a AS (DELETE FROM agent_loop_acks) DELETE FROM agent_loops")
+
       if prev_store,
         do: SystemsRuntime.put_env(:salix_store, :s3_backend, prev_store),
         else: SystemsRuntime.delete_env(:salix_store, :s3_backend)

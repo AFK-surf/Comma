@@ -4,6 +4,8 @@
 
 import "comma_app"
 import "comma_app_state"
+import "comma_i18n"
+import "comma_protocol"
 import "comma_ui"
 import "json"
 import "ui"
@@ -82,7 +84,7 @@ test "dynamic UI host: a page's words are checked: links, proposals by character
 test "dynamic UI host: a page starts with what it saved, `{}` none, localized copy and timeZone; invalid saved JSON fails" {
   let w = comma_app_state::UiWidget::{ id: "ui:m:0", message_id: "m", thread: "home", title: "", summary: "s", content_id: "c1", state_key: "k", payload_json: "{\"kind\":\"chart\"}", origin_task_id: "" }
   let mount = fn(state : String, cards : String, locale : String, time_zone : String) {
-    comma_app::DynamicUiMount::{ widget: w, saved: fn() { (state, cards) }, scheme: fn() { "dark" }, locale, time_zone, told: fn(_t : comma_app::DynamicUiTold) { () } }
+    comma_app::DynamicUiMount::{ widget: w, saved: fn() { (state, cards) }, scheme: fn() { "dark" }, locale: fn() { locale }, time_zone, told: fn(_t : comma_app::DynamicUiTold) { () } }
   }
   match dynamic_ui_init(mount("", "", "en", ""), "dark") {
     Ok(init) => {
@@ -199,6 +201,44 @@ test "dynamic UI host: in what scrolls, a page is taken once laid out in view; o
   t.run_for(400.0)
   debug_assert(mounted == ["A", "B", "C", "D"] && closed == ["A"], "D runs, the oldest closed: \{mounted.length()} \{closed.length()}")
   debug_assert(t.all(view::Role::Button, label=comma_app::msg("chat_ui_reload")).length() == 1, "A, in view, shows Reload")
+  t.dispose()
+  comma_app::set_web_views(None)
+}
+
+test "dynamic UI host: the live slot sends each locale with the full startup copy, without replacing the page" {
+  comma_app::set_locale(comma_i18n::Locale::En)
+  let mounted : Array[comma_app::DynamicUiMount] = []
+  let sent : Array[json::Json] = []
+  comma_app::set_web_views(Some(fn(slot : view::View, what : comma_app::WebSlot) -> Bool {
+    match what {
+      comma_app::WebSlot::DynamicUiSlot(page) => {
+        mounted.push(page)
+        dynamic_ui_follow_locale(slot, page, fn(message : json::Json) { sent.push(message) })
+        (page.told)(comma_app::DynamicUiTold::UiReady)
+        true
+      }
+      _ => false
+    }
+  }))
+  let m = comma_app_state::AppModel::new(tasks=[], threads=[])
+  let w = comma_app_state::UiWidget::{ id: "ui:m:0", message_id: "m", thread: "home", title: "", summary: "s", content_id: "c1", state_key: "k", payload_json: "{\"kind\":\"chart\"}", origin_task_id: "" }
+  let t = ui::Tester::tree(fn(root : view::View) {
+    comma_app::ui_widget_live_node(root, m, fn() { w })
+  }, w=600.0, h=470.0, theme=comma_ui::ui_theme, platform=0)
+  t.run_for(100.0)
+  debug_assert(mounted.length() == 1 && sent.length() == 0, "startup only")
+  for pair in [(comma_i18n::Locale::ZhCn, "zh-CN"), (comma_i18n::Locale::En, "en")] {
+    let (language, tag) = pair
+    let before = sent.length()
+    comma_app::set_locale(language)
+    t.run_for(100.0)
+    debug_assert(mounted.length() == 1 && sent.length() == before + 1, "one post to the same page")
+    let message = sent[before]
+    debug_assert(message.get_str("type") == Some("locale") && message.get_str("locale") == Some(tag), "locale envelope")
+    let copy = message.get("copy").unwrap_or(json::Json::Null)
+    debug_assert(copy.get_str("checklistProgress").unwrap_or("").contains("{done}"), "progress template")
+    debug_assert(comma_protocol::encode(copy) == comma_protocol::encode(dynamic_ui_copy(tag)), "full localized catalog")
+  }
   t.dispose()
   comma_app::set_web_views(None)
 }

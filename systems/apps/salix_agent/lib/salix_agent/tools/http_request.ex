@@ -90,6 +90,7 @@ defmodule SalixAgent.Tools.HttpRequest do
 
   alias SalixAgent.Egress.Destination
   alias SalixAgent.OAuthCredentials
+  alias SalixAgent.Tools.WebSearchGrounding
 
   @tool "web.http_request"
   @methods ~w(GET POST PUT PATCH DELETE HEAD)
@@ -235,7 +236,8 @@ defmodule SalixAgent.Tools.HttpRequest do
     with true <- trimmed != "" and byte_size(trimmed) <= 2_048,
          {:ok, %URI{scheme: scheme, host: host, userinfo: nil} = uri} <- URI.new(trimmed),
          true <- scheme in ["http", "https"],
-         true <- is_binary(host) and host != "" do
+         true <- is_binary(host) and host != "",
+         false <- WebSearchGrounding.citation_host?(host) do
       {:ok, %{uri | fragment: nil}}
     else
       _ -> {:error, :invalid_url}
@@ -574,6 +576,9 @@ defmodule SalixAgent.Tools.HttpRequest do
 
       uri.host in [nil, ""] ->
         raise "#{@tool}: url has no host"
+
+      WebSearchGrounding.citation_host?(uri.host) ->
+        raise "#{@tool}: Google Search citation links are display-only"
 
       uri.userinfo != nil ->
         raise "#{@tool}: url must not carry credentials; use headers with credential_env"

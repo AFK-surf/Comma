@@ -145,7 +145,7 @@ test("rotating a key is confirmed first and shows the new command once", async (
 
   await page.getByRole("button", { name: "Actions for office-1" }).click();
   await page.getByRole("menuitem", { name: "Rotate key" }).click();
-  const confirm = page.getByRole("dialog", { name: "Rotate key" });
+  const confirm = page.getByRole("dialog", { name: "Rotate key for “office-1”?" });
   await expect(confirm).toContainText("The current key of office-1 stops working now.");
   expect(writes(requests)).toEqual([]);
 
@@ -187,9 +187,9 @@ test("revoking a key and removing a runner are confirmed first", async ({ page }
 
   await page.getByRole("button", { name: "Actions for office-2" }).click();
   await page.getByRole("menuitem", { name: "Revoke key" }).click();
-  const revoke = page.getByRole("dialog", { name: "Revoke key" });
+  const revoke = page.getByRole("dialog", { name: "Revoke key for “office-2”?" });
   await expect(revoke).toContainText("office-2 loses API access");
-  await revoke.getByRole("button", { name: /Cancel/ }).click();
+  await revoke.getByRole("button", { name: /Keep key/ }).click();
   expect(writes(requests)).toEqual([]);
 
   await page.getByRole("button", { name: "Actions for office-2" }).click();
@@ -202,7 +202,7 @@ test("revoking a key and removing a runner are confirmed first", async ({ page }
 
   await page.getByRole("button", { name: "Actions for office-2" }).click();
   await page.getByRole("menuitem", { name: "Remove runner" }).click();
-  const remove = page.getByRole("dialog", { name: "Remove runner" });
+  const remove = page.getByRole("dialog", { name: "Remove runner “office-2”?" });
   await expect(remove).toContainText("office-2 will be removed from this organization");
   await remove.getByRole("button", { name: /Remove runner/ }).click();
   await expect(remove).toBeHidden();
@@ -286,12 +286,12 @@ test("polling refreshes the list without closing an open dialog", async ({ page 
 
   await page.getByRole("button", { name: "Actions for office-1" }).click();
   await page.getByRole("menuitem", { name: "Remove runner" }).click();
-  const dialog = page.getByRole("dialog", { name: "Remove runner" });
+  const dialog = page.getByRole("dialog", { name: "Remove runner “office-1”?" });
   await expect(dialog).toBeVisible();
 
   await expect.poll(() => polls).toBeGreaterThan(3);
   await expect(dialog).toBeVisible();
-  await dialog.getByRole("button", { name: /Cancel/ }).click();
+  await dialog.getByRole("button", { name: /Keep runner/ }).click();
   await expect(
     page.getByRole("region", { name: "Fleet" }).getByRole("row", { name: /office-1/ })
   ).toContainText("Offline");

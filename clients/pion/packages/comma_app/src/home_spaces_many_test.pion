@@ -95,14 +95,15 @@ test "home spaces at the most: a card's menu opens and closes over 64 cards with
   let m = hsm_model()
   let t = hsp_app(m)
   t.run_for(900.0)
-  let none = t.drawn_glass().length()
+  let none = hsp_veils(t)
+  debug_assert(t.drawn_glass().length() == 0, "at rest none of 64 corners is drawn: \{t.drawn_glass().length()}")
   for name in ["Page 1", "Page 2", "Page 1"] {
     hsp_menu(t, name)
-    debug_assert(t.query(view::Role::MenuItem, label=msg("home_widget_reply")) is Some(_) && t.drawn_glass().length() == none + 1, "open: " + name)
+    debug_assert(t.query(view::Role::MenuItem, label=msg("home_widget_reply")) is Some(_) && hsp_veils(t) == none + 1, "open: " + name)
     debug_assert(t.fanout_faults().length() == 0, "opened: " + t.fanout_faults().join(" | "))
     t.key(ui::key_escape)
     t.run_for(900.0)
-    debug_assert(t.query(view::Role::MenuItem, label=msg("home_widget_reply")) is None && t.drawn_glass().length() == none, "closed: " + name)
+    debug_assert(t.query(view::Role::MenuItem, label=msg("home_widget_reply")) is None && hsp_veils(t) == none, "closed: " + name)
     debug_assert(t.fanout_faults().length() == 0, "closed: " + t.fanout_faults().join(" | "))
   }
   t.dispose()
@@ -113,5 +114,43 @@ test "home spaces at the most: trailing New widget card hidden at 64 widgets" {
   let t = hsp_app(m)
   t.run_for(500.0)
   debug_assert(t.query(view::Role::Button, label=msg("home_widget_new")) is None, "trailing New widget button must be hidden at 64 widgets")
+  t.dispose()
+}
+
+test "home spaces: six Loop cards follow their own Tasks while the Inbox is open" {
+  let m = hsp_model()
+  trailing_rows(m, [])
+  let tasks : Array[comma_app_state::TaskItem] = []
+  for i in 0..<6 {
+    tasks.push(tbp_task("t-\{i}", "Loop \{i}", comma_app_state::TaskState::Loops))
+  }
+  m.act(comma_app_state::AppAction::TasksLoaded(tasks))
+  let t = hsp_app(m)
+  let waiting = ", " + msg("home_widget_loop_waiting")
+  let before : Array[(Double, Double, Double, Double)] = []
+  for task in tasks {
+    before.push(hsp_rect(t, task.title))
+    assert(t.query(view::Role::Button, label=task.title + waiting) is Some(_))
+  }
+  let inbox = comma_app_state::Route::Place(comma_app_state::Nav::Inbox)
+  m.act(comma_app_state::AppAction::Navigate(inbox))
+  t.run_for(400.0)
+  assert(m.route.get() == inbox)
+  let next = tasks.copy()
+  next[0] = comma_app_state::TaskItem::{ ..tasks[0], title: "Forecast", report: "Rain tonight" }
+  m.act(comma_app_state::AppAction::TasksLoaded(next))
+  t.frame()
+  m.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Home))
+  t.run_for(400.0)
+  let checked = msg("home_widget_loop_checked", args=[("time", relative_words(next[0].updated_ms, m.clock.get()))])
+  assert(t.query(view::Role::Button, label="Forecast, " + checked) is Some(_))
+  assert(shows(t, "Forecast") && shows(t, "Rain tonight"))
+  for i in 1..<tasks.length() {
+    assert(hsp_rect(t, tasks[i].title) == before[i])
+    assert(t.query(view::Role::Button, label=tasks[i].title + waiting) is Some(_))
+  }
+  m.act(comma_app_state::AppAction::TasksLoaded(tasks))
+  t.frame()
+  assert(t.query(view::Role::Button, label=tasks[0].title + waiting) is Some(_) && !shows(t, "Rain tonight"))
   t.dispose()
 }

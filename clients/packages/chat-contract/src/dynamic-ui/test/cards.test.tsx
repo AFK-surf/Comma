@@ -1,3 +1,5 @@
+import en from "../../../../../shared/i18n/messages/en.json";
+import zh from "../../../../../shared/i18n/messages/zh-CN.json";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { cardEngine, type CardOutgoing } from "../cards";
 import {
@@ -22,6 +24,7 @@ import {
   pullRequestsFixture,
   routeFixture,
   storageFixture,
+  trendFixture,
   trainOptionsFixture,
   versusFixture,
 } from "../cardFixtures";
@@ -120,6 +123,43 @@ describe("card layouts", () => {
     expect(layoutsFor("options", hotelOptionsFixture)).toEqual(new Set(["pick"]));
     expect(layoutsFor("options", trainOptionsFixture)).not.toContain("pick");
     expect(layoutsFor("forecast", forecastFixture)).not.toContain("compact");
+  });
+
+  it("translates built-in weather labels without changing matching user text", () => {
+    const { engine, target } = show(
+      "forecast",
+      {
+        title: "Feels like",
+        current: { temperature: 22, feelsLike: 21, humidity: 55, label: "Humidity" },
+        days: [{ label: "Today", high: 24, low: 17 }],
+      },
+      "block-1",
+      "today"
+    );
+    const heading = target.querySelector("h3")!;
+    engine.receiveLocale("zh-CN", {
+      high: zh.chat_ui_card_high,
+      low: zh.chat_ui_card_low,
+      feelsLike: zh.chat_ui_card_feels_like,
+      humidity: zh.chat_ui_card_humidity,
+    });
+    expect(heading.textContent).toBe("Feels like");
+    expect(target.textContent).toContain("Humidity · 最高 24° 最低 17°");
+    expect(target.textContent).toContain("体感 21° · 湿度 55%");
+    engine.receiveLocale("en", {});
+    expect(target.textContent).toContain("Feels like 21° · Humidity 55%");
+    engine.dispose();
+  });
+
+  it("updates the range name and compact scale on the same trend control", () => {
+    const { engine, target } = show("trend", trendFixture, "block-1", "area");
+    const range = target.querySelector('[role="group"]')!;
+    expect(range.getAttribute("aria-label")).toBe("Range");
+    expect(target.textContent).toContain("63.2K");
+    engine.receiveLocale("zh-CN", { range: zh.chat_ui_card_range });
+    expect(range.getAttribute("aria-label")).toBe("时间范围");
+    expect(target.textContent).toContain("6.32万");
+    engine.dispose();
   });
 
   it("shows a forecast of one day without a strip or a range bar", () => {
@@ -659,7 +699,7 @@ describe("numbers in cards", () => {
   });
 
   it("shows ISO event times as clock times and heads each date", () => {
-    const { target } = show(
+    const { target, engine } = show(
       "schedule",
       {
         title: "Kyoto",
@@ -681,6 +721,9 @@ describe("numbers in cards", () => {
     expect(texts(target, ".wc-agenda-time")).toEqual(["09:00", "08:30", "10:00"]);
     expect(target.textContent).toContain("09:00–11:30");
     expect(texts(target, ".wc-day")).toEqual(["Sat, Nov 14", "Sun, Nov 15"]);
+    engine.receiveLocale("zh-CN", {});
+    expect(texts(target, ".wc-day")).toEqual(["11月14日周六", "11月15日周日"]);
+    engine.dispose();
 
     // Text that is no ISO time stays as written, and one date needs no heading.
     const plain = show("schedule", {
@@ -1062,6 +1105,75 @@ describe("comma.chart drawing", () => {
 });
 
 describe("checklist progress", () => {
+  it.each([
+    ["en", "zh-CN", false],
+    ["en", "zh-CN", true],
+    ["zh-CN", "en", false],
+    ["zh-CN", "en", true],
+  ] as const)(
+    "keeps live progress from %s to %s (already checked: %s)",
+    (from, to, alreadyChecked) => {
+      const catalog = { en, "zh-CN": zh };
+      const copy = (locale: keyof typeof catalog) => ({
+        checklistProgress: catalog[locale].chat_ui_card_checklist_progress,
+      });
+      const sent: CardOutgoing[] = [];
+      const target = document.createElement("section");
+      document.body.append(target);
+      const engine = cardEngine({
+        seed: "test",
+        locale: from,
+        copy: copy(from),
+        icons: {},
+        state: {},
+        send: (message) => sent.push(message),
+      });
+      target.append(
+        engine.mount(
+          target,
+          {
+            kind: "checklist",
+            variant: "progress",
+            data: {
+              title: "Review",
+              groups: [
+                {
+                  items: [
+                    { id: "a", label: "Read" },
+                    { id: "b", label: "Reply" },
+                  ],
+                },
+              ],
+            },
+          },
+          "card"
+        )
+      );
+      const box = target.querySelector("input")!;
+      const progress = target.querySelector("progress")!;
+      const verify = (locale: string, count: number) => {
+        const label = locale === "en" ? `${count} of 2 done` : `已完成 ${count}/2`;
+        expect(target.textContent).toContain(label);
+        expect(progress.getAttribute("aria-label")).toBe(label);
+      };
+      if (alreadyChecked) box.click();
+      verify(from, Number(alreadyChecked));
+      engine.receiveLocale(to, copy(to));
+      expect(target.querySelector("input")).toBe(box);
+      expect(box.checked).toBe(alreadyChecked);
+      verify(to, Number(alreadyChecked));
+      if (!alreadyChecked) box.click();
+      verify(to, 1);
+      expect(sent).toEqual([{ type: "card-state", value: { card: ["a"] } }]);
+      box.click();
+      verify(to, 0);
+      engine.receiveState({ card: ["b"] });
+      expect(checked(target)).toEqual([false, true]);
+      verify(to, 1);
+      engine.dispose();
+    }
+  );
+
   it("does not assign a duplicate label the saved id of another row", () => {
     const data = twoReviews(false);
     const { target } = show(

@@ -2,8 +2,9 @@ defmodule Comma.Billing.AgentMediaTest do
   use SystemsClock.Case, async: false
 
   alias BillingCore.{Accounts, Credits, Repo}
+  alias Comma.Billing.AgentMedia
   alias Ecto.Adapters.SQL
-  alias SalixAgent.{AgentWorkspace, Tools.Media}
+  alias SalixAgent.{AgentWorkspace, MediaBilling, Tools.Media}
 
   defmodule Resolver do
     @behaviour SalixAgent.MediaResolver
@@ -123,9 +124,78 @@ defmodule Comma.Billing.AgentMediaTest do
     %{account: account, ctx: ctx, url: url, config: config}
   end
 
+  test "quote and acquire reject nonpositive rates and a newer row with the wrong unit", c do
+    at = SystemsClock.utc_now()
+
+    price("image", "legacy", "zero-image", "image", "image", "0")
+    price("image", "legacy", "negative-image", "image", "image", "-5")
+    price("image", "legacy", "new-unit-image", "image", "image", "12")
+    price("image", "legacy", "new-unit-image", "image", "second", "12", at)
+
+    for sku <- ~w(zero-image negative-image new-unit-image) do
+      request = %{
+        billing_account_id: c.account,
+        idempotency_key: sku,
+        resource_kind: "image",
+        provider: "legacy",
+        sku: sku,
+        component: "image",
+        meter_unit: "image",
+        quantity: 1,
+        timeout_ms: 5_000
+      }
+
+      assert {:error, :missing_pricing} = AgentMedia.quote(request, at)
+      assert {:error, :missing_pricing} = AgentMedia.acquire(request)
+    end
+
+    assert snapshot(c.account) == {[], [], []}
+  end
+
+  test "quote and acquire prefer the logical SKU, then the exact provider, then its media alias",
+       c do
+    grant(c.account, 100)
+    config = c.config["video_config"] |> Map.put("provider", "volcengine")
+    at = SystemsClock.utc_now()
+
+    route = %{
+      resource_kind: "video",
+      provider: "volcengine",
+      canonical_provider: "seedance",
+      sku: "paid-video",
+      component: "video_second",
+      meter_unit: "second"
+    }
+
+    price("video", "seedance", "paid-video", "video_second", "second", "3")
+    price("video", "volcengine", "paid-video", "video_second", "second", "4")
+    price("video", "catalog", "logical-video", "video_second", "second", "5")
+    price("video", "seedance", "alias-only", "video_second", "second", "6")
+
+    for {request, config, expected_provider, expected_sku, rate} <- [
+          {Map.put(route, :catalog_model, "logical-video"),
+           Map.put(config, "catalog_id", "logical-video"), "catalog", "logical-video", 5},
+          {route, config, "volcengine", "paid-video", 4},
+          {%{route | sku: "alias-only"}, %{config | "model" => "alias-only"}, "seedance",
+           "alias-only", 6}
+        ] do
+      assert {:ok,
+              %{provider: ^expected_provider, sku: ^expected_sku, usd_micros_per_unit: price}} =
+               AgentMedia.quote(request, at)
+
+      assert Decimal.equal?(price, rate)
+      ctx = %{c.ctx | tool_call_id: expected_provider}
+
+      assert {:ok, %{price_provider: ^expected_provider, price_sku: ^expected_sku}} =
+               MediaBilling.acquire(ctx, config, "video", "video_second", "second", 1, 5_000)
+    end
+
+    assert snapshot(c.account) == {[[100, 15]], [], [["reserved"], ["reserved"], ["reserved"]]}
+  end
+
   test "reserves image price before the request, streams its artifact, and settles once", c do
     grant(c.account, 100)
-    price("image", "catalog", "test-image-catalog", "image", "image", "12")
+    price("image", "catalog", "test-image-catalog", "image:medium", "image", "12")
     config = put_in(c.config, ["image_config", "catalog_id"], "test-image-catalog")
     SystemsRuntime.put_env(:salix_agent, :test_paid_media_config, config)
     bytes = "test image artifact"
@@ -160,7 +230,7 @@ defmodule Comma.Billing.AgentMediaTest do
       Media.generate_image(%{"prompt" => "fox"}, c.ctx)
     end
 
-    price("image", "legacy", "paid-image", "image", "image", "12")
+    price("image", "legacy", "paid-image", "image:medium", "image", "12")
     grant(c.account, 11)
 
     assert_raise RuntimeError, ~r/insufficient credits/, fn ->
@@ -173,7 +243,7 @@ defmodule Comma.Billing.AgentMediaTest do
 
   test "image provider failure releases the hold without a charge", c do
     grant(c.account, 100)
-    price("image", "legacy", "paid-image", "image", "image", "12")
+    price("image", "legacy", "paid-image", "image:medium", "image", "12")
     responses(%{"/v1/images/generations" => [{500, %{}}]})
 
     assert_raise RuntimeError, ~r/image generation failed/, fn ->
@@ -185,7 +255,7 @@ defmodule Comma.Billing.AgentMediaTest do
 
   test "an accepted video keeps its hold through a 503 and settles actual duration", c do
     grant(c.account, 100)
-    price("video", "seedance", "paid-video", "video_second", "second", "3")
+    price("video", "seedance", "paid-video", "video_second:720p", "second", "3")
     task_path = "/contents/generations/tasks"
 
     responses(%{
@@ -217,7 +287,7 @@ defmodule Comma.Billing.AgentMediaTest do
 
   test "a renewal exception leaves the provider ID and hold for a single-submit retry", c do
     grant(c.account, 100)
-    price("video", "seedance", "paid-video", "video_second", "second", "3")
+    price("video", "seedance", "paid-video", "video_second:720p", "second", "3")
     SystemsRuntime.put_env(:salix_agent, :media_billing_mod, FailRenewal)
     task_path = "/contents/generations/tasks"
 
@@ -255,7 +325,7 @@ defmodule Comma.Billing.AgentMediaTest do
 
   test "paid output only targets workspace paths and a failed settlement returns no file", c do
     grant(c.account, 100)
-    price("image", "legacy", "paid-image", "image", "image", "12")
+    price("image", "legacy", "paid-image", "image:medium", "image", "12")
 
     for prefix <- [SalixAgent.DriveMount.prefix(), "/org"] do
       args = %{"prompt" => "fox", "output_path" => prefix <> "/image.png"}
@@ -288,7 +358,7 @@ defmodule Comma.Billing.AgentMediaTest do
 
   test "terminal video failure refunds the hold and creates no ledger rows", c do
     grant(c.account, 100)
-    price("video", "seedance", "paid-video", "video_second", "second", "3")
+    price("video", "seedance", "paid-video", "video_second:720p", "second", "3")
     task_path = "/contents/generations/tasks"
 
     responses(%{
@@ -353,22 +423,23 @@ defmodule Comma.Billing.AgentMediaTest do
       })
   end
 
-  defp price(kind, provider, sku, component, unit, rate) do
+  defp price(kind, provider, sku, component, unit, rate, at \\ ~U[2000-01-01 00:00:00Z]) do
     SQL.query!(
       Repo,
       """
       INSERT INTO meter_pricing_catalog (id, resource_kind, provider, sku, component, meter_unit,
         usd_micros_per_unit, credits_per_usd, effective_at, version)
-      VALUES ($1, $2, $3, $4, $5, $6, $7, 1000000, '2000-01-01T00:00:00Z', 'media-test')
+      VALUES ($1, $2, $3, $4, $5, $6, $7, 1000000, $8, 'media-test')
       """,
       [
-        Enum.join([kind, provider, sku], ":"),
+        Enum.join([kind, provider, sku, DateTime.to_iso8601(at)], ":"),
         kind,
         provider,
         sku,
         component,
         unit,
-        Decimal.new(rate)
+        Decimal.new(rate),
+        at
       ]
     )
   end

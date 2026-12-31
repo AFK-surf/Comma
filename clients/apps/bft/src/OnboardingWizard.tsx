@@ -264,6 +264,7 @@ function Actions({
       {asking ? (
         <ConfirmDialog
           busy={skip.busy}
+          cancelLabel={t.continueSetup}
           confirmLabel={t.skip}
           description={t.skipBody}
           error={skip.error}

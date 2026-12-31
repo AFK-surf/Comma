@@ -93,10 +93,13 @@ const webServer = skipWebServer
       },
     };
 
+const outputIgnore = [/(?:^|\/)(?:test-results|playwright-report)(?:\/|$)/];
+
 export default defineConfig({
   // Test startup must not invoke Git or request repository credentials.
   captureGitInfo: { commit: false, diff: false },
   testDir: ".",
+  testIgnore: outputIgnore,
   // A wait has no deadline of its own (docs/testing.md#deterministic-tests):
   // an assertion waits until it holds, and a test that hangs stops at the
   // test's limit. On CI that is two minutes, several times the slowest
@@ -143,7 +146,7 @@ export default defineConfig({
     {
       name: "app-shell",
       // Analytics owns its server.
-      testIgnore: [/packages\/app\/e2e\/analytics\//],
+      testIgnore: [/packages\/app\/e2e\/analytics\//, ...outputIgnore],
       testMatch: /packages\/app\/e2e\/.*\.spec\.ts/,
       // Specs split by test. A spec whose worker fixture builds or serves the
       // app keeps its tests on one worker, or shares one build across workers.
@@ -176,6 +179,7 @@ export default defineConfig({
     },
     {
       name: "web",
+      testDir: "e2e/p0",
       testMatch: /e2e\/p0\/(web-smoke|oauth-resume)\.spec\.ts/,
       use: {
         ...devices["Desktop Chrome"],
@@ -185,11 +189,13 @@ export default defineConfig({
     },
     {
       name: "electron",
+      testDir: "e2e/p0",
       dependencies: ["electron-runtime-setup"],
       testMatch: /e2e\/p0\/electron-smoke\.spec\.ts/,
     },
     {
       name: "electron-packaged",
+      testDir: "e2e/p0",
       dependencies: ["electron-runtime-setup"],
       testMatch: /e2e\/p0\/electron-packaged-smoke\.spec\.ts/,
     },

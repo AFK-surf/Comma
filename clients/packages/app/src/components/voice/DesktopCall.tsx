@@ -1,3 +1,4 @@
+import { messages as liveMessages } from "@comma/i18n";
 import type {
   VoiceCallDelegation,
   VoiceCallTranscript,
@@ -135,7 +136,7 @@ export function SidebarCallItem() {
             }
             if (!workspaceId) return;
             void call("voiceCall.start", { workspace: workspaceId }).catch(() =>
-              toast.error(m.voice_call_failed())
+              toast.error(() => m.voice_call_failed())
             );
           },
         }}
@@ -1163,7 +1164,6 @@ export function DesktopCallAudio({
   /** The route area: native browser views beside it paint over the DOM, so the call's surface stays in it. */
   containment?: HTMLElement | null;
 } = {}) {
-  const m = useCommaMessages();
   const enabled = useDesktopCallEnabled();
   const { value: voiceCall } = useTopic(enabled ? { topic: "voiceCall" } : null);
   const call =
@@ -1182,14 +1182,14 @@ export function DesktopCallAudio({
     seenEndId.current = lastEnd.id;
     void callApi("voiceCall.dismissEnd", { id: lastEnd.id }).catch(() => undefined);
     if (lastEnd.reason === "billing_unavailable") {
-      const title =
+      const title = () =>
         lastEnd.phase === "connected"
-          ? m.voice_call_ended_insufficient_credits()
-          : m.voice_call_insufficient_credits();
+          ? liveMessages.voice_call_ended_insufficient_credits()
+          : liveMessages.voice_call_insufficient_credits();
       toast.error(title, {
         actions: [
           {
-            label: m.chat_add_credits(),
+            label: () => liveMessages.chat_add_credits(),
             onPress: () => {
               toast.dismiss("voice-call-billing");
               openUsageBillingSettings("out_of_credits");
@@ -1201,9 +1201,10 @@ export function DesktopCallAudio({
       return;
     }
     if (lastEnd.reason === "connection_lost")
-      toast.error(m.voice_call_connection_lost());
-    else if (lastEnd.phase === "calling") toast.error(m.voice_call_failed());
-  }, [callApi, enabled, m, voiceCall?.lastEnd]);
+      toast.error(() => liveMessages.voice_call_connection_lost());
+    else if (lastEnd.phase === "calling")
+      toast.error(() => liveMessages.voice_call_failed());
+  }, [callApi, enabled, voiceCall?.lastEnd]);
 
   useEffect(() => {
     if (!enabled) return undefined;

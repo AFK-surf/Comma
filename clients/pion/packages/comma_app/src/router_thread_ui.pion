@@ -756,15 +756,15 @@ pub fn home_thread_resize_handle(h : view::View, f : Frame, size : HomeThreadSiz
   }
   // (where the drag goes from: the width and the pointer's x; whether a press is held on it, and whether it moved)
   let from : signals::Ref[(Double, Double)] = signals::ref_new((0.0, 0.0))
-  let holding : signals::Ref[Bool] = signals::ref_new(false)
+  let holding : signals::Signal[Bool] = signals::signal(false)
   let moved : signals::Ref[Bool] = signals::ref_new(false)
   // (the drag ended: `keep`, its last preview kept as the reader's width, once; else the width put back. The preview
   // is let go in the same change that keeps it, so the release shows no step)
   let stop = fn(keep_it : Bool) {
-    if !holding.v {
+    if !holding.untracked() {
       return
     }
-    holding.v = false
+    holding.set(false)
     let last = size.preview.untracked()
     if keep_it && moved.v {
       match last {
@@ -781,6 +781,7 @@ pub fn home_thread_resize_handle(h : view::View, f : Frame, size : HomeThreadSiz
   let _ = h
   .over(view::Live::Is(true), edges=(if drawer { Some(0.0) } else { None }, Some(0.0), if drawer { None } else { Some(0.0) }, Some(0.0)))
   .width(view::Live::Is(Some(if drawer { comma_tokens::space_lg } else { comma_tokens::space_xl })))
+  .wheel_passes()
   .cursor(view::Live::Is(Some(view::Cursor::ResizeX)))
   .focusable(view::Live::Is(true))
   .says(view::Live::By(fn() {
@@ -797,13 +798,13 @@ pub fn home_thread_resize_handle(h : view::View, f : Frame, size : HomeThreadSiz
       view::DragIs::Down => {
         // (from the width the thread shows, which the route may hold below the reader's)
         from.v = (within(size.drawn(drawer, v=h)), d.wx)
-        holding.v = true
+        holding.set(true)
         moved.v = false
         // (pressed, it takes keyboard focus as a pressed button does)
         let _ = h.tree.focus_to(Some(h.id()), visible=false)
       }
       view::DragIs::Moved =>
-        if holding.v {
+        if holding.untracked() {
           let (w0, x0) = from.v
           // (the thread grows toward the chat: a drag to the left widens it)
           let want = w0 + (x0 - d.wx)
@@ -826,7 +827,7 @@ pub fn home_thread_resize_handle(h : view::View, f : Frame, size : HomeThreadSiz
           h.twice_forgot()
           stop(true)
         } else {
-          let held = holding.v
+          let held = holding.untracked()
           stop(false)
           // (a double press: back to the default)
           if held && h.twice(d) {
@@ -848,14 +849,14 @@ pub fn home_thread_resize_handle(h : view::View, f : Frame, size : HomeThreadSiz
   // field during preedit, before dispatching key handlers. All resize keys stay local.
   let _ = h.on_key_first(fn(k : view::Key) -> Bool {
     if k.code == ui::key_escape {
-      if holding.v {
+      if holding.untracked() {
         stop(false)
         return true
       }
       return false
     }
     // (under a drag only Escape is its: the keys never write a width mid-drag)
-    if holding.v || !h.has_focus_within() {
+    if holding.untracked() || !h.has_focus_within() {
       return false
     }
     if k.mods != 0 && k.mods != ui::mod_shift_key {
@@ -896,5 +897,9 @@ pub fn home_thread_resize_handle(h : view::View, f : Frame, size : HomeThreadSiz
     .alpha(view::Live::By(fn() { seen.shown(h) }))
     comma_ui::edge_hairline(line)
   })
-  comma_ui::pointer_tip_node(f.layer, h, fn() { msg("shell_sidebar_drag_to_resize") })
+  let drawn_by = match signals::untracked(fn() { canvas_edges.get(h) }) {
+    Some(ce) if drawer => Some(fn() { ((ce.behind)(h), 0.0) })
+    _ => None
+  }
+  comma_ui::pointer_tip_node(f.layer, h, fn() { msg("shell_sidebar_drag_to_resize") }, disabled=fn() { holding.get() }, drawn_by?=drawn_by)
 }

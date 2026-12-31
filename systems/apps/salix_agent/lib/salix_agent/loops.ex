@@ -268,6 +268,10 @@ defmodule SalixAgent.Loops do
              agent["group_id"]
            ),
          ownership_stamp = widget_ownership_stamp(target_widget_id, agent["group_id"]),
+         supports_widget_refresh? =
+           elf_supports_widget_refresh?(elf) and
+             Map.get(config, "supports_widget_refresh") != false,
+         config = Map.put(config, "supports_widget_refresh", supports_widget_refresh?),
          {:ok, config} <- apply_widget_ownership(config, ownership_stamp) do
       program = %{
         "session_id" => session_id,
@@ -326,6 +330,7 @@ defmodule SalixAgent.Loops do
                 program,
                 replacement,
                 ownership_stamp,
+                supports_widget_refresh?,
                 expected_owner_widget_id,
                 now
               )}}
@@ -439,7 +444,17 @@ defmodule SalixAgent.Loops do
                   if Store.live_preset_exists?(group, cadence, current["id"]) do
                     {:error, :preset_already_exists}
                   else
-                    put_task_program(current, ctx.agent_id, nil, program, %{}, nil, nil, now_ms())
+                    put_task_program(
+                      current,
+                      ctx.agent_id,
+                      nil,
+                      program,
+                      %{},
+                      nil,
+                      false,
+                      nil,
+                      now_ms()
+                    )
                   end
 
                 _ ->
@@ -535,6 +550,7 @@ defmodule SalixAgent.Loops do
          program,
          replacement,
          ownership_stamp,
+         supports_widget_refresh?,
          expected_owner_widget_id,
          now
        ) do
@@ -550,7 +566,8 @@ defmodule SalixAgent.Loops do
                merge_task_program_ownership(
                  current,
                  preserve_read_only(current, program),
-                 ownership_stamp
+                 ownership_stamp,
+                 supports_widget_refresh?
                ) do
           {:ok,
            current
@@ -569,7 +586,8 @@ defmodule SalixAgent.Loops do
                merge_task_program_ownership(
                  current,
                  preserve_read_only(current, replacement),
-                 ownership_stamp
+                 ownership_stamp,
+                 supports_widget_refresh?
                ) do
           replace(current, merged_changes)
         end
@@ -604,15 +622,15 @@ defmodule SalixAgent.Loops do
     end
   end
 
-  defp merge_task_program_ownership(current, changes, ownership_stamp) do
+  defp merge_task_program_ownership(current, changes, ownership_stamp, supports_widget_refresh?) do
     current_cfg = if is_map(current["config"]), do: current["config"], else: %{}
     has_new_cfg? = Map.has_key?(changes, "config")
+    base_cfg = if has_new_cfg?, do: changes["config"], else: current_cfg
+    base_cfg = Map.put(base_cfg, "supports_widget_refresh", supports_widget_refresh?)
 
     cond do
       is_map(ownership_stamp) ->
-        base = if has_new_cfg?, do: changes["config"], else: current_cfg
-
-        with {:ok, merged} <- apply_widget_ownership(base, ownership_stamp) do
+        with {:ok, merged} <- apply_widget_ownership(base_cfg, ownership_stamp) do
           {:ok, Map.put(changes, "config", merged)}
         end
 
@@ -620,16 +638,21 @@ defmodule SalixAgent.Loops do
         preserved = Map.take(current_cfg, ["owned_by_widget_id", "owned_by_workspace_id"])
 
         if map_size(preserved) > 0 do
-          with {:ok, merged} <- apply_widget_ownership(changes["config"], preserved) do
+          with {:ok, merged} <- apply_widget_ownership(base_cfg, preserved) do
             {:ok, Map.put(changes, "config", merged)}
           end
         else
-          {:ok, changes}
+          {:ok, Map.put(changes, "config", base_cfg)}
         end
 
       true ->
-        {:ok, changes}
+        {:ok, Map.put(changes, "config", base_cfg)}
     end
+  end
+
+  defp elf_supports_widget_refresh?(elf) when is_binary(elf) do
+    :binary.match(elf, "home_widget.refresh") != :nomatch and
+      :binary.match(elf, "home.widget.refresh") != :nomatch
   end
 
   defp preserve_read_only(current, changes) do
@@ -1888,6 +1911,136 @@ defmodule SalixAgent.Loops do
     result
   end
 
+  @doc """
+  Deliver an ephemeral, best-effort control poke directly to the resident Loop
+  object without persisting to `pending_events` or arming the 15-minute ack
+  deadline. Zero Postgres writes, O(1) resident lookup, safe against unhandled
+  events and pod restarts.
+  """
+  @spec poke_event(String.t(), String.t(), map()) :: {:ok, :poked} | {:error, term()}
+  def poke_event(group_id, loop_id, event)
+      when is_binary(group_id) and is_binary(loop_id) and is_map(event) do
+    started = SystemsClock.monotonic_time()
+
+    result =
+      with {:ok, record} <- Store.get_group_owned(loop_id, group_id),
+           :ok <- ensure_active_for_poke(record),
+           {:ok, normalized} <- normalize_event(event) do
+        poke_resident_owner(record, normalized)
+      end
+
+    emit("loop_poke", event_outcome(result), SystemsClock.monotonic_time() - started)
+    result
+  end
+
+  defp ensure_active_for_poke(%{"status" => "active"}), do: :ok
+  defp ensure_active_for_poke(%{"status" => status}), do: {:error, {:not_active, status}}
+
+  @doc """
+  Self-heals a Loop that was marked `failed` solely because of unacknowledged
+  legacy `home_widget.refresh` events in `pending_events`. Clears those stale
+  events, restores `status: "active"`, and wakes the owner so scheduled
+  auto-refresh resumes. Never resumes Loops that failed for any other reason.
+  """
+  @spec recover_stale_widget_refresh_failure(String.t(), String.t()) ::
+          {:ok, :recovered} | :noop
+  def recover_stale_widget_refresh_failure(group_id, loop_id)
+      when is_binary(group_id) and is_binary(loop_id) do
+    result =
+      Store.update(loop_id, fn current ->
+        pending = current["pending_events"] || %{}
+
+        if current["group_id"] == group_id and
+             current["status"] == "failed" and
+             is_nil(current["ended_at"]) and
+             map_size(pending) > 0 and
+             Enum.all?(pending, fn {_id, ev} ->
+               is_map(ev) and ev["topic"] == "home_widget.refresh"
+             end) do
+          {:ok,
+           Map.merge(current, %{
+             "status" => "active",
+             "failure" => nil,
+             "pending_events" => %{},
+             "updated_at" => now_ms()
+           })}
+        else
+          {:error, :not_recoverable}
+        end
+      end)
+
+    case result do
+      {:ok, recovered} ->
+        wake_owner(recovered["agent_id"])
+        {:ok, :recovered}
+
+      _ ->
+        :noop
+    end
+  end
+
+  def recover_stale_widget_refresh_failure(_group_id, _loop_id), do: :noop
+
+  defp poke_resident_owner(record, event) do
+    loop_id = record["id"]
+    incarnation = record["incarnation"]
+    local_node = Atom.to_string(node())
+    inc_node = record["incarnation_node"]
+
+    delivery =
+      cond do
+        inc_node == local_node or
+            (is_nil(inc_node) and locally_owned_and_served?(record["agent_id"])) ->
+          Host.deliver_loop_event(loop_id, event, incarnation)
+
+        is_binary(inc_node) and inc_node != "" ->
+          case resolve_resident_node(inc_node) do
+            {:ok, target_node} ->
+              try do
+                :erpc.call(
+                  target_node,
+                  Host,
+                  :deliver_loop_event,
+                  [loop_id, event, incarnation],
+                  2_000
+                )
+              catch
+                :error, {:erpc, :timeout} -> {:error, :unavailable}
+                :error, {:erpc, :noconnection} -> {:error, :not_resident}
+                :exit, {:noproc, _} -> {:error, :not_resident}
+                :exit, {:timeout, _} -> {:error, :unavailable}
+                _, _ -> {:error, :not_resident}
+              end
+
+            :error ->
+              {:error, :not_resident}
+          end
+
+        true ->
+          {:error, :not_resident}
+      end
+
+    case delivery do
+      {:ok, _} -> {:ok, :poked}
+      {:error, _} = error -> error
+    end
+  end
+
+  defp resolve_resident_node(node_name) when is_binary(node_name) and node_name != "" do
+    local = Atom.to_string(node())
+
+    if node_name == local do
+      :error
+    else
+      case Enum.find(Node.list(), &(Atom.to_string(&1) == node_name)) do
+        nil -> :error
+        peer -> {:ok, peer}
+      end
+    end
+  end
+
+  defp resolve_resident_node(_), do: :error
+
   @doc "Deliver only while the current Loop still owns the captured Composio binding."
   def deliver_composio_event(id, binding, event) do
     started = SystemsClock.monotonic_time()
@@ -2569,7 +2722,7 @@ defmodule SalixAgent.Loops do
   def reconcile_events(loop_id) do
     with {:ok, record} <- Store.get(loop_id),
          true <- live_incarnation?(record),
-         events = record["pending_events"] || %{} do
+         events = prune_legacy_widget_refresh_events(loop_id, record["pending_events"] || %{}) do
       if Enum.any?(events, fn {_id, event} -> event["deadline_ms"] <= now_ms() end) do
         fail_pending_events(record)
       else
@@ -2586,6 +2739,35 @@ defmodule SalixAgent.Loops do
       _ -> :ok
     end
   end
+
+  # Legacy pre-#9789 manual widget refreshes persisted `topic: "home_widget.refresh"`
+  # in `pending_events`. Prune them so they never expire and fail healthy active Loops.
+  defp prune_legacy_widget_refresh_events(loop_id, events) when map_size(events) > 0 do
+    if Enum.any?(events, fn {_id, ev} -> is_map(ev) and ev["topic"] == "home_widget.refresh" end) do
+      case Store.update(loop_id, fn current ->
+             pending = current["pending_events"] || %{}
+
+             cleaned =
+               Map.reject(pending, fn {_id, ev} ->
+                 is_map(ev) and ev["topic"] == "home_widget.refresh"
+               end)
+
+             {:ok, Map.merge(current, %{"pending_events" => cleaned, "updated_at" => now_ms()})}
+           end) do
+        {:ok, updated} ->
+          updated["pending_events"] || %{}
+
+        _ ->
+          Map.reject(events, fn {_id, ev} ->
+            is_map(ev) and ev["topic"] == "home_widget.refresh"
+          end)
+      end
+    else
+      events
+    end
+  end
+
+  defp prune_legacy_widget_refresh_events(_loop_id, events), do: events
 
   defp live_incarnation?(record) do
     record["status"] == "active" and

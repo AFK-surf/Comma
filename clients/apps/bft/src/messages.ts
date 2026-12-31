@@ -3,6 +3,10 @@
  * (`en`, `zh_Hans`). Phoenix resolves the locale with the same rules as the
  * server-rendered pages and writes it to `<meta name="bft-locale">`.
  */
+const enPluralRules = new Intl.PluralRules("en");
+const plural = (count: number, one: string, other: string) =>
+  enPluralRules.select(count) === "one" ? one : other;
+
 const en = {
   productName: "Comma for Teams",
   billing: {
@@ -14,9 +18,9 @@ const en = {
     capSummary: (daily: string, monthly: string) =>
       `Daily: ${daily} · Monthly: ${monthly}`,
     paymentDetails: "Seats, auto top-up and invoices",
-    viewDetails: "View",
+    viewDetails: "Manage seats and invoices",
     invoices: "View invoices in Stripe",
-    seatCount: (count: number) => (count === 1 ? "1 seat" : `${count} seats`),
+    seatCount: (count: number) => plural(count, "1 seat", `${count} seats`),
     autoEnabled: "Auto top-up on",
     autoDisabled: "Auto top-up off",
     usageDetails: "Usage details",
@@ -151,7 +155,7 @@ const en = {
     csv: "Export CSV",
     json: "Export JSON",
     charged: "Charged",
-    entries: (count: string, n: number) => (n === 1 ? "1 entry" : `${count} entries`),
+    entries: (count: string, n: number) => plural(n, "1 entry", `${count} entries`),
     beyondBalance: (amount: string) => `${amount} beyond the balance`,
     byMember: "By member",
     bySwarm: "By Agent Swarm",
@@ -594,14 +598,16 @@ const en = {
     remove: "Remove",
     removeFor: (name: string) => `Remove ${name}`,
     empty: "No members yet.",
-    changeRoleTitle: "Change role",
+    changeRoleTitle: (name: string) => `Change role for ${name}?`,
     changeRoleBody: (name: string, from: string, to: string) =>
       `${name} will become ${to} (currently ${from}).`,
     changeRoleOwnerNote: "Owners have full control of the organization.",
     changeRoleConfirm: "Change role",
-    removeTitle: "Remove member",
+    removeTitle: (name: string, org: string) =>
+      org ? `Remove ${name} from ${org}?` : `Remove ${name}?`,
+    keepMember: "Keep member",
     removeBody: (name: string, orgName: string) =>
-      `${name} will lose access to ${orgName}.`,
+      `${name} will lose access to ${orgName.trim() || "this organization"}.`,
     removeConfirm: "Remove member",
     inviteTitle: "Invite member",
     inviteBody: (orgName: string) =>
@@ -649,18 +655,20 @@ const en = {
     bindEmailLabel: "Comma email",
     bindEmailPlaceholder: "name@company.com",
     bindConfirm: "Send binding invite",
-    unbindTitle: "Unbind team workspace",
+    unbindTitle: (name: string) => `Unbind ${name} from team workspace?`,
+    keepBinding: "Keep binding",
     unbindBody: (name: string) =>
       `${name} will immediately lose access to their team workspace. Existing files and history remain with the organization.`,
-    unbindConfirm: "Unbind",
+    unbindConfirm: "Unbind workspace",
     resendInviteAction: "Resend",
     revokeInviteAction: "Withdraw",
     invitedBy: (who: string) => `Invited by ${who}`,
-    resendInviteTitle: "Resend invitation",
+    resendInviteTitle: (name: string) => `Resend invitation to ${name}?`,
     resendInviteBody: (name: string, email: string) =>
       `The invitation email goes to ${email} again, so ${name} can accept it in Comma.`,
     resendInviteConfirm: "Resend invitation",
-    revokeInviteTitle: "Withdraw invitation",
+    revokeInviteTitle: (name: string) => `Withdraw invitation for ${name}?`,
+    keepInvitation: "Keep invitation",
     revokeInviteBody: (name: string) =>
       `${name}'s pending invitation stops working. You can invite them again later.`,
     revokeInviteConfirm: "Withdraw invitation",
@@ -713,15 +721,18 @@ const en = {
     rotateKey: "Rotate key",
     revokeKey: "Revoke key",
     removeRunner: "Remove runner",
-    rotateTitle: "Rotate key",
+    rotateTitle: (name: string) => `Rotate key for “${name}”?`,
+    keepCurrentKey: "Keep current key",
     rotateBody: (name: string) =>
       `The current key of ${name} stops working now. You then get a one-time install command; run it on the runner's host to restore access.`,
     rotateConfirm: "Rotate key",
-    revokeTitle: "Revoke key",
+    revokeTitle: (name: string) => `Revoke key for “${name}”?`,
+    keepKey: "Keep key",
     revokeBody: (name: string) =>
       `${name} loses API access until it is installed again with a new install command.`,
     revokeConfirm: "Revoke key",
-    removeTitle: "Remove runner",
+    removeTitle: (name: string) => `Remove runner “${name}”?`,
+    keepRunner: "Keep runner",
     removeBody: (name: string) =>
       `${name} will be removed from this organization and its API access revoked. Local files on the host stay.`,
     removeConfirm: "Remove runner",
@@ -790,14 +801,16 @@ const en = {
       ],
       governanceOwnerOnly: "Only organization owners can change this.",
       governanceUnavailable: "Could not load the Agent Swarm governance setting.",
-      governanceOnTitle: "Turn on strict governance",
+      governanceOnTitle: "Turn on strict governance?",
       governanceOnBody:
         "Admins who are not owners lose access to Agent Swarms they do not lead, and new Agent Swarms need an owner's approval.",
-      governanceOnConfirm: "Turn on",
-      governanceOffTitle: "Turn off strict governance",
+      governanceKeepOff: "Keep governance off",
+      governanceOnConfirm: "Turn on governance",
+      governanceOffTitle: "Turn off strict governance?",
       governanceOffBody:
         "Admins manage Agent Swarms through their role again, members create Agent Swarms directly, and waiting requests can no longer be approved.",
-      governanceOffConfirm: "Turn off",
+      governanceKeepOn: "Keep governance on",
+      governanceOffConfirm: "Turn off governance",
       governanceMultipleLeads: (names: string) =>
         `These Agent Swarms have more than one lead: ${names}. Keep one lead on each, then try again.`,
       governanceErrors: {
@@ -809,10 +822,11 @@ const en = {
       memberImPolicyRequireDirectoryEmail: "Require company email match",
       memberImPolicyRequireDirectoryEmailHint:
         "Only allow sign-in when the member's company email matches. Existing unverified connections must reconnect.",
-      memberImPolicyRequireDirectoryEmailConfirmTitle: "Require company email match",
+      memberImPolicyRequireDirectoryEmailConfirmTitle: "Require company email match?",
       memberImPolicyRequireDirectoryEmailConfirmBody:
         "Existing connections that were not verified with a company email will pause immediately until members reconnect with their company email.",
-      memberImPolicyRequireDirectoryEmailConfirmAction: "Turn on",
+      memberImPolicyRequireDirectoryEmailConfirmCancel: "Keep current policy",
+      memberImPolicyRequireDirectoryEmailConfirmAction: "Turn on email check",
       memberImPolicyAttributionSuffix: "Append source attribution",
       memberImPolicyAttributionSuffixHint:
         "Automatically append “— Sent via Comma” to messages sent as the member. Members cannot turn this off.",
@@ -868,7 +882,7 @@ const en = {
       memberImHealthStatusNotConfigured: "Not configured",
       memberImHealthStatusError: "Check failed",
       memberImHealthStatusMissing: (count: number) =>
-        `${count} ${count === 1 ? "scope" : "scopes"} missing`,
+        plural(count, `${count} scope missing`, `${count} scopes missing`),
       memberImHealthCapMissing: (count: number) => `${count} missing`,
       memberImHealthDirectoryLabel: "Company email verification",
       memberImHealthDirectoryMissingValue: "Requires directory read scope",
@@ -883,7 +897,7 @@ const en = {
         "$80 per seat per month, billed quarterly. Model subscriptions and API usage are paid separately.",
       billingSeats: (seats: number) => `${seats} licensed seats`,
       billingMemberCount: (count: number) =>
-        `${count} ${count === 1 ? "member" : "members"}`,
+        plural(count, `${count} member`, `${count} members`),
       billingExpiry: "Paid through",
       billingExpiredOn: "Paid term ended",
       billingExpired:
@@ -976,7 +990,9 @@ const en = {
           .join(" · "),
       revoke: "Revoke",
       revokeFor: (name: string) => `Revoke ${name}`,
-      revokeTitle: "Revoke CLI session",
+      revokeTitle: (name: string) => `Revoke CLI session “${name}”?`,
+      keepSession: "Keep session",
+      revokeConfirm: "Revoke session",
       revokeBody: (name: string) =>
         `${name} is signed out and has to log in again to use this server.`,
     },
@@ -1004,7 +1020,7 @@ const en = {
         "Couldn't read which accounts serve each model. Every catalog model is listed.",
       vendors: {
         other: "Other",
-        models: (count: number) => `${count} ${count === 1 ? "model" : "models"}`,
+        models: (count: number) => plural(count, `${count} model`, `${count} models`),
         count: (selected: number, total: number) => `${selected} / ${total}`,
         lockedTitle: "Unlock with an account",
         add: "Add account",
@@ -1199,14 +1215,22 @@ const en = {
         quotaRefreshed: "Allowance refreshed.",
         quotaNotRefreshed:
           "The allowance could not be refreshed. Use Refresh allowance to check it; do not submit another reset for this result.",
-        disableTitle: "Disable Provider API key",
+        disableTitle: (name?: string) =>
+          name?.trim() ? `Disable “${name.trim()}”?` : "Disable Provider API key?",
+        keepEnabled: "Keep enabled",
         disableBody:
           "Disabling stops new credential delivery and starts removal from connected runtimes. Offline runtimes can still hold the key; revoke it at the provider when it must stop working at once.",
-        disableConfirm: "Disable",
-        removeTitle: "Remove subscription",
+        disableConfirm: "Disable API key",
+        removeTitle: (name?: string) =>
+          name?.trim() ? `Remove “${name.trim()}”?` : "Remove subscription?",
+        keepSubscription: "Keep subscription",
+        removeConfirm: "Remove subscription",
         removeBody:
           "Remove this subscription from the organization? The provider subscription stays active.",
-        removeKeyTitle: "Delete Provider API key",
+        removeKeyTitle: (name?: string) =>
+          name?.trim() ? `Delete “${name.trim()}”?` : "Delete Provider API key?",
+        keepKey: "Keep API key",
+        removeKeyConfirm: "Delete API key",
         removeKeyBody: "Delete this account? Remove every workload that uses it first.",
       },
     },
@@ -1283,7 +1307,7 @@ const en = {
         description:
           "Members connect accounts such as GitHub or Google to an Agent Swarm so its agents can work there. Each provider needs an OAuth app: the client ID and secret that connection runs under.",
         waiting: (count: number, names: string, more: boolean) =>
-          `${count}${more ? "+" : ""} ${count === 1 ? "member is" : "members are"} waiting for an OAuth app: ${names}${more ? ", …" : ""}.`,
+          `${count}${more ? "+" : ""} ${plural(count, "member is", "members are")} waiting for an OAuth app: ${names}${more ? ", …" : ""}.`,
         platformApp: "Platform's shared app",
         ownApp: "Your organization's app",
         ownAppId: (id: string) => `Your organization's app · Client ID ${id}`,
@@ -1334,7 +1358,9 @@ const en = {
           "The user permissions you import. Members grant them when they sign in.",
         xAuthorizationNote:
           "After saving, connect an X account from your Agent Swarm’s Connections page to grant read and write access. Reconnect older read-only grants to enable writes. App credentials alone do not authorize an account.",
-        removeTitle: "Remove OAuth app",
+        removeTitle: (name: string) => `Remove OAuth app “${name}”?`,
+        keepApp: "Keep OAuth app",
+        removeConfirm: "Remove OAuth app",
         removeBody: (provider: string) =>
           `Agents can no longer start ${provider} authorization with this organization's app.`,
       },
@@ -1351,7 +1377,9 @@ const en = {
         setUpFor: "Set up Composio",
         editFor: "Edit Composio settings",
         dialogBody: "Paste the API key of your Composio project.",
-        removeTitle: "Remove Composio settings",
+        removeTitle: "Remove Composio settings?",
+        keepSettings: "Keep settings",
+        removeConfirm: "Remove settings",
         removeBody: "Agents can no longer use this organization's Composio project.",
       },
       signal: {
@@ -1420,7 +1448,9 @@ const en = {
         encryptKey: "Encrypt key (bot, optional)",
         useSso: "Use for dashboard sign-in",
         useBot: "Use for the group bot",
-        removeTitle: "Remove Feishu app",
+        removeTitle: (name: string) => `Remove Feishu app “${name}”?`,
+        keepApp: "Keep Feishu app",
+        removeConfirm: "Remove Feishu app",
         removeBody: (name: string) =>
           `${name} is removed, and the sign-in and bot secrets it holds are disconnected.`,
         routesUnavailable: "Could not read the Agent Swarm routes. Try again shortly.",
@@ -1494,7 +1524,8 @@ const en = {
     departmentCreateConfirm: "Create department",
     departmentSaveConfirm: "Save",
     departmentDelete: "Delete department",
-    departmentDeleteTitle: "Delete department",
+    departmentDeleteTitle: (name: string) => `Delete department “${name}”?`,
+    keepDepartment: "Keep department",
     departmentDeleteBody: (name: string) =>
       `Delete ${name}? Its Agent Swarms will move to Unassigned and lose this department's search permissions.`,
     allDepartmentsLabel: "All departments",
@@ -1565,12 +1596,14 @@ const en = {
     decisionNote: (note: string) => `Note: ${note}`,
     cancelRequest: "Cancel request",
     cancelRequestFor: (name: string) => `Cancel the request for ${name}`,
-    cancelRequestTitle: "Cancel request",
+    cancelRequestTitle: (name: string) => `Cancel request for “${name}”?`,
+    keepRequest: "Keep request",
     cancelRequestBody: (name: string) =>
       `Withdraw the request for ${name}? You can send a new request later.`,
     approve: "Approve",
     approveFor: (name: string) => `Approve the request for ${name}`,
-    approveTitle: "Approve request",
+    approveTitle: (name: string) => `Approve “${name}”?`,
+    approveConfirm: "Approve request",
     approveBody: (name: string, lead: string) =>
       `Create ${name} with ${lead} as its only lead?`,
     reject: "Reject",
@@ -1738,6 +1771,8 @@ const en = {
       "The runner installs an Agent VMM Host and prepares a Station for this Agent Swarm. An Agent Swarm can use one runner.",
     chooseRunnerSubmit: "Use this runner",
     removeRunner: "Revoke Host authorization",
+    removeRunnerTitle: (name: string) => `Revoke host authorization for “${name}”?`,
+    keepAuthorization: "Keep authorization",
     removeRunnerBody: (name: string) =>
       `Revoke ${name}'s authorization for this Agent Swarm? Its VMM install authorization becomes invalid, and the Host can no longer receive new work.`,
     runnerStates: {
@@ -1767,11 +1802,15 @@ const en = {
     allowOperations: "Allow operations",
     blockOperations: "Make read-only",
     disconnect: "Disconnect",
-    disconnectTitle: "Disconnect device",
+    disconnectTitle: (name: string) => `Disconnect device “${name}”?`,
+    keepConnected: "Keep connected",
+    disconnectConfirm: "Disconnect device",
     disconnectBody: (name: string) =>
       `Disconnect ${name}? Its station's current connection stops; the device stays in this Agent Swarm.`,
     delete: "Delete",
-    deleteTitle: "Delete device",
+    deleteTitle: (name: string) => `Delete device “${name}”?`,
+    keepDevice: "Keep device",
+    deleteConfirm: "Delete device",
     deleteBody: (name: string) =>
       `Delete ${name}? It will be disconnected and removed from this Agent Swarm. Agents using it will become unavailable.`,
     runnerLabel: "Runner",
@@ -1982,7 +2021,9 @@ const en = {
     pickInterval: "Enter a whole number above 0.",
     pickLoopInterval: "Enter an interval between 5 minutes and 24 hours.",
     end: "End",
-    endTitle: "End Loop",
+    endTitle: (name?: string) => (name?.trim() ? `End “${name.trim()}”?` : "End Loop?"),
+    keepLoop: "Keep Loop",
+    endConfirm: "End Loop",
     endBody: "The Loop stops and does not run again.",
     endTaskBody:
       "The Loop stops and does not run again. Its Task is cancelled with it.",
@@ -2064,7 +2105,10 @@ const en = {
     editDialogSubtitle: "The agent runs the same prompt at the new time.",
     openTask: "Open task",
     delete: "Delete",
-    deleteTitle: "Delete schedule",
+    deleteTitle: (name?: string) =>
+      name?.trim() ? `Delete “${name.trim()}”?` : "Delete schedule?",
+    keepSchedule: "Keep schedule",
+    deleteConfirm: "Delete schedule",
     deleteBody: "The schedule stops firing immediately. A task keeps its history.",
   },
   alwaysOn: {
@@ -2083,7 +2127,7 @@ const en = {
     confirmEnable: "Turn on always-on",
     confirmRenew: "Renew always-on",
     duration: "Duration",
-    days: (days: number) => (days === 1 ? "1 day" : `${days} days`),
+    days: (days: number) => plural(days, "1 day", `${days} days`),
     currentExpiry: (time: string) => `Current expiry ${time}`,
     shorterLease: "This duration will shorten the current lease.",
     noSeats: "No always-on seats are available.",
@@ -2093,6 +2137,9 @@ const en = {
     disk: "This Swarm has no persistent volume; keep important files in Git or Drive.",
     release: "Release",
     confirmRelease: "Release always-on",
+    confirmReleaseTitle: (label?: string) =>
+      label?.trim() ? `Release always-on for “${label.trim()}”?` : "Release always-on?",
+    keepAlwaysOn: "Keep always-on",
     releaseTask: "The sandbox returns to normal idle shutdown rules.",
     releaseWorkload: (label: string, id: string) =>
       `Release the leases for ${label} (${id}). The sandbox returns to normal idle shutdown rules.`,
@@ -2123,7 +2170,7 @@ const en = {
     loadOlderFailed: "Could not load earlier messages.",
     olderTrimmed: "Earlier messages are hidden to keep this page fast.",
     newerHidden: (count: number) =>
-      count === 1 ? "1 newer message" : `${count} newer messages`,
+      plural(count, "1 newer message", `${count} newer messages`),
     showLatest: "Show latest messages",
     attachmentImage: "Image",
     attachmentFile: "File",
@@ -2146,6 +2193,9 @@ const en = {
     addSchedule: "Add schedule",
     editSchedule: "Edit",
     deleteSchedule: "Delete schedule",
+    deleteScheduleTitle: (name?: string) =>
+      name?.trim() ? `Delete schedule for “${name.trim()}”?` : "Delete schedule?",
+    keepSchedule: "Keep schedule",
     deleteScheduleBody:
       "The schedule stops firing immediately. The task keeps its history.",
     delete: "Delete",
@@ -2222,7 +2272,9 @@ const en = {
     granted: (relative: string) => `Granted ${relative}`,
     remove: "Remove",
     removeFor: (name: string) => `Remove ${name}`,
-    removeTitle: "Remove access",
+    removeTitle: (name: string, swarm: string) => `Remove ${name} from ${swarm}?`,
+    keepAccess: "Keep access",
+    removeConfirm: "Remove access",
     removeBody: (name: string, swarm: string) =>
       `${name} will lose access to ${swarm}.`,
     addTitle: "Add user",
@@ -2236,7 +2288,8 @@ const en = {
     archiveNote:
       "Archiving hides this Agent Swarm from the list. Disable every IM connection on the Connections page and delete every recurring schedule in the Scheduled view of Tasks first.",
     archive: "Archive Agent Swarm",
-    archiveTitle: "Archive Agent Swarm",
+    archiveTitle: (name: string) => `Archive “${name}”?`,
+    keepSwarm: "Keep Agent Swarm",
     archiveBody: (swarm: string) =>
       `${swarm} will be hidden from the Agent Swarm list. Archiving cannot be undone.`,
     archived: "This Agent Swarm is archived.",
@@ -2324,7 +2377,10 @@ const en = {
     badgeOffline: "Offline",
     badgeUpdate: "Update needed",
     badgeRouter: "Running as Router",
-    disconnectTitle: "Disconnect Monoid?",
+    disconnectTitle: (name: string) => `Disconnect “${name}”?`,
+    keepConnected: "Keep connected",
+    disconnectConfirm: "Disconnect Monoid",
+    keepRouter: "Keep current Router",
     disconnectBody: (station: string) =>
       `${station} stops taking this Agent Swarm's Tasks, and its usage and chats are removed here.`,
     disconnectRouter: "The Router goes back to the cloud.",
@@ -2336,10 +2392,10 @@ const en = {
     routerOnTitle: "Use Monoid as the Router?",
     routerOnBody: (station: string) =>
       `New messages go to ${station}, not to the cloud. You can turn this off at any time.`,
-    routerOnConfirm: "Turn on",
+    routerOnConfirm: "Use Monoid as Router",
     routerOffTitle: "Stop using Monoid as the Router?",
     routerOffBody: "New messages go to the cloud Router again. Monoid stays connected.",
-    routerOffConfirm: "Turn off",
+    routerOffConfirm: "Stop using Monoid",
     usage: (days: number) => `Usage by person, last ${days} days`,
     noUsage: "No usage from Monoid yet.",
     person: "Person",
@@ -2407,7 +2463,9 @@ const en = {
     view: (name: string) => `View ${name}`,
     delete: "Delete",
     deleteLabel: (name: string) => `Delete ${name}`,
-    deleteTitle: "Delete skill",
+    deleteTitle: (name: string) => `Delete skill “${name}”?`,
+    keepSkill: "Keep skill",
+    deleteConfirm: "Delete skill",
     deleteBody: (name: string) =>
       `Delete ${name}? This Agent Swarm loses it immediately.`,
     deleteReasons: {
@@ -2468,7 +2526,9 @@ const en = {
       revoked: "Revoked",
       error: "Error",
     } as Record<string, string>,
-    deleteTitle: "Delete connect",
+    deleteTitle: (name: string) => `Delete connection “${name}”?`,
+    keepConnection: "Keep connection",
+    deleteConfirm: "Delete connection",
     deleteBody: (id: string) =>
       `Delete ${id}? Its provider app is released for another Agent Swarm.`,
     runChecks: "Run checks",
@@ -2755,7 +2815,9 @@ const en = {
     signalGroup: "Signal group",
     person: "Person",
     disconnectFor: (name: string) => `Disconnect ${name}`,
-    disconnectChatTitle: "Disconnect Signal chat",
+    disconnectChatTitle: (name: string) => `Disconnect Signal chat “${name}”?`,
+    keepConnected: "Keep connected",
+    disconnectChatConfirm: "Disconnect chat",
     disconnectChatBody: (name: string) =>
       `Disconnect ${name}? A call in progress ends now.`,
     bindingsTruncated: (count: number) => `Showing the first ${count} chats.`,
@@ -2798,7 +2860,8 @@ const en = {
     tailnetAddresses: "Addresses",
     tailnetKeyExpiry: "Key expiry",
     tailnetNever: "Never",
-    tailnetDisconnectTitle: "Disconnect Tailscale",
+    tailnetDisconnectTitle: "Disconnect Tailscale?",
+    tailnetDisconnectConfirm: "Disconnect Tailscale",
     tailnetDisconnected: "Tailscale disconnected.",
     tailnetDisconnectBody:
       "Disconnect this Agent Swarm from its tailnet? Its node logs out, and reconnecting needs a new login link.",
@@ -2826,7 +2889,8 @@ const en = {
     adminsOnly: "Only Agent Swarm admins can connect accounts.",
     orgAdminRequired:
       "An organization admin must configure a platform before accounts can be connected.",
-    disconnectAccountTitle: "Disconnect account",
+    disconnectAccountTitle: (name: string) => `Disconnect “${name}”?`,
+    disconnectAccountConfirm: "Disconnect account",
     disconnectAccountBody: (name: string) =>
       `Disconnect ${name}? Agents lose access to it.`,
     composioTitle: "Apps via Composio",
@@ -2924,7 +2988,7 @@ const en = {
     oauthCodeConnect: "Connect",
     oauthCodeReconnect: "Reconnect",
     cuBalance: (balance: string) => `${balance} CU`,
-    activeVms: (count: number) => (count === 1 ? "1 active VM" : `${count} active VMs`),
+    activeVms: (count: number) => plural(count, "1 active VM", `${count} active VMs`),
     dependentMcps: (names: string) => `Dependent MCP servers: ${names}`,
     reconnectNote:
       "The current credential stays active until the new authorization succeeds.",
@@ -2961,6 +3025,10 @@ const en = {
     connecting: "Connecting",
     disconnect: "Disconnect",
     disconnecting: "Disconnecting",
+    disconnectTitle: (name: string) => `Disconnect “${name}”?`,
+    keepConnected: "Keep connected",
+    disconnectAccount: "Disconnect account",
+    disconnectingAccount: "Disconnecting account…",
   },
   plugins: {
     title: "Plugins",
@@ -3139,9 +3207,11 @@ const en = {
     membersHint:
       "Each member connects their own Google account: they ask the bot, or use Connections. The calendars they own are included automatically; calendars shared with them or subscribed to are not. A meeting is handled once, however many members have it.",
     memberAccounts: (count: number) =>
-      count === 1
-        ? "1 member Google account connected"
-        : `${count} member Google accounts connected`,
+      plural(
+        count,
+        "1 member Google account connected",
+        `${count} member Google accounts connected`
+      ),
     membersPreparation: "Send a DM before each meeting to the members who have it",
     membersPreparationHint:
       "Each member whose own calendar holds the meeting gets a DM. Research runs once per meeting.",
@@ -3245,14 +3315,14 @@ const en = {
     larkSearchPlaceholder: "Search the organization's public calendars",
     larkSearch: "Search",
     larkIdLabel: "Or calendar ID",
-    larkIdPlaceholder: "feishu.cn_...@group.calendar.feishu.cn",
+    larkIdPlaceholder: "feishu.cn_…@group.calendar.feishu.cn",
     larkAdd: "Add",
     larkNoResults: "No public calendar matches this name.",
     larkAdded: (name: string) => `${name} added. It is selected below.`,
     larkMembersHint:
       "Each member signs in with the bot (Connections → Accounts, or ask the bot in a chat). The bot reads their primary calendar. A meeting is handled once, however many members have it.",
     larkMemberAccounts: (count: number) =>
-      count === 1 ? "1 member signed in" : `${count} members signed in`,
+      plural(count, "1 member signed in", `${count} members signed in`),
     larkConnectAccounts: "Manage sign-ins",
     chatLabel: "Notice chat",
     selectChat: "Select a group chat",
@@ -3348,7 +3418,7 @@ const en = {
     sync: "Sync members",
     syncing: "Syncing…",
     synced: (count: number) =>
-      count === 1 ? "1 member linked." : `${count} members linked.`,
+      plural(count, "1 member linked.", `${count} members linked.`),
     unresolved: (provider: string, emails: string): string =>
       `Not found in ${provider}: ${emails}`,
     membersEmpty: "No members are linked yet. Sync members to link them.",
@@ -3366,11 +3436,11 @@ const en = {
     } as Record<string, string>,
     sentOf: (sent: number, members: number) => `${sent} of ${members} briefs sent`,
     waiting: (count: number) =>
-      count === 1 ? "1 brief waiting to send" : `${count} briefs waiting to send`,
+      plural(count, "1 brief waiting to send", `${count} briefs waiting to send`),
     failedBriefs: (count: number) =>
-      count === 1 ? "1 brief failed" : `${count} briefs failed`,
+      plural(count, "1 brief failed", `${count} briefs failed`),
     requestedBriefs: (count: number) =>
-      count === 1 ? "1 brief requested" : `${count} briefs requested`,
+      plural(count, "1 brief requested", `${count} briefs requested`),
     nextBrief: (time: string) => `Next brief ${time}`,
     runsTitle: "Recent runs",
     runsEmpty: "No runs yet.",
@@ -3467,9 +3537,17 @@ const en = {
     inboundEmpty:
       "No departments or people listed yet. Only Swarm leads can reach this Agent Swarm while the whitelist is on.",
     inboundSyncedMembers: (count: number) =>
-      `${count} department ${count === 1 ? "member" : "members"} synced from Feishu/Lark.`,
+      plural(
+        count,
+        `${count} department member synced from Feishu/Lark.`,
+        `${count} department members synced from Feishu/Lark.`
+      ),
     inboundLeadsAlways: (count: number) =>
-      `Swarm ${count === 1 ? "lead is" : "leads are"} always admitted.`,
+      plural(
+        count,
+        "Swarm lead is always admitted.",
+        "Swarm leads are always admitted."
+      ),
     // Three alert levels, the same on every row of the page.
     // The grades of a pending whitelist request, highest first.
     levels: { high: "High risk", attention: "Needs a look", normal: "Routine" },
@@ -3497,7 +3575,10 @@ const en = {
     pendingViaP2p: "Private message to the bot",
     pendingViaMention: "Mentioned the bot in a group",
     departmentSynced: (count: number, when: string | undefined) =>
-      [`${count} ${count === 1 ? "person" : "people"}`, when ? `updated ${when}` : null]
+      [
+        plural(count, `${count} person`, `${count} people`),
+        when ? `updated ${when}` : null,
+      ]
         .filter(Boolean)
         .join(" · "),
     departmentNotSynced: "Loading soon",
@@ -3505,10 +3586,11 @@ const en = {
       "Could not read the contacts. Check the app's contacts permission.",
     departmentTruncated: "Cut at 2,000 people. Choose a smaller department.",
     inboundUnresolved: (count: number) =>
-      `${count} ${count === 1 ? "lead is" : "leads are"} not in Feishu/Lark contacts. Add them to the app's contacts range.`,
+      `${count} ${plural(count, "lead is", "leads are")} not in Feishu/Lark contacts. Add them to the app's contacts range.`,
     inboundLeadsTruncated: "Over 500 leads: some are left out. Remove some leads.",
-    turnOffTitle: (what: string) => `Turn off "${what}"?`,
-    turnOffConfirm: "Turn off",
+    turnOffTitle: (what: string) => `Turn off “${what}”?`,
+    keepProtectionOn: "Keep protection on",
+    turnOffConfirm: "Turn off protection",
     turnOffDenyExternal:
       "People from other companies can then message the bot. If the whitelist is on, they still need to be on it.",
     turnOffRestricted: (denyExternal: boolean): string =>
@@ -3662,7 +3744,7 @@ const en = {
       "Required Triage tools are disabled. Turn them on in this Swarm's plugin settings.",
     channelUnavailable: "Slack channel unavailable",
     citedSources: (count: number) =>
-      count === 1 ? "1 cited source" : `${count} cited sources`,
+      plural(count, "1 cited source", `${count} cited sources`),
     reasonUnavailable: "reason unavailable",
     silenceReasons: {
       no_actionable_request: "no actionable request",
@@ -3711,22 +3793,24 @@ const en = {
     },
     effects: {
       context: (count: number) =>
-        count === 1 ? "1 context effect" : `${count} context effects`,
+        plural(count, "1 context effect", `${count} context effects`),
       delegations: {
         created: (count: number) =>
-          count === 1 ? "1 Task created" : `${count} Tasks created`,
+          plural(count, "1 Task created", `${count} Tasks created`),
         routed: (count: number) =>
-          count === 1 ? "1 investigation routed" : `${count} investigations routed`,
+          plural(count, "1 investigation routed", `${count} investigations routed`),
         proposed: (count: number) =>
-          count === 1 ? "1 Task proposed" : `${count} Tasks proposed`,
+          plural(count, "1 Task proposed", `${count} Tasks proposed`),
         retry_scheduled: (count: number) =>
-          count === 1 ? "1 Task awaiting retry" : `${count} Tasks awaiting retry`,
+          plural(count, "1 Task awaiting retry", `${count} Tasks awaiting retry`),
         suppressed_stale: (count: number) =>
-          count === 1 ? "1 stale Task suppressed" : `${count} stale Tasks suppressed`,
+          plural(count, "1 stale Task suppressed", `${count} stale Tasks suppressed`),
         unavailable: (count: number) =>
-          count === 1
-            ? "1 Task status unavailable"
-            : `${count} Task statuses unavailable`,
+          plural(
+            count,
+            "1 Task status unavailable",
+            `${count} Task statuses unavailable`
+          ),
       },
       slackReaction: "1 Slack reaction",
     },
@@ -3814,7 +3898,7 @@ const en = {
     },
     projectMember: "Project member",
     sourcedAssertions: (count: number) =>
-      count === 1 ? "1 sourced assertion" : `${count} sourced assertions`,
+      plural(count, "1 sourced assertion", `${count} sourced assertions`),
     timeline: {
       show: "Activity type",
       kinds: {
@@ -3827,7 +3911,7 @@ const en = {
       channel: "Channel",
       allChannels: "All channels",
       visibleOutcomes: (count: number) =>
-        count === 1 ? "1 visible outcome" : `${count} visible outcomes`,
+        plural(count, "1 visible outcome", `${count} visible outcomes`),
       reply: "Reply",
       reaction: "Reaction",
       silent: "Stayed silent",
@@ -3842,8 +3926,7 @@ const en = {
       noMatchTitle: "No activity matches this filter",
       noMatchBody: "Try another channel or activity type.",
       thread: "Thread",
-      activities: (count: number) =>
-        count === 1 ? "1 activity" : `${count} activities`,
+      activities: (count: number) => plural(count, "1 activity", `${count} activities`),
       openInSlack: "Open in Slack",
       pager: "Triage activity pages",
       page: (page: number) => `Page ${page}`,
@@ -3867,7 +3950,7 @@ const en = {
         unknown: "Unknown sender",
       },
       files: (count: number) =>
-        count === 1 ? "1 attached file" : `${count} attached files`,
+        plural(count, "1 attached file", `${count} attached files`),
       unnamedFile: "Unnamed file",
       filesShortened: "File list or names shortened; file contents are not shown.",
       filesNamesOnly: "File names only; file contents are not shown.",
@@ -3880,15 +3963,17 @@ const en = {
       triggerValue: "Slack event or scheduled recheck",
       observed: "Observed",
       messagesInEvaluation: (count: number) =>
-        count === 1
-          ? "1 Slack message in this evaluation"
-          : `${count} Slack messages in this evaluation`,
+        plural(
+          count,
+          "1 Slack message in this evaluation",
+          `${count} Slack messages in this evaluation`
+        ),
       messageCountUnavailable: "Source message count unavailable",
       latestActivity: "Latest activity",
       evidenceTitle: "Evidence used",
       citedSourcesLabel: "Cited sources",
       verifiedSources: (count: number) =>
-        count === 1 ? "1 verified source record" : `${count} verified source records`,
+        plural(count, "1 verified source record", `${count} verified source records`),
       evidence: {
         communication: "Communication",
         companion: "Companion reaction",
@@ -3902,7 +3987,7 @@ const en = {
       lifecycle: "Lifecycle",
       decisionRecorded: "Decision recorded",
       effectSettled: "Effect settled",
-      attempts: (count: number) => (count === 1 ? "1 attempt" : `${count} attempts`),
+      attempts: (count: number) => plural(count, "1 attempt", `${count} attempts`),
       total: (duration: string) => `Total ${duration}`,
       elapsed: (duration: string) => `Elapsed ${duration}`,
       openTask: "Open Task",
@@ -3965,7 +4050,7 @@ const en = {
       },
       evaluator: "Evaluator",
       modelRequests: (count: number) =>
-        count === 1 ? "1 model request" : `${count} model requests`,
+        plural(count, "1 model request", `${count} model requests`),
       tools: (names: string) => `tools: ${names}`,
       noEvaluator: "No model request details were retained for this attempt.",
       processingEvidence: "Processing evidence",
@@ -3982,9 +4067,9 @@ const en = {
         total: "Total",
         replied: "Replied",
         silentShare: "Silent",
-        outcomes: (count: number) => (count === 1 ? "1 outcome" : `${count} outcomes`),
+        outcomes: (count: number) => plural(count, "1 outcome", `${count} outcomes`),
         more: (count: number) =>
-          count === 1 ? "Show 1 more channel" : `Show ${count} more channels`,
+          plural(count, "Show 1 more channel", `Show ${count} more channels`),
         fewer: "Show fewer channels",
         truncated: "Older cells were omitted.",
       },
@@ -4048,7 +4133,7 @@ const en = {
       noAssertionsBody:
         "Sourced facts and decisions recorded for this project will appear here.",
       assertionKinds: { fact: "Fact", decision: "Decision" },
-      used: (count: number) => (count === 1 ? "used once" : `used ${count} times`),
+      used: (count: number) => plural(count, "used once", `used ${count} times`),
       noUse: "No accepted use appears in the scanned history.",
       usedIn: (session: string) => `Used in session ${session}`,
       steps: {
@@ -4118,6 +4203,7 @@ const en = {
     continue: "Continue",
     finish: "Finish",
     skip: "Skip onboarding",
+    continueSetup: "Continue setup",
     skipTitle: "Skip onboarding?",
     skipBody:
       "The dashboard opens right away. Capabilities and connections can be changed later.",
@@ -4222,7 +4308,7 @@ const en = {
       contactsEmpty:
         "No teammates yet. Contacts appear here as your organization grows.",
       contactsMore: (count: number) =>
-        count === 1 ? "1 more teammate" : `${count} more teammates`,
+        plural(count, "1 more teammate", `${count} more teammates`),
       plansTitle: "What your agent will learn",
       learning: "Learning",
       planned: "When connected",
@@ -4335,7 +4421,11 @@ const en = {
     monitoringOn: "Monitoring",
     monitoringOff: "Paused",
     turnOn: "Turn on triage",
-    turnOff: "Pause triage",
+    turnOff: "Turn off triage",
+    confirmOnTitle: (source: string) => `Turn on group triage for “${source}”?`,
+    confirmOffTitle: (source: string) => `Turn off group triage for “${source}”?`,
+    keepOn: "Keep triage on",
+    keepOff: "Keep triage off",
     confirmOn:
       "The Agent Swarm reads new messages in this connection's watched group chats and may reply, react or create Tasks there.",
     confirmOff:
@@ -4403,7 +4493,7 @@ const en = {
       string
     >,
     newest: (name: string, at: string) => `Newest from ${name} · ${at}`,
-    messageCount: (count: number) => (count === 1 ? "1 message" : `${count} messages`),
+    messageCount: (count: number) => plural(count, "1 message", `${count} messages`),
     reveal: "Show text",
     hide: "Hide text",
     revealNote: "Opening the text is recorded in the audit log.",
@@ -4478,7 +4568,11 @@ const en = {
       "Slack could not verify the bot token right now. Wait a moment and check again.",
     brokenScopesTitle: (count: number) =>
       count > 0
-        ? `${count} required scope${count === 1 ? "" : "s"} missing`
+        ? plural(
+            count,
+            `${count} required scope missing`,
+            `${count} required scopes missing`
+          )
         : "Required scopes incomplete",
     brokenScopesLead:
       "On the app's OAuth & Permissions page in Slack, add these to Bot Token Scopes, then reinstall.",
@@ -4527,7 +4621,8 @@ const en = {
     channelExternalHint: "Shared externally",
     channelSharingUnknownHint: "Sharing unknown",
     channelMember: "Joined",
-    channelMembersCount: (count: number) => `${count} member${count === 1 ? "" : "s"}`,
+    channelMembersCount: (count: number) =>
+      plural(count, `${count} member`, `${count} members`),
     channelModeAria: (name: string) => `How it helps in #${name}`,
     modeTriage: "Proactive triage",
     modeMention: "Only when @mentioned",
@@ -4675,7 +4770,8 @@ const en = {
     modeMentionDesc: "Replies only when @mentioned",
     joinSelectedIdleAction: "Pick a channel first",
     skipChannelsLink: "Skip for now and open Slack",
-    doneTitleCount: (n: number) => `Joined ${n} channel${n === 1 ? "" : "s"}`,
+    doneTitleCount: (n: number) =>
+      plural(n, `Joined ${n} channel`, `Joined ${n} channels`),
     doneLead:
       "It will read up on these channels and DM you in Slack shortly. You can close this page.",
     addMoreChannelsLink: "Add more channels",
@@ -4705,7 +4801,7 @@ const zhHans: Messages = {
     checkoutTotal: (amount: string) => `Stripe 实付 ${amount}`,
     capSummary: (daily: string, monthly: string) => `日限 ${daily} · 月限 ${monthly}`,
     paymentDetails: "席位、自动续充与发票",
-    viewDetails: "查看",
+    viewDetails: "管理席位与账单",
     invoices: "在 Stripe 查看发票",
     seatCount: (count: number) => `${count} 席位`,
     autoEnabled: "自动续充已开启",
@@ -4730,7 +4826,7 @@ const zhHans: Messages = {
       "当前组织暂不可用额度充值；下方存量预付额度仍可继续消耗。",
     topup: "充值",
     amount: "金额",
-    topupRange: "请输入 5,000 至 50,000,000 credits，须为 10 的倍数。",
+    topupRange: "输入 5,000 至 50,000,000 credits，须为 10 的倍数。",
     saveCard: "保存银行卡，用于自动充值",
     checkout: "前往 Stripe 付款",
     topupConfirmed: "付款已提交，Stripe 确认后余额会更新。",
@@ -4752,13 +4848,13 @@ const zhHans: Messages = {
     savedCard: "已绑定的银行卡",
     managePayment: "管理付款方式和发票",
     cardRequired: "先绑定银行卡",
-    cardRequiredDescription: "自动充值从绑定的银行卡扣款，请先在 Stripe 绑卡。",
+    cardRequiredDescription: "自动充值从绑定的银行卡扣款，先在 Stripe 绑卡。",
     continueToStripe: "前往 Stripe",
     autoThreshold: "余额阈值（credits）",
     autoAmount: "单次充值（credits）",
     autoCap: "每月充值上限（credits）",
-    autoThresholdInvalid: "请输入不超过 50,000,000 credits 的数值。",
-    autoCapInvalid: "请输入不低于单次充值、不超过 50,000,000 credits 的数值。",
+    autoThresholdInvalid: "输入不超过 50,000,000 credits 的数值。",
+    autoCapInvalid: "输入不低于单次充值、不超过 50,000,000 credits 的数值。",
     autoCharged: (amount: string) => `已从银行卡扣款 ${amount}。`,
     autoChargeStarted: (amount: string) => `正在从银行卡扣款 ${amount}。`,
     autoChargeFailed: (amount: string) => `${amount} 扣款失败。`,
@@ -4791,9 +4887,9 @@ const zhHans: Messages = {
     monthlyCap: "每月上限（credits）",
     noCap: "无上限",
     capReached: "已达上限",
-    capInvalid: "请输入大于 0 credits 的数值，或留空表示无上限。",
+    capInvalid: "输入大于 0 credits 的数值，或留空表示无上限。",
     thresholds: "预警比例（上限的 %）",
-    thresholdsInvalid: "请输入最多 10 个 1 到 100 的整数，用逗号分隔。",
+    thresholdsInvalid: "输入最多 10 个 1 到 100 的整数，用逗号分隔。",
     channels: "预警发送至",
     email: "邮件",
     emailRecipients: "所有者和管理员",
@@ -4801,7 +4897,7 @@ const zhHans: Messages = {
     feishu: "飞书",
     lark: "Lark",
     extraEmails: "同时发送给",
-    emailsInvalid: "请输入最多 50 个有效邮箱地址，用逗号分隔。",
+    emailsInvalid: "输入最多 50 个有效邮箱地址，用逗号分隔。",
     notifySwarm: "Agent Swarm",
     notifyBot: "机器人",
     notifyTarget: "频道或群聊",
@@ -4816,7 +4912,7 @@ const zhHans: Messages = {
     alertDayCap: "已达每日上限",
     alertMonthCap: "已达每月上限",
     alertAutoFailed: "自动充值失败",
-    chooseTarget: "请选择 Agent Swarm、机器人和频道或群聊。",
+    chooseTarget: "选择 Agent Swarm、机器人和频道或群聊。",
     audit: "用量审计",
     dateRange: "时间范围",
     last7: "最近 7 天",
@@ -4826,7 +4922,7 @@ const zhHans: Messages = {
     custom: "自定义范围",
     from: "开始日期（UTC）",
     to: "结束日期（UTC）",
-    datesInvalid: "请输入不超过 90 天的日期范围。",
+    datesInvalid: "输入不超过 90 天的日期范围。",
     source: "来源",
     allSources: "全部来源",
     teamWorkspace: "Team Workspace",
@@ -4932,7 +5028,7 @@ const zhHans: Messages = {
         ? `${swarm} 的 Agent 用了多少、用在哪里。`
         : "组织的 Agent 用了多少、用在哪里。",
     exportImage: "导出图片",
-    exportFailed: "图片没有生成，请重试。",
+    exportFailed: "图片没有生成，重试。",
     period: "时间范围",
     lastDays: (days: number) => `近 ${days} 天`,
     cost: "费用",
@@ -5088,7 +5184,7 @@ const zhHans: Messages = {
     onboardingSkipHint: "不会再显示",
     onboardingFinish: "完成",
     onboardingStepDone: "已完成",
-    onboardingBlockedAdmin: "需先完成「配置 OAuth 客户端」",
+    onboardingBlockedAdmin: "需先完成“配置 OAuth 客户端”",
     onboardingBlockedMember: "等待管理员配置 OAuth",
     onboardingReminded: "已提醒管理员，等待其配置 OAuth。",
     onboardingRemind: "提醒管理员",
@@ -5276,14 +5372,18 @@ const zhHans: Messages = {
     remove: "移除",
     removeFor: (name: string) => `移除 ${name}`,
     empty: "还没有成员。",
-    changeRoleTitle: "更改角色",
+    changeRoleTitle: (name: string) => `更改 ${name} 的角色？`,
     changeRoleBody: (name: string, from: string, to: string) =>
       `${name} 将成为${to}（当前为${from}）。`,
     changeRoleOwnerNote: "所有者拥有组织的全部控制权。",
     changeRoleConfirm: "更改角色",
-    removeTitle: "移除成员",
+    removeTitle: (name: string, org: string) =>
+      org ? `从 ${org} 移除 ${name}？` : `移除 ${name}？`,
+    keepMember: "保留成员",
     removeBody: (name: string, orgName: string) =>
-      `${name} 将失去对 ${orgName} 的访问权限。`,
+      orgName.trim()
+        ? `${name} 将失去对 ${orgName.trim()} 的访问权限。`
+        : `${name} 将失去对当前组织的访问权限。`,
     removeConfirm: "移除成员",
     inviteTitle: "邀请成员",
     inviteBody: (orgName: string) =>
@@ -5292,11 +5392,11 @@ const zhHans: Messages = {
     emailPlaceholder: "name@company.com",
     roleLabel: "角色",
     inviteConfirm: "邀请",
-    emailRequired: "请输入邮箱地址。",
+    emailRequired: "输入邮箱地址。",
     subscriptionRequiredAction: "前往设置续费订阅",
-    columnTeamWorkspace: "公司工作空间",
+    columnTeamWorkspace: "团队工作区",
     columnWorkspaceCredits: "空间额度",
-    poolTitle: "公司工作空间共享额度池",
+    poolTitle: "团队工作区共享额度池",
     poolFormula: (perSeat: string, seats: number, total: string) =>
       `${total}（${perSeat} × ${seats} 席位）`,
     poolSeatsSummary: (seats: number, perSeat: string) =>
@@ -5305,8 +5405,8 @@ const zhHans: Messages = {
     poolUsedRemaining: (used: string, remaining: string) =>
       `已用 ${used} · 剩余 ${remaining}`,
     poolResets: (date: string) => `${date} 重置`,
-    poolNote: "仅用于公司工作空间，CFT 群聊消耗另算。",
-    poolSharedNote: "由 CFT 与公司工作空间共享。",
+    poolNote: "仅用于团队工作区，CFT 群聊消耗另算。",
+    poolSharedNote: "由 CFT 与团队工作区共享。",
     poolOverSeatsNote: (members: number, seats: number) =>
       `当前目录成员 ${members} 人，已购 ${seats} 席位——额度池总额严格按已购席位计算。`,
     bindingStatuses: {
@@ -5322,35 +5422,37 @@ const zhHans: Messages = {
     unbindAction: "解绑",
     adjustCapAction: "调额",
     capCustomTag: "自定义",
-    bindDialogTitle: "绑定公司工作空间",
+    bindDialogTitle: "绑定团队工作区",
     bindDialogBody: (name: string) =>
-      `填写 ${name} 的 Comma 账号邮箱。对方将在 Comma 中收到公司工作空间邀请并确认启用。`,
+      `填写 ${name} 的 Comma 账号邮箱。对方将在 Comma 中收到团队工作区邀请并确认启用。`,
     rebindActiveWarning:
-      "改绑已激活成员将立即撤销其原 Comma 账号对该公司工作空间的访问权限。",
+      "改绑已激活成员将立即撤销其原 Comma 账号对该团队工作区的访问权限。",
     bindEmailLabel: "Comma 邮箱",
     bindEmailPlaceholder: "name@company.com",
     bindConfirm: "发送绑定邀请",
-    unbindTitle: "解绑公司工作空间",
+    unbindTitle: (name: string) => `解绑 ${name} 的团队工作区？`,
+    keepBinding: "保留绑定",
     unbindBody: (name: string) =>
-      `${name} 将立即失去该公司工作空间的访问权限，既有档案与会话保留在公司域内。`,
-    unbindConfirm: "确认解绑",
+      `${name} 将立即失去该团队工作区的访问权限，既有档案与会话保留在公司域内。`,
+    unbindConfirm: "解绑工作区",
     resendInviteAction: "重发",
     revokeInviteAction: "撤回",
     invitedBy: (who: string) => `由 ${who} 邀请`,
-    resendInviteTitle: "重发邀请",
+    resendInviteTitle: (name: string) => `向 ${name} 重发邀请？`,
     resendInviteBody: (name: string, email: string) =>
       `将再次向 ${email} 发送邀请邮件，${name} 可在 Comma 中接受。`,
     resendInviteConfirm: "重发邀请",
-    revokeInviteTitle: "撤回邀请",
+    revokeInviteTitle: (name: string) => `撤回 ${name} 的邀请？`,
+    keepInvitation: "保留邀请",
     revokeInviteBody: (name: string) =>
       `${name} 尚未接受的邀请将失效，之后可以重新邀请。`,
     revokeInviteConfirm: "撤回邀请",
     capDialogTitle: "调整个人月限额",
     capDialogBody: (name: string, used: string) =>
-      `设置 ${name} 在公司工作空间的当月个人限额（当前已用 ${used}）。调低限额不追溯已消耗部分，立即对后续请求生效。`,
+      `设置 ${name} 在团队工作区的当月个人限额（当前已用 ${used}）。调低限额不追溯已消耗部分，立即对后续请求生效。`,
     capLabel: "月限额（credits）",
     capPlaceholder: "80000",
-    capInvalid: "请输入大于等于 0 credits 的数值。",
+    capInvalid: "输入大于等于 0 credits 的数值。",
     capResetDefault: (amount: string) => `重置为默认（${amount}）`,
     capConfirm: "保存限额",
   },
@@ -5394,15 +5496,18 @@ const zhHans: Messages = {
     rotateKey: "轮换密钥",
     revokeKey: "吊销密钥",
     removeRunner: "移除 Runner",
-    rotateTitle: "轮换密钥",
+    rotateTitle: (name: string) => `轮换“${name}”的密钥？`,
+    keepCurrentKey: "保留当前密钥",
     rotateBody: (name: string) =>
       `${name} 的当前密钥会立即失效。随后你会得到一条一次性安装命令，在该 Runner 的主机上运行即可恢复访问。`,
     rotateConfirm: "轮换密钥",
-    revokeTitle: "吊销密钥",
+    revokeTitle: (name: string) => `吊销“${name}”的密钥？`,
+    keepKey: "保留密钥",
     revokeBody: (name: string) =>
       `${name} 将失去 API 访问权限，直到用新的安装命令重新安装。`,
     revokeConfirm: "吊销密钥",
-    removeTitle: "移除 Runner",
+    removeTitle: (name: string) => `移除 Runner“${name}”？`,
+    keepRunner: "保留 Runner",
     removeBody: (name: string) =>
       `${name} 将从这个组织移除，其 API 访问权限会被吊销。主机上的本地文件会保留。`,
     removeConfirm: "移除 Runner",
@@ -5440,7 +5545,7 @@ const zhHans: Messages = {
     showSkill: "查看技能内容",
     onboardingFailed: "无法加载设置步骤。",
     releaseUnavailable:
-      "这个服务器还没有 Runner 发布版本，暂时无法创建安装命令。请稍后再试。",
+      "这个服务器还没有 Runner 发布版本，暂时无法创建安装命令。稍后再试。",
   },
   settings: {
     save: "保存",
@@ -5448,7 +5553,7 @@ const zhHans: Messages = {
     saved: "已保存",
     edit: "编辑",
     remove: "移除",
-    unavailable: "无法连接运行时以加载此部分，请稍后重试。",
+    unavailable: "无法连接运行时以加载此部分，稍后重试。",
     secretConfigured: "已配置。留空则保留当前值。",
     changedElsewhere: "这些设置已在别处更改。重新加载即可查看，未保存的更改将丢失。",
     reload: "重新加载",
@@ -5469,14 +5574,16 @@ const zhHans: Messages = {
       ],
       governanceOwnerOnly: "只有组织所有者可以更改此设置。",
       governanceUnavailable: "无法加载 Agent Swarm 治理设置。",
-      governanceOnTitle: "开启严格治理",
+      governanceOnTitle: "开启严格治理？",
       governanceOnBody:
         "非所有者的管理员将失去对非本人负责的 Agent Swarm 的访问权限，新建 Agent Swarm 需经所有者批准。",
-      governanceOnConfirm: "开启",
-      governanceOffTitle: "关闭严格治理",
+      governanceKeepOff: "暂不开启",
+      governanceOnConfirm: "开启严格治理",
+      governanceOffTitle: "关闭严格治理？",
       governanceOffBody:
         "管理员恢复凭角色管理 Agent Swarm，成员可直接新建 Agent Swarm，待审批的申请将无法再被批准。",
-      governanceOffConfirm: "关闭",
+      governanceKeepOn: "保持开启",
+      governanceOffConfirm: "关闭严格治理",
       governanceMultipleLeads: (names: string) =>
         `以下 Agent Swarm 有多位负责人：${names}。请为每个 Agent Swarm 只保留一位负责人后重试。`,
       governanceErrors: {
@@ -5488,13 +5595,14 @@ const zhHans: Messages = {
       memberImPolicyRequireDirectoryEmail: "强制企业邮箱核验",
       memberImPolicyRequireDirectoryEmailHint:
         "仅允许企业邮箱一致的成员通过快捷登录连接；开启后，未核验的已有连接需重新授权。",
-      memberImPolicyRequireDirectoryEmailConfirmTitle: "开启强制企业邮箱核验",
+      memberImPolicyRequireDirectoryEmailConfirmTitle: "开启强制企业邮箱核验？",
       memberImPolicyRequireDirectoryEmailConfirmBody:
         "开启后，未通过企业邮箱核验的已有连接将立即停用，成员需使用企业邮箱重新授权后才能恢复使用。",
-      memberImPolicyRequireDirectoryEmailConfirmAction: "开启",
+      memberImPolicyRequireDirectoryEmailConfirmCancel: "保持当前策略",
+      memberImPolicyRequireDirectoryEmailConfirmAction: "开启邮箱核验",
       memberImPolicyAttributionSuffix: "消息自动附带来源标识",
       memberImPolicyAttributionSuffixHint:
-        "成员以本人身份发出的消息末尾自动附加「— 经 Comma 发送」，成员不可自行关闭。",
+        "成员以本人身份发出的消息末尾自动附加“— 经 Comma 发送”，成员不可自行关闭。",
       memberImPolicyAdminOnly: "只有组织所有者和管理员可以更改此设置。",
       memberImPolicyUnavailable: "无法加载成员个人 IM 策略。",
       memberImCapabilitiesHeading: "允许成员使用的能力",
@@ -5566,7 +5674,7 @@ const zhHans: Messages = {
         "当前付费周期即将到期，手动续费后新周期将接在当前到期日之后生效。",
       billingEarlyRenewal: "新周期将在当前付费周期结束后生效。",
       billingStripeSeatNote:
-        "当前季度内如需增加席位，请联系销售，或新建独立组织（新建组织不会增加当前组织的席位）。",
+        "当前季度内如需增加席位，联系销售，或新建独立组织（新建组织不会增加当前组织的席位）。",
       billingUnmanagedNote: "当前组织由企业合同或邀请码管理，无需自助订阅续费。",
       billingSelfServeTitle: "Team Workspace 订阅",
       billingSelfServeNote:
@@ -5586,14 +5694,14 @@ const zhHans: Messages = {
       billingSelfServePendingTarget: (target: number) =>
         `席位变更处理中：目标 ${target} 席位。`,
       contactSales: "联系销售",
-      billingUnavailable: "暂时无法读取订阅状态，请稍后重试。",
+      billingUnavailable: "暂时无法读取订阅状态，稍后重试。",
       manageBilling: "管理账单",
       renewBilling: "续费订阅",
       renewSeats: "购买席位数",
-      renewStripeSeatError: (min: number) => `请输入不少于 ${min} 个席位。`,
+      renewStripeSeatError: (min: number) => `输入不少于 ${min} 个席位。`,
       renewLocalSeatError: (min: number, max: number) =>
-        `请输入 ${min}–${max} 之间的席位数。`,
-      renewQuoteExpired: "当前支付会话已超过有效期，请重新进入页面发起支付。",
+        `输入 ${min}–${max} 之间的席位数。`,
+      renewQuoteExpired: "当前支付会话已超过有效期，重新进入页面发起支付。",
       renewProvider: "支付渠道",
       renewStripe: "Stripe",
       renewLocal: "当地支付",
@@ -5613,7 +5721,7 @@ const zhHans: Messages = {
       renewLastName: "姓",
       renewEmail: "邮箱",
       renewPhone: "手机号码",
-      renewEcuadorPhone: "请输入 6–9 位本地数字，不含 +593 或开头的 0。",
+      renewEcuadorPhone: "输入 6–9 位本地数字，不含 +593 或开头的 0。",
       renewIdType: "证件类型",
       renewIdNumber: "证件号码",
       renewCpf: "CPF 号码",
@@ -5626,8 +5734,8 @@ const zhHans: Messages = {
       iconUpload: "上传图片",
       iconRemove: "移除",
       iconHint: "PNG、JPEG、GIF 或 WebP，不超过 374 KB。",
-      iconTooLarge: "请选择不超过 374 KB 的图片。",
-      iconNotImage: "请选择 PNG、JPEG、GIF 或 WebP 图片。",
+      iconTooLarge: "选择不超过 374 KB 的图片。",
+      iconNotImage: "选择 PNG、JPEG、GIF 或 WebP 图片。",
       locale: "默认语言",
       localeBrowser: "跟随浏览器",
       cliTitle: "BFT CLI",
@@ -5645,7 +5753,9 @@ const zhHans: Messages = {
           .join(" · "),
       revoke: "吊销",
       revokeFor: (name: string) => `吊销 ${name}`,
-      revokeTitle: "吊销 CLI 会话",
+      revokeTitle: (name: string) => `吊销 CLI 会话“${name}”？`,
+      keepSession: "保留会话",
+      revokeConfirm: "吊销会话",
       revokeBody: (name: string) =>
         `${name} 将被登出，需要重新登录才能使用这个服务器。`,
     },
@@ -5795,7 +5905,7 @@ const zhHans: Messages = {
         continueWith: (provider: string) => `使用 ${provider} 继续`,
         openAuthorization: (provider: string) => `打开 ${provider} 授权页面`,
         deviceCode: "设备码",
-        deviceWaiting: "请在授权页面输入此代码。正在等待授权，代码 15 分钟后过期。",
+        deviceWaiting: "在授权页面输入此代码。正在等待授权，代码 15 分钟后过期。",
         callbackHint: "批准访问后，复制完整的回调 URL，即使 localhost 页面无法加载。",
         callback: "回调 URL 或授权码",
         importTitle: "导入凭据",
@@ -5806,8 +5916,8 @@ const zhHans: Messages = {
         removeFile: "移除文件",
         paste: "或粘贴凭据 JSON",
         importSubmit: "导入订阅",
-        bothInputs: "请选择文件或粘贴 JSON，不能同时使用。",
-        noInput: "请选择凭据文件或粘贴其 JSON。",
+        bothInputs: "选择文件或粘贴 JSON，不能同时使用。",
+        noInput: "选择凭据文件或粘贴其 JSON。",
         badFile: "文件必须是 JSON，且不超过 2 MB。",
         badJson: "凭据必须是有效的 JSON 对象。",
         keyTitle: "添加提供方 API 密钥",
@@ -5846,19 +5956,27 @@ const zhHans: Messages = {
           already_redeemed: "该重置已完成，没有再消耗重置次数。",
           no_credit: "没有可用的重置次数。",
           nothing_to_reset: "没有符合重置条件的额度周期。",
-          unavailable: "服务商暂时不允许这次重置，请稍后再试。",
+          unavailable: "服务商暂时不允许这次重置，稍后再试。",
         } as Record<string, string>,
         quotaRefreshed: "额度已刷新。",
         quotaNotRefreshed:
-          "无法刷新额度。请使用“刷新额度”检查，不要为此结果再次提交重置。",
-        disableTitle: "停用提供方 API 密钥",
+          "无法刷新额度。使用“刷新额度”检查，不要为此结果再次提交重置。",
+        disableTitle: (name?: string) =>
+          name?.trim() ? `停用“${name.trim()}”？` : "停用提供方 API 密钥？",
+        keepEnabled: "保持启用",
         disableBody:
-          "停用后将停止下发凭据，并开始从已连接的运行时中移除。离线的运行时仍可能保留密钥；如需立即失效，请在提供方处吊销。",
-        disableConfirm: "停用",
-        removeTitle: "移除订阅",
+          "停用后将停止下发凭据，并开始从已连接的运行时中移除。离线的运行时仍可能保留密钥；如需立即失效，在提供方处吊销。",
+        disableConfirm: "停用 API 密钥",
+        removeTitle: (name?: string) =>
+          name?.trim() ? `移除“${name.trim()}”？` : "移除订阅？",
+        keepSubscription: "保留订阅",
+        removeConfirm: "移除订阅",
         removeBody: "要从组织中移除此订阅吗？提供方的订阅仍然有效。",
-        removeKeyTitle: "删除提供方 API 密钥",
-        removeKeyBody: "要删除此账户吗？请先移除所有使用它的工作负载。",
+        removeKeyTitle: (name?: string) =>
+          name?.trim() ? `删除“${name.trim()}”？` : "删除提供方 API 密钥？",
+        keepKey: "保留 API 密钥",
+        removeKeyConfirm: "删除 API 密钥",
+        removeKeyBody: "要删除此账户吗？先移除所有使用它的工作负载。",
       },
     },
     sso: {
@@ -5878,7 +5996,7 @@ const zhHans: Messages = {
       feishuApp: "飞书应用",
       feishuAppMissing: "还没有启用登录的飞书应用。",
       feishuAppMissingHint:
-        "请在“集成”中添加飞书应用并开启登录，单点登录会复用它的 App ID 和 secret。",
+        "在“集成”中添加飞书应用并开启登录，单点登录会复用它的 App ID 和 secret。",
       feishuAppReused: "单点登录复用这个应用的 App ID 和 secret。",
       manageFeishu: "管理飞书应用",
       secretMissing: "缺少 App secret",
@@ -5901,9 +6019,9 @@ const zhHans: Messages = {
         existing_identity: "只允许已关联的用户",
       },
       larkRedirectUriHint:
-        "请在 Lark 开发者后台打开应用的“安全设置”，把这个地址添加到重定向 URL。",
+        "在 Lark 开发者后台打开应用的“安全设置”，把这个地址添加到重定向 URL。",
       redirectUri: "重定向 URI",
-      redirectUriHint: "请在身份提供方中登记这个地址。",
+      redirectUriHint: "在身份提供方中登记这个地址。",
       runChecks: "运行检查",
       running: "正在检查",
       checksTitle: "检查结果",
@@ -5956,7 +6074,7 @@ const zhHans: Messages = {
         stepPaste: "粘贴 Client ID 和 secret",
         stepConnect: "连接账号",
         connectBody: (provider: string) =>
-          `保存后，请在 Agent Swarm 的“连接”页面连接 ${provider} 账号。仅保存应用不会连接任何账号。`,
+          `保存后，在 Agent Swarm 的“连接”页面连接 ${provider} 账号。仅保存应用不会连接任何账号。`,
         creationSettings: "创建应用所需配置",
         appName: "应用名称",
         websiteUrl: "网站 URL",
@@ -5980,8 +6098,10 @@ const zhHans: Messages = {
           "开通应用权限 contact:user.id:readonly：Comma 用它按邮箱核实成员本人。",
         memberSignInUserScopes: "开通导入的用户权限：成员登录时授予。",
         xAuthorizationNote:
-          "保存后，请在 Agent Swarm 的 Connections 页面授权 X 账号读写权限。旧只读授权需重新连接才能写入。仅保存应用凭据不会授权账号访问。",
-        removeTitle: "移除 OAuth 应用",
+          "保存后，在 Agent Swarm 的 Connections 页面授权 X 账号读写权限。旧只读授权需重新连接才能写入。仅保存应用凭据不会授权账号访问。",
+        removeTitle: (name: string) => `移除 OAuth 应用“${name}”？`,
+        keepApp: "保留 OAuth 应用",
+        removeConfirm: "移除 OAuth 应用",
         removeBody: (provider: string) =>
           `Agent 将无法再使用这个组织的应用发起 ${provider} 授权。`,
       },
@@ -5998,7 +6118,9 @@ const zhHans: Messages = {
         setUpFor: "设置 Composio",
         editFor: "编辑 Composio 设置",
         dialogBody: "粘贴你的 Composio 项目的 API 密钥。",
-        removeTitle: "移除 Composio 设置",
+        removeTitle: "移除 Composio 设置？",
+        keepSettings: "保留设置",
+        removeConfirm: "移除设置",
         removeBody: "Agent 将无法再使用这个组织的 Composio 项目。",
       },
       signal: {
@@ -6051,7 +6173,7 @@ const zhHans: Messages = {
         afterSso: "控制台登录：在“设置”的“单点登录”中选择飞书作为提供方。",
         afterBot:
           "群机器人：在 Agent Swarm 的“连接”页面连接这个应用。该页面提供填入飞书的回调地址，并可运行检查。",
-        afterNone: "请在第 1 步开启一项用途。两项都未开启的应用不起作用。",
+        afterNone: "在第 1 步开启一项用途。两项都未开启的应用不起作用。",
         displayName: "显示名称",
         appId: "App ID",
         appIdFixed: "已有应用的 App ID 不能修改。如需更换，请移除后重新添加。",
@@ -6060,16 +6182,18 @@ const zhHans: Messages = {
         encryptKey: "Encrypt key（机器人，可选）",
         useSso: "用于控制台登录",
         useBot: "用于群机器人",
-        removeTitle: "移除飞书应用",
+        removeTitle: (name: string) => `移除飞书应用“${name}”？`,
+        keepApp: "保留飞书应用",
+        removeConfirm: "移除飞书应用",
         removeBody: (name: string) =>
           `${name} 将被移除，它保存的登录和机器人 secret 也会断开。`,
-        routesUnavailable: "暂时无法读取 Agent Swarm 路由，请稍后重试。",
-        routesEmpty: "还没有连接到 Agent Swarm。请在 Agent Swarm 的“连接”页面连接。",
+        routesUnavailable: "暂时无法读取 Agent Swarm 路由，稍后重试。",
+        routesEmpty: "还没有连接到 Agent Swarm。在 Agent Swarm 的“连接”页面连接。",
         routeActive: "已启用",
         routeDisabled: "已停用",
         routesLabel: (name: string) => `${name} 的 Agent Swarm 路由`,
         redirectUri: "登录重定向 URI",
-        redirectUriHint: "请在飞书应用的安全设置中登记这个地址。",
+        redirectUriHint: "在飞书应用的安全设置中登记这个地址。",
         scopesTitle: "权限范围",
         scopesHint:
           "复制一项预设，在“权限管理”中批量导入，然后发布应用版本。用户身份权限还需要用户各自授权，并配置对应工具。",
@@ -6108,7 +6232,7 @@ const zhHans: Messages = {
     createBody: "每个 Agent Swarm 都有自己的智能体、任务和集成。",
     nameLabel: "名称",
     namePlaceholder: "例如：计费服务",
-    nameRequired: "请输入名称。",
+    nameRequired: "输入名称。",
     slugLabel: "标识",
     slugHint: "简短、适合用于网址的标识符，在组织内唯一。",
     createConfirm: "创建 Agent Swarm",
@@ -6124,13 +6248,14 @@ const zhHans: Messages = {
       "按部门管理 Agent Swarm，并勾选该部门允许跨 Swarm 搜索的会话范围。",
     departmentNameLabel: "部门名称",
     departmentNamePlaceholder: "例如：研发",
-    departmentNameRequired: "请输入部门名称。",
+    departmentNameRequired: "输入部门名称。",
     departmentCreateConfirm: "创建部门",
     departmentSaveConfirm: "保存",
     departmentDelete: "删除部门",
-    departmentDeleteTitle: "删除部门",
+    departmentDeleteTitle: (name: string) => `删除部门“${name}”？`,
+    keepDepartment: "保留部门",
     departmentDeleteBody: (name: string) =>
-      `删除「${name}」？该部门下的 Agent Swarm 将归为未分配，并移除该部门的跨 Swarm 搜索授权。`,
+      `删除“${name}”？该部门下的 Agent Swarm 将归为未分配，并移除该部门的跨 Swarm 搜索授权。`,
     allDepartmentsLabel: "所有部门",
     allDepartmentsHint: "自动包含所有已有及新建部门（不含未分配）",
     includedByAllDepartments: "已自动包含",
@@ -6191,34 +6316,35 @@ const zhHans: Messages = {
     unknownPerson: "已离开的成员",
     decisionNote: (note: string) => `备注：${note}`,
     cancelRequest: "取消申请",
-    cancelRequestFor: (name: string) => `取消「${name}」的申请`,
-    cancelRequestTitle: "取消申请",
-    cancelRequestBody: (name: string) => `撤回「${name}」的申请？之后可以重新提交。`,
+    cancelRequestFor: (name: string) => `取消“${name}”的申请`,
+    cancelRequestTitle: (name: string) => `取消“${name}”的申请？`,
+    keepRequest: "保留申请",
+    cancelRequestBody: (name: string) => `撤回“${name}”的申请？之后可以重新提交。`,
     approve: "批准",
-    approveFor: (name: string) => `批准「${name}」的申请`,
-    approveTitle: "批准申请",
+    approveFor: (name: string) => `批准“${name}”的申请`,
+    approveTitle: (name: string) => `批准“${name}”？`,
+    approveConfirm: "批准申请",
     approveBody: (name: string, lead: string) =>
-      `创建「${name}」，并由 ${lead} 担任唯一负责人？`,
+      `创建“${name}”，并由 ${lead} 担任唯一负责人？`,
     reject: "驳回",
-    rejectFor: (name: string) => `驳回「${name}」的申请`,
+    rejectFor: (name: string) => `驳回“${name}”的申请`,
     rejectTitle: "驳回申请",
-    rejectBody: (name: string) =>
-      `申请人会看到「${name}」的申请已被驳回，以及你的备注。`,
+    rejectBody: (name: string) => `申请人会看到“${name}”的申请已被驳回，以及你的备注。`,
     rejectNoteLabel: "驳回备注（可选）",
-    approved: (name: string) => `已创建「${name}」。`,
+    approved: (name: string) => `已创建“${name}”。`,
     openSwarm: "打开 Agent Swarm",
     requestErrors: {
       swarm_creation_approval_required: "组织已开启严格治理，请向所有者提交创建申请。",
       swarm_governance_off: "组织未开启严格治理，无需提交创建申请。",
       too_many_pending_requests:
-        "你已有 5 个待审批的申请。请等待审批结果，或取消其中一个。",
-      org_pending_requests_full: "本组织待审批的申请过多，请稍后再试。",
+        "你已有 5 个待审批的申请。等待审批结果，或取消其中一个。",
+      org_pending_requests_full: "本组织待审批的申请过多，稍后再试。",
       request_not_pending: "该申请已被处理或已取消。",
       lead_not_member: "指定的负责人已不是组织成员，请驳回该申请。",
       not_found: "该申请已不存在。",
       forbidden: "只有组织所有者可以批准或驳回申请。",
       swarm_kind_taken: "本组织已有此类型的 Agent Swarm。",
-      invalid_request: "请检查名称和申请说明。",
+      invalid_request: "检查名称和申请说明。",
     } as Record<string, string>,
     targetListSeparator: "、",
   },
@@ -6245,7 +6371,7 @@ const zhHans: Messages = {
     sessionTitle: "Router 标准会话",
     sessionNote:
       "新消息会路由到这个 Salix 会话。开始新会话会停止当前会话，其历史记录仍可查看。",
-    sessionUnavailable: "标准会话暂不可用，请刷新后重试。",
+    sessionUnavailable: "标准会话暂不可用，刷新后重试。",
     startSession: "开始新会话",
     startSessionTitle: "开始新的 Router 标准会话",
     startSessionBody: "当前工作会停止，新消息将使用一个空会话。",
@@ -6290,27 +6416,27 @@ const zhHans: Messages = {
     onlyTwoFour: "只显示 2.4 GHz 网络。",
     password: "Wi-Fi 密码",
     scanning: "正在查找 Wi-Fi 网络",
-    scanFailed: "板子扫描 Wi-Fi 失败。请重新扫描。",
+    scanFailed: "板子扫描 Wi-Fi 失败。重新扫描。",
     rescan: "重新扫描",
     connect: "连接",
     joining: (ssid: string) => `正在连接 ${ssid}`,
     saving: "正在完成设置",
     wifiFailed: {
-      wrong_password: "Wi-Fi 密码错误。请重试。",
+      wrong_password: "Wi-Fi 密码错误。重试。",
       not_found: "板子找不到这个网络。它需要附近有 2.4 GHz 网络。",
-      timeout: "网络没有响应。请重试。",
+      timeout: "网络没有响应。重试。",
     } as Record<string, string>,
-    wifiFailedFallback: "板子连不上这个网络。请重试。",
-    saveFailed: "设置没有完成。请重试。",
+    wifiFailedFallback: "板子连不上这个网络。重试。",
+    saveFailed: "设置没有完成。重试。",
     connectorFailed:
-      "板子已保存设置，但服务器拒绝了它的连接。请在列表里删除它后重新添加。",
+      "板子已保存设置，但服务器拒绝了它的连接。在列表里删除它后重新添加。",
     connectionLost: "和板子的蓝牙连接断开了。按住 BOOT 3 秒后重新查找板子。",
     finish: "完成",
     doneTitle: "设备已添加",
     doneOnline: (name: string) =>
-      `${name} 已在线，目前是只读的：在它的菜单里选「允许操作」，Agent 才能使用它。`,
+      `${name} 已在线，目前是只读的：在它的菜单里选“允许操作”，Agent 才能使用它。`,
     doneSaved: (name: string) =>
-      `${name} 已设置好，正在连接，一分钟内会出现在列表里。它目前是只读的：在它的菜单里选「允许操作」，Agent 才能使用它。`,
+      `${name} 已设置好，正在连接，一分钟内会出现在列表里。它目前是只读的：在它的菜单里选“允许操作”，Agent 才能使用它。`,
   },
   swarmDevices: {
     title: "设备",
@@ -6335,21 +6461,23 @@ const zhHans: Messages = {
     cloudVmRunner: "计算主机",
     cloudVmNotCreated: "尚未创建",
     cloudVmOff: "不可用",
-    cloudVmUnavailable: "无法读取云电脑。请刷新后重试。",
+    cloudVmUnavailable: "无法读取云电脑。刷新后重试。",
     cloudflare: "Cloudflare",
     runnerNamed: (name: string) => `Runner ${name}`,
     otherHost: "不属于本组织 Runner 的 Agent VMM Host",
     placementConflict:
-      "此 Agent Swarm 有多台可用 VMM Host。请先确定一台 Host，再分配新任务。",
+      "此 Agent Swarm 有多台可用 VMM Host。先确定一台 Host，再分配新任务。",
     noRunner: "无",
     runnerChoiceNote:
-      "计算主机为此 Agent Swarm 准备 VMM Station。如安装命令丢失，请先撤销该主机的授权，再重新安装。",
+      "计算主机为此 Agent Swarm 准备 VMM Station。如安装命令丢失，先撤销该主机的授权，再重新安装。",
     chooseRunner: "选择 Runner",
     chooseRunnerTitle: "为 VMM Station 选择 Runner",
     chooseRunnerBody:
       "Runner 会为此 Agent Swarm 安装 Agent VMM Host 并准备 Station。一个 Agent Swarm 只能使用一台 Runner。",
     chooseRunnerSubmit: "使用此 Runner",
     removeRunner: "撤销主机授权",
+    removeRunnerTitle: (name: string) => `撤销“${name}”的主机授权？`,
+    keepAuthorization: "保留授权",
     removeRunnerBody: (name: string) =>
       `撤销 ${name} 在此 Agent Swarm 中的授权？VMM 安装授权将失效，主机将不能再接收新任务。`,
     runnerStates: {
@@ -6379,16 +6507,20 @@ const zhHans: Messages = {
     allowOperations: "允许操作",
     blockOperations: "改为只读",
     disconnect: "断开连接",
-    disconnectTitle: "断开设备连接",
+    disconnectTitle: (name: string) => `断开设备“${name}”的连接？`,
+    keepConnected: "保持连接",
+    disconnectConfirm: "断开设备",
     disconnectBody: (name: string) =>
       `断开 ${name} 的连接？它的 station 当前连接会停止，设备仍保留在此 Agent Swarm 中。`,
     delete: "删除",
-    deleteTitle: "删除设备",
+    deleteTitle: (name: string) => `删除设备“${name}”？`,
+    keepDevice: "保留设备",
+    deleteConfirm: "删除设备",
     deleteBody: (name: string) =>
       `删除 ${name}？设备会断开连接并从此 Agent Swarm 中移除，使用它的 Agent 将不可用。`,
     runnerLabel: "Runner",
     noRunnersTitle: "没有已连接的 Runner",
-    noRunnersBody: "请先在 Runners 中连接一台 Runner。",
+    noRunnersBody: "先在 Runners 中连接一台 Runner。",
     openRunners: "打开 Runners",
     checkRunners: "重新查找 Runner",
     runnersLoading: "正在查找在线 Runner",
@@ -6399,8 +6531,8 @@ const zhHans: Messages = {
       "在 Linux arm64 服务器或 Apple 芯片的 Mac 上运行命令，将它加入此项目。在 Linux 上它会请求管理员权限；在 Mac 上请用保持登录的用户运行，不要加 sudo。",
     generateHostCommand: "生成安装命令",
     computeNote: "项目的目标状态和就绪情况。基础设施提供方不向成员展示。",
-    computeUnavailable: "无法加载 Compute 就绪状态，请稍后重试。",
-    computeEmpty: "请先为此项目连接一个 Compute Node，再创建工作负载。",
+    computeUnavailable: "无法加载 Compute 就绪状态，稍后重试。",
+    computeEmpty: "先为此项目连接一个 Compute Node，再创建工作负载。",
     columnEnvironment: "环境",
     columnIntent: "目标状态",
     columnReadiness: "就绪情况",
@@ -6415,13 +6547,13 @@ const zhHans: Messages = {
     androidTitle: "Android 设置",
     androidNote:
       "连接一台支持 KVM 的 Linux 主机，让此 Agent Swarm 中的 Agent 可以操作 Android。",
-    androidUnavailable: "无法加载 Android 准入状态，请稍后重试。",
+    androidUnavailable: "无法加载 Android 准入状态，稍后重试。",
     androidNotEntitled:
-      "此组织没有 Android 设备授权，无法设置 Android。请联系你的平台管理员。",
+      "此组织没有 Android 设备授权，无法设置 Android。联系你的平台管理员。",
     allowedProfiles: (profiles: string) => `允许的配置：${profiles}`,
     oneLease: "同时只能有一个租约",
     androidRegistered: "Android 设备已注册到此 Agent Swarm。",
-    androidAskAdmin: "请联系平台管理员为此 Agent Swarm 注册 Android 设备。",
+    androidAskAdmin: "联系平台管理员为此 Agent Swarm 注册 Android 设备。",
     androidSetups: {
       connected: "已连接",
       needs_attention: "需要处理",
@@ -6540,7 +6672,7 @@ const zhHans: Messages = {
     privateChat: (app: string) => `${app} 私聊`,
     groupChat: (app: string) => `${app} 群聊`,
     privateChatWith: (app: string, name: string) => `${app} 与 ${name} 的私聊`,
-    namedChat: (app: string, name: string) => `${app}「${name}」`,
+    namedChat: (app: string, name: string) => `${app}“${name}”`,
     targetTask: "任务",
     runsTask: "运行这个任务",
     neverRun: "从未",
@@ -6561,7 +6693,7 @@ const zhHans: Messages = {
     editTitle: "修改运行时间",
     editBody: (agent: string, text: string) =>
       text
-        ? `${agent}：「${text}」。Agent 会在新的时间收到同样的内容。`
+        ? `${agent}：“${text}”。Agent 会在新的时间收到同样的内容。`
         : `${agent}。Agent 会在新的时间收到同样的内容。`,
     repeat: "运行",
     presets: {
@@ -6585,12 +6717,15 @@ const zhHans: Messages = {
       "6": "星期六",
     } as Record<string, string>,
     saveTime: "保存",
-    pickTime: "请选择时间。",
-    pickDateTime: "请选择日期和时间。",
-    pickInterval: "请输入大于 0 的整数。",
+    pickTime: "选择时间。",
+    pickDateTime: "选择日期和时间。",
+    pickInterval: "输入大于 0 的整数。",
     pickLoopInterval: "间隔需在 5 分钟至 24 小时之间。",
     end: "结束",
-    endTitle: "结束循环任务",
+    endTitle: (name?: string) =>
+      name?.trim() ? `结束“${name.trim()}”？` : "结束循环任务？",
+    keepLoop: "保留循环任务",
+    endConfirm: "结束循环任务",
     endBody: "循环任务会停止，不再运行。",
     endTaskBody: "循环任务会停止，不再运行；它所属的任务也会一起取消。",
     runsOf: (count: number, max: number) => `已运行 ${count}/${max} 次`,
@@ -6668,14 +6803,17 @@ const zhHans: Messages = {
     editDialogSubtitle: "Agent 会按新时间执行同样的任务内容。",
     openTask: "查看关联任务",
     delete: "删除",
-    deleteTitle: "删除定时计划",
+    deleteTitle: (name?: string) =>
+      name?.trim() ? `删除“${name.trim()}”？` : "删除定时计划？",
+    keepSchedule: "保留定时计划",
+    deleteConfirm: "删除定时计划",
     deleteBody: "定时计划会立即停止触发。任务会保留历史记录。",
   },
   alwaysOn: {
     title: "常驻沙箱",
     taskTitle: "常驻沙箱",
     organizationSeats: (occupied, limit) => `已用 ${occupied} / ${limit} 席`,
-    noQuota: "本组织暂未开通 Always-On 常驻额度，请联系平台开通。",
+    noQuota: "本组织暂未开通 Always-On 常驻额度，联系平台开通。",
     noSandbox: "任务需要有正在运行的沙箱。",
     unavailable: "无法加载沙箱常驻状态。",
     inactive: "未开启",
@@ -6695,6 +6833,9 @@ const zhHans: Messages = {
     disk: "此 Swarm 没有持久卷，重要文件请存入 Git 或云盘。",
     release: "释放常驻",
     confirmRelease: "释放常驻",
+    confirmReleaseTitle: (label?: string) =>
+      label?.trim() ? `释放“${label.trim()}”的常驻沙箱？` : "释放常驻沙箱？",
+    keepAlwaysOn: "保持常驻",
     releaseTask: "释放后，沙箱恢复正常空闲回收。",
     releaseWorkload: (label, id) =>
       `释放 ${label}（${id}）上的常驻租约。释放后，沙箱恢复正常空闲回收。`,
@@ -6743,10 +6884,13 @@ const zhHans: Messages = {
     scheduleTitle: "定时计划",
     scheduleNone: "此任务不会重复执行。",
     scheduleMissing: "该定时计划已不存在。",
-    scheduleUnavailable: "无法加载定时计划，请稍后重试。",
+    scheduleUnavailable: "无法加载定时计划，稍后重试。",
     addSchedule: "添加定时计划",
     editSchedule: "编辑",
     deleteSchedule: "删除定时计划",
+    deleteScheduleTitle: (name?: string) =>
+      name?.trim() ? `删除“${name.trim()}”的定时计划？` : "删除定时计划？",
+    keepSchedule: "保留定时计划",
     deleteScheduleBody: "定时计划会立即停止触发。任务会保留历史记录。",
     delete: "删除",
     scheduleSaved: "任务定时计划已保存。",
@@ -6786,22 +6930,21 @@ const zhHans: Messages = {
     departmentLabel: "所属部门",
     unassigned: "未分配",
     inheritedNone: "未分配部门的 Agent Swarm 默认与其他部门隔离。",
-    inheritedEmpty: (dept: string) => `「${dept}」当前未设置部门级搜索范围。`,
-    inheritedSummary: (dept: string, targets: string) =>
-      `继承自「${dept}」：${targets}`,
+    inheritedEmpty: (dept: string) => `“${dept}”当前未设置部门级搜索范围。`,
+    inheritedSummary: (dept: string, targets: string) => `继承自“${dept}”：${targets}`,
     inheritedBadge: "由所属部门继承",
     extraSearchLabel: "额外可搜索范围",
     taskModelTitle: "默认任务模型",
     taskModelNote: "除非 Router 指定了其他模型，任务都使用这个模型。",
     taskModelLabel: "模型",
-    taskModelUnavailable: "无法读取默认任务模型，请稍后重试。",
+    taskModelUnavailable: "无法读取默认任务模型，稍后重试。",
     taskModelUnserved:
-      "当前没有已启用的账户能提供这个模型，未指定模型的任务将无法运行。请在这里改选其他模型，或在“设置 > AI 模型”中启用能提供它的账户。",
+      "当前没有已启用的账户能提供这个模型，未指定模型的任务将无法运行。在这里改选其他模型，或在“设置 > AI 模型”中启用能提供它的账户。",
     taskPlaceTitle: "任务的默认运行位置",
     taskPlaceNote:
       "除非 Router 指定了其他位置，任务都在这里运行。使用只能在 Salix 中运行的模型的任务留在 Salix。",
     taskPlaceLabel: "位置",
-    taskPlaceUnavailable: "无法读取任务的默认运行位置，请稍后重试。",
+    taskPlaceUnavailable: "无法读取任务的默认运行位置，稍后重试。",
     accessTitle: "访问权限",
     accessNote: "组织所有者和管理员始终是这个 Agent Swarm 的管理员。",
     addUser: "添加用户",
@@ -6818,20 +6961,23 @@ const zhHans: Messages = {
     granted: (relative: string) => `授权于${relative}`,
     remove: "移除",
     removeFor: (name: string) => `移除 ${name}`,
-    removeTitle: "移除访问权限",
+    removeTitle: (name: string, swarm: string) => `从 ${swarm} 移除 ${name}？`,
+    keepAccess: "保留访问权限",
+    removeConfirm: "移除访问权限",
     removeBody: (name: string, swarm: string) => `${name} 将无法再访问 ${swarm}。`,
     addTitle: "添加用户",
     addBody: (swarm: string) =>
       `通过邮箱为某人授予 ${swarm} 的访问权限。对方使用这个邮箱登录。`,
     emailLabel: "邮箱",
     emailPlaceholder: "name@company.com",
-    emailRequired: "请输入邮箱地址。",
+    emailRequired: "输入邮箱地址。",
     roleLabel: "角色",
     dangerTitle: "危险操作",
     archiveNote:
-      "归档后，这个 Agent Swarm 会从列表中隐藏。请先在“连接”页面停用所有 IM 连接，并在任务的定时视图中删除所有定时计划。",
+      "归档后，这个 Agent Swarm 会从列表中隐藏。先在“连接”页面停用所有 IM 连接，并在任务的定时视图中删除所有定时计划。",
     archive: "归档 Agent Swarm",
-    archiveTitle: "归档 Agent Swarm",
+    archiveTitle: (name: string) => `归档“${name}”？`,
+    keepSwarm: "保留 Agent Swarm",
     archiveBody: (swarm: string) =>
       `${swarm} 将从 Agent Swarm 列表中隐藏。归档无法撤销。`,
     archived: "这个 Agent Swarm 已归档。",
@@ -6875,8 +7021,8 @@ const zhHans: Messages = {
     admitted: "此组织可用",
     notAdmitted: "此组织不可用",
     admissionUnavailable: "不可用",
-    androidNotAdmitted: "你的组织未开通 Android 设备访问。请联系平台管理员。",
-    androidUnavailable: "Android 准入状态暂不可用，请稍后重试。",
+    androidNotAdmitted: "你的组织未开通 Android 设备访问。联系平台管理员。",
+    androidUnavailable: "Android 准入状态暂不可用，稍后重试。",
     goToDevices: "前往设备",
     mcpTitle: "MCP 服务器",
     mcpNote: "每个服务器使用其下方列出的凭据运行。",
@@ -6886,7 +7032,7 @@ const zhHans: Messages = {
     reconnect: "重新连接",
     disconnect: "断开连接",
     setUpMessaging: "在连接中设置",
-    oauthFailed: "无法连接该账号，请重试。",
+    oauthFailed: "无法连接该账号，重试。",
     composioDisconnect: "在“连接”页面的 Composio 连接列表中断开此账号。",
     signInPerPerson: "每个人第一次使用时在聊天里登录。",
   },
@@ -6898,13 +7044,13 @@ const zhHans: Messages = {
     useCommand: "改用命令连接",
     popupBlocked: "浏览器拦住了 Monoid 窗口。允许本站弹出窗口后再试，或改用命令连接。",
     popupUnavailable: "Monoid 一键连接页暂未响应。请再试一次，或改用命令连接。",
-    awaitingPopup: "请在 Monoid 窗口里完成",
+    awaitingPopup: "在 Monoid 窗口里完成",
     linkingPopup: (ws: string, st: string) => `正在连接 ${ws}（${st}）`,
     showWindow: "回到那个窗口",
     retry: "再试一次",
     lineHint:
       "在 Monoid Web 端 → 添加连接 → 选 Comma for Teams，粘贴这一行即可。只显示这一次。",
-    lineLost: "连接指令只显示一次。如果没有复制，请重新生成。",
+    lineLost: "连接指令只显示一次。如果没有复制，重新生成。",
     waiting: "等待连接…",
     newLine: "重新生成",
     cancel: "取消",
@@ -6912,7 +7058,10 @@ const zhHans: Messages = {
     badgeOffline: "离线",
     badgeUpdate: "需升级",
     badgeRouter: "已接管 Router",
-    disconnectTitle: "断开 Monoid？",
+    disconnectTitle: (name: string) => `断开“${name}”？`,
+    keepConnected: "保持连接",
+    disconnectConfirm: "断开 Monoid",
+    keepRouter: "保持当前 Router",
     disconnectBody: (station: string) =>
       `${station} 不再接这个 Agent Swarm 的 Task，它在这里的用量和对话也会移除。`,
     disconnectRouter: "Router 会回到云端。",
@@ -6920,14 +7069,14 @@ const zhHans: Messages = {
     routerHint: "开启后由该 Monoid 负责群聊回复与任务派发。",
     routerOffline: "Monoid 离线，新消息会等它重新连上。",
     routerNeedsOnline: "Monoid 离线，重新连上后才能开启。",
-    routerUpdate: "请先升级 Monoid，才能作为 Router。",
+    routerUpdate: "先升级 Monoid，才能作为 Router。",
     routerOnTitle: "用 Monoid 作为 Router？",
     routerOnBody: (station: string) =>
       `新消息交给 ${station}，不再交给云端。随时可以关闭。`,
-    routerOnConfirm: "开启",
+    routerOnConfirm: "设为 Router",
     routerOffTitle: "不再用 Monoid 作为 Router？",
     routerOffBody: "新消息重新交给云端的 Router。Monoid 保持连接。",
-    routerOffConfirm: "关闭",
+    routerOffConfirm: "停止使用 Monoid",
     usage: (days: number) => `按人的用量（最近 ${days} 天）`,
     noUsage: "Monoid 还没有用量数据。",
     person: "人",
@@ -6978,7 +7127,7 @@ const zhHans: Messages = {
     unavailable: "运行时暂时无法访问，技能列表可能不完整。",
     overBudget: "Miniskill 选择超出请求预算。请缩短描述或停用不用的 miniskill。",
     noAgentTitle: "尚无运行时 Agent",
-    noAgentBody: "管理 Agent Swarm 技能前，请先创建或绑定一个 Agent。",
+    noAgentBody: "管理 Agent Swarm 技能前，先创建或绑定一个 Agent。",
     goToAgents: "前往 Agents",
     customTitle: "自定义技能",
     customNote: (agent: string) =>
@@ -6992,7 +7141,9 @@ const zhHans: Messages = {
     view: (name: string) => `查看 ${name}`,
     delete: "删除",
     deleteLabel: (name: string) => `删除 ${name}`,
-    deleteTitle: "删除技能",
+    deleteTitle: (name: string) => `删除技能“${name}”？`,
+    keepSkill: "保留技能",
+    deleteConfirm: "删除技能",
     deleteBody: (name: string) => `删除 ${name}？此 Agent Swarm 将立即失去该技能。`,
     deleteReasons: {
       read_only: "只读技能",
@@ -7011,7 +7162,7 @@ const zhHans: Messages = {
     createSubmit: "创建技能",
     nameLabel: "名称",
     storedAs: (location: string) => `存储为 ${location}`,
-    storedHint: "请使用字母或数字。",
+    storedHint: "使用字母或数字。",
     descriptionLabel: "Agent Swarm 应在什么时候使用它？",
     activationLabel: "激活方式",
     activations: {
@@ -7027,9 +7178,9 @@ const zhHans: Messages = {
     messagingNote: "成员通过这些渠道联系此 Agent Swarm，并在这里收到回复。",
     accountsTitle: "账号",
     accountsNote: "此 Agent Swarm 的 agent 使用的第三方账号。",
-    preparing: "Agent Swarm 仍在准备中，请稍后重试。",
-    unavailable: "运行时暂不可用，请稍后重试。",
-    oauthFailed: "无法连接该账号，请重试。",
+    preparing: "Agent Swarm 仍在准备中，稍后重试。",
+    unavailable: "运行时暂不可用，稍后重试。",
+    oauthFailed: "无法连接该账号，重试。",
     enable: "启用",
     disable: "停用",
     delete: "删除",
@@ -7051,7 +7202,9 @@ const zhHans: Messages = {
       revoked: "已撤销",
       error: "出错",
     } as Record<string, string>,
-    deleteTitle: "删除连接",
+    deleteTitle: (name: string) => `删除连接“${name}”？`,
+    keepConnection: "保留连接",
+    deleteConfirm: "删除连接",
     deleteBody: (id: string) => `删除 ${id}？其服务商应用将可供其他 Agent Swarm 使用。`,
     runChecks: "运行检查",
     running: "运行中",
@@ -7060,7 +7213,7 @@ const zhHans: Messages = {
     feishuConnects: "飞书连接",
     feishuEmpty: "还没有飞书连接。",
     noFeishuApp: "组织还没有启用群机器人的飞书应用。",
-    askOrgAdmin: "请联系组织管理员添加。",
+    askOrgAdmin: "联系组织管理员添加。",
     setUpFeishuApp: "设置飞书应用",
     connectFeishu: "连接飞书应用",
     feishuApp: "飞书应用",
@@ -7081,12 +7234,12 @@ const zhHans: Messages = {
     },
     routeNext: {
       ready: "飞书控制台的步骤通过后，在飞书群里发送一条真实的 @Comma 消息。",
-      disabled: "测试群机器人前，请先启用此飞书连接。",
+      disabled: "测试群机器人前，先启用此飞书连接。",
       missing_router:
-        "此 Agent Swarm 的路由 agent 尚未就绪。请稍后重新检查；如持续出现，请联系支持。",
-      unknown: "请稍后重新检查；无法确认路由及其路由 agent。",
+        "此 Agent Swarm 的路由 agent 尚未就绪。稍后重新检查；如持续出现，联系支持。",
+      unknown: "稍后重新检查；无法确认路由及其路由 agent。",
       not_connected:
-        "请在上方连接一个飞书应用。飞书回调返回 HTTP 200 并不代表此 Agent Swarm 会回复。",
+        "在上方连接一个飞书应用。飞书回调返回 HTTP 200 并不代表此 Agent Swarm 会回复。",
     },
     routeDetails: "消息路由详情",
     routeExplain:
@@ -7121,9 +7274,9 @@ const zhHans: Messages = {
     larkEncryptKey: "Encrypt Key",
     larkEventKeyNote:
       "Lark 用 Verification Token 或 Encrypt Key 为事件签名，两者至少填写一个。",
-    larkAppIdRequired: "请输入 App ID。",
-    larkAppSecretRequired: "请输入 App Secret。",
-    larkEventKeyRequired: "请输入 Verification Token 或 Encrypt Key。",
+    larkAppIdRequired: "输入 App ID。",
+    larkAppSecretRequired: "输入 App Secret。",
+    larkEventKeyRequired: "输入 Verification Token 或 Encrypt Key。",
     larkAppIdValue: (id: string) => `App ID ${id}`,
     larkRequestUrl: "请求地址",
     larkRequestUrlHint:
@@ -7155,7 +7308,7 @@ const zhHans: Messages = {
     missingScopesScanned: (scopes: string) =>
       `应用缺少权限 ${scopes}。重新扫码即可给应用加上。`,
     missingScopesByHand: (scopes: string) =>
-      `应用缺少权限 ${scopes}。请在开发者后台加上这个权限，然后创建应用版本并发布。`,
+      `应用缺少权限 ${scopes}。在开发者后台加上这个权限，然后创建应用版本并发布。`,
     scanToUpdate: "扫码更新",
     scanFeishu: "扫码连接",
     feishuScanTitle: "扫码连接飞书",
@@ -7192,9 +7345,9 @@ const zhHans: Messages = {
     telegramChatsSelectShown: (count: number) => `全选当前 ${count} 个`,
     telegramNoChats: "还没有会话。把 bot 拉进 Telegram 群后，群会出现在这里。",
     telegramReadsAllMessages:
-      "连接时这个 bot 的 privacy mode 是关闭的，它会读到已放行的群里的每条消息。没有 @ 它、没有发命令、也没有回复它的消息不触发模型调用，但会留在它的上下文里。请在 BotFather 里打开 privacy mode，再把 bot 重新拉进群。",
+      "连接时这个 bot 的 privacy mode 是关闭的，它会读到已放行的群里的每条消息。没有 @ 它、没有发命令、也没有回复它的消息不触发模型调用，但会留在它的上下文里。在 BotFather 里打开 privacy mode，再把 bot 重新拉进群。",
     telegramSetupHint:
-      "请保持 privacy mode 开启，也不要把 bot 设为群管理员，否则 bot 会读到群里的每条消息。没有 @ 它、没有发命令、也没有回复它的消息不触发模型调用，但会留在它的上下文里。bot 进群后，请在 BotFather 里关闭 /setjoingroups。",
+      "请保持 privacy mode 开启，也不要把 bot 设为群管理员，否则 bot 会读到群里的每条消息。没有 @ 它、没有发命令、也没有回复它的消息不触发模型调用，但会留在它的上下文里。bot 进群后，在 BotFather 里关闭 /setjoingroups。",
     qqTitle: "QQ",
     qqNote: "在 QQ 群里被 @ 时回复，也可以和机器人私聊。",
     qqConnects: "QQ 机器人",
@@ -7216,7 +7369,7 @@ const zhHans: Messages = {
       "成员在 QQ 输入框输入 / 时看到的菜单。点击快捷项会把它的名称填入输入框；发出后，Agent 收到的是这个快捷项的提示词。",
     qqMenuOwnerPanel:
       "QQ 正在显示在 QQ 机器人管理端创建的指令面板，而不是这里的菜单。在管理端删除那个面板后，这里的菜单才会显示。",
-    qqMenuFailed: "QQ 没有接受这份菜单，请重新保存。",
+    qqMenuFailed: "QQ 没有接受这份菜单，重新保存。",
     qqMenuItem: (index: number) => `快捷项 ${index}`,
     qqMenuName: "名称",
     qqMenuNameHint: "最多 14 个字符，一个汉字算两个。",
@@ -7240,13 +7393,13 @@ const zhHans: Messages = {
     wecomEmpty: "还没有连接企业微信机器人。",
     addWecom: "添加企业微信机器人",
     wecomDialogNote:
-      "在企业微信管理后台打开「工作台 → 智能机器人」，新建一个 API 模式、使用长连接的机器人，把它的 Bot ID 和 Secret 粘贴到这里。建议由企业的超级管理员创建机器人，这样企业微信给出的才是成员在企业里的账号。",
+      "在企业微信管理后台打开“工作台 → 智能机器人”，新建一个 API 模式、使用长连接的机器人，把它的 Bot ID 和 Secret 粘贴到这里。建议由企业的超级管理员创建机器人，这样企业微信给出的才是成员在企业里的账号。",
     wecomBotId: "Bot ID",
     wecomSecret: "Secret",
     wecomOnline: "在线",
     wecomOffline: "离线，正在重连",
     wecomSetupHint:
-      "长连接由 Comma 维持，不需要填回调地址。企业微信每个机器人同一时间只能有一条长连接：不要在别处使用这个机器人，后台的「调试」也不要用。把机器人的可见范围设成要用它的人。机器人只能加入企业内部群，不能加入有外部联系人的群；在群里，它只收得到 @ 它的消息。",
+      "长连接由 Comma 维持，不需要填回调地址。企业微信每个机器人同一时间只能有一条长连接：不要在别处使用这个机器人，后台的“调试”也不要用。把机器人的可见范围设成要用它的人。机器人只能加入企业内部群，不能加入有外部联系人的群；在群里，它只收得到 @ 它的消息。",
     slackTitle: "Slack",
     slackNote: "接收应用的 @ 消息，并在 Slack 中回复。",
     slackConnects: "Slack 连接",
@@ -7318,13 +7471,15 @@ const zhHans: Messages = {
     signalEmpty: "还没有连接 Signal 聊天。",
     newCode: "生成连接码",
     codeNote: (number: string) =>
-      `请在 10 分钟内通过 Signal 向 ${number} 发送这条消息。它只显示一次。`,
+      `在 10 分钟内通过 Signal 向 ${number} 发送这条消息。它只显示一次。`,
     codeLabel: "Signal 消息",
     done: "完成",
     signalGroup: "Signal 群组",
     person: "个人",
     disconnectFor: (name: string) => `断开 ${name}`,
-    disconnectChatTitle: "断开 Signal 聊天",
+    disconnectChatTitle: (name: string) => `断开 Signal 聊天“${name}”？`,
+    keepConnected: "保持连接",
+    disconnectChatConfirm: "断开聊天",
     disconnectChatBody: (name: string) => `断开 ${name}？正在进行的通话会立即结束。`,
     bindingsTruncated: (count: number) => `仅显示前 ${count} 个聊天。`,
     networkTitle: "网络",
@@ -7365,7 +7520,8 @@ const zhHans: Messages = {
     tailnetAddresses: "地址",
     tailnetKeyExpiry: "密钥过期时间",
     tailnetNever: "永不",
-    tailnetDisconnectTitle: "断开 Tailscale",
+    tailnetDisconnectTitle: "断开 Tailscale？",
+    tailnetDisconnectConfirm: "断开 Tailscale",
     tailnetDisconnected: "Tailscale 已断开。",
     tailnetDisconnectBody:
       "断开此 Agent Swarm 与 tailnet 的连接？节点会登出，重新连接需要新的登录链接。",
@@ -7373,7 +7529,7 @@ const zhHans: Messages = {
     accountsEmpty: "还没有已连接的账号。",
     platformsTitle: "连接账号",
     platformsNote: "组织的 OAuth 设置决定能否连接某个平台。",
-    noPlatforms: "暂无可用的 OAuth 平台，请稍后重试。",
+    noPlatforms: "暂无可用的 OAuth 平台，稍后重试。",
     ready: "就绪",
     setupRequired: "需要设置",
     connectFor: (name: string) => `连接 ${name}`,
@@ -7391,15 +7547,16 @@ const zhHans: Messages = {
     secretNamePlaceholder: "expense-api",
     adminsOnly: "只有 Agent Swarm 管理员才能连接账号。",
     orgAdminRequired: "组织管理员需要先配置平台，才能连接账号。",
-    disconnectAccountTitle: "断开账号",
+    disconnectAccountTitle: (name: string) => `断开“${name}”？`,
+    disconnectAccountConfirm: "断开账号",
     disconnectAccountBody: (name: string) => `断开 ${name}？agent 将无法再使用它。`,
     composioTitle: "通过 Composio 连接应用",
     composioNote:
       "通过 Composio 连接工具包，让此 Agent Swarm 的 agent 可以在其中操作。整个组织共用一个 Composio API Key。",
     composioUnavailable: "运行时暂时无法访问，连接状态可能不完整。",
     composioNotConfigured: "连接需要先为组织设置一次 Composio API Key。",
-    composioAskOrgAdmin: "请联系组织管理员设置。",
-    askSwarmAdmin: "请联系 Swarm 管理员",
+    composioAskOrgAdmin: "联系组织管理员设置。",
+    askSwarmAdmin: "联系 Swarm 管理员",
     composioConnectFor: (name: string) => `通过 Composio 连接 ${name}`,
     composioDisconnectFor: (name: string) => `断开 ${name} 的 Composio 连接`,
     providers: {
@@ -7469,7 +7626,7 @@ const zhHans: Messages = {
     disconnectBody:
       "断开连接会从插件及其依赖的 MCP 服务器中移除此凭据。你可以随时重新连接。",
     oauthCodeDisconnectBody:
-      "断开连接将停止该 Agent Swarm 中活跃的 Colab GPU VM。如果凭据已失效，请先使用同一 Google 账号重新连接，待活跃 VM 停止后再断开。",
+      "断开连接将停止该 Agent Swarm 中活跃的 Colab GPU VM。如果凭据已失效，先使用同一 Google 账号重新连接，待活跃 VM 停止后再断开。",
     signInWithGoogle: "使用 Google 账号登录",
     oauthCodeStep1: "1. 打开 Google 登录页面并同意授权。",
     oauthCodeStep2: "2. 将授权码或完整回调链接粘贴到下方。",
@@ -7485,7 +7642,7 @@ const zhHans: Messages = {
       secret: "在下一页填写之前，不会保存任何内容。",
     } as Record<string, string>,
     secretFieldsNote:
-      "保存一个值。系统需要多个值时（例如 App ID 和它的 Secret），请添加字段。",
+      "保存一个值。系统需要多个值时（例如 App ID 和它的 Secret），添加字段。",
     secretFieldsListNote:
       "下一页会逐个填写这些字段，agent 按字段名使用。可以显示的值（例如租户编号）请取消勾选“保密”。",
     fieldsTitle: "字段",
@@ -7511,6 +7668,10 @@ const zhHans: Messages = {
     connecting: "正在连接",
     disconnect: "断开连接",
     disconnecting: "正在断开",
+    disconnectTitle: (name: string) => `断开“${name}”？`,
+    keepConnected: "保持连接",
+    disconnectAccount: "断开账号",
+    disconnectingAccount: "正在断开账号…",
   },
   plugins: {
     title: "插件",
@@ -7537,11 +7698,11 @@ const zhHans: Messages = {
       oauth_requirements: "OAuth",
       im_connect_requirements: "消息",
     },
-    refHint: "每行一个。结构化引用请使用 JSON 对象。",
+    refHint: "每行一个。结构化引用使用 JSON 对象。",
     invalidRef: (group: string) => `${group}：每一行必须是 ID 或 JSON 对象。`,
     editTitle: (name: string) => `编辑 ${name}`,
     nameLabel: "名称",
-    nameRequired: "请输入名称。",
+    nameRequired: "输入名称。",
     descriptionLabel: "描述",
     destinationLabel: "设置入口",
     noDestination: "无设置链接",
@@ -7587,16 +7748,16 @@ const zhHans: Messages = {
     localTime: "时间以你的本地时区显示",
     emptyTitle: "当前准备范围内没有会议。",
     emptyBody:
-      "仅包含所选日历和会议系列。若缺少会议，请在准备设置中检查日历账号及选择范围。",
+      "仅包含所选日历和会议系列。若缺少会议，在准备设置中检查日历账号及选择范围。",
     healthIncomplete: "日历状态尚不完整或正在等待同步，列表为空不代表没有会议。",
     truncated: "还有更多会议，此页面最多显示 20 场。",
     membersTruncated:
       "此页面最多读取 25 位成员的日历、显示 20 场会议，部分会议未列出。",
-    membersEmptyBody: "仅包含成员自己拥有的日历。若缺少会议，请确认该成员已接入日历。",
+    membersEmptyBody: "仅包含成员自己拥有的日历。若缺少会议，确认该成员已接入日历。",
     untitled: "未命名会议",
     statuses: {
       updating: ["更新中", "正在等待最新设置生效。"],
-      failed: ["需要关注", "会议准备未能完成，请刷新查看当前状态。"],
+      failed: ["需要关注", "会议准备未能完成，刷新查看当前状态。"],
       queued: ["已提交发送", "通知已提交发送，此处尚未确认收件人是否收到。"],
       not_sent: ["未发送", "发送时间已过，或会议信息已发生变化。"],
       ready: ["已就绪", "团队准备内容已就绪，将发送到所选频道。"],
@@ -7615,8 +7776,8 @@ const zhHans: Messages = {
     recipientsTitle: "私信提醒对象",
     sharedPreparation: "团队准备内容",
     loading: "正在加载",
-    noReport: "尚未保存团队准备内容。请打开日历事件查看邀请和议程。",
-    reportFailed: "会议信息已变化或准备内容不可用，请刷新会议列表。",
+    noReport: "尚未保存团队准备内容。打开日历事件查看邀请和议程。",
+    reportFailed: "会议信息已变化或准备内容不可用，刷新会议列表。",
     teamOnly: "此页面仅展示团队内容，不展示个人报告。",
     close: "关闭",
     historyChannel: (channel: string) =>
@@ -7701,8 +7862,8 @@ const zhHans: Messages = {
     scopesReady:
       "当前机器人已具备向参会人发送私信所需的 Slack 权限。开启频道通知时，仅向有个人建议的参会人发送私信；关闭频道通知时，也会发送基础提醒。",
     scopesMissing: (scopes: string) =>
-      `请重新连接此机器人，并授予缺少的 Slack 权限：${scopes}。`,
-    scopesUnknown: "无法确认当前机器人的 Slack 权限。请重新连接后再开启参会人私信。",
+      `重新连接此机器人，并授予缺少的 Slack 权限：${scopes}。`,
+    scopesUnknown: "无法确认当前机器人的 Slack 权限。重新连接后再开启参会人私信。",
     manageSlack: "管理 Slack 连接",
     moreTitle: "其他会议操作",
     writeback: "同时将准备内容写入日历事件",
@@ -7712,12 +7873,12 @@ const zhHans: Messages = {
     save: "保存并启用",
     footnote: "设置变更将应用于后续工作，已提交发送的消息无法在此撤回。",
     needCalendar: "请至少选择一个日历。",
-    needChannelMembers: "请选择团队频道，或开启“入会通知和纪要私信发给组织者”。",
+    needChannelMembers: "选择团队频道，或开启“入会通知和纪要私信发给组织者”。",
     needChannelJoin:
-      "请选择团队频道，或关闭频道通知并开启“入会通知和纪要私信发给组织者”。",
-    needChannelPrepare: "请选择团队频道，或关闭频道通知并开启“向参会人发送私信提醒”。",
-    needSeries: "请选择一个会议或系列。",
-    needCalendarFirst: "请先选择一个日历。",
+      "选择团队频道，或关闭频道通知并开启“入会通知和纪要私信发给组织者”。",
+    needChannelPrepare: "选择团队频道，或关闭频道通知并开启“向参会人发送私信提醒”。",
+    needSeries: "选择一个会议或系列。",
+    needCalendarFirst: "先选择一个日历。",
     googleCalendar: (account: string) => `Google 日历 · ${account}`,
     savedNotice: "设置已保存，将在下一次日历同步时生效。",
     destinationTitle: "提醒、通知和纪要发到哪里",
@@ -7732,7 +7893,7 @@ const zhHans: Messages = {
       feishu_lark: "飞书/Lark 日历",
     } as Record<string, string>,
     autojoinHint:
-      "会加入 Google Meet 和飞书/Lark 会议；Zoom 和 Microsoft Teams 会议只做会前准备。飞书/Lark 会议需要这个 Agent Swarm 里有同一组织的飞书/Lark 机器人，并且主持人开启「智能纪要」并允许智能伙伴入会。",
+      "会加入 Google Meet 和飞书/Lark 会议；Zoom 和 Microsoft Teams 会议只做会前准备。飞书/Lark 会议需要这个 Agent Swarm 里有同一组织的飞书/Lark 机器人，并且主持人开启“智能纪要”并允许智能伙伴入会。",
     needMembersAction: "自动入会和会前私信至少开一个。",
     larkDeliveryOrganizerHint:
       "按邮箱找到组织者，发到他和机器人的单聊。找不到组织者时，发给日历上有这场会的成员；都找不到时发到通知群。",
@@ -7758,10 +7919,10 @@ const zhHans: Messages = {
     larkSearchPlaceholder: "搜索组织内的公开日历",
     larkSearch: "搜索",
     larkIdLabel: "或填日历 ID",
-    larkIdPlaceholder: "feishu.cn_...@group.calendar.feishu.cn",
+    larkIdPlaceholder: "feishu.cn_…@group.calendar.feishu.cn",
     larkAdd: "添加",
     larkNoResults: "没有名称匹配的公开日历。",
-    larkAdded: (name: string) => `已添加「${name}」，已在下方勾选。`,
+    larkAdded: (name: string) => `已添加“${name}”，已在下方勾选。`,
     larkMembersHint:
       "每位成员用机器人登录一次（连接 → 账号，或在聊天里让机器人发登录链接）。机器人读他们的主日历。同一场会不论在多少人的日历里都只处理一次。",
     larkMemberAccounts: (count: number) => `已有 ${count} 位成员登录`,
@@ -7776,10 +7937,10 @@ const zhHans: Messages = {
     larkAttendeeDms: "由机器人给参会人发私信提醒",
     larkAttendeeDmsHint:
       "参会人取自日程里的参与人，提醒发到他们和机器人的单聊。开启共享的会前准备时，仅向有个人建议的参会人发送私信；关闭时，也会发送基础提醒。",
-    needChat: "请选择通知群，或关闭共享的会前准备。",
-    needChatMembers: "请选择通知群，或开启“入会通知和纪要私信发给组织者”。",
+    needChat: "选择通知群，或关闭共享的会前准备。",
+    needChatMembers: "选择通知群，或开启“入会通知和纪要私信发给组织者”。",
     needChatJoin:
-      "请选择通知群，或关闭共享的会前准备并开启“入会通知和纪要私信发给组织者”。",
+      "选择通知群，或关闭共享的会前准备并开启“入会通知和纪要私信发给组织者”。",
     needDelivery: "共享的会前准备、私信提醒和自动入会至少开一个。",
     larkHistoryChannel: (channel: string) =>
       `仅显示 ${channel} 的会议记录，不包含私密群或其他群聊。`,
@@ -7802,14 +7963,14 @@ const zhHans: Messages = {
     emptyBody:
       "在下方选择 Agent Swarm 和它的机器人并保存。首次保存后显示成员和运行记录。",
     noSwarmsBody:
-      "每日简报由 Agent Swarm 的 Slack、飞书或 Lark 机器人发送。请先创建 Agent Swarm 并连接其中一个。",
+      "每日简报由 Agent Swarm 的 Slack、飞书或 Lark 机器人发送。先创建 Agent Swarm 并连接其中一个。",
     settingsTitle: "设置",
     enabled: "发送每日简报",
     swarm: "Agent Swarm",
     bot: "机器人",
     selectBot: "选择机器人",
-    noBots: "这个 Agent Swarm 还没有 Slack、飞书或 Lark 机器人，请在它的连接页面添加。",
-    botsUnavailable: "无法读取机器人，请填写连接 ID。",
+    noBots: "这个 Agent Swarm 还没有 Slack、飞书或 Lark 机器人，在它的连接页面添加。",
+    botsUnavailable: "无法读取机器人，填写连接 ID。",
     connectId: "连接 ID",
     providerNames: { slack: "Slack", feishu: "飞书", lark: "Lark" } as Record<
       string,
@@ -7829,8 +7990,8 @@ const zhHans: Messages = {
     teamChannelLoading: "正在读取机器人的群…",
     teamChannelPasteHint: (provider: string): string =>
       provider === "slack"
-        ? "无法读取频道列表。请粘贴机器人所在公开频道的 ID（C 开头），或者留空。"
-        : "无法读取群列表。请粘贴机器人所在公开群的 ID（oc_ 开头），或者留空。",
+        ? "无法读取频道列表。粘贴机器人所在公开频道的 ID（C 开头），或者留空。"
+        : "无法读取群列表。粘贴机器人所在公开群的 ID（oc_ 开头），或者留空。",
     teamChannelInvalid: (provider: string): string =>
       provider === "slack"
         ? "请填 C 开头的频道 ID，或者留空。"
@@ -7839,13 +8000,13 @@ const zhHans: Messages = {
     teamPostAtHint: "每个工作日这个时间发，按多数成员所在的时区。",
     retention: "简报数据保留天数",
     retentionHint: "1 到 90 天。",
-    retentionInvalid: "请输入 1 到 90 之间的整数。",
+    retentionInvalid: "输入 1 到 90 之间的整数。",
     offDays: "放假日",
     offDaysHint: "这些工作日不发简报，比如法定节假日。格式 YYYY-MM-DD，用逗号分隔。",
     workDays: "补班日",
     workDaysHint: "这些周末照常发简报。格式 YYYY-MM-DD，用逗号分隔。",
     datesInvalid: "日期请写成 YYYY-MM-DD，用逗号分隔。",
-    needBot: "请选择 Agent Swarm 和机器人。",
+    needBot: "选择 Agent Swarm 和机器人。",
     save: "保存",
     membersTitle: "成员",
     membersHint: "按邮箱把成员关联到 Slack、飞书或 Lark 用户。",
@@ -7897,7 +8058,7 @@ const zhHans: Messages = {
     columnLastBrief: "上次送达",
     sendNow: "立即发一份",
     requested: "已请求",
-    requestFailed: "请求发送失败，请重试。",
+    requestFailed: "请求发送失败，重试。",
   },
   personalLink: {
     title: "关联个人 Comma 账号",
@@ -7945,11 +8106,11 @@ const zhHans: Messages = {
     personSearchHint:
       "按名字或邮箱搜索。搜不到时可以贴这个人的邮箱或用户 ID，会先查出名字给你确认再保存。",
     personNoResults: "没找到。试试这个人的邮箱或用户 ID。",
-    personMore: "匹配的人更多。请输入更完整的名字或邮箱。",
+    personMore: "匹配的人更多。输入更完整的名字或邮箱。",
     personChoose: "人员",
     personChoosePlaceholder: "选择一个人",
     personChosen: (person: string) => `已选：${person}`,
-    personRequired: "请先搜索并选择一个人。",
+    personRequired: "先搜索并选择一个人。",
     inboundAccess: "谁可以和这个 Agent Swarm 对话",
     inboundAccessHint:
       "作用于飞书和 Lark 连接的入站闸门，在进入群分诊和助手之前拦截。Swarm 负责人始终放行。",
@@ -7959,7 +8120,7 @@ const zhHans: Messages = {
     inboundRestricted: "仅允许白名单内的部门和人员",
     inboundLocked: "这个 Agent Swarm 的白名单固定为组织所有者，不能在这里修改。",
     inboundNoLarkConnects:
-      "请先为这个 Agent Swarm 连接飞书或 Lark，再按部门或人员配置访问白名单。",
+      "先为这个 Agent Swarm 连接飞书或 Lark，再按部门或人员配置访问白名单。",
     inboundEmpty: "尚未添加部门或人员。白名单开启时，目前只有 Swarm 负责人可以触发它。",
     inboundSyncedMembers: (count: number) => `已从飞书/Lark 同步 ${count} 名部门成员。`,
     inboundLeadsAlways: (_count: number) => "Swarm 负责人始终放行，不会被白名单锁出。",
@@ -7968,7 +8129,7 @@ const zhHans: Messages = {
     pendingRequestsHint:
       "申请和这个 Agent Swarm 对话的人。负责人在飞书/Lark 卡片里批准或拒绝。",
     pendingRequestsEmpty: "没有待审批的申请。",
-    pendingRequestsUnavailable: "暂时没加载出来，请稍后再试。",
+    pendingRequestsUnavailable: "暂时没加载出来，稍后再试。",
     pendingReasons: {
       no_directory: "通讯录里读不到这个人",
       no_department: "通讯录里查不到部门",
@@ -7990,13 +8151,14 @@ const zhHans: Messages = {
     departmentSynced: (count: number, when: string | undefined) =>
       [`${count} 人`, when ? `${when}更新` : null].filter(Boolean).join(" · "),
     departmentNotSynced: "稍后自动加载",
-    departmentFailed: "没读到通讯录，请检查应用的通讯录权限。",
+    departmentFailed: "没读到通讯录，检查应用的通讯录权限。",
     departmentTruncated: "超过 2,000 人被截断，请改选更小的部门。",
     inboundUnresolved: (count: number) =>
-      `${count} 位负责人不在飞书/Lark 通讯录里，请把他们加入应用的通讯录范围。`,
+      `${count} 位负责人不在飞书/Lark 通讯录里，把他们加入应用的通讯录范围。`,
     inboundLeadsTruncated: "负责人超过 500 人，部分未放行，请减少负责人。",
-    turnOffTitle: (what: string) => `关闭「${what}」？`,
-    turnOffConfirm: "确认关闭",
+    turnOffTitle: (what: string) => `关闭“${what}”？`,
+    keepProtectionOn: "保持开启",
+    turnOffConfirm: "关闭保护",
     turnOffDenyExternal:
       "关闭后，外部公司的人也能给 Bot 发消息；如果白名单开着，他们仍需在名单里。",
     turnOffRestricted: (denyExternal: boolean): string =>
@@ -8007,7 +8169,7 @@ const zhHans: Messages = {
     recentBlocksHint:
       "最近 7 天 Bot 没有理会的人，不保存消息内容。只有组织所有者和管理员能看到。",
     recentBlocksEmpty: "最近 7 天没有人被拦截。",
-    recentBlocksUnavailable: "暂时没加载出来，请稍后再试。",
+    recentBlocksUnavailable: "暂时没加载出来，稍后再试。",
     recentBlocksAll: (count: number) => `查看全部（${count}）`,
     recentBlocksFewer: "收起",
     blockExternal: "外部公司",
@@ -8022,7 +8184,7 @@ const zhHans: Messages = {
     } as Record<string, string>,
     blockNextSteps: {
       external_sender: "如需放行请找组织所有者",
-      not_in_inbound_whitelist: "要放行请在上方添加",
+      not_in_inbound_whitelist: "要放行在上方添加",
       chat_not_authorized: "请负责人重新拉 Bot 进群",
     } as Record<string, string>,
     blockObserved: "仅记录",
@@ -8039,7 +8201,7 @@ const zhHans: Messages = {
     departmentLoading: "正在加载部门…",
     departmentEmpty: "应用的通讯录权限范围内没有匹配的部门。",
     departmentIncomplete: "部门列表已达单次读取上限，可能未完全展示。",
-    departmentRequired: "请选择一个部门。",
+    departmentRequired: "选择一个部门。",
     departmentIncludeChildren: "包含子部门",
     departmentWithChildren: "含子部门",
     departmentDirectOnly: "仅本部门直属成员",
@@ -8055,7 +8217,7 @@ const zhHans: Messages = {
     knowledgeDescription: "人员、项目、决定和上下文。每一项都保留来源。",
     agent: "Agent",
     refresh: "刷新",
-    agentsUnavailable: "Agent 列表读取失败。这不是空结果；请刷新后重试。",
+    agentsUnavailable: "Agent 列表读取失败。这不是空结果；刷新后重试。",
     noAgents: "先创建 Agent Swarm 并连接 Slack，再开始分诊。",
     agentMissing: (name: string) =>
       `请求的 Agent 在此组织中不可用，现改为显示 ${name}。`,
@@ -8074,10 +8236,10 @@ const zhHans: Messages = {
     statusUnavailable: "状态暂不可用",
     source: "Slack 来源",
     noAssistantsTitle: "还没有 Slack 助手",
-    noAssistantsBody: "请先连接 Slack 助手，再配置 Triage 频道。",
+    noAssistantsBody: "先连接 Slack 助手，再配置 Triage 频道。",
     connectSlack: "选择项目并连接 Slack",
     noSourceTitle: "此 Agent 尚未连接 Slack 来源",
-    noSourceBody: "请选择其他 Agent，或前往项目设置为此 Agent 连接 Slack。",
+    noSourceBody: "选择其他 Agent，或前往项目设置为此 Agent 连接 Slack。",
     projectsUnreadable: (names: string) =>
       `以下 Agent Swarm 的连接状态读取失败：${names}。`,
     on: "已开启",
@@ -8104,10 +8266,10 @@ const zhHans: Messages = {
     channelIncluded: "已纳入 Triage 环境消息监控",
     channelPaused: "已暂停",
     noChannelsTitle: "尚未配置频道",
-    noChannelsBody: "请先添加一个或多个 Slack 频道，再开启 Triage 环境消息监控。",
+    noChannelsBody: "先添加一个或多个 Slack 频道，再开启 Triage 环境消息监控。",
     addChannels: "添加监控频道",
     addChannelsDescription:
-      "这里只列出该 Slack 助手已加入的频道。要添加其他频道，请先把它邀请进该频道。",
+      "这里只列出该 Slack 助手已加入的频道。要添加其他频道，先把它邀请进该频道。",
     addSelected: "添加所选频道",
     searchChannels: "搜索 Slack 频道",
     searchChannelsHint: "按频道名称搜索",
@@ -8125,15 +8287,15 @@ const zhHans: Messages = {
     evaluationActive:
       "已启用频道的新消息可以进入评估。评审结果仅为建议；Comma 不会自动发布到 Slack。",
     evaluationPaused:
-      "AI 评估当前可用，但此 Slack 来源已暂停。需要让已启用频道的新消息进入 Triage 时，请打开监控。",
+      "AI 评估当前可用，但此 Slack 来源已暂停。需要让已启用频道的新消息进入 Triage 时，打开监控。",
     evaluationDownBody:
       "AI 评估暂时不可用。监控设置已保存，但新消息可能没有 AI 审阅结果。请到“时间线”查看处理状态。",
     evaluationUnknownBody:
-      "Comma 无法核验当前 AI 评估状态。监控设置已保存；请刷新后重试。",
+      "Comma 无法核验当前 AI 评估状态。监控设置已保存；刷新后重试。",
     tasksTitle: "Triage 任务",
     tasksHint: "Triage 任务在这个 Agent Swarm 的默认位置运行，使用默认任务模型。",
     tasksSettings: "在设置中更改",
-    toolsDisabled: "Triage 所需的工具已被禁用。请在这个 Swarm 的插件设置中启用。",
+    toolsDisabled: "Triage 所需的工具已被禁用。在这个 Swarm 的插件设置中启用。",
     channelUnavailable: "Slack 频道不可用",
     citedSources: (count: number) => `${count} 个引用来源`,
     reasonUnavailable: "原因暂不可用",
@@ -8287,7 +8449,7 @@ const zhHans: Messages = {
       failed: "Triage 动作失败",
       before: (time: string) => `显示 ${time} 之前的动态`,
       showLatest: "显示最新",
-      intakeUnavailable: "处理状态不可用，请刷新后重试。",
+      intakeUnavailable: "处理状态不可用，刷新后重试。",
       emptyTitle: "暂无 Triage 动态",
       emptyBody:
         "Slack 动态经过评估后，回复、表情回应、主动沉默或被阻止的尝试会显示在这里。",
@@ -8356,7 +8518,7 @@ const zhHans: Messages = {
       refreshTask: "刷新任务",
       taskNotCreated: "尚未创建任务。",
       taskUnavailable: "任务暂时不可用。",
-      taskContentUnavailable: "任务内容不可用。请打开任务或刷新重试。",
+      taskContentUnavailable: "任务内容不可用。打开任务或刷新重试。",
       taskStatuses: {
         ready_for_review: "待审阅",
         completed: "已完成",
@@ -8370,7 +8532,7 @@ const zhHans: Messages = {
       },
       awaitingReview: "任务 Agent 已完成，这个任务正在等待人工审阅。",
       deliveryUnconfirmed:
-        "无法确认任务是否已送达，它仍可能完成。重试前请先检查这个任务。",
+        "无法确认任务是否已送达，它仍可能完成。重试前先检查这个任务。",
       workerDecision: (decision: string) => `任务决定：${decision}`,
       participation: {
         silence: {
@@ -8496,8 +8658,8 @@ const zhHans: Messages = {
     copyLabel: (what: string) => `复制${what}`,
     copyFailed: "复制失败，请选中文本手动复制。",
     working: "处理中",
-    reloadRequired: "会话令牌缺失或已过期。请刷新页面后重试。",
-    writeFailed: "出了点问题，请稍后重试。",
+    reloadRequired: "会话令牌缺失或已过期。刷新页面后重试。",
+    writeFailed: "出了点问题，稍后重试。",
     dismiss: "关闭",
   },
   cliLogin: {
@@ -8506,8 +8668,8 @@ const zhHans: Messages = {
     userCode: "用户代码",
     codeHint: "bft CLI 在终端中显示的代码。",
     continue: "继续",
-    enterCode: "请输入 CLI 中显示的用户代码。",
-    notFound: "未找到该 CLI 登录请求。请检查代码后重试。",
+    enterCode: "输入 CLI 中显示的用户代码。",
+    notFound: "未找到该 CLI 登录请求。检查代码后重试。",
     status: "状态",
     statuses: {
       pending: "等待批准",
@@ -8528,7 +8690,7 @@ const zhHans: Messages = {
     approved: "已批准。请返回终端，CLI 现在可以访问所选组织。",
     cancelled: "已拒绝。终端不会收到会话。",
     consumed: "已完成。CLI 已收到会话。",
-    expired: "已过期。请在终端重新发起登录。",
+    expired: "已过期。在终端重新发起登录。",
     backToDashboard: "返回控制台",
   },
   onboardingWizard: {
@@ -8538,6 +8700,7 @@ const zhHans: Messages = {
     continue: "继续",
     finish: "完成",
     skip: "跳过引导",
+    continueSetup: "继续设置",
     skipTitle: "跳过引导？",
     skipBody: "将直接打开控制台。能力和连接之后仍可更改。",
     orgUnavailableTitle: "无法访问该组织",
@@ -8653,7 +8816,7 @@ const zhHans: Messages = {
     integrations: {
       title: "连接你的账号",
       description: "连接让 Agent 能做更多事，全部可选。",
-      swarmNote: (name: string) => `账号将连接到你的 Agent Swarm「${name}」。`,
+      swarmNote: (name: string) => `账号将连接到你的 Agent Swarm“${name}”。`,
       noSwarmTitle: "还没有 Agent Swarm",
       noSwarmBody: "账号需要连接到 Agent Swarm。之后可以在它的“连接”页面中连接。",
       unavailable: "暂时无法访问运行时，连接状态可能不完整。你可以先继续，之后再连接。",
@@ -8661,10 +8824,10 @@ const zhHans: Messages = {
       connect: "连接",
       connectFor: (name: string) => `连接 ${name}`,
       connected: "已连接",
-      askOwner: "请联系 Swarm 所有者",
+      askOwner: "联系 Swarm 所有者",
       notConfigured: "连接需要 Composio API 密钥，由组织统一设置一次。",
       configure: "前往设置配置",
-      askOrgAdmin: "请联系组织管理员设置。",
+      askOrgAdmin: "联系组织管理员设置。",
       messagingTitle: "消息",
       messagingNote: "在团队聊天的地方直接找到你的 Agent。",
       messaging: { slack: "Slack 机器人", feishu: "飞书", telegram: "Telegram" },
@@ -8682,7 +8845,7 @@ const zhHans: Messages = {
   states: {
     loading: "加载中",
     errorTitle: "无法加载此页面",
-    errorBody: "加载数据时出错，请稍后重试。",
+    errorBody: "加载数据时出错，稍后重试。",
     retry: "重试",
     staleBody: "无法刷新，显示的内容可能已过期。",
     orgNotFoundTitle: "未找到组织",
@@ -8715,13 +8878,17 @@ const zhHans: Messages = {
     noSourcesTitle: "没有 Slack、飞书、Lark 或 Telegram 连接",
     noSourcesBody: "先为这个 Agent Swarm 连接 Slack、飞书、Lark 或 Telegram 机器人。",
     telegramPrivacy:
-      "连接时这个机器人开着隐私模式，只收得到 @ 它的消息。请在 @BotFather 里用 /setprivacy 关闭隐私模式，或者把机器人设为每个值守群的管理员。",
+      "连接时这个机器人开着隐私模式，只收得到 @ 它的消息。在 @BotFather 里用 /setprivacy 关闭隐私模式，或者把机器人设为每个值守群的管理员。",
     connectBot: "前往 Agent Swarms",
-    agentUnavailable: "暂时读不到这个 Agent Swarm 的连接，请稍后再试。",
+    agentUnavailable: "暂时读不到这个 Agent Swarm 的连接，稍后再试。",
     monitoringOn: "监控中",
     monitoringOff: "已暂停",
     turnOn: "开启分诊",
-    turnOff: "暂停分诊",
+    turnOff: "关闭分诊",
+    confirmOnTitle: (source: string) => `开启“${source}”的群聊分诊？`,
+    confirmOffTitle: (source: string) => `关闭“${source}”的群聊分诊？`,
+    keepOn: "保持开启",
+    keepOff: "暂不开启",
     confirmOn:
       "开启后，Agent Swarm 会阅读该连接值守群聊里的新消息，并可能在群里回复、添加表情或创建任务。",
     confirmOff:
@@ -8747,8 +8914,8 @@ const zhHans: Messages = {
     chatLoading: "正在读取群聊…",
     chatChoose: "选择群聊",
     useChatId: (id: string) => `使用群 ID ${id}`,
-    chatListPartial: "只列出了前 300 个群聊，其他群请粘贴群 ID。",
-    chatsUnavailable: "读不到机器人所在的群聊，请粘贴群 ID。",
+    chatListPartial: "只列出了前 300 个群聊，其他群粘贴群 ID。",
+    chatsUnavailable: "读不到机器人所在的群聊，粘贴群 ID。",
     resolving: "正在查询群名…",
     resolveFailed: "机器人不在这个群里，或群 ID 有误。",
     selected: (count: number) => `待添加（${count}）`,
@@ -8796,12 +8963,12 @@ const zhHans: Messages = {
     pageTitle: "开通 Slack",
     switchToLight: "换成浅色",
     switchToDark: "换成深色",
-    signInTitle: "请先登录",
+    signInTitle: "先登录",
     signInLead: "登录后即可为团队把 Comma 接进 Slack。",
     loadingTitle: "正在准备开通页",
     loadingLead: "正在读取组织与 Slack 连通状态。",
     sessionErrorTitle: "暂时无法加载组织信息",
-    sessionErrorFallback: "请稍后重试。",
+    sessionErrorFallback: "稍后重试。",
     noOrgsTitle: "还没有可用的组织",
     noOrgsLead: "先创建一个团队组织，再把 Comma 接进 Slack。",
     createOrg: "创建组织",
@@ -8820,7 +8987,7 @@ const zhHans: Messages = {
     swarmAdminOnlyLead: "请由组织 Owner 或 Admin 打开此页面完成默认 Swarm 初始化。",
     swarmInitAction: "初始化默认 Swarm",
     swarmInitBusy: "正在初始化",
-    swarmInitFailed: "初始化默认 Swarm 失败，请稍后重试。",
+    swarmInitFailed: "初始化默认 Swarm 失败，稍后重试。",
     memberReadOnlyTitle: "由组织管理员管理 Slack 连接",
     memberReadOnlyLead:
       "只有组织 Owner 或 Admin 可以在这里配置 Slack 应用或批量加入频道。",
@@ -8834,7 +9001,7 @@ const zhHans: Messages = {
     step1Body: "在 Slack 里选好工作区，点 Create。",
     step1Open: "打开 Slack 建应用",
     step1Reopen: "再打开一次",
-    step1ManifestUnavailable: "暂时无法生成 Manifest 链接，请稍后刷新。",
+    step1ManifestUnavailable: "暂时无法生成 Manifest 链接，稍后刷新。",
     step2Title: "粘贴 4 个密钥",
     step2Body: "都在新应用的 Basic Information 页，Secret 先点 Show。",
     refill: "密钥填错了？重新填",
@@ -8843,9 +9010,9 @@ const zhHans: Messages = {
     savingAction: "正在保存密钥",
     checkingAction: "正在自检",
     checkInstalledAction: "我已装好，检查连通",
-    installUrlMissing: "暂未拿到安装链接，请刷新状态后重试。",
+    installUrlMissing: "暂未拿到安装链接，刷新状态后重试。",
     refreshStatus: "刷新状态",
-    saveFailed: "保存 Slack 密钥失败，请检查后重试。",
+    saveFailed: "保存 Slack 密钥失败，检查后重试。",
     brokenTokenTitle: "Slack 不认这个 Token 了",
     brokenTokenLead:
       "应用可能在 Slack 里被移除过。重新安装会换一个新的，填过的密钥不用重来。",
@@ -8859,12 +9026,12 @@ const zhHans: Messages = {
     brokenScopesUnknownLead:
       "此次安装未记录已授予的机器人权限。请复查或通过 OAuth 重新授权以核实。",
     brokenCredentialsTitle: "Slack 凭据或 OAuth 安装未完成",
-    brokenCredentialsLead: "请先补齐 Slack 应用凭据并完成 OAuth 安装，再重新检查。",
+    brokenCredentialsLead: "先补齐 Slack 应用凭据并完成 OAuth 安装，再重新检查。",
     editCredentialsAction: "修正应用凭据",
     backToDiagnosisAction: "返回自检结果",
     reinstallAction: "重新安装",
     recheckAction: "再查一次",
-    checkErrorFallback: "连通自检暂时不可用，请稍后再试。",
+    checkErrorFallback: "连通自检暂时不可用，稍后再试。",
     checksTitle: "连通自检",
     checksAria: "Slack 连通自检",
     gateCredentials: "凭据与回调已配置",
@@ -8889,7 +9056,7 @@ const zhHans: Messages = {
     searchChannelsPlaceholder: "找公开频道",
     searchChannelsAria: "找公开频道",
     channelsLoading: "正在读取公开频道列表…",
-    channelsLoadFailed: "暂时无法读取公开频道列表，请稍后重试。",
+    channelsLoadFailed: "暂时无法读取公开频道列表，稍后重试。",
     channelsEmptySearch: "没有叫这个名字的公开频道",
     channelsEmpty: "没有可列出的公开频道",
     channelsTruncated: "这里只列了前一批，其余频道要在频道里输入",
@@ -8905,7 +9072,7 @@ const zhHans: Messages = {
     joiningAction: "正在加入频道",
     openSlackAction: "打开 Slack",
     privateChannelNotePrefix: "私密频道要在频道里输入",
-    joinFailedFallback: "加入频道失败，请稍后重试。",
+    joinFailedFallback: "加入频道失败，稍后重试。",
     triageSkipReason: (reason: string) => {
       switch (reason) {
         case "external_shared_channel":
@@ -8929,7 +9096,7 @@ const zhHans: Messages = {
     monoidConnect: "连上它",
     monoidOr: "，或者",
     monoidUseCommand: "改用命令",
-    monoidAwaiting: "请在 Monoid 窗口里完成",
+    monoidAwaiting: "在 Monoid 窗口里完成",
     monoidShowWindow: "回到那个窗口",
     monoidCancel: "取消",
     monoidLinking: (ws: string, st: string) => `正在连接 ${ws}（${st}）`,
@@ -8958,8 +9125,8 @@ const zhHans: Messages = {
     monoidUnavailable: "Monoid 一键连接页暂未响应。",
     monoidAdminCan: "管理员可以处理。",
     monoidLineHint:
-      "在 Monoid 打开「连接」→ 添加连接 → 选 Comma for Teams，粘贴这一行。只显示这一次。",
-    monoidLineLost: "连接指令只显示一次。如果没有复制，请重新生成。",
+      "在 Monoid 打开“连接”→ 添加连接 → 选 Comma for Teams，粘贴这一行。只显示这一次。",
+    monoidLineLost: "连接指令只显示一次。如果没有复制，重新生成。",
     monoidLineNew: "重新生成",
     monoidLineWaiting: "等待 Monoid 连接",
     monoidCopy: "复制",
@@ -8990,20 +9157,20 @@ const zhHans: Messages = {
     namePreviewReserved: "这个名字被 Slack 自己占用了",
     nameSubmitAction: "继续",
     renameBotAction: "改名",
-    codeStepTitle: (botName: string) => `让 Slack 创建「${botName}」`,
+    codeStepTitle: (botName: string) => `让 Slack 创建“${botName}”`,
     codeStepLead: "Slack 只认你本人生成的一次性授权码。",
     codeWhere: "在 Slack 应用页最底部，点 Generate Token",
     codeWhich: "选好工作区，生成的两串码复制哪串都行。",
     codeOpenSlackAction: "去 Slack 生成授权码",
     codeFieldLabel: "粘贴 Slack 生成的码",
     codeNeverStored: "贴上就自动创建。码只用这一次，不保存。",
-    codeCreatingAction: (botName: string) => `正在创建「${botName}」…`,
+    codeCreatingAction: (botName: string) => `正在创建“${botName}”…`,
     codeSubmitAction: "立即创建",
     tokenShowAria: "显示授权码",
     tokenHideAria: "隐藏授权码",
     tokenFormatError: "应以 xoxe.xoxp- 或 xoxe- 开头",
     tokenError422: "Slack 不认这串码。它 12 小时就过期，重新生成一个再贴。",
-    tokenErrorInvalidManifest: "应用配置模板校验未通过。请重试，或手动填 4 个密钥。",
+    tokenErrorInvalidManifest: "应用配置模板校验未通过。重试，或手动填 4 个密钥。",
     tokenError403: "这个账号不能在该工作区建应用。换管理员账号生成授权码，或手动填写。",
     tokenError429: (seconds: number) => `Slack 让稍等一下，${seconds} 秒后可以再试。`,
     tokenCountdownAction: (seconds: number) => `${seconds} 秒后可以再试`,
@@ -9014,7 +9181,7 @@ const zhHans: Messages = {
     tokenOpenSlackApps: "打开 api.slack.com/apps",
     token504AlreadyExists: "已经有了，手动填写",
     token504Retry: "没有，再试一次",
-    tokenErrorGeneric: "没建成，请稍后再试。",
+    tokenErrorGeneric: "没建成，稍后再试。",
     switchToManualLink: "公司不允许粘贴？改用手动填 4 个密钥",
     switchToTokenLink: "改用粘贴授权码",
     skipCreateAppLink: "已经建好了，直接填密钥",
@@ -9040,7 +9207,7 @@ const zhHans: Messages = {
     addMoreChannelsLink: "再加几个频道",
     inviteBotCommand: (bot: string | null) => (bot ? `/invite @${bot}` : "/invite"),
     inviteBotFallbackSuffix: "，再选你的机器人",
-    wizardCompleteFailed: "暂时无法标记开通完成，请稍后重试。",
+    wizardCompleteFailed: "暂时无法标记开通完成，稍后重试。",
     step1Prefilled: ["名字", "权限", "回调地址"],
     step1PrefilledTag: "已填好",
     credExample: (example: string) => `如 ${example}`,

@@ -134,10 +134,15 @@
  * (Computer use, Browser use, New task, New app) from blue inline @mentions.
  */
 [data-ai-input-token][data-variant="command"] {
-  align-items: center;
+  /* Inherit aiInputRichToken's baseline recipe (items-baseline + icon
+     self-center) and hug the composer's 20px line box without vertical
+     overflow or inflating the small compact single-line layout. Because
+     writeRichValue replaces boundary spaces with 0-width token spacers,
+     explicit inline margin gives the bordered pill breathing room next to
+     prose (matching .comma-chat-user-mention--command). */
   gap: var(--spacing-xs);
-  height: 22px;
-  line-height: 20px;
+  margin-inline-end: var(--spacing-sm);
+  line-height: var(--text-sm--line-height);
   padding: 0 7px 0 5px;
   border-radius: var(--radius-sm);
   background-color: color-mix(in srgb, var(--color-text-primary) 6%, transparent);
@@ -147,6 +152,25 @@
   transition:
     background-color var(--motion-duration-state-change) var(--motion-easing-smooth-out),
     box-shadow var(--motion-duration-state-change) var(--motion-easing-smooth-out);
+}
+
+/* Mid-sentence command pills get matching leading room after prose while
+   line-start pills stay flush with the editor edge and adjacent tokens do not
+   double-space. */
+[data-ai-input-token-spacer] + [data-ai-input-token][data-variant="command"] {
+  margin-inline-start: var(--spacing-sm);
+}
+
+[data-ai-input-token][data-variant="command"]
+  + [data-ai-input-token-spacer]
+  + [data-ai-input-token][data-variant="command"] {
+  margin-inline-start: 0;
+}
+
+[data-ai-input-token]:not([data-variant="command"])
+  + [data-ai-input-token-spacer]
+  + [data-ai-input-token][data-variant="command"] {
+  margin-inline-start: var(--spacing-xxs);
 }
 
 [data-ai-input-token][data-variant="command"] .comma-ai-input-token-icon {

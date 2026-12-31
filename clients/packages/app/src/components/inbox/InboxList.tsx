@@ -228,7 +228,7 @@ export function InboxList({
   return (
     <ScrollArea
       ref={viewport}
-      className="min-h-0 flex-1"
+      className={cx("min-h-0 flex-1", homeSpaces && "comma-inbox-scroll")}
       // Rows run 4px from the rail's edges, their content 16px in from there (InboxItem's own padding).
       contentClassName={cx(
         "flex min-h-full flex-col gap-lg pb-md",

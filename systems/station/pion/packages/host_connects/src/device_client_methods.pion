@@ -50,14 +50,15 @@ pub fn relay_challenge_message(run_id : String, challenge : String) -> String {
   "comma-salix-relay-v1:" + run_id + ":" + challenge
 }
 
-/// Gate `relay_register` `mesh: true` advertisement behind the local experimental opt-in
-/// (`COMMA_STATION_MESH_EXPERIMENTAL=1`) so production and staging keep `mesh: false` by default.
+/// Advertise `relay_register` `mesh: true` by default whenever `device_mode && device_mesh`
+/// (aligned with `systems/station/src/connector/connector.ts:434`), unless explicitly disabled
+/// via the emergency kill-switch `COMMA_STATION_MESH_EXPERIMENTAL=0`.
 pub fn should_advertise_device_mesh(
   device_mode : Bool,
   device_mesh : Bool,
   experimental_flag : Option[String],
 ) -> Bool {
-  device_mode && device_mesh && experimental_flag == Some("1")
+  device_mode && device_mesh && experimental_flag != Some("0")
 }
 
 /// Outbound `relay_register` request frame mirroring `systems/station/src/connector/connector.ts:1265-1284`.
@@ -523,6 +524,17 @@ pub fn StationDataHub::notify_mesh_chats_changed(
   host : Option[String],
 ) -> Unit {
   self.mesh_events.notify_changed_for_host(host)
+}
+
+/// Push newly committed thread entry range `[first_n, last_n]` directly to `GET /events` SSE.
+pub fn StationDataHub::notify_thread_entries(
+  self : StationDataHub,
+  thread_id : Int64,
+  host : Option[String],
+  first_n : Int64,
+  last_n : Int64,
+) -> Unit {
+  self.mesh_events.notify_thread_entries(thread_id, host, first_n, last_n)
 }
 
 pub fn StationDataHub::close_mesh_bridge(self : StationDataHub) -> Unit {

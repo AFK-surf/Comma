@@ -1,10 +1,9 @@
 import type { ChatMessage } from "@comma/core/chat";
 import { useCommaMessages } from "@comma/i18n/react";
 import { Button } from "@comma/ui/components/Button";
-import { Dropdown } from "@comma/ui/components/dropdown";
 import { CircleXIcon } from "@comma/ui/components/icons";
 import { useContext } from "react";
-import { useTaskRunChoice } from "./TaskRunDialog";
+import { TaskRunPicker, useTaskRunChoice } from "./TaskRunDialog";
 import { TaskRunSwitchContext, type TaskRunSwitch } from "./taskRunSwitch";
 
 /**
@@ -50,7 +49,7 @@ function TaskRunBlockedChoice({ taskRun }: { taskRun: TaskRunSwitch }) {
       data-testid="task-run-blocked-choice"
     >
       <div className="comma-task-run-blocked-controls">
-        <Dropdown
+        <TaskRunPicker
           ariaLabel={messages.task_run_model()}
           className="min-w-0 flex-1"
           disabled={busy}
@@ -58,8 +57,7 @@ function TaskRunBlockedChoice({ taskRun }: { taskRun: TaskRunSwitch }) {
           loading={loading}
           onChange={setChosen}
           placeholder={messages.task_run_pick()}
-          size="sm"
-          {...(chosen ? { value: chosen } : {})}
+          value={chosen}
         />
         <Button
           hierarchy="primary"

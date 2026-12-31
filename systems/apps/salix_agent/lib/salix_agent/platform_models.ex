@@ -154,9 +154,13 @@ defmodule SalixAgent.PlatformModels do
   `nil` to clear it; an entry needs a platform Profile and a model id.
   """
   @spec put(map()) :: {:ok, map()} | {:error, term()}
-  def put(%{} = settings) do
+  def put(settings), do: put(settings, nil)
+
+  @doc "Replace the name and tiers only if the settings still match the expected snapshot."
+  def put(%{} = settings, expected) do
     with {:ok, tiers} <- validate_tiers(settings["tiers"] || %{}),
-         {:ok, current, etag} <- read() do
+         {:ok, current, etag} <- read(),
+         true <- (is_nil(expected) or current == expected) || {:error, :conflict} do
       next =
         current
         |> Map.take(["routing"])
@@ -175,7 +179,7 @@ defmodule SalixAgent.PlatformModels do
     end
   end
 
-  def put(_settings), do: {:error, :invalid_platform_models}
+  def put(_settings, _expected), do: {:error, :invalid_platform_models}
 
   defp write(next, etag) do
     next = Map.reject(next, fn {_key, value} -> is_nil(value) end)
@@ -202,16 +206,31 @@ defmodule SalixAgent.PlatformModels do
   """
   @spec record(String.t()) :: {:ok, map()} | {:error, term()}
   def record(tier) when is_binary(tier) do
+    with true <- tier in @tiers || {:error, :invalid_model_configuration},
+         {:ok, %{"tiers" => %{^tier => entry}} = settings} <- get() do
+      tier_record(tier, entry, settings["name"] || @default_name)
+    else
+      {:ok, _settings} -> {:error, :platform_model_unconfigured}
+      {:error, _} = error -> error
+    end
+  end
+
+  def record(_tier), do: {:error, :invalid_model_configuration}
+
+  @doc "Resolve a proposed transcription tier with the same configuration as the runtime."
+  def transcription_config(entry) do
+    with {:ok, record} <- tier_record("transcription", entry, @default_name) do
+      SalixAgent.ModelChoice.llm_config(record)
+    end
+  end
+
+  defp tier_record(tier, entry, name) do
     platform = AccountPool.platform_tenant()
 
-    with true <- tier in @tiers || {:error, :invalid_model_configuration},
-         {:ok, %{"tiers" => %{^tier => entry}} = settings} <- get(),
-         {:ok, record} <- Store.get(platform, entry["profile_id"]),
+    with {:ok, record} <- Store.get(platform, entry["profile_id"]),
          false <- record["disabled"] == true,
          {:ok, protocol, endpoint} <- endpoint(record, entry["protocol"]),
          {:ok, credentials} <- Store.open(platform, record["id"], record["credentials"]) do
-      name = settings["name"] || @default_name
-
       {:ok,
        %{
          "name" => name,
@@ -233,15 +252,12 @@ defmodule SalixAgent.PlatformModels do
          "supports_images" => entry["images"] == true
        }}
     else
-      {:ok, _settings} -> {:error, :platform_model_unconfigured}
       true -> {:error, :platform_model_unavailable}
       {:error, :not_found} -> {:error, :platform_model_unavailable}
       {:error, _} = error -> error
       _ -> {:error, :platform_model_unavailable}
     end
   end
-
-  def record(_tier), do: {:error, :invalid_model_configuration}
 
   @doc """
   The `worker` tier's record and runtime for the profile lent to a Workload's

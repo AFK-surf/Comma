@@ -18,9 +18,10 @@ export function AlwaysOnSandboxesPage({ org }: { org: string }) {
 
   const release = (row: BftAlwaysOnSandboxes["workloads"][number], label: string) =>
     confirm.ask({
-      title: t.confirmRelease,
+      title: t.confirmReleaseTitle(label),
       description: t.releaseWorkload(label, row.workload_id),
-      confirmLabel: t.release,
+      cancelLabel: t.keepAlwaysOn,
+      confirmLabel: t.confirmRelease,
       action: () => api.releaseAlwaysOnWorkload(org, row.workload_id).then(retry),
     });
 

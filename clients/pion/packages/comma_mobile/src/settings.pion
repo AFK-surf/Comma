@@ -232,7 +232,7 @@ fn settings_root(holder : view::View, m : comma_app_state::AppModel, nav : Mobil
       })
       let _ = section(list, comma_app::msg("settings_group_work"), fn(g : view::View) {
         if !is_team {
-          let _ = row(g, comma_icons::outlined_sparkles_two, comma_app::en_zh("Routines", "例行任务"), press=open(comma_app_state::SettingsTab::Briefing))
+          let _ = row(g, comma_icons::outlined_sparkles_two, comma_app::settings_tab_label(comma_app_state::SettingsTab::Briefing), press=open(comma_app_state::SettingsTab::Briefing))
         }
         let _ = row(g, comma_icons::outlined_chain_link_4, comma_app::msg("settings_channels"), press=open(comma_app_state::SettingsTab::Channels))
         if !is_team {
@@ -376,6 +376,34 @@ fn sessions_page(parent : view::View, m : comma_app_state::AppModel, nav : Mobil
     m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(cmd)))
   }
   do_settings(comma_app_state::SettingsCmd::OpenArea("privacy"))
+  let layer = comma_app::own_layer(parent, None)
+  let asking = signals::signal(false)
+  let target : signals::Signal[Option[(String, String)]] = signals::signal(None)
+  let shown_target = comma_ui::latched(fn() { asking.get() }, fn() { target.get() })
+  comma_ui::dialog_node(
+    layer,
+    asking,
+    owner=parent,
+    fn() {
+      match shown_target() {
+        Some((_, name)) => comma_app::msg("phone_device_sign_out_title", args=[("name", name)])
+        None => comma_app::msg("phone_device_sign_out")
+      }
+    },
+    actions=fn(a : view::View) {
+      let _ = comma_ui::dialog_action_node(a, fn() { comma_app::msg("phone_device_sign_out_keep") }, fn() {
+        comma_ui::cause(fn() { asking.set(false) })
+      })
+      let _ = comma_ui::dialog_action_node(a, fn() { comma_app::msg("phone_device_sign_out") }, fn() {
+        let pick = signals::untracked(fn() { target.get() })
+        comma_ui::cause(fn() { asking.set(false) })
+        match pick {
+          Some((sid, _)) => do_settings(comma_app_state::SettingsCmd::RevokeSession(sid))
+          None => ()
+        }
+      }, hierarchy=comma_ui::Hierarchy::Destructive)
+    },
+  )
   let _ = page_shell(parent, fn() { title }, fn(body : view::View) {
     let _ = body.gap(view::Live::Is(settings_gap)).padding(view::Live::Is((grouped_margin, comma_tokens::space_md, grouped_margin, settings_gap)))
     body.switch_by(fn() { let x = m.settings_feed.get(); (x.sessions, x.sessions_failed, x.busy) }, fn(s : view::View, k : (Option[Array[comma_app_state::DeviceSession]], Bool, Array[String])) -> Unit {
@@ -410,8 +438,9 @@ fn sessions_page(parent : view::View, m : comma_app_state::AppModel, nav : Mobil
               if ds.current {
                 let _ = row(g, comma_icons::outlined_devices, name, value=fn() { comma_app::en_zh("This device", "当前设备") }, trail=Trail::Nothing)
               } else {
-                let _ = row(g, comma_icons::outlined_devices, name, value=fn() { comma_app::en_zh("Revoke", "退出") }, trail=Trail::Nothing, role=RowRole::Destructive, press=fn() {
-                  do_settings(comma_app_state::SettingsCmd::RevokeSession(sid))
+                let _ = row(g, comma_icons::outlined_devices, name, value=fn() { comma_app::msg("phone_device_sign_out") }, trail=Trail::Nothing, role=RowRole::Destructive, press=fn() {
+                  target.set(Some((sid, name)))
+                  comma_ui::cause(fn() { asking.set(true) })
                 })
               }
             }

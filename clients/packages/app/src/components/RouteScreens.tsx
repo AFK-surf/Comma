@@ -94,7 +94,10 @@ import { useWorkspaceSkills } from "./chat/useWorkspaceSkills";
 import { CommaAuthContext } from "./auth-context";
 import { showOutOfCreditsToast } from "./billing/outOfCredits";
 import { useOnboardingHandoff } from "./onboarding/onboardingHandoff";
-import { useOnboardingOpen } from "./onboarding/onboardingPresence";
+import {
+  HomeResolutionFeedback,
+  type HomeSendError,
+} from "./chat/HomeResolutionFeedback";
 import { useOnboardingAhead } from "./onboarding/useOnboardingAhead";
 import { getUserDisplayName } from "./UserAvatar";
 import { useHomeRouterFocusRequest } from "./router-floating/RouterChatFloatingContext";
@@ -137,7 +140,7 @@ export const HomeRoute = memo(function HomeRoute({
       ? rememberedTarget
       : undefined;
   const [pendingDraft, setPendingDraft] = useState("");
-  const [pendingError, setPendingError] = useState<string | undefined>();
+  const [pendingError, setPendingError] = useState<HomeSendError | undefined>();
   const [pendingSend, setPendingSend] = useState(false);
   const workspaceBusy = chat.state.status === "provisioning" || workspaceUndetermined;
   const noWorkspaceMessage = messages.home_no_workspace();
@@ -243,8 +246,8 @@ export const HomeRoute = memo(function HomeRoute({
         setPendingDraft(text);
         setPendingError(
           error instanceof Error && error.message === noWorkspaceMessage
-            ? noWorkspaceMessage
-            : messages.chat_unavailable()
+            ? "home_no_workspace"
+            : "chat_unavailable"
         );
       }
     } finally {
@@ -327,96 +330,6 @@ export const HomeRoute = memo(function HomeRoute({
   );
 });
 
-// Both render nothing: route-level resolution feedback rides the toast stack
-// (persistent, with a Retry action) and clears itself when the state recovers.
-function HomeResolutionFeedback({
-  onRetry,
-  pendingError,
-  workspaceState,
-}: {
-  onRetry: () => unknown;
-  pendingError: string | undefined;
-  workspaceState: WorkspaceChatState;
-}) {
-  // Workspace feedback already owns the recovery action. Do not cover it with
-  // a second toast for the same failed startup send.
-  const sendError =
-    workspaceState.status === "loading" || workspaceState.status === "ready"
-      ? pendingError
-      : undefined;
-  useEffect(() => {
-    if (!sendError) return undefined;
-    const toastId = toast.error(sendError, {
-      duration: Number.POSITIVE_INFINITY,
-      testId: "home-pending-error",
-    });
-    return () => {
-      toast.dismiss(toastId);
-    };
-  }, [sendError]);
-  return <WorkspaceResolutionFeedback onRetry={onRetry} state={workspaceState} />;
-}
-
-function WorkspaceResolutionFeedback({
-  onRetry,
-  state,
-}: {
-  onRetry: () => unknown;
-  state: WorkspaceChatState;
-}) {
-  const messages = useCommaMessages();
-  const status = state.status;
-  // The first-launch onboarding covers Home and reports workspace preparation
-  // itself. This feedback waits for it to close, then shows what still applies.
-  const onboardingOpen = useOnboardingOpen();
-  const heldBack = useRef(onboardingOpen);
-
-  useEffect(() => {
-    if (onboardingOpen) {
-      heldBack.current = true;
-      return undefined;
-    }
-    if (heldBack.current) {
-      heldBack.current = false;
-      // Home's few automatic retries may have run out under a long
-      // onboarding while the workspace was still being prepared: ask again
-      // once, so the composer the onboarding hands over can send.
-      if (status === "provisioning" || status === "error") {
-        onRetry();
-        return undefined;
-      }
-    }
-    const retry = { label: messages.common_retry(), onPress: onRetry };
-    let toastId: string | number;
-    if (status === "provisioning") {
-      toastId = toast.info(messages.home_workspace_preparing(), {
-        actions: [retry],
-        testId: "workspace-resolution",
-      });
-    } else if (status === "error" || status === "hidden") {
-      toastId = toast.error(
-        status === "error" ? messages.chat_unavailable() : messages.home_no_workspace(),
-        {
-          actions: [retry],
-          testId: "workspace-resolution",
-        }
-      );
-    } else if (status === "unauthorized") {
-      toastId = toast.error(messages.chat_unauthorized(), {
-        duration: Number.POSITIVE_INFINITY,
-        testId: "workspace-resolution",
-      });
-    } else {
-      return undefined;
-    }
-    return () => {
-      toast.dismiss(toastId);
-    };
-  }, [messages, onRetry, onboardingOpen, status]);
-
-  return null;
-}
-
 function HomeConversation({
   composerDisabled,
   conversationSummary,
@@ -450,7 +363,7 @@ function HomeConversation({
   onRetry: () => unknown;
   onSend: (draft: string, options?: ChatSendOptions) => unknown;
   pendingDraft: string;
-  pendingError: string | undefined;
+  pendingError: HomeSendError | undefined;
   requestedDraft?: string | undefined;
   surfaceActive: boolean;
   workspaceState: WorkspaceChatState;
@@ -1030,43 +943,59 @@ const HomeFirstPrinciplesHost = memo(function HomeFirstPrinciplesHost({
   const workspaceReady = workspacesValue?.status === "ready";
   const messagesRef = useRef(messages);
   messagesRef.current = messages;
-  const creditNoticeWorkspaceRef = useRef<string | null>(null);
+  const observedBriefingRun = useRef<{ userId: string; workspaceId: string } | null>(
+    null
+  );
   const briefingEnvelopeForNotice = shown?.envelope;
+  const briefingUserId = auth?.userId;
+  const briefingWorkspace = shown?.workspace;
+  const serverRefreshing = shown?.serverRefreshing;
+  const refreshPending = shown?.refreshing;
+  const briefingFailure = shown?.failure;
   useEffect(() => {
+    const previous = observedBriefingRun.current;
+    observedBriefingRun.current = null;
     if (
       !briefingActive ||
+      !briefingUserId ||
       !workspaceId ||
+      briefingWorkspace !== workspaceId ||
       !briefingEnvelopeForNotice ||
       !workspaceReady
-    )
+    ) {
       return;
-    if (
+    }
+    if (serverRefreshing) {
+      observedBriefingRun.current = { userId: briefingUserId, workspaceId };
+    } else if (
+      previous?.userId === briefingUserId &&
+      previous.workspaceId === workspaceId &&
+      !refreshPending &&
+      !briefingFailure &&
       (briefingEnvelopeForNotice.state === "error" ||
         briefingEnvelopeForNotice.state === "stale") &&
       briefingEnvelopeForNotice.lastError === "insufficient_credits"
     ) {
-      if (creditNoticeWorkspaceRef.current !== workspaceId) {
-        creditNoticeWorkspaceRef.current = workspaceId;
-        showOutOfCreditsToast(
-          locale,
-          undefined,
-          isTeamWorkspace
-            ? { isTeamWorkspace: true }
-            : {
-                title: messagesRef.current.recommendations_out_of_credits_title(),
-                description:
-                  messagesRef.current.recommendations_out_of_credits_detail(),
-              }
-        );
-      }
-    } else {
-      creditNoticeWorkspaceRef.current = null;
+      showOutOfCreditsToast(
+        undefined,
+        isTeamWorkspace
+          ? { isTeamWorkspace: true }
+          : {
+              title: () => messagesRef.current.recommendations_out_of_credits_title(),
+              description: () =>
+                messagesRef.current.recommendations_out_of_credits_detail(),
+            }
+      );
     }
   }, [
     briefingActive,
     briefingEnvelopeForNotice,
+    briefingFailure,
+    briefingUserId,
+    briefingWorkspace,
     isTeamWorkspace,
-    locale,
+    refreshPending,
+    serverRefreshing,
     workspaceId,
     workspaceReady,
   ]);

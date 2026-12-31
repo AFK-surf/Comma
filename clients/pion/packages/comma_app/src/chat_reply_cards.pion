@@ -586,14 +586,20 @@ fn w2_user_widget_reply_card(
       let thumb_w = if wide { widget_thumb_large_w } else { widget_thumb_regular_w }
       let btn = plain_button(slot, aria_label, fn() {
         match (model, signals::untracked(live_widget)) {
-          (Some(m), Some(w)) if !w.making() => {
-            m.act(comma_app_state::AppAction::Spaces(comma_app_state::SpacesAct::SpacesOpen(w.space)))
-            match w.kind {
-              comma_app_state::HomeWidgetKind::HomeLoop(task_id, _) => (open_task_of(m))(task_id)
-              _ => m.act(comma_app_state::AppAction::Spaces(comma_app_state::SpacesAct::SpacesExpand(widget_id)))
+          (Some(m), Some(w)) if !w.making() =>
+            if wants_primary_mod(m) {
+              match w.kind {
+                comma_app_state::HomeWidgetKind::HomeLoop(task_id, _) => (open_task_of(m))(task_id)
+                _ => m.act(comma_app_state::AppAction::Spaces(comma_app_state::SpacesAct::SpacesExpandIn(widget_id, true)))
+              }
+            } else {
+              m.act(comma_app_state::AppAction::Spaces(comma_app_state::SpacesAct::SpacesOpen(w.space)))
+              match w.kind {
+                comma_app_state::HomeWidgetKind::HomeLoop(task_id, _) => (open_task_of(m))(task_id)
+                _ => m.act(comma_app_state::AppAction::Spaces(comma_app_state::SpacesAct::SpacesExpand(widget_id)))
+              }
+              shown_in_main_window(slot)
             }
-            shown_in_main_window(slot)
-          }
           _ => ()
         }
       }, hover_ground=false, fn(card : view::View) {
@@ -639,7 +645,7 @@ fn reply_preview_for(preview : Option[comma_protocol::ReplyPreview], target_id :
 
 // P-419: excerpt text matching `MessageReplyPreview.tsx:69-74`.
 fn reply_preview_excerpt(p : comma_protocol::ReplyPreview) -> String {
-  let t = p.text.trim(" \t\r\n").to_string()
+  let t = meeting_excerpt(p.text).trim(" \t\r\n").to_string()
   if t != "" {
     return t
   }

@@ -206,7 +206,9 @@ test("after a write, the pages opened next and the sidebar show fresh data", asy
   await expect(heading(page, "Members")).toBeVisible();
 
   await page.getByRole("button", { name: "Remove Priya Raman" }).click();
-  const remove = page.getByRole("dialog", { name: "Remove member" });
+  const remove = page.getByRole("dialog", {
+    name: "Remove Priya Raman from Acme Robotics?",
+  });
   await remove.getByRole("button", { name: /Remove member/ }).click();
   await expect(remove).toBeHidden();
   await expect(
@@ -262,7 +264,9 @@ test("a failed context re-read after a write keeps the page and its open dialog"
 
   await page.goto("/orgs/acme/members");
   await page.getByRole("button", { name: "Remove Priya Raman" }).click();
-  const remove = page.getByRole("dialog", { name: "Remove member" });
+  const remove = page.getByRole("dialog", {
+    name: "Remove Priya Raman from Acme Robotics?",
+  });
   await remove.getByRole("button", { name: /Remove member/ }).click();
   await expect(remove).toBeHidden();
 
@@ -299,7 +303,9 @@ test("a failed write does not re-read the context", async ({ page }) => {
   await expect(page.getByRole("cell", { name: /^Priya Raman/ })).toBeVisible();
   const firstLoad = reads(requests, "/orgs/acme/context");
   await page.getByRole("button", { name: "Remove Priya Raman" }).click();
-  const remove = page.getByRole("dialog", { name: "Remove member" });
+  const remove = page.getByRole("dialog", {
+    name: "Remove Priya Raman from Acme Robotics?",
+  });
   await remove.getByRole("button", { name: /Remove member/ }).click();
   await expect(remove.getByText("Removal failed.")).toBeVisible();
   await page.waitForTimeout(300);

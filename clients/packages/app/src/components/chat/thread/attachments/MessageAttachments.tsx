@@ -333,6 +333,9 @@ export function MessageAttachments({
                 {...shared}
                 fromAgent={fromAgent}
                 key={`video:${position}`}
+                originalFileName={
+                  attachments[position]?.fileName || attachments[position]?.title || ""
+                }
                 mediaType={media.mediaType}
                 overlay={videoLanding.overlay(String(position))}
               />

@@ -93,9 +93,10 @@ export function FeishuSection({
                     hierarchy="tertiary-gray"
                     onPress={() =>
                       confirm.ask({
-                        title: t.removeTitle,
+                        title: t.removeTitle(appName(app)),
                         description: t.removeBody(appName(app)),
-                        confirmLabel: s.remove,
+                        cancelLabel: t.keepApp,
+                        confirmLabel: t.removeConfirm,
                         action: () => api.deleteFeishuApp(org, app.id).then(apply),
                       })
                     }

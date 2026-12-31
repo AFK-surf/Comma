@@ -497,15 +497,31 @@ import CommaCore
         XCTAssertEqual(m1.runs.count, 1)
         XCTAssertTrue(m1.profilesLoaded)
 
-        // 4. Remembered online station with 0 profiles is not overwritten.
+        // 4. Remembered online station with 0 profiles falls back non-destructively without overwriting choiceStore.
+        h1.core.on("stations.profiles") { _ in [] }
         let store4 = PhoneNewTaskChoiceStore.ephemeral()
-        store4.update("w1") { $0.machine = "st_empty" }
+        store4.update("w1") {
+            $0.machine = "st_empty"
+            $0.cloudModel = "gpt-5.5"
+        }
         let m4 = PhoneNewTaskModel(store: h1.store, workspace: try XCTUnwrap(h1.store.workspace), choiceStore: store4)
         let places4 = Task { await m4.followEnvironments() }
         defer { places4.cancel() }
         try await ready { m4.environmentID == "st_empty" }
         await m4.loadEnvironment()
-        XCTAssertEqual(m4.environmentID, "st_empty")
+        XCTAssertEqual(m4.environmentID, PhoneNewTaskModel.salixID)
+        XCTAssertEqual(m4.cloudModelID, "gpt-5.5")
+        XCTAssertEqual(store4.read("w1")?.machine, "st_empty")
+
+        let store4b = PhoneNewTaskChoiceStore.ephemeral()
+        store4b.update("w1") { $0.machine = "st_empty" }
+        let m4b = PhoneNewTaskModel(store: h2.store, workspace: try XCTUnwrap(h2.store.workspace), choiceStore: store4b)
+        let places4b = Task { await m4b.followEnvironments() }
+        defer { places4b.cancel() }
+        try await ready { m4b.environmentID == "st_empty" }
+        await m4b.loadEnvironment()
+        XCTAssertEqual(m4b.environmentID, "st_ready")
+        XCTAssertEqual(store4b.read("w1")?.machine, "st_empty")
     }
 
     func testTeamWorkspaceAllowsLocalMachinesAndDefaultsToSalixWhenOnlineStationHasNoProfiles() async throws {

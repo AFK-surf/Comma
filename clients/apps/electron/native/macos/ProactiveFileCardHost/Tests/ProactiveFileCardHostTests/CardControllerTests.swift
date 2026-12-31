@@ -258,7 +258,7 @@ struct CardControllerTests {
         defer { controller.finishLeaving() }
         controller.handle(.hide(cardId: "c0", immediate: true))
         #expect(controller.isShowing)
-        controller.handle(.updateMode(cardId: "c0", actionMode: .copyOrDrag, primaryActionLabel: "Copy", notice: nil))
+        controller.handle(.updateMode(cardId: "c0", actionMode: .copyOrDrag, primaryActionLabel: "Copy file", notice: nil))
         #expect(controller.model.primaryActionLabel == "Attach")
     }
 
@@ -1164,7 +1164,7 @@ struct CardControllerTests {
         img.fileExtension = "PNG"
         img.fileKind = .image
         img.reason = "Downloaded just now from your browser"
-        img.primaryActionLabel = "Apply"
+        img.primaryActionLabel = "Attach"
         c1.show(img)
         defer { c1.finishLeaving() }
         let nameBeforeThumb = c1.model.shownName
@@ -1174,7 +1174,7 @@ struct CardControllerTests {
         #expect(c1.model.shownName != nameBeforeThumb)
         #expect(c1.dragImageRenderCount == renders1 + 1)
 
-        // 2. updateMode with longer button ("Apply" -> "Copy file") at maxWidth does not widen card, still refreshes label.
+        // 2. updateMode with longer button ("Attach" -> "Copy file") at maxWidth does not widen card, still refreshes label.
         let widthBeforeMode = c1.model.contentWidth
         let nameBeforeMode = c1.model.shownName
         let renders2 = c1.dragImageRenderCount
@@ -1246,9 +1246,9 @@ struct CardControllerTests {
         defer { controller.finishLeaving() }
         let frame = controller.panel.frame
         controller.handle(.updateMode(
-            cardId: "c1", actionMode: .copyOrDrag, primaryActionLabel: "Copy", notice: "Changed — copy or drag in"
+            cardId: "c1", actionMode: .copyOrDrag, primaryActionLabel: "Copy file", notice: "Changed — copy or drag in"
         ))
-        #expect(controller.model.primaryActionLabel == "Copy")
+        #expect(controller.model.primaryActionLabel == "Copy file")
         #expect(controller.model.subtitle == "Changed — copy or drag in")
         // In place: the same corner by the box's end, the same height, never narrower.
         #expect(controller.panel.frame.maxX == frame.maxX)
@@ -1691,7 +1691,7 @@ struct FieldTests {
         let cornerCard = CardContent(
             cardId: "wc1", fileName: "Q4 Review.pdf", fileExtension: "PDF", fileKind: .file,
             filePath: "/Users/lin/Downloads/Q4 Review.pdf", reason: "Delivered",
-            actionMode: .copyOrDrag, primaryActionLabel: "Copy", placementSpec: .windowCorner,
+            actionMode: .copyOrDrag, primaryActionLabel: "Copy file", placementSpec: .windowCorner,
             dismissLabel: "Dismiss"
         )
         // SCB-3: occluded windowCorner card honestly reports .skipped(.occluded) and cleans up observers.
@@ -1785,7 +1785,7 @@ struct FieldTests {
         let cornerCard = CardContent(
             cardId: "wc-style", fileName: "SecretPlan.pdf", fileExtension: "PDF", fileKind: .file,
             filePath: "/Users/lin/Private/SecretPlan.pdf", reason: "Delivered",
-            actionMode: .copyOrDrag, primaryActionLabel: "Copy", placementSpec: .windowCorner,
+            actionMode: .copyOrDrag, primaryActionLabel: "Copy file", placementSpec: .windowCorner,
             dismissLabel: "Dismiss"
         )
         controller.show(cornerCard)
@@ -1846,7 +1846,7 @@ struct FieldTests {
         let cornerCard = CardContent(
             cardId: "wc-space", fileName: "deck.pdf", fileExtension: "PDF", fileKind: .file,
             filePath: "/Users/lin/Downloads/deck.pdf", reason: "Delivered",
-            actionMode: .copyOrDrag, primaryActionLabel: "Copy", placementSpec: .windowCorner,
+            actionMode: .copyOrDrag, primaryActionLabel: "Copy file", placementSpec: .windowCorner,
             dismissLabel: "Dismiss"
         )
         controller.show(cornerCard)

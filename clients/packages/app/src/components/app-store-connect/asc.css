@@ -157,7 +157,7 @@
 }
 
 /*
- * The New Tab page's App Store Connect part shows as soon as the plugin's catalog says it is there, with no fade:
+ * The overview tab's App Store Connect surface shows as soon as the plugin's catalog says it is there, with no fade:
  * it arrives with data, not with something the reader did. Its readiness figures take their place the same way.
  */
 

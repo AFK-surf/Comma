@@ -1,7 +1,7 @@
 import { getActiveCommaConfig } from "@comma/config";
 import { getNativeBridge } from "@comma/native-bridge";
 import type { SentSwarmRequest } from "@comma/core/contract";
-import { useCallback, useContext, useEffect, useState } from "react";
+import { useCallback, useContext, useEffect, useEffectEvent, useState } from "react";
 import {
   useCall,
   useTopic,
@@ -10,6 +10,7 @@ import {
 } from "@comma/core-client";
 import { useCommaLocale, useCommaMessages } from "@comma/i18n/react";
 import { Button } from "@comma/ui/components/Button";
+import { Dialog } from "@comma/ui/components/dialog";
 import { MoreHorizontalIcon, PlusIcon } from "@comma/ui/components/icons";
 import { InputField } from "@comma/ui/components/input";
 import { Menu, MenuItem, MenuPopover, MenuTrigger } from "@comma/ui/components/menu";
@@ -110,8 +111,13 @@ export function useTaskRequestsCategory(
   const [busy, setBusy] = useState(false);
   const nearby = useNearbyPeople(workspace);
   const [detail, setDetail] = useState<Detail>();
+  const [confirmDeleteSentId, setConfirmDeleteSentId] = useState<string | null>(null);
   const email = useContext(CommaAuthContext)?.userEmail ?? "";
   const [linkedOrg, setLinkedOrg] = useState<string>();
+  const showLinkFailure = useEffectEvent(() => toast.error(m.task_requests_failed()));
+  const showMissingLink = useEffectEvent(() =>
+    toast.error(m.task_requests_link_gone())
+  );
   useEffect(() => {
     if (!enabled || !workspace) return;
     const pending = completeCftLink(call);
@@ -122,17 +128,19 @@ export function useTaskRequestsCategory(
         if (visible && takeCftLinkResult(pending)) setLinkedOrg(organization.org_name);
       },
       () => {
-        if (visible && takeCftLinkResult(pending))
-          toast.error(m.task_requests_failed());
+        if (visible && takeCftLinkResult(pending)) showLinkFailure();
       }
     );
     return () => {
       visible = false;
     };
-  }, [call, enabled, m, workspace]);
+  }, [call, enabled, workspace]);
 
   useEffect(() => {
-    if (!enabled) setDetail(undefined);
+    if (!enabled) {
+      setDetail(undefined);
+      setConfirmDeleteSentId(null);
+    }
   }, [enabled]);
   useEffect(() => {
     if (enabled && invite) setDetail({ kind: "invite", link: invite });
@@ -169,12 +177,12 @@ export function useTaskRequestsCategory(
     setDetail({ kind: "link", link });
     call("taskRequests.linkPreview", { link }).then(
       (account) => live && setDetail({ kind: "link", link, account }),
-      () => live && toast.error(m.task_requests_link_gone())
+      () => live && showMissingLink()
     );
     return () => {
       live = false;
     };
-  }, [call, enabled, link, m]);
+  }, [call, enabled, link]);
 
   const run = useCallback(
     async (write: () => Promise<unknown>) => {
@@ -415,8 +423,7 @@ export function useTaskRequestsCategory(
                 id: "delete",
                 label: m.task_requests_delete(),
                 tone: "destructive" as const,
-                onPress: () =>
-                  void run(() => call("taskRequests.hide", { request: sent.id })),
+                onPress: () => setConfirmDeleteSentId(sent.id),
               },
             ]
           : []),
@@ -678,7 +685,43 @@ export function useTaskRequestsCategory(
           : {}),
         items: targetRows,
       },
-      { id: "task-requests.sent", title: m.task_requests_sent(), items: sentRows },
+      {
+        id: "task-requests.sent",
+        title: m.task_requests_sent(),
+        ...(confirmDeleteSentId
+          ? {
+              titleAction: (
+                <Dialog
+                  actions={[
+                    {
+                      hierarchy: "secondary-gray",
+                      label: m.task_requests_keep_in_list(),
+                      onPress: () => setConfirmDeleteSentId(null),
+                    },
+                    {
+                      hierarchy: "destructive",
+                      label: m.task_requests_delete_request(),
+                      onPress: () => {
+                        const requestId = confirmDeleteSentId;
+                        setConfirmDeleteSentId(null);
+                        void run(() =>
+                          call("taskRequests.hide", { request: requestId })
+                        );
+                      },
+                    },
+                  ]}
+                  description={m.task_requests_delete_description()}
+                  isOpen
+                  onOpenChange={(open) => {
+                    if (!open) setConfirmDeleteSentId(null);
+                  }}
+                  title={m.task_requests_delete_title()}
+                />
+              ),
+            }
+          : {}),
+        items: sentRows,
+      },
       ...(value?.cftPersonalLinks
         ? [
             {

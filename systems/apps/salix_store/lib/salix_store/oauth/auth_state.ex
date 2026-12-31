@@ -197,14 +197,36 @@ defmodule SalixStore.OAuth.AuthState do
   end
 
   @doc """
-  Update `scopes` on a still-pending authorization state (e.g. after live
-  app-scope negotiation in `OAuthFlow.submit_app/3`).
+  Update `scopes` (and optionally negotiated scope metadata such as
+  `app_unavailable_scopes` / `app_client_id`) on a still-pending authorization
+  state (e.g. after live app-scope negotiation in `OAuthFlow.submit_app/3`).
   """
-  @spec update_scopes(String.t(), [String.t()]) :: :ok | {:error, term()}
-  def update_scopes(state_id, scopes) when is_binary(state_id) and is_list(scopes) do
+  @spec update_scopes(String.t(), [String.t()], keyword()) :: :ok | {:error, term()}
+  def update_scopes(state_id, scopes, opts \\ [])
+      when is_binary(state_id) and is_list(scopes) and is_list(opts) do
     update(state_id, fn
-      %{"status" => "pending"} = rec -> Map.put(rec, "scopes", scopes)
-      rec -> rec
+      %{"status" => "pending"} = rec ->
+        rec = Map.put(rec, "scopes", scopes)
+
+        rec =
+          case Keyword.fetch(opts, :app_unavailable_scopes) do
+            {:ok, unavailable} when is_list(unavailable) ->
+              Map.put(rec, "app_unavailable_scopes", unavailable)
+
+            _ ->
+              rec
+          end
+
+        case Keyword.fetch(opts, :app_client_id) do
+          {:ok, client_id} when is_binary(client_id) and client_id != "" ->
+            Map.put(rec, "app_client_id", client_id)
+
+          _ ->
+            rec
+        end
+
+      rec ->
+        rec
     end)
   end
 

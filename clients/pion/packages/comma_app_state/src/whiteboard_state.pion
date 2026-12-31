@@ -602,7 +602,13 @@ pub fn AppModel::close_board_ws(self : AppModel, board_id : String) -> Unit {
 
 ///|
 /// Opens a whiteboard in `SideTab::Board` and loads it from the Group VFS (`WorkCmd::LoadBoard`) unless it is here.
-pub fn AppModel::open_board(self : AppModel, board_id : String, title : String, conversation_id~ : String = "") -> Unit {
+pub fn AppModel::open_board(
+  self : AppModel,
+  board_id : String,
+  title : String,
+  conversation_id~ : String = "",
+  background~ : Bool = false,
+) -> Unit {
   let id = if comma_board::valid_board_id(board_id) {
     board_id
   } else {
@@ -610,7 +616,7 @@ pub fn AppModel::open_board(self : AppModel, board_id : String, title : String, 
   }
   let slot = self.board_slot(id, title~, conversation_id~)
   let t = if title != "" { title } else { slot.engine.doc.title }
-  self.act(AppAction::Sidebar(SidebarAct::OpenBoard(id, t)))
+  self.act(AppAction::Sidebar(SidebarAct::OpenBoardIn(id, t, background)))
   if !(slot.load_state is BoardLoadState::Loaded) {
     self.load_board(id)
   }
@@ -618,8 +624,13 @@ pub fn AppModel::open_board(self : AppModel, board_id : String, title : String, 
 
 ///|
 /// Opens (or re-opens) Task `conversation_id`'s one whiteboard (`default_conversation_board_id`).
-pub fn AppModel::open_default_board(self : AppModel, conversation_id : String, default_title : String) -> Unit {
-  self.open_board(default_conversation_board_id(conversation_id), default_title, conversation_id~)
+pub fn AppModel::open_default_board(
+  self : AppModel,
+  conversation_id : String,
+  default_title : String,
+  background~ : Bool = false,
+) -> Unit {
+  self.open_board(default_conversation_board_id(conversation_id), default_title, conversation_id~, background~)
 }
 
 ///|

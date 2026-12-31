@@ -1014,36 +1014,53 @@ fn settled_activity(status : String) -> Bool {
 
 // (`isSilentQuestionAnswerMessage`: a person's answer to a card whose state the card shows, so no turn of its own: one
 // synced from a card, one to an independent question, or one with no words but its answer; none with a file)
-fn silent_answer(m : comma_protocol::SalixMessage, all : Array[comma_protocol::SalixMessage]) -> Bool {
+fn silent_answer(m : comma_protocol::SalixMessage, all : Array[comma_protocol::SalixMessage], omit_empty_text~ : Bool = true) -> Bool {
+  if m.actor_type != "user" {
+    return false
+  }
   let blocks = match m.raw.get("content") {
     Some(json::Json::Array(bs)) => bs
     _ => return false
   }
-  let mut question = ""
-  let mut files = false
+  let mut answer : Option[comma_protocol::QuestionAnswer] = None
+  let mut non_text = false
   for b in blocks {
     match b.get_str("type") {
-      Some("question_answer") => question = b.get_str("question_message_id").unwrap_or("")
-      Some("image") | Some("file") | Some("local_file") => files = true
-      _ => ()
+      Some("question_answer") => answer = comma_protocol::decode_question_answer(b)
+      Some("text") => ()
+      _ => non_text = true
     }
   }
-  if question == "" {
-    return false
+  let ans = match answer {
+    Some(a) => a
+    None => return false
   }
   if m.client_request_id.unwrap_or("").starts_with("sf-card-sync:") {
     return true
   }
-  if files {
+  if non_text {
     return false
   }
+  match m.raw.get("attachments") {
+    Some(json::Json::Array(xs)) if xs.length() > 0 => return false
+    _ => ()
+  }
+  match m.raw.get("refs") {
+    Some(json::Json::Array(xs)) if xs.length() > 0 => return false
+    _ => ()
+  }
+  match m.raw.get("metadata") {
+    Some(meta) if meta.get("silent_question_answer") is Some(json::Json::Bool(true)) => return true
+    _ => ()
+  }
   for q in all {
-    if q.message_id == question {
+    if q.message_id == ans.question_message_id {
       match q.raw.get("content") {
         Some(json::Json::Array(bs)) => {
           for b in bs {
-            if b.get_str("type") == Some("question") && b.get("independent") is Some(json::Json::Bool(true)) {
-              return true
+            match comma_protocol::decode_question(b, q.message_id) {
+              Some(card) if card.independent || comma_protocol::is_dismiss_answer(card, ans) => return true
+              _ => ()
             }
           }
         }
@@ -1051,7 +1068,7 @@ fn silent_answer(m : comma_protocol::SalixMessage, all : Array[comma_protocol::S
       }
     }
   }
-  m.text().trim() == ""
+  omit_empty_text && m.text().trim() == ""
 }
 
 // (a send under way)

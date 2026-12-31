@@ -6,6 +6,7 @@
 import "comma_app"
 import "comma_app_state"
 import "comma_bridge"
+import "comma_host"
 import "json"
 import "signals"
 import "ui"
@@ -14,19 +15,56 @@ let browser_app_links_source : String = include_str("browser_page_app_links.js")
 
 let browser_app_link_word : String = "{\"commaAppLink\":1,"
 
+let browser_tab_link_word : String = "{\"commaBrowserTab\":1,"
+
 // (the longest word heard: an address and its few marks)
 let browser_app_link_said_max : Int = 16384
 
-/// The part of the preload that stops a Mini App's run address in the page, over the app's `bridge`
-/// (browser_page_once.js): what it answers hangs its listeners again. Linux's host hears a page's main frame alone.
+/// The part of the preload that stops a Mini App's run address in the page, and opens Cmd/Ctrl+click or middle-click
+/// links as background sidebar browser tabs, over the app's `bridge` (browser_page_once.js): what it answers hangs its
+/// listeners again. Linux's host hears a page's main frame alone.
 pub fn browser_app_links_preload(platform : Int) -> String {
   // (origins of our own, with nothing to escape in them)
   let origins = "[\"" + comma_app_state::mini_app_run_origins().join("\",\"") + "\"]"
-  "(" + browser_app_links_source + "\n)(" + origins + "," + (if platform == 0 || platform == 3 { "true" } else { "false" }) + ",bridge)"
+  "(" + browser_app_links_source + "\n)(" + origins + "," + (if platform == 0 || platform == 3 { "true" } else { "false" }) + ",bridge," + (if platform == 0 { "true" } else { "false" }) + ")"
+}
+
+// (whether a real host input gesture recently occurred in `view`, strictly at most 1 background browser tab per gesture)
+fn browser_tab_link_spent(tab : Int, view : Int, age : Double) -> Bool {
+  if age < 0.0 || age > browser_popup_input_ms {
+    return false
+  }
+  let now = (browser_page_clock.v)()
+  let p = browser_page_of(tab, view)
+  let pressed = now - age
+  if pressed <= p.tab_opened_at + browser_step_ms {
+    return false
+  }
+  p.tab_opened_at = pressed
+  true
 }
 
 // (the page of `view`, tab `tab`'s or a popup's of it, said `words`: whether they were these)
 fn browser_app_link_heard(bridge : comma_bridge::Bridge, tab : Int, view : ui::NativeView, words : String, main_frame : Bool) -> Bool {
+  if words.starts_with(browser_tab_link_word) {
+    if words.length() > browser_app_link_said_max {
+      return true
+    }
+    let o = match json::parse(words) {
+      Ok(json::Json::Object(o)) => o
+      _ => return true
+    }
+    let url = inspect_str(o, "url")
+    let safe = match comma_host::browser_url(url) {
+      Ok(u) => u
+      Err(_) => return true
+    }
+    if !browser_tab_link_spent(tab, view.id(), view.last_input_age_ms()) {
+      return true
+    }
+    bridge.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::OpenBrowserTabIn(safe, true)))
+    return true
+  }
   if !words.starts_with(browser_app_link_word) {
     return false
   }

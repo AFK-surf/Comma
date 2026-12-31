@@ -465,6 +465,7 @@ export const chatQuestionChoiceSchema = lazySchema(() =>
     /** What the answer says for the person when they pick it; the label when absent. */
     reply: z.string().optional(),
     recommended: z.boolean().optional(),
+    action: z.enum(["reply", "close"]).optional(),
   })
 );
 
@@ -859,6 +860,11 @@ export const chatMessageSchema = lazySchema(() =>
        * (`metadata.task_request`). The Task's Activity starts a group at it.
        */
       routerRequest: z.literal(true).optional().meta({ "x-comma-native-omit": true }),
+      /** Server marked this question answer silent (`metadata.silent_question_answer`), so it collapses its card without a bubble even when the card is off-page. */
+      silentQuestionAnswer: z
+        .literal(true)
+        .optional()
+        .meta({ "x-comma-native-omit": true }),
       /**
        * A station's Worker's message that ends its turn: its result, or what it needs of a person. The server marks
        * it with what the Worker's Session declared (`metadata.declared`). What shows that Worker at work, such as
@@ -932,7 +938,26 @@ export const chatDraftAttachmentSchema = lazySchema(() =>
   z.object({
     /** A message's attachment the server stores by reference: no bytes are held, so it has a thumbnail once stored. */
     byReference: z.literal(true).optional(),
-    error: z.string().optional(),
+    // Native file pickers can supply their own explanation. Comma failures carry facts only.
+    error: z
+      .union([
+        z.string(),
+        z.object({ code: z.literal("too_large"), limit: z.number() }),
+        z.object({
+          code: z.enum([
+            "too_many",
+            "station_size",
+            "unsupported",
+            "server_unsupported",
+            "timeout",
+            "network",
+            "bad_response",
+            "admission",
+            "upload",
+          ]),
+        }),
+      ])
+      .optional(),
     id: z.string(),
     isImage: z.boolean(),
     /** A file the message names by its path on this computer (that path): nothing of it uploads. */

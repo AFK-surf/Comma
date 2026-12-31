@@ -265,6 +265,64 @@ pub fn grid_max_height(size : WidgetSize, width : Double) -> Double {
   }
 }
 
+// Past the smallest and the largest a widget gives way less (`stiffness`).
+fn pull_stretched(v : Double, least : Double, most : Double) -> Double {
+  if v < least {
+    least - (least - v) * 0.2
+  } else if v > most {
+    most + (v - most) * 0.2
+  } else {
+    v
+  }
+}
+
+///|
+/// A widget pulled by its corner: how large it is drawn, the size it takes let go there, and how far that is from one it
+/// rests at (`soft`, 1 midway).
+pub struct WidgetPulled {
+  pub w : Double
+  pub h : Double
+  pub size : WidgetSize
+  pub soft : Double
+}
+
+///|
+/// The widget of size `from` in a grid `width` wide, its content `tall`, pulled to `w` by `h` (`sizeWidget`).
+pub fn widget_pulled(width : Double, from : WidgetSize, tall : Double, w : Double, h : Double) -> WidgetPulled {
+  let cell = grid_cell_side(width)
+  let h_small = grid_max_height(WidgetSize::Small, width)
+  let h_medium = grid_max_height(WidgetSize::Medium, width)
+  let h_large = grid_max_height(WidgetSize::Large, width)
+  let from_h = grid_height(from, width, tall)
+  let min_h = if h_small < from_h { h_small } else { from_h }
+  let max_h = if h_large > from_h { h_large } else { from_h }
+  let (across, down) = (pull_stretched(w, cell, width), pull_stretched(h, min_h, max_h))
+  let short_h = if from == WidgetSize::Medium { from_h } else { h_medium }
+  let tall_h = if from == WidgetSize::Large { from_h } else { h_large }
+  let can_rise = tall_h - short_h >= 32.0
+  let u_span = if width - cell > 1.0 { width - cell } else { 1.0 }
+  let u = grid_clamp(0.0, (across - cell) / u_span, 1.0)
+  let v = if can_rise {
+    let v_span = if tall_h - short_h > 1.0 { tall_h - short_h } else { 1.0 }
+    grid_clamp(0.0, (down - short_h) / v_span, 1.0)
+  } else if from == WidgetSize::Large {
+    1.0
+  } else {
+    0.0
+  }
+  let size = if u > 0.5 {
+    if v > 0.5 { WidgetSize::Large } else { WidgetSize::Medium }
+  } else if v > 0.5 {
+    if from == WidgetSize::Large { WidgetSize::Small } else { WidgetSize::Large }
+  } else {
+    WidgetSize::Small
+  }
+  let soft_u = 1.0 - (u - 0.5).abs() * 2.0
+  let soft_v = if can_rise { 1.0 - (v - 0.5).abs() * 2.0 } else { 0.0 }
+  let soft = if soft_u > soft_v { soft_u } else { soft_v }
+  WidgetPulled::{ w: across, h: down, size, soft }
+}
+
 ///|
 /// How tall a widget of `size` is in a grid `width` wide, given its measured natural content height `tall`
 /// (`<= 0` when unmeasured). Cold unmeasured `Large` estimates `max_medium(width)` (~154px) rather than

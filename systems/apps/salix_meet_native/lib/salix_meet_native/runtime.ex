@@ -37,6 +37,38 @@ defmodule SalixMeetNative.Runtime do
     :exit, _ -> :ok
   end
 
+  @doc false
+  @spec local_phase(pid()) :: :active | :draining | :busy | :dead
+  def local_phase(pid) when is_pid(pid) do
+    SystemsClock.call(pid, :phase, 1_000)
+  catch
+    :exit, {:timeout, _} -> :busy
+    :exit, {:noproc, _} -> :dead
+    :exit, {:normal, _} -> :dead
+    :exit, {:shutdown, _} -> :dead
+    :exit, {{:shutdown, _}, _} -> :dead
+    :exit, _ -> :dead
+  end
+
+  @spec phase(pid()) :: :active | :draining | :busy | :dead
+  def phase(pid) when is_pid(pid) do
+    if node(pid) == node() do
+      local_phase(pid)
+    else
+      try do
+        :erpc.call(node(pid), __MODULE__, :local_phase, [pid], 1_000)
+      catch
+        :error, {:exception, :undef, _} -> :active
+        :error, {:erpc, _} -> :busy
+        :exit, {:noproc, _} -> :dead
+        :exit, {:normal, _} -> :dead
+        :exit, {:shutdown, _} -> :dead
+        :exit, {{:shutdown, _}, _} -> :dead
+        :exit, _ -> :dead
+      end
+    end
+  end
+
   @spec caption_language(String.t() | nil) :: String.t()
   def caption_language(lang) do
     case String.trim(lang || "") do
@@ -122,8 +154,11 @@ defmodule SalixMeetNative.Runtime do
       base_session_opts: base_session_opts,
       fallback: Keyword.get(opts, :fallback),
       self_device: nil,
+      attempt_id: nil,
+      attempt_admitted?: false,
       ever_joined?: false,
       draining?: false,
+      leaving?: false,
       reported_self: nil,
       names: %{},
       roster: [],
@@ -168,18 +203,26 @@ defmodule SalixMeetNative.Runtime do
     do: {:reply, {:error, :not_connected}, state}
 
   def handle_call(:leave, from, %{finished?: false} = state) do
-    request_leave(state)
+    state = begin_leave(state)
     {:noreply, %{state | leave_waiters: [from | state.leave_waiters]}}
   end
 
   def handle_call(:leave, _from, state), do: {:reply, :ok, state}
 
+  def handle_call(:phase, _from, %{finished?: false, draining?: false, leaving?: false} = state),
+    do: {:reply, :active, state}
+
+  def handle_call(:phase, _from, state), do: {:reply, :draining, state}
+
   @impl true
   def handle_info({:meet_native, session, msg}, %{session: session} = state),
     do: {:noreply, session_msg(state, msg)}
 
+  def handle_info({:meet_asr, caption, source_attempt_id}, %{finished?: false} = state),
+    do: {:noreply, handle_meet_asr(state, caption, source_attempt_id)}
+
   def handle_info({:meet_asr, caption}, %{finished?: false} = state),
-    do: {:noreply, enqueue_caption(%{state | captions: state.captions ++ [caption]}, caption)}
+    do: {:noreply, handle_meet_asr(state, caption, :legacy)}
 
   def handle_info({:EXIT, session, reason}, %{session: session, finished?: false} = state)
       when reason != :normal,
@@ -196,13 +239,13 @@ defmodule SalixMeetNative.Runtime do
 
   def handle_info(:grace, state) do
     state = %{state | grace: nil}
-    if online_others(state) == 0, do: request_leave(state)
+    state = if online_others(state) == 0, do: begin_leave(state), else: state
     {:noreply, state}
   end
 
   def handle_info(:max_duration_reached, %{finished?: false} = state) do
     Logger.info("meet native runtime: max duration reached for #{state.meeting_id}, leaving")
-    request_leave(state)
+    state = begin_leave(state)
     {:noreply, %{state | max_duration_timer: nil}}
   end
 
@@ -265,6 +308,8 @@ defmodule SalixMeetNative.Runtime do
     if is_pid(state.session) and Process.alive?(state.session),
       do: safe(fn -> state.session_module.leave(state.session) end)
 
+    Enum.each(state.code_claims, fn claim -> safe(fn -> CodeClaim.release(claim) end) end)
+
     if state.recording_dir, do: File.rm_rf(state.recording_dir)
     :ok
   end
@@ -279,6 +324,7 @@ defmodule SalixMeetNative.Runtime do
 
   defp session_msg(state, {:status, %{self: st}}) when st in ["knocking", "joined"] do
     status = if st == "joined", do: "in_meeting", else: "waiting_room"
+    state = %{state | attempt_admitted?: state.attempt_admitted? or st == "joined"}
 
     if state.reported_self == status do
       state
@@ -301,6 +347,9 @@ defmodule SalixMeetNative.Runtime do
     end
   end
 
+  defp session_msg(state, {:status, {:attempt, id}}),
+    do: %{state | attempt_id: id, attempt_admitted?: false}
+
   defp session_msg(state, {:status, {:self_device, device}}), do: %{state | self_device: device}
   defp session_msg(state, {:status, :guest_fallback}), do: guest_notice(state)
   defp session_msg(state, {:recording, files}), do: %{state | recording: files}
@@ -308,7 +357,13 @@ defmodule SalixMeetNative.Runtime do
   defp session_msg(state, {:ended, :left}), do: finish(state, :ok)
 
   defp session_msg(
-         %{fallback: {module, opts}, ever_joined?: false, finished?: false, draining?: false} =
+         %{
+           fallback: {module, opts},
+           ever_joined?: false,
+           finished?: false,
+           draining?: false,
+           leaving?: false
+         } =
            state,
          {:ended, reason}
        ) do
@@ -368,6 +423,13 @@ defmodule SalixMeetNative.Runtime do
        ) do
     case payload["text"] do
       text when is_binary(text) and text != "" ->
+        state =
+          if String.trim(text) != "" do
+            ensure_admitted_from_evidence(state)
+          else
+            state
+          end
+
         caption = %{
           "speaker" => display_name(event, state.names),
           "text" => text,
@@ -385,6 +447,78 @@ defmodule SalixMeetNative.Runtime do
 
   defp record_caption(state, _event), do: state
 
+  defp handle_meet_asr(state, caption, source_attempt_id) do
+    state =
+      if is_map(caption) and is_binary(caption["text"]) and String.trim(caption["text"]) != "" do
+        ensure_admitted_from_evidence(state, source_attempt_id)
+      else
+        state
+      end
+
+    enqueue_caption(%{state | captions: state.captions ++ [caption]}, caption)
+  end
+
+  defp ensure_admitted_from_evidence(state, source_attempt_id \\ :legacy)
+
+  defp ensure_admitted_from_evidence(
+         %{ever_joined?: true, attempt_admitted?: true} = state,
+         _source_attempt_id
+       ),
+       do: state
+
+  defp ensure_admitted_from_evidence(state, source_attempt_id) do
+    same_attempt? =
+      source_attempt_id == :legacy or
+        (not is_nil(source_attempt_id) and source_attempt_id == state.attempt_id)
+
+    state =
+      if not state.attempt_admitted? and same_attempt? and is_pid(state.session) do
+        cond do
+          not is_nil(state.attempt_id) and
+              function_exported?(state.session_module, :confirm_admitted, 2) ->
+            safe(fn -> state.session_module.confirm_admitted(state.session, state.attempt_id) end)
+
+          function_exported?(state.session_module, :confirm_admitted, 1) ->
+            safe(fn -> state.session_module.confirm_admitted(state.session) end)
+
+          true ->
+            :ok
+        end
+
+        %{state | attempt_admitted?: true}
+      else
+        state
+      end
+
+    state = %{state | ever_joined?: true}
+
+    if state.reported_self == "in_meeting" do
+      state
+    else
+      joiner = %{"type" => "status", "status" => "in_meeting", "timestamp" => now_s()}
+
+      %{state | reported_self: "in_meeting"}
+      |> enqueue_joiner(joiner)
+      |> start_alone_timer()
+      |> start_max_duration_timer()
+    end
+  end
+
+  defp begin_leave(state) do
+    request_leave(state)
+    %{state | leaving?: true}
+  end
+
+  defp has_recorded_evidence?(state) do
+    Transcript.build(state.captions) != "" or has_nonempty_audio?(state.recording)
+  end
+
+  defp has_nonempty_audio?(%{audio: path}) when is_binary(path) do
+    match?({:ok, %File.Stat{size: size}} when size > 0, File.stat(path))
+  end
+
+  defp has_nonempty_audio?(_recording), do: false
+
   defp forward_chat(state, %Event{type: "chat", payload: payload} = event) do
     id = payload["id"] || ""
 
@@ -401,7 +535,7 @@ defmodule SalixMeetNative.Runtime do
         state =
           if id != "", do: %{state | seen_chat: MapSet.put(state.seen_chat, id)}, else: state
 
-        internal_command(state, text)
+        state = internal_command(state, text)
 
         enqueue_joiner(state, %{
           "type" => "chat_message",
@@ -417,7 +551,7 @@ defmodule SalixMeetNative.Runtime do
   defp internal_command(state, text) do
     case text |> String.trim() |> String.split() do
       ["/leave" | _] ->
-        request_leave(state)
+        begin_leave(state)
 
       ["/listlang" | _] ->
         safe(fn ->
@@ -427,6 +561,8 @@ defmodule SalixMeetNative.Runtime do
             nil
           )
         end)
+
+        state
 
       ["/setlang", spec | _] ->
         {display, spoken} =
@@ -439,9 +575,10 @@ defmodule SalixMeetNative.Runtime do
         spoken = if spoken == "", do: display, else: caption_language(spoken)
 
         safe(fn -> state.session_module.set_caption_lang(state.session, display, spoken) end)
+        state
 
       _ ->
-        :ok
+        state
     end
   end
 
@@ -449,23 +586,24 @@ defmodule SalixMeetNative.Runtime do
 
   defp finish(state, outcome) do
     state = state |> stop_grace() |> stop_max_duration_timer() |> Map.put(:finished?, true)
-    release_name(state.name)
     Enum.each(state.code_claims, fn claim -> safe(fn -> CodeClaim.release(claim) end) end)
+    state = %{state | code_claims: []}
     safe(state.on_finished)
     reason = reason_code(outcome)
+    joined_or_recorded? = state.ever_joined? or has_recorded_evidence?(state)
 
     outcome =
       cond do
-        outcome == {:stop, :removed_from_meeting} and state.ever_joined? -> :ok
+        outcome == {:stop, :removed_from_meeting} and joined_or_recorded? -> :ok
         # A bot drained before admission failed this join attempt; the join
         # retry can place the Meeting on another node.
-        outcome == :ok and state.draining? and not state.ever_joined? -> {:error, :node_draining}
+        outcome == :ok and state.draining? and not joined_or_recorded? -> {:error, :node_draining}
         true -> outcome
       end
 
     {state, terminal} =
       case outcome do
-        :ok when state.ever_joined? ->
+        :ok when joined_or_recorded? ->
           state = enqueue_joiner(state, put_reason(%{"type" => "meeting_ended"}, reason))
           {state, runtime_update(state, "done", nil, artifacts(state))}
 
@@ -482,7 +620,7 @@ defmodule SalixMeetNative.Runtime do
             )
 
           # Results captured before a failure are still the meeting's record.
-          artifacts = if state.ever_joined?, do: artifacts(state), else: []
+          artifacts = if joined_or_recorded?, do: artifacts(state), else: []
           {state, runtime_update(state, "failed", message, artifacts)}
       end
 
@@ -493,9 +631,6 @@ defmodule SalixMeetNative.Runtime do
     |> Map.put(:closed?, true)
     |> pump()
   end
-
-  defp release_name({:global, key}), do: :global.unregister_name(key)
-  defp release_name(_name), do: :ok
 
   defp reason_code({:stop, reason}), do: Atom.to_string(reason)
   defp reason_code({:error, :google_login_required}), do: "google_login_required"

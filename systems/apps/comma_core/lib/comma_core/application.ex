@@ -21,6 +21,7 @@ defmodule CommaCore.Application do
         mini_app_rate_limit_children() ++
         google_oidc_children() ++
         apple_auth_children() ++
+        afk_id_auth_children() ++
         profile_avatar_children() ++
         [
           {SystemsRuntime.TaskSupervisor, name: Comma.TaskSupervisor},
@@ -109,6 +110,15 @@ defmodule CommaCore.Application do
     if Enum.any?([config[:client_id], config[:web_client_id]], &(is_binary(&1) and &1 != "")),
       do: [Comma.Auth.AppleKeys],
       else: []
+  end
+
+  defp afk_id_auth_children do
+    config = SystemsRuntime.get_env(:comma_core, :afk_id_auth, [])
+
+    if is_binary(config[:issuer]) and String.trim(config[:issuer]) != "" and
+         is_list(config[:client_ids]) and config[:client_ids] != [],
+       do: [Comma.AfkIdAuth.JWKS],
+       else: []
   end
 
   defp google_oidc_children do

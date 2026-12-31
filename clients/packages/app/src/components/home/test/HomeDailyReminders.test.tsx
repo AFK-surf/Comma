@@ -1517,10 +1517,10 @@ describe("HomeDailyReminders", () => {
     await user.click(screen.getByRole("menuitem", { name: "退出任务" }));
 
     const dialog = screen.getByRole("dialog");
-    expect(dialog).toHaveTextContent("退出这个任务？");
+    expect(dialog).toHaveTextContent("退出“一起做一个 Linux”？");
 
     // Cancelling keeps the row intact.
-    await user.click(within(dialog).getByRole("button", { name: "取消" }));
+    await user.click(within(dialog).getByRole("button", { name: "留在任务中" }));
     expect(onLeaveCollaboration).not.toHaveBeenCalled();
     expect(within(section).getByText("一起做一个 Linux")).toBeInTheDocument();
 
@@ -1528,7 +1528,7 @@ describe("HomeDailyReminders", () => {
     await user.click(actionButtons[0]!);
     await user.click(screen.getByRole("menuitem", { name: "退出任务" }));
     const confirmDialog = screen.getByRole("dialog");
-    await user.click(within(confirmDialog).getByRole("button", { name: "退出" }));
+    await user.click(within(confirmDialog).getByRole("button", { name: "退出任务" }));
 
     expect(onLeaveCollaboration).toHaveBeenCalledTimes(1);
     expect(onLeaveCollaboration).toHaveBeenCalledWith(activeMemberCollab);
@@ -1583,7 +1583,7 @@ describe("HomeDailyReminders", () => {
     await user.click(within(section).getByTestId("fp-daily-collab-actions"));
     await user.click(screen.getByRole("menuitem", { name: "退出任务" }));
     await user.click(
-      within(screen.getByRole("dialog")).getByRole("button", { name: "退出" })
+      within(screen.getByRole("dialog")).getByRole("button", { name: "退出任务" })
     );
 
     // Hidden immediately while leaving is in flight.

@@ -223,6 +223,7 @@ it("holds Create while the chosen computer is offline, without choosing another,
   await flush();
   expect(core.sentTo("stations.profiles")).toEqual([
     { station: "st_studio", workspace: "w1" },
+    { station: "st_mini", workspace: "w1" },
   ]);
   await fillPrompt(
     screen.getByRole("textbox", { name: "What should it do?" }),
@@ -243,9 +244,10 @@ it("holds Create while the chosen computer is offline, without choosing another,
   await user().keyboard("{Meta>}{Enter}{/Meta}{Control>}{Enter}{/Control}");
   await flush();
   expect(core.sentTo("stations.newTask")).toEqual([]);
-  // Nothing else was chosen for it.
+  // Nothing else was chosen for it (no additional profile load beyond the initial online overview prefetch).
   expect(core.sentTo("stations.profiles")).toEqual([
     { station: "st_studio", workspace: "w1" },
+    { station: "st_mini", workspace: "w1" },
   ]);
 
   // Reached again, it takes the Task.
@@ -741,18 +743,29 @@ it.each([
 
 it.each([
   {
+    refusal: { code: "timeout", status: 408 },
+    says: "The request timed out. Try again.",
+    zh: "请求超时，重试。",
+  },
+  {
+    refusal: { code: "http_503", status: 503 },
+    says: "The request failed (error 503).",
+    zh: "请求失败（错误 503）。",
+  },
+  {
     refusal: { code: "inbound_whitelist_denied", status: 403 },
     says: "This Swarm only takes requests from people with access to it. Ask a Swarm admin to add you under Access, then try again.",
   },
   {
     refusal: { code: "forbidden", status: 403 },
-    says: "You can't send requests to this Swarm now.",
+    says: "You can’t send requests to this Swarm right now. Refresh the target list and try again, or ask a Swarm admin for access.",
+    zh: "你目前无法向该 Swarm 发送请求。刷新目标列表后重试；若仍不可用，联系 Swarm 管理员确认权限。",
   },
 ])(
   "says in words why a company Swarm refused the request ($refusal.code)",
-  async ({ refusal, says }) => {
+  async ({ refusal, says, zh }) => {
     const onClose = vi.fn();
-    renderRequestDialog(
+    const { switchLocale } = renderRequestDialog(
       [],
       <NewStationTaskDialog onClose={onClose} workspace="w1" />,
       companyTargets,
@@ -780,6 +793,13 @@ it.each([
 
     expect(screen.getByRole("alert")).toHaveTextContent(says);
     expect(screen.queryByText(refusal.code)).toBeNull();
+    if (zh) {
+      const alert = screen.getByRole("alert");
+      switchLocale("zh-CN");
+      expect(alert).toHaveTextContent(zh);
+      switchLocale("en");
+      expect(alert).toHaveTextContent(says);
+    }
     expect(onClose).not.toHaveBeenCalled();
   }
 );

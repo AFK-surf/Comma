@@ -1,6 +1,7 @@
 import { useCallback, useState } from "react";
 import { useCommaMessages } from "@comma/i18n/react";
 import { Button } from "@comma/ui/components/Button";
+import { Dialog } from "@comma/ui/components/dialog";
 import { InputField } from "@comma/ui/components/input";
 import { MoreHorizontalIcon, PlusIcon } from "@comma/ui/components/icons";
 import {
@@ -34,6 +35,7 @@ export function useCondensedWorkspaceCategory(enabled: boolean) {
   const failed = (value?.error ?? false) || writeFailed;
   const [busy, setBusy] = useState(false);
   const [editor, setEditor] = useState<Editor>();
+  const [removing, setRemoving] = useState<{ id: string; text: string }>();
 
   const run = useCallback(async (write: () => Promise<unknown>) => {
     setBusy(true);
@@ -85,7 +87,7 @@ export function useCondensedWorkspaceCategory(enabled: boolean) {
             id: "remove",
             label: m.settings_condensed_workspace_remove(),
             tone: "destructive",
-            onPress: () => void apply([{ op: "remove", id: statement.id }]),
+            onPress: () => setRemoving({ id: statement.id, text: statement.text }),
           },
         ],
       },
@@ -207,5 +209,39 @@ export function useCondensedWorkspaceCategory(enabled: boolean) {
     setEditor
   );
 
-  return detail ? { ...category, detail } : category;
+  const deleteDialog = removing ? (
+    <Dialog
+      actions={[
+        {
+          label: m.settings_condensed_workspace_delete_keep(),
+          hierarchy: "secondary-gray",
+          disabled: busy,
+          onPress: () => setRemoving(undefined),
+        },
+        {
+          label: m.settings_condensed_workspace_delete_confirm(),
+          hierarchy: "destructive",
+          disabled: busy,
+          onPress: () => {
+            const id = removing.id;
+            setRemoving(undefined);
+            void apply([{ op: "remove", id }]);
+          },
+        },
+      ]}
+      description={removing.text}
+      isDismissable={!busy}
+      isOpen
+      onOpenChange={(open) => {
+        if (!open && !busy) setRemoving(undefined);
+      }}
+      title={m.settings_condensed_workspace_delete_title()}
+    />
+  ) : null;
+
+  return {
+    ...category,
+    ...(detail ? { detail } : {}),
+    ...(deleteDialog ? { overlay: deleteDialog } : {}),
+  };
 }

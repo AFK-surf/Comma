@@ -98,7 +98,7 @@ fn ex_ask(slot : ExSlot, op : String, id : Int64, bytes : Option[Bytes]) -> ExAs
 pub fn Exchange::new(conn : Int64, request : MeshRequest, body : Bytes, max_bytes~ : Int = 4194304, stream~ : Bool = false, duplex~ : Bool = false) -> Exchange {
   let (payload, failed) = match mesh_encode_frame(mesh_request_json(request)) {
     Ok(f) => (f.concat(body), None)
-    Err(e) => (Bytes::new(0), Some(Err(e)))
+    Err(e) => (Bytes::new(0), Some(Err(e) as Result[MeshResponse, MeshError]))
   }
   Exchange::{ conn, payload, max_bytes, stream: -1L, reader: MeshFrameReader::new(), status: 0, headers: [], body: Bytes::new(0), finished: false, ended: false, streaming: stream || duplex, told: false, pieces: [], duplex, out: [], writing: false, out_closed: false, out_over: false, writing_given: 0, wrote: 0, window: 0, unacked: 0, read_held: false, result: failed }
 }

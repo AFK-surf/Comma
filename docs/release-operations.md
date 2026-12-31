@@ -85,7 +85,14 @@ Core success does not wait for providers. Budget exhaustion sets `provider_degra
 
 ## Secrets and packaged files
 
-`comma-release` owns content-addressed candidate Secrets. Payloads never enter Helm values, rendered manifests, release state, logs, ConfigMaps, or charts. VMM secrets: `k8s/comma/sync-vmm-secrets.py` with `k8s/comma/vmm-issuers/`. Pin Helm checksums; never install `latest`.
+`comma-release` owns content-addressed candidate Secrets. Payloads never enter Helm values, rendered manifests, release state, logs, ConfigMaps, or charts. Pin Helm checksums; never install `latest`.
+
+Legacy `:7443` `vmm-remote` retirement (one-time cleanup after cutover):
+
+- **Rollback window**: keep the orphaned `:7443` Service, static regional IP, TLS Secret, and GCP KMS CA key versions untouched for at least **24 hours** after production cutover while confirming zero legacy host traffic on `:7443` and healthy `station_vmm` (`/v1/connect`) allocations.
+- **Resource ownership verification** (before deletion): verify the Service and Secret carry Helm release ownership annotations (`kubectl -n comma get service/salix-vmm-gateway-remote secret/salix-vmm-gateway-tls -o jsonpath='{range .items[*]}{.metadata.name}: {.metadata.annotations}{"\n"}{end}'`) and confirm the static regional IP matches the Service's `status.loadBalancer.ingress[0].ip` (`gcloud compute addresses describe salix-vmm-gateway-<env>-ip --region us-west1 --format='value(address,status,users)'`) so no unrelated load balancer address is deleted.
+- **Kubernetes & network cleanup**: the retired `salix-vmm-gateway-remote` Service carried `helm.sh/resource-policy: keep`, so Helm does not remove it automatically. Once verified, delete the orphaned Service (`kubectl -n comma delete service/salix-vmm-gateway-remote --ignore-not-found`), release the static regional IP (`gcloud compute addresses delete salix-vmm-gateway-<env>-ip --region us-west1`), and remove the retired `salix-vmm-gateway-tls` Secret (`kubectl -n comma delete secret/salix-vmm-gateway-tls --ignore-not-found`).
+- **Retired KMS CA disposition**: disable (do not immediately destroy) the retired GCP Cloud KMS CA key versions (`gcloud kms keys versions disable ...`) after the 24-hour rollback window, retain disabled versions for auditability for 30 days, and schedule destruction only after confirming no legacy client or audit trail depends on them.
 
 ## Completion evidence
 

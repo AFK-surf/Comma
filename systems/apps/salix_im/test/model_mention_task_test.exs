@@ -17,6 +17,12 @@ defmodule SalixIM.ModelMentionTaskTest do
     def session_model(_scope, %{"kind" => "runtime", "provider" => "unsupported"}),
       do: {:error, {:not_on_stillfail, %{"claude" => ["claude-opus-5-5"]}}}
 
+    def session_model(_scope, %{"kind" => "catalog", "model" => "blocked-model"}),
+      do: {:error, :model_not_allowed}
+
+    def session_model(_scope, %{"kind" => "catalog", "model" => "unserved-model"}),
+      do: {:error, :model_not_served}
+
     def session_model(_scope, choice), do: {:ok, choice}
 
     def create_task_conversation(group_id, router_agent_id, worker_agent_id, attrs) do
@@ -24,9 +30,20 @@ defmodule SalixIM.ModelMentionTaskTest do
         send(pid, {:created_task, group_id, router_agent_id, worker_agent_id, attrs})
       end
 
+      conversation_id =
+        if String.starts_with?(attrs["client_request_id"] || "", "comma-model-task:") do
+          id = SalixStore.Ids.new_conversation_id()
+          scope = SalixIM.ConversationPGStore.new(group_id, id)
+          task = %{"kind" => "agent_task"}
+          {:ok, :inserted, _, _} = SalixIM.ConversationPGStore.create(scope, task)
+          id
+        else
+          "cnv_" <> attrs["client_request_id"]
+        end
+
       {:ok,
        %{
-         "conversation_id" => "cnv_" <> attrs["client_request_id"],
+         "conversation_id" => conversation_id,
          "group_id" => group_id
        }}
     end
@@ -177,5 +194,124 @@ defmodule SalixIM.ModelMentionTaskTest do
              ModelMentionTask.refusal_message({:runs_on, :device_not_found, :requested})
 
     assert missing_msg =~ "Monoid"
+  end
+
+  test "start/6 localizes Home model-mention replies when locale is zh-CN", ctx do
+    {:ok, conversation} = SalixIM.RouterConversationInput.ensure(ctx.group_id)
+
+    {:ok, mention} = ModelMentionTask.parse("[Claude](comma:model/claude-opus) 帮我总结一下")
+
+    assert :ok =
+             ModelMentionTask.start(
+               ctx.group_id,
+               conversation,
+               "msg_zh_model_1",
+               "usr_1",
+               mention,
+               locale: "zh-CN"
+             )
+
+    {:ok, empty_mention} = ModelMentionTask.parse("[Claude](comma:model/claude-opus)")
+
+    assert :ok =
+             ModelMentionTask.start(
+               ctx.group_id,
+               conversation,
+               "msg_zh_model_empty",
+               "usr_1",
+               empty_mention,
+               locale: "zh-CN"
+             )
+
+    {:ok, messages} =
+      SalixIM.Conversations.list_group_conversation_messages(
+        ctx.group_id,
+        conversation["conversation_id"],
+        limit: 20
+      )
+
+    texts =
+      for msg <- messages,
+          msg["actor_type"] == "agent",
+          %{"type" => "text", "text" => text} <- msg["content"] || [],
+          do: text
+
+    assert "已使用 Claude 创建任务。" in texts
+    assert "请在模型名称后写明任务内容。" in texts
+  end
+
+  test "parse/2 fast-paths non-mention text and start/6 keeps zh refusals free of English", ctx do
+    assert :none == ModelMentionTask.parse("普通消息不包含任何提及")
+    assert :none == ModelMentionTask.parse("[Alice](comma:request/trg_1) 帮我看下")
+    assert :none == SalixIM.RequestMention.parse("普通消息不包含任何提及")
+    assert :none == SalixIM.ShareMention.parse("普通消息不包含任何提及")
+
+    {:ok, conversation} = SalixIM.RouterConversationInput.ensure(ctx.group_id)
+
+    {:ok, blocked} = ModelMentionTask.parse("[Blocked](comma:model/blocked-model) 帮我查下日志")
+
+    assert :ok =
+             ModelMentionTask.start(
+               ctx.group_id,
+               conversation,
+               "msg_zh_model_blocked",
+               "usr_1",
+               blocked,
+               locale: "zh-CN"
+             )
+
+    {:ok, unserved} = ModelMentionTask.parse("[Unserved](comma:model/unserved-model) 帮我查下日志")
+
+    assert :ok =
+             ModelMentionTask.start(
+               ctx.group_id,
+               conversation,
+               "msg_zh_model_unserved",
+               "usr_1",
+               unserved,
+               locale: "ZH_HANS"
+             )
+
+    {:ok, messages} =
+      SalixIM.Conversations.list_group_conversation_messages(
+        ctx.group_id,
+        conversation["conversation_id"],
+        limit: 20
+      )
+
+    texts =
+      for msg <- messages,
+          msg["actor_type"] == "agent",
+          %{"type" => "text", "text" => text} <- msg["content"] || [],
+          do: text
+
+    assert "无法使用 Blocked 创建任务：组织策略不允许使用该模型，请选择其他模型或联系管理员开启。" in texts
+    assert "无法使用 Unserved 创建任务：当前工作区没有可用账号支持该模型，请连接相应账号或更换其他模型。" in texts
+
+    assert {:ok, zh_offline} =
+             ModelMentionTask.refusal_message(
+               {:runs_on, :device_offline, :requested},
+               locale: "zh-CN"
+             )
+
+    assert zh_offline =~ "离线"
+    refute zh_offline =~ "offline"
+
+    assert {:ok, zh_stillfail} =
+             ModelMentionTask.refusal_message(
+               {:model, {:not_on_stillfail, %{"claude" => ["claude-opus-5-5"]}}},
+               locale: "zh-CN"
+             )
+
+    assert zh_stillfail =~ "不支持所选模型"
+    refute zh_stillfail =~ "Workspace default"
+
+    assert {:ok, zh_upload} =
+             ModelMentionTask.refusal_message(
+               {:upload, "/uploads/aaaaaaaaaaaaaaaaaaaaaa-demo.txt", :not_found},
+               locale: "zh-CN"
+             )
+
+    assert zh_upload == "demo.txt 未能传递至该任务，请重新附加。"
   end
 end

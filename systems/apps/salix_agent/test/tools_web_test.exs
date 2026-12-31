@@ -586,6 +586,76 @@ defmodule SalixAgent.ToolsWebTest do
              }
     end
 
+    test "search sends Exa options at the correct level", %{ctx: ctx} do
+      term = String.duplicate("字", 33) <> "x"
+
+      for {type, age} <- [{"auto", -1}, {"deep", 24}, {"deep-lite", 0}, {"fast", 8760}] do
+        args = %{
+          "query" => "news",
+          "type" => type,
+          "include_text" => ["  #{term}  "],
+          "max_age_hours" => age,
+          "exclude_domains" => ["example.org"]
+        }
+
+        assert :ok = SalixAgent.Tools.validate_tool_params("web.search", args, ctx)
+        assert SalixAgent.Tools.web_search(args, ctx) =~ "https://example.org/1"
+
+        assert MockExa.last_request().body == %{
+                 "query" => "news",
+                 "numResults" => 5,
+                 "type" => type,
+                 "includeText" => [term],
+                 "excludeDomains" => ["example.org"],
+                 "contents" => %{"text" => %{"maxCharacters" => 1500}, "maxAgeHours" => age}
+               }
+      end
+    end
+
+    test "the search schema rejects unknown modes, malformed phrases and invalid ages" do
+      schema = SalixAgent.Tools.Schemas.schema("web.search")
+
+      for {key, value} <- [
+            {"type", "other"},
+            {"include_text", []},
+            {"include_text", [42]},
+            {"include_text", [""]},
+            {"max_age_hours", -2},
+            {"max_age_hours", 8761},
+            {"max_age_hours", 1.5}
+          ] do
+        assert {:error, _} =
+                 SalixAgent.Tools.validate_schema(%{"query" => "news", key => value}, schema)
+      end
+    end
+
+    test "invalid Exa options fail before HTTP", %{ctx: ctx} do
+      for {key, reason, values} <- [
+            {:type, :invalid_search_type, ["other", " deep ", :deep, nil]},
+            {:include_text, :invalid_include_text,
+             [
+               "word",
+               [],
+               ["a", "b"],
+               [1],
+               ["  "],
+               [<<0>>],
+               ["a\nb"],
+               [<<127>>],
+               [String.duplicate("字", 34)],
+               nil
+             ]},
+            {:max_age_hours, :invalid_max_age_hours, [-2, 8761, 1.0, "24", nil]}
+          ],
+          value <- values do
+        args = %{"query" => "news", Atom.to_string(key) => value}
+        assert {:error, ^reason} = Web.search("news", [{key, value}])
+        assert {:error, _} = SalixAgent.Tools.validate_tool_params("web.search", args, ctx)
+      end
+
+      assert MockExa.requests() == []
+    end
+
     test "search filters domains and dates, caps results and includes dates", %{ctx: ctx} do
       args = %{
         "query" => "news",

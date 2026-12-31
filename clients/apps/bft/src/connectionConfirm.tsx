@@ -257,7 +257,7 @@ function ConnectionDialog({
     <Dialog
       actions={[
         {
-          label: messages.common.cancel,
+          label: disconnect ? t.keepConnected : messages.common.cancel,
           hierarchy: "secondary-gray",
           onPress: onClose,
           disabled: busy,
@@ -265,10 +265,10 @@ function ConnectionDialog({
         {
           label: busy
             ? disconnect
-              ? t.disconnecting
+              ? t.disconnectingAccount
               : t.connecting
             : disconnect
-              ? t.disconnect
+              ? t.disconnectAccount
               : oauthConfig
                 ? action === "reconnect"
                   ? t.oauthCodeReconnect
@@ -303,7 +303,7 @@ function ConnectionDialog({
       onOpenChange={(open) => {
         if (!open) onClose();
       }}
-      title={request.label}
+      title={disconnect ? t.disconnectTitle(request.label) : request.label}
     >
       <div className="bft-form">
         {body ? <p className="bft-dialog-note">{body}</p> : null}

@@ -1,4 +1,10 @@
-import { defaultCommaClientSettings } from "@comma/native-bridge";
+import { renderWithLocale } from "../../../../test/renderWithLocale";
+import {
+  defaultCommaClientSettings,
+  type NativeStateBridge,
+  type ConnectorRuntimeScopeSnapshot,
+} from "@comma/native-bridge";
+import { installNativeBridgeMock } from "@comma/test-utils/native-bridge";
 import { createScriptedCore } from "@comma/test-utils/scripted-core";
 import { advance, flush } from "@comma/test-utils/fake-clock";
 import { act, cleanup, render, screen, within } from "@comma/test-utils/render";
@@ -28,6 +34,8 @@ import {
 
 afterEach(() => {
   act(() => toast.dismissAll());
+  Reflect.deleteProperty(globalThis, "commaNative");
+  vi.unstubAllGlobals();
 });
 
 it("makes a Task on the chosen machine with a model of its profiles, shows its toast, and opens it on press", async () => {
@@ -410,9 +418,8 @@ it("uploads a file to the cloud as it is added, and makes a cloud Task of the fi
   ]);
 });
 
-it("holds the Task while a file failed to reach its station, and uploads it again where another place is chosen", async () => {
-  const path = `/uploads/${"f".repeat(22)}-spec.pdf`;
-  const core = createScriptedCore({
+function stationWithUploadTimeout(path?: string) {
+  return createScriptedCore({
     values: (topic) =>
       topic.topic === "stations"
         ? {
@@ -424,7 +431,10 @@ it("holds the Task while a file failed to reach its station, and uploads it agai
           ? workspaceModels
           : undefined,
     calls: (name) => {
-      if (name === "stations.upload") throw new Error("The file is larger than 8 MB.");
+      if (name === "stations.upload")
+        throw Object.assign(new Error("The station did not answer."), {
+          code: "timeout",
+        });
       if (name === "chat.uploadTaskFile") return { name: "spec.pdf", path, size: 4 };
       if (name === "stations.profiles")
         return [
@@ -439,7 +449,85 @@ it("holds the Task while a file failed to reach its station, and uploads it agai
       return null;
     },
   });
-  renderDialog(core);
+}
+
+it.each([
+  ["en", "zh-CN", true],
+  ["zh-CN", "en", true],
+  ["zh-CN", "en", false],
+] as const)(
+  "updates the same station failure from %s to %s and back (over limit %s)",
+  async (from, to, large) => {
+    const core = stationWithUploadTimeout();
+    const { switchLocale: setLocale } = renderWithLocale(
+      <>
+        {core.wrap(<NewStationTaskDialog onClose={() => {}} workspace="w1" />)}
+        <Toaster />
+      </>,
+      from
+    );
+    await flush();
+
+    const file = spec();
+    if (large) Object.defineProperty(file, "size", { value: 8 * 1024 * 1024 + 1 });
+    await user().upload(fileInput(), file);
+    await advance(50);
+    const notice = screen.getByTestId("chat-upload-error");
+    const action = within(notice).getByRole("button", {
+      name: from === "en" ? "Remove attachment" : "移除附件",
+    });
+    for (const [index, lang] of [from, to, from].entries()) {
+      if (index > 0) setLocale(lang);
+      const en = lang === "en";
+      expect(screen.getByTestId("chat-upload-error")).toBe(notice);
+      expect(notice).toHaveTextContent(
+        en ? "spec.pdf upload failed" : "spec.pdf 上传失败"
+      );
+      expect(notice).toHaveTextContent(
+        large
+          ? en
+            ? "This file is larger than 8 MB."
+            : "文件超过 8 MB。"
+          : en
+            ? "Upload timed out"
+            : "上传超时"
+      );
+      expect(notice).not.toHaveTextContent("The station did not answer.");
+      expect(
+        within(notice).getByRole("button", {
+          name: en ? "Remove attachment" : "移除附件",
+        })
+      ).toBe(action);
+      expect(
+        !!within(notice).queryByRole("button", {
+          name: en ? "Retry upload" : "重试上传",
+        })
+      ).toBe(!large);
+    }
+    await user().click(
+      within(notice).getByRole("button", {
+        name: from === "en" ? "Dismiss notification" : "关闭通知",
+      })
+    );
+    await advance(600);
+    for (const lang of [to, from]) {
+      setLocale(lang);
+      await advance(600);
+      expect(screen.queryByTestId("chat-upload-error")).toBeNull();
+    }
+    expect(core.sentTo("stations.upload")).toHaveLength(large ? 0 : 1);
+  }
+);
+
+it("holds the Task while a file failed to reach its station, and uploads it again where another place is chosen", async () => {
+  const path = `/uploads/${"f".repeat(22)}-spec.pdf`;
+  const core = stationWithUploadTimeout(path);
+  const { switchLocale: setLocale } = renderWithLocale(
+    <>
+      {core.wrap(<NewStationTaskDialog onClose={() => {}} workspace="w1" />)}
+      <Toaster />
+    </>
+  );
   await flush();
   await fillPrompt(
     screen.getByRole("textbox", { name: "What should it do?" }),
@@ -454,6 +542,22 @@ it("holds the Task while a file failed to reach its station, and uploads it agai
   expect(screen.getByText("Upload failed")).toBeVisible();
   expect(screen.getByRole("button", { name: "Create" })).toBeDisabled();
 
+  const notice = await screen.findByTestId("chat-upload-error");
+  setLocale("zh-CN");
+  expect(notice).toHaveTextContent("spec.pdf 上传失败");
+  expect(screen.getByTestId("chat-upload-error")).toBe(notice);
+  setLocale("en");
+  expect(notice).toHaveTextContent("spec.pdf upload failed");
+  await user().click(
+    within(notice).getByRole("button", { name: "Dismiss notification" })
+  );
+  await advance(600);
+  for (const language of ["zh-CN", "en"] as const) {
+    setLocale(language);
+    await advance(600);
+    expect(screen.queryByTestId("chat-upload-error")).toBeNull();
+  }
+  expect(core.sentTo("stations.upload")).toHaveLength(1);
   // In the cloud the same file goes up again, there.
   await user().click(screen.getByRole("button", { name: "Machine" }));
   await user().click(screen.getByRole("menuitemradio", { name: "Cloud computer" }));
@@ -486,8 +590,9 @@ it("says why no cloud Task was made, and tries again as another Task", async () 
       if (name !== "chat.startTask") return null;
       if (!refuse) return cloudTask;
       refuse = false;
-      throw Object.assign(new Error("no plan serves claude-opus-5-5"), {
+      throw Object.assign(new Error("refused"), {
         code: "refused",
+        detail: { message: "no plan serves claude-opus-5-5" },
       });
     },
   });
@@ -507,6 +612,37 @@ it("says why no cloud Task was made, and tries again as another Task", async () 
   const [first, again] = core.sentTo("chat.startTask") as { key: string }[];
   expect(again?.key).toBeDefined();
   expect(again?.key).not.toBe(first?.key);
+});
+
+it("translates the same task creation timeout while the dialog stays open", async () => {
+  const core = createScriptedCore({
+    values: (topic) =>
+      topic.topic === "stations"
+        ? { workspace: "w1", loading: false, stations: [] }
+        : topic.topic === "models"
+          ? workspaceModels
+          : undefined,
+    calls: (name) => {
+      if (name === "chat.startTask")
+        throw Object.assign(new Error("POST /v1/ took too long"), { code: "timeout" });
+      return null;
+    },
+  });
+  const { switchLocale } = renderWithLocale(
+    core.wrap(<NewStationTaskDialog onClose={() => {}} workspace="w1" />)
+  );
+  await flush();
+  await fillPrompt(
+    screen.getByRole("textbox", { name: "What should it do?" }),
+    "fix the build"
+  );
+  await user().click(screen.getByRole("button", { name: "Create task" }));
+  await flush();
+  await advance(50);
+  const alert = screen.getByRole("alert");
+  expect(alert).toHaveTextContent("The request timed out. Try again.");
+  switchLocale("zh-CN");
+  expect(alert).toHaveTextContent("请求超时，重试。");
 });
 
 it("localizes 402 billing denials with a fresh retry key and never leaks raw selection error codes", async () => {
@@ -1248,6 +1384,7 @@ it("surfaces the station's 4xx error message when creating a Task fails", async 
           code?: string;
         };
         err.code = "http_400";
+        Object.assign(err, { detail: { message: "no claude profile configured" } });
         return Promise.reject(err);
       }
       return null;
@@ -1379,7 +1516,7 @@ it("does not bounce away when the user manually picks a local station with no pr
   );
 });
 
-it("preserves a remembered online local station even when it has no profiles", async () => {
+it("falls back non-destructively when a remembered online local station has no profiles, while preserving it in choiceEditor", async () => {
   updateNewTaskChoice("w1", { machine: "st_empty" });
   const core = createScriptedCore({
     values: (topic) =>
@@ -1387,20 +1524,51 @@ it("preserves a remembered online local station even when it has no profiles", a
         ? {
             workspace: "w1",
             loading: false,
-            stations: [station("st_empty", "MacBook", "online")],
+            stations: [
+              station("st_empty", "MacBook", "online"),
+              station("st_ready", "Studio", "online"),
+            ],
           }
         : topic.topic === "models"
           ? workspaceModels
           : undefined,
-    calls: (name) => (name === "stations.profiles" ? [] : null),
+    calls: (name, params) => {
+      if (name === "stations.profiles") {
+        const st = (params as { station?: string } | undefined)?.station;
+        return st === "st_ready"
+          ? [
+              {
+                id: "claude",
+                name: "Claude",
+                runtimes: ["claude"],
+                model: "claude-sonnet-4-6",
+                models: ["claude-sonnet-4-6"],
+              },
+            ]
+          : [];
+      }
+      return null;
+    },
   });
 
   renderDialog(core);
   await flush();
-  expect(screen.getByRole("button", { name: "MacBook" })).toHaveAttribute(
+  // Falls back from remembered 0-model st_empty to runnable st_ready without overwriting saved choice.
+  expect(screen.getByRole("button", { name: "Studio" })).toHaveAttribute(
     "aria-pressed",
     "true"
   );
+  expect(readNewTaskChoice("w1")?.machine).toBe("st_empty");
+
+  cleanup();
+
+  // In Settings › General choiceEditor, preserves the remembered station so the user can see and edit it.
+  render(
+    core.wrap(<NewStationTaskDialog choiceEditor onClose={() => {}} workspace="w1" />)
+  );
+  await flush();
+  expect(screen.getByRole("button", { name: "Machine" })).toHaveTextContent("MacBook");
+  localStorage.clear();
 });
 
 it("holds attachments while probing an auto-picked station and uploads once to the final fallback target", async () => {
@@ -1504,4 +1672,206 @@ it("holds attachments while probing an auto-picked station and uploads once to t
   expect(coreNext.sentTo("stations.upload")).toEqual([
     { workspace: "w1", station: "st_ready", name: "spec.pdf", bytes: "JVBERg==" },
   ]);
+});
+
+it("hoists This computer ahead of an orphaned CLI station on the same machine, prefetches overview facts without calling connectorRuntime.scope, and explains legacy CLI / expired credentials", async () => {
+  localStorage.clear();
+  const cliId = "c".repeat(64);
+  const localId = "d".repeat(64);
+  const snapshot: ConnectorRuntimeScopeSnapshot = {
+    revision: 1,
+    scopes: [{ available: true, scope: "", workspaceId: "w1", deviceId: "dev_local" }],
+    legacyCliStationId: cliId,
+  };
+  const get = vi.fn(async () => snapshot);
+  const state = Object.assign(get, {
+    get,
+    subscribe: vi.fn((listener: (s: ConnectorRuntimeScopeSnapshot) => void) => {
+      queueMicrotask(() => listener(snapshot));
+      return () => {};
+    }),
+  }) as NativeStateBridge<ConnectorRuntimeScopeSnapshot>;
+  const scopeSpy = vi.fn(async () => snapshot.scopes[0]!);
+  installNativeBridgeMock({
+    platform: "electron",
+    connectorRuntime: {
+      scope: scopeSpy,
+      setScope: vi.fn(async () => snapshot.scopes[0]!),
+      state,
+    },
+  });
+
+  let stationsValue = {
+    workspace: "w1",
+    loading: false,
+    // Start WITHOUT pre-baked connectorAuthRequired/noModels: the dialog's overview prefetch must discover them!
+    stations: [station(cliId, "Lin Mac", "online")],
+    ownComputers: [
+      {
+        id: localId,
+        name: "Lin Mac",
+        deviceId: "dev_local",
+        link: { state: "online" as const },
+      },
+    ],
+  };
+
+  const core = createScriptedCore({
+    values: (topic) => {
+      if (topic.topic === "workspaces") {
+        return {
+          status: "ready",
+          workspaces: [
+            { id: "w1", groupId: "g1", name: "Main", kind: "standard" as const },
+          ],
+          activeWorkspaceId: "w1",
+        };
+      }
+      if (topic.topic === "stations") {
+        return stationsValue;
+      }
+      if (topic.topic === "models") return workspaceModels;
+      return undefined;
+    },
+    calls: (name, params) => {
+      if (name === "stations.profiles") {
+        const st = (params as { station?: string } | undefined)?.station;
+        if (st === localId) {
+          return [
+            {
+              id: "claude",
+              name: "Claude",
+              runtimes: ["claude"],
+              model: "claude-sonnet-4-6",
+              models: ["claude-sonnet-4-6"],
+            },
+          ];
+        }
+        // Mirror Core's stations.profiles side-effect when /overview returns connectorState: "auth_required", profiles: [].
+        stationsValue = {
+          ...stationsValue,
+          stations: stationsValue.stations.map((s) =>
+            s.id === cliId ? { ...s, connectorAuthRequired: true, noModels: true } : s
+          ),
+        };
+        core.emit("stations", stationsValue);
+        return [];
+      }
+      return null;
+    },
+  });
+
+  renderDialog(core);
+  await flush();
+
+  // Read-only state subscription never spawns/evicts workspace connectors via connectorRuntime.scope.
+  expect(scopeSpy).not.toHaveBeenCalled();
+
+  // `This computer` (localId) was hoisted ahead of enrolled `cliId` and queried first, while `cliId` was prefetched too!
+  expect(core.sentTo("stations.profiles")[0]).toEqual({
+    station: localId,
+    workspace: "w1",
+  });
+  expect(core.sentTo("stations.profiles")).toContainEqual({
+    station: cliId,
+    workspace: "w1",
+  });
+
+  // Open the `···` Machine menu: both rows have clear, distinct badges discovered via live prefetch.
+  await user().click(screen.getByRole("button", { name: "Machine" }));
+  const items = screen.getAllByRole("menuitemradio", { name: "Lin Mac" });
+  expect(items).toHaveLength(2);
+  expect(within(items[0]!).getByText("This computer")).toBeVisible();
+  expect(
+    within(items[1]!).getByText("CLI station · Credentials expired")
+  ).toBeVisible();
+
+  // Clicking the legacy CLI station keeps it selected and explains how to stop and remove surf.comma.station.
+  await user().click(items[1]!);
+  await flush();
+  expect(
+    screen.getByText(/standalone CLI station \(~\/\.comma-station\)/i)
+  ).toBeVisible();
+});
+
+it("promotes a cold-start computer that arrives online after a 0-model station fell back to Cloud computer", async () => {
+  localStorage.clear();
+  const emptyId = "e".repeat(64);
+  const localId = "f".repeat(64);
+
+  let stationsValue = {
+    workspace: "w1",
+    loading: false,
+    stations: [station(emptyId, "Old CLI", "online")],
+    ownComputers: [] as Array<{
+      id: string;
+      name: string;
+      deviceId: string;
+      link: { state: "online" };
+    }>,
+  };
+
+  const core = createScriptedCore({
+    values: (topic) => {
+      if (topic.topic === "stations") return stationsValue;
+      if (topic.topic === "models") return workspaceModels;
+      return undefined;
+    },
+    calls: (name, params) => {
+      if (name === "stations.profiles") {
+        const st = (params as { station?: string } | undefined)?.station;
+        return st === localId
+          ? [
+              {
+                id: "claude",
+                name: "Claude",
+                runtimes: ["claude"],
+                model: "claude-sonnet-4-6",
+                models: ["claude-sonnet-4-6"],
+              },
+            ]
+          : [];
+      }
+      return null;
+    },
+  });
+
+  renderDialog(core);
+  await flush();
+
+  // `emptyId` returned 0 models, so the dialog fell back to Cloud computer (`Task`).
+  expect(screen.getByRole("button", { name: "Task" })).toHaveAttribute(
+    "aria-pressed",
+    "true"
+  );
+
+  // Built-in `This computer` finishes cold-starting and links online.
+  act(() => {
+    stationsValue = {
+      ...stationsValue,
+      ownComputers: [
+        {
+          id: localId,
+          name: "Built-in Mac",
+          deviceId: "dev_local",
+          link: { state: "online" as const },
+        },
+      ],
+    };
+    core.emit("stations", stationsValue);
+  });
+  await flush();
+
+  // The dialog automatically promotes to `Built-in Mac` and loads its runnable Claude model!
+  expect(screen.getByRole("button", { name: "Built-in Mac" })).toHaveAttribute(
+    "aria-pressed",
+    "true"
+  );
+  expect(core.sentTo("stations.profiles")).toContainEqual({
+    station: localId,
+    workspace: "w1",
+  });
+  expect(screen.getByRole("button", { name: "Model" })).toHaveTextContent(
+    /claude-sonnet-4-6|Claude Sonnet/i
+  );
 });

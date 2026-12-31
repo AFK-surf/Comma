@@ -1,0 +1,784 @@
+import "comma_app_state"
+import "comma_ui"
+import "signals"
+import "hostapi"
+import "ui"
+import "view"
+
+fn obh_model(uid : String) -> comma_app_state::AppModel {
+  let m = comma_app_state::AppModel::new(tasks=[], plugins=[], account=comma_app_state::Account::{ ..comma_app_state::fixture_account, email: "alice@example.com" })
+  m.act(comma_app_state::AppAction::AccountSwitched(uid))
+  mac_onboarding(m)
+  m
+}
+
+fn obh_pref(m : comma_app_state::AppModel, key : String, value : String) -> Unit {
+  m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::SetPref(key, value))))
+}
+
+struct ObhShow {
+  flow : signals::Signal[comma_app_state::ObFlow]
+  host : ObHost
+}
+
+fn ObhShow::tell(self : ObhShow, e : comma_app_state::ObEvent) -> Unit {
+  onboarding_v2_tell(self.flow, self.host, e)
+}
+
+fn obh_tree(m : comma_app_state::AppModel, shows : Array[ObhShow], hooks~ : Option[ObHostHooks] = None) -> ui::Tester {
+  let t = ui::Tester::tree(fn(root : view::View) {
+    onboarding_v2_hooks.provide_is(root, hooks)
+    desktop_onboarding_v2_stage(root, m, true, fn() { (1, 60.0) }, fn() { () }, attached=fn(flow, host) { shows.push(ObhShow::{ flow, host }) })
+  }, w=1440.0, h=900.0, theme=comma_ui::ui_theme)
+  t.run_for(50.0)
+  t
+}
+
+test "onboarding v2 host: Quit and Reopen returns to Mac silently, then advances on the permission read" {
+  let m = obh_model("alice")
+  let shows : Array[ObhShow] = []
+  let t = obh_tree(m, shows)
+  let a = shows[0]
+  let draft = comma_app_state::ObDraft::{ ..ob_perf_draft, name: "Studio", theme: ob_theme("glacier") }
+  for e in [comma_app_state::ObEvent::ObMain, comma_app_state::ObEvent::ObPass, comma_app_state::ObEvent::ObLooked("telegram"), comma_app_state::ObEvent::ObDraws(draft), comma_app_state::ObEvent::ObPass] {
+    a.tell(e)
+    t.frame(ms=16.0)
+  }
+  debug_assert(a.host.window == (0.0, 0.0, 1440.0, 840.0))
+  let id = a.flow.untracked().space_id
+  debug_assert(a.flow.untracked().step() == comma_app_state::ObStep::ObMac)
+  let raw = m.pref("onboardingResume:alice", "")
+  debug_assert(!onboarding_completed(m) && raw != "")
+  t.dispose()
+  let heard : Array[String] = []
+  set_onboarding_sound(Some(heard_port(heard)))
+  let next = obh_model("alice")
+  obh_pref(next, "onboardingResume:alice", raw)
+  let again = obh_tree(next, shows)
+  let back = shows[1].flow.untracked()
+  debug_assert(back.phase == comma_app_state::ObPhase::ObAsking && back.step() == comma_app_state::ObStep::ObMac)
+  debug_assert(back.channel == "telegram" && back.draft == draft && back.space_id == id && heard == [])
+  let g = comma_app_state::PermStatus::PermGranted
+  next.act(comma_app_state::AppAction::HostPermissionsLoaded(comma_app_state::HostPermissions::{ ..comma_app_state::host_permissions_default, available: true, screen_recording: g, accessibility: g, notifications: g }))
+  again.run_for(100.0)
+  debug_assert(shows[1].flow.untracked().step() == comma_app_state::ObStep::ObSpace)
+  shows[1].tell(comma_app_state::ObEvent::ObPass)
+  again.frame(ms=16.0)
+  debug_assert(next.more.onboarding_v2_leaving.untracked() && onboarding_completed(next) && next.pref("onboardingResume:alice", "") == "")
+  again.run_for(1350.0)
+  debug_assert(shows[1].flow.untracked().phase == comma_app_state::ObPhase::ObGone && next.onboarding_handoff_rev.untracked() == 1)
+  again.dispose()
+  set_onboarding_sound(None)
+}
+
+test "onboarding v2 host: switch owners at Router, reject the old answer, skip a completed account" {
+  let m = obh_model("alice")
+  let shows : Array[ObhShow] = []
+  let replies : Array[(comma_app_state::ObEvent) -> Unit] = []
+  let hooks = ObHostHooks::{ online: fn() { true }, carry: fn(_, answer) { replies.push(answer); true } }
+  let t = obh_tree(m, shows, hooks=Some(hooks))
+  let a = shows[0]
+  for e in [comma_app_state::ObEvent::ObMain, comma_app_state::ObEvent::ObPass, comma_app_state::ObEvent::ObDraws(ob_perf_draft), comma_app_state::ObEvent::ObAsked("telegram")] {
+    a.tell(e)
+    t.frame(ms=16.0)
+  }
+  let before = a.flow.untracked()
+  debug_assert(before.step() == comma_app_state::ObStep::ObRouter)
+  let raw = m.pref("onboardingResume:alice", "")
+  m.act(comma_app_state::AppAction::AccountSwitched("bob"))
+  t.frame(ms=16.0)
+  let b = shows[1]
+  debug_assert(b.flow.untracked().phase == comma_app_state::ObPhase::ObEntering && b.flow.untracked().draft.name == "")
+  debug_assert(b.flow.untracked().show > before.show && b.flow.untracked().space_id != before.space_id)
+  b.tell(comma_app_state::ObEvent::ObMain)
+  b.tell(comma_app_state::ObEvent::ObAsked("telegram"))
+  t.frame(ms=16.0)
+  let b_before = b.flow.untracked()
+  (replies[0])(comma_app_state::ObEvent::ObAnswered(before.asks[0], true))
+  debug_assert(a.flow.untracked() == before && b.flow.untracked() == b_before)
+  debug_assert(m.pref("onboardingResume:alice", "") == raw && raw != "" && m.pref("onboardingResume:bob", "") != raw)
+  debug_assert(m.pref("onboardingCompletedUserIds", "") == "")
+  mac_onboarding(m)
+  obh_pref(m, "onboardingCompletedUserIds", "carol")
+  m.user_id.set("carol")
+  t.frame(ms=16.0)
+  debug_assert(shows.length() == 2 && m.more.onboarding.untracked() is Some(o) && o.phase == comma_app_state::OnboardingPhase::Exit)
+  t.dispose()
+}
+
+test "onboarding v2 host: migrate the email checkpoint once and clear both keys on skip" {
+  let m = obh_model("alice")
+  let kept = comma_app_state::ObResume::{ steps: comma_app_state::ob_all_steps, step: comma_app_state::ObStep::ObMac, channel: "signal", draft: ob_perf_draft, space_id: "space-7" }
+  obh_pref(m, "onboardingResume:alice@example.com", kept.to_json())
+  let shows : Array[ObhShow] = []
+  let fx = fs_effects(m)
+  let t = obh_tree(m, shows)
+  debug_assert(shows[0].flow.untracked().resume() == Some(kept))
+  debug_assert(m.pref("onboardingResume:alice@example.com", "") == "" && m.pref("onboardingResume:alice", "") == kept.to_json())
+  let n = fx.length()
+  shows[0].tell(comma_app_state::ObEvent::ObAccount("alice@example.com"))
+  t.frame(ms=16.0)
+  debug_assert(fx.length() == n)
+  shows[0].tell(comma_app_state::ObEvent::ObSkipAll)
+  t.frame(ms=16.0)
+  debug_assert(m.pref("onboardingResume:alice", "") == "" && onboarding_completed(m))
+  t.dispose()
+}
+
+test "onboarding v2 host: preview reuses real cards, ignores archived cards and leaves the layout alone" {
+  let m = hsp_model()
+  let layout = m.spaces_home.layout.untracked()
+  let weather = comma_app_state::HomeWidget::{ ..layout.widgets[1], seed_key: "default:weather" }
+  let archived = comma_app_state::HomeWidget::{ ..weather, id: "old", phase: "archived" }
+  let source = comma_app_state::HomeLayout::{ ..layout, widgets: [layout.widgets[0], archived, weather] }
+  let facts = comma_app_state::ObFacts::{ ..comma_app_state::ObFacts::untold(), tools: comma_app_state::ObFact::FactKnown(["google"]) }
+  let (space, cards) = ob_preview(source, "space-7", ob_perf_draft, facts)
+  debug_assert(space.id == "space-7" && cards.length() == 3 && cards[0].id == "meet" && cards[0].size == comma_app_state::WidgetSize::Large)
+  debug_assert(cards[1].id == comma_app_state::deterministic_home_widget_id(layout.key, "seed", "app:gmail") && !cards[1].beside && cards[1].size == comma_app_state::WidgetSize::Large && cards[1].title != "")
+  debug_assert(cards[2].id == weather.id && cards[2].page == weather.page && !cards[2].beside && cards[2].space == space.id)
+  debug_assert(m.spaces_home.layout.untracked() == layout)
+}
+
+test "onboarding v2 host: the install dialog paints its scan code over the stage" {
+  let m = obh_model("alice")
+  let ps = [comma_app_state::Plugin::{ ..pcg_plugin("feishu", "Integrations", comma_app_state::PluginStatus::Available), name: "Feishu" }]
+  pcg_fed(m, ps)
+  let t = ui::Tester::tree(fn(root : view::View) { onboarding_sheet_tree(root, m) }, w=1440.0, h=900.0, theme=comma_ui::ui_theme)
+  t.run_for(4500.0)
+  t.click(view::Role::Button, label=msg("onboarding_intro_start"))
+  t.run_for(2000.0)
+  pcg_fed(m, ps, acting=[("feishu", comma_app_state::PluginActivity::PluginAuthorizing)])
+  pip_install(m, Some(comma_app_state::PluginInstallFeed::{ ..pip_feed("scan", name="Feishu", url="https://example.com/setup"), plugin_id: "feishu" }))
+  t.run_for(500.0)
+  debug_assert(pip_dialog(t, msg("plugins_scan_title", args=[("name", "Feishu")])))
+  let drawn = t.drawn()
+  let mut code = -1
+  for i, d in drawn {
+    if d.w >= scan_code_side - 1.0 && d.w <= scan_code_side + 1.0 && d.h >= scan_code_side - 1.0 && d.h <= scan_code_side + 1.0 && d.alpha > 0.9 {
+      code = i
+    }
+  }
+  debug_assert(code >= 0)
+  let q = drawn[code]
+  for i in (code + 1)..<drawn.length() {
+    let d = drawn[i]
+    let overlaps = d.x < q.x + q.w && d.x + d.w > q.x && d.y < q.y + q.h && d.y + d.h > q.y
+    debug_assert(!overlaps || d.alpha <= 0.05 || (d.ground == 0L && d.words == ""))
+  }
+  t.click(view::Role::Button, label=msg("chat_copy_link"))
+  t.run_for(100.0)
+  debug_assert(t.clipboard() == "https://example.com/setup")
+  t.dispose()
+}
+
+test "onboarding v2 host: the Space must arrive and open before the stage accepts a save" {
+  let m = obh_model("alice")
+  spaces_on(m)
+  let layout = comma_app_state::HomeLayout::{ ..comma_app_state::HomeLayout::first(), key: "w" }
+  let rows = fn(l : comma_app_state::HomeLayout) { m.act(comma_app_state::AppAction::Spaces(comma_app_state::SpacesAct::SpacesRows(l, true, 0, "seed"))) }
+  rows(layout)
+  let kept = comma_app_state::ObResume::{ steps: [comma_app_state::ObStep::ObSpace], step: comma_app_state::ObStep::ObSpace, channel: "", draft: ob_perf_draft, space_id: "space-7" }
+  obh_pref(m, "onboardingResume:alice", kept.to_json())
+  let shows : Array[ObhShow] = []
+  let replies : Array[() -> Unit] = []
+  let hooks = ObHostHooks::{ online: fn() { true }, carry: fn(fx, reply) {
+    match fx {
+      comma_app_state::ObFx::FxMake(_, ask, _) => {
+        replies.push(fn() { reply(comma_app_state::ObEvent::ObSaved("hsp_other", true, ask, "")) })
+        true
+      }
+      _ => false
+    }
+  } }
+  let t = obh_tree(m, shows, hooks=Some(hooks))
+  let a = shows[0]
+  a.tell(comma_app_state::ObEvent::ObMain)
+  (replies[0])()
+  debug_assert(a.flow.untracked().save is comma_app_state::ObSaveState::SaveFailed(_) && !onboarding_completed(m))
+  a.tell(comma_app_state::ObEvent::ObMain)
+  rows(layout.with_space(comma_app_state::HomeSpace::new("hsp_other", "Launch"), []))
+  (replies[0])()
+  debug_assert(m.spaces_home.active.untracked() != "hsp_other")
+  (replies[1])()
+  debug_assert(m.spaces_home.active.untracked() == "hsp_other" && a.flow.untracked().space_id == "hsp_other" && a.flow.untracked().made())
+  debug_assert(onboarding_completed(m) && m.pref("onboardingResume:alice", "") == "")
+  t.dispose()
+}
+
+test "onboarding v2 host: the app overlay resumes on switching back and stays closed after completion" {
+  set_onboarding_windowed(false)
+  let m = obh_model("alice")
+  m.act(comma_app_state::AppAction::PrefsReady)
+  let heard : Array[String] = []
+  set_onboarding_sound(Some(heard_port(heard)))
+  let t = ui::Tester::tree(fn(root : view::View) { app_root(root, m) }, w=1440.0, h=900.0, theme=comma_ui::ui_theme)
+  t.run_for(4500.0)
+  t.click(view::Role::Button, label=msg("onboarding_intro_start"))
+  t.run_for(2000.0)
+  let first = m.pref("onboardingResume:alice", "")
+  debug_assert(first != "")
+  let switch = fn(id : String) {
+    m.act(comma_app_state::AppAction::AccountSwitched(id))
+    m.act(comma_app_state::AppAction::AccountLoaded(comma_app_state::Account::{ ..m.account.untracked(), email: id + "@example.com" }))
+    t.run_for(200.0)
+  }
+  switch("bob")
+  debug_assert(heard.contains("stop") && m.pref("onboardingResume:bob", "") == "" && !onboarding_completed(m))
+  t.run_for(4300.0)
+  t.click(view::Role::Button, label=msg("onboarding_close"))
+  t.run_for(1400.0)
+  debug_assert(onboarding_completed(m) && m.pref("onboardingResume:alice", "") == first)
+  let n = heard.length()
+  switch("alice")
+  debug_assert(!onboarding_completed(m) && heard.length() == n && m.more.onboarding.untracked() is Some(_))
+  switch("bob")
+  debug_assert(onboarding_completed(m) && m.more.onboarding.untracked() is None && heard.length() == n)
+  t.dispose()
+  set_onboarding_sound(None)
+}
+
+test "onboarding v2 host: the overlay blocks the app until the first frame of leaving" {
+  let m = obh_model("alice")
+  let hits = signals::ref_new(0)
+  let shows : Array[ObhShow] = []
+  let t = ui::Tester::tree(fn(root : view::View) {
+    let _ = root.box(fn(b : view::View) {
+      let _ = b.fill().focusable(.Is(true)).on_press(fn() { hits.v += 1 })
+        .on_menu(fn(_) { hits.v += 1 }).on_wheel_moves(fn(_) { hits.v += 1; true })
+    })
+    let _ = root.box(fn(slot : view::View) {
+      desktop_onboarding_v2_stage(slot, m, false, fn() { (0, 0.0) }, fn() { () }, attached=fn(flow, host) { shows.push(ObhShow::{ flow, host }) })
+    })
+  }, w=1440.0, h=900.0, theme=comma_ui::ui_theme)
+  t.run_for(200.0)
+  t.tap(8.0, 8.0)
+  t.wheel(8.0, 8.0, 30.0)
+  t.right_click(8.0, 8.0)
+  t.key(ui::key_tab)
+  t.key(ui::key_enter)
+  debug_assert(hits.v == 0 && t.query(view::Role::Dialog, label=msg("onboarding_dialog_label")) is Some(_))
+  shows[0].tell(comma_app_state::ObEvent::ObSkipAll)
+  t.frame(ms=16.0)
+  t.tap(8.0, 8.0)
+  debug_assert(hits.v == 1 && shows[0].flow.untracked().phase == comma_app_state::ObPhase::ObLeaving)
+  t.dispose()
+}
+
+fn obh_email(m : comma_app_state::AppModel, email : String) -> Unit {
+  m.act(comma_app_state::AppAction::AccountLoaded(comma_app_state::Account::{ ..m.account.untracked(), email }))
+}
+
+test "onboarding v2 host: the next owner cannot read, clear or finish from the previous email" {
+  let m = obh_model("alice")
+  let shows : Array[ObhShow] = []
+  let t = obh_tree(m, shows)
+  let key = "onboardingResume:alice@example.com"
+  let raw = comma_app_state::ObResume::{ steps: comma_app_state::ob_all_steps, step: comma_app_state::ObStep::ObSpace, channel: "signal", draft: ob_perf_draft, space_id: "alice-space" }.to_json()
+  obh_pref(m, key, raw)
+  obh_pref(m, "onboardingCompletedUserIds", "alice@example.com")
+  m.act(comma_app_state::AppAction::AccountSwitched("bob"))
+  mac_onboarding(m)
+  t.frame(ms=16.0)
+  debug_assert(!onboarding_completed(m) && shows.length() == 2)
+  debug_assert(shows[1].flow.untracked().phase == comma_app_state::ObPhase::ObEntering)
+  shows[1].tell(comma_app_state::ObEvent::ObMain)
+  t.frame(ms=16.0)
+  debug_assert(m.pref(key, "") == raw && m.pref("onboardingResume:bob", "") != raw)
+  t.dispose()
+}
+
+test "onboarding v2 host: a late email restores the same Space or closes an already finished intro" {
+  for complete in [false, true] {
+    let m = obh_model("bob")
+    obh_email(m, "")
+    let kept = comma_app_state::ObResume::{ steps: comma_app_state::ob_all_steps, step: comma_app_state::ObStep::ObMac, channel: "telegram", draft: ob_perf_draft, space_id: "bob-space" }
+    if complete {
+      obh_pref(m, "onboardingCompletedUserIds", "bob@example.com")
+    } else {
+      obh_pref(m, "onboardingResume:bob@example.com", kept.to_json())
+    }
+    let shows : Array[ObhShow] = []
+    let t = obh_tree(m, shows)
+    debug_assert(shows[0].flow.untracked().phase == comma_app_state::ObPhase::ObEntering)
+    obh_email(m, "Bob@example.com")
+    t.run_for(100.0)
+    if complete {
+      debug_assert(m.more.onboarding.untracked() is Some(o) && o.phase == comma_app_state::OnboardingPhase::Exit)
+    } else {
+      debug_assert(shows[0].flow.untracked().resume() == Some(kept))
+      debug_assert(m.pref("onboardingResume:bob", "") == kept.to_json() && m.pref("onboardingResume:bob@example.com", "") == "")
+    }
+    t.dispose()
+  }
+}
+
+test "onboarding v2 host: resize and Dock changes preserve the show and sound and freeze on leave" {
+  let m = obh_model("alice")
+  let dock = signals::signal((1, 60.0))
+  let heard : Array[String] = []
+  set_onboarding_sound(Some(heard_port(heard)))
+  let shows : Array[ObhShow] = []
+  let t = ui::Tester::tree(fn(root : view::View) {
+    desktop_onboarding_v2_stage(root, m, true, fn() { dock.get() }, fn() { () }, attached=fn(flow, host) { shows.push(ObhShow::{ flow, host }) })
+  }, w=1440.0, h=900.0, theme=comma_ui::ui_theme)
+  t.run_for(4500.0)
+  debug_assert(shows.length() == 1 && heard.length() == 1)
+  t.resize(1280.0, 820.0)
+  t.run_for(60.0)
+  debug_assert(shows.length() == 2 && shows[1].host.window == (0.0, 0.0, 1280.0, 760.0))
+  debug_assert(heard.length() == 1)
+  t.click(view::Role::Button, label=msg("onboarding_intro_start"))
+  t.run_for(1600.0)
+  let before = shows[0].flow.untracked()
+  debug_assert(before.phase == comma_app_state::ObPhase::ObAsking)
+  m.act(comma_app_state::AppAction::Resized(1000.0, 720.0, 1.0))
+  t.run_for(60.0)
+  debug_assert(shows.length() == 3 && shows[2].host.window == (140.0, 20.0, 1000.0, 720.0), "main resize")
+  dock.set((2, 80.0))
+  t.run_for(80.0)
+  debug_assert(shows.length() == 4 && shows[3].host.window == (180.0, 50.0, 1000.0, 720.0), "Dock moved")
+  debug_assert(shows[3].flow.untracked() == before && heard.length() == 2)
+  shows[3].tell(comma_app_state::ObEvent::ObSkipAll)
+  dock.set((0, 0.0))
+  t.run_for(1350.0)
+  debug_assert(shows.length() == 4 && shows[0].flow.untracked().phase == comma_app_state::ObPhase::ObGone)
+  t.dispose()
+  set_onboarding_sound(None)
+}
+
+test "onboarding v2 host: preview skips dismissed, done and moved cards and pairs only small cards" {
+  let layout = hsp_model().spaces_home.layout.untracked()
+  let facts = comma_app_state::ObFacts::{ ..comma_app_state::ObFacts::untold(), tools: comma_app_state::ObFact::FactKnown(["google", "figma"]) }
+  let cards = ob_preview(layout, "studio", ob_perf_draft, facts).1
+  debug_assert(cards.length() == 4 && cards[0].size == comma_app_state::WidgetSize::Large && cards[1].size == comma_app_state::WidgetSize::Large)
+  debug_assert(cards[2].title != "" && !cards[2].beside && cards[3].beside)
+  let done = comma_app_state::HomeWidget::{ ..layout.widgets[0], phase: "done" }
+  let moved = comma_app_state::HomeWidget::{ ..layout.widgets[1], seed_key: "app:gmail", space: "trip" }
+  let real = comma_app_state::HomeWidget::{ ..layout.widgets[2], seed_key: "app:figma", size: comma_app_state::WidgetSize::Medium }
+  let source = comma_app_state::HomeLayout::{ ..layout, dismissed: ["default:weather"], widgets: [done, moved, real] }
+  let only = ob_preview(source, "studio", ob_perf_draft, facts).1
+  debug_assert(only.length() == 1 && only[0].id == real.id && only[0].size == real.size && !only[0].beside)
+}
+
+test "onboarding v2 host: Signal says copied only after the latest clipboard write succeeds" {
+  let p = ob_perf_start(at=Some(comma_app_state::ObStep::ObRouter))
+  p.channel(comma_app_state::ObChannel::{ ..comma_app_state::ObChannel::new("signal", state=comma_app_state::ObLinkState::LinkWaiting), to: "+15550100", say: "LINK-4821" })
+  p.tell(comma_app_state::ObEvent::ObLooked("signal"))
+  p.t.run_for(900.0)
+  let writes : Array[(Bool) -> Unit] = []
+  let previous = hostapi::host().clipboard_set_then
+  hostapi::host().clipboard_set_then = Some(fn(_, done) { writes.push(done) })
+  let copy = fn() {
+    p.t.click(view::Role::Button, label=msg("settings_signal_copy_message"))
+    p.t.run_for(100.0)
+  }
+  let copied = fn() { p.t.query(view::Role::Button, label=msg("common_copied")) is Some(_) }
+  copy()
+  copy()
+  debug_assert(!copied())
+  (writes[1])(false)
+  (writes[0])(true)
+  p.t.run_for(100.0)
+  debug_assert(!copied())
+  copy()
+  (writes[2])(true)
+  p.t.run_for(100.0)
+  debug_assert(copied())
+  p.t.run_for(ob_copied_ms)
+  debug_assert(!copied())
+  copy()
+  hostapi::host().clipboard_set_then = previous
+  p.t.dispose()
+  (writes[3])(true)
+}
+
+test "onboarding v2 host: an email loaded before first layout closes an automatic intro" {
+  let m = obh_model("alice")
+  obh_pref(m, "onboardingCompletedUserIds", "bob@example.com")
+  m.act(comma_app_state::AppAction::AccountSwitched("bob"))
+  mac_onboarding(m)
+  obh_email(m, "bob@example.com")
+  let shows : Array[ObhShow] = []
+  let t = obh_tree(m, shows)
+  debug_assert(shows.length() == 0 && m.more.onboarding.untracked() is Some(o) && o.phase == comma_app_state::OnboardingPhase::Exit)
+  t.dispose()
+}
+
+test "onboarding v2 host: explicit replay survives a completed email before and after layout" {
+  for late in [false, true] {
+    let m = obh_model("alice")
+    obh_pref(m, "onboardingCompletedUserIds", "bob@example.com")
+    m.act(comma_app_state::AppAction::AccountSwitched("bob"))
+    m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::OnboardingReplayDesktop(true, true)))
+    if !late { obh_email(m, "bob@example.com") }
+    let shows : Array[ObhShow] = []
+    let t = obh_tree(m, shows)
+    if late { obh_email(m, "bob@example.com") }
+    t.frame(ms=16.0)
+    debug_assert(shows.length() == 1 && shows[0].flow.untracked().phase == comma_app_state::ObPhase::ObEntering)
+    debug_assert(m.more.onboarding.untracked() is Some(o) && o.replay && o.phase == comma_app_state::OnboardingPhase::Intro)
+    t.dispose()
+  }
+}
+
+test "onboarding return: focus refreshes once without revoking a pending ask" {
+  let m = obh_model("alice")
+  let fx = fs_effects(m)
+  let shows : Array[ObhShow] = []
+  let hooks = ObHostHooks::{ online: fn() { true }, carry: fn(_, _) { true } }
+  let t = obh_tree(m, shows, hooks=Some(hooks))
+  let a = shows[0]
+  a.tell(comma_app_state::ObEvent::ObMain)
+  a.tell(comma_app_state::ObEvent::ObAsked("github"))
+  let before = a.flow.untracked().waits("github")
+  debug_assert(before is Some(_))
+  t.app_state(true, false)
+  t.frame(ms=16.0)
+  fx.clear()
+  t.app_state(true, true)
+  t.run_for(100.0)
+  let mut reads = 0
+  for e in fx {
+    if e == comma_app_state::Effect::RefreshChannels { reads += 1 }
+  }
+  debug_assert(fx.contains(comma_app_state::Effect::More(comma_app_state::MoreCmd::CheckPluginAuthorization)))
+  debug_assert(reads == 1 && a.flow.untracked().waits("github") == before, "one refresh, same attempt")
+  a.tell(comma_app_state::ObEvent::ObSkipAll)
+  fx.clear()
+  t.app_state(true, false)
+  t.frame(ms=16.0)
+  t.app_state(true, true)
+  t.frame(ms=16.0)
+  debug_assert(!fx.contains(comma_app_state::Effect::RefreshChannels))
+  t.dispose()
+}
+
+test "onboarding return: the mounted sheet owns a Telegram link only until it leaves" {
+  let m = obh_model("alice")
+  let shows : Array[ObhShow] = []
+  let t = obh_tree(m, shows)
+  let link = comma_app_state::AppAction::OpenLink(comma_app_state::AppLink::LinkChannelReturn("telegram"))
+  debug_assert(m.dispatch(link) == [comma_app_state::Effect::RefreshChannels] && m.settings.get() is None)
+  shows[0].tell(comma_app_state::ObEvent::ObSkipAll)
+  debug_assert(m.dispatch(link) == [] && m.settings.get() == Some(comma_app_state::SettingsTab::Channels))
+  t.dispose()
+}
+
+test "onboarding return: both scan stages and API token accept input above the sheet" {
+  let m = obh_model("alice")
+  let fx = fs_effects(m)
+  set_onboarding_windowed(true)
+  let t = ui::Tester::tree(fn(root : view::View) { onboarding_sheet_tree(root, m) }, w=1440.0, h=900.0, theme=comma_ui::ui_theme)
+  t.run_for(4500.0)
+  t.click(view::Role::Button, label=msg("onboarding_intro_start"))
+  t.run_for(2000.0)
+  let feishu = pcg_plugin("feishu", "Integrations", comma_app_state::PluginStatus::Available)
+  let lark = pcg_plugin("lark", "Integrations", comma_app_state::PluginStatus::Available)
+  let check = fn(lark_slot : Bool) {
+    t.run_for(900.0)
+    let name = msg("task_panel_origin_feishu")
+    debug_assert((t.query(view::Role::Button, label="Lark") is Some(_)) == lark_slot)
+    debug_assert((t.query(view::Role::Button, label=name) is Some(_)) != lark_slot)
+    for key in ["Google", "GitHub", "Slack", "Linear", "Notion"] {
+      debug_assert(t.query(view::Role::Button, label=key) is Some(_), key)
+    }
+  }
+  for provider in [("feishu", "Feishu"), ("lark", "Lark")] {
+    let (id, name) = provider
+    pcg_fed(m, if id == "lark" { [lark] } else { [feishu, lark] })
+    check(id == "lark")
+    t.click(view::Role::Button, label=if id == "lark" { name } else { msg("task_panel_origin_feishu") })
+    t.run_for(250.0)
+    debug_assert(fx.contains(comma_app_state::Effect::InstallPlugin(id, "onboarding", "")), id)
+    for step in ["", "member"] {
+      let url = "https://example.com/" + id + "/" + step
+      pip_install(m, Some(comma_app_state::PluginInstallFeed::{ ..pip_feed("scan", name~, url~, step~), plugin_id: id }))
+      t.run_for(450.0)
+      let title = if step == "" { msg("plugins_scan_title", args=[("name", name)]) } else { msg("plugins_scan_member_title", args=[("name", name)]) }
+      debug_assert(pip_dialogs(t, title) == 1)
+      t.click(view::Role::Button, label=msg("chat_copy_link"))
+      t.run_for(100.0)
+      debug_assert(t.clipboard() == url)
+    }
+    t.click(view::Role::Button, label=msg("plugins_scan_member_later"))
+    t.run_for(300.0)
+    debug_assert(asked_more(fx, comma_app_state::MoreCmd::CancelPluginInstall("", id, 0)))
+    pip_install(m, None)
+    t.run_for(300.0)
+  }
+  pip_install(m, Some(pip_feed("credentials", label="API token")))
+  t.run_for(400.0)
+  t.click(view::Role::TextField, label="API token")
+  t.type_text("example")
+  t.run_for(100.0)
+  t.click(view::Role::Button, label=msg("plugins_credentials_connect"))
+  t.run_for(100.0)
+  debug_assert(asked_more(fx, comma_app_state::MoreCmd::SubmitPluginCredentials("", "p1", 0, "example")))
+  pip_install(m, None)
+  let connected = comma_app_state::PluginStatus::Connected
+  pcg_fed(m, [feishu, comma_app_state::Plugin::{ ..lark, status: connected }])
+  check(true)
+  pcg_fed(m, [comma_app_state::Plugin::{ ..feishu, status: connected }, comma_app_state::Plugin::{ ..lark, status: connected }])
+  check(false)
+  debug_assert(comma_app_state::ob_offered(m.onboarding_facts(false, ob_perf_now)) == ["feishu", "lark", "weather"])
+  t.dispose()
+  set_onboarding_windowed(false)
+}
+
+// The two windows share a single Tester. A second Tester would dispose the first window.
+test "onboarding v2 host: live tool progress, retry and toast ownership in the independent sheet" {
+  let m = obh_model("alice")
+  let fx = fs_effects(m)
+  let google = pcg_plugin("google", "Integrations", comma_app_state::PluginStatus::Available)
+  pcg_fed(m, [google])
+  set_onboarding_windowed(true)
+  let t = page(m)
+  t.set_window_opens(true)
+  t.set_windows_in_process(true)
+  let focus = signals::signal(true)
+  ui::set_window_tree(fn(_wid : Int, _what : String) {
+    fn(root : view::View) { onboarding_sheet_tree(root, m, focused=fn() { focus.get() }) }
+  })
+  let wid = ui::window_open_here("onboarding:sheet")
+  debug_assert(wid > 0)
+  t.set_window_beside_size(wid, 1440.0, 900.0)
+  t.run_for(4500.0)
+  let ws = m.ui.workspace_id.untracked()
+  let install = comma_app_state::Effect::InstallPlugin("google", "onboarding", ws)
+  let error = msg("plugins_install_failed_app")
+  let notify = fn(title : String) {
+    m.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::Notify(title, "", comma_app_state::NoticeTone::NoticeFailed)))
+  }
+  let row = fn() { t.get(view::Role::Button, label="Google").rect }
+  let glyph = fn(right : Bool) -> view::Drawn {
+    let (x, y, w, h) = row()
+    for d in t.drawn() {
+      if d.image is Some(_) && d.x >= x && d.x + d.w <= x + w + 0.5 && d.y >= y - 0.5 && d.y + d.h <= y + h + 0.5 && (d.x > x + w / 2.0) == right {
+        return d
+      }
+    }
+    panic("missing Google row glyph")
+  }
+  t.in_window(wid, fn() {
+    t.click(view::Role::Button, label=msg("onboarding_intro_start"))
+    t.run_for(2000.0)
+    let press = fn() { t.click(view::Role::Button, label="Google") }
+    press()
+    debug_assert(fx.contains(install))
+    fx.clear()
+    let progress = fn(a : comma_app_state::PluginActivity, browser : Bool) {
+      pcg_fed(m, [google], acting=[("Google", a)])
+      t.run_for(420.0)
+      let turn = glyph(true).turn
+      t.run_for(100.0)
+      debug_assert(glyph(true).turn != turn, "the row spinner turns")
+      debug_assert(shows(t, msg("onboarding_v2_in_browser")) == browser)
+      debug_assert(!t.get(view::Role::Button, label=msg("onboarding_v2_not_now")).disabled)
+    }
+    progress(comma_app_state::PluginActivity::PluginInstalling, false)
+    press()
+    debug_assert(!fx.contains(install))
+    progress(comma_app_state::PluginActivity::PluginAuthorizing, true)
+    press()
+    debug_assert(fx.contains(install), "the browser may be reopened")
+    focus.set(false)
+    t.frame(ms=16.0)
+    fx.clear()
+    focus.set(true)
+    t.frame(ms=16.0)
+    debug_assert(fx.contains(comma_app_state::Effect::More(comma_app_state::MoreCmd::CheckPluginAuthorization)))
+    progress(comma_app_state::PluginActivity::PluginVerifying, true)
+    m.act(comma_app_state::AppAction::PluginInstallFailed(ws, "Google"))
+    notify(error)
+    pcg_fed(m, [google])
+    t.run_for(500.0)
+    debug_assert(shows(t, error) && shows(t, msg("onboarding_v2_not_connected")))
+  })
+  debug_assert(!shows(t, error), "the hidden main window has no toast")
+  t.in_window(wid, fn() {
+    fx.clear()
+    t.click(view::Role::Button, label="Google")
+    debug_assert(fx.contains(install) && m.plugin_install_failed.untracked().length() == 0)
+    t.run_for(350.0)
+    debug_assert(!shows(t, msg("onboarding_v2_not_connected")))
+    pcg_fed(m, [pcg_plugin("google", "Integrations", comma_app_state::PluginStatus::Connected)])
+    t.run_for(360.0)
+    let logo = glyph(false)
+    let mut flying = false
+    for d in t.drawn() {
+      if d.image == logo.image && d.x > logo.x + logo.w && d.alpha > 0.0 { flying = true }
+    }
+    debug_assert(flying, "a second Google mark flies to the preview")
+    t.run_for(900.0)
+    debug_assert(glyph(true).tint == comma_ui::colors().fg_success_primary)
+    debug_assert(!t.get(view::Role::Button, label=msg("onboarding_continue")).disabled)
+  })
+  fs_more(m, comma_app_state::MoreAct::OnboardingClose)
+  set_onboarding_windowed(false)
+  let after = msg("plugins_install_request_timed_out_app")
+  notify(after)
+  t.run_for(500.0)
+  debug_assert(shows(t, after))
+  t.in_window(wid, fn() { debug_assert(!shows(t, after) && !shows(t, error)) })
+  t.dispose()
+}
+
+test "onboarding return: Window 0 leaves scan and credentials dialogs to the independent sheet" {
+  let m = obh_model("alice")
+  set_onboarding_windowed(true)
+  let main = page(m)
+  main.run_for(600.0)
+  for name in ["Feishu", "Lark"] {
+    pip_install(m, Some(pip_feed("scan", name~, url="https://example.com/setup")))
+    main.run_for(400.0)
+    debug_assert(!pip_dialog(main, msg("plugins_scan_title", args=[("name", name)])))
+  }
+  pip_install(m, Some(pip_feed("credentials", label="API token")))
+  main.run_for(400.0)
+  debug_assert(main.query(view::Role::TextField, label="API token") is None)
+  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::OnboardingClose))
+  main.run_for(600.0)
+  debug_assert(main.query(view::Role::TextField, label="API token") is Some(_))
+  main.dispose()
+  set_onboarding_windowed(false)
+}
+
+test "v2 return to the Mac step reads the result of changing partial access in Settings" {
+  let m = obh_model("alice")
+  let kept = comma_app_state::ObResume::{ steps: comma_app_state::ob_all_steps, step: comma_app_state::ObStep::ObMac, channel: "signal", draft: ob_perf_draft, space_id: "space-7" }
+  obh_pref(m, "onboardingResume:alice", kept.to_json())
+  let g = comma_app_state::PermStatus::PermGranted
+  let hp = comma_app_state::HostPermissions::{ ..comma_app_state::host_permissions_default, available: true, screen_recording: g, accessibility: g, notifications: g, chosen_apps_only: true }
+  m.act(comma_app_state::AppAction::HostPermissionsLoaded(hp))
+  let fx : Array[comma_app_state::Effect] = []
+  m.on_effect(fn(e) { fx.push(e) })
+  let shows : Array[ObhShow] = []
+  let t = obh_tree(m, shows)
+  t.app_state(true, true)
+  t.run_for(800.0)
+  let show = shows[0]
+  debug_assert(show.flow.untracked().step() == comma_app_state::ObStep::ObMac)
+  debug_assert(t.query(view::Role::Status, label=msg("onboarding_v2_chosen_apps_only")).is_some())
+  show.tell(comma_app_state::ObEvent::ObMain)
+  debug_assert(fx.contains(comma_app_state::Effect::OpenHostPermissionSettings("accessibility")))
+  fx.clear()
+  away_and_back(t)
+  debug_assert(grants_reads(fx) == 1, "one read on focus")
+  m.act(comma_app_state::AppAction::HostPermissionsLoaded(comma_app_state::HostPermissions::{ ..hp, chosen_apps_only: false }))
+  t.run_for(700.0)
+  let facts = signals::untracked(show.host.facts)
+  debug_assert(comma_app_state::ob_grant(facts, "accessibility") == comma_app_state::ObGrant::GrantGiven)
+  debug_assert(comma_app_state::ob_button(show.flow.untracked(), facts) == comma_app_state::ObButton::ButtonNext, "all three grants are now complete")
+  debug_assert(t.query(view::Role::Status, label=msg("onboarding_v2_chosen_apps_only")).is_none())
+  t.dispose()
+}
+
+fn obh_at(m : comma_app_state::AppModel, step : comma_app_state::ObStep) -> comma_app_state::ObResume {
+  guard comma_app_state::parse_ob_resume(m.pref(ob_resume_pref_key(m.user_id.untracked()), "")) is Some(r) else {
+    panic("no checkpoint")
+  }
+  debug_assert(r.step == step)
+  r
+}
+
+// No server answers in this fixture. Pass each step before its checking timeout or
+// accept the same way forward once the main button offers it.
+fn obh_pass(t : ui::Tester) -> Unit {
+  for label in [msg("onboarding_v2_not_now"), msg("onboarding_v2_go_on_without"), msg("onboarding_v2_home_now"), msg("onboarding_continue")] {
+    if t.query(view::Role::Button, label~) is Some(_) {
+      t.click(view::Role::Button, label~)
+      return
+    }
+  }
+  panic("no way forward")
+}
+
+fn obh_router(t : ui::Tester, m : comma_app_state::AppModel) -> comma_app_state::ObResume {
+  t.run_for(4500.0)
+  debug_assert(m.more.onboarding_v2_show.untracked() > 0)
+  t.click(view::Role::Button, label=msg("onboarding_intro_start"))
+  t.run_for(2000.0)
+  let _ = obh_at(m, comma_app_state::ObStep::ObTools)
+  obh_pass(t)
+  t.run_for(1800.0)
+  obh_at(m, comma_app_state::ObStep::ObRouter)
+}
+
+test "onboarding v2 host: W1-9 Windows first login and Settings replay practice on Router without Mac" {
+  let m = comma_app_state::AppModel::new(tasks=[], plugins=[], platform=comma_app_state::Platform::Windows)
+  m.act(comma_app_state::AppAction::AccountSwitched("win"))
+  let t = fs_page(m)
+  m.act(comma_app_state::AppAction::PrefsReady)
+  for replay in [false, true] {
+    if replay {
+      m.act(comma_app_state::AppAction::OpenSettings(comma_app_state::SettingsTab::General))
+      t.run_for(600.0)
+      t.wheel(820.0, 450.0, 2000.0)
+      t.run_for(200.0)
+      t.click(view::Role::Button, label=msg("settings_onboarding_replay_action"))
+    }
+    let r = obh_router(t, m)
+    debug_assert(r.steps == [comma_app_state::ObStep::ObTools, comma_app_state::ObStep::ObRouter, comma_app_state::ObStep::ObSpace])
+    t.key(1044, mods=ui::mod_alt)
+    t.key_release(1044, mods=0)
+    t.run_for(400.0)
+    debug_assert(t.query(view::Role::Status, label=msg("onboarding_shortcut_done_title")) is Some(_))
+    t.click(view::Role::Button, label=msg("onboarding_name_skip"))
+    t.run_for(1400.0)
+    debug_assert(onboarding_completed(m) && m.more.onboarding_v2_show.untracked() == 0)
+  }
+  t.dispose()
+}
+
+test "onboarding v2 host: 100x mount, router subscribe, quit-reopen, account-switch and finish cycles leak zero active shows or channel subscriptions" {
+  let mount = fn(m : comma_app_state::AppModel) {
+    let t = ui::Tester::tree(fn(root : view::View) { onboarding_sheet_tree(root, m) }, w=1440.0, h=900.0, theme=comma_ui::ui_theme, env=[("INVAR_REDUCE_MOTION", "1")])
+    t.set_frame_period(50.0)
+    t.run_for(100.0)
+    debug_assert(m.more.onboarding_v2_show.untracked() > 0)
+    t
+  }
+  let released = fn(m : comma_app_state::AppModel) {
+    debug_assert(m.more.onboarding_v2_show.untracked() == 0 && !m.more.onboarding_v2_leaving.untracked())
+  }
+  for i in 0..<100 {
+    let m = obh_model("alice")
+    let t = mount(m)
+    let show = m.more.onboarding_v2_show.untracked()
+    t.key(ui::key_enter)
+    t.key_release(ui::key_enter)
+    t.run_for(500.0)
+    obh_pass(t)
+    t.run_for(600.0)
+    let router = obh_at(m, comma_app_state::ObStep::ObRouter)
+    if i % 3 == 0 {
+      m.act(comma_app_state::AppAction::AccountSwitched("bob"))
+      t.run_for(100.0)
+      debug_assert(m.more.onboarding_v2_show.untracked() > show && m.pref("onboardingResume:bob", "") == "")
+      t.dispose()
+      debug_assert(m.pref("onboardingResume:alice", "") == router.to_json() && !onboarding_completed(m))
+    } else if i % 3 == 1 {
+      obh_pass(t)
+      t.run_for(600.0)
+      let mac = obh_at(m, comma_app_state::ObStep::ObMac)
+      t.dispose()
+      released(m)
+      let again = mount(m)
+      debug_assert(m.more.onboarding_v2_show.untracked() > show && obh_at(m, comma_app_state::ObStep::ObMac) == mac)
+      again.run_for(600.0)
+      obh_pass(again)
+      again.run_for(600.0)
+      let _ = obh_at(m, comma_app_state::ObStep::ObSpace)
+      obh_pass(again)
+      again.run_for(1400.0)
+      debug_assert(onboarding_completed(m) && m.onboarding_handoff_rev.untracked() == 1 && m.pref("onboardingResume:alice", "") == "")
+      again.dispose()
+    } else {
+      t.click(view::Role::Button, label=msg("onboarding_name_skip"))
+      t.run_for(1400.0)
+      debug_assert(onboarding_completed(m) && m.pref("onboardingResume:alice", "") == "")
+      t.dispose()
+    }
+    released(m)
+  }
+}

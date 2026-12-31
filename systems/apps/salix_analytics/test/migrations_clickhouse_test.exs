@@ -46,6 +46,99 @@ defmodule SalixAnalytics.MigrationsClickHouseTest do
            ]
   end
 
+  test "Slack search backfill trims file fields and records the published checksum", %{
+    database: database
+  } do
+    version = 20_261_231_000_001
+
+    previous =
+      for migration <- Migrations.migrations(), migration.version < version, do: migration.version
+
+    assert {:ok, ^previous} = Migrations.migrate_versions(previous)
+
+    payload =
+      Jason.encode!(%{
+        "files" => [
+          %{
+            "id" => " \tF1\n",
+            "mimetype" => "\rapplication/pdf ",
+            "name" => "\n 文档/发布 说明.pdf \t",
+            "size" => 2048
+          },
+          %{"id" => " \t", "mimetype" => "\n\r", "name" => "\r\t \n"}
+        ]
+      })
+
+    row =
+      Jason.encode!(%{
+        tenant_id: "tenant",
+        workspace_id: "workspace",
+        channel_id: "channel",
+        message_ts_us: 1_700_000_000_000_102,
+        version: 1,
+        payload: payload
+      })
+
+    clickhouse_query!("INSERT INTO #{database}.slack_messages FORMAT JSONEachRow\n#{row}")
+
+    adapter = fn request ->
+      query = Keyword.fetch!(request.options[:params], :query)
+
+      if String.starts_with?(query, "INSERT INTO #{database}.slack_message_payloads (") do
+        # The first INSERT advances the main row to the payload version. Seed
+        # these rows just before the second INSERT to exercise all three cases.
+        seed_slack_backfill_join_rows!(database)
+      end
+
+      case Req.post(@clickhouse_url,
+             params: request.options[:params],
+             body: request.body,
+             receive_timeout: request.options[:receive_timeout]
+           ) do
+        {:ok, response} -> {request, response}
+        {:error, error} -> {request, error}
+      end
+    end
+
+    assert {:ok, [^version]} =
+             Migrations.migrate_versions([version], req_options: [adapter: adapter])
+
+    assert {:ok, []} = Migrations.migrate()
+
+    result =
+      clickhouse_query!("""
+      SELECT files, file_count FROM #{database}.slack_messages FINAL
+      WHERE message_ts_us = 1700000000000102
+      FORMAT JSONEachRow
+      """)
+
+    assert %{"files" => files, "file_count" => 2} = Jason.decode!(result)
+
+    assert Jason.decode!(files) == [
+             %{
+               "id" => "F1",
+               "mimetype" => "application/pdf",
+               "name" => "文档/发布 说明.pdf",
+               "size" => 2048
+             },
+             %{"id" => "", "mimetype" => "", "name" => "", "size" => 0}
+           ]
+
+    assert clickhouse_query!("""
+           SELECT version, text FROM #{database}.slack_message_payloads FINAL
+           ORDER BY message_ts_us
+           FORMAT TSV
+           """) == "1\t\n2\tpayload-2\n3\tpayload-3\n"
+
+    checksum =
+      clickhouse_query!(
+        "SELECT checksum FROM #{database}.analytics_schema_migrations WHERE version = #{version} FORMAT TSV"
+      )
+
+    assert String.trim(checksum) ==
+             "c2d6d52a7406d05204ee2906cd57a70294327700f0cee259ae60879231fa6711"
+  end
+
   test "typed sink inserts telemetry rows with DateTime64 fields into real ClickHouse", %{
     database: database
   } do
@@ -579,6 +672,33 @@ defmodule SalixAnalytics.MigrationsClickHouseTest do
       [source_key, agent_id, session_id] = String.split(line, "\t", parts: 3)
       {source_key, agent_id, session_id}
     end)
+  end
+
+  defp seed_slack_backfill_join_rows!(database) do
+    for version <- 1..3 do
+      identity = %{
+        tenant_id: "tenant",
+        workspace_id: "workspace",
+        channel_id: "channel",
+        message_ts_us: 1_700_000_000_000_110 + version
+      }
+
+      main = Jason.encode!(Map.merge(identity, %{version: 2, text: "main"}))
+
+      payload =
+        Jason.encode!(
+          Map.merge(identity, %{
+            version: version,
+            payload: Jason.encode!(%{"text" => "payload-#{version}"})
+          })
+        )
+
+      clickhouse_query!("INSERT INTO #{database}.slack_messages FORMAT JSONEachRow\n#{main}")
+
+      clickhouse_query!(
+        "INSERT INTO #{database}.slack_message_payloads FORMAT JSONEachRow\n#{payload}"
+      )
+    end
   end
 
   defp clickhouse_query!(sql) do

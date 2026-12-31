@@ -1243,6 +1243,7 @@ export function makeConnector(input: Partial<ConnectorConfig> = {}, services?: L
     Effect.sync(() => {
       if (!token || token === cfg.token) return;
       cfg.token = token;
+      status.clearAuthLatch();
       const current = live;
       if (!current) return;
       fork(

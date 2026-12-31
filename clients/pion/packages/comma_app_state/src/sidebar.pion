@@ -79,12 +79,32 @@ pub struct LinkTab {
 }
 
 ///|
-/// A Mini App run beside the chat (ChatSidebarAppPage): the app, its workspace ("" the one worked in), its name.
+/// A Mini App run beside the chat (ChatSidebarAppPage): the app, its workspace ("" the one worked in), its name,
+/// and optional pinned version (`0L`: latest) and collaboration scope (`""`: workspace).
 #derive(Eq)
 pub struct AppTab {
-  app : String
-  workspace : String
-  name : String
+  pub app : String
+  pub workspace : String
+  pub name : String
+  pub version : Int64
+  pub collab_group : String
+  pub collab_task : String
+  pub share_link : Bool
+}
+
+///|
+/// Reconstructs the `MiniAppSpec` represented by this sidebar app tab, preserving pinned version, collaboration
+/// scope, or share-link open mode.
+pub fn AppTab::spec(self : AppTab) -> MiniAppSpec {
+  if self.version > 0L {
+    MiniAppSpec::versioned(self.app, self.version, self.collab_group, self.collab_task)
+  } else if self.collab_group != "" && self.collab_task != "" {
+    MiniAppSpec::collab(self.app, self.collab_group, self.collab_task)
+  } else if self.share_link {
+    MiniAppSpec::share_link(self.app)
+  } else {
+    MiniAppSpec::auto(self.app)
+  }
 }
 
 ///|
@@ -120,6 +140,18 @@ pub fn screen_tab_id(device : String, screen : String, apps : Array[String]) -> 
 }
 
 ///|
+/// Canonical sidebar tab id for a Mini App tab: unpinned/plain apps use `"app:<id>"`, while versioned or
+/// collaboration-scoped card tabs include their version and collaboration scope so multiple versions of the same app
+/// coexist without overwriting one another.
+pub fn AppTab::tab_id(self : AppTab) -> String {
+  if self.version <= 0L && self.collab_group == "" && self.collab_task == "" {
+    "app:" + self.app
+  } else {
+    "app:" + self.app + "@v" + self.version.to_string() + (if self.collab_group != "" || self.collab_task != "" { ":" + self.collab_group + "/" + self.collab_task } else { "" })
+  }
+}
+
+///|
 /// Its id in the strip: one tab per Task, app, Device, branch, link and docked agent browser.
 pub fn SideTab::id(self : SideTab) -> String {
   match self {
@@ -128,7 +160,7 @@ pub fn SideTab::id(self : SideTab) -> String {
     SideTab::Board(b) => "board:" + b.board_id
     SideTab::Widget(id) => "widget:" + id
     SideTab::Asc(ws, name) => "asc:" + ws + ":" + name
-    SideTab::App(a) => "app:" + a.app
+    SideTab::App(a) => a.tab_id()
     SideTab::Screen(s) => screen_tab_id(s.device, s.screen, s.apps)
     SideTab::Changes(c) => "changes:" + c.task
     SideTab::Link(l) => l.kind + ":" + l.href
@@ -153,10 +185,10 @@ fn SideTab::kind(self : SideTab) -> Int {
   }
 }
 
-// (how many of a kind a conversation's sidebar holds: three apps run at once, four screens, 24 of the others)
+// (how many of a kind a conversation's sidebar holds: four screens, 24 of the others; Mini Apps keep all open tabs in
+// the strip while the host enforces MINI_APP_MAX_RUNNING active sessions)
 fn SideTab::most(self : SideTab) -> Int {
   match self {
-    SideTab::App(_) => 3
     SideTab::Screen(_) => 4
     _ => sidebar_histories_kept
   }
@@ -215,12 +247,14 @@ pub fn SidebarView::active(self : SidebarView) -> String {
 #derive(Eq)
 pub enum SidebarAct {
   OpenAsc(String, String)
+  OpenAscIn(String, String, Bool)
   AscFeed(comma_protocol::AscSnapshot)
   AscDo(String, String)
   AscTask(String, String, String)
   AscDraft(String)
   SelectTab(String)
   CloseTab(String)
+  CloseApp(String)
   CloseOtherTabs(String)
   CloseTabsRight(String)
   PinTab(String, Bool)
@@ -229,6 +263,7 @@ pub enum SidebarAct {
   // (the tab after or before the one shown, round past the ends)
   StepTab(Int)
   OpenHistory(HistoryTab)
+  OpenHistoryIn(HistoryTab, Bool)
   // A Task's conversation beside the one shown (a reference to it pressed); on its own page instead, its tab closed;
   // words sent into it from there.
   OpenTask(String)
@@ -236,18 +271,27 @@ pub enum SidebarAct {
   SendTask(String, String)
   // A coding Task's changes, at a file ("" none).
   OpenChanges(String, String)
+  OpenChangesIn(String, String, Bool)
   // A still.fail chat or an email by its address; a Mini App.
   OpenLink(String)
   // (the same, with the connection the link was found through)
   OpenLinkFrom(String, String)
+  // (the same, optionally in the background when the sidebar is already open on an active tab)
+  OpenLinkIn(String, String, Bool)
   // A computer's screen named in a message (`comma:screen/<device>/<screen>`, screenLinks.ts): its device, its screen.
   OpenScreen(String, String)
+  // (the same, optionally in the background when the sidebar is already open on an active tab)
+  OpenScreenIn(String, String, Bool)
   // (device, task): the display of a Task's sandbox, whose Device it is
   OpenSandboxScreen(String, String)
+  OpenSandboxScreenIn(String, String, Bool)
   // An app's windows on a computer (the computer-use card's, opened beside the chat): its device, the apps.
   OpenScreenApps(String, Array[String])
+  OpenScreenAppsIn(String, Array[String], Bool)
   OpenApp(AppTab)
+  OpenAppIn(AppTab, Bool)
   OpenBoard(String, String)
+  OpenBoardIn(String, String, Bool)
   // What the host's web view says of a web page (its tab's id): the address it is at now and its title, as a link
   // followed, a redirect or the page itself changed them.
   PageAt(Int, String, String)
@@ -328,6 +372,7 @@ pub fn sidebar_host(r : Route) -> String {
     Route::Home => "home"
     Route::Tasks(_, _, None) => "place:tasks"
     Route::Place(Nav::Drive) => "place:drive"
+    Route::Place(Nav::Plugins) => "place:plugins"
     Route::Place(Nav::Apps) => "place:apps"
     _ => "place:"
   }
@@ -421,14 +466,14 @@ pub fn AppModel::sidebar_view(self : AppModel) -> SidebarView {
   SidebarView::{ host, items, pinned: self.sidebar.pinned.get(), panel }
 }
 
-fn AppModel::sidebar_now(self : AppModel) -> SidebarView {
+pub fn AppModel::sidebar_now(self : AppModel) -> SidebarView {
   signals::untracked(fn() { self.sidebar_view() })
 }
 
 // (the session history shown read by the host, where what it read last is another's;
 // leaving History or closing the right sidebar closes any open history SSE stream immediately
 // while preserving the last loaded snapshot in case the reader switches back to the tab)
-fn AppModel::sidebar_read(self : AppModel) -> Array[Effect] {
+fn AppModel::sidebar_read(self : AppModel, read_app~ : Bool = true) -> Array[Effect] {
   if !signals::untracked(fn() { self.right_sidebar_open.get() }) {
     let streaming = signals::untracked(fn() { self.more.history_stream_active.get() })
     return if streaming { self.apply_more(MoreAct::Do(MoreCmd::StopSessionHistoryStream)) } else { [] }
@@ -442,6 +487,26 @@ fn AppModel::sidebar_read(self : AppModel) -> Array[Effect] {
       let streaming = signals::untracked(fn() { self.more.history_stream_active.get() })
       if here && streaming { [] } else { self.apply_more(MoreAct::Do(MoreCmd::LoadSessionHistory(h.conversation, h.participant, None))) }
     }
+    SidebarPanel::PanelItem(SidebarItem::SideMore(SideTab::App(a))) => {
+      let fx : Array[Effect] = []
+      if signals::untracked(fn() { self.more.history_stream_active.get() }) {
+        for x in self.apply_more(MoreAct::Do(MoreCmd::StopSessionHistoryStream)) {
+          fx.push(x)
+        }
+      }
+      if read_app && a.app != "" {
+        let s = a.spec()
+        self.set_running_spec(Some(s))
+        if a.version > 0L {
+          let host = signals::untracked(fn() { self.sidebar.host.get() })
+          let conv = if host.starts_with("place:") { "" } else { host }
+          fx.push(Effect::RunMiniAppVersion(a.app, a.version, conv, a.collab_group, a.collab_task))
+        } else {
+          fx.push(Effect::RunAppSpec(s))
+        }
+      }
+      fx
+    }
     _ => {
       let streaming = signals::untracked(fn() { self.more.history_stream_active.get() })
       if streaming { self.apply_more(MoreAct::Do(MoreCmd::StopSessionHistoryStream)) } else { [] }
@@ -453,6 +518,91 @@ fn AppModel::sidebar_opened(self : AppModel, open : Bool) -> Unit {
   if signals::untracked(fn() { self.right_sidebar_open.get() }) != open {
     self.right_sidebar_open.set(open)
     self.refold()
+  }
+}
+
+///|
+/// Synchronizes the global ChatSidebar (`"place:apps"`) with the active Mini App spec without triggering `sidebar_read`,
+/// preserving `MiniAppViaShareLink` and avoiding duplicate `Effect::RunAppSpec` dispatch.
+pub fn AppModel::sync_apps_place_sidebar(self : AppModel, spec : Option[MiniAppSpec], focus~ : Bool = true) -> Unit {
+  if self.sidebar.host.untracked() != "place:apps" {
+    return
+  }
+  match spec {
+    Some(s) if s.app != "" => {
+      let (collab_group, collab_task) = match s.via {
+        MiniAppOpenVia::MiniAppViaCollab(g, t) => (g, t)
+        _ => ("", "")
+      }
+      let existing = self.sidebar.tabs.untracked()
+      let mut fallback_name = ""
+      for x in existing {
+        match x {
+          SideTab::App(old) if old.app == s.app && fallback_name == "" => fallback_name = old.name
+          _ => ()
+        }
+      }
+      let name = match find_app(self.apps.untracked(), s.app) {
+        Some(a) => a.name
+        None => fallback_name
+      }
+      let ws = self.ui.workspace_id.untracked()
+      let tab = AppTab::{
+        app: s.app,
+        workspace: ws,
+        name,
+        version: s.version,
+        collab_group,
+        collab_task,
+        share_link: s.via is MiniAppOpenVia::MiniAppViaShareLink,
+      }
+      let new_id = tab.tab_id()
+      let next : Array[SideTab] = []
+      let mut replaced = false
+      let mut old_id_to_migrate = ""
+      for x in existing {
+        match x {
+          SideTab::App(old) if old.app == s.app && !replaced => {
+            replaced = true
+            let oid = old.tab_id()
+            if oid != new_id {
+              old_id_to_migrate = oid
+            }
+            next.push(SideTab::App(tab))
+          }
+          _ => next.push(x)
+        }
+      }
+      if !replaced {
+        next.push(SideTab::App(tab))
+      }
+      self.sidebar.tabs.set(next)
+      if old_id_to_migrate != "" {
+        let cur_pins = self.sidebar.pinned.untracked()
+        let mut pin_changed = false
+        let next_pins : Array[String] = []
+        for p in cur_pins {
+          if p == old_id_to_migrate {
+            pin_changed = true
+            if !next_pins.contains(new_id) {
+              next_pins.push(new_id)
+            }
+          } else if p != new_id || !next_pins.contains(new_id) {
+            next_pins.push(p)
+          }
+        }
+        if pin_changed {
+          self.sidebar.pinned.set(next_pins)
+        }
+        self.workspace_tabs_forget_split(old_id_to_migrate)
+      }
+      if focus {
+        self.sidebar.tab_at.set(new_id)
+        self.sidebar_tab.set(SidebarTab::Tabs)
+        self.sidebar_opened(true)
+      }
+    }
+    _ => ()
   }
 }
 
@@ -488,12 +638,13 @@ fn AppModel::sidebar_select(self : AppModel, id : String) -> Array[Effect] {
 
 // (tabs closed, unpinned first: where the one shown goes with them, the next of its kind is shown, else a web page, a
 // session history, a file or the Task shown last; with none left the sidebar closes: finishSidebarTabClose)
-fn AppModel::sidebar_close(self : AppModel, ids : Array[String]) -> Array[Effect] {
+fn AppModel::sidebar_close(self : AppModel, ids : Array[String], notify_app~ : Bool = true) -> Array[Effect] {
   for sid in ids {
     self.workspace_tabs_forget_split(sid)
   }
   let before = self.sidebar_now()
   let fx : Array[Effect] = []
+  let closed_apps : Array[String] = []
   let pins : Array[String] = []
   for p in before.pinned {
     if !ids.contains(p) {
@@ -568,6 +719,10 @@ fn AppModel::sidebar_close(self : AppModel, ids : Array[String]) -> Array[Effect
           self.sidebar.chat_at.set(match after_closed(kin, at) { Some(x) => x.id(); None => "" })
         }
         match t {
+          SideTab::App(a) =>
+            if a.app != "" && !closed_apps.contains(a.app) {
+              closed_apps.push(a.app)
+            }
           SideTab::AgentBrowser(ab) => {
             let cur = signals::untracked(fn() { self.agent_browser.get() })
             let docked = ab_docked_without(cur.docked_bindings, ab.id)
@@ -605,9 +760,7 @@ fn AppModel::sidebar_close(self : AppModel, ids : Array[String]) -> Array[Effect
   if self.sidebar_now().items.length() == 0 {
     self.sidebar_tab.set(SidebarTab::Browser)
     self.sidebar_opened(false)
-    return fx
-  }
-  if ids.contains(before.active()) {
+  } else if ids.contains(before.active()) {
     let files = signals::untracked(fn() { self.more.preview_tabs.get() }).tabs.length() > 0
     let histories = signals::untracked(fn() { self.session_history_enabled() && self.sidebar.histories.get().length() > 0 })
     let pages = signals::untracked(fn() { self.ui.browser_tabs.get() }).length() > 0
@@ -630,6 +783,54 @@ fn AppModel::sidebar_close(self : AppModel, ids : Array[String]) -> Array[Effect
     }
     for x in self.sidebar_read() {
       fx.push(x)
+    }
+  }
+  if notify_app && closed_apps.length() > 0 {
+    let alive_apps : Array[String] = []
+    for t in self.sidebar.tabs.untracked() {
+      match t {
+        SideTab::App(a) if a.app != "" && !alive_apps.contains(a.app) => alive_apps.push(a.app)
+        _ => ()
+      }
+    }
+    for aid in closed_apps {
+      if !alive_apps.contains(aid) {
+        if self.app_running.untracked() == Some(aid) {
+          let next_spec = if self.right_sidebar_open.untracked() {
+            match self.sidebar_now().panel {
+              SidebarPanel::PanelItem(SidebarItem::SideMore(SideTab::App(shown))) if shown.app != "" => Some(shown.spec())
+              _ => {
+                let mut last : Option[MiniAppSpec] = None
+                for t in self.sidebar.tabs.untracked() {
+                  match t {
+                    SideTab::App(rem) if rem.app != "" && rem.app != aid => last = Some(rem.spec())
+                    _ => ()
+                  }
+                }
+                last
+              }
+            }
+          } else {
+            let mut last : Option[MiniAppSpec] = None
+            for t in self.sidebar.tabs.untracked() {
+              match t {
+                SideTab::App(rem) if rem.app != "" && rem.app != aid => last = Some(rem.spec())
+                _ => ()
+              }
+            }
+            last
+          }
+          self.set_running_spec(next_spec)
+          for x in self.apply_workspace_tab(WorkspaceTabAct::ClearClosedApp(aid, next_spec)) {
+            fx.push(x)
+          }
+        } else {
+          for x in self.apply_workspace_tab(WorkspaceTabAct::ClearClosedApp(aid, self.app_spec.untracked())) {
+            fx.push(x)
+          }
+        }
+        fx.push(Effect::CloseAppTab(aid))
+      }
     }
   }
   fx
@@ -669,6 +870,37 @@ fn AppModel::sidebar_acted(self : AppModel, a : SidebarAct) -> Array[Effect] {
   match a {
     SidebarAct::SelectTab(id) => self.sidebar_select(id)
     SidebarAct::CloseTab(id) => self.sidebar_close([id])
+    SidebarAct::CloseApp(app_id) => {
+      let ids : Array[String] = []
+      for t in self.sidebar.tabs.untracked() {
+        match t {
+          SideTab::App(a) if a.app == app_id => ids.push(t.id())
+          _ => ()
+        }
+      }
+      let kept_ids : Array[String] = []
+      for k in self.sidebar.kept {
+        for x in k.1.tabs {
+          match x {
+            SideTab::App(a) if a.app == app_id => {
+              let xid = x.id()
+              if !kept_ids.contains(xid) {
+                kept_ids.push(xid)
+              }
+            }
+            _ => ()
+          }
+        }
+      }
+      for kid in kept_ids {
+        self.sidebar_close_kept_tab(kid)
+      }
+      if ids.length() > 0 {
+        self.sidebar_close(ids, notify_app=false)
+      } else {
+        []
+      }
+    }
     SidebarAct::ClosePages => self.sidebar_pages_closed()
     SidebarAct::CloseOtherTabs(id) => self.sidebar_close_round(id, false)
     SidebarAct::CloseTabsRight(id) => self.sidebar_close_round(id, true)
@@ -719,7 +951,13 @@ fn AppModel::sidebar_acted(self : AppModel, a : SidebarAct) -> Array[Effect] {
       let next = if at < 0 { if by > 0 { 0 } else { v.items.length() - 1 } } else { palette_move(at, by, v.items.length()) }
       self.sidebar_select(v.items[next].id())
     }
-    SidebarAct::OpenHistory(h) => {
+    SidebarAct::OpenHistory(h) => self.sidebar_acted(SidebarAct::OpenHistoryIn(h, false))
+    SidebarAct::OpenHistoryIn(h, bg) => {
+      let active_before = if bg && signals::untracked(fn() { self.right_sidebar_open.get() }) {
+        self.sidebar_now().active()
+      } else {
+        ""
+      }
       let id = SidebarItem::SideHistory(h).id()
       let next : Array[HistoryTab] = []
       let mut there = false
@@ -734,7 +972,25 @@ fn AppModel::sidebar_acted(self : AppModel, a : SidebarAct) -> Array[Effect] {
       if !there {
         next.push(h)
       }
-      self.sidebar.histories.set(latest(next, sidebar_histories_kept))
+      let trimmed = if next.length() > sidebar_histories_kept {
+        let mut over = next.length() - sidebar_histories_kept
+        let kept : Array[HistoryTab] = []
+        for x in next {
+          let xid = SidebarItem::SideHistory(x).id()
+          if over > 0 && xid != active_before && xid != id {
+            over -= 1
+          } else {
+            kept.push(x)
+          }
+        }
+        kept
+      } else {
+        next
+      }
+      self.sidebar.histories.set(trimmed)
+      if active_before != "" {
+        return []
+      }
       self.sidebar_opened(true)
       self.sidebar_select(id)
     }
@@ -765,7 +1021,8 @@ fn AppModel::sidebar_acted(self : AppModel, a : SidebarAct) -> Array[Effect] {
       fx
     }
     SidebarAct::SendTask(id, words) => self.send_into(id, words)
-    SidebarAct::OpenChanges(task, file) => {
+    SidebarAct::OpenChanges(task, file) => self.sidebar_acted(SidebarAct::OpenChangesIn(task, file, false))
+    SidebarAct::OpenChangesIn(task, file, bg) => {
       let mut revision = 1
       for t in signals::untracked(fn() { self.sidebar.tabs.get() }) {
         match t {
@@ -777,28 +1034,32 @@ fn AppModel::sidebar_acted(self : AppModel, a : SidebarAct) -> Array[Effect] {
         Some(c) => match c.sandbox { Some(s) => (s.branch, s.base, s.repo()); None => ("", "", "") }
         None => ("", "", "")
       }
-      self.sidebar_open_tab(SideTab::Changes(ChangesTab::{ task, branch, base, repo, file, revision }))
+      self.sidebar_open_tab(SideTab::Changes(ChangesTab::{ task, branch, base, repo, file, revision }), background=bg)
     }
-    SidebarAct::OpenScreen(device, screen) =>
+    SidebarAct::OpenScreen(device, screen) => self.sidebar_acted(SidebarAct::OpenScreenIn(device, screen, false))
+    SidebarAct::OpenScreenIn(device, screen, bg) =>
     if device == "" || screen == "" {
       []
     } else {
-      self.sidebar_open_tab(SideTab::Screen(ScreenTab::{ host: self.sidebar.host.untracked(), device, task: "", screen, apps: [] }))
+      self.sidebar_open_tab(SideTab::Screen(ScreenTab::{ host: self.sidebar.host.untracked(), device, task: "", screen, apps: [] }), background=bg)
     }
-    SidebarAct::OpenSandboxScreen(device, task) =>
+    SidebarAct::OpenSandboxScreen(device, task) => self.sidebar_acted(SidebarAct::OpenSandboxScreenIn(device, task, false))
+    SidebarAct::OpenSandboxScreenIn(device, task, bg) =>
     if device == "" || task == "" {
       []
     } else {
-      self.sidebar_open_tab(SideTab::Screen(ScreenTab::{ host: self.sidebar.host.untracked(), device, task, screen: "display", apps: [] }))
+      self.sidebar_open_tab(SideTab::Screen(ScreenTab::{ host: self.sidebar.host.untracked(), device, task, screen: "display", apps: [] }), background=bg)
     }
-    SidebarAct::OpenScreenApps(device, apps) =>
+    SidebarAct::OpenScreenApps(device, apps) => self.sidebar_acted(SidebarAct::OpenScreenAppsIn(device, apps, false))
+    SidebarAct::OpenScreenAppsIn(device, apps, bg) =>
     if device == "" {
       []
     } else {
-      self.sidebar_open_tab(SideTab::Screen(ScreenTab::{ host: self.sidebar.host.untracked(), device, task: "", screen: "app", apps }))
+      self.sidebar_open_tab(SideTab::Screen(ScreenTab::{ host: self.sidebar.host.untracked(), device, task: "", screen: "app", apps }), background=bg)
     }
-    SidebarAct::OpenLink(href) => self.sidebar_acted(SidebarAct::OpenLinkFrom(href, ""))
-    SidebarAct::OpenLinkFrom(href, source) => {
+    SidebarAct::OpenLink(href) => self.sidebar_acted(SidebarAct::OpenLinkIn(href, "", false))
+    SidebarAct::OpenLinkFrom(href, source) => self.sidebar_acted(SidebarAct::OpenLinkIn(href, source, false))
+    SidebarAct::OpenLinkIn(href, source, bg) => {
       let kind = link_tab_kind(href)
       let at = href.trim(" \t\r\n").to_string()
       if kind == "" {
@@ -812,9 +1073,10 @@ fn AppModel::sidebar_acted(self : AppModel, a : SidebarAct) -> Array[Effect] {
           _ => ()
         }
       }
-      self.sidebar_open_tab(SideTab::Link(LinkTab::{ kind, href: at, source, title }))
+      self.sidebar_open_tab(SideTab::Link(LinkTab::{ kind, href: at, source, title }), background=bg)
     }
-    SidebarAct::OpenAsc(ws, name) => self.open_asc(ws, name)
+    SidebarAct::OpenAsc(ws, name) => self.sidebar_acted(SidebarAct::OpenAscIn(ws, name, false))
+    SidebarAct::OpenAscIn(ws, name, bg) => self.open_asc(ws, name, background=bg)
     SidebarAct::AscFeed(value) => {
       let prev = self.asc.untracked()
       self.asc.set(value)
@@ -847,12 +1109,14 @@ fn AppModel::sidebar_acted(self : AppModel, a : SidebarAct) -> Array[Effect] {
       self.fill_composer(thread, next)
       effects
     }
-    SidebarAct::OpenApp(a) => self.sidebar_open_tab(SideTab::App(a))
-    SidebarAct::OpenBoard(board_id, title) =>
+    SidebarAct::OpenApp(a) => self.sidebar_acted(SidebarAct::OpenAppIn(a, false))
+    SidebarAct::OpenAppIn(a, bg) => self.sidebar_open_tab(SideTab::App(a), background=bg)
+    SidebarAct::OpenBoard(board_id, title) => self.sidebar_acted(SidebarAct::OpenBoardIn(board_id, title, false))
+    SidebarAct::OpenBoardIn(board_id, title, bg) =>
       if board_id == "" {
         []
       } else {
-        self.sidebar_open_tab(SideTab::Board(BoardTab::{ board_id, title }))
+        self.sidebar_open_tab(SideTab::Board(BoardTab::{ board_id, title }), background=bg)
       }
     SidebarAct::PageAt(id, url, title) => {
       self.page_said(id, url, title)
@@ -969,8 +1233,14 @@ fn AppModel::control_released(self : AppModel, key : String) -> Unit {
   }
 }
 
-// (a tab opened, or brought to the front as it is now: the sidebar open on it)
-fn AppModel::sidebar_open_tab(self : AppModel, t : SideTab) -> Array[Effect] {
+// (a tab opened, or brought to the front as it is now: the sidebar open on it; when `background` is true and the
+// sidebar is already open on an active tab, keeps focus on that active tab)
+fn AppModel::sidebar_open_tab(self : AppModel, t : SideTab, background~ : Bool = false) -> Array[Effect] {
+  let active_before = if background && signals::untracked(fn() { self.right_sidebar_open.get() }) {
+    self.sidebar_now().active()
+  } else {
+    ""
+  }
   let id = t.id()
   let next : Array[SideTab] = []
   let mut there = false
@@ -988,20 +1258,41 @@ fn AppModel::sidebar_open_tab(self : AppModel, t : SideTab) -> Array[Effect] {
   }
   if !there {
     next.push(t)
-    // (past what its kind holds the oldest go)
+    // (past what its kind holds the oldest go; never evict `active_before`, evicting unpinned before pinned)
     let mut over = kin + 1 - t.most()
-    let kept : Array[SideTab] = []
-    for x in next {
-      if over > 0 && x.kind() == t.kind() {
-        self.workspace_tabs_forget_split(x.id())
-        over -= 1
-      } else {
-        kept.push(x)
+    if over > 0 {
+      let pinned = signals::untracked(fn() { self.sidebar.pinned.get() })
+      let drop : Map[String, Bool] = Map::new()
+      for pass_pinned in [false, true] {
+        for x in next {
+          if over > 0 &&
+            x.kind() == t.kind() &&
+            x.id() != id &&
+            x.id() != active_before &&
+            !drop.contains(x.id()) &&
+            pinned.contains(x.id()) == pass_pinned {
+            drop.set(x.id(), true)
+            over -= 1
+          }
+        }
       }
+      let kept : Array[SideTab] = []
+      for x in next {
+        if drop.contains(x.id()) {
+          self.workspace_tabs_forget_split(x.id())
+        } else {
+          kept.push(x)
+        }
+      }
+      self.sidebar.tabs.set(kept)
+    } else {
+      self.sidebar.tabs.set(next)
     }
-    self.sidebar.tabs.set(kept)
   } else {
     self.sidebar.tabs.set(next)
+  }
+  if active_before != "" {
+    return self.drive_follow()
   }
   self.sidebar_opened(true)
   self.sidebar_select(id)
@@ -1224,6 +1515,32 @@ pub fn AppModel::side_tab_open(self : AppModel, id : String) -> Bool {
     for t in k.1.tabs {
       if t.id() == id {
         return true
+      }
+    }
+  }
+  false
+}
+
+///|
+/// True when the active sidebar or any kept sidebar session whose host is in `open_hosts` (or any kept session if
+/// `open_hosts` is empty) holds an open `SideTab::App`.
+pub fn AppModel::sidebar_has_any_app_tab(self : AppModel, open_hosts : Array[String]) -> Bool {
+  if open_hosts.length() == 0 {
+    return false
+  }
+  if open_hosts.contains(self.sidebar.host.untracked()) {
+    for t in self.sidebar.tabs.untracked() {
+      if t is SideTab::App(_) {
+        return true
+      }
+    }
+  }
+  for k in self.sidebar.kept {
+    if open_hosts.contains(k.0) {
+      for t in k.1.tabs {
+        if t is SideTab::App(_) {
+          return true
+        }
       }
     }
   }
@@ -1467,7 +1784,7 @@ fn AppModel::sidebar_put_diff(self : AppModel, prev : SidebarSession, s : Sideba
 }
 
 // (the route went to another conversation or page: its sidebar shown as it was left, the one before kept)
-fn AppModel::sidebar_follow(self : AppModel) -> Array[Effect] {
+fn AppModel::sidebar_follow(self : AppModel, read_app~ : Bool = true) -> Array[Effect] {
   let route = signals::untracked(fn() { self.route.get() })
   let host = sidebar_host(route)
   let was = signals::untracked(fn() { self.sidebar.host.get() })
@@ -1480,7 +1797,7 @@ fn AppModel::sidebar_follow(self : AppModel) -> Array[Effect] {
   let left_is_empty = left == empty
   if left_is_empty && book.kept.is_empty() {
     book.host.set(host)
-    return self.sidebar_read()
+    return self.sidebar_read(read_app~)
   }
   let mut next = empty
   let mut found_next = false
@@ -1507,14 +1824,14 @@ fn AppModel::sidebar_follow(self : AppModel) -> Array[Effect] {
   book.kept = latest(others, sidebar_hosts_kept - 1)
   if left_is_empty && !found_next {
     book.host.set(host)
-    return self.sidebar_read()
+    return self.sidebar_read(read_app~)
   }
   if left == next {
     book.host.set(host)
     if kept_evicted {
       self.pages_changed()
     }
-    return self.sidebar_read()
+    return self.sidebar_read(read_app~)
   }
   signals::start_batch()
   book.host.set(host)
@@ -1526,7 +1843,7 @@ fn AppModel::sidebar_follow(self : AppModel) -> Array[Effect] {
   if left.open != next.open {
     self.refold()
   }
-  self.sidebar_read()
+  self.sidebar_read(read_app~)
 }
 
 // (at most 32 web pages in all the sidebars: past that the oldest conversation's go, those it does not show first:
@@ -1568,10 +1885,14 @@ fn AppModel::sidebar_pages_held(self : AppModel) -> Unit {
 }
 
 // (a non-page side tab removed from any kept route sidebar so returning to that route never revives a dead tab)
-fn AppModel::sidebar_close_kept_tab(self : AppModel, id : String) -> Unit {
+fn AppModel::sidebar_close_kept_tab(self : AppModel, id : String, host~ : String = "") -> Unit {
   let kept : Array[(String, SidebarSession)] = []
   let mut changed = false
   for k in self.sidebar.kept {
+    if host != "" && k.0 != host {
+      kept.push(k)
+      continue
+    }
     let s = k.1
     let mut found = false
     for x in s.tabs {
@@ -1644,6 +1965,7 @@ fn AppModel::sidebar_close_kept_tab(self : AppModel, id : String) -> Unit {
     }
   }
   if changed {
+    self.workspace_tabs_forget_split(id)
     self.sidebar.kept = kept
     self.pages_changed()
   }

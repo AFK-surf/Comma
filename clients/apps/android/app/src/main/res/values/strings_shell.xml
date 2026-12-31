@@ -49,7 +49,7 @@
     <string name="home_tasks_failed_detail">Check your connection, then try again.</string>
     <string name="routines_title">Briefing</string>
     <string name="routines_refresh">Refresh briefing</string>
-    <string name="routines_unavailable">Briefing couldn’t be loaded.</string>
+    <string name="routines_unavailable">Briefing couldn’t be loaded. Try again.</string>
     <string name="routines_rate_limited">Too many refreshes in the last hour. Try again later.</string>
     <string name="routines_connect_apps">Connect your apps</string>
     <string name="routines_connect_apps_detail">Get daily briefings from Gmail, Calendar, and GitHub</string>
@@ -207,7 +207,7 @@
     <string name="search_prompt">Search tasks</string>
     <string name="search_hint">Search task titles</string>
     <string name="search_no_results">No matching tasks</string>
-    <string name="search_failed">Couldn’t search tasks</string>
+    <string name="search_failed">Couldn’t search tasks. Try again.</string>
     <string name="search_clear">Clear search</string>
     <string name="labels_title">Task labels</string>
     <string name="labels_suggested">Suggested by Comma</string>

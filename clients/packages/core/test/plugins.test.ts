@@ -1076,7 +1076,7 @@ describe("installing a plugin", () => {
     expect(notices().notices).toEqual([]);
   });
 
-  it("uninstalls, and says what the server said when it could not", async () => {
+  it("uninstalls, and reports the server code and status when it could not", async () => {
     const t = setup();
     t.api.on("GET", catalogPath, { data: [plugin("github", { installed: true })] });
     t.api.on("DELETE", `${catalogPath}/github`, json(500, { error: "storage_failed" }));
@@ -1089,7 +1089,7 @@ describe("installing a plugin", () => {
     ).rejects.toMatchObject({ code: "storage_failed" });
     await t.time.pass(100);
     expect(notices().notices).toMatchObject([
-      { kind: "uninstall_failed", message: "storage_failed" },
+      { kind: "uninstall_failed", failure: { code: "storage_failed", status: 500 } },
     ]);
     t.api.on("DELETE", `${catalogPath}/github`, plugin("github"));
     await t.client.call("plugin.uninstall", { workspace: WS, plugin: "github" });

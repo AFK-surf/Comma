@@ -145,6 +145,63 @@ defmodule SalixStore.OAuthTest do
         assert {:ok, %{"status" => "reauthorization_required"}} = OAuth.get(id)
         assert :ok = OAuth.mark_reauthorization_required("missing-#{id}")
       end
+
+      test "mark_token_expired moves future expires_at into the past so valid_token refreshes, skips rotated tokens, and marks reauth without refresh_token",
+           %{id: id} do
+        now = 500_000
+        future_exp = now + 5_400_000
+
+        :ok =
+          OAuth.put(id, %{
+            "access_token" => "tok-1",
+            "refresh_token" => "rt-1",
+            "expires_at" => future_exp,
+            "status" => "active",
+            "refresh_lease_until" => now + 30_000,
+            "version" => 1
+          })
+
+        # Late refusal for an older token must not touch the newer active token.
+        assert :ok = OAuth.mark_token_expired(id, "tok-0", now: now)
+        assert {:ok, %{"expires_at" => ^future_exp, "status" => "active"}} = OAuth.get(id)
+
+        # Matching expired token moves expires_at to a positive past ms timestamp,
+        # preserves status=active and any existing lease.
+        assert :ok = OAuth.mark_token_expired(id, "tok-1", now: now)
+
+        assert {:ok,
+                %{
+                  "access_token" => "tok-1",
+                  "status" => "active",
+                  "expires_at" => exp_after,
+                  "refresh_lease_until" => lease_after
+                }} = OAuth.get(id)
+
+        assert is_integer(exp_after) and exp_after > 0 and exp_after < now
+        assert lease_after == now + 30_000
+
+        # Once the lease clears, valid_token immediately refreshes using refresh_token.
+        assert {:ok, "tok-2"} =
+                 OAuth.valid_token(id, rotation("tok-2", "rt-2"), now: now + 60_000)
+
+        assert {:ok,
+                %{"access_token" => "tok-2", "refresh_token" => "rt-2", "status" => "active"}} =
+                 OAuth.get(id)
+
+        # Without a refresh_token, mark_token_expired marks reauthorization_required.
+        no_rt_id = id <> "-no-rt"
+
+        :ok =
+          OAuth.put(no_rt_id, %{
+            "access_token" => "tok-no-rt",
+            "expires_at" => future_exp,
+            "status" => "active",
+            "version" => 1
+          })
+
+        assert :ok = OAuth.mark_token_expired(no_rt_id, "tok-no-rt", now: now)
+        assert {:ok, %{"status" => "reauthorization_required"}} = OAuth.get(no_rt_id)
+      end
     end
   end
 

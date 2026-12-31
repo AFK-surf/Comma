@@ -1,5 +1,5 @@
 import { useCall } from "@comma/core-client";
-import { useCommaMessages } from "@comma/i18n/react";
+import { messages as liveMessages } from "@comma/i18n";
 import type { MeetingTaskReference } from "@comma/core/contract";
 import { getNativeBridge, type AudioCaptureRecording } from "@comma/native-bridge";
 import { toast } from "@comma/ui/components/toast";
@@ -19,7 +19,6 @@ export function isLocalOnlyRecording(
 
 /** The card and both recording completion paths act on Main's saved target. */
 export function useRecordingFileActions() {
-  const messages = useCommaMessages();
   // Composers also render in isolated previews without a route or session.
   const router = useRouter({ warn: false });
   const productLease = useContext(CommaAuthContext)?.productLease;
@@ -43,9 +42,10 @@ export function useRecordingFileActions() {
           }
           if (result.repairedCount > 0) {
             toast.success(
-              messages.settings_meeting_recovery_repaired_toast({
-                count: String(result.repairedCount),
-              }),
+              () =>
+                liveMessages.settings_meeting_recovery_repaired_toast({
+                  count: result.repairedCount,
+                }),
               { id: "meeting-recovery-repaired" }
             );
           }
@@ -61,17 +61,18 @@ export function useRecordingFileActions() {
           },
         });
       } catch {
-        const message = localOnly
-          ? messages.settings_meeting_recovery_folder_failed()
-          : messages.recording_reveal_failed();
-        setError(message);
+        const message = () =>
+          localOnly
+            ? liveMessages.settings_meeting_recovery_folder_failed()
+            : liveMessages.recording_reveal_failed();
+        setError(message());
         toast.error(message, { id: "recording-reveal-failed" });
       } finally {
         busy.current = false;
         setPending(undefined);
       }
     },
-    [messages, router]
+    [router]
   );
 
   const open = useCallback(
@@ -92,17 +93,16 @@ export function useRecordingFileActions() {
           throw new Error("Recording could not be opened.");
         }
       } catch {
-        const message = [messages.recording_open_failed(), detail]
-          .filter(Boolean)
-          .join(" ");
-        setError(message);
+        const message = () =>
+          [liveMessages.recording_open_failed(), detail].filter(Boolean).join(" ");
+        setError(message());
         toast.error(message, { id: "recording-open-failed" });
       } finally {
         busy.current = false;
         setPending(undefined);
       }
     },
-    [messages, productLease]
+    [productLease]
   );
 
   const showSaved = useCallback(
@@ -126,31 +126,34 @@ export function useRecordingFileActions() {
         meeting?.archive !== undefined && meeting.archive !== "done";
       const show =
         meeting?.summary === "error" || archiveFailed ? toast.error : toast.success;
-      const title =
+      const title = () =>
         meeting?.archive === "error"
           ? localOnly
-            ? messages.meeting_archive_failed_local()
-            : messages.meeting_archive_failed()
+            ? liveMessages.meeting_archive_failed_local()
+            : liveMessages.meeting_archive_failed()
           : meeting?.archive === "missing"
-            ? messages.meeting_archive_missing()
+            ? liveMessages.meeting_archive_missing()
             : meeting?.archive === "pending"
-              ? messages.meeting_archive_pending()
+              ? liveMessages.meeting_archive_pending()
               : meeting?.archive === "done"
                 ? localOnly
-                  ? messages.meeting_archive_done_local()
-                  : messages.meeting_archive_done()
+                  ? liveMessages.meeting_archive_done_local()
+                  : liveMessages.meeting_archive_done()
                 : meeting?.summary === "pending" && meeting.smartSummary !== false
-                  ? messages.recording_summary_preparing()
+                  ? liveMessages.recording_summary_preparing()
                   : meeting?.summary === "error"
-                    ? messages.recording_summary_failed()
-                    : messages.chat_voice_capture_saved({ name: recording.file.name });
-      const revealLabel = localOnly
-        ? messages.settings_meeting_recovery_open_folder()
-        : messages.ui_meeting_recorder_show_in_drive();
-      const message =
+                    ? liveMessages.recording_summary_failed()
+                    : liveMessages.chat_voice_capture_saved({
+                        name: recording.file.name,
+                      });
+      const revealLabel = () =>
+        localOnly
+          ? liveMessages.settings_meeting_recovery_open_folder()
+          : liveMessages.ui_meeting_recorder_show_in_drive();
+      const message = () =>
         meeting?.summary === "error" && meeting.summaryError
-          ? `${title} ${meeting.summaryError}`
-          : title;
+          ? `${title()} ${meeting.summaryError}`
+          : title();
       show(message, {
         actions: meeting
           ? [
@@ -158,10 +161,10 @@ export function useRecordingFileActions() {
                 ? [
                     {
                       hierarchy: "secondary-gray" as const,
-                      label:
+                      label: () =>
                         meeting.smartSummary === false
-                          ? messages.recording_view_meeting()
-                          : messages.recording_check_summary(),
+                          ? liveMessages.recording_view_meeting()
+                          : liveMessages.recording_check_summary(),
                       onPress: () =>
                         void router?.navigate(
                           openTaskTarget({
@@ -177,10 +180,10 @@ export function useRecordingFileActions() {
                 ? [
                     {
                       hierarchy: "tertiary-gray" as const,
-                      label: messages.common_retry(),
+                      label: () => liveMessages.common_retry(),
                       onPress: () => {
                         void call("meetingRecorder.retryTaskSync", {}).catch(() =>
-                          toast.error(messages.recording_summary_failed())
+                          toast.error(() => liveMessages.recording_summary_failed())
                         );
                       },
                     },
@@ -200,7 +203,7 @@ export function useRecordingFileActions() {
               },
               {
                 hierarchy: "tertiary-gray",
-                label: messages.ui_meeting_recorder_open_file(),
+                label: () => liveMessages.ui_meeting_recorder_open_file(),
                 onPress: () => void open(recording),
               },
             ],
@@ -208,7 +211,7 @@ export function useRecordingFileActions() {
         testId,
       });
     },
-    [call, messages, open, reveal, router]
+    [call, open, reveal, router]
   );
 
   return { error, open, pending, reveal, showSaved };

@@ -55,6 +55,7 @@ defmodule CommaWeb.OauthIdpConsent do
   @csp "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'"
 
   @client_name_limit 40
+  @approve_client_name_limit 24
 
   @external_resource Path.expand("../../priv/oauth_idp/consent.html.eex", __DIR__)
   @external_resource Path.expand("../../priv/oauth_idp/oauth_error.html.eex", __DIR__)
@@ -626,6 +627,7 @@ defmodule CommaWeb.OauthIdpConsent do
         lang: escape(if zh, do: "zh-Hans", else: "en"),
         client_name: escape(client_name),
         client_initial: escape(initial(client_name)),
+        approve_label: escape(approve_button_label(assigns.client, zh)),
         user_name:
           escape(
             user["name"] || if(zh, do: "#{brand_name(conn)} 用户", else: "#{brand_name(conn)} user")
@@ -886,6 +888,16 @@ defmodule CommaWeb.OauthIdpConsent do
       name == "" -> if(zh, do: "此应用", else: "This app")
       String.length(name) > @client_name_limit -> String.slice(name, 0, @client_name_limit) <> "…"
       true -> name
+    end
+  end
+
+  defp approve_button_label(client, zh) do
+    name = String.trim(to_string(client.name || ""))
+
+    if name != "" and String.length(name) <= @approve_client_name_limit do
+      if(zh, do: "授权 #{name}", else: "Allow #{name}")
+    else
+      if(zh, do: "允许访问", else: "Allow access")
     end
   end
 end

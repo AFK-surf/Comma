@@ -606,3 +606,65 @@ test "New task places: Settings' /new-task editor offers the places but no Add d
   set_new_task_source(None)
   t.dispose()
 }
+
+test "New task places: distinguishes This computer from a legacy CLI station with expired credentials and surfaces specific diagnostics" {
+  let src = nt_source([])
+  src.machines.set((true, [
+    nt_machine("st_local", "MacBook Pro", true),
+    nt_machine("st_cli", "MacBook Pro", true),
+    nt_machine("st_long", "Lin's 16-inch M4 Max MacBook Pro", true),
+    nt_machine("st_remote", "Studio", true),
+  ], []))
+  let m = comma_app_state::AppModel::new(route=comma_app_state::Route::Tasks(comma_app_state::TasksView::Board, None, None))
+  m.ui.workspace_id.set("ws_1")
+  m.legacy_cli_station_id.set("st_cli")
+  m.new_task_machine_facts.set([
+    comma_app_state::NewTaskMachineFact::{ id: "st_local", is_local: true, no_models: false, auth_required: false },
+    comma_app_state::NewTaskMachineFact::{ id: "st_cli", is_local: false, no_models: true, auth_required: true },
+    comma_app_state::NewTaskMachineFact::{ id: "st_long", is_local: false, no_models: true, auth_required: true },
+    comma_app_state::NewTaskMachineFact::{ id: "st_remote", is_local: false, no_models: true, auth_required: false },
+  ])
+  let t = page(m)
+  nt_open(m, t)
+  t.click(view::Role::Button, label=msg("station_task_machine"))
+  t.run_for(400.0)
+  let cli_note = msg("station_task_machine_legacy_cli") + " · " + msg("station_task_machine_auth_expired")
+  debug_assert(
+    shows(t, msg("remote_screen_this_computer")) &&
+    shows(t, cli_note) &&
+    shows(t, msg("station_task_machine_no_models")),
+    "dropdown badges distinguish This computer, CLI station with expired credentials, and 0-model machine: \{joined(drawn_words(t))}",
+  )
+  match t.query(view::Role::Dialog, label=msg("station_task_machine")) {
+    Some(pop) => {
+      let pop_right = pop.rect.0 + pop.rect.2
+      for d in t.drawn() {
+        if d.words == cli_note || d.words == msg("station_task_machine_auth_expired") || d.words == msg("station_task_machine_no_models") {
+          debug_assert(d.x + d.w <= pop_right - 15.0, "badge \{d.words} fits inside popover right inset (\{d.x + d.w} vs \{pop_right})")
+        }
+      }
+    }
+    None => debug_assert(false, "expected machine picker popup dialog")
+  }
+  // Close menu and select legacy CLI station explicitly: shows legacy CLI cleanup diagnosis.
+  t.click(view::Role::Button, label=msg("station_task_machine"))
+  t.run_for(300.0)
+  m.act(comma_app_state::AppAction::NewTaskSetTarget(comma_app_state::NewTaskTarget::TargetComputer("st_cli")))
+  m.act(comma_app_state::AppAction::NewTaskComputerRunsLoaded(comma_app_state::NewTaskComputerRuns::{ station: "st_cli", loading: false, failed: "", runs: [] }))
+  t.run_for(300.0)
+  debug_assert(shows(t, msg("station_task_legacy_cli_station_problem")), "legacy CLI problem shown: \{joined(drawn_words(t))}")
+
+  // If not legacy CLI, an auth_required station shows connector auth expired problem.
+  m.legacy_cli_station_id.set("")
+  t.run_for(300.0)
+  debug_assert(shows(t, msg("station_task_connector_auth_required")), "connector auth required problem shown: \{joined(drawn_words(t))}")
+
+  // Settings › Devices displays the legacy CLI notice when `legacy_cli_station_id` is detected.
+  m.legacy_cli_station_id.set("st_cli")
+  m.act(comma_app_state::AppAction::CloseNewTask)
+  m.act(comma_app_state::AppAction::OpenSettings(comma_app_state::SettingsTab::Devices))
+  t.run_for(400.0)
+  debug_assert(shows(t, msg("settings_devices_legacy_cli_notice")), "Settings › Devices shows legacy CLI notice: \{joined(drawn_words(t))}")
+  set_new_task_source(None)
+  t.dispose()
+}

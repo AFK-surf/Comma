@@ -35,7 +35,7 @@ test "P-705: Home with no chat takes no file let go on the window or pasted, and
     b.act(comma_app_state::AppAction::HomeChatSaid(said))
     let before = cph_said(b).length()
     debug_assert(!put(), said + ": the key is left to the field")
-    clip.take_for("home", ClipSaid::{ text: "", png: Bytes::new(0), files: [], picture_problem: "too_large" })
+    clip.take_for("home", ClipSaid::{ text: "", png: Bytes::new(0), files: [], folders: [], picture_problem: "too_large" })
     frames(t, 3)
     debug_assert(ubh_count(b) == 0, said + ": none taken: " + on_message(b, "home").join(","))
     debug_assert(cph_said(b).length() == before && host[0].refused == 0, said + ": nothing said of them")

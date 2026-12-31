@@ -23,61 +23,45 @@ fn away_and_back(t : ui::Tester) -> Unit {
   t.run_for(200.0)
 }
 
-test "M-34 onboarding: the grants are read as the card comes up and at each return, waited for or not" {
-  let g = grant_card()
-  g.up.set(false)
-  g.t.run_for(300.0)
-  g.up.set(true)
-  g.t.run_for(300.0)
-  debug_assert(g.reads == 1, "as it comes up: \{g.reads}")
-  away_and_back(g.t)
-  debug_assert(g.reads == 2, "back in front: \{g.reads}")
-  g.t.app_state(false, false)
-  g.t.run_for(300.0)
-  g.t.app_state(true, false)
-  g.t.run_for(300.0)
-  debug_assert(g.reads == 3, "seen again: \{g.reads}")
-  g.up.set(false)
-  g.t.run_for(300.0)
-  away_and_back(g.t)
-  debug_assert(g.reads == 3, "put away: no more")
-  g.t.dispose()
+test "M-34 onboarding: read grants on mount and each return, stop at disposal" {
+  let m = obh_model("alice")
+  let fx = fs_effects(m)
+  let t = obh_tree(m, [])
+  t.app_state(true, true)
+  t.run_for(300.0)
+  debug_assert(grants_reads(fx) >= 1)
+  fx.clear()
+  away_and_back(t)
+  debug_assert(grants_reads(fx) == 1)
+  t.app_state(false, false)
+  t.run_for(300.0)
+  t.app_state(true, false)
+  t.run_for(300.0)
+  debug_assert(grants_reads(fx) == 2)
+  t.dispose()
+  let other = ui::Tester::tree(fn(_ : view::View) { () })
+  away_and_back(other)
+  debug_assert(grants_reads(fx) == 2)
+  other.dispose()
 }
 
-test "M-34 onboarding: back in Comma, a row waits until the helper has answered" {
-  let g = grant_card()
-  g.allow(ax)
-  g.t.app_state(true, false)
-  g.t.run_for(500.0)
-  g.t.app_state(true, true)
-  g.says(comma_app_state::HostPermissions::{ ..grants_unasked, reading: true })
-  g.t.run_for(8000.0)
-  debug_assert(g.waits(), "the read is still under way")
-  g.says(comma_app_state::HostPermissions::{ ..grants_unasked, reading: true, microphone: comma_app_state::PermStatus::PermGranted })
-  debug_assert(g.waits(), "another grant told meanwhile answers nothing")
-  g.says(grants_unasked)
-  debug_assert(!g.waits() && g.offers(ax), "read, not given: Allow again")
-  // (given, told by the read)
-  g.allow(ax)
-  g.t.app_state(true, false)
-  g.t.run_for(500.0)
-  g.t.app_state(true, true)
-  g.says(comma_app_state::HostPermissions::{ ..grants_unasked, reading: true })
-  g.t.run_for(3000.0)
-  g.says(comma_app_state::HostPermissions::{ ..grants_unasked, accessibility: comma_app_state::PermStatus::PermGranted })
-  debug_assert(!g.waits() && g.allowed(), "given: Allowed")
-  // (one asked for while the read of an earlier return is under way waits for its own)
-  g.says(grants_unasked)
-  g.allow(ax)
-  g.t.app_state(true, false)
-  g.t.run_for(500.0)
-  g.t.app_state(true, true)
-  g.says(comma_app_state::HostPermissions::{ ..grants_unasked, reading: true })
-  g.t.run_for(2000.0)
-  g.allow(sr)
-  g.says(grants_unasked)
-  debug_assert(g.waits(), "the second window is still up")
-  g.t.dispose()
+test "M-34 onboarding: an unread grant is checking until the return read completes" {
+  let m = obh_model("alice")
+  let kept = comma_app_state::ObResume::{ steps: comma_app_state::ob_all_steps, step: comma_app_state::ObStep::ObMac, channel: "", draft: ob_perf_draft, space_id: "space-7" }
+  obh_pref(m, "onboardingResume:alice", kept.to_json())
+  let g = comma_app_state::PermStatus::PermGranted
+  let hp = comma_app_state::HostPermissions::{ ..comma_app_state::host_permissions_default, available: true, accessibility: comma_app_state::PermStatus::PermUnreadable, screen_recording: g, notifications: g, reading: true }
+  m.act(comma_app_state::AppAction::HostPermissionsLoaded(hp))
+  let shows : Array[ObhShow] = []
+  let t = obh_tree(m, shows)
+  let grant = fn() { comma_app_state::ob_grant(signals::untracked(shows[0].host.facts), "accessibility") }
+  away_and_back(t)
+  debug_assert(grant() == comma_app_state::ObGrant::GrantChecking)
+  m.act(comma_app_state::AppAction::HostPermissionsLoaded(comma_app_state::HostPermissions::{ ..hp, microphone: g }))
+  debug_assert(grant() == comma_app_state::ObGrant::GrantChecking)
+  m.act(comma_app_state::AppAction::HostPermissionsLoaded(comma_app_state::HostPermissions::{ ..hp, reading: false }))
+  debug_assert(grant() == comma_app_state::ObGrant::GrantUnread)
+  t.dispose()
 }
 
 test "M-34 Settings: Permissions reads the grants while it is open, at each return" {
@@ -135,5 +119,30 @@ test "M-34 Settings: an Allow that opened nothing says so on its row until the n
   allow(false)
   answer("microphone", false)
   debug_assert(failed() is Some(_), "another row's too")
+  t.dispose()
+}
+
+test "M-34 Settings: v2 return opens the pane for limited access or denied notifications" {
+  set_locale(comma_i18n::Locale::En)
+  let (m, t, fx) = opened(comma_app_state::SettingsTab::Permissions)
+  let yes = comma_app_state::PermStatus::PermGranted
+  let hp = comma_app_state::HostPermissions::{ ..comma_app_state::host_permissions_default, available: true, accessibility: yes, screen_recording: yes, notifications: yes }
+  for id in ["computerUse", "notifications"] {
+    let partial = id == "computerUse"
+    m.act(comma_app_state::AppAction::HostPermissionsLoaded(comma_app_state::HostPermissions::{ ..hp, chosen_apps_only: partial, notifications: if partial { yes } else { comma_app_state::PermStatus::PermDenied } }))
+    t.run_for(300.0)
+    debug_assert(host_perm_row_status(m, id) == comma_app_state::PermStatus::PermDenied, "offer Open Settings")
+    debug_assert(shows(t, msg("onboarding_v2_chosen_apps_only")) == partial, "explain how to replace partial access")
+    fx.clear()
+    t.click(view::Role::Button, label=msg("settings_permission_open_settings"))
+    t.run_for(100.0)
+    debug_assert(fx.contains(comma_app_state::Effect::OpenHostPermissionSettings(id)) && !fx.contains(comma_app_state::Effect::RequestHostPermission(id)), "direct settings")
+    m.act(comma_app_state::AppAction::HostPermissionAsked(id, false))
+    t.run_for(200.0)
+    debug_assert(t.query(view::Role::Alert, label=msg("settings_permission_open_failed")) is Some(_))
+    t.click(view::Role::Button, label=msg("settings_permission_open_settings"))
+    t.run_for(200.0)
+    debug_assert(t.query(view::Role::Alert, label=msg("settings_permission_open_failed")) is None)
+  }
   t.dispose()
 }

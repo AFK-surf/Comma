@@ -1,5 +1,6 @@
+import { useMemo } from "react";
 import { render, screen } from "@testing-library/react";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import {
   formatNumber,
   initializeCommaI18n,
@@ -155,6 +156,44 @@ describe("locale preferences", () => {
 });
 
 describe("CommaI18nProvider", () => {
+  it("changes the message reference only when the active locale changes", () => {
+    onTestFinished(() => {
+      initializeCommaI18n(["en"]);
+    });
+    const seen: (typeof messages)[] = [];
+    const labels: string[] = [];
+    function Probe() {
+      const m = useCommaMessages();
+      seen.push(m);
+      const label = useMemo(() => {
+        const text = m.nav_settings();
+        labels.push(text);
+        return text;
+      }, [m]);
+      return <span>{label}</span>;
+    }
+    const view = render(
+      <CommaI18nProvider locale="en">
+        <Probe />
+      </CommaI18nProvider>
+    );
+    const switchLocale = (locale: "en" | "zh-CN") =>
+      view.rerender(
+        <CommaI18nProvider locale={locale}>
+          <Probe />
+        </CommaI18nProvider>
+      );
+    const english = seen.at(-1);
+    switchLocale("en");
+    expect(seen.at(-1)).toBe(english);
+    switchLocale("zh-CN");
+    expect(seen.at(-1)).not.toBe(english);
+    expect(screen.getByText("设置")).toBeTruthy();
+    switchLocale("en");
+    expect(seen.at(-1)).toBe(english);
+    expect(labels).toEqual(["Settings", "设置", "Settings"]);
+  });
+
   it("owns the generated locale for standalone renderer roots", () => {
     render(
       <CommaI18nProvider locale="zh-CN">

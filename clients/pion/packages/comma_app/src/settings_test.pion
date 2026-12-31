@@ -2081,3 +2081,29 @@ test "Settings sidebar (P-452): pure U+3000 query keeps categories instead of sh
   debug_assert(shows(t, msg("settings_labels")) && !shows(t, msg("settings_search_empty")), "categories retained for pure U+3000")
   t.dispose()
 }
+
+test "Settings Condensed Workspace: deleting a statement asks confirmation before dispatching RemoveCondensed" {
+  let cw = comma_app_state::CondensedView::{
+    enabled: true,
+    statements: [comma_app_state::CondensedStatementRow::{ id: "st-1", text: "Deploy freezes on Fridays." }],
+    bytes: 26L,
+    recommended_max_bytes: 4096L,
+  }
+  let feed = comma_app_state::SettingsFeed::{ ..comma_app_state::settings_feed_empty, condensed: Some(cw) }
+  let (_m, t, fx) = opened(comma_app_state::SettingsTab::CondensedWorkspace, feed~)
+  t.click(view::Role::Button, label=msg("settings_condensed_workspace_remove"))
+  t.run_for(200.0)
+  debug_assert(t.query(view::Role::Dialog, label=msg("settings_condensed_workspace_delete_title")) is Some(_), "confirmation dialog shown")
+  debug_assert(shows(t, "Deploy freezes on Fridays."), "statement text shown in confirmation dialog")
+  debug_assert(!sent(fx, comma_app_state::SettingsCmd::RemoveCondensed("st-1")), "not removed before confirmation")
+  t.click(view::Role::Button, label=msg("settings_condensed_workspace_delete_keep"))
+  t.run_for(300.0)
+  debug_assert(t.query(view::Role::Dialog, label=msg("settings_condensed_workspace_delete_title")) is None, "Keep statement closes dialog")
+  debug_assert(!sent(fx, comma_app_state::SettingsCmd::RemoveCondensed("st-1")), "Keep statement does not remove")
+  t.click(view::Role::Button, label=msg("settings_condensed_workspace_remove"))
+  t.run_for(200.0)
+  t.click(view::Role::Button, label=msg("settings_condensed_workspace_delete_confirm"))
+  t.run_for(200.0)
+  debug_assert(sent(fx, comma_app_state::SettingsCmd::RemoveCondensed("st-1")), "Delete statement dispatches RemoveCondensed")
+  t.dispose()
+}

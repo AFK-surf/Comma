@@ -87,6 +87,74 @@ fn resolve_mesh_overview_workspace(w : World, data_dir : String, host : String) 
   ""
 }
 
+fn is_safe_connector_inst_id(id : String) -> Bool {
+  if id == "" || id == "." || id == ".." {
+    return false
+  }
+  for i in 0..<id.length() {
+    let c = id.code_unit_at(i)
+    let ok = (c >= 48 && c <= 57) ||
+    (c >= 65 && c <= 90) ||
+    (c >= 97 && c <= 122) ||
+    c == 45 ||
+    c == 46 ||
+    c == 95
+    if !ok {
+      return false
+    }
+  }
+  true
+}
+
+/// Inspect `<data_dir>/connector/instances/<inst_id>.json.status.json` for `host` (`salix:<inst_id>`).
+/// Returns `Some("auth_required")` only when the instance config exists and its status reports
+/// Salix authentication rejection; exposes no secrets, paths or raw error strings.
+fn resolve_mesh_overview_connector_state(w : World, data_dir : String, host : String) -> Option[String] {
+  if !host.starts_with("salix:") || data_dir == "" {
+    return None
+  }
+  let inst_id = host.slice(6, host.length())
+  if !is_safe_connector_inst_id(inst_id) {
+    return None
+  }
+  let instances_dir = fs::join(data_dir, "connector/instances")
+  let cfg_path = fs::join(instances_dir, inst_id + ".json")
+  match fs::lstat(w, cfg_path) {
+    Ok(meta) =>
+    match meta.kind {
+      fs::FileKind::File => ()
+      _ => return None
+    }
+    Err(_) => return None
+  }
+  let status_path = cfg_path + ".status.json"
+  match fs::lstat(w, status_path) {
+    Ok(meta) =>
+    match meta.kind {
+      fs::FileKind::File => ()
+      _ => return None
+    }
+    Err(_) => return None
+  }
+  let text = match fs::read_to_string(w, status_path) {
+    Ok(s) => s
+    Err(_) => return None
+  }
+  let doc = match json::parse(text) {
+    Ok(d) => d
+    Err(_) => return None
+  }
+  let state = json_get_str(doc, "state").unwrap_or("")
+  let err_cls = json_get_str(doc, "last_error_class").unwrap_or("")
+  if state == "auth_required" {
+    return Some("auth_required")
+  }
+  if err_cls == "auth" && state != "connected" && state != "stopped" && state != "stopping" {
+    return Some("auth_required")
+  }
+  None
+}
+
 /// Project `config.json` profiles for `GET /overview`, reusing `eligible_task_profiles` across
 /// supported task runtimes (`claude`/`codex`/`agy`) to enforce strict host/workspace isolation
 /// (matching Node `profilesView` + `AccountSources::eligible`) and whitelist-only fields (zero secrets).
@@ -216,8 +284,13 @@ fn handle_mesh_overview(
     json::field("running", json::JsonValue::JInt(0L)),
     json::field("warm", json::JsonValue::JInt(0L)),
   ])
+  let connector_state = match resolve_mesh_overview_connector_state(w, ctx.data_dir, host) {
+    Some(s) => json::JsonValue::JStr(s)
+    None => json::JsonValue::JNull
+  }
   let body = json::JsonValue::JObj([
     json::field("viewer", viewer),
+    json::field("connectorState", connector_state),
     json::field("profiles", json::JsonValue::JArr(profiles)),
     json::field("updates", json::JsonValue::JArr([])),
     json::field("counts", counts),
@@ -399,6 +472,9 @@ fn dispatch_station_mesh_http_async_full(
     if norm_path == "/chats" {
       return Some(MeshHttpDispatch::Immediate(handle_mesh_chats(w, ctx, req, host)))
     }
+    if norm_path == "/jobs" {
+      return Some(MeshHttpDispatch::Immediate(handle_mesh_jobs(w, ctx, req, host)))
+    }
     if norm_path == "/events" {
       return match events {
         Some(hub) => Some(MeshHttpDispatch::StreamEvents(req, host, hub))
@@ -406,6 +482,14 @@ fn dispatch_station_mesh_http_async_full(
       }
     }
     let raw_segs = mesh_path_segments(req.clean_path)
+    if segs.length() == 2 && segs[0] == "jobs" {
+      let raw_id = if raw_segs.length() == 2 { raw_segs[1] } else { segs[1] }
+      return Some(MeshHttpDispatch::Immediate(handle_mesh_job(w, ctx, host, raw_id)))
+    }
+    if segs.length() == 3 && segs[0] == "jobs" && segs[2] == "log" {
+      let raw_id = if raw_segs.length() == 3 { raw_segs[1] } else { segs[1] }
+      return Some(MeshHttpDispatch::Immediate(handle_mesh_job_log(w, ctx, req, host, raw_id)))
+    }
     if segs.length() == 2 && segs[0] == "threads" {
       let raw_id = if raw_segs.length() == 2 { raw_segs[1] } else { segs[1] }
       return Some(MeshHttpDispatch::Immediate(handle_mesh_thread(w, ctx, req, host, raw_id)))
@@ -504,6 +588,8 @@ fn dispatch_station_mesh_http_async_full(
         "labels" => Some(MeshThreadMarkKind::Labels)
         "title" => Some(MeshThreadMarkKind::Title)
         "read" => Some(MeshThreadMarkKind::Read)
+        "dismissed" => Some(MeshThreadMarkKind::Dismissed)
+        "closed-card" => Some(MeshThreadMarkKind::ClosedCard)
         _ => None
       }
       match mark_kind_opt {

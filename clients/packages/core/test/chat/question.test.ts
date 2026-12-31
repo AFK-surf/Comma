@@ -1,7 +1,8 @@
+import { attachmentErrorMessage } from "../../src/chat/model/attachmentFailure.ts";
 // An Agent's question card in a window's view (`chatView`): drawn from its `question` block, answered with one
 // message in the person's words, and closed by whatever the person says next.
 import { CoreClient } from "@comma/core-kernel/client";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import type { ChatQuestionPart } from "@comma/chat-contract";
 import type { ChatAppendedValue, ChatViewValue } from "../../src/contract.ts";
 import {
@@ -133,6 +134,117 @@ function setup() {
 
 describe("an Agent's question card", () => {
   afterEach(() => vi.unstubAllGlobals());
+
+  it.each([
+    ["en", "zh-CN", false],
+    ["zh-CN", "en", false],
+    ["en", "zh-CN", true],
+    ["zh-CN", "en", true],
+  ] as const)(
+    "matches a fresh channel after %s → %s (dismiss %s)",
+    async (from, to, dismiss) => {
+      const expected =
+        to === "en"
+          ? dismiss
+            ? "Dismissed."
+            : "Skip this question. You decide."
+          : dismiss
+            ? "已忽略。"
+            : "跳过这个问题，你来决定。";
+      for (const retained of [true, false]) {
+        const card = {
+          ...asked,
+          content: asked.content.map((part) =>
+            part.type === "question" && dismiss
+              ? { ...part, skip_behavior: "dismiss" }
+              : part
+          ),
+        };
+        const history = [
+          {
+            ...asked,
+            message_id: "old-user",
+            seq: 1,
+            actor_type: "user",
+            content: [{ type: "text", text: "Keep this user text" }],
+          },
+          {
+            ...asked,
+            message_id: "old-agent",
+            seq: 2,
+            content: [{ type: "text", text: "保留历史回复" }],
+          },
+          { ...card, seq: 3 },
+        ];
+        const host = new FakeHost();
+        host.api
+          .onStream(events)
+          .onStream("/v1/comma/groups/grp_1/conversations/events")
+          .on("GET", base, detail(history))
+          .on("POST", files, json(504, { error: "timeout" }))
+          .on("POST", `${base}/messages`, json(200, detail(history)));
+        const core = startTestCore(host);
+        core.observeSession(signedIn());
+        const client = new CoreClient(inProcessOpener(core, host, "win_main"), {
+          schedule: () => undefined,
+        });
+        onTestFinished(async () => {
+          await client.call("chat.locale", { locale: "en" });
+          client.close();
+        });
+        let value: ChatViewValue | undefined;
+        const state = () => value!.state!;
+        await client.call("chat.locale", { locale: retained ? from : to });
+        client.subscribe(
+          view,
+          (v) => (value = v as ChatViewValue),
+          () => undefined
+        );
+        await host.time!.pass(1500);
+        host.api.open(events)!.named("snapshot", snapshot(history));
+        await host.time!.pass(100);
+        await client.call("chatView.setDraft", { ...named, draft: "原有 draft" });
+        await host.time!.pass(100);
+        if (retained) await client.call("chat.locale", { locale: to });
+        await client.call("chatView.attach", {
+          ...named,
+          files: [file("bad.exe"), file("wait.png")],
+        });
+        await host.time!.pass(100);
+        expect(state().draft).toBe("原有 draft");
+        expect(
+          state()
+            .serverMessages.slice(0, 2)
+            .map((m) => m.text)
+        ).toEqual(["Keep this user text", "保留历史回复"]);
+        expect(
+          state().draftAttachments.map((item) => attachmentErrorMessage(item.error, to))
+        ).toEqual(
+          to === "en"
+            ? ["This file type is not supported", "Upload timed out"]
+            : ["不支持此文件类型", "上传超时"]
+        );
+        const release = host.api.hold("POST", `${base}/messages`);
+        const answering = client.call("chatView.answerQuestion", {
+          ...named,
+          questionMessageId: "m1",
+          choiceIds: [],
+          skipped: true,
+        });
+        await host.time!.pass(100);
+        expect(host.api.seen("POST", `${base}/messages`)[0]?.body).toMatchObject({
+          message: {
+            content: [
+              { type: "text", text: expected },
+              { type: "question_answer", skipped: true },
+            ],
+          },
+        });
+        release();
+        await answering;
+      }
+    }
+  );
 
   it("draws the card in place of its plain-text version, and answers it in the person's words", async () => {
     const t = setup();

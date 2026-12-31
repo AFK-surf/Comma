@@ -163,6 +163,12 @@ defmodule SalixAgent.RoundConfig do
                      Map.merge(policies, %{
                        agent_id: agent_id,
                        tenant_id: runtime[:tenant_id],
+                       inspector_policy: runtime[:inspector_policy],
+                       recommendation_policy:
+                         if(runtime[:purpose] == "comma_recommendation",
+                           do: :restricted,
+                           else: :ordinary
+                         ),
                        group_id: runtime[:group_id]
                      })
                    )
@@ -327,6 +333,12 @@ defmodule SalixAgent.RoundConfig do
                  Map.merge(policies, %{
                    agent_id: agent_id,
                    tenant_id: runtime[:tenant_id],
+                   inspector_policy: runtime[:inspector_policy],
+                   recommendation_policy:
+                     if(runtime[:purpose] == "comma_recommendation",
+                       do: :restricted,
+                       else: :ordinary
+                     ),
                    group_id: runtime[:group_id],
                    skill_projection_revision: inputs.skill_projection_revision,
                    plugin_projection: plugins,

@@ -266,6 +266,42 @@ describe("ChatPanel generated media", () => {
     expect(iconType()).toBe("none");
   });
 
+  it.each(["en", "zh-CN"] as const)(
+    "announces image copy failure and successful retry in %s",
+    async (locale) => {
+      onTestFinished(() => {
+        initializeCommaI18n(["en"]);
+      });
+      initializeCommaI18n([locale]);
+      const zh = locale === "zh-CN";
+      const user = userEvent.setup();
+      const onCopy = vi
+        .fn<() => Promise<void>>()
+        .mockRejectedValueOnce(new Error("Clipboard unavailable"))
+        .mockResolvedValueOnce(undefined);
+      render(<ChatPanelImage alt="Cover" src={imageSource} onCopy={onCopy} />);
+      const copy = zh ? "复制图片" : "Copy image";
+      const button = screen.getByRole("button", { name: copy });
+      expect(button).toHaveAttribute("title", copy);
+      const live = screen.getByRole("figure").querySelector('[aria-live="polite"]');
+      expect(live).toBeEmptyDOMElement();
+
+      await user.click(button);
+      expect(button).toHaveAccessibleName(
+        zh ? "复制图片失败，重试" : "Copy image failed. Try again"
+      );
+      expect(button).toHaveAttribute("title", zh ? "复制失败" : "Copy failed");
+      expect(live).toHaveTextContent(
+        zh ? "无法复制图片。" : "Could not copy the image."
+      );
+
+      await user.click(button);
+      expect(button).toHaveAccessibleName(zh ? "已复制图片" : "Image copied");
+      expect(button).toHaveAttribute("title", zh ? "已复制" : "Copied");
+      expect(live).toHaveTextContent(zh ? "图片已复制。" : "Image copied.");
+    }
+  );
+
   it("confirms an image copy with a toast and the code-block icon swap", async () => {
     const success = vi.spyOn(toast, "success");
     const user = userEvent.setup();
@@ -547,11 +583,11 @@ describe("ChatPanel generated media", () => {
 
       expect(
         await screen.findByText(
-          zh ? "无法下载音频，请重试。" : "Could not download audio. Try again."
+          zh ? "无法下载音频，重试。" : "Could not download audio. Try again."
         )
       ).toBeInTheDocument();
       const retryButton = screen.getByRole("button", {
-        name: zh ? "下载音频失败，请重试" : "Download audio failed. Try again",
+        name: zh ? "下载音频失败，重试" : "Download audio failed. Try again",
       });
       expect(retryButton).toHaveFocus();
       expect(retryButton.querySelector("svg")?.outerHTML).toBe(downloadIconMarkup);
@@ -561,7 +597,7 @@ describe("ChatPanel generated media", () => {
       expect(retryButton.parentElement).toHaveAttribute("data-error-code", "network");
       expect(
         screen.getByText(
-          zh ? "无法下载音频，请重试。" : "Could not download audio. Try again."
+          zh ? "无法下载音频，重试。" : "Could not download audio. Try again."
         )
       ).toHaveAttribute("aria-live", "polite");
 

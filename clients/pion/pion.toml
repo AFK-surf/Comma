@@ -129,7 +129,7 @@ strs = { git = "https://github.com/AFK-surf/pion-packages.git", tag = "strs-v0.1
 unicode_segment = { git = "https://github.com/AFK-surf/pion-packages.git", tag = "unicode_segment-v0.1.3", subdir = "packages/unicode_segment" }
 encoding = { git = "https://github.com/AFK-surf/pion-packages.git", tag = "encoding-v0.1.2", subdir = "packages/encoding" }
 ecma_string = { git = "https://github.com/AFK-surf/pion-packages.git", tag = "ecma_string-v0.1.0", subdir = "packages/ecma_string" }
-sqlite = { git = "https://github.com/AFK-surf/pion-packages.git", tag = "sqlite-v0.1.29", subdir = "packages/sqlite" }
+sqlite = { git = "https://github.com/AFK-surf/pion-packages.git", tag = "sqlite-v0.1.33", subdir = "packages/sqlite" }
 
 # The mesh's own iroh (comma_mesh): the endpoint, and every package its sources take, each one version
 # for the whole workspace

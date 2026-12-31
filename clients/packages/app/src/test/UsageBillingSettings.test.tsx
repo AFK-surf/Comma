@@ -430,7 +430,7 @@ describe("useUsageBillingCategory", () => {
     expect(
       await screen.findByRole("heading", { name: "Redeem credits" })
     ).toBeVisible();
-    const codeInput = screen.getByPlaceholderText("Enter redeem code");
+    const codeInput = screen.getByPlaceholderText("COMMA-XXXX-XXXX");
     await userEvent.type(codeInput, " AB ");
     expect(screen.getByRole("button", { name: "Redeem" })).toBeDisabled();
     await userEvent.type(codeInput, "{Enter}");
@@ -457,7 +457,7 @@ describe("useUsageBillingCategory", () => {
         throw Object.assign(new Error("refused"), { code: "redeem_code_expired" });
       return null;
     });
-    const codeInput = await screen.findByPlaceholderText("Enter redeem code");
+    const codeInput = await screen.findByPlaceholderText("COMMA-XXXX-XXXX");
     await userEvent.type(codeInput, "OLD-CODE");
     await userEvent.click(screen.getByRole("button", { name: "Redeem" }));
     expect(await screen.findByText("That redeem code has expired.")).toBeVisible();
@@ -533,11 +533,13 @@ describe("useUsageBillingCategory", () => {
     await userEvent.click(screen.getByRole("button", { name: "Change plan" }));
 
     expect(
-      await screen.findByRole("dialog", { name: "Confirm plan change" })
+      await screen.findByRole("dialog", { name: "Switch to Comma Pro?" })
     ).toBeVisible();
     expect(screen.getByText(/Pay \$10.00 now/)).toBeVisible();
     expect(page.named("billing.change")).toEqual([]);
-    await userEvent.click(screen.getByRole("button", { name: /^Confirm$/ }));
+    await userEvent.click(
+      screen.getByRole("button", { name: /^Switch to Comma Pro$/ })
+    );
     await waitFor(() => {
       expect(page.named("billing.change")).toEqual([
         {
@@ -628,10 +630,14 @@ describe("useUsageBillingCategory", () => {
     // Only its own period is on offer to it: no switch to show.
     expect(screen.queryByRole("button", { name: "Monthly" })).not.toBeInTheDocument();
     await userEvent.click(keep);
+    const keepDialog = await screen.findByRole("dialog", {
+      name: "Cancel scheduled downgrade?",
+    });
+    expect(
+      within(keepDialog).getByRole("button", { name: "Keep downgrade" })
+    ).toBeEnabled();
     await userEvent.click(
-      within(
-        await screen.findByRole("dialog", { name: "Confirm plan change" })
-      ).getByRole("button", { name: "Confirm" })
+      within(keepDialog).getByRole("button", { name: "Cancel downgrade" })
     );
     await waitFor(() =>
       expect(page.named("billing.change")[0]).toMatchObject({
@@ -641,6 +647,63 @@ describe("useUsageBillingCategory", () => {
         request: "keep-1",
       })
     );
+  });
+
+  it("falls back to Switch plan? without leaking raw plan_key when plan.name matches plan_key", async () => {
+    const rawPlan = {
+      ...proPlan,
+      plan_key: "comma_max_monthly",
+      package_code: "comma_max",
+      name: "comma_max_monthly",
+      amount_minor: 20_000,
+      grant_credits: 200_000_000,
+    };
+    const preview = {
+      amount_minor: 8_000,
+      currency: "usd",
+      effect: "upgrade" as const,
+      current_price_id: "price_pro",
+      proration_date: 1790000000,
+      period_end: 1800000000,
+    };
+    renderUsageBilling(
+      ready(
+        {
+          billing_account_id: "billing-1",
+          current_credits: 60_000_000,
+          active_grants: [],
+          active_subscription: {
+            package_code: rawPlan.package_code,
+            package_version: rawPlan.package_version,
+            status: "active",
+            source_id: "sub_raw",
+            plan: rawPlan,
+            source_metadata: {
+              scheduled_plan: {
+                package_code: valuePlan.package_code,
+                package_version: valuePlan.package_version,
+                effective_at: 1800000000,
+              },
+            },
+          },
+        } as unknown as Summary,
+        [valuePlan]
+      ),
+      (name) =>
+        name === "billing.previewChange" ? { preview, request: "raw-1" } : null
+    );
+    const keep = await screen.findByRole("button", { name: "Keep current plan" });
+    await waitFor(() => expect(keep).toBeEnabled());
+    await userEvent.click(keep);
+    const dialog = await screen.findByRole("dialog", { name: "Switch plan?" });
+    expect(within(dialog).getByRole("button", { name: "Switch plan" })).toBeEnabled();
+    expect(dialog).not.toHaveTextContent("comma_max_monthly");
+    const confirmRow = document.querySelector(
+      '[data-setting-id="billing.plans.confirm"]'
+    );
+    expect(confirmRow).not.toBeNull();
+    expect(confirmRow).toHaveTextContent("Switch plan?");
+    expect(confirmRow).not.toHaveTextContent("comma_max_monthly");
   });
 
   it("shows subscription credit expiry in balance details and keeps billing status on the page", async () => {

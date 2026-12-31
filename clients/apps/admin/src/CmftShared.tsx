@@ -38,6 +38,7 @@ import {
   type QuotaCompactGroup,
 } from "./cmftQuota";
 import { messages } from "@comma/i18n";
+import { useCommaMessages } from "@comma/i18n/react";
 
 export const cmftProviders = ["anthropic", "openai", "gemini"] as const;
 export const cmftAuthKinds: ReadonlyArray<CmftAuthKind> = [
@@ -48,15 +49,27 @@ export const cmftAuthKinds: ReadonlyArray<CmftAuthKind> = [
 
 const UNASSIGNED_VALUE = "__unassigned__";
 
-export function providerDisplayName(provider: string): string {
+function useProviderItems() {
+  const catalog = useCommaMessages();
+  return useMemo<DropdownItem[]>(
+    () =>
+      cmftProviders.map((item) => ({
+        id: item,
+        label: providerDisplayName(item, catalog),
+      })),
+    [catalog]
+  );
+}
+
+export function providerDisplayName(provider: string, catalog = messages): string {
   switch (provider.trim().toLowerCase()) {
     case "anthropic":
-      return messages.admin_cmft_provider_anthropic();
+      return catalog.admin_cmft_provider_anthropic();
     case "openai":
-      return messages.admin_cmft_provider_openai();
+      return catalog.admin_cmft_provider_openai();
     case "gemini":
     case "google":
-      return messages.admin_cmft_provider_google();
+      return catalog.admin_cmft_provider_google();
     default: {
       const clean = provider.trim();
       return clean ? clean.charAt(0).toUpperCase() + clean.slice(1) : "—";
@@ -564,6 +577,7 @@ export function AddAccountDialog({
   pools: ReadonlyArray<CmftSubscriptionPool>;
   swarmOptions: ReadonlyArray<SwarmMachineOption>;
 }) {
+  const unassignedLabel = useCommaMessages().admin_cmft_assign_swarm_unassigned();
   const run = useAdminCommand();
   const [provider, setProvider] = useState<string>(cmftProviders[0]);
   const [poolId, setPoolId] = useState("");
@@ -588,20 +602,13 @@ export function AddAccountDialog({
     ? poolId
     : (matchingPools[0]?.id ?? "");
 
-  const providerItems: DropdownItem[] = useMemo(
-    () =>
-      cmftProviders.map((item) => ({
-        id: item,
-        label: providerDisplayName(item),
-      })),
-    []
-  );
+  const providerItems = useProviderItems();
 
   const swarmDropdownItems: DropdownItem[] = useMemo(
     () => [
       {
         id: UNASSIGNED_VALUE,
-        label: messages.admin_cmft_assign_swarm_unassigned(),
+        label: unassignedLabel,
       },
       ...swarmOptions.map((option) => ({
         id: option.id,
@@ -611,7 +618,7 @@ export function AddAccountDialog({
           : option.orgName,
       })),
     ],
-    [swarmOptions]
+    [swarmOptions, unassignedLabel]
   );
 
   const selectedSandboxId = fixedTarget
@@ -949,6 +956,7 @@ export function AssignSwarmDialog({
   onClose: () => void;
   swarmOptions: ReadonlyArray<SwarmMachineOption>;
 }) {
+  const unassignedLabel = useCommaMessages().admin_cmft_assign_swarm_unassigned();
   const run = useAdminCommand();
   const initialValue = account.sandbox_id ?? UNASSIGNED_VALUE;
   const [selected, setSelected] = useState(initialValue);
@@ -957,7 +965,7 @@ export function AssignSwarmDialog({
     const out: DropdownItem[] = [
       {
         id: UNASSIGNED_VALUE,
-        label: messages.admin_cmft_assign_swarm_unassigned(),
+        label: unassignedLabel,
       },
       ...swarmOptions.map((option) => ({
         id: option.id,
@@ -977,7 +985,7 @@ export function AssignSwarmDialog({
       });
     }
     return out;
-  }, [account.sandbox_id, account.sandbox_name, swarmOptions]);
+  }, [account.sandbox_id, account.sandbox_name, swarmOptions, unassignedLabel]);
 
   const targetSandboxId = selected === UNASSIGNED_VALUE ? null : selected;
   const unchanged = targetSandboxId === (account.sandbox_id ?? null);
@@ -1142,14 +1150,7 @@ export function ManagePoolsDialog({
   const [provider, setProvider] = useState<string>(cmftProviders[0]);
   const [description, setDescription] = useState("");
 
-  const providerItems: DropdownItem[] = useMemo(
-    () =>
-      cmftProviders.map((item) => ({
-        id: item,
-        label: providerDisplayName(item),
-      })),
-    []
-  );
+  const providerItems = useProviderItems();
 
   return (
     <Dialog

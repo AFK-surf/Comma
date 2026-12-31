@@ -1,6 +1,7 @@
 package surf.comma.android.conversation
 
 import kotlinx.coroutines.flow.StateFlow
+import surf.comma.android.media.AttachmentFailure
 import surf.comma.android.auth.AuthRepository
 import surf.comma.android.auth.ConversationScope
 
@@ -318,7 +319,7 @@ data class DraftAttachment(
     val size: Long,
     val status: DraftAttachmentStatus,
     val path: String? = null,
-    val error: String? = null,
+    val error: AttachmentFailure? = null,
     val isImage: Boolean = false,
 )
 

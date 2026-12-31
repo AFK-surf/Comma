@@ -3,6 +3,7 @@ import { createVirtualUiClock } from "@comma/ui/clock/virtual";
 import { act, fireEvent, render, screen } from "@comma/test-utils/render";
 import { CommaI18nProvider } from "@comma/i18n/react";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import { HomeSpaceMenu, type HomeSpaceMenuActions } from "../HomeSpaceMenu";
 import { HomeSpacePane } from "../HomeSpacePanes";
 import { PaneTravel } from "../paneTravel";
 import { WidgetDrag, type WidgetDragHost } from "../widgetDrag";
@@ -203,4 +204,56 @@ it("SpaceSelect and SpaceInLabel render Space icon and update live on icon chang
   single.rerender(<SpaceInLabel space={homeSpace} />);
   expect(single.container.querySelector(".comma-space-emoji")).toBeNull();
   expect(single.container.querySelector("svg")).not.toBeNull();
+});
+
+it("HomeSpaceMenu renders Space actions without a Connected apps item or trailing separator", () => {
+  const trigger = document.createElement("div");
+  document.body.append(trigger);
+  const actions: HomeSpaceMenuActions = {
+    changeIcon: vi.fn(),
+    deleteSpace: vi.fn(),
+    edit: vi.fn(),
+    remove: vi.fn(),
+    rename: vi.fn(),
+    resize: vi.fn(),
+    send: vi.fn(),
+    theme: vi.fn(),
+  };
+  const customSpace: HomeSpaceRecord = {
+    id: "launch",
+    isDefault: false,
+    name: "Launch",
+  };
+  const { unmount } = render(
+    <CommaI18nProvider locale="en">
+      <HomeSpaceMenu
+        actions={actions}
+        editing={undefined}
+        isOpen
+        onOpenChange={() => {}}
+        spaces={[customSpace]}
+        state={{
+          offsets: null,
+          target: { bare: false, kind: "space", space: customSpace },
+          trigger: { current: trigger },
+        }}
+      />
+    </CommaI18nProvider>
+  );
+
+  const menu = screen.getByTestId("home-space-menu");
+  expect(screen.getByRole("menuitem", { name: "Edit layout" })).toBeInTheDocument();
+  expect(
+    screen.getByRole("menuitem", { name: "Space theme\u2026" })
+  ).toBeInTheDocument();
+  expect(
+    screen.getByRole("menuitem", { name: "Change icon\u2026" })
+  ).toBeInTheDocument();
+  expect(screen.getByRole("menuitem", { name: "Rename" })).toBeInTheDocument();
+  expect(screen.getByRole("menuitem", { name: "Delete Space" })).toBeInTheDocument();
+  expect(screen.queryByRole("menuitem", { name: "Connected apps" })).toBeNull();
+  expect(menu.querySelector("[role='separator']")).toBeNull();
+
+  unmount();
+  trigger.remove();
 });

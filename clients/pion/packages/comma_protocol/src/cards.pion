@@ -19,6 +19,7 @@ pub struct QuestionChoice {
   // What the answer says when only this choice is picked (instead of its label).
   pub reply : Option[String]
   pub recommended : Bool
+  pub close_on_pick : Bool
 }
 
 pub struct QuestionCard {
@@ -68,6 +69,7 @@ pub fn decode_question(block : json::Json, message_id : String) -> Option[Questi
               description: nonempty(raw, "description"),
               reply: nonempty(raw, "reply"),
               recommended: flag(raw, "recommended", false),
+              close_on_pick: raw.get_str("action") == Some("close"),
             })
             _ => ()
           }
@@ -106,6 +108,32 @@ pub struct QuestionAnswer {
   pub choice_ids : Array[String]
   pub other : Option[String]
   pub skipped : Bool
+}
+
+pub fn is_dismiss_answer(card : QuestionCard, answer : QuestionAnswer) -> Bool {
+  match answer.other {
+    Some(o) if o.trim() != "" => return false
+    _ => ()
+  }
+  if answer.skipped {
+    return card.dismiss_on_skip
+  }
+  if answer.choice_ids.length() == 0 {
+    return false
+  }
+  for id in answer.choice_ids {
+    let mut closes = false
+    for ch in card.choices {
+      if ch.id == id && ch.close_on_pick {
+        closes = true
+        break
+      }
+    }
+    if !closes {
+      return false
+    }
+  }
+  true
 }
 
 pub fn decode_question_answer(block : json::Json) -> Option[QuestionAnswer] {

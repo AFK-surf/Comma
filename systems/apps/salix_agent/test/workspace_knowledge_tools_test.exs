@@ -126,6 +126,13 @@ defmodule SalixAgent.WorkspaceKnowledgeToolsTest do
     assert is_binary(created["entry_id"])
     assert created["subject"] == "Release cadence"
 
+    assert_raise RuntimeError, ~r/Only a due follow_up/, fn ->
+      WorkspaceKnowledge.defer(
+        %{"entry_id" => created["entry_id"], "next_check_at" => base_ms + 3_600_000},
+        ctx
+      )
+    end
+
     # Stored row uses bft_agent_uuid, never agt1_...
     %{rows: [[stored_agent_id, payload]]} =
       Repo.query!("SELECT agent_id, payload FROM triage_context_entries WHERE entry_id = $1", [
@@ -482,6 +489,7 @@ defmodule SalixAgent.WorkspaceKnowledgeToolsTest do
       Enum.filter(router_disc["tools"], &String.starts_with?(&1["name"], "knowledge."))
 
     assert Enum.map(knowledge_tools, & &1["name"]) |> Enum.sort() == [
+             "knowledge.defer",
              "knowledge.record",
              "knowledge.resolve",
              "knowledge.search"
@@ -491,6 +499,7 @@ defmodule SalixAgent.WorkspaceKnowledgeToolsTest do
     router_by_name = Map.new(knowledge_tools, &{&1["name"], &1})
     refute router_by_name["knowledge.search"]["router_only"] == true
     assert router_by_name["knowledge.record"]["router_only"] == true
+    assert router_by_name["knowledge.defer"]["router_only"] == true
     assert router_by_name["knowledge.resolve"]["router_only"] == true
 
     # Standard CFT Worker gets only knowledge.search (@manual), never record or resolve.
@@ -607,7 +616,7 @@ defmodule SalixAgent.WorkspaceKnowledgeToolsTest do
     end)
 
     # Verify Tools.registry() + Schemas contract stays valid for knowledge.*
-    for name <- ~w(knowledge.search knowledge.record knowledge.resolve) do
+    for name <- ~w(knowledge.search knowledge.record knowledge.defer knowledge.resolve) do
       entry = Tools.find_entry(name)
       assert entry != nil
       assert is_map(Tools.entry_schema(entry))
@@ -998,6 +1007,90 @@ defmodule SalixAgent.WorkspaceKnowledgeToolsTest do
     id = record!(update, ctx)["entry_id"]
     result = WorkspaceKnowledge.search(%{}, ctx) |> Jason.decode!()
     assert [%{"entry_id" => ^id, "kind" => "project_fact"}] = result["entries"]
+  end
+
+  test "knowledge.defer moves only the next check and preserves the original evidence watermark",
+       %{ctx: ctx, worker_ctx: worker, bft_agent_uuid: actor} do
+    :ok = SystemsClock.manual(epoch: ~U[2026-12-20 12:00:00Z])
+    on_exit(&SystemsClock.reset/0)
+    now = SystemsClock.system_time(:millisecond)
+
+    due = %{
+      "kind" => "follow_up",
+      "subject" => "Release approval",
+      "value" => "Awaiting approval",
+      "next_check_at" => now,
+      "follow_up_basis" => "unconfirmed",
+      "sources" => [source("request", 60_000)]
+    }
+
+    old = record!(due, ctx)["entry_id"]
+    original = payload(old)
+    assert original["evidence_at_ms"] == now - 60_000
+    assert original["evidence_ts_explicit"] == true
+
+    args = %{
+      "entry_id" => old,
+      "next_check_at" => "2026-12-20T13:00:00.900Z",
+      "note" => "No reply"
+    }
+
+    assert_raise RuntimeError, fn -> WorkspaceKnowledge.defer(args, worker) end
+
+    for invalid <- [nil, now - 1, now, now + 999, now + 90 * 86_400_000 + 1000] do
+      assert_raise RuntimeError, fn ->
+        WorkspaceKnowledge.defer(%{args | "next_check_at" => invalid}, ctx)
+      end
+    end
+
+    assert %{"entries" => [%{"entry_id" => ^old}]} =
+             WorkspaceKnowledge.search(%{"due_only" => true}, ctx) |> Jason.decode!()
+
+    assert %{
+             "disposition" => "deferred",
+             "state" => "active",
+             "entry_id" => id,
+             "superseded_entry_id" => ^old,
+             "next_check_at" => "2026-12-20T13:00:00Z"
+           } = WorkspaceKnowledge.defer(args, ctx) |> Jason.decode!()
+
+    assert id != old
+    updated = payload(id)
+    assert updated["entry_id"] == id
+    assert updated["last_checked_by"] == actor
+    assert updated["last_checked_note"] == "No reply"
+    assert updated["last_checked_at"] == DateTime.to_iso8601(SystemsClock.utc_now())
+
+    assert Map.drop(updated, ~w(last_checked_by last_checked_note last_checked_at)) ==
+             Map.put(original, "entry_id", id)
+
+    assert %{"entries" => []} =
+             WorkspaceKnowledge.search(%{"due_only" => true}, ctx) |> Jason.decode!()
+
+    assert %{"disposition" => "stale_ignored"} =
+             WorkspaceKnowledge.defer(args, ctx) |> Jason.decode!()
+
+    assert_raise RuntimeError, ~r/due follow_up/, fn ->
+      WorkspaceKnowledge.defer(
+        %{args | "entry_id" => id, "next_check_at" => now + 7_200_000},
+        ctx
+      )
+    end
+
+    change =
+      Map.merge(due, %{
+        "supersedes_entry_id" => id,
+        "value" => "Under review",
+        "next_check_at" => now + 7_200_000
+      })
+
+    for age <- [60_001, 60_000] do
+      assert %{"disposition" => "stale_ignored"} =
+               record!(%{change | "sources" => [source("old", age)]}, ctx)
+    end
+
+    assert %{"disposition" => "superseded", "superseded_entry_id" => ^id} =
+             record!(%{change | "sources" => [source("response", 59_999)]}, ctx)
   end
 
   test "a due follow_up rejects pure reschedule without new evidence and supports evidenced update or resolve",

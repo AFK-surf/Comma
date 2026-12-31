@@ -9,6 +9,7 @@ defmodule SalixAnalytics.Migrations do
 
   @migration_table "analytics_schema_migrations"
   @default_table "salix_analytics.events"
+  @migration_receive_timeout_ms 300_000
   # The agent-telemetry tables appear in both generations while the v1→v2
   # seam is open (20260723000001..3): identity rewrites must touch frozen v1
   # rows (still read behind the seam) and live v2 rows alike. The rewritten
@@ -54,6 +55,7 @@ defmodule SalixAnalytics.Migrations do
          :ok <- verify_applied_checksums(applied, migrations),
          pending <- Enum.reject(migrations, &Map.has_key?(applied, &1.version)),
          :ok <- run_pending(cfg, pending) do
+      if pending != [], do: SalixAnalytics.SlackSemanticIndexer.reconcile_sources()
       {:ok, Enum.map(pending, & &1.version)}
     else
       :disabled -> {:ok, []}
@@ -81,6 +83,7 @@ defmodule SalixAnalytics.Migrations do
          true <- actual == allowed,
          selected <- Enum.filter(pending, &(&1.version in allowed)),
          :ok <- run_pending(cfg, selected) do
+      if selected != [], do: SalixAnalytics.SlackSemanticIndexer.reconcile_sources()
       {:ok, allowed}
     else
       :disabled when allowed == [] -> {:ok, []}
@@ -231,10 +234,11 @@ defmodule SalixAnalytics.Migrations do
   defp run_migration(cfg, migration) do
     migration.path
     |> File.read!()
+    |> render_slack_backfill(migration.version)
     |> render_sql(cfg)
     |> statements()
     |> Enum.reduce_while(:ok, fn statement, :ok ->
-      case query(cfg, statement) do
+      case query(cfg, statement, "", receive_timeout: @migration_receive_timeout_ms) do
         {:ok, _} -> {:cont, :ok}
         {:error, reason} -> {:halt, {:error, {:migration_failed, migration.name, reason}}}
       end
@@ -346,13 +350,16 @@ defmodule SalixAnalytics.Migrations do
         {[query: sql] ++ query_params, body}
       end
 
-    case Req.post(cfg.base_url,
-           params: params,
-           headers: headers(cfg),
-           body: request_body,
-           receive_timeout: Keyword.get(opts, :receive_timeout, 30_000),
-           retry: :transient
-         ) do
+    req_opts =
+      [
+        params: params,
+        headers: headers(cfg),
+        body: request_body,
+        receive_timeout: Keyword.get(opts, :receive_timeout, 30_000),
+        retry: :transient
+      ] ++ (cfg[:req_options] || [])
+
+    case Req.post(cfg.base_url, req_opts) do
       {:ok, %{status: status, body: body}} when status in 200..299 ->
         {:ok, body}
 
@@ -709,7 +716,8 @@ defmodule SalixAnalytics.Migrations do
              database: database,
              migration_table: "#{database}.#{@migration_table}",
              user: cfg[:user],
-             password: cfg[:password]
+             password: cfg[:password],
+             req_options: cfg[:req_options] || []
            }}
         end
     end
@@ -749,6 +757,43 @@ defmodule SalixAnalytics.Migrations do
       checksum:
         path |> File.read!() |> then(&:crypto.hash(:sha256, &1)) |> Base.encode16(case: :lower)
     }
+  end
+
+  # The published checksum covers the original file. Render equivalent SQL for
+  # pending installs because ClickHouse 24.8 rejects the two-argument trimBoth
+  # and the cross-table inequality in the INNER JOIN's ON clause.
+  defp render_slack_backfill(sql, 20_261_231_000_001) do
+    sql
+    |> replace_once!(
+      "  AND p.version >= m.version\nWHERE NOT m.deleted",
+      "WHERE p.version >= m.version AND NOT m.deleted"
+    )
+    |> trim_slack_backfill_file_fields()
+  end
+
+  defp render_slack_backfill(sql, _version), do: sql
+
+  defp trim_slack_backfill_file_fields(sql) do
+    Enum.reduce(~w(id mimetype name), sql, fn field, sql ->
+      value = "if(JSONType(f, '#{field}') = 'String', JSONExtractString(f, '#{field}'), '')"
+
+      replace_once!(
+        sql,
+        "trimBoth(#{value}, ' \\t\\n\\r')",
+        "replaceRegexpAll(#{value}, '^[ \\t\\n\\r]+|[ \\t\\n\\r]+$', '')"
+      )
+    end)
+  end
+
+  defp replace_once!(sql, snippet, replacement) do
+    case String.split(sql, snippet, parts: 3) do
+      [before, after_snippet] ->
+        before <> replacement <> after_snippet
+
+      _ ->
+        raise ArgumentError,
+              "Slack backfill SQL must contain exactly one occurrence of #{inspect(snippet)}"
+    end
   end
 
   defp render_sql(sql, cfg) do

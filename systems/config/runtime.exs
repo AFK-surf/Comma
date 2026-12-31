@@ -233,6 +233,16 @@ end
 local_comma_environment? = comma_environment in ["local", "development", "dev", "test"]
 config :comma_core, selfhost: comma_environment == "selfhost", environment: comma_environment
 
+web_search_provider =
+  case System.get_env("SALIX_WEB_SEARCH_PROVIDER") do
+    nil -> :exa
+    "exa" -> :exa
+    "vertex_grounding" -> :vertex_grounding
+    _ -> raise "SALIX_WEB_SEARCH_PROVIDER must be exa or vertex_grounding"
+  end
+
+config :salix_agent, :web_search_provider, web_search_provider
+
 if value = System.get_env("COMMA_TO_CFT_SWARM_REQUESTS_ENABLED") do
   config :comma_core, :comma_to_cft_swarm_requests_enabled, value in ["1", "true"]
 end
@@ -704,6 +714,44 @@ comma_im_guest_entry_origins =
       raise "comma.web.im_guest_entry_origins must be a list, got: #{inspect(value)}"
   end
 
+comma_monoid_link_origins =
+  case SalixStore.ConfigJson.get(salix_config, ~w(comma web monoid_link_origins)) do
+    nil ->
+      case System.get_env("COMMA_MONOID_LINK_ORIGINS") do
+        nil ->
+          []
+
+        raw ->
+          raw
+          |> String.split(",", trim: true)
+          |> Enum.map(&String.trim/1)
+          |> Enum.reject(&(&1 == ""))
+      end
+
+    origins when is_list(origins) ->
+      origins
+
+    value ->
+      raise "comma.web.monoid_link_origins must be a list, got: #{inspect(value)}"
+  end
+  |> Enum.map(fn
+    origin when is_binary(origin) ->
+      origin = String.trim(origin)
+      uri = URI.parse(origin)
+
+      if uri.scheme in ["http", "https"] and is_binary(uri.host) and uri.host != "" and
+           is_nil(uri.userinfo) and uri.path in [nil, ""] and is_nil(uri.query) and
+           is_nil(uri.fragment) do
+        origin
+      else
+        raise "comma.web.monoid_link_origins contains an invalid origin: #{inspect(origin)}"
+      end
+
+    origin ->
+      raise "comma.web.monoid_link_origins must contain only strings, got: #{inspect(origin)}"
+  end)
+  |> Enum.uniq()
+
 config :salix_web, allowed_origins: comma_allowed_origins
 
 config :comma_web,
@@ -711,6 +759,7 @@ config :comma_web,
   web_cookie_origin: comma_web_cookie_origin,
   admin_cookie_origin: comma_admin_cookie_origin,
   im_guest_entry_origins: comma_im_guest_entry_origins,
+  monoid_link_origins: comma_monoid_link_origins,
   app_url_scheme: comma_app_url_scheme,
   proactive_direct_home_enabled:
     SalixStore.ConfigJson.boolean(salix_config, ~w(comma proactive_direct_home_enabled)) != false
@@ -1392,6 +1441,54 @@ if is_binary(comma_google_web_client_secret) and comma_google_web_client_secret 
   config :comma_core, :google_auth, web_client_secret: comma_google_web_client_secret
 end
 
+comma_afk_id_issuer =
+  SalixStore.ConfigJson.string(salix_config, ~w(comma afk_id_auth issuer)) ||
+    System.get_env("COMMA_AFK_ID_ISSUER")
+
+if is_binary(comma_afk_id_issuer) and String.trim(comma_afk_id_issuer) != "" do
+  config :comma_core, :afk_id_auth,
+    issuer: comma_afk_id_issuer |> String.trim() |> String.trim_trailing("/")
+end
+
+comma_afk_id_client_ids =
+  case SalixStore.ConfigJson.get(salix_config, ~w(comma afk_id_auth client_ids)) do
+    nil ->
+      case System.get_env("COMMA_AFK_ID_CLIENT_IDS") do
+        nil ->
+          []
+
+        raw ->
+          raw
+          |> String.split(",", trim: true)
+          |> Enum.map(&String.trim/1)
+          |> Enum.reject(&(&1 == ""))
+      end
+
+    ids when is_list(ids) ->
+      Enum.map(ids, fn id ->
+        case is_binary(id) && String.trim(id) do
+          trimmed when is_binary(trimmed) and trimmed != "" -> trimmed
+          _invalid -> raise("comma.afk_id_auth.client_ids must contain nonempty strings")
+        end
+      end)
+
+    _invalid ->
+      raise("comma.afk_id_auth.client_ids must be a list")
+  end
+
+if comma_afk_id_client_ids != [] do
+  config :comma_core, :afk_id_auth, client_ids: comma_afk_id_client_ids
+end
+
+for {key, path, env} <- [
+      {:jwks_url, ~w(comma afk_id_auth jwks_url), "COMMA_AFK_ID_JWKS_URL"},
+      {:token_url, ~w(comma afk_id_auth token_url), "COMMA_AFK_ID_TOKEN_URL"}
+    ],
+    raw = SalixStore.ConfigJson.string(salix_config, path) || System.get_env(env),
+    is_binary(raw) and String.trim(raw) != "" do
+  config :comma_core, :afk_id_auth, [{key, String.trim(raw)}]
+end
+
 signup_cap =
   SalixStore.ConfigJson.integer(salix_config, ~w(comma billing signup_credit_daily_cap_usd)) ||
     2_000
@@ -1813,29 +1910,6 @@ if is_binary(billing_database_url) do
     pool_size: SalixStore.ConfigJson.integer(salix_config, ~w(billing database pool_size)) || 10
 end
 
-# The node's Agent VMM worker (SalixStore.AgentVMM.Worker): the public
-# `agent-vmm/rpc/1` listener that Agent VMM Hosts connect to. A release job
-# holds no Host connection.
-if :salix in enabled and not release_job? and
-     System.get_env("SALIX_AGENT_VMM_GATEWAY_ENABLED") == "true" do
-  required = fn name ->
-    case System.get_env(name) do
-      value when is_binary(value) and value != "" -> value
-      _ -> raise "#{name} is required when SALIX_AGENT_VMM_GATEWAY_ENABLED is true"
-    end
-  end
-
-  config :salix_store,
-    agent_vmm_worker: [
-      # Salix records this id with each Host connection and session. A node
-      # finds the worker that holds a session by it, so it is unique per node.
-      instance_id: System.get_env("SALIX_AGENT_VMM_INSTANCE_ID") || required.("POD_NAME"),
-      remote_listen: System.get_env("SALIX_AGENT_VMM_REMOTE_LISTEN") || "0.0.0.0:7443",
-      tls_cert_file: required.("SALIX_AGENT_VMM_TLS_CERT_FILE"),
-      tls_key_file: required.("SALIX_AGENT_VMM_TLS_KEY_FILE")
-    ]
-end
-
 # ====================== Salix subsystem ======================
 #
 # willow-style config.json (SalixStore.ConfigJson): one structured JSON file —
@@ -2010,7 +2084,6 @@ if :salix in enabled do
 
     # Activation follows the deployment environment, never a JSON toggle.
     # Missing connection credentials fail semantic calls, not Comma startup.
-    config :salix_im, slack_semantic_reader: SalixAnalytics.SlackSemanticIndex
     config :salix_im, slack_message_search_reader: SalixAnalytics.SlackMessageSearch
     config :salix_analytics, slack_semantic_file_source: SalixIM.SlackSemanticFiles
 

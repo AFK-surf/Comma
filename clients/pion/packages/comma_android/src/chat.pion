@@ -148,8 +148,9 @@ fn turn_row(r : view::View, phone : Phone, turn : () -> Option[Turn], named : Bo
 fn keyed_parts(parts : Array[comma_app_state::Part]) -> Array[(String, comma_app_state::Part)] {
   let out : Array[(String, comma_app_state::Part)] = []
   for i, p in parts {
+    if p is comma_app_state::Part::MeetingNotice("recording_attachment") { continue }
     let kind = match p {
-      comma_app_state::Part::Said(_) => "said"
+      comma_app_state::Part::MeetingNotice(_) | comma_app_state::Part::Said(_) => "said"
       comma_app_state::Part::Quote(_) => "quote"
       comma_app_state::Part::AttachedText(_, _) => "attached"
       comma_app_state::Part::WidgetReply(_, _, _, _, _) => "widget_reply"
@@ -188,6 +189,7 @@ fn my_part(v : view::View, phone : Phone, part : () -> comma_app_state::Part) ->
     _ => {
       let words = fn() {
         match part() {
+          comma_app_state::Part::MeetingNotice(kind) => comma_app::meeting_notice_text(kind)
           comma_app_state::Part::Said(w) => w
           comma_app_state::Part::TaskMention(before, id, after) => before + task_title(phone, id) + after
           comma_app_state::Part::Markdown(w) => w
@@ -225,8 +227,8 @@ fn their_part(v : view::View, phone : Phone, part : () -> comma_app_state::Part,
         let _ = mobile_ui::MarkdownView(p, source=fn() { match part() { comma_app_state::Part::Markdown(s) => s; _ => "" } }, on_link=fn(href) { open_link(phone, href) })
       })
     }
-    comma_app_state::Part::Said(_) | comma_app_state::Part::AttachedText(_, _) => {
-      let words = fn() { match part() { comma_app_state::Part::Said(w) => w; comma_app_state::Part::AttachedText(_, w) => w; _ => "" } }
+    comma_app_state::Part::MeetingNotice(_) | comma_app_state::Part::Said(_) | comma_app_state::Part::AttachedText(_, _) => {
+      let words = fn() { match part() { comma_app_state::Part::MeetingNotice(kind) => comma_app::meeting_notice_text(kind); comma_app_state::Part::Said(w) => w; comma_app_state::Part::AttachedText(_, w) => w; _ => "" } }
       let _ = mobile_ui::MessageBubble(v, text=words, side=mobile_ui::MessageSide::Theirs, on_long_press=fn(from) { copy_menu(phone, from, words) })
     }
     comma_app_state::Part::Quote(_) | comma_app_state::Part::WidgetReply(_, _, _, _, _) => {

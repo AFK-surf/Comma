@@ -260,9 +260,10 @@ defmodule SalixStore.IntelligentUI.CompilerTest do
       # Chat mode (home_widget: false) allows > 2 metrics
       assert {:ok, _cir} = Compiler.compile(src_10, home_widget: false)
 
-      # Home widget mode enforces regular tile budget in linear time
-      assert {:error, "layout", reason, _} = Compiler.compile(src_10, home_widget: true)
-      assert reason =~ "Regular tile budget exceeded"
+      # Home widget mode enforces small tile budget in linear time
+      assert {:error, "layout", reason, hint} = Compiler.compile(src_10, home_widget: true)
+      assert reason =~ "Small"
+      assert hint =~ "<Match"
 
       # 30-level ref chain exceeds PR 1 VM depth budget (24) and is rejected cleanly
       decls_30 =
@@ -691,6 +692,590 @@ defmodule SalixStore.IntelligentUI.CompilerTest do
 
       ok_refresh = Map.put(valid, "handlers", [[["refresh"]]])
       assert :ok = Compiler.validate_cir(ok_refresh)
+    end
+
+    test "three-size <Match> compiles all four branches and evaluates small hard budget vs medium/large soft advisories" do
+      balanced = """
+      <UI title="Sales" summary="Daily sales summary">
+        <Surface>
+          <Match
+            small={<Metric label="Revenue" value="$12,580" />}
+            medium={
+              <Grid cols={3}>
+                <Metric label="Revenue" value="$12,580" />
+                <Metric label="Orders" value={342} />
+                <Metric label="AOV" value="$36.8" />
+              </Grid>
+            }
+            large={
+              <Stack>
+                <Grid cols={3}>
+                  <Metric label="Revenue" value="$12,580" />
+                  <Metric label="Orders" value={342} />
+                  <Metric label="AOV" value="$36.8" />
+                </Grid>
+                <List>
+                  <Item title="Order #101" />
+                  <Item title="Order #102" />
+                  <Item title="Order #103" />
+                </List>
+              </Stack>
+            }
+            default={<Text>Full workspace view</Text>}
+          />
+        </Surface>
+      </UI>
+      """
+
+      assert {:ok, cir} = Compiler.compile(balanced, home_widget: true)
+      assert :ok == Compiler.validate_cir(cir, home_widget: true)
+      match_node = Enum.find(cir["nodes"], &(&1["type"] == "Match"))
+      assert is_integer(match_node["cases"]["small"])
+      assert is_integer(match_node["cases"]["medium"])
+      assert is_integer(match_node["cases"]["large"])
+      assert is_integer(match_node["cases"]["default"])
+      assert [] == Compiler.tile_budget_advisories(cir, home_widget: true)
+
+      # Medium & large overflow remain valid (soft advisory only) when small stays within budget
+      over_medium_and_large = """
+      <UI title="Dense Home" summary="Dense medium and large branches">
+        <Surface>
+          <Match
+            small={<Metric label="Primary" value={1} />}
+            medium={
+              <Stack>
+                <Metric label="M1" value={1} />
+                <Metric label="M2" value={2} />
+                <Metric label="M3" value={3} />
+                <Metric label="M4" value={4} />
+                <Metric label="M5" value={5} />
+              </Stack>
+            }
+            large={
+              <Stack>
+                <Metric label="L1" value={1} />
+                <Metric label="L2" value={2} />
+                <Metric label="L3" value={3} />
+                <Metric label="L4" value={4} />
+                <Metric label="L5" value={5} />
+                <Metric label="L6" value={6} />
+                <Metric label="L7" value={7} />
+                <Button label="B1" onPress={() => expand()} />
+                <Button label="B2" onPress={() => expand()} />
+                <Button label="B3" onPress={() => expand()} />
+                <Button label="B4" onPress={() => expand()} />
+                <Button label="B5" onPress={() => expand()} />
+              </Stack>
+            }
+            default={<Text>Expanded</Text>}
+          />
+        </Surface>
+      </UI>
+      """
+
+      assert {:ok, dense_cir} = Compiler.compile(over_medium_and_large, home_widget: true)
+      assert :ok == Compiler.validate_cir(dense_cir, home_widget: true)
+
+      advisories = Compiler.tile_budget_advisories(dense_cir, home_widget: true)
+      assert Enum.any?(advisories, &(&1 =~ "Medium tile advisory" and &1 =~ "Metric"))
+      assert Enum.any?(advisories, &(&1 =~ "Large tile advisory" and &1 =~ "Metric"))
+      assert Enum.any?(advisories, &(&1 =~ "Large tile advisory" and &1 =~ "buttons"))
+      assert [] == Compiler.tile_budget_advisories(dense_cir, home_widget: false)
+
+      # Small list items & actions overflow are strictly rejected in home_widget mode
+      small_list_overflow = """
+      <UI summary="Too many small items">
+        <Surface>
+          <List>
+            <Item title="1" /><Item title="2" /><Item title="3" />
+            <Item title="4" /><Item title="5" />
+          </List>
+        </Surface>
+      </UI>
+      """
+
+      assert {:error, "layout", list_reason, list_hint} =
+               Compiler.compile(small_list_overflow, home_widget: true)
+
+      assert list_reason =~ "Small"
+      assert list_hint =~ "<Match"
+
+      small_action_overflow = """
+      <UI summary="Too many small actions">
+        <Surface>
+          <Button label="A" onPress={() => expand()} />
+          <Button label="B" onPress={() => expand()} />
+        </Surface>
+      </UI>
+      """
+
+      assert {:error, "layout", action_reason, _} =
+               Compiler.compile(small_action_overflow, home_widget: true)
+
+      assert action_reason =~ "Small"
+    end
+
+    test "Match fallback matrix, legacyMediumAsSmall, $size deref/includes/const, Tabs max, and shared-node counting" do
+      five_metrics =
+        "<Stack>" <>
+          Enum.map_join(1..5, "", &"<Metric label=\"M#{&1}\" value={#{&1}} />") <>
+          "</Stack>"
+
+      seven_metrics =
+        "<Stack>" <>
+          Enum.map_join(1..7, "", &"<Metric label=\"L#{&1}\" value={#{&1}} />") <>
+          "</Stack>"
+
+      # 1. Match missing-branch matrix aligned 1:1 with viewTree.ts MATCH_CASE_FALLBACK:
+      #    medium fallback order: ["medium", "regular", "small", "default", "large"]
+
+      # {small, large, default}: medium falls back to small (1 metric -> no Medium advisory); large has 7 -> Large advisory
+      m_sld = """
+      <UI summary="Match s/l/d">
+        <Surface>
+          <Match
+            small={<Metric label="S" value={1} />}
+            large={#{seven_metrics}}
+            default={#{five_metrics}}
+          />
+        </Surface>
+      </UI>
+      """
+
+      assert {:ok, cir_sld} = Compiler.compile(m_sld, home_widget: true)
+      adv_sld = Compiler.tile_budget_advisories(cir_sld, home_widget: true)
+      refute Enum.any?(adv_sld, &(&1 =~ "Medium"))
+      assert Enum.any?(adv_sld, &(&1 =~ "Large"))
+
+      # {regular, large}: medium falls back to regular (1 metric -> no Medium advisory); large has 7 -> Large advisory
+      m_rl = """
+      <UI summary="Match r/l">
+        <Surface>
+          <Match
+            regular={<Metric label="R" value={1} />}
+            large={#{seven_metrics}}
+          />
+        </Surface>
+      </UI>
+      """
+
+      assert {:ok, cir_rl} = Compiler.compile(m_rl, home_widget: true)
+      adv_rl = Compiler.tile_budget_advisories(cir_rl, home_widget: true)
+      refute Enum.any?(adv_rl, &(&1 =~ "Medium"))
+      assert Enum.any?(adv_rl, &(&1 =~ "Large"))
+
+      # {small, default}: medium falls back to small (no Medium advisory); large falls back to default (7 metrics -> Large advisory)
+      m_sd = """
+      <UI summary="Match s/d">
+        <Surface>
+          <Match
+            small={<Metric label="S" value={1} />}
+            default={#{seven_metrics}}
+          />
+        </Surface>
+      </UI>
+      """
+
+      assert {:ok, cir_sd} = Compiler.compile(m_sd, home_widget: true)
+      adv_sd = Compiler.tile_budget_advisories(cir_sd, home_widget: true)
+      refute Enum.any?(adv_sd, &(&1 =~ "Medium"))
+      assert Enum.any?(adv_sd, &(&1 =~ "Large"))
+
+      # {large} only: small gets nil (0 metrics -> ok), medium falls back to large (7 metrics -> Medium & Large advisories)
+      m_l = """
+      <UI summary="Match l only">
+        <Surface>
+          <Match large={#{seven_metrics}} />
+        </Surface>
+      </UI>
+      """
+
+      assert {:ok, cir_l} = Compiler.compile(m_l, home_widget: true)
+      adv_l = Compiler.tile_budget_advisories(cir_l, home_widget: true)
+      assert Enum.any?(adv_l, &(&1 =~ "Medium"))
+      assert Enum.any?(adv_l, &(&1 =~ "Large"))
+
+      # 2. Legacy two-size card ($size != "small" without explicit medium):
+      #    medium follows legacyMediumAsSmall -> hidden in medium -> NO false-positive Medium advisory
+      legacy_two_size = """
+      <UI summary="Legacy two-size card">
+        <Surface>
+          <Metric label="Headline" value={1} />
+          <Stack when={$size != "small"}>
+            #{five_metrics}
+          </Stack>
+        </Surface>
+      </UI>
+      """
+
+      assert {:ok, cir_legacy} = Compiler.compile(legacy_two_size, home_widget: true)
+      adv_legacy = Compiler.tile_budget_advisories(cir_legacy, home_widget: true)
+      refute Enum.any?(adv_legacy, &(&1 =~ "Medium"))
+
+      # 3. $size ref deref (const sz = $size): sz != "regular" passes small; sz == "regular" blocked
+      sz_neq_regular = """
+      <UI summary="sz != regular">
+        const sz = $size;
+        <Surface>
+          <Stack when={sz != "regular"}>
+            <Metric label="M1" value={1} />
+            <Metric label="M2" value={2} />
+            <Metric label="M3" value={3} />
+          </Stack>
+        </Surface>
+      </UI>
+      """
+
+      assert {:ok, _cir} = Compiler.compile(sz_neq_regular, home_widget: true)
+
+      sz_eq_regular = """
+      <UI summary="sz == regular">
+        const sz = $size;
+        <Surface>
+          <Stack when={sz == "regular"}>
+            <Metric label="M1" value={1} />
+            <Metric label="M2" value={2} />
+            <Metric label="M3" value={3} />
+          </Stack>
+        </Surface>
+      </UI>
+      """
+
+      assert {:error, "layout", eq_reason, _} = Compiler.compile(sz_eq_regular, home_widget: true)
+      assert eq_reason =~ "Small"
+
+      # 4. "large|expanded".includes($size) allowed in small
+      includes_src = """
+      <UI summary="includes size">
+        <Surface>
+          <Stack when={"large|expanded".includes($size)}>
+            <Metric label="M1" value={1} />
+            <Metric label="M2" value={2} />
+            <Metric label="M3" value={3} />
+          </Stack>
+        </Surface>
+      </UI>
+      """
+
+      assert {:ok, _cir} = Compiler.compile(includes_src, home_widget: true)
+
+      # 5. Unknown-left && known-false-right (data.show && $size == "expanded") allowed in small
+      andval_false_right = """
+      <UI summary="andVal false right">
+        const data = useData({ show: true });
+        <Surface>
+          <Stack when={data.show && $size == "expanded"}>
+            <Metric label="M1" value={1} />
+            <Metric label="M2" value={2} />
+            <Metric label="M3" value={3} />
+          </Stack>
+        </Surface>
+      </UI>
+      """
+
+      assert {:ok, _cir} = Compiler.compile(andval_false_right, home_widget: true)
+
+      # 6. ["const", 0] dereference in validate_cir against ["env", "size"]
+      {:ok, base_cir} =
+        Compiler.compile("<UI summary=\"const deref\"><Surface><Text>ok</Text></Surface></UI>")
+
+      const_hidden_cir =
+        base_cir
+        |> Map.put("consts", ["regular"])
+        |> Map.put("exprs", [["neq", ["env", "size"], ["const", 0]]])
+        |> Map.put("nodes", [
+          %{"type" => "Stack", "when" => 0, "children" => [1, 2, 3]},
+          %{"type" => "Metric", "props" => %{"value" => "1"}},
+          %{"type" => "Metric", "props" => %{"value" => "2"}},
+          %{"type" => "Metric", "props" => %{"value" => "3"}}
+        ])
+        |> Map.put("root", 0)
+
+      assert :ok = Compiler.validate_cir(const_hidden_cir, home_widget: true)
+
+      const_shown_cir =
+        Map.put(const_hidden_cir, "exprs", [["eq", ["env", "size"], ["const", 0]]])
+
+      assert {:error, "layout", _, _} = Compiler.validate_cir(const_shown_cir, home_widget: true)
+
+      # 7. ["not", ["and", unknown, true]] stays unknown (conservatively visible -> caught in small)
+      not_and_unknown_cir =
+        const_hidden_cir
+        |> Map.put("exprs", [["data", "flag"], ["and", ["ref", 0], true], ["not", ["ref", 1]]])
+        |> put_in(["nodes", Access.at(0), "when"], 2)
+
+      assert {:error, "layout", _, _} =
+               Compiler.validate_cir(not_and_unknown_cir, home_widget: true)
+
+      # 8. Shared node index (children: [1, 1, 1]) is counted 3 times and caught by Small hard budget
+      shared_node_cir =
+        base_cir
+        |> Map.put("nodes", [
+          %{"type" => "Stack", "children" => [1, 1, 1]},
+          %{"type" => "Metric", "props" => %{"value" => "1"}}
+        ])
+        |> Map.put("root", 0)
+
+      assert {:error, "layout", shared_reason, _} =
+               Compiler.validate_cir(shared_node_cir, home_widget: true)
+
+      assert shared_reason =~ "Small"
+
+      # 9. <Tabs> with 3 tabs (1 Metric + 2 Items per tab) takes per-field max, not sum
+      tabs_src = """
+      <UI summary="3 tabs">
+        <Surface>
+          <Tabs active="t1">
+            <Tab id="t1" label="A">
+              <Metric label="M1" value={1} />
+              <List><Item title="A1" /><Item title="A2" /></List>
+            </Tab>
+            <Tab id="t2" label="B">
+              <Metric label="M2" value={2} />
+              <List><Item title="B1" /><Item title="B2" /></List>
+            </Tab>
+            <Tab id="t3" label="C">
+              <Metric label="M3" value={3} />
+              <List><Item title="C1" /><Item title="C2" /></List>
+            </Tab>
+          </Tabs>
+        </Surface>
+      </UI>
+      """
+
+      assert {:ok, tabs_cir} = Compiler.compile(tabs_src, home_widget: true)
+      assert :ok = Compiler.validate_cir(tabs_cir, home_widget: true)
+      assert [] == Compiler.tile_budget_advisories(tabs_cir, home_widget: true)
+
+      # 10. orVal with unknown left + truthy fallback returns :truthy (NOT concrete right value),
+      # so value comparisons stay unknown and Small hard budget still catches 3+ Metrics.
+      orval_neq_src = """
+      <UI summary="orVal neq fallback">
+        const data = useData({ mode: "full" });
+        const mode = data.mode || "compact";
+        <Surface>
+          <Stack when={mode != "compact"}>
+            <Metric label="M1" value={1} />
+            <Metric label="M2" value={2} />
+            <Metric label="M3" value={3} />
+          </Stack>
+        </Surface>
+      </UI>
+      """
+
+      assert {:error, "layout", orval_neq_reason, _} =
+               Compiler.compile(orval_neq_src, home_widget: true)
+
+      assert orval_neq_reason =~ "Small"
+
+      orval_eq_src = """
+      <UI summary="orVal eq other">
+        const data = useData({ mode: "full" });
+        const mode = data.mode || "compact";
+        <Surface>
+          <Stack when={mode == "full"}>
+            <Metric label="M1" value={1} />
+            <Metric label="M2" value={2} />
+            <Metric label="M3" value={3} />
+          </Stack>
+        </Surface>
+      </UI>
+      """
+
+      assert {:error, "layout", orval_eq_reason, _} =
+               Compiler.compile(orval_eq_src, home_widget: true)
+
+      assert orval_eq_reason =~ "Small"
+
+      orval_state_src = """
+      <UI summary="orVal state fallback">
+        const [tab, setTab] = useState("all");
+        const cur = tab || "today";
+        <Surface>
+          <Stack when={cur == "all"}>
+            <Metric label="M1" value={1} />
+            <Metric label="M2" value={2} />
+            <Metric label="M3" value={3} />
+          </Stack>
+        </Surface>
+      </UI>
+      """
+
+      assert {:error, "layout", orval_state_reason, _} =
+               Compiler.compile(orval_state_src, home_widget: true)
+
+      assert orval_state_reason =~ "Small"
+
+      # 11. concat containing :truthy / :falsy operands never crashes and stays :unknown
+      concat_truthy_falsy_cir =
+        base_cir
+        |> Map.put("exprs", [
+          ["orVal", ["data", "mode"], "compact"],
+          ["andVal", ["data", "show"], false],
+          ["concat", "prefix-", ["ref", 0], "-", ["ref", 1]],
+          ["eq", ["ref", 2], "prefix-compact-false"]
+        ])
+        |> Map.put("nodes", [
+          %{"type" => "Stack", "when" => 3, "children" => [1, 2, 3]},
+          %{"type" => "Metric", "props" => %{"value" => "1"}},
+          %{"type" => "Metric", "props" => %{"value" => "2"}},
+          %{"type" => "Metric", "props" => %{"value" => "3"}}
+        ])
+        |> Map.put("root", 0)
+
+      assert {:error, "layout", _, _} =
+               Compiler.validate_cir(concat_truthy_falsy_cir, home_widget: true)
+
+      # 12. Unused orphan `const isMed = $size == "medium"` does NOT trigger explicit_medium?
+      # (legacy two-size card still falls back to small in medium without false Medium advisories)
+      unused_medium_src = """
+      <UI summary="Unused medium decl">
+        const isMed = $size == "medium";
+        <Surface>
+          <Stack when={$size != "small"}>
+            <Metric label="M1" value={1} />
+            <Metric label="M2" value={2} />
+            <Metric label="M3" value={3} />
+            <Metric label="M4" value={4} />
+            <Metric label="M5" value={5} />
+          </Stack>
+        </Surface>
+      </UI>
+      """
+
+      assert {:ok, unused_med_cir} = Compiler.compile(unused_medium_src, home_widget: true)
+      unused_med_advisories = Compiler.tile_budget_advisories(unused_med_cir, home_widget: true)
+      refute Enum.any?(unused_med_advisories, &(&1 =~ "Medium"))
+      assert [] == unused_med_advisories
+
+      # 13. Reachable $size == "medium" inside .map() templateNode triggers explicit_medium?
+      map_template_medium_src = """
+      <UI summary="Map template explicit medium">
+        const data = useData({ rows: ["a", "b"] });
+        <Surface>
+          <List>
+            {data.rows.map(r => <Item title={r} when={$size == "medium"} />)}
+          </List>
+          <Stack when={$size != "small"}>
+            <Metric label="M1" value={1} />
+            <Metric label="M2" value={2} />
+            <Metric label="M3" value={3} />
+            <Metric label="M4" value={4} />
+            <Metric label="M5" value={5} />
+          </Stack>
+        </Surface>
+      </UI>
+      """
+
+      assert {:ok, map_med_cir} = Compiler.compile(map_template_medium_src, home_widget: true)
+      map_med_advisories = Compiler.tile_budget_advisories(map_med_cir, home_widget: true)
+      assert Enum.any?(map_med_advisories, &(&1 =~ "Medium"))
+    end
+
+    test "three-size topological budget stress and boundary cases (large tree, deep expr DAG, empty, all-hidden, dynamic)" do
+      # Boundary: empty / malformed CIR inputs never crash
+      assert [] == Compiler.tile_budget_advisories(%{})
+      assert [] == Compiler.tile_budget_advisories(%{"nodes" => [], "exprs" => [], "root" => 0})
+      assert [] == Compiler.tile_budget_advisories(nil)
+
+      # Boundary: all nodes hidden across all tile sizes -> zero advisories and passes small budget
+      all_hidden = """
+      <UI summary="Expanded only">
+        <Surface>
+          <Stack when={$size == "expanded"}>
+            <Metric label="M1" value={1} />
+            <Metric label="M2" value={2} />
+            <Metric label="M3" value={3} />
+            <Metric label="M4" value={4} />
+            <Metric label="M5" value={5} />
+            <Metric label="M6" value={6} />
+            <Metric label="M7" value={7} />
+          </Stack>
+        </Surface>
+      </UI>
+      """
+
+      assert {:ok, hidden_cir} = Compiler.compile(all_hidden, home_widget: true)
+      assert [] == Compiler.tile_budget_advisories(hidden_cir, home_widget: true)
+
+      # Boundary: dynamic unknown condition is conservatively counted
+      dynamic_when = """
+      <UI summary="Dynamic visibility">
+        const data = useData({ show: true });
+        <Surface>
+          <Match
+            small={<Metric label="S1" value={1} />}
+            medium={
+              <Stack when={data.show}>
+                <Metric label="M1" value={1} />
+                <Metric label="M2" value={2} />
+                <Metric label="M3" value={3} />
+                <Metric label="M4" value={4} />
+                <Metric label="M5" value={5} />
+              </Stack>
+            }
+            large={<Metric label="L1" value={1} />}
+            default={<Text>Default</Text>}
+          />
+        </Surface>
+      </UI>
+      """
+
+      assert {:ok, dyn_cir} = Compiler.compile(dynamic_when, home_widget: true)
+      dyn_advisories = Compiler.tile_budget_advisories(dyn_cir, home_widget: true)
+      assert Enum.any?(dyn_advisories, &(&1 =~ "Medium tile advisory"))
+
+      # Stress: deep 10-level shared expression DAG (2^10 paths) + wide nested layout tree (~200 nodes)
+      decls =
+        ["const s0 = $size == \"medium\";", "const l0 = $size == \"large\";"] ++
+          Enum.map(1..10, fn i ->
+            "const s#{i} = s#{i - 1} && s#{i - 1};\n  const l#{i} = l#{i - 1} && l#{i - 1};"
+          end)
+
+      medium_items =
+        Enum.map_join(1..8, "\n", fn i -> "<Item title=\"M#{i}\" />" end)
+
+      large_items =
+        Enum.map_join(1..14, "\n", fn i -> "<Item title=\"L#{i}\" />" end)
+
+      padding_texts =
+        Enum.map_join(1..150, "\n", fn i -> "<Text>N#{i}</Text>" end)
+
+      stress_src = """
+      <UI summary="Deep DAG and wide tree stress">
+        #{Enum.join(decls, "\n  ")}
+        <Surface>
+          <Stack when={$size == "small"}>
+            <Metric label="Core" value={42} />
+          </Stack>
+          <Stack when={s10}>
+            <List>#{medium_items}</List>
+          </Stack>
+          <Stack when={l10}>
+            <List>#{large_items}</List>
+            <Stack>#{padding_texts}</Stack>
+          </Stack>
+        </Surface>
+      </UI>
+      """
+
+      assert {:ok, stress_cir} = Compiler.compile(stress_src, home_widget: true)
+      assert :ok == Compiler.validate_cir(stress_cir, home_widget: true)
+      stress_advisories = Compiler.tile_budget_advisories(stress_cir, home_widget: true)
+      assert Enum.any?(stress_advisories, &(&1 =~ "Medium tile advisory" and &1 =~ "list items"))
+      assert Enum.any?(stress_advisories, &(&1 =~ "Large tile advisory" and &1 =~ "list items"))
+
+      # Stress: synthetic diamond DAG in node table (20 levels -> 2^20 rendered paths)
+      # finishes in O(N) linear time via bottom-up memoization and reports capped Metric advisories.
+      diamond_nodes =
+        Enum.map(0..19, fn i ->
+          %{"type" => "Stack", "children" => [i + 1, i + 1]}
+        end) ++ [%{"type" => "Metric", "props" => %{"value" => 1}}]
+
+      diamond_cir = %{"nodes" => diamond_nodes, "exprs" => [], "root" => 0}
+      diamond_advisories = Compiler.tile_budget_advisories(diamond_cir, home_widget: true)
+      assert Enum.any?(diamond_advisories, &(&1 =~ "Medium" and &1 =~ "Metric"))
+      assert Enum.any?(diamond_advisories, &(&1 =~ "Large" and &1 =~ "Metric"))
     end
   end
 end

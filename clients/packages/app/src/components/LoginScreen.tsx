@@ -446,7 +446,8 @@ function LegacyLoginScreen({
   >(initialChallenge?.purpose);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
-  const [notice, setNotice] = useState("");
+  const [codeSent, setCodeSent] = useState(false);
+  const notice = codeSent ? messages.auth_verification_code_sent() : "";
   const [googleAttemptRevision, setGoogleAttemptRevision] = useState(0);
   const [googleState, setGoogleState] = useState<"loading" | "ready" | "unavailable">(
     "loading"
@@ -471,15 +472,15 @@ function LegacyLoginScreen({
       setChallengePurpose(next.purpose);
       setCode("");
       setError("");
-      setNotice(messages.auth_verification_code_sent());
+      setCodeSent(true);
     } else if (previous !== undefined && previous === challengeId) {
       // The sign-in this screen continued is gone: signed in, given up or replaced in another window.
       setChallengeId("");
       setChallengePurpose(undefined);
       setCode("");
-      setNotice("");
+      setCodeSent(false);
     }
-  }, [challengeId, messages, shared, sharedChallengeId]);
+  }, [challengeId, shared, sharedChallengeId]);
 
   async function handleSubmit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
@@ -501,7 +502,7 @@ function LegacyLoginScreen({
       const challenge = await authenticator.requestEmailLogin(trimmedEmail);
       setEmail(trimmedEmail);
       applyChallenge(challenge);
-      setNotice(messages.auth_verification_code_sent());
+      setCodeSent(true);
     });
   }
 
@@ -553,7 +554,7 @@ function LegacyLoginScreen({
             setEmail(result.email);
           }
           applyChallenge(result);
-          setNotice(messages.auth_verification_code_sent());
+          setCodeSent(true);
         },
       })
       .then((nextTeardown) => {
@@ -575,12 +576,12 @@ function LegacyLoginScreen({
       teardown?.();
       element.replaceChildren();
     };
-  }, [authenticator, googleAttemptRevision, hasChallenge, messages]);
+  }, [authenticator, googleAttemptRevision, hasChallenge]);
 
   async function runAuthTask(task: () => Promise<void>) {
     setBusy(true);
     setError("");
-    setNotice("");
+    setCodeSent(false);
     try {
       await task();
     } catch (nextError) {
@@ -603,7 +604,7 @@ function LegacyLoginScreen({
     setChallengeId("");
     setChallengePurpose(undefined);
     setCode("");
-    setNotice("");
+    setCodeSent(false);
     setError("");
   }
 
@@ -614,7 +615,7 @@ function LegacyLoginScreen({
 
   function retryGoogleSignIn() {
     setError("");
-    setNotice("");
+    setCodeSent(false);
     setGoogleState("loading");
     setGoogleAttemptRevision((current) => current + 1);
   }

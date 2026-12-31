@@ -244,24 +244,21 @@ defmodule SalixMeet.Runtime do
 
   def leave(_group_id, _meeting_id), do: {:error, :invalid_meeting_id}
 
-  defp dispatch_leave(meeting_id, state) do
-    has_target? =
-      is_map(state["runtime_target"]) or
-        state["runtime_source"] in ~w(native_runtime connected_runtime)
+  defp dispatch_leave(meeting_id, state), do: dispatch_leave_attempt(meeting_id, state, 2)
 
-    if has_target? do
-      payload = %{
-        "meeting_id" => meeting_id,
-        "tenant_id" => state["tenant_id"],
-        "group_id" => to_string(state["group_id"] || ""),
-        "connect_id" => state["connect_id"],
-        "runtime_source" => state["runtime_source"],
-        "runtime_policy" => state["runtime_policy"],
-        "runtime_target" => state["runtime_target"],
-        "native_node" => state["native_node"],
-        "compute_environment_id" => state["compute_environment_id"],
-        "workload_id" => state["workload_id"],
-        "attempt" => state["attempt"]
+  defp has_leave_target?(state) do
+    is_map(state["runtime_target"]) or
+      state["runtime_source"] in ~w(native_runtime connected_runtime)
+  end
+
+  defp dispatch_leave_attempt(meeting_id, state, retries) do
+    if has_leave_target?(state) do
+      payload = leave_payload(meeting_id, state)
+
+      prev = %{
+        native_node: state["native_node"],
+        dispatch_gen: get_in(state, ["join_dispatch", "generation"]),
+        dispatch_status: get_in(state, ["join_dispatch", "status"])
       }
 
       case MeetingDispatch.leave(payload) do
@@ -272,11 +269,7 @@ defmodule SalixMeet.Runtime do
           {:ok, %{"meeting_id" => meeting_id, "status" => "leaving"}}
 
         {:error, :not_found} ->
-          if state["status"] in ["provisioning", "joining"] do
-            cancel_pre_dispatch(meeting_id)
-          else
-            {:ok, %{"meeting_id" => meeting_id, "status" => "already_ended"}}
-          end
+          reconcile_leave_not_found(meeting_id, prev, retries, 8)
 
         {:error, _} = error ->
           error
@@ -286,52 +279,173 @@ defmodule SalixMeet.Runtime do
     end
   end
 
+  defp leave_payload(meeting_id, state) do
+    %{
+      "meeting_id" => meeting_id,
+      "tenant_id" => state["tenant_id"],
+      "group_id" => to_string(state["group_id"] || ""),
+      "connect_id" => state["connect_id"],
+      "runtime_source" => state["runtime_source"],
+      "runtime_policy" => state["runtime_policy"],
+      "runtime_target" => state["runtime_target"],
+      "native_node" => state["native_node"],
+      "compute_environment_id" => state["compute_environment_id"],
+      "workload_id" => state["workload_id"],
+      "attempt" => state["attempt"]
+    }
+  end
+
+  defp reconcile_leave_not_found(_meeting_id, _prev, _dispatch_retries, 0),
+    do: {:error, :lost}
+
+  defp reconcile_leave_not_found(meeting_id, prev, dispatch_retries, cas_retries) do
+    case Store.get(meeting_id) do
+      {:ok, %{"state" => current}, etag} ->
+        current = stringify(current || %{})
+        current_node = current["native_node"]
+        current_gen = get_in(current, ["join_dispatch", "generation"])
+        current_dispatch_status = get_in(current, ["join_dispatch", "status"])
+
+        node_changed? =
+          current_node != prev.native_node and is_binary(current_node) and
+            String.trim(current_node) != ""
+
+        dispatch_gen_changed? = current_gen != prev.dispatch_gen
+
+        dispatch_completed? =
+          prev.dispatch_status == "dispatching" and current_dispatch_status == "dispatched"
+
+        cond do
+          current["status"] in SalixMeet.RuntimeEvents.terminal_statuses() ->
+            {:ok, %{"meeting_id" => meeting_id, "status" => "already_ended"}}
+
+          Store.join_dispatch_in_progress?(current) ->
+            {:error, :join_in_progress}
+
+          node_changed? or dispatch_gen_changed? or dispatch_completed? ->
+            if dispatch_retries > 0 do
+              dispatch_leave_attempt(meeting_id, current, dispatch_retries - 1)
+            else
+              {:error, :leave_retry_exhausted}
+            end
+
+          current["runtime_source"] == "native_runtime" or
+              current["status"] in ["provisioning", "joining", "waiting_room"] ->
+            if SalixMeet.RuntimeEvents.has_recorded_content?(current) do
+              finalize_leave_as_done(meeting_id, etag, prev, dispatch_retries, cas_retries)
+            else
+              finalize_leave_as_cancelled(
+                meeting_id,
+                etag,
+                prev,
+                dispatch_retries,
+                cas_retries
+              )
+            end
+
+          true ->
+            {:ok, %{"meeting_id" => meeting_id, "status" => "already_ended"}}
+        end
+
+      {:error, _} = error ->
+        error
+    end
+  end
+
+  defp finalize_leave_as_done(meeting_id, etag, prev, dispatch_retries, cas_retries) do
+    now_s = SystemsClock.system_time(:second)
+
+    case Store.update_state(meeting_id, etag, fn live ->
+           live = stringify(live || %{})
+
+           live
+           |> Map.drop(~w(native_node watchdog_probe runtime_unavailable_since))
+           |> Map.put("status", "done")
+           |> Map.put("joined_at", SalixMeet.RuntimeEvents.effective_joined_at(live, now_s))
+           |> Map.put("left_at", live["left_at"] || now_s)
+         end) do
+      {:ok, %{"state" => updated}, _new_etag} ->
+        updated = stringify(updated || %{})
+        sync_comma_live_status(updated, "done")
+        {:ok, %{"meeting_id" => meeting_id, "status" => "done"}}
+
+      {:error, :lost} ->
+        reconcile_leave_not_found(meeting_id, prev, dispatch_retries, cas_retries - 1)
+
+      {:error, _} = error ->
+        error
+    end
+  end
+
+  defp finalize_leave_as_cancelled(meeting_id, etag, prev, dispatch_retries, cas_retries) do
+    abandon_result =
+      case Store.abandon_join_dispatch(meeting_id, :cancelled_by_user) do
+        {:ok, _doc, new_etag} -> {:ok, new_etag}
+        {:error, :join_already_claimed} -> {:ok, etag}
+        {:error, _} = error -> error
+      end
+
+    case abandon_result do
+      {:ok, current_etag} ->
+        now_s = SystemsClock.system_time(:second)
+
+        case Store.update_state(meeting_id, current_etag, fn live ->
+               live = stringify(live || %{})
+
+               live
+               |> Map.drop(~w(native_node watchdog_probe runtime_unavailable_since))
+               |> Map.put("status", "cancelled")
+               |> Map.put("left_at", live["left_at"] || now_s)
+             end) do
+          {:ok, %{"state" => updated}, _new_etag} ->
+            updated = stringify(updated || %{})
+            sync_comma_live_status(updated, "cancelled")
+            {:ok, %{"meeting_id" => meeting_id, "status" => "cancelled"}}
+
+          {:error, :lost} ->
+            reconcile_leave_not_found(meeting_id, prev, dispatch_retries, cas_retries - 1)
+
+          {:error, _} = error ->
+            error
+        end
+
+      {:error, _} = error ->
+        error
+    end
+  end
+
   defp cancel_pre_dispatch(meeting_id) do
     case Store.abandon_join_dispatch(meeting_id, :cancelled_by_user) do
+      {:ok, _doc, _etag} ->
+        mark_cancelled(meeting_id)
+
       {:error, :join_already_claimed} ->
-        # The runtime claimed the join concurrently: delegate to live leave instead of overwriting state.
+        # The runtime claimed the join concurrently: delegate to live leave only if a
+        # target is already recorded; otherwise exit boundedly without recursing.
         case Store.get(meeting_id) do
           {:ok, %{"state" => state}, _etag} ->
             state = stringify(state || %{})
 
-            payload = %{
-              "meeting_id" => meeting_id,
-              "tenant_id" => state["tenant_id"],
-              "group_id" => to_string(state["group_id"] || ""),
-              "connect_id" => state["connect_id"],
-              "runtime_source" => state["runtime_source"],
-              "runtime_policy" => state["runtime_policy"],
-              "runtime_target" => state["runtime_target"],
-              "native_node" => state["native_node"],
-              "compute_environment_id" => state["compute_environment_id"],
-              "workload_id" => state["workload_id"],
-              "attempt" => state["attempt"]
-            }
+            cond do
+              state["status"] in SalixMeet.RuntimeEvents.terminal_statuses() ->
+                {:ok, %{"meeting_id" => meeting_id, "status" => "already_ended"}}
 
-            case MeetingDispatch.leave(payload) do
-              :ok ->
-                {:ok, %{"meeting_id" => meeting_id, "status" => "leaving"}}
+              has_leave_target?(state) ->
+                dispatch_leave_attempt(meeting_id, state, 1)
 
-              {:ok, _} ->
-                {:ok, %{"meeting_id" => meeting_id, "status" => "leaving"}}
+              get_in(state, ["join_dispatch", "status"]) == "dispatching" ->
+                {:error, :join_in_progress}
 
-              {:error, :not_found} ->
-                if state["status"] in ["provisioning", "joining"] do
-                  mark_cancelled(meeting_id)
-                else
-                  {:ok, %{"meeting_id" => meeting_id, "status" => "already_ended"}}
-                end
-
-              {:error, _} = error ->
-                error
+              true ->
+                {:error, :join_already_claimed}
             end
 
           {:error, _} = error ->
             error
         end
 
-      _abandoned ->
-        mark_cancelled(meeting_id)
+      {:error, _} = error ->
+        error
     end
   end
 
@@ -342,26 +456,17 @@ defmodule SalixMeet.Runtime do
            if current["status"] in SalixMeet.RuntimeEvents.terminal_statuses() do
              current
            else
-             Map.merge(current, %{
-               "status" => "cancelled",
-               "left_at" => SystemsClock.system_time(:second)
-             })
+             current
+             |> Map.drop(~w(native_node watchdog_probe runtime_unavailable_since))
+             |> Map.put("status", "cancelled")
+             |> Map.put("left_at", current["left_at"] || SystemsClock.system_time(:second))
            end
          end) do
       {:ok, %{"state" => updated}, _etag} ->
         updated = stringify(updated || %{})
 
         if updated["status"] == "cancelled" do
-          if updated["provider"] == "comma" and
-               get_in(updated, ["comma_ref", "personal_bot"]) == true do
-            _ =
-              SalixMeet.Ports.CommaChat.sync_live_status(
-                to_string(updated["group_id"] || ""),
-                updated,
-                "cancelled"
-              )
-          end
-
+          sync_comma_live_status(updated, "cancelled")
           {:ok, %{"meeting_id" => meeting_id, "status" => "cancelled"}}
         else
           {:ok, %{"meeting_id" => meeting_id, "status" => "already_ended"}}
@@ -370,6 +475,20 @@ defmodule SalixMeet.Runtime do
       {:error, _} = error ->
         error
     end
+  end
+
+  defp sync_comma_live_status(updated, status) do
+    if updated["provider"] == "comma" and
+         get_in(updated, ["comma_ref", "personal_bot"]) == true do
+      _ =
+        SalixMeet.Ports.CommaChat.sync_live_status(
+          to_string(updated["group_id"] || ""),
+          updated,
+          status
+        )
+    end
+
+    :ok
   end
 
   @doc """

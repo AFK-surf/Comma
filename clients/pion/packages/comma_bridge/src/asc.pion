@@ -3,8 +3,8 @@ import "comma_app_state"
 import "comma_core"
 import "comma_protocol"
 
-// Only a visible blank browser page or an ASC tab needs the plugin.
-// A return to either rechecks the account (sign-in may have finished elsewhere).
+// Only a visible ASC tab (overview or view) needs the plugin.
+// A return to it rechecks the account (sign-in may have finished elsewhere).
 fn Bridge::sync_asc(self : Bridge) -> Unit {
   let m = self.model
   let core = self.ports.core
@@ -15,7 +15,6 @@ fn Bridge::sync_asc(self : Bridge) -> Unit {
   if m.right_sidebar_open.get() && ws != "" {
     let tabs = m.sidebar_view()
     match tabs.panel {
-      comma_app_state::SidebarPanel::PanelItem(comma_app_state::SidebarItem::SidePage(p)) if p.url == "" => page = tabs.active()
       comma_app_state::SidebarPanel::PanelItem(comma_app_state::SidebarItem::SideMore(comma_app_state::SideTab::Asc(owner, view))) if owner == ws => {
         page = tabs.active()
         name = view
@@ -23,7 +22,7 @@ fn Bridge::sync_asc(self : Bridge) -> Unit {
       _ => ()
     }
   }
-  if page != "" && !self.plugins_opened {
+  if (page != "" || m.palette.get() is Some(_)) && ws != "" && !self.plugins_opened {
     self.plugins_opened = true
     (self.ports.dispatch)(comma_core::CoreCmd::OpenPlugins)
   }

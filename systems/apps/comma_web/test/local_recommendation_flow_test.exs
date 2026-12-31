@@ -38,8 +38,8 @@ defmodule CommaWeb.LocalRecommendationFlowTest do
     ]
 
   defmodule CrashedSource do
-    def get_connected_account(settings, id),
-      do: SalixWeb.LocalComposioMock.get_connected_account(settings, id)
+    def get_connected_account(settings, id, opts \\ []),
+      do: SalixWeb.LocalComposioMock.get_connected_account(settings, id, opts)
 
     def create_proxy_session(_settings, _group, _id, "googledrive", _opts),
       do: SystemsRuntime.Proc.exit(SystemsRuntime.Proc.self(), :kill)
@@ -58,7 +58,7 @@ defmodule CommaWeb.LocalRecommendationFlowTest do
   end
 
   defmodule AllCrashedSources do
-    def get_connected_account(_settings, _id),
+    def get_connected_account(_settings, _id, _opts \\ []),
       do: SystemsRuntime.Proc.exit(SystemsRuntime.Proc.self(), :kill)
 
     def create_proxy_session(_settings, _group, _id, _toolkit, _opts),
@@ -158,7 +158,8 @@ defmodule CommaWeb.LocalRecommendationFlowTest do
 
     assert [%{"messageId" => "readable"}] = fact["data"]["messages"]
     assert failure["sourceId"] == account
-    assert failure["message"] =~ "member_source_context_unavailable"
+    assert failure["message"] =~ "member_read_deadline"
+    assert failure["transient"] == true
   end
 
   test "one source crash publishes healthy work with a warning through the HTTP boundary" do
@@ -270,6 +271,111 @@ defmodule CommaWeb.LocalRecommendationFlowTest do
     # Replaying durable work after its commit must not buy another model call.
     assert :ok = RecommendationGenerate.perform(%Oban.Job{args: %{"run_id" => run_id}})
     assert length(DraftLLM.requests()) == 1
+  end
+
+  defmodule RecoveryMeter do
+    def before_llm_call(%{entrypoint: "proactive_billing_recheck"}) do
+      case SystemsRuntime.get_env(:comma_web, :recovery_decision) do
+        :allowed -> {:ok, %{allowed?: true}}
+        :query_failed -> raise "billing query failed"
+        reason -> {:error, {:billing_unavailable, %{reason: reason}}}
+      end
+    end
+
+    def before_llm_call(_fact), do: {:ok, %{allowed?: true}}
+    def after_llm_call(_fact), do: :ok
+  end
+
+  for {decision, reason} <- [
+        {"insufficient_credits", :insufficient_credits},
+        {"model_not_in_plan", {:billing_unavailable, "model_not_in_plan"}},
+        {"pricing_unavailable", {:billing_unavailable, "pricing_unavailable"}},
+        {:query_failed, {:billing_check_unavailable, RuntimeError}}
+      ] do
+    test "scheduled refresh during billing cooldown persists #{inspect(decision)}" do
+      {user, workspace, profile, token} = generation_fixture!()
+      seed_billing_cooldown!(profile.id)
+      put_recovery_decision!(unquote(decision))
+
+      assert {:ok, %{run: %{"id" => run_id}}} =
+               Recommendations.request_refresh(user, %{}, workspace["id"], "schedule")
+
+      assert :ok = RecommendationGenerate.perform(%Oban.Job{args: %{"run_id" => run_id}})
+      assert DraftLLM.requests() == []
+
+      expected = inspect(unquote(Macro.escape(reason)))
+
+      assert {:ok, %{run: %{status: "failed", error: ^expected}, profile: profile}} =
+               Recommendations.run_context(run_id)
+
+      assert profile.last_error == expected
+
+      if unquote(decision) in ["model_not_in_plan", "pricing_unavailable"] do
+        assert %{"status" => "stalled", "kind" => "provider", "reason" => unquote(decision)} =
+                 CommaWeb.ProactiveCheck.Cooldowns.proactive_health(workspace, profile.id)
+      end
+
+      envelope = request(:get, workspace, token, "") |> then(&Jason.decode!(&1.resp_body))
+
+      assert envelope["lastError"] ==
+               if(unquote(decision) == "insufficient_credits",
+                 do: "insufficient_credits",
+                 else: "failed"
+               )
+    end
+  end
+
+  test "scheduled refresh resumes when the recovery probe allows billing" do
+    {user, workspace, profile, _token} = generation_fixture!()
+    seed_billing_cooldown!(profile.id)
+    put_recovery_decision!(:allowed)
+
+    assert {:ok, %{run: %{"id" => run_id}}} =
+             Recommendations.request_refresh(user, %{}, workspace["id"], "schedule")
+
+    assert :ok = RecommendationGenerate.perform(%Oban.Job{args: %{"run_id" => run_id}})
+    assert {:ok, %{run: %{status: "published"}}} = Recommendations.run_context(run_id)
+    assert [_] = DraftLLM.requests()
+  end
+
+  test "manual refresh uses normal billing during an active recovery cooldown" do
+    {_user, workspace, profile, token} = generation_fixture!()
+    seed_billing_cooldown!(profile.id)
+    put_recovery_decision!("insufficient_credits")
+
+    response = request(:post, workspace, token, "/refresh")
+    assert response.status == 202
+    run_id = Jason.decode!(response.resp_body)["run"]["id"]
+
+    assert :ok = RecommendationGenerate.perform(%Oban.Job{args: %{"run_id" => run_id}})
+    assert {:ok, %{run: %{status: "published"}}} = Recommendations.run_context(run_id)
+    assert [_] = DraftLLM.requests()
+  end
+
+  defp put_recovery_decision!(decision) do
+    previous_meter = SystemsRuntime.get_env(:salix_agent, :llm_metering_mod)
+    previous_decision = SystemsRuntime.get_env(:comma_web, :recovery_decision)
+
+    SystemsRuntime.put_env(:salix_agent, :llm_metering_mod, RecoveryMeter)
+    SystemsRuntime.put_env(:comma_web, :recovery_decision, decision)
+
+    on_exit(fn ->
+      restore_env(:salix_agent, :llm_metering_mod, previous_meter)
+      restore_env(:comma_web, :recovery_decision, previous_decision)
+    end)
+  end
+
+  defp seed_billing_cooldown!(profile_id) do
+    Comma.Repo.insert!(%Oban.Job{
+      queue: "comma_external",
+      worker: "CommaWeb.ProactiveCheck",
+      args: %{"profile_id" => profile_id},
+      state: "cancelled",
+      cancelled_at: SystemsClock.utc_now(),
+      errors: [%{"attempt" => 1, "error" => "{:cancel, :insufficient_credits}"}]
+    })
+
+    assert CommaWeb.ProactiveCheck.billing_cooldown_active?(profile_id)
   end
 
   test "HTTP refresh exposes exhausted credits and can publish after billing recovers" do

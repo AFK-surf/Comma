@@ -248,6 +248,47 @@ test "apps P1-088: a linked app offers Remix and Add to a registered viewer; Add
   r3.b.assert_current()
 }
 
+test "uninstalled external shared app preserves r.links and share-link via when reopened from gallery via RunApp" {
+  let (r, t) = ag_run()
+  r.answer("GET", AG_LIST, 200, ag_list([]))
+  let shared = cg_app("a_s", "Shared", desc="From Kai", ws="ws_9")
+  let token = "tok_shared_keep_000000000000000000000000000"
+  r.b.act(comma_app_state::AppAction::OpenLink(comma_app_state::AppLink::LinkMiniApp(token)))
+  r.answer("GET", "/v1/comma/apps/links/" + token, 200, "{\"app\":" + shared + ",\"version\":2}")
+  t.run_shown(300.0)
+  debug_assert(ag_header(r, "/v1/comma/apps/a_s/open", "x-comma-app-via") == "link/" + token, "initial open through share link")
+  r.answer("POST", "/v1/comma/apps/a_s/open", 200, cg_opened(shared))
+  t.run_shown(300.0)
+  debug_assert(r.b.mini_joins("a_s"), "Add/Remix available before installing")
+
+  // Close a_s tab without installing, then reopen from Apps gallery via ordinary RunApp(Some("a_s")).
+  r.b.mini_close_tab("a_s")
+  t.run_shown(300.0)
+  debug_assert(r.b.mini.links.get("a_s") == Some(token) && r.b.model.app_running.get().is_none(), "closed tab kept r.links in memory")
+  r.b.act(comma_app_state::AppAction::RunApp(Some("a_s")))
+  (r.settle)()
+  let mut last_open_via = ""
+  for s in r.h.sent {
+    if s.req.method == "POST" && s.req.path == "/v1/comma/apps/a_s/open" {
+      last_open_via = comma_protocol::header_value(s.req.headers, "x-comma-app-via").unwrap_or("")
+    }
+  }
+  debug_assert(
+    r.b.mini.links.get("a_s") == Some(token) &&
+      r.asks("POST", "/v1/comma/apps/a_s/open") == 2 &&
+      last_open_via == "link/" + token,
+    "reopening uninstalled shared app from gallery kept r.links and sent link/<token>",
+  )
+  r.answer("POST", "/v1/comma/apps/a_s/open", 200, cg_opened(shared))
+  t.run_shown(300.0)
+  debug_assert(
+    r.b.mini_joins("a_s") && t.query(view::Role::Group, label="mini-app-link-actions:a_s") is Some(_),
+    "mini_joins remains true and Add/Remix actions remain visible",
+  )
+  t.dispose()
+  r.b.assert_current()
+}
+
 test "apps P1-192: a link resolving says so; one that does not resolve says the app is unavailable and why" {
   let (r, t) = ag_run()
   r.answer("GET", AG_LIST, 200, ag_list([]))

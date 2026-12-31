@@ -771,7 +771,7 @@ test "windows tray skin: light and dark tokens, system theme overrides in-app da
     _ => debug_assert(false, "win open row expected")
   }
   match snap_out.rows[2] {
-    TrayRowKind::ActionRow(t, h, TrayMenuAction::OpenSettings, _, _, _, _, _, _) => debug_assert(t == "Settings..." && h == "Ctrl+,", "win settings row: \{t} / \{h}")
+    TrayRowKind::ActionRow(t, h, TrayMenuAction::OpenSettings, _, _, _, _, _, _) => debug_assert(t == "Settings…" && h == "Ctrl+,", "win settings row: \{t} / \{h}")
     _ => debug_assert(false, "win settings row expected")
   }
   match snap_out.rows[4] {

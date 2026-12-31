@@ -1,6 +1,7 @@
-import { useCommaMessages } from "@comma/i18n/react";
+import { useCommaLocale, useCommaMessages } from "@comma/i18n/react";
 import { toast } from "@comma/ui/components/toast";
 import { memo, useContext, useState } from "react";
+import { meetingExcerpt } from "@comma/i18n";
 import type { ChatReplyPreview } from "@comma/chat-contract";
 import type { ChatMessage } from "@comma/core/chat";
 import { CommaAuthContext } from "../../../../auth-context";
@@ -43,6 +44,7 @@ export const MessageReplyPreview = memo(function MessageReplyPreview({
   const defaultRole = useContext(ThreadDefaultActorRoleContext);
   const collaborative = Boolean(useContext(ThreadWorkerNameContext));
   const auth = useContext(CommaAuthContext);
+  const locale = useCommaLocale();
   const messagesApi = useCommaMessages();
   const [loading, setLoading] = useState(false);
   const avatarSource = target ?? preview;
@@ -69,7 +71,7 @@ export const MessageReplyPreview = memo(function MessageReplyPreview({
   const text = target
     ? replyExcerpt(target, messagesApi, { preferQuestion })
     : preview
-      ? preview.text.trim() ||
+      ? meetingExcerpt(preview.text, locale) ||
         preview.attachmentName?.trim() ||
         messagesApi.chat_reply_attachment()
       : context?.canLoad

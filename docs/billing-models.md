@@ -11,6 +11,18 @@ Admission, grant issuance, refunds, and selection paths are covered by `billing_
 - Comma Recharge expires at UTC month end; CFT [organization top-ups](architecture/DOMAIN_CONCEPTS.md#team-workspace-credit-pool) never expire ([cutover task](../systems/apps/bridge_for_teams_core/lib/mix/tasks/cue.org_pool_cutover.ex)).
 - Redeem codes bind a Package Version; monthly packages have one Cycle and annual ones twelve, each expiring at Cycle end. Repair missing annual Cycles through the subscription command with the original redemption identity.
 
+## Admin package sale status
+
+The sale command reserves the package version in its audit event before it calls Stripe.
+The reservation blocks other Admin sale commands for that version with `409 admin_command_in_progress`.
+On success, the command updates the local price and records a receipt.
+
+If Stripe times out, the command returns `504 stripe_price_update_timed_out`.
+Other unknown results return `503 stripe_price_update_uncertain`.
+Submit the same request with its original idempotency key to recover the result.
+After 23 hours from reservation, the command returns `503 stripe_price_reconciliation_required`.
+The reservation stays in place. Billing operations must reconcile the Stripe price and local mapping before they clear it.
+
 ## Credit multipliers
 
 A Grant's `usage_credits.credit_multipliers` snapshot sets the credits spent per list-price credit.
@@ -36,6 +48,8 @@ Stripe purchases use the paid period in the invoice.
 
 `BillingCore.MediaJobs` holds credits while a paid media job runs. Grants hold in settlement order, each the most that the job can cost there, for every possible rounding remainder.
 A job holds its whole upper bound or it does not start, and it does not start after its deadline. A hold writes no ledger row and starts no top-up.
+
+Changed platform image, image operation, video, and transcription routes need an active positive price when an operator saves them. The save check uses the same price lookup as the credit hold. Operators can clear a route, and tenant-funded routes skip the check.
 
 - Admission, charges, balances, and revocation use `remaining_credits - held_credits`.
 - Success charges the real usage, first from the Grants that held it. This applies even if a Grant was revoked, suspended, or expired after the job started. Usage up to the job's list price limit is never paid by other Grants and never becomes grace. Usage above the limit is ordinary usage.

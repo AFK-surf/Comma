@@ -5,7 +5,15 @@ defmodule CommaWeb.AdminModels do
   alias BillingCore.{HostedModels, PriceCatalog, Pricing, PricingCoverage}
   alias BillingCore.Entitlements.Policy
   alias Comma.Billing.{PricingV1, RouterModels}
-  alias SalixAgent.{AccountPool, MediaSettings, Models, PlatformModels, SubscriptionStore}
+
+  alias SalixAgent.{
+    AccountPool,
+    MediaBilling,
+    MediaSettings,
+    Models,
+    PlatformModels,
+    SubscriptionStore
+  }
 
   @envelope ~w(reason idempotency_key confirmation)
   @media_slots %{"image" => "image_config", "video" => "video_config", "3d" => "3d_config"}
@@ -153,7 +161,8 @@ defmodule CommaWeb.AdminModels do
   defp update_defaults(%{"media_defaults" => %{"audio" => entry} = slots} = data)
        when map_size(data) == 1 and map_size(slots) == 1 do
     with {:ok, current} <- PlatformModels.get() do
-      update_defaults(%{"tiers" => Map.put(current["tiers"] || %{}, "transcription", entry)})
+      tiers = Map.put(current["tiers"] || %{}, "transcription", entry)
+      put_platform_defaults(current, Map.put(current, "tiers", tiers))
     end
   end
 
@@ -164,7 +173,12 @@ defmodule CommaWeb.AdminModels do
            (is_nil(model) or (is_binary(model) and byte_size(model) in 1..200))
        end) do
       models = Map.new(slots, fn {slot, model} -> {Map.fetch!(@media_slots, slot), model} end)
-      MediaSettings.update_models(models)
+
+      with {:ok, current} <- MediaSettings.get(),
+           next = MediaSettings.with_models(current, models),
+           :ok <- MediaBilling.validate_settings(current, next) do
+        MediaSettings.update_models(models, current)
+      end
     else
       {:error, :invalid_platform_models}
     end
@@ -172,13 +186,22 @@ defmodule CommaWeb.AdminModels do
 
   defp update_defaults(data) do
     with true <- map_size(data) > 0 and Map.keys(data) -- ~w(name tiers) == [],
-         {:ok, current} <- PlatformModels.get(),
-         next = Map.merge(current, data),
-         :ok <- validate_pins(Map.get(next, "tiers", %{})) do
-      PlatformModels.put(next)
+         {:ok, current} <- PlatformModels.get() do
+      put_platform_defaults(current, Map.merge(current, data))
     else
       false -> {:error, :invalid_platform_models}
       {:error, _} = error -> error
+    end
+  end
+
+  defp put_platform_defaults(current, next) do
+    with :ok <- validate_pins(Map.get(next, "tiers", %{})),
+         :ok <-
+           MediaBilling.validate_transcription(
+             get_in(current, ["tiers", "transcription"]),
+             get_in(next, ["tiers", "transcription"])
+           ) do
+      PlatformModels.put(next, current)
     end
   end
 

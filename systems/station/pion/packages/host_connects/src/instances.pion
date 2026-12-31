@@ -51,7 +51,9 @@ pub fn build_vmm_register_message(
     json::JsonValue::JStr("vmm.container.delete"),
     json::JsonValue::JStr("vmm.image.import"),
     json::JsonValue::JStr("vmm.image_import"),
+    json::JsonValue::JStr("vmm.image.list"),
     json::JsonValue::JStr("vmm.volume.create"),
+    json::JsonValue::JStr("vmm.volume.list"),
     json::JsonValue::JStr("vmm.volume.delete"),
     json::JsonValue::JStr("vmm.process.tail"),
     json::JsonValue::JStr("vmm.build_vm"),
@@ -1596,7 +1598,11 @@ fn run_managed_connector_instance(
     ""
   }
   let data_hub = acquire_station_data_hub(resolve_station_data_dir(live_cfg))
-  let mesh_enabled = live_cfg.device_mode && live_cfg.device_mesh
+  let mesh_enabled = should_advertise_device_mesh(
+    live_cfg.device_mode,
+    live_cfg.device_mesh,
+    env_get(w, "COMMA_STATION_MESH_EXPERIMENTAL"),
+  )
   if mesh_enabled {
     data_hub.acquire_mesh_instance()
   }
@@ -1612,7 +1618,7 @@ fn run_managed_connector_instance(
     Some(v) => v == "1"
     None => false
   }
-  mesh_turn.set_bridge_sink(w, data_hub, task_screen, live_cfg.device_mode && live_cfg.device_mesh)
+  mesh_turn.set_bridge_sink(w, data_hub, task_screen, mesh_enabled)
   let proc_table = process_table_new_with_station(
     control.local_stop,
     desktop_control,
@@ -1720,6 +1726,9 @@ fn run_managed_connector_instance(
       if acquired_tasks {
         data_hub.release_tasks_runtime()
       }
+      if mesh_enabled {
+        data_hub.release_mesh_instance()
+      }
       device_hub.unregister(hub_listener_id)
       io_eprintln(w, "comma-station instances: " + e)
       status.update_state(w, "stopped", empty_status_identity(), "internal", e, 0L, false, clock_now_ms(w) / 1000L)
@@ -1787,7 +1796,7 @@ fn run_managed_connector_instance(
     reap_finished_bg_connect_probes(bg_connect_probes)
     // Atomically apply any pending full in-place target before dialing and record `seen_wake_seq`
     // under the same mutex so updates arriving during dial/error paths never miss a wakeup.
-    let (pre_cfg, _, pre_dial_seq) = apply_pending_in_place_target(
+    let (pre_cfg, pre_tr, pre_dial_seq) = apply_pending_in_place_target(
       w,
       live_cfg,
       shared.scope_state,
@@ -1799,6 +1808,10 @@ fn run_managed_connector_instance(
       false,
       false,
     )
+    match pre_tr {
+      Some(tr) => if tr.token_changed { status.clear_auth_latch() }
+      None => ()
+    }
     live_cfg = pre_cfg
     seen_wake_seq = pre_dial_seq
 
@@ -2054,10 +2067,14 @@ fn run_managed_connector_instance(
     live_cfg = post_cfg
     seen_wake_seq = post_dial_seq
     match post_tr {
-      Some(tr) =>
-      if tr.must_redial {
-        conn_err = "station credential renewed"
-        immediate_redial = true
+      Some(tr) => {
+        if tr.token_changed {
+          status.clear_auth_latch()
+        }
+        if tr.must_redial {
+          conn_err = "station credential renewed"
+          immediate_redial = true
+        }
       }
       None => ()
     }
@@ -2304,28 +2321,32 @@ fn run_managed_connector_instance(
       seen_wake_seq = loop_seq
       let mut force_scope_sync = false
       match loop_tr {
-        Some(tr) =>
-        if tr.must_redial {
-          conn_err = "station credential renewed"
-          immediate_redial = true
-        } else {
-          if tr.send_credential_renew {
-            renew_seq = renew_seq + 1L
-            let req_id = "credential_" + renew_seq.to_string()
-            let renew_msg = build_credential_renew_message(req_id, live_cfg.token)
-            match send_connector_msg(w, ws, renew_msg, peer_binary_streams) {
-              Ok(()) => {
-                pending_renew_id = req_id
-                pending_renew_deadline_ms = clock_now_ms(w) + renew_timeout_ms
-              }
-              Err(e) => {
-                conn_err = "station credential renewed: " + e
-                immediate_redial = true
+        Some(tr) => {
+          if tr.token_changed {
+            status.clear_auth_latch()
+          }
+          if tr.must_redial {
+            conn_err = "station credential renewed"
+            immediate_redial = true
+          } else {
+            if tr.send_credential_renew {
+              renew_seq = renew_seq + 1L
+              let req_id = "credential_" + renew_seq.to_string()
+              let renew_msg = build_credential_renew_message(req_id, live_cfg.token)
+              match send_connector_msg(w, ws, renew_msg, peer_binary_streams) {
+                Ok(()) => {
+                  pending_renew_id = req_id
+                  pending_renew_deadline_ms = clock_now_ms(w) + renew_timeout_ms
+                }
+                Err(e) => {
+                  conn_err = "station credential renewed: " + e
+                  immediate_redial = true
+                }
               }
             }
-          }
-          if conn_err == "" && tr.send_metadata {
-            force_scope_sync = true
+            if conn_err == "" && tr.send_metadata {
+              force_scope_sync = true
+            }
           }
         }
         None => ()
@@ -2529,9 +2550,6 @@ fn run_managed_connector_instance(
                       share_lease = data_hub.shares.activate(share_peer, shared.outbound, shared.active_waker, active_gen)
                     }
                     activate_tasks(cur_scoped)
-                    // Pion station does not yet host the device-mesh listener or owner HTTP routes,
-                    // so keep `relay_register` for station identity/lending while advertising
-                    // `mesh: false` (omitting `mesh: true`) until the listener lands.
                     let relay_challenge = msg_get_str(msg, "relay_challenge")
                     if relay_challenge != "" && identity.run_id != "" {
                       match data_hub.acquire_station_key(w) {
@@ -2542,8 +2560,9 @@ fn run_managed_connector_instance(
                             Ok(sig) => {
                               relay_reg_seq = relay_reg_seq + 1L
                               let reg_id = "relay_" + relay_reg_seq.to_string()
-                              // KR3 gate: keep `mesh: false` by default; only advertise `mesh: true` when
-                              // `COMMA_STATION_MESH_EXPERIMENTAL=1` is explicitly set in the local environment.
+                              // Advertise `mesh: true` by default when `device_mode && device_mesh`
+                              // (aligned with Node `connector.ts:434`), unless killed via
+                              // `COMMA_STATION_MESH_EXPERIMENTAL=0`.
                               let mesh_asked = should_advertise_device_mesh(
                                 live_cfg.device_mode,
                                 live_cfg.device_mesh,
@@ -2595,31 +2614,31 @@ fn run_managed_connector_instance(
                           }
                           None => ()
                         }
-                        match msg_get_field(msg, "result") {
+                        let (mseq, mval) = match msg_get_field(msg, "result") {
                           Some(res_obj) => {
-                            let mesh_seq_opt : Option[Double] = match json_get_field(res_obj, "mesh_seq") {
-                              Some(json::JsonValue::JInt(n)) => Some(n.to_double())
-                              Some(json::JsonValue::JFloat(d)) => if d == d { Some(d) } else { None }
-                              _ => None
+                            let s : Double = match json_get_field(res_obj, "mesh_seq") {
+                              Some(json::JsonValue::JInt(n)) => n.to_double()
+                              Some(json::JsonValue::JFloat(d)) => if d == d { d } else { 0.0 }
+                              _ => 0.0
                             }
-                            match mesh_seq_opt {
-                              Some(mseq) => {
-                                let mval = match json_get_field(res_obj, "mesh") {
-                                  Some(v) => v
-                                  None => json::JsonValue::JNull
-                                }
-                                shared.proc_table.mesh_turn.heard(
-                                  active_gen,
-                                  mseq,
-                                  mval,
-                                  live_cfg.device_mode && live_cfg.device_mesh,
-                                )
-                              }
-                              None => ()
+                            let v = match json_get_field(res_obj, "mesh") {
+                              Some(v) => v
+                              None => json::JsonValue::JNull
                             }
+                            (s, v)
                           }
-                          None => ()
+                          None => (0.0, json::JsonValue::JNull)
                         }
+                        shared.proc_table.mesh_turn.heard(
+                          active_gen,
+                          mseq,
+                          mval,
+                          should_advertise_device_mesh(
+                            live_cfg.device_mode,
+                            live_cfg.device_mesh,
+                            env_get(w, "COMMA_STATION_MESH_EXPERIMENTAL"),
+                          ),
+                        )
                         // Proactively register embedded VMM host once Ed25519 station identity is proven.
                         if shared.scope_state.snapshot().conn_scope != SCOPE_LOCAL_FILE_READ {
                           match shared.stream_session.vmm_service() {

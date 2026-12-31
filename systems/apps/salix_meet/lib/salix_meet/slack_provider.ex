@@ -124,29 +124,55 @@ defmodule SalixMeet.SlackProvider do
          true <-
            trim(meeting_state["meet_url"]) == trim(request["meet_url"]) ||
              {:error, :meeting_thread_has_different_meeting},
-         :ok <- maybe_request_meeting_join(meeting_id, meeting_state),
-         :ok <-
-           deliver_meeting_trigger(
-             connect,
-             meeting_agent,
-             meeting_id,
-             meeting_state,
-             envelope,
-             event
-           ) do
-      {:ok,
-       %{
-         "meeting_id" => meeting_id,
-         "status" =>
-           if(meeting_state["already_scheduled"], do: "already_active", else: "joining"),
-         "provider" => "slack"
-       }}
+         {:ok, meeting_state} <-
+           maybe_attach_reuse_trigger(connect, meeting_id, meeting_state, envelope, event),
+         :ok <- maybe_request_meeting_join(meeting_id, meeting_state) do
+      reconciling? =
+        meeting_state["already_scheduled"] == true and
+          meeting_state["runtime_liveness"] == "unavailable"
+
+      status =
+        cond do
+          meeting_state["status"] in RuntimeEvents.terminal_statuses() ->
+            meeting_state["status"]
+
+          reconciling? ->
+            "reconciling"
+
+          meeting_state["already_scheduled"] == true and finishing_or_left?(meeting_state) ->
+            "processing"
+
+          meeting_state["already_scheduled"] ->
+            "already_active"
+
+          true ->
+            "joining"
+        end
+
+      response = %{
+        "meeting_id" => meeting_id,
+        "status" => status,
+        "provider" => "slack"
+      }
+
+      response =
+        if reconciling?,
+          do: Map.put(response, "runtime_liveness", "unavailable"),
+          else: response
+
+      {:ok, response}
     else
+      {:error, {:reconciling, existing_id}} ->
+        {:ok, reconciling_result(existing_id)}
+
+      {:error, {:already_in_meeting, existing_id, existing_state}} ->
+        {:ok, already_in_meeting_result(existing_id, existing_state)}
+
       {:error, {:already_in_meeting, existing_id}} ->
-        {:ok, already_in_meeting_result(existing_id)}
+        {:ok, already_in_meeting_result(existing_id, read_existing_state(existing_id))}
 
       {:error, {:join_abandoned, {:already_in_meeting, existing_id}}} ->
-        {:ok, already_in_meeting_result(existing_id)}
+        {:ok, already_in_meeting_result(existing_id, read_existing_state(existing_id))}
 
       {:error, :terminal_thread} ->
         {:error, :meeting_thread_already_completed}
@@ -165,13 +191,70 @@ defmodule SalixMeet.SlackProvider do
     end
   end
 
-  defp already_in_meeting_result(existing_id) do
-    base = %{"status" => "already_in_meeting", "provider" => "slack"}
+  defp already_in_meeting_result(existing_id, existing_state) do
+    state = stringify(existing_state || %{})
 
-    if is_binary(existing_id) and trim(existing_id) != "",
-      do: Map.put(base, "meeting_id", trim(existing_id)),
-      else: base
+    cond do
+      state["runtime_liveness"] == "unavailable" ->
+        reconciling_result(existing_id)
+
+      finishing_or_left?(state) ->
+        %{
+          "status" => "processing",
+          "existing_status" => "processing",
+          "provider" => "slack"
+        }
+        |> maybe_put_meeting_id(existing_id)
+
+      pending_dispatch?(state) ->
+        %{
+          "status" => "already_joining",
+          "existing_status" => "provisioning",
+          "provider" => "slack"
+        }
+        |> maybe_put_meeting_id(existing_id)
+
+      true ->
+        %{"status" => "already_in_meeting", "provider" => "slack"}
+        |> maybe_put_meeting_id(existing_id)
+        |> maybe_put_existing_status(state)
+    end
   end
+
+  defp reconciling_result(existing_id) do
+    %{"status" => "reconciling", "runtime_liveness" => "unavailable", "provider" => "slack"}
+    |> maybe_put_meeting_id(existing_id)
+  end
+
+  defp finishing_or_left?(state) do
+    state = stringify(state || %{})
+    trim(state["status"]) == "processing" or not is_nil(state["left_at"])
+  end
+
+  defp pending_dispatch?(state) do
+    state["status"] == "provisioning" and
+      get_in(state, ["join_dispatch", "status"]) != "dispatched"
+  end
+
+  defp maybe_put_meeting_id(map, existing_id) do
+    if is_binary(existing_id) and trim(existing_id) != "",
+      do: Map.put(map, "meeting_id", trim(existing_id)),
+      else: map
+  end
+
+  defp maybe_put_existing_status(map, state) do
+    status = trim(state["status"])
+    if status != "", do: Map.put(map, "existing_status", status), else: map
+  end
+
+  defp read_existing_state(existing_id) when is_binary(existing_id) do
+    case Store.get(existing_id) do
+      {:ok, %{"state" => state}, _etag} -> stringify(state)
+      _ -> %{}
+    end
+  end
+
+  defp read_existing_state(_), do: %{}
 
   @doc false
   defdelegate fallback_notes_manifest_complete?(delivery, meeting_id),
@@ -187,17 +270,17 @@ defmodule SalixMeet.SlackProvider do
            Runtime.start_for_group(connect["tenant_id"], connect["group_id"]),
          {:ok, meeting_id, meeting_state} <-
            ensure_meeting(connect, meeting_agent, envelope, event, request),
-         :ok <- maybe_request_meeting_join(meeting_id, meeting_state),
-         :ok <- maybe_notice_existing(connect, request, meeting_state),
-         :ok <-
-           deliver_meeting_trigger(
+         {:ok, meeting_state} <-
+           maybe_attach_same_url_reuse_trigger(
              connect,
-             meeting_agent,
              meeting_id,
              meeting_state,
+             request,
              envelope,
              event
-           ) do
+           ),
+         :ok <- maybe_request_meeting_join(meeting_id, meeting_state),
+         :ok <- maybe_notice_existing(connect, request, meeting_state) do
       {:ok, :handled}
     else
       :ignored ->
@@ -206,11 +289,17 @@ defmodule SalixMeet.SlackProvider do
       {:error, :ignored} ->
         :ignored
 
-      {:error, {:already_in_meeting, _existing_id}} ->
-        notice_already_in_meeting(connect, event)
+      {:error, {:reconciling, _existing_id}} ->
+        notice_reconciling(connect, event)
 
-      {:error, {:join_abandoned, {:already_in_meeting, _existing_id}}} ->
-        notice_already_in_meeting(connect, event)
+      {:error, {:already_in_meeting, _existing_id, existing_state}} ->
+        notice_existing_state(connect, event, stringify(existing_state || %{}))
+
+      {:error, {:already_in_meeting, existing_id}} ->
+        notice_existing_state(connect, event, read_existing_state(existing_id))
+
+      {:error, {:join_abandoned, {:already_in_meeting, existing_id}}} ->
+        notice_existing_state(connect, event, read_existing_state(existing_id))
 
       {:error, :terminal_thread} ->
         {:ok, :handled}
@@ -238,19 +327,23 @@ defmodule SalixMeet.SlackProvider do
   def notify_status(meeting_id, state, event)
       when is_binary(meeting_id) and is_map(state) and is_map(event) do
     state = stringify(state)
+    event = stringify(event)
+    propagate_error? = event["status"] in ["already_in_meeting", "error"]
     channel = get_in(state, ["slack_ref", "channel_id"]) || ""
     thread = get_in(state, ["slack_ref", "thread_ts"]) || ""
 
-    with text when is_binary(text) <- status_notice_text(stringify(event)),
+    with text when is_binary(text) <- status_notice_text(event),
          true <- channel != "" and thread != "",
          {:ok, connect} <- read_connect(state["group_id"], state["connect_id"]),
          :ok <- connect_publishable?(connect) do
-      _ = API.post_message(API.installation(connect), channel, text, thread_ts: thread)
-      :ok
+      case API.post_message(API.installation(connect), channel, text, thread_ts: thread) do
+        {:error, reason} when propagate_error? -> {:error, reason}
+        _ -> :ok
+      end
     else
       {:error, reason} ->
         Logger.warning("meeting #{meeting_id} status notice skipped: #{inspect(reason)}")
-        :ok
+        if propagate_error?, do: {:error, reason}, else: :ok
 
       _ ->
         :ok
@@ -258,7 +351,10 @@ defmodule SalixMeet.SlackProvider do
   rescue
     e ->
       Logger.warning("meeting #{meeting_id} status notice failed: #{Exception.message(e)}")
-      :ok
+
+      if stringify(event)["status"] in ["already_in_meeting", "error"],
+        do: {:error, Exception.message(e)},
+        else: :ok
   end
 
   defp status_notice_text(%{"type" => "status", "status" => "waiting_room"}),
@@ -275,6 +371,17 @@ defmodule SalixMeet.SlackProvider do
 
   defp status_notice_text(%{"type" => "status", "status" => "lark_join_blocked"} = event),
     do: ":warning: " <> SalixMeet.LarkBot.blocked_text(trim(event["lark_reason"]), "en")
+
+  defp status_notice_text(%{"type" => "status", "status" => "already_in_meeting"}),
+    do: ":information_source: Already in this meeting."
+
+  defp status_notice_text(%{"type" => "status", "status" => "error"} = event) do
+    reason = blank_default(trim(event["message"]), trim(event["error"]))
+
+    if reason == "",
+      do: ":warning: Could not join the meeting.",
+      else: ":warning: Could not join the meeting: #{reason}"
+  end
 
   defp status_notice_text(_event), do: nil
 
@@ -626,6 +733,9 @@ defmodule SalixMeet.SlackProvider do
     indexed = resolve_indexed_meeting(connect, channel, thread)
 
     case indexed do
+      {:ok, :active, %{id: existing_id, state: %{"runtime_liveness" => "unavailable"}}} ->
+        {:error, {:reconciling, existing_id}}
+
       {:ok, :active, existing} ->
         reuse_meeting(existing, event)
 
@@ -651,6 +761,9 @@ defmodule SalixMeet.SlackProvider do
 
       {:error, :not_found} ->
         case recover_calendar_thread_owner(connect, event, request, channel, thread) do
+          {:ok, :active, %{id: existing_id, state: %{"runtime_liveness" => "unavailable"}}} ->
+            {:error, {:reconciling, existing_id}}
+
           {:ok, :active, existing} ->
             reuse_meeting(existing, event)
 
@@ -659,8 +772,11 @@ defmodule SalixMeet.SlackProvider do
 
           {:ok, :not_found} ->
             case Store.find_active_google_meet(connect["group_id"], request["meet_url"]) do
-              {:ok, existing_id, _existing_state} ->
-                {:error, {:already_in_meeting, existing_id}}
+              {:ok, existing_id, %{"runtime_liveness" => "unavailable"}} ->
+                {:error, {:reconciling, existing_id}}
+
+              {:ok, existing_id, existing_state} ->
+                {:error, {:already_in_meeting, existing_id, existing_state}}
 
               :not_found ->
                 claim_and_create_meeting(
@@ -691,6 +807,65 @@ defmodule SalixMeet.SlackProvider do
 
     {:ok, existing.id, state}
   end
+
+  defp maybe_attach_same_url_reuse_trigger(connect, meeting_id, state, request, envelope, event) do
+    if trim(state["meet_url"]) == trim(request["meet_url"]) do
+      maybe_attach_reuse_trigger(connect, meeting_id, state, envelope, event)
+    else
+      {:ok, state}
+    end
+  end
+
+  defp maybe_attach_reuse_trigger(
+         _connect,
+         _meeting_id,
+         %{"runtime_liveness" => "unavailable"} = state,
+         _envelope,
+         _event
+       ),
+       do: {:ok, state}
+
+  defp maybe_attach_reuse_trigger(
+         connect,
+         meeting_id,
+         %{"already_scheduled" => true} = state,
+         envelope,
+         event
+       ) do
+    event_id = trim(envelope["event_id"])
+    source_event_id = trim(get_in(state, ["source", "event_id"]))
+
+    if event_id != "" and event_id != source_event_id and
+         state["status"] not in RuntimeEvents.terminal_statuses() do
+      trigger = build_meeting_trigger(connect, meeting_id, state, envelope, event)
+
+      case SalixMeet.Meeting.append_pending_trigger(meeting_id, trigger) do
+        {:ok, updated} ->
+          merged =
+            updated
+            |> stringify()
+            |> Map.put("already_scheduled", true)
+            |> Map.put("trigger_message_ts", state["trigger_message_ts"])
+            |> preserve_runtime_liveness(state)
+
+          {:ok, merged}
+
+        {:error, _} = error ->
+          error
+      end
+    else
+      {:ok, state}
+    end
+  end
+
+  defp maybe_attach_reuse_trigger(_connect, _meeting_id, state, _envelope, _event),
+    do: {:ok, state}
+
+  defp preserve_runtime_liveness(updated, %{"runtime_liveness" => liveness})
+       when not is_nil(liveness),
+       do: Map.put(updated, "runtime_liveness", liveness)
+
+  defp preserve_runtime_liveness(updated, _state), do: updated
 
   defp claim_and_create_meeting(
          connect,
@@ -726,6 +901,14 @@ defmodule SalixMeet.SlackProvider do
                "workspace_id" => connect["workspace_id"]
              }
            }) do
+      state =
+        state
+        |> Map.put("pending_immediate_join", true)
+        |> Map.put(
+          "pending_triggers",
+          [build_meeting_trigger(connect, meeting_id, state, envelope, event)]
+        )
+
       case SlackThreadIndex.claim(connect, channel, thread, meeting_id) do
         {:ok, %{"meeting_id" => ^meeting_id}} ->
           create_claimed_meeting(meeting_id, state, connect, channel, thread)
@@ -764,18 +947,8 @@ defmodule SalixMeet.SlackProvider do
     end
   end
 
-  defp deliver_meeting_trigger(
-         _connect,
-         _meeting_agent,
-         _meeting_id,
-         %{"already_scheduled" => true},
-         _envelope,
-         _event
-       ),
-       do: :ok
-
-  defp deliver_meeting_trigger(connect, _meeting_agent, meeting_id, state, envelope, event) do
-    trigger = %{
+  defp build_meeting_trigger(connect, meeting_id, state, envelope, event) do
+    %{
       "type" => "meeting_trigger",
       "event_id" => trim(envelope["event_id"]) |> blank_default("slack:" <> meeting_id),
       "meeting_id" => meeting_id,
@@ -788,47 +961,18 @@ defmodule SalixMeet.SlackProvider do
       "source" => state["source"],
       "text" => trim(event["text"])
     }
+  end
 
-    case Runtime.deliver_event(connect["tenant_id"], connect["group_id"], trigger) do
-      {:ok, _} -> :ok
-      {:error, _} = err -> err
+  defp maybe_request_meeting_join(meeting_id, %{"already_scheduled" => true} = state) do
+    if SalixMeet.Meeting.pending_join_work?(%{"state" => state}) do
+      SalixMeet.Meeting.request_join_async(meeting_id)
+    else
+      :ok
     end
   end
 
-  defp maybe_request_meeting_join(_meeting_id, %{"already_scheduled" => true}), do: :ok
-
-  defp maybe_request_meeting_join(meeting_id, _state), do: request_meeting_join(meeting_id, 5)
-
-  defp request_meeting_join(_meeting_id, 0), do: {:error, :meeting_join_not_leader}
-
-  defp request_meeting_join(meeting_id, retries) do
-    with :ok <- ensure_meeting_process(meeting_id) do
-      case SalixMeet.Meeting.join(meeting_id) do
-        {:ok, _joined_at} ->
-          :ok
-
-        {:error, :not_leader} ->
-          SystemsClock.sleep(10)
-          request_meeting_join(meeting_id, retries - 1)
-
-        {:error, :not_running} ->
-          SystemsClock.sleep(10)
-          request_meeting_join(meeting_id, retries - 1)
-
-        {:error, _} = err ->
-          err
-      end
-    end
-  end
-
-  defp ensure_meeting_process(meeting_id) do
-    case SalixMeet.Application.start_meeting(meeting_id) do
-      {:ok, _pid} -> :ok
-      {:error, {:already_started, _pid}} -> :ok
-      {:error, {:already_present, _pid}} -> :ok
-      {:error, _} = err -> err
-    end
-  end
+  defp maybe_request_meeting_join(meeting_id, _state),
+    do: SalixMeet.Meeting.request_join_async(meeting_id)
 
   defp maybe_notice_existing(_connect, %{"source" => "thread"}, %{"already_scheduled" => true}),
     do: :ok
@@ -859,6 +1003,43 @@ defmodule SalixMeet.SlackProvider do
   defp maybe_notice_existing(_connect, _request, _state), do: :ok
 
   defp notice_already_in_meeting(connect, event) do
+    post_thread_notice(connect, event, ":information_source: Already in this meeting.")
+  end
+
+  defp notice_already_joining(connect, event) do
+    post_thread_notice(
+      connect,
+      event,
+      ":hourglass_flowing_sand: The bot is already joining this meeting."
+    )
+  end
+
+  defp notice_processing(connect, event) do
+    post_thread_notice(
+      connect,
+      event,
+      ":hourglass_flowing_sand: The bot has left this meeting and is finishing the recording/transcript — please try again shortly."
+    )
+  end
+
+  defp notice_reconciling(connect, event) do
+    post_thread_notice(
+      connect,
+      event,
+      ":hourglass_flowing_sand: Connection status could not be confirmed right now; reconciling and recovering the existing session. Please try again shortly."
+    )
+  end
+
+  defp notice_existing_state(connect, event, state) do
+    cond do
+      state["runtime_liveness"] == "unavailable" -> notice_reconciling(connect, event)
+      finishing_or_left?(state) -> notice_processing(connect, event)
+      pending_dispatch?(state) -> notice_already_joining(connect, event)
+      true -> notice_already_in_meeting(connect, event)
+    end
+  end
+
+  defp post_thread_notice(connect, event, text) do
     channel = channel_id(event)
     thread = thread_ts(event)
     bot_token = trim(connect["bot_token"])
@@ -868,7 +1049,7 @@ defmodule SalixMeet.SlackProvider do
         API.post_message(
           API.installation(connect),
           channel,
-          ":information_source: Already in this meeting.",
+          text,
           thread_ts: thread
         )
     end
@@ -881,10 +1062,18 @@ defmodule SalixMeet.SlackProvider do
   # Same meeting re-requested → reassure; a DIFFERENT meeting requested in a
   # thread that already holds an active one → say so (one meeting per thread).
   defp notice_text(request, state) do
-    if trim(request["meet_url"]) == trim(state["meet_url"]) do
-      ":calendar: Meeting already scheduled. I'll post a summary here when it ends."
-    else
-      ":warning: This thread already has a meeting in progress — start another in a new thread."
+    cond do
+      trim(request["meet_url"]) != trim(state["meet_url"]) ->
+        ":warning: This thread already has a meeting in progress — start another in a new thread."
+
+      state["runtime_liveness"] == "unavailable" ->
+        ":hourglass_flowing_sand: Connection status could not be confirmed right now; reconciling and recovering the existing session. Please try again shortly."
+
+      finishing_or_left?(state) ->
+        ":hourglass_flowing_sand: The bot has left this meeting and is finishing the recording/transcript — please try again shortly."
+
+      true ->
+        ":calendar: Meeting already scheduled. I'll post a summary here when it ends."
     end
   end
 
@@ -911,16 +1100,21 @@ defmodule SalixMeet.SlackProvider do
     case SlackThreadIndex.fetch(connect, channel, thread) do
       {:ok, %{"meeting_id" => meeting_id}} ->
         case Store.get(meeting_id) do
-          {:ok, %{"state" => state}, _} ->
+          {:ok, %{"state" => state} = doc, _} ->
             state = stringify(state)
 
             if same_slack_conversation?(state, connect, channel, thread) do
-              status =
-                if state["status"] in RuntimeEvents.terminal_statuses(),
-                  do: :terminal,
-                  else: :active
+              if state["status"] in RuntimeEvents.terminal_statuses() do
+                {:ok, :terminal, %{id: meeting_id, state: state}}
+              else
+                case Store.reconcile_active_meeting_liveness(meeting_id, doc) do
+                  {:terminal, converged} ->
+                    {:ok, :terminal, %{id: meeting_id, state: converged}}
 
-              {:ok, status, %{id: meeting_id, state: state}}
+                  {:active, live_state} ->
+                    {:ok, :active, %{id: meeting_id, state: live_state}}
+                end
+              end
             else
               {:error, :thread_owner_scope_mismatch}
             end
@@ -943,17 +1137,22 @@ defmodule SalixMeet.SlackProvider do
       if meeting_id == "" do
         {:ok, :not_found}
       else
-        with {:ok, %{"state" => state}, _} <- Store.get(meeting_id),
+        with {:ok, %{"state" => state} = doc, _} <- Store.get(meeting_id),
              state = stringify(state),
              true <- same_slack_conversation?(state, connect, channel, thread),
              {:ok, %{"meeting_id" => ^meeting_id}} <-
                SlackThreadIndex.claim(connect, channel, thread, meeting_id) do
-          status =
-            if state["status"] in RuntimeEvents.terminal_statuses(),
-              do: :terminal,
-              else: :active
+          if state["status"] in RuntimeEvents.terminal_statuses() do
+            {:ok, :terminal, %{id: meeting_id, state: state}}
+          else
+            case Store.reconcile_active_meeting_liveness(meeting_id, doc) do
+              {:active, live_state} ->
+                {:ok, :active, %{id: meeting_id, state: live_state}}
 
-          {:ok, status, %{id: meeting_id, state: state}}
+              {:terminal, converged_state} ->
+                {:ok, :terminal, %{id: meeting_id, state: converged_state}}
+            end
+          end
         else
           false -> {:error, :thread_owner_scope_mismatch}
           {:error, {:thread_owned, _owner_id}} -> {:error, :thread_owned}

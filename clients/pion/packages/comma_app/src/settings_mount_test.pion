@@ -86,8 +86,10 @@ fn first_quote(general : Bool) -> Unit {
     load(comma_app_state::SettingsFeed::{ ..next, busy: ["billing:change:max-monthly"] })
     t.run_for(300.0)
     debug_assert(shows(t, quote_words(changed, false)), "updated preview")
-    let confirm = msg("settings_billing_confirm")
-    let cancel = msg("settings_profile_cancel")
+    let keep_title = msg("settings_billing_cancel_downgrade_title")
+    let confirm = msg("settings_billing_cancel_downgrade_confirm")
+    let cancel = msg("settings_billing_keep_downgrade")
+    debug_assert(t.query(view::Role::Dialog, label=keep_title) is Some(_), "keep_current uses cancel-downgrade title")
     debug_assert(t.query(view::Role::Button, label=confirm, disabled=true) is Some(_), "confirm waits")
     debug_assert(t.query(view::Role::Button, label=cancel, disabled=true) is Some(_), "cancel waits")
     load(next)
@@ -99,7 +101,7 @@ fn first_quote(general : Bool) -> Unit {
   }
   load(comma_app_state::settings_feed_empty)
   t.run_for(300.0)
-  debug_assert(t.query(view::Role::Dialog, label=title) is None, "quote closed")
+  debug_assert(t.query(view::Role::Dialog, label=title) is None && t.query(view::Role::Dialog, label=msg("settings_billing_cancel_downgrade_title")) is None, "quote closed")
 }
 
 test "Settings mount: plan quote over General" {

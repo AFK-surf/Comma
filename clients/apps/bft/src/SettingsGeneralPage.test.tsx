@@ -1179,7 +1179,9 @@ describe("MemberImPolicySection", () => {
     expect(confirmDialog).toHaveTextContent(
       "Existing connections that were not verified with a company email will pause immediately"
     );
-    await user.click(within(confirmDialog).getByRole("button", { name: "Turn on" }));
+    await user.click(
+      within(confirmDialog).getByRole("button", { name: "Turn on email check" })
+    );
     expect(setSpy).toHaveBeenCalledWith("acme", {
       require_directory_email_match: true,
     });

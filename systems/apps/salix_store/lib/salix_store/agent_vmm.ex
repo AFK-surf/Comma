@@ -69,6 +69,8 @@ defmodule SalixStore.AgentVMM do
       field(:status, :string)
       field(:expires_at, :utc_datetime_usec)
       field(:updated_at, :utc_datetime_usec)
+      field(:transport, :any, virtual: true)
+      field(:lease_expires_at, :utc_datetime_usec, virtual: true)
       field(:workload_generation, :integer, virtual: true)
     end
   end
@@ -163,7 +165,7 @@ defmodule SalixStore.AgentVMM do
 
   def configure_registration(id, expected_revision, enabled)
       when is_binary(id) and is_integer(expected_revision) and is_boolean(enabled) do
-    SalixStore.AgentVMMCommandWakeups.transaction(fn ->
+    Repo.transaction(fn ->
       registration =
         Repo.one(from(r in Registration, where: r.id == ^id, lock: "FOR UPDATE")) ||
           Repo.rollback(:revision_conflict)
@@ -552,15 +554,33 @@ defmodule SalixStore.AgentVMM do
   @doc false
   def current_connection(registration_id) do
     case Repo.get(Registration, registration_id) do
-      %Registration{
-        connected: true,
-        current_connection_epoch: epoch,
-        current_gateway_instance_id: gateway
-      } = registration
-      when is_binary(epoch) and is_binary(gateway) ->
-        if registration.status != "revoked" and not authorization_expired?(registration),
-          do: {:ok, %{connection_epoch: epoch, gateway_instance_id: gateway}},
-          else: {:error, :awaiting_connection_observation}
+      %Registration{} = registration ->
+        cond do
+          SalixStore.StationVMMLease.active_lease?(registration) ->
+            {:ok,
+             %{
+               connection_epoch: Integer.to_string(registration.station_vmm_epoch),
+               gateway_instance_id: registration.station_vmm_owner_node,
+               transport: :station_vmm,
+               station_vmm_env_id: registration.station_vmm_env_id,
+               station_vmm_owner_node: registration.station_vmm_owner_node,
+               station_vmm_epoch: registration.station_vmm_epoch,
+               station_vmm_capabilities: registration.station_vmm_capabilities || %{}
+             }}
+
+          registration.connected and is_binary(registration.current_connection_epoch) and
+            is_binary(registration.current_gateway_instance_id) and
+            registration.status != "revoked" and not authorization_expired?(registration) ->
+            {:ok,
+             %{
+               connection_epoch: registration.current_connection_epoch,
+               gateway_instance_id: registration.current_gateway_instance_id,
+               transport: :legacy
+             }}
+
+          true ->
+            {:error, :awaiting_connection_observation}
+        end
 
       _ ->
         {:error, :awaiting_connection_observation}
@@ -1631,7 +1651,7 @@ defmodule SalixStore.AgentVMM do
   defp station_vmm_leased_session(
          %{
            workload: %Compute.Workload{} = w,
-           allocation: %Compute.Allocation{status: "ready"} = a,
+           allocation: %Compute.Allocation{status: alloc_status} = a,
            environment: %Compute.Environment{desired_state: "ready"} = e,
            binding: %Compute.ProviderBinding{provider: "agent_vmm"} = b,
            registration: %Registration{} = registration,
@@ -1639,21 +1659,23 @@ defmodule SalixStore.AgentVMM do
          },
          settlement,
          now
-       ) do
+       )
+       when alloc_status == "ready" or (settlement == true and alloc_status == "draining") do
     workload_ready? =
       w.desired_state == "ready" or
-        (settlement and w.desired_state == "draining" and
-           get_in(w.deletion || %{}, ["phase"]) == "settling_work")
+        (settlement and
+           (w.desired_state == "stopped" or
+              (w.desired_state == "draining" and
+                 (is_nil(w.deletion) or
+                    get_in(w.deletion, ["phase"]) in ["settling_work", "cleaning"]))))
 
     if workload_ready? and a.generation == e.generation and b.status != "revoked" and
          (is_nil(r) or r.generation == w.generation) and
          StationVMMLease.active_lease?(registration, now) do
-      expires_at =
-        earlier_datetime(
-          registration.station_vmm_lease_expires_at,
-          registration.authorization_expires_at
-        )
-
+      # Renewable station_vmm leases have a short heartbeat TTL (60s-300s) that
+      # proves live host ownership, whereas `authorization_expires_at` is the
+      # long-lived host authorization horizon (e.g. 7d) checked by long
+      # operations such as OCI image import (>780s). Keep the two distinct.
       %Session{
         id: "station-vmm:#{registration.id}:#{registration.station_vmm_epoch}",
         registration_id: registration.id,
@@ -1663,7 +1685,9 @@ defmodule SalixStore.AgentVMM do
         connection_epoch: Integer.to_string(registration.station_vmm_epoch),
         gateway_instance_id: nil,
         status: "ready",
-        expires_at: expires_at,
+        expires_at: registration.authorization_expires_at,
+        transport: :station_vmm,
+        lease_expires_at: registration.station_vmm_lease_expires_at,
         updated_at: registration.updated_at
       }
     else
@@ -1673,12 +1697,9 @@ defmodule SalixStore.AgentVMM do
 
   defp station_vmm_leased_session(_, _, _), do: nil
 
-  defp earlier_datetime(%DateTime{} = a, %DateTime{} = b) do
-    if DateTime.compare(a, b) == :lt, do: a, else: b
-  end
+  defp runtime_session_ok?(%Session{transport: :station_vmm}, false), do: true
 
-  defp earlier_datetime(%DateTime{} = a, _), do: a
-  defp earlier_datetime(_, %DateTime{} = b), do: b
+  defp runtime_session_ok?(%Session{runtime_instance_id: nil}, _), do: false
 
   defp runtime_session_ok?(session, false),
     do: not is_nil(Repo.get(Compute.RuntimeInstance, session.runtime_instance_id))
@@ -1799,7 +1820,7 @@ defmodule SalixStore.AgentVMM do
   end
 
   defp settle_disconnected_command(candidate) do
-    SalixStore.AgentVMMCommandWakeups.transaction(fn ->
+    Repo.transaction(fn ->
       registration =
         Repo.one(
           from(r in Registration,
@@ -1831,9 +1852,6 @@ defmodule SalixStore.AgentVMM do
           ]
         )
 
-        if status == "pending",
-          do: SalixStore.AgentVMMCommandWakeups.pending(registration.id)
-
         true
       else
         false
@@ -1845,7 +1863,7 @@ defmodule SalixStore.AgentVMM do
   def settle_expired_commands(limit \\ 32, now \\ SystemsClock.utc_now())
       when limit in 1..32 and is_struct(now, DateTime) do
     Compute.with_cloud_station_notifications(fn ->
-      SalixStore.AgentVMMCommandWakeups.transaction(fn ->
+      Repo.transaction(fn ->
         commands =
           Repo.all(
             from(c in Compute.Command,

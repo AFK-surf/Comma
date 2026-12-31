@@ -212,6 +212,15 @@ defmodule CommaWeb.RecommendationGoogleMemberSource do
               @thread_concurrency
             )
 
+          transient_error =
+            Enum.find_value(raw_threads, fn
+              {_id, {:error, reason}} ->
+                if RecommendationMemberRead.transient?(reason), do: reason
+
+              _ ->
+                nil
+            end)
+
           {cache_inbox, failed_inbox_ids, inbox_stressed?} =
             index_thread_results(raw_threads, %{}, MapSet.new(), false)
 
@@ -251,11 +260,18 @@ defmodule CommaWeb.RecommendationGoogleMemberSource do
               )
 
             {:ok, readable, promoted, spam_list, cache_primary, failed_primary_ids,
-             primary_stressed?, missing}
+             primary_stressed?, missing, transient_error}
           else
-            if Enum.any?(results, &(&1 == :unauthorized)),
-              do: {:error, {:member_provider_http, 401}},
-              else: {:error, :member_source_context_unavailable}
+            cond do
+              Enum.any?(results, &(&1 == :unauthorized)) ->
+                {:error, {:member_provider_http, 401}}
+
+              not is_nil(transient_error) ->
+                {:error, transient_error}
+
+              true ->
+                {:error, :member_source_context_unavailable}
+            end
           end
         catch
           kind, reason ->
@@ -265,7 +281,7 @@ defmodule CommaWeb.RecommendationGoogleMemberSource do
 
       case primary do
         {:ok, readable, promoted, spam_list, cache_primary, failed_primary_ids, primary_stressed?,
-         missing} ->
+         missing, transient_error} ->
           [unread_list, sent_list] = Enum.map(sent_list_tasks, &await_optional/1)
 
           fetched_primary =
@@ -303,7 +319,10 @@ defmodule CommaWeb.RecommendationGoogleMemberSource do
           data =
             if missing == 0,
               do: data,
-              else: Map.put(data, :source_warnings, [:member_source_context_unavailable])
+              else:
+                Map.put(data, :source_warnings, [
+                  transient_error || :member_source_context_unavailable
+                ])
 
           {:ok, data, %{"provider_mailbox" => email}}
 

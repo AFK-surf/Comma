@@ -349,6 +349,8 @@ pub enum SurfaceAct {
   ToggleVoice
   VoiceSaid(VoiceState)
   OpenBrowserTab(String)
+  // Opens a browser tab; when `background` is true and the sidebar is already open on an active tab, keeps focus there.
+  OpenBrowserTabIn(String, Bool)
   // Commits a browser tab whose id was pre-reserved by the desktop host after its native WebView succeeded.
   OpenBrowserTabAt(Int, String)
   SelectBrowserTab(Int)
@@ -360,6 +362,8 @@ pub enum SurfaceAct {
   // it was read through ("" not known). A System File, an email or a still.fail chat in its own tab of the sidebar, a
   // Mini App's address in the app, any other web page as a new one in the sidebar; nothing for another scheme.
   OpenInComma(String, String)
+  // Same as `OpenInComma`, optionally opening in the background when the sidebar is already open on an active tab.
+  OpenInCommaIn(String, String, Bool)
   // Home's decision deck: a task's card marked done here (and its undo), snoozed until a time (ms).
   MarkReviewDone(String)
   UndoReviewDone(String)
@@ -700,13 +704,21 @@ pub fn AppModel::reserve_browser_tab_id(self : AppModel) -> Int {
   self.ui.next()
 }
 
-fn AppModel::open_browser_tab_with_id(self : AppModel, id : Int, url : String) -> Array[Effect] {
+fn AppModel::open_browser_tab_with_id(self : AppModel, id : Int, url : String, background~ : Bool = false) -> Array[Effect] {
+  let active_before = if background && signals::untracked(fn() { self.right_sidebar_open.get() }) {
+    self.sidebar_now().active()
+  } else {
+    ""
+  }
   let now = signals::untracked(fn() { self.ui.browser_tabs.get() }).copy()
   now.push(BrowserTab::{ id, url: browser_address(url), title: "" })
   self.ui.browser_tabs.set(now)
+  self.sidebar_pages_held()
+  if active_before != "" {
+    return []
+  }
   self.ui.browser_at.set(id)
   self.sidebar_tab.set(SidebarTab::Browser)
-  self.sidebar_pages_held()
   self.sidebar_opened(true)
   self.sidebar_read()
 }
@@ -1410,14 +1422,16 @@ fn AppModel::surface(self : AppModel, a : SurfaceAct) -> Array[Effect] {
       none
     }
     SurfaceAct::OpenBrowserTab(url) => self.open_browser_tab_with_id(ui.next(), url)
+    SurfaceAct::OpenBrowserTabIn(url, bg) => self.open_browser_tab_with_id(ui.next(), url, background=bg)
     SurfaceAct::OpenBrowserTabAt(id, url) => self.open_browser_tab_with_id(id, url)
-    SurfaceAct::OpenInComma(url, source) => {
+    SurfaceAct::OpenInComma(url, source) => self.surface(SurfaceAct::OpenInCommaIn(url, source, false))
+    SurfaceAct::OpenInCommaIn(url, source, bg) => {
       match parse_system_file_link(url) {
-        Some(path) => return self.sidebar_open_tab(SideTab::Drive(system_file_tab(path)))
+        Some(path) => return self.sidebar_open_tab(SideTab::Drive(system_file_tab(path)), background=bg)
         None => ()
       }
       if link_tab_kind(url) != "" {
-        return self.sidebar_acted(SidebarAct::OpenLinkFrom(url, source))
+        return self.sidebar_acted(SidebarAct::OpenLinkIn(url, source, bg))
       }
       if parse_mini_app_run_link(url) is Some(_) {
         return self.surface(SurfaceAct::OpenExternal(url))
@@ -1425,7 +1439,7 @@ fn AppModel::surface(self : AppModel, a : SurfaceAct) -> Array[Effect] {
       if !starts_with_scheme(ecma_string::trim(url)) || browser_address(url) == "" {
         return none
       }
-      self.surface(SurfaceAct::OpenBrowserTab(url))
+      self.surface(SurfaceAct::OpenBrowserTabIn(url, bg))
     }
     SurfaceAct::SelectBrowserTab(id) => self.sidebar_select("page:\{id}")
     SurfaceAct::CloseBrowserTab(id) => self.sidebar_close(["page:\{id}"])

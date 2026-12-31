@@ -844,6 +844,30 @@ fn tray_composer_files(
   }
 }
 
+fn tray_composer_folders(
+  shell : view::View,
+  tray : Option[ChatTrayContext],
+  ps : Array[ui::DroppedPath],
+  put_in : (String) -> Unit,
+) -> Bool {
+  match tray {
+    None => false
+    Some(tc) => {
+      if !signals::untracked(fn() { tc.model.takes_files("home") }) {
+        paste_words_alone(shell, put_in)
+      } else {
+        tc.model.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Home))
+        (tc.to_main)()
+        match composer_path_drop.v {
+          Some(take) => take("home", ps)
+          None => append_composer_folder_paths(tc.model, "home", dropped_folder_paths(ps))
+        }
+      }
+      true
+    }
+  }
+}
+
 fn tray_composer_wires(
   shell : view::View,
   tray : Option[ChatTrayContext],

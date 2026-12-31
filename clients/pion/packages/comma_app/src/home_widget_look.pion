@@ -150,7 +150,7 @@ fn widget_skin(v : view::View, ink : SpaceInk, corner~ : Double = widget_corner,
   comma_ui::face(
     v,
     fn() { corner },
-    fn() { ink.card() },
+    fn() { onboarding_card_ground(v, ink.card()) },
     edge=fn() { (comma_tokens::border_width_0_5, if edged() { ink.line() } else { 0L }) },
     shadow=fn() {
       let base = if !edged() && held() <= 0.0 {
@@ -278,12 +278,21 @@ fn scale_shadow_layers(layers : Array[comma_tokens::ShadowLayer], k : Double) ->
 }
 
 ///|
-/// A place at the corner of the card `v`, `inset` from its edges, there as far as `shown`.
+/// A place at the corner of the card `v`, `inset` from its edges, there as far as `shown`; `wider`: how much wider the
+/// card is drawn than it is laid out.
 /// Uses direct `.alpha(shown)` (zero offscreen FBO) paired with `corner_part`'s shadow attenuation
 /// so hovering/scrolling cards never triggers full-window Metal FBO passes and never bleeds shadow.
-fn corner_slot(v : view::View, inset : Double, shown : () -> Double, make : (view::View) -> Unit) -> Unit {
+fn corner_slot(v : view::View, inset : Double, shown : () -> Double, make : (view::View) -> Unit, wider? : (view::View) -> Double, hit? : () -> Bool) -> Unit {
   let _ = v.box(fn(slot : view::View) -> Unit {
-    let _ = slot.over(view::Live::Is(true), edges=(None, Some(inset), Some(inset), None)).alpha(view::Live::By(shown)).points(view::Live::By(fn() { shown() > 0.01 }))
+    let points_on = match hit {
+      Some(h) => h
+      None => fn() { shown() > 0.01 }
+    }
+    let _ = slot.over(view::Live::Is(true), edges=(None, Some(inset), Some(inset), None)).alpha(view::Live::By(shown)).points(view::Live::By(points_on))
+    match wider {
+      Some(by) => { let _ = slot.offset(view::Live::By(fn() { (by(slot), 0.0) })) }
+      None => ()
+    }
     make(slot)
   })
 }

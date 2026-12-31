@@ -28,6 +28,7 @@ import {
 import { FileTypeIcon } from "@comma/ui/components/file-type-icon";
 import { appKeybindingKeycaps } from "@comma/ui/components/settings-shortcut";
 import {
+  type ToastText,
   claimToastObstructionRight,
   releaseToastObstructionRight,
   toast,
@@ -37,11 +38,14 @@ import {
   markNativeSurfaceVisible,
   useNativeSurfaceSuppressed,
 } from "@comma/ui/components/native-surface/nativeSurfaceSuppression";
+import { messages as browserMessages } from "@comma/i18n";
 import { useCommaLocale, useCommaMessages } from "@comma/i18n/react";
 import {
   getNativeBridge,
   type BrowserSidebarCornerRadii,
   type BrowserSidebarInspectResult,
+  type BrowserSidebarInspectUnavailableCode,
+  type BrowserSidebarPageMenuUnavailableCode,
   type BrowserSidebarState,
   type SurfaceBounds,
 } from "@comma/native-bridge";
@@ -101,7 +105,6 @@ import {
   openDocumentWindow,
 } from "./documentWindow";
 import type { ConversationFileSource } from "../../runtime-files/fileSources";
-import type { AscViewName } from "@comma/core/contract";
 import { CodingChangesPanel } from "../chat/tasks/CodingChangesPanel";
 import { DrivePreviewPanel } from "../drive/DrivePreviewPanel";
 import {
@@ -122,16 +125,14 @@ import {
   isStillfailChatLink,
   parseSystemFileLink,
 } from "../links/useLinkPreview";
-import { AscPanel, type AscTaskTarget } from "../app-store-connect/AscPanel";
+import { AscPanel } from "../app-store-connect/AscPanel";
 import { HomeWidgetPanel } from "../home/spaces/HomeWidgetPanel";
 import { WhiteboardFlyPortal } from "../whiteboard/WhiteboardFlyPortal";
 import { WhiteboardPanel } from "../whiteboard/WhiteboardPanel";
 import { AscHandOffContext } from "../app-store-connect/AscKit";
-import {
-  AscNewTabSection,
-  useAscWorkspace,
-} from "../app-store-connect/AscNewTabSection";
+import { AscNewTabSection } from "../app-store-connect/AscNewTabSection";
 import { ascViewEntry } from "../app-store-connect/ascViews";
+import { AppStoreConnectProviderLogo } from "@comma/ui/components/provider-brand-logos";
 import { ScrollArea } from "@comma/ui/components/scroll-area";
 
 const chatTabPrefix = "task:";
@@ -247,6 +248,7 @@ export function ChatSidebarSurface({
   const registry = useChatRegistry();
   const locale = useCommaLocale();
   const messages = useCommaMessages();
+  const navigate = useNavigate();
   const routerName = useRouterDisplayName();
   const { settings } = useCommaClientSettings();
   const {
@@ -422,11 +424,11 @@ export function ChatSidebarSurface({
   const handleBrowserInspection = useCallback(
     (inspection: Extract<BrowserSidebarInspectResult, { status: "selected" }>) => {
       if (!stageSelection || !inspectedConversationId) {
-        toast.error(messages.browser_not_ready());
+        toast.error(() => messages.browser_not_ready());
         return;
       }
       if (!stageSelection(inspectedConversationId, browserElementSelection(inspection)))
-        toast.warning(messages.chat_selections_full());
+        toast.warning(() => messages.chat_selections_full());
     },
     [inspectedConversationId, messages, stageSelection]
   );
@@ -466,33 +468,6 @@ export function ChatSidebarSurface({
         .finally(() => attempt.release());
     },
     [conversationHost, registry]
-  );
-
-  // App Store Connect work handed to the agent goes into the composer of the chat beside the sidebar; the person
-  // reads it and sends it. Beside no chat (the global browser), there is nowhere to hand it, and no button offers it.
-  const ascChat =
-    conversationHost &&
-    conversationHost.workspaceId !== "__global__" &&
-    conversationHost.conversationId !== "__global_browser__"
-      ? conversationHost
-      : undefined;
-  const ascHandOff = useMemo(
-    () =>
-      ascChat
-        ? async (text: string) => {
-            const attempt = registry.beginAttempt();
-            try {
-              await attempt.run(() =>
-                attempt
-                  .retain(ascChat.workspaceId, ascChat.groupId, ascChat.conversationId)
-                  .channel.prefillDraft(text)
-              );
-            } finally {
-              attempt.release();
-            }
-          }
-        : undefined,
-    [ascChat, registry]
   );
 
   const chats = displayedSession?.chats ?? [];
@@ -594,6 +569,37 @@ export function ChatSidebarSurface({
           "screen",
         ] as const
       ).find((surface) => availableSurfaces[surface]) ?? "chat");
+
+  // App Store Connect work handed to the agent goes into the composer of the chat beside the sidebar in the same
+  // workspace; the person reads it and sends it. Beside no chat or across workspaces, no button offers it.
+  const ascChat =
+    conversationHost &&
+    conversationHost.workspaceId !== "__global__" &&
+    conversationHost.conversationId !== "__global_browser__" &&
+    (activeSurface !== "asc" ||
+      Boolean(
+        activeAscPage && conversationHost.workspaceId === activeAscPage.workspaceId
+      ))
+      ? conversationHost
+      : undefined;
+  const ascHandOff = useMemo(
+    () =>
+      ascChat
+        ? async (text: string) => {
+            const attempt = registry.beginAttempt();
+            try {
+              await attempt.run(() =>
+                attempt
+                  .retain(ascChat.workspaceId, ascChat.groupId, ascChat.conversationId)
+                  .channel.prefillDraft(text)
+              );
+            } finally {
+              attempt.release();
+            }
+          }
+        : undefined,
+    [ascChat, registry]
+  );
   const activeTab =
     activeSurface === "file"
       ? `${fileTabPrefix}${activeFilePreview?.id ?? ""}`
@@ -743,17 +749,31 @@ export function ChatSidebarSurface({
           </span>
         ),
         id: mailTabId(preview.id),
-        label: preview.title?.trim() || source?.appName || "Mail",
+        label:
+          preview.title?.trim() || source?.appName || messages.mail_preview_label(),
         panelId: `chat-sidebar-mail-panel-${preview.id}`,
       };
     }),
     ...ascPages.map((page) => {
-      const entry = ascViewEntry(page.view);
+      if (page.view) {
+        const entry = ascViewEntry(page.view);
+        return {
+          closable: true,
+          icon: <entry.Icon className="size-4" />,
+          id: ascTabId(page.id),
+          label: entry.title(messages),
+          panelId: `chat-sidebar-asc-panel-${page.id}`,
+        };
+      }
       return {
         closable: true,
-        icon: <entry.Icon className="size-4" />,
+        icon: (
+          <span className="flex size-4 items-center justify-center [&>svg]:size-4">
+            <AppStoreConnectProviderLogo />
+          </span>
+        ),
         id: ascTabId(page.id),
-        label: entry.title(messages),
+        label: messages.asc_title(),
         panelId: `chat-sidebar-asc-panel-${page.id}`,
       };
     }),
@@ -1013,7 +1033,7 @@ export function ChatSidebarSurface({
                         consumeDraft: false,
                       });
                     } else {
-                      toast.info(messages.chat_browser_control_released());
+                      toast.info(() => messages.chat_browser_control_released());
                     }
                   }}
                   onInspectElement={
@@ -1034,25 +1054,10 @@ export function ChatSidebarSurface({
               ) : activeSurface === "browser" && activeBrowserPage?.id === page.id ? (
                 <BrowserNewTabPanel
                   key={page.id}
-                  onOpenAsc={(view, workspaceId) => {
-                    openAscPage(displayedHost, { view, workspaceId }, page.id);
-                  }}
-                  onOpenAscTask={(task, workspaceId) =>
-                    openChat(displayedHost, {
-                      ...task,
-                      kind: "agent_task",
-                      workspaceId,
-                    })
-                  }
                   onSubmitUrl={(url) => {
                     updateBrowserPage(displayedHost, page.id, { url });
                   }}
                   page={page}
-                  workspace={
-                    displayedHost.workspaceId === "__global__"
-                      ? ""
-                      : displayedHost.workspaceId
-                  }
                 />
               ) : null
             )}
@@ -1137,7 +1142,9 @@ export function ChatSidebarSurface({
                 key={widgetPage.id}
                 role="tabpanel"
                 id="chat-sidebar-widget-panel"
-                aria-label={widgetPage.widget.title ?? messages.home_widget_menu()}
+                aria-label={
+                  widgetPage.widget.title?.trim() || messages.home_widget_menu()
+                }
                 hidden={activeSurface !== "widget"}
                 style={{ display: activeSurface === "widget" ? "flex" : "none" }}
                 className="min-h-0 min-w-0 flex-1 flex-col"
@@ -1156,7 +1163,7 @@ export function ChatSidebarSurface({
                   key={page.id}
                   role="tabpanel"
                   id={`chat-sidebar-whiteboard-panel-${page.id}`}
-                  aria-label={page.title || messages.whiteboard_default_title()}
+                  aria-label={page.title?.trim() || messages.whiteboard_default_title()}
                   hidden={!shown}
                   style={{ display: shown ? "flex" : "none" }}
                   className="min-h-0 min-w-0 flex-1 flex-col"
@@ -1182,23 +1189,48 @@ export function ChatSidebarSurface({
                   key={page.id}
                   role="tabpanel"
                   id={`chat-sidebar-asc-panel-${page.id}`}
-                  aria-label={ascViewEntry(page.view).title(messages)}
+                  aria-label={
+                    page.view
+                      ? ascViewEntry(page.view).title(messages)
+                      : messages.asc_title()
+                  }
                   hidden={!shown}
                   style={{ display: shown ? "flex" : "none" }}
                   className="min-h-0 min-w-0 flex-1 flex-col"
                 >
-                  <AscPanel
-                    active={open && shown}
-                    onOpenTask={(task) =>
-                      openChat(displayedHost, {
-                        ...task,
-                        kind: "agent_task",
-                        workspaceId: page.workspaceId,
-                      })
-                    }
-                    view={page.view}
-                    workspace={page.workspaceId}
-                  />
+                  {page.view ? (
+                    <AscPanel
+                      active={open && shown}
+                      onOpenTask={(task) =>
+                        openChat(displayedHost, {
+                          ...task,
+                          kind: "agent_task",
+                          workspaceId: page.workspaceId,
+                        })
+                      }
+                      view={page.view}
+                      workspace={page.workspaceId}
+                    />
+                  ) : open && shown ? (
+                    <ScrollArea className="comma-asc-canvas min-h-0 flex-1">
+                      <div className="mx-auto flex w-full max-w-[640px] flex-col gap-2xl px-lg pb-4xl pt-lg">
+                        <AscNewTabSection
+                          installedIn={page.workspaceId}
+                          onOpen={(view, workspaceId) =>
+                            openAscPage(displayedHost, { view, workspaceId })
+                          }
+                          onOpenPlugins={() => void navigate({ to: "/plugins" })}
+                          onOpenTask={(task) =>
+                            openChat(displayedHost, {
+                              ...task,
+                              kind: "agent_task",
+                              workspaceId: page.workspaceId,
+                            })
+                          }
+                        />
+                      </div>
+                    </ScrollArea>
+                  ) : null}
                 </section>
               );
             })}
@@ -1293,7 +1325,7 @@ export function ChatSidebarSurface({
                   key={preview.id}
                   role="tabpanel"
                   id={`chat-sidebar-stillfail-panel-${preview.id}`}
-                  aria-label={preview.title ?? "still.fail"}
+                  aria-label={preview.title?.trim() || "still.fail"}
                   hidden={!shown}
                   style={{ display: shown ? "flex" : "none" }}
                   className="min-h-0 min-w-0 flex-1 flex-col"
@@ -1335,7 +1367,11 @@ export function ChatSidebarSurface({
                   key={preview.id}
                   role="tabpanel"
                   id={`chat-sidebar-mail-panel-${preview.id}`}
-                  aria-label={preview.title ?? "Mail"}
+                  aria-label={
+                    preview.title?.trim()
+                      ? preview.title
+                      : messages.mail_preview_label()
+                  }
                   hidden={!shown}
                   style={{ display: shown ? "flex" : "none" }}
                   className="min-h-0 min-w-0 flex-1 flex-col"
@@ -1572,9 +1608,41 @@ function ChatSidebarConversation({
   );
 }
 
+function browserInspectUnavailableMessage(code?: BrowserSidebarInspectUnavailableCode) {
+  switch (code) {
+    case "page_unavailable":
+      return browserMessages.browser_inspect_page_unavailable();
+    case "page_changed":
+      return browserMessages.browser_inspect_page_changed();
+    case "composer_unavailable":
+      return browserMessages.browser_inspect_composer_unavailable();
+    case "composer_activation_failed":
+      return browserMessages.browser_inspect_composer_activation_failed();
+    case "composer_closed":
+      return browserMessages.browser_inspect_composer_closed();
+    case "runtime_unavailable":
+      return browserMessages.browser_inspect_runtime_unavailable();
+    default:
+      return browserMessages.browser_selection_failed();
+  }
+}
+
+function browserPageMenuUnavailableMessage(
+  code?: BrowserSidebarPageMenuUnavailableCode
+) {
+  switch (code) {
+    case "runtime_unavailable":
+      return browserMessages.browser_menu_runtime_unavailable();
+    case "permissions_unreadable":
+      return browserMessages.browser_permissions_unreadable();
+    default:
+      return browserMessages.browser_menu_unavailable();
+  }
+}
+
 // Address/browser failures surface as a persistent error toast that clears
 // itself once the address recovers; the toolbar input still turns red.
-function useBrowserErrorToast(error: string | undefined) {
+function useBrowserErrorToast(error: ToastText | undefined) {
   const toastId = useRef<string | number | undefined>(undefined);
   useEffect(() => {
     if (!error) {
@@ -1608,30 +1676,21 @@ function useBrowserErrorToast(error: string | undefined) {
 }
 
 function BrowserNewTabPanel({
-  onOpenAsc,
-  onOpenAscTask,
   onSubmitUrl,
   page,
-  workspace,
 }: {
-  onOpenAsc: (view: AscViewName, workspaceId: string) => void;
-  /** Shows the Task an App Store Connect sign-in runs in. */
-  onOpenAscTask: (task: AscTaskTarget, workspaceId: string) => void;
   onSubmitUrl: (url: string) => void;
   page: ChatSidebarBrowserPage;
-  /** The sidebar's workspace, for what the page offers from its plugins; empty where it has none. */
-  workspace: string;
 }) {
   const [address, setAddress] = useState(page.url);
-  const [addressError, setAddressError] = useState<string | undefined>();
+  const [addressError, setAddressError] = useState<ToastText>();
   useBrowserErrorToast(addressError);
-  const ascWorkspace = useAscWorkspace(workspace);
   const messages = useCommaMessages();
 
   const submitAddress = () => {
     const url = normalizeBrowserAddress(address);
     if (!url) {
-      setAddressError(messages.browser_address_invalid());
+      setAddressError(() => () => messages.browser_address_invalid());
       return;
     }
     setAddressError(undefined);
@@ -1660,22 +1719,9 @@ function BrowserNewTabPanel({
         onForward={() => undefined}
         onReload={() => undefined}
       />
-      {ascWorkspace ? (
-        <ScrollArea className="comma-asc-canvas min-h-0 flex-1">
-          <div className="mx-auto flex w-full max-w-[640px] flex-col gap-2xl px-lg pb-4xl pt-lg">
-            <AscNewTabSection
-              installedIn={ascWorkspace}
-              onOpen={onOpenAsc}
-              onOpenTask={(task) => onOpenAscTask(task, ascWorkspace)}
-              query={address}
-            />
-          </div>
-        </ScrollArea>
-      ) : (
-        <div className="comma-chat-sidebar-browser-unavailable">
-          <p>{messages.asc_shell_browser_empty()}</p>
-        </div>
-      )}
+      <div className="comma-chat-sidebar-browser-unavailable">
+        <p>{messages.asc_shell_browser_empty()}</p>
+      </div>
     </section>
   );
 }
@@ -1719,10 +1765,8 @@ function BrowserSidebarPanel({
   const bridge = getNativeBridge();
   const messages = useCommaMessages();
   const [browserUnavailable, setBrowserUnavailable] = useState(false);
-  const [unavailableReason, setUnavailableReason] = useState<string | undefined>();
-  const updateAvailability = useCallback((available: boolean, reason?: string) => {
+  const updateAvailability = useCallback((available: boolean) => {
     setBrowserUnavailable(!available);
-    setUnavailableReason(available ? undefined : reason);
   }, []);
   const [browserState, setBrowserState] = useState<BrowserSidebarState>({
     ...(nativeState?.sessionId === sessionId
@@ -1737,12 +1781,17 @@ function BrowserSidebarPanel({
         }),
   });
   const [address, setAddress] = useState(page.url);
-  const [addressError, setAddressError] = useState<string | undefined>();
+  const [addressError, setAddressError] = useState<ToastText>();
   const [editingAddress, setEditingAddress] = useState(false);
   const [inspecting, setInspecting] = useState(false);
   const [importOpen, setImportOpen] = useState(false);
   useBrowserErrorToast(
-    addressError ?? (browserState.available ? browserState.reason : undefined)
+    addressError ??
+      (browserState.available && browserState.reason
+        ? browserState.reasonCode === "capacity"
+          ? browserMessages.browser_waiting_for_tab
+          : browserMessages.browser_load_failed
+        : undefined)
   );
   const panelGenerationRef = useRef(0);
   const panelMountedRef = useRef(false);
@@ -1812,7 +1861,7 @@ function BrowserSidebarPanel({
       }
       setBrowserState(state);
       onNativeStateChanged(state, capacityAttemptEpoch);
-      updateAvailability(state.available, state.reason);
+      updateAvailability(state.available);
       notifyAgentControlReturnIfNeeded(state);
     },
     [notifyAgentControlReturnIfNeeded, onNativeStateChanged, updateAvailability]
@@ -1820,7 +1869,7 @@ function BrowserSidebarPanel({
   useEffect(() => {
     if (nativeState?.sessionId !== sessionId) return;
     setBrowserState(nativeState);
-    updateAvailability(nativeState.available, nativeState.reason);
+    updateAvailability(nativeState.available);
     notifyAgentControlReturnIfNeeded(nativeState);
   }, [nativeState, notifyAgentControlReturnIfNeeded, sessionId, updateAvailability]);
   useEffect(() => {
@@ -1834,7 +1883,7 @@ function BrowserSidebarPanel({
 
   const openExternal = () => {
     void openUrlInExternalBrowser(page.url).catch(() =>
-      toast.error(messages.chat_open_browser_failed())
+      toast.error(() => messages.chat_open_browser_failed())
     );
   };
 
@@ -1851,20 +1900,20 @@ function BrowserSidebarPanel({
         return;
       }
       publishBrowserState(state);
-    } catch (error: unknown) {
+    } catch {
       if (
         !isCurrentPanelGeneration(panelGeneration) ||
         panelRequestGenerationRef.current !== requestGeneration
       ) {
         return;
       }
-      updateAvailability(false, error instanceof Error ? error.message : undefined);
+      updateAvailability(false);
     }
   };
   const submitAddress = async () => {
     const url = normalizeBrowserAddress(address);
     if (!url) {
-      setAddressError(messages.browser_address_invalid());
+      setAddressError(() => () => messages.browser_address_invalid());
       return;
     }
     if (openMiniAppRunLink(url)) return;
@@ -1883,16 +1932,14 @@ function BrowserSidebarPanel({
         return;
       }
       publishBrowserState(state);
-    } catch (error: unknown) {
+    } catch {
       if (
         !isCurrentPanelGeneration(panelGeneration) ||
         panelRequestGenerationRef.current !== requestGeneration
       ) {
         return;
       }
-      setAddressError(
-        error instanceof Error ? error.message : messages.browser_load_failed()
-      );
+      setAddressError(() => () => messages.browser_load_failed());
     }
   };
   const toggleInspection = async () => {
@@ -1920,14 +1967,13 @@ function BrowserSidebarPanel({
           onInspectElement?.(result);
           continue;
         }
-        if (result.status === "unavailable") toast.error(result.reason);
+        if (result.status === "unavailable")
+          toast.error(() => browserInspectUnavailableMessage(result.code));
         break;
       }
-    } catch (error: unknown) {
+    } catch {
       if (inspectionGenerationRef.current !== generation) return;
-      toast.error(
-        error instanceof Error ? error.message : messages.browser_selection_failed()
-      );
+      toast.error(() => messages.browser_selection_failed());
     } finally {
       if (inspectionGenerationRef.current === generation) setInspecting(false);
     }
@@ -2016,18 +2062,14 @@ function BrowserSidebarPanel({
                     .showPermissions({ sessionId, anchor })
                     .then((result) => {
                       if (result.status === "unavailable")
-                        toast.error(
-                          result.reason ?? messages.browser_menu_unavailable()
+                        toast.error(() =>
+                          browserPageMenuUnavailableMessage(result.code)
                         );
                       else if (result.picked === "import-sign-ins") setImportOpen(true);
                       else if (result.picked === "open-external") openExternal();
                     })
-                    .catch((error) =>
-                      toast.error(
-                        error instanceof Error
-                          ? error.message
-                          : messages.browser_menu_unavailable()
-                      )
+                    .catch(() =>
+                      toast.error(() => messages.browser_menu_unavailable())
                     );
                 }
               : undefined
@@ -2126,7 +2168,6 @@ function BrowserSidebarPanel({
       ) : (
         <BrowserUnavailable
           canOpenExternal={bridge.platform !== "electron"}
-          reason={unavailableReason ?? messages.browser_embedded_unavailable()}
           url={page.url}
         />
       )}
@@ -2259,7 +2300,7 @@ function NativeBrowserViewport({
     state: BrowserSidebarState,
     capacityAttemptEpoch?: number | undefined
   ) => void;
-  onAvailabilityChange: (available: boolean, reason?: string) => void;
+  onAvailabilityChange: (available: boolean) => void;
   sessionId: string;
   tabId: string;
   suppressed: boolean;
@@ -2369,7 +2410,7 @@ function NativeBrowserViewport({
         recoveryAttemptedRef.current = false;
         onAvailabilityChange(true);
       } else if (!state.available) {
-        onAvailabilityChange(false, state.reason);
+        onAvailabilityChange(false);
       } else if (state.reasonCode === "capacity") {
         capacityBlockedAttemptEpochRef.current ??=
           nativeCapacityBlockedAtEpochRef.current ?? nativeCapacityEpochRef.current;
@@ -2498,9 +2539,9 @@ function NativeBrowserViewport({
     void getNativeBridge()
       .browserSidebar.update({ ...placement, sessionId })
       .then((state) => settleState(state, viewportGeneration, undefined, requestIntent))
-      .catch((error: unknown) => {
+      .catch(() => {
         if (!isCurrentViewportIntent(viewportGeneration, requestIntent)) return;
-        onAvailabilityChange(false, error instanceof Error ? error.message : undefined);
+        onAvailabilityChange(false);
       });
   }, [
     isCurrentViewportIntent,
@@ -2606,17 +2647,14 @@ function NativeBrowserViewport({
                     openingIntent
                   )
                 )
-                .catch((error: unknown) => {
+                .catch(() => {
                   markNativeSurfaceHidden(nativeSurfaceId);
                   if (
                     !isCurrentViewportIntent(openingViewportGeneration, openingIntent)
                   ) {
                     return;
                   }
-                  onAvailabilityChange(
-                    false,
-                    error instanceof Error ? error.message : undefined
-                  );
+                  onAvailabilityChange(false);
                 });
             }
           }
@@ -2658,7 +2696,7 @@ function NativeBrowserViewport({
                 syncBounds();
               }
             })
-            .catch((error: unknown) => {
+            .catch(() => {
               if (!openedRef.current) markNativeSurfaceHidden(nativeSurfaceId);
               if (
                 !isCurrentViewportGeneration(latestViewportGeneration) ||
@@ -2669,14 +2707,11 @@ function NativeBrowserViewport({
               ) {
                 return;
               }
-              onAvailabilityChange(
-                false,
-                error instanceof Error ? error.message : undefined
-              );
+              onAvailabilityChange(false);
             });
         }
       })
-      .catch((error: unknown) => {
+      .catch(() => {
         if (!openedRef.current) markNativeSurfaceHidden(nativeSurfaceId);
         if (
           !isCurrentViewportGeneration(openingViewportGeneration) ||
@@ -2688,7 +2723,7 @@ function NativeBrowserViewport({
           return;
         }
         openingRef.current = false;
-        onAvailabilityChange(false, error instanceof Error ? error.message : undefined);
+        onAvailabilityChange(false);
       });
     return true;
   }, [
@@ -2784,14 +2819,11 @@ function NativeBrowserViewport({
             .then((state) =>
               settleState(state, viewportGeneration, undefined, requestIntent)
             )
-            .catch((error: unknown) => {
+            .catch(() => {
               if (!isCurrentViewportIntent(viewportGeneration, requestIntent)) {
                 return;
               }
-              onAvailabilityChange(
-                false,
-                error instanceof Error ? error.message : undefined
-              );
+              onAvailabilityChange(false);
             })
             .finally(() => {
               if (currentEpoch()) markNativeSurfaceHidden(nativeSurfaceId);
@@ -2888,13 +2920,10 @@ function NativeBrowserViewport({
           // The live view composites above the DOM again; the stand-in can go.
           if (currentEpoch()) clearSuppressionSnapshot();
         })
-        .catch((error: unknown) => {
+        .catch(() => {
           if (currentEpoch()) markNativeSurfaceHidden(nativeSurfaceId);
           if (!isCurrentViewportIntent(viewportGeneration, requestIntent)) return;
-          onAvailabilityChange(
-            false,
-            error instanceof Error ? error.message : undefined
-          );
+          onAvailabilityChange(false);
         });
     } else {
       clearSuppressionSnapshot();
@@ -2948,7 +2977,7 @@ function NativeBrowserViewport({
           openingCapacityEpoch
         )
       )
-      .catch((error: unknown) => {
+      .catch(() => {
         if (
           !isCurrentViewportGeneration(viewportGeneration) ||
           openRequestGenerationRef.current !== requestGeneration ||
@@ -2957,7 +2986,7 @@ function NativeBrowserViewport({
         ) {
           return;
         }
-        onAvailabilityChange(false, error instanceof Error ? error.message : undefined);
+        onAvailabilityChange(false);
       });
   }, [
     closeBeforeOpenSessionIds,
@@ -3120,17 +3149,15 @@ function wholePixelsDown(value: string) {
 
 function BrowserUnavailable({
   canOpenExternal,
-  reason,
   url,
 }: {
   canOpenExternal: boolean;
-  reason: string;
   url: string;
 }) {
   const messages = useCommaMessages();
   return (
     <div className="comma-chat-sidebar-browser-unavailable">
-      <p>{reason}</p>
+      <p>{messages.browser_embedded_unavailable()}</p>
       {needsDesktopApp() ? (
         <Button
           className="h-7 px-lg"

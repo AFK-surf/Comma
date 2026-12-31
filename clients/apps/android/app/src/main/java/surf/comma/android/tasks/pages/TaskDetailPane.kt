@@ -86,6 +86,10 @@ internal class TaskDetailPane(
     )
     private val refs = TaskRefDirectory(sessions, repository.state) { ids -> repository.setConversationTaskIds(refsKey(), ids) }
     private val labels = LiveLabels(
+        meetingWaiting = activity.getString(R.string.meeting_context_awaiting_recording),
+        meetingSaved = activity.getString(R.string.meeting_recording_saved),
+        meetingOff = activity.getString(R.string.meeting_recording_saved_summary_off),
+        meetingFailed = activity.getString(R.string.meeting_recording_import_failed),
         task = activity.getString(R.string.chat_task_ref),
         taskUnavailable = activity.getString(R.string.chat_task_unavailable),
         interactiveUnavailable = activity.getString(R.string.chat_interactive_unavailable),

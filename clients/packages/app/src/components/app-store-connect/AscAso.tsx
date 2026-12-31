@@ -1,3 +1,4 @@
+import { getLocale, messages as liveMessages } from "@comma/i18n";
 // The ASO tab: where the app stands in one App Store market. One card says how the storefront sees it (its rating
 // and its category chart); under it, one of three parts at a time, so none is a long scroll away: the search ranks
 // of its keywords, the reviews that wait for an answer, and the page text that decides the ranks, edited in place.
@@ -536,7 +537,8 @@ export function AscAsoView({
   const { value: next } = useTopic(
     pending
       ? { topic: "ascView", workspace, view: "aso", app: "", country: pending }
-      : null
+      : null,
+    { lingerMs: 0 }
   );
   useEffect(() => {
     if (!pending) return;
@@ -546,12 +548,12 @@ export function AscAsoView({
     }
     if (next?.status === "ready" && next.data) onCountryChange(pending);
     else if (next?.status === "error") {
-      toast.error(
-        messages.asc_aso_market_failed({ market: regionName(pending, locale) })
+      toast.error(() =>
+        liveMessages.asc_aso_market_failed({ market: regionName(pending, getLocale()) })
       );
       setPending(null);
     }
-  }, [pending, country, next, onCountryChange, messages, locale]);
+  }, [pending, country, next, onCountryChange]);
   const pickMarket = (code: string) => {
     if (code === country) {
       setPending(null);

@@ -317,8 +317,9 @@ function CloudVmSection({
               className="bft-btn bft-btn-sm"
               onClick={() =>
                 confirm.ask({
-                  title: t.removeRunner,
+                  title: t.removeRunnerTitle(runnerName),
                   description: t.removeRunnerBody(runnerName),
+                  cancelLabel: t.keepAuthorization,
                   confirmLabel: t.removeRunner,
                   action: () =>
                     api
@@ -655,11 +656,12 @@ function DevicesSection({
                                     label: t.disconnect,
                                     onAction: () =>
                                       confirm.ask({
-                                        title: t.disconnectTitle,
+                                        title: t.disconnectTitle(deviceName(device)),
                                         description: t.disconnectBody(
                                           deviceName(device)
                                         ),
-                                        confirmLabel: t.disconnect,
+                                        cancelLabel: t.keepConnected,
+                                        confirmLabel: t.disconnectConfirm,
                                         action: () =>
                                           api
                                             .disconnectDevice(org, project, device.id)
@@ -674,9 +676,10 @@ function DevicesSection({
                               destructive: true,
                               onAction: () =>
                                 confirm.ask({
-                                  title: t.deleteTitle,
+                                  title: t.deleteTitle(deviceName(device)),
                                   description: t.deleteBody(deviceName(device)),
-                                  confirmLabel: t.delete,
+                                  cancelLabel: t.keepDevice,
+                                  confirmLabel: t.deleteConfirm,
                                   action: () =>
                                     api
                                       .deleteDevice(org, project, device.id)

@@ -305,6 +305,7 @@ pub struct RoutinesFeed {
   failure : String
   discovering : Bool
   refreshing : Bool
+  server_refreshing : Bool
   sources : Array[RoutineSource]
   known_sources : Array[RoutineSource]
   summary_links : Array[SummaryLink]
@@ -355,6 +356,7 @@ pub let routines_none : RoutinesFeed = RoutinesFeed::{
   failure: "",
   discovering: false,
   refreshing: false,
+  server_refreshing: false,
   sources: [],
   known_sources: [],
   summary_links: [],
@@ -484,6 +486,16 @@ pub struct NewTaskComputerRuns {
 }
 
 pub let new_task_computer_none : NewTaskComputerRuns = NewTaskComputerRuns::{ station: "", loading: false, failed: "", runs: [] }
+
+///|
+/// Per-station identity and health metadata shown in the New Task machine menu and problem callout.
+#derive(Eq)
+pub struct NewTaskMachineFact {
+  pub id : String
+  pub is_local : Bool
+  pub auth_required : Bool
+  pub no_models : Bool
+}
 
 ///|
 /// How many devices' station choices are kept (newTaskChoice.ts `MAX_WORKSPACES`).
@@ -744,10 +756,11 @@ fn AppModel::followups(self : AppModel, a : AppAction) -> Array[Effect] {
     }
     AppAction::RecommendationsLoaded(f) => {
       let next = self.without_hidden(f)
-      if signals::untracked(fn() { self.recommendations.get() }) != next {
+      let previous = signals::untracked(fn() { self.recommendations.get() })
+      if previous != next {
         self.recommendations.set(next)
+        self.briefing_credit_notice(previous, next)
       }
-      self.briefing_credit_notice(next)
       none
     }
     AppAction::UpcomingMeetingsLoaded(u) => {
@@ -866,6 +879,7 @@ fn AppModel::followups(self : AppModel, a : AppAction) -> Array[Effect] {
             // (the person's choice: no list read after moves it)
             self.new_task_kept.set(None)
             self.new_task_auto_computer = ""
+            self.new_task_exhausted_to_cloud = false
             match t {
               NewTaskTarget::TargetStation(device, station) => self.remember_station(device, station)
               _ => ()
@@ -915,6 +929,7 @@ fn AppModel::followups(self : AppModel, a : AppAction) -> Array[Effect] {
         self.new_task_devices_known.set(devices_known)
       }
       self.settle_new_task_place()
+      self.maybe_promote_late_computer()
       none
     }
     AppAction::OauthHandleCaptured(h) => {
@@ -986,8 +1001,10 @@ fn AppModel::forget_followups(self : AppModel) -> Unit {
   self.new_task_kept.set(None)
   self.new_task_remembered_place_holds_for.set("")
   self.new_task_auto_computer = ""
+  self.new_task_exhausted_to_cloud = false
   self.new_task_exhausted_auto.clear()
   self.new_task_computer.set(new_task_computer_none)
+  self.new_task_machine_facts.set([])
   self.new_task_station_runs.set([])
   self.new_task_computer_devices.set([])
 }
@@ -1124,14 +1141,67 @@ fn AppModel::maybe_fallback_auto_computer(self : AppModel) -> Unit {
         None => ()
       }
       if next_id != "" {
+        self.new_task_exhausted_to_cloud = false
         self.new_task_auto_computer = next_id
         self.new_task.set(Some(NewTaskDraft::{ ..d, target: NewTaskTarget::TargetComputer(next_id) }))
       } else {
         self.new_task_auto_computer = ""
+        self.new_task_exhausted_to_cloud = true
         self.new_task.set(Some(NewTaskDraft::{ ..d, target: NewTaskTarget::TargetCloud }))
       }
+      self.new_task_remembered_place_holds_for.set("")
     }
     _ => ()
+  }
+}
+
+///|
+/// When auto-probing previously exhausted all then-online computers (or found none online on cold start before the
+/// bundled desktop Connector finished handshaking) and fell back to `TargetCloud`, promotes to a newly arrived
+/// non-exhausted online computer (such as `This computer`) while the draft is still being edited on `TargetCloud`.
+fn AppModel::maybe_promote_late_computer(self : AppModel) -> Unit {
+  if !self.new_task_exhausted_to_cloud || signals::untracked(fn() { self.workspace_team.get() }) ||
+    signals::untracked(fn() { self.new_task_for.get() }) == new_task_choices_for {
+    return
+  }
+  match signals::untracked(fn() { self.new_task.get() }) {
+    Some(d) if d.stage != NewTaskStage::NewTaskStarting && d.collaborators.length() == 0 && !d.asking &&
+      d.target == NewTaskTarget::TargetCloud =>
+      match signals::untracked(fn() { self.new_task_roster.get() }) {
+        Some(roster) => {
+          let mut next_id = ""
+          for x in roster {
+            if x.1 && !self.new_task_exhausted_auto.contains(x.0) && next_id == "" {
+              next_id = x.0
+            }
+          }
+          if next_id != "" {
+            self.new_task_exhausted_to_cloud = false
+            self.new_task_auto_computer = next_id
+            self.new_task.set(Some(NewTaskDraft::{ ..d, target: NewTaskTarget::TargetComputer(next_id) }))
+          }
+        }
+        None => ()
+      }
+    _ => ()
+  }
+}
+
+///|
+/// Whether the New task window is still probing an auto-picked computer whose runnable profiles have not answered yet.
+/// Attachments wait to upload until the auto-picked computer settles so a 0-model computer never receives a speculative
+/// upload that is immediately cancelled on fallback.
+pub fn AppModel::is_probing_new_task_auto_computer(self : AppModel) -> Bool {
+  if self.new_task_auto_computer == "" || signals::untracked(fn() { self.workspace_team.get() }) {
+    return false
+  }
+  match signals::untracked(fn() { self.new_task.get() }) {
+    Some(d) if d.stage != NewTaskStage::NewTaskStarting && d.collaborators.length() == 0 && !d.asking &&
+      d.target == NewTaskTarget::TargetComputer(self.new_task_auto_computer) => {
+      let c = signals::untracked(fn() { self.new_task_computer.get() })
+      c.station != self.new_task_auto_computer || c.loading
+    }
+    _ => false
   }
 }
 
@@ -1156,15 +1226,21 @@ pub fn AppModel::settle_new_task_place(self : AppModel) -> Unit {
               }
             _ => true
           }
+          let is_choices_editor = signals::untracked(fn() { self.new_task_for.get() }) == new_task_choices_for
           let auto_picked = match kept {
             Some(NewTaskKept::KeptNothing) => true
-            Some(NewTaskKept::KeptPlace(k)) => t != k
+            Some(NewTaskKept::KeptPlace(k)) =>
+              t != k || (!is_choices_editor && (k is NewTaskTarget::TargetComputer(_)))
             None => false
           }
           self.new_task_auto_computer = match t {
             NewTaskTarget::TargetComputer(id) if auto_picked && !signals::untracked(fn() { self.workspace_team.get() }) => id
             _ => ""
           }
+          self.new_task_exhausted_to_cloud = auto_picked &&
+            !is_choices_editor &&
+            !signals::untracked(fn() { self.workspace_team.get() }) &&
+            t == NewTaskTarget::TargetCloud
           if t != d.target {
             self.new_task.set(Some(NewTaskDraft::{ ..d, target: t }))
           }
@@ -2679,21 +2755,13 @@ pub fn is_plain_prose(p : Prose) -> Bool {
 
 
 ///|
-/// The briefing could not be made for want of credits (RouteScreens.tsx: its envelope `error` or `stale` with
-/// `lastError: insufficient_credits`): the shared out-of-credits notice (`out-of-credits`, outOfCredits.ts
-/// `showOutOfCreditsToast`), once a workspace until the briefing stops saying it; a team's workspace says the team's
-/// words, a person's the briefing's own (`recommendations_out_of_credits_*`), Add credits or View usage opening Usage &
-/// billing (`out_of_credits`).
-fn AppModel::briefing_credit_notice(self : AppModel, f : RoutinesFeed) -> Unit {
-  let out = f.workspace != "" && (f.state == "error" || f.state == "stale") && f.last_error == "insufficient_credits"
-  if !out {
-    self.rich.briefing_credit_ws = ""
+/// Show the credit notice once when a server-confirmed briefing run ends with a credit error.
+fn AppModel::briefing_credit_notice(self : AppModel, previous : RoutinesFeed, f : RoutinesFeed) -> Unit {
+  if !previous.server_refreshing || previous.state != "refreshing" || previous.workspace != f.workspace || f.workspace == "" ||
+    f.server_refreshing || f.refreshing || f.failure != "" ||
+    (f.state != "error" && f.state != "stale") || f.last_error != "insufficient_credits" {
     return
   }
-  if self.rich.briefing_credit_ws == f.workspace {
-    return
-  }
-  self.rich.briefing_credit_ws = f.workspace
   let team = signals::untracked(fn() { self.workspace_team.get() })
   self.say(
     "",

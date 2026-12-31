@@ -481,6 +481,8 @@ struct FakeScreens {
   mut full : (Double, Double, Double, Double)
   mut work : (Double, Double, Double, Double)
   mut live : Bool
+  // (how often it was asked whether the sheet is still open)
+  mut asked : Int
 }
 
 fn FakeScreens::ports(self : FakeScreens) -> SheetPorts {
@@ -494,7 +496,10 @@ fn FakeScreens::ports(self : FakeScreens) -> SheetPorts {
       self.closed.push(wid)
       self.live = false
     },
-    is_open: fn(_wid : Int) { self.live },
+    is_open: fn(_wid : Int) {
+      self.asked = self.asked + 1
+      self.live
+    },
     full: fn(_wid : Int) { self.full },
     work: fn(_wid : Int) { self.work },
     frame: fn(wid : Int, x : Double, y : Double, w : Double, h : Double) { self.frames.push((wid, x, y, w, h)) },
@@ -510,7 +515,7 @@ fn FakeScreens::ports(self : FakeScreens) -> SheetPorts {
 
 fn fake_screens() -> FakeScreens {
   // (a 1512 × 982 display, its menu bar 33 high, the Dock 74 high along its foot)
-  FakeScreens::{ specs: [], closed: [], frames: [], levels: [], clicks: [], fronts: [], mains: [], full: (0.0, 0.0, 1512.0, 982.0), work: (0.0, 33.0, 1512.0, 875.0), live: false }
+  FakeScreens::{ specs: [], closed: [], frames: [], levels: [], clicks: [], fronts: [], mains: [], full: (0.0, 0.0, 1512.0, 982.0), work: (0.0, 33.0, 1512.0, 875.0), live: false, asked: 0 }
 }
 
 test "sheet: below the menu bar over the Dock, at the menu bar's level, the main window aside; it exits as the light lifts" {
@@ -538,18 +543,17 @@ test "sheet: below the menu bar over the Dock, at the menu bar's level, the main
   scr.work = (0.0, 25.0, 1512.0, 957.0)
   s.fit()
   debug_assert(scr.frames.length() == 1, "a shorter menu bar: moved")
-  // (Start chatting: its words leave, the light lifts, then it closes and the main window comes back)
+  b.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::OnboardingV2Leaving))
+  t.frame(ms=16.0)
+  debug_assert(s.exiting && scr.clicks == [false, true] && scr.closed == [] && scr.mains == [false])
   b.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::OnboardingClose))
   t.frame(ms=16.0)
-  debug_assert(scr.clicks == [false, true], "Exit immediately sets ignores_mouse(true) so fading sheet never swallows clicks")
-  debug_assert(scr.closed.length() == 0, "still there while the light lifts")
-  t.run_for(comma_tokens::ms_dialog_exit + comma_tokens::ms_onboarding_exit + 50.0)
   debug_assert(scr.closed == [3] && scr.mains == [false, true] && s.closed == 1, "closed after the exit; the main window back in front")
   t.dispose()
   comma_app::set_onboarding_windowed(false)
 }
 
-test "sheet: exit timer fires on visible sheet window even when hidden Window 0 stops pumping frames" {
+test "sheet: visible sheet closes on Exit even when hidden Window 0 stops pumping frames" {
   let b = signed_in_bridge()
   let scr = fake_screens()
   let sheets : Array[OnboardingSheet] = []
@@ -567,12 +571,11 @@ test "sheet: exit timer fires on visible sheet window even when hidden Window 0 
   t_main.dispose()
   let t_sheet = ui::Tester::tree(fn(root : view::View) { s.tree(root) }, w=1512.0, h=949.0)
   t_sheet.frame(ms=16.0)
-  // (trigger exit while only the visible sheet window is pumping frames)
+  b.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::OnboardingV2Leaving))
+  t_sheet.frame(ms=16.0)
+  debug_assert(s.exiting && scr.clicks == [false, true] && scr.closed == [] && scr.mains == [false])
   b.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::OnboardingClose))
   t_sheet.frame(ms=16.0)
-  debug_assert(scr.clicks == [false, true], "mouse pass-through enabled immediately on Exit")
-  debug_assert(scr.closed.length() == 0 && scr.mains == [false], "still open while light lifts")
-  t_sheet.run_for(comma_tokens::ms_dialog_exit + comma_tokens::ms_onboarding_exit + 50.0)
   debug_assert(scr.closed == [3] && scr.mains == [false, true] && s.wid == 0 && s.closed == 1, "sheet closes and restores main window with zero Window 0 frames")
   t_sheet.dispose()
   comma_app::set_onboarding_windowed(false)
@@ -659,13 +662,53 @@ test "sheet: external close via when_window_closed restores hidden main window a
   s.close_now()
   debug_assert(s.closed == 1 && mains == [false, true], "close_now after external close is idempotent")
   // (active close_now clears wid before window_close_here fires when_window_closed, so closed is counted once)
-  b.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::OnboardingBeginDesktop(true, true)))
+  b.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::OnboardingReplayDesktop(true, true)))
   t.frame(ms=16.0)
   let sheet_wid2 = s.wid
   debug_assert(sheet_wid2 > 0 && mains == [false, true, false], "second sheet opened")
   s.close_now()
   t.frame(ms=16.0)
   debug_assert(s.wid == 0 && s.closed == 2 && mains == [false, true, false, true], "active close_now does not double-trigger external close")
+  t.dispose()
+  comma_app::set_onboarding_windowed(false)
+}
+
+test "sheet: one listener asks whether it is still open, only while it is, however often its tree is made" {
+  let b = signed_in_bridge()
+  let scr = fake_screens()
+  let s = install_onboarding_sheet(b, ports=scr.ports())
+  let there = signals::signal(true)
+  let t = ui::Tester::tree(fn(root : view::View) {
+    root.show(fn() { there.get() }, fn(v : view::View) -> Unit { s.follow(v) }, at_once=true)
+  })
+  // (how often one frame asks)
+  let asks = fn() -> Int {
+    let was = scr.asked
+    t.frame(ms=16.0)
+    scr.asked - was
+  }
+  t.frame(ms=16.0)
+  debug_assert(asks() == 0 && s.watch is None, "none open, nothing asked")
+  b.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::OnboardingBeginDesktop(true, true)))
+  t.frame(ms=16.0)
+  debug_assert(s.wid != 0 && asks() == 1, "open: once a frame")
+  there.set(false)
+  t.frame(ms=16.0)
+  debug_assert(s.wid != 0 && asks() == 0 && s.watch is None, "the tree that follows it gone: nobody asks")
+  there.set(true)
+  t.frame(ms=16.0)
+  debug_assert(s.opened == 1 && asks() == 1, "made again: once a frame, not once for each time it was made")
+  // (closed by the system: found so, the main window back, and asked no more)
+  scr.live = false
+  t.frame(ms=16.0)
+  debug_assert(s.wid == 0 && scr.mains == [false, true], "closed by the system: the main window back")
+  debug_assert(asks() == 0 && s.watch is None, "and nobody asks after it")
+  // (and none is left by one closed as the onboarding ends)
+  b.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::OnboardingBeginDesktop(true, true)))
+  t.frame(ms=16.0)
+  debug_assert(s.opened == 2 && asks() == 1, "open again")
+  s.close_now()
+  debug_assert(asks() == 0 && s.watch is None, "closed: nobody asks")
   t.dispose()
   comma_app::set_onboarding_windowed(false)
 }
@@ -709,6 +752,8 @@ struct FakeAudio {
   mut opened : Int
   mut closed : Int
   mut now : Double
+  // (how often the time was asked for: once each time packets are made)
+  mut asked : Int
 }
 
 fn FakeAudio::ports(self : FakeAudio) -> AudioPorts {
@@ -720,7 +765,10 @@ fn FakeAudio::ports(self : FakeAudio) -> AudioPorts {
     },
     packet: fn(_id : Int, b : Bytes) { self.packets.push(b) },
     close: fn(_id : Int) { self.closed = self.closed + 1 },
-    now: fn() { self.now },
+    now: fn() {
+      self.asked = self.asked + 1
+      self.now
+    },
   }
 }
 
@@ -763,7 +811,7 @@ fn sample_at(p : Bytes, i : Int) -> Int {
 }
 
 test "sound: the intro waits for the output's gain, plays at the person's volume, mutes at once and fades as the light lifts" {
-  let au = FakeAudio::{ packets: [], opened: 0, closed: 0, now: 1000.0 }
+  let au = FakeAudio::{ packets: [], opened: 0, closed: 0, now: 1000.0, asked: 0 }
   let (worker, _ctx) : (ui::Worker[SoundCmd, SoundEv], ui::WorkerCtx[SoundCmd, SoundEv]) = ui::Worker::pair()
   let p = SoundPlayer::new(worker, "", ports=au.ports())
   let port = p.port()
@@ -795,6 +843,39 @@ test "sound: the intro waits for the output's gain, plays at the person's volume
   worker.close()
 }
 
+test "sound: one listener makes its packets, only while a sound plays, however often it is followed" {
+  let au = FakeAudio::{ packets: [], opened: 0, closed: 0, now: 1000.0, asked: 0 }
+  let (worker, _ctx) : (ui::Worker[SoundCmd, SoundEv], ui::WorkerCtx[SoundCmd, SoundEv]) = ui::Worker::pair()
+  let p = SoundPlayer::new(worker, "", ports=au.ports())
+  let port = p.port()
+  // (a second of intro, 200 ms of it handed over ahead)
+  p.said(SoundEv::Loaded("intro", wav_samples(wav_of(48000, 10000)).unwrap_or([]).to_imm()))
+  p.said(SoundEv::Output(0.3))
+  // (its window's tree made twice)
+  let t = ui::Tester::tree(fn(_root : view::View) { p.follow(); p.follow() })
+  // (how often one frame makes packets)
+  let makes = fn() -> Int {
+    let was = au.asked
+    au.now = au.now + 20.0
+    t.frame(ms=20.0)
+    au.asked - was
+  }
+  debug_assert(makes() == 0 && p.hook is None, "silent: nobody listens to the frames")
+  (port.intro)(1.0)
+  debug_assert(au.packets.length() == 10, "begun")
+  for i in 0..<40 {
+    debug_assert(p.hook is Some(_) && makes() == 1 && au.packets.length() == 11 + i, "frame \{i}: one packet, made once: \{au.packets.length()}")
+  }
+  debug_assert(!p.playing() && makes() == 0 && p.hook is None, "played out: nobody listens")
+  // (stopped as it plays, and begun again)
+  (port.intro)(1.0)
+  debug_assert(makes() == 1, "again")
+  (port.stop)()
+  debug_assert(makes() == 0 && p.hook is None, "stopped: nobody listens")
+  t.dispose()
+  worker.close()
+}
+
 test "sound: a file that is not 48 kHz stereo PCM16 is no sound; the output's gain is 0.7 only over half" {
   let b = wav_of(4, 5)
   b[24] = 0x44.to_byte()
@@ -804,7 +885,7 @@ test "sound: a file that is not 48 kHz stereo PCM16 is no sound; the output's ga
 }
 
 test "sound: volume change or mute before async output-volume arrives updates pending intro level" {
-  let au = FakeAudio::{ packets: [], opened: 0, closed: 0, now: 1000.0 }
+  let au = FakeAudio::{ packets: [], opened: 0, closed: 0, now: 1000.0, asked: 0 }
   let (worker, _ctx) : (ui::Worker[SoundCmd, SoundEv], ui::WorkerCtx[SoundCmd, SoundEv]) = ui::Worker::pair()
   let p = SoundPlayer::new(worker, "", ports=au.ports())
   let port = p.port()
@@ -818,7 +899,7 @@ test "sound: volume change or mute before async output-volume arrives updates pe
   (port.stop)()
   worker.close()
   // (partial volume while pending: starts at 25% * 0.7 = 1750)
-  let au2 = FakeAudio::{ packets: [], opened: 0, closed: 0, now: 1000.0 }
+  let au2 = FakeAudio::{ packets: [], opened: 0, closed: 0, now: 1000.0, asked: 0 }
   let (worker2, _ctx2) : (ui::Worker[SoundCmd, SoundEv], ui::WorkerCtx[SoundCmd, SoundEv]) = ui::Worker::pair()
   let p2 = SoundPlayer::new(worker2, "", ports=au2.ports())
   let port2 = p2.port()

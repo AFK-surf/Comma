@@ -775,3 +775,31 @@ pub fn meeting_summary_title(summary : String) -> Option[String] {
   }
   None
 }
+
+///| Desktop notices share their type with cloud meeting dispatches.
+pub fn meeting_message_kind(msg : SalixMessage) -> Option[String] {
+  if msg.from_platform() { return None }
+  match message_type(msg) {
+    Some("meeting_context") if msg.visible_text().trim().to_string() == "Meeting detected. Waiting for recording." => Some("awaiting_recording")
+    Some("meeting_recording_failed") => Some("recording_failed")
+    Some("meeting_recording") => {
+      let body = msg.visible_text().trim().to_string()
+      if body == "Meeting audio saved. Smart summary is off." {
+        Some("recording_saved_summary_off")
+      } else if body.starts_with("Process this saved meeting recording") {
+        Some("recording_instructions")
+      } else { None }
+    }
+    _ => None
+  }
+}
+
+///| Server excerpts lack the source message type.
+pub fn meeting_excerpt_kind(text : String) -> Option[String] {
+  let body = text.trim().to_string()
+  if body == "Meeting detected. Waiting for recording." { return Some("awaiting_recording") }
+  if body.starts_with("Process this saved meeting recording") { return Some("recording_saved") }
+  if body == "Meeting audio saved. Smart summary is off." { return Some("recording_saved_summary_off") }
+  if body.starts_with("Could not import the meeting recording from the desktop device after retries.") { return Some("recording_failed") }
+  None
+}

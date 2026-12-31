@@ -13,7 +13,7 @@
     <string name="call_microphone_title">Allow microphone access</string>
     <string name="call_microphone_message">Calls need the microphone. Allow Comma to use the microphone in Android Settings, then start the call again.</string>
     <string name="call_microphone_open_settings">Open Settings</string>
-    <string name="call_output_failed">Could not change audio output.</string>
+    <string name="call_output_failed">Could not change audio output. Try again.</string>
     <string name="call_minimize">Minimize call</string>
     <string name="call_expand">Expand call</string>
     <string name="call_mute">Mute</string>

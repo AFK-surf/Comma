@@ -28,6 +28,7 @@ defmodule SalixMeetNative.ASR do
   def start(opts), do: GenServer.start(__MODULE__, opts)
 
   def pcm(asr, track, start, pcm), do: send(asr, {:pcm, track, start, pcm})
+  def track_attempt(asr, track, attempt), do: send(asr, {:track_attempt, track, attempt})
   def route(asr, track, device), do: send(asr, {:route, track, device})
   def participant_name(asr, device, name), do: send(asr, {:name, device, name})
   def track_end(asr, track), do: send(asr, {:track_end, track})
@@ -77,6 +78,11 @@ defmodule SalixMeetNative.ASR do
      apply_actions(state, id, %{track | segmenter: segmenter, idle: {idle, token}}, actions)}
   end
 
+  def handle_info({:track_attempt, id, attempt}, state) do
+    track = %{track(state, id) | attempt: attempt}
+    {:noreply, put_in(state.tracks[id], track)}
+  end
+
   def handle_info({:route, id, device}, state) do
     state = flush(state, id)
     {:noreply, put_in(state.tracks[id].device, device)}
@@ -96,8 +102,14 @@ defmodule SalixMeetNative.ASR do
 
   def handle_info({:final, segment, result}, state) do
     case state.segments[segment] do
-      %{} = meta -> send(state.subscriber, {:meet_asr, caption(state, meta, result)})
-      nil -> :ok
+      %{attempt: nil} = meta ->
+        send(state.subscriber, {:meet_asr, caption(state, meta, result)})
+
+      %{attempt: attempt} = meta ->
+        send(state.subscriber, {:meet_asr, caption(state, meta, result), attempt})
+
+      nil ->
+        :ok
     end
 
     {:noreply, state}
@@ -121,7 +133,13 @@ defmodule SalixMeetNative.ASR do
 
   defp track(state, id),
     do:
-      Map.get(state.tracks, id, %{segmenter: %Segmenter{}, segment: nil, device: nil, idle: nil})
+      Map.get(state.tracks, id, %{
+        segmenter: %Segmenter{},
+        segment: nil,
+        device: nil,
+        attempt: nil,
+        idle: nil
+      })
 
   defp flush(state, id) do
     track = track(state, id)
@@ -136,7 +154,7 @@ defmodule SalixMeetNative.ASR do
         {:open, start}, {track, state} ->
           {:ok, segment} = Segment.start(provider: state.provider, config: state.config)
           Process.monitor(segment)
-          meta = %{device: track.device, start: start}
+          meta = %{device: track.device, start: start, attempt: track.attempt}
           {%{track | segment: segment}, put_in(state.segments[segment], meta)}
 
         {:audio, pcm}, {%{segment: segment}, _} = acc when is_pid(segment) ->

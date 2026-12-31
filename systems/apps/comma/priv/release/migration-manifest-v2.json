@@ -9539,6 +9539,63 @@
         "postgres.column/agent_vmm_registrations.station_vmm_lease_expires_at=present-nullable"
       ],
       "repair": "rerun_step"
+    },
+    {
+      "id": "salix-20261231010000",
+      "owner": "salix_store",
+      "store": "postgres",
+      "version": 20261231010000,
+      "phase": "expand",
+      "source": "systems/apps/salix_store/priv/repo/migrations/20261231010000_add_index_synced_at_to_salix_stillfail_stations.exs",
+      "checksum": "sha256:99283095512e33c90956ae0abebd0fd30dda398a93469db8bd7e46aec2b16e99",
+      "execution": {
+        "transactional": true,
+        "idempotent": true,
+        "timeoutSeconds": 60
+      },
+      "postconditions": [
+        "postgres.column/salix_stillfail_stations.index_synced_at=present-nullable"
+      ],
+      "repair": "rerun_step"
+    },
+    {
+      "id": "comma-20261231090000",
+      "owner": "comma_core",
+      "store": "postgres",
+      "version": 20261231090000,
+      "phase": "expand",
+      "source": "systems/apps/comma_core/priv/repo/migrations/20261231090000_add_afk_id_provider.exs",
+      "checksum": "sha256:ca6c5d3999c37dfcd17e370dd1bdadd8ca8ee6f97dc5dacd2fef781a48c3aea1",
+      "execution": {
+        "transactional": false,
+        "idempotent": true,
+        "lockBudgetSeconds": 5,
+        "timeoutSeconds": 60
+      },
+      "postconditions": [
+        "postgres.comma_user_identities.provider_valid=afk_id-added-new-writes-enforced",
+        "postgres.index/comma_user_identities_afk_id_owner_unique=valid",
+        "postgres.comma_auth_sessions.source_method_valid=afk_id-added-new-writes-enforced"
+      ],
+      "repair": "concurrent_index_retry"
+    },
+    {
+      "id": "analytics-20261231000001",
+      "owner": "analytics",
+      "store": "clickhouse",
+      "version": 20261231000001,
+      "source": "systems/apps/salix_analytics/priv/clickhouse/migrations/20261231000001_slack_search_indexes_and_backfill.sql",
+      "checksum": "sha256:c2d6d52a7406d05204ee2906cd57a70294327700f0cee259ae60879231fa6711",
+      "execution": {
+        "transactional": false,
+        "idempotent": true,
+        "timeoutSeconds": 600
+      },
+      "postconditions": [
+        "clickhouse.index/slack_messages.idx_text_body_lower=present",
+        "clickhouse.index/slack_message_search_documents.idx_search_text_lower=present"
+      ],
+      "repair": "inspect_statement_postconditions_then_rerun_exact_version"
     }
   ],
   "orderingConstraints": [

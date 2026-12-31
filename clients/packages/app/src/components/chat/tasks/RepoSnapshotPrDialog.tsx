@@ -285,15 +285,18 @@ export function RepoSnapshotPrDialog({
         title: title.trim(),
         body,
       });
-      toast.success(messages.repo_snapshot_pr_opened({ number: String(made.number) }), {
-        actions: [
-          {
-            label: messages.repo_snapshot_pr_view(),
-            onPress: () => void openNativePlatformExternalUrl(made.url),
-          },
-        ],
-        testId: "repo-snapshot-pr-opened",
-      });
+      toast.success(
+        () => messages.repo_snapshot_pr_opened({ number: String(made.number) }),
+        {
+          actions: [
+            {
+              label: () => messages.repo_snapshot_pr_view(),
+              onPress: () => void openNativePlatformExternalUrl(made.url),
+            },
+          ],
+          testId: "repo-snapshot-pr-opened",
+        }
+      );
       onOpened();
       onClose();
     } catch (error) {

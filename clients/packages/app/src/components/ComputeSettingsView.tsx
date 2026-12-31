@@ -1,4 +1,4 @@
-import { useEffect, useRef, type ReactNode } from "react";
+import { useEffect, useId, useRef, useState, type ReactNode } from "react";
 import { useCommaMessages } from "@comma/i18n/react";
 import { Button } from "@comma/ui/components/Button";
 import { InputField } from "@comma/ui/components/input";
@@ -23,6 +23,15 @@ import type { useComputeSettingsController } from "./useComputeSettingsControlle
 import type { ComputeWorkload as CommaComputeWorkload } from "@comma/core/contract";
 import { needsDesktopApp } from "./DesktopAppPrompt";
 import { formatSandboxBytes } from "./computeNodeCard";
+
+function SandboxFact({ label, value }: { label: string; value: string }) {
+  return (
+    <div className="min-w-0">
+      <dt className="text-xs text-tertiary">{label}</dt>
+      <dd className="wrap-anywhere text-primary">{value}</dd>
+    </div>
+  );
+}
 
 type Controller = ReturnType<typeof useComputeSettingsController>;
 
@@ -143,8 +152,15 @@ export function ComputeSettingsView({
   );
 
   const card = c.card;
+  const detailsId = useId();
+  const [expanded, setExpanded] = useState(false);
   const unavailable = !c.node.available || !c.eligible;
   const isWeb = needsDesktopApp();
+  const details = unavailable ? undefined : card.details;
+  const hasDetails = Boolean(details);
+  useEffect(() => {
+    if (!hasDetails) setExpanded(false);
+  }, [hasDetails]);
 
   const renderSandboxDescription = () => {
     if (unavailable) {
@@ -197,12 +213,11 @@ export function ComputeSettingsView({
     return (
       <span className="inline-flex items-center gap-sm text-error-primary" role="alert">
         <ExclamationTriangleIcon className="size-3.5 shrink-0" aria-hidden="true" />
-        <span>{card.errorReason ?? m.compute_sandbox_start_failed()}</span>
+        <span>{card.errorMessage ?? m.compute_sandbox_start_failed()}</span>
       </span>
     );
   };
 
-  // Single-row Sandbox card isomorphic to Coding Agents -> Codex.
   // Hidden on ineligible desktop hosts (Windows, Intel Mac).
   const host =
     !isWeb && unavailable ? null : (
@@ -214,10 +229,30 @@ export function ComputeSettingsView({
             icon={<CubeIcon className="size-4" />}
             action={
               !unavailable && card.action ? (
-                <div className="inline-flex items-center gap-sm">
+                <div className="inline-flex flex-wrap items-center justify-end gap-sm">
+                  {details && (
+                    <Button
+                      hierarchy="tertiary-gray"
+                      size="medium"
+                      aria-expanded={expanded}
+                      {...(expanded ? { "aria-controls": detailsId } : {})}
+                      isDisabled={!expanded && !c.canRun()}
+                      onPress={() => {
+                        setExpanded(!expanded);
+                        if (!expanded) void c.node.refresh();
+                      }}
+                    >
+                      {expanded
+                        ? m.compute_sandbox_hide_details()
+                        : m.compute_sandbox_details()}
+                    </Button>
+                  )}
                   {act(
                     card.action.label,
-                    () => c.run(card.action!.id),
+                    () => {
+                      if (card.action?.id === "retry") setExpanded(false);
+                      c.run(card.action!.id);
+                    },
                     !c.canRun(),
                     card.action.hierarchy
                   )}
@@ -235,6 +270,67 @@ export function ComputeSettingsView({
           >
             <div className="compute-row-description">{renderSandboxDescription()}</div>
           </Row>
+          {expanded && details && (
+            <div
+              id={detailsId}
+              className="flex flex-col gap-xl border-t border-primary px-xl py-lg text-sm"
+            >
+              <dl className="grid grid-cols-2 gap-x-xl gap-y-md tabular-nums">
+                <SandboxFact label={m.compute_sandbox_vm()} value={details.vm} />
+                {details.process && (
+                  <SandboxFact
+                    label={m.compute_sandbox_process()}
+                    value={details.process}
+                  />
+                )}
+                <SandboxFact
+                  label={m.compute_sandbox_quota()}
+                  value={details.quota ?? "—"}
+                />
+                <SandboxFact
+                  label={m.compute_sandbox_images()}
+                  value={details.images ?? "—"}
+                />
+              </dl>
+              <div className="flex flex-col gap-sm">
+                <div className="text-secondary">{m.compute_sandbox_disk()}</div>
+                <dl className="grid grid-cols-2 gap-x-xl gap-y-md tabular-nums">
+                  <SandboxFact
+                    label={m.compute_sandbox_runtime_bytes()}
+                    value={details.runtime}
+                  />
+                  <SandboxFact
+                    label={m.compute_sandbox_state_bytes()}
+                    value={details.state}
+                  />
+                  <SandboxFact
+                    label={m.compute_sandbox_cache_bytes()}
+                    value={details.cache}
+                  />
+                </dl>
+                <div className="text-xs text-tertiary">
+                  {m.compute_sandbox_sparse_limit()}
+                </div>
+              </div>
+              {details.errorReason && (
+                <p className="wrap-anywhere whitespace-pre-wrap font-mono text-error-primary">
+                  {details.errorReason}
+                </p>
+              )}
+              <div className="flex flex-wrap-reverse gap-sm">
+                {act(
+                  m.compute_sandbox_refresh(),
+                  () => void c.node.refresh(),
+                  !c.canRun()
+                )}
+                {act(
+                  m.compute_sandbox_open_logs(),
+                  () => void c.node.openLogs(),
+                  !c.canRun()
+                )}
+              </div>
+            </div>
+          )}
         </div>
       </Section>
     );

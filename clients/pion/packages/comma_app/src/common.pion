@@ -122,6 +122,15 @@ pub fn msg_or(name : String, fallback : String, args~ : Array[(String, String)] 
 }
 
 ///|
+/// Pluralized form of Comma's message `name` for `count` in the locale now.
+pub fn msg_plural(name : String, count : Int, args~ : Array[(String, String)] = []) -> String {
+  match comma_i18n::key_named(name) {
+    Some(k) => comma_i18n::plural(locale(), k, count, args)
+    None => name
+  }
+}
+
+///|
 /// Words a React component writes itself in English and Chinese (`isZh ? … : …`), by the locale now.
 pub fn en_zh(en : String, zh : String) -> String {
   if locale() == comma_i18n::Locale::ZhCn { zh } else { en }

@@ -537,6 +537,23 @@
 
 /* ---------- Inbox ---------- */
 
+/* Let the scrollbar reach the sidebar edge while the rows keep their inset. */
+.comma-route-sidebar-surface .comma-inbox-scroll {
+  margin-inline-end: calc(-1 * var(--shell-sidebar-inset-end));
+}
+
+.comma-route-sidebar-surface .comma-inbox-scroll > .comma-scroll-area__viewport {
+  padding-inline-end: var(--shell-sidebar-inset-end);
+}
+
+/* Leave the full thumb draggable. Clip only the hit area on the list side,
+   keeping the seam centered and the folded handle at full width. */
+.comma-route-split[data-page="inbox"]
+  > .comma-route-split-layout
+  > .comma-route-sidebar-handle[aria-expanded="true"] {
+  clip-path: inset(0 0 0 calc(50% - var(--spacing-xxs)));
+}
+
 /* The Inbox rail's header runs on into its section bar and the list: no rule
    between them, the list's own top fade meets the bar. */
 .comma-inbox-rail-header {

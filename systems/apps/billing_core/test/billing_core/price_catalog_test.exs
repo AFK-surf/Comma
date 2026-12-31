@@ -20,6 +20,30 @@ defmodule BillingCore.PriceCatalogTest do
     :ok = Ecto.Adapters.SQL.Sandbox.checkout(Repo)
   end
 
+  test "public model prices exclude audio rows for the same SKU" do
+    sku = "gemini-3.8-flash"
+
+    llm = %{
+      "sku" => sku,
+      "resource_kind" => "llm",
+      "provider" => "catalog",
+      "component" => "input",
+      "meter_unit" => "token",
+      "effective_at" => "2026-12-28T00:00:00Z",
+      "usd_micros_per_unit" => "1.25"
+    }
+
+    audio = %{
+      llm
+      | "resource_kind" => "audio",
+        "component" => "model_seconds",
+        "meter_unit" => "second"
+    }
+
+    assert PriceCatalog.public_prices(sku, ~U[2026-12-29 00:00:00Z], %{sku => [audio, llm]}) ==
+             [llm]
+  end
+
   test "projects each price once and invalidates pricing coverage" do
     contents = batch(1, "1.25")
     refute PriceCatalog.current?(Repo, contents)

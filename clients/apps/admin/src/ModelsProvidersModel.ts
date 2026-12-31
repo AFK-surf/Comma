@@ -130,7 +130,7 @@ export const makeModelsProvidersModel = Effect.gen(function* () {
     explanation?: string
   ) => {
     let code: string;
-    let refresh: Effect.Effect<void>;
+    let refresh = Effect.void;
     switch (command.kind) {
       case "provider-create":
         code = "create-provider:platform";
@@ -151,7 +151,6 @@ export const makeModelsProvidersModel = Effect.gen(function* () {
         break;
       case "purchasable":
         code = `update-package-purchasable:${command.row.package_code}:${command.row.version}`;
-        refresh = loadTab("Plans");
         break;
     }
     return confirmation.open({
@@ -161,38 +160,78 @@ export const makeModelsProvidersModel = Effect.gen(function* () {
       changes,
       destructive: command.kind === "provider-delete",
       keyPrefix: code,
-      run: (idempotencyKey, reason) =>
-        api
-          .writeModelControl(command, { confirmation: code, idempotencyKey, reason })
-          .pipe(
-            Effect.catch((error) => {
-              if (
-                error instanceof AdminApiError &&
-                error.status === 409 &&
-                error.code === "model_in_use"
-              ) {
-                return Effect.fail(messages.admin_models_in_use());
-              }
-              if (
-                command.kind === "purchasable" &&
-                error instanceof AdminApiError &&
-                error.status === 422 &&
-                error.code === "provider_price_not_synced"
-              ) {
+      run: (idempotencyKey, reason) => {
+        const metadata = { confirmation: code, idempotencyKey, reason };
+        const write =
+          command.kind === "purchasable"
+            ? api.writePackagePurchasable(command, metadata).pipe(
+                Effect.flatMap((saved) =>
+                  SubscriptionRef.update(packages, (current) => {
+                    if (!current.data) return current;
+                    return {
+                      ...current,
+                      data: current.data.map((row) =>
+                        row.package_code === saved.package_code &&
+                        row.version === saved.version
+                          ? {
+                              ...row,
+                              stripe_synced: saved.stripe_synced,
+                              provider_price_id: saved.provider_price_id,
+                              purchasable: saved.purchasable,
+                              purchasable_editable: saved.purchasable_editable,
+                            }
+                          : row
+                      ),
+                    };
+                  })
+                )
+              )
+            : api.writeModelControl(command, metadata).pipe(Effect.asVoid);
+        return write.pipe(
+          Effect.catch((error) => {
+            if (
+              error instanceof AdminApiError &&
+              error.status === 409 &&
+              error.code === "model_in_use"
+            ) {
+              return Effect.fail(messages.admin_models_in_use());
+            }
+            if (command.kind === "purchasable" && error instanceof AdminApiError) {
+              if (error.status === 422 && error.code === "provider_price_not_synced") {
                 return Effect.fail(messages.admin_models_stripe_unsynced());
               }
+              if (error.status === 409 && error.code === "admin_command_in_progress") {
+                return Effect.fail(messages.admin_models_sale_in_progress());
+              }
               if (
-                command.kind === "purchasable" &&
-                error instanceof AdminApiError &&
-                error.status === 503
+                (error.status === 504 &&
+                  error.code === "stripe_price_update_timed_out") ||
+                (error.status === 503 && error.code === "stripe_price_update_uncertain")
+              ) {
+                return Effect.fail(messages.admin_models_sale_retry_or_refresh());
+              }
+              if (
+                error.status === 503 &&
+                error.code === "stripe_price_reconciliation_required"
+              ) {
+                return Effect.fail(
+                  messages.admin_models_sale_reconciliation_required()
+                );
+              }
+              if (
+                error.status === 503 &&
+                (error.code === "stripe_not_configured" ||
+                  error.code === "stripe_price_update_failed")
               ) {
                 return Effect.fail(messages.admin_models_stripe_unavailable());
               }
-              return failures.command(error).pipe(Effect.flatMap(Effect.fail));
-            }),
-            Effect.andThen(Effect.sync(onSaved)),
-            Effect.andThen(refresh)
-          ),
+            }
+            return failures.command(error).pipe(Effect.flatMap(Effect.fail));
+          }),
+          Effect.andThen(Effect.sync(onSaved)),
+          Effect.andThen(refresh)
+        );
+      },
     });
   };
 

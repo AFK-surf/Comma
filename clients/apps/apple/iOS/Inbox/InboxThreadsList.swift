@@ -160,7 +160,7 @@ extension InboxThreadRow {
         let lines = lines(thread)
         return ([unread ? String(localized: "Unread") : nil,
                  thread.muted ? String(localized: "Muted") : nil, lines.main, lines.source.spoken] as [String?])
-            .compactMap { $0 }.joined(separator: ", ")
+            .compactMap { $0 }.joined(separator: InboxRow.accessibilitySeparator)
     }
 }
 

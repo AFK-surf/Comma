@@ -55,12 +55,13 @@ struct PersonView: View {
                 Task { _ = await model.scope.perform("taskRequests.revokeGrant", ["grant": grant]) }
             }
         } message: { Text("Requests from them that still wait will be declined.") }
-        .confirmationDialog("Delete this request?", isPresented: Binding(get: { deletingRequest != nil }, set: { if !$0 { deletingRequest = nil } }), titleVisibility: .visible) {
+        .confirmationDialog("Remove request from your list?", isPresented: Binding(get: { deletingRequest != nil }, set: { if !$0 { deletingRequest = nil } }), titleVisibility: .visible) {
             if let requestID = deletingRequest {
-                Button("Delete request", role: .destructive) {
+                Button("Remove request", role: .destructive) {
                     deletingRequest = nil
                     Task { _ = await model.scope.perform("taskRequests.hide", ["request": requestID]) }
                 }
+                Button("Keep in list", role: .cancel) { deletingRequest = nil }
             }
         } message: { Text("It will be removed from your lists across devices. The recipient's task is not affected.") }
         .accessibilityIdentifier("person-" + person.id)
@@ -215,7 +216,7 @@ struct PersonView: View {
                         }
                     } else {
                         Button(role: .destructive) { deletingRequest = requestID } label: {
-                            Label { Text("Delete request") } icon: { MenuIcon.destructive("central-trash-can") }
+                            Label { Text("Remove from list") } icon: { MenuIcon.destructive("central-trash-can") }
                         }
                     }
                 })

@@ -640,6 +640,13 @@ defmodule CommaWeb.Router do
     end)
   end
 
+  post "/v1/comma/auth/afk-id" do
+    case Comma.AfkIdAuth.complete(auth_request_attrs(conn)) do
+      {:ok, result} -> send_auth_result(conn, 200, result)
+      error -> afk_id_auth_error(conn, error)
+    end
+  end
+
   post "/v1/comma/auth/google/attempt" do
     case Comma.GoogleAuth.start_attempt(auth_request_attrs(conn)) do
       {:ok, attempt} -> send_json(conn, 200, attempt)
@@ -1201,8 +1208,8 @@ defmodule CommaWeb.Router do
   end
 
   post "/v1/comma/me/recordings/transcribe" do
-    with_profile_management(conn, fn _user, _session ->
-      CommaWeb.RecordingTranscription.call(conn)
+    with_profile_management(conn, fn user, session ->
+      CommaWeb.RecordingTranscription.call(conn, user: user, session: session)
     end)
   end
 
@@ -2751,7 +2758,12 @@ defmodule CommaWeb.Router do
   end
 
   put "/v1/comma/admin/billing/package-multipliers/purchasable" do
-    admin_models_result(conn, CommaWeb.AdminPackageMultipliers.put_purchasable(conn))
+    result =
+      observe_admin_command("update_package_purchasable", fn ->
+        CommaWeb.AdminPackageMultipliers.put_purchasable(conn)
+      end)
+
+    admin_models_result(conn, result)
   end
 
   get "/v1/comma/admin/models/providers" do
@@ -4527,6 +4539,33 @@ defmodule CommaWeb.Router do
     end)
   end
 
+  post "/v1/comma/monoid-link/join" do
+    with_user(conn, fn user, session ->
+      opts = SystemsRuntime.get_env(:comma_web, :monoid_link_endpoint_opts, [])
+
+      case CommaWeb.MonoidLinkEndpoints.join(user, session, conn.body_params || %{}, opts) do
+        {:ok, body} -> send_json(conn, 200, body)
+        {:error, {status, code}} -> send_error(conn, status, code)
+      end
+    end)
+  end
+
+  get "/v1/comma/monoid-link/sessions" do
+    with_user(conn, fn user, _session ->
+      {:ok, body} = CommaWeb.MonoidLinkEndpoints.list_sessions(user)
+      send_json(conn, 200, body)
+    end)
+  end
+
+  delete "/v1/comma/monoid-link/sessions/:session_id" do
+    with_user(conn, fn user, _session ->
+      case CommaWeb.MonoidLinkEndpoints.leave_session(user, session_id) do
+        {:ok, body} -> send_json(conn, 200, body)
+        {:error, {status, code}} -> send_error(conn, status, code)
+      end
+    end)
+  end
+
   get "/v1/comma/workspaces/:workspace_id/devices", workspace_policy: :operation do
     with_user(conn, fn user, session ->
       case Comma.Devices.computers(user, session, workspace_id, conn.query_params) do
@@ -5010,6 +5049,8 @@ defmodule CommaWeb.Router do
 
   post "/v1/comma/groups/:group_id/personal-meetings/join" do
     with_user(conn, fn user, session ->
+      user = Map.put(user, "locale", Comma.Locale.resolve(user, conn))
+
       case Comma.PersonalMeetings.join(user, session, group_id, conn.body_params || %{}) do
         {:ok, meeting} -> send_json(conn, 200, meeting)
         {:error, reason} -> comma_error(conn, reason)
@@ -5198,269 +5239,12 @@ defmodule CommaWeb.Router do
     end)
   end
 
-  post "/v1/comma/workspaces/:workspace_id/compute-nodes/agent-vmm/install-commands",
-    workspace_policy: :operation do
-    conn = put_resp_header(conn, "cache-control", "no-store")
-
-    with_user(conn, fn user, session ->
-      request_id = conn |> get_req_header("idempotency-key") |> List.first()
-      base_url = SystemsRuntime.get_env(:salix_web, :public_base_url) || request_url(conn)
-
-      with {:ok, base_url} <- SalixStore.AgentVMMRegistrations.Headless.delivery(base_url),
-           {:ok, descriptor} <-
-             Comma.Compute.request_agent_vmm_headless_install(user, session, workspace_id, %{
-               "request_id" => request_id
-             }),
-           {:ok, command} <-
-             SalixStore.AgentVMMRegistrations.Headless.command(descriptor, base_url) do
-        send_json(conn, 200, command)
-      else
-        {:error, reason} -> compute_error(conn, reason)
-      end
-    end)
-  end
-
-  post "/v1/comma/workspaces/:workspace_id/compute-nodes/agent-vmm/registrations",
-    workspace_policy: :operation do
-    conn = put_resp_header(conn, "cache-control", "no-store")
-
-    with_user(conn, fn user, session ->
-      request_id = conn |> get_req_header("idempotency-key") |> List.first()
-      attrs = Map.put(conn.body_params || %{}, "request_id", request_id)
-
-      case Comma.Compute.request_agent_vmm_install(user, session, workspace_id, attrs) do
-        {:ok, descriptor} ->
-          send_json(conn, 200, %{
-            "registration" => descriptor.registration,
-            "descriptor" => install_descriptor(conn, descriptor)
-          })
-
-        {:error, reason} ->
-          compute_error(conn, reason)
-      end
-    end)
-  end
-
-  post "/v1/comma/workspaces/:workspace_id/compute-nodes/agent-vmm/local-mappings",
-    workspace_policy: :operation do
-    conn = put_resp_header(conn, "cache-control", "no-store")
-
-    with_user(conn, fn user, session ->
-      case Comma.Compute.local_mappings(user, session, workspace_id, conn.body_params["targets"]) do
-        {:ok, mappings} -> send_json(conn, 200, %{"mappings" => mappings})
-        {:error, reason} -> compute_error(conn, reason)
-      end
-    end)
-  end
-
-  post "/v1/comma/workspaces/:workspace_id/compute-nodes/agent-vmm/local-workloads",
-    workspace_policy: :operation do
-    conn = put_resp_header(conn, "cache-control", "no-store")
-
-    with_user(conn, fn user, session ->
-      case Comma.Compute.local_workloads(
-             user,
-             session,
-             workspace_id,
-             conn.body_params["target"],
-             conn.body_params["after_id"] || ""
-           ) do
-        {:ok, page} -> send_json(conn, 200, page)
-        {:error, reason} -> compute_error(conn, reason)
-      end
-    end)
-  end
-
-  post "/v1/comma/workspaces/:workspace_id/compute-nodes/agent-vmm/recovery/candidates",
-    workspace_policy: :operation do
-    conn = put_resp_header(conn, "cache-control", "no-store")
-
-    with_user(conn, fn user, session ->
-      case Comma.Compute.agent_vmm_recovery_candidates(
-             user,
-             session,
-             workspace_id,
-             conn.body_params["registration_ids"]
-           ) do
-        {:ok, candidates} -> send_json(conn, 200, %{"candidates" => candidates})
-        {:error, reason} -> compute_error(conn, reason)
-      end
-    end)
-  end
-
-  post "/v1/comma/workspaces/:workspace_id/compute-nodes/agent-vmm/registrations/:registration_id/recovery/challenge",
-    workspace_policy: :operation do
-    conn = put_resp_header(conn, "cache-control", "no-store")
-
-    with_user(conn, fn user, session ->
-      case Comma.Compute.agent_vmm_recovery_challenge(
-             user,
-             session,
-             workspace_id,
-             registration_id,
-             conn.body_params["candidate_credential_hash"]
-           ) do
-        {:ok, recovery} -> send_json(conn, 200, recovery)
-        {:error, reason} -> compute_error(conn, reason)
-      end
-    end)
-  end
-
-  post "/v1/comma/workspaces/:workspace_id/compute-nodes/agent-vmm/registrations/requests/:request_id/cancel",
-    workspace_policy: :operation do
-    conn = put_resp_header(conn, "cache-control", "no-store")
-
-    with_user(conn, fn user, session ->
-      case Comma.Compute.cancel_agent_vmm_request(user, session, workspace_id, request_id) do
-        {:ok, registration} -> send_json(conn, 200, %{registration: registration})
-        {:error, reason} -> compute_error(conn, reason)
-      end
-    end)
-  end
-
-  get "/v1/comma/workspaces/:workspace_id/compute-nodes/agent-vmm/registrations/requests/:request_id",
-    workspace_policy: :operation do
-    conn = put_resp_header(conn, "cache-control", "no-store")
-
-    with_user(conn, fn user, session ->
-      case Comma.Compute.get_agent_vmm_request(
-             user,
-             session,
-             workspace_id,
-             request_id
-           ) do
-        {:ok, operation} ->
-          send_json(conn, 200, %{
-            "registration" => operation
-          })
-
-        {:error, reason} ->
-          compute_error(conn, reason)
-      end
-    end)
-  end
-
-  get "/v1/comma/workspaces/:workspace_id/compute-nodes/agent-vmm/registrations/:registration_id",
-    workspace_policy: :operation do
-    conn = put_resp_header(conn, "cache-control", "no-store")
-
-    with_user(conn, fn user, session ->
-      case Comma.Compute.observe_agent_vmm_install(user, session, workspace_id, registration_id) do
-        {:ok, operation} -> send_json(conn, 200, %{"registration" => operation})
-        {:error, reason} -> compute_error(conn, reason)
-      end
-    end)
-  end
-
-  post "/v1/comma/workspaces/:workspace_id/compute-nodes/agent-vmm/registrations/:registration_id/retry",
-    workspace_policy: :operation do
-    conn = put_resp_header(conn, "cache-control", "no-store")
-
-    with_user(conn, fn user, session ->
-      case Comma.Compute.retry_agent_vmm_install(user, session, workspace_id, registration_id) do
-        {:ok, descriptor} ->
-          send_json(conn, 200, %{
-            "registration" => descriptor.registration,
-            "descriptor" => install_descriptor(conn, descriptor)
-          })
-
-        {:error, reason} ->
-          compute_error(conn, reason)
-      end
-    end)
-  end
-
-  post "/v1/comma/workspaces/:workspace_id/compute-nodes/agent-vmm/registrations/:registration_id/revoke",
-    workspace_policy: :operation do
-    conn = put_resp_header(conn, "cache-control", "no-store")
-
-    with_user(conn, fn user, session ->
-      case Comma.Compute.revoke_agent_vmm_install(user, session, workspace_id, registration_id) do
-        {:ok, operation} -> send_json(conn, 200, %{"registration" => operation})
-        {:error, reason} -> compute_error(conn, reason)
-      end
-    end)
-  end
-
-  post "/v1/comma/workspaces/:workspace_id/compute-nodes/agent-vmm/registrations/:registration_id/enable",
-    workspace_policy: :operation do
-    conn = put_resp_header(conn, "cache-control", "no-store")
-
-    with_user(conn, fn user, session ->
-      case Comma.Compute.configure_agent_vmm_install(
-             user,
-             session,
-             workspace_id,
-             registration_id,
-             true
-           ) do
-        {:ok, operation} -> send_json(conn, 200, %{"registration" => operation})
-        {:error, reason} -> compute_error(conn, reason)
-      end
-    end)
-  end
-
-  post "/v1/comma/workspaces/:workspace_id/compute-nodes/agent-vmm/registrations/:registration_id/initialize-workload",
-    workspace_policy: :operation do
-    conn = put_resp_header(conn, "cache-control", "no-store")
-
-    with_user(conn, fn user, session ->
-      case Comma.Compute.initialize_agent_vmm_workload(
-             user,
-             session,
-             workspace_id,
-             registration_id
-           ) do
-        {:ok, operation} -> send_json(conn, 200, %{"registration" => operation})
-        {:error, reason} -> compute_error(conn, reason)
-      end
-    end)
-  end
-
-  post "/v1/comma/workspaces/:workspace_id/compute-nodes/agent-vmm/registrations/:registration_id/disable",
-    workspace_policy: :operation do
-    conn = put_resp_header(conn, "cache-control", "no-store")
-
-    with_user(conn, fn user, session ->
-      case Comma.Compute.configure_agent_vmm_install(
-             user,
-             session,
-             workspace_id,
-             registration_id,
-             false
-           ) do
-        {:ok, operation} -> send_json(conn, 200, %{"registration" => operation})
-        {:error, reason} -> compute_error(conn, reason)
-      end
-    end)
-  end
-
-  post "/v1/comma/workspaces/:workspace_id/compute-nodes/agent-vmm/registrations/:registration_id/recovery",
-    workspace_policy: :operation do
-    conn = put_resp_header(conn, "cache-control", "no-store")
-
-    with_user(conn, fn user, session ->
-      case Comma.Compute.replace_agent_vmm_credential(
-             user,
-             session,
-             workspace_id,
-             registration_id,
-             conn.body_params["proof"],
-             conn.body_params["candidate_credential"]
-           ) do
-        {:ok, registration} ->
-          case SalixStore.AgentVMMConnectionConfig.issue(%{
-                 id: registration.id,
-                 environment_id: registration.environment_id
-               }) do
-            {:ok, config} -> send_json(conn, 200, Map.put(config, :registration, registration))
-            {:error, reason} -> compute_error(conn, reason)
-          end
-
-        {:error, reason} ->
-          compute_error(conn, reason)
-      end
-    end)
+  # Retired legacy Agent VMM desktop HTTP endpoints: return stateless 410 Gone
+  # so un-restarted legacy clients see client_upgrade_required instead of 500s.
+  match "/v1/comma/workspaces/:workspace_id/compute-nodes/agent-vmm/*_rest" do
+    conn
+    |> put_resp_header("cache-control", "no-store")
+    |> send_json(410, %{"error" => %{"code" => "client_upgrade_required"}})
   end
 
   put "/v1/comma/workspaces/:workspace_id/compute/environments/:environment_id/retention",
@@ -6267,7 +6051,7 @@ defmodule CommaWeb.Router do
     with_user(conn, fn user, session ->
       with :ok <- full_workspace_session(session),
            {:ok, workspace} <- authorize_workspace_route(conn, user, session, workspace_id) do
-        CommaWeb.HomeLayoutEndpoints.create_space(conn, workspace, conn.body_params)
+        CommaWeb.HomeLayoutEndpoints.create_space(conn, workspace, conn.body_params, user)
       else
         {:error, reason} -> comma_error(conn, reason)
       end
@@ -6315,7 +6099,7 @@ defmodule CommaWeb.Router do
     with_user(conn, fn user, session ->
       with :ok <- full_workspace_session(session),
            {:ok, workspace} <- authorize_workspace_route(conn, user, session, workspace_id) do
-        CommaWeb.HomeLayoutEndpoints.create_widget(conn, workspace, conn.body_params)
+        CommaWeb.HomeLayoutEndpoints.create_widget(conn, workspace, conn.body_params, user)
       else
         {:error, reason} -> comma_error(conn, reason)
       end
@@ -7901,6 +7685,7 @@ defmodule CommaWeb.Router do
 
   post "/v1/comma/groups/:group_id/conversations/:conversation_id/messages" do
     with_user(conn, fn user, session ->
+      user = Map.put(user, "locale", Comma.Locale.resolve(user, conn))
       body_params = conn.body_params || %{}
 
       case Comma.Conversations.send_message(
@@ -8724,6 +8509,9 @@ defmodule CommaWeb.Router do
             ],
        do: :rejected
 
+  defp admin_command_outcome({:error, :stripe_price_update_timed_out}), do: :timeout
+  defp admin_command_outcome({:error, :stripe_price_update_failed}), do: :rejected
+
   defp admin_command_outcome({:error, reason}) do
     CommaWeb.AdminHostedModelEndpoints.telemetry_outcome(reason) ||
       CommaWeb.AdminOrganizationCommands.telemetry_outcome(reason) ||
@@ -8847,13 +8635,19 @@ defmodule CommaWeb.Router do
               :invalid_input,
               :invalid_billing_policy,
               :invalid_platform_models,
-              :invalid_media_settings
+              :invalid_media_settings,
+              :missing_pricing
             ],
        do: send_error(conn, 422, reason)
+
+  defp admin_models_result(conn, {:error, :stripe_price_update_timed_out}),
+    do: send_error(conn, 504, :stripe_price_update_timed_out)
 
   defp admin_models_result(conn, {:error, reason})
        when reason in [
               :stripe_not_configured,
+              :stripe_price_update_uncertain,
+              :stripe_price_reconciliation_required,
               :stripe_price_update_failed,
               :hosted_model_policy_unavailable,
               :billing_policy_unavailable,
@@ -9266,27 +9060,6 @@ defmodule CommaWeb.Router do
     do: send_error(conn, 409, :registration_not_retryable)
 
   defp compute_error(conn, reason), do: comma_error(conn, reason)
-
-  defp install_descriptor(conn, descriptor) do
-    if descriptor.ticket do
-      base = SystemsRuntime.get_env(:salix_web, :public_base_url) || request_url(conn)
-
-      %{
-        version: 1,
-        registration_id: descriptor.registration.id,
-        request_id: descriptor.registration.client_request_id,
-        claim_url:
-          URI.to_string(%{
-            URI.parse(base)
-            | path: "/v1/compute/agent-vmm/registrations/claim",
-              query: nil,
-              fragment: nil
-          }),
-        ticket: descriptor.ticket,
-        expires_at: DateTime.to_iso8601(descriptor.expires_at)
-      }
-    end
-  end
 
   defp condensed_workspace_error(conn, {:conflict, %{} = body}), do: send_json(conn, 409, body)
   defp condensed_workspace_error(conn, reason), do: task_label_error(conn, reason)
@@ -9772,14 +9545,16 @@ defmodule CommaWeb.Router do
 
   # The place or model a Task was to run on now is not usable: `reason` for
   # clients to word, `message` for those that do not know it.
-  defp conversation_error(conn, {:task_run_refused, reason, message}),
-    do:
-      send_json(conn, 422, %{
-        error: "task_run_refused",
-        code: "task_run_refused",
-        reason: to_string(reason),
-        message: message
-      })
+  defp conversation_error(conn, {:task_run_refused, reason, message}) do
+    locale = Comma.Locale.resolve(conn.assigns[:comma_user], conn)
+
+    send_json(conn, 422, %{
+      error: "task_run_refused",
+      code: "task_run_refused",
+      reason: to_string(reason),
+      message: SalixIM.TaskRun.user_refusal_message(reason, message, locale: locale)
+    })
+  end
 
   defp conversation_error(conn, :invalid_cursor),
     do: send_error(conn, 400, :invalid_cursor)
@@ -12903,6 +12678,33 @@ defmodule CommaWeb.Router do
 
   defp auth_abuse_error(conn, _error), do: send_error(conn, 503, :auth_abuse_unavailable)
 
+  defp afk_id_auth_error(conn, {:error, :afk_id_not_configured}),
+    do: send_error(conn, 503, :afk_id_not_configured)
+
+  defp afk_id_auth_error(conn, {:error, :afk_id_provider_unavailable}),
+    do: send_error(conn, 503, :afk_id_provider_unavailable)
+
+  defp afk_id_auth_error(conn, {:error, :workspace_unavailable}),
+    do: send_error(conn, 503, :workspace_unavailable)
+
+  defp afk_id_auth_error(conn, {:error, :invalid_afk_id_request}),
+    do: send_error(conn, 400, :invalid_afk_id_request)
+
+  defp afk_id_auth_error(conn, {:error, reason})
+       when reason in [:invalid_afk_id_token, :invalid_afk_id_code, :email_not_verified],
+       do: send_error(conn, 401, reason)
+
+  defp afk_id_auth_error(conn, {:error, reason})
+       when reason in [:disabled, :signup_disabled],
+       do: send_error(conn, 403, reason)
+
+  defp afk_id_auth_error(conn, {:error, reason})
+       when reason in [:identity_conflict, :provider_already_linked],
+       do: send_error(conn, 409, reason)
+
+  defp afk_id_auth_error(conn, _error),
+    do: send_error(conn, 503, :auth_unavailable)
+
   defp apple_auth_error(conn, {:challenge, _reason, _payload} = challenge),
     do: auth_abuse_error(conn, challenge)
 
@@ -12971,11 +12773,25 @@ defmodule CommaWeb.Router do
           do: CommaWeb.SessionCookie.put_panel_session(conn, session),
           else: CommaWeb.SessionCookie.put_session(conn, session)
       end)
-      |> send_json(status, %{
-        "expires_at" => Map.fetch!(session, "expires_at"),
-        "session_id" => Map.fetch!(session, "session_id"),
-        "user" => Map.fetch!(session, "user")
-      })
+      |> send_json(
+        status,
+        case Map.fetch(session, "workspace_bootstrap") do
+          {:ok, bootstrap} ->
+            %{
+              "expires_at" => Map.fetch!(session, "expires_at"),
+              "session_id" => Map.fetch!(session, "session_id"),
+              "user" => Map.fetch!(session, "user"),
+              "workspace_bootstrap" => bootstrap
+            }
+
+          :error ->
+            %{
+              "expires_at" => Map.fetch!(session, "expires_at"),
+              "session_id" => Map.fetch!(session, "session_id"),
+              "user" => Map.fetch!(session, "user")
+            }
+        end
+      )
     else
       send_json(conn, status, session)
     end

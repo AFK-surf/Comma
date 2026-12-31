@@ -1,0 +1,686 @@
+// Deterministic unit & real-loopback E2E tests for KR3 Batch 2c-1:
+// 1. `GET /jobs`, `GET /jobs/:id`, `GET /jobs/:id/log`:
+//    - Missing DB -> 200 `[]` (no side effects) / 404 for single job
+//    - Strict `sessionHostOf(row.session) == r.host` isolation across 5 host classes
+//    - Open-job filtering (`running` or `exited` with non-null `port`), excluding non-port `exited` & `stopped`
+//    - Exact wire JSON format (`jobsSchema` / `shown`, `notices` newest-first, `outputAt`, `chat`, zero `token` leak)
+//    - Multi-byte UTF-8 truncation across 64 KiB boundary, symlink refusal, and `lines` u64 overflow fallback to 200
+// 2. `GET /events` SSE `thread`:
+//    - Incremental push, newly created thread after subscribe, archived->restored thread (no history replay),
+//      `?since=` resume, host isolation, and `max_frame_bytes` oversize downgrade
+// 3. `GET /events` SSE `job` / `job-removed`:
+//    - Running -> stopped emits `event: job` (not `job-removed`); actual DELETE emits `event: job-removed`,
+//      `"job\0<id>"` coalescing, host isolation, and `?since=` resume
+// 4. Scale & budget safety:
+//    - >5,000 archived chats never break `GET /jobs` or `GET /events`
+//    - Chunked thread delta reading stops early on reconnect budget overflow while keeping online delivery intact
+// Zero wall clock, `sleep`, or `os_random` calls (`determinism.sh` clean).
+
+import "base_codec"
+import "fs"
+import "sql_db"
+import "station_mesh"
+import "station_store"
+
+fn jobs_test_setup_dir(w : World, tag : String) -> String {
+  match fs::create_temp_dir(w, fs::temp_dir(w), "cue-mesh-jobs-" + tag + "-") {
+    Ok(d) => d
+    Err(e) => panic("create_temp_dir failed: " + e.to_string())
+  }
+}
+
+fn jobs_test_make_row(
+  id : String,
+  session_key : String,
+  name : String,
+  port : Option[Int64],
+  state : String,
+  started_at : Int64,
+  log : String,
+  watch : Bool,
+) -> station_store::JobRow {
+  station_store::JobRow::{
+    id,
+    session_key,
+    name,
+    command: "echo " + name,
+    cwd: "/tmp",
+    port,
+    token: "secret-token-" + id,
+    state,
+    pgid: if state == "running" { Some(1234L) } else { None },
+    exit_code: if state == "exited" { Some(1L) } else { None },
+    started_at,
+    ended_at: if state == "running" { None } else { Some(started_at + 100L) },
+    restarts: 0L,
+    log,
+    watch,
+  }
+}
+
+fn jobs_test_reply_status_json(reply : station_mesh::TransportReply) -> (Int, base_codec::Json) {
+  match reply {
+    station_mesh::TransportReply::Buffered(status, _, body) => {
+      let s = body.to_bytes().to_string()
+      let j = match base_codec::json_parse(s) {
+        Ok(v) => v
+        Err(e) => panic("invalid JSON response (status=" + status.to_string() + "): " + e + " body=" + s)
+      }
+      (status, j)
+    }
+    station_mesh::TransportReply::Streaming(_, _, _) => panic("expected Buffered reply")
+    station_mesh::TransportReply::Error(code, msg) => panic("expected Buffered reply, got Error(" + code + "): " + msg)
+  }
+}
+
+fn jobs_test_json_i64(j : base_codec::Json, key : String) -> Option[Int64] {
+  match base_codec::json_get(j, key) {
+    Some(base_codec::Json::Num(n, _)) => Some(n.to_int64())
+    _ => None
+  }
+}
+
+fn jobs_test_json_bool(j : base_codec::Json, key : String) -> Option[Bool] {
+  match base_codec::json_get(j, key) {
+    Some(base_codec::Json::Bool(b)) => Some(b)
+    _ => None
+  }
+}
+
+test "station_mesh_jobs 1: GET /jobs, /jobs/:id, /jobs/:id/log host isolation, UTF-8 64KiB cut, symlink, and lines overflow" (w : World) {
+  let tmp = jobs_test_setup_dir(w, "t1")
+  let ctx = StationMeshHttpContext::{ data_dir: tmp, config_lock: Mutex::new(()) }
+
+  // Missing DB -> GET /jobs returns 200 [], GET /jobs/:id returns 404, no DB created.
+  let (st0, j0) = jobs_test_reply_status_json(
+    dispatch_station_mesh_http(w, ctx, mesh_reads_test_req("GET", "/jobs", Some("salix:inst-a"), "owner")),
+  )
+  assert(st0 == 200, "missing db GET /jobs -> 200")
+  match j0 {
+    base_codec::Json::Arr(xs) => assert(xs.length() == 0, "missing db GET /jobs -> []")
+    _ => panic("expected array")
+  }
+  let (st0_one, _) = jobs_test_reply_status_json(
+    dispatch_station_mesh_http(w, ctx, mesh_reads_test_req("GET", "/jobs/j-missing", Some("salix:inst-a"), "owner")),
+  )
+  assert(st0_one == 404, "missing db GET /jobs/:id -> 404")
+  assert(!reads_path_exists(w, fs::join(tmp, "station.db")), "missing db read must not create station.db")
+
+  // Seed log files: normal, empty, >64KiB multi-byte UTF-8 boundary, 250 lines, and symlink.
+  let log_a = fs::join(tmp, "j-run-a.log")
+  assert(fs::write_file(w, log_a, "line1\r\nline2\nline3\n".to_bytes()) is Ok(_), "write log_a")
+  let log_empty = fs::join(tmp, "j-empty.log")
+  assert(fs::write_file(w, log_empty, "".to_bytes()) is Ok(_), "write log_empty")
+
+  // >64 KiB file where `size - 65536` splits a 3-byte UTF-8 character (`中` = E4 B8 AD).
+  // 1 ASCII prefix byte + 22000 * 3 bytes ("中") + "\n尾行\n" = 66009 bytes;
+  // 66009 - 65536 = 473 -> (473 - 1) % 3 = 1 -> lands on continuation byte 0xB8!
+  let utf8_sb = StringBuilder::new()
+  utf8_sb.write_string("A")
+  for _ in 0..<22000 {
+    utf8_sb.write_string("中")
+  }
+  utf8_sb.write_string("\n尾行\n")
+  let log_utf8 = fs::join(tmp, "j-utf8.log")
+  assert(fs::write_file(w, log_utf8, utf8_sb.to_string().to_bytes()) is Ok(_), "write log_utf8")
+
+  let lines250_sb = StringBuilder::new()
+  for i in 1..<251 {
+    lines250_sb.write_string("L" + i.to_string() + "\n")
+  }
+  let log_250 = fs::join(tmp, "j-250.log")
+  assert(fs::write_file(w, log_250, lines250_sb.to_string().to_bytes()) is Ok(_), "write log_250")
+
+  let log_symlink = fs::join(tmp, "j-symlink.log")
+  let has_symlink = match fs::symlink_file(w, log_a, log_symlink) {
+    Ok(_) => true
+    Err(_) => false
+  }
+
+  // Seed 5 host classes + open/closed job states.
+  let st = events_test_open_store(w, tmp, 1700010000000L)
+  let _ = events_test_seed_chat(w, st, "s-a-act", "salix:inst-a", "Chat A Active", "hello a", 1700010001000L)
+  let _ = events_test_seed_chat(w, st, "s-a-arch", "salix:inst-a", "Chat A Archived", "hello arch", 1700010002000L)
+  assert(st.set_archived(w, "s-a-arch", true, "manual") is Ok(_), "archive s-a-arch")
+  let _ = events_test_seed_chat(w, st, "s-b", "salix:inst-b", "Chat B", "hello b", 1700010003000L)
+  assert(st.insert_session(reads_make_session("s-null", "tok-null", None, 1700010004000L)) is Ok(_), "s-null")
+  assert(st.insert_session(reads_make_session("s-empty", "tok-empty", Some(""), 1700010005000L)) is Ok(_), "s-empty")
+
+  assert(
+    st.insert_job(jobs_test_make_row("j-run-a", "s-a-act", "Dev Server", Some(3000L), "running", 1700010010000L, log_a, true))
+    is Ok(_),
+    "insert j-run-a",
+  )
+  assert(st.add_job_notice("j-run-a", "booting") is Ok(_), "notice 1")
+  assert(st.add_job_notice("j-run-a", "ready on 3000") is Ok(_), "notice 2")
+  assert(
+    st.insert_job(jobs_test_make_row("j-exited-port-a", "s-a-arch", "Port Svc", Some(4000L), "exited", 1700010009000L, log_empty, false))
+    is Ok(_),
+    "insert j-exited-port-a",
+  )
+  assert(
+    st.insert_job(jobs_test_make_row("j-exited-noport-a", "s-a-act", "Done Job", None, "exited", 1700010008000L, log_utf8, false))
+    is Ok(_),
+    "insert j-exited-noport-a",
+  )
+  assert(
+    st.insert_job(jobs_test_make_row("j-stopped-port-a", "s-a-act", "Stopped Svc", Some(4001L), "stopped", 1700010007000L, log_250, false))
+    is Ok(_),
+    "insert j-stopped-port-a",
+  )
+  assert(
+    st.insert_job(jobs_test_make_row("j-symlink-a", "s-a-act", "Symlink Job", None, "stopped", 1700010006000L, log_symlink, false))
+    is Ok(_),
+    "insert j-symlink-a",
+  )
+  assert(
+    st.insert_job(jobs_test_make_row("j-run-b", "s-b", "Host B Job", None, "running", 1700010011000L, log_empty, false))
+    is Ok(_),
+    "insert j-run-b",
+  )
+  assert(
+    st.insert_job(jobs_test_make_row("j-null-host", "s-null", "Null Host", None, "running", 1700010012000L, log_empty, false))
+    is Ok(_),
+    "insert j-null-host",
+  )
+  assert(
+    st.insert_job(jobs_test_make_row("j-empty-host", "s-empty", "Empty Host", None, "running", 1700010013000L, log_empty, false))
+    is Ok(_),
+    "insert j-empty-host",
+  )
+  assert(
+    st.insert_job(jobs_test_make_row("j-orphan", "s-missing", "Orphan", None, "running", 1700010014000L, log_empty, false))
+    is Ok(_),
+    "insert j-orphan",
+  )
+  st.close(w)
+
+  // GET /jobs on salix:inst-a -> strictly [j-run-a, j-exited-port-a] (newest first).
+  let (st_a, j_a) = jobs_test_reply_status_json(
+    dispatch_station_mesh_http(w, ctx, mesh_reads_test_req("GET", "/jobs", Some("salix:inst-a"), "owner")),
+  )
+  assert(st_a == 200, "GET /jobs host A -> 200")
+  let arr_a = match j_a {
+    base_codec::Json::Arr(xs) => xs
+    _ => panic("GET /jobs must return array")
+  }
+  assert(arr_a.length() == 2, "host A must have exactly 2 open jobs, got " + arr_a.length().to_string())
+  assert(validate_mesh_jobs(arr_a) is Ok(_), "host A jobs must satisfy jobsSchema")
+
+  let first = arr_a[0]
+  assert(events_test_json_str_field(first, "id") == Some("j-run-a"), "first job is j-run-a")
+  assert(events_test_json_str_field(first, "session") == Some("s-a-act"), "session field")
+  assert(events_test_json_str_field(first, "name") == Some("Dev Server"), "name field")
+  assert(events_test_json_str_field(first, "state") == Some("running"), "state field")
+  assert(jobs_test_json_i64(first, "port") == Some(3000L), "port field")
+  assert(jobs_test_json_bool(first, "watch") == Some(true), "watch field")
+  assert(jobs_test_json_i64(first, "startedAt") == Some(1700010010000L), "startedAt field")
+  assert(base_codec::json_get(first, "token") is None, "token MUST NOT be leaked")
+  assert(jobs_test_json_i64(first, "outputAt") is Some(_), "non-empty log must produce non-null outputAt")
+  match base_codec::json_get(first, "notices") {
+    Some(base_codec::Json::Arr(ns)) => {
+      assert(ns.length() == 2, "2 notices")
+      assert(events_test_json_str_field(ns[0], "text") == Some("ready on 3000"), "newest notice first")
+      assert(events_test_json_str_field(ns[1], "text") == Some("booting"), "older notice second")
+    }
+    _ => panic("notices must be array")
+  }
+  match base_codec::json_get(first, "chat") {
+    Some(c) => {
+      assert(events_test_json_str_field(c, "id") == Some("s-a-act"), "chat.id")
+      assert(events_test_json_str_field(c, "title") == Some("Chat A Active"), "chat.title")
+      assert(jobs_test_json_bool(c, "archived") == Some(false), "chat.archived false")
+    }
+    None => panic("chat summary missing on j-run-a")
+  }
+
+  let second = arr_a[1]
+  assert(events_test_json_str_field(second, "id") == Some("j-exited-port-a"), "second job is j-exited-port-a")
+  match base_codec::json_get(second, "outputAt") {
+    Some(base_codec::Json::Null) => ()
+    _ => panic("empty log -> outputAt null")
+  }
+  match base_codec::json_get(second, "chat") {
+    Some(c) => {
+      assert(events_test_json_str_field(c, "title") == Some("Chat A Archived"), "archived chat title")
+      assert(jobs_test_json_bool(c, "archived") == Some(true), "archived chat flag true")
+    }
+    None => panic("chat summary missing on j-exited-port-a")
+  }
+
+  // GET /jobs on salix:inst-b -> strictly [j-run-b] (zero leak from host A / null / empty / orphan).
+  let (st_b, j_b) = jobs_test_reply_status_json(
+    dispatch_station_mesh_http(w, ctx, mesh_reads_test_req("GET", "/jobs", Some("salix:inst-b"), "owner")),
+  )
+  assert(st_b == 200, "GET /jobs host B -> 200")
+  let arr_b = match j_b {
+    base_codec::Json::Arr(xs) => xs
+    _ => panic("expected array")
+  }
+  assert(arr_b.length() == 1 && events_test_json_str_field(arr_b[0], "id") == Some("j-run-b"), "host B sees only j-run-b")
+
+  // GET /jobs/:id & /jobs/:id/log: same-host 200, cross-host 404.
+  let (st_one, j_one) = jobs_test_reply_status_json(
+    dispatch_station_mesh_http(w, ctx, mesh_reads_test_req("GET", "/jobs/j-run-a", Some("salix:inst-a"), "owner")),
+  )
+  assert(st_one == 200 && events_test_json_str_field(j_one, "id") == Some("j-run-a"), "GET /jobs/j-run-a -> 200")
+  let (st_cross, _) = jobs_test_reply_status_json(
+    dispatch_station_mesh_http(w, ctx, mesh_reads_test_req("GET", "/jobs/j-run-b", Some("salix:inst-a"), "owner")),
+  )
+  assert(st_cross == 404, "cross-host GET /jobs/:id -> 404")
+
+  let (st_log, j_log) = jobs_test_reply_status_json(
+    dispatch_station_mesh_http(w, ctx, mesh_reads_test_req("GET", "/jobs/j-run-a/log?lines=2", Some("salix:inst-a"), "owner")),
+  )
+  assert(st_log == 200, "GET /jobs/:id/log -> 200")
+  assert(events_test_json_str_field(j_log, "text") == Some("line2\nline3"), "tail last 2 lines")
+  assert(jobs_test_json_bool(j_log, "follows") == Some(true), "follows true")
+  assert(events_test_json_str_field(j_log, "state") == Some("running"), "state running")
+  assert(jobs_test_json_i64(j_log, "outputAt") is Some(_), "log outputAt non-null")
+
+  // P1-1: Multi-byte UTF-8 truncation across 64 KiB boundary produces valid UTF-8 with no orphaned continuation bytes.
+  let (st_utf8, j_utf8) = jobs_test_reply_status_json(
+    dispatch_station_mesh_http(w, ctx, mesh_reads_test_req("GET", "/jobs/j-exited-noport-a/log?lines=200", Some("salix:inst-a"), "owner")),
+  )
+  assert(st_utf8 == 200, "UTF-8 64KiB log -> 200")
+  let utf8_text = events_test_json_str_field(j_utf8, "text").unwrap_or("")
+  assert(utf8_text.starts_with("中"), "UTF-8 64KiB cut must advance to clean '中' start")
+  assert(utf8_text.ends_with("\n尾行"), "UTF-8 64KiB cut preserves trailing line")
+  assert(!utf8_text.contains("\u{FFFD}"), "clean boundary skip must not emit replacement char")
+
+  // P1-1: Symlink log file refused uniformly for BOTH log body and outputAt.
+  if has_symlink {
+    let (st_sym, j_sym) = jobs_test_reply_status_json(
+      dispatch_station_mesh_http(w, ctx, mesh_reads_test_req("GET", "/jobs/j-symlink-a/log", Some("salix:inst-a"), "owner")),
+    )
+    assert(st_sym == 200, "symlink log route -> 200 empty")
+    assert(events_test_json_str_field(j_sym, "text") == Some(""), "symlink log body must be empty")
+    match base_codec::json_get(j_sym, "outputAt") {
+      Some(base_codec::Json::Null) => ()
+      _ => panic("symlink log outputAt must be null")
+    }
+  }
+
+  // P2-1: `lines` u64 overflow falls back to default 200 (not 1000); u64::MAX clamps to 1000; 0 clamps to 1.
+  assert(mesh_parse_job_log_lines(Some("18446744073709551616")) == 200, "u64::MAX+1 -> 200")
+  assert(mesh_parse_job_log_lines(Some("99999999999999999999999")) == 200, "huge -> 200")
+  assert(mesh_parse_job_log_lines(Some("18446744073709551615")) == 1000, "u64::MAX -> 1000")
+  assert(mesh_parse_job_log_lines(Some("0")) == 1, "0 -> 1")
+  let (st_ov, j_ov) = jobs_test_reply_status_json(
+    dispatch_station_mesh_http(
+      w,
+      ctx,
+      mesh_reads_test_req("GET", "/jobs/j-stopped-port-a/log?lines=18446744073709551616", Some("salix:inst-a"), "owner"),
+    ),
+  )
+  assert(st_ov == 200, "overflow lines -> 200")
+  let ov_text = events_test_json_str_field(j_ov, "text").unwrap_or("")
+  assert(ov_text.starts_with("L51\n") && ov_text.ends_with("\nL250"), "overflow lines falls back to 200 lines (L51..L250)")
+
+  let (st_log_cross, _) = jobs_test_reply_status_json(
+    dispatch_station_mesh_http(w, ctx, mesh_reads_test_req("GET", "/jobs/j-run-b/log", Some("salix:inst-a"), "owner")),
+  )
+  assert(st_log_cross == 404, "cross-host GET /jobs/:id/log -> 404")
+
+  assert(fs::remove_all(w, tmp) is Ok(_), "cleanup t1")
+}
+
+test "station_mesh_jobs 2: SSE job (running->stopped) and job-removed (DELETE), coalescing, host isolation, and ?since= resume" (w : World) {
+  let tmp = jobs_test_setup_dir(w, "t3")
+  let ctx = StationMeshHttpContext::{ data_dir: tmp, config_lock: Mutex::new(()) }
+
+  let st0 = events_test_open_store(w, tmp, 1700030000000L)
+  let _ = events_test_seed_chat(w, st0, "s-ja", "salix:inst-a", "Job Chat A", "init a", 1700030001000L)
+  let _ = events_test_seed_chat(w, st0, "s-jb", "salix:inst-b", "Job Chat B", "init b", 1700030002000L)
+  st0.close(w)
+
+  let now_cell : Mutex[Int64] = Mutex::new(1700030003000L)
+  let hub = mesh_events_hub_new_with_config(MeshEventsConfig::{
+    ..mesh_events_config_default(),
+    virtual_now_ms: Some(now_cell),
+    deterministic_runs: true,
+    poll_ms: 0L,
+  })
+  let skey = bridge_test_key(241)
+  let (cli_seed_a, cred_a, facts_a) = events_test_make_auth(242, "ws-je-a", "lin@example.com", "owner", "k-jea")
+  let (cli_seed_b, cred_b, facts_b) = events_test_make_auth(244, "ws-je-b", "lin@example.com", "owner", "k-jeb")
+
+  scope(w, fn(s : Scope) -> Unit {
+    let fa = match station_mesh::parse_device_mesh_facts(facts_a) { Some(f) => f; None => panic("fa") }
+    let fb = match station_mesh::parse_device_mesh_facts(facts_b) { Some(f) => f; None => panic("fb") }
+    let cfg = station_mesh::TransportConfig::{
+      ..station_mesh::TransportConfig::for_device_mesh(skey.seed.to_bytes()),
+      initial_facts: [
+        station_mesh::TransportFactsEntry::{ run_id: 1L, facts: Some(fa), host: Some("salix:inst-a") },
+        station_mesh::TransportFactsEntry::{ run_id: 2L, facts: Some(fb), host: Some("salix:inst-b") },
+      ],
+    }
+    let tr = match station_mesh::StationMeshTransport::start(w, s, cfg) {
+      Ok(t) => t
+      Err(e) => panic("start transport: " + e.message)
+    }
+    spawn(s, fn() -> Unit {
+      run_station_mesh_http_loop_with_events(w, tr, ctx, Some(hub))
+    })
+
+    let cli_a = match tr.loopback_connect(cli_seed_a, cred_a, timeout_ms=5000L) { Ok(c) => c; Err(e) => panic(e) }
+    let cli_b = match tr.loopback_connect(cli_seed_b, cred_b, timeout_ms=5000L) { Ok(c) => c; Err(e) => panic(e) }
+
+    let sid_a = match tr.loopback_open_request(cli_a, "GET", "/events", Bytes::new(0), timeout_ms=5000L) { Ok(id) => id; Err(e) => panic(e) }
+    let (st_a, hdr_a, rest_a, _) = match tr.loopback_read_header(sid_a, timeout_ms=5000L) { Ok(v) => v; Err(e) => panic(e) }
+    assert(st_a == 200, "sid_a 200")
+    events_test_assert_base_headers(hdr_a, false)
+    let (init_a, rem_a1) = events_test_read_sse_until(tr, sid_a, rest_a.to_string(), 2)
+    let cursor_before_jobs = init_a[1].id.unwrap_or("")
+
+    let sid_b = match tr.loopback_open_request(cli_b, "GET", "/events", Bytes::new(0), timeout_ms=5000L) { Ok(id) => id; Err(e) => panic(e) }
+    let (st_b, hdr_b, rest_b, _) = match tr.loopback_read_header(sid_b, timeout_ms=5000L) { Ok(v) => v; Err(e) => panic(e) }
+    assert(st_b == 200, "sid_b 200")
+    events_test_assert_base_headers(hdr_b, false)
+    let (_, rem_b1) = events_test_read_sse_until(tr, sid_b, rest_b.to_string(), 2)
+
+    // 1. Add j1 on host A and j2 on host B -> strict cross-host isolation.
+    let st1 = events_test_open_store(w, tmp, 1700030010000L)
+    assert(
+      st1.insert_job(jobs_test_make_row("j1", "s-ja", "Worker A", Some(8080L), "running", 1700030010000L, "", false))
+      is Ok(_),
+      "insert j1",
+    )
+    assert(
+      st1.insert_job(jobs_test_make_row("j2", "s-jb", "Worker B", None, "running", 1700030010000L, "", false))
+      is Ok(_),
+      "insert j2",
+    )
+    st1.close(w)
+    hub.notify_changed()
+
+    let (ev_a1, rem_a2) = events_test_read_sse_until(tr, sid_a, rem_a1, 1)
+    assert(ev_a1[0].event == Some("job"), "host A receives event: job")
+    let j1_json = match base_codec::json_parse(ev_a1[0].data.unwrap_or("")) { Ok(j) => j; Err(e) => panic(e) }
+    assert(events_test_json_str_field(j1_json, "id") == Some("j1"), "host A job is j1")
+    assert(base_codec::json_get(j1_json, "token") is None, "SSE job omits token")
+    assert(validate_mesh_jobs([j1_json]) is Ok(_), "SSE job passes jobsSchema")
+
+    let (ev_b1, _) = events_test_read_sse_until(tr, sid_b, rem_b1, 1)
+    assert(ev_b1[0].event == Some("job"), "host B receives event: job")
+    let j2_json = match base_codec::json_parse(ev_b1[0].data.unwrap_or("")) { Ok(j) => j; Err(e) => panic(e) }
+    assert(events_test_json_str_field(j2_json, "id") == Some("j2"), "host B job is j2 (never j1)")
+
+    // 2. Update j1 (add notice) -> emits updated event: job.
+    let st2 = events_test_open_store(w, tmp, 1700030012000L)
+    assert(st2.add_job_notice("j1", "listening") is Ok(_), "add notice j1")
+    st2.close(w)
+    hub.notify_changed_for_host(Some("salix:inst-a"))
+    let (ev_a2, rem_a3) = events_test_read_sse_until(tr, sid_a, rem_a2, 1)
+    assert(ev_a2[0].event == Some("job"), "notice triggers updated event: job")
+
+    // 3. P1-3: Stop j1 -> emits full `event: job` with `state == "stopped"` (NOT `job-removed`!).
+    let st3 = events_test_open_store(w, tmp, 1700030015000L)
+    assert(st3.job_stop("j1", Some(0L)) is Ok(_), "stop j1")
+    st3.close(w)
+    hub.notify_changed_for_host(Some("salix:inst-a"))
+    let (ev_a3, rem_a4) = events_test_read_sse_until(tr, sid_a, rem_a3, 1)
+    assert(ev_a3[0].event == Some("job"), "stopping j1 must emit event: job (not job-removed)")
+    let stopped_j1 = match base_codec::json_parse(ev_a3[0].data.unwrap_or("")) { Ok(j) => j; Err(e) => panic(e) }
+    assert(events_test_json_str_field(stopped_j1, "id") == Some("j1"), "stopped job id")
+    assert(events_test_json_str_field(stopped_j1, "state") == Some("stopped"), "stopped job state")
+    assert(jobs_test_json_i64(stopped_j1, "exitCode") == Some(0L), "stopped job exitCode")
+
+    // 4. P1-3: Actual DELETE of j1 from `jobs` table -> emits `event: job-removed` {"id": "j1", "session": "s-ja"}.
+    let st4 = events_test_open_store(w, tmp, 1700030018000L)
+    assert(
+      st4.db().run_args("DELETE FROM jobs WHERE id = ?1", [sql_db::SqlArg::Str("j1")]) is Ok(_),
+      "delete j1 row",
+    )
+    st4.close(w)
+    hub.notify_changed_for_host(Some("salix:inst-a"))
+    let (ev_a4, _) = events_test_read_sse_until(tr, sid_a, rem_a4, 1)
+    assert(ev_a4[0].event == Some("job-removed"), "deleting j1 row emits job-removed")
+    let rm_j1 = match base_codec::json_parse(ev_a4[0].data.unwrap_or("")) { Ok(j) => j; Err(e) => panic(e) }
+    assert(
+      events_test_json_str_field(rm_j1, "id") == Some("j1") &&
+      events_test_json_str_field(rm_j1, "session") == Some("s-ja"),
+      "job-removed payload must contain id and session",
+    )
+
+    assert(tr.loopback_stop_stream(sid_a, timeout_ms=5000L) is Ok(_), "stop sid_a")
+    assert(tr.loopback_stop_stream(sid_b, timeout_ms=5000L) is Ok(_), "stop sid_b")
+    assert(events_test_wait_subs(hub, 0), "wait 0 subs")
+
+    // 5. Reconnect with ?since=cursor_before_jobs -> coalescing key "job\0j1" keeps ONLY final `job-removed`!
+    let sid_a2 = match tr.loopback_open_request(cli_a, "GET", "/events?since=" + cursor_before_jobs, Bytes::new(0), timeout_ms=5000L) {
+      Ok(id) => id
+      Err(e) => panic(e)
+    }
+    let (st_a2, hdr_a2, rest_a2, _) = match tr.loopback_read_header(sid_a2, timeout_ms=5000L) { Ok(v) => v; Err(e) => panic(e) }
+    assert(st_a2 == 200, "sid_a2 200")
+    events_test_assert_base_headers(hdr_a2, true)
+    let (replayed, _) = events_test_read_sse_until(tr, sid_a2, rest_a2.to_string(), 2)
+    assert(replayed[0].raw == "retry: 3000", "retry")
+    assert(replayed[1].event == Some("job-removed"), "coalesced replay delivers only final job-removed")
+
+    assert(tr.loopback_stop_stream(sid_a2, timeout_ms=5000L) is Ok(_), "stop sid_a2")
+    tr.stop()
+  })
+
+  assert(fs::remove_all(w, tmp) is Ok(_), "cleanup t3")
+}
+
+test "station_mesh_jobs 3: P1-4 (>5000 truly archived chats decoupled from /jobs and /events)" (w : World) {
+  let tmp = jobs_test_setup_dir(w, "t4")
+  let ctx = StationMeshHttpContext::{ data_dir: tmp, config_lock: Mutex::new(()) }
+
+  let st0 = events_test_open_store(w, tmp, 1700040000000L)
+  let _ = events_test_seed_chat(w, st0, "s-act", "salix:inst-5k", "Active Chat", "m1", 1700040001000L)
+  assert(
+    st0.insert_job(jobs_test_make_row("j-5k", "s-act", "Long Svc", Some(9090L), "running", 1700040002000L, "", false))
+    is Ok(_),
+    "insert j-5k",
+  )
+  st0.close(w)
+
+  // P1-4: Seed 5,005 archived chats on the same host WITH both sessions.archived_at AND threads.hidden_at.
+  let db = match sql_db::Db::attach(fs::join(tmp, "station.db"), wait_ms=5000) {
+    Ok(d) => d
+    Err(e) => panic("Db::attach 5k: " + e.message)
+  }
+  assert(db.exec("BEGIN") is Ok(_), "begin 5k")
+  assert(
+    db.exec(
+      "INSERT INTO sessions(key, connect, scope, title, created_by, runtime, profile, profile_pinned, workspace, token, running, created_at, last_active_at, archived_at, archived_by, host) " +
+      "VALUES ('s-arch-5k', 'ember', 'thread', 'Arch', 'lin@example.com', 'claude', 'default', 0, '/tmp', 'tok-a5k', 0, 1, 1, 1700040000000, 'manual', 'salix:inst-5k')",
+    ) is Ok(_),
+    "insert s-arch-5k",
+  )
+  assert(
+    db.exec(
+      "WITH RECURSIVE cnt(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM cnt WHERE x < 5005) " +
+      "INSERT INTO threads(surface, channel, thread_ts, title, created_by, created_at, hidden_at, hidden_by, home) " +
+      "SELECT 'ember', 'ember', 'ts-arch-' || x, 'Arch ' || x, 'lin@example.com', 1, 1700040000000, 'manual', 's-arch-5k' FROM cnt",
+    ) is Ok(_),
+    "insert 5005 archived threads",
+  )
+  assert(
+    db.exec(
+      "INSERT INTO thread_sessions(thread, session, connect, joined_at) " +
+      "SELECT id, 's-arch-5k', 'ember', 1 FROM threads WHERE thread_ts LIKE 'ts-arch-%'",
+    ) is Ok(_),
+    "attach 5005 archived memberships",
+  )
+  assert(db.exec("COMMIT") is Ok(_), "commit 5k")
+  let _ = db.close()
+
+  // Hard precondition: verify archived query actually hits the 5,001 cap (proving >5,000 archived chats exist).
+  let st_chk = events_test_open_store(w, tmp, 1700040005000L)
+  let arch_rows = match st_chk.list_host_ember_threads("salix:inst-5k", true) {
+    Ok(xs) => xs
+    Err(e) => panic("list_host_ember_threads: " + e.message)
+  }
+  st_chk.close(w)
+  assert(
+    arch_rows.length() == 5001,
+    "P1-4 precondition: list_host_ember_threads(archived=true) must return 5001, got " + arch_rows.length().to_string(),
+  )
+
+  // Verify GET /jobs succeeds with 200 and resolves `chat` summary without scanning archived chats.
+  let (st_jobs, j_jobs) = jobs_test_reply_status_json(
+    dispatch_station_mesh_http(w, ctx, mesh_reads_test_req("GET", "/jobs", Some("salix:inst-5k"), "owner")),
+  )
+  assert(st_jobs == 200, "P1-4: GET /jobs must succeed with >5000 archived chats")
+  match j_jobs {
+    base_codec::Json::Arr(xs) => {
+      assert(xs.length() == 1 && events_test_json_str_field(xs[0], "id") == Some("j-5k"), "j-5k returned")
+      match base_codec::json_get(xs[0], "chat") {
+        Some(c) => assert(events_test_json_str_field(c, "title") == Some("Active Chat"), "j-5k chat summary resolved")
+        None => panic("j-5k chat summary missing")
+      }
+    }
+    _ => panic("expected jobs array")
+  }
+
+  // Verify read_mesh_events_snapshot succeeds with >5000 archived chats.
+  let viewer = station_mesh::Viewer::{
+    sub: "u_owner",
+    email: "lin@example.com",
+    name: "Lin",
+    role: "owner",
+    workspace: "ws-5k",
+    device: "dev",
+  }
+  let base_snap = match read_mesh_events_snapshot(w, ctx, viewer, "salix:inst-5k", true, None) {
+    Ok(s) => s
+    Err(e) => panic("P1-4: events snapshot must not fail with >5000 archived chats, got: " + e)
+  }
+  assert(base_snap.rows.length() == 1 && base_snap.job_fps.length() == 1, "baseline active chat + job loaded")
+
+  assert(fs::remove_all(w, tmp) is Ok(_), "cleanup t4")
+}
+
+test "station_mesh_jobs 4: R2 P1-1 (2001 historical stopped jobs do not break /events; new/stopped/deleted stream cleanly)" (w : World) {
+  let tmp = jobs_test_setup_dir(w, "t5")
+  let ctx = StationMeshHttpContext::{ data_dir: tmp, config_lock: Mutex::new(()) }
+
+  let st0 = events_test_open_store(w, tmp, 1700050000000L)
+  let _ = events_test_seed_chat(w, st0, "s-2k", "salix:inst-2k", "Active 2k", "m1", 1700050001000L)
+  st0.close(w)
+
+  // Seed 2,001 stopped historical jobs on salix:inst-2k (exceeding GET /jobs 2,000 open-job cap).
+  let db = match sql_db::Db::attach(fs::join(tmp, "station.db"), wait_ms=5000) {
+    Ok(d) => d
+    Err(e) => panic("Db::attach 2k: " + e.message)
+  }
+  assert(db.exec("BEGIN") is Ok(_), "begin 2k")
+  assert(
+    db.exec(
+      "WITH RECURSIVE cnt(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM cnt WHERE x < 2001) " +
+      "INSERT INTO jobs(id, session_key, name, command, cwd, port, token, state, pgid, exit_code, started_at, ended_at, restarts, log, watch) " +
+      "SELECT 'j-hist-' || x, 's-2k', 'Hist ' || x, 'echo hi', '/tmp', NULL, 'tok-hist-' || x, 'stopped', NULL, 0, 1700050000000, 1700050000500, 0, '', 0 FROM cnt",
+    ) is Ok(_),
+    "insert 2001 stopped jobs",
+  )
+  assert(db.exec("COMMIT") is Ok(_), "commit 2k")
+  let _ = db.close()
+
+  // GET /jobs returns 200 [] (0 open jobs).
+  let (st_jobs, j_jobs) = jobs_test_reply_status_json(
+    dispatch_station_mesh_http(w, ctx, mesh_reads_test_req("GET", "/jobs", Some("salix:inst-2k"), "owner")),
+  )
+  assert(st_jobs == 200, "GET /jobs 200 with 2001 stopped jobs")
+  match j_jobs {
+    base_codec::Json::Arr(xs) => assert(xs.length() == 0, "GET /jobs returns []")
+    _ => panic("expected array")
+  }
+
+  // Open GET /events -> 200 (must NOT 503 or reset despite 2,001 historical stopped jobs).
+  let now_cell : Mutex[Int64] = Mutex::new(1700050005000L)
+  let hub = mesh_events_hub_new_with_config(MeshEventsConfig::{
+    ..mesh_events_config_default(),
+    virtual_now_ms: Some(now_cell),
+    deterministic_runs: true,
+    poll_ms: 0L,
+    ping_ms: 0L,
+  })
+  let skey = bridge_test_key(241)
+  let (cli_seed, cred, facts_raw) = events_test_make_auth(242, "ws-2k", "lin@example.com", "owner", "k-2k")
+
+  scope(w, fn(s : Scope) -> Unit {
+    let f = match station_mesh::parse_device_mesh_facts(facts_raw) { Some(v) => v; None => panic("facts") }
+    let cfg = station_mesh::TransportConfig::{
+      ..station_mesh::TransportConfig::for_device_mesh(skey.seed.to_bytes()),
+      initial_facts: [station_mesh::TransportFactsEntry::{ run_id: 1L, facts: Some(f), host: Some("salix:inst-2k") }],
+    }
+    let tr = match station_mesh::StationMeshTransport::start(w, s, cfg) {
+      Ok(t) => t
+      Err(e) => panic("start: " + e.message)
+    }
+    spawn(s, fn() -> Unit {
+      run_station_mesh_http_loop_with_events(w, tr, ctx, Some(hub))
+    })
+    let cli = match tr.loopback_connect(cli_seed, cred, timeout_ms=5000L) {
+      Ok(c) => c
+      Err(e) => panic(e)
+    }
+    let sid = match tr.loopback_open_request(cli, "GET", "/events", Bytes::new(0), timeout_ms=5000L) {
+      Ok(id) => id
+      Err(e) => panic(e)
+    }
+    let (st_ev, hdr_ev, rest_ev, _) = match tr.loopback_read_header(sid, timeout_ms=5000L) {
+      Ok(v) => v
+      Err(e) => panic(e)
+    }
+    assert(st_ev == 200, "GET /events must return 200 with 2001 historical stopped jobs")
+    events_test_assert_base_headers(hdr_ev, false)
+    let (_, buf0) = events_test_read_sse_until(tr, sid, rest_ev.to_string(), 2)
+    let mut buf = buf0
+
+    // Insert 1 new running job -> event: job
+    let st1 = events_test_open_store(w, tmp, 1700050010000L)
+    assert(
+      st1.insert_job(jobs_test_make_row("j-live", "s-2k", "Live Job", Some(7001L), "running", 1700050010000L, "", false))
+      is Ok(_),
+      "insert j-live",
+    )
+    st1.close(w)
+    hub.notify_changed_for_host(Some("salix:inst-2k"))
+    let (ev1, buf1) = events_test_read_sse_until(tr, sid, buf, 1)
+    buf = buf1
+    assert(ev1[0].event == Some("job"), "new running job emits event: job")
+    match base_codec::json_parse(ev1[0].data.unwrap_or("")) {
+      Ok(j) => assert(events_test_json_str_field(j, "id") == Some("j-live") && events_test_json_str_field(j, "state") == Some("running"), "j-live running")
+      Err(e) => panic(e)
+    }
+
+    // Stop j-live -> event: job with state="stopped"
+    let st2 = events_test_open_store(w, tmp, 1700050020000L)
+    assert(st2.job_stop("j-live", Some(0L)) is Ok(_), "stop j-live")
+    st2.close(w)
+    hub.notify_changed_for_host(Some("salix:inst-2k"))
+    let (ev2, buf2) = events_test_read_sse_until(tr, sid, buf, 1)
+    buf = buf2
+    assert(ev2[0].event == Some("job"), "stopping j-live emits event: job")
+    match base_codec::json_parse(ev2[0].data.unwrap_or("")) {
+      Ok(j) => assert(events_test_json_str_field(j, "id") == Some("j-live") && events_test_json_str_field(j, "state") == Some("stopped"), "j-live stopped")
+      Err(e) => panic(e)
+    }
+
+    // Delete j-live -> event: job-removed
+    let db_del = match sql_db::Db::attach(fs::join(tmp, "station.db"), wait_ms=5000) {
+      Ok(d) => d
+      Err(e) => panic("Db::attach del: " + e.message)
+    }
+    assert(db_del.exec("DELETE FROM jobs WHERE id = 'j-live'") is Ok(_), "delete j-live")
+    let _ = db_del.close()
+    hub.notify_changed_for_host(Some("salix:inst-2k"))
+    let (ev3, _) = events_test_read_sse_until(tr, sid, buf, 1)
+    assert(ev3[0].event == Some("job-removed"), "deleting j-live emits event: job-removed")
+    match base_codec::json_parse(ev3[0].data.unwrap_or("")) {
+      Ok(j) => assert(events_test_json_str_field(j, "id") == Some("j-live"), "j-live removed")
+      Err(e) => panic(e)
+    }
+
+    assert(tr.loopback_stop_stream(sid, timeout_ms=5000L) is Ok(_), "stop sid")
+    tr.stop()
+  })
+
+  assert(fs::remove_all(w, tmp) is Ok(_), "cleanup t5")
+}

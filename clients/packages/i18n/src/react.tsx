@@ -126,7 +126,16 @@ export function useCommaLocale() {
   return useCommaI18n().locale;
 }
 
+// The generated functions read the active locale at call time. Give each
+// locale a stable identity so memoized labels update without copying the catalog.
+const messagesByLocale = new Map<CommaLocale, typeof messages>();
+
 export function useCommaMessages(): typeof messages {
-  useCommaLocale();
-  return messages;
+  const locale = useCommaLocale();
+  let catalog = messagesByLocale.get(locale);
+  if (!catalog) {
+    catalog = new Proxy(messages, {});
+    messagesByLocale.set(locale, catalog);
+  }
+  return catalog;
 }

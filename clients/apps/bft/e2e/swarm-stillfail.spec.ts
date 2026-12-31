@@ -78,7 +78,7 @@ test("a swarm with two workspaces from before disconnects one and keeps the othe
   await page.getByRole("button", { name: "Disconnect Design · Office Mac" }).click();
   const dialog = page.getByRole("dialog");
   await expect(dialog).toContainText("Design · Office Mac stops taking");
-  await dialog.getByRole("button", { name: "Disconnect" }).click();
+  await dialog.getByRole("button", { name: "Disconnect Monoid" }).click();
   await expect(dialog).toHaveCount(0);
 
   const removed = requests.filter((request) => request.method === "DELETE");

@@ -2049,6 +2049,100 @@ defmodule SalixIM.ConversationThreadsTest do
     assert get_in(ans_indep, ["metadata", "silent_question_answer"]) == true
     assert {:ok, nil} = ConversationThreads.get_summary(ctx.scope, q_indep["message_id"])
 
+    # 2b. skip_behavior: "dismiss" skip and action: "close" choice are marked silent_question_answer (no empty thread)
+    q_dismiss =
+      append_msg!(ctx, %{
+        "actor_type" => "agent",
+        "agent_id" => "agt_router",
+        "content" => [
+          %{
+            "type" => "question",
+            "prompt" => "Need follow-up?",
+            "skip_behavior" => "dismiss",
+            "choices" => [
+              %{"id" => "act", "label" => "Follow up"},
+              %{"id" => "close_opt", "label" => "Dismiss", "action" => "close"}
+            ]
+          }
+        ]
+      })
+
+    ans_dismiss =
+      append_msg!(ctx, %{
+        "actor_type" => "user",
+        "user_id" => user_id,
+        "client_request_id" => "question-answer:" <> q_dismiss["message_id"],
+        "request_identity" => "client_request:question-answer:" <> q_dismiss["message_id"],
+        "reply_to_message_id" => q_dismiss["message_id"],
+        "thread_root_message_id" => q_dismiss["message_id"],
+        "metadata" => %{"silent_question_answer" => true},
+        "content" => [
+          %{"type" => "text", "text" => "Dismissed."},
+          %{
+            "type" => "question_answer",
+            "question_message_id" => q_dismiss["message_id"],
+            "choice_ids" => [],
+            "skipped" => true
+          }
+        ]
+      })
+
+    assert SalixIM.ConversationQuestion.dismiss_answer?(
+             SalixIM.ConversationQuestion.answer_block(ans_dismiss["content"]),
+             SalixIM.ConversationQuestion.question_block(q_dismiss["content"])
+           )
+
+    assert {:ok, nil} = ConversationThreads.get_summary(ctx.scope, q_dismiss["message_id"])
+
+    q_close =
+      append_msg!(ctx, %{
+        "actor_type" => "agent",
+        "agent_id" => "agt_router",
+        "content" => [
+          %{
+            "type" => "question",
+            "prompt" => "Is this yours?",
+            "skip_behavior" => "dismiss",
+            "choices" => [
+              %{"id" => "act", "label" => "Yes"},
+              %{"id" => "not_mine", "label" => "Not mine", "action" => "close"}
+            ]
+          }
+        ]
+      })
+
+    ans_close =
+      append_msg!(ctx, %{
+        "actor_type" => "user",
+        "user_id" => user_id,
+        "client_request_id" => "question-answer:" <> q_close["message_id"],
+        "request_identity" => "client_request:question-answer:" <> q_close["message_id"],
+        "reply_to_message_id" => q_close["message_id"],
+        "thread_root_message_id" => q_close["message_id"],
+        "metadata" => %{"silent_question_answer" => true},
+        "content" => [
+          %{"type" => "text", "text" => "Not mine"},
+          %{
+            "type" => "question_answer",
+            "question_message_id" => q_close["message_id"],
+            "choice_ids" => ["not_mine"],
+            "skipped" => false
+          }
+        ]
+      })
+
+    assert SalixIM.ConversationQuestion.dismiss_answer?(
+             SalixIM.ConversationQuestion.answer_block(ans_close["content"]),
+             SalixIM.ConversationQuestion.question_block(q_close["content"])
+           )
+
+    refute SalixIM.ConversationQuestion.dismiss_answer?(
+             %{"skipped" => true, "choice_ids" => []},
+             %{"type" => "question", "skip_behavior" => "decide", "choices" => []}
+           )
+
+    assert {:ok, nil} = ConversationThreads.get_summary(ctx.scope, q_close["message_id"])
+
     # Existing thread with has_pending_card: true receives silent sf-card-sync -> flips has_pending_card to false without bumping reply_count
     q_pending =
       append_msg!(ctx, %{

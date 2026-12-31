@@ -1,3 +1,4 @@
+import { useCommaMessages } from "@comma/i18n/react";
 import { useState, type ImgHTMLAttributes } from "react";
 import { PlaceholderIcon, UserFilledIcon } from "../icons";
 import {
@@ -63,6 +64,7 @@ export const Avatar = ({
   className,
   ...rest
 }: AvatarProps) => {
+  const messages = useCommaMessages();
   // The image that failed to load: a new one is shown again.
   const [failedSrc, setFailedSrc] = useState<string>();
   const showImage = Boolean(src) && src !== failedSrc;
@@ -78,7 +80,7 @@ export const Avatar = ({
       {showImage ? (
         <img
           src={src}
-          alt={alt ?? name ?? "Avatar"}
+          alt={alt ?? name ?? messages.settings_profile_avatar()}
           className={cx(
             radius,
             "object-cover ring-1 ring-avatar-profile-photo-border",

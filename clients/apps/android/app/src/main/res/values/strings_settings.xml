@@ -20,7 +20,7 @@
     <string name="settings_name_too_long">Name must be 64 characters or fewer.</string>
     <string name="settings_name_empty">Name cannot be empty.</string>
     <string name="settings_email">Email</string>
-    <string name="settings_error_load_profile">Could not load your profile.</string>
+    <string name="settings_error_load_profile">Could not load your profile. Try again.</string>
     <string name="settings_error_save_profile">Could not save your profile. Please try again.</string>
 
     <string name="settings_general">General</string>
@@ -91,6 +91,7 @@
     <string name="settings_delete_account_failed">Your account could not be deleted. Try again.</string>
     <string name="settings_delete_account_rate_limited">Too many codes were asked for. Wait a minute, then try again.</string>
     <string name="settings_ok">OK</string>
+    <string name="settings_close">Close</string>
     <string name="settings_section_accounts">Other accounts</string>
     <string name="settings_switch_account">Switch to this account</string>
     <string name="settings_sign_out_account">Sign out of this account</string>

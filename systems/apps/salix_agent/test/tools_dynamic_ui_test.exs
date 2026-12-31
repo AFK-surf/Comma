@@ -579,7 +579,8 @@ defmodule SalixAgent.Tools.DynamicUITest do
         "rows" => [["only-one"]]
       }
 
-      assert {:error, "view", _, _} = DynamicUI.validate(declarative_input(bad_table, %{}))
+      assert {:error, "view", reason, _} = DynamicUI.validate(declarative_input(bad_table, %{}))
+      assert reason =~ "table.rows[0] must have 2 cells"
 
       # Duplicate tab ids
       dup_tabs = %{
@@ -1384,6 +1385,223 @@ defmodule SalixAgent.Tools.DynamicUITest do
 
       assert {:ok, cir} = SalixStore.IntelligentUI.Compiler.compile(jsx)
       assert [["refresh"]] in cir["handlers"]
+    end
+
+    test "pinned CIR enforces small budget, surfaces medium/large soft advisories, and unpinned complex chat cards pass unrestricted" do
+      ws = "grp_dui_3size_#{SystemsRuntime.Proc.unique_integer([:positive])}"
+      :ok = SalixStore.HomeSpaces.ensure_default_space(ws)
+
+      ctx = %{
+        agent_id: "agt_dui_3size",
+        group_id: ws,
+        tenant_id: "ten1_test",
+        role: "router",
+        guest_policy: :ordinary,
+        collaboration_policy: :ordinary,
+        home_spaces_enabled: true,
+        intelligent_ui_enabled: true
+      }
+
+      # 1. Unpinned complex chat card (multiple Grids + 8 Metrics + 14 List items + 5 Buttons) passes with no advisories
+      complex_chat_code = """
+      <UI title="Complex Chat" summary="Complex multi-grid chat card">
+        <Surface>
+          <Grid cols={4}>
+            <Metric label="M1" value={1} />
+            <Metric label="M2" value={2} />
+            <Metric label="M3" value={3} />
+            <Metric label="M4" value={4} />
+          </Grid>
+          <Grid cols={4}>
+            <Metric label="M5" value={5} />
+            <Metric label="M6" value={6} />
+            <Metric label="M7" value={7} />
+            <Metric label="M8" value={8} />
+          </Grid>
+          <List>
+            <Item title="I1" /><Item title="I2" /><Item title="I3" /><Item title="I4" />
+            <Item title="I5" /><Item title="I6" /><Item title="I7" /><Item title="I8" />
+            <Item title="I9" /><Item title="I10" /><Item title="I11" /><Item title="I12" />
+            <Item title="I13" /><Item title="I14" />
+          </List>
+          <Row>
+            <Button label="B1" onPress={() => expand()} />
+            <Button label="B2" onPress={() => expand()} />
+            <Button label="B3" onPress={() => expand()} />
+            <Button label="B4" onPress={() => expand()} />
+            <Button label="B5" onPress={() => expand()} />
+          </Row>
+        </Surface>
+      </UI>
+      """
+
+      {chat_json, _events} =
+        DynamicUI.create(
+          %{"code" => complex_chat_code, "summary" => "Complex multi-grid chat card"},
+          ctx
+        )
+
+      chat_res = Jason.decode!(chat_json)
+      assert is_binary(chat_res["ui_ref"])
+      assert chat_res["content"]["version"] == 6
+      refute Map.has_key?(chat_res, "advisories")
+
+      # 2. Pinned card exceeding small budget is strictly rejected
+      small_overflow_code = """
+      <UI title="Too Dense Small" summary="3 metrics without size gating">
+        <Surface>
+          <Metric label="A" value={1} />
+          <Metric label="B" value={2} />
+          <Metric label="C" value={3} />
+        </Surface>
+      </UI>
+      """
+
+      rejected_json =
+        DynamicUI.create(
+          %{
+            "code" => small_overflow_code,
+            "summary" => "3 metrics without size gating",
+            "pin" => %{"title" => "Too Dense Small", "size" => "small"}
+          },
+          ctx
+        )
+
+      rejected = Jason.decode!(rejected_json)
+      assert rejected["error"] == "invalid_dynamic_ui"
+      assert rejected["field"] == "layout"
+      assert rejected["reason"] =~ "Small"
+
+      # 3. Pinned 4-branch <Match> within all budgets succeeds with no advisories
+      balanced_pin_code = """
+      <UI title="Balanced Tile" summary="Three-size balanced widget">
+        <Surface>
+          <Match
+            small={<Metric label="Core" value={99} />}
+            medium={
+              <Grid cols={2}>
+                <Metric label="Core" value={99} />
+                <Metric label="Delta" value="+4%" />
+              </Grid>
+            }
+            large={
+              <Stack>
+                <Grid cols={2}>
+                  <Metric label="Core" value={99} />
+                  <Metric label="Delta" value="+4%" />
+                </Grid>
+                <List>
+                  <Item title="Row 1" />
+                  <Item title="Row 2" />
+                </List>
+              </Stack>
+            }
+            default={<Text>Full view</Text>}
+          />
+        </Surface>
+      </UI>
+      """
+
+      {ok_pin_json, _events} =
+        DynamicUI.create(
+          %{
+            "code" => balanced_pin_code,
+            "summary" => "Three-size balanced widget",
+            "pin" => %{"title" => "Balanced Tile", "size" => "medium"}
+          },
+          ctx
+        )
+
+      ok_pin = Jason.decode!(ok_pin_json)
+      assert ok_pin["pinned"] == true
+      assert is_binary(ok_pin["widget_id"])
+      refute Map.has_key?(ok_pin, "advisories")
+
+      # 4. Pinned card with small in budget but medium/large over recommended budget succeeds with advisories
+      advisory_pin_code = """
+      <UI title="Advisory Tile" summary="Medium and large advisory widget">
+        <Surface>
+          <Match
+            small={<Metric label="Core" value={1} />}
+            medium={
+              <Stack>
+                <Metric label="M1" value={1} />
+                <Metric label="M2" value={2} />
+                <Metric label="M3" value={3} />
+                <Metric label="M4" value={4} />
+                <Metric label="M5" value={5} />
+              </Stack>
+            }
+            large={
+              <Stack>
+                <Metric label="L1" value={1} />
+                <Metric label="L2" value={2} />
+                <Metric label="L3" value={3} />
+                <Metric label="L4" value={4} />
+                <Metric label="L5" value={5} />
+                <Metric label="L6" value={6} />
+                <Metric label="L7" value={7} />
+              </Stack>
+            }
+            default={<Text>Full view</Text>}
+          />
+        </Surface>
+      </UI>
+      """
+
+      {adv_pin_json, _events} =
+        DynamicUI.create(
+          %{
+            "code" => advisory_pin_code,
+            "summary" => "Medium and large advisory widget",
+            "pin" => %{"title" => "Advisory Tile", "size" => "large"}
+          },
+          ctx
+        )
+
+      adv_pin = Jason.decode!(adv_pin_json)
+      assert adv_pin["pinned"] == true
+      assert is_list(adv_pin["advisories"])
+      assert Enum.any?(adv_pin["advisories"], &(&1 =~ "Medium"))
+      assert Enum.any?(adv_pin["advisories"], &(&1 =~ "Large"))
+
+      # 5. Pin conflict (stale base_view_rev) does NOT surface advisories even when medium/large exceed budget
+      {conflict_pin_json, _events} =
+        DynamicUI.create(
+          %{
+            "code" => advisory_pin_code,
+            "summary" => "Conflict update",
+            "pin" => %{
+              "widget_id" => adv_pin["widget_id"],
+              "base_view_rev" => 99
+            }
+          },
+          ctx
+        )
+
+      conflict_pin = Jason.decode!(conflict_pin_json)
+      assert conflict_pin["pinned"] == false
+      assert conflict_pin["pin_error"] == "conflict"
+      refute Map.has_key?(conflict_pin, "advisories")
+
+      # 6. Pin validation error (invalid base_view_rev) also does NOT surface advisories
+      {err_pin_json, _events} =
+        DynamicUI.create(
+          %{
+            "code" => advisory_pin_code,
+            "summary" => "Invalid rev update",
+            "pin" => %{
+              "widget_id" => adv_pin["widget_id"],
+              "base_view_rev" => 0
+            }
+          },
+          ctx
+        )
+
+      err_pin = Jason.decode!(err_pin_json)
+      assert err_pin["pinned"] == false
+      assert is_binary(err_pin["pin_error"])
+      refute Map.has_key?(err_pin, "advisories")
     end
   end
 end

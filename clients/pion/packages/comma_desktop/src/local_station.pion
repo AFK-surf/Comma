@@ -104,6 +104,87 @@ pub fn ls_fs_read_text(path : String) -> Option[String] {
   }
 }
 
+fn is_hex64(s : String) -> Bool {
+  if s.length() != 64 {
+    return false
+  }
+  for i in 0..<64 {
+    let c = s.code_unit_at(i)
+    if !((c >= 48 && c <= 57) || (c >= 97 && c <= 102)) {
+      return false
+    }
+  }
+  true
+}
+
+fn normalize_cli_path(p : String) -> String {
+  let mut out = normalize_slashes(p)
+  while out.length() > 1 && out.ends_with("/") {
+    out = out.slice(0, out.length() - 1).to_string()
+  }
+  out
+}
+
+///|
+/// Detects an enrolled standalone CLI station (`~/.comma-station`) installed or running on this same computer alongside
+/// Comma Desktop's bundled station (`station_data`). Returns its 64-hex `station_id` when `~/.comma-station/mesh/cloud.json`
+/// is active (no `removed_at`) and a LaunchAgent (`surf.comma.station.plist`), systemd user unit, or held `station.lock`
+/// is present; returns `""` otherwise.
+pub fn detect_legacy_cli_station(home_dir : String, station_data : String) -> String {
+  if home_dir == "" {
+    return ""
+  }
+  let cli_dir = normalize_cli_path(home_dir) + "/.comma-station"
+  let norm_station_data = normalize_cli_path(station_data)
+  if norm_station_data == cli_dir || norm_station_data.starts_with(cli_dir + "/") {
+    return ""
+  }
+  let cloud_path = cli_dir + "/mesh/cloud.json"
+  if !ls_fs_exists(cloud_path) {
+    return ""
+  }
+  let sz = ls_fs_size(cloud_path)
+  if sz <= 0L || sz > 65536L {
+    return ""
+  }
+  let raw = match ls_fs_read_text(cloud_path) {
+    Some(t) => t
+    None => return ""
+  }
+  let doc = match json::parse(raw) {
+    Ok(d) => d
+    Err(_) => return ""
+  }
+  match doc.get("removed_at") {
+    None | Some(json::Json::Null) => ()
+    _ => return ""
+  }
+  let station_id = match doc.get_str("station") {
+    Some(id) if is_hex64(id) => id
+    _ => return ""
+  }
+  let has_service = ls_fs_exists(home_dir + "/Library/LaunchAgents/surf.comma.station.plist") ||
+    ls_fs_exists(home_dir + "/.config/systemd/user/comma-station.service")
+  let lock_path = cli_dir + "/run/station.lock"
+  let lock_held = if !has_service && ls_fs_exists(lock_path) {
+    match ls_fs_try_lock(lock_path) {
+      Ok(None) => true
+      Ok(Some(h)) => {
+        ls_fs_unlock(h)
+        false
+      }
+      Err(_) => false
+    }
+  } else {
+    false
+  }
+  if has_service || lock_held {
+    station_id
+  } else {
+    ""
+  }
+}
+
 pub fn ls_fs_rename(src : String, dst : String) -> Bool {
   let rc = unsafe { comma_fs_rename(src.as_cstr(), dst.as_cstr()) }
   let _ = src.length()
@@ -459,7 +540,7 @@ pub fn LocalStation::start(self : LocalStation, now_ms : Int64, path_env~ : Stri
   }
   if self.vmm_dir != "" {
     envs.push("COMMA_VMM_POOL_DIR=" + self.vmm_dir + "/pool")
-    envs.push("COMMA_VMM_DOM0_SOCKET=" + self.vmm_dir + "/carrier.sock")
+    envs.push("COMMA_VMM_DOM0_SOCKET=" + carrier_socket_path(self.vmm_dir, unsafe { comma_proc_uid() }))
     envs.push("COMMA_VMM_CARRIER_LOCK=" + self.vmm_dir + "/instance/carrier.lock")
     envs.push("COMMA_VMM_RESET_LEGACY_POOL=1")
   }

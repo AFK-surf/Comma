@@ -9,6 +9,8 @@ import type {
   HostedModelsOverview,
 } from "../src/adminApi";
 import {
+  hostedModelPlanKeys,
+  hostedPolicyChanged,
   makeHostedModelsModel,
   makeOrganizationHostedModelsModel,
 } from "../src/HostedModelsModel";
@@ -166,6 +168,137 @@ it("keeps the save off while the preview names a save error", async () => {
   ).toBeDisabled();
 });
 
+const planNames = [
+  "Personal ($9.90)",
+  "Team Workspace ($80)",
+  "Free Personal",
+  "Plus",
+  "Pro",
+  "Ultra",
+  "CFT",
+];
+
+it("opens each plan with no changes and saves commercial plans at a null revision", async () => {
+  const unrestricted: HostedModelPolicy = { mode: "unrestricted" };
+  const updateHostedModels = vi.fn((key: string, input: HostedModelWrite) =>
+    ok({ key, policy: input.policy, revision: 11 })
+  );
+  const view = mountModel(makeHostedModelsModel, {
+    api: {
+      getHostedModels: Effect.succeed({
+        ...overview,
+        policies: [
+          ...overview.policies,
+          { key: "package:comma_plus", policy: null, revision: null },
+          { key: "package:comma_ultra", policy: null, revision: null },
+        ],
+      }),
+      previewHostedModels: (policy) => ok(preview(policy)),
+      updateHostedModels,
+    },
+  });
+  const user = userEvent.setup({ delay: null });
+  view.render(<HostedModelsView model={view.model} />);
+  await settle();
+
+  for (const [index, name] of planNames.entries()) {
+    const key = hostedModelPlanKeys[index]!;
+    await user.click(screen.getByRole("button", { name }));
+    await settle();
+    expect(screen.getByText("All models")).toBeVisible();
+    expect(screen.queryByRole("region", { name: "Unsaved changes" })).toBeNull();
+    if (name !== "Plus" && name !== "Pro" && name !== "Ultra") continue;
+
+    const editor = view.runtime.runSync(SubscriptionRef.get(view.model.editors))[key]!;
+    const readEditor = () => view.runtime.runSync(SubscriptionRef.get(editor.state));
+    expect(readEditor()).toMatchObject({
+      saved: null,
+      revision: null,
+      draft: unrestricted,
+    });
+
+    const apply = screen.getByRole("button", {
+      name: "Apply DeepSeek V4.1 Flash preset",
+    });
+    await user.click(apply);
+    await settle();
+    const saveBar = screen.getByRole("region", { name: "Unsaved changes" });
+    await user.click(within(saveBar).getByRole("button", { name: "Discard" }));
+    await settle();
+    expect(readEditor().draft).toEqual(unrestricted);
+    expect(screen.queryByRole("region", { name: "Unsaved changes" })).toBeNull();
+
+    await user.click(apply);
+    await settle();
+    await user.click(screen.getByRole("button", { name: "Save hosted models" }));
+    await review(user, `Save hosted models for ${name}?`, "Set hosted models", key);
+    expect(updateHostedModels).toHaveBeenLastCalledWith(
+      key,
+      expect.objectContaining({ expectedRevision: null, policy: preset })
+    );
+    expect(readEditor()).toMatchObject({ saved: preset, revision: 11 });
+    expect(screen.queryByRole("region", { name: "Unsaved changes" })).toBeNull();
+  }
+});
+
+it("offers to initialize each required policy when its row is missing", async () => {
+  const view = mountModel(makeHostedModelsModel, {
+    api: { getHostedModels: Effect.succeed({ ...overview, policies: [] }) },
+  });
+  const user = userEvent.setup({ delay: null });
+  view.render(<HostedModelsView model={view.model} />);
+  await settle();
+
+  for (const name of [planNames[0]!, planNames[1]!, planNames[2]!, planNames[6]!]) {
+    await user.click(screen.getByRole("button", { name }));
+    await settle();
+    await user.click(
+      within(screen.getByRole("region", { name: "Unsaved changes" })).getByRole(
+        "button",
+        { name: "Save hosted models" }
+      )
+    );
+    await settle();
+    const dialog = within(
+      screen.getByRole("dialog", { name: `Save hosted models for ${name}?` })
+    );
+    expect(dialog.getByText("None")).toBeVisible();
+    expect(dialog.getByText("All models")).toBeVisible();
+    await user.click(dialog.getByRole("button", { name: "Cancel" }));
+    await settle();
+  }
+});
+
+it("previews each allowlist when its plan is first selected", async () => {
+  const policies = hostedModelPlanKeys.map((key, index) => ({
+    key,
+    policy: { ...preset, models: [`model-${index}`], default_model: `model-${index}` },
+    revision: 1,
+  }));
+  const previewHostedModels = vi.fn((policy: HostedModelPolicy) => ok(preview(policy)));
+  const view = mountModel(makeHostedModelsModel, {
+    api: {
+      getHostedModels: Effect.succeed({ ...overview, policies }),
+      previewHostedModels,
+    },
+  });
+  const user = userEvent.setup({ delay: null });
+  view.render(<HostedModelsView model={view.model} embedded />);
+  await settle();
+
+  expect(previewHostedModels.mock.calls).toEqual([[policies[0]!.policy]]);
+  for (const [index, name] of planNames.entries()) {
+    if (index === 0) continue;
+    await user.click(screen.getByRole("button", { name }));
+    await settle();
+    expect(previewHostedModels).toHaveBeenCalledTimes(index + 1);
+    expect(previewHostedModels).toHaveBeenLastCalledWith(policies[index]!.policy);
+  }
+  await user.click(screen.getByRole("button", { name: planNames[0]! }));
+  await settle();
+  expect(previewHostedModels).toHaveBeenCalledTimes(7);
+});
+
 it("a new Organization override starts from the policy in effect with one preview, and discard previews the saved one", async () => {
   const effective: HostedModelPolicy = {
     mode: "allowlist",
@@ -197,9 +330,9 @@ it("a new Organization override starts from the policy in effect with one previe
   const editor = view.runtime.runSync(SubscriptionRef.get(view.model.state)).editor;
   expect(editor).toBeDefined();
   if (!editor) return;
-  expect(view.runtime.runSync(SubscriptionRef.get(editor.state)).draft).toEqual(
-    effective
-  );
+  const initial = view.runtime.runSync(SubscriptionRef.get(editor.state));
+  expect(initial).toMatchObject({ draft: effective, saved: null, revision: null });
+  expect(hostedPolicyChanged(initial)).toBe(true);
 
   // A row that does not exist yet discards back to all models: no allowlist preview.
   view.runtime.runFork(editor.applyPreset);

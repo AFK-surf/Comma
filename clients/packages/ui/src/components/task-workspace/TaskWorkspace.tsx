@@ -1,3 +1,4 @@
+import { messages as liveMessages } from "@comma/i18n";
 import { TaskArchiveMenu } from "./TaskArchiveMenu";
 import { type CommaLocale } from "@comma/i18n";
 import { useCommaLocale, useCommaMessages } from "@comma/i18n/react";
@@ -29,7 +30,7 @@ import { PageLoading } from "../PageLoading";
 import { MarkdownStream, type MarkdownStreamClipboard } from "../markdown-stream";
 import { ScrollArea, ScrollAreaLoadMore } from "../scroll-area";
 import { SelectionBar, selectionBarButtonClasses } from "../selection-bar";
-import { toast } from "../toast";
+import { toast, type ToastText } from "../toast";
 import {
   TaskBoard,
   TaskBoardColumn,
@@ -90,8 +91,8 @@ export type TaskWorkspaceProps = {
   onPrepareView?: ((view: TaskView) => void) | undefined;
   onViewChange?: ((view: TaskView) => void) | undefined;
   isDark?: boolean;
-  loadError?: string | undefined;
-  loadMoreError?: string | undefined;
+  loadError?: ToastText | undefined;
+  loadMoreError?: ToastText | undefined;
   loadMorePending?: boolean | undefined;
   loading?: boolean | undefined;
   onCopyLink?: ((task: TaskWorkspaceTask) => Promise<void> | void) | undefined;
@@ -330,7 +331,7 @@ export function TaskWorkspace({
       toast.dismiss(TASKS_NOT_CONNECTED_TOAST_ID);
       return undefined;
     }
-    toast.info(messages.tasks_not_connected(), {
+    toast.info(() => liveMessages.tasks_not_connected(), {
       duration: Number.POSITIVE_INFINITY,
       id: TASKS_NOT_CONNECTED_TOAST_ID,
       testId: "tasks-not-connected",
@@ -338,7 +339,7 @@ export function TaskWorkspace({
     return () => {
       toast.dismiss(TASKS_NOT_CONNECTED_TOAST_ID);
     };
-  }, [capabilityState, messages]);
+  }, [capabilityState]);
   const degradedError = hasTasks ? visibleError : undefined;
   useEffect(() => {
     if (!degradedError) {

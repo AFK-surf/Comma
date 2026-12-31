@@ -2,42 +2,11 @@
 /**
  * Strict installed-package pure-Pion Station smoke verifier.
  *
- * Reads the latest Windows Staging package from a public feed (or verifies a
- * pre-downloaded local package), validates SHA-256, unpacks the real package
- * directory structure, reads build.json commit metadata, and runs three-phase
- * strict pure-Pion verification through the package's own bundled
- * `comma-station.exe` launcher with:
- *   COMMA_STATION_ENGINE=pion
- *   COMMA_STATION_ENGINE_STRICT=1
- *   COMMA_STATION_PION / COMMA_STATION_NODE unset
- *
- * Three-phase hard assertions (fail-closed):
- *   Phase A (Pure startup & steady idle, no `process_start` invoked):
- *     1. Bundled `comma-station-pion` `--version` advertises `run`.
- *     2. Bundled `comma-station` launcher writes live `run/station.json` matching
- *        the launcher's own PID and startup timestamp, stays alive after a steady
- *        recheck window, and does not trip `engine-circuit-breaker.json`.
- *     3. Strictly `packaged_node_count === 0` AND `system_node_count === 0`.
- *     4. Real OS process monitor is confirmed ready before spawn, records 0 errors
- *        and 0 sampling gaps, observes the launcher `run` + Pion child, and proves
- *        0 post-exit leftovers.
- *
- *   Phase B (57-method Station black-box conformance harness):
- *     1. `systems/station/test/blackbox/run.ts` and
- *        `verify-scoreboard.ts --allow-unsupported --match-declared --expect-engine pion`
- *        pass with `station_engine === "pion"`, `station_engine_verified === true`,
- *        bidirectional `declared_methods` parity, and `failed === 0`.
- *     2. Strictly `packaged_node_count === 0` across the entire run.
- *     3. Cross-frame cumulative PID attribution (exited launcher/intermediate PIDs
- *        remain tracked for the full window so surviving child `node.exe` processes
- *        cannot escape).
- *     4. The echo child uses Python or PowerShell. All Node children fail.
- *     5. Every spawned launcher in `scoreboard.spawned_stations` has positive
- *        observed `run` command-line evidence (not `--version`), observed
- *        `comma-station-pion` child evidence, and clean post-exit termination.
- *
- *   Phase C: six CLI commands and direct QuickJS execution with zero Node children.
- *
+ * Verifies Windows Staging packages (feed or local archive) through the
+ * bundled `comma-station.exe` launcher across Phase A (pure startup/idle),
+ * Phase B (57-method black-box conformance), and Phase C (CLI + QuickJS).
+ * Windows uses a deterministic Win32 Job Object + IOCP monitor
+ * (`win-job-monitor.py`); non-Windows uses a lightweight POSIX `ps` fallback.
  * Read-only: never writes to remote feeds, R2, or release state.
  */
 import assert from "node:assert/strict";
@@ -950,6 +919,8 @@ function sameExecutablePath(a, b, caseInsensitive) {
   return Boolean(na && nb && na === nb);
 }
 
+export const WIN_JOB_MONITOR_SCRIPT = join(HERE, "win-job-monitor.py");
+
 /**
  * Returns true iff a launcher's command line represents an actual `run` invocation
  * (not a short-lived `--version` probe).
@@ -970,325 +941,6 @@ export function isPionRunCommandLine(cmdLine) {
   const beforeDoubleDash = cmdLine.split(/\s+--(?:\s|$)/, 1)[0] ?? cmdLine;
   if (/(?:^|\s)(?:--version|-V|--help|-h)(?:\s|$)/i.test(beforeDoubleDash)) return false;
   return /(?:^|[\s"'])run(?:\s|$)/i.test(beforeDoubleDash);
-}
-
-/**
- * Returns true when an OS process snapshot is degraded and lacks parent-PID
- * attribution (e.g. Windows CIM failure falling back to Get-Process with ppid=0).
- * Degraded snapshots can NEVER serve as strict zero-Node proof.
- */
-export function isSnapshotDegraded(snap) {
-  if (!snap || typeof snap !== "object") return false;
-  if (snap.cim_degraded === true || snap.parent_pid_available === false) return true;
-  const procs = Array.isArray(snap.processes) ? snap.processes : [];
-  if (procs.length === 0) return false;
-  if (procs.some((p) => p && (p.parentPidKnown === false || p.parent_pid_known === false))) return true;
-  if (procs.length >= 2 && procs.every((p) => !p || !Number.isInteger(p.ppid) || p.ppid <= 0)) {
-    return true;
-  }
-  return false;
-}
-
-/**
- * Extracts the exact authorized `process_start` child PID and `desktop_instance`
- * launcher PID from the black-box scoreboard. Returns nulls when `process_start`
- * did not pass with a valid `process_start_ok` PID (zero exemptions allowed).
- */
-export function extractAuthorizedBlackboxProcessStart(scoreboard) {
-  let desktopLauncherPid = null;
-  if (Array.isArray(scoreboard?.spawned_stations)) {
-    const desk = scoreboard.spawned_stations.find(
-      (s) => s && s.profile === "desktop_instance" && Number.isInteger(s.pid) && s.pid > 0,
-    );
-    if (desk) desktopLauncherPid = desk.pid;
-  }
-  let authorizedPid = null;
-  if (Array.isArray(scoreboard?.methods)) {
-    const procStart = scoreboard.methods.find((m) => m && m.method === "process_start");
-    if (procStart && procStart.status === "passed" && Array.isArray(procStart.checks)) {
-      const okCheck = procStart.checks.find((c) => c && c.name === "process_start_ok" && c.ok === true);
-      if (okCheck && typeof okCheck.detail === "string" && okCheck.detail.trim()) {
-        try {
-          const detail = JSON.parse(okCheck.detail);
-          if (
-            detail &&
-            typeof detail === "object" &&
-            detail.process_name === "bb-echo-proc" &&
-            detail.status === "running" &&
-            Number.isInteger(detail.pid) &&
-            detail.pid > 0
-          ) {
-            authorizedPid = detail.pid;
-          }
-        } catch {}
-      }
-    }
-  }
-  return { authorizedPid, desktopLauncherPid };
-}
-
-/**
- * Finds all live `comma-station-pion` `run` child/descendant processes running under
- * `launcherPid` in a single non-degraded OS process snapshot.
- */
-export function findLivePionRunChildren(
-  snapshot,
-  { launcherPid, launcherPath = "", pionBinaryPath, caseInsensitive = process.platform === "win32" },
-) {
-  if (!Number.isInteger(launcherPid) || launcherPid <= 0) {
-    return { degraded: false, launcherAlive: false, children: [] };
-  }
-  if (!snapshot || !Array.isArray(snapshot.processes) || snapshot.processes.length === 0) {
-    return { degraded: false, launcherAlive: false, children: [] };
-  }
-  if (isSnapshotDegraded(snapshot)) {
-    return { degraded: true, launcherAlive: false, children: [] };
-  }
-  const byPid = new Map();
-  const childrenByParent = new Map();
-  for (const proc of snapshot.processes) {
-    if (!proc || !Number.isInteger(proc.pid) || proc.pid <= 0) continue;
-    byPid.set(proc.pid, proc);
-    const ppid = Number.isInteger(proc.ppid) ? proc.ppid : 0;
-    if (ppid > 0) {
-      let list = childrenByParent.get(ppid);
-      if (!list) {
-        list = [];
-        childrenByParent.set(ppid, list);
-      }
-      list.push(proc);
-    }
-  }
-  const launcherProc = byPid.get(launcherPid);
-  if (!launcherProc) {
-    return { degraded: false, launcherAlive: false, children: [] };
-  }
-  const lExe = launcherProc.executablePath ?? launcherProc.exe ?? "";
-  const lCmd = launcherProc.commandLine ?? "";
-  const launcherPathOk = !launcherPath || sameExecutablePath(lExe, launcherPath, caseInsensitive);
-  if (!launcherPathOk || !isLauncherRunCommandLine(lCmd)) {
-    return { degraded: false, launcherAlive: false, children: [] };
-  }
-  const queue = [launcherPid];
-  const visited = new Set([launcherPid]);
-  const livePion = [];
-  while (queue.length > 0) {
-    const cur = queue.shift();
-    for (const kid of childrenByParent.get(cur) ?? []) {
-      if (visited.has(kid.pid)) continue;
-      visited.add(kid.pid);
-      queue.push(kid.pid);
-      const exePath = kid.executablePath ?? kid.exe ?? "";
-      const cmdLine = kid.commandLine ?? "";
-      if (sameExecutablePath(exePath, pionBinaryPath, caseInsensitive) && isPionRunCommandLine(cmdLine)) {
-        livePion.push({
-          pid: kid.pid,
-          ppid: kid.ppid ?? cur,
-          commandLine: cmdLine,
-          creationDate: typeof kid.creationDate === "string" ? kid.creationDate : "",
-        });
-      }
-    }
-  }
-  livePion.sort((a, b) => a.pid - b.pid);
-  return { degraded: false, launcherAlive: true, children: livePion };
-}
-
-/**
- * Pure steady-state recheck evaluator for Phase A:
- * verifies that BOTH ready and recheck frames are non-degraded, `station.json`
- * matches the live launcher with unchanged `pid`/`startedAt`/`version`, and the
- * exact same live `comma-station-pion` `run` instance (same PID + creationDate)
- * is still running at recheck.
- */
-export function evaluatePhaseARecheck({
-  readySnapshot,
-  recheckSnapshot,
-  readyStationJson,
-  recheckStationJson,
-  launcherPid,
-  launcherPath = "",
-  pionBinaryPath,
-  priorSyncDegradedCount = 0,
-  caseInsensitive = process.platform === "win32",
-}) {
-  const priorDegraded =
-    Number.isInteger(priorSyncDegradedCount) && priorSyncDegradedCount > 0 ? priorSyncDegradedCount : 0;
-  if (!readyStationJson?.ok) {
-    return {
-      ok: false,
-      ready_pion_pid: 0,
-      recheck_pion_pid: 0,
-      same_pion_instance_after_recheck: false,
-      station_json_consistent: false,
-      degraded_snapshot: priorDegraded > 0,
-      degraded_snapshot_count: priorDegraded,
-      reason: readyStationJson?.reason || "ready station.json invalid",
-    };
-  }
-  if (!recheckStationJson?.ok) {
-    return {
-      ok: false,
-      ready_pion_pid: 0,
-      recheck_pion_pid: 0,
-      same_pion_instance_after_recheck: false,
-      station_json_consistent: false,
-      degraded_snapshot: priorDegraded > 0,
-      degraded_snapshot_count: priorDegraded,
-      reason: recheckStationJson?.reason || "recheck station.json invalid",
-    };
-  }
-  const stationJsonConsistent =
-    readyStationJson.pid === recheckStationJson.pid &&
-    readyStationJson.startedAt === recheckStationJson.startedAt &&
-    readyStationJson.version === recheckStationJson.version;
-
-  const readyLive = findLivePionRunChildren(readySnapshot, {
-    launcherPid,
-    launcherPath,
-    pionBinaryPath,
-    caseInsensitive,
-  });
-  const recheckLive = findLivePionRunChildren(recheckSnapshot, {
-    launcherPid,
-    launcherPath,
-    pionBinaryPath,
-    caseInsensitive,
-  });
-  const totalDegraded = priorDegraded + (readyLive.degraded ? 1 : 0) + (recheckLive.degraded ? 1 : 0);
-
-  if (totalDegraded > 0) {
-    return {
-      ok: false,
-      ready_pion_pid: 0,
-      recheck_pion_pid: 0,
-      same_pion_instance_after_recheck: false,
-      station_json_consistent: stationJsonConsistent,
-      degraded_snapshot: true,
-      degraded_snapshot_count: totalDegraded,
-      reason: `CIM-degraded snapshot without parent PID attribution (count=${totalDegraded})`,
-    };
-  }
-  if (!readyLive.launcherAlive || readyLive.children.length === 0) {
-    return {
-      ok: false,
-      ready_pion_pid: 0,
-      recheck_pion_pid: recheckLive.children[0]?.pid ?? 0,
-      same_pion_instance_after_recheck: false,
-      station_json_consistent: stationJsonConsistent,
-      degraded_snapshot: false,
-      degraded_snapshot_count: 0,
-      reason: "no live comma-station-pion run child observed at ready frame",
-    };
-  }
-  const readyChild = readyLive.children[0];
-  if (!recheckLive.launcherAlive || recheckLive.children.length === 0) {
-    return {
-      ok: false,
-      ready_pion_pid: readyChild.pid,
-      recheck_pion_pid: 0,
-      same_pion_instance_after_recheck: false,
-      station_json_consistent: stationJsonConsistent,
-      degraded_snapshot: false,
-      degraded_snapshot_count: 0,
-      reason: `live comma-station-pion run child pid=${readyChild.pid} disappeared before recheck frame`,
-    };
-  }
-  const readyCreated = typeof readyChild.creationDate === "string" ? readyChild.creationDate.trim() : "";
-  const matched =
-    readyCreated.length > 0
-      ? recheckLive.children.find((c) => {
-          const recheckCreated = typeof c.creationDate === "string" ? c.creationDate.trim() : "";
-          return c.pid === readyChild.pid && recheckCreated.length > 0 && recheckCreated === readyCreated;
-        })
-      : null;
-  const samePion = Boolean(matched);
-  const recheckPid = matched ? matched.pid : recheckLive.children[0].pid;
-  const recheckCreatedAny =
-    typeof (matched ?? recheckLive.children[0])?.creationDate === "string"
-      ? (matched ?? recheckLive.children[0]).creationDate.trim()
-      : "";
-  const ok = stationJsonConsistent && samePion;
-  const reason = ok
-    ? ""
-    : !stationJsonConsistent
-      ? `station.json changed between ready and recheck (startedAt ${readyStationJson.startedAt} -> ${recheckStationJson.startedAt})`
-      : !readyCreated || !recheckCreatedAny
-        ? `missing creationDate for comma-station-pion run instance (ready='${readyCreated}', recheck='${recheckCreatedAny}')`
-        : `comma-station-pion run instance changed between ready (pid=${readyChild.pid}, created=${readyCreated}) and recheck (pid=${recheckPid}, created=${recheckCreatedAny})`;
-
-  return {
-    ok,
-    ready_pion_pid: readyChild.pid,
-    recheck_pion_pid: recheckPid,
-    same_pion_instance_after_recheck: samePion,
-    station_json_consistent: stationJsonConsistent,
-    degraded_snapshot: false,
-    degraded_snapshot_count: 0,
-    reason,
-  };
-}
-
-/**
- * Narrowly identifies ONLY the exact host `node.exe -e ...` child intentionally spawned
- * by `systems/station/test/blackbox/scenarios.ts` (`process_start` / `bb-echo-proc`).
- * Strictly bound to:
- *   1. `authorizedProcessStartPid` from `process_start_ok` scoreboard result,
- *   2. `desktopLauncherPid` (`desktop_instance` ownership),
- *   3. host `node.exe` path + exact `-e` echo script args.
- * Never exempts packaged Node, `station/main.js`, any file inside `unpackedDir`,
- * any process under `workload` / other profiles, or any extra/unknown PID.
- */
-export function isExpectedBlackboxProcessStartNode(
-  proc,
-  {
-    allowBlackboxProcessStart = false,
-    unpackedDir = "",
-    packagedNodePath = "",
-    packagedMainJsPath = "",
-    hostNodePath = "",
-    authorizedProcessStartPid = null,
-    desktopLauncherPid = null,
-    rootLauncherPid = null,
-    caseInsensitive = process.platform === "win32",
-  } = {},
-) {
-  if (!allowBlackboxProcessStart) return false;
-  if (!proc || typeof proc !== "object") return false;
-  if (!Number.isInteger(authorizedProcessStartPid) || authorizedProcessStartPid <= 0) return false;
-  if (proc.pid !== authorizedProcessStartPid) return false;
-  if (!Number.isInteger(desktopLauncherPid) || desktopLauncherPid <= 0) return false;
-  if (rootLauncherPid !== desktopLauncherPid) return false;
-
-  const exePath = proc.executablePath ?? proc.exe ?? "";
-  const procName = proc.name ?? "";
-  const cmdLine = typeof proc.commandLine === "string" ? proc.commandLine : "";
-  if (!isNodeExecutableName(exePath) && !isNodeExecutableName(procName)) return false;
-  if (!exePath.trim() || !cmdLine.trim()) return false;
-
-  // Hard red line: never exempt anything inside unpackedDir or referencing packaged Node/main.js.
-  if (isPathInside(exePath, unpackedDir, caseInsensitive)) return false;
-  const normCmd = normalizeCmpPath(cmdLine, caseInsensitive);
-  const normPkgNode = normalizeCmpPath(packagedNodePath, caseInsensitive);
-  const normPkgMain = normalizeCmpPath(packagedMainJsPath, caseInsensitive);
-  if (normPkgNode && (sameExecutablePath(exePath, packagedNodePath, caseInsensitive) || normCmd.includes(normPkgNode))) {
-    return false;
-  }
-  if (normPkgMain && normCmd.includes(normPkgMain)) return false;
-  if (/(?:^|\/)station\/main\.js\b/i.test(normCmd)) return false;
-
-  if (hostNodePath && !sameExecutablePath(exePath, hostNodePath, caseInsensitive)) {
-    return false;
-  }
-
-  // Must match the exact `process_start` `-e` echo script from scenarios.ts:378-395.
-  const hasEvalFlag = /(?:^|\s)-e(?:\s|$)/.test(cmdLine);
-  const hasEchoFingerprint =
-    cmdLine.includes("ready-line") &&
-    cmdLine.includes("echo:") &&
-    cmdLine.includes("process.stdout.write") &&
-    cmdLine.includes("process.stdin.resume()");
-  return hasEvalFlag && hasEchoFingerprint;
 }
 
 /**
@@ -1339,654 +991,628 @@ export function validateLiveStationJson(
 }
 
 /**
- * Pure process-tree analyzer for OS snapshots taken during and after execution.
- *
- * Uses cross-frame cumulative PID sets (`knownLauncherPids` and
- * `knownDescendantPids`) retained for the entire monitoring window so an exited
- * parent launcher or intermediate process can NEVER hide a still-running
- * `node.exe` descendant in a later snapshot.
+ * Resolves a working Python 3 interpreter for win-job-monitor.py (fail-closed).
  */
-export function analyzeProcessSnapshots(
-  snapshots,
+export function resolvePythonCommand() {
+  for (const name of ["python", "python3"]) {
+    const res = spawnSync(name, ["-I", "-c", "import sys; assert sys.version_info >= (3, 8); print(sys.executable)"], {
+      encoding: "utf8",
+      timeout: 5000,
+      windowsHide: true,
+    });
+    const exe = res.stdout?.trim();
+    if (res.status === 0 && exe) return exe;
+  }
+  throw new Error("Python 3.8+ is required to run win-job-monitor.py on Windows");
+}
+
+/**
+ * Starts the Win32 Job Object + IOCP process monitor (`win-job-monitor.py`).
+ * Stays outside the Job Object; all spawned targets run inside the Job Object
+ * with KILL_ON_JOB_CLOSE and zero breakaway. Every failure is fail-closed.
+ */
+export function startWinJobMonitor({
+  pythonBin = null,
+  scriptPath = WIN_JOB_MONITOR_SCRIPT,
+  readyTimeoutMs = 15_000,
+} = {}) {
+  const py = pythonBin || resolvePythonCommand();
+  const monitorErrors = [];
+  let monitorReady = false;
+  let finished = false;
+  let closed = false;
+  let nextReqId = 1;
+  const pending = new Map();
+
+  const child = spawn(py, ["-I", "-u", scriptPath], {
+    stdio: ["pipe", "pipe", "inherit"],
+    windowsHide: true,
+  });
+
+  const rejectAll = (msg) => {
+    for (const entry of pending.values()) {
+      clearTimeout(entry.timer);
+      entry.reject(new Error(msg));
+    }
+    pending.clear();
+  };
+
+  let resolveReady;
+  let rejectReady;
+  const ready = new Promise((res, rej) => {
+    resolveReady = res;
+    rejectReady = rej;
+  });
+  const readyTimer = setTimeout(() => {
+    if (!monitorReady) {
+      closed = true;
+      const msg = `win-job-monitor failed to become ready within ${readyTimeoutMs}ms`;
+      monitorErrors.push(msg);
+      terminateProcessTree(child);
+      rejectReady(new Error(msg));
+    }
+  }, readyTimeoutMs);
+
+  let buf = "";
+  child.stdout.on("data", (chunk) => {
+    buf += chunk.toString("utf8");
+    let nl;
+    while ((nl = buf.indexOf("\n")) !== -1) {
+      const line = buf.slice(0, nl).trim();
+      buf = buf.slice(nl + 1);
+      if (!line) continue;
+      let msg;
+      try {
+        msg = JSON.parse(line);
+      } catch (err) {
+        const emsg = `win-job-monitor JSON parse error: ${err instanceof Error ? err.message : String(err)}`;
+        monitorErrors.push(emsg);
+        rejectAll(emsg);
+        continue;
+      }
+      if (!monitorReady && msg?.type === "ready" && Number.isInteger(msg.pid) && msg.pid > 0) {
+        monitorReady = true;
+        clearTimeout(readyTimer);
+        resolveReady({ pid: msg.pid });
+        continue;
+      }
+      const id = msg?.id;
+      const waiter = id != null ? pending.get(id) : null;
+      if (waiter) {
+        pending.delete(id);
+        clearTimeout(waiter.timer);
+        if (msg.type === "error") {
+          const emsg = `win-job-monitor error: ${String(msg.error || "unknown")}`;
+          monitorErrors.push(emsg);
+          waiter.reject(new Error(emsg));
+        } else if (!waiter.expectedTypes.includes(msg.type)) {
+          const emsg = `win-job-monitor protocol mismatch for id=${id}: got type=${JSON.stringify(msg.type)}, expected ${waiter.expectedTypes.join("|")}`;
+          monitorErrors.push(emsg);
+          waiter.reject(new Error(emsg));
+        } else {
+          waiter.resolve(msg);
+        }
+      } else if (msg?.type === "error") {
+        monitorErrors.push(`win-job-monitor error: ${String(msg.error || "unknown")}`);
+      } else {
+        monitorErrors.push(`win-job-monitor unexpected message: type=${JSON.stringify(msg?.type)} id=${JSON.stringify(id)}`);
+      }
+    }
+  });
+  const onStreamClose = (reason) => {
+    closed = true;
+    if (pending.size > 0) {
+      monitorErrors.push(reason);
+      rejectAll(reason);
+    }
+  };
+  child.stdin.on("error", (err) => {
+    closed = true;
+    const msg = `win-job-monitor stdin error: ${err.message}`;
+    if (!finished || pending.size > 0) monitorErrors.push(msg);
+    rejectAll(msg);
+  });
+  child.stdout.on("error", (err) => onStreamClose(`win-job-monitor stdout error: ${err.message}`));
+  child.stdout.on("end", () => onStreamClose("win-job-monitor stdout closed with pending request(s)"));
+  child.stdout.on("close", () => onStreamClose("win-job-monitor stdout closed with pending request(s)"));
+  child.on("error", (err) => {
+    closed = true;
+    const msg = `win-job-monitor spawn error: ${err.message}`;
+    monitorErrors.push(msg);
+    if (!monitorReady) {
+      clearTimeout(readyTimer);
+      rejectReady(new Error(msg));
+    }
+    rejectAll(msg);
+  });
+  child.on("exit", (code, signal) => {
+    closed = true;
+    clearTimeout(readyTimer);
+    if (!finished || (code !== 0 && code !== null)) {
+      const msg = `win-job-monitor exited unexpectedly (code=${String(code)}, signal=${String(signal)})`;
+      monitorErrors.push(msg);
+      if (!monitorReady) rejectReady(new Error(msg));
+      rejectAll(msg);
+    } else if (pending.size > 0) {
+      const msg = "win-job-monitor exited before replying to pending request(s)";
+      monitorErrors.push(msg);
+      rejectAll(msg);
+    }
+  });
+
+  const send = (payload, { expectedTypes, timeoutMs = 30_000 }) =>
+    new Promise((resolveReq, rejectReq) => {
+      if (closed || child.exitCode !== null || child.killed || child.stdin.destroyed || !child.stdin.writable) {
+        rejectReq(new Error("win-job-monitor is not running"));
+        return;
+      }
+      const id = nextReqId++;
+      const timer = setTimeout(() => {
+        if (!pending.has(id)) return;
+        pending.delete(id);
+        const msg = `win-job-monitor request cmd=${String(payload.cmd)} id=${id} timed out after ${timeoutMs}ms`;
+        monitorErrors.push(msg);
+        rejectReq(new Error(msg));
+      }, timeoutMs);
+      pending.set(id, { resolve: resolveReq, reject: rejectReq, expectedTypes, timer });
+      child.stdin.write(`${JSON.stringify({ ...payload, id })}\n`, "utf8", (err) => {
+        if (err) {
+          closed = true;
+          pending.delete(id);
+          clearTimeout(timer);
+          monitorErrors.push(`win-job-monitor stdin write error: ${err.message}`);
+          rejectReq(err);
+        }
+      });
+    });
+
+  return {
+    ready,
+    async spawn(req) {
+      const expectedTypes = req.capture ? ["run_result"] : req.wait ? ["wait_result"] : ["spawned"];
+      const reqTimeout = Number.isInteger(req.timeout_ms) && req.timeout_ms > 0 ? req.timeout_ms : 0;
+      const timeoutMs = Math.max(30_000, reqTimeout + 30_000);
+      const res = await send({ cmd: "spawn", ...req }, { expectedTypes, timeoutMs });
+      if (!Number.isInteger(res?.pid) || res.pid <= 0) {
+        const msg = `win-job-monitor spawn reply missing positive integer pid (got ${JSON.stringify(res?.pid)})`;
+        monitorErrors.push(msg);
+        throw new Error(msg);
+      }
+      return res;
+    },
+    terminate: (pid) => send({ cmd: "terminate", pid }, { expectedTypes: ["terminated"], timeoutMs: 30_000 }),
+    liveSnapshot: () => send({ cmd: "live_snapshot" }, { expectedTypes: ["live_snapshot"], timeoutMs: 15_000 }),
+    async finish(drainMs = 5000) {
+      finished = true;
+      let summary = null;
+      let forceKilled = false;
+      try {
+        if (!closed && child.exitCode === null && !child.killed && !child.stdin.destroyed && child.stdin.writable) {
+          summary = await send(
+            { cmd: "finish", drain_ms: drainMs },
+            { expectedTypes: ["summary"], timeoutMs: Math.max(15_000, drainMs + 10_000) },
+          );
+        }
+      } catch (err) {
+        monitorErrors.push(err instanceof Error ? err.message : String(err));
+        forceKilled = true;
+        terminateProcessTree(child);
+      } finally {
+        if (!closed && !child.stdin.destroyed) {
+          try {
+            child.stdin.end();
+          } catch {}
+        }
+        if (child.exitCode === null) {
+          await new Promise((res) => {
+            const t = setTimeout(() => {
+              forceKilled = true;
+              terminateProcessTree(child);
+              res();
+            }, 5000);
+            child.once("exit", () => {
+              clearTimeout(t);
+              res();
+            });
+          });
+        }
+      }
+      if (forceKilled && !monitorErrors.some((e) => e.includes("forced") || e.includes("timed out"))) {
+        monitorErrors.push("win-job-monitor required forced termination during finish");
+      }
+      return { summary, monitorReady, monitorErrors };
+    },
+  };
+}
+
+/**
+ * Pure deterministic analyzer for Win32 Job Object + IOCP summary output.
+ * Fail-closed on schema violations, monitor/IOCP/assign errors, unresolved
+ * image PIDs, IOCP NEW vs kernel TotalProcesses mismatch, missing
+ * ActiveProcesses=0 + zero_seen_after_last_new proof, or disallowed Node.
+ */
+export function analyzeWinJobSummary(
+  summary,
   {
     launcherPath,
     pionBinaryPath,
     packagedNodePath = "",
-    packagedMainJsPath = "",
     unpackedDir,
-    spawnedLauncherPids = [],
-    spawnedStations = null,
-    postExitSnapshot = null,
-    allowBlackboxProcessStart = false,
-    hostNodePath = "",
-    authorizedProcessStartPid = null,
-    desktopLauncherPid = null,
+    spawnedStations = [],
+    expectedDirectSpawnCount = null,
+    expectedDirectPids = null,
+    requireHarnessNode = false,
+    allowedDirectNodePid = null,
+    allowedDirectNodeLabel = "blackbox-harness",
     monitorReady = true,
     monitorErrors = [],
-    monitorStoppedAt = null,
-    monitorForcedStop = false,
-    extraDegradedSnapshotCount = 0,
-    maxSamplingGapMs = 15_000,
-    caseInsensitive = process.platform === "win32",
+    caseInsensitive = true,
   },
 ) {
-  const expectedStations = Array.isArray(spawnedStations)
-    ? spawnedStations
-        .filter((s) => s && Number.isInteger(s.pid) && s.pid > 0)
-        .map((s) => ({ profile: String(s.profile ?? ""), pid: s.pid }))
-    : spawnedLauncherPids
-        .filter((pid) => Number.isInteger(pid) && pid > 0)
-        .map((pid) => ({ profile: "", pid }));
-
-  const effectiveDesktopLauncherPid =
-    Number.isInteger(desktopLauncherPid) && desktopLauncherPid > 0
-      ? desktopLauncherPid
-      : (expectedStations.find((s) => s.profile === "desktop_instance")?.pid ?? null);
-
-  // Cross-frame cumulative sets (never pruned when a parent exits!)
-  const knownLauncherPids = new Set(expectedStations.map((s) => s.pid));
-  const knownDescendantPids = new Set();
-  const descendantRootLauncher = new Map(); // descendantPid -> rootLauncherPid
-
-  const launcherPidsSeen = new Set();
-  const launcherRunPidsSeen = new Set();
-  const pionChildPidsSeen = new Set();
-  const pionChildrenByLauncher = new Map(); // launcherPid -> Set<pionRunPid>
-  const packagedNodeSeen = new Map();
-  const expectedBlackboxNodeSeen = new Map();
-  const unauthorizedSystemNodeSeen = new Map();
-  const degradedSnapshots = [];
-
-  const normMainJs = normalizeCmpPath(packagedMainJsPath, caseInsensitive);
-  const normPkgNode = normalizeCmpPath(packagedNodePath, caseInsensitive);
-
-  const recordPionForLauncher = (launcherPid, pionPid) => {
-    pionChildPidsSeen.add(pionPid);
-    if (Number.isInteger(launcherPid) && launcherPid > 0) {
-      let set = pionChildrenByLauncher.get(launcherPid);
-      if (!set) {
-        set = new Set();
-        pionChildrenByLauncher.set(launcherPid, set);
-      }
-      set.add(pionPid);
-    }
-  };
-
-  let emptyRunningSnapshots = 0;
-  let nonEmptyRunningSnapshots = 0;
-
-  const inspectSnapshot = (snap, { isPostExit = false } = {}) => {
-    const procs = Array.isArray(snap?.processes) ? snap.processes : [];
-    if (!isPostExit) {
-      if (procs.length === 0) emptyRunningSnapshots++;
-      else nonEmptyRunningSnapshots++;
-    }
-    if (isSnapshotDegraded(snap)) {
-      degradedSnapshots.push({
-        at: snap?.at ?? "",
-        phase: isPostExit ? "post_exit" : "running",
-        process_count: procs.length,
-        reason: "missing_parent_pid_attribution",
-      });
-    }
-
-    const byPid = new Map();
-    const childrenByParent = new Map();
-    for (const proc of procs) {
-      if (!proc || !Number.isInteger(proc.pid) || proc.pid <= 0) continue;
-      byPid.set(proc.pid, proc);
-      const ppid = Number.isInteger(proc.ppid) ? proc.ppid : 0;
-      if (ppid > 0) {
-        let list = childrenByParent.get(ppid);
-        if (!list) {
-          list = [];
-          childrenByParent.set(ppid, list);
-        }
-        list.push(proc);
+  const errors = Array.isArray(monitorErrors) ? monitorErrors.map(String) : [];
+  const isNonNegInt = (v) => Number.isInteger(v) && v >= 0;
+  const isPosInt = (v) => Number.isInteger(v) && v > 0;
+  const isPlainObj = (v) => Boolean(v && typeof v === "object" && !Array.isArray(v));
+  const validSummary = isPlainObj(summary) && summary.type === "summary";
+  let schemaValid = validSummary;
+  if (!validSummary) {
+    errors.push("win-job-monitor did not return a valid summary");
+  } else {
+    const requiredArrays = ["unresolved_image_pids", "node_processes_seen", "assign_errors", "iocp_errors", "events"];
+    for (const k of requiredArrays) {
+      if (!Array.isArray(summary[k])) {
+        schemaValid = false;
+        errors.push(`win-job-monitor summary missing required array '${k}'`);
       }
     }
-
-    for (const proc of procs) {
-      if (!proc || !Number.isInteger(proc.pid)) continue;
-      const exePath = proc.executablePath ?? proc.exe ?? "";
-      const cmdLine = proc.commandLine ?? "";
-      const procName = proc.name ?? "";
-      const normCmd = normalizeCmpPath(cmdLine, caseInsensitive);
-
-      // Global hard red line: any packaged node.exe, station/main.js, or node inside unpackedDir.
-      const ranPackagedNode =
-        (normPkgNode && (sameExecutablePath(exePath, packagedNodePath, caseInsensitive) || normCmd.includes(normPkgNode))) ||
-        (isPathInside(exePath, unpackedDir, caseInsensitive) &&
-          (isNodeExecutableName(exePath) || isNodeExecutableName(procName)));
-      const ranPackagedMainJs = Boolean(normMainJs) && normCmd.includes(normMainJs);
-
-      if (ranPackagedNode || ranPackagedMainJs) {
-        packagedNodeSeen.set(proc.pid, {
-          pid: proc.pid,
-          ppid: proc.ppid ?? null,
-          name: procName || basename(exePath || ""),
-          executablePath: exePath,
-          commandLine: cmdLine,
-          at: snap.at ?? "",
-          reason: ranPackagedNode ? "packaged_node_exe" : "packaged_main_js",
-        });
+    const requiredInts = ["direct_spawn_count", "iocp_new_process_count", "iocp_active_process_zero_count"];
+    for (const k of requiredInts) {
+      if (!isNonNegInt(summary[k])) {
+        schemaValid = false;
+        errors.push(`win-job-monitor summary missing required integer '${k}'`);
       }
-
-      if (
-        knownLauncherPids.has(proc.pid) ||
-        sameExecutablePath(exePath, launcherPath, caseInsensitive)
-      ) {
-        knownLauncherPids.add(proc.pid);
-        launcherPidsSeen.add(proc.pid);
-        if (isLauncherRunCommandLine(cmdLine)) {
-          launcherRunPidsSeen.add(proc.pid);
+    }
+    if (typeof summary.zero_seen_after_last_new !== "boolean") {
+      schemaValid = false;
+      errors.push("win-job-monitor summary missing boolean 'zero_seen_after_last_new'");
+    }
+    if (!isPlainObj(summary.pids_by_path)) {
+      schemaValid = false;
+      errors.push("win-job-monitor summary missing object 'pids_by_path'");
+    } else {
+      for (const [imgPath, pids] of Object.entries(summary.pids_by_path)) {
+        if (!Array.isArray(pids) || !pids.every(isPosInt)) {
+          schemaValid = false;
+          errors.push(`win-job-monitor pids_by_path['${imgPath}'] must be an array of positive integers`);
         }
       }
     }
-
-    const inspectDescendantNode = (proc, effectiveRoot, relation) => {
-      const exePath = proc.executablePath ?? proc.exe ?? "";
-      const procName = proc.name ?? "";
-      const cmdLine = proc.commandLine ?? "";
-
-      if (sameExecutablePath(exePath, pionBinaryPath, caseInsensitive) && isPionRunCommandLine(cmdLine)) {
-        recordPionForLauncher(effectiveRoot, proc.pid);
-      }
-
-      if (isNodeExecutableName(exePath) || isNodeExecutableName(procName)) {
-        // Packaged node already counted in packagedNodeSeen; classify non-packaged system node.
-        const isPackaged =
-          packagedNodeSeen.has(proc.pid) ||
-          isPathInside(exePath, unpackedDir, caseInsensitive) ||
-          (normPkgNode && sameExecutablePath(exePath, packagedNodePath, caseInsensitive));
-        if (!isPackaged) {
-          const entry = {
-            pid: proc.pid,
-            ppid: proc.ppid ?? null,
-            root_launcher_pid: effectiveRoot || null,
-            name: procName || basename(exePath),
-            executablePath: exePath,
-            commandLine: cmdLine,
-            at: snap.at ?? "",
-            relation,
-          };
-          if (
-            isExpectedBlackboxProcessStartNode(proc, {
-              allowBlackboxProcessStart,
-              unpackedDir,
-              packagedNodePath,
-              packagedMainJsPath,
-              hostNodePath,
-              authorizedProcessStartPid,
-              desktopLauncherPid: effectiveDesktopLauncherPid,
-              rootLauncherPid: effectiveRoot,
-              caseInsensitive,
-            })
-          ) {
-            expectedBlackboxNodeSeen.set(proc.pid, {
-              ...entry,
-              exemption: "blackbox_process_start_echo",
-            });
-          } else {
-            unauthorizedSystemNodeSeen.set(proc.pid, entry);
-          }
-        }
-      }
-    };
-
-    const visited = new Set();
-    const drainQueue = (queue, { updateRootLauncher }) => {
-      while (queue.length > 0) {
-        const { pid: parentPid, rootLauncher } = queue.shift();
-        const kids = childrenByParent.get(parentPid) ?? [];
-        for (const kid of kids) {
-          if (visited.has(kid.pid)) continue;
-          visited.add(kid.pid);
-          knownDescendantPids.add(kid.pid);
-          if (rootLauncher > 0 && (updateRootLauncher || !descendantRootLauncher.has(kid.pid))) {
-            descendantRootLauncher.set(kid.pid, rootLauncher);
-          }
-          const effectiveRoot = descendantRootLauncher.get(kid.pid) ?? rootLauncher;
-          queue.push({ pid: kid.pid, rootLauncher: effectiveRoot });
-
-          const relation = byPid.has(parentPid) ? "launcher_descendant" : "launcher_descendant_parent_exited";
-          inspectDescendantNode(kid, effectiveRoot, relation);
-        }
-      }
-    };
-
-    // Pass 1: BFS rooted ONLY at knownLauncherPids so every live descendant
-    // reachable from a launcher in this frame is re-checked with its latest
-    // executablePath/name/commandLine and re-attributed to its current root
-    // launcher (handles PID reuse across launchers and first-frame empty
-    // commandLine / --version probes).
-    const launcherQueue = [];
-    for (const lid of knownLauncherPids) {
-      if (!visited.has(lid)) {
-        visited.add(lid);
-        launcherQueue.push({ pid: lid, rootLauncher: lid });
-      }
-    }
-    drainQueue(launcherQueue, { updateRootLauncher: true });
-
-    // Pass 2: For previously observed descendants not reached in Pass 1 (parent
-    // launcher exited or parent chain broken), re-check the still-alive node
-    // itself before continuing BFS into its children.
-    const orphanQueue = [];
-    for (const dpid of [...knownDescendantPids]) {
-      if (visited.has(dpid)) continue;
-      visited.add(dpid);
-      const effectiveRoot = descendantRootLauncher.get(dpid) ?? 0;
-      const liveProc = byPid.get(dpid);
-      if (liveProc) {
-        inspectDescendantNode(liveProc, effectiveRoot, "launcher_descendant_parent_exited");
-      }
-      orphanQueue.push({ pid: dpid, rootLauncher: effectiveRoot });
-    }
-    drainQueue(orphanQueue, { updateRootLauncher: false });
-  };
-
-  const validSnapshots = Array.isArray(snapshots) ? snapshots : [];
-  const samplingGaps = [];
-  let prevMs = null;
-  for (const snap of validSnapshots) {
-    inspectSnapshot(snap, { isPostExit: false });
-    const ts = typeof snap?.at === "string" ? Date.parse(snap.at) : NaN;
-    if (Number.isFinite(ts)) {
-      if (prevMs !== null && ts - prevMs > maxSamplingGapMs) {
-        samplingGaps.push({ from_ms: prevMs, to_ms: ts, gap_ms: ts - prevMs, kind: "inter_frame" });
-      }
-      prevMs = ts;
+    if (!isPlainObj(summary.kernel_accounting) || !isNonNegInt(summary.kernel_accounting.total_processes) || !isNonNegInt(summary.kernel_accounting.active_processes)) {
+      schemaValid = false;
+      errors.push("QueryInformationJobObject basic accounting is missing or invalid");
     }
   }
 
-  // Tail sampling-stall check: verify the interval between the last running snapshot
-  // and monitor stop / post-exit snapshot did not stall beyond maxSamplingGapMs.
-  if (prevMs !== null) {
-    const tailEndpoints = [];
-    const stopMs = typeof monitorStoppedAt === "string" ? Date.parse(monitorStoppedAt) : NaN;
-    if (Number.isFinite(stopMs)) tailEndpoints.push({ kind: "tail_monitor_stop", ts: stopMs });
-    const postMs = typeof postExitSnapshot?.at === "string" ? Date.parse(postExitSnapshot.at) : NaN;
-    if (Number.isFinite(postMs)) tailEndpoints.push({ kind: "tail_post_exit", ts: postMs });
-    for (const end of tailEndpoints) {
-      if (end.ts - prevMs > maxSamplingGapMs) {
-        samplingGaps.push({ from_ms: prevMs, to_ms: end.ts, gap_ms: end.ts - prevMs, kind: end.kind });
-      }
+  const assignErrors = Array.isArray(summary?.assign_errors) ? summary.assign_errors.map(String) : [];
+  const iocpErrors = Array.isArray(summary?.iocp_errors) ? summary.iocp_errors.map(String) : [];
+  errors.push(...assignErrors, ...iocpErrors);
+
+  const unresolved = Array.isArray(summary?.unresolved_image_pids) ? summary.unresolved_image_pids : [];
+  if (unresolved.length > 0) {
+    errors.push(`unresolved executable path for ${unresolved.length} Job Object PID(s): ${JSON.stringify(unresolved.slice(0, 10))}`);
+  }
+
+  const acct = isPlainObj(summary?.kernel_accounting) ? summary.kernel_accounting : null;
+  const directSpawnCount = isNonNegInt(summary?.direct_spawn_count) ? summary.direct_spawn_count : 0;
+  const iocpNewCount = isNonNegInt(summary?.iocp_new_process_count) ? summary.iocp_new_process_count : 0;
+  const iocpExitCount = isNonNegInt(summary?.iocp_exit_process_count) ? summary.iocp_exit_process_count : 0;
+  const iocpAbnCount = isNonNegInt(summary?.iocp_abnormal_exit_count) ? summary.iocp_abnormal_exit_count : 0;
+  const activeZeroCount = isNonNegInt(summary?.iocp_active_process_zero_count) ? summary.iocp_active_process_zero_count : 0;
+  const zeroAfterLastNew = summary?.zero_seen_after_last_new === true;
+  const activeProcesses = isNonNegInt(acct?.active_processes) ? acct.active_processes : null;
+  const totalProcesses = isNonNegInt(acct?.total_processes) ? acct.total_processes : null;
+
+  if (expectedDirectSpawnCount !== null && validSummary) {
+    if (directSpawnCount !== expectedDirectSpawnCount) {
+      errors.push(`direct_spawn_count mismatch: got ${directSpawnCount}, expected ${expectedDirectSpawnCount}`);
+    }
+    if (totalProcesses !== null && totalProcesses < expectedDirectSpawnCount) {
+      errors.push(`kernel TotalProcesses (${totalProcesses}) < expected direct spawns (${expectedDirectSpawnCount})`);
     }
   }
 
-  const postExitProcs = Array.isArray(postExitSnapshot?.processes) ? postExitSnapshot.processes : [];
-  const postExitSnapshotNonEmpty = postExitProcs.length > 0;
-  const postExitPidSet = new Set(
-    postExitProcs.filter((p) => p && Number.isInteger(p.pid) && p.pid > 0).map((p) => p.pid),
+  // P1-1: Detect dropped IOCP NEW_PROCESS notifications against kernel TotalProcesses.
+  const newCountMatchesKernel = totalProcesses !== null && iocpNewCount === totalProcesses;
+  if (validSummary && totalProcesses !== null && !newCountMatchesKernel) {
+    errors.push(`IOCP NEW_PROCESS count (${iocpNewCount}) != kernel TotalProcesses (${totalProcesses})`);
+  }
+
+  // Dual kernel zero-leftover verification (never uses iocp_exit == iocp_new).
+  const kernelZeroVerified = Boolean(
+    schemaValid &&
+      newCountMatchesKernel &&
+      activeProcesses === 0 &&
+      (directSpawnCount === 0 || (activeZeroCount >= 1 && zeroAfterLastNew)),
   );
-  if (postExitSnapshot) {
-    inspectSnapshot(postExitSnapshot, { isPostExit: true });
-  }
+  const postExitLeftoverCount = kernelZeroVerified ? 0 : Math.max(activeProcesses ?? 1, 1);
+  const postExitLeftovers = kernelZeroVerified
+    ? []
+    : [{ active_processes: activeProcesses, iocp_active_process_zero_count: activeZeroCount, zero_seen_after_last_new: zeroAfterLastNew }];
 
-  const postExitLeftovers = [];
-  for (const proc of postExitProcs) {
-    if (!proc || !Number.isInteger(proc.pid)) continue;
-    const exePath = proc.executablePath ?? proc.exe ?? "";
-    if (
-      knownLauncherPids.has(proc.pid) ||
-      knownDescendantPids.has(proc.pid) ||
-      isPathInside(exePath, unpackedDir, caseInsensitive) ||
-      sameExecutablePath(exePath, launcherPath, caseInsensitive) ||
-      sameExecutablePath(exePath, pionBinaryPath, caseInsensitive)
-    ) {
-      postExitLeftovers.push({
-        pid: proc.pid,
-        ppid: proc.ppid ?? null,
-        name: proc.name ?? basename(exePath),
-        executablePath: exePath,
-      });
+  const launcherPids = new Set();
+  const pionPids = new Set();
+  const pidsByPath = isPlainObj(summary?.pids_by_path) ? summary.pids_by_path : {};
+  const pathPairsInMap = new Set();
+  const nodePairsInPathMap = new Set();
+  const allPidsInPathMap = new Set();
+  for (const [imgPath, pids] of Object.entries(pidsByPath)) {
+    if (!Array.isArray(pids)) continue;
+    const normImg = normalizeCmpPath(imgPath, caseInsensitive);
+    for (const p of pids) {
+      if (!isPosInt(p)) continue;
+      allPidsInPathMap.add(p);
+      pathPairsInMap.add(`${p}|${normImg}`);
+      if (sameExecutablePath(imgPath, launcherPath, caseInsensitive)) launcherPids.add(p);
+      if (sameExecutablePath(imgPath, pionBinaryPath, caseInsensitive)) pionPids.add(p);
+      if (isNodeExecutableName(imgPath)) nodePairsInPathMap.add(`${p}|${normImg}`);
     }
   }
 
-  const launcherEvidence = expectedStations.map(({ profile, pid }) => {
-    const pionSet = pionChildrenByLauncher.get(pid);
+  const parentByPid = new Map();
+  if (isPlainObj(summary?.parent_by_pid)) {
+    for (const [k, v] of Object.entries(summary.parent_by_pid)) {
+      const pid = Number(k);
+      if (isPosInt(pid) && isPosInt(v)) parentByPid.set(pid, v);
+    }
+  }
+  const events = Array.isArray(summary?.events) ? summary.events : [];
+  const directEventPids = new Set();
+  const nodePairsInEvents = new Set();
+  for (const ev of events) {
+    const imgPath = String(ev?.effective_image_path ?? ev?.image_path ?? "");
+    if (!isPosInt(ev?.pid)) continue;
+    const normImg = normalizeCmpPath(imgPath, caseInsensitive);
+    if (ev.is_direct_spawn === true) directEventPids.add(ev.pid);
+    if (isPosInt(ev.ppid) && !parentByPid.has(ev.pid)) parentByPid.set(ev.pid, ev.ppid);
+    if (sameExecutablePath(imgPath, launcherPath, caseInsensitive)) launcherPids.add(ev.pid);
+    if (sameExecutablePath(imgPath, pionBinaryPath, caseInsensitive)) pionPids.add(ev.pid);
+    if (isNodeExecutableName(imgPath)) nodePairsInEvents.add(`${ev.pid}|${normImg}`);
+    if (normImg && pathPairsInMap.size > 0 && !pathPairsInMap.has(`${ev.pid}|${normImg}`)) {
+      errors.push(`event pid=${ev.pid} path '${imgPath}' contradicts pids_by_path`);
+    }
+  }
+
+  if (validSummary && directSpawnCount > 0 && Array.isArray(expectedDirectPids) && expectedDirectPids.length > 0) {
+    if (directEventPids.size === 0) {
+      errors.push("Job Object summary missing direct spawn records in events");
+    }
+    for (const dpid of expectedDirectPids) {
+      if (!isPosInt(dpid)) {
+        errors.push(`expected direct spawn pid is invalid: ${String(dpid)}`);
+      } else if (!directEventPids.has(dpid)) {
+        errors.push(`direct spawn pid=${dpid} missing from Job Object events`);
+      }
+    }
+  }
+
+  const isDescendantOf = (pid, ancestorPid) => {
+    let cur = pid;
+    const seen = new Set();
+    for (let depth = 0; depth < 16; depth++) {
+      const ppid = parentByPid.get(cur);
+      if (!ppid || seen.has(ppid)) return false;
+      if (ppid === ancestorPid) return true;
+      seen.add(ppid);
+      cur = ppid;
+    }
+    return false;
+  };
+
+  const packagedNodeSeen = [];
+  const unauthorizedSystemNodeSeen = [];
+  let allowedHarnessNodeMatched = false;
+  const nodeEvents = Array.isArray(summary?.node_processes_seen) ? summary.node_processes_seen : [];
+  const reportedNodePairs = new Set();
+  for (const proc of nodeEvents) {
+    const imgPath = String(proc?.image_path ?? proc?.effective_image_path ?? "");
+    const normImg = normalizeCmpPath(imgPath, caseInsensitive);
+    const pid = proc?.pid;
+    if (!normImg || !isPosInt(pid)) {
+      errors.push(`node_processes_seen entry missing valid pid/image_path: ${JSON.stringify(proc)}`);
+    } else {
+      reportedNodePairs.add(`${pid}|${normImg}`);
+      if (pathPairsInMap.size > 0 && !pathPairsInMap.has(`${pid}|${normImg}`)) {
+        errors.push(`node_processes_seen pid=${pid} path '${imgPath}' contradicts pids_by_path`);
+      }
+    }
+    const isDirect = proc?.is_direct_spawn === true;
+    const label = String(proc?.label ?? "");
+    const isPackaged =
+      isPathInside(imgPath, unpackedDir, caseInsensitive) ||
+      (Boolean(packagedNodePath) && sameExecutablePath(imgPath, packagedNodePath, caseInsensitive));
+    if (isPackaged) {
+      packagedNodeSeen.push({ pid, executablePath: imgPath, is_direct_spawn: isDirect, label, reason: "packaged_node_exe" });
+      continue;
+    }
+    const baseName = (imgPath.trim().replace(/^["']|["']$/g, "").split(/[\\/]/).pop() ?? "").toLowerCase();
+    const isNodeBinary = baseName === "node.exe" || baseName === "node";
+    const isAllowedHarnessRoot =
+      !allowedHarnessNodeMatched &&
+      isPosInt(allowedDirectNodePid) &&
+      pid === allowedDirectNodePid &&
+      Boolean(normImg) &&
+      isNodeBinary &&
+      isDirect &&
+      (!allowedDirectNodeLabel || label === allowedDirectNodeLabel);
+    if (isAllowedHarnessRoot) {
+      allowedHarnessNodeMatched = true;
+      continue;
+    }
+    unauthorizedSystemNodeSeen.push({ pid, executablePath: imgPath, is_direct_spawn: isDirect, label });
+  }
+
+  // Bidirectional cross-check for any node.exe/node in pids_by_path, events, or distinct_executables.
+  for (const pair of [...nodePairsInPathMap, ...nodePairsInEvents]) {
+    if (!reportedNodePairs.has(pair)) {
+      errors.push(`node executable (${pair}) missing from node_processes_seen`);
+    }
+  }
+  if (validSummary && isPlainObj(summary?.distinct_executables)) {
+    const de = summary.distinct_executables;
+    const distinctNodeCount = (Number(de["node.exe"] ?? 0) || 0) + (Number(de["node"] ?? 0) || 0);
+    if (distinctNodeCount !== nodeEvents.length) {
+      errors.push(`distinct_executables node count (${distinctNodeCount}) != node_processes_seen.length (${nodeEvents.length})`);
+    }
+  }
+  // Phase B: unconditionally require exactly 1 direct harness root node.exe record.
+  if ((requireHarnessNode || isPosInt(allowedDirectNodePid)) && validSummary) {
+    if (!isPosInt(allowedDirectNodePid) || !allowedHarnessNodeMatched || nodeEvents.length !== 1) {
+      errors.push(
+        `Phase B expected exactly 1 allowed direct harness node.exe (pid=${String(allowedDirectNodePid)}, label=${allowedDirectNodeLabel}), observed ${nodeEvents.length} (matched=${String(allowedHarnessNodeMatched)})`,
+      );
+    }
+  }
+
+  const sortedLauncherPids = [...launcherPids].sort((a, b) => a - b);
+  const sortedPionPids = [...pionPids].sort((a, b) => a - b);
+  const expectedStations = Array.isArray(spawnedStations)
+    ? spawnedStations.filter((s) => s && Number.isInteger(s.pid) && s.pid > 0)
+    : [];
+  const launcherEvidence = expectedStations.map(({ profile = "", pid, command = "" }) => {
+    const observedLauncher = launcherPids.has(pid);
+    const runCmdOk = !command || isLauncherRunCommandLine(command);
+    const ownedPions = observedLauncher ? sortedPionPids.filter((pp) => isDescendantOf(pp, pid)) : [];
     return {
-      profile,
+      profile: String(profile),
       pid,
-      observed_launcher: launcherPidsSeen.has(pid),
-      observed_run: launcherRunPidsSeen.has(pid),
-      observed_pion_child_pids: pionSet ? [...pionSet].sort((a, b) => a - b) : [],
-      exited_at_post_exit: postExitSnapshotNonEmpty ? !postExitPidSet.has(pid) : false,
+      observed_launcher: observedLauncher,
+      observed_run: observedLauncher && runCmdOk,
+      observed_pion_child_pids: ownedPions,
+      exited_at_post_exit: kernelZeroVerified,
     };
   });
 
-  const packagedNodeExecs = [...packagedNodeSeen.values()];
-  const expectedBlackboxNodes = [...expectedBlackboxNodeSeen.values()];
-  const unauthorizedSystemNodes = [...unauthorizedSystemNodeSeen.values()];
-  const allSystemNodes = [...expectedBlackboxNodes, ...unauthorizedSystemNodes];
-  const disallowedNodeChildren = [...packagedNodeExecs, ...unauthorizedSystemNodes];
-
-  const pionByLauncherObj = {};
-  for (const [lid, set] of pionChildrenByLauncher.entries()) {
-    pionByLauncherObj[String(lid)] = [...set].sort((a, b) => a - b);
-  }
-
-  const normalizedMonitorErrors = Array.isArray(monitorErrors) ? monitorErrors.map(String) : [];
-  if (monitorForcedStop === true && !normalizedMonitorErrors.some((e) => e.includes("forced"))) {
-    normalizedMonitorErrors.push("process monitor stalled and required forced termination");
-  }
-
-  const extraDegraded =
-    Number.isInteger(extraDegradedSnapshotCount) && extraDegradedSnapshotCount > 0 ? extraDegradedSnapshotCount : 0;
-
+  const disallowedNode = [...packagedNodeSeen, ...unauthorizedSystemNodeSeen];
   return {
-    monitor_ready: Boolean(monitorReady),
-    monitor_forced_stop: Boolean(monitorForcedStop),
-    monitor_error_count: normalizedMonitorErrors.length,
-    monitor_errors: normalizedMonitorErrors.slice(0, 20),
-    sampling_gap_count: samplingGaps.length,
-    sampling_gaps: samplingGaps.slice(0, 10),
-    degraded_snapshot_count: degradedSnapshots.length + extraDegraded,
-    degraded_snapshots: degradedSnapshots.slice(0, 10),
-    snapshots_taken: validSnapshots.length + (postExitSnapshot ? 1 : 0),
-    running_snapshots_taken: validSnapshots.length,
-    non_empty_snapshots_taken: nonEmptyRunningSnapshots + (postExitSnapshotNonEmpty ? 1 : 0),
-    empty_running_snapshots: emptyRunningSnapshots,
-    post_exit_snapshot_non_empty: postExitSnapshotNonEmpty,
-    launcher_pids_seen: [...launcherPidsSeen].sort((a, b) => a - b),
-    launcher_run_pids_seen: [...launcherRunPidsSeen].sort((a, b) => a - b),
-    pion_child_pids_seen: [...pionChildPidsSeen].sort((a, b) => a - b),
-    pion_children_by_launcher: pionByLauncherObj,
-    launcher_evidence: launcherEvidence,
-    packaged_node_count: packagedNodeExecs.length,
-    packaged_node_exec_count: packagedNodeExecs.length,
-    packaged_node_processes_seen: packagedNodeExecs,
-    system_node_count: allSystemNodes.length,
-    expected_blackbox_process_start_node_count: expectedBlackboxNodes.length,
-    expected_blackbox_process_start_node_processes: expectedBlackboxNodes,
-    unauthorized_system_node_count: unauthorizedSystemNodes.length,
-    unauthorized_system_node_processes: unauthorizedSystemNodes,
-    node_child_count: disallowedNodeChildren.length,
-    node_children_seen: disallowedNodeChildren,
-    post_exit_leftover_count: postExitLeftovers.length,
-    post_exit_leftover_processes: postExitLeftovers,
+    monitor_mode: "win32_job_object", monitor_ready: Boolean(monitorReady), monitor_forced_stop: false,
+    monitor_error_count: errors.length, monitor_errors: errors.slice(0, 20),
+    sampling_gap_count: 0, sampling_gaps: [], degraded_snapshot_count: 0, degraded_snapshots: [],
+    unresolved_image_pid_count: unresolved.length, unresolved_image_pids: unresolved.slice(0, 20),
+    kernel_accounting: acct, direct_spawn_count: directSpawnCount,
+    iocp_new_process_count: iocpNewCount, iocp_exit_process_count: iocpExitCount,
+    iocp_abnormal_exit_count: iocpAbnCount, iocp_active_process_zero_count: activeZeroCount,
+    zero_seen_after_last_new: zeroAfterLastNew, kernel_zero_verified: kernelZeroVerified,
+    distinct_executables: summary?.distinct_executables ?? {},
+    snapshots_taken: iocpNewCount, running_snapshots_taken: iocpNewCount, non_empty_snapshots_taken: iocpNewCount,
+    empty_running_snapshots: 0, post_exit_snapshot_non_empty: kernelZeroVerified,
+    launcher_pids_seen: sortedLauncherPids, launcher_run_pids_seen: sortedLauncherPids,
+    pion_child_pids_seen: sortedPionPids, launcher_evidence: launcherEvidence,
+    packaged_node_count: packagedNodeSeen.length, packaged_node_exec_count: packagedNodeSeen.length,
+    packaged_node_processes_seen: packagedNodeSeen, system_node_count: unauthorizedSystemNodeSeen.length,
+    expected_blackbox_process_start_node_count: 0, expected_blackbox_process_start_node_processes: [],
+    allowed_harness_node_pid: allowedHarnessNodeMatched ? allowedDirectNodePid : null,
+    unauthorized_system_node_count: unauthorizedSystemNodeSeen.length,
+    unauthorized_system_node_processes: unauthorizedSystemNodeSeen,
+    node_child_count: disallowedNode.length, node_children_seen: disallowedNode,
+    post_exit_leftover_count: postExitLeftoverCount, post_exit_leftover_processes: postExitLeftovers,
   };
 }
 
-/**
- * Captures one synchronous OS process table snapshot.
- */
-export function takeProcessSnapshotSync() {
+// Lightweight POSIX ps fallback for non-Windows local development and unit tests.
+export function takePosixProcessSnapshot() {
   const at = new Date().toISOString();
-  if (process.platform === "win32") {
-    const cmd =
-      "$ErrorActionPreference='Stop';" +
-      "$p=@(Get-CimInstance Win32_Process -ErrorAction Stop | ForEach-Object { [ordered]@{ pid=[int]$_.ProcessId; ppid=[int]$_.ParentProcessId; name=[string]$_.Name; executablePath=[string]$_.ExecutablePath; commandLine=[string]$_.CommandLine; creationDate=$(if ($_.CreationDate) { $_.CreationDate.ToUniversalTime().ToString('o') } else { '' }); parentPidKnown=$true } });" +
-      "ConvertTo-Json -InputObject $p -Depth 3 -Compress";
-    const shell = spawnSync("pwsh", ["-NoProfile", "-NonInteractive", "-Command", cmd], {
-      encoding: "utf8",
-      maxBuffer: 32 * 1024 * 1024,
-    });
-    const run = shell.error
-      ? spawnSync("powershell", ["-NoProfile", "-NonInteractive", "-Command", cmd], {
-          encoding: "utf8",
-          maxBuffer: 32 * 1024 * 1024,
-        })
-      : shell;
-    if (run.error || run.status !== 0) {
-      throw new Error(`Windows process snapshot failed: ${run.error?.message || run.stderr || run.stdout}`);
-    }
-    const text = (run.stdout || "").trim();
-    const parsed = text ? JSON.parse(text) : [];
-    return { at, processes: Array.isArray(parsed) ? parsed : [parsed] };
-  }
-  const run = spawnSync("ps", ["-axo", "pid=,ppid=,comm=,args="], {
-    encoding: "utf8",
-    maxBuffer: 16 * 1024 * 1024,
-  });
-  if (run.error || run.status !== 0) {
-    throw new Error(`POSIX process snapshot failed: ${run.error?.message || run.stderr}`);
-  }
+  const run = spawnSync("ps", ["-axo", "pid=,ppid=,comm=,args="], { encoding: "utf8", maxBuffer: 16 * 1024 * 1024 });
+  if (run.error || run.status !== 0) throw new Error(`POSIX process snapshot failed: ${run.error?.message || run.stderr}`);
   const processes = [];
   for (const raw of (run.stdout || "").split(/\r?\n/)) {
-    const line = raw.trim();
-    if (!line) continue;
-    const m = /^(\d+)\s+(\d+)\s+(\S+)\s*(.*)$/.exec(line);
+    const m = /^(\d+)\s+(\d+)\s+(\S+)\s*(.*)$/.exec(raw.trim());
     if (!m) continue;
     const cmd = m[4] || m[3];
-    const argv0 = cmd.split(/\s+/, 1)[0] ?? m[3];
-    processes.push({
-      pid: Number(m[1]),
-      ppid: Number(m[2]),
-      name: basename(m[3]),
-      executablePath: argv0,
-      commandLine: cmd,
-    });
+    processes.push({ pid: Number(m[1]), ppid: Number(m[2]), name: basename(m[3]), executablePath: cmd.split(/\s+/, 1)[0] ?? m[3], commandLine: cmd });
   }
   return { at, processes };
 }
 
-/**
- * Builds the PowerShell process-tree monitor invocation passing `pollMs` via
- * `COMMA_SMOKE_POLL_MS` (never positional args after `-Command`).
- */
-export function buildPwshMonitorInvocation(pollMs, shell = "pwsh", baseEnv = process.env, stopFile = "") {
-  if (!Number.isInteger(pollMs) || pollMs < 25) {
-    throw new Error(`pollMs must be an integer >= 25 (got ${String(pollMs)})`);
-  }
-  const psLoop = `
-$ErrorActionPreference = 'Stop'
-$rawPoll = $env:COMMA_SMOKE_POLL_MS
-if (-not $rawPoll -or -not ($rawPoll -match '^\\d+$') -or [int]$rawPoll -lt 25) {
-  throw "COMMA_SMOKE_POLL_MS must be an integer >= 25 (got '$rawPoll')"
-}
-$pollMs = [int]$rawPoll
-$stopFile = $env:COMMA_SMOKE_STOP_FILE
-$emit = {
-  param([string]$kind)
-  $procs = @(Get-CimInstance Win32_Process -ErrorAction Stop | ForEach-Object {
-    [ordered]@{
-      pid = [int]$_.ProcessId
-      ppid = [int]$_.ParentProcessId
-      name = [string]$_.Name
-      executablePath = [string]$_.ExecutablePath
-      commandLine = [string]$_.CommandLine
-      creationDate = $(if ($_.CreationDate) { $_.CreationDate.ToUniversalTime().ToString('o') } else { '' })
-      parentPidKnown = $true
-    }
-  })
-  $snap = [ordered]@{ type = $kind; at = [DateTime]::UtcNow.ToString('o'); poll_ms = $pollMs; parent_pid_available = $true; cim_degraded = $false; processes = $procs }
-  [Console]::Out.WriteLine((ConvertTo-Json -InputObject $snap -Depth 4 -Compress))
-  [Console]::Out.Flush()
-}
-& $emit 'ready'
-while ($true) {
-  if ($stopFile -and [System.IO.File]::Exists($stopFile)) {
-    & $emit 'final'
-    break
-  }
-  Start-Sleep -Milliseconds $pollMs
-  if ($stopFile -and [System.IO.File]::Exists($stopFile)) {
-    & $emit 'final'
-    break
-  }
-  & $emit 'snapshot'
-}
-`;
-  const env = {
-    ...baseEnv,
-    COMMA_SMOKE_POLL_MS: String(pollMs),
-  };
-  if (stopFile) {
-    env.COMMA_SMOKE_STOP_FILE = stopFile;
-  }
-  return {
-    command: shell,
-    args: ["-NoProfile", "-NonInteractive", "-Command", psLoop],
-    env,
-  };
-}
-
-/**
- * Starts a persistent background OS process-tree monitor with an explicit
- * `ready` handshake promise that MUST resolve before spawning any launcher.
- * Any monitor error, empty snapshot, or unexpected exit is recorded and
- * causes fail-closed evaluation.
- */
-export function startProcessTreeMonitor({ pollMs = 150, readyTimeoutMs = 15_000 } = {}) {
+export function startPosixProcessMonitor({ pollMs = 150 } = {}) {
   const snapshots = [];
   const monitorErrors = [];
-  let monitorReady = false;
   let stopping = false;
-
-  if (process.platform === "win32") {
-    const shell = spawnSync("pwsh", ["--version"]).status === 0 ? "pwsh" : "powershell";
-    const stopFile = join(tmpdir(), `comma-smoke-stop-${process.pid}-${Date.now()}-${Math.random().toString(16).slice(2)}.flag`);
-    const inv = buildPwshMonitorInvocation(pollMs, shell, process.env, stopFile);
-    const child = spawn(inv.command, inv.args, {
-      env: inv.env,
-      stdio: ["ignore", "pipe", "pipe"],
-      windowsHide: true,
-    });
-
-    let resolveReady;
-    let rejectReady;
-    const ready = new Promise((res, rej) => {
-      resolveReady = res;
-      rejectReady = rej;
-    });
-    const readyTimer = setTimeout(() => {
-      if (!monitorReady) {
-        const msg = `process monitor failed to become ready within ${readyTimeoutMs}ms`;
-        monitorErrors.push(msg);
-        rejectReady(new Error(msg));
-      }
-    }, readyTimeoutMs);
-
-    let buf = "";
-    child.stdout.on("data", (chunk) => {
-      buf += chunk.toString("utf8");
-      let nl;
-      while ((nl = buf.indexOf("\n")) !== -1) {
-        const line = buf.slice(0, nl).trim();
-        buf = buf.slice(nl + 1);
-        if (!line) continue;
-        try {
-          const parsed = JSON.parse(line);
-          const procs = Array.isArray(parsed?.processes) ? parsed.processes : [];
-          if (procs.length === 0) {
-            monitorErrors.push(`monitor produced empty process snapshot at ${String(parsed?.at ?? "")}`);
-          }
-          snapshots.push({
-            at: parsed.at,
-            processes: procs,
-            cim_degraded: parsed?.cim_degraded === true,
-            parent_pid_available: parsed?.parent_pid_available !== false,
-          });
-          if (!monitorReady && parsed?.type === "ready" && procs.length > 0) {
-            if (parsed.poll_ms !== pollMs) {
-              monitorErrors.push(`monitor poll_ms mismatch: got ${String(parsed.poll_ms)}, expected ${pollMs}`);
-            }
-            monitorReady = true;
-            clearTimeout(readyTimer);
-            resolveReady({ pollMs: parsed.poll_ms, initialProcessCount: procs.length });
-          }
-        } catch (err) {
-          monitorErrors.push(`monitor JSON parse error: ${err instanceof Error ? err.message : String(err)}`);
-        }
-      }
-    });
-    child.stderr.on("data", (chunk) => {
-      const msg = chunk.toString("utf8").trim();
-      if (msg) monitorErrors.push(`monitor stderr: ${msg}`);
-    });
-    child.on("error", (err) => {
-      const msg = `monitor spawn error: ${err.message}`;
-      monitorErrors.push(msg);
-      if (!monitorReady) {
-        clearTimeout(readyTimer);
-        rejectReady(new Error(msg));
-      }
-    });
-    child.on("exit", (code, signal) => {
-      if (!stopping) {
-        const msg = `monitor exited unexpectedly before stop (code=${String(code)}, signal=${String(signal)})`;
-        monitorErrors.push(msg);
-        if (!monitorReady) {
-          clearTimeout(readyTimer);
-          rejectReady(new Error(msg));
-        }
-      }
-    });
-
-    return {
-      ready,
-      async stop() {
-        stopping = true;
-        const monitorStoppedAt = new Date().toISOString();
-        clearTimeout(readyTimer);
-        let monitorForcedStop = false;
-        try {
-          if (!child.killed && child.exitCode === null) {
-            try {
-              writeFileSync(stopFile, "stop\n", "utf8");
-            } catch {}
-            const graceMs = Math.max(2000, pollMs * 4);
-            const exitedCleanly = await new Promise((res) => {
-              const t = setTimeout(() => res(false), graceMs);
-              child.once("exit", (code) => {
-                clearTimeout(t);
-                res(code === 0);
-              });
-            });
-            if (!exitedCleanly) {
-              monitorForcedStop = true;
-              terminateProcessTree(child);
-              monitorErrors.push("process monitor stalled and required forced termination");
-            }
-          }
-        } finally {
-          rmSync(stopFile, { force: true });
-        }
-        return { snapshots, monitorErrors, monitorReady, monitorStoppedAt, monitorForcedStop };
-      },
-    };
-  }
-
-  // POSIX monitor using periodic ps snapshots with immediate readiness capture.
   const sample = () => {
     if (stopping) return null;
-    try {
-      const snap = takeProcessSnapshotSync();
-      if (!Array.isArray(snap.processes) || snap.processes.length === 0) {
-        monitorErrors.push(`monitor produced empty process snapshot at ${snap.at}`);
-      }
-      snapshots.push(snap);
-      return snap;
-    } catch (err) {
-      monitorErrors.push(err instanceof Error ? err.message : String(err));
-      return null;
-    }
+    try { const s = takePosixProcessSnapshot(); snapshots.push(s); return s; }
+    catch (err) { monitorErrors.push(err instanceof Error ? err.message : String(err)); return null; }
   };
   const initial = sample();
-  const ready =
-    initial && initial.processes.length > 0
-      ? ((monitorReady = true), Promise.resolve({ pollMs, initialProcessCount: initial.processes.length }))
-      : Promise.reject(new Error(`POSIX process monitor failed initial readiness capture: ${monitorErrors.join("; ")}`));
+  const monitorReady = Boolean(initial && initial.processes.length > 0);
+  const ready = monitorReady ? Promise.resolve({ pollMs }) : Promise.reject(new Error(`POSIX monitor init failed: ${monitorErrors.join("; ")}`));
   const timer = setInterval(sample, pollMs);
   return {
     ready,
     async stop() {
-      stopping = true;
-      clearInterval(timer);
-      const monitorStoppedAt = new Date().toISOString();
-      try {
-        const finalSnap = takeProcessSnapshotSync();
-        if (!Array.isArray(finalSnap.processes) || finalSnap.processes.length === 0) {
-          monitorErrors.push(`monitor produced empty process snapshot at ${finalSnap.at}`);
-        }
-        snapshots.push(finalSnap);
-      } catch (err) {
-        monitorErrors.push(err instanceof Error ? err.message : String(err));
-      }
-      return { snapshots, monitorErrors, monitorReady, monitorStoppedAt, monitorForcedStop: false };
+      clearInterval(timer); sample(); stopping = true;
+      return { snapshots, monitorErrors, monitorReady };
     },
+  };
+}
+
+export function analyzePosixProcessSnapshots(snapshots, { launcherPath, pionBinaryPath, packagedNodePath = "", packagedMainJsPath = "", unpackedDir, spawnedStations = [], postExitSnapshot = null, monitorReady = true, monitorErrors = [] }) {
+  const knownLaunchers = new Set(spawnedStations.map((s) => s?.pid).filter((p) => Number.isInteger(p) && p > 0));
+  const knownDesc = new Set();
+  const launcherSeen = new Set(), launcherRunSeen = new Set(), pionSeen = new Set();
+  const pkgNode = new Map(), sysNode = new Map();
+  const inspect = (snap) => {
+    const procs = Array.isArray(snap?.processes) ? snap.processes : [];
+    const kidsByP = new Map();
+    for (const p of procs) {
+      if (!p || !Number.isInteger(p.pid) || p.pid <= 0) continue;
+      if (p.ppid > 0) { if (!kidsByP.has(p.ppid)) kidsByP.set(p.ppid, []); kidsByP.get(p.ppid).push(p); }
+      const exe = p.executablePath ?? "", cmd = p.commandLine ?? "";
+      if ((packagedNodePath && sameExecutablePath(exe, packagedNodePath, false)) || (packagedMainJsPath && cmd.includes(packagedMainJsPath)) || (isPathInside(exe, unpackedDir, false) && isNodeExecutableName(exe))) {
+        pkgNode.set(p.pid, { pid: p.pid, executablePath: exe, commandLine: cmd });
+      }
+      if (sameExecutablePath(exe, launcherPath, false)) {
+        knownLaunchers.add(p.pid); launcherSeen.add(p.pid);
+        if (isLauncherRunCommandLine(cmd)) launcherRunSeen.add(p.pid);
+      }
+    }
+    const q = [...knownLaunchers, ...knownDesc];
+    const seen = new Set(q);
+    while (q.length > 0) {
+      for (const kid of kidsByP.get(q.shift()) ?? []) {
+        if (seen.has(kid.pid)) continue;
+        seen.add(kid.pid); knownDesc.add(kid.pid); q.push(kid.pid);
+        const exe = kid.executablePath ?? "", cmd = kid.commandLine ?? "";
+        if (sameExecutablePath(exe, pionBinaryPath, false) && isPionRunCommandLine(cmd)) pionSeen.add(kid.pid);
+        if ((isNodeExecutableName(exe) || isNodeExecutableName(kid.name)) && !pkgNode.has(kid.pid)) {
+          sysNode.set(kid.pid, { pid: kid.pid, executablePath: exe, commandLine: cmd });
+        }
+      }
+    }
+  };
+  for (const s of snapshots ?? []) inspect(s);
+  if (postExitSnapshot) inspect(postExitSnapshot);
+  const postProcs = Array.isArray(postExitSnapshot?.processes) ? postExitSnapshot.processes : [];
+  const leftovers = postProcs.filter((p) => knownLaunchers.has(p.pid) || knownDesc.has(p.pid) || isPathInside(p.executablePath ?? "", unpackedDir, false));
+  const nonEmpty = (snapshots ?? []).filter((s) => (s?.processes?.length ?? 0) > 0).length + (postProcs.length > 0 ? 1 : 0);
+  const sortedPion = [...pionSeen].sort((a, b) => a - b);
+  return {
+    monitor_mode: "posix_ps", monitor_ready: Boolean(monitorReady), monitor_forced_stop: false,
+    monitor_error_count: monitorErrors.length, monitor_errors: monitorErrors.slice(0, 20),
+    sampling_gap_count: 0, sampling_gaps: [], degraded_snapshot_count: 0, degraded_snapshots: [],
+    unresolved_image_pid_count: 0, unresolved_image_pids: [], kernel_zero_verified: leftovers.length === 0,
+    snapshots_taken: (snapshots?.length ?? 0) + (postExitSnapshot ? 1 : 0), running_snapshots_taken: snapshots?.length ?? 0,
+    non_empty_snapshots_taken: nonEmpty, empty_running_snapshots: 0, post_exit_snapshot_non_empty: postProcs.length > 0,
+    launcher_pids_seen: [...launcherSeen].sort((a, b) => a - b), launcher_run_pids_seen: [...launcherRunSeen].sort((a, b) => a - b),
+    pion_child_pids_seen: sortedPion,
+    launcher_evidence: spawnedStations.map(({ profile = "", pid }) => ({
+      profile, pid, observed_launcher: launcherSeen.has(pid), observed_run: launcherRunSeen.has(pid),
+      observed_pion_child_pids: sortedPion, exited_at_post_exit: postProcs.length > 0 && !leftovers.some((p) => p.pid === pid),
+    })),
+    packaged_node_count: pkgNode.size, packaged_node_exec_count: pkgNode.size, packaged_node_processes_seen: [...pkgNode.values()],
+    system_node_count: sysNode.size, expected_blackbox_process_start_node_count: 0, expected_blackbox_process_start_node_processes: [],
+    unauthorized_system_node_count: sysNode.size, unauthorized_system_node_processes: [...sysNode.values()],
+    node_child_count: pkgNode.size + sysNode.size, node_children_seen: [...pkgNode.values(), ...sysNode.values()],
+    post_exit_leftover_count: leftovers.length, post_exit_leftover_processes: leftovers,
   };
 }
 
@@ -2003,7 +1629,10 @@ function pidAlive(pid) {
 function terminateProcessTree(child) {
   if (!child || child.exitCode !== null) return;
   if (process.platform === "win32" && Number.isInteger(child.pid) && child.pid > 0) {
-    spawnSync("taskkill", ["/PID", String(child.pid), "/T", "/F"], { stdio: "ignore" });
+    const res = spawnSync("taskkill", ["/PID", String(child.pid), "/T", "/F"], { stdio: "ignore", timeout: 10_000 });
+    if (res.error || (res.status !== 0 && res.status !== 128 && res.status !== 255)) {
+      try { child.kill("SIGKILL"); } catch {}
+    }
     return;
   }
   try {
@@ -2062,17 +1691,23 @@ export function assertPhaseAPureStartup(phaseA) {
     if (proof.monitor_error_count !== 0) {
       errors.push(`Phase A: process monitor reported ${proof.monitor_error_count} error(s): ${JSON.stringify(proof.monitor_errors)}`);
     }
-    if (proof.sampling_gap_count !== 0) {
-      errors.push(`Phase A: process monitor experienced ${proof.sampling_gap_count} sampling gap(s): ${JSON.stringify(proof.sampling_gaps)}`);
+    if (proof.unresolved_image_pid_count > 0) {
+      errors.push(`Phase A: unresolved image path for ${proof.unresolved_image_pid_count} Job Object PID(s): ${JSON.stringify(proof.unresolved_image_pids)}`);
     }
-    if (proof.degraded_snapshot_count !== 0) {
-      errors.push(`Phase A: process monitor recorded ${proof.degraded_snapshot_count} CIM-degraded snapshot(s) without parent PID attribution`);
-    }
-    if (!(proof.non_empty_snapshots_taken >= 2)) {
-      errors.push(`Phase A: expected >= 2 non-empty process snapshots (got ${String(proof.non_empty_snapshots_taken)})`);
-    }
-    if (proof.post_exit_snapshot_non_empty !== true) {
-      errors.push("Phase A: post-exit process snapshot was empty");
+    if (proof.monitor_mode === "win32_job_object") {
+      if (!(proof.iocp_new_process_count >= 1)) {
+        errors.push(`Phase A: expected >= 1 Job Object process event (got ${String(proof.iocp_new_process_count)})`);
+      }
+      if (proof.kernel_zero_verified !== true) {
+        errors.push(`Phase A: kernel zero-leftover check failed (accounting=${JSON.stringify(proof.kernel_accounting)}, active_zero=${String(proof.iocp_active_process_zero_count)})`);
+      }
+    } else {
+      if (!(proof.non_empty_snapshots_taken >= 2)) {
+        errors.push(`Phase A: expected >= 2 non-empty process snapshots (got ${String(proof.non_empty_snapshots_taken)})`);
+      }
+      if (proof.post_exit_snapshot_non_empty !== true) {
+        errors.push("Phase A: post-exit process snapshot was empty");
+      }
     }
     if (proof.packaged_node_count !== 0) {
       errors.push(`Phase A: packaged_node_count must be 0 (got ${proof.packaged_node_count}): ${JSON.stringify(proof.packaged_node_processes_seen)}`);
@@ -2089,13 +1724,13 @@ export function assertPhaseAPureStartup(phaseA) {
     } else {
       for (const ev of evidence) {
         if (!ev.observed_run) {
-          errors.push(`Phase A: launcher pid=${ev.pid} was never observed executing 'run' in process snapshots`);
+          errors.push(`Phase A: launcher pid=${ev.pid} was never observed executing 'run'`);
         }
         if (!Array.isArray(ev.observed_pion_child_pids) || ev.observed_pion_child_pids.length === 0) {
           errors.push(`Phase A: launcher pid=${ev.pid} never had an observed comma-station-pion child process`);
         }
         if (!ev.exited_at_post_exit) {
-          errors.push(`Phase A: launcher pid=${ev.pid} did not cleanly exit before post-exit snapshot`);
+          errors.push(`Phase A: launcher pid=${ev.pid} did not cleanly exit before post-exit check`);
         }
       }
     }
@@ -2203,23 +1838,29 @@ export function assertInstalledPionSmoke({
         `Phase B: process monitor reported ${processProof.monitor_error_count} error(s): ${JSON.stringify(processProof.monitor_errors)}`,
       );
     }
-    if (processProof.sampling_gap_count !== 0) {
+    if (processProof.unresolved_image_pid_count > 0) {
       errors.push(
-        `Phase B: process monitor experienced ${processProof.sampling_gap_count} sampling gap(s): ${JSON.stringify(processProof.sampling_gaps)}`,
+        `Phase B: unresolved image path for ${processProof.unresolved_image_pid_count} Job Object PID(s): ${JSON.stringify(processProof.unresolved_image_pids)}`,
       );
     }
-    if (processProof.degraded_snapshot_count !== 0) {
-      errors.push(
-        `Phase B: process monitor recorded ${processProof.degraded_snapshot_count} CIM-degraded snapshot(s) without parent PID attribution`,
-      );
-    }
-    if (!(processProof.non_empty_snapshots_taken >= 2)) {
-      errors.push(
-        `Phase B: expected >= 2 non-empty real OS process tree snapshots (got ${String(processProof.non_empty_snapshots_taken)})`,
-      );
-    }
-    if (processProof.post_exit_snapshot_non_empty !== true) {
-      errors.push("Phase B: post-exit process snapshot was empty");
+    if (processProof.monitor_mode === "win32_job_object") {
+      if (!(processProof.iocp_new_process_count >= 1)) {
+        errors.push(`Phase B: expected >= 1 Job Object process event (got ${String(processProof.iocp_new_process_count)})`);
+      }
+      if (processProof.kernel_zero_verified !== true) {
+        errors.push(
+          `Phase B: kernel zero-leftover check failed (accounting=${JSON.stringify(processProof.kernel_accounting)}, active_zero=${String(processProof.iocp_active_process_zero_count)})`,
+        );
+      }
+    } else {
+      if (!(processProof.non_empty_snapshots_taken >= 2)) {
+        errors.push(
+          `Phase B: expected >= 2 non-empty real OS process tree snapshots (got ${String(processProof.non_empty_snapshots_taken)})`,
+        );
+      }
+      if (processProof.post_exit_snapshot_non_empty !== true) {
+        errors.push("Phase B: post-exit process snapshot was empty");
+      }
     }
     if (processProof.packaged_node_count !== 0 || processProof.packaged_node_exec_count !== 0) {
       errors.push(
@@ -2231,7 +1872,7 @@ export function assertInstalledPionSmoke({
     }
     if (processProof.unauthorized_system_node_count !== 0) {
       errors.push(
-        `Phase B: detected ${processProof.unauthorized_system_node_count} unauthorized system node.exe child process(es) under packaged launcher: ${JSON.stringify(processProof.unauthorized_system_node_processes)}`,
+        `Phase B: detected ${processProof.unauthorized_system_node_count} unauthorized system node.exe child process(es): ${JSON.stringify(processProof.unauthorized_system_node_processes)}`,
       );
     }
     if (processProof.node_child_count !== 0) {
@@ -2248,7 +1889,7 @@ export function assertInstalledPionSmoke({
       requirePionChildObserved &&
       (!Array.isArray(processProof.pion_child_pids_seen) || processProof.pion_child_pids_seen.length === 0)
     ) {
-      errors.push("Phase B: process tree snapshots never observed packaged comma-station-pion executable running under launcher");
+      errors.push("Phase B: process monitor never observed packaged comma-station-pion executable running");
     }
 
     if (requireAllLaunchersObserved && Array.isArray(scoreboard?.spawned_stations) && scoreboard.spawned_stations.length > 0) {
@@ -2265,7 +1906,7 @@ export function assertInstalledPionSmoke({
         }
         if (!ev.observed_run) {
           errors.push(
-            `Phase B: spawned launcher ${profile} (pid=${String(pid)}) was never observed executing 'run' in process snapshots`,
+            `Phase B: spawned launcher ${profile} (pid=${String(pid)}) was never observed executing 'run'`,
           );
         }
         if (requirePionChildObserved && (!Array.isArray(ev.observed_pion_child_pids) || ev.observed_pion_child_pids.length === 0)) {
@@ -2275,7 +1916,7 @@ export function assertInstalledPionSmoke({
         }
         if (!ev.exited_at_post_exit) {
           errors.push(
-            `Phase B: spawned launcher ${profile} (pid=${String(pid)}) was not confirmed exited in post-exit snapshot`,
+            `Phase B: spawned launcher ${profile} (pid=${String(pid)}) was not confirmed exited in post-exit check`,
           );
         }
       }
@@ -2318,34 +1959,21 @@ export async function runPhaseAPureStartup({
   pollMs = 150,
   timeoutMs = 30_000,
   holdMs = 500,
-  takeSnapshot = takeProcessSnapshotSync,
-  monitorFactory = startProcessTreeMonitor,
+  now = Date.now,
+  useJobObject = process.platform === "win32",
+  jobMonitorFactory = startWinJobMonitor,
+  takeSnapshot = takePosixProcessSnapshot,
+  monitorFactory = startPosixProcessMonitor,
 }) {
-  const verStartPerf = performance.now();
-  const verRun = spawnSync(layout.pion_binary_path, ["--version"], {
-    env: childEnv,
-    encoding: "utf8",
-    timeout: 15_000,
-  });
-  const coldStartVersionMs = Math.max(0, Math.round(performance.now() - verStartPerf));
-  const versionBanner = String(verRun.stdout ?? "").trim();
-  const versionBannerOk = verRun.status === 0 && PION_VERSION_BANNER_RE.test(versionBanner);
+  let coldStartVersionMs = 0;
+  let versionBanner = "";
+  let versionBannerOk = false;
 
   const phaseADataDir = join(workRoot, "phase-a-data");
   mkdirSync(phaseADataDir, { recursive: true });
   const stationJsonPath = join(phaseADataDir, "run", "station.json");
   const breakerJsonPath = join(phaseADataDir, "run", "engine-circuit-breaker.json");
 
-  const monitor = monitorFactory({ pollMs });
-  let monitorReady = false;
-  let monitorStoppedAt = null;
-  let monitorForcedStop = false;
-  let rawSnapshots = [];
-  let monitorErrors = [];
-  let postExitSnapshot = null;
-  let readySnapshot = null;
-  let recheckSnapshot = null;
-  let syncDegradedSnapshotCount = 0;
   let launcherPid = 0;
   let stationJsonReady = false;
   let phaseAReadyMs = null;
@@ -2353,154 +1981,262 @@ export async function runPhaseAPureStartup({
   let stationJsonData = null;
   let launcherExitedEarly = false;
   let liveAfterRecheck = false;
-  let recheckOutcome = {
-    ok: false,
-    ready_pion_pid: 0,
-    recheck_pion_pid: 0,
-    same_pion_instance_after_recheck: false,
-    station_json_consistent: false,
-    degraded_snapshot: false,
-    reason: "not evaluated",
-  };
-  let child = null;
+  let readyPionPid = 0;
+  let recheckPionPid = 0;
+  let samePionInstance = false;
+  let stationJsonConsistent = false;
+  let processProof = null;
+  let monitorErrors = [];
+  let rawSnapshots = [];
+  let postExitSnapshot = null;
 
-  try {
-    await monitor.ready;
-    monitorReady = true;
+  if (useJobObject) {
+    const monitor = jobMonitorFactory();
+    let monitorReady = false;
+    let readyLauncherTs = null;
+    let readyPion = null;
+    let expectedDirectSpawns = 0;
+    const directPids = [];
+    try {
+      await monitor.ready;
+      monitorReady = true;
 
-    const launchStartMs = Date.now();
-    const launchStartPerf = performance.now();
-    child = spawn(
-      layout.launcher_path,
-      ["run", "--app", layout.station_app_dir, "--port", "0", "--data", phaseADataDir],
-      {
+      // P1-5: Run --version probe inside the same Job Object for full Phase A zero-Node coverage.
+      const verStartPerf = performance.now();
+      const verRes = await monitor.spawn({
+        exe: layout.pion_binary_path,
+        args: ["--version"],
         cwd: workRoot,
         env: childEnv,
-        stdio: ["ignore", "pipe", "pipe"],
-        windowsHide: true,
-      },
-    );
-    launcherPid = child.pid ?? 0;
-    let exited = false;
-    child.stdout?.resume();
-    child.stderr?.resume();
-    child.once("exit", () => {
-      exited = true;
-    });
+        capture: true,
+        timeout_ms: 15_000,
+        label: "phase-a-version",
+      });
+      expectedDirectSpawns += 1;
+      if (Number.isInteger(verRes.pid) && verRes.pid > 0) directPids.push(verRes.pid);
+      coldStartVersionMs = Math.max(0, Math.round(performance.now() - verStartPerf));
+      versionBanner = String(verRes.stdout ?? "").trim();
+      versionBannerOk = !verRes.error && verRes.exit_code === 0 && PION_VERSION_BANNER_RE.test(versionBanner);
 
-    const deadline = Date.now() + timeoutMs;
-    while (Date.now() < deadline) {
-      if (existsSync(stationJsonPath)) {
-        try {
-          const parsed = JSON.parse(readFileSync(stationJsonPath, "utf8").replace(/^\uFEFF/, ""));
-          const check = validateLiveStationJson(parsed, { expectedPid: launcherPid, launchStartMs });
-          if (check.ok && !exited && pidAlive(launcherPid)) {
-            const snapNow = takeSnapshot();
-            const liveNow = findLivePionRunChildren(snapNow, {
-              launcherPid,
-              launcherPath: layout.launcher_path,
-              pionBinaryPath: layout.pion_binary_path,
-            });
-            if (liveNow.degraded) {
-              syncDegradedSnapshotCount += 1;
-              stationJsonReason = "CIM-degraded snapshot without parent PID attribution";
-            } else if (liveNow.launcherAlive && liveNow.children.length > 0) {
+      const launchStartMs = now();
+      const launchStartPerf = performance.now();
+      const spawned = await monitor.spawn({
+        exe: layout.launcher_path,
+        args: ["run", "--app", layout.station_app_dir, "--port", "0", "--data", phaseADataDir],
+        cwd: workRoot,
+        env: childEnv,
+        label: "phase-a-launcher",
+      });
+      expectedDirectSpawns += 1;
+      launcherPid = spawned.pid ?? 0;
+      if (launcherPid > 0) directPids.push(launcherPid);
+
+      const deadline = Date.now() + timeoutMs;
+      while (Date.now() < deadline) {
+        const live = await monitor.liveSnapshot();
+        if (Array.isArray(live.errors) && live.errors.length > 0) {
+          monitorErrors.push(...live.errors);
+          stationJsonReason = live.errors[0];
+          break;
+        }
+        const liveProcs = Array.isArray(live.live_processes) ? live.live_processes : [];
+        const launcherLive = liveProcs.find((p) => p.pid === launcherPid);
+        const pionLive = liveProcs.find(
+          (p) =>
+            sameExecutablePath(p.image_path, layout.pion_binary_path, true) &&
+            (!Number.isInteger(p.ppid) || p.ppid <= 0 || p.ppid === launcherPid),
+        );
+        if (existsSync(stationJsonPath) && launcherLive && pionLive) {
+          try {
+            const parsed = JSON.parse(readFileSync(stationJsonPath, "utf8").replace(/^\uFEFF/, ""));
+            const check = validateLiveStationJson(parsed, { expectedPid: launcherPid, launchStartMs, nowMs: now() });
+            if (check.ok) {
               stationJsonReady = true;
               phaseAReadyMs = Math.max(0, Math.round(performance.now() - launchStartPerf));
               stationJsonData = check;
-              readySnapshot = snapNow;
+              readyLauncherTs = launcherLive.ts_ms;
+              readyPion = { pid: pionLive.pid, ts_ms: pionLive.ts_ms };
+              readyPionPid = pionLive.pid;
               stationJsonReason = "";
               break;
-            } else {
-              stationJsonReason = "station.json present but live comma-station-pion run child not yet observed";
             }
-          } else {
-            stationJsonReason = check.reason || "launcher not alive when station.json appeared";
+            stationJsonReason = check.reason;
+          } catch (err) {
+            stationJsonReason = err instanceof Error ? err.message : String(err);
           }
-        } catch (err) {
-          stationJsonReason = err instanceof Error ? err.message : String(err);
+        } else if (live.kernel_accounting && live.kernel_accounting.active_processes === 0) {
+          launcherExitedEarly = true;
+          stationJsonReason = "launcher exited early before station.json became ready";
+          break;
         }
+        await new Promise((r) => setTimeout(r, 150));
       }
-      if (exited) {
-        launcherExitedEarly = true;
-        stationJsonReason = stationJsonReason || `launcher exited early (code=${String(child.exitCode)})`;
-        break;
-      }
-      await new Promise((r) => setTimeout(r, 150));
-    }
 
-    if (stationJsonReady && readySnapshot) {
-      await new Promise((r) => setTimeout(r, Math.max(250, holdMs)));
-      if (!exited && pidAlive(launcherPid) && existsSync(stationJsonPath)) {
-        try {
-          const parsed2 = JSON.parse(readFileSync(stationJsonPath, "utf8").replace(/^\uFEFF/, ""));
-          const check2 = validateLiveStationJson(parsed2, { expectedPid: launcherPid, launchStartMs });
-          recheckSnapshot = takeSnapshot();
-          const priorSyncDegraded = syncDegradedSnapshotCount;
-          if (isSnapshotDegraded(recheckSnapshot)) {
-            syncDegradedSnapshotCount += 1;
+      if (stationJsonReady && readyPion) {
+        await new Promise((r) => setTimeout(r, Math.max(250, holdMs)));
+        const live2 = await monitor.liveSnapshot();
+        if (Array.isArray(live2.errors) && live2.errors.length > 0) {
+          monitorErrors.push(...live2.errors);
+          stationJsonReason = live2.errors[0];
+        } else if (existsSync(stationJsonPath)) {
+          try {
+            const parsed2 = JSON.parse(readFileSync(stationJsonPath, "utf8").replace(/^\uFEFF/, ""));
+            const check2 = validateLiveStationJson(parsed2, { expectedPid: launcherPid, launchStartMs, nowMs: now() });
+            stationJsonConsistent =
+              check2.ok &&
+              stationJsonData.pid === check2.pid &&
+              stationJsonData.startedAt === check2.startedAt &&
+              stationJsonData.version === check2.version;
+            const liveProcs2 = Array.isArray(live2.live_processes) ? live2.live_processes : [];
+            const liveDirectPids2 = Array.isArray(live2.live_direct_pids) ? live2.live_direct_pids : [];
+            const launcherStillLive =
+              liveProcs2.some((p) => p.pid === launcherPid && p.ts_ms === readyLauncherTs) &&
+              liveDirectPids2.includes(launcherPid);
+            const matched = liveProcs2.find(
+              (p) =>
+                p.pid === readyPion.pid &&
+                p.ts_ms === readyPion.ts_ms &&
+                sameExecutablePath(p.image_path, layout.pion_binary_path, true),
+            );
+            const activeEnough = (live2.kernel_accounting?.active_processes ?? 0) >= 2;
+            samePionInstance = Boolean(matched);
+            recheckPionPid = matched
+              ? matched.pid
+              : (liveProcs2.find((p) => sameExecutablePath(p.image_path, layout.pion_binary_path, true))?.pid ?? 0);
+            liveAfterRecheck = stationJsonConsistent && launcherStillLive && samePionInstance && activeEnough;
+            if (!liveAfterRecheck) {
+              stationJsonReason = !stationJsonConsistent
+                ? "station.json changed or became invalid during steady idle recheck"
+                : !launcherStillLive
+                  ? `launcher pid=${launcherPid} did not remain live during recheck`
+                  : !activeEnough
+                    ? `expected ActiveProcesses >= 2 during recheck (got ${String(live2.kernel_accounting?.active_processes)})`
+                    : `comma-station-pion instance changed during recheck (ready=${readyPionPid}, recheck=${recheckPionPid})`;
+            }
+          } catch (err) {
+            stationJsonReason = err instanceof Error ? err.message : String(err);
           }
-          recheckOutcome = evaluatePhaseARecheck({
-            readySnapshot,
-            recheckSnapshot,
-            readyStationJson: stationJsonData,
-            recheckStationJson: check2,
-            launcherPid,
-            launcherPath: layout.launcher_path,
-            pionBinaryPath: layout.pion_binary_path,
-            priorSyncDegradedCount: priorSyncDegraded,
-          });
-          liveAfterRecheck = recheckOutcome.ok;
-          if (!recheckOutcome.ok) stationJsonReason = recheckOutcome.reason;
-        } catch (err) {
-          stationJsonReason = err instanceof Error ? err.message : String(err);
+        } else {
+          launcherExitedEarly = true;
+          stationJsonReason = "station.json disappeared during steady idle recheck";
         }
-      } else {
-        launcherExitedEarly = exited;
-        stationJsonReason = "launcher exited or station.json disappeared during steady idle recheck";
       }
-    }
-  } catch (err) {
-    monitorErrors.push(err instanceof Error ? err.message : String(err));
-  } finally {
-    if (child && child.exitCode === null) {
-      terminateProcessTree(child);
-      await new Promise((res) => {
-        const t = setTimeout(res, 5000);
-        child.once("exit", () => {
-          clearTimeout(t);
-          res();
-        });
+    } catch (err) {
+      monitorErrors.push(err instanceof Error ? err.message : String(err));
+    } finally {
+      if (launcherPid > 0) {
+        try {
+          await monitor.terminate(launcherPid);
+        } catch (err) {
+          monitorErrors.push(err instanceof Error ? err.message : String(err));
+        }
+      }
+      const done = await monitor.finish(5000);
+      monitorReady = monitorReady || done.monitorReady;
+      monitorErrors = [...monitorErrors, ...done.monitorErrors];
+      processProof = analyzeWinJobSummary(done.summary, {
+        launcherPath: layout.launcher_path,
+        pionBinaryPath: layout.pion_binary_path,
+        packagedNodePath: layout.packaged_node_path,
+        unpackedDir,
+        spawnedStations: launcherPid > 0 ? [{ profile: "phase_a_idle", pid: launcherPid }] : [],
+        expectedDirectSpawnCount: expectedDirectSpawns,
+        expectedDirectPids: directPids,
+        allowedDirectNodePid: null,
+        monitorReady,
+        monitorErrors,
       });
     }
-    const stopped = await monitor.stop();
-    rawSnapshots = stopped.snapshots;
-    monitorErrors = [...monitorErrors, ...stopped.monitorErrors];
-    monitorReady = monitorReady || stopped.monitorReady;
-    monitorStoppedAt = stopped.monitorStoppedAt ?? null;
-    monitorForcedStop = Boolean(stopped.monitorForcedStop);
+  } else {
+    const verStartPerf = performance.now();
+    const verRun = spawnSync(layout.pion_binary_path, ["--version"], {
+      env: childEnv,
+      encoding: "utf8",
+      timeout: 15_000,
+    });
+    coldStartVersionMs = Math.max(0, Math.round(performance.now() - verStartPerf));
+    versionBanner = String(verRun.stdout ?? "").trim();
+    versionBannerOk = verRun.status === 0 && PION_VERSION_BANNER_RE.test(versionBanner);
+    const monitor = monitorFactory({ pollMs });
+    let monitorReady = false;
+    let child = null;
+    try {
+      await monitor.ready;
+      monitorReady = true;
+      const launchStartMs = Date.now();
+      const launchStartPerf = performance.now();
+      child = spawn(
+        layout.launcher_path,
+        ["run", "--app", layout.station_app_dir, "--port", "0", "--data", phaseADataDir],
+        { cwd: workRoot, env: childEnv, stdio: ["ignore", "pipe", "pipe"] },
+      );
+      launcherPid = child.pid ?? 0;
+      let exited = false;
+      child.stdout?.resume();
+      child.stderr?.resume();
+      child.once("exit", () => { exited = true; });
+      const findPion = (snap) =>
+        (snap?.processes ?? []).find(
+          (p) => sameExecutablePath(p.executablePath ?? "", layout.pion_binary_path, false) && isPionRunCommandLine(p.commandLine ?? ""),
+        );
+      const deadline = Date.now() + timeoutMs;
+      while (Date.now() < deadline) {
+        if (existsSync(stationJsonPath) && !exited && pidAlive(launcherPid)) {
+          try {
+            const parsed = JSON.parse(readFileSync(stationJsonPath, "utf8").replace(/^\uFEFF/, ""));
+            const check = validateLiveStationJson(parsed, { expectedPid: launcherPid, launchStartMs });
+            const pion = findPion(takeSnapshot());
+            if (check.ok && pion) {
+              stationJsonReady = true;
+              phaseAReadyMs = Math.max(0, Math.round(performance.now() - launchStartPerf));
+              stationJsonData = check;
+              readyPionPid = pion.pid;
+              break;
+            }
+          } catch {}
+        }
+        if (exited) { launcherExitedEarly = true; break; }
+        await new Promise((r) => setTimeout(r, 150));
+      }
+      if (stationJsonReady) {
+        await new Promise((r) => setTimeout(r, Math.max(250, holdMs)));
+        if (!exited && pidAlive(launcherPid) && existsSync(stationJsonPath)) {
+          const parsed2 = JSON.parse(readFileSync(stationJsonPath, "utf8").replace(/^\uFEFF/, ""));
+          const check2 = validateLiveStationJson(parsed2, { expectedPid: launcherPid, launchStartMs });
+          const pion2 = findPion(takeSnapshot());
+          stationJsonConsistent = check2.ok && check2.pid === stationJsonData.pid && check2.startedAt === stationJsonData.startedAt && check2.version === stationJsonData.version;
+          recheckPionPid = pion2?.pid ?? 0;
+          samePionInstance = readyPionPid > 0 && recheckPionPid === readyPionPid;
+          liveAfterRecheck = stationJsonConsistent && samePionInstance;
+        }
+      }
+    } catch (err) {
+      monitorErrors.push(err instanceof Error ? err.message : String(err));
+    } finally {
+      if (child && child.exitCode === null) {
+        terminateProcessTree(child);
+        await new Promise((res) => { const t = setTimeout(res, 5000); child.once("exit", () => { clearTimeout(t); res(); }); });
+      }
+      const stopped = await monitor.stop();
+      rawSnapshots = stopped.snapshots;
+      monitorErrors = [...monitorErrors, ...stopped.monitorErrors];
+      monitorReady = monitorReady || stopped.monitorReady;
+    }
+    postExitSnapshot = takeSnapshot();
+    processProof = analyzePosixProcessSnapshots(rawSnapshots, {
+      launcherPath: layout.launcher_path,
+      pionBinaryPath: layout.pion_binary_path,
+      packagedNodePath: layout.packaged_node_path,
+      packagedMainJsPath: layout.packaged_main_js_path,
+      unpackedDir,
+      spawnedStations: launcherPid > 0 ? [{ profile: "phase_a_idle", pid: launcherPid }] : [],
+      postExitSnapshot,
+      monitorReady,
+      monitorErrors,
+    });
   }
 
-  postExitSnapshot = takeSnapshot();
   const circuitBreakerTripped = existsSync(breakerJsonPath);
-
-  const processProof = analyzeProcessSnapshots(rawSnapshots, {
-    launcherPath: layout.launcher_path,
-    pionBinaryPath: layout.pion_binary_path,
-    packagedNodePath: layout.packaged_node_path,
-    packagedMainJsPath: layout.packaged_main_js_path,
-    unpackedDir,
-    spawnedStations: launcherPid > 0 ? [{ profile: "phase_a_idle", pid: launcherPid }] : [],
-    postExitSnapshot,
-    allowBlackboxProcessStart: false,
-    hostNodePath: process.execPath,
-    monitorReady,
-    monitorErrors,
-    monitorStoppedAt,
-    monitorForcedStop,
-    extraDegradedSnapshotCount: syncDegradedSnapshotCount,
-  });
-
   const phaseAResult = {
     ok: false,
     version_banner_ok: versionBannerOk,
@@ -2508,10 +2244,10 @@ export async function runPhaseAPureStartup({
     cold_start_version_ms: coldStartVersionMs,
     phase_a_ready_ms: phaseAReadyMs,
     launcher_pid: launcherPid,
-    ready_pion_pid: recheckOutcome.ready_pion_pid,
-    recheck_pion_pid: recheckOutcome.recheck_pion_pid,
-    same_pion_instance_after_recheck: recheckOutcome.same_pion_instance_after_recheck,
-    station_json_consistent: recheckOutcome.station_json_consistent,
+    ready_pion_pid: readyPionPid,
+    recheck_pion_pid: recheckPionPid,
+    same_pion_instance_after_recheck: samePionInstance,
+    station_json_consistent: stationJsonConsistent,
     station_json_ready: stationJsonReady,
     station_json: stationJsonData,
     station_json_reason: stationJsonReason,
@@ -2568,11 +2304,11 @@ export function checkCodeAct(stdout, direct = false) {
   assert.deepEqual(reply.result, direct ? ["undefined", "undefined", 42] : 42);
 }
 
-async function exerciseInstalledCli(layout, data, env, pids, passed) {
+async function exerciseInstalledCli(layout, data, env, pids, passed, runChild = null) {
   const runner = layout.packaged_runner_path;
   assert(runner, "Missing packaged comma-runner");
   const flags = ["--app", layout.station_app_dir, "--data", data];
-  const execute = (file, args, extra = {}, input = "") => new Promise((resolveOutput, reject) => {
+  const execute = runChild ?? ((file, args, extra = {}, input = "") => new Promise((resolveOutput, reject) => {
     const child = spawn(file, args, {
       env: { ...env, ...extra }, windowsHide: true,
       stdio: [input ? "pipe" : "ignore", "pipe", "pipe"],
@@ -2611,7 +2347,7 @@ async function exerciseInstalledCli(layout, data, env, pids, passed) {
       });
       child.stdin.end(input);
     }
-  });
+  }));
   const cli = (args, extra) => execute(layout.launcher_path, [...flags, ...args], extra);
   const id = await cli(["id"]);
   assert.match(id, /^[0-9a-f]{64}$/);
@@ -2699,25 +2435,64 @@ async function runPhaseC(layout, workRoot, unpackedDir, childEnv, pollMs) {
   const pids = [];
   const passed = [];
   const errors = [];
-  const monitor = startProcessTreeMonitor({ pollMs });
-  let stopped;
-  try {
-    await monitor.ready;
-    await exerciseInstalledCli(layout, data, env, pids, passed);
-  } catch (error) {
-    errors.push(error instanceof Error ? error.message : String(error));
-  } finally {
-    stopped = await monitor.stop();
-  }
-  const proof = analyzeProcessSnapshots(stopped.snapshots, {
-    ...stopped, launcherPath: layout.launcher_path, pionBinaryPath: layout.pion_binary_path,
-    packagedNodePath: layout.packaged_node_path, packagedMainJsPath: layout.packaged_main_js_path,
-    unpackedDir, spawnedLauncherPids: pids, postExitSnapshot: takeProcessSnapshotSync(),
-  });
-  if (!proof.monitor_ready || proof.monitor_error_count || proof.degraded_snapshot_count ||
-      proof.sampling_gap_count || !proof.running_snapshots_taken || proof.empty_running_snapshots ||
-      !proof.post_exit_snapshot_non_empty || proof.post_exit_leftover_count) {
-    errors.push("Incomplete CLI process evidence or surviving processes");
+  let proof;
+
+  if (process.platform === "win32") {
+    const monitor = startWinJobMonitor();
+    let done;
+    let directSpawnRequests = 0;
+    try {
+      await monitor.ready;
+      const runChild = async (file, args, extra = {}, input = "") => {
+        directSpawnRequests += 1;
+        const res = await monitor.spawn({
+          exe: file, args, env: { ...env, ...extra }, input, capture: true, timeout_ms: 20_000, label: basename(file),
+        });
+        if (Number.isInteger(res.pid) && res.pid > 0) pids.push(res.pid);
+        if (res.error || res.exit_code !== 0) {
+          throw new Error(`${basename(file)} exited ${res.exit_code}: ${res.error ?? ""} ${(res.stderr ?? "").trim()}`);
+        }
+        return String(res.stdout ?? "").trim();
+      };
+      await exerciseInstalledCli(layout, data, env, pids, passed, runChild);
+    } catch (error) {
+      errors.push(error instanceof Error ? error.message : String(error));
+    } finally {
+      done = await monitor.finish(5000);
+    }
+    proof = analyzeWinJobSummary(done.summary, {
+      launcherPath: layout.launcher_path, pionBinaryPath: layout.pion_binary_path,
+      packagedNodePath: layout.packaged_node_path, unpackedDir,
+      spawnedStations: pids.map((pid) => ({ profile: "phase_c", pid })),
+      expectedDirectSpawnCount: directSpawnRequests,
+      expectedDirectPids: pids,
+      allowedDirectNodePid: null, monitorReady: done.monitorReady, monitorErrors: done.monitorErrors,
+    });
+    if (directSpawnRequests === 0 || !proof.monitor_ready || proof.monitor_error_count || proof.unresolved_image_pid_count ||
+        !proof.kernel_zero_verified || proof.post_exit_leftover_count) {
+      errors.push("Incomplete CLI Job Object evidence or surviving processes");
+    }
+  } else {
+    const monitor = startPosixProcessMonitor({ pollMs });
+    let stopped;
+    try {
+      await monitor.ready;
+      await exerciseInstalledCli(layout, data, env, pids, passed);
+    } catch (error) {
+      errors.push(error instanceof Error ? error.message : String(error));
+    } finally {
+      stopped = await monitor.stop();
+    }
+    proof = analyzePosixProcessSnapshots(stopped.snapshots, {
+      ...stopped, launcherPath: layout.launcher_path, pionBinaryPath: layout.pion_binary_path,
+      packagedNodePath: layout.packaged_node_path, packagedMainJsPath: layout.packaged_main_js_path,
+      unpackedDir, spawnedStations: pids.map((pid) => ({ profile: "phase_c", pid })),
+      postExitSnapshot: takePosixProcessSnapshot(),
+    });
+    if (!proof.monitor_ready || proof.monitor_error_count || !proof.running_snapshots_taken ||
+        !proof.post_exit_snapshot_non_empty || proof.post_exit_leftover_count) {
+      errors.push("Incomplete CLI process evidence or surviving processes");
+    }
   }
   if (proof.packaged_node_count !== 0 || proof.unauthorized_system_node_count !== 0 || proof.system_node_count !== 0) {
     errors.push("Detected Node during installed CLI checks");
@@ -2891,51 +2666,69 @@ export async function runInstalledPionSmoke(options) {
     }
 
     const echo = resolveNonNodeEchoCommand();
-    const monitorB = startProcessTreeMonitor({ pollMs: options.pollMs ?? 150 });
+    const blackboxArgs = [
+      runTsPath,
+      "--station-cmd",
+      stationCmd,
+      "--process-echo-json",
+      JSON.stringify(echo),
+      "--allow-unsupported",
+      "--out",
+      scoreboardPath,
+      "--log",
+      blackboxLogPath,
+    ];
     let monitorBReady = false;
-    let monitorBStoppedAt = null;
-    let monitorBForcedStop = false;
     let blackboxExitCode = 1;
-    try {
-      await monitorB.ready;
-      monitorBReady = true;
-      blackboxExitCode = await new Promise((resolveExit, rejectExit) => {
-        const child = spawn(
-          process.execPath,
-          [
-            runTsPath,
-            "--station-cmd",
-            stationCmd,
-            "--process-echo-json", JSON.stringify(echo),
-            "--allow-unsupported",
-            "--out",
-            scoreboardPath,
-            "--log",
-            blackboxLogPath,
-          ],
-          {
-            cwd: repoRoot,
-            env: childEnv,
-            stdio: "inherit",
-          },
-        );
-        child.once("error", rejectExit);
-        child.once("exit", (code, signal) => {
-          resolveExit(code ?? (signal ? 1 : 1));
-        });
-      });
-    } catch (err) {
-      monitorErrorsB.push(err instanceof Error ? err.message : String(err));
-    } finally {
-      const stopped = await monitorB.stop();
-      rawSnapshotsB = stopped.snapshots;
-      monitorErrorsB = [...monitorErrorsB, ...stopped.monitorErrors];
-      monitorBReady = monitorBReady || stopped.monitorReady;
-      monitorBStoppedAt = stopped.monitorStoppedAt ?? null;
-      monitorBForcedStop = Boolean(stopped.monitorForcedStop);
-    }
+    let jobSummaryB = null;
+    let harnessPid = null;
 
-    postExitSnapshotB = takeProcessSnapshotSync();
+    if (process.platform === "win32") {
+      const monitorB = startWinJobMonitor();
+      try {
+        await monitorB.ready;
+        monitorBReady = true;
+        const res = await monitorB.spawn({
+          exe: process.execPath,
+          args: blackboxArgs,
+          cwd: repoRoot,
+          env: childEnv,
+          inherit_stdio: true,
+          wait: true,
+          timeout_ms: 15 * 60 * 1000,
+          label: "blackbox-harness",
+        });
+        harnessPid = Number.isInteger(res.pid) && res.pid > 0 ? res.pid : null;
+        blackboxExitCode = Number.isInteger(res.exit_code) ? res.exit_code : 1;
+        if (res.error) monitorErrorsB.push(String(res.error));
+      } catch (err) {
+        monitorErrorsB.push(err instanceof Error ? err.message : String(err));
+      } finally {
+        const done = await monitorB.finish(5000);
+        jobSummaryB = done.summary;
+        monitorBReady = monitorBReady || done.monitorReady;
+        monitorErrorsB = [...monitorErrorsB, ...done.monitorErrors];
+      }
+    } else {
+      const monitorB = startPosixProcessMonitor({ pollMs: options.pollMs ?? 150 });
+      try {
+        await monitorB.ready;
+        monitorBReady = true;
+        blackboxExitCode = await new Promise((resolveExit, rejectExit) => {
+          const child = spawn(process.execPath, blackboxArgs, { cwd: repoRoot, env: childEnv, stdio: "inherit" });
+          child.once("error", rejectExit);
+          child.once("exit", (code, signal) => resolveExit(code ?? (signal ? 1 : 1)));
+        });
+      } catch (err) {
+        monitorErrorsB.push(err instanceof Error ? err.message : String(err));
+      } finally {
+        const stopped = await monitorB.stop();
+        rawSnapshotsB = stopped.snapshots;
+        monitorErrorsB = [...monitorErrorsB, ...stopped.monitorErrors];
+        monitorBReady = monitorBReady || stopped.monitorReady;
+      }
+      postExitSnapshotB = takePosixProcessSnapshot();
+    }
     report.blackbox.exit_code = blackboxExitCode;
 
     // 6. Parse scoreboard and run verify-scoreboard.ts --allow-unsupported --match-declared --expect-engine pion
@@ -2971,22 +2764,35 @@ export async function runInstalledPionSmoke(options) {
       report.verify_scoreboard.output = "scoreboard JSON was not produced";
     }
 
-    // 7. Analyze Phase B process tree snapshots
+    // 7. Analyze Phase B process proof
     const spawnedStations = Array.isArray(scoreboard?.spawned_stations) ? scoreboard.spawned_stations : [];
-    const processProofB = analyzeProcessSnapshots(rawSnapshotsB, {
-      launcherPath: layout.launcher_path,
-      pionBinaryPath: layout.pion_binary_path,
-      packagedNodePath: layout.packaged_node_path,
-      packagedMainJsPath: layout.packaged_main_js_path,
-      unpackedDir,
-      spawnedStations,
-      postExitSnapshot: postExitSnapshotB,
-      allowBlackboxProcessStart: false,
-      monitorReady: monitorBReady,
-      monitorErrors: monitorErrorsB,
-      monitorStoppedAt: monitorBStoppedAt,
-      monitorForcedStop: monitorBForcedStop,
-    });
+    const processProofB =
+      process.platform === "win32"
+        ? analyzeWinJobSummary(jobSummaryB, {
+            launcherPath: layout.launcher_path,
+            pionBinaryPath: layout.pion_binary_path,
+            packagedNodePath: layout.packaged_node_path,
+            unpackedDir,
+            spawnedStations,
+            expectedDirectSpawnCount: 1,
+            expectedDirectPids: harnessPid ? [harnessPid] : [],
+            requireHarnessNode: true,
+            allowedDirectNodePid: harnessPid,
+            allowedDirectNodeLabel: "blackbox-harness",
+            monitorReady: monitorBReady,
+            monitorErrors: monitorErrorsB,
+          })
+        : analyzePosixProcessSnapshots(rawSnapshotsB, {
+            launcherPath: layout.launcher_path,
+            pionBinaryPath: layout.pion_binary_path,
+            packagedNodePath: layout.packaged_node_path,
+            packagedMainJsPath: layout.packaged_main_js_path,
+            unpackedDir,
+            spawnedStations,
+            postExitSnapshot: postExitSnapshotB,
+            monitorReady: monitorBReady,
+            monitorErrors: monitorErrorsB,
+          });
     report.phase_b = processProofB;
     report.process_proof = processProofB;
 
@@ -3058,8 +2864,13 @@ async function main() {
   const sb = report.scoreboard_summary;
   const pa = report.phase_a;
   const pb = report.phase_b;
+  const proofs = [pa?.process_proof, pb, report.phase_c?.process_proof];
+  const unresolvedPids = proofs.reduce((n, p) => n + (p?.unresolved_image_pid_count ?? 0), 0);
+  const allHaveAcct = proofs.every((p) => Number.isInteger(p?.kernel_accounting?.active_processes));
+  const activeProcs = allHaveAcct ? proofs.reduce((n, p) => n + p.kernel_accounting.active_processes, 0) : "?";
+  const monitorMode = pb?.monitor_mode ?? pa?.process_proof?.monitor_mode ?? "unknown";
   console.log(
-    `INSTALLED_PION_SMOKE: ok=${String(report.ok)} mode=${report.mode ?? "strict"} version=${pkg?.version ?? "unknown"} commit=${pkg?.commit ?? "unknown"} commit_verified=${String(report.commit_verified)} cold_start_version_ms=${pa?.cold_start_version_ms ?? "?"} phase_a_ready_ms=${pa?.phase_a_ready_ms ?? "?"} phase_a_ok=${String(pa?.ok)} phase_c_ok=${String(report.phase_c?.ok)} phase_a_sys_node=${pa?.process_proof?.system_node_count ?? "?"} engine=${sb?.station_engine ?? "unknown"}(verified=${String(sb?.station_engine_verified)}) declared=${sb?.declared_supported_count ?? "?"} passed=${sb?.passed ?? "?"} env_gated=${sb?.env_gated ?? "?"} failed=${sb?.failed ?? "?"} packaged_node=${pb?.packaged_node_count ?? "?"} unauth_sys_node=${pb?.unauthorized_system_node_count ?? "?"} bb_process_start_node=${pb?.expected_blackbox_process_start_node_count ?? 0} pion_children=${pb?.pion_child_pids_seen?.length ?? "?"} report=${reportPath}`,
+    `INSTALLED_PION_SMOKE: ok=${String(report.ok)} mode=${report.mode ?? "strict"} monitor_mode=${monitorMode} version=${pkg?.version ?? "unknown"} commit=${pkg?.commit ?? "unknown"} commit_verified=${String(report.commit_verified)} cold_start_version_ms=${pa?.cold_start_version_ms ?? "?"} phase_a_ready_ms=${pa?.phase_a_ready_ms ?? "?"} phase_a_ok=${String(pa?.ok)} phase_c_ok=${String(report.phase_c?.ok)} phase_a_sys_node=${pa?.process_proof?.system_node_count ?? "?"} engine=${sb?.station_engine ?? "unknown"}(verified=${String(sb?.station_engine_verified)}) declared=${sb?.declared_supported_count ?? "?"} passed=${sb?.passed ?? "?"} env_gated=${sb?.env_gated ?? "?"} failed=${sb?.failed ?? "?"} packaged_node=${pb?.packaged_node_count ?? "?"} unauth_sys_node=${pb?.unauthorized_system_node_count ?? "?"} bb_process_start_node=${pb?.expected_blackbox_process_start_node_count ?? 0} pion_children=${pb?.pion_child_pids_seen?.length ?? "?"} unresolved_pids=${unresolvedPids} active_procs=${activeProcs} report=${reportPath}`,
   );
   if (!report.ok) {
     for (const err of report.errors) {

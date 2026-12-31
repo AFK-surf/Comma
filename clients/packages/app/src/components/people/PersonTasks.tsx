@@ -920,12 +920,12 @@ function PersonTaskRow({
           actions={[
             {
               hierarchy: "secondary-gray",
-              label: m.people_cancel(),
+              label: m.task_requests_keep_in_list(),
               onPress: () => setConfirming(null),
             },
             {
               hierarchy: "destructive",
-              label: m.task_requests_delete(),
+              label: m.task_requests_delete_request(),
               onPress: () => {
                 setConfirming(null);
                 deleteAction.run();
@@ -945,7 +945,7 @@ function PersonTaskRow({
           actions={[
             {
               hierarchy: "secondary-gray",
-              label: m.people_cancel(),
+              label: m.people_member_leave_stay(),
               onPress: () => setConfirming(null),
             },
             {
@@ -962,7 +962,11 @@ function PersonTaskRow({
           onOpenChange={(open) => {
             if (!open) setConfirming(null);
           }}
-          title={m.people_member_leave_title()}
+          title={
+            row.title.trim()
+              ? m.people_member_leave_title_named({ title: row.title.trim() })
+              : m.people_member_leave_title()
+          }
         />
       ) : null}
       {confirming === "close" && closeAction ? (

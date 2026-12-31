@@ -19,7 +19,7 @@ type Messages = ReturnType<typeof useCommaMessages>;
 export type AscViewEntry = {
   view: AscViewName;
   Icon: ComponentType<{ className?: string }>;
-  /** The app's own icon where the view is an Apple app of its own (Xcode, TestFlight), on the New Tab page. */
+  /** The app's own icon where the view is an Apple app of its own (Xcode, TestFlight), in the overview tab. */
   logo?: string;
   title: (messages: Messages) => string;
   summary: (messages: Messages) => string;
@@ -80,7 +80,7 @@ export const ascViews: readonly AscViewEntry[] = [
 ];
 
 /**
- * The stages of getting an app to the store and keeping it there, as the New Tab page's launch readiness groups the
+ * The stages of getting an app to the store and keeping it there, as the overview tab's launch readiness groups the
  * views: build and test it, ready its store listing, take it through App Review, then grow it.
  */
 export const ascPhases: readonly {

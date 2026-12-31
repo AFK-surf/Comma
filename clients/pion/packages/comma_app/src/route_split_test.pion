@@ -616,3 +616,64 @@ test "route split: sidebar resize handle centers on the main panel leading edge 
   debug_assert(rsp_near(folded.0, comma_app_state::left_rail_width), "folded seam clamps flush at rail edge: \{r4(folded)}")
   t.dispose()
 }
+
+test "route split: sidebar seam anchors tooltip beside pointer, hides on drag, and passes wheel scroll to underlying region" {
+  let m = hsp_model(w=1200.0, h=760.0)
+  let widgets : Array[comma_app_state::HomeWidget] = [
+    hsp_page("w1", true, false, "Alpha Card"),
+    hsp_page("w2", true, false, "Beta Card"),
+    hsp_page("w3", true, false, "Gamma Card"),
+    hsp_page("w4", true, false, "Delta Card"),
+    hsp_page("w5", true, false, "Epsilon Card"),
+  ]
+  let layout = comma_app_state::HomeLayout::{
+    key: "w",
+    dismissed: [],
+    dismissed_loops: [],
+    spaces: [comma_app_state::HomeSpace::new("home", "", is_default=true)],
+    widgets,
+  }
+  let _ = m.dispatch(comma_app_state::AppAction::Spaces(comma_app_state::SpacesAct::SpacesRows(layout, true, 0, "0f3c9a77")))
+  let t = hsp_app(m, w=1200.0, h=760.0)
+
+  let seam = seam_rect(t, msg("home_greet_panel"))
+  let sx = seam.0 + seam.2 / 2.0
+  let sy = 580.0
+
+  // 1) Hover expanded seam near y=580: tooltip opens beside pointer (x >= sx + 10, cy ~ 580), never over left sidebar edge
+  t.move_to(sx, sy)
+  t.run_shown(380.0)
+  let collapse_lbl = msg("home_panel_click_to_collapse")
+  let tip = t.get(view::Role::Tooltip, label=collapse_lbl).rect
+  debug_assert(shows(t, msg("shell_sidebar_drag_to_resize")), "seam tooltip shows supporting drag hint")
+  debug_assert(tip.0 >= sx + 10.0 && tip.0 <= sx + 30.0, "seam tooltip stands right of pointer x=\{sx}, got \{r4(tip)}")
+  debug_assert(((tip.1 + tip.3 / 2.0) - sy).abs() <= 6.0, "seam tooltip centers vertically on pointer y=\{sy}, got \{r4(tip)}")
+
+  // 2) Dragging past slop hides tooltip immediately
+  t.press_at(sx, sy)
+  t.hold_move(sx + 6.0, sy)
+  t.frame(ms=16.0)
+  debug_assert(t.query(view::Role::Tooltip, label=collapse_lbl) is None, "seam tooltip hides as soon as resize drag starts")
+  t.release(sx + 6.0, sy)
+  t.run_shown(200.0)
+
+  // 3) Wheel scrolling while cursor rests directly on the seam's sidebar half scrolls the Home column underneath
+  let seam_after = seam_rect(t, msg("home_greet_panel"))
+  let before_y = hsp_rect(t, "Alpha Card").1
+  t.move_to(seam_after.0 + 2.0, 500.0)
+  t.wheel(seam_after.0 + 2.0, 500.0, 180.0)
+  t.run_shown(250.0)
+  let after_y = hsp_rect(t, "Alpha Card").1
+  debug_assert(after_y < before_y - 40.0, "wheel on seam passes through to scroll Home sidebar: before_y=\{before_y}, after_y=\{after_y}")
+
+  // 4) Folded seam also anchors its expand tooltip beside the folded seam at pointer y
+  seam_press(t, msg("home_greet_panel"))
+  t.run_shown(900.0)
+  let fseam = seam_rect(t, msg("home_greet_panel"), folded=true)
+  let fx = fseam.0 + fseam.2 / 2.0
+  t.move_to(fx, 610.0)
+  t.run_shown(380.0)
+  let ftip = t.get(view::Role::Tooltip, label=msg("home_panel_click_to_expand")).rect
+  debug_assert(ftip.0 >= fx + 10.0 && ((ftip.1 + ftip.3 / 2.0) - 610.0).abs() <= 6.0, "folded seam tooltip tracks pointer: \{r4(ftip)}")
+  t.dispose()
+}

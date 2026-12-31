@@ -15,7 +15,7 @@
     <string name="task_files_empty">No files yet</string>
     <string name="task_files_loading">Loading…</string>
     <string name="task_files_load_more">Load more</string>
-    <string name="task_files_failed">Couldn’t load task files</string>
+    <string name="task_files_failed">Couldn’t load task files. Try again.</string>
     <string name="task_files_actions">Actions for %1$s</string>
     <string name="task_files_preview">Preview</string>
     <string name="task_files_add_to_context">Add to context</string>
@@ -43,7 +43,7 @@
     <string name="remote_browser_clear_title">Clear browser storage?</string>
     <string name="remote_browser_clear_message">Saved website sessions in this browser will be removed.</string>
     <string name="remote_browser_clear_confirm">Clear storage</string>
-    <string name="remote_browser_failed">The browser connection failed.</string>
+    <string name="remote_browser_failed">The browser connection failed. Try again.</string>
 
     <!-- Code review -->
     <string name="coding_review_title">Code review</string>
@@ -110,7 +110,7 @@
     <string name="new_task_more_branches">Load more branches</string>
     <string name="new_task_model">Model</string>
     <string name="new_task_model_account">Model and account</string>
-    <string name="new_task_confirm">Confirm</string>
+    <string name="new_task_confirm">Select repository</string>
     <string name="new_task_search_owners">Search organizations</string>
     <string name="new_task_search_in">Search in %1$s</string>
     <string name="new_task_organizations">Organizations</string>

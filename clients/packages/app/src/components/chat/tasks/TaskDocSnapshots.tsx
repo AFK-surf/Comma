@@ -4,7 +4,8 @@
 // too). Below them, a quiet way to import one by its link (`DocImportDialog`) while the Task is open.
 import type { TaskDocImports, TaskDocSnapshot, TaskFile } from "@comma/core-client";
 import { useCall } from "@comma/core-client";
-import { useCommaLocale, useCommaMessages } from "@comma/i18n/react";
+import { getLocale } from "@comma/i18n";
+import { useCommaMessages } from "@comma/i18n/react";
 import { Dialog } from "@comma/ui/components/dialog";
 import {
   LoadingCircleIcon,
@@ -44,7 +45,7 @@ export function TaskDocSnapshotRows({
   onOpenFile: (file: TaskFile) => void;
 }) {
   const m = useCommaMessages();
-  const locale = useCommaLocale();
+
   const call = useCall();
   const navigate = useNavigate();
   const [removing, setRemoving] = useState<TaskDocSnapshot>();
@@ -66,14 +67,14 @@ export function TaskDocSnapshotRows({
       },
       (error: unknown) => {
         setBusy(undefined);
-        const failure = docImportFailure(error, m, locale);
-        toast.error(m.doc_import_refresh_failed(), {
-          description: failure.message,
-          ...(failure.connect
+        const failure = () => docImportFailure(error, m, getLocale());
+        toast.error(() => m.doc_import_refresh_failed(), {
+          description: () => failure().message,
+          ...(failure().connect
             ? {
                 actions: [
                   {
-                    label: m.doc_import_error_connect(),
+                    label: () => m.doc_import_error_connect(),
                     onPress: () => void navigate({ to: "/plugins" }),
                   },
                 ],
@@ -210,12 +211,12 @@ export function TaskDocSnapshotRows({
           actions={[
             {
               hierarchy: "secondary-gray",
-              label: m.doc_import_cancel(),
+              label: m.doc_snapshot_remove_keep(),
               onPress: () => setRemoving(undefined),
             },
             {
               hierarchy: "destructive",
-              label: m.doc_snapshot_remove(),
+              label: m.doc_snapshot_remove_confirm(),
               onPress: () => remove(removing),
             },
           ]}
@@ -224,7 +225,11 @@ export function TaskDocSnapshotRows({
           onOpenChange={(open) => {
             if (!open) setRemoving(undefined);
           }}
-          title={m.doc_snapshot_remove_title()}
+          title={
+            removing.title?.trim()
+              ? m.doc_snapshot_remove_title_named({ title: removing.title.trim() })
+              : m.doc_snapshot_remove_title()
+          }
         />
       ) : null}
     </>

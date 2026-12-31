@@ -40,6 +40,7 @@ defmodule CommaWeb.ClientSurfaceTest do
     put_valid_configuration()
 
     for path <- [
+          "/v1/comma/auth/afk-id",
           "/v1/comma/auth/email/login",
           "/v1/comma/auth/email/verify",
           "/v1/comma/auth/google/attempt",
@@ -50,6 +51,12 @@ defmodule CommaWeb.ClientSurfaceTest do
       assert CommaWeb.ClientSurface.web_cookie_path?(path)
       assert CommaWeb.ClientSurface.admin_cookie_path?(path)
     end
+
+    assert CommaWeb.ClientSurface.monoid_link_path?("/v1/comma/auth/afk-id")
+    assert CommaWeb.ClientSurface.monoid_link_path?("/v1/comma/monoid-link")
+    assert CommaWeb.ClientSurface.monoid_link_path?("/v1/comma/monoid-link/workspaces")
+    refute CommaWeb.ClientSurface.monoid_link_path?("/v1/comma/workspaces")
+    refute CommaWeb.ClientSurface.monoid_link_path?("/v1/comma/monoid-link-other")
 
     refute CommaWeb.ClientSurface.public_auth_path?("/v1/comma/auth/session")
     refute CommaWeb.ClientSurface.public_auth_path?("/v1/comma/auth/logout")

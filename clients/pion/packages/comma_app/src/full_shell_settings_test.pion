@@ -346,21 +346,21 @@ test "App Reset where the host has one: confirmed first, then the host's steps; 
   t.key(ui::key_escape)
   t.run_shown(300.0)
   debug_assert(m.more.reset.get() == comma_app_state::AppReset::Confirming, "only its own actions close it")
-  t.click(view::Role::Button, label=en_zh("Cancel", "取消"))
+  t.click(view::Role::Button, label=msg("settings_reset_keep"))
   t.run_shown(400.0)
   debug_assert(m.more.reset.get() == comma_app_state::AppReset::Idle && !fs_has(t, view::Role::Dialog, en_zh("Reset Comma?", "重置 Comma？")), "Cancel closes it")
   fs_more(m, comma_app_state::MoreAct::Reset(comma_app_state::ResetEvent::Ask))
   t.run_shown(400.0)
   match t.query(view::Role::Dialog, label=en_zh("Reset Comma?", "重置 Comma？")) {
-    Some(d) => t.click(view::Role::Button, label=en_zh("Reset", "重置"), within=d)
+    Some(d) => t.click(view::Role::Button, label=msg("settings_reset_confirm"), within=d)
     None => debug_assert(false, "the reset dialog")
   }
   t.run_shown(200.0)
-  debug_assert(fs_asked(fx, comma_app_state::MoreCmd::ResetStep("stop")) && t.query(view::Role::Button, label=en_zh("Cancel", "取消"), disabled=true) is Some(_), "stopping, Cancel held")
+  debug_assert(fs_asked(fx, comma_app_state::MoreCmd::ResetStep("stop")) && t.query(view::Role::Button, label=msg("settings_reset_keep"), disabled=true) is Some(_), "stopping, Cancel held")
   fs_more(m, comma_app_state::MoreAct::Reset(comma_app_state::ResetEvent::Failed("disk full")))
   t.run_shown(300.0)
   debug_assert(fs_all(t).contains("disk full"), "the failure said: \{fs_all(t)}")
-  t.click(view::Role::Button, label=en_zh("Cancel", "取消"))
+  t.click(view::Role::Button, label=msg("settings_reset_keep"))
   t.run_shown(300.0)
   // (Channels: each channel's state as the core read it)
   fs_feed(m, comma_app_state::MoreFeed::Channels(comma_app_state::ChannelsFeed::{ ..comma_app_state::channels_none, channels: [comma_app_state::ChannelRow::{ ..comma_app_state::channel_row_new("imessage"), state: comma_app_state::ChannelState::ChannelLinked, who: "+1 555 0100", linked: true }, comma_app_state::ChannelRow::{ ..comma_app_state::channel_row_new("line"), state: comma_app_state::ChannelState::ChannelOff }] }))
@@ -384,7 +384,7 @@ test "No host: what it cannot do is not offered, so nothing waits; a call's leng
   fs_more(m, comma_app_state::MoreAct::Reset(comma_app_state::ResetEvent::Confirm))
   t.run_for(400.0)
   debug_assert(m.more.reset.get() == comma_app_state::AppReset::ResetFailed("unavailable") && !fs_asked(fx, comma_app_state::MoreCmd::ResetStep("stop")), "unavailable")
-  t.click(view::Role::Button, label=en_zh("Cancel", "取消"))
+  t.click(view::Role::Button, label=msg("settings_reset_keep"))
   t.run_for(400.0)
   debug_assert(m.more.reset.get() == comma_app_state::AppReset::Idle, "closed")
   // (no recorder: a meeting found does not start recording)
@@ -670,4 +670,36 @@ test "Wave 6: Incoming task requests in Inbox & Settings, and Home Task Dock pop
 
 test "P-344 self serve organization limit" {
   debug_assert(team_failed_words("self_serve_org_limit_reached") == msg("workspace_create_limit"), "team creation limit")
+}
+
+test "Onboarding: a late legacy email closes the automatic intro" {
+  let m = obh_model("alice")
+  obh_pref(m, "onboardingCompletedUserIds", "bob@example.com")
+  m.act(comma_app_state::AppAction::AccountSwitched("bob"))
+  let t = fs_page(m)
+  m.act(comma_app_state::AppAction::PrefsReady)
+  t.frame(ms=16.0)
+  debug_assert(m.more.onboarding.untracked() is Some(o) && o.phase == comma_app_state::OnboardingPhase::Intro)
+  obh_email(m, "bob@example.com")
+  t.frame(ms=16.0)
+  debug_assert(m.more.onboarding.untracked() is Some(o) && o.phase == comma_app_state::OnboardingPhase::Exit)
+  t.dispose()
+}
+
+test "Onboarding: Settings opens an explicit replay for a completed desktop account" {
+  let m = comma_app_state::AppModel::new(tasks=[], platform=comma_app_state::Platform::MacOS)
+  m.act(comma_app_state::AppAction::AccountSwitched("bob"))
+  obh_email(m, "bob@example.com")
+  obh_pref(m, "onboardingCompletedUserIds", "bob@example.com")
+  m.act(comma_app_state::AppAction::PrefsReady)
+  m.act(comma_app_state::AppAction::OpenSettings(comma_app_state::SettingsTab::General))
+  let t = fs_page(m)
+  debug_assert(m.more.onboarding.untracked() is None)
+  t.wheel(820.0, 450.0, 2000.0)
+  t.run_for(200.0)
+  t.click(view::Role::Button, label=msg("settings_onboarding_replay_action"))
+  t.run_for(100.0)
+  debug_assert(m.more.onboarding.untracked() is Some(o) && o.desktop && o.replay && o.phase == comma_app_state::OnboardingPhase::Intro)
+  debug_assert(m.more.onboarding_v2_show.untracked() > 0)
+  t.dispose()
 }

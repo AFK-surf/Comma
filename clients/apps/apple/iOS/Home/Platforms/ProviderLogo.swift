@@ -59,8 +59,8 @@ enum ProviderArtwork {
 
     static func image(_ appID: String?) -> UIImage? {
         guard let key = RecommendationSource.brandKey(appID) else { return nil }
-        // The desktop's resolver names Google Workspace and Google Colab both ways.
-        let name = "provider-" + (["googleworkspace": "google", "colab": "googlecolab"][key] ?? key)
+        // The desktop's resolver names Google Workspace, Google Colab, and Monoid both ways.
+        let name = "provider-" + (["googleworkspace": "google", "colab": "googlecolab", "monoid": "stillfail"][key] ?? key)
         return UIImage(named: name)
     }
 

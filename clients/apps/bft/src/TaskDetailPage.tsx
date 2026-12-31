@@ -494,6 +494,7 @@ function LoadedTask({
                     project={project}
                     schedule={schedule}
                     task={task}
+                    taskName={header.title}
                     tasksHref={tasksHref}
                   />
                   <TaskKeepaliveSection
@@ -502,6 +503,7 @@ function LoadedTask({
                     project={project}
                     refreshKey={`${detailRead}:${header.status}`}
                     task={task}
+                    taskTitle={header.title}
                   />
                 </>
               ) : null}
@@ -1092,6 +1094,7 @@ function ScheduleSection({
   org,
   project,
   task,
+  taskName,
   schedule,
   manage,
   tasksHref,
@@ -1101,6 +1104,7 @@ function ScheduleSection({
   org: string;
   project: string;
   task: string;
+  taskName?: string | null;
   schedule: BftTaskSchedule;
   manage: boolean;
   tasksHref: string;
@@ -1170,9 +1174,10 @@ function ScheduleSection({
                 className="bft-td-inline-action bft-td-inline-action-danger"
                 onClick={() =>
                   confirm.ask({
-                    title: t.deleteSchedule,
+                    title: t.deleteScheduleTitle(taskName ?? undefined),
                     description: t.deleteScheduleBody,
-                    confirmLabel: t.delete,
+                    cancelLabel: t.keepSchedule,
+                    confirmLabel: t.deleteSchedule,
                     action: () =>
                       api.deleteTaskSchedule(org, project, task).then((reply) => {
                         onApplied(reply);

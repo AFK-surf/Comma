@@ -1,0 +1,20 @@
+import "comma_app_state"
+import "comma_core"
+import "comma_protocol"
+import "json"
+
+test "recording keeps the file row and never puts worker instructions in its parts" {
+  for file in ["", ",{\"type\":\"file\",\"name\":\"Meeting.m4a\",\"path\":\"/uploads/Meeting.m4a\"}"] {
+    let raw = tl_words("meeting", 1, "user", more=",\"metadata\":{\"message_type\":\"meeting_recording\"}", block="{\"type\":\"text\",\"text\":\"Process this saved meeting recording in THIS Task.\"}" + file)
+    let j = match json::parse(raw) { Ok(v) => v; _ => abort("json") }
+    let m = match comma_protocol::decode_message(j, "$") { Ok(v) => v; _ => abort("message") }
+    let rows = thread_rows_of([comma_core::ChatRow::Message(m)])
+    debug_assert(rows.length() == 1, "row retained")
+    let parts = rows[0].parts
+    if file == "" {
+      debug_assert(parts.length() == 1 && parts[0] is comma_app_state::Part::MeetingNotice("recording_saved"), "fallback")
+    } else {
+      debug_assert(parts.length() == 1 && parts[0] is comma_app_state::Part::MeetingNotice("recording_attachment") && has_attachment_block(m), "attachment only")
+    }
+  }
+}

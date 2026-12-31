@@ -62,8 +62,7 @@ defmodule SalixAgent.Tools do
      @normal_auto_wait_seconds},
     {"fs.stat_file", "Return metadata for a visible file path.", &__MODULE__.stat_file/2,
      @normal_auto_wait_seconds},
-    {"web.search",
-     "Search the web for current information; returns titles, URLs and text snippets.",
+    {"web.search", "Search the web for current information and sources.",
      &__MODULE__.web_search/2, @normal_auto_wait_seconds}
   ]
 
@@ -2232,6 +2231,13 @@ defmodule SalixAgent.Tools do
   def validate_tool_params(_target, _args, _ctx),
     do: {:error, "params must be an object"}
 
+  defp validate_target_params("web.search", args) do
+    case SalixAgent.Tools.Web.search_provider(web_search_options(args)) do
+      {:ok, _} -> :ok
+      {:error, reason} -> {:error, web_search_error(reason)}
+    end
+  end
+
   defp validate_target_params("web.read_pages", args) do
     case SalixAgent.Tools.Web.parse_urls(args) do
       [_ | _] ->
@@ -2619,10 +2625,10 @@ defmodule SalixAgent.Tools do
             [matched] ->
               if schema_condition_matches?(args, matched, props, :non_empty),
                 do: [],
-                else: ["must match exactly one schema alternative"]
+                else: [format_one_of_error(alternatives)]
 
             _other ->
-              ["must match exactly one schema alternative"]
+              [format_one_of_error(alternatives)]
           end
 
         _invalid ->
@@ -2647,6 +2653,35 @@ defmodule SalixAgent.Tools do
 
     one_of_errors ++ any_of_errors
   end
+
+  defp format_one_of_error(alternatives) when is_list(alternatives) do
+    summaries =
+      alternatives
+      |> Enum.map(&summarize_schema_alternative/1)
+      |> Enum.reject(&(&1 == ""))
+
+    case summaries do
+      [] ->
+        "must match exactly one schema alternative"
+
+      parts ->
+        "must match exactly one schema alternative: " <> Enum.join(parts, "; or ")
+    end
+  end
+
+  defp summarize_schema_alternative(%{"description" => desc}) when is_binary(desc),
+    do: String.trim(desc)
+
+  defp summarize_schema_alternative(alt) when is_map(alt) do
+    required = alt["required"] |> list_schema_value() |> Enum.map(&to_string/1)
+
+    case required do
+      [] -> ""
+      keys -> "provide " <> Enum.join(keys, ", ")
+    end
+  end
+
+  defp summarize_schema_alternative(_alt), do: ""
 
   defp schema_condition_matches?(args, schema, root_props, mode) when is_map(schema) do
     props = Map.merge(root_props, map_schema_value(schema["properties"]))
@@ -3916,19 +3951,42 @@ defmodule SalixAgent.Tools do
     end
   end
 
+  defp web_search_options(args) do
+    for key <- [
+          :provider,
+          :limit,
+          :include_domains,
+          :exclude_domains,
+          :start_published_date,
+          :type,
+          :include_text,
+          :max_age_hours
+        ],
+        name = Atom.to_string(key),
+        Map.has_key?(args, name) or Map.has_key?(args, key) do
+      {key, Map.get(args, name, args[key])}
+    end
+  end
+
+  defp web_search_error(:exa_only_options),
+    do: ~s(web.search: type, include_text, and max_age_hours require provider "exa")
+
+  defp web_search_error(reason), do: "web.search: #{reason}"
+
   @doc false
-  def web_search(args, _ctx) do
+  def web_search(args, ctx) do
     query = arg(args, "query")
     if query == "", do: raise("web.search: missing query")
 
-    opts =
-      for key <- [:limit, :include_domains, :exclude_domains, :start_published_date],
-          name = Atom.to_string(key),
-          Map.has_key?(args, name) or Map.has_key?(args, key) do
-        {key, Map.get(args, name, args[key])}
-      end
+    opts = Keyword.put(web_search_options(args), :deadline_ms, ctx[:tool_deadline_ms])
 
     case SalixAgent.Tools.Web.search(query, opts) do
+      {:ok, [%{"groundingMetadata" => _} = answer]} ->
+        Jason.encode!(answer)
+
+      {:error, {:grounding, reason}} ->
+        raise "web.search: Google Search Grounding failed (#{inspect(reason)})"
+
       {:ok, results} ->
         results
         |> Enum.map(fn r ->
@@ -3950,7 +4008,7 @@ defmodule SalixAgent.Tools do
         raise "web.search: transport error #{inspect(reason)}"
 
       {:error, reason} ->
-        raise "web.search: #{reason}"
+        raise web_search_error(reason)
     end
   end
 

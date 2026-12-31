@@ -82,8 +82,10 @@ pub fn chat_suggestions_path(
 
 // The runtime's notes for a Task's Router or Worker (watch nudges and alerts, manual status changes, cancellation
 // notices, child Task reports): kept in the history, never shown to a person (`HIDDEN_TASK_WATCH_TYPES`; `task_manual_status`: #6515).
+// TypeScript hides task_run_switched in shownInTranscript instead of HIDDEN_TASK_WATCH_TYPES
+// so serverMessages keeps the switch to clear the previous Task error.
 pub let HIDDEN_RUNTIME_MESSAGE_TYPES : Array[String] = [
-  "task_status_pending", "task_worker_nudge", "task_worker_stopped", "task_cancelled", "task_manual_status", "child_task_report",
+  "task_status_pending", "task_worker_nudge", "task_worker_stopped", "task_cancelled", "task_manual_status", "child_task_report", "task_run_switched",
 ]
 
 // The message's `metadata.message_type`, if it has one.
@@ -101,7 +103,7 @@ pub fn message_type(m : SalixMessage) -> Option[String] {
 // Whether a person never reads `m` (`isHiddenTaskWatchMessage`).
 pub fn hidden_runtime_message(m : SalixMessage) -> Bool {
   match message_type(m) {
-    Some(t) => HIDDEN_RUNTIME_MESSAGE_TYPES.contains(t)
+    Some(t) => HIDDEN_RUNTIME_MESSAGE_TYPES.contains(t) && (t != "task_run_switched" || m.actor_type == "system")
     None => false
   }
 }

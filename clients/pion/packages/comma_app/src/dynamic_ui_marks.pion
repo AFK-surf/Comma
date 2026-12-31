@@ -116,6 +116,7 @@ fn duv_brand(name : Option[String]) -> Option[String] {
     Some("feishu") => Some("FeishuProviderLogo")
     Some("dropbox") => Some("DropboxProviderLogo")
     Some("hubspot") => Some("HubSpotProviderLogo")
+    Some("monoid") | Some("stillfail") | Some("still.fail") | Some("still-fail") => Some("StillfailProviderLogo")
     _ => None
   }
 }

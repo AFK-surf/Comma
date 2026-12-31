@@ -221,7 +221,7 @@ export const PluginInstalledCard = ({
 
   return (
     <button
-      aria-label={openAriaLabel ?? `View ${plugin.name} plugin details`}
+      aria-label={openAriaLabel ?? messages.plugins_view_details({ name: plugin.name })}
       className={classes}
       data-slot="plugin-installed-card"
       onClick={(event) => onOpen(plugin, event.detail === 0 ? "keyboard" : "pointer")}
@@ -259,6 +259,7 @@ export const PluginListItem = ({
   onOpen,
   className,
 }: PluginListItemProps) => {
+  const messages = useCommaMessages();
   const summary = (
     <>
       <PluginArtwork icon={plugin.icon} />
@@ -278,7 +279,9 @@ export const PluginListItem = ({
     >
       {onOpen ? (
         <button
-          aria-label={openAriaLabel ?? `View ${plugin.name} plugin details`}
+          aria-label={
+            openAriaLabel ?? messages.plugins_view_details({ name: plugin.name })
+          }
           className="flex min-w-0 flex-1 items-center gap-lg rounded-md text-left outline-none focus-visible:shadow-focus-gray"
           onClick={(event) =>
             onOpen(plugin, event.detail === 0 ? "keyboard" : "pointer")

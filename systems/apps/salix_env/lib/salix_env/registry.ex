@@ -1576,6 +1576,7 @@ defmodule SalixEnv.Registry do
           case S3.put(device_key(device), Jason.encode!(disconnected), if_match: etag) do
             {:ok, _} ->
               cleanup_run(run)
+              observe_disconnected(disconnected)
               {:ok, disconnected}
 
             {:error, :precondition_failed} ->
@@ -1837,7 +1838,7 @@ defmodule SalixEnv.Registry do
     # Registry keeps what the Connector reported under `meta`.
     snapshot =
       (device["meta"] || %{})
-      |> Map.take(~w(name alias system_info))
+      |> Map.take(~w(name alias system_info device_kind stillfail_workspace))
       |> Map.merge(Map.take(device, ~w(tenant_id group_id device_id display_name)))
 
     SystemsRuntime.get_env(:salix_env, :device_connect_observers, [])
@@ -1851,6 +1852,30 @@ defmodule SalixEnv.Registry do
   def observe_device_connects(module) do
     observers = SystemsRuntime.get_env(:salix_env, :device_connect_observers, [])
     SystemsRuntime.put_env(:salix_env, :device_connect_observers, Enum.uniq([module | observers]))
+  end
+
+  defp observe_disconnected(device) do
+    snapshot =
+      (device["meta"] || %{})
+      |> Map.take(~w(name alias system_info device_kind stillfail_workspace))
+      |> Map.merge(Map.take(device, ~w(tenant_id group_id device_id display_name)))
+
+    SystemsRuntime.get_env(:salix_env, :device_disconnect_observers, [])
+    |> Enum.each(fn module ->
+      SystemsRuntime.Task.start(fn -> module.device_disconnected(snapshot) end)
+    end)
+  end
+
+  @doc "Add `module` to what `device_disconnected/1` is called on when a device disconnects."
+  @spec observe_device_disconnects(module()) :: :ok
+  def observe_device_disconnects(module) do
+    observers = SystemsRuntime.get_env(:salix_env, :device_disconnect_observers, [])
+
+    SystemsRuntime.put_env(
+      :salix_env,
+      :device_disconnect_observers,
+      Enum.uniq([module | observers])
+    )
   end
 
   defp compensate_expired_connection(run) do

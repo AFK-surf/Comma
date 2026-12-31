@@ -1,3 +1,4 @@
+import { resolveMeetingMessageText } from "./meetingMessageCopy";
 import { useCommaMessages } from "@comma/i18n/react";
 import { cx } from "@comma/ui/components/utils";
 import { plainTextWithLinks } from "@comma/ui/components/markdown-stream/plainTextLinks";
@@ -107,7 +108,7 @@ export const MessageRow = memo(function MessageRow({
   const parsed = message.display ?? { body: message.text, quotes: [], files: [] };
   const hasHomeWidgetAttached =
     parsed.texts?.some((item) => item.source === "home_widget") === true;
-  const displayBody = parsed.command
+  const originalBody = parsed.command
     ? `/${parsed.command}`
     : normalizeLegacyNewWidgetText(parsed.body, hasHomeWidgetAttached);
   const defaultActorRole = useContext(ThreadDefaultActorRoleContext);
@@ -136,6 +137,12 @@ export const MessageRow = memo(function MessageRow({
     mergedAttachments !== message.attachments
       ? { ...message, attachments: mergedAttachments }
       : message;
+  const meetingText = resolveMeetingMessageText(
+    message,
+    messagesApi,
+    mergedAttachments.length > 0
+  );
+  const displayBody = meetingText ?? originalBody;
   const quickChat = message.messageType === QUICK_CHAT_MESSAGE_TYPE;
   // In a Task together, another person's message: on the left, under their face and name, not in the account's own
   // bubble. The Router's chat calls its one user "current"; a Task stores each writer's user id.
@@ -258,6 +265,9 @@ export const MessageRow = memo(function MessageRow({
         message.delivery === "failed" && "comma-chat-message-failed"
       )}
       data-delivery={message.delivery}
+      data-meeting-copy={
+        meetingText === "" ? messagesApi.meeting_recording_saved() : meetingText
+      }
       data-message-id={message.messageId}
       data-message-gap={relationship.messageGap}
       data-reply-chain-state={relationship.chainState}
@@ -345,7 +355,7 @@ export const MessageRow = memo(function MessageRow({
         section="files"
         workspaceId={workspaceId}
       />
-      {parsed.body.trim() ? (
+      {displayBody.trim() ? (
         <div
           className="comma-chat-user-bubble-row"
           data-forward={showActions && forward ? true : undefined}
@@ -361,7 +371,7 @@ export const MessageRow = memo(function MessageRow({
           {showActions ? (
             <MessageCopyAction
               ariaLabel={messagesApi.chat_copy_message()}
-              copyText={parsed.body}
+              copyText={meetingText ?? parsed.body}
               messageId={message.messageId}
               platform={sourceBadge}
               screenApp={screenApp}

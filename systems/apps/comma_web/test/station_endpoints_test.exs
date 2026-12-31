@@ -1336,25 +1336,9 @@ defmodule CommaWeb.StationEndpointsTest do
 
     SystemsRuntime.Test.put_env(:salix_web, :public_base_url, ctx.base)
 
-    SystemsRuntime.Test.put_env(
-      :salix_store,
-      :agent_vmm_connection_config,
-      SalixStore.AgentVMMConnectionConfigFixtures.catalog()
-    )
-
     assert %{
-             status: 200,
-             body: %{
-               "registration" => %{
-                 "id" => vmm_reg_id,
-                 "tenant_id" => ^tenant,
-                 "group_id" => ^group
-               },
-               "descriptor" => %{
-                 "registration_id" => vmm_desc_reg_id,
-                 "ticket" => vmm_ticket
-               }
-             }
+             status: 410,
+             body: %{"error" => %{"code" => "client_upgrade_required"}}
            } =
              CommaWeb.TestSupport.RouterClient.request!(
                :post,
@@ -1363,9 +1347,6 @@ defmodule CommaWeb.StationEndpointsTest do
                headers: auth(ctx.session) ++ [{"idempotency-key", "team-vmm-req-1"}],
                retry: false
              )
-
-    assert vmm_desc_reg_id == vmm_reg_id
-    assert is_binary(vmm_ticket) and vmm_ticket != ""
 
     assert {:ok, %{"command" => device_install_cmd}} =
              CommaWeb.Stations.DeviceInstall.station_command(tenant, group, "Mac", %{
@@ -9008,5 +8989,438 @@ defmodule CommaWeb.StationEndpointsTest do
           "DELETE FROM organizations WHERE id = $1"
         ],
         do: BridgeForTeams.Repo.query!(sql, [Ecto.UUID.dump!(org_id)])
+  end
+
+  defp ready_workspace!(user) do
+    ws = workspace!(user)
+
+    router =
+      SalixAgent.TestSupport.create_control_agent_in_group!(
+        ws.salix_tenant_id,
+        ws.salix_group_id,
+        %{"name" => "Router", "role" => "router"}
+      )
+
+    {:ok, _} =
+      Salix.Control.Groups.update(
+        ws.salix_group_id,
+        %{"router_agent_id" => router["agent_id"]},
+        ws.salix_tenant_id
+      )
+
+    %{
+      "id" => ws.id,
+      "salix_tenant_id" => ws.salix_tenant_id,
+      "default_group_id" => ws.salix_group_id
+    }
+  end
+
+  test "deleting an enrolled station's device removes its station row and closes its presence socket with 4004",
+       ctx do
+    ws = ready_workspace!(ctx.user)
+    ws_id = ws["id"]
+    tenant_id = ws["salix_tenant_id"]
+    station = keypair()
+
+    tok_resp =
+      post(ctx, ctx.session, "/v1/comma/workspaces/#{ws_id}/stations/enrollments", %{
+        "name" => "Enrolled Mac"
+      })
+
+    assert tok_resp.status == 200
+    enroll_tok = tok_resp.body["token"]
+    sig = sign(station, Comma.Stations.Signature.enroll_message(@origin, enroll_tok, station.id))
+
+    enrolled =
+      CommaWeb.TestSupport.RouterClient.request!(:post, "/v1/comma/stations/enroll",
+        json: %{"token" => enroll_tok, "station" => station.id, "signature" => sig},
+        retry: false
+      )
+
+    assert enrolled.status == 200
+    connector_tok = enrolled.body["connector"]["token"]
+
+    assert {:ok, ^tenant_id, rec} =
+             SalixEnv.ConnectorTokens.validate_connector_token(connector_tok)
+
+    device_id = rec["device_id"]
+
+    {:ok, _sock} = Station.start(ctx.base, station)
+
+    SystemsRuntime.Proc.receive do
+      {:frame, %{"type" => "state"}} -> :ok
+    end
+
+    listed_before = get(ctx, "/v1/comma/workspaces/#{ws_id}/stations")
+    assert listed_before.status == 200
+    assert Enum.any?(listed_before.body["stations"], &(&1["id"] == station.id and &1["online"]))
+
+    del_resp = delete(ctx, "/v1/comma/workspaces/#{ws_id}/devices/#{device_id}")
+    assert del_resp.status == 200
+    assert del_resp.body["removed"] == true
+
+    SystemsRuntime.Proc.receive do
+      {:closed, {:remote, 4004, "station_removed"}} -> :ok
+    end
+
+    assert {:error, %WebSockex.RequestError{code: 404}} = Station.start(ctx.base, station)
+
+    listed_after = get(ctx, "/v1/comma/workspaces/#{ws_id}/stations")
+    assert listed_after.status == 200
+    refute Enum.any?(listed_after.body["stations"], &(&1["id"] == station.id))
+  end
+
+  test "removing a stale enrolled device fences on enrolled_station_at and preserves a newer re-enrollment",
+       ctx do
+    ws = ready_workspace!(ctx.user)
+    ws_id = ws["id"]
+    tenant_id = ws["salix_tenant_id"]
+    group_id = ws["default_group_id"]
+    owner_id = ctx.user["id"]
+    station = keypair()
+
+    # Mint an older device claiming an earlier enrollment timestamp T1 for station.id.
+    t1_us = 1_700_000_000_000_000
+
+    assert {:ok, stale_tok} =
+             SalixEnv.ConnectorTokens.create_group_connector_token(group_id, tenant_id, %{
+               "name" => "Stale Enrolled Device",
+               "meta" => %{
+                 "owner_user_id" => owner_id,
+                 "workspace_id" => ws_id,
+                 "surface" => "comma",
+                 "enrolled_station_id" => station.id,
+                 "enrolled_station_at" => t1_us
+               }
+             })
+
+    # Re-enroll station.id now (T2 > T1).
+    tok_resp =
+      post(ctx, ctx.session, "/v1/comma/workspaces/#{ws_id}/stations/enrollments", %{
+        "name" => "Fresh Enrolled Mac"
+      })
+
+    assert tok_resp.status == 200
+    enroll_tok = tok_resp.body["token"]
+    sig = sign(station, Comma.Stations.Signature.enroll_message(@origin, enroll_tok, station.id))
+
+    enrolled =
+      CommaWeb.TestSupport.RouterClient.request!(:post, "/v1/comma/stations/enroll",
+        json: %{"token" => enroll_tok, "station" => station.id, "signature" => sig},
+        retry: false
+      )
+
+    assert enrolled.status == 200
+
+    del_stale = delete(ctx, "/v1/comma/workspaces/#{ws_id}/devices/#{stale_tok["device_id"]}")
+    assert del_stale.status == 200
+    assert del_stale.body["removed"] == true
+
+    listed = get(ctx, "/v1/comma/workspaces/#{ws_id}/stations")
+    assert listed.status == 200
+    assert Enum.any?(listed.body["stations"], &(&1["id"] == station.id))
+  end
+
+  test "deleting an independent desktop device preserves enrolled stations and pre-existing orphaned stations self-heal",
+       ctx do
+    ws = ready_workspace!(ctx.user)
+    ws_id = ws["id"]
+    tenant_id = ws["salix_tenant_id"]
+    group_id = ws["default_group_id"]
+    owner_id = ctx.user["id"]
+    station = keypair()
+
+    assert {:ok, desktop_tok} =
+             SalixEnv.ConnectorTokens.create_group_connector_token(group_id, tenant_id, %{
+               "name" => "Desktop Built-in",
+               "meta" => %{
+                 "owner_user_id" => owner_id,
+                 "workspace_id" => ws_id,
+                 "surface" => "comma",
+                 "credential_origin" => "workspace_connector"
+               }
+             })
+
+    tok_resp =
+      post(ctx, ctx.session, "/v1/comma/workspaces/#{ws_id}/stations/enrollments", %{
+        "name" => "CLI Station"
+      })
+
+    assert tok_resp.status == 200
+    enroll_tok = tok_resp.body["token"]
+    sig = sign(station, Comma.Stations.Signature.enroll_message(@origin, enroll_tok, station.id))
+
+    enrolled =
+      CommaWeb.TestSupport.RouterClient.request!(:post, "/v1/comma/stations/enroll",
+        json: %{"token" => enroll_tok, "station" => station.id, "signature" => sig},
+        retry: false
+      )
+
+    assert enrolled.status == 200
+    connector_tok = enrolled.body["connector"]["token"]
+
+    assert {:ok, ^tenant_id, rec} =
+             SalixEnv.ConnectorTokens.validate_connector_token(connector_tok)
+
+    # Deleting the independent desktop device leaves the enrolled station untouched.
+    del_desktop = delete(ctx, "/v1/comma/workspaces/#{ws_id}/devices/#{desktop_tok["device_id"]}")
+    assert del_desktop.status == 200
+
+    listed = get(ctx, "/v1/comma/workspaces/#{ws_id}/stations")
+    assert Enum.any?(listed.body["stations"], &(&1["id"] == station.id))
+
+    # Simulate a pre-existing orphan created before coupled removal existed:
+    # delete only the Registry device record while leaving SalixStore.Stations active.
+    {:ok, _sock} = Station.start(ctx.base, station)
+
+    SystemsRuntime.Proc.receive do
+      {:frame, %{"type" => "state"}} -> :ok
+    end
+
+    assert {:ok, _} = SalixEnv.Registry.delete_device(tenant_id, group_id, rec["device_id"])
+
+    meta = Map.put(rec["meta"] || %{}, "device_id", rec["device_id"])
+
+    assert :ok =
+             SalixEnv.ConnectorTokens.reconcile_deleted_device_station(tenant_id, group_id, meta)
+
+    SystemsRuntime.Proc.receive do
+      {:closed, {:remote, 4004, "station_removed"}} -> :ok
+    end
+
+    assert {:error, %WebSockex.RequestError{code: 404}} = Station.start(ctx.base, station)
+
+    listed_healed = get(ctx, "/v1/comma/workspaces/#{ws_id}/stations")
+    refute Enum.any?(listed_healed.body["stations"], &(&1["id"] == station.id))
+  end
+
+  test "removing or reconciling a legacy device with nil enrolled_station_at never clobbers a re-enrolled station",
+       ctx do
+    ws = ready_workspace!(ctx.user)
+    ws_id = ws["id"]
+    tenant_id = ws["salix_tenant_id"]
+    group_id = ws["default_group_id"]
+    owner_id = ctx.user["id"]
+    station = keypair()
+
+    assert {:error, {:bad_request, _}} =
+             SalixEnv.ConnectorTokens.create_group_connector_token(group_id, tenant_id, %{
+               "name" => "Rejected Nil Timestamp Device",
+               "meta" => %{
+                 "owner_user_id" => owner_id,
+                 "workspace_id" => ws_id,
+                 "surface" => "comma",
+                 "enrolled_station_id" => station.id,
+                 "enrolled_station_at" => nil
+               }
+             })
+
+    assert {:ok, legacy_tok} =
+             SalixEnv.ConnectorTokens.create_group_connector_token(group_id, tenant_id, %{
+               "name" => "Legacy Nil Timestamp Device",
+               "meta" => %{
+                 "owner_user_id" => owner_id,
+                 "workspace_id" => ws_id,
+                 "surface" => "comma"
+               }
+             })
+
+    device_key = SalixStore.Keys.ctl_group_device(tenant_id, group_id, legacy_tok["device_id"])
+
+    assert {:ok, device_rec} =
+             SalixEnv.Registry.get_device(tenant_id, group_id, legacy_tok["device_id"])
+
+    corrupted_rec =
+      Map.put(
+        device_rec,
+        "meta",
+        Map.merge(device_rec["meta"] || %{}, %{
+          "enrolled_station_id" => station.id,
+          "enrolled_station_at" => nil
+        })
+      )
+
+    assert {:ok, _} = SalixStore.S3.put(device_key, Jason.encode!(corrupted_rec))
+
+    tok_resp =
+      post(ctx, ctx.session, "/v1/comma/workspaces/#{ws_id}/stations/enrollments", %{
+        "name" => "Re-enrolled Mac"
+      })
+
+    assert tok_resp.status == 200
+    enroll_tok = tok_resp.body["token"]
+    sig = sign(station, Comma.Stations.Signature.enroll_message(@origin, enroll_tok, station.id))
+
+    enrolled =
+      CommaWeb.TestSupport.RouterClient.request!(:post, "/v1/comma/stations/enroll",
+        json: %{"token" => enroll_tok, "station" => station.id, "signature" => sig},
+        retry: false
+      )
+
+    assert enrolled.status == 200
+
+    del_legacy = delete(ctx, "/v1/comma/workspaces/#{ws_id}/devices/#{legacy_tok["device_id"]}")
+    assert del_legacy.status == 200
+    assert del_legacy.body["removed"] == true
+
+    assert :ok =
+             SalixEnv.ConnectorTokens.reconcile_deleted_device_station(tenant_id, group_id, %{
+               "device_id" => legacy_tok["device_id"],
+               "enrolled_station_id" => station.id,
+               "enrolled_station_at" => nil
+             })
+
+    listed = get(ctx, "/v1/comma/workspaces/#{ws_id}/stations")
+    assert listed.status == 200
+    assert Enum.any?(listed.body["stations"], &(&1["id"] == station.id))
+  end
+
+  test "pre-6935 orphaned enrolled station without any Registry device is surfaced in Devices and removable with 4004 disconnect",
+       ctx do
+    ws = ready_workspace!(ctx.user)
+    ws_id = ws["id"]
+    tenant_id = ws["salix_tenant_id"]
+    group_id = ws["default_group_id"]
+    station = keypair()
+
+    # Directly admit a pre-#6935 enrolled station row that never minted a Registry device or StationDeviceLookup entry.
+    assert {:ok, _, _} =
+             SalixStore.Stations.admit(tenant_id, group_id, station.id, %{
+               name: "Legacy CLI Mac",
+               enrolled_by: ctx.user["id"]
+             })
+
+    {:ok, _sock} = Station.start(ctx.base, station)
+
+    SystemsRuntime.Proc.receive do
+      {:frame, %{"type" => "state"}} -> :ok
+    end
+
+    orphan_device_id = "station_" <> station.id
+
+    # Stale lookup entries whose S3 device record is already `:not_found` are self-healed on read.
+    assert :ok =
+             SalixStore.StationDeviceLookup.record(
+               tenant_id,
+               group_id,
+               "dev_swept_stale",
+               station.id,
+               ctx.user["id"]
+             )
+
+    # A non-`:not_found` S3 read error in `check_orphan_enrolled_station` fails closed:
+    # use a `dev-sbx-*` key so `page_owned_by_group` (`coding_sandboxes: :exclude`) skips it
+    # and `check_orphan_enrolled_station` exercises `Registry.get_device/3` directly.
+    corrupt_dev_id = "dev-sbx-s3-corrupt"
+    corrupt_s3_key = SalixStore.Keys.ctl_group_device(tenant_id, group_id, corrupt_dev_id)
+
+    on_exit(fn ->
+      _ = SalixStore.S3.delete(corrupt_s3_key)
+      _ = SalixStore.StationDeviceLookup.remove(tenant_id, group_id, corrupt_dev_id)
+    end)
+
+    assert {:ok, _} = SalixStore.S3.put(corrupt_s3_key, "[]")
+
+    assert :ok =
+             SalixStore.StationDeviceLookup.record(
+               tenant_id,
+               group_id,
+               corrupt_dev_id,
+               station.id,
+               ctx.user["id"]
+             )
+
+    degraded_list = get(ctx, "/v1/comma/workspaces/#{ws_id}/devices")
+    assert degraded_list.status == 200
+    refute Enum.any?(degraded_list.body["devices"], &(&1["device_id"] == orphan_device_id))
+
+    degraded_del = delete(ctx, "/v1/comma/workspaces/#{ws_id}/devices/#{orphan_device_id}")
+    assert degraded_del.status == 503
+
+    still_online = get(ctx, "/v1/comma/workspaces/#{ws_id}/stations")
+    assert still_online.status == 200
+    assert Enum.any?(still_online.body["stations"], &(&1["id"] == station.id and &1["online"]))
+
+    assert :ok = SalixStore.S3.delete(corrupt_s3_key)
+
+    # Once every lookup entry resolves to `:not_found`, stale lookup rows are pruned and `limit` is strictly respected.
+    assert {:ok, live_tok} =
+             SalixEnv.ConnectorTokens.create_group_connector_token(group_id, tenant_id, %{
+               "name" => "Active Desktop Mac",
+               "meta" => %{
+                 "owner_user_id" => ctx.user["id"],
+                 "workspace_id" => ws_id,
+                 "surface" => "comma"
+               }
+             })
+
+    assert {:ok, ^tenant_id, live_rec} =
+             SalixEnv.ConnectorTokens.validate_connector_token(live_tok["token"])
+
+    assert {:ok, _run_id, _device} =
+             SalixEnv.Registry.connect(
+               to_string(node()),
+               %{
+                 "tenant_id" => tenant_id,
+                 "group_id" => group_id,
+                 "device_id" => live_tok["device_id"],
+                 "connector_id" => live_rec["connector_id"],
+                 "owner_user_id" => ctx.user["id"],
+                 "workspace_id" => ws_id,
+                 "surface" => "comma"
+               },
+               credential_generation: live_rec["credential_generation"],
+               connection_generation: 1,
+               transport_id: "orphan-limit-cap-test"
+             )
+
+    capped_resp = get(ctx, "/v1/comma/workspaces/#{ws_id}/devices?limit=1")
+    assert capped_resp.status == 200
+    assert length(capped_resp.body["devices"]) == 1
+
+    devices_resp = get(ctx, "/v1/comma/workspaces/#{ws_id}/devices?limit=2")
+    assert devices_resp.status == 200
+    assert length(devices_resp.body["devices"]) == 2
+
+    assert SalixStore.StationDeviceLookup.devices_of_station(tenant_id, group_id, station.id) ==
+             []
+
+    orphan_entry =
+      Enum.find(devices_resp.body["devices"], &(&1["device_id"] == orphan_device_id))
+
+    assert orphan_entry != nil
+    assert orphan_entry["name"] == "Legacy CLI Mac"
+    assert orphan_entry["station_id"] == station.id
+    assert orphan_entry["status"] == "disconnected"
+    assert is_integer(orphan_entry["updated_at"])
+
+    get_resp = get(ctx, "/v1/comma/workspaces/#{ws_id}/devices/#{orphan_device_id}")
+    assert get_resp.status == 200
+    assert get_resp.body["station_id"] == station.id
+
+    rename_resp =
+      CommaWeb.TestSupport.RouterClient.request!(
+        :put,
+        "/v1/comma/workspaces/#{ws_id}/devices/#{orphan_device_id}",
+        json: %{"name" => "Old LaunchAgent Mac"},
+        headers: auth(ctx.session),
+        retry: false
+      )
+
+    assert rename_resp.status == 200
+    assert rename_resp.body["name"] == "Old LaunchAgent Mac"
+
+    del_resp = delete(ctx, "/v1/comma/workspaces/#{ws_id}/devices/#{orphan_device_id}")
+    assert del_resp.status == 200
+    assert del_resp.body["removed"] == true
+
+    SystemsRuntime.Proc.receive do
+      {:closed, {:remote, 4004, "station_removed"}} -> :ok
+    end
+
+    assert {:error, %WebSockex.RequestError{code: 404}} = Station.start(ctx.base, station)
+
+    devices_after = get(ctx, "/v1/comma/workspaces/#{ws_id}/devices")
+    refute Enum.any?(devices_after.body["devices"], &(&1["device_id"] == orphan_device_id))
   end
 end

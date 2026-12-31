@@ -652,6 +652,8 @@ defmodule SalixAgent.Tools.OAuth do
       "app_source" => app_source,
       "fields" => fields,
       "scopes" => scopes,
+      "app_unavailable_scopes" => negotiation_meta["app_unavailable_scopes"],
+      "app_client_id" => negotiation_meta["app_client_id"],
       "negotiation_mode" => negotiation_meta["negotiation_mode"],
       "requested_capabilities" => negotiation_meta["requested_capabilities"],
       "code_verifier" => code_verifier,
@@ -1073,10 +1075,18 @@ defmodule SalixAgent.Tools.OAuth do
            skip_live_negotiation: asking_for_app?
          ) do
       {:ok, result} ->
+        unavailable =
+          AppScopes.unavailable_member_baseline_scopes(
+            result.source,
+            Map.get(result, :app_user_scopes)
+          )
+
         {result.effective, true,
          %{
            "negotiation_mode" => result.negotiation_mode,
-           "requested_capabilities" => result.requested_capabilities
+           "requested_capabilities" => result.requested_capabilities,
+           "app_unavailable_scopes" => unavailable,
+           "app_client_id" => app["client_id"]
          }}
 
       {:error, {_kind, message}} ->

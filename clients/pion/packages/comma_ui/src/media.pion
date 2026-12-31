@@ -956,11 +956,11 @@ pub fn image_group_node(
                   turn_to(cell, ((f0 + step) % count + count) % count, if step == 1 { if lc + 1 < count - 1 { lc + 1 } else { count - 1 } } else if lc - 1 > 0 { lc - 1 } else { 0 }, -step)
                 })
               }, fn(b : view::View, _h : headless::Button) -> Unit {
-                let _ = b.width(view::Live::Is(Some(comma_tokens::space_4xl))).height(view::Live::Is(Some(comma_tokens::space_4xl))).lines_up(view::Live::Is(Some(view::Along::Middle))).lies_along(view::Live::Is(view::Lies::Middle)).radius(view::Live::Is(comma_tokens::radius_full)).ground(view::Live::By(fn() { colors().bg_popup_primary }))
-                // (a secondary-gray Button's hand: bg-secondary and text-primary under the pointer, held bg-tertiary and
-                // sunk; a mouse's press is never a scale)
+                let _ = b.width(view::Live::Is(Some(comma_tokens::space_4xl))).height(view::Live::Is(Some(comma_tokens::space_4xl))).lines_up(view::Live::Is(Some(view::Along::Middle))).lies_along(view::Live::Is(view::Lies::Middle))
+                // (a secondary-gray Button's hand over bg-popup-primary: bg-secondary and text-primary under the
+                // pointer, held bg-tertiary and sunk; a mouse's press is never a scale)
                 let hd = hand(b)
-                face(b, fn() { comma_tokens::radius_full }, fn() { hd.neutral(0L) }, edge=fn() { (comma_tokens::border_width_0_5, colors().border_primary) }, shadow=fn() { elevation(comma_tokens::shadow_sm, comma_tokens::shadow_dark_sm) }, insets=fn() { hd.sink() })
+                face(b, fn() { comma_tokens::radius_full }, fn() { hd.neutral(colors().bg_popup_primary) }, edge=fn() { (comma_tokens::border_width_0_5, colors().border_primary) }, shadow=fn() { elevation(comma_tokens::shadow_sm, comma_tokens::shadow_dark_sm) }, insets=fn() { hd.sink() })
                 let _ = icon_node(b, if side < 0 { comma_icons::outlined_chevron_left_small } else { comma_icons::outlined_chevron_right_small }, comma_tokens::space_2xl, fn() { let c = colors(); hd.ink(c.text_secondary, c.text_primary) })
                 press_scale(b, comma_tokens::motion_scale_action_pressed)
                 ring_node(b, ink=focus_ink_gray())

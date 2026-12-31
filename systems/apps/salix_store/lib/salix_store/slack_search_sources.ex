@@ -387,6 +387,104 @@ defmodule SalixStore.SlackSearchSources do
     end)
   end
 
+  @doc "Paginate stable published text/lexical components for one tenant at a time."
+  def published_component_page(
+        cursor \\ {"", "", "", "", "", 0, ""},
+        limit \\ 200
+      )
+      when is_tuple(cursor) and tuple_size(cursor) == 7 and is_integer(limit) and limit in 1..200 do
+    safe(fn ->
+      {tenant_id, group_id, connect_id, workspace_id, channel_id, message_ts_us, component} =
+        cursor
+
+      result =
+        Repo.query!(
+          """
+          WITH eligible AS (
+            SELECT c.tenant_id, c.group_id, c.connect_id, c.connect_generation,
+              c.workspace_id, c.channel_id, c.message_ts_us, c.component,
+              c.message_identity, c.payload_identity, c.unit_count
+            FROM slack_semantic.search_components c
+            JOIN slack_semantic.search_sources s
+              USING (tenant_id, workspace_id, channel_id, message_ts_us)
+            LEFT JOIN slack_semantic.search_connects sc
+              ON sc.tenant_id = c.tenant_id
+              AND sc.group_id = c.group_id
+              AND sc.connect_id = c.connect_id
+              AND sc.workspace_id = c.workspace_id
+            WHERE (c.tenant_id, c.group_id, c.connect_id, c.workspace_id, c.channel_id, c.message_ts_us, c.component)
+                > ($1, $2, $3, $4, $5, $6, $7)
+              AND c.component IN ('lexical', 'text:0')
+              AND c.change_epoch = s.change_epoch
+              AND s.dispatched_epoch = s.change_epoch
+              AND COALESCE(sc.active, true)
+              AND NOT EXISTS (#{pending_sql("s")})
+            ORDER BY c.tenant_id, c.group_id, c.connect_id, c.workspace_id, c.channel_id, c.message_ts_us, c.component
+            LIMIT $8
+          )
+          SELECT tenant_id, group_id, connect_id, connect_generation,
+            workspace_id, channel_id, message_ts_us, component,
+            message_identity, payload_identity, unit_count,
+            ((SELECT count(*) FROM eligible) = $8
+              OR EXISTS (SELECT 1 FROM eligible WHERE tenant_id > (SELECT tenant_id FROM eligible LIMIT 1))) AS has_more
+          FROM eligible
+          WHERE tenant_id = (SELECT tenant_id FROM eligible LIMIT 1)
+          ORDER BY tenant_id, group_id, connect_id, workspace_id, channel_id, message_ts_us, component
+          """,
+          [
+            tenant_id,
+            group_id,
+            connect_id,
+            workspace_id,
+            channel_id,
+            message_ts_us,
+            component,
+            limit
+          ]
+        )
+
+      case result.rows do
+        [] ->
+          {:ok, [], false}
+
+        rows ->
+          has_more = rows |> hd() |> List.last() == true
+
+          mapped =
+            Enum.map(rows, fn [
+                                t,
+                                g,
+                                cid,
+                                cgen,
+                                ws,
+                                ch,
+                                ts,
+                                comp,
+                                m_id,
+                                p_id,
+                                unit_count,
+                                _has_more
+                              ] ->
+              %{
+                "tenant_id" => t,
+                "group_id" => g,
+                "connect_id" => cid,
+                "connect_generation" => cgen,
+                "workspace_id" => ws,
+                "channel_id" => ch,
+                "message_ts_us" => ts,
+                "component" => comp,
+                "message_identity" => m_id,
+                "payload_identity" => p_id,
+                "unit_count" => unit_count
+              }
+            end)
+
+          {:ok, mapped, has_more}
+      end
+    end)
+  end
+
   defp pending_sql(source) do
     ["slack_mirror_outbox", "slack_mirror_source_writes"]
     |> Enum.map_join(" UNION ALL ", fn table ->

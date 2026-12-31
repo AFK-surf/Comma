@@ -235,6 +235,29 @@ defmodule SalixIM.ControlCommandSchedulesTest do
       }
     end
 
+    test "localizes schedule and loop states without exposing unknown codes", ctx do
+      schedules = [%{"id" => "s", "agent_id" => ctx.router_id, "status" => "future_status"}]
+
+      loops =
+        for state <- ~w(active paused pending failed) do
+          %{
+            "loop_id" => state,
+            "agent_id" => ctx.router_id,
+            "kind" => "agent",
+            "origin_chat" => %{"private" => false},
+            "status" => state
+          }
+        end
+
+      StubGroupSchedules.set({:ok, schedules}, {:ok, loops})
+      reply = ControlCommand.Schedules.render(ctx.group_id, ctx.router_id, locale: "zh-CN")
+      for label <- ~w(运行中 已暂停 待启动 失败 状态未知), do: assert(reply =~ " · #{label}")
+      refute reply =~ ~r/[a-z]/
+
+      english = ControlCommand.Schedules.render(ctx.group_id, ctx.router_id)
+      for label <- ~w(active paused pending failed unknown), do: assert(english =~ " · #{label}")
+    end
+
     test "lists full-Swarm public schedules and Task Loops, never falls back to prompt text, and strictly redacts private/unknown/archived items",
          ctx do
       {:ok, task_conv} =

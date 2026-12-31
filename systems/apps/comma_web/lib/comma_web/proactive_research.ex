@@ -344,7 +344,7 @@ defmodule CommaWeb.ProactiveResearch do
       snap.memory_docs,
       pool_docs,
       fn query ->
-        case Web.search(query, receive_timeout: 8_000, retry: false) do
+        case Web.search(query, provider: :exa, receive_timeout: 8_000, retry: false) do
           {:ok, items} ->
             items
             |> Enum.take(@max_matches_per_query)

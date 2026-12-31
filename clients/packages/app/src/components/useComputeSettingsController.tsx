@@ -24,13 +24,6 @@ export function useComputeSettingsController(
     devices
   );
   const refreshWorkloads = workloads.refresh;
-  const refreshRef = useRef(node.refresh);
-  refreshRef.current = node.refresh;
-
-  useEffect(() => {
-    if (!visible || !hasCloud || !node.available || document.hidden) return;
-    void refreshRef.current();
-  }, [visible, node.available, hasCloud]);
 
   const state = node.state;
   const statusKey = state?.status;
@@ -49,12 +42,11 @@ export function useComputeSettingsController(
       const now = uiClock.now();
       if (now - lastFocusRefreshAt < 2_000) return;
       lastFocusRefreshAt = now;
-      if (node.available) void refreshRef.current();
       refreshWorkloads();
     };
     window.addEventListener("focus", onFocus);
     return () => window.removeEventListener("focus", onFocus);
-  }, [visible, hasCloud, node.available, refreshWorkloads]);
+  }, [visible, hasCloud, refreshWorkloads]);
 
   const eligible = node.available && state?.eligible !== false;
   const card = computeNodeCard(state, m);

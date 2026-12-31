@@ -966,9 +966,9 @@ import CommaCore
         XCTAssertEqual(said(["userId": "me", "text": "Done"], title: "  ")?.source, InboxSource(kind: .task, target: "Task"))
         let collab = try XCTUnwrap(said(["userId": "u2", "userName": "Lin", "text": "Looks good"]))
         XCTAssertEqual(collab.text, "Looks good")
-        XCTAssertEqual(collab.source.spoken, "in Release notes")
+        XCTAssertEqual(collab.source.spoken, "In Release notes")
 
-        XCTAssertEqual(InboxRow.spoken(task: task([:]), context: collab, unread: true), "Unread, Lin, Looks good, in Release notes")
+        XCTAssertEqual(InboxRow.spoken(task: task([:]), context: collab, unread: true), "Unread, Lin, Looks good, In Release notes")
         XCTAssertEqual(InboxRow.spoken(task: task(origin), context: context(origin), unread: false), "Release notes, In progress")
         XCTAssertEqual(InboxRow.spoken(task: task([:]), context: nil, unread: false), "Release notes, In progress")
     }
@@ -1085,6 +1085,10 @@ import CommaCore
                        .init(main: "把这周的 release notes 整理一下", source: InboxSource(kind: .thread, target: "Router")))
         XCTAssertEqual(InboxThreadRow.spoken(try thread("整理 release notes"), unread: true),
                        "Unread, 好的, Thread in 把这周的 release notes 整理一下")
+        XCTAssertEqual(InboxSource(kind: .thread, target: "Router").label, "Thread in Router")
+        XCTAssertEqual(InboxSource(kind: .thread, target: "Router").spoken, "Thread in Router")
+        XCTAssertEqual(InboxSource(kind: .task, target: "Release").label, "In Release")
+        XCTAssertEqual(InboxSource(kind: .task, target: "Release").spoken, "In Release")
         // The Task it started and the reply count stay off the row: the reply, then the thread it is in.
         let started = InboxItem.thread(try thread("整理 release notes"))
         XCTAssertNil(started.eyebrow)

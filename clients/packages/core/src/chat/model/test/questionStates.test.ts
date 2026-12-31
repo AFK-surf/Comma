@@ -409,4 +409,153 @@ describe("questionStates", () => {
       choiceIds: ["c2"],
     });
   });
+
+  it("omits dismiss-skipped and action=close answers from transcript while keeping decide skips visible", () => {
+    const dismissQuestion: ChatMessage = {
+      messageId: "q_dismiss",
+      role: "assistant",
+      text: "需要我怎么跟进？",
+      attachments: [],
+      delivery: "sent",
+      refs: [],
+      source: "server",
+      parts: [
+        {
+          kind: "question",
+          messageId: "q_dismiss",
+          prompt: "需要我怎么跟进？",
+          skipBehavior: "dismiss",
+          multiSelect: false,
+          allowOther: true,
+          choices: [
+            { id: "act", label: "跟进" },
+            { id: "dismiss", label: "先不用", action: "close" },
+          ],
+          state: { status: "open" },
+        },
+      ],
+    };
+    const closeQuestion: ChatMessage = {
+      messageId: "q_close",
+      role: "assistant",
+      text: "这件事归你跟进吗？",
+      attachments: [],
+      delivery: "sent",
+      refs: [],
+      source: "server",
+      parts: [
+        {
+          kind: "question",
+          messageId: "q_close",
+          prompt: "这件事归你跟进吗？",
+          skipBehavior: "dismiss",
+          multiSelect: false,
+          allowOther: true,
+          choices: [
+            { id: "act", label: "是的" },
+            { id: "not_mine", label: "不是我的", action: "close" },
+          ],
+          state: { status: "open" },
+        },
+      ],
+    };
+    const decideQuestion = questionMessage("q_decide");
+
+    const states = createQuestionStates();
+    const transcript = states.inTranscript([
+      dismissQuestion,
+      {
+        messageId: "a_dismiss",
+        role: "user",
+        text: "已忽略。",
+        attachments: [],
+        delivery: "sent",
+        refs: [],
+        source: "server",
+        replyToMessageId: "q_dismiss",
+        parts: [
+          {
+            kind: "question-answer",
+            questionMessageId: "q_dismiss",
+            choiceIds: [],
+            skipped: true,
+          },
+        ],
+      },
+      closeQuestion,
+      {
+        messageId: "a_close",
+        role: "user",
+        text: "不是我的",
+        attachments: [],
+        delivery: "sent",
+        refs: [],
+        source: "server",
+        replyToMessageId: "q_close",
+        parts: [
+          {
+            kind: "question-answer",
+            questionMessageId: "q_close",
+            choiceIds: ["not_mine"],
+            skipped: false,
+          },
+        ],
+      },
+      decideQuestion,
+      {
+        messageId: "a_decide",
+        role: "user",
+        text: "跳过这个问题，你来决定。",
+        attachments: [],
+        delivery: "sent",
+        refs: [],
+        source: "server",
+        replyToMessageId: "q_decide",
+        parts: [
+          {
+            kind: "question-answer",
+            questionMessageId: "q_decide",
+            choiceIds: [],
+            skipped: true,
+          },
+        ],
+      },
+    ]);
+
+    expect(transcript.map((m) => m.messageId)).toEqual([
+      "q_dismiss",
+      "q_close",
+      "q_decide",
+      "a_decide",
+    ]);
+    expect(stateOf(transcript, "q_dismiss")).toEqual({ status: "skipped" });
+    expect(stateOf(transcript, "q_close")).toEqual({
+      status: "answered",
+      choiceIds: ["not_mine"],
+    });
+    expect(stateOf(transcript, "q_decide")).toEqual({ status: "skipped" });
+
+    // Off-page question whose answer was marked silentQuestionAnswer by the server stays omitted
+    const offPage = states.inTranscript([
+      {
+        messageId: "a_offpage_dismiss",
+        role: "user",
+        text: "已忽略。",
+        attachments: [],
+        delivery: "sent",
+        refs: [],
+        source: "server",
+        silentQuestionAnswer: true,
+        parts: [
+          {
+            kind: "question-answer",
+            questionMessageId: "q_older_page",
+            choiceIds: [],
+            skipped: true,
+          },
+        ],
+      },
+    ]);
+    expect(offPage).toEqual([]);
+  });
 });

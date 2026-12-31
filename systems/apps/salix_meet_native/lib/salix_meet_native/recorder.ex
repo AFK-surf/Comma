@@ -253,11 +253,12 @@ defmodule SalixMeetNative.Recorder do
     }
   end
 
-  defp ensure_track(state, key, ssrc) do
+  defp ensure_track(state, {attempt, _ssrc} = key, ssrc) do
     if Map.has_key?(state.tracks, key) do
       {[], state}
     else
       id = map_size(state.tracks)
+      if state.asr, do: ASR.track_attempt(state.asr, id, attempt)
       file = unique_file(state.files, ssrc)
 
       Membrane.Logger.debug(

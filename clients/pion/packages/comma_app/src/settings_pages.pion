@@ -2596,11 +2596,11 @@ fn host_perm_row_status(m : comma_app_state::AppModel, id : String) -> comma_app
       "camera" => hp.camera
       "calendar" => hp.calendar
       "computerUse" =>
-        if hp.accessibility == comma_app_state::PermStatus::PermGranted && hp.screen_recording == comma_app_state::PermStatus::PermGranted {
+        if hp.accessibility == comma_app_state::PermStatus::PermGranted && !hp.chosen_apps_only && hp.screen_recording == comma_app_state::PermStatus::PermGranted {
           comma_app_state::PermStatus::PermGranted
         } else if hp.accessibility == comma_app_state::PermStatus::PermUnreadable || hp.screen_recording == comma_app_state::PermStatus::PermUnreadable {
           comma_app_state::PermStatus::PermUnreadable
-        } else if hp.accessibility == comma_app_state::PermStatus::PermDenied || hp.screen_recording == comma_app_state::PermStatus::PermDenied {
+        } else if hp.chosen_apps_only || hp.accessibility == comma_app_state::PermStatus::PermDenied || hp.screen_recording == comma_app_state::PermStatus::PermDenied {
           comma_app_state::PermStatus::PermDenied
         } else if hp.accessibility == comma_app_state::PermStatus::PermChecking || hp.screen_recording == comma_app_state::PermStatus::PermChecking {
           comma_app_state::PermStatus::PermChecking
@@ -2644,12 +2644,16 @@ fn permissions_category(c : view::View, f : Frame) -> Unit {
       comma_ui::cause(fn() { failed.set(all[0].id) })
     }
   }, at_start=false)
-  let grant = fn(id : String) {
+  let grant = fn(id : String, settings : Bool) {
     if !mine.contains(id) {
       mine.push(id)
     }
     comma_ui::cause(fn() { failed.set("") })
-    m.act(comma_app_state::AppAction::RequestHostPermission(id))
+    if settings && m.host_permissions.untracked().available && (id == "computerUse" || id == "notifications") {
+      m.act(comma_app_state::AppAction::OpenHostPermissionSettings(id))
+    } else {
+      m.act(comma_app_state::AppAction::RequestHostPermission(id))
+    }
   }
   section(c, "", fn(card : view::View) {
     for i, r in rows {
@@ -2662,6 +2666,8 @@ fn permissions_category(c : view::View, f : Frame) -> Unit {
           } else {
             msg("settings_permission_unreadable")
           }
+        } else if id == "computerUse" && !m.can(comma_app_state::web_sign_in) && m.host_permissions.get().available && m.host_permissions.get().chosen_apps_only {
+          msg("onboarding_v2_chosen_apps_only")
         } else {
           base_desc
         }
@@ -2682,7 +2688,7 @@ fn permissions_category(c : view::View, f : Frame) -> Unit {
             comma_app_state::PermStatus::PermUnreadable => ()
             comma_app_state::PermStatus::PermDenied => {
               row_button(b, fn() { if pending { msg("settings_permission_waiting") } else { msg("settings_permission_open_settings") } }, fn() {
-                grant(id)
+                grant(id, true)
               }, busy=fn() { pending || checking })
             }
             comma_app_state::PermStatus::PermUnknown | comma_app_state::PermStatus::PermChecking => {
@@ -2690,7 +2696,7 @@ fn permissions_category(c : view::View, f : Frame) -> Unit {
                 if signals::untracked(fn() { m.can(comma_app_state::web_sign_in) }) {
                   ask_desktop("permissions")
                 } else {
-                  grant(id)
+                  grant(id, false)
                 }
               }, busy=fn() { pending || checking })
             }
@@ -3265,6 +3271,33 @@ fn condensed_words(f : comma_app_state::SettingsFeed) -> String {
 
 fn condensed_workspace_category(c : view::View, f : Frame) -> Unit {
   let m = f.model
+  let remove_open = signals::signal(false)
+  let remove_target : signals::Signal[Option[(String, String)]] = signals::signal(None)
+  let shown_remove = comma_ui::latched(fn() { remove_open.get() }, fn() { remove_target.get() })
+  let remove_busy = fn() { condensed_has_busy(m.settings_feed.get().busy) }
+  comma_ui::dialog_node(
+    f.layer,
+    remove_open,
+    owner=c,
+    dismiss_while=fn() { !remove_busy() },
+    fn() { msg("settings_condensed_workspace_delete_title") },
+    description=fn() { match shown_remove() { Some((_, text)) => text; None => "" } },
+    actions=fn(a : view::View) {
+      let _ = comma_ui::dialog_action_node(a, fn() { msg("settings_condensed_workspace_delete_keep") }, fn() {
+        comma_ui::cause(fn() { remove_open.set(false) })
+      }, disabled=remove_busy)
+      let _ = comma_ui::dialog_action_node(a, fn() { msg("settings_condensed_workspace_delete_confirm") }, fn() {
+        if !signals::untracked(remove_busy) {
+          let pick = signals::untracked(fn() { remove_target.get() })
+          comma_ui::cause(fn() { remove_open.set(false) })
+          match pick {
+            Some((sid, _)) => act_do(m, comma_app_state::SettingsCmd::RemoveCondensed(sid))
+            None => ()
+          }
+        }
+      }, hierarchy=comma_ui::Hierarchy::Destructive, disabled=remove_busy)
+    },
+  )
   c.switch_by(fn() { (settings_subpage_now(comma_app_state::SettingsTab::CondensedWorkspace), locale()) }, fn(page : view::View, k : (Option[SettingsSubpage], comma_i18n::Locale)) -> Unit {
     match k.0 {
       Some(SettingsSubpage::CondensedWorkspaceEditor(edit_id)) => {
@@ -3312,7 +3345,8 @@ fn condensed_workspace_category(c : view::View, f : Frame) -> Unit {
                       settings_push_subpage(comma_app_state::SettingsTab::CondensedWorkspace, SettingsSubpage::CondensedWorkspaceEditor(Some(sid)))
                     }, busy=fn() { busy })
                     row_button(x, fn() { msg("settings_condensed_workspace_remove") }, fn() {
-                      act_do(m, comma_app_state::SettingsCmd::RemoveCondensed(sid))
+                      remove_target.set(Some((sid, stext)))
+                      comma_ui::cause(fn() { remove_open.set(true) })
                     }, busy=fn() { busy })
                   })
                 }
@@ -3868,6 +3902,18 @@ pub fn provider_label(p : String) -> String {
 // declined and its reply; Withdraw while it waits, Delete once decided)
 fn sent_requests_section(c : view::View, f : Frame, busy : () -> Bool) -> Unit {
   let m = f.model
+  let asking_delete = signals::signal(false)
+  let delete_rid : signals::Ref[String] = signals::ref_new("")
+  comma_ui::dialog_node(f.layer, asking_delete, fn() { msg("task_requests_delete_title") }, description=fn() { msg("task_requests_delete_description") }, actions=fn(a : view::View) {
+    let _ = comma_ui::dialog_action_node(a, fn() { msg("task_requests_keep_in_list") }, fn() { comma_ui::cause(fn() { asking_delete.set(false) }) })
+    let _ = comma_ui::dialog_action_node(a, fn() { msg("task_requests_delete_request") }, fn() {
+      comma_ui::cause(fn() { asking_delete.set(false) })
+      let target = delete_rid.v
+      if target != "" {
+        req_do(m, comma_app_state::SettingsCmd::HideSentRequest(target))
+      }
+    }, hierarchy=comma_ui::Hierarchy::Destructive)
+  })
   c.switch_by(fn() { let sf = m.settings_feed.get(); (sf.sent_requests, busy(), locale(), sf.swarm_sent, sf.swarm_cursor) }, fn(s : view::View, k : (Option[Array[comma_app_state::SentRequestRow]], Bool, comma_i18n::Locale, Array[comma_app_state::SwarmRow], String)) -> Unit {
     let swarms = k.3
     let cursor = k.4
@@ -3917,7 +3963,10 @@ fn sent_requests_section(c : view::View, f : Frame, busy : () -> Bool) -> Unit {
                     }
                     items.push(comma_ui::menu_item(msg("task_requests_archive"), fn() { req_do(m, comma_app_state::SettingsCmd::UpdateSentRequest(rid, "archive")) }))
                     if r.status != "withdrawn" {
-                      items.push(comma_ui::menu_item(msg("task_requests_delete"), fn() { req_do(m, comma_app_state::SettingsCmd::HideSentRequest(rid)) }, danger=true))
+                      items.push(comma_ui::menu_item(msg("task_requests_delete"), fn() {
+                        delete_rid.v = rid
+                        comma_ui::cause(fn() { asking_delete.set(true) })
+                      }, danger=true))
                     }
                     items
                   }, label=msg("task_requests_manage"), width=comma_ui::tw(44.0), along=view::Along::End, ground_first=true)
@@ -5365,7 +5414,12 @@ fn org_members_category(c : view::View, f : Frame) -> Unit {
           member_error_line(b, fn() { confirm_error.get() })
         },
         actions=fn(a : view::View) {
-          let _ = comma_ui::dialog_action_node(a, fn() { msg("settings_profile_cancel") }, fn() { comma_ui::cause(fn() { confirm_open.set(false) }) })
+          let _ = comma_ui::dialog_action_node(a, fn() {
+            match asking.get() {
+              Some(("remove", _, _)) => msg("team_settings_remove_keep")
+              _ => msg("settings_profile_cancel")
+            }
+          }, fn() { comma_ui::cause(fn() { confirm_open.set(false) }) })
           a.switch_by(fn() { match asking.get() { Some((k, r, _)) => (k, r); None => ("", "") } }, fn(slot : view::View, kr : (String, String)) -> Unit {
             let (kind, role) = kr
             let make_owner = kind == "role" && role == "owner"
@@ -6365,6 +6419,77 @@ pub fn quote_words(q : comma_app_state::PlanQuote, zh : Bool) -> String {
   }
 }
 
+///|
+/// Human-readable plan display name for a plan-change quote. Looks up the catalog first and then the active
+/// subscription row, returning "" if unknown so internal plan keys never leak into user-facing copy.
+pub fn billing_plan_display_name(
+  plans : Array[comma_app_state::BillingPlanRow],
+  billing : Option[comma_app_state::BillingView],
+  plan_key : String,
+) -> String {
+  if plan_key == "" {
+    return ""
+  }
+  for p in plans {
+    if p.key == plan_key {
+      let n = p.name.trim().to_string()
+      if n != "" && n != plan_key {
+        return n
+      }
+    }
+  }
+  match billing {
+    Some(b) =>
+      match b.active {
+        Some(a) if a.key == plan_key => {
+          let n = a.name.trim().to_string()
+          if n != "" && n != plan_key {
+            return n
+          }
+          let bp = b.plan.trim().to_string()
+          if bp != "" && bp != plan_key {
+            return bp
+          }
+        }
+        _ => ()
+      }
+    None => ()
+  }
+  ""
+}
+
+///|
+/// Title, secondary (dismiss) label, and primary (confirm) label for a plan-change quote dialog.
+pub fn plan_quote_title(q : comma_app_state::PlanQuote, plan_name : String) -> String {
+  if q.effect == "keep_current" {
+    msg("settings_billing_cancel_downgrade_title")
+  } else if plan_name != "" {
+    msg("settings_billing_switch_title", args=[("plan", plan_name)])
+  } else {
+    msg("settings_billing_confirm_change")
+  }
+}
+
+///|
+pub fn plan_quote_cancel(q : comma_app_state::PlanQuote) -> String {
+  if q.effect == "keep_current" {
+    msg("settings_billing_keep_downgrade")
+  } else {
+    msg("settings_billing_keep_current_plan")
+  }
+}
+
+///|
+pub fn plan_quote_confirm(q : comma_app_state::PlanQuote, plan_name : String) -> String {
+  if q.effect == "keep_current" {
+    msg("settings_billing_cancel_downgrade_confirm")
+  } else if plan_name != "" {
+    msg("settings_billing_switch_confirm", args=[("plan", plan_name)])
+  } else {
+    msg("settings_billing_confirm")
+  }
+}
+
 fn plan_quote_dialog(f : Frame) -> Unit {
   let m = f.model
   let open = signals::signal(false)
@@ -6398,10 +6523,37 @@ fn plan_quote_dialog(f : Frame) -> Unit {
       act_do(m, comma_app_state::SettingsCmd::DropPreview)
     }
   }, at_start=false)
-  comma_ui::dialog_node(f.layer, open, fn() { msg("settings_billing_confirm_change") }, dismiss_while=fn() { !pending() }, description=fn() { match quote() { Some(q) => quote_words(q, is_zh()); None => "" } }, actions=fn(a : view::View) {
-    let _ = comma_ui::dialog_action_node(a, fn() { msg("settings_profile_cancel") }, fn() { act_do(m, comma_app_state::SettingsCmd::DropPreview) }, disabled=pending)
-    let _ = comma_ui::dialog_action_node(a, fn() { msg("settings_billing_confirm") }, fn() { if !signals::untracked(pending) { act_do(m, comma_app_state::SettingsCmd::ConfirmChange) } }, hierarchy=comma_ui::Hierarchy::Primary, disabled=pending)
-  })
+  let shown_quote = comma_ui::latched(fn() { open.get() }, quote)
+  let quote_plan_name = fn(plan_key : String) -> String {
+    let sf = m.settings_feed.get()
+    billing_plan_display_name(sf.plans, sf.billing, plan_key)
+  }
+  comma_ui::dialog_node(
+    f.layer,
+    open,
+    fn() {
+      match shown_quote() {
+        Some(q) => plan_quote_title(q, quote_plan_name(q.plan))
+        None => msg("settings_billing_confirm_change")
+      }
+    },
+    dismiss_while=fn() { !pending() },
+    description=fn() { match shown_quote() { Some(q) => quote_words(q, is_zh()); None => "" } },
+    actions=fn(a : view::View) {
+      let _ = comma_ui::dialog_action_node(a, fn() {
+        match shown_quote() {
+          Some(q) => plan_quote_cancel(q)
+          None => msg("settings_billing_keep_current_plan")
+        }
+      }, fn() { act_do(m, comma_app_state::SettingsCmd::DropPreview) }, disabled=pending)
+      let _ = comma_ui::dialog_action_node(a, fn() {
+        match shown_quote() {
+          Some(q) => plan_quote_confirm(q, quote_plan_name(q.plan))
+          None => msg("settings_billing_confirm")
+        }
+      }, fn() { if !signals::untracked(pending) { act_do(m, comma_app_state::SettingsCmd::ConfirmChange) } }, hierarchy=comma_ui::Hierarchy::Primary, disabled=pending)
+    },
+  )
 }
 
 // --- The email change and the account's deletion ---------------------------------------------------------------------

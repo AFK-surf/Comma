@@ -1,0 +1,585 @@
+// Pure-Pion device-mesh `/jobs` read routes and unified SSE chats+jobs snapshot builder (KR3 Batch 2c-1a).
+// Implements:
+// - `GET /jobs` (host-scoped open jobs with `notices`, `outputAt`, and per-session `chat` summary)
+// - `GET /jobs/:id` (host-scoped single job)
+// - `GET /jobs/:id/log` (host-scoped bounded regular-file tail of last 64 KiB, UTF-8 safe)
+// - `read_mesh_events_snapshot` (single readonly `read_tx` producing chats and fingerprinted job diffs).
+// Reference sources:
+// - AFK-surf/Cue: systems/station/src/api/routes/sessions.ts (`GET /jobs`, `/jobs/:id`, `/jobs/:id/log`)
+// - AFK-surf/Cue: systems/station/src/read/jobs.ts (`shown`, `outputAt`, `tail`, `parseUsize`, `openJobs`)
+// - AFK-surf/Cue: systems/station/src/api/events.ts (`job`, `job-removed`)
+// - AFK-surf/Cue: clients/packages/core/src/stations/station-api.ts (`jobSchema`, `jobsSchema`)
+
+import "base_codec"
+import "fs"
+import "station_mesh"
+import "station_store"
+
+let MESH_JOB_NOTICES_SHOWN : Int64 = 20L
+let MESH_PROTO_JOBS_MAX : Int = 2000
+let MESH_U64_MAX_STR : String = "18446744073709551615"
+
+struct EncodedJobRow {
+  id : String
+  session : String
+  encoded : String
+}
+
+struct MeshEventsSnapshot {
+  rows : ImmArray[EncodedChatRow]
+  job_fps : ImmArray[(String, String, String)]
+  job_upserts : ImmArray[EncodedJobRow]
+  job_removed : ImmArray[(String, String)]
+}
+
+/// Inspect log file mtime via `lstat`, refusing symlinks and non-regular files consistently
+/// with `read_job_log_tail`.
+fn mesh_job_output_at(w : World, path : String) -> Option[Int64] {
+  if path.length() == 0 {
+    return None
+  }
+  match fs::lstat(w, path) {
+    Ok(meta) =>
+    match meta.kind {
+      fs::FileKind::File if meta.size > 0L && meta.mtime_ms >= 0L => Some(meta.mtime_ms)
+      _ => None
+    }
+    Err(_) => None
+  }
+}
+
+fn mesh_job_shown_json(
+  store : station_store::Store,
+  w : World,
+  j : station_store::JobRow,
+) -> Result[base_codec::Json, station_store::StoreError] {
+  let notices = store.job_notices(j.id, MESH_JOB_NOTICES_SHOWN)?
+  let notices_arr : Array[base_codec::Json] = []
+  for n in notices {
+    notices_arr.push(
+      base_codec::json_obj([
+        ("at", base_codec::json_int64(n.at)),
+        ("text", base_codec::json_str(n.text)),
+      ]),
+    )
+  }
+  let base = station_store::job_row_to_json(j)
+  let with_notices = mesh_add_obj_field(base, "notices", base_codec::json_arr(notices_arr))
+  Ok(
+    mesh_add_obj_field(
+      with_notices,
+      "outputAt",
+      mesh_opt_i64_json(mesh_job_output_at(w, j.log)),
+    ),
+  )
+}
+
+/// Validate a single job JSON object against `@comma/core` `jobSchema` protocol bounds.
+/// Used by `GET /jobs/:id`, `validate_mesh_jobs`, and individual SSE `event: job` frames
+/// (SSE never applies the 2,000-row open-jobs list cap to historical stopped jobs).
+fn validate_mesh_job_row(row : base_codec::Json) -> Result[Unit, String] {
+  if !(row is base_codec::Json::Obj(_)) {
+    return Err("job row must be object")
+  }
+  if !mesh_val_str(base_codec::json_get(row, "id"), 4096) ||
+  !mesh_val_str(base_codec::json_get(row, "name"), 4096) ||
+  !mesh_val_str(base_codec::json_get(row, "state"), 64) ||
+  !mesh_val_opt_safe_int(base_codec::json_get(row, "port")) ||
+  !mesh_val_num(base_codec::json_get(row, "startedAt")) {
+    return Err("job row fields exceed protocol bounds")
+  }
+  match base_codec::json_get(row, "watch") {
+    Some(base_codec::Json::Bool(_)) => ()
+    _ => return Err("job.watch must be bool")
+  }
+  match base_codec::json_get(row, "chat") {
+    None | Some(base_codec::Json::Null) => ()
+    Some(c) => {
+      if !(c is base_codec::Json::Obj(_)) {
+        return Err("job.chat must be object or null")
+      }
+      if !mesh_val_opt_str(base_codec::json_get(c, "title"), 4096) {
+        return Err("job.chat.title exceeds protocol bounds")
+      }
+    }
+  }
+  Ok(())
+}
+
+/// Validate `GET /jobs` open-jobs list against `@comma/core` `jobsSchema` (including 2,000 list cap).
+fn validate_mesh_jobs(rows : Array[base_codec::Json]) -> Result[Unit, String] {
+  if rows.length() > MESH_PROTO_JOBS_MAX {
+    return Err("jobs exceed protocol max 2000")
+  }
+  for row in rows {
+    validate_mesh_job_row(row)?
+  }
+  Ok(())
+}
+
+fn mesh_job_is_open(j : station_store::JobRow) -> Bool {
+  j.state == "running" || (j.port is Some(_) && j.state == "exited")
+}
+
+/// Collision-free lightweight fingerprint for SSE job diffing.
+/// Historical non-open jobs pass `output_at = None` (skipping `lstat` and per-job `job_notices` SQL).
+fn mesh_job_fingerprint(
+  j : station_store::JobRow,
+  notice_summary : (Int64, Int64, Int64),
+  output_at : Option[Int64],
+) -> String {
+  base_codec::json_stringify(
+    base_codec::json_arr([
+      base_codec::json_str(j.id),
+      base_codec::json_str(j.session_key),
+      base_codec::json_str(j.name),
+      base_codec::json_str(j.command),
+      base_codec::json_str(j.cwd),
+      mesh_opt_i64_json(j.port),
+      base_codec::json_str(j.state),
+      mesh_opt_i64_json(j.pgid),
+      mesh_opt_i64_json(j.exit_code),
+      base_codec::json_int64(j.started_at),
+      mesh_opt_i64_json(j.ended_at),
+      base_codec::json_int64(j.restarts),
+      base_codec::json_str(j.log),
+      base_codec::json_bool(j.watch),
+      base_codec::json_int64(notice_summary.0),
+      base_codec::json_int64(notice_summary.1),
+      base_codec::json_int64(notice_summary.2),
+      mesh_opt_i64_json(output_at),
+    ]),
+  )
+}
+
+/// Look up the lightweight `{ id, title, archived }` chat summary for a single host-owned session
+/// directly via `store.session_threads`, completely decoupled from `list_chats(include_archived=true)`
+/// so >5,000 archived chats can never fail `/jobs` or `/events`.
+fn mesh_job_chat_summary_for_session(
+  store : station_store::Store,
+  w : World,
+  host : String,
+  is_en : Bool,
+  session_key : String,
+  sess_map : Map[String, station_store::SessionRow],
+) -> Result[Option[base_codec::Json], station_store::StoreError] {
+  let links = store.session_threads(session_key)?
+  let mut best : Option[(Bool, Bool, base_codec::Json)] = None
+  for link in links {
+    let t = link.thread
+    if t.surface != station_store::COMMA_STATION_SURFACE {
+      continue
+    }
+    if store.thread_host_of(t.id)? != Some(host) {
+      continue
+    }
+    let archived = if t.hidden_at is Some(_) {
+      true
+    } else {
+      match t.home {
+        Some(hk) =>
+        match sess_map.get(hk) {
+          Some(s) => s.archived_at is Some(_)
+          None =>
+          match store.get_session(hk)? {
+            Some(s) => s.archived_at is Some(_)
+            None => false
+          }
+        }
+        None => false
+      }
+    }
+    let own = t.home == Some(session_key)
+    let should_take = match best {
+      None => true
+      Some((best_arch, best_own, _)) =>
+      if best_arch != archived {
+        !archived
+      } else {
+        own && !best_own
+      }
+    }
+    if should_take {
+      let chat_id = t.home.unwrap_or(session_key)
+      let first_text = store.first_person_text(w, t.id)?
+      let title = mesh_title_of(t, first_text, None, is_en)
+      let summary = base_codec::json_obj([
+        ("id", base_codec::json_str(chat_id)),
+        ("title", base_codec::json_str(title)),
+        ("archived", base_codec::json_bool(archived)),
+      ])
+      best = Some((archived, own, summary))
+    }
+  }
+  match best {
+    Some((_, _, j)) => Ok(Some(j))
+    None => Ok(None)
+  }
+}
+
+/// Read host-scoped open jobs inside an active `read_tx` for `GET /jobs`.
+/// Enforces `sessionHostOf(j.session_key) == host` via a single batched `sessions_by_keys` lookup
+/// and resolves per-session chat summaries on demand without scanning archived chats.
+fn read_mesh_open_jobs_in_store(
+  store : station_store::Store,
+  w : World,
+  host : String,
+  is_en : Bool,
+) -> Result[Array[base_codec::Json], station_store::StoreError] {
+  let all_jobs = store.list_jobs(None)?
+  let cand_open : Array[station_store::JobRow] = []
+  let key_seen : Map[String, Bool] = Map::new()
+  let keys : Array[String] = []
+  for j in all_jobs {
+    if mesh_job_is_open(j) && j.session_key.length() > 0 {
+      cand_open.push(j)
+      if key_seen.get(j.session_key) is None {
+        key_seen.set(j.session_key, true)
+        keys.push(j.session_key)
+      }
+    }
+  }
+  if cand_open.length() == 0 {
+    return Ok([])
+  }
+  let sess_map = store.sessions_by_keys(keys)?
+  let open : Array[station_store::JobRow] = []
+  for j in cand_open {
+    let belongs = match sess_map.get(j.session_key) {
+      Some(s) =>
+      match s.host {
+        Some(h) if h.length() > 0 && h == host => true
+        _ => false
+      }
+      None => false
+    }
+    if belongs {
+      open.push(j)
+    }
+  }
+  if open.length() == 0 {
+    return Ok([])
+  }
+
+  let chat_cache : Map[String, Option[base_codec::Json]] = Map::new()
+  let out : Array[base_codec::Json] = []
+  for j in open {
+    let mut v = mesh_job_shown_json(store, w, j)?
+    let chat_opt = match chat_cache.get(j.session_key) {
+      Some(cached) => cached
+      None => {
+        let fetched = mesh_job_chat_summary_for_session(store, w, host, is_en, j.session_key, sess_map)?
+        chat_cache.set(j.session_key, fetched)
+        fetched
+      }
+    }
+    match chat_opt {
+      Some(chat_json) => v = mesh_add_obj_field(v, "chat", chat_json)
+      None => ()
+    }
+    out.push(v)
+  }
+  Ok(out)
+}
+
+/// `GET /jobs`: host-scoped open jobs list matching `read/jobs.ts:openJobs` + `jobsSchema`.
+pub fn handle_mesh_jobs(
+  w : World,
+  ctx : StationMeshHttpContext,
+  req : station_mesh::TransportRequest,
+  host : String,
+) -> station_mesh::TransportReply {
+  let store = match open_mesh_readonly_store(w, ctx) {
+    MeshStoreOpenResult::Missing => return mesh_base_json_reply(200, base_codec::json_arr([]))
+    MeshStoreOpenResult::Failed(msg) => return mesh_http_error_reply(500, msg)
+    MeshStoreOpenResult::Opened(s) => s
+  }
+  let is_en = mesh_req_is_en(req)
+  let res = store.read_tx(fn() -> Result[Array[base_codec::Json], station_store::StoreError] {
+    read_mesh_open_jobs_in_store(store, w, host, is_en)
+  })
+  store.close(w)
+  match res {
+    Ok(rows) =>
+    match validate_mesh_jobs(rows) {
+      Ok(_) => mesh_base_json_reply(200, base_codec::json_arr(rows))
+      Err(msg) => mesh_http_error_reply(500, "protocol boundary violation: " + msg)
+    }
+    Err(e) => mesh_http_error_reply(500, e.message)
+  }
+}
+
+/// `GET /jobs/:id`: host-scoped single job matching `read/jobs.ts:job`.
+pub fn handle_mesh_job(
+  w : World,
+  ctx : StationMeshHttpContext,
+  host : String,
+  raw_id : String,
+) -> station_mesh::TransportReply {
+  let id = mesh_percent_decode(raw_id, false)
+  let store = match open_mesh_readonly_store(w, ctx) {
+    MeshStoreOpenResult::Missing => return mesh_http_error_reply(404, "no job " + id)
+    MeshStoreOpenResult::Failed(msg) => return mesh_http_error_reply(500, msg)
+    MeshStoreOpenResult::Opened(s) => s
+  }
+  let res = store.read_tx(fn() -> Result[Option[base_codec::Json], station_store::StoreError] {
+    let j = match store.get_job(id)? {
+      Some(row) => row
+      None => return Ok(None)
+    }
+    if j.session_key.length() == 0 || store.session_host_of(j.session_key)? != Some(host) {
+      return Ok(None)
+    }
+    let shown = mesh_job_shown_json(store, w, j)?
+    Ok(Some(shown))
+  })
+  store.close(w)
+  match res {
+    Ok(Some(j)) =>
+    match validate_mesh_job_row(j) {
+      Ok(_) => mesh_base_json_reply(200, j)
+      Err(msg) => mesh_http_error_reply(500, "protocol boundary violation: " + msg)
+    }
+    Ok(None) => mesh_http_error_reply(404, "no job " + id)
+    Err(e) => mesh_http_error_reply(500, e.message)
+  }
+}
+
+/// Parse `?lines=` matching Node `read/jobs.ts:parseUsize` + `jobLog`:
+/// optional `+` followed by digits `<= u64::MAX` (`18446744073709551615`), clamped to `1..1000`;
+/// invalid or overflowing values fall back to default `200`.
+fn mesh_parse_job_log_lines(raw : Option[String]) -> Int {
+  match raw {
+    None => 200
+    Some(s) => {
+      let digits = if s.starts_with("+") { s.slice(1, s.length()) } else { s }
+      if digits.length() == 0 {
+        return 200
+      }
+      for i in 0..<digits.length() {
+        let c = digits.code_unit_at(i)
+        if c < 48 || c > 57 {
+          return 200
+        }
+      }
+      let mut first_nz = 0
+      while first_nz + 1 < digits.length() && digits.code_unit_at(first_nz) == 48 {
+        first_nz = first_nz + 1
+      }
+      let trimmed = digits.slice(first_nz, digits.length())
+      if trimmed.length() > MESH_U64_MAX_STR.length() {
+        return 200
+      }
+      if trimmed.length() == MESH_U64_MAX_STR.length() && trimmed > MESH_U64_MAX_STR {
+        return 200
+      }
+      if trimmed == "0" {
+        return 1
+      }
+      if trimmed.length() > 4 {
+        return 1000
+      }
+      let mut acc = 0
+      for i in 0..<trimmed.length() {
+        acc = acc * 10 + (trimmed.code_unit_at(i) - 48)
+      }
+      if acc < 1 {
+        1
+      } else if acc > 1000 {
+        1000
+      } else {
+        acc
+      }
+    }
+  }
+}
+
+/// Read the last `lines` lines from at most the last 64 KiB of a regular log file,
+/// reusing `task_jobs.pion:read_job_log_tail` for `lstat` regular-file enforcement,
+/// `nofollow` open, bounded 64 KiB tail read, and UTF-8 boundary-safe decoding.
+fn mesh_job_tail_log(w : World, path : String, lines : Int) -> String {
+  if path.length() == 0 {
+    return ""
+  }
+  match read_job_log_tail(w, path, lines) {
+    Ok(text) => text
+    Err(_) => ""
+  }
+}
+
+/// `GET /jobs/:id/log`: host-scoped job log tail matching `read/jobs.ts:jobLog`.
+pub fn handle_mesh_job_log(
+  w : World,
+  ctx : StationMeshHttpContext,
+  req : station_mesh::TransportRequest,
+  host : String,
+  raw_id : String,
+) -> station_mesh::TransportReply {
+  let id = mesh_percent_decode(raw_id, false)
+  let store = match open_mesh_readonly_store(w, ctx) {
+    MeshStoreOpenResult::Missing => return mesh_http_error_reply(404, "no job " + id)
+    MeshStoreOpenResult::Failed(msg) => return mesh_http_error_reply(500, msg)
+    MeshStoreOpenResult::Opened(s) => s
+  }
+  let pairs = mesh_parse_query_pairs(req.search)
+  let lines = mesh_parse_job_log_lines(mesh_query_first(pairs, "lines"))
+  let res = store.read_tx(fn() -> Result[Option[(String, String)], station_store::StoreError] {
+    let j = match store.get_job(id)? {
+      Some(row) => row
+      None => return Ok(None)
+    }
+    if j.session_key.length() == 0 || store.session_host_of(j.session_key)? != Some(host) {
+      return Ok(None)
+    }
+    Ok(Some((j.log, j.state)))
+  })
+  store.close(w)
+  match res {
+    Ok(Some((log_path, state))) => {
+      let body = base_codec::json_obj([
+        ("text", base_codec::json_str(mesh_job_tail_log(w, log_path, lines))),
+        ("outputAt", mesh_opt_i64_json(mesh_job_output_at(w, log_path))),
+        ("follows", base_codec::json_bool(true)),
+        ("state", base_codec::json_str(state)),
+      ])
+      mesh_base_json_reply(200, body)
+    }
+    Ok(None) => mesh_http_error_reply(404, "no job " + id)
+    Err(e) => mesh_http_error_reply(500, e.message)
+  }
+}
+
+/// Read a single consistent readonly snapshot of chats and fingerprinted host-owned jobs
+/// for one `(viewer, lang, host)` SSE domain.
+/// - Never applies the 2,000 open-jobs list cap to historical stopped jobs.
+/// - Never queries per-job `job_notices` or `lstat` for unchanged/historical stopped jobs.
+fn read_mesh_events_snapshot(
+  w : World,
+  ctx : StationMeshHttpContext,
+  viewer : station_mesh::Viewer,
+  host : String,
+  is_en : Bool,
+  prev_jobs : Option[ImmArray[(String, String, String)]],
+) -> Result[MeshEventsSnapshot, String] {
+  let store = match open_mesh_readonly_store(w, ctx) {
+    MeshStoreOpenResult::Missing =>
+    return Ok(MeshEventsSnapshot::{
+      rows: [].to_imm(),
+      job_fps: [].to_imm(),
+      job_upserts: [].to_imm(),
+      job_removed: [].to_imm(),
+    })
+    MeshStoreOpenResult::Failed(msg) => return Err(msg)
+    MeshStoreOpenResult::Opened(s) => s
+  }
+  let res = store.read_tx(fn() -> Result[MeshEventsSnapshot, station_store::StoreError] {
+    let chat_rows = read_mesh_chats_snapshot_in_store(store, w, ctx, viewer, host, is_en, false)?
+    match validate_mesh_chat_rows(chat_rows) {
+      Ok(_) => ()
+      Err(msg) =>
+      return Err(station_store::StoreError::{
+        code: "protocol_error",
+        message: "protocol boundary violation: " + msg,
+      })
+    }
+
+    // Lightweight fingerprinted job diffing: 1 list_jobs + 1 batched sessions_by_keys + 1 aggregate job_notices SQL.
+    let all_jobs = store.list_jobs(None)?
+    let cand_jobs : Array[station_store::JobRow] = []
+    let key_seen : Map[String, Bool] = Map::new()
+    let keys : Array[String] = []
+    for j in all_jobs {
+      if j.session_key.length() > 0 {
+        cand_jobs.push(j)
+        if key_seen.get(j.session_key) is None {
+          key_seen.set(j.session_key, true)
+          keys.push(j.session_key)
+        }
+      }
+    }
+    let job_fps : Array[(String, String, String)] = []
+    let job_upserts : Array[EncodedJobRow] = []
+    let job_removed : Array[(String, String)] = []
+    let seen_job_ids : Map[String, Bool] = Map::new()
+
+    if cand_jobs.length() > 0 {
+      let sess_map = store.sessions_by_keys(keys)?
+      let host_jobs : Array[station_store::JobRow] = []
+      for j in cand_jobs {
+        let belongs = match sess_map.get(j.session_key) {
+          Some(s) =>
+          match s.host {
+            Some(h) if h.length() > 0 && h == host => true
+            _ => false
+          }
+          None => false
+        }
+        if belongs {
+          host_jobs.push(j)
+        }
+      }
+      if host_jobs.length() > 0 {
+        let notice_summaries = store.job_notice_summaries()?
+        let prev_job_map : Option[Map[String, (String, String)]] = match prev_jobs {
+          Some(prev_list) => {
+            let m : Map[String, (String, String)] = Map::new()
+            for item in prev_list {
+              m.set(item.0, (item.1, item.2))
+            }
+            Some(m)
+          }
+          None => None
+        }
+        for j in host_jobs {
+          let ns = notice_summaries.get(j.id).unwrap_or((0L, 0L, 0L))
+          let out_at = if mesh_job_is_open(j) { mesh_job_output_at(w, j.log) } else { None }
+          let fp = mesh_job_fingerprint(j, ns, out_at)
+          job_fps.push((j.id, j.session_key, fp))
+          seen_job_ids.set(j.id, true)
+          match prev_job_map {
+            Some(pm) =>
+            if pm.get(j.id) != Some((j.session_key, fp)) {
+              let shown = mesh_job_shown_json(store, w, j)?
+              match validate_mesh_job_row(shown) {
+                Ok(_) => ()
+                Err(msg) =>
+                return Err(station_store::StoreError::{
+                  code: "protocol_error",
+                  message: "protocol boundary violation: " + msg,
+                })
+              }
+              job_upserts.push(EncodedJobRow::{
+                id: j.id,
+                session: j.session_key,
+                encoded: base_codec::json_stringify(shown),
+              })
+            }
+            None => ()
+          }
+        }
+      }
+    }
+    match prev_jobs {
+      Some(prev_list) => {
+        for item in prev_list {
+          if seen_job_ids.get(item.0) is None {
+            job_removed.push((item.0, item.1))
+          }
+        }
+      }
+      None => ()
+    }
+
+    Ok(MeshEventsSnapshot::{
+      rows: encode_mesh_chat_rows(chat_rows).to_imm(),
+      job_fps: job_fps.to_imm(),
+      job_upserts: job_upserts.to_imm(),
+      job_removed: job_removed.to_imm(),
+    })
+  })
+  store.close(w)
+  match res {
+    Ok(snap) => Ok(snap)
+    Err(e) => Err(e.message)
+  }
+}

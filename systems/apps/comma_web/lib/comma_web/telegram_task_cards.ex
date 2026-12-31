@@ -415,25 +415,25 @@ defmodule CommaWeb.TelegramTaskCards do
 
   defp en("ready_for_review"), do: "👀 Ready for your review"
   defp en("escalated"), do: "✋ Needs your input"
-  defp en("failed"), do: "⚠️ The Task failed"
+  defp en("failed"), do: "⚠️ Task failed · Open in Comma to see why"
   defp en("completed"), do: "✅ Completed"
   defp en("cancelled"), do: "🚫 Cancelled"
   defp en("archived"), do: "🗂 Archived"
   defp en(:updated), do: "🔄 Task updated since this card · Open it for the latest"
-  defp en(:expired), do: "⏱ This card has expired · Open the Task in Comma"
+  defp en(:expired), do: "⏱ This card has expired · Open the task in Comma"
   defp en(:prompt), do: "✍️ Reply to this message with your changes"
-  defp en(_other), do: "Open the Task in Comma"
+  defp en(_other), do: "Open the task in Comma"
 
   defp zh("ready_for_review"), do: "👀 已完成，等你确认"
   defp zh("escalated"), do: "✋ 需要你处理"
-  defp zh("failed"), do: "⚠️ 任务失败了"
+  defp zh("failed"), do: "⚠️ 任务未能完成 · 在 Comma 中打开查看原因"
   defp zh("completed"), do: "✅ 已完成"
   defp zh("cancelled"), do: "🚫 已取消"
   defp zh("archived"), do: "🗂 已归档"
   defp zh(:updated), do: "🔄 卡片发出后任务有更新 · 打开查看最新进展"
-  defp zh(:expired), do: "⏱ 此卡片已过期 · 请在 Comma 中打开任务"
+  defp zh(:expired), do: "⏱ 此卡片已过期 · 在 Comma 中打开任务"
   defp zh(:prompt), do: "✍️ 回复这条消息，写下你的修改意见"
-  defp zh(_other), do: "请在 Comma 中打开任务"
+  defp zh(_other), do: "在 Comma 中打开任务"
 
   defp label(:accept, "zh"), do: "确认完成"
   defp label(:accept, _), do: "Confirm done"
@@ -441,26 +441,26 @@ defmodule CommaWeb.TelegramTaskCards do
   defp label(:changes, _), do: "Request changes"
   defp label(:reply, "zh"), do: "回复"
   defp label(:reply, _), do: "Reply"
-  defp label(:open, "zh"), do: "打开"
-  defp label(:open, _), do: "Open"
-  defp label(:clear, "zh"), do: "清除"
-  defp label(:clear, _), do: "Clear"
+  defp label(:open, "zh"), do: "打开任务"
+  defp label(:open, _), do: "Open task"
+  defp label(:clear, "zh"), do: "收起"
+  defp label(:clear, _), do: "Dismiss"
 
-  defp cleared("zh"), do: " · 已从任务列表清除"
-  defp cleared(_language), do: " · Cleared from your Task list"
+  defp cleared("zh"), do: " · 已从任务列表收起"
+  defp cleared(_language), do: " · Dismissed from your task list"
 
   defp notify(chat_id, kind, "zh"), do: best_effort(chat_id, notice_zh(kind))
   defp notify(chat_id, kind, _language), do: best_effort(chat_id, notice_en(kind))
 
-  defp notice_en(:sent), do: "Sent to the Task."
-  defp notice_en(:retry), do: "Could not update the Task. Try again later."
-  defp notice_en(:prompt_expired), do: "This prompt has expired. Open the Task in Comma to reply."
-  defp notice_en(:unavailable), do: "This card is no longer available. Open the Task in Comma."
+  defp notice_en(:sent), do: "Sent to the task."
+  defp notice_en(:retry), do: "Could not update the task. Try again later."
+  defp notice_en(:prompt_expired), do: "This prompt has expired. Open the task in Comma to reply."
+  defp notice_en(:unavailable), do: "This card is no longer available. Open the task in Comma."
 
   defp notice_zh(:sent), do: "已发送给任务。"
-  defp notice_zh(:retry), do: "暂时无法更新任务，请稍后再试。"
-  defp notice_zh(:prompt_expired), do: "该提示已过期，请在 Comma 中打开任务回复。"
-  defp notice_zh(:unavailable), do: "此卡片已不可用，请在 Comma 中打开任务。"
+  defp notice_zh(:retry), do: "暂时无法更新任务，稍后重试。"
+  defp notice_zh(:prompt_expired), do: "该提示已过期，在 Comma 中打开任务回复。"
+  defp notice_zh(:unavailable), do: "此卡片已不可用，在 Comma 中打开任务。"
 
   defp best_effort(chat_id, text) do
     _ = TelegramBot.send_message(chat_id, text)

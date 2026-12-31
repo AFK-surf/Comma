@@ -61,7 +61,7 @@ fn settings_meeting_category(c : view::View, f : Frame) -> Unit {
     })
     if meeting_hide_shown(m) {
       row(card, msg("settings_meeting_hide"), msg("settings_meeting_hide_description"), fn(x : view::View) {
-        pref_toggle(x, m, "meetingHideRecorder", false, msg("settings_meeting_hide"))
+        model_toggle(x, fn() { !m.pref_on("meetingHideRecorder", false) }, fn(show : Bool) { act_do(m, comma_app_state::SettingsCmd::SetPref("meetingHideRecorder", if show { "false" } else { "true" })) }, msg("settings_meeting_hide"))
       })
     }
     // (AppSettingsRoute.tsx `meeting.recording`: Start recording, Hide recorder and Smart summary, nothing else; the

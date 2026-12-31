@@ -69,7 +69,7 @@
     <string name="devices_problem_disconnected">The connection to the device dropped.</string>
     <string name="devices_problem_timeout">The device stopped responding.</string>
     <string name="devices_problem_rejected">The device did not accept its settings.</string>
-    <string name="devices_problem_save">The device could not save its settings.</string>
+    <string name="devices_problem_save">The device could not save its settings. Try again.</string>
     <string name="devices_problem_not_online">The device did not come online. Check that the Wi-Fi network has internet access.</string>
     <string name="devices_problem_network">Could not reach Comma. Check your connection.</string>
     <string name="devices_problem_server">Comma could not create the device’s access. Try again later.</string>
@@ -95,9 +95,9 @@
     <string name="devices_access">Allow operations</string>
     <string name="devices_access_description">Lets Comma act through this device. Off keeps it read-only.</string>
     <string name="devices_access_offline">Device is offline.</string>
-    <string name="devices_access_confirm_title">Allow operations?</string>
+    <string name="devices_access_confirm_title">Allow local network requests through %1$s?</string>
     <string name="devices_access_confirm_message">Comma will be able to send requests on your local network through this device.</string>
-    <string name="devices_access_allow">Allow</string>
+    <string name="devices_access_allow">Allow access</string>
     <string name="devices_access_unconfirmed">The device didn’t confirm the change. Try again.</string>
     <string name="devices_access_timeout">The device didn’t answer in time. Try again.</string>
     <string name="devices_access_forbidden">Your account can’t change this device’s access.</string>

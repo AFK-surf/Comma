@@ -325,7 +325,7 @@ pub fn coding_screens(f : Frame) -> Unit {
               }
               signals::untracked(full) && whole.escape(k, driven=false)
             },
-            expand: fn() { m.act(comma_app_state::AppAction::Sidebar(comma_app_state::SidebarAct::OpenSandboxScreen(device, task))) },
+            expand: fn() { m.act(comma_app_state::AppAction::Sidebar(comma_app_state::SidebarAct::OpenSandboxScreenIn(device, task, wants_primary_mod(m)))) },
             close: fn() { match signals::untracked(ask) { Some(a) => comma_ui::cause(fn() { a.closed.set(key) }); None => () } },
           })
         })

@@ -32,6 +32,8 @@ fn generated_ui_pages() -> Array[(String, Double, Double, Int)] {
     ("99-home-widgets-chat-cir", 1424.0, 1180.0, 13517),
     // (CIR v1 native cards: colorful evenodd Svg + Grid monitor, Diff swipe + Input filter, legacy v5 via v5_to_cir)
     ("99-cir-v1-cards", 1040.0, 864.0, 13507),
+    // (a card answered: its words in the composer, Add to Home alone under it)
+    ("99-ui-proposal", 1200.0, 800.0, 13518),
   ]
 }
 
@@ -51,6 +53,10 @@ fn generated_ui_own_page(root : view::View, which : Int, w : Double, h : Double)
   }
   if which == 13505 || which == 13506 || which == 13516 || which == 13517 {
     open_widgets_shot_page(root, w, h, which == 13506 || which == 13517, which >= 13516)
+    return true
+  }
+  if which == 13518 {
+    ui_proposal_shot_page(root, w, h)
     return true
   }
   if which == 13507 {
@@ -290,4 +296,26 @@ fn cir_v1_cards_shot_page(root : view::View, w : Double, h : Double) -> Unit {
       let _ = comma_app::card_node(right, m, c3)
     })
   })
+}
+
+// (the card's own button pressed: its words are in the composer)
+fn generated_ui_script(name : String) -> String {
+  if name.starts_with("99-ui-proposal") { "tap Submit decision\nwait 600\nmove 700 620\nwait 400" } else { "" }
+}
+
+fn ui_proposal_shot_page(root : view::View, w : Double, h : Double) -> Unit {
+  let m = widgets_shot_model(w, h)
+  let _ = m.dispatch(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Loaded(comma_app_state::SettingsFeed::{ ..m.settings_feed.untracked(), home_spaces_enabled: true })))
+  let layout = comma_app_state::HomeLayout::{
+    key: "w",
+    dismissed: [],
+    dismissed_loops: [],
+    spaces: [comma_app_state::HomeSpace::new("home", "", is_default=true), comma_app_state::HomeSpace::new("trip", "Kyoto trip", icon="airplane")],
+    widgets: [],
+  }
+  let _ = m.dispatch(comma_app_state::AppAction::Spaces(comma_app_state::SpacesAct::SpacesRows(layout, true, 0, "0f3c9a77")))
+  let payload = "{\"version\":4,\"state\":{\"scope\":\"Listed only\"},\"summary\":\"Repository access\",\"view\":{\"type\":\"surface\",\"title\":\"Repository access\",\"subtitle\":\"4 secrets are open to every repository\",\"children\":[{\"type\":\"segmented\",\"bind\":\"scope\",\"options\":[{\"value\":\"Listed only\",\"label\":\"Listed only\"},{\"value\":\"Keep as is\",\"label\":\"Keep as is\"}]},{\"type\":\"button\",\"label\":\"Submit decision\",\"variant\":\"primary\",\"action\":{\"request\":\"Access for the 4 secrets: {scope}\"}}]}}"
+  let card = comma_app_state::Card::UiWidget(comma_app_state::UiWidget::{ id: "ui:m-ask:0", message_id: "m-ask", thread: "home", title: "Repository access", summary: "Repository access", content_id: "c-ask", state_key: "k-ask", payload_json: payload, origin_task_id: "" })
+  let _ = m.dispatch(comma_app_state::AppAction::ChatLoaded("home", [comma_app_state::Message::{ id: "m-ask", from: "comma", at_ms: comma_app_state::fixture_now_ms, parts: [comma_app_state::Part::Card(card)] }]))
+  comma_app::app_root(root, m)
 }

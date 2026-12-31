@@ -151,9 +151,11 @@ fn team_general_category(col : view::View, phone : Phone) -> Unit {
       }
     }, at_start=false)
     let _ = mobile_ui::DestructiveRow(s, title=said("team_settings_leave"), icon=invar_icons::log_out(), disabled=fn() { sole() || m.more_busy("team:leave") }, on_press=fn() {
-      ask_first(phone, said("team_settings_leave_title"), fn() { comma_app::msg("team_settings_leave_body", args=[("org", team_org(m))]) }, said("team_settings_leave_button"), fn() {
-        more_do(m, comma_app_state::MoreCmd::LeaveTeam)
-        asked.set(true)
+      phone.dialog.show(title=said("team_settings_leave_title"), message=fn() { comma_app::msg("team_settings_leave_body", args=[("org", team_org(m))]) }, cancel_label=said("team_settings_leave_stay"), actions=fn() {
+        [mobile_ui::DialogAction::new(comma_app::msg("team_settings_leave_button"), on_press=fn() {
+          more_do(m, comma_app_state::MoreCmd::LeaveTeam)
+          asked.set(true)
+        }, destructive=true)]
       })
     })
     about(s, fn() { if sole() { comma_app::msg("team_settings_sole_owner_hint") } else { comma_app::msg("team_settings_leave_description", args=[("org", team_org(m))]) } })
@@ -372,14 +374,20 @@ fn member_menu(phone : Phone, p : comma_app_state::TeamMemberRow, viewer : Strin
   let org = signals::untracked(fn() { team_org(m) })
   let out : Array[mobile_ui::MenuItem] = []
   // (asked first, with what comes of it said under the question)
-  let ask = fn(title : String, body : String, effects : Array[(String, Bool)], confirm : String, hard : Bool, cmd : comma_app_state::MoreCmd, words : String) {
-    phone.dialog.show(title=said(title), message=fn() {
+  let ask = fn(title_fn : () -> String, body : String, effects : Array[(String, Bool)], confirm : String, hard : Bool, cmd : comma_app_state::MoreCmd, words : String) {
+    let cancel_label = if confirm == "team_settings_remove_confirm" { Some(said("team_settings_remove_keep")) } else { None }
+    let msg_fn = fn() {
       let mut all = comma_app::msg(body, args=[("org", org)])
       for e in effects {
         all = all + "\n\n" + comma_app::msg(e.0, args=if e.1 { [("org", org)] } else { [] })
       }
       all
-    }, actions=fn() { [mobile_ui::DialogAction::new(comma_app::msg(confirm), destructive=hard, on_press=fn() { writes.send_said(cmd, words) })] })
+    }
+    let acts_fn = fn() { [mobile_ui::DialogAction::new(comma_app::msg(confirm), destructive=hard, on_press=fn() { writes.send_said(cmd, words) })] }
+    match cancel_label {
+      Some(cl) => phone.dialog.show(title=title_fn, message=msg_fn, cancel_label=cl, actions=acts_fn)
+      None => phone.dialog.show(title=title_fn, message=msg_fn, actions=acts_fn)
+    }
   }
   for a in comma_app::member_actions(viewer, p) {
     let act = a
@@ -389,18 +397,28 @@ fn member_menu(phone : Phone, p : comma_app_state::TeamMemberRow, viewer : Strin
         let words = comma_app::msg("team_settings_role_saved", args=[("name", p.name), ("role", role_name(role))])
         (invar_icons::shield(), fn() {
           if role == "owner" {
-            ask("team_settings_owner_confirm_title", "team_settings_owner_confirm_body", [("team_settings_owner_effect_rights", false), ("team_settings_owner_effect_stay", false)], "team_settings_owner_confirm", false, cmd, words)
+            ask(said("team_settings_owner_confirm_title"), "team_settings_owner_confirm_body", [("team_settings_owner_effect_rights", false), ("team_settings_owner_effect_stay", false)], "team_settings_owner_confirm", false, cmd, words)
           } else if p.is_self && p.role == "owner" {
-            ask("team_settings_demote_self_title", "team_settings_demote_self_body", [], "team_settings_demote_self_confirm", true, cmd, words)
+            ask(said("team_settings_demote_self_title"), "team_settings_demote_self_body", [], "team_settings_demote_self_confirm", true, cmd, words)
           } else {
             writes.send_said(cmd, words)
           }
         })
       }
       comma_app::MemberAction::EditCap => (invar_icons::gauge(), fn() { phone.push("teamcap:" + p.id) })
-      comma_app::MemberAction::Pause => (invar_icons::pause(), fn() { ask("team_settings_pause_title", "team_settings_pause_body", [("team_settings_pause_effect_access", false), ("team_settings_pause_effect_data", true), ("team_settings_pause_effect_seat", false)], "team_settings_pause_confirm", false, comma_app_state::MoreCmd::PauseMember(p.id), comma_app::msg("team_settings_paused", args=[("name", p.name)])) })
+      comma_app::MemberAction::Pause => (invar_icons::pause(), fn() { ask(said("team_settings_pause_title"), "team_settings_pause_body", [("team_settings_pause_effect_access", false), ("team_settings_pause_effect_data", true), ("team_settings_pause_effect_seat", false)], "team_settings_pause_confirm", false, comma_app_state::MoreCmd::PauseMember(p.id), comma_app::msg("team_settings_paused", args=[("name", p.name)])) })
       comma_app::MemberAction::Reinvite => (invar_icons::mail(), fn() { writes.send_said(comma_app_state::MoreCmd::Invite(p.email, ""), comma_app::msg("team_settings_invited", args=[("email", p.email)])) })
-      comma_app::MemberAction::Remove => (invar_icons::trash(), fn() { ask("team_settings_remove_title", "team_settings_remove_body", [("team_settings_remove_effect_archive", true), ("team_settings_remove_effect_seat", false), ("team_settings_remove_effect_rejoin", false)], "team_settings_remove_confirm", true, comma_app_state::MoreCmd::RemoveTeamMember(p.id), comma_app::msg("team_settings_removed", args=[("name", p.name)])) })
+      comma_app::MemberAction::Remove => (invar_icons::trash(), fn() {
+        let member_name = p.name.trim().to_string()
+        let title_fn = fn() {
+          if member_name != "" && org != "" {
+            comma_app::msg("team_settings_remove_title_named", args=[("member", member_name), ("org", org)])
+          } else {
+            comma_app::msg("team_settings_remove_title")
+          }
+        }
+        ask(title_fn, "team_settings_remove_body", [("team_settings_remove_effect_archive", true), ("team_settings_remove_effect_seat", false), ("team_settings_remove_effect_rejoin", false)], "team_settings_remove_confirm", true, comma_app_state::MoreCmd::RemoveTeamMember(p.id), comma_app::msg("team_settings_removed", args=[("name", p.name)]))
+      })
     }
     out.push(mobile_ui::MenuItem::new(comma_app::member_action_words(act), icon~, on_press=go, destructive=act is comma_app::MemberAction::Remove))
   }

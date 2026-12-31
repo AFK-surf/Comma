@@ -498,6 +498,8 @@ export interface ConfirmRequest {
   title: string;
   description: string;
   confirmLabel: string;
+  cancelLabel?: string;
+  busyLabel?: string;
   /** The write; it applies its own result before resolving. */
   action: () => Promise<unknown>;
 }
@@ -521,6 +523,8 @@ export function useConfirm() {
       onClose={close}
       onConfirm={() => write.run(pending.action, () => setPending(null))}
       title={pending.title}
+      {...(pending.cancelLabel ? { cancelLabel: pending.cancelLabel } : {})}
+      {...(pending.busyLabel ? { busyLabel: pending.busyLabel } : {})}
     />
   ) : null;
   return { ask: setPending, dialog };

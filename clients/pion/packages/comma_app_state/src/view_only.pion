@@ -1,0 +1,77 @@
+// The app's model to be only looked at: what a second picture of the app reads, beside the window a person works in (Home
+// as the onboarding shows it: comma_app onboarding_v2_home.pion). What is so is the app's own, by the very signals its
+// window reads. Where it is looked at from (the page, what stands open over it, what is picked, scrolled to or written)
+// is this one's, so that neither moves the other. And it does nothing: what is asked of it goes nowhere
+// (`AppModel::dispatch_said`).
+
+import "signals"
+
+///|
+/// This model to be only looked at: a window just opened, on Home, with nothing over it. What the app comes to know shows
+/// in it, too; what is opened, picked or gone to in the app does not. Home's Spaces and the one open are as they are now
+/// and are told to it from then on (`HomeSpacesModel`'s `layout`, `active`): it may show one that is kept nowhere.
+pub fn AppModel::as_view_only(self : AppModel) -> AppModel {
+  if self.view_only {
+    return self
+  }
+  let own = AppModel::new(tasks=[], threads=[], unread=[], files=[], plugins=[], apps=[], spaces=[], people=[])
+  let home = self.spaces_home
+  own.spaces_home.layout.set(home.layout.untracked())
+  own.spaces_home.active.set(home.active.untracked())
+  AppModel::{
+    ..self,
+    view_only: true,
+    sinks: [],
+    // (the page, those before and after it, and its tab)
+    route: own.route,
+    back_stack: [],
+    forward_stack: [],
+    settings_ways: own.settings_ways,
+    workspace_tabs: own.workspace_tabs,
+    // (what the page and its window say to each other of the sidebars)
+    page_side: own.page_side,
+    page_side_asked: own.page_side_asked,
+    side_min: own.side_min,
+    right_sidebar_open: own.right_sidebar_open,
+    home_thread_over: own.home_thread_over,
+    // (what stands or is held over it)
+    settings: own.settings,
+    palette: own.palette,
+    reply_target: own.reply_target,
+    reply_thread: own.reply_thread,
+    files_held: own.files_held,
+    ui: SurfaceState::{
+      ..self.ui,
+      deck_open: own.ui.deck_open,
+      deck_open_asked: own.ui.deck_open_asked,
+      settled: own.ui.settled,
+      notice: own.ui.notice,
+      notice_queue: own.ui.notice_queue,
+      notices_gone: own.ui.notices_gone,
+      router_open: own.ui.router_open,
+      // (what is asked of the composer, taken by the one that hears of it first, and what is told of the keyboard)
+      router_focus_req: own.ui.router_focus_req,
+      router_interact_rev: own.ui.router_interact_rev,
+      router_read_due: own.ui.router_read_due,
+      other_chat_focused: own.ui.other_chat_focused,
+      key_hands: own.ui.key_hands,
+      draft: own.ui.draft,
+      draft_queue: [],
+      glint: own.ui.glint,
+      glint_thread: own.ui.glint_thread,
+    },
+    more: MoreState::{
+      ..self.more,
+      onboarding: own.more.onboarding,
+      route: own.more.route,
+      search_for: own.more.search_for,
+      step_reveal: own.more.step_reveal,
+      // (what is dictated is for the composer it was asked in)
+      dictation: own.more.dictation,
+      dictation_for: own.more.dictation_for,
+      dictated: own.more.dictated,
+    },
+    rt: RouterThreadsModel::{ ..self.rt, open: own.rt.open, leaving: own.rt.leaving, pane: own.rt.pane, link: own.rt.link },
+    spaces_home: HomeSpacesModel::{ ..own.spaces_home, ready: home.ready, faces: home.faces, refreshing: home.refreshing },
+  }
+}

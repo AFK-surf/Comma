@@ -122,6 +122,206 @@ defmodule Salix.Bindings.LarkMeetingTest do
       assert {:error, :router_current_human_request_required} =
                AgentMeeting.join(ctx.group_id, %{}, Map.put(human, "role", "worker"))
     end
+
+    test "Round 4 P1-4: Lark create_once :exists race appends reuse trigger", ctx do
+      connect_id = seed_connect(ctx, "lark-exists-race")
+      meet_url = "https://meet.google.com/abc-defg-hij"
+
+      meeting_id =
+        "mtg-" <>
+          (SalixStore.Crypto.hex([
+             "comma30-lark-meeting-v1",
+             <<0>>,
+             ctx.tenant_id,
+             <<0>>,
+             ctx.group_id,
+             <<0>>,
+             connect_id,
+             <<0>>,
+             "oc_direct",
+             <<0>>,
+             "om_direct",
+             <<0>>,
+             meet_url
+           ])
+           |> binary_part(0, 24))
+
+      assert {:ok, _doc, _etag} =
+               SalixMeet.Store.create_once(meeting_id,
+                 state: %{
+                   "provider" => "lark",
+                   "tenant_id" => ctx.tenant_id,
+                   "group_id" => ctx.group_id,
+                   "connect_id" => connect_id,
+                   "lark_ref" => %{
+                     "chat_id" => "oc_heal_index",
+                     "chat_type" => "group",
+                     "root_message_id" => "om_root_heal",
+                     "trigger_message_id" => "om_root_heal"
+                   },
+                   "meet_url" => meet_url,
+                   "status" => "provisioning",
+                   "pending_triggers" => [
+                     %{"type" => "meeting_trigger", "event_id" => "ev-existing"}
+                   ]
+                 }
+               )
+
+      SystemsRuntime.put_env(:salix_meet, :runtime_driver, fn _doc -> {:error, :test_runtime} end)
+      source_message_id = "im_provider:lark:#{connect_id}:om_direct"
+
+      assert {:ok,
+              %{"meeting_id" => ^meeting_id, "status" => "already_active", "provider" => "lark"}} =
+               AgentMeeting.join(
+                 ctx.group_id,
+                 %{},
+                 tool_context(ctx, source_message_id, connect_id, "user", "ou_direct_human")
+               )
+
+      assert {:ok, %{"state" => state}, _etag} = SalixMeet.Store.get(meeting_id)
+      event_ids = Enum.map(SalixMeet.Meeting.pending_triggers(state), & &1["event_id"])
+      assert "ev-existing" in event_ids
+      assert length(event_ids) == 2
+    end
+
+    test "Round 5 P1-4: Lark same-thread active google meet heals source index and appends reuse trigger",
+         ctx do
+      connect_id = seed_connect(ctx, "lark-heal-index")
+      meet_url = "https://meet.google.com/abc-defg-hij"
+
+      meeting_id =
+        "mtg-" <>
+          (SalixStore.Crypto.hex([
+             "comma30-lark-meeting-v1",
+             <<0>>,
+             ctx.tenant_id,
+             <<0>>,
+             ctx.group_id,
+             <<0>>,
+             connect_id,
+             <<0>>,
+             "oc_heal_index",
+             <<0>>,
+             "om_root_heal",
+             <<0>>,
+             meet_url
+           ])
+           |> binary_part(0, 24))
+
+      assert {:ok, _doc, _etag} =
+               SalixMeet.Store.create_once(meeting_id,
+                 state: %{
+                   "provider" => "lark",
+                   "tenant_id" => ctx.tenant_id,
+                   "group_id" => ctx.group_id,
+                   "connect_id" => connect_id,
+                   "lark_ref" => %{
+                     "chat_id" => "oc_heal_index",
+                     "chat_type" => "group",
+                     "root_message_id" => "om_root_heal",
+                     "trigger_message_id" => "om_root_heal"
+                   },
+                   "meet_url" => meet_url,
+                   "status" => "provisioning",
+                   "pending_immediate_join" => true,
+                   "pending_triggers" => [
+                     %{"type" => "meeting_trigger", "event_id" => "ev-first"}
+                   ]
+                 }
+               )
+
+      assert {:ok, ^meeting_id, _} =
+               SalixMeet.Store.find_active_google_meet(ctx.group_id, meet_url)
+
+      test_pid = self()
+
+      SystemsRuntime.put_env(:salix_meet, :runtime_driver, fn _doc ->
+        send(test_pid, {:join_worker, self()})
+
+        receive do
+          :release_lark_heal -> {:ok, %{"status" => "joining"}}
+        end
+      end)
+
+      source_message_id = "im_provider:lark:#{connect_id}:om_second_heal"
+
+      assert {:ok,
+              %{"meeting_id" => ^meeting_id, "status" => "already_active", "provider" => "lark"}} =
+               AgentMeeting.join(ctx.group_id, %{}, %{
+                 "agent_id" => ctx.router_id,
+                 "group_id" => ctx.group_id,
+                 "role" => "router",
+                 "acting" =>
+                   SalixStore.ActingPerson.encode(
+                     {:person,
+                      %{
+                        "provider" => "lark",
+                        "agent_group_id" => ctx.group_id,
+                        "source_actor_type" => "provider_user",
+                        "source_message_id" => source_message_id,
+                        "source_text" => "join #{meet_url}",
+                        "provider_context" => %{
+                          "connect_id" => connect_id,
+                          "chat_id" => "oc_heal_index",
+                          "chat_type" => "group",
+                          "root_message_id" => "om_root_heal",
+                          "message_id" => "om_second_heal",
+                          "sender_type" => "user",
+                          "sender_open_id" => "ou_heal"
+                        }
+                      }, source_message_id}
+                   )
+               })
+
+      worker_pid =
+        receive do
+          {:join_worker, pid} -> pid
+        end
+
+      try do
+        assert {:ok, %{"state" => state}, _etag} = SalixMeet.Store.get(meeting_id)
+        event_ids = Enum.map(SalixMeet.Meeting.pending_triggers(state), & &1["event_id"])
+        assert "ev-first" in event_ids
+        assert length(event_ids) == 2
+
+        # Source index is now healed: a different Meet URL in the same thread is rejected.
+        other_source_id = "im_provider:lark:#{connect_id}:om_third_heal"
+
+        assert {:error, :meeting_thread_has_different_meeting} =
+                 AgentMeeting.join(ctx.group_id, %{}, %{
+                   "agent_id" => ctx.router_id,
+                   "group_id" => ctx.group_id,
+                   "role" => "router",
+                   "acting" =>
+                     SalixStore.ActingPerson.encode(
+                       {:person,
+                        %{
+                          "provider" => "lark",
+                          "agent_group_id" => ctx.group_id,
+                          "source_actor_type" => "provider_user",
+                          "source_message_id" => other_source_id,
+                          "source_text" => "join https://meet.google.com/xyz-uvwx-rst",
+                          "provider_context" => %{
+                            "connect_id" => connect_id,
+                            "chat_id" => "oc_heal_index",
+                            "chat_type" => "group",
+                            "root_message_id" => "om_root_heal",
+                            "message_id" => "om_third_heal",
+                            "sender_type" => "user",
+                            "sender_open_id" => "ou_heal"
+                          }
+                        }, other_source_id}
+                     )
+                 })
+      after
+        ref = Process.monitor(worker_pid)
+        send(worker_pid, :release_lark_heal)
+
+        receive do
+          {:DOWN, ^ref, :process, ^worker_pid, _} -> :ok
+        end
+      end
+    end
   end
 
   describe "action-item owners" do

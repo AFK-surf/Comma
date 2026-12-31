@@ -525,7 +525,11 @@ fn kept_space_theme(t : SpaceTheme) -> SpaceTheme {
 /// The JSON every client and the server keep: `{ mode, points: [{ x, y }], intensity, grain }`. What is drawn from it is
 /// never in it, so the drawing can change without touching what people have.
 pub fn encode_space_theme(t : SpaceTheme) -> json::Json {
-  let k = kept_space_theme(t)
+  space_theme_json(kept_space_theme(t))
+}
+
+// Drafts keep the wheel positions at full precision until the Space is saved.
+fn space_theme_json(k : SpaceTheme) -> json::Json {
   json::Json::obj([
     ("mode", json::Json::str(match k.mode {
       SpaceThemeMode::ThemeAuto => "auto"

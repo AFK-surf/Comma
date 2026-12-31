@@ -1951,7 +1951,7 @@ async function createElectronMainContext() {
     clearBrowserSidebarPartitionStorage,
     browserHybridPasskeys: createHybridPasskeys(),
     browserSitePermissionPlatform: createSitePermissionPlatform(
-      app.getLocale(),
+      () => electronMainLocale,
       new SitePermissionMenuWindow({
         onStateChanged: (state) =>
           appContext?.nativeEventBus.emit(sitePermissionMenuChangedEvent, state),

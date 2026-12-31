@@ -1,0 +1,672 @@
+// What happens on the onboarding's stage (onboarding_v2.pion), over the drawing: one message sent from a phone
+// (onboarding_v2_phone.pion) and seen to in Comma's own chat, and one mail seen, answered and reported back, a part for
+// each thing a Mac has to allow. Only what a step is about is real; round it stands the drawing (onboarding_v2_wire.pion).
+// Each is laid out once, whole, and shown by a clock that ends; none of it is in the app's model. The people and what they
+// write are made up.
+
+import "comma_app_state"
+import "comma_tokens"
+import "comma_ui"
+import "paint"
+import "signals"
+import "ui"
+import "ui_svg"
+import "view"
+
+// (the message's way, in ms: sent, seen on the Mac, handed out, done, answered on both)
+let ob_talk_ms : Double = 5200.0
+
+// (the mail's way, a part for each grant, of what that is for: read; answered, up to Send; pressed, where the hand that does
+// it may (`ObStage::hand`), and told of)
+let ob_work_parts : Array[(Double, Double)] = [(0.0, 3000.0), (3000.0, 6120.0), (6120.0, 8300.0)]
+
+// (how far into each a cut to it goes: past what the one before still has on the stage as it starts)
+let ob_work_cut : Array[Double] = [0.0, 200.0, 0.0]
+
+// (a hand's typing: it starts, it runs, it comes to its end)
+fn ob_typed(s : Double) -> Double {
+  s * s * (3.0 - 2.0 * s)
+}
+
+///|
+/// What a step has on the stage beside Comma's window, drawn for `ob_board` and scaled to the stage. Built as its turn comes
+/// (`ObStage::builds`) or with its step, and kept from then on; `body` says when it is there to be seen.
+fn ObStage::board(self : ObStage, st : view::View, step : comma_app_state::ObStep, slice : Int, body : (view::View) -> Unit) -> Unit {
+  let f = self.f
+  if f.k <= 0.0 {
+    return
+  }
+  st.show(self.due(step, slice), fn(b : view::View) -> Unit {
+    let _ = b
+    .over(.Is(true), edges=(Some(f.stage.0), Some(f.stage.1), None, None))
+    .width(.Is(Some(f.room.0)))
+    .height(.Is(Some(f.room.1)))
+    .points(.Is(false))
+    .scale(.Is(f.k), about=view::Pivot::At(0.0, 0.0))
+    ob_seen_at.provide_is(b, f.k)
+    body(b)
+  })
+}
+
+// (whether the `slice`th part is to be there: its turn has come, or its step has, where the row of steps has that one)
+fn ObStage::due(self : ObStage, step : comma_app_state::ObStep, slice : Int) -> () -> Bool {
+  let now = signals::computed(fn(_) { self.now.steps.get().contains(step) && (self.built.get() >= slice || self.now.shown.get() == Some(step)) })
+  fn() { now.get() }
+}
+
+fn ObStage::demos(self : ObStage, st : view::View) -> Unit {
+  self.board(st, comma_app_state::ObStep::ObRouter, 2, fn(b) { self.phone(b) })
+  let on_the_mac = fn(slice : Int, cut : Bool, body : (view::View) -> Unit) {
+    self.board(st, comma_app_state::ObStep::ObMac, slice, fn(b) {
+      self.beside(b, cut~)
+      body(b)
+    })
+  }
+  // (the mail's own line stays where it is whatever part is told)
+  on_the_mac(6, false, fn(b) { self.seen(b) })
+  on_the_mac(7, true, fn(b) { self.acted(b) })
+  on_the_mac(8, true, fn(b) { self.told(b) })
+}
+
+// (on the plane beside Comma's window: there while any of it is on the stage, and no longer than the ground it is drawn on;
+// `cut`: and while its story is not being cut, which takes all of it out of sight and back as one)
+fn ObStage::beside(self : ObStage, b : view::View, cut~ : Bool = false) -> Unit {
+  let _ = b
+  .drawn_off(.By(fn() { (self.desk_off(b), 0.0) }), exact=true)
+  .alpha(.By(fn() { let at = self.strip.shown(b); if at > 0.0 && at < 2.0 { 1.0 - self.sunk(b) } else { 0.0 } }))
+  if cut {
+    let _ = b.group_alpha(.By(fn() { self.dip.shown(b) }))
+  }
+}
+
+// (of two things in one place, how much there is of the first (0) or the second (1), `share` of the way from one to the
+// other: one is gone before the other comes)
+fn ob_turn(share : Double, i : Int) -> Double {
+  let half = ob_part(share, i.to_double() * 0.5, 0.5)
+  if i == 1 { half } else { 1.0 - half }
+}
+
+// (a part placed at `x`, `y`, `w` wide)
+fn ob_at(parent : view::View, x : Double, y : Double, w : Double, body : (view::View) -> Unit) -> Unit {
+  let _ = parent.box(fn(b : view::View) -> Unit {
+    let _ = b.over(.Is(true), edges=(Some(x), Some(y), None, None)).width(.Is(Some(w))).points(.Is(false))
+    body(b)
+  })
+}
+
+// (comes in at `from` on the clock: up a little, and into sight)
+fn ob_said(b : view::View, clock : comma_ui::Eased, from : Double, rise~ : Double = comma_tokens::space_lg, ms~ : Double = 420.0) -> Unit {
+  let at = fn() { ob_part(clock.shown(b), from, ms) }
+  let _ = b.alpha(.By(at)).drawn_off(.By(fn() { (0.0, (1.0 - at()) * rise) }), exact=true)
+}
+
+// (by night the light catches the top of what stands off the drawing: half a point under its line)
+fn ob_lit_top() -> Array[paint::InsetShadow] {
+  if comma_ui::is_dark() { [paint::inset_shadow(color=comma_ui::alpha(comma_tokens::palette_alpha_white100, 0.09), dy=1.0)] } else { [] }
+}
+
+// (what floats over the drawing: solid, one line round it, a wide soft shadow)
+fn ob_card(v : view::View, r : Double, ground~ : () -> Int64 = fn() { comma_ui::colors().bg_popup_primary }) -> Unit {
+  comma_ui::face(v, fn() { r }, ground, radius=r,
+    edge=fn() { (comma_tokens::border_width_0_5, if comma_ui::is_dark() { comma_ui::alpha(comma_tokens::palette_alpha_white100, 0.13) } else { comma_ui::alpha(comma_ui::colors().text_primary, 0.13) }) },
+    insets=ob_lit_top,
+    shadow=fn() { comma_ui::elevation(point_floating_shadow_light, point_floating_shadow_dark) })
+}
+
+// (Comma's own bubble where there is no page under it, only the drawing: it stands off it as a card does)
+fn ob_answers(parent : view::View, says : String) -> Unit {
+  let _ = agent_bubble(parent, fn(g) {
+    comma_ui::face(g, fn() { comma_tokens::radius_3xl }, fn() { comma_ui::colors().bg_popup_primary }, radius=comma_tokens::radius_3xl, edge=fn() { (comma_tokens::border_width_0_5, comma_ui::colors().border_primary) }, shadow=fn() { comma_ui::elevation(comma_tokens::shadow_sm, comma_tokens::shadow_dark_sm) })
+    let _ = words_node(g, fn() { says }, comma_tokens::type_small, fn() { comma_ui::colors().text_primary }, wrap=true)
+  })
+}
+
+// (the message's colours in the app it is sent from. iMessage's own is blue, green is what SMS wears; dark enough for
+// its white words, 4.75 to 1. Telegram's by night is its own deep blue, 8 to 1, where the app's list has the day's)
+fn ob_sent_colors(channel : String) -> (Int64, Int64) {
+  match channel {
+    "imessage" => (0x006FE6FFL, 0xFFFFFFFFL)
+    "telegram" if comma_ui::is_dark() => (0x2B5278FFL, 0xFFFFFFFFL)
+    _ => platform_bubble_colors(channel, comma_ui::is_dark()).unwrap_or((0x006FE6FFL, 0xFFFFFFFFL))
+  }
+}
+
+// (between two channels' while one gives way to the other)
+fn ObStage::sent(self : ObStage, v : view::View) -> (Int64, Int64) {
+  let mut out = ob_sent_colors(comma_app_state::ob_channel_ids[0])
+  let mut all = self.worn[0].shown(v)
+  for i in 1..<self.worn.length() {
+    let share = self.worn[i].shown(v)
+    if share > 0.0 {
+      let c = ob_sent_colors(comma_app_state::ob_channel_ids[i])
+      all += share
+      out = (comma_ui::mix(c.0, share / all, out.0), comma_ui::mix(c.1, share / all, out.1))
+    }
+  }
+  out
+}
+
+// --- One message, two screens ---------------------------------------------------------------------------------------
+
+// (what is asked, that it is taken, its two tasks, what is answered, when)
+fn ob_talk_words() -> (String, String, String, String, String, String) {
+  (
+    msg("onboarding_v2_story_ask"),
+    msg("onboarding_v2_story_taken"),
+    msg("onboarding_v2_story_move"),
+    msg("onboarding_v2_story_dinner"),
+    msg("onboarding_v2_story_done"),
+    "9:41",
+  )
+}
+
+// (where the conversation stands in Home's canvas, in the window's points: as wide as what shows of it, its foot over
+// the message field)
+let ob_talk_x : (Double, Double) = (412.0, 864.0)
+
+// (how much farther across it stands on a wider stage, in the middle of what shows of the canvas; and how much lower than
+// the window's own message field its foot is: phone, conversation and field are one picture, drawn for a window this tall
+// and in the middle of a taller stage)
+let ob_talk_tall : Double = 776.0
+
+fn ObStage::talk_off(self : ObStage) -> (Double, Double) {
+  let (wide, tall) = self.f.room
+  ((wide - ob_board.0) / 2.0, ob_talk_tall - self.host.window.3 + (tall - ob_board.1) / 2.0)
+}
+
+///|
+/// The Router's conversation in Comma's own chat: what came from the phone, wearing its app's colour and mark, the two
+/// tasks made of it, and the answer. It goes up by its own height as the phone's does.
+fn ObStage::talk_in_home(self : ObStage, win : view::View) -> Unit {
+  let (aside, low) = self.talk_off()
+  win.show(self.due(comma_app_state::ObStep::ObRouter, 1), fn(v : view::View) -> Unit {
+    let _ = v.over(.Is(true)).points(.Is(false)).alpha(.By(fn() { self.talks.shown(v) }))
+    // (the canvas, less the message field)
+    let (top, foot) = (ob_canvas_y + 1.0, ob_field_at(self.host.window, ob_field_line(win)).1 + low)
+    let _ = v.box(fn(port : view::View) -> Unit {
+      let _ = port.over(.Is(true), edges=(Some(ob_canvas_x + 1.0 + aside), Some(top), None, None)).width(.Is(Some(ob_talk_x.1 - ob_canvas_x + comma_tokens::space_7xl))).height(.Is(Some(foot - top))).clips(.Is(true)).fades(.Is((0.0, comma_tokens::space_6xl, 0.0, 0.0)))
+      self.talk_words(port)
+    })
+  })
+}
+
+fn ObStage::talk_words(self : ObStage, port : view::View) -> Unit {
+  let (said, taken, first, second, answer, time) = ob_talk_words()
+  let t = self.talk
+  let w = ob_talk_x.1 - ob_talk_x.0
+  let news : Array[(view::View, Double)] = []
+  let _ = port.box(fn(col : view::View) -> Unit {
+    let _ = col.over(.Is(true), edges=(Some(ob_talk_x.0 - ob_canvas_x - 1.0), None, None, Some(comma_tokens::space_5xl))).width(.Is(Some(w)))
+    let part = fn(at : Double, gap : Double, body : (view::View) -> Unit) {
+      let _ = col.box(fn(p : view::View) -> Unit {
+        let _ = p.padding(.Is((0.0, gap, 0.0, 0.0)))
+        news.push((p, at))
+        let _ = p.box(fn(b : view::View) -> Unit {
+          let _ = b.group_alpha(.By(fn() { ob_part(t.shown(b), at + 60.0, 260.0) }))
+          body(b)
+        })
+      })
+    }
+    // (what was said before, in lines: as much of it as fills the canvas before anything is said)
+    let _ = col.box(fn(old : view::View) -> Unit {
+      let older = 290.0
+      let _ = old.height(.Is(Some(older + 372.0)))
+      let asked = fn(top : Double, wide : Double) {
+        ob_ring(old, w - wide, top, wide, 40.0, 20.0)
+        ob_bar(old, w - wide + 18.0, top + 20.0, wide - 36.0)
+      }
+      let lines = fn(top : Double, widths : Array[Double]) {
+        for i, l in widths {
+          ob_bar(old, 13.0, top + 20.0 * i.to_double(), l)
+        }
+      }
+      lines(6.0, [286.0])
+      asked(52.0, 232.0)
+      lines(122.0, [360.0, 296.0, 382.0, 142.0])
+      asked(226.0, 148.0)
+      lines(older + 6.0, [318.0, 236.0])
+      asked(older + 52.0, 208.0)
+      lines(older + 122.0, [342.0, 378.0, 160.0])
+      ob_ring(old, 0.0, older + 190.0, 252.0, 56.0, comma_tokens::radius_xl)
+      ob_glyph(old, "FileTextIcon", 28.0, older + 218.0, side=20.0)
+      ob_bar(old, 50.0, older + 211.0, 132.0)
+      ob_bar(old, 50.0, older + 226.0, 68.0, h=5.0)
+      asked(older + 270.0, 164.0)
+      lines(older + 340.0, [226.0])
+    })
+    // (from the phone: the mark of the app it came by, and its colour)
+    part(900.0, comma_tokens::space_md, fn(b) {
+      let _ = b.gap(.Is(comma_tokens::space_sm))
+      self.source(b, w, time)
+      let _ = user_bubble(b, said, colors_override=fn() { Some(self.sent(b)) })
+    })
+    part(1500.0, comma_tokens::space_2xl, fn(b) { ob_answers(b, taken) })
+    part(1850.0, comma_tokens::space_md, fn(b) {
+      let _ = b.row(.Is(true)).gap(.Is(comma_tokens::space_lg))
+      let each = (w - comma_tokens::space_lg) / 2.0
+      ob_task(b, t, each, fn(tile) { let _ = comma_ui::brand_logo_node(tile, "GoogleCalendarProviderLogo", comma_tokens::space_2xl) }, None, first, msg("onboarding_v2_story_move_about"), msg("onboarding_v2_story_move_now"), msg("onboarding_v2_story_move_then"), 0.0, 2900.0)
+      ob_task(b, t, each, fn(tile) { let _ = comma_ui::icon_node(tile, ic("UtensilsFilledIcon"), comma_ui::tw(4.5), fn() { comma_tokens::palette_alpha_white100 }) }, Some((0xFF9F4AFFL, 0xF26B1DFFL)), second, msg("onboarding_v2_story_dinner_about"), msg("onboarding_v2_story_dinner_now"), msg("onboarding_v2_story_dinner_then"), 130.0, 3500.0)
+    })
+    part(ob_dots.1, comma_tokens::space_lg, fn(b) { ob_answers(b, answer) })
+    // (it stands lower by what is not said yet, and goes up as that is: told of all its parts, so once they are there)
+    let _ = col.drawn_off(.By(fn() {
+      let mut down = 0.0
+      for n in news {
+        let h = match n.0.laid_size_told() { Some(size) => size.1; None => 0.0 }
+        down += h * (1.0 - ob_part(t.shown(col), n.1, 460.0))
+      }
+      (0.0, down)
+    }), exact=true)
+  })
+}
+
+// (whose app a message came by: its mark and its name in a capsule over the bubble, the capsule as wide as the name that
+// shows: each name laid out, the ground drawn to it)
+fn ObStage::source(self : ObStage, b : view::View, w : Double, time : String) -> Unit {
+  let role = comma_tokens::type_mini
+  let (h, lead, tail, mark, gap) = (comma_ui::tw(6.0), comma_tokens::space_sm, comma_tokens::space_md + comma_tokens::space_xxs, comma_tokens::space_xl, comma_tokens::space_xs + 1.0)
+  let wide = fn(i : Int) -> Double { lead + mark + gap + ui::measure_text_width(ob_channel_look(comma_app_state::ob_channel_ids[i]).1, role.size, weight=comma_tokens::weight_medium).ceil() + tail }
+  let widths = [wide(0), wide(1), wide(2)]
+  let _ = b.box(fn(row : view::View) -> Unit {
+    let _ = row.height(.Is(Some(h)))
+    // (as wide as the channel worn, or on its way from one to the other)
+    let now = fn(v : view::View) -> Double {
+      let mut sum = 0.0
+      let mut all = 0.0
+      for i, x in widths {
+        let share = self.worn[i].shown(v)
+        sum += x * share
+        all += share
+      }
+      if all > 0.0 { sum / all } else { widths[0] }
+    }
+    ob_at(row, 0.0, 0.0, w, fn(g) {
+      let _ = g.height(.Is(Some(h))).ground_drawn(.By(fn() { let less = w - now(g); view::GroundShape::{ dx: less, dy: 0.0, dw: -less, dh: 0.0, corners: None } }))
+      comma_ui::face(g, fn() { h / 2.0 }, fn() { comma_ui::colors().main_panel_bg }, radius=h / 2.0, edge=fn() { (comma_tokens::border_width_0_5, comma_ui::colors().border_primary) }, shadow=fn() { comma_ui::elevation(comma_tokens::shadow_xs, comma_tokens::shadow_dark_xs) })
+    })
+    for i, id in comma_app_state::ob_channel_ids {
+      ob_at(row, w - widths[i] + lead, 0.0, widths[i] - lead, fn(x) {
+        // (one name is gone before the next comes, never one over the other)
+        let _ = x.height(.Is(Some(h))).row(.Is(true)).gap(.Is(gap)).lines_up(.Is(Some(view::Along::Middle))).alpha(.By(fn() { ob_part(self.worn[i].shown(x), 0.5, 0.5, ease=fn(s) { s }) }))
+        let _ = comma_ui::brand_logo_node(x, ob_channel_look(id).0, mark)
+        let _ = words_node(x, fn() { ob_channel_look(id).1 }, role, fn() { comma_ui::colors().text_secondary }, weight=comma_tokens::weight_medium, max_lines=1)
+      })
+    }
+    ob_at(row, 0.0, 0.0, w, fn(x) {
+      let _ = x.height(.Is(Some(h))).row(.Is(true)).lines_up(.Is(Some(view::Along::Middle))).lies_along(.Is(view::Lies::End))
+      .drawn_off(.By(fn() { (-now(x) - comma_tokens::space_md, 0.0) }), exact=true)
+      let _ = words_node(x, fn() { time }, role, fn() { comma_ui::colors().text_tertiary }, tabular=true)
+    })
+  })
+}
+
+///|
+/// A task as the chat hands it out: whose work it is, by the app it is done in; under a hairline, where it has got to. It
+/// turns while it runs, a light going along its words; done, its mark comes up green and its words say what came of it.
+fn ob_task(row : view::View, t : comma_ui::Eased, w : Double, mark : (view::View) -> Unit, dress : Option[(Int64, Int64)], title : String, about : String, now : String, then : String, from : Double, done_at : Double) -> Unit {
+  let c = fn() { comma_ui::colors() }
+  let done = fn(v : view::View) -> Double { ob_part(t.shown(v), done_at, 260.0, ease=fn(s) { s }) }
+  let _ = row.box(fn(card : view::View) -> Unit {
+    let _ = card.width(.Is(Some(w))).shrink(.Is(0.0))
+    .group_alpha(.By(fn() { ob_part(t.shown(card), 1850.0 + from, 300.0) }))
+    .drawn_off(.By(fn() { (0.0, (1.0 - ob_part(t.shown(card), 1850.0 + from, 460.0)) * comma_tokens::space_lg) }), exact=true)
+    comma_ui::face(card, fn() { comma_tokens::radius_xl }, fn() { c().todo_kanban_bg_card_primary }, radius=comma_tokens::radius_xl, edge=fn() { (comma_tokens::border_width_0_5, c().border_primary) }, insets=ob_lit_top, shadow=fn() { comma_ui::elevation(comma_tokens::shadow_md, comma_tokens::shadow_dark_md) })
+    let _ = card.box(fn(head : view::View) -> Unit {
+      let _ = head.row(.Is(true)).gap(.Is(comma_ui::tw(2.5))).lines_up(.Is(Some(view::Along::Middle))).padding(.Is((comma_tokens::space_lg, comma_tokens::space_lg, comma_tokens::space_lg, comma_tokens::space_lg)))
+      let _ = head.box(fn(tile : view::View) -> Unit {
+        let side = comma_ui::tw(8.0)
+        let _ = tile.width(.Is(Some(side))).height(.Is(Some(side))).shrink(.Is(0.0)).lines_up(.Is(Some(view::Along::Middle))).lies_along(.Is(view::Lies::Middle))
+        comma_ui::face(tile, fn() { comma_tokens::radius_md }, fn() { match dress { Some(d) => d.1; None => comma_tokens::palette_alpha_white100 } }, radius=comma_tokens::radius_md, gradient=fn() { match dress { Some(d) => Some(paint::linear_gradient(from=d.0, to=d.1)); None => None } }, edge=fn() { (comma_tokens::border_width_0_5, 0x0000001FL) })
+        mark(tile)
+      })
+      let _ = head.box(fn(x : view::View) -> Unit {
+        let _ = x.grow(.Is(1.0)).shrink(.Is(1.0)).min_width(.Is(Some(0.0)))
+        let _ = words_node(x, fn() { title }, comma_tokens::type_small, fn() { c().text_primary }, weight=comma_tokens::weight_medium, max_lines=1)
+        let _ = words_node(x, fn() { about }, comma_ui::with_line(comma_tokens::type_mini, comma_tokens::type_micro.line), fn() { c().text_tertiary }, max_lines=1)
+      })
+    })
+    let _ = card.box(fn(rule : view::View) -> Unit { let _ = rule.height(.Is(Some(comma_tokens::border_width_0_5))).ground(.By(fn() { c().border_primary })) })
+    let _ = card.box(fn(foot : view::View) -> Unit {
+      let _ = foot.row(.Is(true)).gap(.Is(comma_tokens::space_md)).lines_up(.Is(Some(view::Along::Middle))).height(.Is(Some(comma_ui::tw(9.0)))).padding(.Is((comma_tokens::space_lg, 0.0, comma_tokens::space_lg, 0.0)))
+      let side = comma_tokens::space_xl
+      let _ = foot.box(fn(slot : view::View) -> Unit {
+        let _ = slot.width(.Is(Some(side))).height(.Is(Some(side))).shrink(.Is(0.0))
+        let _ = slot.box(fn(g : view::View) -> Unit {
+          let _ = g.over(.Is(true)).alpha(.By(fn() { 1.0 - done(g) }))
+          let _ = comma_ui::icon_node(g, ic("LoadingCircleIcon"), side, fn() { c().text_tertiary }).turn(.By(fn() { t.shown(g) / 1000.0 * 6.283185307179586 }))
+        })
+        let _ = slot.box(fn(g : view::View) -> Unit {
+          let pop = fn() { ob_part(t.shown(g), done_at + 60.0, 320.0) }
+          let _ = g.over(.Is(true)).alpha(.By(fn() { done(g) })).scale(.By(fn() { 0.6 + 0.4 * pop() }))
+          let _ = comma_ui::icon_node(g, ic("CircleCheckFilledIcon"), side, fn() { c().fg_success_primary })
+        })
+      })
+      let _ = foot.box(fn(l : view::View) -> Unit {
+        let _ = l.grow(.Is(1.0)).shrink(.Is(1.0)).min_width(.Is(Some(0.0)))
+        for i, says in [now, then] {
+          let _ = l.box(fn(x : view::View) -> Unit {
+            let _ = x.over(.Is(i == 1), edges=(Some(0.0), Some(0.0), Some(0.0), None)).alpha(.By(fn() { ob_turn(done(x), i) }))
+            let line = words_node(x, fn() { says }, comma_tokens::type_mini, fn() { if i == 1 { c().text_primary } else { c().text_secondary } }, weight=if i == 1 { comma_tokens::weight_medium } else { comma_tokens::weight_regular }, max_lines=1)
+            if i == 0 {
+              ob_shines(line, says, comma_tokens::type_mini.size, fn() { t.shown(line) - 1850.0 }, fn() { c().text_secondary })
+            }
+          })
+        }
+      })
+    })
+  })
+}
+
+// (a light going along words while they say what is being done (quick_cua.pion `cua_glyph`), by a clock)
+fn ob_shines(line : view::View, says : String, size : Double, clock : () -> Double, ink : () -> Int64) -> Unit {
+  let room = ui::measure_text_width(says, size, weight=comma_tokens::weight_regular)
+  let _ = line.glyphs_by_some(.By(fn() -> Option[(Double, Double, Int64)] {
+    let q = clock() / 1400.0
+    Some((cua_band_mid(q - q.floor(), room), 0.3 * room, ink()))
+  }), cua_glyph)
+}
+
+// --- One mail, three grants ------------------------------------------------------------------------------------------
+
+// (macOS Mail's own mark, small: an envelope on blue)
+fn ob_mail_mark(parent : view::View, side : Double) -> Unit {
+  let _ = parent.box(fn(m : view::View) -> Unit {
+    let _ = m.width(.Is(Some(side))).height(.Is(Some(side))).shrink(.Is(0.0)).lines_up(.Is(Some(view::Along::Middle))).lies_along(.Is(view::Lies::Middle))
+    comma_ui::face(m, fn() { side * 0.26 }, fn() { 0x1D8BF8FFL }, radius=side * 0.26, gradient=fn() { Some(paint::linear_gradient(from=0x52C1FFFFL, to=0x1777F2FFL)) })
+    let _ = comma_ui::icon_node(m, ic("MailFilledIcon"), side * 0.7, fn() { comma_tokens::palette_alpha_white100 })
+  })
+}
+
+// (the line that is read in the mail, on the board: its place among the drawn ones, as wide as they are)
+let ob_line_at : (Double, Double, Double, Double) = (492.0, 262.0, 408.0, 88.0)
+
+///|
+/// Seen: the one line of the mail that is about something, pointed at, asked about, and answered from what is on the
+/// screen, in Point to Ask's own card (point_ask.pion).
+fn ObStage::seen(self : ObStage, b : view::View) -> Unit {
+  let t = self.work
+  let c = fn() { comma_ui::colors() }
+  let there = fn(v : view::View, from : Double, ms : Double) -> Double { let at = t.shown(v); ob_part(at, from, ms) * (1.0 - ob_part(at, 3000.0, 200.0)) * self.dip.shown(v) }
+  let (lx, ly, lw, lh) = ob_line_at
+  ob_box(b, lx, ly, lw, lh, fn(slot) {
+    let _ = slot.lies_along(.Is(view::Lies::Middle))
+    let _ = slot.box(fn(line : view::View) -> Unit {
+      let _ = line.padding(.Is((comma_tokens::space_lg, comma_ui::tw(2.5), comma_tokens::space_lg, comma_ui::tw(2.5))))
+      let _ = line.box(fn(m : view::View) -> Unit {
+        let _ = m.over(.Is(true)).alpha(.By(fn() { there(m, 500.0, 260.0) })).scale(.By(fn() { 1.02 - 0.02 * there(m, 500.0, 320.0) }))
+        comma_ui::face(m, fn() { comma_tokens::radius_lg }, fn() { comma_ui::alpha(c().bg_brand_solid, if comma_ui::is_dark() { 0.12 } else { 0.06 }) }, radius=comma_tokens::radius_lg, edge=fn() { (1.5, c().bg_brand_solid) })
+      })
+      let _ = words_node(line, fn() { msg("onboarding_v2_story_mail_line") }, comma_tokens::type_regular, fn() { c().text_primary }, wrap=true)
+    })
+  })
+  let asked = msg("onboarding_v2_story_mail_asked")
+  let answer = msg("onboarding_v2_story_mail_answer")
+  let w = comma_ui::tw(95.0)
+  ob_at(b, lx - comma_tokens::space_7xl - comma_tokens::space_2xl, ly + lh + comma_tokens::space_sm, w, fn(p) {
+    let at = fn() { there(p, 820.0, 380.0) }
+    let _ = p.group_alpha(.By(at)).scale(.By(fn() { 0.96 + 0.04 * at() }), about=view::Pivot::At(0.24, 0.0))
+    ob_card(p, comma_tokens::radius_2xl, ground=fn() { c().main_panel_bg })
+    let pad = comma_tokens::space_xl
+    let _ = p.box(fn(head : view::View) -> Unit {
+      point_row(head)
+      let _ = head.height(.Is(Some(router_header_height))).padding(.Is((pad, 0.0, comma_tokens::space_lg, 0.0)))
+      ob_mail_mark(head, point_label_logo)
+      let _ = words_node(head, fn() { msg("mail_preview_label") }, comma_tokens::type_mini, fn() { c().text_secondary })
+      let _ = words_node(head, fn() { msg("onboarding_v2_story_mail_subject") }, comma_tokens::type_mini, fn() { c().text_primary }, weight=comma_tokens::weight_semibold, max_lines=1)
+      let _ = spring_node(head)
+      let _ = comma_ui::close_button_node(head, fn() { msg("common_close") }, fn() { () }, size=.CloseLg)
+      let _ = head.box(fn(rule : view::View) -> Unit { let _ = rule.over(.Is(true), edges=(Some(0.0), None, Some(0.0), Some(0.0))).height(.Is(Some(comma_tokens::border_width_0_5))).ground(.By(fn() { c().border_primary })) })
+    })
+    let _ = p.box(fn(body : view::View) -> Unit {
+      let _ = body.padding(.Is((pad, comma_tokens::space_xl, pad, comma_tokens::space_lg))).gap(.Is(comma_tokens::space_lg))
+      let _ = body.box(fn(r : view::View) -> Unit {
+        ob_said(r, t, 1050.0, ms=300.0)
+        let _ = user_bubble(r, asked)
+      })
+      let _ = body.box(fn(r : view::View) -> Unit {
+        ob_said(r, t, 1650.0, ms=360.0)
+        let _ = r.padding(.Is((0.0, comma_tokens::space_xxs, comma_tokens::space_5xl, comma_tokens::space_xs)))
+        let _ = agent_bubble(r, fn(g) {
+          let _ = words_node(g, fn() { answer }, comma_tokens::type_small, fn() { c().text_primary }, wrap=true, pretty=true)
+          let _ = comma_ui::bubble_tail_node(g, comma_ui::BubbleSide::Others, fn() { c().markdown_bg_message })
+        })
+      })
+      // (its message field, at rest)
+      let _ = body.box(fn(bar : view::View) -> Unit {
+        point_row(bar)
+        let _ = bar.height(.Is(Some(point_card_bar))).padding(.Is((comma_ui::tw(3.5), 0.0, comma_tokens::space_xs, 0.0)))
+        composer_face(bar, fn() { false })
+        let _ = words_node(bar, fn() { msg("point_to_ask_placeholder") }, comma_tokens::type_small, fn() { c().text_placeholder }, max_lines=1)
+        let _ = spring_node(bar)
+        let _ = round_button(bar, ic("MicrophoneFilledIcon"), fn() { msg("ui_ai_voice_input") }, fn() { () }, fn() { c().button_primary_bg }, fn() { c().button_primary_bg_hover }, fn() { c().ai_input_panel_icon_fg })
+      })
+    })
+  })
+}
+
+// (the answer's card on the board: its words start in line with the mail's own)
+let ob_reply_at : (Double, Double, Double, Double) = (ob_mail_at.0 + ob_mail_words - comma_tokens::space_xl, 430.0, 420.0, 186.0)
+
+///|
+/// Acted on: the answer written in the mail itself, Comma's own pointer doing it, and its capsule saying so
+/// (quick_cua.pion). It is sent where the Mac lets that pointer press Send; till then it stands there, ready to be.
+fn ObStage::acted(self : ObStage, b : view::View) -> Unit {
+  let t = self.work
+  let c = fn() { comma_ui::colors() }
+  let (x0, y0, w, h) = ob_reply_at
+  let lines = [msg("onboarding_v2_story_mail_first"), msg("onboarding_v2_story_mail_last")]
+  let role = comma_tokens::type_regular
+  let widths : Array[Double] = []
+  let mut all = 0.0
+  for l in lines {
+    let long = ui::measure_text_width(l, role.size, weight=comma_tokens::weight_regular).ceil() + 2.0
+    widths.push(long)
+    all += long
+  }
+  // (how far along all of it the hand has come)
+  let typed = fn(v : view::View) -> Double { all * ob_part(t.shown(v), 4050.0, 1450.0, ease=ob_typed) }
+  let sent = fn(v : view::View) -> Double { ob_part(t.shown(v), 6350.0, 220.0) * self.hand.shown(v) }
+  ob_box(b, x0, y0, w, h, fn(card) {
+    let at = fn() { ob_part(t.shown(card), 3080.0, 420.0) }
+    let _ = card.group_alpha(.By(at)).scale(.By(fn() { 0.97 + 0.03 * at() }), about=view::Pivot::At(0.5, 0.0))
+    ob_card(card, comma_tokens::radius_2xl)
+    let pad = comma_tokens::space_xl
+    let top = comma_ui::tw(12.0)
+    // (to whom)
+    ob_at(card, pad, 0.0, w - 2.0 * pad, fn(r) {
+      let _ = r.height(.Is(Some(top))).row(.Is(true)).gap(.Is(comma_tokens::space_md)).lines_up(.Is(Some(view::Along::Middle)))
+      let _ = comma_ui::icon_node(r, ic("ArrowUndoIcon"), comma_tokens::space_xl, fn() { c().text_tertiary })
+      let _ = r.box(fn(chip : view::View) -> Unit {
+        let _ = chip.row(.Is(true)).gap(.Is(comma_tokens::space_sm)).lines_up(.Is(Some(view::Along::Middle))).height(.Is(Some(comma_ui::tw(6.5)))).padding(.Is((comma_tokens::space_xxs + 1.0, 0.0, comma_ui::tw(2.5), 0.0))).radius(.Is(comma_tokens::radius_full)).ground(.By(fn() { c().bg_tertiary }))
+        let to = "Lin Park"
+        let _ = comma_ui::avatar_node(chip, fn() { to }, size=comma_ui::AvatarSize::AvatarXs)
+        let _ = words_node(chip, fn() { to }, comma_tokens::type_small, fn() { c().text_primary }, weight=comma_tokens::weight_medium)
+      })
+      let _ = spring_node(r)
+      let _ = words_node(r, fn() { msg("onboarding_v2_story_mail_reply", args=[("subject", msg("onboarding_v2_story_mail_subject"))]) }, comma_tokens::type_mini, fn() { c().text_tertiary }, max_lines=1)
+    })
+    ob_at(card, 0.0, top, w, fn(rule) { let _ = rule.height(.Is(Some(comma_tokens::border_width_0_5))).ground(.By(fn() { c().border_primary })) })
+    // (typed: each line laid out whole, uncovered as fast as a hand types, a caret of its own at the end of what is there)
+    let first = top + comma_ui::tw(3.5)
+    let mut before = 0.0
+    for i, l in lines {
+      let (from, long) = (before, widths[i])
+      ob_at(card, pad, first + i.to_double() * role.line + 3.0, 1.5, fn(caret) {
+        let _ = caret.height(.Is(Some(role.line - 6.0))).ground(.By(fn() { c().bg_brand_solid }))
+        .drawn_off(.By(fn() { let done = typed(caret) - from; (if done < 0.0 { 0.0 } else if done > long { long } else { done }, 0.0) }), exact=true)
+        .alpha(.By(fn() { let (at, done) = (t.shown(caret), typed(caret)); if at > 3950.0 && at < 6350.0 && done >= from && (i + 1 == lines.length() || done < from + long) { 1.0 } else { 0.0 } }))
+      })
+      ob_at(card, pad, first + i.to_double() * role.line, long, fn(line) {
+        let there = fn() { let done = typed(line) - from; if done < 0.0 { 0.0 } else if done > long { long } else { done } }
+        let _ = line.clips(.Is(true)).ground_drawn(.By(fn() { view::GroundShape::{ dx: 0.0, dy: 0.0, dw: there() - long, dh: 0.0, corners: None } }))
+        let _ = words_node(line, fn() { l }, role, fn() { c().text_primary }, max_lines=1)
+      })
+      before += long
+    }
+    ob_at(card, pad, h - comma_ui::tw(13.0), w - 2.0 * pad, fn(foot) {
+      let _ = foot.height(.Is(Some(comma_ui::tw(9.0)))).row(.Is(true)).gap(.Is(comma_tokens::space_xl)).lines_up(.Is(Some(view::Along::Middle)))
+      for name in ["TextIcon", "PaperclipIcon", "ImageIcon"] {
+        let _ = comma_ui::icon_node(foot, ic(name), comma_ui::tw(4.5), fn() { c().text_tertiary })
+      }
+      let _ = spring_node(foot)
+      self.send(foot, sent)
+    })
+  })
+  self.capsule(b)
+  // (its way: in from the right, to the words, then to Send)
+  let stops = [(x0 + w + 30.0, y0 + h + 128.0), (x0 + 236.0, y0 + 96.0), (x0 + w - 52.0, y0 + h - 30.0)]
+  ob_at(b, 0.0, 0.0, cua_cursor_sprite_box, fn(k) {
+    let _ = k.height(.Is(Some(cua_cursor_sprite_box)))
+    .drawn_off(.By(fn() {
+      let at = t.shown(k)
+      let (one, two) = (ob_part(at, 3150.0, 700.0, ease=ob_calm), ob_part(at, 5550.0, 600.0, ease=ob_calm))
+      let bow = (one * (1.0 - one) + two * (1.0 - two)) * comma_tokens::space_9xl
+      let x = ob_between(ob_between(stops[0].0, stops[1].0, one), stops[2].0, two)
+      let y = ob_between(ob_between(stops[0].1, stops[1].1, one), stops[2].1, two)
+      (x - cua_cursor_sprite_half, y - bow - cua_cursor_sprite_half)
+    }), exact=true)
+    .scale(.By(fn() { let at = t.shown(k); 1.0 - 0.12 * ob_part(at, 6180.0, 90.0) * (1.0 - ob_part(at, 6330.0, 160.0)) * self.hand.shown(k) }))
+    .alpha(.By(fn() { let at = t.shown(k); ob_part(at, 3100.0, 200.0) * (1.0 - ob_part(at, 6600.0, 200.0)) }))
+    let _ = ui_svg::svg_node(k, .Is(cua_cursor_arrow_svg()), size=cua_cursor_sprite_box)
+  })
+}
+
+// (Send: lit once there is something to send, pressed, then the check that it went)
+fn ObStage::send(self : ObStage, foot : view::View, sent : (view::View) -> Double) -> Unit {
+  let t = self.work
+  let c = fn() { comma_ui::colors() }
+  let _ = foot.box(fn(s : view::View) -> Unit {
+    let press = fn() { let at = t.shown(s); ob_part(at, 6200.0, 90.0) * (1.0 - ob_part(at, 6330.0, 160.0)) * self.hand.shown(s) }
+    let ready = fn() { ob_part(t.shown(s), 4050.0, 150.0) }
+    let _ = s.width(.Is(Some(comma_ui::tw(19.0)))).height(.Is(Some(comma_ui::tw(8.5)))).shrink(.Is(0.0)).scale(.By(fn() { 1.0 - 0.05 * press() }))
+    comma_ui::face(s, fn() { comma_tokens::radius_full }, fn() { comma_ui::mix(c().fg_success_primary, sent(s), comma_ui::mix(c().bg_brand_solid, ready(), c().bg_quaternary)) }, radius=comma_tokens::radius_full)
+    for i in 0..<2 {
+      let _ = s.box(fn(x : view::View) -> Unit {
+        let _ = x.over(.Is(true)).row(.Is(true)).gap(.Is(comma_tokens::space_xs)).lines_up(.Is(Some(view::Along::Middle))).lies_along(.Is(view::Lies::Middle))
+        .alpha(.By(fn() { ob_turn(sent(x), i) }))
+        if i == 1 {
+          let _ = comma_ui::icon_node(x, ic("CheckIcon"), comma_tokens::space_xl, fn() { comma_tokens::palette_alpha_white100 }, stroke=2.0)
+        }
+        let _ = words_node(x, fn() { if i == 1 { msg("quick_chat_sent") } else { msg("common_send") } }, comma_tokens::type_small, fn() { comma_ui::mix(comma_tokens::palette_alpha_white100, ready(), c().text_tertiary) }, weight=comma_tokens::weight_medium)
+      })
+    }
+  })
+}
+
+// (the light's way along the capsule's words: twice while the answer is written, and past them where that comes to rest)
+let ob_capsule_ms : Double = (ob_work_parts[1].1 - 3280.0) / 2.0
+
+///|
+/// The app's own capsule (quick_cua.pion `cua_pill`) while Comma works in the window, and over it what it has done and is
+/// doing: it opens out of its button to the left and draws in again, the light going along its words. The app's is made as
+/// wide as it is each frame; this one is laid out once and drawn as wide.
+fn ObStage::capsule(self : ObStage, b : view::View) -> Unit {
+  let t = self.work
+  let title = msg("onboarding_v2_story_replying")
+  let full = quick_cua_pill_width(title)
+  let (wide, tall) = self.f.room
+  let foot = tall - CUA_PILL_H - comma_tokens::space_6xl
+  let during = fn(v : view::View, from : Double, ms : Double, to : Double, out_ms : Double) -> Double { let at = t.shown(v); ob_part(at, from, ms) * (1.0 - ob_part(at, to, out_ms)) }
+  // (its steps, the newest next to the capsule: each turns till it is done)
+  let steps = [(msg("onboarding_v2_story_read"), 3300.0, 3950.0), (msg("onboarding_v2_story_write"), 3950.0, 5500.0)]
+  let step_h = CUA_BUBBLE_H + comma_tokens::space_sm
+  for i, s in steps {
+    let (says, from, till) = s
+    let w = comma_tokens::space_lg + comma_tokens::space_xl + comma_tokens::space_md + ui::measure_text_width(says, comma_tokens::type_small.size, weight=comma_tokens::weight_medium).ceil() + 14.0
+    ob_box(b, (wide - w) / 2.0, foot - comma_tokens::space_md - CUA_BUBBLE_H, w, CUA_BUBBLE_H, fn(x) {
+      let up = fn() { let mut n = 0.0; for later in (i + 1)..<steps.length() { n += ob_part(t.shown(x), steps[later].1, 300.0) }; n }
+      let _ = x.row(.Is(true)).gap(.Is(comma_tokens::space_md)).lines_up(.Is(Some(view::Along::Middle))).padding(.Is((comma_tokens::space_lg, 0.0, 14.0, 0.0)))
+      .alpha(.By(fn() { during(x, from + 80.0, 260.0, 6480.0, 160.0) }))
+      .drawn_off(.By(fn() { (0.0, 14.0 * (1.0 - ob_part(t.shown(x), from + 80.0, 300.0)) - up() * step_h) }), exact=true)
+      cua_dress(x, CUA_BUBBLE_H)
+      let past = fn(v : view::View) -> Double { ob_part(t.shown(v), till, 160.0) }
+      let _ = x.box(fn(slot : view::View) -> Unit {
+        let side = comma_tokens::space_xl
+        let _ = slot.width(.Is(Some(side))).height(.Is(Some(side))).shrink(.Is(0.0)).alpha(.By(fn() { 1.0 - 0.5 * up() }))
+        let _ = slot.box(fn(g : view::View) -> Unit {
+          let _ = g.over(.Is(true)).alpha(.By(fn() { 1.0 - past(g) }))
+          let _ = comma_ui::icon_node(g, ic("LoadingCircleIcon"), side, fn() { comma_ui::colors().text_tertiary }).turn(.By(fn() { t.shown(g) / 1000.0 * 6.283185307179586 }))
+        })
+        let _ = slot.box(fn(g : view::View) -> Unit {
+          let _ = g.over(.Is(true)).alpha(.By(fn() { past(g) }))
+          let _ = comma_ui::icon_node(g, ic("CheckIcon"), side, fn() { comma_ui::colors().text_tertiary })
+        })
+      })
+      let _ = words_node(x, fn() { says }, comma_tokens::type_small, fn() { let c = comma_ui::colors(); comma_ui::mix(c.text_tertiary, past(x), c.text_primary) }, weight=comma_tokens::weight_medium, max_lines=1).alpha(.By(fn() { 1.0 - 0.5 * up() }))
+    })
+  }
+  ob_at(b, (wide - full) / 2.0, foot, full, fn(pill) {
+    let _ = pill.height(.Is(Some(CUA_PILL_H))).row(.Is(true)).lines_up(.Is(Some(view::Along::Middle))).lies_along(.Is(view::Lies::End)).padding(.Is((0.0, 0.0, CUA_BUTTON_IN, 0.0))).clips(.Is(true))
+    .alpha(.By(fn() { during(pill, 3100.0, 120.0, 6720.0, 140.0) }))
+    // (its button is at the capsule's middle while it is all there is of it)
+    .ground_drawn(.By(fn() { let shut = (full - CUA_PILL_H) * (1.0 - during(pill, 3200.0, 420.0, 6560.0, 200.0)); view::GroundShape::{ dx: shut, dy: 0.0, dw: -shut, dh: 0.0, corners: None } }))
+    .drawn_off(.By(fn() { let shut = (full - CUA_PILL_H) * (1.0 - during(pill, 3200.0, 420.0, 6560.0, 200.0)); (-shut / 2.0, 10.0 * (1.0 - ob_part(t.shown(pill), 3100.0, 360.0))) }), exact=true)
+    cua_dress(pill, CUA_PILL_H)
+    let room = full - CUA_LEAD - CUA_TRAIL - CUA_BUTTON - CUA_BUTTON_IN
+    let _ = pill.box(fn(r) {
+      let _ = r.grow(.Is(1.0)).padding(.Is((CUA_LEAD, 0.0, CUA_TRAIL, 0.0))).alpha(.By(fn() { during(r, 3280.0, 200.0, 6500.0, 100.0) }))
+      let line = words_node(r, fn() { title }, comma_tokens::type_small, fn() { comma_ui::colors().text_primary }, weight=comma_tokens::weight_medium, max_lines=1)
+      let _ = line.glyphs_by_some(.By(fn() -> Option[(Double, Double, Int64)] { let q = (t.shown(line) - 3280.0) / ob_capsule_ms; Some((cua_band_mid(q - q.floor(), room), 0.21 * room, comma_ui::colors().text_primary)) }), cua_glyph)
+    })
+    cua_button(pill, fn() { comma_app_state::quick_cua_closed }, comma_app_state::quick_cua_ui_noop())
+  })
+}
+
+///|
+/// Told: macOS's own banner in the screen's corner. What came of the answer, once it is sent; that it is ready to be, where
+/// the hand that sends it may not. As the system lets Comma tell, its word comes on the banner.
+fn ObStage::told(self : ObStage, b : view::View) -> Unit {
+  let t = self.work
+  let c = fn() { comma_ui::colors() }
+  let w = comma_ui::tw(89.0)
+  ob_at(b, self.f.room.0 - w - comma_tokens::space_2xl, comma_tokens::space_2xl, w, fn(n) {
+    let at = fn() { ob_part(t.shown(n), 7000.0, 620.0) }
+    let _ = n.group_alpha(.By(fn() { ob_part(t.shown(n), 7000.0, 220.0) })).drawn_off(.By(fn() { ((1.0 - at()) * (w + comma_tokens::space_5xl), 0.0) }), exact=true)
+    .scale(.By(fn() { let word = self.word.shown(n); 1.0 + 0.08 * word * (1.0 - word) }))
+    .row(.Is(true)).gap(.Is(comma_tokens::space_lg)).lines_up(.Is(Some(view::Along::Middle))).padding(.Is((14.0, 14.0, 18.0, 14.0)))
+    ob_card(n, comma_ui::tw(5.5))
+    let _ = n.box(fn(i) {
+      let _ = i.shrink(.Is(0.0))
+      // (the app's icon, drawn: its mark on white by day and by night, as the system shows it)
+      let _ = i.box(fn(tile) {
+        let side = comma_ui::tw(10.0)
+        let _ = tile.width(.Is(Some(side))).height(.Is(Some(side))).lines_up(.Is(Some(view::Along::Middle))).lies_along(.Is(view::Lies::Middle))
+        comma_ui::face(tile, fn() { comma_tokens::radius_lg }, fn() { comma_tokens::palette_alpha_white100 }, radius=comma_tokens::radius_lg, edge=fn() { (comma_tokens::border_width_0_5, 0x00000024L) }, shadow=fn() { comma_ui::elevation(comma_tokens::shadow_xs, comma_tokens::shadow_dark_xs) })
+        let _ = comma_mark_node(tile, side * 0.7, fn() { 0x131416FFL })
+      })
+      // (the system's word, at its corner and over its line, standing off it by a rim of the banner's own ground)
+      let (mark, rim) = (comma_tokens::space_xl, 1.5)
+      let _ = i.box(fn(k) {
+        let round = mark + 2.0 * rim
+        let _ = k.over(.Is(true), edges=(None, None, Some(-comma_tokens::space_sm), Some(-comma_tokens::space_sm))).width(.Is(Some(round))).height(.Is(Some(round))).radius(.Is(round / 2.0)).ground(.By(fn() { c().bg_popup_primary }))
+        .lines_up(.Is(Some(view::Along::Middle))).lies_along(.Is(view::Lies::Middle))
+        .scale(.By(fn() { self.word.shown(k) })).alpha(.By(fn() { comma_ui::seen_at(self.word.shown(k)) }))
+        let _ = comma_ui::icon_node(k, ic("CircleCheckFilledIcon"), mark, fn() { c().fg_success_primary })
+      })
+    })
+    // (ready to be sent, or sent: each line gives way to the other as the hand may)
+    let either = fn(p : view::View, ready : String, sent : String, weight : Int, ink : () -> Int64) {
+      let _ = p.box(fn(l) {
+        let _ = l.grow(.Is(1.0)).shrink(.Is(1.0)).min_width(.Is(Some(0.0)))
+        for i, says in [ready, sent] {
+          let _ = l.box(fn(x) {
+            let _ = x.over(.Is(i == 1), edges=(Some(0.0), Some(0.0), Some(0.0), None)).alpha(.By(fn() { ob_turn(self.hand.shown(x), i) }))
+            let _ = words_node(x, fn() { says }, comma_tokens::type_small, ink, weight~, max_lines=1)
+          })
+        }
+      })
+    }
+    let _ = n.box(fn(x) {
+      let _ = x.grow(.Is(1.0)).shrink(.Is(1.0)).min_width(.Is(Some(0.0)))
+      let _ = x.box(fn(r) {
+        let _ = r.row(.Is(true)).gap(.Is(comma_tokens::space_md)).lines_up(.Is(Some(view::Along::Middle)))
+        either(r, msg("onboarding_v2_story_ready"), msg("onboarding_v2_story_booked"), comma_tokens::weight_semibold, fn() { c().text_primary })
+        let _ = words_node(r, fn() { msg("onboarding_v2_story_told") }, comma_tokens::type_mini, fn() { c().text_tertiary })
+      })
+      let _ = x.box(fn(r) {
+        let _ = r.row(.Is(true))
+        either(r, msg("onboarding_v2_story_ready_more"), msg("onboarding_v2_story_booked_more"), comma_tokens::weight_regular, fn() { c().text_secondary })
+      })
+    })
+  })
+}

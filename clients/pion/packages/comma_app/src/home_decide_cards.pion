@@ -1062,7 +1062,7 @@ pub fn decide_task_card(parent : view::View, f : Frame, t : comma_app_state::Tas
     )
     decide_body_node(card, fn(secs : view::View) {
       card_block(secs, fn(sec : view::View) {
-        let report = t.report.trim(" \t\r\n").to_string()
+        let report = meeting_excerpt(t.report).trim(" \t\r\n").to_string()
         if report != "" {
           draw_report(sec, report)
           return

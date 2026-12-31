@@ -1,10 +1,11 @@
+import { coreErrorMessage, refusalMessage } from "@comma/core/request-failure";
 import {
   CoreError,
   useCall,
   type ListedScreen,
   type ScreenDebugAction,
 } from "@comma/core-client";
-import { useCommaLocale, useCommaMessages } from "@comma/i18n/react";
+import { useCommaMessages } from "@comma/i18n/react";
 import { getNativeBridge } from "@comma/native-bridge";
 import { uiClock } from "@comma/ui/clock";
 import {
@@ -68,7 +69,6 @@ export function ScreenDebugBar({
 }) {
   const call = useCall();
   const messages = useCommaMessages();
-  const locale = useCommaLocale();
   const [busy, setBusy] = useState<ReadonlySet<string>>(new Set());
   const [recording, setRecording] = useState(false);
   const [appearance, setAppearance] = useState<"light" | "dark" | undefined>();
@@ -105,8 +105,8 @@ export function ScreenDebugBar({
   }, [call, live, screenKey]);
 
   const failed = (error: unknown) =>
-    toast.error(messages.remote_screen_debug_failed(), {
-      ...(error instanceof Error ? { description: error.message } : {}),
+    toast.error(() => messages.remote_screen_debug_failed(), {
+      description: () => refusalMessage(error) ?? coreErrorMessage(error),
       id: TOAST_ID,
       testId: TOAST_ID,
     });
@@ -156,17 +156,15 @@ export function ScreenDebugBar({
         ? [
             {
               hierarchy: "secondary-gray",
-              label: messages.remote_screen_ask_comma(),
+              label: () => messages.remote_screen_ask_comma(),
               onPress: () => void onAskComma(blob).catch(failed),
             },
           ]
         : [];
-      toast.success(messages.remote_screen_debug_screenshot_saved(), {
+      toast.success(() => messages.remote_screen_debug_screenshot_saved(), {
         actions: [
           ...ask,
-          ...(saved
-            ? savedDownloadActions(getNativeBridge(), locale, saved).slice(0, 1)
-            : []),
+          ...(saved ? savedDownloadActions(getNativeBridge(), saved).slice(0, 1) : []),
         ],
         description: saved?.fileName ?? name,
         id: TOAST_ID,
@@ -196,24 +194,26 @@ export function ScreenDebugBar({
       }
       const fileName = `${screen.name ?? "Recording"} ${stamp(uiClock.now())}.mp4`;
       setRecording(false);
-      await downloadFile(
-        {
-          fileName,
-          resolve: () =>
-            Promise.reject(
-              new CoreError({ code: "unsupported", message: "No Downloads folder." })
-            ),
-          save: () =>
-            call("devices.saveScreenRecording", { ...target, name: fileName }),
-        },
-        { locale }
-      );
+      await downloadFile({
+        fileName,
+        resolve: () =>
+          Promise.reject(
+            new CoreError({ code: "unsupported", message: "No Downloads folder." })
+          ),
+        save: () => call("devices.saveScreenRecording", { ...target, name: fileName }),
+      });
     });
 
-  const install = (chosen: File) =>
-    doing("install", async () => {
-      if (chosen.size > MAX_APP_BYTES)
-        throw new Error(messages.remote_screen_debug_install_too_large());
+  const install = (chosen: File) => {
+    if (chosen.size > MAX_APP_BYTES) {
+      toast.error(() => messages.remote_screen_debug_failed(), {
+        description: () => messages.remote_screen_debug_install_too_large(),
+        id: TOAST_ID,
+        testId: TOAST_ID,
+      });
+      return;
+    }
+    return doing("install", async () => {
       const bytes = new Uint8Array(await chosen.arrayBuffer());
       const { app } = await call("devices.installScreenApp", {
         ...target,
@@ -228,6 +228,7 @@ export function ScreenDebugBar({
         testId: TOAST_ID,
       });
     });
+  };
 
   const switchAppearance = () =>
     doing("appearance", async () => {

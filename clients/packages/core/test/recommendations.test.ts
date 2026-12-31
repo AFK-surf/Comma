@@ -80,15 +80,36 @@ describe("Home's briefing", () => {
     t.api.on("GET", path, () => json(200, envelope({ state, enabled: false })));
     const shown = t.watch<RecommendationsValue>(rail);
     await t.time.pass(100);
-    expect(shown().envelope?.state).toBe("refreshing");
+    expect(shown()).toMatchObject({
+      serverRefreshing: true,
+      envelope: { state: "refreshing" },
+    });
     expect(t.api.seen("GET", path)[0]!.path).toContain("timezone=UTC");
     await t.time.pass(4_000, 500);
     expect(t.reads()).toBe(3);
     state = "fresh";
     await t.time.pass(2_000, 500);
     expect(shown().envelope?.state).toBe("fresh");
+    expect(shown().serverRefreshing).toBeUndefined();
     await t.time.pass(60_000, 10_000);
     expect(t.reads()).toBe(4);
+  });
+
+  it("does not treat a cached active run as confirmed after restart", async () => {
+    const first = setup();
+    first.api.on("GET", path, envelope({ state: "refreshing", enabled: false }));
+    const beforeRestart = first.watch<RecommendationsValue>(rail);
+    await first.time.pass(100);
+    expect(beforeRestart().serverRefreshing).toBe(true);
+    first.core.close();
+
+    const restarted = setup(first.host);
+    restarted.api.on("GET", path, () => offline());
+    await restarted.time.pass(100);
+    const shown = restarted.watch<RecommendationsValue>(rail);
+    await restarted.time.pass(100);
+    expect(shown()).toMatchObject({ envelope: { state: "refreshing" } });
+    expect(shown().serverRefreshing).toBeUndefined();
   });
 
   it("calls a run unavailable only when more reads failed than its limit, and stops there", async () => {
@@ -166,6 +187,7 @@ describe("Home's briefing", () => {
     await t.time.pass(100);
     expect(await refused).toEqual({ rateLimited: true });
     expect(shown().failure).toBe("rate_limited");
+    expect(shown().serverRefreshing).toBeUndefined();
 
     state = "refreshing";
     t.api.on("POST", `${path}/refresh`, {
@@ -236,6 +258,7 @@ describe("Home's briefing", () => {
     const refreshed = t.client.call("recommendations.refresh", { workspace: "wsp_1" });
     await t.time.pass(100);
     expect(shown()).toMatchObject({ refreshing: true, failure: null });
+    expect(shown().serverRefreshing).toBeUndefined();
     release();
     await t.time.pass(100);
     expect(await refreshed).toEqual({ rateLimited: false });

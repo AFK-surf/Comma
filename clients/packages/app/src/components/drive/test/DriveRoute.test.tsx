@@ -1,8 +1,25 @@
-import type { DriveFile, DriveSpace, DriveValue } from "@comma/core/contract";
+import { renderWithLocale } from "../../../test/renderWithLocale";
+import { messages, initializeCommaI18n } from "@comma/i18n";
+import type { CallFn } from "@comma/core-client";
+import { downloadDriveFile, downloadDriveFiles } from "../driveTransfers";
+import type {
+  DriveBatchDownloaded,
+  DriveDownloaded,
+  DriveFile,
+  DriveSpace,
+  DriveValue,
+} from "@comma/core/contract";
 import { installNativeBridgeMock } from "@comma/test-utils/native-bridge";
-import { fireEvent, render, screen, waitFor, within } from "@comma/test-utils/render";
+import {
+  act,
+  fireEvent,
+  render,
+  screen,
+  waitFor,
+  within,
+} from "@comma/test-utils/render";
 import { createScriptedCore } from "@comma/test-utils/scripted-core";
-import { Toaster } from "@comma/ui/components/toast";
+import { Toaster, toast } from "@comma/ui/components/toast";
 import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { HomeSpacesScope } from "../../homeSpacesFlag";
@@ -92,7 +109,7 @@ function renderDrive(
     },
   });
   const user = userEvent.setup();
-  render(
+  const { switchLocale } = renderWithLocale(
     core.wrap(
       <>
         <HomeSpacesScope enabled={homeSpaces}>
@@ -102,7 +119,7 @@ function renderDrive(
       </>
     )
   );
-  return { core, user };
+  return { core, user, switchLocale };
 }
 
 beforeEach(() => {
@@ -114,6 +131,8 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+  act(() => toast.dismissAll());
+  initializeCommaI18n(["en"]);
   vi.restoreAllMocks();
   vi.unstubAllGlobals();
 });
@@ -285,7 +304,7 @@ it("adds a folder picked on this device as a space, and shows it", async () => {
 
 it("renames a space and turns its sync on through the core", async () => {
   const drive = deviceDrive();
-  const { core, user } = renderDrive(drive, (name, params) => {
+  const { core, user, switchLocale } = renderDrive(drive, (name, params) => {
     const change = (update: Partial<DriveSpace>) =>
       (drive.spaces = drive.spaces.map((space) =>
         space.id === params.space ? { ...space, ...update } : space
@@ -299,8 +318,8 @@ it("renames a space and turns its sync on through the core", async () => {
   });
   const space = await screen.findByTestId("drive-space-space-a");
   await openMenu(user, space);
-  expect(await menuItems()).toEqual(["Rename", "Delete"]);
-  await user.click(screen.getByRole("menuitem", { name: "Rename" }));
+  expect(await menuItems()).toEqual(["Rename…", "Delete"]);
+  await user.click(screen.getByRole("menuitem", { name: "Rename…" }));
   const rename = await screen.findByRole("dialog", { name: "Rename folder" });
   expect(within(rename).getByRole("textbox")).toHaveValue("Folder A");
   await user.clear(within(rename).getByRole("textbox"));
@@ -315,9 +334,13 @@ it("renames a space and turns its sync on through the core", async () => {
   await user.click(
     within(screen.getByTestId("drive-space-sync-row-space-a")).getByRole("switch")
   );
-  expect(await screen.findByTestId("comma-drive-space-sync-space-a")).toHaveTextContent(
-    "1 files copied to this"
-  );
+  const notice = await screen.findByTestId("comma-drive-space-sync-space-a");
+  expect(notice).toHaveTextContent("1 files copied to this");
+  switchLocale("zh-CN");
+  expect(notice).toHaveTextContent("已开始同步“Folder B”");
+  expect(notice).toHaveTextContent("拷贝 1 个文件");
+  switchLocale("en");
+  expect(notice).toHaveTextContent("1 files copied to this");
   expect(core.sentTo("drive.setSpaceSynced")).toEqual([
     { space: "space-a", synced: true },
   ]);
@@ -479,7 +502,6 @@ it("batches large remote folder uploads and stops cleanly on workspace-switch ca
         batches.push(params.files.length);
         return { uploaded: params.files.length, failed: 0 };
       }) as never,
-      locale: "en",
     }
   );
   expect(batches.reduce((a, b) => a + b, 0)).toBe(1001);
@@ -495,7 +517,6 @@ it("batches large remote folder uploads and stops cleanly on workspace-switch ca
         callsAfterCancel += 1;
         throw Object.assign(new Error("cancelled"), { code: "cancelled" });
       }) as never,
-      locale: "en",
     }
   );
   expect(callsAfterCancel).toBe(1);
@@ -926,3 +947,86 @@ it("toggles folder selection instead of opening the folder while multi-selecting
     await screen.findByTestId("drive-file-system:imports/REPORT.md")
   ).toBeInTheDocument();
 });
+
+it.each([
+  ["single", "en", "zh-CN"],
+  ["single", "zh-CN", "en"],
+  ["batch", "en", "zh-CN"],
+  ["batch", "zh-CN", "en"],
+] as const)(
+  "finishes a %s download across %s → %s and keeps the saved action live",
+  async (kind, start, end) => {
+    const batch = kind === "batch";
+    const actionResult = Promise.withResolvers<{ status: "unavailable" }>();
+    const openDownload = vi.fn(() => actionResult.promise);
+    const revealDownload = vi.fn(() => actionResult.promise);
+    installNativeBridgeMock({
+      platform: "electron",
+      os: "macos",
+      files: { openDownload, revealDownload },
+    });
+    const { switchLocale: setLocale } = renderWithLocale(<Toaster />, start);
+    const files = [
+      { id: "doc", name: "doc.txt" },
+      { id: "notes", name: "notes.txt" },
+    ];
+    const pending = Promise.withResolvers<DriveDownloaded | DriveBatchDownloaded>();
+    const deps = { call: (() => pending.promise) as CallFn };
+    const done = batch
+      ? downloadDriveFiles(files, deps)
+      : downloadDriveFile(files[0]!, deps);
+    const id = batch ? "comma-drive-download-all" : "comma-drive-download-doc";
+    const progress = await screen.findByTestId(id);
+    expect(progress).toHaveTextContent(
+      messages.ui_file_downloading(undefined, { locale: start })
+    );
+    setLocale(end);
+    expect(progress).toHaveTextContent(
+      messages.ui_file_downloading(undefined, { locale: end })
+    );
+    await act(async () => {
+      pending.resolve(
+        batch
+          ? {
+              saved: 2,
+              failed: 0,
+              folder: { downloadRef: "folder", folderName: "Reports" },
+            }
+          : { transfer: "doc", saved: { downloadRef: "one", fileName: "doc.txt" } }
+      );
+      await done;
+    });
+    const action = batch
+      ? messages.file_download_reveal_in_finder
+      : messages.file_download_open;
+    const button = await screen.findByRole("button", {
+      name: action(undefined, { locale: end }),
+    });
+    const notice = screen.getByTestId(id);
+    expect(notice).toHaveTextContent(
+      messages.file_download_complete_title(undefined, { locale: end })
+    );
+    setLocale(start);
+    expect(screen.getByTestId(id)).toBe(notice);
+    expect(notice).toHaveTextContent(
+      messages.file_download_complete_title(undefined, { locale: start })
+    );
+    expect(
+      screen.getByRole("button", { name: action(undefined, { locale: start }) })
+    ).toBe(button);
+    fireEvent.click(button);
+    setLocale(end);
+    if (start === "en") actionResult.resolve({ status: "unavailable" });
+    else actionResult.reject(new Error("Transfer unavailable"));
+    const failure = batch
+      ? messages.file_download_missing_title
+      : messages.file_download_open_failed_title;
+    expect(await screen.findByTestId("comma-drive-reveal-failed")).toHaveTextContent(
+      failure(undefined, { locale: end })
+    );
+    expect(batch ? revealDownload : openDownload).toHaveBeenCalledWith({
+      downloadRef: batch ? "folder" : "one",
+    });
+    setLocale("en");
+  }
+);

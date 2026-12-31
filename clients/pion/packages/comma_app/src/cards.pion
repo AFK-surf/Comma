@@ -2023,9 +2023,10 @@ fn mini_app_message_card(parent : view::View, m : comma_app_state::AppModel, car
   let ver_label = msg("mini_app_cover_version", args=[("version", card.version.to_string())])
   let cover_url = "/v1/comma/apps/" + card.app_id + "/cover?v=" + card.version.to_string()
   let open_app = fn() {
-    m.act(comma_app_state::AppAction::Rich(comma_app_state::RichCardAct::OpenMiniAppCard(card.app_id, card.version, card.conversation_id, card.collab_group, card.collab_task)))
+    let bg = wants_primary_mod(m)
+    m.act(comma_app_state::AppAction::Rich(comma_app_state::RichCardAct::OpenMiniAppCardIn(card.app_id, card.version, card.conversation_id, card.collab_group, card.collab_task, bg)))
     // (`openAppBeside`: its tab in this chat's sidebar)
-    m.act(comma_app_state::AppAction::Sidebar(comma_app_state::SidebarAct::OpenApp(comma_app_state::AppTab::{ app: card.app_id, workspace: "", name: title })))
+    m.act(comma_app_state::AppAction::Sidebar(comma_app_state::SidebarAct::OpenAppIn(comma_app_state::AppTab::{ app: card.app_id, workspace: "", name: title, version: card.version, collab_group: card.collab_group, collab_task: card.collab_task, share_link: false }, bg)))
   }
   let open_publish = fn() {
     let rv = signals::untracked(fn() { mini_app_task_review_version(m, card.conversation_id, card.review_version) })

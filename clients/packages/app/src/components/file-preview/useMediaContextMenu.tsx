@@ -35,6 +35,8 @@ import {
 
 export type MediaMenuSource = {
   fileName: string;
+  /** An empty name keeps the localized display label out of a saved board. */
+  originalFileName?: string | undefined;
   resolve: ResolveFileBytes;
   /** How the desktop saves the file without reading it whole (a chat file of any size). */
   save?: SaveToDownloads | undefined;
@@ -227,26 +229,23 @@ export function useMediaContextMenu(
         return;
       }
       if (action === "save" && (source.save || source.link)) {
-        await downloadFile(
-          {
-            fileName: source.fileName,
-            resolve,
-            save: source.save,
-            link: source.link,
-            parts: source.parts,
-          },
-          { locale }
-        );
+        await downloadFile({
+          fileName: source.fileName,
+          resolve,
+          save: source.save,
+          link: source.link,
+          parts: source.parts,
+        });
         return;
       }
       const blob = await resolve();
       if (action === "copy") {
         await copyFile(blob, mediaFileName(source.fileName, blob), locale, signal);
       } else if (action === "save") {
-        await downloadFile(
-          { fileName: mediaFileName(source.fileName, blob), resolve: async () => blob },
-          { locale }
-        );
+        await downloadFile({
+          fileName: mediaFileName(source.fileName, blob),
+          resolve: async () => blob,
+        });
       } else if (action === "add-to-context") {
         await onAttachFiles?.([
           { data: blob, name: mediaFileName(source.fileName, blob), size: blob.size },
@@ -255,15 +254,12 @@ export function useMediaContextMenu(
     } catch (error) {
       if (signal.aborted) return;
       if (action === "save") {
-        await downloadFile(
-          {
-            fileName: source.fileName,
-            resolve: async () => {
-              throw error;
-            },
+        await downloadFile({
+          fileName: source.fileName,
+          resolve: async () => {
+            throw error;
           },
-          { locale }
-        );
+        });
         return;
       }
       toast.error(

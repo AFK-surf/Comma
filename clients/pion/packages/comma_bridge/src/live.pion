@@ -1899,6 +1899,9 @@ fn Bridge::plugin_attempt_from_core(self : Bridge) -> Unit {
   if told.length() > 0 {
     let rows = core.plugins().plugins
     for n in told {
+      if n.kind == "install_failed" || n.kind == "install_timed_out" || n.kind == "authorization_timed_out" || n.kind == "not_personal" || n.kind.starts_with("scan_") {
+        self.model_do(comma_app_state::AppAction::PluginInstallFailed(n.workspace, n.plugin))
+      }
       let (title, words) = plugin_notice_words(n, rows)
       let tone = if n.kind == "reauthorized" { comma_app_state::NoticeTone::NoticeDone } else { comma_app_state::NoticeTone::NoticeFailed }
       self.model_do(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::Notify(title, words, tone)))
@@ -1918,6 +1921,9 @@ fn Bridge::plugin_attempt_from_core(self : Bridge) -> Unit {
           }
           if a.first {
             (self.ports.dispatch)(comma_core::CoreCmd::CancelPluginInstall(a.workspace, a.plugin, Some(a.state)))
+            if a.install {
+              self.model_do(comma_app_state::AppAction::PluginInstallFailed(a.workspace, a.plugin))
+            }
           }
           self.model_do(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::Notify(title, "", comma_app_state::NoticeTone::NoticeFailed)))
         }
@@ -2050,18 +2056,14 @@ fn Bridge::start_told(self : Bridge, key : String, asking : Bool, swarm~ : Bool 
 }
 
 // People's Task together as the core knows it: made (it opens), or refused with the words People says
-// (startFailure.ts: never a server's code).
+// (startFailure.ts: never a server's code). Checks both the active page and any background Workspace Tabs.
 fn Bridge::people_together_from_core(self : Bridge) -> Unit {
-  match signals::untracked(fn() { self.model.together.get() }) {
-    Some(d) =>
-      if d.stage == comma_app_state::TogetherStage::TogetherStarting {
-        match self.ports.core.started_task(d.key) {
-          Some(comma_core::StartState::Started(_, conv)) => self.model_do(comma_app_state::AppAction::People(comma_app_state::PeopleAct::TogetherStarted(d.key, conv)))
-          Some(comma_core::StartState::StartFailed(code, detail)) => self.model_do(comma_app_state::AppAction::People(comma_app_state::PeopleAct::TogetherFailed(d.key, together_refusal_words(code, detail))))
-          _ => ()
-        }
-      }
-    None => ()
+  for key in self.model.pending_together_keys() {
+    match self.ports.core.started_task(key) {
+      Some(comma_core::StartState::Started(_, conv)) => self.model_do(comma_app_state::AppAction::People(comma_app_state::PeopleAct::TogetherStarted(key, conv)))
+      Some(comma_core::StartState::StartFailed(code, detail)) => self.model_do(comma_app_state::AppAction::People(comma_app_state::PeopleAct::TogetherFailed(key, together_refusal_words(code, detail))))
+      _ => ()
+    }
   }
 }
 

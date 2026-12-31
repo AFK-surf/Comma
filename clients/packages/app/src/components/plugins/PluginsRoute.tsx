@@ -1,3 +1,4 @@
+import { coreErrorMessage } from "@comma/core/request-failure";
 import { PageLoading } from "@comma/ui/components/PageLoading";
 import { useCommaMessages } from "@comma/i18n/react";
 import { Button } from "@comma/ui/components/Button";
@@ -11,6 +12,7 @@ import {
   type PluginDefinition,
   type PluginDetailCopy,
 } from "@comma/ui/components/plugins";
+import { messages as liveMessages } from "@comma/i18n";
 import { toast } from "@comma/ui/components/toast";
 import { useNavigate } from "@tanstack/react-router";
 import { useCall, useTopic, type Plugin } from "@comma/core-client";
@@ -33,10 +35,21 @@ import { PluginScanDialog } from "./PluginScanDialog";
 import { PluginToolGroups } from "./PluginToolGroups";
 import { SkillDetailPage } from "./SkillDetailPage";
 import { usePluginPersonalSources } from "./usePluginPersonalSources";
-import { useSelectWorkspace, useWorkspacePreference } from "../activeWorkspace";
+import {
+  useActiveWorkspace,
+  useSelectWorkspace,
+  useWorkspacePreference,
+} from "../activeWorkspace";
 import { useWorkspaceSkillsState } from "../chat/useWorkspaceSkills";
+import {
+  pluginsSidebarHost,
+  useOptionalChatSidebarActions,
+  useOptionalRegisterChatSidebarHost,
+} from "../chat-sidebar/ChatSidebarContext";
 
 export function PluginsRoute() {
+  const sidebarActions = useOptionalChatSidebarActions();
+  const activeWorkspace = useActiveWorkspace();
   const installation = usePluginInstall();
   const call = useCall();
   const messages = useCommaMessages();
@@ -98,6 +111,10 @@ export function PluginsRoute() {
   const [confirmUninstallColab, setConfirmUninstallColab] = useState(false);
 
   const workspaceId = state.status === "ready" ? state.workspace : undefined;
+  const hostWorkspaceId = workspaceId || activeWorkspace?.workspace?.id || "";
+  useOptionalRegisterChatSidebarHost(
+    hostWorkspaceId ? pluginsSidebarHost(hostWorkspaceId) : undefined
+  );
   // Only an account with no workspace selected yet works in the one the catalog picked: a selected one (a team
   // workspace still being set up, whose catalog falls back to another) stays the person's choice.
   useEffect(() => {
@@ -165,19 +182,19 @@ export function PluginsRoute() {
 
   // Load failures ride the toast stack with a Retry action; the panel keeps a
   // quiet placeholder so the content area is never blank.
-  const errorMessage = state.status === "error" ? state.error.message : undefined;
+  const { code, status } = state.status === "error" ? state.error : {};
   useEffect(() => {
     if (state.status !== "error") return undefined;
-    // Each effect owns its toast. A delayed dismissal must not close a retry's toast.
-    const toastId = toast.error(messages.plugins_load_failed(), {
-      ...(errorMessage ? { description: errorMessage } : {}),
-      actions: [{ label: messages.common_retry(), onPress: retry }],
+    const id = toast(() => liveMessages.plugins_load_failed(), {
+      intent: "error",
+      description: () => coreErrorMessage({ code, status }),
+      actions: [{ label: () => liveMessages.common_retry(), onPress: retry }],
       testId: "plugins-load-error",
     });
     return () => {
-      toast.dismiss(toastId);
+      toast.dismiss(id);
     };
-  }, [errorMessage, messages, retry, state.status]);
+  }, [code, status, retry, state.status]);
 
   if (state.status === "loading") {
     return (
@@ -355,6 +372,27 @@ export function PluginsRoute() {
       <PluginDetail
         className="comma-plugins-route"
         copy={detailCopy}
+        headerActions={
+          selectedPlugin.installed &&
+          selectedPlugin.id === "app-store-connect" &&
+          sidebarActions ? (
+            <Button
+              aria-label={`${messages.common_open()} ${selectedPlugin.name}`}
+              className="h-7 px-lg py-xs"
+              hierarchy="secondary-gray"
+              onPress={() => {
+                const targetWorkspaceId = state.workspace || hostWorkspaceId;
+                if (!targetWorkspaceId) return;
+                sidebarActions.openAscPage(pluginsSidebarHost(targetWorkspaceId), {
+                  workspaceId: targetWorkspaceId,
+                });
+              }}
+              size="medium"
+            >
+              {messages.common_open()}
+            </Button>
+          ) : undefined
+        }
         installed={selectedPlugin.installed}
         installPending={pendingIds.has(selectedPlugin.id)}
         onBack={() => setSelectedPluginId(undefined)}

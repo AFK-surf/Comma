@@ -686,4 +686,55 @@ describe("CollabGuestApp & error mappings", () => {
     expect(screen.getByText("Pinned image")).toBeInTheDocument();
     expect(screen.getByText("Unpinned image")).toBeInTheDocument();
   });
+
+  it("shows the task title in the leave confirmation dialog and falls back when blank", async () => {
+    const namedClient = makeMockClient();
+    const { unmount } = render(
+      <CollabGuestApp client={namedClient} inviteToken="tok_leave_named" />
+    );
+
+    const otpGate = await screen.findByTestId("collab-guest-otp-gate");
+    fireEvent.submit(
+      within(otpGate)
+        .getByRole("button", { name: "Send verification code" })
+        .closest("form")!
+    );
+    await screen.findByText("Check your email");
+    fireEvent.change(document.querySelector('input[autocomplete="one-time-code"]')!, {
+      target: { value: "482910" },
+    });
+    await screen.findByTestId("collab-guest-workspace");
+
+    fireEvent.click(screen.getByRole("button", { name: "More for Alex" }));
+    fireEvent.click(await screen.findByRole("menuitem", { name: "Leave task" }));
+    expect(
+      await screen.findByText("Leave “Q4 Launch Coordination”?")
+    ).toBeInTheDocument();
+    clearStoredGuestSession("tok_leave_named");
+    unmount();
+
+    const blankTitleClient = makeMockClient({
+      getTask: vi.fn(async () => {
+        const base = await makeMockClient().getTask("cgs_session_token_123");
+        return { ...base, task: { ...base.task, title: "   " } };
+      }),
+    });
+    render(<CollabGuestApp client={blankTitleClient} inviteToken="tok_leave_blank" />);
+    const otpGate2 = await screen.findByTestId("collab-guest-otp-gate");
+    fireEvent.submit(
+      within(otpGate2)
+        .getByRole("button", { name: "Send verification code" })
+        .closest("form")!
+    );
+    await screen.findByText("Check your email");
+    fireEvent.change(document.querySelector('input[autocomplete="one-time-code"]')!, {
+      target: { value: "482910" },
+    });
+    await screen.findByTestId("collab-guest-workspace");
+
+    fireEvent.click(screen.getByRole("button", { name: "More for Alex" }));
+    fireEvent.click(await screen.findByRole("menuitem", { name: "Leave task" }));
+    expect(await screen.findByText("Leave this shared task?")).toBeInTheDocument();
+    clearStoredGuestSession("tok_leave_blank");
+  });
 });

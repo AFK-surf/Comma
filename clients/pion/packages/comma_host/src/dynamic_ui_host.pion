@@ -267,6 +267,7 @@ fn dynamic_ui_host_timezone(mount_tz : String) -> String {
 /// The JSON a page starts with (PhoneDynamicUIView's `init`, DynamicUiWidget.tsx `comma-ui:init`): the widget, what it
 /// saved (`{}` none), its scheme, locale, timeZone and localized card `copy`; Err when what it saved is not JSON.
 pub fn dynamic_ui_init(mount : comma_app::DynamicUiMount, scheme : String, time_zone~ : String = "") -> Result[String, String] {
+  let locale = signals::untracked(mount.locale)
   let (state, cards) = signals::untracked(mount.saved)
   let parsed = fn(t : String) -> Option[json::Json] {
     if t == "" {
@@ -286,9 +287,9 @@ pub fn dynamic_ui_init(mount : comma_app::DynamicUiMount, scheme : String, time_
         ("cardState", c),
         ("seed", json::Json::Str(mount.widget.content_id)),
         ("theme", comma_protocol::jobj([("scheme", json::Json::Str(scheme))])),
-        ("locale", json::Json::Str(mount.locale)),
+        ("locale", json::Json::Str(locale)),
         ("timeZone", json::Json::Str(tz)),
-        ("copy", dynamic_ui_copy(mount.locale)),
+        ("copy", dynamic_ui_copy(locale)),
       ]))))
     _ => Err("Saved UI state could not be read")
   }
@@ -371,6 +372,7 @@ pub fn mount_dynamic_ui(slot : view::View, mount : comma_app::DynamicUiMount) ->
       Err(why) => tell_later(comma_app::DynamicUiTold::UiError(why))
     }
   }
+  dynamic_ui_follow_locale(slot, mount, post)
   slot.reacts(mount.scheme, fn(scheme : String) {
     post(comma_protocol::jobj([("type", json::Json::Str("theme")), ("theme", comma_protocol::jobj([("scheme", json::Json::Str(scheme))]))]))
   }, at_start=false)
@@ -384,4 +386,15 @@ pub fn mount_dynamic_ui(slot : view::View, mount : comma_app::DynamicUiMount) ->
     }
   }, at_start=false)
   true
+}
+
+///|
+fn dynamic_ui_follow_locale(slot : view::View, mount : comma_app::DynamicUiMount, post : (json::Json) -> Unit) -> Unit {
+  slot.reacts(mount.locale, fn(locale : String) {
+    post(comma_protocol::jobj([
+      ("type", json::Json::Str("locale")),
+      ("locale", json::Json::Str(locale)),
+      ("copy", dynamic_ui_copy(locale)),
+    ]))
+  }, at_start=false)
 }

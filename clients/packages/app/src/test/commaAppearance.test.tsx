@@ -20,7 +20,6 @@ import {
   CommaWebClientSettingsProvider,
   commaClientSettingsStorageKey,
 } from "../components/commaClientSettings";
-import { HomeSpacesScope } from "../components/homeSpacesFlag";
 import { useShownSpaceTheme } from "../components/home/spaces/spaceWorn";
 import {
   plainSpaceTheme,
@@ -124,6 +123,15 @@ const SpaceThemeDriver = ({ mode }: { mode: SpaceThemeMode }) => {
   return null;
 };
 
+const windowWithSpace = (mode?: SpaceThemeMode) => (
+  <CommaWebClientSettingsProvider>
+    <CommaAppearanceProvider>
+      {mode && <SpaceThemeDriver mode={mode} />}
+      <AppearanceProbe />
+    </CommaAppearanceProvider>
+  </CommaWebClientSettingsProvider>
+);
+
 const renderWithClientSettings = (children: React.ReactNode) =>
   render(<CommaWebClientSettingsProvider>{children}</CommaWebClientSettingsProvider>);
 
@@ -174,6 +182,21 @@ describe("CommaAppearanceProvider", () => {
     delete document.documentElement.dataset.commaReducedMotion;
     vi.unstubAllGlobals();
     Reflect.deleteProperty(globalThis, "commaNative");
+  });
+
+  it("uses the saved theme in a read-only window without publishing native appearance", () => {
+    writeClientSettings({
+      ...defaultCommaClientSettings,
+      appearance: { ...defaultCommaClientSettings.appearance, theme: "dark" },
+    });
+    renderWithClientSettings(
+      <CommaAppearanceProvider syncNativeAppearance={false}>
+        <AppearanceProbe />
+      </CommaAppearanceProvider>
+    );
+
+    expect(document.documentElement.dataset.theme).toBe("Dark mode");
+    expect(nativeBridge.appearance.setResolvedTheme).not.toHaveBeenCalled();
   });
 
   it("reads the old appearance key only as a migration source", async () => {
@@ -430,45 +453,26 @@ describe("CommaAppearanceProvider", () => {
     });
   });
 
-  it("drives global app theme from 3-state Space Theme (auto/light/dark) when Home Spaces are enabled", async () => {
-    const { rerender } = renderWithClientSettings(
-      <HomeSpacesScope enabled>
-        <CommaAppearanceProvider>
-          <SpaceThemeDriver mode="dark" />
-          <AppearanceProbe />
-        </CommaAppearanceProvider>
-      </HomeSpacesScope>
-    );
+  it("follows a Space theme until the window leaves the Space", () => {
+    writeClientSettings({
+      ...defaultCommaClientSettings,
+      appearance: { ...defaultCommaClientSettings.appearance, theme: "light" },
+    });
 
+    const { rerender } = render(windowWithSpace("dark"));
     expect(document.documentElement.dataset.theme).toBe("Dark mode");
 
-    rerender(
-      <CommaWebClientSettingsProvider>
-        <HomeSpacesScope enabled>
-          <CommaAppearanceProvider>
-            <SpaceThemeDriver mode="light" />
-            <AppearanceProbe />
-          </CommaAppearanceProvider>
-        </HomeSpacesScope>
-      </CommaWebClientSettingsProvider>
-    );
+    rerender(windowWithSpace("light"));
     expect(document.documentElement.dataset.theme).toBe("Light mode");
 
-    rerender(
-      <CommaWebClientSettingsProvider>
-        <HomeSpacesScope enabled>
-          <CommaAppearanceProvider>
-            <SpaceThemeDriver mode="auto" />
-            <AppearanceProbe />
-          </CommaAppearanceProvider>
-        </HomeSpacesScope>
-      </CommaWebClientSettingsProvider>
-    );
+    rerender(windowWithSpace("auto"));
     expect(document.documentElement.dataset.theme).toBe("Light mode");
-
     act(() => {
       systemThemeListener?.({ matches: true } as MediaQueryListEvent);
     });
     expect(document.documentElement.dataset.theme).toBe("Dark mode");
+
+    rerender(windowWithSpace());
+    expect(document.documentElement.dataset.theme).toBe("Light mode");
   });
 });

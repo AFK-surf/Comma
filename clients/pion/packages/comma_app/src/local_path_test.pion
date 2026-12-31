@@ -126,7 +126,7 @@ test "composer: a file left out for a reason of no words of its own is said as n
   let (m, _fx, t) = cg_home()
   more_fed(m, comma_app_state::MoreFeed::Attachments(comma_app_state::ThreadAttachments::new().with("home", comma_app_state::Attachments::{ items: [], refused: Some("unheard_of") })))
   t.run_for(300.0)
-  debug_assert(w2_find_drawn(t, "Attachment admission failed.") is Some(_), "the general words")
+  debug_assert(w2_find_drawn(t, msg("chat_attachment_admission_failed")) is Some(_), "the general words")
   t.dispose()
 }
 

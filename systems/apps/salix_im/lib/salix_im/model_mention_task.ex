@@ -26,13 +26,16 @@ defmodule SalixIM.ModelMentionTask do
 
   require Logger
 
-  alias SalixIM.{ConversationMessage, ConversationServer, GroupDirectory}
+  alias SalixIM.{ConversationMessage, ConversationServer, GroupDirectory, Locale}
   alias SalixIM.{RouterConversationInput, TaskPlacement}
   alias SalixIM.Ports.{AgentWorkspace, TaskCreate}
 
   @mention ~r/\[([^\]\n]{0,200})\]\(comma:model\/([A-Za-z0-9][A-Za-z0-9._:\/@+-]{0,255}?)(?:\?effort=([a-z_]{1,32}))?\)/u
   # An attachment the composer uploaded (`Comma.GroupFiles`), as its words name it.
   @upload ~r/\(workspace file: (\/uploads\/[A-Za-z0-9_-]{22}-[A-Za-z0-9._-]{1,255})\)/
+  @local_files_header "Attached local files on the sender's computer:"
+  @local_file_line ~r/\A- .+ \(local path: .+\)\z/
+  @attached_only_text "I've attached some files:"
   @title_bytes 120
 
   @type mention :: %{
@@ -54,22 +57,26 @@ defmodule SalixIM.ModelMentionTask do
   def parse(text, content \\ nil)
 
   def parse(text, content) when is_binary(text) do
-    case Regex.run(@mention, text) do
-      [_whole, name, model | effort] ->
-        rest = text |> String.replace(@mention, "") |> String.trim()
+    if :binary.match(text, "(comma:model/") == :nomatch do
+      :none
+    else
+      case Regex.run(@mention, text) do
+        [_whole, name, model | effort] ->
+          rest = text |> String.replace(@mention, "") |> String.trim()
 
-        {:ok,
-         %{
-           model: model,
-           effort: Enum.find(effort, &(&1 != "")),
-           name: String.trim(name),
-           text: rest,
-           uploads: uploads_named(rest),
-           local_files: length(ConversationMessage.local_file_refs(content))
-         }}
+          {:ok,
+           %{
+             model: model,
+             effort: Enum.find(effort, &(&1 != "")),
+             name: String.trim(name),
+             text: rest,
+             uploads: uploads_named(rest),
+             local_files: length(ConversationMessage.local_file_refs(content))
+           }}
 
-      nil ->
-        :none
+        nil ->
+          :none
+      end
     end
   end
 
@@ -79,18 +86,26 @@ defmodule SalixIM.ModelMentionTask do
   Starts the Task the committed message `message_id` of `user_id` asks for in
   the Router conversation `conversation`, and answers in it.
   """
-  @spec start(String.t(), map(), String.t(), String.t() | nil, mention()) :: :ok
-  def start(group_id, conversation, message_id, user_id, mention) do
+  @spec start(String.t(), map(), String.t(), String.t() | nil, mention(), keyword()) :: :ok
+  def start(group_id, conversation, message_id, user_id, mention, opts \\ []) do
     router = conversation["router_agent_id"]
     conversation_id = conversation["conversation_id"]
+    zh? = Locale.zh?(opts[:locale])
 
     {reply, context} =
       case create(group_id, router, conversation_id, message_id, user_id, mention) do
         {:ok, %{"conversation_id" => task_id}} ->
+          started =
+            if zh? do
+              "已使用 #{model_name(mention)} 创建任务。" <>
+                local_files_note(mention.local_files, true)
+            else
+              "Started a Task with #{model_name(mention)}." <>
+                local_files_note(mention.local_files, false)
+            end
+
           {[
-             text_block(
-               "Started a Task with #{model_name(mention)}." <> local_files_note(mention)
-             ),
+             text_block(started),
              %{
                "type" => "conversation_ref",
                "conversation_id" => task_id,
@@ -105,19 +120,33 @@ defmodule SalixIM.ModelMentionTask do
         {:error, {:upload, path, reason}} ->
           Logger.warning("salix model task upload share failed reason=#{inspect(reason)}")
 
-          {[
-             text_block(
-               "Could not start a Task with #{model_name(mention)}: " <>
-                 "#{upload_name(path)} could not be passed to it; attach it again."
-             )
-           ], nil}
+          msg =
+            if zh? do
+              "无法使用 #{model_name(mention)} 创建任务：#{upload_name(path)} 未能传递过去，请重新附加。"
+            else
+              "Could not start a Task with #{model_name(mention)}: " <>
+                "#{upload_name(path)} could not be passed to it; attach it again."
+            end
+
+          {[text_block(msg)], nil}
 
         {:error, :empty} ->
-          {[text_block("Write what the Task should do after the model.")], nil}
+          msg =
+            if zh?,
+              do: "请在模型名称后写明任务内容。",
+              else: "Write what the Task should do after the model."
+
+          {[text_block(msg)], nil}
 
         {:error, reason} ->
-          {[text_block("Could not start a Task with #{model_name(mention)}: #{refusal(reason)}")],
-           nil}
+          msg =
+            if zh? do
+              "无法使用 #{model_name(mention)} 创建任务：#{refusal(reason, true)}"
+            else
+              "Could not start a Task with #{model_name(mention)}: #{refusal(reason, false)}"
+            end
+
+          {[text_block(msg)], nil}
       end
 
     answer(group_id, conversation_id, router, "model-task:" <> message_id, reply)
@@ -187,32 +216,62 @@ defmodule SalixIM.ModelMentionTask do
   same request may get past when tried again (the Group, its Task agent, the
   Task's create), whose Task may even have been made.
   """
-  @spec refusal_message(term()) :: {:ok, String.t()} | :error
-  def refusal_message({:upload, path, _reason}),
-    do: {:ok, "#{upload_name(path)} could not be passed to the Task; attach it again."}
+  @spec refusal_message(term(), keyword()) :: {:ok, String.t()} | :error
+  def refusal_message(reason, opts \\ [])
 
-  def refusal_message({:runs_on, :device_offline, _source}),
-    do: {:ok, "That Monoid workspace is offline. Try again when it is back, or choose another."}
+  def refusal_message({:upload, path, _reason}, opts) do
+    if Locale.zh?(opts[:locale]) do
+      {:ok, "#{upload_name(path)} 未能传递至该任务，请重新附加。"}
+    else
+      {:ok, "#{upload_name(path)} could not be passed to the Task; attach it again."}
+    end
+  end
 
-  def refusal_message({:runs_on, :device_not_found, _source}),
-    do: {:ok, "That Monoid workspace is no longer connected."}
+  def refusal_message({:runs_on, :device_offline, _source}, opts) do
+    if Locale.zh?(opts[:locale]) do
+      {:ok, "该 Monoid 工作区当前离线，请待恢复后再试或选择其他工作区。"}
+    else
+      {:ok, "That Monoid workspace is offline. Try again when it is back, or choose another."}
+    end
+  end
 
-  def refusal_message({:model, {:not_on_stillfail, _models}}),
-    do:
+  def refusal_message({:runs_on, :device_not_found, _source}, opts) do
+    if Locale.zh?(opts[:locale]) do
+      {:ok, "该 Monoid 工作区已断开连接。"}
+    else
+      {:ok, "That Monoid workspace is no longer connected."}
+    end
+  end
+
+  def refusal_message({:model, {:not_on_stillfail, _models}}, opts) do
+    if Locale.zh?(opts[:locale]) do
+      {:ok, "该 Monoid 工作区不支持所选模型，请更换其他模型或使用工作区默认模型。"}
+    else
       {:ok,
        "That Monoid workspace does not support the selected model. Choose another model or Workspace default."}
+    end
+  end
 
-  def refusal_message({:model, :model_not_served}), do: {:ok, refusal(:model_not_served)}
-  def refusal_message({:model, _reason} = reason), do: {:ok, refusal(reason)}
-  def refusal_message({:runs_on, _reason, _source} = reason), do: {:ok, refusal(reason)}
-  def refusal_message({:bound_runs_on, _bound} = reason), do: {:ok, refusal(reason)}
-  def refusal_message({:bound_model, _provider} = reason), do: {:ok, refusal(reason)}
+  def refusal_message({:model, :model_not_served}, opts),
+    do: {:ok, refusal(:model_not_served, Locale.zh?(opts[:locale]))}
 
-  def refusal_message(reason)
+  def refusal_message({:model, _reason} = reason, opts),
+    do: {:ok, refusal(reason, Locale.zh?(opts[:locale]))}
+
+  def refusal_message({:runs_on, _reason, _source} = reason, opts),
+    do: {:ok, refusal(reason, Locale.zh?(opts[:locale]))}
+
+  def refusal_message({:bound_runs_on, _bound} = reason, opts),
+    do: {:ok, refusal(reason, Locale.zh?(opts[:locale]))}
+
+  def refusal_message({:bound_model, _provider} = reason, opts),
+    do: {:ok, refusal(reason, Locale.zh?(opts[:locale]))}
+
+  def refusal_message(reason, opts)
       when reason in [:invalid_model_configuration, :model_not_served, :router_changed],
-      do: {:ok, refusal(reason)}
+      do: {:ok, refusal(reason, Locale.zh?(opts[:locale]))}
 
-  def refusal_message(_reason), do: :error
+  def refusal_message(_reason, _opts), do: :error
 
   defp window_model_name(_model, %{"kind" => "station"}, %{"provider" => p, "model" => m}),
     do: "#{p} (#{m}) on Monoid"
@@ -321,22 +380,70 @@ defmodule SalixIM.ModelMentionTask do
     end
   end
 
-  defp uploads_named(text),
-    do: @upload |> Regex.scan(text, capture: :all_but_first) |> List.flatten() |> Enum.uniq()
+  defp uploads_named(text) do
+    if :binary.match(text, "(workspace file: /uploads/") == :nomatch do
+      []
+    else
+      @upload |> Regex.scan(text, capture: :all_but_first) |> List.flatten() |> Enum.uniq()
+    end
+  end
 
-  defp upload_name(path) do
+  @doc false
+  def upload_name(path) do
     case Regex.run(~r/\A\/uploads\/[A-Za-z0-9_-]{22}-(.+)\z/, path) do
       [_path, name] -> name
       nil -> path
     end
   end
 
-  defp local_files_note(%{local_files: 0}), do: ""
+  @doc false
+  def strip_local_files_block(text) when is_binary(text) do
+    if :binary.match(text, @local_files_header) == :nomatch do
+      {text, 0}
+    else
+      {kept, stripped} =
+        text
+        |> String.split("\n\n")
+        |> Enum.reduce({[], 0}, fn block, {acc, count} ->
+          case String.split(block, "\n") do
+            [@local_files_header | lines] when lines != [] ->
+              if Enum.all?(lines, &Regex.match?(@local_file_line, &1)) do
+                {acc, count + length(lines)}
+              else
+                {[block | acc], count}
+              end
 
-  defp local_files_note(%{local_files: 1}),
+            _ ->
+              {[block | acc], count}
+          end
+        end)
+
+      cleaned = kept |> Enum.reverse() |> Enum.join("\n\n") |> String.trim()
+
+      if stripped > 0 and cleaned == @attached_only_text do
+        {"", stripped}
+      else
+        {cleaned, stripped}
+      end
+    end
+  end
+
+  @doc false
+  def attached_only_text, do: @attached_only_text
+
+  @doc false
+  def local_files_note(0, _zh?), do: ""
+
+  def local_files_note(1, true),
+    do: "电脑本地文件将留在主页，请在任务中重新附加。"
+
+  def local_files_note(1, false),
     do: " The file from your computer stays in Home: attach it to the Task."
 
-  defp local_files_note(%{local_files: count}),
+  def local_files_note(count, true),
+    do: "电脑上的 #{count} 个本地文件将留在主页，请在任务中重新附加。"
+
+  def local_files_note(count, false),
     do: " The #{count} files from your computer stay in Home: attach them to the Task."
 
   # The words are the person's: they own the Task and write its first Message.
@@ -353,23 +460,49 @@ defmodule SalixIM.ModelMentionTask do
       else: String.slice(line, 0, @title_bytes - 1) <> "…"
   end
 
-  defp model_name(%{name: "@" <> name}) when name != "", do: name
-  defp model_name(%{name: name}) when name != "", do: name
+  defp model_name(%{name: name, model: model}) when is_binary(name) do
+    case name |> String.trim() |> String.trim_leading("@") |> String.trim() do
+      "" -> model
+      cleaned -> cleaned
+    end
+  end
+
   defp model_name(%{model: model}), do: model
 
-  defp refusal({:model, _reason} = refusal), do: TaskPlacement.message(refusal)
-  defp refusal({:runs_on, _reason, _source} = refusal), do: TaskPlacement.message(refusal)
-  defp refusal({:bound_runs_on, _bound} = refusal), do: TaskPlacement.message(refusal)
-  defp refusal({:bound_model, _provider} = refusal), do: TaskPlacement.message(refusal)
-  defp refusal({:group, _reason} = refusal), do: TaskPlacement.message(refusal)
-  defp refusal(:router_changed), do: "the Group's Router changed; send it again"
-  defp refusal(:invalid_model_configuration), do: "the model does not take that effort"
+  defp refusal(:router_changed, true), do: "当前分组的 Router 已变更，请重新发送。"
+  defp refusal(:router_changed, false), do: "the Group's Router changed; send it again"
 
-  defp refusal(:model_not_served),
+  defp refusal(:invalid_model_configuration, true), do: "该模型不支持所选思考强度。"
+  defp refusal(:invalid_model_configuration, false), do: "the model does not take that effort"
+
+  defp refusal(:model_not_served, true),
+    do: "当前工作区没有可用账号支持该模型，请连接相应账号或更换其他模型。"
+
+  defp refusal(:model_not_served, false),
     do:
       "no enabled account of this workspace serves that model; connect one or pick another model"
 
-  defp refusal(reason), do: inspect(reason)
+  defp refusal({:model, _reason} = refusal, zh?),
+    do: TaskPlacement.user_message(refusal, locale: if(zh?, do: "zh-CN", else: "en"))
+
+  defp refusal({:runs_on, _reason, _source} = refusal, zh?),
+    do: TaskPlacement.user_message(refusal, locale: if(zh?, do: "zh-CN", else: "en"))
+
+  defp refusal({:bound_runs_on, _bound} = refusal, zh?),
+    do: TaskPlacement.user_message(refusal, locale: if(zh?, do: "zh-CN", else: "en"))
+
+  defp refusal({:bound_model, _provider} = refusal, zh?),
+    do: TaskPlacement.user_message(refusal, locale: if(zh?, do: "zh-CN", else: "en"))
+
+  defp refusal({:group, _reason} = refusal, zh?),
+    do: TaskPlacement.user_message(refusal, locale: if(zh?, do: "zh-CN", else: "en"))
+
+  defp refusal(reason, true) do
+    Logger.info("salix model mention task refused reason=#{inspect(reason)}")
+    "请稍后再试。"
+  end
+
+  defp refusal(reason, false), do: inspect(reason)
 
   defp text_block(text), do: %{"type" => "text", "text" => text}
 

@@ -38,6 +38,8 @@ defmodule CommaWeb.MemberSourceIngest do
   @reconnect_backoff_long_s 24 * 60 * 60
   @zero_source_interval_s 24 * 60 * 60
   @zero_source_active_window_s 7 * 24 * 60 * 60
+  @signal_max_retries 3
+  @signal_lock_ttl_ms 120_000
 
   def interval_s, do: @interval_s
 
@@ -208,11 +210,448 @@ defmodule CommaWeb.MemberSourceIngest do
   a change. A read that already waits for the source absorbs the signal.
   """
   def enqueue_source(profile_id, source_id, at) do
-    insert(%{"profile_id" => profile_id, "source_id" => source_id},
-      scheduled_at: at,
-      unique: [period: :infinity, fields: [:worker, :args], states: [:available, :scheduled]]
-    )
+    args = %{"profile_id" => profile_id, "source_id" => source_id}
+
+    case with_signal_lock(profile_id, source_id, fn ->
+           now = SystemsClock.utc_now()
+           now_ms = DateTime.to_unix(now, :millisecond)
+
+           scheduled_at =
+             if Comma.Repo.exists?(active_executing_signal_query(args, now_ms, nil, true)) do
+               Enum.max(
+                 [at, DateTime.add(now, MemberSourceTriggers.spacing_s(), :second)],
+                 DateTime
+               )
+             else
+               at
+             end
+
+           insert(args,
+             scheduled_at: scheduled_at,
+             unique: [
+               period: :infinity,
+               fields: [:worker, :args],
+               states: [:available, :scheduled, :retryable]
+             ]
+           )
+         end) do
+      {:ok, result} -> result
+      {:error, _} = error -> error
+    end
   end
+
+  defp with_signal_lock(profile_id, source_id, fun)
+       when is_binary(profile_id) and is_binary(source_id) and is_function(fun, 0) do
+    Comma.Repo.transaction(fn ->
+      Ecto.Adapters.SQL.query!(
+        Comma.Repo,
+        "SELECT pg_advisory_xact_lock(hashtextextended($1, 0))",
+        ["member_source_ingest_signal:" <> profile_id <> ":" <> source_id]
+      )
+
+      fun.()
+    end)
+  end
+
+  defp active_executing_signal_query(args, now_ms, exclude_job_id, include_unclaimed?) do
+    base =
+      from(j in Oban.Job,
+        where:
+          j.worker == "CommaWeb.MemberSourceIngest" and
+            j.state == "executing" and
+            fragment("? = ?", j.args, ^args),
+        limit: 1
+      )
+
+    base =
+      if include_unclaimed? do
+        legacy_cutoff = DateTime.from_unix!(now_ms - @signal_lock_ttl_ms, :millisecond)
+
+        from(j in base,
+          where:
+            fragment(
+              "(CASE WHEN (?->>'signal_lock_until_ms') ~ '^[0-9]+$' THEN (?->>'signal_lock_until_ms')::bigint ELSE 0 END) > ?",
+              j.meta,
+              j.meta,
+              ^now_ms
+            ) or
+              (fragment("(?->>'signal_lock_until_ms') IS NULL", j.meta) and
+                 (is_nil(j.attempted_at) or j.attempted_at >= ^legacy_cutoff))
+        )
+      else
+        from(j in base,
+          where:
+            fragment(
+              "(CASE WHEN (?->>'signal_lock_until_ms') ~ '^[0-9]+$' THEN (?->>'signal_lock_until_ms')::bigint ELSE 0 END) > ?",
+              j.meta,
+              j.meta,
+              ^now_ms
+            )
+        )
+      end
+
+    if is_integer(exclude_job_id),
+      do: from(j in base, where: j.id != ^exclude_job_id),
+      else: base
+  end
+
+  defp pending_signal_jobs_for_update(args, exclude_job_id) do
+    query =
+      from(j in Oban.Job,
+        where:
+          j.worker == "CommaWeb.MemberSourceIngest" and
+            j.state in ["available", "scheduled", "retryable"] and
+            fragment("? = ?", j.args, ^args),
+        order_by: [asc: j.id],
+        lock: "FOR UPDATE"
+      )
+
+    if is_integer(exclude_job_id),
+      do: from(j in query, where: j.id != ^exclude_job_id),
+      else: query
+  end
+
+  @doc false
+  def coalesce_pending_signal_job(args, target_at, retry_count, exclude_job_id) do
+    now = SystemsClock.utc_now()
+
+    case Comma.Repo.all(pending_signal_jobs_for_update(args, exclude_job_id)) do
+      [keep | extras] = all_pending ->
+        merged_retry =
+          all_pending
+          |> Enum.map(&signal_retry_count(&1.meta))
+          |> Enum.max()
+          |> max(retry_count)
+
+        merged_at =
+          all_pending
+          |> Enum.map(& &1.scheduled_at)
+          |> Enum.reject(&is_nil/1)
+          |> then(&[target_at | &1])
+          |> Enum.max(DateTime)
+
+        {updated, _} =
+          from(j in Oban.Job,
+            where: j.id == ^keep.id and j.state in ["available", "scheduled", "retryable"],
+            update: [
+              set: [
+                state: "scheduled",
+                scheduled_at: ^merged_at,
+                meta:
+                  fragment(
+                    "coalesce(?, '{}'::jsonb) || ?::jsonb",
+                    j.meta,
+                    ^%{"signal_retry_count" => merged_retry}
+                  )
+              ]
+            ]
+          )
+          |> Comma.Repo.update_all([])
+
+        if updated == 1 do
+          if extras != [] do
+            extra_ids = Enum.map(extras, & &1.id)
+
+            from(j in Oban.Job,
+              where: j.id in ^extra_ids and j.state in ["available", "scheduled", "retryable"]
+            )
+            |> Comma.Repo.update_all(set: [state: "cancelled", cancelled_at: now])
+          end
+
+          {:ok, keep.id}
+        else
+          {:error, :coalesce_update_missed}
+        end
+
+      [] ->
+        meta = if retry_count > 0, do: %{"signal_retry_count" => retry_count}, else: %{}
+
+        case insert(args,
+               scheduled_at: target_at,
+               meta: meta,
+               unique: [
+                 period: :infinity,
+                 fields: [:worker, :args],
+                 states: [:available, :scheduled, :retryable]
+               ]
+             ) do
+          {:ok, %Oban.Job{id: id, conflict?: true}} ->
+            case Comma.Repo.one(
+                   from(j in Oban.Job,
+                     where: j.id == ^id and j.state in ["available", "scheduled", "retryable"],
+                     lock: "FOR UPDATE"
+                   )
+                 ) do
+              %Oban.Job{} = existing ->
+                merged_retry = max(signal_retry_count(existing.meta), retry_count)
+                merged_at = Enum.max([existing.scheduled_at || target_at, target_at], DateTime)
+
+                {updated, _} =
+                  from(j in Oban.Job,
+                    where: j.id == ^id and j.state in ["available", "scheduled", "retryable"],
+                    update: [
+                      set: [
+                        state: "scheduled",
+                        scheduled_at: ^merged_at,
+                        meta:
+                          fragment(
+                            "coalesce(?, '{}'::jsonb) || ?::jsonb",
+                            j.meta,
+                            ^%{"signal_retry_count" => merged_retry}
+                          )
+                      ]
+                    ]
+                  )
+                  |> Comma.Repo.update_all([])
+
+                if updated == 1, do: {:ok, id}, else: {:error, :coalesce_conflict_missed}
+
+              nil ->
+                {:error, :coalesce_conflict_missed}
+            end
+
+          {:ok, %Oban.Job{id: id}} ->
+            {:ok, id}
+
+          {:error, reason} ->
+            {:error, reason}
+        end
+    end
+  end
+
+  defp clear_own_signal_lease(false, _job_id, _attempt), do: :ok
+
+  defp clear_own_signal_lease(true, job_id, attempt) do
+    {updated, _} =
+      from(j in Oban.Job,
+        where: j.id == ^job_id and j.state == "executing" and j.attempt == ^attempt,
+        update: [
+          set: [
+            meta:
+              fragment(
+                "coalesce(?, '{}'::jsonb) || ?::jsonb",
+                j.meta,
+                ^%{"signal_lock_until_ms" => 0, "signal_lock_token" => nil}
+              )
+          ]
+        ]
+      )
+      |> Comma.Repo.update_all([])
+
+    if updated == 1, do: :ok, else: :claim_lost
+  end
+
+  defp acquire_own_signal_lease(job_id, attempt, lock_until_ms, now_ms, max_retry) do
+    claim_token = "#{job_id}:#{attempt}:#{now_ms}"
+
+    {updated, _} =
+      from(j in Oban.Job,
+        where: j.id == ^job_id and j.state == "executing" and j.attempt == ^attempt,
+        update: [
+          set: [
+            meta:
+              fragment(
+                "coalesce(?, '{}'::jsonb) || ?::jsonb",
+                j.meta,
+                ^%{
+                  "signal_lock_until_ms" => lock_until_ms,
+                  "signal_lock_token" => claim_token,
+                  "signal_retry_count" => max_retry
+                }
+              )
+          ]
+        ]
+      )
+      |> Comma.Repo.update_all([])
+
+    if updated == 1, do: {:ok, claim_token}, else: :claim_lost
+  end
+
+  @doc false
+  def claim_signal_execution(
+        %Oban.Job{
+          id: job_id,
+          state: state,
+          attempt: attempt,
+          meta: meta,
+          scheduled_at: job_scheduled_at
+        },
+        profile_id,
+        source_id
+      )
+      when is_binary(profile_id) and is_binary(source_id) do
+    persisted_executing? = state == "executing"
+    args = %{"profile_id" => profile_id, "source_id" => source_id}
+    job_retry_count = signal_retry_count(meta)
+
+    if persisted_executing? and (not is_integer(job_id) or not is_integer(attempt)) do
+      :claim_lost
+    else
+      now = SystemsClock.utc_now()
+      now_ms = DateTime.to_unix(now, :millisecond)
+      lock_until_ms = now_ms + @signal_lock_ttl_ms
+
+      case with_signal_lock(profile_id, source_id, fn ->
+             if Comma.Repo.exists?(active_executing_signal_query(args, now_ms, job_id, false)) do
+               case clear_own_signal_lease(persisted_executing?, job_id, attempt) do
+                 :claim_lost ->
+                   :claim_lost
+
+                 :ok ->
+                   defer_at = DateTime.add(now, MemberSourceTriggers.spacing_s(), :second)
+
+                   case coalesce_pending_signal_job(args, defer_at, job_retry_count, job_id) do
+                     {:ok, _id} ->
+                       :deferred
+
+                     {:error, reason} ->
+                       Comma.Repo.rollback({:signal_defer_persist_failed, reason})
+                   end
+               end
+             else
+               if persisted_executing? do
+                 pending_jobs = Comma.Repo.all(pending_signal_jobs_for_update(args, job_id))
+
+                 max_retry =
+                   pending_jobs
+                   |> Enum.map(&signal_retry_count(&1.meta))
+                   |> then(&[job_retry_count | &1])
+                   |> Enum.max()
+
+                 max_scheduled_at =
+                   [job_scheduled_at | Enum.map(pending_jobs, & &1.scheduled_at)]
+                   |> Enum.reject(&is_nil/1)
+                   |> case do
+                     [] -> nil
+                     dates -> Enum.max(dates, DateTime)
+                   end
+
+                 if not is_nil(max_scheduled_at) and
+                      DateTime.compare(max_scheduled_at, now) == :gt do
+                   case clear_own_signal_lease(true, job_id, attempt) do
+                     :claim_lost ->
+                       :claim_lost
+
+                     :ok ->
+                       case coalesce_pending_signal_job(args, max_scheduled_at, max_retry, job_id) do
+                         {:ok, _id} ->
+                           :deferred
+
+                         {:error, reason} ->
+                           Comma.Repo.rollback({:signal_defer_persist_failed, reason})
+                       end
+                   end
+                 else
+                   case acquire_own_signal_lease(
+                          job_id,
+                          attempt,
+                          lock_until_ms,
+                          now_ms,
+                          max_retry
+                        ) do
+                     :claim_lost ->
+                       :claim_lost
+
+                     {:ok, claim_token} ->
+                       if pending_jobs != [] do
+                         pending_ids = Enum.map(pending_jobs, & &1.id)
+
+                         from(j in Oban.Job,
+                           where:
+                             j.id in ^pending_ids and
+                               j.state in ["available", "scheduled", "retryable"]
+                         )
+                         |> Comma.Repo.update_all(set: [state: "cancelled", cancelled_at: now])
+                       end
+
+                       {:ok, claim_token, max_retry}
+                   end
+                 end
+               else
+                 {:ok, nil, job_retry_count}
+               end
+             end
+           end) do
+        {:ok, result} -> result
+        {:error, reason} -> {:error, reason}
+      end
+    end
+  end
+
+  defp release_signal_lock(job_id, attempt, claim_token)
+       when is_integer(job_id) and is_integer(attempt) and is_binary(claim_token) do
+    {updated, _} =
+      from(j in Oban.Job,
+        where:
+          j.id == ^job_id and
+            j.state == "executing" and
+            j.attempt == ^attempt and
+            fragment("?->>'signal_lock_token' = ?", j.meta, ^claim_token),
+        update: [
+          set: [
+            meta:
+              fragment(
+                "coalesce(?, '{}'::jsonb) || ?::jsonb",
+                j.meta,
+                ^%{"signal_lock_until_ms" => 0, "signal_lock_token" => nil}
+              )
+          ]
+        ]
+      )
+      |> Comma.Repo.update_all([])
+
+    updated
+  end
+
+  defp release_signal_lock(_job_id, _attempt, _claim_token), do: 0
+
+  @doc false
+  def finish_signal_execution(
+        job,
+        profile_id,
+        source_id,
+        claim_token,
+        effective_retry_count,
+        transient_reason
+      ) do
+    args = %{"profile_id" => profile_id, "source_id" => source_id}
+
+    case with_signal_lock(profile_id, source_id, fn ->
+           ownership_ok? =
+             if job.state == "executing" do
+               release_signal_lock(job.id, job.attempt, claim_token) == 1
+             else
+               true
+             end
+
+           if ownership_ok? and is_binary(transient_reason) and
+                effective_retry_count < @signal_max_retries do
+             now = SystemsClock.utc_now()
+             next_retry = effective_retry_count + 1
+             retry_at = DateTime.add(now, signal_retry_backoff_s(next_retry), :second)
+
+             case coalesce_pending_signal_job(args, retry_at, next_retry, job.id) do
+               {:ok, _id} -> :ok
+               {:error, reason} -> Comma.Repo.rollback({:signal_retry_persist_failed, reason})
+             end
+           else
+             :ok
+           end
+         end) do
+      {:ok, :ok} -> :ok
+      {:error, reason} -> {:error, reason}
+    end
+  end
+
+  defp signal_retry_count(%{"signal_retry_count" => count})
+       when is_integer(count) and count >= 0,
+       do: count
+
+  defp signal_retry_count(_meta), do: 0
+
+  defp signal_retry_backoff_s(1), do: 10
+  defp signal_retry_backoff_s(2), do: 25
+  defp signal_retry_backoff_s(_), do: 45
 
   @impl Oban.Worker
   def timeout(_job), do: 120_000
@@ -226,32 +665,59 @@ defmodule CommaWeb.MemberSourceIngest do
     :ok
   end
 
-  def perform(%Oban.Job{args: %{"profile_id" => profile_id, "source_id" => source_id}}) do
+  def perform(%Oban.Job{args: %{"profile_id" => profile_id, "source_id" => source_id}} = job) do
     # Every line of this job names whose source it reads.
     Logger.metadata(profile_id: profile_id, source_id: source_id)
 
-    with %RecommendationProfile{} = profile <- Comma.Repo.get(RecommendationProfile, profile_id),
-         Logger.metadata(user_id: profile.user_id, workspace_id: profile.workspace_id),
-         {:ok, %{"status" => "active"} = user} <- Comma.Accounts.get_user(profile.user_id),
-         {:ok, workspace} <- Comma.Workspaces.authorize(user, %{}, profile.workspace_id),
-         true <- workspace["owner_user_id"] == profile.user_id,
-         {:ok, true} <- Proactive.automatic?(workspace["default_group_id"], profile.user_id) do
-      case billing_cooldown_gate(workspace, profile.user_id, SystemsClock.utc_now()) do
-        :proceed ->
-          run_signal_ingest(workspace, profile.user_id, source_id, false)
+    case claim_signal_execution(job, profile_id, source_id) do
+      :deferred ->
+        Logger.info("member_source_ingest signal deferred reason=concurrent_or_backoff")
+        :ok
 
-        {:recovered, _denial_id} ->
-          run_signal_ingest(workspace, profile.user_id, source_id, true)
+      :claim_lost ->
+        :ok
 
-        {:skip, _profile, _remaining_s} ->
-          :ok
-      end
+      {:error, reason} ->
+        {:error, reason}
 
-      :ok
-    else
-      # The profile or the owner's access is gone, or the owner turned
-      # automatic messages off. Nothing is read.
-      _ -> :ok
+      {:ok, claim_token, effective_retry_count} ->
+        try do
+          transient_reason =
+            with %RecommendationProfile{} = profile <-
+                   Comma.Repo.get(RecommendationProfile, profile_id),
+                 Logger.metadata(user_id: profile.user_id, workspace_id: profile.workspace_id),
+                 {:ok, %{"status" => "active"} = user} <- Comma.Accounts.get_user(profile.user_id),
+                 {:ok, workspace} <- Comma.Workspaces.authorize(user, %{}, profile.workspace_id),
+                 true <- workspace["owner_user_id"] == profile.user_id,
+                 {:ok, true} <-
+                   Proactive.automatic?(workspace["default_group_id"], profile.user_id) do
+              case billing_cooldown_gate(workspace, profile.user_id, SystemsClock.utc_now()) do
+                :proceed ->
+                  run_signal_ingest(workspace, profile.user_id, source_id, false)
+
+                {:recovered, _denial_id} ->
+                  run_signal_ingest(workspace, profile.user_id, source_id, true)
+
+                {:skip, _profile, _remaining_s} ->
+                  nil
+              end
+            else
+              # The profile or the owner's access is gone, or the owner turned
+              # automatic messages off. Nothing is read.
+              _ -> nil
+            end
+
+          finish_signal_execution(
+            job,
+            profile_id,
+            source_id,
+            claim_token,
+            effective_retry_count,
+            transient_reason
+          )
+        after
+          release_signal_lock(job.id, job.attempt, claim_token)
+        end
     end
   end
 
@@ -359,6 +825,13 @@ defmodule CommaWeb.MemberSourceIngest do
   `:collection_timeout_ms`.
   """
   def ingest(workspace, owner, opts \\ []) do
+    case do_ingest(workspace, owner, opts) do
+      {:ok, counts, _collection} -> {:ok, counts}
+      other -> other
+    end
+  end
+
+  defp do_ingest(workspace, owner, opts) do
     with {:ok, profile} <- Recommendations.get_runtime_profile(workspace["id"], owner),
          enabled = MemberSourceItems.enabled_source_ids(profile),
          read = Enum.filter(enabled, &(is_nil(opts[:source_ids]) or &1 in opts[:source_ids])) do
@@ -375,7 +848,7 @@ defmodule CommaWeb.MemberSourceIngest do
           )
         end
 
-        {:ok, %{new: 0, changed: 0}}
+        {:ok, %{new: 0, changed: 0}, nil}
       else
         with {:ok, collection} <- read(workspace, profile, owner, read, opts),
              {:ok, counts} <-
@@ -416,7 +889,7 @@ defmodule CommaWeb.MemberSourceIngest do
                        ProactiveCheck.enqueue(profile.id,
                          bypass_billing_cooldown: bypass_billing?
                        ),
-                     do: {:ok, counts}
+                     do: {:ok, counts, collection}
               else
                 if enabled != [] do
                   ProactiveCheck.schedule_wakeup(
@@ -426,7 +899,7 @@ defmodule CommaWeb.MemberSourceIngest do
                   )
                 end
 
-                {:ok, counts}
+                {:ok, counts, collection}
               end
 
             case due? && enqueue_due(profile, bypass_billing?, opts) do
@@ -434,7 +907,7 @@ defmodule CommaWeb.MemberSourceIngest do
               _ -> ordinary_result
             end
           else
-            {:ok, counts}
+            {:ok, counts, collection}
           end
         end
       end
@@ -510,14 +983,39 @@ defmodule CommaWeb.MemberSourceIngest do
         if bypass_billing?, do: Keyword.put(list, :bypass_billing_cooldown, true), else: list
       end)
 
-    case ingest(workspace, user_id, opts) do
-      {:ok, outcome} ->
-        Logger.info("member_source_ingest signal outcome=#{inspect(outcome)}")
+    case do_ingest(workspace, user_id, opts) do
+      {:ok, outcome, collection} ->
+        case signal_transient_failure(collection, source_id) do
+          nil ->
+            Logger.info("member_source_ingest signal outcome=#{inspect(outcome)}")
+            nil
+
+          reason ->
+            Logger.warning(
+              "member_source_ingest signal transient_failure source_id=#{source_id} reason=#{reason}"
+            )
+
+            reason
+        end
+
+      {:ok, :idle} ->
+        Logger.info("member_source_ingest signal outcome=:idle")
+        nil
 
       {:error, reason} ->
         Logger.warning("member_source_ingest signal failed reason=#{inspect(reason, limit: 3)}")
+        nil
     end
   end
+
+  defp signal_transient_failure(%{failures: failures}, source_id) when is_list(failures) do
+    case Enum.find(failures, &(&1["sourceId"] == source_id and &1["transient"] == true)) do
+      nil -> nil
+      failure -> failure["message"] || failure["class"] || "transient"
+    end
+  end
+
+  defp signal_transient_failure(_collection, _source_id), do: nil
 
   defp billing_cooldown_gate(workspace, owner, now) do
     case Recommendations.get_runtime_profile(workspace["id"], owner) do

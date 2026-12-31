@@ -212,6 +212,7 @@ pub fn mobile_env_choices(m : comma_app_state::AppModel) -> Array[(String, comma
     return out
   }
   let (_, stations, _) = comma_app::new_task_machines()
+  let facts = m.new_task_machine_facts.get()
   for s in stations {
     if !s.online {
       continue
@@ -222,7 +223,18 @@ pub fn mobile_env_choices(m : comma_app_state::AppModel) -> Array[(String, comma
         dup += 1
       }
     }
-    let label = if dup > 1 { s.name + " · " + comma_app::short_device_id(s.id) } else { s.name }
+    let mut status_badge = ""
+    for f in facts {
+      if f.id == s.id {
+        if f.auth_required {
+          status_badge = comma_app::msg("station_task_machine_auth_expired")
+        } else if f.no_models {
+          status_badge = comma_app::msg("station_task_machine_no_models")
+        }
+      }
+    }
+    let base_label = if dup > 1 { s.name + " · " + comma_app::short_device_id(s.id) } else { s.name }
+    let label = if status_badge != "" { base_label + " · " + status_badge } else { base_label }
     out.push((label, comma_app_state::NewTaskTarget::TargetComputer(s.id)))
   }
   for dv in m.new_task_devices.get() {

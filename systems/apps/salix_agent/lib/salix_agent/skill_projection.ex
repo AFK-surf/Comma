@@ -62,6 +62,8 @@ defmodule SalixAgent.SkillProjection do
   @spec prepare_materialization(ctx()) ::
           {:ok, {:cached, projection()} | {:states, [SkillStore.State.t()]}} | {:error, term()}
   def prepare_materialization(ctx) when is_map(ctx) do
+    ctx = if value(ctx, :skill_projection_revision), do: with_swarm_scope(ctx), else: ctx
+
     case lookup_cache(ctx) do
       {:ok, projection} ->
         {:ok, {:cached, projection}}
@@ -95,7 +97,13 @@ defmodule SalixAgent.SkillProjection do
   end
 
   defp finish_scoped({:states, states}, ctx) when is_list(states) do
-    with {:ok, projection} <- build_projection(states, ctx) do
+    scopes = SkillStore.projection_scopes(ctx)
+
+    states =
+      if Enum.map(states, & &1.scope) == scopes, do: {:ok, states}, else: read_scopes(scopes)
+
+    with {:ok, states} <- states,
+         {:ok, projection} <- build_projection(states, ctx) do
       store_cache(ctx, projection)
       {:ok, projection}
     end
@@ -431,7 +439,13 @@ defmodule SalixAgent.SkillProjection do
 
   # ---- internal ----
 
-  defp with_swarm_scope(ctx), do: Map.put(ctx, :standard_cft_swarm, standard_cft_swarm?(ctx))
+  defp with_swarm_scope(ctx) do
+    SalixStore.ReadScope.run(fn ->
+      ctx
+      |> Map.put(:standard_cft_swarm, standard_cft_swarm?(ctx))
+      |> Map.put(:skill_file_access, SkillStore.file_access(ctx))
+    end)
+  end
 
   defp audience_visible?(ctx, %{"audience" => "standard_cft_swarm"}),
     do: Map.get(ctx, :standard_cft_swarm) == true
@@ -515,7 +529,7 @@ defmodule SalixAgent.SkillProjection do
       skills
       |> Enum.reduce(%{@index_path => %{"kind" => "index", "body" => index_body}}, fn skill,
                                                                                       acc ->
-        editable? = SkillStore.editable_by_agent?(skill, ctx)
+        editable? = SkillStore.writable_file?(skill, ctx, ctx.skill_file_access)
 
         skill["files"]
         |> Enum.reduce(acc, fn {rel_path, entry}, acc ->
@@ -535,7 +549,8 @@ defmodule SalixAgent.SkillProjection do
     %{
       revision:
         projection_revision(Enum.map(states, &elem(&1, 0))) <>
-          if(Map.get(ctx, :standard_cft_swarm) == true, do: "|standard_cft_swarm", else: ""),
+          if(ctx.standard_cft_swarm, do: "|standard_cft_swarm", else: "") <>
+          "|files:#{ctx.skill_file_access}",
       skills: skills,
       paths: paths
     }
@@ -577,7 +592,7 @@ defmodule SalixAgent.SkillProjection do
           "- skill_id: #{skill["skill_id"]}",
           "- description: #{skill["description"]}",
           "- layer: #{skill["layer"]}",
-          "- editable: #{SkillStore.editable_by_agent?(skill, ctx)}",
+          "- editable: #{SkillStore.writable_file?(skill, ctx, ctx.skill_file_access)}",
           "- location: #{skill_path(skill["skill_id"], "SKILL.md")}",
           resource_paths_section(skill, resource_paths)
         ]
@@ -711,7 +726,8 @@ defmodule SalixAgent.SkillProjection do
         {:ok, builtin} ->
           {:ok,
            {tenant_id, group_id, agent_id, revision, plugin_projection_revision(ctx),
-            builtin.revision, standard_cft_swarm?(ctx)}}
+            builtin.revision,
+            {ctx.standard_cft_swarm, ctx.skill_file_access, SkillStore.projection_scopes(ctx)}}}
 
         _ ->
           :miss

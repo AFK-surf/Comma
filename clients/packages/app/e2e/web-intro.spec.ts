@@ -39,10 +39,15 @@ test("a first sign-in on the web shows the intro card, not the onboarding, until
       );
     });
     const railBox = (await page.getByTestId("comma-sidebar-slot").boundingBox())!;
+    const spaceBar = page.getByTestId("home-space-bar");
+    await expect(spaceBar).toBeVisible();
+    const barBox = (await spaceBar.boundingBox())!;
     const cardBox = (await card.boundingBox())!;
     const viewport = page.viewportSize()!;
     expect(Math.round(cardBox.x - (railBox.x + railBox.width))).toBe(20);
-    expect(Math.round(viewport.height - (cardBox.y + cardBox.height))).toBe(56);
+    const bottom = cardBox.y + cardBox.height;
+    expect(bottom).toBeLessThan(barBox.y);
+    expect(Math.round(viewport.height - bottom)).toBe(barBox.height + 8);
     // At a narrower width, the bottom-left intro card stays clear of the
     // Home composer and its send button remains reachable.
     await page.setViewportSize({ width: 1024, height: 768 });
@@ -76,7 +81,7 @@ test("a first sign-in on the web shows the intro card, not the onboarding, until
           )
       )
     ).toBe(true);
-    await card.getByRole("button", { name: "Close" }).click();
+    await card.getByRole("button", { name: "Close", exact: true }).click();
     await expect(card).toHaveCount(0);
     // It plays its exit, then leaves the page.
     await expect(page.getByTestId("web-intro-card")).toHaveCount(0);

@@ -505,12 +505,6 @@ defmodule CommaWeb.TeamWorkspacesWebTest do
   test "Team suspension revokes claimed and pending Agent VMM Hosts up to binding_version while preserving post-reactivation Hosts" do
     SystemsRuntime.Test.put_env(:salix_web, :public_base_url, "https://api.example.test")
 
-    SystemsRuntime.Test.put_env(
-      :salix_store,
-      :agent_vmm_connection_config,
-      SalixStore.AgentVMMConnectionConfigFixtures.catalog()
-    )
-
     {owner, _token} = create_user_and_token!("vmm_revoke_owner")
     {:ok, session} = Comma.Accounts.create_session(owner["id"], [])
     org_id = unique("vmm_revoke_org")
@@ -544,14 +538,7 @@ defmodule CommaWeb.TeamWorkspacesWebTest do
 
     pub1 = <<2>> <> SystemsRuntime.Proc.random_bytes(32)
     cred_v1 = Base.url_encode64(SystemsRuntime.Proc.random_bytes(32), padding: false)
-
-    assert {:ok, _conn_cfg} =
-             SalixStore.AgentVMMRegistrations.claim(
-               reg_v1_id,
-               desc_v1.ticket,
-               %{device_id: "vmm-host-1", root_public_key: pub1, root_key_revision: 1},
-               cred_v1
-             )
+    activate_registration_for_test!(reg_v1_id, "vmm-host-1", pub1, cred_v1)
 
     assert :ok = SalixStore.AgentVMM.authenticate_registration(reg_v1_id, cred_v1)
 
@@ -590,11 +577,11 @@ defmodule CommaWeb.TeamWorkspacesWebTest do
 
     from(w in Workspace, where: w.id == ^team["id"]) |> Repo.update_all(set: [status: "active"])
 
-    # Pre-suspension unclaimed v1 ticket MUST NOT be claimable after reactivation at v3
+    # Pre-suspension unclaimed v1 ticket MUST NOT be claimable (legacy gateway retired)
     pub_p = <<2>> <> SystemsRuntime.Proc.random_bytes(32)
     cred_p = Base.url_encode64(SystemsRuntime.Proc.random_bytes(32), padding: false)
 
-    assert {:error, :authorization_changed} =
+    assert {:error, :legacy_gateway_retired} =
              SalixStore.AgentVMMRegistrations.claim(
                desc_pending_v1.registration.id,
                desc_pending_v1.ticket,
@@ -615,14 +602,7 @@ defmodule CommaWeb.TeamWorkspacesWebTest do
 
     pub3 = <<3>> <> SystemsRuntime.Proc.random_bytes(32)
     cred_v3 = Base.url_encode64(SystemsRuntime.Proc.random_bytes(32), padding: false)
-
-    assert {:ok, _conn_cfg} =
-             SalixStore.AgentVMMRegistrations.claim(
-               reg_v3_id,
-               desc_v3.ticket,
-               %{device_id: "vmm-host-3", root_public_key: pub3, root_key_revision: 1},
-               cred_v3
-             )
+    activate_registration_for_test!(reg_v3_id, "vmm-host-3", pub3, cred_v3)
 
     assert :ok = SalixStore.AgentVMM.authenticate_registration(reg_v3_id, cred_v3)
 
@@ -2934,12 +2914,6 @@ defmodule CommaWeb.TeamWorkspacesWebTest do
   end
 
   test "64-bit VMM binding_version enforces live auth/renewal immediately, preserves v3 dev-station-* workload across delayed v2 suspension, and fences active version bumps" do
-    SystemsRuntime.Test.put_env(
-      :salix_store,
-      :agent_vmm_connection_config,
-      SalixStore.AgentVMMConnectionConfigFixtures.catalog()
-    )
-
     {owner, token} = create_user_and_token!("vmm_r4_live_owner")
     org_id = unique("org_vmm_r4")
     bft_user_id = unique("bft_vmm_r4")
@@ -2979,19 +2953,15 @@ defmodule CommaWeb.TeamWorkspacesWebTest do
     ws_row = Comma.Repo.get!(Comma.Data.Workspace, team["id"])
     assert ws_row.binding_version == v1
 
-    req1 =
-      call_router(
-        :post,
-        "/v1/comma/workspaces/#{team["id"]}/compute-nodes/agent-vmm/registrations",
-        token,
-        %{},
-        [{"idempotency-key", unique("req_vmm_r4_v1")}]
-      )
+    {:ok, session} = Comma.Accounts.create_session(owner["id"])
 
-    assert req1.status == 200, "req1 got #{req1.status}: #{req1.resp_body}"
-    body1 = Jason.decode!(req1.resp_body)
-    reg1_id = body1["registration"]["id"]
-    ticket1 = body1["descriptor"]["ticket"]
+    assert {:ok, desc1} =
+             Comma.Compute.request_agent_vmm_install(owner, session, team["id"], %{
+               "request_id" => unique("req_vmm_r4_v1")
+             })
+
+    reg1_id = desc1.registration.id
+    ticket1 = desc1.ticket
     cred1 = String.duplicate("A", 43)
 
     {<<4, x1::binary-size(32), y1::binary-size(32)>>, _} =
@@ -2999,9 +2969,7 @@ defmodule CommaWeb.TeamWorkspacesWebTest do
 
     pub1 = <<2 + Bitwise.band(:binary.last(y1), 1), x1::binary>>
     identity1 = %{device_id: "vmm-r4-host-1", root_public_key: pub1, root_key_revision: 1}
-
-    assert {:ok, _cfg1} =
-             SalixStore.AgentVMMRegistrations.claim(reg1_id, ticket1, identity1, cred1)
+    activate_registration_for_test!(reg1_id, identity1.device_id, pub1, cred1)
 
     reg1 = SalixStore.Repo.get!(SalixStore.AgentVMM.Registration, reg1_id)
     assert reg1.workspace_binding_version == v1
@@ -3031,7 +2999,7 @@ defmodule CommaWeb.TeamWorkspacesWebTest do
     assert {:error, :unauthorized} =
              SalixStore.AgentVMM.authenticate_registration(reg1_id, cred1)
 
-    assert {:error, :authorization_changed} =
+    assert {:error, :legacy_gateway_retired} =
              SalixStore.AgentVMMRegistrations.claim(reg1_id, ticket1, identity1, cred1)
 
     assert {:error, :registration_inactive} =
@@ -3076,19 +3044,13 @@ defmodule CommaWeb.TeamWorkspacesWebTest do
 
     from(w in Workspace, where: w.id == ^team["id"]) |> Repo.update_all(set: [status: "active"])
 
-    req3 =
-      call_router(
-        :post,
-        "/v1/comma/workspaces/#{team["id"]}/compute-nodes/agent-vmm/registrations",
-        token,
-        %{},
-        [{"idempotency-key", unique("req_vmm_r4_v3")}]
-      )
+    assert {:ok, desc3} =
+             Comma.Compute.request_agent_vmm_install(owner, session, team["id"], %{
+               "request_id" => unique("req_vmm_r4_v3")
+             })
 
-    assert req3.status == 200, "req3 got #{req3.status}: #{req3.resp_body}"
-    body3 = Jason.decode!(req3.resp_body)
-    reg3_id = body3["registration"]["id"]
-    ticket3 = body3["descriptor"]["ticket"]
+    reg3_id = desc3.registration.id
+    ticket3 = desc3.ticket
     cred3 = String.duplicate("B", 43)
 
     {<<4, x3::binary-size(32), y3::binary-size(32)>>, _} =
@@ -3096,9 +3058,7 @@ defmodule CommaWeb.TeamWorkspacesWebTest do
 
     pub3 = <<2 + Bitwise.band(:binary.last(y3), 1), x3::binary>>
     identity3 = %{device_id: "vmm-r4-host-3", root_public_key: pub3, root_key_revision: 1}
-
-    assert {:ok, _cfg3} =
-             SalixStore.AgentVMMRegistrations.claim(reg3_id, ticket3, identity3, cred3)
+    activate_registration_for_test!(reg3_id, identity3.device_id, pub3, cred3)
 
     assert {:ok, :ok} =
              SalixStore.AgentVMM.observe_registration(reg3_id, "gw-r4", %{
@@ -3192,7 +3152,7 @@ defmodule CommaWeb.TeamWorkspacesWebTest do
     assert {:error, :unauthorized} =
              SalixStore.AgentVMM.authenticate_registration(reg3_id, cred3)
 
-    assert {:error, :authorization_changed} =
+    assert {:error, :legacy_gateway_retired} =
              SalixStore.AgentVMMRegistrations.claim(reg3_id, ticket3, identity3, cred3)
 
     assert {:error, :registration_inactive} =
@@ -3265,17 +3225,14 @@ defmodule CommaWeb.TeamWorkspacesWebTest do
     assert SalixEnv.ConnectorTokens.credential_active?(valid_hash)
 
     # Valid sibling VMM Host registration
-    vmm_resp =
-      call_router(
-        :post,
-        "/v1/comma/workspaces/#{team["id"]}/compute-nodes/agent-vmm/registrations",
-        token,
-        %{},
-        [{"idempotency-key", unique("req_nonmap_vmm")}]
-      )
+    {:ok, nonmap_session} = Comma.Accounts.create_session(owner["id"])
 
-    assert vmm_resp.status == 200, "vmm_resp got #{vmm_resp.status}: #{vmm_resp.resp_body}"
-    reg_id = Jason.decode!(vmm_resp.resp_body)["registration"]["id"]
+    assert {:ok, vmm_desc} =
+             Comma.Compute.request_agent_vmm_install(owner, nonmap_session, team["id"], %{
+               "request_id" => unique("req_nonmap_vmm")
+             })
+
+    reg_id = vmm_desc.registration.id
 
     # Seed malformed JSON records: null, array, and map missing identity fields (lexicographically before valid device)
     for {suffix, body} <- [
@@ -6021,5 +5978,35 @@ defmodule CommaWeb.TeamWorkspacesWebTest do
              "skipped_not_deployed"
 
     assert SalixStore.CutoverMarkers.completed_cleanly?("group_ownership_markers_bft_v1")
+  end
+
+  defp activate_registration_for_test!(reg_id, device_id, root_pub, credential) do
+    now = SystemsClock.utc_now()
+    r = SalixStore.Repo.get!(SalixStore.AgentVMM.Registration, reg_id)
+    env = SalixStore.Repo.get!(SalixStore.Compute.Environment, r.environment_id)
+
+    {:ok, _} =
+      SalixStore.Compute.ensure_provider_binding(%{
+        id: "provider_" <> SystemsRuntime.Proc.uuid(),
+        pool_id: env.pool_id,
+        environment_id: env.id,
+        provider: "agent_vmm",
+        provider_ref: r.id,
+        generation: env.generation
+      })
+
+    SalixStore.Repo.update_all(
+      from(reg in SalixStore.AgentVMM.Registration, where: reg.id == ^reg_id),
+      set: [
+        device_id: device_id,
+        host_identity_digest: :crypto.hash(:sha256, root_pub),
+        credential_hash: :crypto.hash(:sha256, credential),
+        ticket_secret_hash: nil,
+        status: "ready",
+        error_code: nil,
+        authorization_expires_at: DateTime.add(now, 7 * 86_400, :second),
+        updated_at: now
+      ]
+    )
   end
 end

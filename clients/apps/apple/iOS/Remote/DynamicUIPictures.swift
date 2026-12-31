@@ -385,6 +385,7 @@ struct DynamicUITranscriptCard: View {
                     size: .chat,
                     savedState: activeEntry.savedState,
                     store: store,
+                    containerWidth: min(width, 560),
                     callbacks: CirActionCallbacks(
                         onStateChange: { nextState in
                             let scope = WorkspaceSettingsScope(store: store, workspace: workspace)

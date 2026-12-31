@@ -24,7 +24,6 @@ import {
   type HomeWidgetRecord,
 } from "./homeLayoutModel";
 import {
-  homeWidgetSizes,
   stepWidget,
   widgetRows,
   type HomeWidgetSize,
@@ -40,6 +39,10 @@ import { WidgetGridMotion } from "./widgetGridMotion";
 
 /** How long what held the page's place takes to go. */
 const veilLeaves = { coming: 160, making: 320, lands: motionWidgetCast.duration };
+
+/** Along the widget's corner, about the middle its round is drawn from: a quarter turn with round ends. */
+const gripOutline =
+  "M24 0A24 24 0 0 1 0 24A4 4 0 0 1 0 16A16 16 0 0 0 16 0A4 4 0 0 1 24 0Z";
 
 /** What a widget shows, and what a press on it opens. */
 export interface HomeWidgetView {
@@ -62,7 +65,7 @@ export interface HomeWidgetView {
 
 export interface HomeWidgetGridHost {
   register: (spaceId: string, grid: WidgetGridMotion) => () => void;
-  /** This widget is in hand: its rows wait until it is down. */
+  /** A widget is in hand: the rows wait until it is down. */
   carrying: () => boolean;
   arrange: (spaceId: string, rows: readonly WidgetRow[]) => void;
   resize: (widget: HomeWidgetRecord, size: HomeWidgetSize) => void;
@@ -89,6 +92,7 @@ export function HomeWidgetGrid({
   onNewWidget,
   refreshingIds,
   repliedId,
+  sizing,
   spaceId,
   views,
   widgets,
@@ -110,6 +114,8 @@ export function HomeWidgetGrid({
   refreshingIds?: ReadonlySet<string> | undefined;
   /** The widget the composer writes about now. */
   repliedId: string | undefined;
+  /** The widget being pulled to another size, and the one it shows by now. */
+  sizing: { id: string; size: HomeWidgetSize } | undefined;
   spaceId: string;
   views: ReadonlyMap<string, HomeWidgetView>;
   widgets: readonly HomeWidgetRecord[];
@@ -171,6 +177,7 @@ export function HomeWidgetGrid({
               refreshing={refreshingIds?.has(id) === true}
               replied={repliedId === id}
               rows={rows}
+              shownSize={sizing?.id === id ? sizing.size : widget.size}
               view={view}
               widget={widget}
             />
@@ -267,6 +274,7 @@ const HomeWidgetCard = memo(function HomeWidgetCard({
   refreshing = false,
   replied,
   rows,
+  shownSize: size,
   view,
   widget,
 }: {
@@ -279,12 +287,13 @@ const HomeWidgetCard = memo(function HomeWidgetCard({
   refreshing?: boolean | undefined;
   replied: boolean;
   rows: readonly WidgetRow[];
+  shownSize: HomeWidgetSize;
   view: HomeWidgetView;
   widget: HomeWidgetRecord;
 }) {
   const messages = useCommaMessages();
   const node = useRef<HTMLLIElement>(null);
-  const { id, size, spaceId } = widget;
+  const { id, spaceId } = widget;
   useLayoutEffect(() => grid.attach(id, node.current!), [grid, id]);
 
   const [coming, setComing] = useState(false);
@@ -377,43 +386,39 @@ const HomeWidgetCard = memo(function HomeWidgetCard({
             <WidgetSkeleton leaving={!veiled} />
           ) : null}
         </div>
+        {view.oneSize ? null : (
+          <button
+            aria-label={messages.home_widget_size()}
+            className="comma-widget-grip"
+            data-no-drag=""
+            data-testid="home-widget-grip"
+            data-widget-grip=""
+            // A pointer pulls it (`widgetResize.ts`); a key has no pointer's count.
+            onClick={(event) => {
+              if (event.detail === 0)
+                host.resize(
+                  widget,
+                  size === "small" ? "medium" : size === "medium" ? "large" : "small"
+                );
+            }}
+            type="button"
+          >
+            <svg aria-hidden viewBox="-6 -6 32 32">
+              <path d={gripOutline} />
+            </svg>
+          </button>
+        )}
         {editing ? (
-          <>
-            <button
-              aria-label={messages.home_widget_remove_named({ title: view.title })}
-              className="comma-widget-corner"
-              data-no-drag=""
-              data-testid="home-widget-remove"
-              onClick={() => host.remove(widget)}
-              type="button"
-            >
-              <XIcon />
-            </button>
-            {view.oneSize ? null : (
-              <div
-                aria-label={messages.home_widget_size()}
-                className="comma-widget-sizes"
-                data-no-drag=""
-                // oxlint-disable-next-line jsx-a11y/prefer-tag-over-role -- buttons named together, not fields of a form.
-                role="group"
-              >
-                {homeWidgetSizes.map((option) => (
-                  <button
-                    aria-pressed={option === size}
-                    key={option}
-                    onClick={() => host.resize(widget, option)}
-                    type="button"
-                  >
-                    {option === "small"
-                      ? messages.home_widget_size_small()
-                      : option === "medium"
-                        ? messages.home_widget_size_medium()
-                        : messages.home_widget_size_large()}
-                  </button>
-                ))}
-              </div>
-            )}
-          </>
+          <button
+            aria-label={messages.home_widget_remove_named({ title: view.title })}
+            className="comma-widget-corner"
+            data-no-drag=""
+            data-testid="home-widget-remove"
+            onClick={() => host.remove(widget)}
+            type="button"
+          >
+            <XIcon />
+          </button>
         ) : (
           <>
             {refreshing && !veiled ? (

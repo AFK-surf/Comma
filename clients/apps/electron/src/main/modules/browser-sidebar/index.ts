@@ -5,8 +5,8 @@ import {
   type BrowserCookieImportInput,
   type BrowserCookieImportResult,
   type BrowserImportProfiles,
-  type BrowserPageMenuItem,
   type BrowserSitePermissionsInput,
+  type BrowserSitePermissionsResult,
 } from "@comma/native-bridge";
 import {
   browserAgentControlConsolePrefix,
@@ -434,12 +434,6 @@ export interface BrowserSidebarOwnerWindowLike {
   };
 }
 
-type BrowserSitePermissionsResult = {
-  status: "opened" | "unavailable";
-  reason?: string;
-  picked?: BrowserPageMenuItem;
-};
-
 export interface BrowserSidebarProvider {
   listImportProfiles(
     input: void
@@ -637,12 +631,15 @@ export class NativeBrowserSidebarService implements BrowserSidebarProvider {
   readonly #meetingProbe: BrowserMeetingProbe;
   readonly #clock: MainClock;
 
-  async showPermissions(input: BrowserSitePermissionsInput) {
+  async showPermissions(
+    input: BrowserSitePermissionsInput
+  ): Promise<BrowserSitePermissionsResult> {
     const parsed = browserSitePermissionsInputSchema.parse(input);
     const active = this.#active(this.#getCallerWindowId(), parsed.sessionId);
     if (!active || active.closing || !this.#sitePermissions)
       return {
-        status: "unavailable" as const,
+        status: "unavailable",
+        code: "tab_unavailable",
         reason: "The page menu is unavailable for this tab.",
       };
     return this.#sitePermissions.showSettings(active.webContents, parsed.anchor);
@@ -921,6 +918,7 @@ export class NativeBrowserSidebarService implements BrowserSidebarProvider {
     const active = this.#active(ownerWindowId, parsed.sessionId);
     if (!active || active.closing || active.webContents.isDestroyed()) {
       return {
+        code: "page_unavailable",
         reason: "This browser page is no longer available.",
         status: "unavailable",
       };
@@ -995,6 +993,7 @@ export class NativeBrowserSidebarService implements BrowserSidebarProvider {
       return { status: "cancelled" };
     } catch {
       return {
+        code: "page_changed",
         reason: "The page changed before element selection finished.",
         status: "unavailable",
       };
@@ -2753,6 +2752,7 @@ export class NativeBrowserSidebarService implements BrowserSidebarProvider {
     const surface = await this.#ensureInspectionComposerSurface(active);
     if (!surface) {
       return {
+        code: "composer_unavailable",
         reason: "The element composer is unavailable.",
         status: "unavailable",
       };
@@ -2807,6 +2807,7 @@ export class NativeBrowserSidebarService implements BrowserSidebarProvider {
         .executeJavaScript(browserInspectionComposerActivateSource)
         .catch(() =>
           finish({
+            code: "composer_activation_failed",
             reason: "The element composer could not be activated.",
             status: "unavailable",
           })
@@ -2869,6 +2870,7 @@ export class NativeBrowserSidebarService implements BrowserSidebarProvider {
       }
       if (active.inspectionComposer?.view === view) {
         void active.inspectionComposer.finish({
+          code: "composer_closed",
           reason: "The element composer closed before the prompt was sent.",
           status: "unavailable",
         });

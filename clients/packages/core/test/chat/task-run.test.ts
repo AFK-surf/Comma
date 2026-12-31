@@ -285,6 +285,9 @@ describe("a Task's model on the core protocol", () => {
       },
     ]);
     expect(shown?.state?.taskRunBlocked).toBeUndefined();
+    expect(shown?.state?.messages.some((m) => m.messageId === "msg_switched")).toBe(
+      false
+    );
     client.close();
   });
 });

@@ -131,10 +131,14 @@ defmodule SalixIM.Provider.Slack.SearchQuery do
         put_has(parsed, String.trim_leading(token, "has:"))
 
       String.starts_with?(token, "on:") or String.starts_with?(token, "during:") ->
-        {:halt, {:error, "unsupported modifier"}}
+        {:halt,
+         {:error,
+          ~s(unsupported modifier "#{token}"; use after:YYYY-MM-DD and before:YYYY-MM-DD, or wrap literal text containing ":" in double quotes)}}
 
       String.contains?(token, ":") ->
-        {:halt, {:error, "unsupported modifier"}}
+        {:halt,
+         {:error,
+          ~s(unsupported modifier "#{token}"; wrap literal text containing ":" in double quotes)}}
 
       true ->
         {:cont, {:ok, %{parsed | clause: parsed.clause ++ [token]}}}
@@ -144,7 +148,9 @@ defmodule SalixIM.Provider.Slack.SearchQuery do
   defp take_exclusion(parsed, raw) do
     cond do
       String.contains?(raw, ":") ->
-        {:halt, {:error, "unsupported modifier"}}
+        {:halt,
+         {:error,
+          ~s(unsupported modifier "-#{raw}"; wrap literal text containing ":" in double quotes)}}
 
       raw == "" ->
         {:halt, {:error, "unsupported query syntax"}}
@@ -220,7 +226,9 @@ defmodule SalixIM.Provider.Slack.SearchQuery do
   end
 
   defp put_has(parsed, "file"), do: {:cont, {:ok, %{parsed | has_file: true}}}
-  defp put_has(_parsed, _other), do: {:halt, {:error, "unsupported modifier"}}
+
+  defp put_has(_parsed, other),
+    do: {:halt, {:error, ~s(unsupported modifier "has:#{other}"; only has:file is supported)}}
 
   defp canonical_id(id), do: String.upcase(String.first(id)) <> String.slice(id, 1, 64)
 
@@ -255,7 +263,7 @@ defmodule SalixIM.Provider.Slack.SearchQuery do
 
     cond do
       term_count > @max_terms ->
-        {:error, "invalid_arguments"}
+        {:error, "too many search terms (max #{@max_terms})"}
 
       includes == [] and is_nil(parsed.actor_id) and is_nil(parsed.channel_id) and
         is_nil(parsed.after_date) and is_nil(parsed.before_date) ->

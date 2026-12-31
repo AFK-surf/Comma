@@ -60,12 +60,13 @@ export interface ChatPanelProps {
   className?: string;
 }
 
-const defaultMessages: ChatPanelMessage[] = [
+const defaultMessages = (
+  m: ReturnType<typeof useCommaMessages>
+): ChatPanelMessage[] => [
   {
     id: "user",
     kind: "user",
-    content:
-      "Using the attached screenshot as a reference, please do a full pass on the Settings UI and fix the alignment inconsistencies.",
+    content: m.ui_chat_example_request(),
     attachments: [
       { id: "openai-1", label: "Openai.pdf" },
       { id: "openai-2", label: "Openai.pdf" },
@@ -74,20 +75,19 @@ const defaultMessages: ChatPanelMessage[] = [
   {
     id: "thinking",
     kind: "tool",
-    content: "Thinking",
+    content: m.chat_activity_thinking(),
   },
   {
     id: "assistant",
     kind: "assistant",
-    content:
-      "I'm doing another round of read-only inspection, first checking the current high-risk rebound points. Not deleting anything yet.",
-    timestamp: "Jun 10 at 6:00 PM",
+    content: m.ui_chat_example_response(),
+    timestamp: m.ui_chat_example_time(),
   },
   {
     id: "permission",
     kind: "permission",
-    content: "Authorize Comma Computer Use",
-    description: "Authorize Comma Computer Use",
+    content: m.ui_chat_example_permission(),
+    description: m.ui_chat_example_permission(),
   },
 ];
 
@@ -163,75 +163,85 @@ const UserMessage = ({
 }: {
   message: ChatPanelMessage;
   variant: "conversation" | "task";
-}) => (
-  <div
-    className={cx(
-      "flex w-full flex-col gap-md",
-      variant === "conversation" ? "items-end" : "items-stretch"
-    )}
-  >
-    {variant === "conversation" && message.images && message.images.length > 0 ? (
-      <ChatPanelImageGroup images={message.images} />
-    ) : null}
-    {variant === "conversation" ? (
-      <AttachmentRow attachments={message.attachments} />
-    ) : null}
-    {message.imageSrc ? (
-      <div
-        className={cx(
-          "size-[72px] overflow-hidden rounded-md border-[0.75px] border-primary",
-          variant === "task" && "ml-lg"
-        )}
-      >
-        <img
-          alt={message.imageAlt ?? "Attachment preview"}
-          className="size-full object-cover"
-          src={message.imageSrc}
-        />
-      </div>
-    ) : null}
+}) => {
+  const m = useCommaMessages();
+  return (
     <div
       className={cx(
-        "text-sm leading-5 text-markdown-text-primary",
-        variant === "conversation"
-          ? "max-w-[450px] rounded-xl bg-markdown-bg-message px-lg py-md"
-          : "rounded-xl border-[0.5px] border-primary bg-popup-secondary p-lg shadow-xs"
+        "flex w-full flex-col gap-md",
+        variant === "conversation" ? "items-end" : "items-stretch"
       )}
-      data-slot={
-        variant === "conversation" ? "chat-panel-user-bubble" : "task-chat-user-message"
-      }
     >
-      {variant === "task" ? (
-        <>
-          <div className="flex h-6 min-w-0 items-center gap-xs">
-            {message.authorAvatar ?? (
-              <Avatar
-                name={typeof message.author === "string" ? message.author : "You"}
-                size="xs"
-              />
-            )}
-            {message.author ? (
-              <span className="min-w-0 truncate text-sm font-medium text-primary">
-                {message.author}
-              </span>
-            ) : null}
-          </div>
-          <div className="mt-md whitespace-pre-wrap">{message.content}</div>
-          {message.attachments?.length ? (
-            <div className="mt-md flex flex-wrap gap-md">
-              {message.attachments.map((attachment) => (
-                <ChatPanelAttachmentPill attachment={attachment} key={attachment.id} />
-              ))}
+      {variant === "conversation" && message.images && message.images.length > 0 ? (
+        <ChatPanelImageGroup images={message.images} />
+      ) : null}
+      {variant === "conversation" ? (
+        <AttachmentRow attachments={message.attachments} />
+      ) : null}
+      {message.imageSrc ? (
+        <div
+          className={cx(
+            "size-[72px] overflow-hidden rounded-md border-[0.75px] border-primary",
+            variant === "task" && "ml-lg"
+          )}
+        >
+          <img
+            alt={message.imageAlt ?? m.ui_attachment_preview()}
+            className="size-full object-cover"
+            src={message.imageSrc}
+          />
+        </div>
+      ) : null}
+      <div
+        className={cx(
+          "text-sm leading-5 text-markdown-text-primary",
+          variant === "conversation"
+            ? "max-w-[450px] rounded-xl bg-markdown-bg-message px-lg py-md"
+            : "rounded-xl border-[0.5px] border-primary bg-popup-secondary p-lg shadow-xs"
+        )}
+        data-slot={
+          variant === "conversation"
+            ? "chat-panel-user-bubble"
+            : "task-chat-user-message"
+        }
+      >
+        {variant === "task" ? (
+          <>
+            <div className="flex h-6 min-w-0 items-center gap-xs">
+              {message.authorAvatar ?? (
+                <Avatar
+                  name={
+                    typeof message.author === "string" ? message.author : m.task_you()
+                  }
+                  size="xs"
+                />
+              )}
+              {message.author ? (
+                <span className="min-w-0 truncate text-sm font-medium text-primary">
+                  {message.author}
+                </span>
+              ) : null}
             </div>
-          ) : null}
-        </>
-      ) : (
-        message.content
-      )}
+            <div className="mt-md whitespace-pre-wrap">{message.content}</div>
+            {message.attachments?.length ? (
+              <div className="mt-md flex flex-wrap gap-md">
+                {message.attachments.map((attachment) => (
+                  <ChatPanelAttachmentPill
+                    attachment={attachment}
+                    key={attachment.id}
+                  />
+                ))}
+              </div>
+            ) : null}
+          </>
+        ) : (
+          message.content
+        )}
+      </div>
+      {message.footer}
     </div>
-    {message.footer}
-  </div>
-);
+  );
+};
 
 const ToolMessage = ({ message }: { message: ChatPanelMessage }) => (
   <div className="flex w-full flex-col items-start text-sm leading-5 text-markdown-text-tool-primary">
@@ -248,53 +258,56 @@ const AssistantMessage = ({
 }: {
   message: ChatPanelMessage;
   variant: "conversation" | "task";
-}) => (
-  <div className="flex w-full flex-col items-start gap-md">
-    {variant === "task" && message.author ? (
-      <div className="flex h-6 min-w-0 items-center gap-xs">
-        {message.authorAvatar ?? (
-          <SparklesIcon className="size-4 shrink-0 text-fg-brand-primary" />
-        )}
-        <span className="min-w-0 truncate text-sm font-medium text-primary">
-          {message.author}
-        </span>
-      </div>
-    ) : null}
-    {variant === "task" && message.description ? (
-      <div className="text-sm leading-5 text-quaternary">{message.description}</div>
-    ) : null}
-    <div
-      className="w-full text-sm leading-5 text-markdown-text-primary"
-      data-slot="chat-panel-assistant-content"
-    >
-      {message.content}
-    </div>
-    {message.footer}
-    {(message.timestamp || message.onCopy) && (
+}) => {
+  const m = useCommaMessages();
+  return (
+    <div className="flex w-full flex-col items-start gap-md">
+      {variant === "task" && message.author ? (
+        <div className="flex h-6 min-w-0 items-center gap-xs">
+          {message.authorAvatar ?? (
+            <SparklesIcon className="size-4 shrink-0 text-fg-brand-primary" />
+          )}
+          <span className="min-w-0 truncate text-sm font-medium text-primary">
+            {message.author}
+          </span>
+        </div>
+      ) : null}
+      {variant === "task" && message.description ? (
+        <div className="text-sm leading-5 text-quaternary">{message.description}</div>
+      ) : null}
       <div
-        className="flex items-center gap-md text-markdown-icon-primary opacity-0 transition-opacity group-hover:opacity-100 group-focus-within:opacity-100"
-        data-testid={message.actionsTestId}
+        className="w-full text-sm leading-5 text-markdown-text-primary"
+        data-slot="chat-panel-assistant-content"
       >
-        <button
-          aria-label={message.copyLabel ?? "Copy response"}
-          className="inline-flex size-7 items-center justify-center rounded-sm bg-markdown-bg-icon-hover p-xs"
-          onClick={message.onCopy}
-          title={message.copyLabel ?? "Copy response"}
-          type="button"
-        >
-          <FileIcon className="size-4" />
-        </button>
-        <time
-          className="text-md leading-6 tracking-[-0.16px] text-markdown-text-primary"
-          data-testid={message.timestampTestId}
-          dateTime={message.timestampIso}
-        >
-          {message.timestamp}
-        </time>
+        {message.content}
       </div>
-    )}
-  </div>
-);
+      {message.footer}
+      {(message.timestamp || message.onCopy) && (
+        <div
+          className="flex items-center gap-md text-markdown-icon-primary opacity-0 transition-opacity group-hover:opacity-100 group-focus-within:opacity-100"
+          data-testid={message.actionsTestId}
+        >
+          <button
+            aria-label={message.copyLabel ?? m.ui_copy_response()}
+            className="inline-flex size-7 items-center justify-center rounded-sm bg-markdown-bg-icon-hover p-xs"
+            onClick={message.onCopy}
+            title={message.copyLabel ?? m.ui_copy_response()}
+            type="button"
+          >
+            <FileIcon className="size-4" />
+          </button>
+          <time
+            className="text-md leading-6 tracking-[-0.16px] text-markdown-text-primary"
+            data-testid={message.timestampTestId}
+            dateTime={message.timestampIso}
+          >
+            {message.timestamp}
+          </time>
+        </div>
+      )}
+    </div>
+  );
+};
 
 const PermissionMessage = ({ message }: { message: ChatPanelMessage }) => {
   const messages = useCommaMessages();
@@ -352,38 +365,41 @@ export const ChatPanelMessageItem = ({
 };
 
 export const ChatPanel = ({
-  title = "Summarize recent updates of OpenAI",
+  title,
   subtitle = "Mac mini",
-  messages = defaultMessages,
+  messages,
   aiInputProps,
   className,
-}: ChatPanelProps) => (
-  <section
-    className={cx(
-      "flex size-full min-h-0 flex-col overflow-hidden rounded-2xl border-[0.5px] border-primary bg-main-panel-bg shadow-sm",
-      className
-    )}
-  >
-    <Header subtitle={subtitle} title={title} />
-    <div className="flex min-h-0 flex-1 flex-col items-center pb-xl">
-      <div
-        className="min-h-0 w-full max-w-[calc(744px+var(--spacing-md))] flex-1"
-        data-slot="chat-panel-message-scroll"
-      >
-        <ScrollArea
-          className="size-full"
-          contentClassName="flex min-h-full flex-col gap-2xl px-xs pb-xl pt-3xl"
-          edgeEffect="none"
-          orientation="vertical"
+}: ChatPanelProps) => {
+  const m = useCommaMessages();
+  return (
+    <section
+      className={cx(
+        "flex size-full min-h-0 flex-col overflow-hidden rounded-2xl border-[0.5px] border-primary bg-main-panel-bg shadow-sm",
+        className
+      )}
+    >
+      <Header subtitle={subtitle} title={title ?? m.ui_chat_example_title()} />
+      <div className="flex min-h-0 flex-1 flex-col items-center pb-xl">
+        <div
+          className="min-h-0 w-full max-w-[calc(744px+var(--spacing-md))] flex-1"
+          data-slot="chat-panel-message-scroll"
         >
-          {messages.map((message) => (
-            <ChatPanelMessageItem key={message.id} message={message} />
-          ))}
-        </ScrollArea>
+          <ScrollArea
+            className="size-full"
+            contentClassName="flex min-h-full flex-col gap-2xl px-xs pb-xl pt-3xl"
+            edgeEffect="none"
+            orientation="vertical"
+          >
+            {(messages ?? defaultMessages(m)).map((message) => (
+              <ChatPanelMessageItem key={message.id} message={message} />
+            ))}
+          </ScrollArea>
+        </div>
+        <div className="w-full max-w-[744px] shrink-0 px-0">
+          <AiInput {...aiInputProps} />
+        </div>
       </div>
-      <div className="w-full max-w-[744px] shrink-0 px-0">
-        <AiInput {...aiInputProps} />
-      </div>
-    </div>
-  </section>
-);
+    </section>
+  );
+};

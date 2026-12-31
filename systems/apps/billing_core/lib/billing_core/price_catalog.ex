@@ -14,22 +14,23 @@ defmodule BillingCore.PriceCatalog do
   @external_resource @catalog_path
   @catalog @catalog_path |> File.read!() |> Jason.decode!()
   @llm_models Map.get(@catalog, "llm_models", %{})
-  @public_prices Enum.group_by(
-                   @catalog["entries"],
-                   & &1["sku"],
-                   fn price ->
-                     {:ok, from, _} = DateTime.from_iso8601(price["effective_at"])
-                     {from, price}
-                   end
-                 )
+  @public_prices Enum.group_by(@catalog["entries"], & &1["sku"])
 
   @doc "Public billing metadata keyed by logical model id."
   def llm_model(id), do: @llm_models[id]
 
   @doc "Public prices for a logical model at the given time."
-  def public_prices(id, at) do
-    @public_prices
+  def public_prices(id, at), do: public_prices(id, at, @public_prices)
+
+  @doc false
+  def public_prices(id, at, prices_by_sku) do
+    prices_by_sku
     |> Map.get(id, [])
+    |> Enum.filter(&(&1["resource_kind"] == "llm"))
+    |> Enum.map(fn price ->
+      {:ok, from, _} = DateTime.from_iso8601(price["effective_at"])
+      {from, price}
+    end)
     |> Enum.filter(fn {from, price} ->
       DateTime.compare(from, at) != :gt and current_until?(price["expires_at"], at)
     end)

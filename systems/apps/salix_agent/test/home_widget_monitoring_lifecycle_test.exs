@@ -1302,6 +1302,7 @@ defmodule SalixAgent.HomeWidgetMonitoringLifecycleTest do
     assert replaced_a["config"]["interval"] == 60
     assert replaced_a["config"]["owned_by_widget_id"] == w1["id"]
     assert replaced_a["config"]["owned_by_workspace_id"] == ws
+    assert replaced_a["config"]["supports_widget_refresh"] == false
 
     assert {:ok, del_a} = HomeWidgets.delete_with_meta(ws, w1["id"])
     assert del_a["paused_loop_id"] == l1_id
@@ -1542,6 +1543,126 @@ defmodule SalixAgent.HomeWidgetMonitoringLifecycleTest do
     end
   end
 
+  test "widget_watch.c handles home_widget.refresh while sleeping, forces refresh on unchanged data, and acks event" do
+    if SalixAgent.SpinfoamFixture.available?() do
+      case Host.start_link(reconciler: nil) do
+        {:ok, _pid} -> :ok
+        {:error, {:already_started, _pid}} -> :ok
+      end
+
+      source =
+        Path.expand(
+          "../../../../resources/salix-system-files/skills/loop-tasks/scripts/widget_watch.c",
+          __DIR__
+        )
+        |> File.read!()
+
+      elf = SalixAgent.SpinfoamFixture.compile!(source)
+      assert is_binary(elf)
+
+      config = %{
+        "fetch_tool" => "web.http_request",
+        "fetch_args" => %{"method" => "GET", "url" => "https://example.test/sales"},
+        "items_field" => "items",
+        "key_field" => "id",
+        "summary_field" => "title",
+        "title" => "翰墨每日销量",
+        "icon" => "chart",
+        "watch_keys" => [],
+        "supports_widget_refresh" => true,
+        "state" => %{}
+      }
+
+      capabilities =
+        Enum.map(
+          [
+            "loop.next_run",
+            "loop.ack",
+            "home.widget.read_state",
+            "web.http_request",
+            "home.widget.refresh",
+            "loop.state.put",
+            "agent.notify"
+          ],
+          &%{"name" => &1, "arguments" => %{}}
+        )
+
+      {:ok, id} =
+        Host.object_load(
+          %{kind: :script, owner: SystemsRuntime.Proc.self(), agent_id: "test_ww_refresh"},
+          elf,
+          config,
+          capabilities
+        )
+
+      same_payload = %{
+        "status" => 200,
+        "ok" => true,
+        "headers" => %{"content-type" => "application/json"},
+        "body" => Jason.encode!(%{"items" => [%{"id" => "day-1", "title" => "2,230"}]})
+      }
+
+      future_due = SystemsClock.system_time(:millisecond) + 3_600_000
+
+      script = %{
+        next_runs: [{:ok, %{"next_run_at" => 0}}, {:ok, %{"next_run_at" => future_due}}],
+        fetches: [{:ok, same_payload}, {:ok, same_payload}],
+        refreshes: [
+          {:ok, %{"status" => "refreshed", "widget_id" => "wid_ww_1"}},
+          {:ok, %{"status" => "refreshed", "widget_id" => "wid_ww_1"}}
+        ],
+        notifies: [],
+        on_second_next_run: fn ->
+          # First send an ephemeral poke (no loop.ack), then a durable refresh event (calls loop.ack)
+          Host.event_deliver(
+            id,
+            "widget_refresh:wid_ww_1:41",
+            "home_widget.refresh",
+            %{"source" => "home_widget_refresh", "widget_id" => "wid_ww_1", "ephemeral" => true}
+          )
+
+          Host.event_deliver(
+            id,
+            "widget_refresh:wid_ww_1:42",
+            "home_widget.refresh",
+            %{"source" => "home_widget_refresh", "widget_id" => "wid_ww_1"}
+          )
+        end,
+        stop_after_ack: true
+      }
+
+      # Add a third fetch/refresh pair for the second event
+      script = %{
+        script
+        | fetches: [{:ok, same_payload}, {:ok, same_payload}, {:ok, same_payload}],
+          refreshes: [
+            {:ok, %{"status" => "refreshed", "widget_id" => "wid_ww_1"}},
+            {:ok, %{"status" => "refreshed", "widget_id" => "wid_ww_1"}},
+            {:ok, %{"status" => "refreshed", "widget_id" => "wid_ww_1"}}
+          ]
+      }
+
+      calls =
+        try do
+          :ok = Host.object_start(id)
+          collect_widget_watch(id, script, [])
+        after
+          Host.object_unload(id)
+        end
+
+      refresh_calls = Enum.filter(calls, &(elem(&1, 0) == "home.widget.refresh"))
+      ack_calls = Enum.filter(calls, &(elem(&1, 0) == "loop.ack"))
+      state_put_calls = Enum.filter(calls, &(elem(&1, 0) == "loop.state.put"))
+
+      # 1 initial baseline refresh + 2 forced manual refreshes despite unchanged data
+      assert length(refresh_calls) == 3
+      # Ephemeral poke skipped redundant loop.ack; durable event called loop.ack
+      assert [{"loop.ack", %{"event_id" => "widget_refresh:wid_ww_1:42"}}] = ack_calls
+      # Unchanged manual refreshes should not write redundant checkpoints
+      assert length(state_put_calls) == 1
+    end
+  end
+
   defp collect_widget_watch(id, script, calls) do
     SystemsRuntime.Proc.receive do
       {:script_host_call, ^id, rpc, name, args} ->
@@ -1549,7 +1670,15 @@ defmodule SalixAgent.HomeWidgetMonitoringLifecycleTest do
           case name do
             "loop.next_run" ->
               [r | rest] = script.next_runs
+
+              if rest == [] and is_function(Map.get(script, :on_second_next_run), 0) do
+                script.on_second_next_run.()
+              end
+
               {r, %{script | next_runs: rest}}
+
+            "loop.ack" ->
+              {{:ok, %{"status" => "acked", "event_id" => args["event_id"]}}, script}
 
             "home.widget.read_state" ->
               {{:ok,
@@ -1577,7 +1706,12 @@ defmodule SalixAgent.HomeWidgetMonitoringLifecycleTest do
           end
 
         Host.host_reply(rpc, reply)
-        collect_widget_watch(id, script, calls ++ [{name, args}])
+
+        if name == "loop.ack" and Map.get(script, :stop_after_ack, false) do
+          calls ++ [{name, args}]
+        else
+          collect_widget_watch(id, script, calls ++ [{name, args}])
+        end
 
       {:script_terminal, ^id, status} ->
         assert status["outcome"]["exit_code"] == 0,

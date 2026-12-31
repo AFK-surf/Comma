@@ -22,6 +22,49 @@ beforeEach(() => {
   electron.dialog.showMessageBox.mockResolvedValue({ response: 2 });
 });
 describe("native website permission UI", () => {
+  it("reads the current app language for each dialog", async () => {
+    let locale: "en" | "zh-CN" = "en";
+    const platform = createSitePermissionPlatform(() => locale);
+    const owner = new electron.BaseWindow();
+    locale = "zh-CN";
+    await platform.prompt({
+      owner,
+      origin: "https://example.com",
+      media: ["camera"],
+      signal: new AbortController().signal,
+    });
+    expect(electron.dialog.showMessageBox).toHaveBeenLastCalledWith(
+      owner,
+      expect.objectContaining({
+        title: "网站权限",
+        message: "https://example.com 请求使用摄像头",
+      })
+    );
+    for (const [code, text] of [
+      ["storage_full", "网站权限存储空间已满"],
+      ["permissions_unreadable", "无法读取网站权限"],
+      ["request_failed", "无法处理网站权限请求"],
+    ] as const) {
+      platform.reportError(owner, code);
+      expect(electron.dialog.showMessageBox).toHaveBeenLastCalledWith(
+        owner,
+        expect.objectContaining({
+          title: "网站权限",
+          message: expect.stringContaining(text),
+        })
+      );
+    }
+    locale = "en";
+    platform.reportError(owner, "storage_full");
+    expect(electron.dialog.showMessageBox).toHaveBeenLastCalledWith(
+      owner,
+      expect.objectContaining({
+        title: "Site permissions",
+        message: expect.stringContaining("Site permission storage is full"),
+      })
+    );
+  });
+
   it("shows the exact website and requested devices, with dismissal denying without persistence", async () => {
     const platform = createSitePermissionPlatform("en");
     const input = {

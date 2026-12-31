@@ -580,7 +580,9 @@ pub fn edit_menu_words() -> Array[String] {
 ///|
 /// The app in `root` for `m`: the frame, the route's page and Settings over it. `page` makes a route's page in the
 /// content panel (the app's router; the pictures give a fixed one); `traffic_lights` leaves room for the macOS window
-/// controls at the window bar's start (the desktop host's own window).
+/// controls at the window bar's start (the desktop host's own window). A model only looked at
+/// (`AppModel::as_view_only`) has the same frame, laid out as it is, with nothing over it and none of what a window has
+/// once: where its buttons stand, its chrome's colours, the host's web views.
 pub fn app_frame(
   root : view::View,
   m : comma_app_state::AppModel,
@@ -593,6 +595,10 @@ pub fn app_frame(
 ) -> Unit {
   if workspace_tabs {
     m.set_workspace_tabs_enabled(true)
+  }
+  if m.view_only {
+    web_slots_empty.provide_is(root, true)
+    chrome_here.provide_is(root, space_chrome_scope(fn() { home_theme_shown(m, m.spaces_home.active.get()) }))
   }
   let layer = own_layer(root, layer)
   let frame = Frame::{ layer, model: m }
@@ -686,15 +692,15 @@ pub fn app_frame(
       shell_slot.reacts(fn() { m.page_side_asked.get() }, fn(_n : Int) { fold_page() }, at_start=false)
       let pager = HomePager::new(shell_slot, m)
       home_pager.provide_is(shell_slot, Some(pager))
-      let _ = shell_slot.box(fn(win : view::View) -> Unit { comma_ui::in_chrome(fn() {
-        let _ = win.fill().ground(view::Live::By(fn() { comma_ui::window_ground() }))
+      let _ = shell_slot.box(fn(win : view::View) -> Unit { on_chrome(win, fn() {
+        let _ = win.fill().ground(view::Live::By(fn() { let there = onboarding_look.get(win).ground; if there >= 1.0 { comma_ui::window_ground() } else { comma_ui::alpha(comma_ui::window_ground(), there) } }))
         let veil = comma_ui::opening(win, fn() { m.ui.deck_open.get() }, reel_scrim_ms, reel_close_ms, in_ease=reel_ease_out, out_ease=reel_ease_out)
         let _ = win
         .blur(view::Live::By(fn() { comma_tokens::space_3xl * veil.shown(win) }))
         .saturation(view::Live::By(fn() { 1.0 - (1.0 - reel_backdrop_saturate) * veil.shown(win) }))
         let chrome = pager.ground(win)
         let bar = if workspace_tabs {
-          if traffic_lights {
+          if traffic_lights && !m.view_only {
             win.reacts(fn() { !filled() && m.route.get() != comma_app_state::Route::Login }, fn(compact_bar : Bool) {
               ui::window_buttons_down_for(0, if compact_bar { comma_ui::desktop_traffic_lights_buttons_down } else { 0.0 }, 0.0)
             })
@@ -710,6 +716,7 @@ pub fn app_frame(
             fn() { can_back.get() },
             fn() { can_forward.get() },
             binding_caps,
+            window_keys=fn() { ui::window_keys_own_now() || onboarding_look.get(win).keys },
             drag_preview~,
           )
         } else {
@@ -745,13 +752,13 @@ pub fn app_frame(
             },
           )
         }
-        let _ = bar.laid_nowhere(view::Live::By(filled))
+        let _ = bar.laid_nowhere(view::Live::By(filled)).group_alpha(view::Live::By(fn() { onboarding_look.get(win).bar }))
         let inbox_dot = signals::computed(fn(_) { m.inbox_tab_unread() })
         let home_dot = signals::computed(fn(_) { !m.floating_router_on() && m.router_unread.get() > 0L })
         let _ = win.box(fn(body : view::View) -> Unit {
           let _ = body.fill().row(view::Live::Is(true)).padding(view::Live::By(fn() { if filled() { (0.0, 0.0, 0.0, 0.0) } else { (0.0, 0.0, comma_tokens::space_xs, comma_tokens::space_xs) } }))
           let _ = body.box(fn(slot : view::View) -> Unit {
-            let _ = slot.row(view::Live::Is(true)).shrink(view::Live::Is(0.0)).width(view::Live::Is(Some(comma_app_state::left_rail_width))).laid_nowhere(view::Live::By(filled))
+            let _ = slot.row(view::Live::Is(true)).shrink(view::Live::Is(0.0)).width(view::Live::Is(Some(comma_app_state::left_rail_width))).laid_nowhere(view::Live::By(filled)).group_alpha(view::Live::By(fn() { onboarding_look.get(win).rail }))
             slot.switch_by(fn() { (order(), workspace_tabs && !m.more.guest_session.get()) }, fn(rail : view::View, cfg : (Array[comma_app_state::Nav], Bool)) -> Unit {
               let (places, show_rail_search) = cfg
               let _ = rail.row(view::Live::Is(true))
@@ -871,6 +878,9 @@ pub fn app_frame(
         })
       }) })
   })
+  if m.view_only {
+    return
+  }
   board_flight_node(root, flights)
   // (a route beyond the shell over the frame's body: an IM claim, a document's own window)
   let _ = root.box(fn(over : view::View) -> Unit {
@@ -892,7 +902,11 @@ pub fn app_frame(
   lost_workspace_dialog(frame)
   onboarding_node(frame)
   window_install_dialogs(frame)
-  notices_node(frame, owner=Some(root))
+  let sheet = signals::computed(fn(_) { onboarding_sheet_active(m) })
+  frame.layer.node().show(fn() { !sheet.get() }, at_once=true, fn(host : view::View) -> Unit {
+    let _ = host.over(.Is(true)).points(.Is(false))
+    notices_node(frame, owner=Some(host))
+  }, lives_with=root)
 }
 
 // (GuestSignUpBanner.tsx: the guest Session's sign-up prompt in the window bar's middle, there on every surface a guest
@@ -1020,15 +1034,17 @@ fn rail_drag(r : view::View, m : comma_app_state::AppModel, count : Int, draggin
   })
 }
 
+fn check_plugin_authorization(m : comma_app_state::AppModel) -> Unit {
+  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::CheckPluginAuthorization)))
+}
+
 ///|
 /// The model's notices as toasts in the frame's layer (the newest shown; each its own).
 pub fn notices_node(f : Frame, owner~ : Option[view::View] = None) -> Unit {
   let m = f.model
   let host = owner.unwrap_or(f.layer.node())
-  let toaster = comma_ui::Toaster::new()
   let floating_vis = signals::computed(fn(_) { m.floating_router_visible() })
-  let is_login = signals::computed(fn(_) { m.route.get() == comma_app_state::Route::Login })
-  comma_ui::toaster_node(f.layer, toaster, lives_with=Some(host), right_offset=fn() {
+  window_notices(host, m, f.layer, fn() {
     if m.router_open() {
       if m.router_expanded() { 756.0 } else { 436.0 }
     } else if !floating_vis.get() && due_upcoming_meetings(m).length() > 0 {
@@ -1037,6 +1053,12 @@ pub fn notices_node(f : Frame, owner~ : Option[view::View] = None) -> Unit {
       0.0
     }
   })
+}
+
+fn window_notices(host : view::View, m : comma_app_state::AppModel, layer : comma_ui::Layer, right_offset : () -> Double) -> Unit {
+  let toaster = comma_ui::Toaster::new()
+  let is_login = signals::computed(fn(_) { m.route.get() == comma_app_state::Route::Login })
+  comma_ui::toaster_node(layer, toaster, lives_with=Some(host), right_offset~)
   let _ = host.owns(fn() { toaster.dismiss_all() })
   // (AirDrop's transfers to this window's chat ride the same stack: nearby.pion)
   airdrop_toasts(host, m, toaster)
@@ -1250,7 +1272,7 @@ pub fn app_root(
   // `focus`, pluginInstall.tsx:345-350, mounted by AppLayout.tsx:220 and OnboardingWindowApp.tsx:68)
   root.reacts(fn() { ui::this_window_focused() }, fn(front : Bool) {
     if front {
-      m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::CheckPluginAuthorization)))
+      check_plugin_authorization(m)
     }
   }, at_start=false)
   // (the window's keys: Tab in a composer takes the turn's follow-up in)

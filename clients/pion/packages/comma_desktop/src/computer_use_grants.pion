@@ -45,9 +45,19 @@ pub enum CuCmd {
 }
 
 ///|
+/// What the helper has. `chosen_apps_only`: Accessibility for the apps chosen for it alone (macOS 27.3's "Choose Apps"),
+/// which it says is not granted.
+#derive(Eq)
+pub struct CuGrants {
+  pub accessibility : Bool
+  pub screen_recording : Bool
+  pub chosen_apps_only : Bool
+}
+
+///|
 pub enum CuEv {
-  // (whether the helper has Accessibility, and Screen Recording; or why it could not be told)
-  Grants(Result[(Bool, Bool), String])
+  // (the helper's grants; or why they could not be told)
+  Grants(Result[CuGrants, String])
   // (the grant asked for, and why nothing opened: "" it did)
   Opened(String, String)
 }
@@ -131,7 +141,7 @@ fn cu_ended_before_waited(r : CuRun) -> Bool {
 
 ///|
 /// The grants in what `--permissions-status` wrote: both told, by a helper that says it could.
-pub fn cu_grants_of(text : String) -> Result[(Bool, Bool), String] {
+pub fn cu_grants_of(text : String) -> Result[CuGrants, String] {
   if text.trim() == "" {
     return Err("ComputerUse returned an empty response.")
   }
@@ -151,7 +161,8 @@ pub fn cu_grants_of(text : String) -> Result[(Bool, Bool), String] {
   match j.get("permissions") {
     Some(g) =>
       match (g.get_bool("accessibility"), g.get_bool("screenRecording")) {
-        (Some(a), Some(s)) => Ok((a, s))
+        // (a helper from before macOS 27.3 says nothing of chosen apps)
+        (Some(accessibility), Some(screen_recording)) => Ok(CuGrants::{ accessibility, screen_recording, chosen_apps_only: g.get_bool("chosenAppsOnly") == Some(true) })
         _ => Err("ComputerUse returned no permission status.")
       }
     None => Err("ComputerUse returned no permission status.")
@@ -160,7 +171,7 @@ pub fn cu_grants_of(text : String) -> Result[(Bool, Bool), String] {
 
 ///|
 /// The helper's grants as it says them now.
-pub fn cu_read_grants(p : CuPorts) -> Result[(Bool, Bool), String] {
+pub fn cu_read_grants(p : CuPorts) -> Result[CuGrants, String] {
   let app = match cu_prepare(p) {
     Ok(a) => a
     Err(e) => return Err(e)

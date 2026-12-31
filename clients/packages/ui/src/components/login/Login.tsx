@@ -1,3 +1,4 @@
+import { useCommaMessages } from "@comma/i18n/react";
 import {
   useEffect,
   useId,
@@ -46,29 +47,31 @@ export type LoginCopy = {
   };
 };
 
-const DEFAULT_LOGIN_COPY: LoginCopy = {
-  regionLabel: "Comma login",
+const defaultLoginCopy = (
+  messages: ReturnType<typeof useCommaMessages>
+): LoginCopy => ({
+  regionLabel: messages.auth_sign_in_region(),
   email: {
-    title: "Welcome to Comma",
-    subtitle: "Work anywhere with your agents",
-    googleAction: "Sign in with Google",
-    appleAction: "Sign in with Apple",
-    label: "Email",
-    placeholder: "Your email address",
-    continueAction: "Continue with email",
-    invalidError: "Please enter a valid email address.",
+    title: messages.auth_welcome_title(),
+    subtitle: messages.auth_agent_subtitle(),
+    googleAction: messages.auth_sign_in_google(),
+    appleAction: messages.auth_sign_in_apple(),
+    label: messages.auth_email_label(),
+    placeholder: messages.auth_email_address_placeholder(),
+    continueAction: messages.auth_continue_email(),
+    invalidError: messages.auth_email_invalid(),
   },
   verification: {
-    title: "Check your email",
-    instruction: (email) => `Enter the code sent to ${email}`,
-    codeLabel: "Verification code",
-    codeNotReceived: "Didn’t receive the code?",
-    resendAction: "Resend",
-    resendCountdown: (seconds) => `Resend in ${seconds}s`,
-    retryAction: "Try again",
-    differentEmailAction: "Use a different email",
+    title: messages.auth_check_email_title(),
+    instruction: (nextEmail) => messages.auth_enter_code_sent_to({ email: nextEmail }),
+    codeLabel: messages.auth_verification_code_label(),
+    codeNotReceived: messages.auth_code_not_received(),
+    resendAction: messages.auth_resend(),
+    resendCountdown: (seconds) => messages.auth_resend_countdown({ seconds }),
+    retryAction: messages.auth_try_again(),
+    differentEmailAction: messages.auth_use_different_email(),
   },
-};
+});
 
 type LoginCommonProps = {
   className?: string;
@@ -123,9 +126,16 @@ export type LoginProps = LoginEmailProps | LoginVerificationProps;
    when animation events never fire (reduced motion, detached documents). */
 const STAGE_EXIT_FALLBACK_MS = motionDuration.loginStageExit + 250;
 
-export const Login = (props: LoginProps) => {
+type LoginStageProps = LoginProps & { copy: LoginCopy };
+
+export const Login = (input: LoginProps) => {
+  const messages = useCommaMessages();
+  const props: LoginStageProps = {
+    ...input,
+    copy: input.copy ?? defaultLoginCopy(messages),
+  };
   const [activeMode, setActiveMode] = useState(props.mode);
-  const [exitingStage, setExitingStage] = useState<LoginProps | null>(null);
+  const [exitingStage, setExitingStage] = useState<LoginStageProps | null>(null);
   // The step shown at mount rests: only a step that replaces another enters.
   // An entering step starts transparent, so a first frame that must wait for
   // the GPU (a new install compiles every pipeline it draws) would show the
@@ -166,7 +176,7 @@ export const Login = (props: LoginProps) => {
 
   return (
     <section
-      aria-label={(props.copy ?? DEFAULT_LOGIN_COPY).regionLabel}
+      aria-label={props.copy.regionLabel}
       className={cx(
         "flex w-[360px] max-w-full flex-col items-center gap-xl",
         props.className
@@ -198,7 +208,7 @@ export const Login = (props: LoginProps) => {
   );
 };
 
-const LoginStage = (props: LoginProps) =>
+const LoginStage = (props: LoginStageProps) =>
   props.mode === "verification" ? (
     <VerificationLogin {...props} />
   ) : (
@@ -210,7 +220,7 @@ const LoginStage = (props: LoginProps) =>
 const EMAIL_PATTERN = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 
 const EmailLogin = ({
-  copy = DEFAULT_LOGIN_COPY,
+  copy,
   email: controlledEmail,
   defaultEmail = "",
   disabled = false,
@@ -225,7 +235,7 @@ const EmailLogin = ({
   secondaryAction,
   fields,
   errorMessage,
-}: LoginEmailProps) => {
+}: LoginEmailProps & { copy: LoginCopy }) => {
   const [uncontrolledEmail, setUncontrolledEmail] = useState(defaultEmail);
   const [hasValidationError, setHasValidationError] = useState(false);
   const formRef = useRef<HTMLFormElement>(null);
@@ -399,7 +409,7 @@ const EmailLogin = ({
 };
 
 const VerificationLogin = ({
-  copy = DEFAULT_LOGIN_COPY,
+  copy,
   email,
   code: controlledCode,
   defaultCode = "",
@@ -411,7 +421,7 @@ const VerificationLogin = ({
   onResend,
   onRetry,
   onUseDifferentEmail,
-}: LoginVerificationProps) => {
+}: LoginVerificationProps & { copy: LoginCopy }) => {
   const [uncontrolledCode, setUncontrolledCode] = useState(() =>
     normalizeCode(defaultCode)
   );

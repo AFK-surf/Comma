@@ -52,6 +52,7 @@ defmodule SalixStore.StillfailStations do
       field(:stats_row_count, :integer)
       field(:index_epoch, :string)
       field(:index_through, :integer)
+      field(:index_synced_at, :utc_datetime_usec)
 
       timestamps()
     end
@@ -152,8 +153,12 @@ defmodule SalixStore.StillfailStations do
                  end
              end
            end) do
-        {:ok, %Station{} = station} -> {:ok, station}
-        {:error, reason} -> {:error, reason}
+        {:ok, %Station{} = station} ->
+          notify_group_linked(group_id)
+          {:ok, station}
+
+        {:error, reason} ->
+          {:error, reason}
       end
     end)
   end
@@ -271,8 +276,12 @@ defmodule SalixStore.StillfailStations do
                _ -> Repo.rollback(:not_this_group)
              end
            end) do
-        {:ok, %Station{} = station} -> {:ok, station}
-        {:error, reason} -> {:error, reason}
+        {:ok, %Station{} = station} ->
+          notify_group_linked(group_id)
+          {:ok, station}
+
+        {:error, reason} ->
+          {:error, reason}
       end
     end)
   end
@@ -611,6 +620,27 @@ defmodule SalixStore.StillfailStations do
   end
 
   @doc """
+  Whether `(tenant_id, group_id)` has at least one paired still.fail station
+  that has claimed a Monoid `workspace_id` (indexed `(tenant_id, group_id)` read,
+  zero S3 calls).
+  """
+  @spec has_claimed_workspace?(String.t(), String.t()) ::
+          {:ok, boolean()} | {:error, {:stillfail_directory_unavailable, term()}}
+  def has_claimed_workspace?(tenant_id, group_id)
+      when is_binary(tenant_id) and is_binary(group_id) do
+    safe_repo(fn ->
+      {:ok,
+       Repo.exists?(
+         from(s in Station,
+           where:
+             s.tenant_id == ^tenant_id and s.group_id == ^group_id and
+               not is_nil(s.workspace_id) and s.workspace_id != ""
+         )
+       )}
+    end)
+  end
+
+  @doc """
   Lists still.fail `device_id` candidates for `(tenant_id, group_id)` in order.
   Pass `:limit` to cap the result; omitted returns all rows for the Group so
   legacy Groups above the mint cap are never silently truncated.
@@ -837,8 +867,12 @@ defmodule SalixStore.StillfailStations do
                  end
              end
            end) do
-        {:ok, %Station{} = station} -> {:ok, station}
-        {:error, reason} -> {:error, reason}
+        {:ok, %Station{} = station} ->
+          notify_group_linked(group_id)
+          {:ok, station}
+
+        {:error, reason} ->
+          {:error, reason}
       end
     end)
   end
@@ -923,6 +957,61 @@ defmodule SalixStore.StillfailStations do
     _ -> []
   catch
     :exit, _ -> []
+  end
+
+  @doc """
+  Returns all borrowing `group_id`s linked to `(tenant_id, owner_group_id,
+  device_id)` using keyset cursor pagination (`group_id > after_group_id`) so
+  large shared deployments are never truncated at 500 groups.
+  """
+  @spec all_linked_groups(String.t(), String.t(), String.t(), keyword()) :: [String.t()]
+  def all_linked_groups(tenant_id, owner_group_id, device_id, opts \\ [])
+      when is_binary(tenant_id) and is_binary(owner_group_id) and is_binary(device_id) and
+             device_id != "" do
+    page_size =
+      opts
+      |> Keyword.get(:page_size, @max_linked_groups)
+      |> min(@max_linked_groups)
+      |> max(1)
+
+    paginate_linked_groups(tenant_id, owner_group_id, device_id, nil, page_size, [])
+  rescue
+    _ -> []
+  catch
+    :exit, _ -> []
+  end
+
+  defp paginate_linked_groups(tenant_id, owner_group_id, device_id, after_group_id, page_size, acc) do
+    base =
+      from(s in Station,
+        where:
+          s.tenant_id == ^tenant_id and s.source_group_id == ^owner_group_id and
+            s.device_id == ^device_id,
+        order_by: [asc: s.group_id],
+        limit: ^page_size,
+        select: s.group_id
+      )
+
+    query =
+      if is_binary(after_group_id),
+        do: where(base, [s], s.group_id > ^after_group_id),
+        else: base
+
+    page = Repo.all(query)
+    next_acc = acc ++ page
+
+    if length(page) < page_size do
+      next_acc
+    else
+      paginate_linked_groups(
+        tenant_id,
+        owner_group_id,
+        device_id,
+        List.last(page),
+        page_size,
+        next_acc
+      )
+    end
   end
 
   @doc "Locks a still.fail station's record (inside the caller's transaction)."
@@ -1046,9 +1135,19 @@ defmodule SalixStore.StillfailStations do
 
                %Station{id: row_id, source_group_id: source} when is_binary(source) ->
                  Repo.delete_all(from(s in Station, where: s.id == ^row_id))
-                 :unlinked
+                 {:unlinked, [group_id]}
 
                %Station{id: row_id, source_group_id: nil} ->
+                 borrowing_groups =
+                   Repo.all(
+                     from(s in Station,
+                       where:
+                         s.tenant_id == ^tenant_id and s.source_group_id == ^group_id and
+                           s.device_id == ^device_id,
+                       select: s.group_id
+                     )
+                   )
+
                  Repo.delete_all(
                    from(s in Station,
                      where:
@@ -1060,11 +1159,15 @@ defmodule SalixStore.StillfailStations do
                  Repo.delete_all(from(r in StationStatsIndex.Row, where: r.station_id == ^row_id))
                  Repo.delete_all(from(r in StationTaskIndex.Row, where: r.station_id == ^row_id))
                  Repo.delete_all(from(s in Station, where: s.id == ^row_id))
-                 :removed
+                 {:removed, Enum.uniq([group_id | borrowing_groups])}
              end
            end) do
-        {:ok, outcome} -> {:ok, outcome}
-        {:error, reason} -> {:error, reason}
+        {:ok, {outcome, affected_groups}} ->
+          notify_groups_removed(affected_groups)
+          {:ok, outcome}
+
+        {:error, reason} ->
+          {:error, reason}
       end
     end)
   end
@@ -1072,30 +1175,115 @@ defmodule SalixStore.StillfailStations do
   @doc """
   Removes an owned still.fail device's record, cascades deletion of any shared
   links pointing to it, and clears its Stats index and Task index rows.
+  Notifies registered removal observers for every affected Group (owner +
+  borrowing Groups) after commit.
   """
   def remove(device_id) when is_binary(device_id) do
     id = id(device_id)
 
-    {:ok, _} =
+    {:ok, affected_groups} =
       Repo.transaction(fn ->
-        case Repo.one(from(s in Station, where: s.id == ^id, lock: "FOR UPDATE")) do
-          %Station{tenant_id: tenant_id, group_id: owner_group, source_group_id: nil} ->
-            Repo.delete_all(
-              from(s in Station,
-                where:
-                  s.tenant_id == ^tenant_id and s.source_group_id == ^owner_group and
-                    s.device_id == ^device_id
-              )
-            )
+        affected =
+          case Repo.one(from(s in Station, where: s.id == ^id, lock: "FOR UPDATE")) do
+            %Station{tenant_id: tenant_id, group_id: owner_group, source_group_id: nil} ->
+              borrowing_groups =
+                Repo.all(
+                  from(s in Station,
+                    where:
+                      s.tenant_id == ^tenant_id and s.source_group_id == ^owner_group and
+                        s.device_id == ^device_id,
+                    select: s.group_id
+                  )
+                )
 
-          _ ->
-            :ok
-        end
+              Repo.delete_all(
+                from(s in Station,
+                  where:
+                    s.tenant_id == ^tenant_id and s.source_group_id == ^owner_group and
+                      s.device_id == ^device_id
+                )
+              )
+
+              Enum.uniq([owner_group | borrowing_groups])
+
+            %Station{group_id: gid} when is_binary(gid) ->
+              [gid]
+
+            _ ->
+              []
+          end
 
         Repo.delete_all(from(r in StationStatsIndex.Row, where: r.station_id == ^id))
         Repo.delete_all(from(r in StationTaskIndex.Row, where: r.station_id == ^id))
         Repo.delete_all(from(s in Station, where: s.id == ^id))
+        affected
       end)
+
+    notify_groups_removed(affected_groups)
+    :ok
+  end
+
+  @doc """
+  Registers `module` so `module.stillfail_stations_removed(group_ids)` is called
+  after `remove/1` or `remove_in_group/3` commits (covering owner and cascaded
+  borrowing Groups).
+  """
+  @spec observe_removals(module()) :: :ok
+  def observe_removals(module) when is_atom(module) do
+    observers = SystemsRuntime.get_env(:salix_store, :stillfail_removal_observers, [])
+
+    SystemsRuntime.put_env(
+      :salix_store,
+      :stillfail_removal_observers,
+      Enum.uniq([module | observers])
+    )
+  end
+
+  @doc """
+  Registers `module` so `module.stillfail_station_linked(group_id)` is called
+  after `link_shared/6` commits a borrowing Group link.
+  """
+  @spec observe_links(module()) :: :ok
+  def observe_links(module) when is_atom(module) do
+    observers = SystemsRuntime.get_env(:salix_store, :stillfail_link_observers, [])
+
+    SystemsRuntime.put_env(
+      :salix_store,
+      :stillfail_link_observers,
+      Enum.uniq([module | observers])
+    )
+  end
+
+  defp notify_group_linked(group_id) when is_binary(group_id) and group_id != "" do
+    for observer <- SystemsRuntime.get_env(:salix_store, :stillfail_link_observers, []) do
+      if is_atom(observer) and Code.ensure_loaded?(observer) and
+           function_exported?(observer, :stillfail_station_linked, 1) do
+        try do
+          observer.stillfail_station_linked(group_id)
+        rescue
+          _ -> :ok
+        catch
+          _, _ -> :ok
+        end
+      end
+    end
+
+    :ok
+  end
+
+  defp notify_group_linked(_), do: :ok
+
+  defp notify_groups_removed([]), do: :ok
+
+  defp notify_groups_removed(group_ids) when is_list(group_ids) do
+    SystemsRuntime.get_env(:salix_store, :stillfail_removal_observers, [])
+    |> Enum.each(fn mod ->
+      try do
+        _ = mod.stillfail_stations_removed(group_ids)
+      rescue
+        _ -> :ok
+      end
+    end)
 
     :ok
   end

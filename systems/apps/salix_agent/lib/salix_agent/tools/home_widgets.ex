@@ -424,14 +424,18 @@ defmodule SalixAgent.Tools.HomeWidgets do
               end
             end
           else
-            create_new_pinned_widget(
-              workspace_id,
-              args,
-              vfs_payload,
-              source_conversation_id,
-              source_message_id,
-              ctx
-            )
+            if ambiguous_home_widget_refresh_pin?(args, ctx) do
+              {:error, :ambiguous_target_widget}
+            else
+              create_new_pinned_widget(
+                workspace_id,
+                args,
+                vfs_payload,
+                source_conversation_id,
+                source_message_id,
+                ctx
+              )
+            end
           end
         end
 
@@ -672,6 +676,35 @@ defmodule SalixAgent.Tools.HomeWidgets do
           end
         end
     end
+  end
+
+  @doc false
+  @spec ambiguous_home_widget_refresh_pin?(map() | nil, map() | nil) :: boolean()
+  def ambiguous_home_widget_refresh_pin?(args, ctx) when is_map(ctx) do
+    is_nil(explicit_target_widget_id(args)) and
+      not worker_role?(ctx) and
+      ctx
+      |> home_widget_refresh_origin_target_ids()
+      |> length() > 1
+  end
+
+  def ambiguous_home_widget_refresh_pin?(_args, _ctx), do: false
+
+  defp home_widget_refresh_origin_target_ids(ctx) do
+    origins =
+      case Map.get(ctx, :trusted_origins) || Map.get(ctx, "trusted_origins") do
+        list when is_list(list) -> list
+        _ -> []
+      end
+
+    origins
+    |> Enum.filter(fn
+      %{"home_widget_refresh" => true} -> true
+      _ -> false
+    end)
+    |> Enum.map(&present_string(&1["target_widget_id"]))
+    |> Enum.reject(&is_nil/1)
+    |> Enum.uniq()
   end
 
   defp explicit_target_widget_id(args) when is_map(args) do

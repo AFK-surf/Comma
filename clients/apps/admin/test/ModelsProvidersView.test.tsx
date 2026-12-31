@@ -1,5 +1,5 @@
 import { initializeCommaI18n } from "@comma/i18n";
-import { screen, within } from "@comma/test-utils/render";
+import { act, screen, within } from "@comma/test-utils/render";
 import userEvent from "@testing-library/user-event";
 import { beforeEach, expect, onTestFinished, it } from "vitest";
 import { mountAdminApp } from "./app";
@@ -596,13 +596,30 @@ it("sorts priced serving models ahead of unpriced models and filters by status",
 
 async function saleApp(
   locale: "en" | "zh-CN",
-  failure?: 422 | 503,
-  teamOverride: Record<string, string> | null = null
+  options: {
+    failure?: { status: number; code: string };
+    holdRefresh?: boolean;
+    holdResponseBody?: boolean;
+    teamOverride?: Record<string, string>;
+  } = {}
 ) {
   const zh = setTestLocale(locale);
   const calls: { method: string; path: string; body: unknown }[] = [];
-  let plusPurchasable = false;
-  await mountAdminApp(async (input, init) => {
+  const plus = {
+    ...row,
+    package_code: "comma_plus",
+    package_name: "Plus",
+    surface: "personal",
+    billing_period: "month",
+    amount_minor: 5000,
+    currency: "USD",
+    grant_credits: 50_000_000,
+    stripe_synced: true,
+    provider_price_id: "price_1PlusTest1234",
+    purchasable: false,
+    purchasable_editable: true,
+  };
+  const mounted = await mountAdminApp(async (input, init) => {
     const path = new URL(input).pathname.slice(prefix.length);
     const method = init?.method ?? "GET";
     const body: unknown =
@@ -624,22 +641,12 @@ async function saleApp(
           catalog: [],
         });
       case "GET /billing/package-multipliers":
+        if (options.holdRefresh && calls.some((call) => call.method === "PUT")) {
+          return new Promise<Response>(() => {});
+        }
         return jsonResponse({
           data: [
-            {
-              ...row,
-              package_code: "comma_plus",
-              package_name: "Plus",
-              surface: "personal",
-              billing_period: "month",
-              amount_minor: 5000,
-              currency: "USD",
-              grant_credits: 50_000_000,
-              stripe_synced: true,
-              provider_price_id: "price_1PlusTest1234",
-              purchasable: plusPurchasable,
-              purchasable_editable: true,
-            },
+            { ...plus, credit_multipliers_override: { "llm:*": "0.75" } },
             {
               ...row,
               package_code: "credits_25",
@@ -660,7 +667,7 @@ async function saleApp(
               ...row,
               package_code: "team_seat",
               package_name: "Team Seat",
-              credit_multipliers_override: teamOverride,
+              credit_multipliers_override: options.teamOverride ?? null,
               surface: "bridge",
               billing_period: "month",
               amount_minor: 8000,
@@ -674,19 +681,17 @@ async function saleApp(
           ],
         });
       case "PUT /billing/package-multipliers/purchasable":
-        if (failure)
-          return jsonResponse(
-            {
-              error:
-                failure === 422 ? "provider_price_not_synced" : "stripe_unavailable",
-            },
-            failure
-          );
-        plusPurchasable = (body as { purchasable: boolean }).purchasable;
+        if (options.failure) {
+          return jsonResponse({ error: options.failure.code }, options.failure.status);
+        }
+        if (options.holdResponseBody) {
+          return new Response(new ReadableStream({ start() {} }), {
+            headers: { "content-type": "application/json" },
+          });
+        }
         return jsonResponse({
-          ...row,
-          package_code: "comma_plus",
-          purchasable: plusPurchasable,
+          ...plus,
+          purchasable: (body as { purchasable: boolean }).purchasable,
         });
       default:
         return jsonResponse({ error: "not_found" }, 404);
@@ -695,11 +700,11 @@ async function saleApp(
   const user = userEvent.setup({ delay: null });
   await user.click(screen.getByRole("tab", { name: zh ? "套餐" : "Plans" }));
   await settle();
-  return { user, calls, zh };
+  return { user, calls, zh, advance: mounted.advance };
 }
 
-it("displays plan sale status, disables unsynced packages, and toggles purchasable", async () => {
-  const { user, calls } = await saleApp("en");
+it("updates the sale row and closes the review even when a follow-up GET would hang", async () => {
+  const { user, calls } = await saleApp("en", { holdRefresh: true });
   expect(
     screen.getByRole("button", { name: "Put credits_25 v2 on sale" })
   ).toBeDisabled();
@@ -719,13 +724,24 @@ it("displays plan sale status, disables unsynced packages, and toggles purchasab
       },
     },
   ]);
+  expect(screen.queryByRole("dialog", { name: "Put package on sale" })).toBeNull();
+  const plus = within(screen.getByRole("row", { name: /Plus/ }));
+  expect(plus.getByText("On sale")).toBeVisible();
+  expect(plus.getByText("Admin override")).toBeVisible();
   expect(screen.getAllByText("On sale")).toHaveLength(2);
+  expect(
+    calls.filter(
+      ({ method, path }) => method === "GET" && path === "/billing/package-multipliers"
+    )
+  ).toHaveLength(1);
 });
 
 it.each(["en", "zh-CN"] as const)(
   "localizes sale controls and Stripe errors in %s",
   async (locale) => {
-    const { zh, user } = await saleApp(locale, 422);
+    const { zh, user } = await saleApp(locale, {
+      failure: { status: 422, code: "provider_price_not_synced" },
+    });
     const team = within(screen.getByRole("row", { name: /Team Seat/ }));
     expect(team.getByText(zh ? "团队版" : "Teams")).toBeVisible();
     expect(team.getByText(zh ? "代码默认值" : "Code default")).toBeVisible();
@@ -785,7 +801,10 @@ it.each(["en", "zh-CN"] as const)(
 it.each(["en", "zh-CN"] as const)(
   "explains the Teams sale change and Stripe outage in %s",
   async (locale) => {
-    const { zh, user } = await saleApp(locale, 503, { "llm:*": "0.5" });
+    const { zh, user } = await saleApp(locale, {
+      failure: { status: 503, code: "stripe_price_update_failed" },
+      teamOverride: { "llm:*": "0.5" },
+    });
     const team = within(screen.getByRole("row", { name: /Team Seat/ }));
     expect(team.getByText(zh ? "管理员自定义" : "Admin override")).toBeVisible();
     await user.click(
@@ -813,6 +832,94 @@ it.each(["en", "zh-CN"] as const)(
   }
 );
 
+it("shows the billing policy error for a non-Stripe 503", async () => {
+  const { user } = await saleApp("en", {
+    failure: { status: 503, code: "billing_policy_unavailable" },
+  });
+  await user.click(screen.getByRole("button", { name: "Put comma_plus v2 on sale" }));
+  const dialog = screen.getByRole("dialog", { name: "Put package on sale" });
+  await submitSale(user, dialog, false, "comma_plus");
+  expect(within(dialog).getByText("billing_policy_unavailable")).toBeVisible();
+  expect(within(dialog).getByRole("button", { name: "Confirm" })).toBeEnabled();
+});
+
+it.each([
+  { status: 504, code: "stripe_price_update_timed_out" },
+  { status: 503, code: "stripe_price_update_uncertain" },
+])("keeps the same idempotency key when retrying $code", async (failure) => {
+  const { user, calls } = await saleApp("en", { failure });
+  await user.click(screen.getByRole("button", { name: "Put comma_plus v2 on sale" }));
+  const dialog = screen.getByRole("dialog", { name: "Put package on sale" });
+  await submitSale(user, dialog, false, "comma_plus");
+  const form = within(dialog);
+  expect(
+    form.getByText(/The result is unknown.*same request key.*refresh/)
+  ).toBeVisible();
+
+  const saleWrites = () => calls.filter(({ method }) => method === "PUT");
+  expect(saleWrites()).toHaveLength(1);
+  const [first] = saleWrites();
+  expect(first?.body).toEqual(
+    expect.objectContaining(envelope("update-package-purchasable:comma_plus:v2"))
+  );
+  await user.click(form.getByRole("button", { name: "Confirm" }));
+  await settle();
+  expect(saleWrites()).toEqual([first, first]);
+});
+
+it.each([
+  {
+    status: 409,
+    code: "admin_command_in_progress",
+    message:
+      "A sale change for this price is still in progress. Refresh later to check the sale status.",
+  },
+  {
+    status: 503,
+    code: "stripe_price_reconciliation_required",
+    message:
+      "The 23-hour retry window has ended. Check the price status in Stripe manually.",
+  },
+])("explains what to do after $code", async ({ status, code, message }) => {
+  const { user } = await saleApp("en", { failure: { status, code } });
+  await user.click(screen.getByRole("button", { name: "Put comma_plus v2 on sale" }));
+  const dialog = screen.getByRole("dialog", { name: "Put package on sale" });
+  await submitSale(user, dialog, false, "comma_plus");
+  expect(within(dialog).getByText(message)).toBeVisible();
+});
+
+it.each(["en", "zh-CN"] as const)(
+  "releases the sale review after the response body times out in %s",
+  async (locale) => {
+    const { user, calls, zh, advance } = await saleApp(locale, {
+      holdResponseBody: true,
+    });
+    await user.click(
+      screen.getByRole("button", {
+        name: zh ? "上架 comma_plus v2" : "Put comma_plus v2 on sale",
+      })
+    );
+    const dialog = screen.getByRole("dialog", {
+      name: zh ? "上架套餐" : "Put package on sale",
+    });
+    const cancel = () =>
+      within(dialog).queryByRole("button", { name: zh ? "取消" : "Cancel" });
+    await submitSale(user, dialog, zh, "comma_plus");
+    await act(() => advance(19_999));
+    expect(cancel()).toBeNull();
+    await act(() => advance(1));
+    expect(
+      within(dialog).getByText(
+        zh
+          ? "结果待核实，请刷新确认状态。"
+          : "The result is unknown. Refresh to check the sale status."
+      )
+    ).toBeVisible();
+    expect(cancel()).toBeEnabled();
+    expect(calls.filter(({ method }) => method === "PUT")).toHaveLength(1);
+  }
+);
+
 async function submitSale(
   user: ReturnType<typeof userEvent.setup>,
   dialog: HTMLElement,
@@ -826,7 +933,7 @@ async function submitSale(
   );
   await user.type(
     form.getByRole("textbox", {
-      name: zh ? `输入「${code}」以确认` : `Type “${code}” to confirm`,
+      name: zh ? `输入“${code}”以确认` : `Type “${code}” to confirm`,
     }),
     code
   );

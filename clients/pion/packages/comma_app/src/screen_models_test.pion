@@ -86,6 +86,32 @@ test "screen models: a simulator's menu lists its platform's models as it opens,
   set_screen_view(None)
 }
 
+test "screen models: Cmd+clicking another screen in device switcher opens background tab without closing current screen" {
+  let asks = sm_asks()
+  let m = comma_app_state::AppModel::new(tasks=[], platform=comma_app_state::Platform::MacOS)
+  let (_, t) = sm_sim_tab(asks, m)
+  sm_open_menu(t)
+  (asks.lists[0])(Ok(sm_listing([
+    sm_device("simulator:A", "one", "iPhone 17 · iOS 27.1"),
+    sm_device("simulator:C", "c1", "iPad · iOS 27.1"),
+  ])))
+  t.run_for(400.0)
+  t.hold_mods(ui::mod_cmd)
+  t.tap_text("iPad")
+  t.hold_mods(0)
+  t.run_for(400.0)
+  let tabs = m.sidebar.tabs.get()
+  debug_assert(
+    tabs.length() == 2 &&
+      tabs[0].id() == "screen:dev_1/simulator:A" &&
+      tabs[1].id() == "screen:dev_1/simulator:C" &&
+      m.sidebar_view().active() == "screen:dev_1/simulator:A",
+    "Cmd+click in screen switcher preserved original screen tab and focus while opening iPad in background",
+  )
+  t.dispose()
+  set_screen_view(None)
+}
+
 test "screen models: a model to start says it starts, reads the list each 2 s and shows its device once up; a failure is said" {
   let asks = sm_asks()
   let m = comma_app_state::AppModel::new(tasks=[])

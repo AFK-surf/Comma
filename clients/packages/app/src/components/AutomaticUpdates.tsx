@@ -1,7 +1,6 @@
 import { useApplicationMenu } from "./application-menu/useApplicationMenu";
 import { useCall, useTopic, type CallFn } from "@comma/core-client";
-import { messages, type CommaLocale } from "@comma/i18n";
-import { useCommaLocale } from "@comma/i18n/react";
+import { getLocale, messages } from "@comma/i18n";
 import { getNativeBridge } from "@comma/native-bridge";
 import { toast } from "@comma/ui/components/toast";
 import { useEffect, useRef, useState } from "react";
@@ -13,32 +12,25 @@ import {
 const manualUpdateProgressToastId = "comma-manual-update-progress";
 const updateReadyToastId = "comma-update-ready";
 
-function showApplyFailure(productName: string, locale: CommaLocale) {
-  toast.info(messages.update_install_failed_title(undefined, { locale }), {
+function showApplyFailure(productName: string) {
+  toast.info(() => messages.update_install_failed_title(), {
     id: updateReadyToastId,
-    description: messages.update_install_failed_description(
-      { productName },
-      { locale }
-    ),
+    description: () => messages.update_install_failed_description({ productName }),
   });
 }
 
 function showUpdateReady(
   { productName, version }: { productName: string; version: string },
-  call: CallFn,
-  locale: CommaLocale
+  call: CallFn
 ) {
   let applying = false;
 
-  toast.success(messages.update_ready_title(undefined, { locale }), {
+  toast.success(() => messages.update_ready_title(), {
     id: updateReadyToastId,
-    description: messages.update_ready_description(
-      { productName, version },
-      { locale }
-    ),
+    description: () => messages.update_ready_description({ productName, version }),
     actions: [
       {
-        label: messages.update_restart_now(undefined, { locale }),
+        label: () => messages.update_restart_now(),
         onPress: () => {
           if (applying) return;
           applying = true;
@@ -47,13 +39,13 @@ function showUpdateReady(
             .then(({ applied }) => {
               if (!applied) {
                 applying = false;
-                showApplyFailure(productName, locale);
+                showApplyFailure(productName);
               }
             })
             .catch((error: unknown) => {
               applying = false;
               console.error("[automatic-updates] apply failed", error);
-              showApplyFailure(productName, locale);
+              showApplyFailure(productName);
             });
         },
       },
@@ -66,7 +58,6 @@ function showUpdateReady(
  * its own clock): the restart offer, and the menu's Check for Updates with its progress.
  */
 export function AutomaticUpdates() {
-  const locale = useCommaLocale();
   const call = useCall();
   const controller = useSessionHostController();
   const signedIn =
@@ -88,28 +79,34 @@ export function AutomaticUpdates() {
       enabled: !checking,
       run: async () => {
         setChecking(true);
-        toast.info(locale === "zh-CN" ? "正在检查更新…" : "Checking for updates…", {
-          id: manualUpdateProgressToastId,
-          duration: Number.POSITIVE_INFINITY,
-        });
+        toast.info(
+          () => (getLocale() === "zh-CN" ? "正在检查更新…" : "Checking for updates…"),
+          {
+            id: manualUpdateProgressToastId,
+            duration: Number.POSITIVE_INFINITY,
+          }
+        );
         try {
           const { outcome } = await call("appUpdate.check", {});
           if (outcome === "unconfigured")
-            toast.info(
-              locale === "zh-CN"
+            toast.info(() =>
+              getLocale() === "zh-CN"
                 ? "当前版本未配置更新源"
                 : "Updates are not configured for this build"
             );
           else if (outcome === "current")
-            toast.info(locale === "zh-CN" ? "已是最新版本" : "You’re up to date");
+            toast.info(() =>
+              getLocale() === "zh-CN" ? "已是最新版本" : "You’re up to date"
+            );
           else setAsked((count) => count + 1);
         } catch (error: unknown) {
           console.error("[automatic-updates] manual check failed", error);
           toast.error(
-            locale === "zh-CN" ? "检查更新失败" : "Could not check for updates",
+            () =>
+              getLocale() === "zh-CN" ? "检查更新失败" : "Could not check for updates",
             {
-              description:
-                locale === "zh-CN"
+              description: () =>
+                getLocale() === "zh-CN"
                   ? "请检查网络连接后重试。"
                   : "Check your connection and try again.",
             }
@@ -127,12 +124,17 @@ export function AutomaticUpdates() {
   const progress = update?.progress ?? null;
   useEffect(() => {
     if (!checking || !downloading) return;
-    const title = locale === "zh-CN" ? "正在下载更新…" : "Downloading update…";
-    toast.info(progress === null ? title : `${title} ${progress}%`, {
-      id: manualUpdateProgressToastId,
-      duration: Number.POSITIVE_INFINITY,
-    });
-  }, [checking, downloading, locale, progress]);
+    toast.info(
+      () => {
+        const title = getLocale() === "zh-CN" ? "正在下载更新…" : "Downloading update…";
+        return progress === null ? title : `${title} ${progress}%`;
+      },
+      {
+        id: manualUpdateProgressToastId,
+        duration: Number.POSITIVE_INFINITY,
+      }
+    );
+  }, [checking, downloading, progress]);
 
   // The core checks on its own clock; a window coming back (focus, the network)
   // lets it catch up a check the computer slept through.
@@ -159,7 +161,7 @@ export function AutomaticUpdates() {
 
   useEffect(() => {
     if (signedIn && offers && productName !== undefined && version !== undefined) {
-      showUpdateReady({ productName, version }, call, locale);
+      showUpdateReady({ productName, version }, call);
       offered.current = true;
       return;
     }
@@ -167,7 +169,7 @@ export function AutomaticUpdates() {
       toast.dismiss(updateReadyToastId);
       offered.current = false;
     }
-  }, [asked, call, locale, offers, productName, signedIn, version]);
+  }, [asked, call, offers, productName, signedIn, version]);
 
   return null;
 }

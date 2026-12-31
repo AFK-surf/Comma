@@ -200,6 +200,7 @@ export function AvatarCropDialog({ file, onCancel, onConfirm }: AvatarCropDialog
           />
         </div>
         <Slider
+          ariaLabel={m.chat_image_compare_zoom_label()}
           className="w-[280px]"
           disabled={!image || pending || zoomLimit <= 1}
           formatValue={(value) => `${value}%`}

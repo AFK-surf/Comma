@@ -1,0 +1,58 @@
+import "json"
+
+test "task_machines: hoists This computer (local_device_id) ahead of enrolled CLI stations" {
+  let stations = [
+    EnrolledStation::{ id: "st_cli", name: "Lin Mac", online: true, home_relay: "", addrs: [] },
+    EnrolledStation::{ id: "st_remote", name: "Studio", online: true, home_relay: "", addrs: [] },
+  ]
+  let computers = [
+    WorkspaceComputer::{
+      device_id: "dev_local",
+      name: "Lin Mac",
+      alias: "",
+      status: "connected",
+      station_id: "st_local",
+      device_kind: "",
+      tasks_readiness: "ready",
+      access: "full",
+    },
+    WorkspaceComputer::{
+      device_id: "station_st_cli",
+      name: "Lin Mac",
+      alias: "",
+      status: "disconnected",
+      station_id: "st_cli",
+      device_kind: "",
+      tasks_readiness: "offline",
+      access: "off",
+    },
+  ]
+  let (without_local, _) = task_machines(stations, computers)
+  debug_assert(without_local.length() == 3 && without_local[0].id == "st_cli" && without_local[2].id == "st_local", "default order keeps enrolled first")
+  debug_assert(without_local[0].device_id == "", "synthetic orphan station_* projection never pollutes TaskMachine.device_id")
+
+  let (with_local, _) = task_machines(stations, computers, local_device_id="dev_local")
+  debug_assert(with_local.length() == 3, "all three machines listed")
+  debug_assert(with_local[0].id == "st_local" && with_local[0].device_id == "dev_local", "local computer hoisted to index 0")
+  debug_assert(with_local[1].id == "st_cli" && with_local[2].id == "st_remote", "relative order of remaining stations preserved")
+}
+
+test "decode_station_connector_auth_required: detects auth_required connectorState from GET /overview" {
+  let ok_auth = match json::parse("{\"profiles\":[],\"connectorState\":\"auth_required\"}") {
+    Ok(v) => decode_station_connector_auth_required(v)
+    Err(_) => false
+  }
+  debug_assert(ok_auth, "auth_required returns true")
+
+  let ok_healthy = match json::parse("{\"profiles\":[],\"connectorState\":null}") {
+    Ok(v) => decode_station_connector_auth_required(v)
+    Err(_) => true
+  }
+  debug_assert(!ok_healthy, "null connectorState returns false")
+
+  let ok_legacy = match json::parse("{\"profiles\":[]}") {
+    Ok(v) => decode_station_connector_auth_required(v)
+    Err(_) => true
+  }
+  debug_assert(!ok_legacy, "omitted connectorState returns false")
+}

@@ -27,6 +27,107 @@ defmodule SalixMeet.RuntimeEvents do
 
   def in_call?(_), do: false
 
+  @doc false
+  def has_recorded_content?(state) when is_map(state) do
+    state = stringify(state)
+
+    if state["reason_code"] in ~w(admission_denied meeting_full meet-rejected) do
+      false
+    else
+      has_nonblank_caption?(state["captions"]) or
+        has_nonblank_incoming_chat?(state["chats"]) or
+        has_readable_artifact?(state["artifacts"])
+    end
+  end
+
+  def has_recorded_content?(_state), do: false
+
+  @doc false
+  def normalize_unix_seconds(ts) when is_integer(ts) and ts > 10_000_000_000,
+    do: div(ts, 1_000)
+
+  def normalize_unix_seconds(ts) when is_integer(ts), do: ts
+  def normalize_unix_seconds(_ts), do: nil
+
+  @doc false
+  def effective_joined_at(state, fallback_s) when is_map(state) and is_integer(fallback_s) do
+    state = stringify(state)
+    joined_at = state["joined_at"]
+
+    cond do
+      valid_unix_seconds?(joined_at) ->
+        joined_at
+
+      ts = earliest_caption_timestamp_s(state["captions"]) ->
+        ts
+
+      is_integer(joined_at) and joined_at > 10_000_000_000 ->
+        div(joined_at, 1_000)
+
+      true ->
+        fallback_s
+    end
+  end
+
+  @doc false
+  def valid_unix_seconds?(ts), do: is_integer(ts) and ts > 0 and ts <= 10_000_000_000
+
+  defp has_nonblank_caption?(captions) do
+    Enum.any?(List.wrap(captions), fn
+      %{} = c ->
+        text = c["text"] || c[:text]
+        is_binary(text) and String.trim(text) != ""
+
+      _ ->
+        false
+    end)
+  end
+
+  defp has_nonblank_incoming_chat?(chats) do
+    Enum.any?(List.wrap(chats), fn
+      %{} = c ->
+        direction = c["direction"] || c[:direction]
+        text = c["text"] || c[:text]
+        direction != "outgoing" and is_binary(text) and String.trim(text) != ""
+
+      _ ->
+        false
+    end)
+  end
+
+  defp has_readable_artifact?(artifacts) when is_map(artifacts) do
+    artifacts = stringify(artifacts)
+
+    Enum.any?(~w(transcript audio), fn kind ->
+      path = get_in(artifacts, [kind, "path"])
+      is_binary(path) and String.trim(path) != ""
+    end)
+  end
+
+  defp has_readable_artifact?(_artifacts), do: false
+
+  defp earliest_caption_timestamp_s(captions) do
+    captions
+    |> List.wrap()
+    |> Enum.filter(fn
+      %{} = c ->
+        text = c["text"] || c[:text]
+        is_binary(text) and String.trim(text) != ""
+
+      _ ->
+        false
+    end)
+    |> Enum.map(fn c ->
+      ts = c["timestamp"] || c[:timestamp]
+      normalize_unix_seconds(ts)
+    end)
+    |> Enum.filter(&(is_integer(&1) and &1 > 0))
+    |> case do
+      [] -> nil
+      list -> Enum.min(list)
+    end
+  end
+
   @max_local_artifact_bytes 200 * 1024 * 1024
 
   def artifact_root(meeting_id), do: "/meetings/" <> meeting_id
@@ -218,11 +319,23 @@ defmodule SalixMeet.RuntimeEvents do
       {:error, {:meeting_status_notification_failed, {kind, reason}}}
   end
 
-  # Once admission has explicitly ended, only matching error/leave notices apply.
+  # Once admission has explicitly ended, or once the meeting is processing/terminal,
+  # late in_meeting / waiting_room notices must not be sent.
   defp notify_current_status?(state, event) do
-    not Outcome.no_retry?(state["reason_code"]) or
-      event["status"] == "left" or
-      (event["status"] == "error" and event["reason_code"] == state["reason_code"])
+    late_join_notice? =
+      event["type"] == "status" and event["status"] in ["in_meeting", "waiting_room"]
+
+    cond do
+      late_join_notice? and state["status"] in ["processing" | @terminal_statuses] ->
+        false
+
+      Outcome.no_retry?(state["reason_code"]) ->
+        event["status"] == "left" or
+          (event["status"] == "error" and event["reason_code"] == state["reason_code"])
+
+      true ->
+        true
+    end
   end
 
   defp with_reason(%{"status" => status} = update, event)
@@ -248,7 +361,9 @@ defmodule SalixMeet.RuntimeEvents do
 
   defp joiner_status_update(event) do
     case trim(event["status"]) do
-      "waiting_room" -> %{"join_phase" => "waiting_room", "join_requested_at" => now()}
+      "waiting_room" ->
+        %{"join_phase" => "waiting_room", "join_requested_at" => now()}
+
       "in_meeting" ->
         %{
           "status" => "active",
@@ -265,10 +380,16 @@ defmodule SalixMeet.RuntimeEvents do
 
       "error" ->
         %{"status" => "failed", "join_phase" => "error", "error" => trim(event["message"])}
-      "guest_fallback" -> %{"joined_as" => "guest"}
+
+      "guest_fallback" ->
+        %{"joined_as" => "guest"}
+
       # A Feishu/Lark meeting refused the bot for now (`SalixMeet.LarkBot`).
-      "lark_join_blocked" -> %{"lark_join_blocked" => trim(event["lark_reason"])}
-      _ -> %{}
+      "lark_join_blocked" ->
+        %{"lark_join_blocked" => trim(event["lark_reason"])}
+
+      _ ->
+        %{}
     end
     |> with_reason(event)
   end
@@ -283,7 +404,7 @@ defmodule SalixMeet.RuntimeEvents do
       "transcript_source" => present(event["transcript_source"]),
       "artifact_root" => root,
       "artifacts" => if(map_size(artifacts) > 0, do: artifacts, else: nil),
-      "captions" => list_or_nil(event["captions"]),
+      "captions" => normalize_captions(list_or_nil(event["captions"])),
       "chats" => list_or_nil(event["chats"]),
       "participants" => names_or_nil(event["participants"])
     }
@@ -295,14 +416,42 @@ defmodule SalixMeet.RuntimeEvents do
   defp merge_runtime_state(state, update, source_id, meeting_id) do
     state = stringify(state || %{})
     event_key = Crypto.hex(source_id)
-    {state, update} = demote_join_failure(state, stringify(update))
+    update = normalize_update_timestamps(stringify(update))
+    {state, update} = demote_join_failure(state, update)
     {state, update} = apply_terminal_valve(state, update, event_key, meeting_id)
+    update = promote_admission_from_captions(state, update)
+    update = defer_post_admission_joiner_error(state, update)
+    update = upgrade_recorded_terminal_status(state, update)
     # Removal is observed before result processing finishes. Late admission
     # cannot reopen recording or erase that reason while artifacts are settling.
     update =
       if Outcome.no_retry?(state["reason_code"]) do
         update = Map.delete(update, "reason_code")
         if update["status"] == "active", do: Map.drop(update, ~w(status joined_at)), else: update
+      else
+        update
+      end
+
+    # Once the meeting has ended and is processing artifacts, a late in_meeting or
+    # waiting_room status or join_phase must not regress state.
+    update =
+      if state["status"] == "processing" do
+        update =
+          if update["status"] in ["active", "waiting_room", "joining", "provisioning"],
+            do: Map.drop(update, ~w(status join_phase)),
+            else: update
+
+        if update["join_phase"] in ["waiting_room", "in_meeting"],
+          do: Map.delete(update, "join_phase"),
+          else: update
+      else
+        update
+      end
+
+    # A late in_meeting timestamp must not overwrite an already-valid unix-second joined_at.
+    update =
+      if valid_unix_seconds?(state["joined_at"]) do
+        Map.delete(update, "joined_at")
       else
         update
       end
@@ -319,6 +468,120 @@ defmodule SalixMeet.RuntimeEvents do
     |> append_list("captions", update["captions"], event_key)
     |> append_list("chats", update["chats"], event_key)
   end
+
+  defp normalize_update_timestamps(update) do
+    update
+    |> normalize_timestamp_field("joined_at")
+    |> normalize_timestamp_field("left_at")
+  end
+
+  defp normalize_timestamp_field(map, key) do
+    case Map.fetch(map, key) do
+      {:ok, ts} when is_integer(ts) -> Map.put(map, key, normalize_unix_seconds(ts))
+      _ -> map
+    end
+  end
+
+  defp normalize_captions(nil), do: nil
+
+  defp normalize_captions(captions) when is_list(captions) do
+    Enum.map(captions, fn
+      %{} = c ->
+        case Map.fetch(c, "timestamp") do
+          {:ok, ts} when is_integer(ts) ->
+            Map.put(c, "timestamp", normalize_unix_seconds(ts))
+
+          {:ok, ts} when is_binary(ts) ->
+            Map.put(c, "timestamp", parse_timestamp(ts))
+
+          _ ->
+            c
+        end
+
+      other ->
+        other
+    end)
+  end
+
+  defp promote_admission_from_captions(state, update) do
+    if state["status"] not in @terminal_statuses and
+         not Outcome.no_retry?(state["reason_code"]) and
+         has_nonblank_caption?(update["captions"]) do
+      update =
+        if state["status"] in [nil, "provisioning", "joining", "waiting_room"] and
+             update["status"] in [nil, "provisioning", "joining", "waiting_room"] do
+          update
+          |> Map.put("status", "active")
+          |> Map.put("join_phase", "in_meeting")
+        else
+          update
+        end
+
+      if not valid_unix_seconds?(state["joined_at"]) and
+           not valid_unix_seconds?(update["joined_at"]) do
+        caption_ts =
+          earliest_caption_timestamp_s(update["captions"]) ||
+            effective_joined_at(state, now())
+
+        Map.put(update, "joined_at", caption_ts)
+      else
+        update
+      end
+    else
+      update
+    end
+  end
+
+  # When a bot has already been admitted or recorded content and later hits an
+  # error (e.g. reconnect exhaustion or reconnect knock timeout), the joiner
+  # `status=error` arrives before the terminal `meeting_runtime_update` carrying
+  # transcripts/audio. Move to `processing` instead of locking the terminal valve
+  # prematurely as `failed` so the terminal update can still settle into `done`.
+  defp defer_post_admission_joiner_error(
+         state,
+         %{"status" => "failed", "join_phase" => "error"} = update
+       ) do
+    if state["status"] not in @terminal_statuses and
+         not Outcome.no_retry?(state["reason_code"]) and
+         not Outcome.no_retry?(update["reason_code"]) and
+         (state["status"] in ["active", "processing"] or
+            valid_unix_seconds?(state["joined_at"]) or
+            has_recorded_content?(state)) do
+      Map.put(update, "status", "processing")
+    else
+      update
+    end
+  end
+
+  defp defer_post_admission_joiner_error(_state, update), do: update
+
+  # Preserve Router summary eligibility when a meeting already recorded captions,
+  # incoming chats, or readable artifacts before ending as "cancelled" (e.g. an
+  # older pod during rolling deploy) or "failed" (e.g. reconnect exhaustion or
+  # reconnect knock timeout). Keep "error" and "reason_code" for diagnostics.
+  defp upgrade_recorded_terminal_status(state, %{"status" => status} = update)
+       when status in ["cancelled", "failed"] do
+    if state["status"] not in @terminal_statuses and
+         not Outcome.no_retry?(state["reason_code"]) and
+         not Outcome.no_retry?(update["reason_code"]) and
+         (has_recorded_content?(state) or has_recorded_content?(update)) do
+      update = Map.put(update, "status", "done")
+
+      if valid_unix_seconds?(state["joined_at"]) or valid_unix_seconds?(update["joined_at"]) do
+        update
+      else
+        joined_at =
+          earliest_caption_timestamp_s(update["captions"]) ||
+            effective_joined_at(state, now())
+
+        Map.put(update, "joined_at", joined_at)
+      end
+    else
+      update
+    end
+  end
+
+  defp upgrade_recorded_terminal_status(_state, update), do: update
 
   # A runtime "failed" that arrives before the bot ever joined is a failed join
   # *attempt*, not a failed meeting: the token factory crashed, the lobby timed
@@ -425,7 +688,7 @@ defmodule SalixMeet.RuntimeEvents do
           state
         end
 
-      {state, Map.drop(update, ~w(status summary reason_code joined_at))}
+      {state, Map.drop(update, ~w(status join_phase summary reason_code joined_at))}
     else
       {state, update}
     end
@@ -876,7 +1139,7 @@ defmodule SalixMeet.RuntimeEvents do
     |> Map.new()
   end
 
-  defp parse_timestamp(value) when is_integer(value), do: value
+  defp parse_timestamp(value) when is_integer(value), do: normalize_unix_seconds(value)
 
   defp parse_timestamp(value) do
     value = trim(value)
@@ -887,7 +1150,7 @@ defmodule SalixMeet.RuntimeEvents do
 
       match?({_, ""}, Integer.parse(value)) ->
         {int, ""} = Integer.parse(value)
-        int
+        normalize_unix_seconds(int)
 
       true ->
         case DateTime.from_iso8601(value) do

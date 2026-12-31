@@ -309,22 +309,23 @@ defmodule SalixIM.ControlCommandTest do
         }
       end)
 
-      {:ok,
-       %{
-         "agent_id" => agent_id,
-         "session_id" => session_id,
-         "model" => "claude-opus-5",
-         "provider" => "anthropic",
-         "context_tokens" => 128_000,
-         "estimated_context_tokens" => 41_203,
-         "message_count" => 214,
-         "compacted_through" => 180,
-         "generation" => 3,
-         "context_cap" => 100_000,
-         "cache" => %{"state" => "warm", "ttl_ms" => 3_600_000},
-         "status" => "active",
-         "activity_status" => "thinking"
-       }}
+      status = %{
+        "agent_id" => agent_id,
+        "session_id" => session_id,
+        "model" => "claude-opus-5",
+        "provider" => "anthropic",
+        "context_tokens" => 128_000,
+        "estimated_context_tokens" => 41_203,
+        "message_count" => 214,
+        "compacted_through" => 180,
+        "generation" => 3,
+        "context_cap" => 100_000,
+        "cache" => %{"state" => "warm", "ttl_ms" => 3_600_000},
+        "status" => "active",
+        "activity_status" => "thinking"
+      }
+
+      {:ok, Map.merge(status, Agent.get(__MODULE__, &Map.get(&1, :status, %{})))}
     end
 
     @impl true
@@ -710,6 +711,143 @@ defmodule SalixIM.ControlCommandTest do
       req = MockSlack.last_request("chat.postMessage")
       assert req.params["text"] =~ "compact is now handover"
       refute_router_message(ctx.group_id, "cmd-compact")
+    end
+
+    test "localizes Home control commands when metadata locale is zh-CN", ctx do
+      assert :none == ControlCommand.parse("普通消息没有任何控制块")
+
+      {:ok, conversation} = SalixIM.RouterConversationInput.ensure(ctx.group_id)
+
+      for {cmd, req_id} <- [
+            {"help", "cmd-zh-help"},
+            {"status", "cmd-zh-status"},
+            {"nope", "cmd-zh-unknown"}
+          ] do
+        assert {:ok, %{"inserted" => true}} =
+                 SalixIM.RouterConversationInput.append_user_message(ctx.group_id, %{
+                   "user_id" => "usr_zh",
+                   "client_request_id" => req_id,
+                   "content" => [
+                     %{"type" => "text", "text" => "<salix-command>#{cmd}</salix-command>"}
+                   ],
+                   "metadata" => %{"locale" => "zh-CN"}
+                 })
+      end
+
+      {:ok, messages} =
+        SalixIM.Conversations.list_group_conversation_messages(
+          ctx.group_id,
+          conversation["conversation_id"],
+          limit: 20
+        )
+
+      replies =
+        for msg <- messages,
+            msg["actor_type"] == "agent",
+            %{"type" => "text", "text" => text} <- msg["content"] || [],
+            do: text
+
+      assert Enum.any?(replies, &(&1 =~ "支持的指令"))
+      assert Enum.any?(replies, &(&1 =~ "会话状态" and &1 =~ "模型："))
+      assert Enum.any?(replies, &(&1 =~ "未知指令：nope"))
+    end
+
+    test "status localizes the full reply and keeps session and model identifiers", ctx do
+      for {state, cache} <- [{"warm", "热缓存"}, {"cold", "冷缓存"}, {"none", "无缓存"}],
+          {activity, label} <- [{"thinking", "思考中"}, {"failed", "失败"}, {nil, "空闲"}] do
+        status = %{
+          "activity_status" => activity,
+          "status" => "idle",
+          "cache" => %{"state" => state}
+        }
+
+        Agent.update(StubAgentControl, &Map.put(&1, :status, status))
+
+        assert command_reply(ctx, :status, "zh-CN") ==
+                 String.trim("""
+                 会话状态
+                 • 模型：claude-opus-5 (anthropic)
+                 • 上下文：41,203 / 128,000 tokens（32%，软上限 100,000）
+                 • 代次：3
+                 • 缓存：#{cache}
+                 • 消息数：214（当前代次从 #180 之后开始）
+                 • 会话：ses1_test（#{label}）
+                 """)
+
+        english = command_reply(ctx, :status, "en")
+        assert english =~ "Cache: #{state}\n"
+        assert english =~ "Session: ses1_test (#{activity || "idle"})"
+      end
+    end
+
+    test "status explains pending handovers and hides unknown codes", ctx do
+      for {activity, label, reason, zh, en} <- [
+            {"execution", "执行中", "context_limit", "上下文即将达到上限", "context window nearly full"},
+            {"messaging", "正在发送消息", "context_cap", "上下文已超过软上限", "context above the soft cap"},
+            {"waiting", "等待中", "model_or_profile_switch", "模型或配置已更改",
+             "model or configuration changed"},
+            {"paused", "已暂停", "cold_cache", "缓存已过期", "cache expired"},
+            {nil, "处理中", "context_overflow", "上下文已超出容量", "context window exceeded"},
+            {"future_activity", "状态未知", "future_reason", "原因未知", "unknown reason"},
+            {%{"code" => "private_detail"}, "状态未知", "other", "原因未知", "unknown reason"}
+          ] do
+        cache = %{"state" => "future_cache", "pending_handover" => reason}
+        status = %{"activity_status" => activity, "cache" => cache}
+        Agent.update(StubAgentControl, &Map.put(&1, :status, status))
+
+        reply = command_reply(ctx, :status, "zh-CN")
+        assert reply =~ "缓存：未知（下一轮前将切换上下文：#{zh}）"
+        assert reply =~ "会话：ses1_test（#{label}）"
+        refute reply =~ ~r/[a-z]+_[a-z]+/
+
+        assert command_reply(ctx, :status, "en") =~
+                 "Cache: unknown (handover before the next round: #{en})"
+      end
+    end
+
+    test "compact, handover and clear explain why the context did not change", ctx do
+      for {status, reason, zh, en} <- [
+            {"noop", "no_new_live_messages", "当前没有新的对话消息", "There are no new messages"},
+            {"noop", "session_active", "会话仍在处理中", "The session is still busy"},
+            {"noop", "visible_reply_repair_required", "需要先补发上一条回复",
+             "The previous reply must be sent first"},
+            {"noop", "below_threshold", "尚未达到切换条件",
+             "The handover threshold has not been reached"},
+            {"noop", "no_tool_closed_boundary", "工具调用和结果需要保留在同一段上下文中",
+             "Tool calls and their results must stay together"},
+            {"skipped", "future_reason", "原因未知", "The reason is unknown"},
+            {"noop", nil, "原因未知", "The reason is unknown"}
+          ],
+          command <- [:compact, :handover, :clear] do
+        result = {:ok, %{"status" => status, "reason" => reason}}
+        Agent.update(StubAgentControl, &Map.put(&1, :handover_result, result))
+
+        assert handover_reply(ctx, command, "zh-CN") ==
+                 "未执行上下文切换：#{zh}。\n上下文：41,203 / 128,000 tokens（32%，软上限 100,000）"
+
+        assert handover_reply(ctx, command, "en") ==
+                 "Handover did not run. #{en}.\nContext: 41,203 / 128,000 tokens (32%, soft cap 100,000)"
+      end
+    end
+
+    test "unknown handover outcomes do not claim success or show runtime details", ctx do
+      for command <- [:compact, :handover, :clear],
+          result <- [%{"status" => "future_status", "reason" => "future_reason"}, %{}] do
+        Agent.update(StubAgentControl, &Map.put(&1, :handover_result, {:ok, result}))
+
+        assert handover_reply(ctx, command, "zh-CN") ==
+                 "暂时无法确认上下文切换结果。\n上下文：41,203 / 128,000 tokens（32%，软上限 100,000）"
+
+        assert handover_reply(ctx, command, "en") ==
+                 "The handover result is unknown.\nContext: 41,203 / 128,000 tokens (32%, soft cap 100,000)"
+      end
+
+      failure = {:error, {:compact_failed_hard, "internal_detail"}}
+      Agent.update(StubAgentControl, &Map.put(&1, :handover_result, failure))
+      assert command_reply(ctx, :handover, "zh-CN") == "上下文切换失败 — 无法创建新的上下文。"
+
+      assert command_reply(ctx, :handover, "en") ==
+               "Handover failed — could not start a new context generation."
     end
 
     test "handover auto sets the session's own cold-cache choice", ctx do
@@ -1365,6 +1503,24 @@ defmodule SalixIM.ControlCommandTest do
   end
 
   # ---- helpers ----
+
+  defp handover_reply(ctx, :compact, locale) do
+    prefix =
+      if locale == "zh-CN",
+        do: "compact 已更名为 handover，切换时不会生成摘要。",
+        else: "compact is now handover. It does not write a summary."
+
+    [^prefix, reply] = String.split(command_reply(ctx, :compact, locale), "\n", parts: 2)
+    reply
+  end
+
+  defp handover_reply(ctx, command, locale), do: command_reply(ctx, command, locale)
+
+  defp command_reply(ctx, command, locale) do
+    meta = Map.put(metadata(ctx), "locale", locale)
+    :ok = ControlCommand.run(ctx.group_id, {:ok, command}, meta, ctx.agent_id, "ses1_test")
+    MockSlack.last_request("chat.postMessage").params["text"]
+  end
 
   defp enqueue(ctx, text, source_id) do
     SalixIM.ProviderConnects.enqueue_group_router_im_provider_message(

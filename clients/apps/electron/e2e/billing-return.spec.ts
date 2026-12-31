@@ -7,8 +7,7 @@ import { startSessionProjectionStub } from "../../../e2e/helpers/session-fixture
 const BILLING_E2E_EMAIL = "billing-return-e2e@example.com";
 const WORKSPACE_ID = "billing-return-workspace";
 
-// The plan sold now: the Stripe-only monthly personal plan (a subscriber to an earlier plan keeps it: the
-// Usage & billing component tests cover that page).
+// A fixed monthly plan keeps the checkout balance independent of the live catalog.
 const proPlan = {
   plan_key: "comma_personal_monthly_v1",
   package_code: "comma_personal",
@@ -48,7 +47,7 @@ test.describe("billing return", () => {
         if (path === `/v1/comma/workspaces/${WORKSPACE_ID}/billing/summary`) {
           writeJson(response, {
             billing_account_id: "billing-return-account",
-            current_credits: subscribed ? 80_000_000 : 0,
+            current_credits: subscribed ? proPlan.grant_credits : 0,
             active_grants: [],
             active_subscription: subscribed
               ? {
@@ -89,6 +88,7 @@ test.describe("billing return", () => {
           mainWindow.getByRole("heading", { level: 1, name: "Usage & billing" })
         ).toBeVisible();
         await expect(mainWindow.getByText("No subscription")).toBeVisible();
+        await expect(mainWindow.getByText("0 credits", { exact: true })).toBeVisible();
         // A marker that only survives an in-place hash move, not a page load.
         await mainWindow.evaluate(() => {
           (window as unknown as { billingReturnMarker?: true }).billingReturnMarker =
@@ -106,7 +106,12 @@ test.describe("billing return", () => {
 
         // The catalog already lists the plan; the plan row and balance must change.
         await expect(mainWindow.getByText("No subscription")).toBeHidden();
-        await expect(mainWindow.getByText("80,000", { exact: true })).toBeVisible();
+        await expect(
+          mainWindow.getByText("Current plan", { exact: true })
+        ).toBeVisible();
+        await expect(
+          mainWindow.getByText("80,000 credits", { exact: true })
+        ).toBeVisible();
         expect(
           await mainWindow.evaluate(
             () =>

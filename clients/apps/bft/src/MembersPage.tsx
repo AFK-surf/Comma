@@ -239,7 +239,7 @@ export function MembersPage({
           onConfirm={() =>
             run(() => writes.changeRole(pending.member.user_id, pending.role))
           }
-          title={t.changeRoleTitle}
+          title={t.changeRoleTitle(memberName(pending.member))}
         >
           {pending.role === "owner" ? (
             <p className="bft-dialog-note">{t.changeRoleOwnerNote}</p>
@@ -249,13 +249,14 @@ export function MembersPage({
       {pending?.kind === "remove" ? (
         <ConfirmDialog
           busy={busy}
+          cancelLabel={t.keepMember}
           confirmLabel={t.removeConfirm}
           description={t.removeBody(memberName(pending.member), orgName ?? "")}
           destructive
           error={error}
           onClose={close}
           onConfirm={() => run(() => writes.remove(pending.member.user_id))}
-          title={t.removeTitle}
+          title={t.removeTitle(memberName(pending.member), orgName ?? "")}
         />
       ) : null}
       {pending?.kind === "bind" && writes.bindComma ? (
@@ -276,13 +277,14 @@ export function MembersPage({
       {pending?.kind === "unbind" && writes.unbindComma ? (
         <ConfirmDialog
           busy={busy}
+          cancelLabel={t.keepBinding}
           confirmLabel={t.unbindConfirm}
           description={t.unbindBody(memberName(pending.member))}
           destructive
           error={error}
           onClose={close}
           onConfirm={() => run(() => writes.unbindComma!(pending.member.user_id))}
-          title={t.unbindTitle}
+          title={t.unbindTitle(memberName(pending.member))}
         />
       ) : null}
       {pending?.kind === "resendInvite" && writes.resendCommaInvite ? (
@@ -296,19 +298,20 @@ export function MembersPage({
           error={error}
           onClose={close}
           onConfirm={() => run(() => writes.resendCommaInvite!(pending.member.user_id))}
-          title={t.resendInviteTitle}
+          title={t.resendInviteTitle(memberName(pending.member))}
         />
       ) : null}
       {pending?.kind === "revokeInvite" && writes.revokeCommaInvite ? (
         <ConfirmDialog
           busy={busy}
+          cancelLabel={t.keepInvitation}
           confirmLabel={t.revokeInviteConfirm}
           description={t.revokeInviteBody(memberName(pending.member))}
           destructive
           error={error}
           onClose={close}
           onConfirm={() => run(() => writes.revokeCommaInvite!(pending.member.user_id))}
-          title={t.revokeInviteTitle}
+          title={t.revokeInviteTitle(memberName(pending.member))}
         />
       ) : null}
       {pending?.kind === "cap" && writes.adjustCreditCap ? (

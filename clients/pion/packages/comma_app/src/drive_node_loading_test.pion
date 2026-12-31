@@ -24,7 +24,7 @@ fn nl_node_space() -> comma_app_state::DriveSpace {
 }
 
 fn nl_loading(t : ui::Tester) -> Bool {
-  t.query(view::Role::Status, label=en_zh("Loading Drive…", "正在载入 Drive…")) is Some(_)
+  t.query(view::Role::Status, label=en_zh("Loading Drive…", "正在载入云盘…")) is Some(_)
 }
 
 fn nl_still_loading() -> comma_app_state::AppAction {

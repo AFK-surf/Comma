@@ -1,11 +1,13 @@
 defmodule SalixAnalytics.SlackSemanticIndex do
   @moduledoc """
-  Bounded Slack text/media-vector reads outside production. No ingestion or readiness dependency.
-  Source/derived-result checks are modeled in tla/salix/SlackSemanticIndex.tla.
+  Bounded Slack text/media-vector transport and index helpers outside production.
+  No ingestion or readiness dependency. See `docs/storage-search.md`.
   Transport uses Req and dedicated Finch pools: three connections per host,
   six for the configured GPU origin. No retries, redirects, dynamic hosts or
   shared ordinary HTTP capacity.
   """
+
+  require Logger
 
   @source_path Path.expand("../../priv/slack_semantic/source.sql", __DIR__)
   @external_resource @source_path
@@ -44,21 +46,6 @@ defmodule SalixAnalytics.SlackSemanticIndex do
     end
   end
 
-  def search(scope, query, oldest, latest, count) do
-    started = SystemsClock.monotonic_time()
-    result = do_search(scope, query, oldest, latest, count)
-
-    outcome =
-      case result do
-        {:ok, _} -> "ok"
-        {:error, :read_over_budget} -> "over_budget"
-        _ -> "error"
-      end
-
-    observe("slack_semantic_search", started, outcome)
-    result
-  end
-
   @doc false
   def observe(operation, started, outcome) do
     SystemsRuntime.Telemetry.execute(
@@ -77,27 +64,6 @@ defmodule SalixAnalytics.SlackSemanticIndex do
     _, _ -> :ok
   end
 
-  defp do_search(scope, query, oldest, latest, count) do
-    cfg = config()
-    ch = SystemsRuntime.get_env(:salix_analytics, :clickhouse, [])
-
-    database =
-      ch[:database] || (ch[:table] || "salix_analytics.events") |> String.split(".") |> hd()
-
-    with true <- configured?(cfg, ch, database),
-         {:ok, vector} <- embed(query),
-         {:ok, rows} <- read(ch, database, scope, vector, oldest, latest, count) do
-      {:ok, rows}
-    else
-      {:error, :read_over_budget} = error -> error
-      _ -> {:error, :semantic_unavailable}
-    end
-  rescue
-    _ -> {:error, :semantic_unavailable}
-  catch
-    _, _ -> {:error, :semantic_unavailable}
-  end
-
   defp config, do: SystemsRuntime.get_env(:salix_analytics, :slack_semantic_search, [])
 
   @doc false
@@ -112,7 +78,10 @@ defmodule SalixAnalytics.SlackSemanticIndex do
       String.replace(sql, "{{database}}", database),
       params,
       limit,
-      budget |> Keyword.put(:max_result_rows, limit) |> Keyword.put_new(:pool_timeout, 500)
+      budget
+      |> Keyword.put(:max_result_rows, limit)
+      |> Keyword.put(:multipart_params, true)
+      |> Keyword.put_new(:pool_timeout, 500)
     )
   end
 
@@ -233,82 +202,6 @@ defmodule SalixAnalytics.SlackSemanticIndex do
   end
 
   @doc false
-  def missing_documents(scope, oldest, latest) do
-    {ch, database} = database_config()
-
-    sql = """
-    SELECT s.* FROM (#{source_sql(database)}) AS s
-    LEFT JOIN (
-      SELECT message_ts_us, source_version, payload_version, source_text
-      FROM #{database}.slack_semantic_documents FINAL
-      PREWHERE tenant_id = {tenant_id:String} AND workspace_id = {workspace_id:String}
-        AND channel_id = {channel_id:String}
-        AND event_date >= toDate(fromUnixTimestamp64Micro(toInt64({oldest:UInt64}), 'UTC'))
-        AND event_date <= toDate(fromUnixTimestamp64Micro(toInt64({latest:UInt64}) - 1, 'UTC'))
-        AND message_ts_us >= {oldest:UInt64} AND message_ts_us < {latest:UInt64}
-    ) AS d USING (message_ts_us)
-    WHERE NOT s.deleted AND notEmpty(trimBoth(s.source_text, ' \\t\\r\\n'))
-      AND (d.message_ts_us = 0 OR d.source_version != s.source_version
-        OR d.payload_version != s.payload_version OR d.source_text != s.source_text)
-    ORDER BY s.message_ts_us DESC LIMIT 20 FORMAT JSONEachRow
-    """
-
-    read_rows(ch, sql, scope_params(scope, oldest, latest), 20)
-  end
-
-  @doc false
-  def insert(document, table \\ :documents) when table in [:documents, :files] do
-    {ch, database} = database_config()
-
-    sql =
-      "INSERT INTO #{database}.slack_semantic_#{table} FORMAT JSONEachRow\n" <>
-        Jason.encode!(document) <> "\n"
-
-    case post(ch[:base_url], body: sql, headers: ch_headers(ch)) do
-      {:ok, _} -> :ok
-      error -> error
-    end
-  end
-
-  @doc false
-  def missing_files(scope, oldest, latest, file_id \\ nil) do
-    {ch, database} = database_config()
-
-    sql = """
-    SELECT s.*, JSONExtractString(file, 'id') AS file_id
-    FROM (#{source_sql(database)}) AS s
-    ARRAY JOIN JSONExtractArrayRaw(s.source_files) AS file
-    LEFT JOIN (
-      SELECT message_ts_us, file_id, source_version, payload_version, source_files, indexed_at
-      FROM #{database}.slack_semantic_files FINAL
-      PREWHERE tenant_id = {tenant_id:String} AND workspace_id = {workspace_id:String}
-        AND channel_id = {channel_id:String}
-        AND event_date >= toDate(fromUnixTimestamp64Micro(toInt64({oldest:UInt64}), 'UTC'))
-        AND event_date <= toDate(fromUnixTimestamp64Micro(toInt64({latest:UInt64}) - 1, 'UTC'))
-        AND message_ts_us >= {oldest:UInt64} AND message_ts_us < {latest:UInt64}
-    ) AS d ON d.message_ts_us = s.message_ts_us AND d.file_id = JSONExtractString(file, 'id')
-    WHERE NOT s.deleted AND length(s.source_files) <= 65536
-      AND notEmpty(JSONExtractString(file, 'id'))
-      AND ({file_id:String} = '' OR JSONExtractString(file, 'id') = {file_id:String})
-      AND (d.message_ts_us = 0 OR d.source_version != s.source_version
-        OR d.payload_version != s.payload_version OR d.source_files != s.source_files
-        OR ((JSONExtractBool(file, 'editable') OR JSONExtractString(file, 'mode') IN ('post', 'snippet')
-             OR JSONExtractString(file, 'mimetype') = 'application/vnd.slack-docs')
-            AND d.indexed_at < now() - INTERVAL 1 HOUR))
-    -- Sample the bounded missing set so an unsupported newest file does not
-    -- permanently occupy every pass. No probabilistic progress is promised.
-    GROUP BY ALL ORDER BY rand() LIMIT 2 FORMAT JSONEachRow
-    """
-
-    read_rows(
-      ch,
-      sql,
-      scope_params(scope, oldest, latest) ++ [{"param_file_id", file_id || ""}],
-      2
-    )
-  end
-
-  @doc false
   def media(path, mime, opts \\ []) do
     cancelled = Keyword.get(opts, :cancelled, fn -> false end)
 
@@ -390,91 +283,12 @@ defmodule SalixAnalytics.SlackSemanticIndex do
     {ch, database}
   end
 
-  defp configured?(cfg, ch, database) do
-    active?() and
-      Enum.all?(
-        [cfg[:url], cfg[:client_id], cfg[:client_secret], ch[:base_url]],
-        &(is_binary(&1) and &1 != "")
-      ) and
-      Regex.match?(~r/\A[A-Za-z_][A-Za-z0-9_]*\z/, database)
-  end
-
   defp valid_vector?(vector) when is_list(vector) and length(vector) == 256 do
     Enum.all?(vector, &(is_number(&1) and abs(&1) <= 1.001)) and
       abs(Enum.reduce(vector, 0.0, &(&1 * &1 + &2)) - 1.0) < 0.01
   end
 
   defp valid_vector?(_), do: false
-
-  defp read(ch, database, scope, vector, oldest, latest, count) do
-    # Read immutable sorting keys before wide columns, FINAL/join/array expansion.
-    # Version/content/deletion checks stay after FINAL; the budgets remain unchanged.
-    sql = """
-    WITH current AS (#{String.replace(@source, "{{database}}", database)}),
-    content AS (
-      SELECT tenant_id, workspace_id, channel_id, message_ts_us, source_version, payload_version,
-        source_text, '' AS source_files, '' AS file_id, chunks, embeddings,
-        arrayMap(x -> 'message_text', chunks) AS kinds, arrayMap(x -> toUInt32(0), chunks) AS pages,
-        arrayMap(x -> toUInt64(0), chunks) AS starts, arrayMap(x -> toUInt64(0), chunks) AS ends
-      FROM #{database}.slack_semantic_documents FINAL
-      PREWHERE tenant_id = {tenant_id:String} AND workspace_id = {workspace_id:String}
-        AND channel_id = {channel_id:String}
-        AND event_date >= toDate(fromUnixTimestamp64Micro(toInt64({oldest:UInt64}), 'UTC'))
-        AND event_date <= toDate(fromUnixTimestamp64Micro(toInt64({latest:UInt64}) - 1, 'UTC'))
-        AND message_ts_us >= {oldest:UInt64} AND message_ts_us < {latest:UInt64}
-      UNION ALL
-      SELECT tenant_id, workspace_id, channel_id, message_ts_us, source_version, payload_version,
-        '' AS source_text, source_files, file_id, chunks, embeddings, kinds, pages, starts, ends
-      FROM #{database}.slack_semantic_files FINAL
-      PREWHERE tenant_id = {tenant_id:String} AND workspace_id = {workspace_id:String}
-        AND channel_id = {channel_id:String}
-        AND event_date >= toDate(fromUnixTimestamp64Micro(toInt64({oldest:UInt64}), 'UTC'))
-        AND event_date <= toDate(fromUnixTimestamp64Micro(toInt64({latest:UInt64}) - 1, 'UTC'))
-        AND message_ts_us >= {oldest:UInt64} AND message_ts_us < {latest:UInt64}
-    )
-    SELECT hit.1 AS ts, hit.2 AS thread_ts, hit.3 AS channel, file_id,
-           hit.4 AS text, hit.5 AS content_kind, hit.6 AS page,
-           hit.7 AS segment_start_ms, hit.8 AS segment_end_ms, distance
-    FROM (
-    SELECT d.file_id,
-           argMin(tuple(s.message_ts, s.thread_ts, s.channel_id, chunk, kind, page, start, end),
-                  tuple(cosineDistance(embedding, {vector:Array(Float32)}), s.message_ts,
-                        kind, page, start)) AS hit,
-           min(cosineDistance(embedding, {vector:Array(Float32)})) AS distance
-    FROM content AS d
-    INNER JOIN current AS s USING (tenant_id, workspace_id, channel_id, message_ts_us)
-    ARRAY JOIN d.chunks AS chunk, d.embeddings AS embedding, d.kinds AS kind,
-      d.pages AS page, d.starts AS start, d.ends AS end
-    WHERE NOT s.deleted AND d.source_version = s.source_version
-      AND d.payload_version = s.payload_version
-      AND if(d.file_id = '', d.source_text = s.source_text,
-             d.source_files = s.source_files AND arrayExists(f -> JSONExtractString(f, 'id') = d.file_id,
-               JSONExtractArrayRaw(s.source_files)))
-      AND length(embedding) = 256
-    GROUP BY s.channel_id, d.file_id, if(d.file_id = '', s.message_ts, '')
-    )
-    ORDER BY distance ASC, ts DESC LIMIT {count:UInt32}
-    FORMAT JSONEachRow
-    """
-
-    params =
-      scope_params(scope, oldest, latest) ++
-        [
-          param_count: count,
-          param_vector: Jason.encode!(vector)
-        ]
-
-    # Compact parts read whole column granules even for a selective PREWHERE.
-    # A normal 14-day staging query reads about 120 MiB while using <64 MiB
-    # of memory. Keep the background budget smaller; all other limits stay fixed.
-    with {:ok, rows} <- read_rows(ch, sql, params, count, max_bytes_to_read: 256 * 1024 * 1024),
-         true <- Enum.all?(rows, &valid_hit?(&1, scope)) do
-      {:ok, rows}
-    else
-      {:error, _} = error -> error
-      _ -> {:error, :semantic_unavailable}
-    end
-  end
 
   defp scope_params(scope, oldest, latest) do
     [
@@ -487,34 +301,48 @@ defmodule SalixAnalytics.SlackSemanticIndex do
   end
 
   defp read_rows(ch, sql, params, count, budget \\ []) do
-    params =
-      params ++
+    settings = [
+      output_format_json_quote_64bit_integers: 0,
+      join_use_nulls: 0,
+      max_rows_to_read: Keyword.get(budget, :max_rows_to_read, 65_536),
+      max_bytes_to_read: Keyword.get(budget, :max_bytes_to_read, 64 * 1024 * 1024),
+      max_memory_usage: Keyword.get(budget, :max_memory_usage, 128 * 1024 * 1024),
+      max_execution_time: Keyword.get(budget, :max_execution_time, 2),
+      max_threads: Keyword.get(budget, :max_threads, 1),
+      # Canonical/legacy month keys and the independent search's tenant
+      # bucket are immutable. Versions cannot cross these partitions.
+      # This lets FINAL prune irrelevant months before enforcing row limits.
+      do_not_merge_across_partitions_select_final: 1,
+      max_result_rows: Keyword.get(budget, :max_result_rows, 40),
+      max_result_bytes: @max_body,
+      read_overflow_mode: "throw",
+      result_overflow_mode: "throw",
+      timeout_overflow_mode: "throw"
+    ]
+
+    request_opts =
+      if Keyword.get(budget, :multipart_params, false) do
+        {bound_params, extra_query_params} =
+          Enum.split_with(params, fn {key, _} -> String.starts_with?(to_string(key), "param_") end)
+
+        {body, content_type} = multipart_body(sql, bound_params)
+
         [
-          output_format_json_quote_64bit_integers: 0,
-          join_use_nulls: 0,
-          max_rows_to_read: Keyword.get(budget, :max_rows_to_read, 65_536),
-          max_bytes_to_read: Keyword.get(budget, :max_bytes_to_read, 64 * 1024 * 1024),
-          max_memory_usage: 128 * 1024 * 1024,
-          max_execution_time: 2,
-          max_threads: 1,
-          # Canonical/legacy month keys and the independent search's tenant
-          # bucket are immutable. Versions cannot cross these partitions.
-          # This lets FINAL prune irrelevant months before enforcing row limits.
-          do_not_merge_across_partitions_select_final: 1,
-          max_result_rows: Keyword.get(budget, :max_result_rows, 40),
-          max_result_bytes: @max_body,
-          read_overflow_mode: "throw",
-          result_overflow_mode: "throw",
-          timeout_overflow_mode: "throw"
+          body: body,
+          params: extra_query_params ++ settings,
+          headers: [content_type | ch_headers(ch)]
         ]
+      else
+        [body: sql, params: params ++ settings, headers: ch_headers(ch)]
+      end
 
     with {:ok, body} <-
            post(
              ch[:base_url],
-             [body: sql, params: params, headers: ch_headers(ch)],
+             request_opts,
              Keyword.get(budget, :pool_timeout, 50),
              :semantic_unavailable,
-             @query_wait_ms
+             Keyword.get(budget, :query_wait_ms, @query_wait_ms)
            ),
          {:ok, rows} <- decode_rows(body),
          true <- length(rows) <= count do
@@ -523,6 +351,27 @@ defmodule SalixAnalytics.SlackSemanticIndex do
       {:error, _} = error -> error
       _ -> {:error, :semantic_unavailable}
     end
+  end
+
+  defp multipart_body(sql, params) do
+    boundary = "----salix-ch-" <> SystemsRuntime.Proc.uuid()
+
+    parts =
+      [{"query", sql} | Enum.map(params, fn {k, v} -> {to_string(k), to_string(v)} end)]
+      |> Enum.map(fn {name, value} ->
+        [
+          "--",
+          boundary,
+          "\r\nContent-Disposition: form-data; name=\"",
+          name,
+          "\"\r\n\r\n",
+          value,
+          "\r\n"
+        ]
+      end)
+
+    body = IO.iodata_to_binary([parts, "--", boundary, "--\r\n"])
+    {body, {"content-type", "multipart/form-data; boundary=#{boundary}"}}
   end
 
   defp decode_rows(body) do
@@ -543,14 +392,6 @@ defmodule SalixAnalytics.SlackSemanticIndex do
 
   defp ch_headers(ch),
     do: [{"x-clickhouse-user", ch[:user] || "default"}, {"x-clickhouse-key", ch[:password] || ""}]
-
-  defp valid_hit?(row, scope) do
-    is_map(row) and row["channel"] == scope["channel_id"] and
-      is_binary(row["ts"]) and Regex.match?(~r/\A\d+\.\d{6}\z/, row["ts"]) and
-      is_binary(row["thread_ts"]) and is_binary(row["text"]) and
-      byte_size(row["text"]) <= 4096 and is_number(row["distance"]) and
-      row["distance"] >= -0.001 and row["distance"] <= 2.001
-  end
 
   # The answer is awaited on SystemsClock, so a test's clock can expire a
   # stalled service; the receive timeout stays as the socket bound. Extra Req
@@ -610,9 +451,24 @@ defmodule SalixAnalytics.SlackSemanticIndex do
         _ -> body
       end
 
-    if Regex.match?(~r/\ACode: (158|159|160|241|307)\./, String.trim_leading(text)),
-      do: {:error, :read_over_budget},
-      else: {:error, :semantic_unavailable}
+    code =
+      case Regex.run(~r/\ACode:\s*(\d+)\./, String.trim_leading(text)) do
+        [_, digits] -> digits
+        _ -> nil
+      end
+
+    result =
+      if code in ~w(158 159 160 241 307),
+        do: {:error, :read_over_budget},
+        else: {:error, :semantic_unavailable}
+
+    if code do
+      Logger.warning(
+        "slack_semantic_index clickhouse error code=#{code} outcome=#{elem(result, 1)}"
+      )
+    end
+
+    result
   end
 
   defp collect(chunk, acc, deadline, max_body \\ @max_body)

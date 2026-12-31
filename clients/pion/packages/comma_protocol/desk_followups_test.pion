@@ -45,6 +45,9 @@ test "hidden runtime notes: task_manual_status and the watch notes, never a pers
   debug_assert(hidden_runtime_message(msg(",\"metadata\":{\"message_type\":\"task_manual_status\"}")), "manual status hidden")
   debug_assert(hidden_runtime_message(msg(",\"metadata\":{\"message_type\":\"task_worker_nudge\"}")), "nudge hidden")
   debug_assert(hidden_runtime_message(msg(",\"metadata\":{\"message_type\":\"child_task_report\"}")), "child task report hidden")
+  let handoff = msg(",\"metadata\":{\"message_type\":\"task_run_switched\"}")
+  debug_assert(hidden_runtime_message(handoff), "worker handoff hidden")
+  debug_assert(!hidden_runtime_message(SalixMessage::{ ..handoff, actor_type: "agent" }), "an Agent's message stays visible")
   debug_assert(!hidden_runtime_message(msg(",\"metadata\":{\"message_type\":\"sandbox_notice\"}")), "a notice is shown")
   debug_assert(!hidden_runtime_message(msg("")), "no metadata shown")
 }

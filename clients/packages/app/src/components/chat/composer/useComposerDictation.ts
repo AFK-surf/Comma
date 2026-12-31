@@ -33,10 +33,10 @@ export function useComposerDictation({
 
   const showPermissionToast = useCallback(() => {
     const bridge = getNativeBridge();
-    toast.error(messages.chat_dictation_permission_title(), {
+    toast.error(() => messages.chat_dictation_permission_title(), {
       actions: [
         {
-          label: messages.chat_voice_capture_open_settings(),
+          label: () => messages.chat_voice_capture_open_settings(),
           onPress: () => {
             void bridge.appPreferences
               .requestMicrophoneAuthorization()
@@ -44,7 +44,7 @@ export function useComposerDictation({
           },
         },
       ],
-      description: messages.chat_dictation_permission_detail(),
+      description: () => messages.chat_dictation_permission_detail(),
       id: toastId,
       testId: "chat-dictation-permission",
     });

@@ -201,9 +201,10 @@ test "An Inbox request's cloud effort is the default again once another place wa
 }
 
 test "An Inbox request says a computer could not be read only of that computer" {
+  let m = comma_app_state::AppModel::new(tasks=[])
   let runs = { ..comma_app_state::new_task_computer_none, station: "st-1", failed: "machine_offline" }
-  debug_assert(computer_problem(runs, "st-1") == msg("compute_workload_problem_host_unreachable"), "its own")
-  debug_assert(computer_problem(runs, "st-2") == "", "not another's")
+  debug_assert(computer_problem(m, runs, "st-1") == msg("compute_workload_problem_host_unreachable"), "its own")
+  debug_assert(computer_problem(m, runs, "st-2") == "", "not another's")
 }
 
 test "The repository chosen leads the picker though the page listed now is without it" {

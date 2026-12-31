@@ -48,21 +48,10 @@ defmodule SalixAgent.ContextProviders do
     current = current_state(session_config)
     known = provider_states(session)
 
-    # `with_interaction_reminder/4` owns this state. Each activation stores a
-    # whole snapshot in its assistant message's
-    # `do_not_send_to_llm.context_provider_states`, and the newest one wins, so
-    # keep the recorded set until that function changes it.
-    current =
-      case known["interaction_tools"] do
-        nil -> current
-        state -> Map.put(current, "interaction_tools", state)
-      end
-
-    current =
-      case known["private_standing_memory"] do
-        nil -> current
-        state -> Map.put(current, "private_standing_memory", state)
-      end
+    # Each assistant message stores a complete snapshot. Keep the state of
+    # providers that update it after activation preparation.
+    retained = Map.take(known, ["interaction_tools", "private_standing_memory", "loop_check"])
+    current = Map.merge(current, retained)
 
     {time_messages, time_state} =
       SalixAgent.TimeContext.prepare(time_context_view(session), known)
@@ -170,6 +159,92 @@ defmodule SalixAgent.ContextProviders do
       :none
     else
       {:delta, %{messages: messages, provider_state: current}}
+    end
+  end
+
+  @doc false
+  def with_loop_check(delta, session, "worker", ["loop:" <> _ = source], [origin] = origins)
+      when InternalSession.is_session(session) do
+    with %{"group_id" => group, "conversation_id" => task} <-
+           SalixAgent.Loops.TaskOwner.task_loop_from_origins(origins),
+         %{"loop_id" => id, "loop_incarnation" => inc, "source_message_id" => ^source}
+         when is_binary(id) and is_integer(inc) <- origin,
+         ["loop", ^id, dedup] when dedup != "" <- String.split(source, ":", parts: 3),
+         false <- String.starts_with?(dedup, "lifecycle:"),
+         false <- origin["preset_reflection"] == true,
+         known = provider_states(session),
+         false <- Map.has_key?(known["loop_check"] || %{}, id),
+         true <- single_wake?(session, source),
+         worker = InternalSession.agent_id(session),
+         sid = InternalSession.session_id(session),
+         {:ok,
+          %{
+            "group_id" => ^group,
+            "task_conversation_id" => ^task,
+            "session_id" => ^sid,
+            "agent_id" => ^worker,
+            "incarnation" => ^inc
+          } = row} <-
+           SalixStore.Loops.get_agent_owned(id, worker),
+         false <- get_in(row, ["config", "preset"]) == true,
+         {:ok, prior} <- prior_runs(row, source),
+         {:ok, ^sid} <- SalixAgent.Loops.TaskOwner.worker_session(row) do
+      delta = delta || %{messages: []}
+      base = delta[:provider_state] || known
+      consumed = Map.put(base["loop_check"] || %{}, id, true)
+      delta = Map.put(delta, :provider_state, Map.put(base, "loop_check", consumed))
+
+      if prior == 0 do
+        delta
+      else
+        Map.update!(delta, :messages, &(&1 ++ [loop_check_message(id)]))
+      end
+    else
+      _ -> delta
+    end
+  end
+
+  def with_loop_check(delta, _, _, _, _), do: delta
+
+  # Delivery can reach the Worker before record_run commits the source and count.
+  defp prior_runs(row, source) do
+    runs = row["run_count"] || 0
+    current = row["last_run_source"] == source
+    final = row["status"] == "ended" and row["ended_reason"] == "max_runs" and current
+
+    cond do
+      row["status"] != "active" and not final -> :stale
+      current -> {:ok, max(runs - 1, 0)}
+      source in List.wrap(get_in(row, ["ifc", "run_sources"])) -> :stale
+      true -> {:ok, runs}
+    end
+  end
+
+  defp loop_check_message(id) do
+    %{
+      "runtime_message_id" => "loop-check:" <> digest(id),
+      "runtime_message_type" => "runtime_guidance",
+      "summary" => "Loop method check",
+      "content_kind" => "model_context",
+      "content" =>
+        "Keep this Task's stated scope and delivery thresholds. " <>
+          "Re-read /.runtime/skills/loop-tasks/SKILL.md " <>
+          "(and /.runtime/skills/search/SKILL.md when using web tools). " <>
+          "Use one read-only check for a blind spot in your saved routine. " <>
+          "Update the routine only if the check improves verified results.",
+      "source_refs" => %{"providers" => ["loop_check"]}
+    }
+  end
+
+  defp single_wake?(session, source) do
+    ack = InternalSession.last_ack_message_id(session) || 0
+
+    case Enum.filter(InternalSession.get(session, :messages), fn message ->
+           message.id > ack and message.role in ["user", "runtime"] and
+             message[:no_wake] != true
+         end) do
+      [%{role: "user", source_message_id: ^source}] -> true
+      _ -> false
     end
   end
 

@@ -7,7 +7,7 @@ defmodule SalixAgent.Browser.Cloudflare do
   # under WhatsApp's 600 KB preview limit.
   @capture_options %{
     gotoOptions: %{waitUntil: "networkidle2", timeout: 15_000},
-    screenshotOptions: %{type: "jpeg", quality: 80}
+    screenshotOptions: %{type: "jpeg", quality: 80, fullPage: false}
   }
 
   def create(row, token),

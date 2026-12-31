@@ -25,6 +25,7 @@ import org.robolectric.RuntimeEnvironment
 import org.robolectric.Shadows.shadowOf
 import org.robolectric.shadows.ShadowToast
 import org.robolectric.annotation.Config
+import surf.comma.android.media.AttachmentFailure
 import surf.comma.android.R
 
 @RunWith(RobolectricTestRunner::class)
@@ -61,6 +62,15 @@ class ComposerViewTest {
         composer.setAttachmentState(attachment.id, AttachmentUploadState.Failed)
         send.performClick()
         assertEquals(activity.getString(R.string.composer_uploads_failed), ShadowToast.getTextOfLatestToast())
+        composer.showAttachments(listOf(ShownAttachment(attachment, AttachmentUploadState.Failed,
+            AttachmentFailure.Core("too_large", 8388608L))))
+        send.performClick()
+        assertEquals(activity.getString(R.string.composer_upload_too_large, "8"), ShadowToast.getTextOfLatestToast())
+        val chinese = activity.createConfigurationContext(android.content.res.Configuration(activity.resources.configuration)
+            .apply { setLocale(java.util.Locale.SIMPLIFIED_CHINESE) })
+        assertEquals("文件超过 10 MB 上限", AttachmentFailure.Core("too_large", 10_000_000L).message(chinese))
+        assertEquals("上传超时。检查网络后重试。", AttachmentFailure.Core("timeout").message(chinese))
+        assertEquals("Camera unavailable", AttachmentFailure.Picker("Camera unavailable").message(chinese))
         assertEquals(1, composer.attachments.size)
     }
 

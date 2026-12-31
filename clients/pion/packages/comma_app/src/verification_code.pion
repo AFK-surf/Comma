@@ -24,6 +24,10 @@ pub fn proactive_scope(v : view::View, model : comma_app_state::AppModel, m : co
 
 // `m` without what is not drawn of it.
 fn drawn_message(m : comma_app_state::Message) -> comma_app_state::Message {
+  // Keep the localized copy and reply words on the source row only.
+  if m.parts.length() == 1 && m.parts[0] is comma_app_state::Part::MeetingNotice("recording_attachment") {
+    return comma_app_state::Message::{ ..m, parts: [] }
+  }
   if m.proactive() is None && m.copy_body() is None && m.pieces() is None {
     return m
   }

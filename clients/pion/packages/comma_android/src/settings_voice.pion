@@ -300,8 +300,12 @@ fn fact_page(v : view::View, phone : Phone, id : String) -> Unit {
     if id != "" {
       gap(p, mobile_tokens::Spacing::Md)
       let _ = mobile_ui::Button(p, label=said("settings_condensed_workspace_remove"), kind=mobile_ui::ButtonKind::Destructive, fill=true, disabled=fn() { m.settings_busy(key) }, on_press=fn() {
-        set_do(m, comma_app_state::SettingsCmd::RemoveCondensed(id))
-        let _ = phone.back()
+        phone.dialog.show(title=said("settings_condensed_workspace_delete_title"), message=fn() { was }, cancel_label=said("settings_condensed_workspace_delete_keep"), actions=fn() {
+          [mobile_ui::DialogAction::new(comma_app::msg("settings_condensed_workspace_delete_confirm"), on_press=fn() {
+            set_do(m, comma_app_state::SettingsCmd::RemoveCondensed(id))
+            let _ = phone.back()
+          }, destructive=true)]
+        })
       })
     }
   })

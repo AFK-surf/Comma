@@ -1,0 +1,379 @@
+// A widget pulled larger or smaller by its corner (web `widgetResize.ts`, `.comma-widget-grip`). The corner stays under
+// the hand; what the widget shows is softest midway, where it turns into the other size's and the others make room for
+// that. It is kept once, as the corner is let go.
+//
+// What it shows is laid out for the size it would take, at the turn alone: the way there and back is paint.
+
+import "comma_app_state"
+import "comma_tokens"
+import "comma_ui"
+import "motion"
+import "paint"
+import "signals"
+import "ui"
+import "view"
+
+// (`softest`: how soft what a widget shows is midway between two sizes; `1 - soft * 0.25`: how much of it is gone)
+let softest_blur : Double = 12.0
+
+let softest_gone : Double = 0.25
+
+// (`.comma-widget-grip`: `width: 32px; right: -6px`: as far past the card's edges as it is there to be taken by)
+let grip_side : Double = comma_ui::tw(8.0)
+
+let grip_past : Double = 6.0
+
+// (the grip's outline in `HomeWidgetGrid.tsx`: a band of the card's own corner, 8 wide, round at both ends)
+let grip_wide : Double = comma_ui::tw(2.0)
+
+// (`.comma-widget-grip::after`: how much of the card's colour it has, `--comma-grip-card`: 75%, 85% in the dark, 95%
+// under the hand, over what is under it, `saturate(180%)`)
+let grip_share : Double = 0.75
+
+let grip_share_dark : Double = 0.85
+
+let grip_share_held : Double = 0.95
+
+let grip_saturates : Double = 1.8
+
+///|
+/// The band along a card's corner, as glass: `tint` over what is under it, which has more colour there, and what it
+/// casts beside it. Glass is a round box, so the band is a quarter of a ring and its two round ends, each drawn within
+/// a part of its own.
+fn grip_glass(g : view::View, tint : () -> Int64, solid : () -> Int64) -> Unit {
+  let round = fn(at : (Double, Double, Double, Double), middle : (Double, Double), r : Double, without : Double) {
+    let (x0, y0, x1, y1) = at
+    let _ = g.box(fn(part : view::View) -> Unit {
+      let _ = part
+      .over(view::Live::Is(true), edges=(Some(x0), Some(y0), None, None))
+      .size(x1 - x0, y1 - y0)
+      .points(view::Live::Is(false))
+      .clips(view::Live::Is(true))
+      let (x, y) = (middle.0 - x0, middle.1 - y0)
+      if without > 0.0 {
+        let _ = part.clip_out(view::Live::Is(Some((x - without, y - without, 2.0 * without, 2.0 * without, without))))
+      }
+      let _ = part.box(fn(v : view::View) -> Unit {
+        let _ = v
+        .over(view::Live::Is(true), edges=(Some(x - r), Some(y - r), None, None))
+        .size(2.0 * r, 2.0 * r)
+        .points(view::Live::Is(false))
+        .radius(view::Live::Is(r))
+        .glass(view::Live::By(fn() { Some(paint::Glass::frosted(blur=0.0, tint=tint(), solid=solid(), saturation=grip_saturates)) }))
+        // (`filter: drop-shadow(0 1px 1px #000 20%)`, 50% in the dark: `blur` is how far it spreads, as there)
+        .shadow(view::Live::By(fn() { (1.0, 1.0, if comma_ui::is_dark() { comma_tokens::palette_alpha_black50 } else { comma_tokens::palette_alpha_black20 }) }))
+      })
+    })
+  }
+  let room = grip_past
+  let (from, to) = (grip_past, grip_past + widget_corner)
+  let half = grip_wide / 2.0
+  round((from, from, grip_side + room, grip_side + room), (from, from), widget_corner + half, widget_corner - half)
+  round((from, from - half - room, grip_side + room, from), (to, from), half, 0.0)
+  round((from - half - room, from, from, grip_side + room), (from, to), half, 0.0)
+}
+
+// (`.comma-widget-plate`'s mask: the grip's outline with 3 round it, `stroke-width: 6px`: half as wide as that is across)
+let notch_half : Double = 7.0
+
+// (how far past a card what it casts is drawn)
+let notch_room : Double = comma_ui::tw(8.0)
+
+///|
+/// What `skin` draws of a card, `drawn` as large as that says, with the place of its corner's grip cut out of it as far
+/// as `cut`: nothing is drawn there, so what is under the card shows. The cut is a band along the card's round corner
+/// with round ends. One node leaves out one round (`View::clip_out`), so the card is drawn in three parts: over the
+/// corner and beside it, each without the band's end, and in it what is within the band.
+fn notched_node(card : view::View, cut : () -> Double, cell : () -> comma_app_state::GridCell, drawn : (view::View) -> SizeDrawn, ink : SpaceInk, skin : (view::View) -> Unit) -> Unit {
+  // (whole or in parts: both are there from the first and one is drawn, so the pointer coming to a card lays nothing out)
+  let whole = card.memo_by(fn() { cut() <= 0.0 }, fn(a, b) { a == b })
+  let _ = card.box(fn(one : view::View) -> Unit {
+    let _ = one.over(view::Live::Is(true)).points(view::Live::Is(false)).alpha(view::Live::By(fn() { if whole() { 1.0 } else { 0.0 } }))
+    let _ = one.box(skin)
+  })
+  card.box(fn(all : view::View) -> Unit {
+    let _ = all.over(view::Live::Is(true)).points(view::Live::Is(false)).alpha(view::Live::By(fn() { if whole() { 0.0 } else { 1.0 } }))
+    let half = fn() { notch_half * cut() }
+    // (from, to: in the card's own terms)
+    let as_drawn = fn(x0 : Double, y0 : Double, x1 : Double, y1 : Double, corners : Option[(Double, Double, Double, Double)]) -> view::GroundShape {
+      let c = cell()
+      view::GroundShape::{ dx: x0, dy: y0, dw: x1 - x0 - c.w, dh: y1 - y0 - c.h, corners }
+    }
+    let part = fn(at : (Double, Double) -> (Double, Double, Double, Double), left_out : Option[(Double, Double) -> (Double, Double)], make : (view::View) -> Unit) {
+      let _ = all.box(fn(p : view::View) -> Unit {
+        let _ = p
+        .over(view::Live::Is(true))
+        .points(view::Live::Is(false))
+        .clips(view::Live::Is(true))
+        .ground_drawn(view::Live::By(fn() { let d = drawn(p); let (x0, y0, x1, y1) = at(d.w, d.h); as_drawn(x0, y0, x1, y1, None) }))
+        match left_out {
+          Some(middle) => {
+            let _ = p.clip_out(view::Live::By(fn() {
+              let d = drawn(p)
+              let (x, y) = middle(d.w, d.h)
+              let r = half()
+              Some((x - r, y - r, 2.0 * r, 2.0 * r, r))
+            }))
+          }
+          None => ()
+        }
+        let _ = p.box(make)
+      })
+    }
+    part(fn(w, h) { (-notch_room, -notch_room, w + notch_room, h - widget_corner) }, Some(fn(w : Double, h : Double) { (w, h - widget_corner) }), skin)
+    part(fn(w, h) { (-notch_room, h - widget_corner, w - widget_corner, h + notch_room) }, Some(fn(w : Double, h : Double) { (w - widget_corner, h) }), skin)
+    part(fn(w, h) { (w - widget_corner, h - widget_corner, w, h) }, None, fn(v : view::View) -> Unit {
+      let _ = v
+      .over(view::Live::Is(true))
+      .points(view::Live::Is(false))
+      .ground(view::Live::By(fn() { ink.card() }))
+      .ground_drawn(view::Live::By(fn() {
+        let d = drawn(v)
+        let r = widget_corner - half()
+        let (x, y) = (d.w - widget_corner, d.h - widget_corner)
+        as_drawn(x - r, y - r, x + r, y + r, Some((r, r, r, r)))
+      }))
+    })
+  }) |> ignore
+}
+
+// (the corners made, and how far each is there: the column's own seam lies over the outer part of a card's at its edge)
+let grips_made : Array[(view::View, () -> Double)] = []
+
+///|
+/// Where the seam `v`, `w` by `h` and drawn `off` across from where it is laid out, takes the pointer: all of it but where a widget's corner is there to be taken.
+fn seam_beside_grips(v : view::View, off : Double, w : Double, h : Double) -> Array[(Double, Double, Double, Double)] {
+  let (x, top, _, _) = v.placed_window_now()
+  let left = x + off
+  let gone : Array[(Double, Double)] = []
+  for g in grips_made {
+    if g.0.alive() && (g.1)() > 0.01 {
+      let (gx, gy, gw, gh) = g.0.placed_window_now()
+      if gx < left + w && gx + gw > left && gy < top + h && gy + gh > top {
+        // (from the top down)
+        let mut i = gone.length()
+        while i > 0 && gone[i - 1].0 > gy - top {
+          i -= 1
+        }
+        gone.insert(i, (gy - top, gy + gh - top))
+      }
+    }
+  }
+  let out : Array[(Double, Double, Double, Double)] = []
+  let mut y = 0.0
+  for g in gone {
+    if g.0 > y {
+      out.push((0.0, y, w, g.0))
+    }
+    if g.1 > y {
+      y = g.1
+    }
+  }
+  if y < h {
+    out.push((0.0, y, w, h))
+  }
+  out
+}
+
+// (the widget whose corner is in the hand, the size it had, and the one it would take let go now)
+#derive(Eq)
+struct WidgetPull {
+  id : String
+  from : comma_app_state::WidgetSize
+  size : comma_app_state::WidgetSize
+}
+
+// (what a card is drawn as: how large, and how soft what it shows is, 1 midway between two sizes)
+#derive(Eq)
+struct SizeDrawn {
+  w : Double
+  h : Double
+  soft : Double
+}
+
+///|
+/// How large one card is drawn: as its cell, on its way to that from another size, or as the hand on its corner has it.
+struct WidgetSizing {
+  hand : signals::Signal[Option[SizeDrawn]]
+  // Not in the hand: what it comes from, and how far it has come.
+  from : signals::Ref[SizeDrawn]
+  way : motion::NodeWay
+  // Whether what it shows fades in on the way: the hand has shown it already.
+  turns : signals::Ref[Bool]
+}
+
+fn WidgetSizing::new(w : Double, h : Double) -> WidgetSizing {
+  WidgetSizing::{ hand: signals::signal(None), from: signals::ref_new(SizeDrawn::{ w, h, soft: 0.0 }), way: motion::NodeWay::new(1.0), turns: signals::ref_new(false) }
+}
+
+fn WidgetSizing::drawn(self : WidgetSizing, v : view::View, c : comma_app_state::GridCell) -> SizeDrawn {
+  match self.hand.get() {
+    Some(d) => d
+    None => {
+      let k = self.way.shown(v)
+      if k >= 1.0 {
+        SizeDrawn::{ w: c.w, h: c.h, soft: 0.0 }
+      } else {
+        let f = self.from.v
+        SizeDrawn::{ w: f.w + (c.w - f.w) * k, h: f.h + (c.h - f.h) * k, soft: f.soft * (1.0 - k) }
+      }
+    }
+  }
+}
+
+fn WidgetSizing::soft(self : WidgetSizing, v : view::View) -> Double {
+  if ui::reduced_motion() {
+    return 0.0
+  }
+  match self.hand.get() {
+    Some(d) => d.soft
+    None => if self.from.v.soft <= 0.0 { 0.0 } else { let k = self.way.shown(v); if k < 1.0 { self.from.v.soft * (1.0 - k) } else { 0.0 } }
+  }
+}
+
+// (from as it is drawn, `was` its cell until now, to the cell it has)
+fn WidgetSizing::go(self : WidgetSizing, card : view::View, was : comma_app_state::GridCell) -> Unit {
+  self.from.v = signals::untracked(fn() { self.drawn(card, was) })
+  self.way.go_from(card, 0.0, 1.0, size_spring())
+}
+
+fn HomeGrid::pulls(self : HomeGrid, id : String) -> Bool {
+  match self.pull.get() { Some(p) => p.id == id; None => false }
+}
+
+// (the size `w` shows: in the hand, the one it would take)
+fn HomeGrid::size_shown(self : HomeGrid, w : comma_app_state::HomeWidget) -> comma_app_state::WidgetSize {
+  match self.pull.get() { Some(p) if p.id == w.id => p.size; _ => w.size }
+}
+
+///|
+/// The corner of `card` to pull it by, told to `node`, there as far as `shown`; by key it cycles Small → Medium → Large.
+fn HomeGrid::grip(self : HomeGrid, card : view::View, shown : () -> Double, id : () -> String, mine : () -> Option[comma_app_state::HomeWidget], cell : () -> comma_app_state::GridCell, sizing : WidgetSizing, x : motion::NodeWay, y : motion::NodeWay, node : signals::Ref[Option[view::View]]) -> Unit {
+  let shown_size = fn() { match mine() { Some(w) => self.size_shown(w); None => comma_app_state::WidgetSize::Small } }
+  card.show(fn() { match mine() { Some(w) => both_sizes(w); None => false } }, at_once=true, fn(g : view::View) -> Unit {
+    let pulls = fn() { self.pulls(id()) }
+    let _ = g
+    .over(view::Live::Is(true), edges=(None, None, Some(-grip_past), Some(-grip_past)))
+    .size(grip_side, grip_side)
+    .offset(view::Live::By(fn() { let (c, d) = (cell(), sizing.drawn(g, cell())); (d.w - c.w, d.h - c.h) }))
+    .alpha(view::Live::By(shown))
+    .points(view::Live::By(fn() { shown() > 0.01 }))
+    .wheel_passes()
+    .cursor(view::Live::Is(Some(view::Cursor::ResizeNWSE)))
+    .focusable(view::Live::Is(true))
+    .says(view::Live::By(fn() { Some(view::said(view::Role::Button, label=msg("home_widget_size"))) }))
+    .on_press(fn() {
+      let to = match signals::untracked(shown_size) {
+        comma_app_state::WidgetSize::Small => comma_app_state::WidgetSize::Medium
+        comma_app_state::WidgetSize::Medium => comma_app_state::WidgetSize::Large
+        comma_app_state::WidgetSize::Large => comma_app_state::WidgetSize::Small
+      }
+      self.act(comma_app_state::SpacesAct::SpacesResize(signals::untracked(id), to))
+    })
+    let held = comma_ui::eased_by(g, fn() { pulls() || g.pointed() || g.focus_shown() }, comma_tokens::ms_feedback_in, comma_tokens::ease_smooth_out)
+    grip_glass(g, fn() {
+      if g.focus_shown() {
+        comma_ui::mix(self.ink.primary(), 0.45, self.ink.card())
+      } else {
+        let rest = if comma_ui::is_dark() { grip_share_dark } else { grip_share }
+        comma_ui::alpha(self.ink.card(), rest + (grip_share_held - rest) * held.shown(g))
+      }
+    }, fn() { self.ink.card() })
+    let mut i = 0
+    while i < grips_made.length() {
+      if grips_made[i].0.alive() {
+        i += 1
+      } else {
+        let _ = grips_made.remove(i)
+      }
+    }
+    grips_made.push((g, shown))
+    node.v = Some(g)
+    self.pull_hand(g, card, id, mine, cell, sizing, x, y)
+  })
+}
+
+fn HomeGrid::pull_hand(self : HomeGrid, g : view::View, card : view::View, id : () -> String, mine : () -> Option[comma_app_state::HomeWidget], cell : () -> comma_app_state::GridCell, sizing : WidgetSizing, x : motion::NodeWay, y : motion::NodeWay) -> Unit {
+  // (the hand, the card's place and how far the grid was scrolled as the corner was taken, and how large it was drawn)
+  let at = signals::ref_new((0.0, 0.0))
+  let place = signals::ref_new((0.0, 0.0, 0.0))
+  let start = signals::ref_new(SizeDrawn::{ w: 0.0, h: 0.0, soft: 0.0 })
+  let start_tall = signals::ref_new(0.0)
+  let pulls = fn() { signals::untracked(fn() { self.pulls(id()) }) }
+  let let_go = fn(keeps : Bool) {
+    guard signals::untracked(fn() { self.pull.get() }) is Some(p) && pulls() else { return }
+    sizing.go(card, signals::untracked(cell))
+    sizing.turns.v = false
+    comma_ui::cause(fn() {
+      signals::batch(fn() {
+        if keeps && p.size != p.from {
+          self.act(comma_app_state::SpacesAct::SpacesResize(p.id, p.size))
+        }
+        self.pull.set(None)
+        sizing.hand.set(None)
+      })
+    })
+    let still = ui::reduced_motion()
+    if still {
+      sizing.way.put(1.0)
+    }
+    match signals::untracked(fn() { (self.plan)().cell(p.id) }) {
+      Some(c) =>
+        if still {
+          x.put(c.x)
+          y.put(c.y)
+        } else {
+          x.go(card, c.x, size_spring())
+          y.go(card, c.y, size_spring())
+        }
+      None => ()
+    }
+  }
+  let _ = g.on_drag(fn(d : view::Drag) {
+    match d.kind {
+      view::DragIs::Down =>
+        signals::untracked(fn() {
+          guard self.f.model.spaces_home.ready.get() && self.pull.get() is None && mine() is Some(w) else { return }
+          let now = sizing.drawn(card, cell())
+          at.v = (d.wx, d.wy)
+          place.v = (x.shown(card), y.shown(card), self.scroll.at(card.tree))
+          start.v = now
+          start_tall.v = self.tall_of(w.id, w.size)
+          x.put(place.v.0)
+          y.put(place.v.1)
+          signals::batch(fn() {
+            sizing.hand.set(Some(now))
+            self.pull.set(Some(WidgetPull::{ id: w.id, from: w.size, size: w.size }))
+          })
+        })
+      view::DragIs::Moved =>
+        signals::untracked(fn() {
+          guard self.pull.get() is Some(p) && pulls() else { return }
+          let room = (self.width)()
+          let (px, py, scrolled) = place.v
+          let from_tall = if start_tall.v > 0.0 { start_tall.v } else { self.tall_of(p.id, p.from) }
+          let next = comma_app_state::widget_pulled(room, p.from, from_tall, start.v.w + d.wx - at.v.0, start.v.h + d.wy - at.v.1 + self.scroll.at(card.tree) - scrolled)
+          // (against the grid's far edge it grows the other way)
+          let far = room - next.w
+          let left = if px < far { px } else { far }
+          x.put(if left > 0.0 { left } else { 0.0 })
+          y.put(py)
+          sizing.hand.set(Some(SizeDrawn::{ w: next.w, h: next.h, soft: next.soft }))
+          if next.size != p.size {
+            comma_ui::cause(fn() { self.pull.set(Some(WidgetPull::{ id: p.id, from: p.from, size: next.size })) })
+          }
+        })
+      view::DragIs::Up => let_go(true)
+      view::DragIs::Off => let_go(false)
+    }
+  })
+  let _ = card.on_key_removable(fn(k : view::Key) -> Bool {
+    if k.code == ui::key_escape && pulls() {
+      let_go(false)
+      true
+    } else {
+      false
+    }
+  })
+  let _ = card.on_leaving(fn() { let_go(false) })
+}

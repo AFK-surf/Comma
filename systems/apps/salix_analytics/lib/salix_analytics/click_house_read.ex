@@ -49,6 +49,10 @@ defmodule SalixAnalytics.ClickHouseRead do
   # How ClickHouse words the error a failed query ends its 200 response with.
   @stream_exception ~r/\ACode: \d+\. DB::Exception/
 
+  # Non-budget query settings callers may opt into via `opts[:settings]`.
+  # Budget settings stay owned by `budget_params/1` so callers cannot relax them.
+  @allowed_settings [:do_not_merge_across_partitions_select_final]
+
   @doc """
   Run `sql_fn.(database)` with the given binds.
 
@@ -68,7 +72,7 @@ defmodule SalixAnalytics.ClickHouseRead do
   @spec run((String.t() -> String.t()), keyword(), keyword()) :: result()
   def run(sql_fn, binds, opts \\ []) do
     started = SystemsClock.monotonic_time()
-    result = do_run(sql_fn, binds, opts[:format] || :json_each_row)
+    result = do_run(sql_fn, binds, opts[:format] || :json_each_row, setting_params(opts))
 
     # A dashboard read is a synchronous dependency with a hard 15s ceiling;
     # without this the only symptom of a slow or failing query is a blank
@@ -97,7 +101,7 @@ defmodule SalixAnalytics.ClickHouseRead do
   defp outcome({:error, :timeout}), do: "timeout"
   defp outcome({:error, _}), do: "error"
 
-  defp do_run(sql_fn, binds, format) do
+  defp do_run(sql_fn, binds, format, settings) do
     with {:ok, cfg} <- config(),
          {:ok, _} <- Application.ensure_all_started(:req) do
       # SQL travels in the request body (ClickHouse reads the query there);
@@ -110,6 +114,7 @@ defmodule SalixAnalytics.ClickHouseRead do
       # counts are far under 2^53, so precision is not a concern).
       params =
         [{"output_format_json_quote_64bit_integers", "0"}] ++
+          settings ++
           budget_params(cfg) ++
           Enum.map(binds, fn {name, value} -> {"param_#{name}", to_string(value)} end)
 
@@ -132,6 +137,16 @@ defmodule SalixAnalytics.ClickHouseRead do
           {:error, reason}
       end
     end
+  end
+
+  defp setting_params(opts) do
+    opts
+    |> Keyword.get(:settings, [])
+    |> Enum.filter(fn
+      {key, _value} -> key in @allowed_settings
+      _ -> false
+    end)
+    |> Enum.map(fn {key, value} -> {to_string(key), to_string(value)} end)
   end
 
   # Per-query read budgets. `read_overflow_mode`/`timeout_overflow_mode` are

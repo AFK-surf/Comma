@@ -12,7 +12,12 @@ import type {
   TaskRequestSenderStatus,
   TaskRequestSentAction,
 } from "@comma/core/contract";
-import { taskStatusBucket, type CommaLocale, type TaskStatusBucket } from "@comma/i18n";
+import {
+  messages as liveMessages,
+  taskStatusBucket,
+  type CommaLocale,
+  type TaskStatusBucket,
+} from "@comma/i18n";
 import { useCommaLocale, useCommaMessages } from "@comma/i18n/react";
 import {
   ArchiveIcon,
@@ -288,10 +293,9 @@ const ARRIVAL_WORDS = 160;
  * plays the request sound, when the person keeps it on (`requestSound`).
  */
 export function useRequestArrivalToasts() {
-  const messages = useCommaMessages();
   const call = useCall();
   const navigate = useNavigate();
-  const locale = useCommaLocale();
+
   const {
     grants,
     incoming: loadedIncoming,
@@ -390,12 +394,13 @@ export function useRequestArrivalToasts() {
       const id = resultToastId(request.id);
       const name = recipientName(request);
       toast(
-        request.status === "declined"
-          ? messages.task_requests_declined_by({ name })
-          : messages.task_requests_result({
-              name,
-              status: sentStatusLabel(request, messages, locale),
-            }),
+        () =>
+          request.status === "declined"
+            ? liveMessages.task_requests_declined_by({ name })
+            : liveMessages.task_requests_result({
+                name,
+                status: sentStatusLabel(request, liveMessages),
+              }),
         {
           id,
           testId: "task-request-result",
@@ -416,7 +421,7 @@ export function useRequestArrivalToasts() {
           ),
           actions: [
             {
-              label: messages.task_requests_view(),
+              label: () => liveMessages.task_requests_view(),
               onPress: () => {
                 toast.dismiss(id);
                 void navigate({
@@ -434,7 +439,7 @@ export function useRequestArrivalToasts() {
       said,
       oldestCreatedAt,
     };
-  }, [locale, messages, navigate, sent, sentScope]);
+  }, [navigate, sent, sentScope]);
   const peopleEnabled = usePeopleEnabled();
   // Someone took the account's invite link while the window is open: a toast, as a request's arrival raises one.
   const joinedSeen = useRef<{ workspace: string; ids: Set<string> } | null>(null);
@@ -454,29 +459,32 @@ export function useRequestArrivalToasts() {
       if (before.has(grant.id) || !grant.grantee) continue;
       const person = grant.grantee;
       const id = `people-joined:${grant.id}`;
-      toast(messages.people_joined({ name: personName(person, messages) }), {
-        id,
-        testId: "people-joined",
-        description: messages.people_joined_detail(),
-        leading: (
-          <UserAvatar
-            displayName={person.name ?? undefined}
-            email={person.email ?? ""}
-            size="compact"
-          />
-        ),
-        actions: [
-          {
-            label: messages.task_requests_view(),
-            onPress: () => {
-              toast.dismiss(id);
-              void navigate({ to: "/people", search: { person: person.id } });
+      toast(
+        () => liveMessages.people_joined({ name: personName(person, liveMessages) }),
+        {
+          id,
+          testId: "people-joined",
+          description: () => liveMessages.people_joined_detail(),
+          leading: (
+            <UserAvatar
+              displayName={person.name ?? undefined}
+              email={person.email ?? ""}
+              size="compact"
+            />
+          ),
+          actions: [
+            {
+              label: () => liveMessages.task_requests_view(),
+              onPress: () => {
+                toast.dismiss(id);
+                void navigate({ to: "/people", search: { person: person.id } });
+              },
             },
-          },
-        ],
-      });
+          ],
+        }
+      );
     }
-  }, [grants, messages, navigate, peopleEnabled, workspace]);
+  }, [grants, navigate, peopleEnabled, workspace]);
   // What the window has already seen of a workspace (none until its first read); each raised toast's avatar URL, to
   // revoke with it.
   const seen = useRef<{ workspace: string; ids: Set<string> } | null>(null);
@@ -520,7 +528,7 @@ export function useRequestArrivalToasts() {
         }
         sounded = true;
         const words = request.content.trim();
-        toast(messages.task_requests_arrived({ name: senderName(request) }), {
+        toast(() => liveMessages.task_requests_arrived({ name: senderName(request) }), {
           id,
           testId: "task-request-arrived",
           description:
@@ -535,7 +543,7 @@ export function useRequestArrivalToasts() {
           ),
           actions: [
             {
-              label: messages.task_requests_view(),
+              label: () => liveMessages.task_requests_view(),
               onPress: () => {
                 toast.dismiss(id);
                 done();
@@ -564,7 +572,7 @@ export function useRequestArrivalToasts() {
         () => show()
       );
     }
-  }, [call, incoming, messages, navigate, workspace]);
+  }, [call, incoming, navigate, workspace]);
 }
 
 /** The workspace's waiting requests as Inbox rows, newest first. */
@@ -1225,12 +1233,12 @@ function InboxSentRequestPane({ sent }: { sent: TaskRequestSent }) {
           actions={[
             {
               hierarchy: "secondary-gray",
-              label: messages.people_cancel(),
+              label: messages.task_requests_keep_in_list(),
               onPress: () => setConfirmingDelete(false),
             },
             {
               hierarchy: "destructive",
-              label: messages.task_requests_delete(),
+              label: messages.task_requests_delete_request(),
               onPress: remove,
             },
           ]}

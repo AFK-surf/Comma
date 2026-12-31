@@ -97,7 +97,7 @@ pub fn app_reset_dialog(f : Frame) -> Unit {
   }, actions=fn(a : view::View) {
     // (a dialog's actions (DialogActions.tsx): `h-8 px-3` with their keycaps, ESC on Cancel, ↵ on Reset; Enter runs
     // Reset)
-    let _ = comma_ui::dialog_action_node(a, fn() { msg("settings_profile_cancel") }, fn() { step(comma_app_state::ResetEvent::Cancel) }, hierarchy=comma_ui::Hierarchy::SecondaryGray, disabled=busy)
+    let _ = comma_ui::dialog_action_node(a, fn() { msg("settings_reset_keep") }, fn() { step(comma_app_state::ResetEvent::Cancel) }, hierarchy=comma_ui::Hierarchy::SecondaryGray, disabled=busy)
     let _ = comma_ui::dialog_action_node(a, fn() { if busy() { msg("settings_providers_resetting") } else { msg("settings_reset_confirm") } }, fn() {
       match signals::untracked(fn() { m.more.reset.get() }) {
         comma_app_state::AppReset::ResetFailed(_) => { step(comma_app_state::ResetEvent::Ask); step(comma_app_state::ResetEvent::Confirm) }

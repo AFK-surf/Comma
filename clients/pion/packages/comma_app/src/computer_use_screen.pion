@@ -173,9 +173,9 @@ fn computer_use_card(slot : view::View, m : comma_app_state::AppModel, thread : 
   }
   let open_sidebar = fn() -> Unit {
     if s.screen == "" {
-      m.act(comma_app_state::AppAction::Sidebar(comma_app_state::SidebarAct::OpenScreenApps(s.device, s.apps)))
+      m.act(comma_app_state::AppAction::Sidebar(comma_app_state::SidebarAct::OpenScreenAppsIn(s.device, s.apps, wants_primary_mod(m))))
     } else {
-      m.act(comma_app_state::AppAction::Sidebar(comma_app_state::SidebarAct::OpenScreen(s.device, s.screen)))
+      m.act(comma_app_state::AppAction::Sidebar(comma_app_state::SidebarAct::OpenScreenIn(s.device, s.screen, wants_primary_mod(m))))
     }
   }
 

@@ -64,7 +64,8 @@ defmodule SalixAgent.Tools.DynamicUI.Level4 do
     toggle {bind, label, note?, style? switch|check}, tabs {id, bind?, active?, items:
     [{id, label, body: [node]}]}, collapse {title, subtitle?, open?, bind?, body: [node]}.
   - button {label, variant? primary|secondary|ghost, action: single object
-    {set|toggle|inc {by, min, max}|request|openUrl}}: one primary button at most.
+    {set|toggle|inc {by, min, max}|request|openUrl}}: one primary button at most. `request` only drafts
+    text for the person to send; one decision is a `question` block beside the view.
     link {label, href, detail?}.
   """
 

@@ -491,12 +491,14 @@ internal class PluginDetailPage(ctx: SettingsContext, private val model: Plugins
 
     /** The core asks to confirm an account before it is connected. */
     private fun confirmAccount() {
-        val identity = sources.confirmation?.string("identity").orEmpty()
+        val identity = sources.confirmation?.string("identity").orEmpty().trim()
         val key = sources.confirmation?.toString()
         if (key == null || key == confirming) { confirming = key; return }
         confirming = key
-        ConfirmDialog(activity, activity.getString(R.string.ds_plugins_confirm_account), identity,
-            activity.getString(R.string.ds_confirm), destructive = false,
+        val title = if (identity.isNotEmpty()) activity.getString(R.string.ds_plugins_confirm_account_named, identity)
+            else activity.getString(R.string.ds_plugins_confirm_account)
+        ConfirmDialog(activity, title, identity,
+            activity.getString(R.string.ds_plugins_connect_account), destructive = false,
             onCancel = { launch { sources.run("plugin.sources.cancel") } }) { launch { sources.run("plugin.sources.confirm") } }.show()
     }
 

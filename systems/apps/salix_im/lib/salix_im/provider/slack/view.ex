@@ -42,7 +42,7 @@ defmodule SalixIM.Provider.Slack.View do
           "Prefer passing view (with a short notification summary in text) for multi-item status/alert briefings, metric comparisons, tables, or structured multi-section summaries; use plain text alone for routine short notices or one-line replies. " <>
           "Rendered with classic Slack Block Kit blocks (header, section, context, divider, rich_text, table); optional state supplies when conditions and {key} interpolation (with {{ and }} literal brace escapes). " <>
           "Never pass raw Slack Block Kit JSON. button.action.request is rejected; reserve question strictly for blocking human decisions. " <>
-          "Core node fields: surface {type, title?, subtitle?, children}, kv {type, items: [{label, value}]}, metric {type, label, value, unit?, caption?}, table {type, columns, rows}, text {type, text, role?}, divider {type}. " <>
+          "Core node fields: surface {type, title?, subtitle?, children}, kv {type, items: [{label, value}]}, metric {type, label, value, unit?, caption?}, table {type, columns: [\"Col\", ...], rows: [[\"cell\", ...]]}, text {type, text, role?}, divider {type}. " <>
           ~s(Example: {"type":"surface","title":"Ops Status","children":[{"type":"kv","items":[{"label":"Service","value":"Degraded"}]},{"type":"divider"},{"type":"text","text":"Next step"}]}.)
     }
   end

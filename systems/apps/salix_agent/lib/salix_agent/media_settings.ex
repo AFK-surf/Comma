@@ -33,9 +33,13 @@ defmodule SalixAgent.MediaSettings do
   to clear it; other keys are refused.
   """
   @spec put(map()) :: {:ok, map()} | {:error, term()}
-  def put(settings) when is_map(settings) do
+  def put(settings), do: put(settings, nil)
+
+  @doc "Replace the settings only if they still match the expected snapshot."
+  def put(settings, expected) when is_map(settings) do
     with :ok <- validate(settings),
-         {:ok, current, etag} <- read() do
+         {:ok, current, etag} <- read(),
+         :ok <- matches_snapshot(current, expected) do
       next =
         settings
         |> Map.take(@purposes)
@@ -46,33 +50,38 @@ defmodule SalixAgent.MediaSettings do
     end
   end
 
-  def put(_settings), do: {:error, :invalid_media_settings}
+  def put(_settings, _expected), do: {:error, :invalid_media_settings}
 
   @doc "Change only model IDs in the platform media settings."
-  def update_models(models) when is_map(models) do
+  def update_models(models, expected \\ nil) when is_map(models) do
     if Enum.all?(models, fn {purpose, model} ->
          purpose in @model_slots and
            (is_nil(model) or (is_binary(model) and byte_size(model) in 1..200))
        end) do
-      with {:ok, current, etag} <- read() do
-        settings =
-          Enum.reduce(models, current, fn {purpose, model}, acc ->
-            current = Map.get(acc, purpose, %{})
-
-            next =
-              if model, do: Map.put(current, "model", model), else: Map.delete(current, "model")
-
-            if map_size(next) == 0,
-              do: Map.delete(acc, purpose),
-              else: Map.put(acc, purpose, next)
-          end)
-
-        write(settings, etag)
+      with {:ok, current, etag} <- read(),
+           :ok <- matches_snapshot(current, expected) do
+        write(with_models(current, models), etag)
       end
     else
       {:error, :invalid_media_settings}
     end
   end
+
+  @doc "Apply a model-only update to a settings snapshot."
+  def with_models(settings, models) do
+    Enum.reduce(models, settings, fn {purpose, model}, acc ->
+      current = Map.get(acc, purpose, %{})
+      next = if model, do: Map.put(current, "model", model), else: Map.delete(current, "model")
+
+      if map_size(next) == 0,
+        do: Map.delete(acc, purpose),
+        else: Map.put(acc, purpose, next)
+    end)
+  end
+
+  defp matches_snapshot(_current, nil), do: :ok
+  defp matches_snapshot(current, current), do: :ok
+  defp matches_snapshot(_current, _expected), do: {:error, :conflict}
 
   defp write(settings, etag) do
     body = Jason.encode!(settings)

@@ -629,6 +629,40 @@ fn Bridge::new_task_places_from_core(self : Bridge) -> Unit {
   // workspace has no local computers))
   let machines = core.task_machines()
   let mesh = core.station_mesh()
+  let local_dev = core.local_device_id()
+  let new_task_active = f.new_task_open || signals::untracked(fn() { self.model.new_task_for.get() }) != ""
+  if new_task_active && !signals::untracked(fn() { self.model.workspace_team.get() }) && mesh && machines.live && machines.verified {
+    let mut prefetched = 0
+    for s in machines.stations {
+      if s.online && prefetched < 8 {
+        prefetched = prefetched + 1
+        if !core.station_profiles_fetched_here(s.id) {
+          (self.ports.dispatch)(comma_core::CoreCmd::ReadStationProfiles("", s.id))
+        }
+      }
+    }
+  }
+  let facts : Array[comma_app_state::NewTaskMachineFact] = []
+  for s in machines.stations {
+    let mut auth_required = false
+    let mut no_models = false
+    match core.station_profiles_here(s.id) {
+      Some(pv) if !pv.loading && pv.failed == "" => {
+        auth_required = pv.connector_auth_required
+        no_models = computer_runs(s.id, Some(pv)).runs.length() == 0
+      }
+      _ => ()
+    }
+    facts.push(comma_app_state::NewTaskMachineFact::{
+      id: s.id,
+      is_local: local_dev != "" && s.device_id == local_dev,
+      auth_required,
+      no_models,
+    })
+  }
+  if facts != signals::untracked(fn() { self.model.new_task_machine_facts.get() }) {
+    self.model.new_task_machine_facts.set(facts)
+  }
   // The Inbox card owns its selection separately from the New task draft.
   let request = self.model.more.request_runs.untracked()
   if request.station != "" && (self.model.route.untracked() is comma_app_state::Route::InboxOpen(_)) {
@@ -1527,6 +1561,7 @@ pub fn routines_feed(v : comma_core::RecommendationsView) -> comma_app_state::Ro
     failure: v.failure.unwrap_or(""),
     discovering: v.discovering,
     refreshing: v.refreshing,
+    server_refreshing: v.server_refreshing,
     sources,
     known_sources,
     summary_links: match v.envelope { Some(e) => summary_links_of(e); None => [] },

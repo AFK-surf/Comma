@@ -867,7 +867,7 @@ export function AscConnect({
   again: boolean;
   workspace: string;
   onOpenTask: (task: AscTaskTarget) => void;
-  /** On the New Tab page: a card among the page's parts, not the whole tab. */
+  /** In the overview tab: a card among the tab's parts, not the whole tab. */
   compact?: boolean;
 }) {
   const messages = useCommaMessages();
@@ -961,7 +961,7 @@ export function AscAppSwitcher({
   app: AscApp | undefined;
   apps: readonly AscApp[];
   onSwitch: (id: string) => Promise<void>;
-  /** `header`: a tab's header, beside its actions; `page`: the New Tab page's App Store Connect title. */
+  /** `header`: a tab's header, beside its actions; `page`: the overview tab's App Store Connect title. */
   size: "header" | "page";
 }) {
   const messages = useCommaMessages();

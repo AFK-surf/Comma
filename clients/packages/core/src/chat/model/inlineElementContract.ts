@@ -324,6 +324,7 @@ export function questionPartValue(
           ...(description ? { description } : {}),
           ...(reply ? { reply } : {}),
           ...(choice.recommended === true ? { recommended: true } : {}),
+          ...(choice.action === "close" ? { action: "close" as const } : {}),
         },
       ];
     }
@@ -383,7 +384,8 @@ function sameChoice(left: ChatQuestionChoice, right: ChatQuestionChoice) {
     left.label === right.label &&
     left.description === right.description &&
     left.reply === right.reply &&
-    left.recommended === right.recommended
+    left.recommended === right.recommended &&
+    left.action === right.action
   );
 }
 

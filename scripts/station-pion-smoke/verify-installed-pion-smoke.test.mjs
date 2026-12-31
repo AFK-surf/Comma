@@ -1,14 +1,16 @@
 import assert from "node:assert/strict";
 import { createHash, generateKeyPairSync, sign } from "node:crypto";
-import { spawnSync } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import {
-  analyzeProcessSnapshots,
+  analyzePosixProcessSnapshots,
+  analyzeWinJobSummary,
   resolveNonNodeEchoCommand,
+  startWinJobMonitor,
   verifyEnrollment,
   checkCodeAct,
   assertExpectedCommit,
@@ -17,22 +19,16 @@ import {
   assertPurePionPackageLayout,
   buildInstalledLauncherStationCmd,
   buildPwshExtractInvocation,
-  buildPwshMonitorInvocation,
   buildSmokeChildEnv,
   createShadowPurePionArchive,
   DEFAULT_STAGING_FEED_URL,
   downloadAndVerifyPackage,
-  evaluatePhaseARecheck,
   extractArchiveSafely,
   extractArchiveWithPwsh,
-  extractAuthorizedBlackboxProcessStart,
   fetchFeedAsset,
-  findLivePionRunChildren,
-  isExpectedBlackboxProcessStartNode,
   isLauncherRunCommandLine,
   isNodeExecutableName,
   isPionRunCommandLine,
-  isSnapshotDegraded,
   LEGACY_NODE_ARTIFACT_PATHS_WIN32,
   locateInstalledPackageLayout,
   parseCliArgs,
@@ -41,27 +37,28 @@ import {
   sha256File,
   validateLiveStationJson,
   verifyStagingArtifactSha256Sums,
+  WIN_JOB_MONITOR_SCRIPT,
 } from "./verify-installed-pion-smoke.mjs";
+import {
+  assertJwtRenewalCausality,
+  assertNegativeControlRegistration,
+  assertPhase1RenewalEventOrder,
+  assertRelayRegistration,
+  buildHostMainEnv,
+  findBoundUdpAddrs,
+  findDescendantNodeProcesses,
+  isHostPidAliveOs,
+  isNodeProcessRow,
+  probeNegativeControlUdpAbsence,
+  runCorePionE2e,
+  startHostProcessMonitor,
+} from "./run-core-pion-e2e.mjs";
 
 const UNPACKED_DIR = "C:\\Temp\\smoke\\unpacked";
 const LAUNCHER_PATH = `${UNPACKED_DIR}\\lib\\app\\resources\\native\\station\\mesh\\target\\release\\comma-station.exe`;
 const PION_PATH = `${UNPACKED_DIR}\\lib\\app\\resources\\native\\station\\station\\comma-station-pion.exe`;
 const PACKAGED_NODE_PATH = `${UNPACKED_DIR}\\lib\\app\\resources\\native\\station\\node\\node.exe`;
-const PACKAGED_MAIN_JS_PATH = `${UNPACKED_DIR}\\lib\\app\\resources\\native\\station\\station\\main.js`;
 const HOST_NODE_PATH = "C:\\hostedtoolcache\\node\\24.22.1\\x64\\node.exe";
-
-const BLACKBOX_ECHO_SCRIPT = [
-  'process.stdout.write("ready-line\\n");',
-  'let buf = "";',
-  'process.stdin.setEncoding("utf8");',
-  'process.stdin.on("data", (chunk) => {',
-  '  buf += chunk;',
-  '  const lines = buf.split(/\\r?\\n/);',
-  '  buf = lines.pop() ?? "";',
-  '  for (const line of lines) process.stdout.write("echo:" + line + "\\n");',
-  '});',
-  'process.stdin.resume();',
-].join(" ");
 
 function makeZip(zipPath, entries) {
   const py = [
@@ -102,41 +99,74 @@ function makeGoodScoreboard(spawnedStations = [
   };
 }
 
+function makeCleanJobSummary({
+  launcherPids = [2001, 2002, 2003, 2004],
+  pionPids = [3001, 3002, 3003, 3004],
+  parentByPid = null,
+  nodeProcesses = [],
+  directSpawnCount = 1,
+  iocpNewCount = 25,
+  totalProcesses = null,
+  iocpExitCount = 24,
+  activeZeroCount = 1,
+  zeroSeenAfterLastNew = true,
+  activeProcesses = 0,
+  unresolved = [],
+  assignErrors = [],
+  iocpErrors = [],
+  extraPidsByPath = {},
+} = {}) {
+  const parents =
+    parentByPid ??
+    Object.fromEntries(pionPids.map((pp, i) => [String(pp), launcherPids[i % launcherPids.length]]));
+  const pidsByPath = { [LAUNCHER_PATH]: [...launcherPids], [PION_PATH]: [...pionPids], ...extraPidsByPath };
+  const distinctExec = { "comma-station.exe": launcherPids.length, "comma-station-pion.exe": pionPids.length };
+  let nodeExeCount = 0;
+  for (const np of nodeProcesses) {
+    if (np?.image_path && Number.isInteger(np?.pid) && np.pid > 0) {
+      pidsByPath[np.image_path] = [...new Set([...(pidsByPath[np.image_path] ?? []), np.pid])];
+      const base = (np.image_path.split(/[\\/]/).pop() ?? "").toLowerCase();
+      if (base === "node.exe" || base === "node") nodeExeCount += 1;
+    }
+  }
+  if (nodeExeCount > 0) distinctExec["node.exe"] = nodeExeCount;
+  const directEvents = nodeProcesses
+    .filter((np) => np?.is_direct_spawn === true)
+    .map((np) => ({ pid: np.pid, is_direct_spawn: true, label: np.label ?? "", effective_image_path: np.image_path ?? "" }));
+  return {
+    type: "summary",
+    kernel_accounting: {
+      total_processes: totalProcesses ?? iocpNewCount,
+      active_processes: activeProcesses,
+      total_terminated_processes: 0,
+    },
+    direct_spawn_count: directSpawnCount,
+    iocp_new_process_count: iocpNewCount,
+    iocp_exit_process_count: iocpExitCount,
+    iocp_abnormal_exit_count: 0,
+    iocp_active_process_zero_count: activeZeroCount,
+    zero_seen_after_last_new: zeroSeenAfterLastNew,
+    unresolved_image_pids: unresolved,
+    distinct_executables: distinctExec,
+    pids_by_path: pidsByPath,
+    parent_by_pid: parents,
+    node_processes_seen: nodeProcesses,
+    assign_errors: assignErrors,
+    iocp_errors: iocpErrors,
+    events: directEvents,
+  };
+}
+
 function makeCleanPhaseA() {
-  const proof = analyzeProcessSnapshots(
-    [
-      {
-        at: "2026-12-28T23:00:00.000Z",
-        processes: [
-          { pid: 1000, ppid: 500, name: "node.exe", executablePath: HOST_NODE_PATH, commandLine: "node verify.mjs" },
-          { pid: 1500, ppid: 1000, name: "comma-station.exe", executablePath: LAUNCHER_PATH, commandLine: `"${LAUNCHER_PATH}" run --app "${UNPACKED_DIR}\\station" --port 0` },
-          { pid: 1501, ppid: 1500, name: "comma-station-pion.exe", executablePath: PION_PATH, commandLine: `"${PION_PATH}" run --launcher-pipe p` },
-        ],
-      },
-      {
-        at: "2026-12-28T23:00:00.500Z",
-        processes: [
-          { pid: 1000, ppid: 500, name: "node.exe", executablePath: HOST_NODE_PATH, commandLine: "node verify.mjs" },
-          { pid: 1500, ppid: 1000, name: "comma-station.exe", executablePath: LAUNCHER_PATH, commandLine: `"${LAUNCHER_PATH}" run --app "${UNPACKED_DIR}\\station" --port 0` },
-          { pid: 1501, ppid: 1500, name: "comma-station-pion.exe", executablePath: PION_PATH, commandLine: `"${PION_PATH}" run --launcher-pipe p` },
-        ],
-      },
-    ],
+  const proof = analyzeWinJobSummary(
+    makeCleanJobSummary({ launcherPids: [1500], pionPids: [1501], iocpNewCount: 2, iocpExitCount: 2 }),
     {
       launcherPath: LAUNCHER_PATH,
       pionBinaryPath: PION_PATH,
       packagedNodePath: PACKAGED_NODE_PATH,
-      packagedMainJsPath: PACKAGED_MAIN_JS_PATH,
       unpackedDir: UNPACKED_DIR,
       spawnedStations: [{ profile: "phase_a_idle", pid: 1500 }],
-      postExitSnapshot: {
-        at: "2026-12-28T23:00:01.000Z",
-        processes: [
-          { pid: 1000, ppid: 500, name: "node.exe", executablePath: HOST_NODE_PATH, commandLine: "node verify.mjs" },
-        ],
-      },
-      allowBlackboxProcessStart: false,
-      hostNodePath: HOST_NODE_PATH,
+      allowedDirectNodePid: null,
       monitorReady: true,
       monitorErrors: [],
       caseInsensitive: true,
@@ -352,15 +382,7 @@ test("extractArchiveSafely rejects Zip-Slip and locates real packaged Windows st
   }
 });
 
-test("pwsh invocations pass parameters via env vars (never broken -Command $args) and work in real pwsh", () => {
-  const monInv = buildPwshMonitorInvocation(175, "pwsh", {});
-  assert.equal(monInv.args.length, 4);
-  assert.equal(monInv.args[2], "-Command");
-  assert.equal(monInv.env.COMMA_SMOKE_POLL_MS, "175");
-  assert.equal(monInv.args[3].includes("$args"), false);
-  assert.equal(monInv.args[3].includes("$env:COMMA_SMOKE_POLL_MS"), true);
-  assert.throws(() => buildPwshMonitorInvocation(10), /integer >= 25/);
-
+test("pwsh extract invocation passes parameters via env vars (never broken -Command $args) and refuses Zip-Slip", () => {
   const extInv = buildPwshExtractInvocation("/tmp/a.nupkg", "/tmp/out", "pwsh", {});
   assert.equal(extInv.args.length, 4);
   assert.equal(extInv.args[2], "-Command");
@@ -369,7 +391,6 @@ test("pwsh invocations pass parameters via env vars (never broken -Command $args
   assert.equal(extInv.args[3].includes("$args"), false);
   assert.equal(extInv.args[3].includes("$env:COMMA_SMOKE_ARCHIVE"), true);
 
-  // If pwsh is installed on this host, prove both env-var extraction and pollMs validation actually execute.
   const hasPwsh = spawnSync("pwsh", ["--version"], { encoding: "utf8" }).status === 0;
   if (hasPwsh) {
     const dir = mkdtempSync(join(tmpdir(), "installed-pion-pwsh-"));
@@ -383,926 +404,547 @@ test("pwsh invocations pass parameters via env vars (never broken -Command $args
       extractArchiveWithPwsh(zipPath, outDir, "pwsh");
       assert.equal(readFileSync(join(outDir, "lib", "app", "resources", "a b.txt"), "utf8"), "hello-pwsh-env");
 
-      // Zip-Slip refused by pwsh fallback too
       const evilZip = join(dir, "evil.nupkg");
       makeZip(evilZip, { "lib/app/../../escaped.txt": "nope" });
       assert.throws(() => extractArchiveWithPwsh(evilZip, join(dir, "evil-out"), "pwsh"), /unsafe archive path|extraction failed/);
       assert.equal(existsSync(join(dir, "escaped.txt")), false);
-
-      // Verify COMMA_SMOKE_POLL_MS parsing in real pwsh (both valid and missing)
-      const parseSnippet = monInv.args[3].split("$emit =")[0] + "\nWrite-Output \"POLL=$pollMs\"";
-      const okPoll = spawnSync("pwsh", ["-NoProfile", "-NonInteractive", "-Command", parseSnippet], {
-        env: { ...process.env, COMMA_SMOKE_POLL_MS: "175" },
-        encoding: "utf8",
-      });
-      assert.equal(okPoll.status, 0, okPoll.stderr);
-      assert.equal(okPoll.stdout.trim(), "POLL=175");
-
-      const badPoll = spawnSync("pwsh", ["-NoProfile", "-NonInteractive", "-Command", parseSnippet], {
-        env: { ...process.env, COMMA_SMOKE_POLL_MS: "" },
-        encoding: "utf8",
-      });
-      assert.notEqual(badPoll.status, 0);
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
   }
 });
 
-test("Legacy echo classification never exempts a Node child from strict installed smoke", () => {
-  const processStartProc = {
-    pid: 4500,
-    ppid: 3001,
-    name: "node.exe",
-    executablePath: HOST_NODE_PATH,
-    commandLine: `"${HOST_NODE_PATH}" -e "${BLACKBOX_ECHO_SCRIPT}"`,
-  };
-  const arbitrarySystemNode = {
-    pid: 4501,
-    ppid: 3001,
-    name: "node.exe",
-    executablePath: HOST_NODE_PATH,
-    commandLine: `"${HOST_NODE_PATH}" -e "console.log('unrelated')"`,
-  };
-  const packagedNodeRunningEcho = {
-    pid: 4502,
-    ppid: 3001,
-    name: "node.exe",
-    executablePath: PACKAGED_NODE_PATH,
-    commandLine: `"${PACKAGED_NODE_PATH}" -e "${BLACKBOX_ECHO_SCRIPT}"`,
-  };
-  const hostNodeRunningMainJs = {
-    pid: 4503,
-    ppid: 3001,
-    name: "node.exe",
-    executablePath: HOST_NODE_PATH,
-    commandLine: `"${HOST_NODE_PATH}" "${PACKAGED_MAIN_JS_PATH}" run`,
-  };
-  const otherNodeRunningEcho = {
-    pid: 4504,
-    ppid: 3001,
-    name: "node.exe",
-    executablePath: "C:\\other\\node.exe",
-    commandLine: `"C:\\other\\node.exe" -e "${BLACKBOX_ECHO_SCRIPT}"`,
-  };
-
-  const baseOpts = {
-    unpackedDir: UNPACKED_DIR,
-    packagedNodePath: PACKAGED_NODE_PATH,
-    packagedMainJsPath: PACKAGED_MAIN_JS_PATH,
-    hostNodePath: HOST_NODE_PATH,
-    authorizedProcessStartPid: 4500,
-    desktopLauncherPid: 2001,
-    rootLauncherPid: 2001,
-    caseInsensitive: true,
-  };
-
-  assert.equal(isExpectedBlackboxProcessStartNode(processStartProc, { ...baseOpts, allowBlackboxProcessStart: false }), false);
-  assert.equal(isExpectedBlackboxProcessStartNode(processStartProc, { ...baseOpts, allowBlackboxProcessStart: true }), true);
-  // Exact PID & desktop_instance ownership enforcement: extra same-command PID or workload ownership MUST NOT be exempted
-  assert.equal(isExpectedBlackboxProcessStartNode({ ...processStartProc, pid: 4599 }, { ...baseOpts, allowBlackboxProcessStart: true }), false);
-  assert.equal(isExpectedBlackboxProcessStartNode(processStartProc, { ...baseOpts, allowBlackboxProcessStart: true, rootLauncherPid: 2002 }), false);
-  assert.equal(isExpectedBlackboxProcessStartNode(processStartProc, { ...baseOpts, allowBlackboxProcessStart: true, authorizedProcessStartPid: null }), false);
-  assert.equal(isExpectedBlackboxProcessStartNode(arbitrarySystemNode, { ...baseOpts, allowBlackboxProcessStart: true }), false);
-  assert.equal(isExpectedBlackboxProcessStartNode(packagedNodeRunningEcho, { ...baseOpts, allowBlackboxProcessStart: true }), false);
-  assert.equal(isExpectedBlackboxProcessStartNode(hostNodeRunningMainJs, { ...baseOpts, allowBlackboxProcessStart: true }), false);
-  assert.equal(isExpectedBlackboxProcessStartNode(otherNodeRunningEcho, { ...baseOpts, allowBlackboxProcessStart: true }), false);
-
-  const spawnedStations = [
-    { profile: "desktop_instance", pid: 2001, command: `${LAUNCHER_PATH} run --app C:\\Temp\\smoke\\unpacked\\lib\\app\\resources\\native\\station` },
-    { profile: "workload", pid: 2002, command: `${LAUNCHER_PATH} run --app C:\\Temp\\smoke\\unpacked\\lib\\app\\resources\\native\\station` },
-  ];
-  const sb = makeGoodScoreboard(spawnedStations);
-  sb.declared_methods.push("process_start");
-  sb.methods.push({
-    method: "process_start",
-    status: "passed",
-    checks: [
-      {
-        name: "process_start_ok",
-        ok: true,
-        detail: JSON.stringify({ process_name: "bb-echo-proc", status: "running", pid: 4500 }),
-      },
-    ],
+test("analyzeWinJobSummary: Phase B allows only the exact direct harness node.exe PID and accepts asymmetric iocp_exit < iocp_new when kernel ActiveProcesses=0 + ACTIVE_PROCESS_ZERO", () => {
+  const sb = makeGoodScoreboard();
+  // Reproduce Track 6 Run 52992533131 legitimate asymmetry (iocp_exit=24 vs iocp_new=25).
+  const summary = makeCleanJobSummary({
+    iocpNewCount: 25,
+    iocpExitCount: 24,
+    activeZeroCount: 1,
+    activeProcesses: 0,
+    nodeProcesses: [{ pid: 9001, image_path: HOST_NODE_PATH, is_direct_spawn: true, label: "blackbox-harness" }],
   });
-  const extracted = extractAuthorizedBlackboxProcessStart(sb);
-  assert.equal(extracted.authorizedPid, 4500);
-  assert.equal(extracted.desktopLauncherPid, 2001);
-
-  const cleanPostExit = {
-    at: "2026-12-28T23:00:10.000Z",
-    processes: [{ pid: 1000, ppid: 500, name: "node.exe", executablePath: HOST_NODE_PATH, commandLine: "node verify.mjs" }],
-  };
-  const makeSnap = (extraProcs) => [
-    {
-      at: "2026-12-28T23:00:00.000Z",
-      processes: [
-        { pid: 1000, ppid: 500, name: "node.exe", executablePath: HOST_NODE_PATH, commandLine: "node run.ts" },
-        { pid: 2001, ppid: 1000, name: "comma-station.exe", executablePath: LAUNCHER_PATH, commandLine: `"${LAUNCHER_PATH}" run --app "${UNPACKED_DIR}"` },
-        { pid: 3001, ppid: 2001, name: "comma-station-pion.exe", executablePath: PION_PATH, commandLine: `"${PION_PATH}" run --launcher-pipe p` },
-        { pid: 2002, ppid: 1000, name: "comma-station.exe", executablePath: LAUNCHER_PATH, commandLine: `"${LAUNCHER_PATH}" run --app "${UNPACKED_DIR}"` },
-        { pid: 3002, ppid: 2002, name: "comma-station-pion.exe", executablePath: PION_PATH, commandLine: `"${PION_PATH}" run --launcher-pipe p2` },
-        ...extraProcs,
-      ],
-    },
-  ];
-
-  // Phase B: exact authorized process_start child under desktop_instance is exempted and explicitly counted
-  const phaseBAllowed = analyzeProcessSnapshots(makeSnap([processStartProc]), {
-    ...baseOpts,
+  const proof = analyzeWinJobSummary(summary, {
     launcherPath: LAUNCHER_PATH,
     pionBinaryPath: PION_PATH,
-    spawnedStations,
-    postExitSnapshot: cleanPostExit,
-    allowBlackboxProcessStart: true,
-    authorizedProcessStartPid: extracted.authorizedPid,
-    desktopLauncherPid: extracted.desktopLauncherPid,
+    packagedNodePath: PACKAGED_NODE_PATH,
+    unpackedDir: UNPACKED_DIR,
+    spawnedStations: sb.spawned_stations,
+    allowedDirectNodePid: 9001,
+    allowedDirectNodeLabel: "blackbox-harness",
   });
-  assert.equal(phaseBAllowed.packaged_node_count, 0);
-  assert.equal(phaseBAllowed.unauthorized_system_node_count, 0);
-  assert.equal(phaseBAllowed.expected_blackbox_process_start_node_count, 1);
-  assert.equal(phaseBAllowed.node_child_count, 0);
+  assert.equal(proof.monitor_mode, "win32_job_object");
+  assert.equal(proof.kernel_zero_verified, true);
+  assert.equal(proof.post_exit_leftover_count, 0);
+  assert.equal(proof.packaged_node_count, 0);
+  assert.equal(proof.unauthorized_system_node_count, 0);
+  assert.equal(proof.system_node_count, 0);
+  assert.equal(proof.allowed_harness_node_pid, 9001);
+  assert.equal(proof.unresolved_image_pid_count, 0);
+  const evalRes = assertInstalledPionSmoke({
+    phaseA: makeCleanPhaseA(),
+    scoreboard: sb,
+    verifyScoreboardExitCode: 0,
+    blackboxExitCode: 0,
+    launcherPath: LAUNCHER_PATH,
+    processProof: proof,
+    caseInsensitive: true,
+  });
+  assert.equal(evalRes.ok, true, evalRes.errors.join("; "));
+});
+
+test("analyzeWinJobSummary: strictly rejects packaged node.exe, any descendant node.exe in Phase B, and any node.exe in Phase A/C", () => {
+  const sb = makeGoodScoreboard();
+  const baseOpts = {
+    launcherPath: LAUNCHER_PATH,
+    pionBinaryPath: PION_PATH,
+    packagedNodePath: PACKAGED_NODE_PATH,
+    unpackedDir: UNPACKED_DIR,
+    spawnedStations: sb.spawned_stations,
+    allowedDirectNodePid: 9001,
+    allowedDirectNodeLabel: "blackbox-harness",
+  };
+
+  // 1. Packaged node.exe fails even if PID matches allowedDirectNodePid.
+  const pkgProof = analyzeWinJobSummary(
+    makeCleanJobSummary({
+      nodeProcesses: [{ pid: 9001, image_path: PACKAGED_NODE_PATH, is_direct_spawn: true, label: "blackbox-harness" }],
+    }),
+    baseOpts,
+  );
+  assert.equal(pkgProof.packaged_node_count, 1);
+  assert.equal(pkgProof.allowed_harness_node_pid, null);
   assert.equal(
-    assertInstalledPionSmoke({
-      phaseA: makeCleanPhaseA(),
-      scoreboard: sb,
-      verifyScoreboardExitCode: 0,
-      blackboxExitCode: 0,
-      launcherPath: LAUNCHER_PATH,
-      processProof: phaseBAllowed,
-      caseInsensitive: true,
-    }).ok,
+    assertInstalledPionSmoke({ phaseA: makeCleanPhaseA(), scoreboard: sb, verifyScoreboardExitCode: 0, blackboxExitCode: 0, launcherPath: LAUNCHER_PATH, processProof: pkgProof, caseInsensitive: true }).ok,
     false,
   );
 
-  const shell = { ...processStartProc, executablePath: "", commandLine: "" };
-  const proof = analyzeProcessSnapshots(makeSnap([shell]), {
-    ...baseOpts, launcherPath: LAUNCHER_PATH, pionBinaryPath: PION_PATH,
-    spawnedStations, postExitSnapshot: cleanPostExit, allowBlackboxProcessStart: true,
-  });
-  assert.equal(proof.expected_blackbox_process_start_node_count, 0);
-  assert.deepEqual(proof.unauthorized_system_node_processes.map(p => [p.pid, p.ppid, p.root_launcher_pid]),
-    [[4500, 3001, 2001]]);
-  // Phase B: extra same-command echo PID under workload OR extra PID under desktop_instance MUST FAIL
-  const rogueWorkloadEcho = { ...processStartProc, pid: 4510, ppid: 3002 };
-  const rogueDesktopExtraEcho = { ...processStartProc, pid: 4511, ppid: 3001 };
-  for (const [label, rogueProc] of [
-    ["workload_same_cmd_echo", rogueWorkloadEcho],
-    ["desktop_extra_same_cmd_echo", rogueDesktopExtraEcho],
-  ]) {
-    const rogueProof = analyzeProcessSnapshots(makeSnap([processStartProc, rogueProc]), {
-      ...baseOpts,
-      launcherPath: LAUNCHER_PATH,
-      pionBinaryPath: PION_PATH,
-      spawnedStations,
-      postExitSnapshot: cleanPostExit,
-      allowBlackboxProcessStart: true,
-      authorizedProcessStartPid: extracted.authorizedPid,
-      desktopLauncherPid: extracted.desktopLauncherPid,
-    });
-    assert.equal(rogueProof.expected_blackbox_process_start_node_count, 1, label);
-    assert.equal(rogueProof.unauthorized_system_node_count, 1, label);
-    assert.equal(rogueProof.unauthorized_system_node_processes[0].pid, rogueProc.pid, label);
-    assert.equal(
-      assertInstalledPionSmoke({
-        phaseA: makeCleanPhaseA(),
-        scoreboard: sb,
-        verifyScoreboardExitCode: 0,
-        blackboxExitCode: 0,
-        launcherPath: LAUNCHER_PATH,
-        processProof: rogueProof,
-        caseInsensitive: true,
-      }).ok,
-      false,
-      `expected ${label} to fail closed`,
-    );
-  }
+  // 2. Descendant node.exe in Phase B fails even when harness root is allowed.
+  const descProof = analyzeWinJobSummary(
+    makeCleanJobSummary({
+      nodeProcesses: [
+        { pid: 9001, image_path: HOST_NODE_PATH, is_direct_spawn: true, label: "blackbox-harness" },
+        { pid: 9555, image_path: HOST_NODE_PATH, is_direct_spawn: false, label: "" },
+      ],
+    }),
+    baseOpts,
+  );
+  assert.equal(descProof.allowed_harness_node_pid, 9001);
+  assert.equal(descProof.unauthorized_system_node_count, 1);
+  assert.equal(descProof.system_node_count, 1);
+  assert.equal(
+    assertInstalledPionSmoke({ phaseA: makeCleanPhaseA(), scoreboard: sb, verifyScoreboardExitCode: 0, blackboxExitCode: 0, launcherPath: LAUNCHER_PATH, processProof: descProof, caseInsensitive: true }).ok,
+    false,
+  );
 
-  // Phase A: even the exact process_start echo child is FORBIDDEN (system_node_count must be 0)
-  const phaseAWithSysNode = analyzeProcessSnapshots(makeSnap([processStartProc]), {
-    ...baseOpts,
+  // 3. Phase A / C (allowedDirectNodePid = null) rejects ANY node.exe.
+  const phaseAProof = analyzeWinJobSummary(
+    makeCleanJobSummary({
+      launcherPids: [1500],
+      pionPids: [1501],
+      nodeProcesses: [{ pid: 9001, image_path: HOST_NODE_PATH, is_direct_spawn: true, label: "phase-a" }],
+    }),
+    { ...baseOpts, spawnedStations: [{ profile: "phase_a_idle", pid: 1500 }], allowedDirectNodePid: null },
+  );
+  assert.equal(phaseAProof.unauthorized_system_node_count, 1);
+  assert.equal(assertPhaseAPureStartup({ ...makeCleanPhaseA(), process_proof: phaseAProof }).ok, false);
+});
+
+test("analyzeWinJobSummary: fail-closed on P1-1/P1-2/P1-4 regressions (dropped IOCP NEW, schema mismatch, missing zero_seen_after_last_new, unreported node in pids_by_path, per-launcher PPID attribution, --version launcher spoofing)", () => {
+  const sb = makeGoodScoreboard();
+  const goodHarness = [{ pid: 9001, image_path: HOST_NODE_PATH, is_direct_spawn: true, label: "blackbox-harness" }];
+  const baseOpts = {
     launcherPath: LAUNCHER_PATH,
     pionBinaryPath: PION_PATH,
-    spawnedStations: [{ profile: "phase_a_idle", pid: 2001 }],
-    postExitSnapshot: cleanPostExit,
-    allowBlackboxProcessStart: false,
-  });
-  assert.equal(phaseAWithSysNode.system_node_count, 1);
-  assert.equal(phaseAWithSysNode.unauthorized_system_node_count, 1);
-  const paCheck = assertPhaseAPureStartup({ ...makeCleanPhaseA(), process_proof: phaseAWithSysNode });
-  assert.equal(paCheck.ok, false);
-  assert.match(paCheck.errors.join("\n"), /system_node_count must be 0/);
-
-  // Phase B: arbitrary system node, packaged node, or host node running station/main.js all FAIL
-  for (const [label, badProc] of [
-    ["arbitrary_system_node", arbitrarySystemNode],
-    ["packaged_node_echo", packagedNodeRunningEcho],
-    ["host_node_main_js", hostNodeRunningMainJs],
-  ]) {
-    const proof = analyzeProcessSnapshots(makeSnap([badProc]), {
-      ...baseOpts,
-      launcherPath: LAUNCHER_PATH,
-      pionBinaryPath: PION_PATH,
-      spawnedStations,
-      postExitSnapshot: cleanPostExit,
-      allowBlackboxProcessStart: true,
-    });
-    const evalRes = assertInstalledPionSmoke({
+    packagedNodePath: PACKAGED_NODE_PATH,
+    unpackedDir: UNPACKED_DIR,
+    spawnedStations: sb.spawned_stations,
+    expectedDirectSpawnCount: 1,
+    allowedDirectNodePid: 9001,
+    allowedDirectNodeLabel: "blackbox-harness",
+  };
+  const evalProof = (proof, scoreboard = sb) =>
+    assertInstalledPionSmoke({
       phaseA: makeCleanPhaseA(),
-      scoreboard: sb,
+      scoreboard,
       verifyScoreboardExitCode: 0,
       blackboxExitCode: 0,
       launcherPath: LAUNCHER_PATH,
       processProof: proof,
       caseInsensitive: true,
     });
-    assert.equal(evalRes.ok, false, `expected ${label} to fail closed`);
-  }
 
-  // Phase B: exempted process_start child that leaks past postExitSnapshot MUST fail
-  const leakedPostExit = {
-    at: "2026-12-28T23:00:10.000Z",
-    processes: [
-      { pid: 1000, ppid: 500, name: "node.exe", executablePath: HOST_NODE_PATH, commandLine: "node verify.mjs" },
-      processStartProc,
-    ],
-  };
-  const leakedProof = analyzeProcessSnapshots(makeSnap([processStartProc]), {
+  // 1. P1-1: IOCP NEW_PROCESS count != kernel TotalProcesses -> fail-closed
+  const droppedNew = analyzeWinJobSummary(
+    makeCleanJobSummary({ iocpNewCount: 24, totalProcesses: 25, nodeProcesses: goodHarness }),
+    baseOpts,
+  );
+  assert.equal(droppedNew.kernel_zero_verified, false);
+  assert.equal(evalProof(droppedNew).ok, false);
+
+  // 2. P1-2: zero_seen_after_last_new === false (even if activeZeroCount >= 1 from earlier) -> fail-closed
+  const staleZero = analyzeWinJobSummary(
+    makeCleanJobSummary({ activeZeroCount: 2, zeroSeenAfterLastNew: false, nodeProcesses: goodHarness }),
+    baseOpts,
+  );
+  assert.equal(staleZero.kernel_zero_verified, false);
+  assert.equal(evalProof(staleZero).ok, false);
+
+  // 3. P1-2: Phase B with 0 node_processes_seen (harness omitted) -> fail-closed
+  const missingHarness = analyzeWinJobSummary(makeCleanJobSummary({ nodeProcesses: [] }), baseOpts);
+  assert.equal(evalProof(missingHarness).ok, false);
+
+  // 4. P1-2: node.exe present in pids_by_path but omitted from node_processes_seen -> fail-closed
+  const omittedNode = analyzeWinJobSummary(
+    makeCleanJobSummary({ nodeProcesses: goodHarness, extraPidsByPath: { [HOST_NODE_PATH]: [9001, 9999] } }),
+    baseOpts,
+  );
+  assert.equal(evalProof(omittedNode).ok, false);
+
+  // 5. P1-2: direct_spawn_count mismatch -> fail-closed
+  const badDirectCount = analyzeWinJobSummary(
+    makeCleanJobSummary({ directSpawnCount: 2, nodeProcesses: goodHarness }),
+    baseOpts,
+  );
+  assert.equal(evalProof(badDirectCount).ok, false);
+
+  // 6. P1-2: missing required schema fields -> fail-closed
+  const badSchema = makeCleanJobSummary({ nodeProcesses: goodHarness });
+  delete badSchema.unresolved_image_pids;
+  assert.equal(evalProof(analyzeWinJobSummary(badSchema, baseOpts)).ok, false);
+
+  // 7. P1-4: per-launcher PPID attribution rejects a launcher that spawned 0 Pion children (even when other launchers spawned Pion)
+  const orphanLauncherProof = analyzeWinJobSummary(
+    makeCleanJobSummary({
+      nodeProcesses: goodHarness,
+      parentByPid: { "3001": 2001, "3002": 2002, "3003": 2003, "3004": 2001 },
+    }),
+    baseOpts,
+  );
+  assert.deepEqual(orphanLauncherProof.launcher_evidence.find((e) => e.pid === 2004).observed_pion_child_pids, []);
+  assert.deepEqual(orphanLauncherProof.launcher_evidence.find((e) => e.pid === 2001).observed_pion_child_pids, [3001, 3004]);
+  assert.equal(evalProof(orphanLauncherProof).ok, false);
+
+  // 8. P1-4: --version launcher command in scoreboard.spawned_stations is rejected as non-run
+  const spoofedSb = makeGoodScoreboard([
+    ...sb.spawned_stations.slice(0, 3),
+    { profile: "auth_rejected", pid: 2004, command: `${LAUNCHER_PATH} --version` },
+  ]);
+  const spoofedProof = analyzeWinJobSummary(makeCleanJobSummary({ nodeProcesses: goodHarness }), {
     ...baseOpts,
-    launcherPath: LAUNCHER_PATH,
-    pionBinaryPath: PION_PATH,
-    spawnedStations,
-    postExitSnapshot: leakedPostExit,
-    allowBlackboxProcessStart: true,
+    spawnedStations: spoofedSb.spawned_stations,
   });
-  assert.equal(leakedProof.post_exit_leftover_count, 1);
+  assert.equal(spoofedProof.launcher_evidence.find((e) => e.pid === 2004).observed_run, false);
+  assert.equal(evalProof(spoofedProof, spoofedSb).ok, false);
+
+  // 9. unresolved_image_pids, ActiveProcesses > 0, IOCP errors, null summary -> fail-closed
+  assert.equal(evalProof(analyzeWinJobSummary(makeCleanJobSummary({ unresolved: [{ pid: 7777 }], nodeProcesses: goodHarness }), baseOpts)).ok, false);
+  assert.equal(evalProof(analyzeWinJobSummary(makeCleanJobSummary({ activeProcesses: 1, nodeProcesses: goodHarness }), baseOpts)).ok, false);
+  assert.equal(evalProof(analyzeWinJobSummary(makeCleanJobSummary({ iocpErrors: ["GetQueuedCompletionStatus failed"], nodeProcesses: goodHarness }), baseOpts)).ok, false);
+  assert.equal(evalProof(analyzeWinJobSummary(null, { ...baseOpts, monitorReady: false })).ok, false);
+
+  // 10. R3 P1-3/P1-4: requireHarnessNode with null PID, non-array pids_by_path value, path contradiction, and totalProcesses < expectedDirectSpawnCount -> fail-closed
+  assert.equal(
+    evalProof(analyzeWinJobSummary(makeCleanJobSummary({ nodeProcesses: [] }), { ...baseOpts, requireHarnessNode: true, allowedDirectNodePid: null })).ok,
+    false,
+  );
+  const badPathMap = makeCleanJobSummary({ nodeProcesses: goodHarness });
+  badPathMap.pids_by_path[HOST_NODE_PATH] = "not-an-array";
+  assert.equal(evalProof(analyzeWinJobSummary(badPathMap, baseOpts)).ok, false);
+  const contradictPath = makeCleanJobSummary({ nodeProcesses: goodHarness });
+  contradictPath.pids_by_path[HOST_NODE_PATH] = [9002];
+  assert.equal(evalProof(analyzeWinJobSummary(contradictPath, baseOpts)).ok, false);
+  const lowTotal = analyzeWinJobSummary(
+    makeCleanJobSummary({ directSpawnCount: 5, iocpNewCount: 3, totalProcesses: 3, nodeProcesses: goodHarness }),
+    { ...baseOpts, expectedDirectSpawnCount: 5 },
+  );
+  assert.equal(evalProof(lowTotal).ok, false);
+
+  // 11. R4 P1-2: empty events for direct spawns, distinct_executables node mismatch, and non-node basename (x.exe) spoofing -> fail-closed
+  const emptyEvents = makeCleanJobSummary({ nodeProcesses: goodHarness });
+  emptyEvents.events = [];
+  assert.equal(evalProof(analyzeWinJobSummary(emptyEvents, { ...baseOpts, expectedDirectPids: [9001] })).ok, false);
+  const badDistinct = makeCleanJobSummary({ nodeProcesses: goodHarness });
+  badDistinct.distinct_executables["node.exe"] = 2;
+  assert.equal(evalProof(analyzeWinJobSummary(badDistinct, baseOpts)).ok, false);
+  const spoofExe = makeCleanJobSummary({
+    nodeProcesses: [{ pid: 9001, image_path: "C:\\tools\\x.exe", is_direct_spawn: true, label: "blackbox-harness" }],
+  });
+  assert.equal(evalProof(analyzeWinJobSummary(spoofExe, { ...baseOpts, requireHarnessNode: true })).ok, false);
 });
 
-test("P1-2: cross-frame parent-exit tracking catches surviving node.exe children after parent exits", () => {
-  const cleanPostExit = {
-    at: "2026-12-28T23:00:05.000Z",
-    processes: [{ pid: 1000, ppid: 500, name: "node.exe", executablePath: HOST_NODE_PATH, commandLine: "node verify.mjs" }],
-  };
-
-  // Case 1: Frame 1 observes launcher 2001 -> cmd 3001; Frame 2 has BOTH 2001 & 3001 exited, leaving node 3002 (ppid=3001)
-  const crossFrameGrandchild = analyzeProcessSnapshots(
-    [
-      {
-        at: "2026-12-28T23:00:00.000Z",
-        processes: [
-          { pid: 2001, ppid: 1000, name: "comma-station.exe", executablePath: LAUNCHER_PATH, commandLine: `"${LAUNCHER_PATH}" run --app "${UNPACKED_DIR}"` },
-          { pid: 3001, ppid: 2001, name: "cmd.exe", executablePath: "C:\\Windows\\System32\\cmd.exe", commandLine: "cmd /c wrapper" },
-        ],
-      },
-      {
-        at: "2026-12-28T23:00:01.000Z",
-        processes: [
-          // Both 2001 and 3001 are GONE; 3002 survives with ppid=3001!
-          { pid: 3002, ppid: 3001, name: "node.exe", executablePath: HOST_NODE_PATH, commandLine: `"${HOST_NODE_PATH}" -e "setInterval(()=>{},1000)"` },
-        ],
-      },
-    ],
-    {
-      launcherPath: LAUNCHER_PATH,
-      pionBinaryPath: PION_PATH,
-      packagedNodePath: PACKAGED_NODE_PATH,
-      packagedMainJsPath: PACKAGED_MAIN_JS_PATH,
-      unpackedDir: UNPACKED_DIR,
-      spawnedLauncherPids: [2001],
-      postExitSnapshot: cleanPostExit,
-      allowBlackboxProcessStart: true,
-      hostNodePath: HOST_NODE_PATH,
-      caseInsensitive: true,
-    },
-  );
-  assert.equal(crossFrameGrandchild.unauthorized_system_node_count, 1);
-  assert.equal(crossFrameGrandchild.unauthorized_system_node_processes[0].pid, 3002);
-  assert.equal(crossFrameGrandchild.unauthorized_system_node_processes[0].relation, "launcher_descendant_parent_exited");
-  assert.equal(crossFrameGrandchild.unauthorized_system_node_processes[0].root_launcher_pid, 2001);
-
-  // Case 2: Launcher 2001 exited BEFORE its direct child node.exe 3005 was sampled in Frame 2
-  const crossFrameDirectChild = analyzeProcessSnapshots(
-    [
-      {
-        at: "2026-12-28T23:00:00.000Z",
-        processes: [
-          { pid: 2001, ppid: 1000, name: "comma-station.exe", executablePath: LAUNCHER_PATH, commandLine: `"${LAUNCHER_PATH}" run --app "${UNPACKED_DIR}"` },
-        ],
-      },
-      {
-        at: "2026-12-28T23:00:01.000Z",
-        processes: [
-          { pid: 3005, ppid: 2001, name: "node.exe", executablePath: HOST_NODE_PATH, commandLine: `"${HOST_NODE_PATH}" script.js` },
-        ],
-      },
-    ],
-    {
-      launcherPath: LAUNCHER_PATH,
-      pionBinaryPath: PION_PATH,
-      packagedNodePath: PACKAGED_NODE_PATH,
-      packagedMainJsPath: PACKAGED_MAIN_JS_PATH,
-      unpackedDir: UNPACKED_DIR,
-      spawnedLauncherPids: [2001],
-      postExitSnapshot: cleanPostExit,
-      allowBlackboxProcessStart: true,
-      hostNodePath: HOST_NODE_PATH,
-      caseInsensitive: true,
-    },
-  );
-  assert.equal(crossFrameDirectChild.unauthorized_system_node_count, 1);
-  assert.equal(crossFrameDirectChild.unauthorized_system_node_processes[0].pid, 3005);
-});
-
-test("P1-2: monitor errors, sampling gaps, missing readiness, --version-only, empty frames, and missing per-launcher evidence all fail closed", () => {
-  const sb4 = makeGoodScoreboard();
-  const cleanPostExit = {
-    at: "2026-12-28T23:00:10.000Z",
-    processes: [{ pid: 1000, ppid: 500, name: "node.exe", executablePath: HOST_NODE_PATH, commandLine: "node verify.mjs" }],
-  };
-  const allFourRunningSnap = {
-    at: "2026-12-28T23:00:01.000Z",
-    processes: [
-      { pid: 1000, ppid: 500, name: "node.exe", executablePath: HOST_NODE_PATH, commandLine: "node run.ts" },
-      { pid: 2001, ppid: 1000, name: "comma-station.exe", executablePath: LAUNCHER_PATH, commandLine: `"${LAUNCHER_PATH}" run --app x` },
-      { pid: 3001, ppid: 2001, name: "comma-station-pion.exe", executablePath: PION_PATH, commandLine: `"${PION_PATH}" run` },
-      { pid: 2002, ppid: 1000, name: "comma-station.exe", executablePath: LAUNCHER_PATH, commandLine: `"${LAUNCHER_PATH}" run --app x` },
-      { pid: 3002, ppid: 2002, name: "comma-station-pion.exe", executablePath: PION_PATH, commandLine: `"${PION_PATH}" run` },
-      { pid: 2003, ppid: 1000, name: "comma-station.exe", executablePath: LAUNCHER_PATH, commandLine: `"${LAUNCHER_PATH}" run --app x` },
-      { pid: 3003, ppid: 2003, name: "comma-station-pion.exe", executablePath: PION_PATH, commandLine: `"${PION_PATH}" run` },
-      { pid: 2004, ppid: 1000, name: "comma-station.exe", executablePath: LAUNCHER_PATH, commandLine: `"${LAUNCHER_PATH}" run --app x` },
-      { pid: 3004, ppid: 2004, name: "comma-station-pion.exe", executablePath: PION_PATH, commandLine: `"${PION_PATH}" run` },
-    ],
-  };
-
-  // All 4 launchers observed running `run` + Pion children + non-empty post-exit -> PASS
-  const fullProof = analyzeProcessSnapshots([allFourRunningSnap], {
-    launcherPath: LAUNCHER_PATH,
-    pionBinaryPath: PION_PATH,
-    packagedNodePath: PACKAGED_NODE_PATH,
-    packagedMainJsPath: PACKAGED_MAIN_JS_PATH,
-    unpackedDir: UNPACKED_DIR,
-    spawnedStations: sb4.spawned_stations,
-    postExitSnapshot: cleanPostExit,
-    allowBlackboxProcessStart: true,
-    hostNodePath: HOST_NODE_PATH,
-    monitorReady: true,
-    monitorErrors: [],
-    caseInsensitive: true,
-  });
-  assert.equal(
-    assertInstalledPionSmoke({
-      phaseA: makeCleanPhaseA(),
-      scoreboard: sb4,
-      verifyScoreboardExitCode: 0,
-      blackboxExitCode: 0,
-      launcherPath: LAUNCHER_PATH,
-      processProof: fullProof,
-      caseInsensitive: true,
-    }).ok,
-    true,
-  );
-
-  // 1. Only 1 `--version` launcher + empty post-exit frame -> MUST FAIL
-  const versionOnlyProof = analyzeProcessSnapshots(
-    [
-      {
-        at: "2026-12-28T23:00:01.000Z",
-        processes: [
-          { pid: 2001, ppid: 1000, name: "comma-station.exe", executablePath: LAUNCHER_PATH, commandLine: `"${LAUNCHER_PATH}" --version` },
-        ],
-      },
-    ],
-    {
-      launcherPath: LAUNCHER_PATH,
-      pionBinaryPath: PION_PATH,
-      unpackedDir: UNPACKED_DIR,
-      spawnedStations: sb4.spawned_stations,
-      postExitSnapshot: { at: "2026-12-28T23:00:02.000Z", processes: [] },
-      monitorReady: true,
-      monitorErrors: [],
-      caseInsensitive: true,
-    },
-  );
-  const verOnlyEval = assertInstalledPionSmoke({
-    phaseA: makeCleanPhaseA(),
-    scoreboard: sb4,
-    verifyScoreboardExitCode: 0,
-    blackboxExitCode: 0,
-    launcherPath: LAUNCHER_PATH,
-    processProof: versionOnlyProof,
-    caseInsensitive: true,
-  });
-  assert.equal(verOnlyEval.ok, false);
-  assert.match(verOnlyEval.errors.join("\n"), /post-exit process snapshot was empty/);
-  assert.match(verOnlyEval.errors.join("\n"), /never observed executing 'run'/);
-
-  // 2. Missing 1 of 4 spawned launchers (only 3 observed) -> MUST FAIL
-  const missingOneSnap = {
-    at: "2026-12-28T23:00:01.000Z",
-    processes: allFourRunningSnap.processes.filter((p) => p.pid !== 2004 && p.pid !== 3004),
-  };
-  const missingOneProof = analyzeProcessSnapshots([missingOneSnap], {
-    launcherPath: LAUNCHER_PATH,
-    pionBinaryPath: PION_PATH,
-    unpackedDir: UNPACKED_DIR,
-    spawnedStations: sb4.spawned_stations,
-    postExitSnapshot: cleanPostExit,
-    monitorReady: true,
-    monitorErrors: [],
-    caseInsensitive: true,
-  });
-  const missingOneEval = assertInstalledPionSmoke({
-    phaseA: makeCleanPhaseA(),
-    scoreboard: sb4,
-    verifyScoreboardExitCode: 0,
-    blackboxExitCode: 0,
-    launcherPath: LAUNCHER_PATH,
-    processProof: missingOneProof,
-    caseInsensitive: true,
-  });
-  assert.equal(missingOneEval.ok, false);
-  assert.match(missingOneEval.errors.join("\n"), /auth_rejected \(pid=2004\)/);
-
-  // 3. Monitor error -> MUST FAIL
-  const errProof = { ...fullProof, monitor_error_count: 1, monitor_errors: ["WMI call failed"] };
-  const errEval = assertInstalledPionSmoke({
-    phaseA: makeCleanPhaseA(),
-    scoreboard: sb4,
-    verifyScoreboardExitCode: 0,
-    blackboxExitCode: 0,
-    launcherPath: LAUNCHER_PATH,
-    processProof: errProof,
-    caseInsensitive: true,
-  });
-  assert.equal(errEval.ok, false);
-  assert.match(errEval.errors.join("\n"), /process monitor reported 1 error/);
-
-  // 4. Monitor not ready -> MUST FAIL
-  const notReadyEval = assertInstalledPionSmoke({
-    phaseA: makeCleanPhaseA(),
-    scoreboard: sb4,
-    verifyScoreboardExitCode: 0,
-    blackboxExitCode: 0,
-    launcherPath: LAUNCHER_PATH,
-    processProof: { ...fullProof, monitor_ready: false },
-    caseInsensitive: true,
-  });
-  assert.equal(notReadyEval.ok, false);
-  assert.match(notReadyEval.errors.join("\n"), /readiness handshake/);
-
-  // 5. Monitor sampling gap -> MUST FAIL
-  const gapProof = analyzeProcessSnapshots(
-    [
-      allFourRunningSnap,
-      { ...allFourRunningSnap, at: "2026-12-28T23:00:30.000Z" },
-    ],
-    {
-      launcherPath: LAUNCHER_PATH,
-      pionBinaryPath: PION_PATH,
-      unpackedDir: UNPACKED_DIR,
-      spawnedStations: sb4.spawned_stations,
-      postExitSnapshot: cleanPostExit,
-      monitorReady: true,
-      monitorErrors: [],
-      maxSamplingGapMs: 5000,
-      caseInsensitive: true,
-    },
-  );
-  assert.equal(gapProof.sampling_gap_count, 1);
-  const gapEval = assertInstalledPionSmoke({
-    phaseA: makeCleanPhaseA(),
-    scoreboard: sb4,
-    verifyScoreboardExitCode: 0,
-    blackboxExitCode: 0,
-    launcherPath: LAUNCHER_PATH,
-    processProof: gapProof,
-    caseInsensitive: true,
-  });
-  assert.equal(gapEval.ok, false);
-  assert.match(gapEval.errors.join("\n"), /sampling gap/);
-
-  // 6. Tail sampling stall (61s between last running snapshot and post-exit / monitor stop) -> MUST FAIL
-  const tailStallProof = analyzeProcessSnapshots([allFourRunningSnap], {
-    launcherPath: LAUNCHER_PATH,
-    pionBinaryPath: PION_PATH,
-    unpackedDir: UNPACKED_DIR,
-    spawnedStations: sb4.spawned_stations,
-    postExitSnapshot: {
-      at: "2026-12-28T23:01:02.000Z", // 61s after 23:00:01Z!
-      processes: [{ pid: 1000, ppid: 500, name: "node.exe", executablePath: HOST_NODE_PATH, commandLine: "node verify.mjs" }],
-    },
-    monitorStoppedAt: "2026-12-28T23:01:02.000Z",
-    monitorReady: true,
-    monitorErrors: [],
-    maxSamplingGapMs: 15_000,
-    caseInsensitive: true,
-  });
-  assert.ok(tailStallProof.sampling_gap_count >= 1);
-  assert.equal(
-    assertInstalledPionSmoke({
-      phaseA: makeCleanPhaseA(),
-      scoreboard: sb4,
-      verifyScoreboardExitCode: 0,
-      blackboxExitCode: 0,
-      launcherPath: LAUNCHER_PATH,
-      processProof: tailStallProof,
-      caseInsensitive: true,
-    }).ok,
-    false,
-  );
-
-  // 7. Forced monitor termination (stalled monitor killed on stop) -> MUST FAIL
-  const forcedStopProof = analyzeProcessSnapshots([allFourRunningSnap], {
-    launcherPath: LAUNCHER_PATH,
-    pionBinaryPath: PION_PATH,
-    unpackedDir: UNPACKED_DIR,
-    spawnedStations: sb4.spawned_stations,
-    postExitSnapshot: cleanPostExit,
-    monitorReady: true,
-    monitorErrors: [],
-    monitorForcedStop: true,
-    caseInsensitive: true,
-  });
-  assert.equal(forcedStopProof.monitor_forced_stop, true);
-  assert.ok(forcedStopProof.monitor_error_count >= 1);
-  assert.equal(
-    assertInstalledPionSmoke({
-      phaseA: makeCleanPhaseA(),
-      scoreboard: sb4,
-      verifyScoreboardExitCode: 0,
-      blackboxExitCode: 0,
-      launcherPath: LAUNCHER_PATH,
-      processProof: forcedStopProof,
-      caseInsensitive: true,
-    }).ok,
-    false,
-  );
-
-  // 8. Phase B Pion child running only `--version` (never `run`) -> MUST FAIL
-  const pionVersionOnlySnap = {
-    at: "2026-12-28T23:00:01.000Z",
-    processes: allFourRunningSnap.processes.map((p) =>
-      p.pid === 3001 ? { ...p, commandLine: `"${PION_PATH}" --version` } : p,
-    ),
-  };
-  const pionVerOnlyProof = analyzeProcessSnapshots([pionVersionOnlySnap], {
-    launcherPath: LAUNCHER_PATH,
-    pionBinaryPath: PION_PATH,
-    unpackedDir: UNPACKED_DIR,
-    spawnedStations: sb4.spawned_stations,
-    postExitSnapshot: cleanPostExit,
-    monitorReady: true,
-    monitorErrors: [],
-    caseInsensitive: true,
-  });
-  assert.deepEqual(pionVerOnlyProof.launcher_evidence.find((e) => e.pid === 2001).observed_pion_child_pids, []);
-  assert.equal(
-    assertInstalledPionSmoke({
-      phaseA: makeCleanPhaseA(),
-      scoreboard: sb4,
-      verifyScoreboardExitCode: 0,
-      blackboxExitCode: 0,
-      launcherPath: LAUNCHER_PATH,
-      processProof: pionVerOnlyProof,
-      caseInsensitive: true,
-    }).ok,
-    false,
-  );
-
-  // 9. CIM-degraded snapshot without parent PID attribution -> MUST FAIL
-  const cimDegradedSnap = {
-    at: "2026-12-28T23:00:01.000Z",
-    processes: allFourRunningSnap.processes.map((p) => ({ ...p, ppid: 0, parentPidKnown: false })),
-  };
-  assert.equal(isSnapshotDegraded(cimDegradedSnap), true);
-  const degradedProof = analyzeProcessSnapshots([allFourRunningSnap, cimDegradedSnap], {
-    launcherPath: LAUNCHER_PATH,
-    pionBinaryPath: PION_PATH,
-    unpackedDir: UNPACKED_DIR,
-    spawnedStations: sb4.spawned_stations,
-    postExitSnapshot: cleanPostExit,
-    monitorReady: true,
-    monitorErrors: [],
-    caseInsensitive: true,
-  });
-  assert.equal(degradedProof.degraded_snapshot_count, 1);
-  assert.equal(
-    assertInstalledPionSmoke({
-      phaseA: makeCleanPhaseA(),
-      scoreboard: sb4,
-      verifyScoreboardExitCode: 0,
-      blackboxExitCode: 0,
-      launcherPath: LAUNCHER_PATH,
-      processProof: degradedProof,
-      caseInsensitive: true,
-    }).ok,
-    false,
-  );
-});
-
-test("v3 Phase A steady-state recheck enforces same live Pion run instance and rejects degraded/version-only frames", () => {
-  const t0 = 1798500000000;
-  const sj = { ok: true, pid: 1500, startedAt: t0 + 100, version: "0.1.0" };
-  const readySnap = {
-    at: "2026-12-28T23:00:00.000Z",
-    processes: [
-      { pid: 1000, ppid: 500, name: "node.exe", executablePath: HOST_NODE_PATH, commandLine: "node verify.mjs" },
-      { pid: 1500, ppid: 1000, name: "comma-station.exe", executablePath: LAUNCHER_PATH, commandLine: `"${LAUNCHER_PATH}" run --app x` },
-      { pid: 1501, ppid: 1500, name: "comma-station-pion.exe", executablePath: PION_PATH, commandLine: `"${PION_PATH}" run --launcher-pipe p`, creationDate: "2026-12-28T22:59:59.500Z" },
-    ],
-  };
-
-  // Same launcher + same live Pion run instance + unchanged station.json -> PASS
-  const okRecheck = evaluatePhaseARecheck({
-    readySnapshot: readySnap,
-    recheckSnapshot: { ...readySnap, at: "2026-12-28T23:00:00.500Z" },
-    readyStationJson: sj,
-    recheckStationJson: sj,
-    launcherPid: 1500,
-    launcherPath: LAUNCHER_PATH,
-    pionBinaryPath: PION_PATH,
-    caseInsensitive: true,
-  });
-  assert.equal(okRecheck.ok, true);
-  assert.equal(okRecheck.ready_pion_pid, 1501);
-  assert.equal(okRecheck.recheck_pion_pid, 1501);
-  assert.equal(okRecheck.same_pion_instance_after_recheck, true);
-
-  // Frame 2: launcher=1, Pion=0 (Pion crashed during launcher 1s backoff) -> MUST FAIL
-  const frame2NoPion = {
-    at: "2026-12-28T23:00:00.500Z",
-    processes: readySnap.processes.filter((p) => p.pid !== 1501),
-  };
-  const crashRecheck = evaluatePhaseARecheck({
-    readySnapshot: readySnap,
-    recheckSnapshot: frame2NoPion,
-    readyStationJson: sj,
-    recheckStationJson: sj,
-    launcherPid: 1500,
-    launcherPath: LAUNCHER_PATH,
-    pionBinaryPath: PION_PATH,
-    caseInsensitive: true,
-  });
-  assert.equal(crashRecheck.ok, false);
-  assert.equal(crashRecheck.same_pion_instance_after_recheck, false);
-
-  // Frame 2: Pion restarted with different PID -> MUST FAIL
-  const frame2RestartedPion = {
-    at: "2026-12-28T23:00:00.500Z",
-    processes: readySnap.processes.map((p) =>
-      p.pid === 1501 ? { ...p, pid: 1509, creationDate: "2026-12-28T23:00:00.400Z" } : p,
-    ),
-  };
-  const restartedRecheck = evaluatePhaseARecheck({
-    readySnapshot: readySnap,
-    recheckSnapshot: frame2RestartedPion,
-    readyStationJson: sj,
-    recheckStationJson: sj,
-    launcherPid: 1500,
-    launcherPath: LAUNCHER_PATH,
-    pionBinaryPath: PION_PATH,
-    caseInsensitive: true,
-  });
-  assert.equal(restartedRecheck.ok, false);
-  assert.equal(restartedRecheck.same_pion_instance_after_recheck, false);
-
-  // Only Pion --version probe (not `run`) -> MUST FAIL
-  const versionOnlySnap = {
-    ...readySnap,
-    processes: readySnap.processes.map((p) =>
-      p.pid === 1501 ? { ...p, commandLine: `"${PION_PATH}" --version` } : p,
-    ),
-  };
-  assert.equal(
-    evaluatePhaseARecheck({
-      readySnapshot: versionOnlySnap,
-      recheckSnapshot: versionOnlySnap,
-      readyStationJson: sj,
-      recheckStationJson: sj,
-      launcherPid: 1500,
-      launcherPath: LAUNCHER_PATH,
-      pionBinaryPath: PION_PATH,
-      caseInsensitive: true,
-    }).ok,
-    false,
-  );
-
-  // CIM-degraded recheck frame (ppid=0, parentPidKnown=false) -> MUST FAIL
-  const degradedRecheck = evaluatePhaseARecheck({
-    readySnapshot: readySnap,
-    recheckSnapshot: {
-      at: "2026-12-28T23:00:00.500Z",
-      processes: readySnap.processes.map((p) => ({ ...p, ppid: 0, parentPidKnown: false })),
-    },
-    readyStationJson: sj,
-    recheckStationJson: sj,
-    launcherPid: 1500,
-    launcherPath: LAUNCHER_PATH,
-    pionBinaryPath: PION_PATH,
-    caseInsensitive: true,
-  });
-  assert.equal(degradedRecheck.ok, false);
-  assert.equal(degradedRecheck.degraded_snapshot, true);
-
-  // Missing creationDate on ready frame only, recheck frame only, or BOTH frames -> MUST FAIL
-  const stripCreated = (snap) => ({
-    ...snap,
-    processes: snap.processes.map((p) => (p.pid === 1501 ? { ...p, creationDate: "" } : p)),
-  });
-  const recheckHealthy = { ...readySnap, at: "2026-12-28T23:00:00.500Z" };
-  for (const [label, rSnap, cSnap] of [
-    ["ready missing creationDate", stripCreated(readySnap), recheckHealthy],
-    ["recheck missing creationDate", readySnap, stripCreated(recheckHealthy)],
-    ["both missing creationDate", stripCreated(readySnap), stripCreated(recheckHealthy)],
-  ]) {
-    const res = evaluatePhaseARecheck({
-      readySnapshot: rSnap,
-      recheckSnapshot: cSnap,
-      readyStationJson: sj,
-      recheckStationJson: sj,
-      launcherPid: 1500,
-      launcherPath: LAUNCHER_PATH,
-      pionBinaryPath: PION_PATH,
-      caseInsensitive: true,
-    });
-    assert.equal(res.ok, false, label);
-    assert.equal(res.same_pion_instance_after_recheck, false, label);
-    assert.match(res.reason, /creationDate/i, label);
-  }
-
-  // Prior degraded sync poll followed by healthy ready & recheck frames -> MUST FAIL (never swallowed)
-  const priorDegradedRecheck = evaluatePhaseARecheck({
-    readySnapshot: readySnap,
-    recheckSnapshot: recheckHealthy,
-    readyStationJson: sj,
-    recheckStationJson: sj,
-    launcherPid: 1500,
-    launcherPath: LAUNCHER_PATH,
-    pionBinaryPath: PION_PATH,
-    priorSyncDegradedCount: 1,
-    caseInsensitive: true,
-  });
-  assert.equal(priorDegradedRecheck.ok, false);
-  assert.equal(priorDegradedRecheck.degraded_snapshot, true);
-  assert.equal(priorDegradedRecheck.degraded_snapshot_count, 1);
-
-  const extraDegradedProof = analyzeProcessSnapshots(
-    [readySnap, recheckHealthy],
-    {
-      launcherPath: LAUNCHER_PATH,
-      pionBinaryPath: PION_PATH,
-      unpackedDir: UNPACKED_DIR,
-      spawnedStations: [{ profile: "phase_a_idle", pid: 1500 }],
-      postExitSnapshot: {
-        at: "2026-12-28T23:00:01.000Z",
-        processes: [{ pid: 1000, ppid: 500, name: "node.exe", executablePath: HOST_NODE_PATH, commandLine: "node verify.mjs" }],
-      },
-      monitorReady: true,
-      monitorErrors: [],
-      extraDegradedSnapshotCount: 1,
-      caseInsensitive: true,
-    },
-  );
-  assert.equal(extraDegradedProof.degraded_snapshot_count, 1);
-  assert.equal(assertPhaseAPureStartup({ ...makeCleanPhaseA(), process_proof: extraDegradedProof }).ok, false);
-
-  // assertPhaseAPureStartup rejects missing/mismatched same_pion_instance_after_recheck
-  const cleanA = makeCleanPhaseA();
-  assert.equal(assertPhaseAPureStartup({ ...cleanA, same_pion_instance_after_recheck: false }).ok, false);
-  assert.equal(assertPhaseAPureStartup({ ...cleanA, recheck_pion_pid: 1599 }).ok, false);
-  assert.equal(assertPhaseAPureStartup({ ...cleanA, station_json_consistent: false }).ok, false);
-  assert.equal(isPionRunCommandLine(`"${PION_PATH}" run --launcher-pipe p`), true);
-  assert.equal(isPionRunCommandLine(`"${PION_PATH}" --version`), false);
-});
-
-test("v4 runPhaseAPureStartup accumulates sync poll degraded frame even when later polls recover", async () => {
-  if (process.platform === "win32") return;
-  const tmp = mkdtempSync(join(tmpdir(), "comma-phasea-sync-deg-"));
+test("runPhaseAPureStartup with injected Job Object monitor includes --version in Job, verifies launcher+Pion at recheck, and fails on launcher exit or ActiveProcesses<2", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "phase-a-job-mock-"));
   try {
-    const stationRoot = join(tmp, "unpacked", "resources", "native", "station");
-    const launcherDir = join(stationRoot, "mesh", "target", "release");
-    const pionDir = join(stationRoot, "station");
-    mkdirSync(launcherDir, { recursive: true });
-    mkdirSync(pionDir, { recursive: true });
-    const fakeLauncher = join(launcherDir, "comma-station");
-    const fakePion = join(pionDir, "comma-station-pion");
-    writeFileSync(
-      fakePion,
-      `#!${process.execPath}\nconsole.log("comma-station-pion 0.1.0 roles:workstation commands:run,status");\n`,
-      "utf8",
-    );
-    writeFileSync(
-      fakeLauncher,
-      `#!${process.execPath}
-const fs = require("node:fs");
-const path = require("node:path");
-const idx = process.argv.indexOf("--data");
-const dataDir = process.argv[idx + 1];
-fs.mkdirSync(path.join(dataDir, "run"), { recursive: true });
-fs.writeFileSync(path.join(dataDir, "run", "station.json"), JSON.stringify({ pid: process.pid, startedAt: Date.now(), version: "0.1.0" }));
-setInterval(() => {}, 1000);
-`,
-      "utf8",
-    );
-    chmodSync(fakePion, 0o755);
-    chmodSync(fakeLauncher, 0o755);
-
+    const fakePion = join(dir, "comma-station-pion");
+    writeFileSync(fakePion, "#!/bin/sh\necho 'comma-station-pion 0.1.0 roles:host commands:run,status'\n", { mode: 0o755 });
+    const fakeLauncher = join(dir, "comma-station");
+    writeFileSync(fakeLauncher, "#!/bin/sh\nexit 0\n", { mode: 0o755 });
     const layout = {
       launcher_path: fakeLauncher,
       pion_binary_path: fakePion,
-      station_app_dir: stationRoot,
-      packaged_node_path: join(stationRoot, "node", "node"),
-      packaged_main_js_path: join(stationRoot, "station", "main.js"),
+      packaged_node_path: join(dir, "node", "node.exe"),
+      packaged_main_js_path: join(dir, "station", "main.js"),
+      station_app_dir: dir,
     };
 
-    let launcherPidObserved = 0;
-    let pollIdx = 0;
-    const fakeMonitorFactory = () => ({
-      ready: Promise.resolve({ pollMs: 100, initialProcessCount: 2 }),
-      async stop() {
-        const lid = launcherPidObserved || 99999;
-        const nowIso = "2026-12-28T23:00:02.000Z";
-        const healthy = {
-          at: nowIso,
-          processes: [
-            { pid: process.pid, ppid: 1, name: "node", executablePath: process.execPath, commandLine: "node test" },
-            { pid: lid, ppid: process.pid, name: "comma-station", executablePath: fakeLauncher, commandLine: `${fakeLauncher} run --app ${stationRoot}` },
-            { pid: lid + 100000, ppid: lid, name: "comma-station-pion", executablePath: fakePion, commandLine: `${fakePion} run --launcher-pipe p`, creationDate: "2026-12-28T23:00:00.000Z" },
-          ],
-        };
-        return {
-          snapshots: [healthy, healthy],
-          monitorErrors: [],
-          monitorReady: true,
-          monitorStoppedAt: nowIso,
-          monitorForcedStop: false,
-        };
-      },
-    });
-
-    const takeSnapshot = () => {
-      pollIdx += 1;
-      const sjPath = join(tmp, "phase-a-data", "run", "station.json");
-      if (existsSync(sjPath)) {
-        try {
-          launcherPidObserved = JSON.parse(readFileSync(sjPath, "utf8")).pid;
-        } catch {}
-      }
-      const lid = launcherPidObserved || 99999;
-      const nowIso = "2026-12-28T23:00:01.000Z";
-      if (pollIdx === 1) {
-        // Sync poll #1: CIM-degraded frame (no parent PID attribution)
-        return {
-          at: nowIso,
-          cim_degraded: true,
-          parent_pid_available: false,
-          processes: [
-            { pid: lid, ppid: 0, parentPidKnown: false, name: "comma-station", executablePath: fakeLauncher, commandLine: "" },
-            { pid: lid + 100000, ppid: 0, parentPidKnown: false, name: "comma-station-pion", executablePath: fakePion, commandLine: "" },
-          ],
-        };
-      }
-      if (pollIdx <= 3) {
-        // Sync poll #2 (ready) and #3 (recheck): recovered healthy frames with identical Pion PID + creationDate
-        return {
-          at: nowIso,
-          processes: [
-            { pid: process.pid, ppid: 1, name: "node", executablePath: process.execPath, commandLine: "node test" },
-            { pid: lid, ppid: process.pid, name: "comma-station", executablePath: fakeLauncher, commandLine: `${fakeLauncher} run --app ${stationRoot}` },
-            { pid: lid + 100000, ppid: lid, name: "comma-station-pion", executablePath: fakePion, commandLine: `${fakePion} run --launcher-pipe p`, creationDate: "2026-12-28T23:00:00.000Z" },
-          ],
-        };
-      }
-      // Post-exit snapshot: clean
-      return {
-        at: nowIso,
-        processes: [{ pid: process.pid, ppid: 1, name: "node", executablePath: process.execPath, commandLine: "node test" }],
-      };
+    const runScenario = async ({
+      recheckPionTs = 10.5,
+      recheckLauncherLive = true,
+      recheckLauncherHandleLive = true,
+      recheckActiveProcesses = 2,
+      unresolved = [],
+    } = {}) => {
+      const workRoot = mkdtempSync(join(dir, "run-"));
+      let snapCalls = 0;
+      const spawnedLabels = [];
+      const factory = () => ({
+        ready: Promise.resolve({ pid: 500 }),
+        async spawn(req) {
+          spawnedLabels.push(req.label);
+          if (req.capture && req.label === "phase-a-version") {
+            return {
+              type: "run_result",
+              pid: 1499,
+              exit_code: 0,
+              stdout: "comma-station-pion 0.1.0 roles:host commands:run,status\n",
+              stderr: "",
+            };
+          }
+          const dataIdx = req.args.indexOf("--data");
+          const dataDir = req.args[dataIdx + 1];
+          mkdirSync(join(dataDir, "run"), { recursive: true });
+          writeFileSync(
+            join(dataDir, "run", "station.json"),
+            JSON.stringify({ pid: 1500, startedAt: 1798500000000, version: "0.1.0" }),
+          );
+          return { type: "spawned", pid: 1500 };
+        },
+        async liveSnapshot() {
+          snapCalls += 1;
+          const isRecheck = snapCalls >= 2;
+          const live = [];
+          if (!isRecheck || recheckLauncherLive) {
+            live.push({ pid: 1500, ppid: 500, ts_ms: 1.0, image_path: fakeLauncher });
+          }
+          live.push({ pid: 1501, ppid: 1500, ts_ms: isRecheck ? recheckPionTs : 10.5, image_path: fakePion });
+          return {
+            type: "live_snapshot",
+            live_processes: live,
+            live_direct_pids: !isRecheck || recheckLauncherHandleLive ? [1500] : [],
+            kernel_accounting: {
+              total_processes: 3,
+              active_processes: isRecheck ? recheckActiveProcesses : 2,
+              total_terminated_processes: 0,
+            },
+            errors: [],
+          };
+        },
+        async terminate(pid) {
+          return { type: "terminated", pid, exit_code: 0 };
+        },
+        async finish() {
+          return {
+            monitorReady: true,
+            monitorErrors: [],
+            summary: {
+              type: "summary",
+              kernel_accounting: { total_processes: 3, active_processes: 0, total_terminated_processes: 0 },
+              direct_spawn_count: 2,
+              iocp_new_process_count: 3,
+              iocp_exit_process_count: 3,
+              iocp_abnormal_exit_count: 0,
+              iocp_active_process_zero_count: 2,
+              zero_seen_after_last_new: true,
+              unresolved_image_pids: unresolved,
+              distinct_executables: {},
+              pids_by_path: { [fakeLauncher]: [1500], [fakePion]: [1499, 1501] },
+              parent_by_pid: { "1499": 500, "1500": 500, "1501": 1500 },
+              node_processes_seen: [],
+              assign_errors: [],
+              iocp_errors: [],
+              events: [
+                { pid: 1499, ppid: 500, ts_ms: 0.5, is_direct_spawn: true, label: "phase-a-version", effective_image_path: fakePion },
+                { pid: 1500, ppid: 500, ts_ms: 1.0, is_direct_spawn: true, label: "phase-a-launcher", effective_image_path: fakeLauncher },
+              ],
+            },
+          };
+        },
+      });
+      const res = await runPhaseAPureStartup({
+        layout,
+        unpackedDir: dir,
+        workRoot,
+        childEnv: process.env,
+        holdMs: 250,
+        timeoutMs: 5000,
+        now: () => 1798500000000,
+        useJobObject: true,
+        jobMonitorFactory: factory,
+      });
+      return { ...res, spawnedLabels };
     };
 
-    const { phaseA } = await runPhaseAPureStartup({
-      layout,
-      unpackedDir: join(tmp, "unpacked"),
-      workRoot: tmp,
-      childEnv: { ...process.env },
-      pollMs: 100,
-      timeoutMs: 5000,
-      holdMs: 250,
-      takeSnapshot,
-      monitorFactory: fakeMonitorFactory,
-    });
-    assert.equal(phaseA.station_json_ready, true);
-    assert.equal(typeof phaseA.cold_start_version_ms, "number");
-    assert.ok(phaseA.cold_start_version_ms >= 0);
-    assert.equal(typeof phaseA.phase_a_ready_ms, "number");
-    assert.ok(phaseA.phase_a_ready_ms >= 0);
-    assert.equal(phaseA.ok, false);
-    assert.equal(phaseA.live_after_recheck, false);
-    assert.ok(phaseA.process_proof.degraded_snapshot_count >= 1);
-    assert.match(phaseA.errors.join("\n"), /CIM-degraded/);
+    const okRes = await runScenario();
+    assert.equal(okRes.phaseA.ok, true, okRes.phaseA.errors.join("; "));
+    assert.deepEqual(okRes.spawnedLabels, ["phase-a-version", "phase-a-launcher"]);
+    assert.equal(okRes.phaseA.ready_pion_pid, 1501);
+    assert.equal(okRes.phaseA.recheck_pion_pid, 1501);
+
+    // P1-5 / P2-1: launcher exited or direct handle dead before recheck -> fail
+    const launcherGone = await runScenario({ recheckLauncherLive: false });
+    assert.equal(launcherGone.phaseA.ok, false);
+    assert.equal(launcherGone.phaseA.live_after_recheck, false);
+    const launcherHandleDead = await runScenario({ recheckLauncherHandleLive: false });
+    assert.equal(launcherHandleDead.phaseA.ok, false);
+    assert.equal(launcherHandleDead.phaseA.live_after_recheck, false);
+
+    // P1-5: ActiveProcesses < 2 at recheck -> fail
+    const lowActive = await runScenario({ recheckActiveProcesses: 1 });
+    assert.equal(lowActive.phaseA.ok, false);
+
+    // Pion restarted during hold -> fail
+    const restartedRes = await runScenario({ recheckPionTs: 99.9 });
+    assert.equal(restartedRes.phaseA.ok, false);
+    assert.equal(restartedRes.phaseA.same_pion_instance_after_recheck, false);
+
+    // Unresolved PID -> fail
+    const unresolvedRes = await runScenario({ unresolved: [{ pid: 1502, ts_ms: 20, open_error: 5, query_error: 0 }] });
+    assert.equal(unresolvedRes.phaseA.ok, false);
+    assert.equal(unresolvedRes.phaseA.process_proof.unresolved_image_pid_count, 1);
   } finally {
-    rmSync(tmp, { recursive: true, force: true });
+    rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test("analyzePosixProcessSnapshots lightweight fallback inspects postExitSnapshot for late child Node (P2-1)", () => {
+  const clean = analyzePosixProcessSnapshots(
+    [
+      {
+        at: "2026-12-31T00:00:00.000Z",
+        processes: [
+          { pid: 100, ppid: 1, name: "comma-station", executablePath: "/app/comma-station", commandLine: "/app/comma-station run" },
+          { pid: 101, ppid: 100, name: "comma-station-pion", executablePath: "/app/comma-station-pion", commandLine: "/app/comma-station-pion run" },
+        ],
+      },
+      {
+        at: "2026-12-31T00:00:01.000Z",
+        processes: [
+          { pid: 100, ppid: 1, name: "comma-station", executablePath: "/app/comma-station", commandLine: "/app/comma-station run" },
+          { pid: 101, ppid: 100, name: "comma-station-pion", executablePath: "/app/comma-station-pion", commandLine: "/app/comma-station-pion run" },
+        ],
+      },
+    ],
+    {
+      launcherPath: "/app/comma-station",
+      pionBinaryPath: "/app/comma-station-pion",
+      unpackedDir: "/app",
+      spawnedStations: [{ profile: "phase_a_idle", pid: 100 }],
+      postExitSnapshot: { at: "2026-12-31T00:00:02.000Z", processes: [{ pid: 1, ppid: 0, name: "init", executablePath: "/sbin/init", commandLine: "/sbin/init" }] },
+    },
+  );
+  assert.equal(clean.monitor_mode, "posix_ps");
+  assert.equal(clean.packaged_node_count, 0);
+  assert.equal(clean.unauthorized_system_node_count, 0);
+  assert.equal(clean.post_exit_leftover_count, 0);
+  assert.deepEqual(clean.pion_child_pids_seen, [101]);
+
+  // P2-1: late child node appearing only in postExitSnapshot is caught.
+  const lateNode = analyzePosixProcessSnapshots(
+    [
+      {
+        at: "2026-12-31T00:00:00.000Z",
+        processes: [
+          { pid: 100, ppid: 1, name: "comma-station", executablePath: "/app/comma-station", commandLine: "/app/comma-station run" },
+        ],
+      },
+    ],
+    {
+      launcherPath: "/app/comma-station",
+      pionBinaryPath: "/app/comma-station-pion",
+      unpackedDir: "/app",
+      spawnedStations: [{ profile: "phase_a_idle", pid: 100 }],
+      postExitSnapshot: {
+        at: "2026-12-31T00:00:02.000Z",
+        processes: [
+          { pid: 102, ppid: 100, name: "node", executablePath: "/usr/bin/node", commandLine: "/usr/bin/node -e 1" },
+        ],
+      },
+    },
+  );
+  assert.equal(lateNode.unauthorized_system_node_count, 1);
+  assert.equal(lateNode.post_exit_leftover_count, 1);
+});
+
+test("startWinJobMonitor rejects pending requests immediately on protocol mismatch or unexpected exit (P1-2/P1-3)", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "win-job-rpc-"));
+  try {
+    const fakeScript = join(dir, "fake-mon.py");
+    writeFileSync(
+      fakeScript,
+      [
+        "import json, sys",
+        "print(json.dumps({'type': 'ready', 'pid': 1234}), flush=True)",
+        "for line in sys.stdin:",
+        "    req = json.loads(line)",
+        "    if req.get('cmd') == 'live_snapshot':",
+        "        print(json.dumps({'type': 'wrong_type', 'id': req['id']}), flush=True)",
+        "    elif req.get('cmd') == 'terminate':",
+        "        sys.exit(2)",
+      ].join("\n"),
+    );
+    const mon = startWinJobMonitor({ pythonBin: process.platform === "win32" ? "python" : "python3", scriptPath: fakeScript, readyTimeoutMs: 5000 });
+    await mon.ready;
+    await assert.rejects(() => mon.liveSnapshot(), /protocol mismatch/);
+    await assert.rejects(() => mon.terminate(999), /exited unexpectedly|stdout closed/);
+    const done = await mon.finish(100);
+    assert.equal(done.summary, null);
+    assert.ok(done.monitorErrors.length >= 2);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("win-job-monitor.py calls IsProcessInJob(ProcessHandle, JobHandle, &Result) in Win32 argument order and rejects out-of-job PIDs", () => {
+  const py = process.platform === "win32" ? "python" : "python3";
+  const script = [
+    "import ctypes, importlib.util, sys, threading",
+    "spec = importlib.util.spec_from_file_location('wjm', sys.argv[1])",
+    "mod = importlib.util.module_from_spec(spec)",
+    "spec.loader.exec_module(mod)",
+    "calls = []",
+    "class FakeK32:",
+    "    def OpenProcess(self, access, inherit, pid): return 0xAAAA",
+    "    def IsProcessInJob(self, proc_h, job_h, out_ptr):",
+    "        calls.append((proc_h, job_h))",
+    "        out_ptr._obj.value = 1 if len(calls) == 1 else 0",
+    "        return 1",
+    "    def QueryFullProcessImageNameW(self, h, flags, buf, sz):",
+    "        buf.value = 'C:\\\\app\\\\comma-station-pion.exe'",
+    "        return 1",
+    "    def CloseHandle(self, h): return 1",
+    "class FakeNtdll:",
+    "    def NtQueryInformationProcess(self, h, cls, pbi_ptr, sz, ret):",
+    "        pbi_ptr._obj.InheritedFromUniqueProcessId = 2001",
+    "        return 0",
+    "mod.k32 = FakeK32()",
+    "mod.ntdll = FakeNtdll()",
+    "m = object.__new__(mod.JobMonitor)",
+    "m.job = 0xBBBB",
+    "m.lock = threading.Lock()",
+    "m.iocp_errors = []",
+    "path1, ppid1, oerr1, qerr1, injob1 = m._query_job_proc(3001)",
+    "assert calls[0] == (0xAAAA, 0xBBBB), f'wrong arg order: {calls[0]}'",
+    "assert path1 == 'C:\\\\app\\\\comma-station-pion.exe' and ppid1 == 2001 and injob1 is True and not m.iocp_errors",
+    "path2, ppid2, oerr2, qerr2, injob2 = m._query_job_proc(3002)",
+    "assert calls[1] == (0xAAAA, 0xBBBB)",
+    "assert path2 == '' and injob2 is False and qerr2 == -2",
+  ].join("\n");
+  const res = spawnSync(py, ["-I", "-c", script, WIN_JOB_MONITOR_SCRIPT], { encoding: "utf8" });
+  assert.equal(res.status, 0, res.stderr || res.stdout);
+});
+
+test("win-job-monitor.py never backfills direct_image_path onto an earlier unresolved same-PID event and reports terminate_pid timeout", () => {
+  const py = process.platform === "win32" ? "python" : "python3";
+  const script = [
+    "import importlib.util, subprocess, sys, threading",
+    "spec = importlib.util.spec_from_file_location('wjm', sys.argv[1])",
+    "mod = importlib.util.module_from_spec(spec)",
+    "spec.loader.exec_module(mod)",
+    "class FakeK32:",
+    "    def PostQueuedCompletionStatus(self, *a): return 1",
+    "    def CloseHandle(self, *a): return 1",
+    "class FakeThread:",
+    "    def join(self, timeout=None): pass",
+    "    def is_alive(self): return False",
+    "class StuckProc:",
+    "    returncode = None",
+    "    def poll(self): return None",
+    "    def wait(self, timeout=None): raise subprocess.TimeoutExpired('x', timeout)",
+    "mod.k32 = FakeK32()",
+    "mod.kill_tree = lambda pid, proc=None: ''",
+    "m = object.__new__(mod.JobMonitor)",
+    "m.lock = threading.Lock()",
+    "m.zero_event = threading.Event(); m.zero_event.set()",
+    "m.job = 1; m.port = 2; m.thread = FakeThread()",
+    "m.query_accounting = lambda: ({'total_processes': 2, 'active_processes': 0, 'total_terminated_processes': 0}, 0)",
+    "m.direct_spawn_total = 1; m.exit_count = 2; m.abnormal_exit_count = 0; m.active_zero_count = 1; m.zero_seen_after_last_new = True",
+    "m.iocp_errors = []; m.assign_errors = []; m.live_procs = {4444: StuckProc()}",
+    "m.direct_spawns_by_pid = {7000: [{'exe': 'C:\\\\a.exe', 'direct_image_path': 'C:\\\\a.exe', 'direct_ppid': 1, 'label': 'd', 'ts_ms': 100.0}]}",
+    "m.new_events = [",
+    "    {'pid': 7000, 'ppid': 0, 'ts_ms': 10.0, 'image_path': '', 'open_error': 5, 'query_error': 0, 'in_job': False},",
+    "    {'pid': 7000, 'ppid': 1, 'ts_ms': 100.5, 'image_path': 'C:\\\\a.exe', 'open_error': 0, 'query_error': 0, 'in_job': True},",
+    "]",
+    "m.terminate_pid(4444)",
+    "assert any('timed out' in e for e in m.iocp_errors), m.iocp_errors",
+    "res = m.finish(drain_ms=10)",
+    "assert 'direct_events' not in res",
+    "assert len(res['unresolved_image_pids']) == 1 and res['unresolved_image_pids'][0]['pid'] == 7000",
+    "direct_rows = [e for e in res['events'] if e['is_direct_spawn']]",
+    "assert len(direct_rows) == 1 and direct_rows[0]['ts_ms'] == 100.5",
+  ].join("\n");
+  const res = spawnSync(py, ["-I", "-c", script, WIN_JOB_MONITOR_SCRIPT], { encoding: "utf8" });
+  assert.equal(res.status, 0, res.stderr || res.stdout);
 });
 
 test("validateLiveStationJson and assertPhaseAPureStartup reject stale/dead instances and circuit breakers", () => {
@@ -1349,108 +991,6 @@ test("parseCliArgs, isLauncherRunCommandLine, and isNodeExecutableName handle ed
   assert.equal(isNodeExecutableName("C:\\Program Files\\nodejs\\NODE.EXE"), true);
   assert.equal(isNodeExecutableName("/usr/local/bin/node"), true);
   assert.equal(isNodeExecutableName("C:\\app\\comma-station-pion.exe"), false);
-});
-
-test("re-checks known descendant PID when frame 1 had --version or empty commandLine and frame 2 becomes Pion run", () => {
-  const cleanPostExit = {
-    at: "2026-12-28T23:00:05.000Z",
-    processes: [{ pid: 1000, ppid: 500, name: "node.exe", executablePath: HOST_NODE_PATH, commandLine: "node verify.mjs" }],
-  };
-
-  for (const [label, frame1Cmd] of [
-    ["version_probe_then_run", `"${PION_PATH}" --version`],
-    ["empty_cmdline_then_run", ""],
-  ]) {
-    const proof = analyzeProcessSnapshots(
-      [
-        {
-          at: "2026-12-28T23:00:00.000Z",
-          processes: [
-            { pid: 1000, ppid: 500, name: "node.exe", executablePath: HOST_NODE_PATH, commandLine: "node run.ts" },
-            { pid: 2001, ppid: 1000, name: "comma-station.exe", executablePath: LAUNCHER_PATH, commandLine: `"${LAUNCHER_PATH}" run --app "${UNPACKED_DIR}"` },
-            { pid: 3100, ppid: 2001, name: "comma-station-pion.exe", executablePath: PION_PATH, commandLine: frame1Cmd },
-          ],
-        },
-        {
-          at: "2026-12-28T23:00:00.200Z",
-          processes: [
-            { pid: 1000, ppid: 500, name: "node.exe", executablePath: HOST_NODE_PATH, commandLine: "node run.ts" },
-            { pid: 2001, ppid: 1000, name: "comma-station.exe", executablePath: LAUNCHER_PATH, commandLine: `"${LAUNCHER_PATH}" run --app "${UNPACKED_DIR}"` },
-            { pid: 3100, ppid: 2001, name: "comma-station-pion.exe", executablePath: PION_PATH, commandLine: `"${PION_PATH}" run --launcher-pipe p` },
-          ],
-        },
-      ],
-      {
-        launcherPath: LAUNCHER_PATH,
-        pionBinaryPath: PION_PATH,
-        packagedNodePath: PACKAGED_NODE_PATH,
-        packagedMainJsPath: PACKAGED_MAIN_JS_PATH,
-        unpackedDir: UNPACKED_DIR,
-        spawnedStations: [{ profile: "workload", pid: 2001 }],
-        postExitSnapshot: cleanPostExit,
-        allowBlackboxProcessStart: false,
-        hostNodePath: HOST_NODE_PATH,
-        caseInsensitive: true,
-      },
-    );
-
-    assert.deepEqual(proof.pion_child_pids_seen, [3100], label);
-    assert.deepEqual(proof.pion_children_by_launcher["2001"], [3100], label);
-    assert.deepEqual(proof.launcher_evidence.find((e) => e.pid === 2001).observed_pion_child_pids, [3100], label);
-  }
-});
-
-test("re-attributes reused descendant PID across launchers to the current parent launcher", () => {
-  const cleanPostExit = {
-    at: "2026-12-28T23:00:05.000Z",
-    processes: [{ pid: 1000, ppid: 500, name: "node.exe", executablePath: HOST_NODE_PATH, commandLine: "node verify.mjs" }],
-  };
-
-  const proof = analyzeProcessSnapshots(
-    [
-      {
-        at: "2026-12-28T23:00:00.000Z",
-        processes: [
-          { pid: 1000, ppid: 500, name: "node.exe", executablePath: HOST_NODE_PATH, commandLine: "node run.ts" },
-          { pid: 2001, ppid: 1000, name: "comma-station.exe", executablePath: LAUNCHER_PATH, commandLine: `"${LAUNCHER_PATH}" run --app "${UNPACKED_DIR}"` },
-          { pid: 2002, ppid: 1000, name: "comma-station.exe", executablePath: LAUNCHER_PATH, commandLine: `"${LAUNCHER_PATH}" run --app "${UNPACKED_DIR}"` },
-          // Frame 1: PID 3200 is a short-lived --version probe under launcher A (2001)
-          { pid: 3200, ppid: 2001, name: "comma-station-pion.exe", executablePath: PION_PATH, commandLine: `"${PION_PATH}" --version` },
-        ],
-      },
-      {
-        at: "2026-12-28T23:00:00.200Z",
-        processes: [
-          { pid: 1000, ppid: 500, name: "node.exe", executablePath: HOST_NODE_PATH, commandLine: "node run.ts" },
-          { pid: 2001, ppid: 1000, name: "comma-station.exe", executablePath: LAUNCHER_PATH, commandLine: `"${LAUNCHER_PATH}" run --app "${UNPACKED_DIR}"` },
-          { pid: 2002, ppid: 1000, name: "comma-station.exe", executablePath: LAUNCHER_PATH, commandLine: `"${LAUNCHER_PATH}" run --app "${UNPACKED_DIR}"` },
-          // Frame 2: PID 3200 is reused as the real Pion `run` child under launcher B (2002)
-          { pid: 3200, ppid: 2002, name: "comma-station-pion.exe", executablePath: PION_PATH, commandLine: `"${PION_PATH}" run --launcher-pipe p2` },
-        ],
-      },
-    ],
-    {
-      launcherPath: LAUNCHER_PATH,
-      pionBinaryPath: PION_PATH,
-      packagedNodePath: PACKAGED_NODE_PATH,
-      packagedMainJsPath: PACKAGED_MAIN_JS_PATH,
-      unpackedDir: UNPACKED_DIR,
-      spawnedStations: [
-        { profile: "desktop_instance", pid: 2001 },
-        { profile: "workload", pid: 2002 },
-      ],
-      postExitSnapshot: cleanPostExit,
-      allowBlackboxProcessStart: false,
-      hostNodePath: HOST_NODE_PATH,
-      caseInsensitive: true,
-    },
-  );
-
-  assert.deepEqual(proof.pion_child_pids_seen, [3200]);
-  assert.equal(proof.pion_children_by_launcher["2001"], undefined);
-  assert.deepEqual(proof.pion_children_by_launcher["2002"], [3200]);
-  assert.deepEqual(proof.launcher_evidence.find((e) => e.pid === 2001).observed_pion_child_pids, []);
-  assert.deepEqual(proof.launcher_evidence.find((e) => e.pid === 2002).observed_pion_child_pids, [3200]);
 });
 
 test("installed echo responds to multiple lines without Node", () => {
@@ -1787,6 +1327,796 @@ test("createShadowPurePionArchive strips 5 legacy Node artifacts, repacks valid 
     const layout = locateInstalledPackageLayout(unpackedShadow, { platform: "win32" });
     assert.equal(layout.build.commit, commit);
     assert.equal(assertPurePionPackageLayout(layout.station_app_dir, { platform: "win32" }).ok, true);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("run-core-pion-e2e: buildHostMainEnv strips all 5 override env vars case-insensitively across POSIX and Windows", () => {
+  const requiredFive = [
+    "COMMA_STATION_MESH_EXPERIMENTAL",
+    "STILLFAIL_ENGINE",
+    "COMMA_STATION_ENGINE",
+    "COMMA_STATION_PION",
+    "COMMA_STATION_ENGINE_STRICT",
+  ];
+  const dirtyPosix = {
+    PATH: "/usr/bin",
+    COMMA_STATION_MESH_EXPERIMENTAL: "1",
+    STILLFAIL_ENGINE: "node",
+    COMMA_STATION_ENGINE: "node",
+    COMMA_STATION_PION: "1",
+    COMMA_STATION_ENGINE_STRICT: "1",
+  };
+  const cleanPosix = buildHostMainEnv({
+    baseEnv: dirtyPosix,
+    fakeClaudeBin: "/tmp/fake-claude.sh",
+    homeDir: "/tmp/home",
+    platform: "linux",
+  });
+  for (const key of requiredFive) {
+    assert.equal(key in cleanPosix, false, `${key} must be stripped`);
+  }
+  assert.equal(cleanPosix.COMMA_STATION_TEST_CLAUDE_BIN, "/tmp/fake-claude.sh");
+  assert.equal(cleanPosix.HOME, "/tmp/home");
+
+  // Windows mixed-case variants must also be scrubbed completely.
+  const dirtyWinMixed = {
+    Path: "C:\\Windows\\System32",
+    comma_station_mesh_experimental: "0",
+    Stillfail_Engine: "node",
+    Comma_Station_Engine: "node",
+    Comma_Station_Pion: "0",
+    comma_station_engine_strict: "1",
+  };
+  const cleanWin = buildHostMainEnv({
+    baseEnv: dirtyWinMixed,
+    fakeClaudeBin: "C:\\tmp\\fake-claude.cmd",
+    homeDir: "C:\\tmp\\home",
+    platform: "win32",
+  });
+  for (const k of Object.keys(cleanWin)) {
+    assert.equal(requiredFive.includes(k.toUpperCase()), false, `mixed-case ${k} must be stripped`);
+  }
+
+  const neg = buildHostMainEnv({
+    baseEnv: dirtyWinMixed,
+    fakeClaudeBin: "C:\\tmp\\fake-claude.cmd",
+    homeDir: "C:\\tmp\\home",
+    platform: "win32",
+    extraEnv: { COMMA_STATION_MESH_EXPERIMENTAL: "0" },
+  });
+  assert.equal(neg.COMMA_STATION_MESH_EXPERIMENTAL, "0");
+  assert.equal("comma_station_mesh_experimental" in neg, false);
+  assert.equal("Stillfail_Engine" in neg, false);
+  assert.equal("Comma_Station_Engine" in neg, false);
+  assert.equal("Comma_Station_Pion" in neg, false);
+  assert.equal("comma_station_engine_strict" in neg, false);
+  assert.equal(neg.USERPROFILE, "C:\\tmp\\home");
+  assert.ok(neg.APPDATA.endsWith("Roaming"));
+  assert.ok(neg.LOCALAPPDATA.endsWith("Local"));
+});
+
+test("run-core-pion-e2e: assertRelayRegistration and assertNegativeControlRegistration enforce strict mesh semantics", () => {
+  assert.doesNotThrow(() =>
+    assertRelayRegistration({ mesh: true, sigOk: true }, "phase 1"),
+  );
+  for (const badMesh of [undefined, false, "true", 1, 0, null]) {
+    assert.throws(
+      () => assertRelayRegistration({ mesh: badMesh, sigOk: true }, "phase 1"),
+      /expected true/,
+      `mesh=${JSON.stringify(badMesh)} must fail positive gate`,
+    );
+  }
+  assert.throws(
+    () => assertRelayRegistration({ mesh: true, sigOk: false }, "phase 1"),
+    /signature verification failed/,
+  );
+
+  // Negative control accepts ONLY strictly omitted mesh (undefined) with valid signature.
+  assert.doesNotThrow(() =>
+    assertNegativeControlRegistration({ mesh: undefined, sigOk: true }),
+  );
+  for (const badNegMesh of [true, "true", false, 0, null]) {
+    assert.throws(
+      () => assertNegativeControlRegistration({ mesh: badNegMesh, sigOk: true }),
+      /omitted \(undefined\)/,
+      `negative control must reject mesh=${JSON.stringify(badNegMesh)}`,
+    );
+  }
+  assert.throws(
+    () => assertNegativeControlRegistration({ mesh: undefined, sigOk: false }),
+    /valid signed relay_register/,
+  );
+});
+
+test("run-core-pion-e2e: assertJwtRenewalCausality enforces 1->2 same-device post-expiry renewal with credential_expired evidence", () => {
+  assert.doesNotThrow(() =>
+    assertJwtRenewalCausality({
+      initialCount: 1,
+      renewedCount: 2,
+      cred1: { device: "dev-a", iat: 1000, exp: 1004, ttl: 4 },
+      cred2: { device: "dev-a", iat: 1005, exp: 4605, ttl: 3600 },
+      credentialExpiredObserved: true,
+    }),
+  );
+  assert.throws(
+    () =>
+      assertJwtRenewalCausality({
+        initialCount: 2,
+        renewedCount: 2,
+        cred1: { device: "dev-a", iat: 1000, exp: 1004, ttl: 4 },
+        cred2: { device: "dev-a", iat: 1005, exp: 4605, ttl: 3600 },
+        credentialExpiredObserved: true,
+      }),
+    /expected exactly 1 credential/,
+  );
+  assert.throws(
+    () =>
+      assertJwtRenewalCausality({
+        initialCount: 1,
+        renewedCount: 3,
+        cred1: { device: "dev-a", iat: 1000, exp: 1004, ttl: 4 },
+        cred2: { device: "dev-a", iat: 1005, exp: 4605, ttl: 3600 },
+        credentialExpiredObserved: true,
+      }),
+    /expected exactly 2 credentials/,
+  );
+  assert.throws(
+    () =>
+      assertJwtRenewalCausality({
+        initialCount: 1,
+        renewedCount: 2,
+        cred1: { device: "dev-a", iat: 1000, exp: 1004, ttl: 60 },
+        cred2: { device: "dev-a", iat: 1005, exp: 4605, ttl: 3600 },
+        credentialExpiredObserved: true,
+      }),
+    /TTL=4s/,
+  );
+  assert.throws(
+    () =>
+      assertJwtRenewalCausality({
+        initialCount: 1,
+        renewedCount: 2,
+        cred1: { device: "dev-a", iat: 1000, exp: 1004, ttl: 4 },
+        cred2: { device: "dev-a", iat: 1005, exp: 4605, ttl: 3600 },
+        credentialExpiredObserved: false,
+      }),
+    /credential_expired/,
+  );
+  assert.throws(
+    () =>
+      assertJwtRenewalCausality({
+        initialCount: 1,
+        renewedCount: 2,
+        cred1: { device: "dev-a", iat: 1000, exp: 1004, ttl: 4 },
+        cred2: { device: "dev-a", iat: 1003, exp: 4603, ttl: 3600 },
+        credentialExpiredObserved: true,
+      }),
+    /before initial JWT expired/,
+  );
+  assert.throws(
+    () =>
+      assertJwtRenewalCausality({
+        initialCount: 1,
+        renewedCount: 2,
+        cred1: { device: "dev-a", iat: 1000, exp: 1004, ttl: 4 },
+        cred2: { device: "dev-b", iat: 1005, exp: 4605, ttl: 3600 },
+        credentialExpiredObserved: true,
+      }),
+    /device mismatch/,
+  );
+});
+
+test("run-core-pion-e2e: process monitor detects Linux Node 24 MainThread via /proc exe (even with empty cmdline0) and fails closed on errors", () => {
+  assert.equal(isNodeProcessRow({ name: "MainThread", exe: "/usr/local/bin/node", cmdline0: "" }), true);
+  assert.equal(isNodeProcessRow({ name: "python3", exe: "/usr/bin/python3", cmdline0: "python3" }), false);
+
+  const rows = [
+    { pid: 100, ppid: 1, name: "comma-station-pion", exe: "/tmp/comma-station-pion", cmdline0: "/tmp/comma-station-pion" },
+    { pid: 200, ppid: 100, name: "sh", exe: "/bin/sh", cmdline0: "/bin/sh" },
+    { pid: 300, ppid: 200, name: "MainThread", exe: "/usr/local/bin/node", cmdline0: "" },
+    { pid: 400, ppid: 1, name: "MainThread", exe: "/usr/local/bin/node", cmdline0: "" },
+  ];
+  assert.deepEqual(findDescendantNodeProcesses(100, rows), ["300:MainThread(node)"]);
+  assert.deepEqual(
+    findDescendantNodeProcesses(
+      100,
+      rows.filter((r) => r.pid !== 300),
+    ),
+    [],
+  );
+  // Empty snapshot must fail closed.
+  assert.throws(() => findDescendantNodeProcesses(100, []), /fail-closed/);
+
+  // Continuous monitor records snapshot errors instead of silently treating them as zero Node.
+  const errMon = startHostProcessMonitor(100, {
+    pollMs: 5000,
+    snapshotFn() {
+      throw new Error("simulated CIM failure");
+    },
+  });
+  const res = errMon.stop();
+  assert.equal(res.snapshots_taken, 0);
+  assert.ok(res.monitor_errors.length >= 1);
+  assert.match(res.monitor_errors[0], /simulated CIM failure/);
+});
+
+test("run-core-pion-e2e: assertJwtRenewalCausality and assertPhase1RenewalEventOrder reject out-of-order credential_expired streams", () => {
+  const validOrder = ["first_read_ok", "credential_expired", "renewed_read_ok"];
+  assert.doesNotThrow(() => assertPhase1RenewalEventOrder(validOrder));
+  assert.doesNotThrow(() =>
+    assertJwtRenewalCausality({
+      initialCount: 1,
+      renewedCount: 2,
+      cred1: { device: "dev-a", iat: 1000, exp: 1004, ttl: 4 },
+      cred2: { device: "dev-a", iat: 1005, exp: 4605, ttl: 3600 },
+      credentialExpiredObserved: true,
+      eventOrder: validOrder,
+    }),
+  );
+  // Both out-of-order renewal event streams must fail closed.
+  for (const badOrder of [
+    ["first_read_ok", "renewed_read_ok", "credential_expired"],
+    ["credential_expired", "first_read_ok", "renewed_read_ok"],
+  ]) {
+    assert.throws(() => assertPhase1RenewalEventOrder(badOrder), /event order invalid/);
+    assert.throws(
+      () =>
+        assertJwtRenewalCausality({
+          initialCount: 1,
+          renewedCount: 2,
+          cred1: { device: "dev-a", iat: 1000, exp: 1004, ttl: 4 },
+          cred2: { device: "dev-a", iat: 1005, exp: 4605, ttl: 3600 },
+          credentialExpiredObserved: true,
+          eventOrder: badOrder,
+        }),
+      /event order invalid/,
+    );
+  }
+});
+
+test("run-core-pion-e2e: findBoundUdpAddrs fails closed on collection errors, truncated/corrupt rows, and parses empty & valid tables", async () => {
+  // Linux /proc read failure must throw instead of silently returning [].
+  await assert.rejects(
+    () =>
+      findBoundUdpAddrs(4242, {
+        platform: "linux",
+        async readdir() {
+          throw new Error("EACCES");
+        },
+      }),
+    /failed to read \/proc\/4242\/fd/,
+  );
+  await assert.rejects(
+    () =>
+      findBoundUdpAddrs(4242, {
+        platform: "linux",
+        readdir: async () => [],
+        async readFile() {
+          throw new Error("EIO");
+        },
+      }),
+    /failed to read \/proc\/4242\/net\/udp/,
+  );
+
+  // Linux valid empty udp + udp6 tables return []; udp6 ENOENT is allowed, non-ENOENT throws.
+  const linuxHeader = "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode ref pointer drops\n";
+  assert.deepEqual(
+    await findBoundUdpAddrs(4242, {
+      platform: "linux",
+      readdir: async () => [],
+      readFile: async () => linuxHeader,
+    }),
+    [],
+  );
+  assert.deepEqual(
+    await findBoundUdpAddrs(4242, {
+      platform: "linux",
+      readdir: async () => [],
+      readFile: async (p) => {
+        if (p.endsWith("/udp6")) {
+          const err = new Error("missing udp6");
+          err.code = "ENOENT";
+          throw err;
+        }
+        return linuxHeader;
+      },
+    }),
+    [],
+  );
+  await assert.rejects(
+    () =>
+      findBoundUdpAddrs(4242, {
+        platform: "linux",
+        readdir: async () => [],
+        readFile: async (p) => {
+          if (p.endsWith("/udp6")) {
+            const err = new Error("permission denied");
+            err.code = "EACCES";
+            throw err;
+          }
+          return linuxHeader;
+        },
+      }),
+    /failed to read \/proc\/4242\/net\/udp6/,
+  );
+
+  // Linux valid non-empty v4 + v6 tables matching target socket inodes return actual bound ports.
+  const linuxV4Port = 41000 + 301;
+  const linuxV6Port = 41000 + 302;
+  const linuxV4PortHex = linuxV4Port.toString(16).toUpperCase().padStart(4, "0");
+  const linuxV6PortHex = linuxV6Port.toString(16).toUpperCase().padStart(4, "0");
+  const linuxV4Row = `   0: 0100007F:${linuxV4PortHex} 00000000:0000 07 00000000:00000000 00:00000000 00000000  1000        0 50001 2 00000000cbc49ad6 0\n`;
+  const linuxV6Row = `   0: 00000000000000000000000001000000:${linuxV6PortHex} 00000000000000000000000000000000:0000 07 00000000:00000000 00:00000000 00000000  1000        0 50002 2 00000000f99a1513 0\n`;
+  assert.deepEqual(
+    await findBoundUdpAddrs(4242, {
+      platform: "linux",
+      readdir: async () => ["3", "4"],
+      readlink: async (p) => (p.endsWith("/3") ? "socket:[50001]" : "socket:[50002]"),
+      readFile: async (p) => (p.endsWith("/udp6") ? `${linuxHeader}${linuxV6Row}` : `${linuxHeader}${linuxV4Row}`),
+    }),
+    [`127.0.0.1:${linuxV4Port}`, `[::1]:${linuxV6Port}`],
+  );
+
+  // Linux truncated v4/v6 rows (including missing UID shifting ref=2 into inode col and truncation at inode) must fail closed.
+  await assert.rejects(
+    () =>
+      findBoundUdpAddrs(4242, {
+        platform: "linux",
+        readdir: async () => [],
+        readFile: async () =>
+          `${linuxHeader}   0: 0100007F:${linuxV4PortHex} 00000000:0000 07 00000000:00000000 00:00000000 00000000        0 50001 2 00000000cbc49ad6 0\n`,
+      }),
+    /malformed \/proc\/4242\/net\/udp row/,
+  );
+  await assert.rejects(
+    () =>
+      findBoundUdpAddrs(4242, {
+        platform: "linux",
+        readdir: async () => [],
+        readFile: async () =>
+          `${linuxHeader}   0: 0100007F:${linuxV4PortHex} 00000000:0000 07 00000000:00000000 00:00000000 00000000  1000        0 50001\n`,
+      }),
+    /malformed \/proc\/4242\/net\/udp row/,
+  );
+  await assert.rejects(
+    () =>
+      findBoundUdpAddrs(4242, {
+        platform: "linux",
+        readdir: async () => [],
+        readFile: async (p) =>
+          p.endsWith("/udp6")
+            ? `${linuxHeader}   0: 00000000000000000000000001000000:${linuxV6PortHex} truncated\n`
+            : linuxHeader,
+      }),
+    /malformed \/proc\/4242\/net\/udp6 row/,
+  );
+
+  // Windows netstat failure, missing PID header (including bare "Active Connections"), or unparseable output must throw fail-closed.
+  await assert.rejects(
+    () =>
+      findBoundUdpAddrs(999, {
+        platform: "win32",
+        execCmd: async () => ({ status: 1, stdout: "", stderr: "access denied", error: null }),
+      }),
+    /netstat -ano -p UDP failed/,
+  );
+  for (const badHeader of ["garbage output without header", "Active Connections\r\n"]) {
+    await assert.rejects(
+      () =>
+        findBoundUdpAddrs(999, {
+          platform: "win32",
+          execCmd: async () => ({ status: 0, stdout: badHeader, stderr: "", error: null }),
+        }),
+      /unparseable output without PID header/,
+    );
+  }
+
+  // Windows valid empty table (header only) returns [].
+  const winHeader = "Active Connections\r\n  Proto  Local Address  Foreign Address  State  PID\r\n";
+  assert.deepEqual(
+    await findBoundUdpAddrs(999, {
+      platform: "win32",
+      execCmd: async () => ({ status: 0, stdout: winHeader, stderr: "", error: null }),
+    }),
+    [],
+  );
+
+  // Windows localized Chinese header (`活动连接` + `协议 ... PID`) skips headers and parses valid UDP rows.
+  const winZhHeader = "活动连接\r\n  协议  本地地址  外部地址  状态  PID\r\n";
+  const zhPort = 41000 + 231;
+  assert.deepEqual(
+    await findBoundUdpAddrs(999, {
+      platform: "win32",
+      execCmd: async (_cmd, args) => ({
+        status: 0,
+        stdout: args.includes("UDP") ? `${winZhHeader}  UDP    127.0.0.1:${zhPort}  *:*  999\r\n` : winZhHeader,
+        stderr: "",
+        error: null,
+      }),
+    }),
+    [`127.0.0.1:${zhPort}`],
+  );
+
+  // Windows corrupt local/IPv6 addresses (`127.0.0.1:broken`, `[:::1]:<port>`, `[a:b]:2`) and missing PID must throw fail-closed.
+  const badIpv6Port = 42000;
+  for (const badRow of [
+    "  UDP 127.0.0.1:broken *:* 123\r\n",
+    `  UDP [:::1]:${badIpv6Port} *:* 123\r\n`,
+    "  UDP [a:b]:2 *:* 123\r\n",
+  ]) {
+    await assert.rejects(
+      () =>
+        findBoundUdpAddrs(999, {
+          platform: "win32",
+          execCmd: async () => ({ status: 0, stdout: `${winHeader}${badRow}`, stderr: "", error: null }),
+        }),
+      /malformed Windows netstat -ano -p UDP local address/,
+    );
+  }
+  const samplePort = 41000 + 230;
+  await assert.rejects(
+    () =>
+      findBoundUdpAddrs(999, {
+        platform: "win32",
+        execCmd: async () => ({
+          status: 0,
+          stdout: `${winHeader}  UDP 127.0.0.1:${samplePort} *:*\r\n`,
+          stderr: "",
+          error: null,
+        }),
+      }),
+    /malformed Windows netstat -ano -p UDP row/,
+  );
+
+  // Windows UDP + UDPv6 parsing catches IPv4, compressed IPv6, and expanded IPv6 loopback/wildcard (`[0:0:0:0:0:0:0:1]`, `[0:0:0:0:0:0:0:0]`).
+  const v4Port = 41000 + 234;
+  const v6Port = 41000 + 235;
+  const v6ExpandedPort = 41000 + 236;
+  const v6WildPort = 41000 + 237;
+  const addrs = await findBoundUdpAddrs(999, {
+    platform: "win32",
+    execCmd: async (_cmd, args) => {
+      if (args.includes("UDP")) {
+        return {
+          status: 0,
+          stdout: `${winHeader}  UDP    127.0.0.1:${v4Port}  *:*  999\r\n`,
+          stderr: "",
+          error: null,
+        };
+      }
+      return {
+        status: 0,
+        stdout:
+          `${winHeader}` +
+          `  UDP    [::1]:${v6Port}  *:*  999\r\n` +
+          `  UDP    [0:0:0:0:0:0:0:1]:${v6ExpandedPort}  *:*  999\r\n` +
+          `  UDP    [0:0:0:0:0:0:0:0]:${v6WildPort}  *:*  999\r\n`,
+        stderr: "",
+        error: null,
+      };
+    },
+  });
+  assert.deepEqual(addrs, [
+    `127.0.0.1:${v4Port}`,
+    `[::1]:${v6Port}`,
+    `[::1]:${v6ExpandedPort}`,
+    `[::1]:${v6WildPort}`,
+  ]);
+});
+
+test("run-core-pion-e2e: Stage E async probe fails closed on deterministic mid-probe exit, exit-event-only, round-2 UDP, Linux zombie, and truncated Windows tasklist CSV", async () => {
+  // 1. Deterministic real-child exit during async UDP probe via stdin EOF barrier (no sleep race).
+  const py = process.platform === "win32" ? "python" : "python3";
+  const barrierChild = spawn(py, ["-I", "-c", "import sys; sys.stdin.read(1)"], {
+    stdio: ["pipe", "ignore", "ignore"],
+    windowsHide: true,
+  });
+  const barrierExited = new Promise((res) => {
+    barrierChild.once("exit", (code, signal) => res({ code, signal }));
+  });
+  try {
+    await assert.rejects(
+      () =>
+        probeNegativeControlUdpAbsence({
+          hostProc: { child: barrierChild, pid: barrierChild.pid, exited: barrierExited },
+          probeDelaysMs: [0],
+          sleepFn: async () => {},
+          checkOsAlive: async (_pid, { child }) =>
+            child.exitCode === null && child.signalCode === null
+              ? { alive: true, state: "S" }
+              : { alive: false, reason: "child exited" },
+          findUdpAddrs: async () => {
+            barrierChild.stdin.end();
+            await barrierExited;
+            return [];
+          },
+        }),
+      /exited during UDP absence probe round 1|not alive during UDP absence probe round 1/,
+    );
+  } finally {
+    barrierChild.stdin.end();
+    await barrierExited;
+  }
+
+  // 2. Deterministic exit-event-only test (catches removing child.once("exit", onExit) even if exitCode/OS check stay mocked alive).
+  let exitHandler = null;
+  const eventOnlyChild = {
+    exitCode: null,
+    signalCode: null,
+    once(ev, fn) {
+      if (ev === "exit") exitHandler = fn;
+    },
+    off(ev, fn) {
+      if (ev === "exit" && exitHandler === fn) exitHandler = null;
+    },
+  };
+  await assert.rejects(
+    () =>
+      probeNegativeControlUdpAbsence({
+        hostProc: { child: eventOnlyChild, pid: 5556 },
+        probeDelaysMs: [0],
+        sleepFn: async () => {},
+        checkOsAlive: async () => ({ alive: true, state: "S" }),
+        findUdpAddrs: async () => {
+          exitHandler?.(0, null);
+          return [];
+        },
+      }),
+    /exited during UDP absence probe round 1/,
+  );
+
+  // 3. Round 1 clean ([]) -> Round 2 binds UDP socket -> must fail closed.
+  const round2Port = 41000 + 299;
+  let roundCall = 0;
+  const aliveChild = { exitCode: null, signalCode: null, once() {}, off() {} };
+  await assert.rejects(
+    () =>
+      probeNegativeControlUdpAbsence({
+        hostProc: { child: aliveChild, pid: 5557 },
+        probeDelaysMs: [0, 0],
+        sleepFn: async () => {},
+        checkOsAlive: async () => ({ alive: true, state: "S" }),
+        findUdpAddrs: async () => {
+          roundCall += 1;
+          return roundCall === 1 ? [] : [`127.0.0.1:${round2Port}`];
+        },
+      }),
+    /bound direct mesh UDP socket\(s\) on probe round 2/,
+  );
+
+  // 4. Linux zombie ('Z') state in /proc/<pid>/stat must fail closed.
+  const zombieRes = await isHostPidAliveOs(5555, {
+    platform: "linux",
+    readFile: async () => "5555 (comma-station (pion)) Z 1 5555 5555 0 -1 0 0 0 0 0\n",
+  });
+  assert.equal(zombieRes.alive, false);
+  assert.match(zombieRes.reason, /state=Z/);
+
+  await assert.rejects(
+    () =>
+      probeNegativeControlUdpAbsence({
+        hostProc: { child: aliveChild, pid: 5555 },
+        probeDelaysMs: [0],
+        sleepFn: async () => {},
+        findUdpAddrs: async () => [],
+        checkOsAlive: (pid, opts) =>
+          isHostPidAliveOs(pid, {
+            ...opts,
+            platform: "linux",
+            readFile: async () => "5555 (comma-station) Z 1 5555 5555 0 -1 0 0 0 0 0\n",
+          }),
+      }),
+    /not alive before UDP absence probe round 1.*state=Z/,
+  );
+
+  // 5. Windows tasklist requires complete 5-column CSV (truncated `"host.exe","999",` is treated as dead).
+  const truncWin = await isHostPidAliveOs(999, {
+    platform: "win32",
+    execCmd: async () => ({ status: 0, stdout: '"host.exe","999",\r\n', stderr: "", error: null }),
+  });
+  assert.equal(truncWin.alive, false);
+  const fullWin = await isHostPidAliveOs(999, {
+    platform: "win32",
+    execCmd: async () => ({
+      status: 0,
+      stdout: '"comma-station-pion.exe","999","Console","1","12,345 K"\r\n',
+      stderr: "",
+      error: null,
+    }),
+  });
+  assert.equal(fullWin.alive, true);
+});
+
+test("run-core-pion-e2e: runCorePionE2e orchestration entrypoint enforces positive/restart/negative gates and exact renewal event ordering", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "core-pion-orch-"));
+  const ep = "a".repeat(64);
+  const udpPort = 42000 + 77;
+  const makeOverrides = ({ reg1, reg2, negReg, emitPhase1Lines = null }) => {
+    const regs = [reg1, reg2, negReg];
+    let issuedCreds = [];
+    let spawnCount = 0;
+    return {
+      checkHostVersion: () => ({ status: 0, stdout: "comma-station-pion 0.1.0\n", stderr: "", error: null }),
+      makeFakeClaudeWrapper: (binDir) => join(binDir, "fake-claude.sh"),
+      writeStationFixtures: () => {},
+      sleepFn: async () => {},
+      startMockSalixWs: async () => {
+        const registrations = [];
+        return {
+          url: "ws://127.0.0.1:0",
+          registrations,
+          async waitForRegistration(afterCount) {
+            const next = regs[afterCount];
+            registrations.push(next);
+            return next;
+          },
+          async close() {},
+        };
+      },
+      startMockCommaApi: async () => {
+        issuedCreds = [];
+        return {
+          url: "http://127.0.0.1:0",
+          issued: issuedCreds,
+          async close() {},
+        };
+      },
+      spawnHostMain: () => {
+        spawnCount += 1;
+        const pid = 7000 + spawnCount;
+        const child = { pid, exitCode: null, signalCode: null, once() {}, off() {} };
+        return {
+          child,
+          pid,
+          exited: new Promise(() => {}),
+          async stop() {
+            child.exitCode = 0;
+            return { code: 0, signal: null };
+          },
+        };
+      },
+      startHostProcessMonitor: () => ({
+        sampleNow() {},
+        stop() {
+          return { snapshots_taken: 2, node_hits: [], monitor_errors: [] };
+        },
+      }),
+      waitForUdpAddr: async () => `127.0.0.1:${udpPort}`,
+      findBoundUdpAddrs: async () => [],
+      isHostPidAliveOs: async () => ({ alive: true, state: "S" }),
+      runClientPhase: async ({ env, onLine }) => {
+        if (env.COMMA_E2E_PHASE === "1") {
+          if (emitPhase1Lines) {
+            emitPhase1Lines(issuedCreds, onLine);
+          } else {
+            issuedCreds.push({ idx: 0, device: "dev-1", iat: 1000, exp: 1004, ttl: 4 });
+            onLine?.("E2E_STAGE=phase1_initial_profiles_ok");
+            onLine?.("E2E_STAGE=phase1_credential_expired_observed req_id=12 code=credential_expired msg=expired");
+            issuedCreds.push({ idx: 1, device: "dev-1", iat: 1005, exp: 4605, ttl: 3600 });
+            onLine?.("E2E_STAGE=phase1_renewed_profiles_ok");
+          }
+          return { code: 0, signal: null, stdout: `E2E_CONV=station:${ep}:t1\n` };
+        }
+        return { code: 0, signal: null, stdout: "phase 2: all held\n" };
+      },
+    };
+  };
+
+  try {
+    const goodReg1 = { gen: 1, endpointId: ep, mesh: true, sigOk: true };
+    const goodReg2 = { gen: 2, endpointId: ep, mesh: true, sigOk: true };
+    const goodNeg = { gen: 3, endpointId: ep, mesh: undefined, sigOk: true };
+
+    // Control: valid positive + restart + negative registrations pass the real orchestrator.
+    const okReport = await runCorePionE2e(
+      ["/fake/host", "/fake/client", join(dir, "logs-ok"), "120"],
+      makeOverrides({ reg1: goodReg1, reg2: goodReg2, negReg: goodNeg }),
+    );
+    assert.equal(okReport.ok, true);
+    assert.equal(okReport.negative_control.ok, true);
+
+    // Bad positive registration (phase 1 mesh !== true) must fail in Stage A.
+    await assert.rejects(
+      () =>
+        runCorePionE2e(
+          ["/fake/host", "/fake/client", join(dir, "logs-bad-pos1"), "120"],
+          makeOverrides({ reg1: { ...goodReg1, mesh: false }, reg2: goodReg2, negReg: goodNeg }),
+        ),
+      /phase 1 relay_register mesh flag was false, expected true/,
+    );
+
+    // Bad post-restart registration (phase 2 mesh !== true) must fail in Stage C.
+    await assert.rejects(
+      () =>
+        runCorePionE2e(
+          ["/fake/host", "/fake/client", join(dir, "logs-bad-pos2"), "120"],
+          makeOverrides({ reg1: goodReg1, reg2: { ...goodReg2, mesh: false }, negReg: goodNeg }),
+        ),
+      /phase 2 relay_register mesh flag was false, expected true/,
+    );
+
+    // Both out-of-order credential_expired streams (with initialCount=1, renewedCount=2) must fail via orchestrator.
+    await assert.rejects(
+      () =>
+        runCorePionE2e(
+          ["/fake/host", "/fake/client", join(dir, "logs-order-1"), "120"],
+          makeOverrides({
+            reg1: goodReg1,
+            reg2: goodReg2,
+            negReg: goodNeg,
+            emitPhase1Lines(issuedCreds, onLine) {
+              issuedCreds.push({ idx: 0, device: "dev-1", iat: 1000, exp: 1004, ttl: 4 });
+              onLine?.("E2E_STAGE=phase1_initial_profiles_ok");
+              issuedCreds.push({ idx: 1, device: "dev-1", iat: 1005, exp: 4605, ttl: 3600 });
+              onLine?.("E2E_STAGE=phase1_renewed_profiles_ok");
+              onLine?.("E2E_STAGE=phase1_credential_expired_observed req_id=12 code=credential_expired msg=expired");
+            },
+          }),
+        ),
+      /event order invalid/,
+    );
+    await assert.rejects(
+      () =>
+        runCorePionE2e(
+          ["/fake/host", "/fake/client", join(dir, "logs-order-2"), "120"],
+          makeOverrides({
+            reg1: goodReg1,
+            reg2: goodReg2,
+            negReg: goodNeg,
+            emitPhase1Lines(issuedCreds, onLine) {
+              onLine?.("E2E_STAGE=phase1_credential_expired_observed req_id=12 code=credential_expired msg=expired");
+              issuedCreds.push({ idx: 0, device: "dev-1", iat: 1000, exp: 1004, ttl: 4 });
+              onLine?.("E2E_STAGE=phase1_initial_profiles_ok");
+              issuedCreds.push({ idx: 1, device: "dev-1", iat: 1005, exp: 4605, ttl: 3600 });
+              onLine?.("E2E_STAGE=phase1_renewed_profiles_ok");
+            },
+          }),
+        ),
+      /event order invalid/,
+    );
+
+    // Prefix-spoofed event name (`phase1_credential_expired_observed_missing`) must NOT count as credential_expired.
+    await assert.rejects(
+      () =>
+        runCorePionE2e(
+          ["/fake/host", "/fake/client", join(dir, "logs-spoof-ev"), "120"],
+          makeOverrides({
+            reg1: goodReg1,
+            reg2: goodReg2,
+            negReg: goodNeg,
+            emitPhase1Lines(issuedCreds, onLine) {
+              issuedCreds.push({ idx: 0, device: "dev-1", iat: 1000, exp: 1004, ttl: 4 });
+              onLine?.("E2E_STAGE=phase1_initial_profiles_ok");
+              onLine?.("E2E_STAGE=phase1_credential_expired_observed_missing req_id=12 code=credential_expired msg=expired");
+              issuedCreds.push({ idx: 1, device: "dev-1", iat: 1005, exp: 4605, ttl: 3600 });
+              onLine?.("E2E_STAGE=phase1_renewed_profiles_ok");
+            },
+          }),
+        ),
+      /event order invalid/,
+    );
+
+    // Bad negative control registration (mesh: false instead of omitted undefined) must fail in Stage E.
+    await assert.rejects(
+      () =>
+        runCorePionE2e(
+          ["/fake/host", "/fake/client", join(dir, "logs-bad-neg-false"), "120"],
+          makeOverrides({ reg1: goodReg1, reg2: goodReg2, negReg: { ...goodNeg, mesh: false } }),
+        ),
+      /negative control expected relay_register\.params\.mesh to be omitted \(undefined\), got false/,
+    );
+
+    // Bad negative control registration (mesh: true) must also fail in Stage E.
+    await assert.rejects(
+      () =>
+        runCorePionE2e(
+          ["/fake/host", "/fake/client", join(dir, "logs-bad-neg-true"), "120"],
+          makeOverrides({ reg1: goodReg1, reg2: goodReg2, negReg: { ...goodNeg, mesh: true } }),
+        ),
+      /negative control expected relay_register\.params\.mesh to be omitted \(undefined\), got true/,
+    );
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

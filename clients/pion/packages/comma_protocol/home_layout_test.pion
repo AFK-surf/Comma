@@ -154,3 +154,33 @@ test "home layout: source_loop_task_id round-trips through encode/decode and dri
   let back = gone.after(home_json("{\"type\":\"widget.created\",\"widget\":{\"id\":\"w1\",\"space_id\":\"a\",\"kind\":\"custom_ui\",\"size\":\"small\",\"sort_order\":0,\"title\":\"Shanghai Weather\",\"loop_id\":\"lp_1\",\"source_loop_task_id\":\"cnv1_loop_task\",\"source_conversation_id\":\"cnv1_router\",\"revision\":4}}"))
   assert(back.dismissed_loops == [], "re-create clears source_loop_task_id from dismissed_loops")
 }
+
+test "Home onboarding encodes the stable id and decodes placement results or a legacy reply" {
+  let req = home_onboarding_space_request("s", [("name", jstr("Work"))], ["google", "github"])
+  let body = home_json(req.body)
+  let setup = part_at(body, "onboarding")
+  debug_assert(req.verb == "POST" && req.tail == "spaces" && text_at(body, "id") == "s", "stable id")
+  debug_assert(texts_at(setup, "plugin_slugs") == ["google", "github"] && true_at(setup, "only_if_first_custom_space"), "first only")
+  let reply = home_json("{\"space\":{\"id\":\"s\"},\"layout\":{\"spaces\":[{\"id\":\"s\"}],\"widgets\":[{\"id\":\"w\",\"space_id\":\"s\",\"seed_key\":\"app:gmail\"}]},\"widget_outcomes\":[{\"seed_key\":\"app:gmail\",\"status\":\"moved\",\"widget_id\":\"w\"}]}")
+  if decode_home_space_created(reply) is Some(created) && created.layout is Some(rows) {
+    debug_assert(created.widget_outcomes[0].widget_id == "w" && rows.widgets[0].seed_key == "app:gmail", "card identity")
+    debug_assert(decode_home_layout(encode_home_layout(rows)) == Some(rows), "cache round trip")
+  } else { abort("missing layout") }
+  match decode_home_space_created(home_json("{\"space\":{\"id\":\"s\"}}")) {
+    Some(old) => debug_assert(old.layout is None && !old.already_exists && old.widget_outcomes.length() == 0, "legacy")
+    None => abort("missing space")
+  }
+  let plain = home_update_space_request("s", [])
+  let guarded = home_update_space_request("s", [], expected_revision=Some(7L))
+  debug_assert(home_json(plain.body).get("expected_revision") is None && plain.joined(guarded) is None, "different preconditions stay separate")
+}
+
+test "Space guards distinguish zero, missing and another writer's base" {
+  let plain = home_update_space_request("a", [])
+  let zero = home_update_space_request("a", [], expected_revision=Some(0L))
+  let other = home_update_space_request("a", [], expected_revision=Some(2L))
+  let reply = jobj([("id", jstr("a")), ("revision", jint(3L))])
+  debug_assert(plain.joined(zero) is None && zero.joined(plain) is None, "absence is not revision zero")
+  debug_assert(other.advance_space_edit(zero.expected_revision(), 3L) == other, "leave an independent base intact")
+  debug_assert(home_onboarding_space_request("b", [], []).confirmed_space_revision(reply) is None, "another device won first space")
+}

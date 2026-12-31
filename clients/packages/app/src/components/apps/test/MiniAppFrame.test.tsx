@@ -13,6 +13,7 @@ import { installUiClock } from "@comma/ui/clock";
 import { createVirtualUiClock } from "@comma/ui/clock/virtual";
 import type { ReactElement, ReactNode } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { renderWithLocale } from "../../../test/renderWithLocale";
 import { MiniAppFrame, MiniAppFrameKeeper } from "../MiniAppFrame";
 
 class TestPort extends EventTarget {
@@ -166,6 +167,25 @@ describe("an app's host", () => {
     );
     // Its bytes are transferred to the frame.
     expect((files.transfer![0] as ArrayBuffer).byteLength).toBe(3);
+  });
+
+  it("translates a camera error without requesting the camera again", async () => {
+    const getUserMedia = vi.fn().mockRejectedValue(new Error("Unavailable"));
+    stubProperty(navigator, "mediaDevices", {
+      configurable: true,
+      value: { getUserMedia },
+    });
+    invoke = () => ({ status: "confirm", op: "camera.capture", args: {} });
+    const { switchLocale } = renderWithLocale(
+      core.wrap(<MiniAppFrame appId="a1" via={{ workspace: "wsp" }} />)
+    );
+    const frame = (await screen.findByTestId("mini-app-frame")) as HTMLIFrameElement;
+    const app = ready(frame, frame.contentWindow).port()!;
+    act(() => app.postMessage({ type: "call", id: 1, op: "camera.capture", args: {} }));
+    expect(await screen.findByText("The camera cannot be used now.")).toBeVisible();
+    switchLocale("zh-CN");
+    expect(screen.getByText("现在无法使用摄像头。")).toBeVisible();
+    expect(getUserMedia).toHaveBeenCalledTimes(1);
   });
 
   it("asks the viewer on the grant sheet, then calls again", async () => {

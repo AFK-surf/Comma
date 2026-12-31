@@ -622,7 +622,7 @@ export function TaskMembers({
           actions={[
             {
               hierarchy: "secondary-gray",
-              label: m.people_cancel(),
+              label: m.people_member_leave_stay(),
               onPress: () => setLeaving(false),
             },
             {
@@ -636,7 +636,13 @@ export function TaskMembers({
           onOpenChange={(open) => {
             if (!open) setLeaving(false);
           }}
-          title={m.people_member_leave_title()}
+          title={
+            membership?.title?.trim()
+              ? m.people_member_leave_title_named({
+                  title: membership.title.trim(),
+                })
+              : m.people_member_leave_title()
+          }
         />
       ) : null}
       {closing ? (

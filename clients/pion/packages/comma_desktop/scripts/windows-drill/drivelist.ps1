@@ -67,7 +67,7 @@ public static class DlUia {
 $TS = [System.Windows.Automation.TreeScope]
 $Cond = [System.Windows.Automation.PropertyCondition]
 $DlFile = "known.txt"
-$DlLoading = @("Loading Drive…", "正在载入 Drive…")
+$DlLoading = @("Loading Drive…", "正在载入云盘…")
 $DlWithinMs = 5000
 $DlStillMs = 15000
 

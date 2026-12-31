@@ -828,8 +828,9 @@ function DepartmentDialog({
               disabled={write.busy}
               onClick={() =>
                 confirm.ask({
-                  title: t.departmentDeleteTitle,
+                  title: t.departmentDeleteTitle(department.name),
                   description: t.departmentDeleteBody(department.name),
+                  cancelLabel: t.keepDepartment,
                   confirmLabel: t.departmentDelete,
                   action: () =>
                     api.deleteDepartment(org, department.id, query).then(onSaved),

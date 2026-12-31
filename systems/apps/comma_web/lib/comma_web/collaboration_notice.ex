@@ -334,23 +334,34 @@ defmodule CommaWeb.CollaborationNotice do
 
   defp title(_row, task), do: task["title"] || ""
 
-  defp text(:host, "completed", title, _member, "zh-CN"), do: "「#{title}」已完成。"
-  defp text(:host, "failed", title, _member, "zh-CN"), do: "「#{title}」出错停下了，需要你看一下。"
-  defp text(:host, "left", title, member, "zh-CN"), do: "#{member} 退出了「#{title}」。"
-  defp text(:host, "declined", title, member, "zh-CN"), do: "#{member} 没有加入「#{title}」。"
-  defp text(:member, "completed", title, _member, "zh-CN"), do: "「#{title}」已完成。"
-  defp text(:member, "failed", title, _member, "zh-CN"), do: "「#{title}」出错停下了。"
+  defp text(role, event, title, member, locale),
+    do: localized_text(role, event, title, member, Comma.Locale.zh?(locale))
 
-  defp text(:host, "completed", title, _member, _locale), do: "\"#{title}\" is done."
+  defp localized_text(:host, "completed", title, _member, true), do: "「#{title}」已完成。"
 
-  defp text(:host, "failed", title, _member, _locale),
+  defp localized_text(:host, "failed", title, _member, true),
+    do: "「#{title}」出错停下了，需要你看一下。"
+
+  defp localized_text(:host, "left", title, member, true), do: "#{member} 退出了「#{title}」。"
+  defp localized_text(:host, "declined", title, member, true), do: "#{member} 没有加入「#{title}」。"
+  defp localized_text(:member, "completed", title, _member, true), do: "「#{title}」已完成。"
+  defp localized_text(:member, "failed", title, _member, true), do: "「#{title}」出错停下了。"
+
+  defp localized_text(:host, "completed", title, _member, false), do: "\"#{title}\" is done."
+
+  defp localized_text(:host, "failed", title, _member, false),
     do: "\"#{title}\" stopped with an error and needs you."
 
-  defp text(:host, "left", title, member, _locale), do: "#{member} left \"#{title}\"."
-  defp text(:host, "declined", title, member, _locale), do: "#{member} declined \"#{title}\"."
+  defp localized_text(:host, "left", title, member, false),
+    do: "#{member} left \"#{title}\"."
 
-  defp text(:member, "completed", title, _member, _locale), do: "\"#{title}\" is done."
-  defp text(:member, "failed", title, _member, _locale), do: "\"#{title}\" stopped with an error."
+  defp localized_text(:host, "declined", title, member, false),
+    do: "#{member} declined \"#{title}\"."
+
+  defp localized_text(:member, "completed", title, _member, false), do: "\"#{title}\" is done."
+
+  defp localized_text(:member, "failed", title, _member, false),
+    do: "\"#{title}\" stopped with an error."
 
   defp router_context(role, status, title, member, task_id) do
     change =

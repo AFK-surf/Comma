@@ -44,7 +44,11 @@ defmodule Comma.Accounts.Repository do
 
         {:error, :not_found} ->
           # DNS is read before the transaction, so no lock waits on it.
-          routed = Comma.Auth.EmailRestriction.restricted?(normalized)
+          routed =
+            case Keyword.fetch(opts, :restricted) do
+              {:ok, value} when is_boolean(value) -> value
+              _unset -> Comma.Auth.EmailRestriction.restricted?(normalized)
+            end
 
           case target_repo.transaction(fn ->
                  registration =

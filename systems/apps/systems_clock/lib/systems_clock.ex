@@ -206,11 +206,11 @@ defmodule SystemsClock do
 
   defp clock_send_after(dest, message, ms, opts) do
     case :persistent_term.get(@key, nil) do
-      %{timers: timers} = clock ->
+      %{timers: _} = clock ->
         if Keyword.get(opts, :abs, false),
           do: raise(ArgumentError, "a manual clock has no absolute timers")
 
-        arm(clock, timers, make_ref(), dest, message, ms)
+        arm(clock, make_ref(), dest, message, ms)
 
       _ ->
         machine!()
@@ -232,9 +232,9 @@ defmodule SystemsClock do
 
   defp clock_start_timer(ms, dest, message) do
     case :persistent_term.get(@key, nil) do
-      %{timers: timers} = clock ->
+      %{timers: _} = clock ->
         ref = make_ref()
-        arm(clock, timers, ref, dest, {:timeout, ref, message}, ms)
+        arm(clock, ref, dest, {:timeout, ref, message}, ms)
 
       _ ->
         machine!()
@@ -244,12 +244,13 @@ defmodule SystemsClock do
     end
   end
 
-  defp arm(clock, timers, ref, dest, message, ms) do
-    due = manual_monotonic(clock) + System.convert_time_unit(ms, :millisecond, :native)
-    :ets.insert(timers, {ref, {due, System.unique_integer([:monotonic])}, dest, message})
-    :atomics.add(clock.arms, 1, 1)
+  defp arm(clock, ref, dest, message, ms) do
+    span = System.convert_time_unit(ms, :millisecond, :native)
+
+    {:ok, :ok} =
+      :gen.call(clock.holder, __MODULE__, {:arm, clock, ref, dest, message, span}, :infinity)
+
     note(clock, {:armed, dest, message, ms, armed_at()})
-    send(clock.holder, :armed)
     # Only a zero-delay timer is due immediately; firing the whole table here
     # would steal timers a concurrent `advance/1` or `settle/1` just made due
     # before that caller finishes delivering them.
@@ -1729,7 +1730,8 @@ defmodule SystemsClock do
       )
 
       note(clock, {:advance, ms})
-      :atomics.add(clock.offset, 1, System.convert_time_unit(ms, :millisecond, :native))
+      span = System.convert_time_unit(ms, :millisecond, :native)
+      {:ok, :ok} = :gen.call(clock.holder, __MODULE__, {:advance, clock.offset, span}, :infinity)
       observe(clock)
       fire_due(clock)
     end
@@ -1864,9 +1866,12 @@ defmodule SystemsClock do
       # run_for/2: every timer up to the limit fires in order, then the clock
       # rests at the limit.
       until == :limit and (due == nil or due > limit) ->
-        move_to(clock, limit, :run_for)
-        await_quiet(clock, io, ignore, nil, nil)
-        :ok
+        if move_to(clock, limit, :run_for) do
+          await_quiet(clock, io, ignore, nil, nil)
+          :ok
+        else
+          settle_loop(clock, until, limit, io, ignore)
+        end
 
       # Nothing in scope can run and no clock timer is pending: the next step
       # waits on the world outside the code under test (a database
@@ -2926,14 +2931,35 @@ defmodule SystemsClock do
     end
   end
 
-  # Owns a manual clock's timer table and answers `await_timers/1`.
+  # Serialize timer registration and clock movement. Keep diagnostics, observers
+  # and timer delivery in their callers so the holder only updates clock state.
   defp hold(timers, waiters) do
     receive do
-      :stop -> :ok
-      :armed -> hold(timers, notify(timers, waiters))
-      {:await, pid, tag, count} -> hold(timers, notify(timers, [{pid, tag, count} | waiters]))
+      :stop ->
+        :ok
+
+      {__MODULE__, from, {:arm, clock, ref, dest, message, span}} ->
+        due = manual_monotonic(clock) + span
+        :ets.insert(timers, {ref, {due, System.unique_integer([:monotonic])}, dest, message})
+        :atomics.add(clock.arms, 1, 1)
+        :gen.reply(from, :ok)
+        hold(timers, notify(timers, waiters))
+
+      {__MODULE__, from, {:advance, offset, span}} ->
+        :atomics.add(offset, 1, span)
+        :gen.reply(from, :ok)
+        hold(timers, waiters)
+
+      {__MODULE__, from, {:jump, clock, due, by}} ->
+        :gen.reply(from, commit_jump(clock, due, by))
+        hold(timers, waiters)
+
+      {:await, pid, tag, count} ->
+        hold(timers, notify(timers, [{pid, tag, count} | waiters]))
     end
   end
+
+  defp notify(_timers, []), do: []
 
   defp notify(timers, waiters) do
     pending = :ets.select_count(timers, [{{:_, {:_, :_}, :_, :_}, [], [true]}])
@@ -2998,15 +3024,40 @@ defmodule SystemsClock do
       )
     end
 
-    from = manual_ms(clock)
-    :atomics.add(clock.offset, 1, max(due - manual_monotonic(clock), 0))
-    observe(clock)
-    note(clock, {:jump, by, from, manual_ms(clock)})
-    # Timers due at the same instant fire one at a time, in the order they
-    # were armed, with the system settled in between: which of two
-    # simultaneous deadlines comes first does not depend on scheduling.
-    fire_due(clock, 1)
+    # A test can release external work once a jump has been selected.
+    if before_jump = clock.settle[:before_jump], do: before_jump.()
+
+    case :gen.call(clock.holder, __MODULE__, {:jump, clock, due, by}, :infinity) do
+      {:ok, {:moved, from, to}} ->
+        observe(clock)
+        note(clock, {:jump, by, from, to})
+        # Settle between timers due at the same instant, in arm order.
+        fire_due(clock, 1)
+        true
+
+      {:ok, :retry} ->
+        false
+    end
   end
+
+  defp commit_jump(clock, due, by) do
+    if current_jump?(clock, due, by) do
+      from = manual_ms(clock)
+      :atomics.add(clock.offset, 1, max(due - manual_monotonic(clock), 0))
+      {:moved, from, manual_ms(clock)}
+    else
+      :retry
+    end
+  end
+
+  defp current_jump?(clock, limit, :run_for) do
+    case next_due(clock) do
+      nil -> true
+      due -> due > limit
+    end
+  end
+
+  defp current_jump?(clock, due, _by), do: next_due(clock) == due
 
   # Recheck the same quiet proof before a driver jump. An outside reply can
   # run a process and leave it waiting in the same place without arming a

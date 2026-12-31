@@ -694,6 +694,58 @@ defmodule Salix.Bindings.MeetingSummaryTest do
     )
   end
 
+  test "prepare_context produces transcript and duration from caption-promoted ms-normalized state" do
+    previous_backend = SystemsRuntime.get_env(:salix_store, :s3_backend)
+    SystemsRuntime.put_env(:salix_store, :s3_backend, SalixStore.S3.Fake)
+
+    case SystemsRuntime.Proc.whereis(SalixStore.S3.Fake) do
+      nil -> start_supervised!(SalixStore.S3.Fake)
+      _pid -> SalixStore.S3.Fake.reset()
+    end
+
+    on_exit(fn -> restore_env(:salix_store, :s3_backend, previous_backend) end)
+
+    meeting_id = "mtg-summary-ms-#{SystemsRuntime.Proc.unique_integer([:positive])}"
+
+    assert {:ok, _doc, _etag} =
+             SalixMeet.Store.create_once(meeting_id,
+               state: %{"status" => "joining", "join_phase" => "waiting_room"}
+             )
+
+    update = %{
+      "type" => "meeting_runtime_update",
+      "meeting_id" => meeting_id,
+      "captions" => [
+        %{
+          "speaker" => "Alice",
+          "text" => "First point of the meeting",
+          "timestamp" => 1_750_000_000_000
+        },
+        %{
+          "speaker" => "Bob",
+          "text" => "Second point of the meeting",
+          "timestamp" => 1_750_000_180_000
+        },
+        %{
+          "speaker" => "Alice",
+          "text" => "Wrap up and action items",
+          "timestamp" => 1_750_000_300_000
+        }
+      ]
+    }
+
+    assert {:ok, prepared} = SalixMeet.RuntimeEvents.prepare(%{}, update)
+    assert :ok = SalixMeet.RuntimeEvents.apply(prepared, "ms-captions")
+
+    assert {:ok, doc, _etag} = SalixMeet.Store.get(meeting_id)
+    state = Map.put(doc["state"], "left_at", 1_750_000_360)
+
+    assert {:ok, ctx} = M.prepare_context(state)
+    assert ctx["transcript"] =~ "First point of the meeting"
+    assert ctx["transcript"] =~ "Wrap up and action items"
+    assert ctx["duration_seconds"] == 360
+  end
+
   defp restore_env(app, key, nil), do: SystemsRuntime.delete_env(app, key)
   defp restore_env(app, key, value), do: SystemsRuntime.put_env(app, key, value)
 

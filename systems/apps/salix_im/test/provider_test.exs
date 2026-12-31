@@ -6179,6 +6179,36 @@ defmodule SalixIM.ProviderTest do
       assert length(MockSlack.requests("chat.update")) == before_updates
     end
 
+    test "slack rejects an oversized kv before posting and sends the corrected view and question together",
+         %{agent_id: agent_id, slack_connect_id: connect_id} do
+      MockSlack.respond("chat.postMessage", %{"ok" => true, "channel" => "C9", "ts" => "2.1"})
+
+      reply = fn value ->
+        call(agent_id, "slack", "slack.reply_message", connect_id, %{
+          "channel" => "C9",
+          "thread_ts" => "2.0",
+          "text" => "Approve rollout?",
+          "view" => %{"type" => "kv", "items" => [%{"label" => "Status", "value" => value}]},
+          "question" => %{"type" => "options", "options" => [%{"label" => "Approve"}]}
+        })
+      end
+
+      value = String.duplicate("好", 400)
+      assert {:error, error} = reply.(value <> "好")
+      assert MockSlack.requests("chat.postMessage") == []
+      assert error =~ "kv.items[].value has 401 chars (must be <= 400 chars)"
+      assert error =~ "text node"
+
+      assert {:ok, _} = reply.(value)
+      assert [request] = MockSlack.requests("chat.postMessage")
+      blocks = Jason.decode!(request.params["blocks"])
+      assert [%{"text" => status}] = Enum.flat_map(blocks, &Map.get(&1, "fields", []))
+      assert status == "*Status*\n" <> value
+
+      assert %{"elements" => [%{"type" => "button", "text" => %{"text" => "Approve"}}]} =
+               Enum.find(blocks, &(&1["block_id"] == "bft_question_actions"))
+    end
+
     test "slack write tool schemas disclose view and state and validate view-only or text+view calls" do
       previous_provider = SystemsRuntime.get_env(:salix_agent, :im_provider_mod)
       SystemsRuntime.put_env(:salix_agent, :im_provider_mod, SalixIM.Provider)
@@ -19866,7 +19896,7 @@ defmodule SalixIM.ProviderTest do
         SystemsRuntime.delete_env(:salix_im, :fake_agent_delivery_test_pid)
       end)
 
-      connect = allowed_telegram_connect(tenant, group_id, ["-1001"])
+      connect = allowed_telegram_connect(tenant, group_id, ["-1001", "42"])
       chat = %{"id" => -1001, "type" => "supergroup", "title" => "Ours"}
 
       with_text = fn update, text -> put_in(update, ["message", "text"], text) end
@@ -19875,6 +19905,34 @@ defmodule SalixIM.ProviderTest do
 
       assert {:error, {:ignored, :external_chat}} =
                take.(with_text.(telegram_update(441, chat), "账户余额:【-2301097.11】"))
+
+      # Unknown bare slash commands and commands/mentions aimed at other bots
+      # (including username-prefix collisions) must stay context_only and never
+      # create a privacy chat binding or wake the Router.
+      for {id, text} <- [
+            {4411, "/order_lookup 12345"},
+            {4412, "/status"},
+            {4413, "/help"},
+            {4414, "/newgpttask@other_bot check queue"},
+            {4415, "/order_lookup@other_bot 12345"},
+            {4416, "/order_lookup@bridge_bot_other 12345"},
+            {4417, "@bridge_bot_other check this"},
+            {4418, "/order_lookup@Bridge_Bot_other，查一下"}
+          ] do
+        assert {:error, {:ignored, :external_chat}} =
+                 take.(with_text.(telegram_update(id, chat), text))
+      end
+
+      with_caption = fn update, caption ->
+        update
+        |> update_in(["message"], &Map.delete(&1, "text"))
+        |> put_in(["message", "caption"], caption)
+      end
+
+      assert {:error, {:ignored, :external_chat}} =
+               take.(with_caption.(telegram_update(4419, chat), "/order_lookup 12345"))
+
+      assert :none = SalixStore.PrivacyCftBindings.get(group_id, "tg-allowed", "-1001")
 
       reply =
         telegram_update(444, chat)
@@ -19885,19 +19943,56 @@ defmodule SalixIM.ProviderTest do
           "from" => %{"id" => 900, "is_bot" => true, "username" => "bridge_bot"}
         })
 
+      text_mention =
+        telegram_update(446, chat)
+        |> with_text.("ping bot")
+        |> put_in(["message", "entities"], [
+          %{"type" => "text_mention", "offset" => 0, "length" => 4, "user" => %{"id" => 900}}
+        ])
+
       for update <- [
             with_text.(telegram_update(442, chat), "@Bridge_Bot 今天差额多少"),
-            with_text.(telegram_update(443, chat), "/status"),
+            with_text.(telegram_update(443, chat), "/newgpttask check today's report"),
+            with_text.(telegram_update(445, chat), "/order_lookup@Bridge_Bot 12345"),
+            with_text.(telegram_update(4451, chat), "/order_lookup@Bridge_Bot，查一下"),
+            with_text.(telegram_update(4452, chat), "/order_lookup@Bridge_Bot你好"),
+            with_caption.(telegram_update(4453, chat), "/order_lookup@Bridge_Bot 12345"),
+            text_mention,
             reply
           ],
           do: assert({:ok, :queued} = take.(update))
 
-      assert [mention, "/status", answer] =
+      assert [
+               mention,
+               task_cmd,
+               explicit_cmd,
+               punct_cmd,
+               cjk_cmd,
+               caption_cmd,
+               mentioned_entity,
+               answer
+             ] =
                external_chat_texts(group_id, "tg-allowed", "-1001")
 
       assert mention =~ "今天差额多少"
+      assert task_cmd == "/newgpttask check today's report"
+      assert explicit_cmd == "/order_lookup@Bridge_Bot 12345"
+      assert punct_cmd == "/order_lookup@Bridge_Bot，查一下"
+      assert cjk_cmd == "/order_lookup@Bridge_Bot你好"
+      assert caption_cmd == "/order_lookup@Bridge_Bot 12345"
+      assert mentioned_entity == "ping bot"
       assert answer =~ "这个呢"
       refute_received {:agent_delivery, ^agent_id, _payload, _opts}
+
+      # Private chats still wake on any bare slash command.
+      private_chat = %{"id" => 42, "type" => "private", "username" => "alice"}
+
+      assert {:ok, :queued} =
+               take.(with_text.(telegram_update(447, private_chat), "/order_lookup 12345"))
+
+      settle_receive({:agent_delivery, ^agent_id, payload, opts})
+      refute opts[:no_wake]
+      assert payload.content =~ "/order_lookup 12345"
     end
 
     test "a watched group gives chatter that does not address the bot to group triage",
@@ -20234,6 +20329,16 @@ defmodule SalixIM.ProviderTest do
           "chat" => %{"id" => -1002, "type" => "supergroup", "title" => "Bot Arena"},
           "from" => %{"id" => 43, "is_bot" => false, "username" => "bob"}
         }
+      },
+      %{
+        "update_id" => 303,
+        "message" => %{
+          "message_id" => 9,
+          "date" => 1_700_000_011,
+          "text" => "/order_lookup 12345",
+          "chat" => %{"id" => -1002, "type" => "supergroup", "title" => "Bot Arena"},
+          "from" => %{"id" => 43, "is_bot" => false, "username" => "bob"}
+        }
       }
     ])
 
@@ -20246,7 +20351,7 @@ defmodule SalixIM.ProviderTest do
     assert {:ok, updated} =
              SalixIM.ProviderConnects.get_active_connect_by_id(group_id, "tg-runtime", "telegram")
 
-    assert updated["updates_offset"] == 303
+    assert updated["updates_offset"] == 304
 
     assert {:ok, %{"title" => "Bot Arena"}} =
              SalixIM.ProviderObservations.get_telegram_chat("tg-runtime", "-1002")

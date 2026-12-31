@@ -1,3 +1,4 @@
+import { attachmentErrorMessage } from "../attachmentFailure";
 import type { CommaLocale } from "@comma/i18n";
 import {
   chatThreadSummarySchema,
@@ -808,6 +809,42 @@ describe("ConversationChannel", () => {
     ).toBeUndefined();
   });
 
+  it.each(["same page", "stream"])(
+    "removes Worker references to a handoff on the %s",
+    (delivery) => {
+      const handoff = taskMessage("switch", {
+        seq: 1,
+        actor_type: "system",
+        role_label: "runtime",
+        metadata: { message_type: "task_run_switched" },
+      });
+      const reply = taskMessage("reply", {
+        seq: 2,
+        role_label: "worker",
+        reply_to_message_id: "switch",
+        thread_root_message_id: "switch",
+        reply_preview: {
+          message_id: "switch",
+          role: "assistant",
+          actor_type: "system",
+          text: "Handoff",
+        },
+      });
+      const messages =
+        delivery === "stream"
+          ? normalizeServerMessages(
+              [reply],
+              normalizeServerMessages([handoff], [], "agent_task"),
+              "agent_task"
+            )
+          : normalizeServerMessages([handoff, reply], [], "agent_task");
+      expect(messages.map((m) => m.messageId)).toEqual(["switch", "reply"]);
+      expect(messages[1]?.replyToMessageId).toBeUndefined();
+      expect(messages[1]?.threadRootMessageId).toBeUndefined();
+      expect(messages[1]?.replyPreview).toBeUndefined();
+    }
+  );
+
   it("normalizes matching reply_preview excerpts, drops mismatched ones, and updates on change", () => {
     const base: SalixMessage = {
       actor_type: "agent",
@@ -1546,6 +1583,11 @@ describe("ConversationChannel", () => {
     api.resolvePoll(1, task([command, blocked, switched], 2));
     await flushMicrotasks();
     expect(projected().taskRunBlocked).toBeUndefined();
+    expect(channel.getSnapshot().serverMessages.at(-1)?.messageId).toBe("switched");
+    const { messages, serverMessages } = projected();
+    for (const list of [messages, serverMessages]) {
+      expect(list.map((m) => m.messageId)).toEqual(["command", "blocked"]);
+    }
     // Where it runs now comes with the Task's stream, opened again after each read.
     expect(api.taskStreams).toHaveLength(2);
 
@@ -2883,7 +2925,7 @@ describe("ConversationChannel", () => {
     await expect(capSend).rejects.toThrow("billing_unavailable");
     expect(teamChannel.getSnapshot().pending[0]).toMatchObject({
       error:
-        "你在该公司工作空间的个人当月限额已用完，新请求已暂停，进行中的调用仍会结算。请联系组织管理员调整额度。",
+        "你在该团队工作区的个人当月限额已用完，新请求已暂停，进行中的调用仍会结算。联系组织管理员调整额度。",
       failureAction: "billing",
       status: "failed",
     });
@@ -2900,7 +2942,7 @@ describe("ConversationChannel", () => {
     await expect(poolSend).rejects.toThrow("billing_unavailable");
     expect(teamChannel.getSnapshot().pending[1]).toMatchObject({
       error:
-        "本周期公司工作空间共享额度池已用完，新请求已暂停，进行中的调用仍会结算。请联系组织管理员。",
+        "本周期团队工作区共享额度池已用完，新请求已暂停，进行中的调用仍会结算。联系组织管理员。",
       failureAction: "billing",
       status: "failed",
     });
@@ -3385,6 +3427,12 @@ describe("ConversationChannel", () => {
     expect(
       channel.getSnapshot().draftAttachments.map((attachment) => attachment.status)
     ).toEqual([...Array(MAX_ATTACHMENTS_PER_MESSAGE).fill("uploading"), "failed"]);
+    const overflow = channel.getSnapshot().draftAttachments.at(-1)?.error;
+    expect(overflow).toEqual({ code: "too_many" });
+    expect(attachmentErrorMessage(overflow, "zh-CN")).toBe("一条消息最多包含 8 个附件");
+    expect(attachmentErrorMessage(overflow, "en")).toBe(
+      "A message can include up to 8 attachments"
+    );
     expect(api.client.storeConversationFile).toHaveBeenCalledTimes(
       MAX_ATTACHMENTS_PER_MESSAGE
     );
@@ -3646,8 +3694,12 @@ describe("ConversationChannel", () => {
 
   it("maps CoreError timeout and network upload failures to localized messages", async () => {
     for (const [locale, expectedTimeout, expectedNetwork] of [
-      ["en", "Upload timed out", "Network error, couldn’t upload"],
-      ["zh-CN", "上传超时", "网络错误，上传失败"],
+      [
+        "en",
+        "Upload timed out",
+        "Couldn’t upload attachment. Check your connection and try again.",
+      ],
+      ["zh-CN", "上传超时", "附件上传失败。检查网络后重试。"],
     ] as const) {
       const api = createConversationApi();
       const channel = createChannel(api, {
@@ -3663,16 +3715,22 @@ describe("ConversationChannel", () => {
       await flushMicrotasks();
       expect(channel.getSnapshot().draftAttachments[0]).toMatchObject({
         status: "failed",
-        error: expectedTimeout,
+        error: { code: "timeout" },
       });
 
+      expect(
+        attachmentErrorMessage(channel.getSnapshot().draftAttachments[0]?.error, locale)
+      ).toBe(expectedTimeout);
       channel.attachFiles([{ name: "doc.pdf", size: 256, data: new Blob(["pdf"]) }]);
       api.rejectUpload(1, new CoreError("network", "Failed to fetch"));
       await flushMicrotasks();
       expect(channel.getSnapshot().draftAttachments[1]).toMatchObject({
         status: "failed",
-        error: expectedNetwork,
+        error: { code: "network" },
       });
+      expect(
+        attachmentErrorMessage(channel.getSnapshot().draftAttachments[1]?.error, locale)
+      ).toBe(expectedNetwork);
     }
   });
 
@@ -3686,7 +3744,7 @@ describe("ConversationChannel", () => {
     api.rejectUpload(0, new CommaApiError(413, "file_too_large"));
     await flushMicrotasks();
     expect(channel.getSnapshot().draftAttachments).toMatchObject([
-      { error: "The file exceeds the 10 MB limit", status: "failed" },
+      { error: { code: "too_large", limit: 10000000 }, status: "failed" },
     ]);
 
     await expect(start(channel.send("send anyway"))).resolves.toBeUndefined();
@@ -3733,8 +3791,8 @@ describe("ConversationChannel", () => {
 
     expect(api.uploadCalls).toHaveLength(1);
     expect(channel.getSnapshot().draftAttachments).toMatchObject([
-      { error: "This file type is not supported", status: "failed" },
-      { error: "The file exceeds the 10 MB limit", status: "failed" },
+      { error: { code: "unsupported" }, status: "failed" },
+      { error: { code: "too_large", limit: 10000000 }, status: "failed" },
       { name: "notes.txt", status: "uploading" },
     ]);
 
@@ -3746,7 +3804,7 @@ describe("ConversationChannel", () => {
     ]);
   });
 
-  it("localizes attachment validation with the channel's explicit locale", () => {
+  it("localizes attachment validation with an explicit locale", () => {
     const api = createConversationApi();
     const channel = createChannel(api, {
       locale: "zh-CN",
@@ -3755,9 +3813,9 @@ describe("ConversationChannel", () => {
 
     channel.attachFiles([{ name: "script.exe", size: 1, data: new Blob(["x"]) }]);
 
-    expect(channel.getSnapshot().draftAttachments).toMatchObject([
-      { error: "不支持此文件类型", status: "failed" },
-    ]);
+    expect(
+      attachmentErrorMessage(channel.getSnapshot().draftAttachments[0]?.error, "zh-CN")
+    ).toBe("不支持此文件类型");
     expect(api.uploadCalls).toHaveLength(0);
   });
 
@@ -3768,7 +3826,7 @@ describe("ConversationChannel", () => {
     channel.attachFiles([{ name: "IMG_0001.HEIC", size: 3, data: new Blob(["x"]) }]);
 
     expect(channel.getSnapshot().draftAttachments).toMatchObject([
-      { error: "This file type is not supported", status: "failed" },
+      { error: { code: "unsupported" }, status: "failed" },
     ]);
     expect(api.uploadCalls).toHaveLength(0);
   });
@@ -3824,7 +3882,7 @@ describe("ConversationChannel", () => {
 
     expect(api.uploadCalls).toHaveLength(0);
     expect(channel.getSnapshot().draftAttachments).toMatchObject([
-      { error: "Upload failed", status: "failed" },
+      { error: { code: "upload" }, status: "failed" },
     ]);
   });
 

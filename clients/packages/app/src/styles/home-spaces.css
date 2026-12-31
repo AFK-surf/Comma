@@ -902,20 +902,17 @@
   animation: comma-widget-refresh-spin 750ms steps(45, end) infinite;
 }
 
-.comma-widget-panel-refreshing svg {
+.comma-widget-panel-refreshing svg,
+.comma-widget-button-refreshing svg {
   animation: comma-widget-refresh-spin 750ms steps(45, end) infinite;
 }
 
-/* Mutual exclusion in the shared 28x28 corner slot: avoid double border/shadow on desktop hover/focus/menu. */
-.comma-widget:focus-within .comma-widget-refreshing,
-.comma-widget[data-menu-open="true"] .comma-widget-refreshing {
+/* Mutual exclusion in the shared 28x28 corner slot: keep the refreshing spinner visible while
+   hovering the card body or focusing in-card controls, and only yield when the user opens the
+   menu or directly hovers/focuses the corner actions button. */
+.comma-widget[data-menu-open="true"] .comma-widget-refreshing,
+.comma-widget-refreshing:has(+ .comma-widget-more:is(:hover, :focus-visible)) {
   opacity: 0;
-}
-
-@media (hover: hover) and (pointer: fine) {
-  .comma-widget:hover .comma-widget-refreshing {
-    opacity: 0;
-  }
 }
 
 /* On touch devices, surface the refreshing spinner instead of burying it behind the always-visible more button. */
@@ -935,7 +932,8 @@
 
 @media (prefers-reduced-motion: reduce) {
   .comma-widget-refreshing svg,
-  .comma-widget-panel-refreshing svg {
+  .comma-widget-panel-refreshing svg,
+  .comma-widget-button-refreshing svg {
     animation: none;
   }
 }
@@ -950,7 +948,7 @@
   pointer-events: none !important;
 }
 
-.comma-widget:focus-within .comma-widget-more,
+.comma-widget:not([data-refreshing="true"]):focus-within .comma-widget-more,
 .comma-widget[data-menu-open="true"] .comma-widget-more {
   opacity: 1;
   pointer-events: auto;
@@ -959,7 +957,19 @@
 }
 
 @media (hover: hover) and (pointer: fine) {
-  .comma-widget:hover .comma-widget-more {
+  .comma-widget:not([data-refreshing="true"]):hover .comma-widget-more {
+    opacity: 1;
+    pointer-events: auto;
+    transition: opacity var(--motion-duration-feedback-in)
+      var(--motion-easing-surface-smooth-out);
+  }
+
+  /* While refreshing, keep the corner hit target active but visually invisible until hovered directly. */
+  .comma-widget[data-refreshing="true"]:hover .comma-widget-more {
+    pointer-events: auto;
+  }
+
+  .comma-widget[data-refreshing="true"] .comma-widget-more:is(:hover, :focus-visible) {
     opacity: 1;
     pointer-events: auto;
     transition: opacity var(--motion-duration-feedback-in)
@@ -969,6 +979,10 @@
   .comma-widget-corner:hover {
     background: color-mix(in srgb, var(--color-text-primary) 5%, var(--space-card));
     color: var(--color-text-primary);
+  }
+
+  .comma-widget-grip:hover svg {
+    fill: color-mix(in srgb, var(--color-text-primary) 45%, var(--space-card));
   }
 }
 
@@ -988,36 +1002,151 @@
   opacity: 0.35;
 }
 
-.comma-widget-sizes {
+/* How far the corner a widget is pulled by is there, and the place cut out for it. */
+@property --comma-grip-shown {
+  syntax: "<number>";
+  inherits: false;
+  initial-value: 0;
+}
+
+/* Lies along the corner a widget is pulled larger or smaller by, half on it and
+   half off (`widgetResize.ts`). */
+.comma-widget-grip {
   position: absolute;
-  z-index: 2;
-  bottom: 12px;
-  left: 50%;
-  display: flex;
-  padding: 2px;
-  border-radius: var(--radius-md);
-  background: var(--space-card);
-  box-shadow:
-    0 0 0 0.5px var(--space-line),
-    var(--shadow-xs);
-  transform: translateX(-50%);
-}
-
-.comma-widget-sizes button {
-  height: 24px;
-  padding-inline: var(--spacing-md);
+  z-index: 3;
+  right: -6px;
+  bottom: -6px;
+  width: 32px;
+  height: 32px;
+  padding: 0;
   border: 0;
-  border-radius: 6px;
   background: none;
-  color: var(--color-text-tertiary);
-  cursor: pointer;
-  font-size: var(--text-xs);
-  font-weight: var(--font-weight-medium);
+  cursor: nwse-resize;
+  opacity: var(--comma-grip-shown);
+  outline: none;
+  touch-action: none;
 }
 
-.comma-widget-sizes button[aria-pressed="true"] {
-  background: color-mix(in srgb, var(--color-text-primary) 8%, transparent);
-  color: var(--color-text-primary);
+/* What it casts, but not under it: it is seen through. The outline that casts it
+   is a card's width to the side, where the mask leaves nothing of it. */
+.comma-widget-grip svg {
+  --comma-grip-cast: 20%;
+  display: block;
+  overflow: visible;
+  width: 100%;
+  height: 100%;
+  filter: drop-shadow(
+    160px 1px 1px color-mix(in srgb, #000 var(--comma-grip-cast), transparent)
+  );
+  mask:
+    url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='-6 -6 32 32'%3E%3Cpath d='M24 0A24 24 0 0 1 0 24A4 4 0 0 1 0 16A16 16 0 0 0 16 0A4 4 0 0 1 24 0Z'/%3E%3C/svg%3E")
+      0 0 / 32px 32px no-repeat no-clip exclude,
+    linear-gradient(#000 0 0) -8px -8px / 48px 48px no-repeat no-clip;
+  pointer-events: none;
+
+  @variant dark {
+    --comma-grip-cast: 50%;
+  }
+}
+
+.comma-widget-grip path {
+  translate: -160px 0;
+}
+
+/* The card's own colour, seen through, over the ground with more of its colour
+   (`gripOutline`, 6px in). The page's fade (`mask-image`) keeps the ground from
+   any `backdrop-filter` in it, so half of what shows is the ground itself and
+   half is its colour at 2.6 times the chroma: together `saturate(180%)`. */
+.comma-widget-grip::after {
+  --comma-grip-card: 75%;
+  position: absolute;
+  inset: 0;
+  background:
+    linear-gradient(
+      color-mix(in srgb, var(--space-card) var(--comma-grip-card), transparent) 0 0
+    ),
+    oklch(from var(--comma-chrome-bg) l calc(c * 2.6) h / 0.5);
+  clip-path: path(
+    "M30 6A24 24 0 0 1 6 30A4 4 0 0 1 6 22A16 16 0 0 0 22 6A4 4 0 0 1 30 6Z"
+  );
+  content: "";
+  pointer-events: none;
+
+  @variant dark {
+    --comma-grip-card: 85%;
+  }
+}
+
+:is(.comma-widget-grip:hover, .comma-widget[data-sizing] .comma-widget-grip)::after {
+  --comma-grip-card: 95%;
+}
+
+.comma-widget-grip:focus-visible::after {
+  background: color-mix(in srgb, var(--color-text-primary) 45%, var(--space-card));
+}
+
+/* The card is cut away about the corner's outline (`gripOutline`, 3px round it):
+   nothing is drawn there, so the ground under the card shows. */
+.comma-widget-plate:has(~ .comma-widget-grip) {
+  mask:
+    linear-gradient(rgb(0 0 0 / calc(1 - var(--comma-grip-shown)))) no-clip add,
+    url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='-8 -8 38 38'%3E%3Cpath d='M24 0A24 24 0 0 1 0 24A4 4 0 0 1 0 16A16 16 0 0 0 16 0A4 4 0 0 1 24 0Z' stroke='%23000' stroke-width='6'/%3E%3C/svg%3E")
+      right -10px bottom -10px / 38px 38px no-repeat no-clip exclude,
+    linear-gradient(#000 0 0) no-clip;
+}
+
+:is(.comma-widget-grip, .comma-widget-plate:has(~ .comma-widget-grip)) {
+  --comma-grip-shown: 1;
+
+  transition: --comma-grip-shown var(--motion-duration-feedback-in)
+    var(--motion-easing-surface-smooth-out);
+}
+
+/* Beside the button at the other corner: as the pointer or the keys come to the
+   card. A finger has it while the layout is edited. Not while the card is off
+   the grid, or its menu is there. */
+.comma-widget-grid:not([data-editing])
+  .comma-widget:not([data-sizing], :focus-within, :hover)
+  :is(.comma-widget-grip, .comma-widget-plate:has(~ .comma-widget-grip)),
+.comma-widget:is([data-held], [data-menu-open="true"])
+  :is(.comma-widget-grip, .comma-widget-plate:has(~ .comma-widget-grip)) {
+  --comma-grip-shown: 0;
+
+  pointer-events: none;
+  transition: --comma-grip-shown var(--motion-duration-feedback-out)
+    var(--motion-easing-sharp-in);
+}
+
+@media not ((hover: hover) and (pointer: fine)) {
+  .comma-widget-grid:not([data-editing])
+    .comma-widget:not([data-sizing], :focus-within)
+    :is(.comma-widget-grip, .comma-widget-plate:has(~ .comma-widget-grip)) {
+    --comma-grip-shown: 0;
+
+    pointer-events: none;
+  }
+}
+
+[data-sizing] .comma-widget {
+  cursor: nwse-resize;
+}
+
+/* What is passed over takes nothing from the pull, and shows no corner of its own. */
+[data-sizing] :is(iframe, .comma-widget:not([data-sizing]) .comma-widget-lift) {
+  pointer-events: none;
+}
+
+/* As large as it is pulled, and so is what it shows. */
+.comma-widget[data-sizing] {
+  z-index: 3;
+}
+
+.comma-widget[data-sizing] > .comma-widget-lift {
+  width: 100%;
+  height: 100%;
+  min-height: 0;
+  max-height: none;
+  aspect-ratio: auto;
 }
 
 /* What a widget says at a glance: one reading, and a line on what it is. */
@@ -3055,6 +3184,55 @@ button.comma-widget-glance:disabled {
   padding: var(--spacing-3xl) var(--spacing-xl);
 }
 
+/* The gap over the row is each action's own, so a row with none takes no room. */
+.comma-widget-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  column-gap: var(--spacing-md);
+}
+
+.comma-widget-actions .comma-widget-to-home,
+.comma-widget-proposal-action {
+  margin-top: var(--spacing-md);
+}
+
+/* As tall and round as Add to Home beside it, in the ink of a card's primary button. */
+.comma-widget-proposal-action {
+  display: inline-flex;
+  height: 28px;
+  align-items: center;
+  padding-inline: var(--spacing-lg);
+  border: 0;
+  border-radius: var(--radius-full);
+  background: var(--color-text-primary);
+  color: var(--color-bg-primary);
+  cursor: pointer;
+  font: inherit;
+  font-size: var(--text-xs);
+  font-weight: 500;
+  line-height: 1;
+  outline: none;
+  white-space: nowrap;
+  transition: background-color var(--motion-duration-micro)
+    var(--motion-easing-surface-smooth-out);
+}
+
+.comma-widget-proposal-action:disabled {
+  cursor: default;
+  opacity: 0.5;
+}
+
+.comma-widget-proposal-action:focus-visible {
+  box-shadow: var(--shadow-focus-gray-shadow-xs);
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .comma-widget-proposal-action:not(:disabled):hover {
+    background: var(--color-text-secondary);
+  }
+}
+
 .comma-widget-to-home {
   display: inline-flex;
   min-width: 0;
@@ -3472,6 +3650,8 @@ button.comma-widget-glance:disabled {
 @media (prefers-reduced-motion: reduce) {
   .comma-widget-lift,
   .comma-widget-corner,
+  .comma-widget-grip,
+  .comma-widget-plate,
   .comma-widget-spotlight,
   .comma-widget-menu-popover,
   .comma-composer-veil,
@@ -3494,6 +3674,8 @@ button.comma-widget-glance:disabled {
 :root[data-comma-reduced-motion="true"] {
   .comma-widget-lift,
   .comma-widget-corner,
+  .comma-widget-grip,
+  .comma-widget-plate,
   .comma-widget-spotlight,
   .comma-widget-menu-popover,
   .comma-composer-veil,

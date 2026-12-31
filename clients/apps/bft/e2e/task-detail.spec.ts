@@ -648,8 +648,8 @@ test("adds, changes and deletes the task's schedule", async ({ page: browser }) 
 
   await details.getByRole("button", { name: "Delete schedule" }).click();
   await browser
-    .getByRole("dialog", { name: "Delete schedule" })
-    .getByRole("button", { name: "Delete" })
+    .getByRole("dialog", { name: "Delete schedule for “Refund above the limit”?" })
+    .getByRole("button", { name: "Delete schedule" })
     .click();
   await expect(details.getByText("This task does not repeat.")).toBeVisible();
   await expect(details.getByRole("button", { name: "Add schedule" })).toBeVisible();

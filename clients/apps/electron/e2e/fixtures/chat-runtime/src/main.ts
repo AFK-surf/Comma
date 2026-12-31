@@ -1,4 +1,3 @@
-import { baseLocale } from "@comma/i18n";
 import { getNativeBridge } from "@comma/native-bridge";
 import { sessionProductLease, type SessionProductLease } from "@comma/session-contract";
 import { CoreConversationChannel } from "../../../../../../packages/app/src/components/chat/channel/CoreConversationChannel";
@@ -15,7 +14,6 @@ const channel = new CoreConversationChannel({
   client: core,
   conversationId: "cnv-public-runtime-b",
   groupId: "grp1_1720000000000000003_1720000000000000004",
-  locale: baseLocale,
   session: productLease,
   workspaceId: "ws-runtime-b",
 });

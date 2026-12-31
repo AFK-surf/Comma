@@ -438,4 +438,73 @@ defmodule SalixWeb.StationTaskIndexTest do
 
     assert StationTaskIndex.list(group, [conn.device_id]) == []
   end
+
+  test "transient directory tuple errors map to retryable rate_limited without crashing encoding" do
+    view = %{device_id: "dev_transient", group_id: "grp_transient"}
+    transient = {:stillfail_directory_unavailable, "connection pool checkout timeout"}
+
+    {reply, log} =
+      ExUnit.CaptureLog.with_log(fn ->
+        SalixWeb.ConnectorSocket.index_error_reply("idx-1", "task.index", transient, nil, view)
+      end)
+
+    assert reply == %{"id" => "idx-1", "type" => "error", "error" => "rate_limited"}
+    assert is_binary(SalixEnv.Protocol.encode(reply))
+    assert log =~ "connector index rejected: method=task.index"
+    assert log =~ ":stillfail_directory_unavailable"
+
+    {silent_reply, silent_log} =
+      ExUnit.CaptureLog.with_log(fn ->
+        SalixWeb.ConnectorSocket.index_error_reply(
+          "idx-2",
+          "task.index",
+          :rate_limited,
+          nil,
+          view
+        )
+      end)
+
+    assert silent_reply == %{"id" => "idx-2", "type" => "error", "error" => "rate_limited"}
+    assert silent_log == ""
+
+    assert SalixWeb.ConnectorSocket.index_error_code(:not_this_group) == "not_this_group"
+    assert SalixWeb.ConnectorSocket.index_error_code("invalid_page") == "invalid_page"
+
+    assert SalixWeb.ConnectorSocket.index_error_code({:too_many_tasks, 50_000}) ==
+             "too_many_tasks"
+
+    assert SalixWeb.ConnectorSocket.index_error_code({123, :unexpected}) == "internal_error"
+  end
+
+  test "run_index_request maps repo errors and pool exits to retryable rate_limited" do
+    view = %{device_id: "dev_pool", group_id: "grp_pool"}
+
+    {err_reply, err_log} =
+      ExUnit.CaptureLog.with_log(fn ->
+        SalixWeb.ConnectorSocket.run_index_request("idx-db", "task.index", nil, view, fn ->
+          raise DBConnection.ConnectionError, message: "connection not available"
+        end)
+      end)
+
+    assert err_reply == %{"id" => "idx-db", "type" => "error", "error" => "rate_limited"}
+    assert err_log =~ "connector index rejected: method=task.index"
+    assert err_log =~ ":repo_unavailable"
+
+    {exit_reply, exit_log} =
+      ExUnit.CaptureLog.with_log(fn ->
+        SalixWeb.ConnectorSocket.run_index_request("idx-exit", "stats.index", nil, view, fn ->
+          exit({:timeout, :pool_checkout})
+        end)
+      end)
+
+    assert exit_reply == %{"id" => "idx-exit", "type" => "error", "error" => "rate_limited"}
+    assert exit_log =~ "connector index rejected: method=stats.index"
+    assert exit_log =~ ":repo_unavailable"
+
+    assert catch_exit(
+             SalixWeb.ConnectorSocket.run_index_request("idx-sd", "task.index", nil, view, fn ->
+               exit({:shutdown, :closing})
+             end)
+           ) == {:shutdown, :closing}
+  end
 end

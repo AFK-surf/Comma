@@ -39,6 +39,23 @@ pub fn space_theme_scope(theme : () -> comma_app_state::SpaceTheme) -> comma_ui:
 }
 
 ///|
+/// The chrome a part of the app stands on: the window's, which the Space the app is in tells (`HomePager::ground`), or the
+/// own one of a frame that is only looked at, which tells the window nothing (`app_frame`).
+let chrome_here : ui::Context[comma_ui::ThemeScope] = ui::Context::new(fn() { comma_ui::shell_chrome })
+
+///|
+/// What `make` makes and answers, made on the chrome `v` stands on.
+fn on_chrome[T](v : view::View, make : () -> T) -> T {
+  comma_ui::theme_scope(chrome_here.untracked(v), make)
+}
+
+// (a chrome on a Space of `theme`, light or dark and in its hue as the window's would be told)
+fn space_chrome_scope(theme : () -> comma_app_state::SpaceTheme) -> comma_ui::ThemeScope {
+  let own = space_theme_scope(theme)
+  comma_ui::ThemeScope::new(fn() { if own.is_dark() { comma_ui::ScopeMode::ScopeDark } else { comma_ui::ScopeMode::ScopeLight } }, hue=fn() { own.sample() }, chrome=true)
+}
+
+///|
 /// A card's ground in a Space of `tokens`: Plain, which has no ground of its own, takes the shell's.
 fn space_card_ground(tokens : comma_app_state::SpaceChromeTokens) -> Int64 {
   if tokens.hue is None { comma_ui::window_surface() } else { tokens.card }

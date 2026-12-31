@@ -46,6 +46,7 @@ test "plugin attempt: a page the host refuses at once lets that attempt go and s
     (r.settle)()
     r.answer("POST", PCB_AT + "/github/install", 200, "{\"plugin\":" + pcb_plugin("github", false) + ",\"authorization\":{\"authorizationUrl\":\"https://github.example/a\",\"state\":\"st_1\"}}")
     debug_assert(r.h.core.plugin_attempt().is_none(), "the attempt let go")
+    debug_assert(r.b.model.plugin_install_failed.get() == [("ws_1", "github")])
     let words = if origin == "onboarding" { comma_app::msg("plugins_install_failed_app") } else { comma_app::msg("plugins_install_failed") }
     debug_assert(r.toast() == (words, "", true), "said: " + r.toast().0)
     r.wait(10000L)
@@ -57,6 +58,7 @@ test "plugin attempt: a page the host refuses at once lets that attempt go and s
   g.h.cmd(comma_core::CoreCmd::ReauthorizePlugin(comma_core::PluginAsk::{ ..comma_core::plugin_ask("ws_1", "linear"), connection: "conn_1" }))
   (g.settle)()
   g.answer("POST", PCB_AT + "/linear/reauthorize", 200, "{\"plugin\":" + pcb_plugin("linear", true) + ",\"authorization\":{\"authorizationUrl\":\"https://linear.example/a\",\"state\":\"ra_1\"}}")
+  debug_assert(g.b.model.plugin_install_failed.get().length() == 0)
   debug_assert(g.toast() == (comma_app::msg("plugins_reauthorize_failed"), "", true) && g.asks("POST", PCB_AT + "/linear/personal-sources/cancel") == 1, "let go and said")
   g.b.assert_current()
 }
@@ -104,22 +106,42 @@ test "plugin attempt: the next account's page refused at once is said, its sign-
   r.answer("POST", PCB_AT + "/google/install", 200, "{\"plugin\":" + pcb_plugin("google", false) + ",\"authorization\":{\"authorizationUrl\":\"https://example.com/b\",\"state\":\"s2\"}}")
   debug_assert(r.h.core.plugin_attempt() is Some(_) && r.toast() == (comma_app::msg("plugins_install_failed"), "", true), "said, still waited on")
   // (pluginInstall.tsx:213-233: refused, its request unanswered in 30 s, its sign-in given up)
+  debug_assert(r.b.model.plugin_install_failed.get().length() == 0)
   let g = pab_home()
-  g.h.cmd(comma_core::CoreCmd::InstallPlugin(comma_core::plugin_ask("ws_1", "github", origin="onboarding")))
+  let failed = fn() { g.b.model.plugin_install_failed.get() == [("ws_1", "github")] }
+  g.b.act(comma_app_state::AppAction::InstallPlugin("github", "onboarding", "ws_1"))
+  debug_assert(g.b.model.plugin_install_failed.get().length() == 0)
   (g.settle)()
   g.answer("POST", PCB_AT + "/github/install", 403, "{\"error\":\"plugin_forbidden\"}")
+  debug_assert(failed())
   debug_assert(g.toast().0 == comma_app::msg("plugins_install_failed_app"), g.toast().0)
-  g.h.cmd(comma_core::CoreCmd::InstallPlugin(comma_core::plugin_ask("ws_1", "github", origin="onboarding")))
+  g.b.act(comma_app_state::AppAction::InstallPlugin("github", "onboarding", "ws_1"))
+  debug_assert(g.b.model.plugin_install_failed.get().length() == 0)
   (g.settle)()
   g.wait(31000L)
+  debug_assert(failed())
   debug_assert(g.toast().0 == comma_app::msg("plugins_install_request_timed_out_app"), g.toast().0)
-  g.h.cmd(comma_core::CoreCmd::InstallPlugin(comma_core::plugin_ask("ws_1", "github", origin="onboarding")))
+  g.b.act(comma_app_state::AppAction::InstallPlugin("github", "onboarding", "ws_1"))
+  debug_assert(g.b.model.plugin_install_failed.get().length() == 0)
   (g.settle)()
   g.answer("POST", PCB_AT + "/github/install", 200, "{\"plugin\":" + pcb_plugin("github", false) + ",\"authorization\":{\"state\":\"st_1\"}}")
   g.wait(121000L)
+  debug_assert(failed())
   debug_assert(g.toast().0 == comma_app::msg("plugins_install_authorization_timed_out_app"), g.toast().0)
   r.b.assert_current()
   g.b.assert_current()
+}
+
+test "plugin attempt: a catalog confirms installation only in its own workspace" {
+  let r = pcb_run()
+  let m = r.b.model
+  r.b.act(comma_app_state::AppAction::InstallPlugin("github", "onboarding", "ws_1"))
+  r.answer("POST", PCB_AT + "/github/install", 403, "{\"error\":\"plugin_forbidden\"}")
+  debug_assert(m.plugin_install_failed.get() == [("ws_1", "github")])
+  m.act(comma_app_state::AppAction::PluginInstallFailed("ws_2", "GitHub"))
+  r.answer("GET", PCB_AT, 200, pcb_catalog(true, false))
+  debug_assert(m.plugin_install_failed.get() == [("ws_2", "github")])
+  r.b.assert_current()
 }
 
 test "plugin attempt: a scan's end and an install's failure before one step of the bridge are said in that order" {
@@ -129,6 +151,7 @@ test "plugin attempt: a scan's end and an install's failure before one step of t
   debug_assert(r.h.respond("POST", PCB_AT + "/feishu/install", 200, "{\"plugin\":" + pcb_plugin("feishu", false) + ",\"authorization\":null,\"registration\":{\"state\":\"denied\"}}"), "the scan refused")
   debug_assert(r.h.respond("POST", PCB_AT + "/github/install", 403, "{\"error\":\"plugin_forbidden\"}"), "the install refused")
   (r.settle)()
+  debug_assert(r.b.model.plugin_install_failed.get() == [("ws_1", "feishu"), ("ws_1", "github")])
   let said : Array[String] = []
   for n in r.b.model.ui.notice_queue.get() {
     said.push(n.title)

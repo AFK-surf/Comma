@@ -567,3 +567,21 @@ pub fn Store::entry_authors_by_ts(
     None => Ok(Map::new())
   }
 }
+
+/// Aggregate `(count, max_at, max_rowid)` per `job_id` from `job_notices` in one SQL pass,
+/// enabling lightweight job change fingerprinting without per-job N+1 queries.
+pub fn Store::job_notice_summaries(
+  self : Store,
+) -> Result[Map[String, (Int64, Int64, Int64)], StoreError] {
+  let out : Map[String, (Int64, Int64, Int64)] = Map::new()
+  match self.db.each_row_args(
+    "SELECT job_id, COUNT(*), COALESCE(MAX(at), 0), COALESCE(MAX(rowid), 0) FROM job_notices GROUP BY job_id",
+    [],
+    fn(cur : sql_db::RowCursor) {
+      out.set(cur.str(0), (cur.raw_i64(1), cur.raw_i64(2), cur.raw_i64(3)))
+    },
+  ) {
+    Ok(_) => Ok(out)
+    Err(e) => Err(sql_err(e))
+  }
+}

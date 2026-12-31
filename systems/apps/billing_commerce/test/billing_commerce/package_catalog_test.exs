@@ -110,6 +110,47 @@ defmodule BillingCommerce.PackageCatalogTest do
     refute Map.has_key?(listed_versions, "comma_expired")
   end
 
+  test "exact version filter keeps the joined catalog and issuance conditions" do
+    assert {:ok, _} =
+             PackageCatalog.create_package_version(
+               version_attrs("comma_monthly", "old")
+               |> Map.put(:expires_at, ~U[2026-06-19 00:00:00Z])
+             )
+
+    assert {:ok, _} =
+             PackageCatalog.create_package_version(
+               version_attrs("comma_monthly", "new")
+               |> Map.put(:effective_at, ~U[2026-06-19 00:00:00Z])
+             )
+
+    filters = %{issuable_only?: true, at: ~U[2026-06-20 00:00:00Z], surface: "comma"}
+    assert {:ok, %{data: rows}} = PackageCatalog.list_package_versions(filters)
+    expected = Enum.filter(rows, &(&1.package_code == "comma_monthly" and &1.version == "new"))
+    assert [%{package_name: "Comma Monthly"}] = expected
+
+    assert {:ok, %{data: ^expected}} =
+             PackageCatalog.list_package_versions(
+               Map.put(filters, :version_key, {"comma_monthly", "new"})
+             )
+
+    assert {:ok, %{data: []}} =
+             PackageCatalog.list_package_versions(
+               Map.put(filters, :version_key, {"comma_monthly", "old"})
+             )
+
+    assert {:ok, _} =
+             PackageCatalog.create_package(%{
+               code: "comma_monthly",
+               surface: "comma",
+               status: "inactive"
+             })
+
+    assert {:ok, %{data: []}} =
+             PackageCatalog.list_package_versions(
+               Map.put(filters, :version_key, {"comma_monthly", "new"})
+             )
+  end
+
   defp seed_package(code) do
     {:ok, _} =
       PackageCatalog.create_package(%{

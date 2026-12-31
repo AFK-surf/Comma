@@ -17,7 +17,7 @@
     <string name="thread_reply_hint">Reply…</string>
     <string name="thread_send">Send</string>
     <string name="thread_open_in_chat">View in chat</string>
-    <string name="thread_load_failed">Couldn\'t load this thread</string>
+    <string name="thread_load_failed">Couldn\'t load this thread. Check your connection and try again.</string>
     <string name="thread_not_found">This thread no longer exists</string>
     <string name="thread_send_failed">Not sent. Try again.</string>
     <string name="thread_you">You</string>

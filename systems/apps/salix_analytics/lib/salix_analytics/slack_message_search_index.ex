@@ -14,7 +14,15 @@ defmodule SalixAnalytics.SlackMessageSearchIndex do
   @source_path Path.expand("../../priv/slack_semantic/search_source.sql", __DIR__)
   @external_resource @source_path
   @source File.read!(@source_path)
-  @rank_budget [max_rows_to_read: 2_097_152, max_bytes_to_read: 512 * 1024 * 1024]
+  @rank_budget [
+    max_rows_to_read: 2_097_152,
+    max_bytes_to_read: 512 * 1024 * 1024,
+    max_memory_usage: 256 * 1024 * 1024,
+    max_execution_time: 4,
+    max_threads: 2,
+    pool_timeout: 1_000,
+    query_wait_ms: 4_500
+  ]
   @probe_budget [max_rows_to_read: 4_194_304, max_bytes_to_read: 256 * 1024 * 1024]
   @zero_id "00000000-0000-0000-0000-000000000000"
   @component_metadata "tenant_id, group_id, connect_id, connect_generation, workspace_id, channel_id, message_ts_us, component, build_id, message_identity, payload_identity"
@@ -227,26 +235,38 @@ defmodule SalixAnalytics.SlackMessageSearchIndex do
   end
 
   @doc "Rank a finite window of distinct messages; one long attachment cannot fill it."
-  def candidates(scope, connects, query, vector, filters, count) when count in 1..200 do
+  def candidates(scope, connects, query, vector, filters, count, budget_overrides \\ [])
+      when count in 1..200 do
     sql = candidates_sql(filters.mode, filters.kind)
 
-    params = [
-      {"param_tenant_id", scope.tenant_id},
-      {"param_group_id", scope.group_id},
-      {"param_connects",
-       Jason.encode!(Enum.map(connects, &[&1["connect_id"], &1["workspace_id"]]))},
-      {"param_query", query},
-      {"param_vector", Jason.encode!(vector || [])},
-      {"param_oldest", to_string(filters.oldest)},
-      {"param_latest", to_string(filters.latest)},
-      {"param_workspace", filters.workspace},
-      {"param_channel", filters.channel},
-      {"param_sender", Map.get(filters, :sender, "")},
-      {"param_kind", filters.kind},
-      {"param_count", to_string(count)}
-    ]
+    mode_params =
+      case filters.mode do
+        :semantic ->
+          [{"param_vector", Jason.encode!(vector || [])}]
 
-    Transport.query(sql, params, count, @rank_budget)
+        :keyword ->
+          [
+            {"param_query", query},
+            {"param_query_like_lower", query_like_pattern(query)}
+          ]
+      end
+
+    params =
+      [
+        {"param_tenant_id", scope.tenant_id},
+        {"param_group_id", scope.group_id},
+        {"param_connects",
+         Jason.encode!(Enum.map(connects, &[&1["connect_id"], &1["workspace_id"]]))},
+        {"param_oldest", to_string(filters.oldest)},
+        {"param_latest", to_string(filters.latest)},
+        {"param_workspace", filters.workspace},
+        {"param_channel", filters.channel},
+        {"param_sender", Map.get(filters, :sender, "")},
+        {"param_kind", filters.kind},
+        {"param_count", to_string(count)}
+      ] ++ mode_params
+
+    Transport.query(sql, params, count, Keyword.merge(@rank_budget, budget_overrides))
   end
 
   defp scope_filter do
@@ -271,7 +291,10 @@ defmodule SalixAnalytics.SlackMessageSearchIndex do
         message_ts_us, build_id, message_identity, payload_identity,
         positionCaseInsensitiveUTF8(search_text, {query:String}) AS pos
       FROM #{@documents} FINAL #{scope_filter()}
-      WHERE NOT deleted AND ({sender:String}='' OR actor_id={sender:String}) AND pos > 0
+      WHERE NOT deleted
+        AND ({sender:String}='' OR actor_id={sender:String})
+        AND lowerUTF8(search_text) LIKE {query_like_lower:String}
+        AND pos > 0
     )
     """
   end
@@ -285,17 +308,60 @@ defmodule SalixAnalytics.SlackMessageSearchIndex do
     FROM (
       SELECT #{@component_metadata}, unit, positionCaseInsensitiveUTF8(chunk, {query:String}) AS pos
       FROM (
-        SELECT #{@component_metadata}, chunks, kinds
-        FROM #{@table} FINAL #{scope_filter()}  AND file_id != ''
-        WHERE #{current_document_filter()}
-          AND ({kind:String}='' OR has(kinds, {kind:String}))
-          AND arrayExists(c -> positionCaseInsensitiveUTF8(c, {query:String}) > 0, chunks)
+        WITH matched AS (
+          SELECT #{@component_metadata}, change_epoch, chunks, kinds
+          FROM #{@table} FINAL #{scope_filter()} AND file_id != ''
+          WHERE ({sender:String}='' OR actor_id={sender:String})
+            AND ({kind:String}='' OR has(kinds, {kind:String}))
+            AND arrayExists(c -> positionCaseInsensitiveUTF8(c, {query:String}) > 0, chunks)
+        )
+        SELECT m.tenant_id AS tenant_id, m.group_id AS group_id, m.connect_id AS connect_id,
+          m.connect_generation AS connect_generation, m.workspace_id AS workspace_id,
+          m.channel_id AS channel_id, m.message_ts_us AS message_ts_us, m.component AS component,
+          m.build_id AS build_id, m.message_identity AS message_identity,
+          m.payload_identity AS payload_identity, m.chunks AS chunks, m.kinds AS kinds
+        FROM matched AS m
+        INNER JOIN (
+          SELECT connect_id, workspace_id, channel_id, message_ts_us, change_epoch,
+            message_identity, payload_identity
+          FROM #{@documents} FINAL #{scope_filter()}
+          WHERE NOT deleted
+            AND ({sender:String}='' OR actor_id={sender:String})
+            AND (connect_id, workspace_id, channel_id, message_ts_us) IN (
+              SELECT connect_id, workspace_id, channel_id, message_ts_us FROM matched
+            )
+        ) AS d
+        ON m.connect_id = d.connect_id
+          AND m.workspace_id = d.workspace_id
+          AND m.channel_id = d.channel_id
+          AND m.message_ts_us = d.message_ts_us
+          AND m.change_epoch = d.change_epoch
+          AND m.message_identity = d.message_identity
+          AND m.payload_identity = d.payload_identity
       )
       ARRAY JOIN chunks AS chunk, kinds AS kind, arrayEnumerate(chunks) AS unit
       WHERE ({kind:String}='' OR kind={kind:String})
     ) WHERE pos > 0
     """
   end
+
+  @doc false
+  def query_like_pattern(query) when is_binary(query) do
+    # Bound the LIKE skip-index probe to the first 32 graphemes to keep bloom-filter
+    # 4-gram work bounded on long queries while remaining a sound superset of
+    # positionCaseInsensitiveUTF8/2.
+    escaped =
+      query
+      |> String.slice(0, 32)
+      |> String.downcase()
+      |> String.replace("\\", "\\\\")
+      |> String.replace("%", "\\%")
+      |> String.replace("_", "\\_")
+
+    "%" <> escaped <> "%"
+  end
+
+  def query_like_pattern(_), do: "%"
 
   defp current_document_filter do
     """
@@ -341,14 +407,15 @@ defmodule SalixAnalytics.SlackMessageSearchIndex do
     """
 
     messages = """
-    SELECT workspace_id, channel_id, message_ts_us, deleted,
+    SELECT workspace_id, channel_id, message_ts_us, version, deleted,
+      (payload != '') AS has_payload,
       toString(source_write_id) AS identity
     FROM {{database}}.slack_messages FINAL #{predicate}
     LIMIT 201 FORMAT JSONEachRow
     """
 
     payloads = """
-    SELECT workspace_id, channel_id, message_ts_us,
+    SELECT workspace_id, channel_id, message_ts_us, version,
       toString(source_write_id) AS identity
     FROM {{database}}.slack_message_payloads FINAL #{predicate}
     LIMIT 201 FORMAT JSONEachRow
@@ -356,15 +423,30 @@ defmodule SalixAnalytics.SlackMessageSearchIndex do
 
     with {:ok, m} <- Transport.query(messages, params, 201, @probe_budget),
          {:ok, p} <- Transport.query(payloads, params, 201, @probe_budget) do
-      payloads = Map.new(p, &{source_key(&1), &1["identity"]})
+      payloads = Map.new(p, &{source_key(&1), &1})
 
       {:ok,
        Map.new(m, fn row ->
-         {source_key(row),
+         key = source_key(row)
+         m_ver = row["version"]
+         m_deleted = row["deleted"] == true
+         m_has_payload = row["has_payload"] in [1, true]
+
+         payload_identity =
+           case Map.get(payloads, key) do
+             %{"version" => p_ver, "identity" => p_id}
+             when p_ver >= m_ver or (not m_has_payload and not m_deleted) ->
+               p_id
+
+             _ ->
+               "absent"
+           end
+
+         {key,
           %{
             deleted: row["deleted"],
             message_identity: row["identity"],
-            payload_identity: Map.get(payloads, source_key(row), "absent")
+            payload_identity: payload_identity
           }}
        end)}
     end
@@ -472,6 +554,125 @@ defmodule SalixAnalytics.SlackMessageSearchIndex do
       201,
       @probe_budget
     )
+  end
+
+  @doc "Reconcile one single-tenant page of published components whose ClickHouse source identities changed."
+  def reconcile_stale_sources_page(cursor \\ {"", "", "", "", "", 0, ""}, limit \\ 200) do
+    with {:ok, rows, has_more} <-
+           SalixStore.SlackSearchSources.published_component_page(cursor, limit) do
+      if rows == [] do
+        {:ok, :done}
+      else
+        with {:ok, stale} <- find_stale_components(rows),
+             :ok <- admit_stale_components(stale) do
+          if not has_more do
+            {:ok, :done}
+          else
+            last = List.last(rows)
+
+            {:ok,
+             {:continue,
+              {last["tenant_id"], last["group_id"], last["connect_id"], last["workspace_id"],
+               last["channel_id"], last["message_ts_us"], last["component"]}}}
+          end
+        end
+      end
+    end
+  end
+
+  @doc "Scan all published components and re-admit any whose ClickHouse source identities drifted."
+  def reconcile_stale_sources(cursor \\ {"", "", "", "", "", 0, ""}, limit \\ 200) do
+    case reconcile_stale_sources_page(cursor, limit) do
+      {:ok, :done} -> :ok
+      {:ok, {:continue, next}} -> reconcile_stale_sources(next, limit)
+      {:error, _} = error -> error
+    end
+  end
+
+  @doc "Re-admit a single source if ClickHouse drifted while a background indexer job was encoding."
+  def reconcile_if_source_drifted(scope, source) when is_map(scope) and is_map(source) do
+    case current_sources(scope["tenant_id"], [source]) do
+      {:ok, sources} ->
+        case Map.get(sources, source_key(source)) do
+          nil ->
+            :ok
+
+          current ->
+            if current.deleted != source["deleted"] or
+                 current.message_identity != source["message_identity"] or
+                 current.payload_identity != source["payload_identity"] do
+              _ = admit_stale_components([Map.merge(scope, source)])
+            end
+
+            :ok
+        end
+
+      _ ->
+        :ok
+    end
+  rescue
+    _ -> :ok
+  catch
+    _, _ -> :ok
+  end
+
+  defp find_stale_components(rows) do
+    rows
+    |> Enum.group_by(& &1["tenant_id"])
+    |> Enum.reduce_while({:ok, []}, fn {tenant_id, tenant_rows}, {:ok, acc} ->
+      case current_sources(tenant_id, tenant_rows) do
+        {:ok, sources} ->
+          stale =
+            Enum.filter(tenant_rows, fn row ->
+              case Map.get(sources, source_key(row)) do
+                nil ->
+                  false
+
+                current ->
+                  (current.deleted and row["unit_count"] > 0) or
+                    current.message_identity != row["message_identity"] or
+                    current.payload_identity != row["payload_identity"]
+              end
+            end)
+
+          {:cont, {:ok, stale ++ acc}}
+
+        {:error, _} = error ->
+          {:halt, error}
+      end
+    end)
+  end
+
+  defp admit_stale_components([]), do: :ok
+
+  defp admit_stale_components(stale_rows) do
+    admitted =
+      stale_rows
+      |> Enum.uniq_by(fn row ->
+        {row["tenant_id"], row["group_id"], row["connect_id"], row["workspace_id"],
+         row["channel_id"], row["message_ts_us"]}
+      end)
+      |> Enum.map(fn row ->
+        %{
+          "tenant_id" => row["tenant_id"],
+          "workspace_id" => row["workspace_id"],
+          "channel_id" => row["channel_id"],
+          "message_ts_us" => row["message_ts_us"],
+          "ingest_source" => "reconcile",
+          "_semantic_context" => Map.take(row, ~w(group_id connect_id connect_generation))
+        }
+      end)
+
+    case SalixStore.Repo.transaction(fn ->
+           SalixStore.SlackSearchSources.admit!(admitted)
+         end) do
+      {:ok, :ok} ->
+        SalixAnalytics.SlackSemanticQueue.wake()
+        :ok
+
+      {:error, reason} ->
+        {:error, reason}
+    end
   end
 
   def source_key(row), do: {row["workspace_id"], row["channel_id"], row["message_ts_us"]}

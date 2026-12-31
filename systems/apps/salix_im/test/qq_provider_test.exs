@@ -826,13 +826,14 @@ defmodule SalixIM.QQProviderTest do
     settle_receive({:qq_api, "POST", "/v2/groups/" <> _, card, _})
     assert card["markdown"]["content"] =~ "任务已接收"
     assert card["markdown"]["content"] =~ "Repository health report"
-    assert card["markdown"]["content"] =~ "Task ID"
+    assert card["markdown"]["content"] =~ "任务已创建，等待 Worker 开始执行。"
+    refute card["markdown"]["content"] =~ "Task ID"
 
     assert {:ok, %{"data" => conversations}} =
              SalixIM.Conversations.list_group_conversations(ctx.group_id, limit: 20)
 
     assert [task] = Enum.filter(conversations, &(&1["kind"] == "agent_task"))
-    assert card["markdown"]["content"] =~ task["conversation_id"]
+    refute card["markdown"]["content"] =~ task["conversation_id"]
   end
 
   describe "QQ Task status cards" do
@@ -873,7 +874,8 @@ defmodule SalixIM.QQProviderTest do
       settle_receive({:qq_api, "POST", "/v2/groups/" <> _, created, _})
       assert created["msg_type"] == 2
       assert created["markdown"]["content"] =~ "任务已接收"
-      assert created["markdown"]["content"] =~ task
+      refute created["markdown"]["content"] =~ task
+      refute created["markdown"]["content"] =~ "Task ID"
       assert created["markdown"]["content"] =~ "介绍 Comma"
       refute created["markdown"]["content"] =~ "Worker 已开始"
 
@@ -899,7 +901,8 @@ defmodule SalixIM.QQProviderTest do
 
       settle_receive({:qq_api, "POST", "/v2/groups/" <> _, completed, _})
       assert completed["markdown"]["content"] =~ "任务已完成"
-      assert completed["markdown"]["content"] =~ task
+      assert completed["markdown"]["content"] =~ "任务已完成。"
+      refute completed["markdown"]["content"] =~ task
       CardActivity.set(worker, session, "active")
       settle_refute_receive({:qq_api, "POST", "/v2/groups/" <> _, _, _}, 100)
     end

@@ -512,23 +512,18 @@ defmodule SalixStore.AgentVMMHostClientTest do
     settle_refute_receive({:host_request, _, _, _, _})
   end
 
-  test "a session on a node whose worker does not answer is unavailable, not stale" do
+  test "a session without an active station_vmm lease or caller is unavailable, not stale" do
     %{workload: workload} = ready_host_workload!("shell")
-    previous_worker = SystemsRuntime.get_env(:salix_store, :agent_vmm_worker)
-    on_exit(fn -> restore(:agent_vmm_worker, previous_worker) end)
 
-    # No session caller or worker is configured: target is unavailable.
+    # No session caller or active station_vmm lease: target is unavailable.
     SystemsRuntime.delete_env(:salix_store, :agent_vmm_session_caller)
 
     assert {:error, :runtime_execution_target_unavailable} =
              AgentVMMHostClient.list_processes(%{}, workload.id)
 
-    # A node that runs workers resolves the target, and finds no worker of that instance.
-    SystemsRuntime.put_env(:salix_store, :agent_vmm_worker, [])
-    assert {:error, :gateway_unavailable} = AgentVMMHostClient.list_processes(%{}, workload.id)
     settle_refute_receive({:host_request, _, _, _, _})
 
-    # The Host may still hold the session on the node that left: Salix keeps it.
+    # The Host may still hold the session: Salix keeps it rather than marking it stale.
     assert {:ok, session} = AgentVMM.current_host_session_for_workload(workload.id)
     assert session.status == "ready"
   end
@@ -1327,8 +1322,8 @@ defmodule SalixStore.AgentVMMHostClientTest do
           {:container_create, %{"start" => %{"image" => "alpine"}}, "vmm.container.create"},
           {:container_start, %{"start" => %{"image" => "alpine"}}, "vmm.container.start"},
           {:container_list, %{}, "vmm.container.list"},
-          {:container_stop, %{"id" => "item-1"}, "vmm.container.stop"},
-          {:container_delete, %{"id" => "item-1"}, "vmm.container.delete"},
+          {:container_stop, %{"container_id" => "sandbox-pure"}, "vmm.container.stop"},
+          {:container_delete, %{"container_id" => "sandbox-pure"}, "vmm.container.delete"},
           {:image_list, %{}, "vmm.image.list"},
           {:volume_create, %{"volume" => %{"scope_id" => reg.group_id, "volume_id" => "vol-1"}},
            "vmm.volume.create"},
@@ -1343,6 +1338,84 @@ defmodule SalixStore.AgentVMMHostClientTest do
          %{"registration_id" => "registration", "connection_epoch" => "1"}, _}
       )
     end
+
+    # Stop/delete MUST NEVER attach container A's boot to target container B, and MUST reject
+    # explicit boot or boot_json whose sandbox_id does not match target container_id.
+    sample_boot_json = Jason.encode!(sample_boot)
+
+    for op <- [:container_stop, :container_delete] do
+      assert {:error, :mismatched_container_boot} =
+               AgentVMMHostClient.call(op, %{"container_id" => "other-sandbox"}, workload.id)
+
+      assert {:error, :mismatched_container_boot} =
+               AgentVMMHostClient.call(
+                 op,
+                 %{"container_id" => "other-sandbox", "boot" => sample_boot},
+                 workload.id
+               )
+
+      assert {:error, :mismatched_container_boot} =
+               AgentVMMHostClient.call(
+                 op,
+                 %{"container_id" => "other-sandbox", "boot_json" => sample_boot_json},
+                 workload.id
+               )
+
+      assert {:error, :mismatched_container_boot} =
+               AgentVMMHostClient.call(
+                 op,
+                 %{"container_id" => "sandbox-pure", "boot_json" => "not-json"},
+                 workload.id
+               )
+    end
+
+    settle_refute_receive({:station_vmm_call_leased, _, _, _, _, _, _})
+
+    # Inspect (vmm.container.list) returns host-wide VMs: filter strictly to valid boot matching
+    # the current scope_id, dropping unverified neighbors (boot: nil) and other-scope containers.
+    foreign_boot = %{
+      "sandbox" => %{
+        "scope_id" => "other-scope",
+        "sandbox_id" => "sandbox-foreign",
+        "generation_id" => "gen-9"
+      },
+      "instance_id" => "inst-foreign",
+      "boot_token_hash" => List.duplicate(7, 32)
+    }
+
+    SystemsRuntime.put_env(
+      :salix_store,
+      :fake_station_vmm_reply,
+      {:ok,
+       %{
+         "ok" => true,
+         "containers" => [
+           %{"boot" => nil, "l4h_vm_id" => "vm-unverified", "state" => "unverified"},
+           %{
+             "boot" => foreign_boot,
+             "l4h_vm_id" => "vm-foreign",
+             "state" => "verified",
+             "quiesced" => false
+           },
+           %{
+             "boot" => sample_boot,
+             "l4h_vm_id" => "vm-own",
+             "state" => "verified",
+             "quiesced" => false
+           }
+         ]
+       }}
+    )
+
+    assert {:ok, %{"containers" => [only_container]}} =
+             AgentVMMHostClient.provider_call(:container_list, %{}, workload.id)
+
+    assert only_container["id"] == "sandbox-pure"
+    assert only_container["vm_id"] == "vm-own"
+    assert only_container["state"] == "CONTAINER_STATE_RUNNING"
+    assert only_container["boot"] == sample_boot
+
+    SystemsRuntime.delete_env(:salix_store, :fake_station_vmm_reply)
 
     assert {:ok, %{"via" => "station_vmm", "method" => "vmm.process.start"}} =
              AgentVMMHostClient.start_process(
@@ -1424,11 +1497,19 @@ defmodule SalixStore.AgentVMMHostClientTest do
         lease_ttl_ms: 30_000
       )
 
-    # Synthesized session expires_at is bounded by min(station_vmm_lease_expires_at, authorization_expires_at).
-    assert {:ok, %{session: %AgentVMM.Session{expires_at: projected_exp, connection_epoch: "1"}}} =
-             AgentVMM.current_session_projection_for_workload(workload.id)
+    # Synthesized session separates renewable lease_expires_at from long-lived authorization expires_at.
+    assert {:ok,
+            %{
+              session: %AgentVMM.Session{
+                transport: :station_vmm,
+                expires_at: projected_exp,
+                lease_expires_at: projected_lease_exp,
+                connection_epoch: "1"
+              }
+            }} = AgentVMM.current_session_projection_for_workload(workload.id)
 
-    assert DateTime.compare(projected_exp, lease1.lease_expires_at) == :eq
+    assert DateTime.compare(projected_lease_exp, lease1.lease_expires_at) == :eq
+    assert DateTime.compare(projected_exp, lease1.lease_expires_at) == :gt
 
     # Mismatched runtime_verified_host_epoch ("epoch-1" != "1") is rejected for non-shell workloads.
     assert {:error, :not_found} =

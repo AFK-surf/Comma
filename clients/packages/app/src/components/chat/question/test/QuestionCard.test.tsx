@@ -1,3 +1,4 @@
+import { renderWithLocale } from "../../../../test/renderWithLocale";
 import type { ChatQuestionPart } from "@comma/chat-contract";
 import { initializeCommaI18n } from "@comma/i18n";
 import { render, screen } from "@comma/test-utils/render";
@@ -48,6 +49,26 @@ function renderCard(part: ChatQuestionPart) {
 }
 
 describe("QuestionCard", () => {
+  it("updates the recommendation on the same open question", () => {
+    const { switchLocale } = renderWithLocale(
+      <QuestionCardActionsContext.Provider
+        value={{
+          answer: vi.fn(),
+          attach: vi.fn(),
+          removeAttachment: vi.fn(),
+          retryAttachment: vi.fn(),
+        }}
+      >
+        <QuestionCard live part={question()} />
+      </QuestionCardActionsContext.Provider>
+    );
+    const choice = screen.getByRole("radio", { name: /Move the sync/ });
+    expect(screen.getByText("Recommended")).toBeVisible();
+    switchLocale("zh-CN");
+    expect(screen.getByText("推荐")).toBeVisible();
+    expect(screen.getByRole("radio", { name: /Move the sync/ })).toBe(choice);
+  });
+
   it("starts on the recommended choice and sends the pick", async () => {
     const actions = renderCard(question());
 

@@ -358,36 +358,34 @@ defmodule CommaWeb.ProactiveDeferredDelivery do
       end
 
     body =
-      case locale do
-        "zh-CN" ->
-          cond do
-            linked_subject != "" and summary != "" ->
-              "之前提醒过的 #{linked_subject} 已经解决或关闭（#{summary}），无需再处理。"
+      if Comma.Locale.zh?(locale) do
+        cond do
+          linked_subject != "" and summary != "" ->
+            "之前提醒过的 #{linked_subject} 已经解决或关闭（#{summary}），无需再处理。"
 
-            linked_subject != "" ->
-              "之前提醒过的 #{linked_subject} 已经解决或关闭，无需再处理。"
+          linked_subject != "" ->
+            "之前提醒过的 #{linked_subject} 已经解决或关闭，无需再处理。"
 
-            summary != "" ->
-              "之前提醒过的事项已解决（#{summary}），无需再处理。"
+          summary != "" ->
+            "之前提醒过的事项已解决（#{summary}），无需再处理。"
 
-            true ->
-              "之前提醒过的事项已经解决，无需再处理。"
-          end
+          true ->
+            "之前提醒过的事项已经解决，无需再处理。"
+        end
+      else
+        cond do
+          linked_subject != "" and summary != "" ->
+            "Update on #{linked_subject}: this is now resolved (#{summary}), so no action is needed."
 
-        _ ->
-          cond do
-            linked_subject != "" and summary != "" ->
-              "Update on #{linked_subject}: this is now resolved (#{summary}), so no action is needed."
+          linked_subject != "" ->
+            "Update on #{linked_subject}: this is now resolved, so no action is needed."
 
-            linked_subject != "" ->
-              "Update on #{linked_subject}: this is now resolved, so no action is needed."
+          summary != "" ->
+            "Update: the previously flagged matter is now resolved (#{summary}), so no action is needed."
 
-            summary != "" ->
-              "Update: the previously flagged matter is now resolved (#{summary}), so no action is needed."
-
-            true ->
-              "Update: the previously flagged matter is now resolved, so no action is needed."
-          end
+          true ->
+            "Update: the previously flagged matter is now resolved, so no action is needed."
+        end
       end
 
     if inlined?, do: body, else: Proactive.message(body, subject, url)

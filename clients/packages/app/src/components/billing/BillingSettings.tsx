@@ -226,7 +226,7 @@ export function BillingRedeemForm({
             className="w-full"
             fieldSize="sm"
             onChange={(event) => onCodeChange(event.target.value)}
-            placeholder={zh ? "输入兑换码" : "Enter redeem code"}
+            placeholder={messages.settings_redeem_placeholder()}
             value={code}
           />
         </div>

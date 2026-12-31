@@ -3,6 +3,7 @@
 // ask for refused, a Once grant asked on the page and made), the Standup Board's notes kept in the app's storage, the
 // app closed, and a Mini App link run through its token.
 
+import "comma_app"
 import "comma_app_state"
 import "comma_core"
 import "comma_protocol"
@@ -112,5 +113,1252 @@ test "mini apps P1-187: camera.capture asks no confirm of its own: the host's ca
   debug_assert(got.length() == 1 && got[0].0 == "c1" && got[0].1.get_str("status") == Some("host") && got[0].1.get_str("op") == Some("camera.capture"), "the host's to do: its sheet")
   debug_assert(r.b.mini.calls.length() == 0, "nothing left waiting")
   debug_assert(mini_call(r, key, "c2", "camera.capture", "{\"facing\":\"sideways\"}").get_str("code") == Some("invalid"), "bad args still refused by the core")
+  r.b.assert_current()
+}
+
+test "mini apps: switching to Apps gallery WorkspaceTab keeps background tab's Mini App session alive; mini_close_tab clears it" {
+  let r = signed_in()
+  r.b.model.set_workspace_tabs_enabled(true)
+  let key1 = mini_run_standup(r)
+  debug_assert(key1 != "", "initial Mini App session opened")
+  let tab1 = r.b.model.workspace_tabs.active_id.get()
+  // Cmd+click Apps in left nav -> background clean Apps gallery tab (app_running == None).
+  r.b.act(comma_app_state::AppAction::WorkspaceTabs(comma_app_state::WorkspaceTabAct::OpenTarget(
+    comma_app_state::WorkspaceTabTarget::TabRoute(comma_app_state::Route::Place(comma_app_state::Nav::Apps)),
+    true,
+  )))
+  let tabs = r.b.model.workspace_tabs.tabs.get()
+  let tab2 = tabs[tabs.length() - 1].id
+  // Switch to the gallery tab: app_running becomes None, but tab1 still owns "a-standup" so its session MUST stay alive!
+  r.b.act(comma_app_state::AppAction::WorkspaceTabs(comma_app_state::WorkspaceTabAct::Select(tab2)))
+  debug_assert(r.b.model.app_running.get() is None, "gallery tab has app_running == None")
+  debug_assert(
+    r.b.mini_app_key("a-standup") == Some(key1) &&
+      r.app.host.core.mini_app_session(key1).is_some(),
+    "background WorkspaceTab's Mini App session stayed alive while viewing Apps gallery tab",
+  )
+  // Switching back to tab1 reuses the exact same session key1 without reopening!
+  r.b.act(comma_app_state::AppAction::WorkspaceTabs(comma_app_state::WorkspaceTabAct::Select(tab1)))
+  debug_assert(
+    r.b.model.app_running.get() == Some("a-standup") &&
+      r.b.mini_app_key("a-standup") == Some(key1),
+    "returning to tab1 kept the exact same Mini App session key",
+  )
+  // Explicitly closing via Mini App tab × ends the session and clears tab1's view.app_running.
+  r.b.mini_close_tab("a-standup")
+  debug_assert(
+    r.b.mini_app_key("a-standup").is_none() &&
+      r.app.host.core.mini_app_session(key1).is_none() &&
+      r.b.model.app_running.get() is None &&
+      r.b.model.active_workspace_tab().view.app_running is None,
+    "mini_close_tab closed the session and cleared WorkspaceTab view.app_running",
+  )
+
+  // --- R3-1a: Closing the last background WorkspaceTab that owns a Mini App while active tab is Apps gallery (app_running == None) immediately closes the orphan session ---
+  let r2 = signed_in()
+  r2.b.model.set_workspace_tabs_enabled(true)
+  let key2 = mini_run_standup(r2)
+  debug_assert(key2 != "", "initial Mini App session opened in r2")
+  let t1 = r2.b.model.workspace_tabs.active_id.get()
+  r2.b.act(comma_app_state::AppAction::WorkspaceTabs(comma_app_state::WorkspaceTabAct::OpenTarget(
+    comma_app_state::WorkspaceTabTarget::TabRoute(comma_app_state::Route::Place(comma_app_state::Nav::Apps)),
+    true,
+  )))
+  let tabs2 = r2.b.model.workspace_tabs.tabs.get()
+  let t2 = tabs2[tabs2.length() - 1].id
+  r2.b.act(comma_app_state::AppAction::WorkspaceTabs(comma_app_state::WorkspaceTabAct::Select(t2)))
+  debug_assert(
+    r2.b.model.app_running.get() is None &&
+      r2.b.mini_app_key("a-standup") == Some(key2),
+    "r2 gallery tab keeps background tab1's a-standup session alive",
+  )
+  r2.b.act(comma_app_state::AppAction::WorkspaceTabs(comma_app_state::WorkspaceTabAct::Close(t1)))
+  debug_assert(
+    r2.b.mini_app_key("a-standup").is_none() &&
+      r2.app.host.core.mini_app_session(key2).is_none(),
+    "closing last background tab owning a-standup while idle on gallery tab immediately closed the orphan session",
+  )
+  r2.b.assert_current()
+
+  // --- R3-1b: Clicking × (SidebarAct::CloseTab) on background Mini App A while running B persists workspaceTabs JSON to Core without A ---
+  let r3 = signed_in()
+  r3.b.model.set_workspace_tabs_enabled(true)
+  let _ = mini_run_standup(r3)
+  r3.b.act(comma_app_state::AppAction::WorkspaceTabs(comma_app_state::WorkspaceTabAct::OpenTargetWithView(
+    comma_app_state::WorkspaceTabTarget::TabRoute(comma_app_state::Route::Place(comma_app_state::Nav::Apps)),
+    comma_app_state::WorkspaceTabView::{ ..comma_app_state::WorkspaceTabView::default(), app_running: Some("a-release") },
+    false,
+  )))
+  debug_assert(r3.b.model.app_running.get() == Some("a-release"), "active tab runs a-release")
+  r3.b.act(comma_app_state::AppAction::Sidebar(comma_app_state::SidebarAct::CloseTab("app:a-standup")))
+  let mut saved_tabs_json = ""
+  for p in r3.app.host.core.extra().prefs {
+    if p.0 == comma_app_state::workspace_tabs_pref {
+      saved_tabs_json = p.1
+    }
+  }
+  debug_assert(
+    saved_tabs_json != "" &&
+      !saved_tabs_json.contains("a-standup") &&
+      saved_tabs_json.contains("a-release"),
+    "SidebarAct::CloseTab on background a-standup persisted workspaceTabs JSON to Core without a-standup: \{saved_tabs_json}",
+  )
+  r3.b.assert_current()
+  r.b.assert_current()
+}
+
+test "ChatSidebar pinned-version Mini App survives switching to Apps gallery WorkspaceTab and reclaims on close" {
+  let r = signed_in()
+  r.b.model.set_workspace_tabs_enabled(true)
+  // Navigate to a Task conversation (Tab 1) and open a v2 Mini App card in its ChatSidebar.
+  r.b.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Tasks(
+    comma_app_state::TasksView::Board,
+    None,
+    Some("t-1"),
+  )))
+  r.b.act(comma_app_state::AppAction::Rich(comma_app_state::RichCardAct::OpenMiniAppCard("a-standup", 2L, "t-1", "", "")))
+  r.b.act(comma_app_state::AppAction::Sidebar(comma_app_state::SidebarAct::OpenApp(comma_app_state::AppTab::{
+    app: "a-standup",
+    workspace: "",
+    name: "Standup Board",
+    version: 2L,
+    collab_group: "",
+    collab_task: "",
+    share_link: false,
+  })))
+  let key_v2 = match r.b.mini_app_key("a-standup") {
+    Some(k) => k
+    None => ""
+  }
+  debug_assert(
+    key_v2 != "" && r.b.mini.pinned.get("a-standup") == Some(2L),
+    "v2 Mini App session opened in Task ChatSidebar",
+  )
+
+  // Background-opening another Mini App card while a-standup is visibly running must NOT steal app_running / r.running.
+  r.b.act(comma_app_state::AppAction::Rich(comma_app_state::RichCardAct::OpenMiniAppCardIn("a-release", 4L, "t-1", "", "", true)))
+  r.b.act(comma_app_state::AppAction::Sidebar(comma_app_state::SidebarAct::OpenAppIn(comma_app_state::AppTab::{
+    app: "a-release",
+    workspace: "",
+    name: "Release Checklist",
+    version: 4L,
+    collab_group: "",
+    collab_task: "",
+    share_link: false,
+  }, true)))
+  debug_assert(
+    r.b.model.app_running.get() == Some("a-standup") &&
+      r.b.mini.running == "a-standup" &&
+      r.b.model.sidebar_view().active() == "app:a-standup@v2" &&
+      r.b.mini.pinned.get("a-release") == Some(4L) &&
+      r.b.mini_app_key("a-release").is_some(),
+    "background Mini App card warmed up v4 without stealing active sidebar tab or r.running",
+  )
+  // Close background a-release so only v2 a-standup remains in Tab 1's sidebar.
+  r.b.act(comma_app_state::AppAction::Sidebar(comma_app_state::SidebarAct::CloseTab("app:a-release@v4")))
+  r.b.mini_close_tab("a-release")
+
+  let tab1 = r.b.model.workspace_tabs.active_id.get()
+  // Cmd+click Apps gallery -> Tab 2, then switch to Tab 2 (app_running == None).
+  r.b.act(comma_app_state::AppAction::WorkspaceTabs(comma_app_state::WorkspaceTabAct::OpenTarget(
+    comma_app_state::WorkspaceTabTarget::TabRoute(comma_app_state::Route::Place(comma_app_state::Nav::Apps)),
+    true,
+  )))
+  let tabs = r.b.model.workspace_tabs.tabs.get()
+  let tab2 = tabs[tabs.length() - 1].id
+  r.b.act(comma_app_state::AppAction::WorkspaceTabs(comma_app_state::WorkspaceTabAct::Select(tab2)))
+  debug_assert(
+    r.b.model.app_running.get() is None &&
+      r.b.mini_app_key("a-standup") == Some(key_v2) &&
+      r.b.mini.pinned.get("a-standup") == Some(2L) &&
+      r.app.host.core.mini_app_session(key_v2).is_some(),
+    "switching to Apps gallery Tab 2 preserved Task Tab 1's pinned v2 Mini App session",
+  )
+
+  // Switch back to Tab 1 and re-select SideTab::App -> keeps exact same v2 session key.
+  r.b.act(comma_app_state::AppAction::WorkspaceTabs(comma_app_state::WorkspaceTabAct::Select(tab1)))
+  r.b.act(comma_app_state::AppAction::Sidebar(comma_app_state::SidebarAct::SelectTab("app:a-standup@v2")))
+  debug_assert(
+    r.b.mini_app_key("a-standup") == Some(key_v2) &&
+      r.b.mini.pinned.get("a-standup") == Some(2L),
+    "returning to Tab 1 reused the exact same pinned v2 session key",
+  )
+
+  // Switch back to Tab 2 (Apps gallery) and close Tab 1 -> orphan v2 session is immediately reclaimed!
+  r.b.act(comma_app_state::AppAction::WorkspaceTabs(comma_app_state::WorkspaceTabAct::Select(tab2)))
+  r.b.act(comma_app_state::AppAction::WorkspaceTabs(comma_app_state::WorkspaceTabAct::Close(tab1)))
+  debug_assert(
+    r.b.mini_app_key("a-standup").is_none() &&
+      r.b.mini.pinned.get("a-standup").is_none() &&
+      r.app.host.core.mini_app_session(key_v2).is_none(),
+    "closing Tab 1 while on Apps gallery Tab 2 immediately reclaimed the orphan v2 Mini App session",
+  )
+  r.b.assert_current()
+}
+
+test "ChatSidebar same Mini App different version and collab Cmd+click preserves active v2 tab and session" {
+  let r = signed_in()
+  r.b.model.set_workspace_tabs_enabled(true)
+  r.b.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Tasks(
+    comma_app_state::TasksView::Board,
+    None,
+    Some("t-1"),
+  )))
+  // Foreground-open a-standup v2 with collaboration scope (g-1, t-1).
+  r.b.act(comma_app_state::AppAction::Rich(comma_app_state::RichCardAct::OpenMiniAppCard("a-standup", 2L, "t-1", "g-1", "t-1")))
+  r.b.act(comma_app_state::AppAction::Sidebar(comma_app_state::SidebarAct::OpenApp(comma_app_state::AppTab::{
+    app: "a-standup",
+    workspace: "",
+    name: "Standup Board",
+    version: 2L,
+    collab_group: "g-1",
+    collab_task: "t-1",
+    share_link: false,
+  })))
+  let id_v2 = "app:a-standup@v2:g-1/t-1"
+  let id_v3 = "app:a-standup@v3:g-2/t-2"
+  let id_v4 = "app:a-standup@v4"
+  let key_v2 = match r.b.mini_app_key("a-standup") {
+    Some(k) => k
+    None => ""
+  }
+  debug_assert(
+    key_v2 != "" &&
+      r.b.model.sidebar_view().active() == id_v2 &&
+      r.b.mini.pinned.get("a-standup") == Some(2L) &&
+      r.b.mini.collab.get("a-standup") == Some(("g-1", "t-1")),
+    "foreground v2 collab Mini App opened with expected tab id and session",
+  )
+
+  // Cmd+click (background) same app a-standup v3 with different collab scope (g-2, t-2).
+  r.b.act(comma_app_state::AppAction::Rich(comma_app_state::RichCardAct::OpenMiniAppCardIn("a-standup", 3L, "t-1", "g-2", "t-2", true)))
+  r.b.act(comma_app_state::AppAction::Sidebar(comma_app_state::SidebarAct::OpenAppIn(comma_app_state::AppTab::{
+    app: "a-standup",
+    workspace: "",
+    name: "Standup Board",
+    version: 3L,
+    collab_group: "g-2",
+    collab_task: "t-2",
+    share_link: false,
+  }, true)))
+  let sv_after_bg = r.b.model.sidebar_view()
+  let ids : Array[String] = []
+  for item in sv_after_bg.items {
+    ids.push(item.id())
+  }
+  debug_assert(
+    ids.contains(id_v2) &&
+      ids.contains(id_v3) &&
+      sv_after_bg.active() == id_v2 &&
+      r.b.mini_app_key("a-standup") == Some(key_v2) &&
+      r.b.mini.pinned.get("a-standup") == Some(2L) &&
+      r.b.mini.collab.get("a-standup") == Some(("g-1", "t-1")),
+    "Cmd+clicking same Mini App v3 kept v2 tab active, added separate v3 tab, and left v2 session/pinned/collab untouched",
+  )
+
+  // Switch to v3 tab -> transitions session to v3 with (g-2, t-2).
+  r.b.act(comma_app_state::AppAction::Sidebar(comma_app_state::SidebarAct::SelectTab(id_v3)))
+  let key_v3 = match r.b.mini_app_key("a-standup") {
+    Some(k) => k
+    None => ""
+  }
+  debug_assert(
+    key_v3 != "" &&
+      key_v3 != key_v2 &&
+      r.b.model.sidebar_view().active() == id_v3 &&
+      r.b.mini.pinned.get("a-standup") == Some(3L) &&
+      r.b.mini.collab.get("a-standup") == Some(("g-2", "t-2")),
+    "selecting v3 tab switched session to v3 and collab (g-2, t-2)",
+  )
+
+  // Cmd+click non-collab v4 -> keeps v3 active & untouched; selecting v4 clears stale collab.
+  r.b.act(comma_app_state::AppAction::Rich(comma_app_state::RichCardAct::OpenMiniAppCardIn("a-standup", 4L, "t-1", "", "", true)))
+  r.b.act(comma_app_state::AppAction::Sidebar(comma_app_state::SidebarAct::OpenAppIn(comma_app_state::AppTab::{
+    app: "a-standup",
+    workspace: "",
+    name: "Standup Board",
+    version: 4L,
+    collab_group: "",
+    collab_task: "",
+    share_link: false,
+  }, true)))
+  debug_assert(
+    r.b.mini_app_key("a-standup") == Some(key_v3) &&
+      r.b.mini.pinned.get("a-standup") == Some(3L) &&
+      r.b.mini.collab.get("a-standup") == Some(("g-2", "t-2")),
+    "Cmd+clicking non-collab v4 left active v3 session untouched",
+  )
+  r.b.act(comma_app_state::AppAction::Sidebar(comma_app_state::SidebarAct::SelectTab(id_v4)))
+  debug_assert(
+    r.b.mini.pinned.get("a-standup") == Some(4L) && r.b.mini.collab.get("a-standup") is None,
+    "selecting non-collab v4 cleared previous collab scope",
+  )
+
+  // Switch back to v2 tab -> restores v2 with (g-1, t-1).
+  r.b.act(comma_app_state::AppAction::Sidebar(comma_app_state::SidebarAct::SelectTab(id_v2)))
+  debug_assert(
+    r.b.model.sidebar_view().active() == id_v2 &&
+      r.b.mini.pinned.get("a-standup") == Some(2L) &&
+      r.b.mini.collab.get("a-standup") == Some(("g-1", "t-1")),
+    "switching back to v2 restored v2 and (g-1, t-1)",
+  )
+
+  // Closing active v2 tab falls back to v3 and emits OpenMiniAppCard(v3).
+  r.b.act(comma_app_state::AppAction::Sidebar(comma_app_state::SidebarAct::CloseTab(id_v2)))
+  debug_assert(
+    r.b.model.sidebar_view().active() == id_v3 &&
+      r.b.mini.pinned.get("a-standup") == Some(3L) &&
+      r.b.mini.collab.get("a-standup") == Some(("g-2", "t-2")),
+    "closing active v2 tab switched active session to remaining v3 tab",
+  )
+  r.b.assert_current()
+}
+
+test "WorkspaceTab switch back restores Task sidebar SideTab::App version and collab session" {
+  let r = signed_in()
+  r.b.model.set_workspace_tabs_enabled(true)
+  r.b.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Tasks(
+    comma_app_state::TasksView::Board,
+    None,
+    Some("t-alpha"),
+  )))
+  let tab_alpha = r.b.model.workspace_tabs.active_id.get()
+  // Task alpha (Tab 1) opens a-standup v2 (g-alpha, t-alpha).
+  r.b.act(comma_app_state::AppAction::Rich(comma_app_state::RichCardAct::OpenMiniAppCard("a-standup", 2L, "t-alpha", "g-alpha", "t-alpha")))
+  r.b.act(comma_app_state::AppAction::Sidebar(comma_app_state::SidebarAct::OpenApp(comma_app_state::AppTab::{
+    app: "a-standup",
+    workspace: "",
+    name: "Standup Board",
+    version: 2L,
+    collab_group: "g-alpha",
+    collab_task: "t-alpha",
+    share_link: false,
+  })))
+  let id_alpha = "app:a-standup@v2:g-alpha/t-alpha"
+  let key_alpha = match r.b.mini_app_key("a-standup") {
+    Some(k) => k
+    None => ""
+  }
+  debug_assert(
+    key_alpha != "" &&
+      r.b.model.sidebar_view().active() == id_alpha &&
+      r.b.mini.pinned.get("a-standup") == Some(2L) &&
+      r.b.mini.collab.get("a-standup") == Some(("g-alpha", "t-alpha")),
+    "Task alpha opened a-standup v2 (g-alpha, t-alpha)",
+  )
+
+  // Cmd+click opens Task beta (Tab 2), switch to Tab 2, and open a-standup v3 (g-beta, t-beta).
+  r.b.act(comma_app_state::AppAction::WorkspaceTabs(comma_app_state::WorkspaceTabAct::OpenTarget(
+    comma_app_state::WorkspaceTabTarget::TabRoute(comma_app_state::Route::Tasks(
+      comma_app_state::TasksView::Board,
+      None,
+      Some("t-beta"),
+    )),
+    true,
+  )))
+  let tabs = r.b.model.workspace_tabs.tabs.get()
+  let tab_beta = tabs[tabs.length() - 1].id
+  r.b.act(comma_app_state::AppAction::WorkspaceTabs(comma_app_state::WorkspaceTabAct::Select(tab_beta)))
+  r.b.act(comma_app_state::AppAction::Rich(comma_app_state::RichCardAct::OpenMiniAppCard("a-standup", 3L, "t-beta", "g-beta", "t-beta")))
+  r.b.act(comma_app_state::AppAction::Sidebar(comma_app_state::SidebarAct::OpenApp(comma_app_state::AppTab::{
+    app: "a-standup",
+    workspace: "",
+    name: "Standup Board",
+    version: 3L,
+    collab_group: "g-beta",
+    collab_task: "t-beta",
+    share_link: false,
+  })))
+  let key_beta = match r.b.mini_app_key("a-standup") {
+    Some(k) => k
+    None => ""
+  }
+  debug_assert(
+    key_beta != "" &&
+      key_beta != key_alpha &&
+      r.b.mini.pinned.get("a-standup") == Some(3L) &&
+      r.b.mini.collab.get("a-standup") == Some(("g-beta", "t-beta")),
+    "Task beta switched Bridge session to a-standup v3 (g-beta, t-beta)",
+  )
+
+  // Click WorkspaceTab back to Tab 1 WITHOUT manually selecting the sidebar tab!
+  r.b.act(comma_app_state::AppAction::WorkspaceTabs(comma_app_state::WorkspaceTabAct::Select(tab_alpha)))
+  let key_back = match r.b.mini_app_key("a-standup") {
+    Some(k) => k
+    None => ""
+  }
+  debug_assert(
+    r.b.model.sidebar_view().active() == id_alpha &&
+      r.b.mini.pinned.get("a-standup") == Some(2L) &&
+      r.b.mini.collab.get("a-standup") == Some(("g-alpha", "t-alpha")) &&
+      key_back != "" &&
+      key_back != key_beta &&
+      r.app.host.core.mini_app_session(key_back).is_some(),
+    "switching WorkspaceTab back to Task alpha restored v2 (g-alpha, t-alpha) session without manual sidebar click",
+  )
+
+  // Also verify switching back from a pinned collab session to a live (version == 0L) SideTab::App clears pinned/collab!
+  r.b.act(comma_app_state::AppAction::WorkspaceTabs(comma_app_state::WorkspaceTabAct::OpenTarget(
+    comma_app_state::WorkspaceTabTarget::TabRoute(comma_app_state::Route::Tasks(
+      comma_app_state::TasksView::Board,
+      None,
+      Some("t-live"),
+    )),
+    true,
+  )))
+  let tabs2 = r.b.model.workspace_tabs.tabs.get()
+  let tab_live = tabs2[tabs2.length() - 1].id
+  r.b.act(comma_app_state::AppAction::WorkspaceTabs(comma_app_state::WorkspaceTabAct::Select(tab_live)))
+  r.b.act(comma_app_state::AppAction::Sidebar(comma_app_state::SidebarAct::OpenApp(comma_app_state::AppTab::{
+    app: "a-standup",
+    workspace: "",
+    name: "Standup Board",
+    version: 0L,
+    collab_group: "",
+    collab_task: "",
+    share_link: false,
+  })))
+  r.b.act(comma_app_state::AppAction::WorkspaceTabs(comma_app_state::WorkspaceTabAct::Select(tab_beta)))
+  debug_assert(
+    r.b.mini.pinned.get("a-standup") == Some(3L) &&
+      r.b.mini.collab.get("a-standup") == Some(("g-beta", "t-beta")),
+    "switching to Task beta restored v3 (g-beta, t-beta)",
+  )
+  let key_beta2 = match r.b.mini_app_key("a-standup") {
+    Some(k) => k
+    None => ""
+  }
+  r.b.act(comma_app_state::AppAction::WorkspaceTabs(comma_app_state::WorkspaceTabAct::Select(tab_live)))
+  let key_live = match r.b.mini_app_key("a-standup") {
+    Some(k) => k
+    None => ""
+  }
+  debug_assert(
+    r.b.model.sidebar_view().active() == "app:a-standup" &&
+      r.b.mini.pinned.get("a-standup").is_none() &&
+      r.b.mini.collab.get("a-standup").is_none() &&
+      key_live != "" &&
+      key_live != key_beta2 &&
+      r.app.host.core.mini_app_session(key_live).is_some(),
+    "switching WorkspaceTab to Task with live SideTab::App cleared stale pinned/collab session and opened live",
+  )
+  r.b.assert_current()
+}
+
+fn mini_last_open_header(r : Run, app_id : String, header : String) -> String {
+  let path = "/v1/comma/apps/" + app_id + "/open"
+  let mut out = ""
+  for s in r.app.host.sent {
+    if s.req.method == "POST" && s.req.path == path {
+      out = ""
+      for h in s.req.headers {
+        if h.0 == header {
+          out = h.1
+        }
+      }
+    }
+  }
+  out
+}
+
+test "WorkspaceTab switch back to Place(Nav::Apps) restores live workspace session after pinned collab Task session" {
+  let r = signed_in()
+  r.b.model.set_workspace_tabs_enabled(true)
+  // Tab 1: Apps gallery running live a-standup.
+  r.b.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Place(comma_app_state::Nav::Apps)))
+  r.b.act(comma_app_state::AppAction::RunApp(Some("a-standup")))
+  let tab_apps = r.b.model.workspace_tabs.active_id.get()
+  let key_live1 = r.b.mini_app_key("a-standup").unwrap_or("")
+  debug_assert(
+    key_live1 != "" &&
+      r.b.mini.pinned.get("a-standup").is_none() &&
+      r.b.mini.collab.get("a-standup").is_none() &&
+      mini_last_open_header(r, "a-standup", "x-comma-app-via") == "workspace/ws_demo",
+    "Apps gallery tab opened live workspace session for a-standup",
+  )
+
+  // Cmd+click opens Task tab (Tab 2), switch to Tab 2, and open a-standup pinned v3 (g-1, t-1).
+  r.b.act(comma_app_state::AppAction::WorkspaceTabs(comma_app_state::WorkspaceTabAct::OpenTarget(
+    comma_app_state::WorkspaceTabTarget::TabRoute(comma_app_state::Route::Tasks(
+      comma_app_state::TasksView::Board,
+      None,
+      Some("t-task"),
+    )),
+    true,
+  )))
+  let tabs = r.b.model.workspace_tabs.tabs.get()
+  let tab_task = tabs[tabs.length() - 1].id
+  r.b.act(comma_app_state::AppAction::WorkspaceTabs(comma_app_state::WorkspaceTabAct::Select(tab_task)))
+  r.b.act(comma_app_state::AppAction::Rich(comma_app_state::RichCardAct::OpenMiniAppCard("a-standup", 3L, "t-task", "g-1", "t-1")))
+  r.b.act(comma_app_state::AppAction::Sidebar(comma_app_state::SidebarAct::OpenApp(comma_app_state::AppTab::{
+    app: "a-standup",
+    workspace: "",
+    name: "Standup Board",
+    version: 3L,
+    collab_group: "g-1",
+    collab_task: "t-1",
+    share_link: false,
+  })))
+  let key_v3 = r.b.mini_app_key("a-standup").unwrap_or("")
+  debug_assert(
+    key_v3 != "" &&
+      key_v3 != key_live1 &&
+      r.b.mini.pinned.get("a-standup") == Some(3L) &&
+      r.b.mini.collab.get("a-standup") == Some(("g-1", "t-1")) &&
+      mini_last_open_header(r, "a-standup", "x-comma-app-via") == "collaboration/g-1/t-1" &&
+      mini_last_open_header(r, "a-standup", "x-comma-app-version") == "3",
+    "Task tab switched Bridge to pinned v3 collaboration session",
+  )
+
+  // Click WorkspaceTab back to Tab 1 (Apps gallery): must close v3 collab session and restore live workspace session!
+  r.b.act(comma_app_state::AppAction::WorkspaceTabs(comma_app_state::WorkspaceTabAct::Select(tab_apps)))
+  let key_live2 = r.b.mini_app_key("a-standup").unwrap_or("")
+  debug_assert(
+    key_live2 != "" &&
+      key_live2 != key_v3 &&
+      r.app.host.core.mini_app_session(key_v3).is_none() &&
+      r.app.host.core.mini_app_session(key_live2).is_some() &&
+      r.b.mini.pinned.get("a-standup").is_none() &&
+      r.b.mini.collab.get("a-standup").is_none() &&
+      mini_last_open_header(r, "a-standup", "x-comma-app-via") == "workspace/ws_demo" &&
+      mini_last_open_header(r, "a-standup", "x-comma-app-version") == "",
+    "switching back to Apps gallery tab closed v3 collab session and restored live workspace session",
+  )
+
+  // Selecting Tab 1 again must be idempotent and keep the exact same session key.
+  r.b.act(comma_app_state::AppAction::WorkspaceTabs(comma_app_state::WorkspaceTabAct::Select(tab_apps)))
+  debug_assert(
+    r.b.mini_app_key("a-standup") == Some(key_live2),
+    "re-selecting Apps gallery tab kept existing live session key idempotently",
+  )
+  r.b.assert_current()
+}
+
+test "Web collaboration route #/collaborations/g1/t1/apps/a-standup replaces running workspace session and preserves scope across WorkspaceTab switches" {
+  let r = signed_in()
+  r.b.model.set_workspace_tabs_enabled(true)
+  // Start with a-standup already running live in workspace scope.
+  let key_ws = mini_run_standup(r)
+  debug_assert(
+    key_ws != "" &&
+      r.b.mini.pinned.get("a-standup").is_none() &&
+      r.b.mini.collab.get("a-standup").is_none() &&
+      mini_last_open_header(r, "a-standup", "x-comma-app-via") == "workspace/ws_demo",
+    "a-standup started in workspace scope",
+  )
+
+  // Open Web collaboration route for the same app id.
+  r.b.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::OpenRoute("/collaborations/g1/t1/apps/a-standup")))
+  let key_collab = r.b.mini_app_key("a-standup").unwrap_or("")
+  let tab_collab = r.b.model.workspace_tabs.active_id.get()
+  debug_assert(
+    key_collab != "" &&
+      key_collab != key_ws &&
+      r.app.host.core.mini_app_session(key_ws).is_none() &&
+      r.app.host.core.mini_app_session(key_collab).is_some() &&
+      r.b.mini.pinned.get("a-standup").is_none() &&
+      r.b.mini.collab.get("a-standup") == Some(("g1", "t1")) &&
+      r.b.model.app_spec.get() == Some(comma_app_state::MiniAppSpec::collab("a-standup", "g1", "t1")) &&
+      mini_last_open_header(r, "a-standup", "x-comma-app-via") == "collaboration/g1/t1",
+    "collaboration route closed old workspace session and opened live collaboration/g1/t1 session",
+  )
+
+  // Switch away to a Home WorkspaceTab and back: collaboration scope must stay intact and reuse key_collab!
+  r.b.act(comma_app_state::AppAction::WorkspaceTabs(comma_app_state::WorkspaceTabAct::OpenTarget(
+    comma_app_state::WorkspaceTabTarget::TabRoute(comma_app_state::Route::Home),
+    false,
+  )))
+  let tab_home = r.b.model.workspace_tabs.active_id.get()
+  debug_assert(tab_home != tab_collab, "switched to Home tab")
+  r.b.act(comma_app_state::AppAction::WorkspaceTabs(comma_app_state::WorkspaceTabAct::Select(tab_collab)))
+  debug_assert(
+    r.b.model.app_spec.get() == Some(comma_app_state::MiniAppSpec::collab("a-standup", "g1", "t1")) &&
+      r.b.mini.collab.get("a-standup") == Some(("g1", "t1")) &&
+      r.b.mini.pinned.get("a-standup").is_none() &&
+      r.b.mini_app_key("a-standup") == Some(key_collab),
+    "switching back to collaboration Apps tab preserved (g1, t1) scope and reused key_collab",
+  )
+  r.b.assert_current()
+}
+
+test "mini_close_tab fallback to existing pinned Task Mini App preserves session key and pinned version" {
+  let r = signed_in()
+  r.b.model.set_workspace_tabs_enabled(true)
+  // Task tab running a-standup pinned to v2.
+  r.b.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Tasks(
+    comma_app_state::TasksView::Board,
+    None,
+    Some("t-pin"),
+  )))
+  r.b.act(comma_app_state::AppAction::Rich(comma_app_state::RichCardAct::OpenMiniAppCard("a-standup", 2L, "t-pin", "", "")))
+  r.b.act(comma_app_state::AppAction::Sidebar(comma_app_state::SidebarAct::OpenApp(comma_app_state::AppTab::{
+    app: "a-standup",
+    workspace: "",
+    name: "Standup Board",
+    version: 2L,
+    collab_group: "",
+    collab_task: "",
+    share_link: false,
+  })))
+  let key_v2 = r.b.mini_app_key("a-standup").unwrap_or("")
+  debug_assert(
+    key_v2 != "" && r.b.mini.pinned.get("a-standup") == Some(2L),
+    "Task opened pinned v2 session for a-standup",
+  )
+
+  // Cmd+click opens Apps gallery tab, switch to it, and launch a-release with a collaboration scope.
+  r.b.act(comma_app_state::AppAction::WorkspaceTabs(comma_app_state::WorkspaceTabAct::OpenTarget(
+    comma_app_state::WorkspaceTabTarget::TabRoute(comma_app_state::Route::Place(comma_app_state::Nav::Apps)),
+    true,
+  )))
+  let tabs = r.b.model.workspace_tabs.tabs.get()
+  let tab_apps = tabs[tabs.length() - 1].id
+  r.b.act(comma_app_state::AppAction::WorkspaceTabs(comma_app_state::WorkspaceTabAct::Select(tab_apps)))
+  r.b.act(comma_app_state::AppAction::RunCollabApp("g-y", "t-y", "a-release"))
+  debug_assert(
+    r.b.mini_app_key("a-release").is_some() &&
+      r.b.model.app_spec.get() == Some(comma_app_state::MiniAppSpec::collab("a-release", "g-y", "t-y")),
+    "a-release opened with collab scope in Apps gallery tab",
+  )
+
+  // Selecting a-standup from the app strip must backfill its true pinned v2 spec and NOT leak a-release's collab!
+  r.b.act(comma_app_state::AppAction::SelectRunningApp(Some("a-standup")))
+  let mut saved_tabs_standup = ""
+  for p in r.app.host.core.extra().prefs {
+    if p.0 == comma_app_state::workspace_tabs_pref {
+      saved_tabs_standup = p.1
+    }
+  }
+  debug_assert(
+    r.b.model.app_spec.get() == Some(comma_app_state::MiniAppSpec::versioned("a-standup", 2L, "", "")) &&
+      r.b.mini_app_key("a-standup") == Some(key_v2) &&
+      r.b.mini.pinned.get("a-standup") == Some(2L) &&
+      saved_tabs_standup.contains("\"appRunning\":\"a-standup\"") &&
+      saved_tabs_standup.contains("\"appVersion\":2") &&
+      !saved_tabs_standup.contains("g-y") &&
+      !saved_tabs_standup.contains("appCollab"),
+    "SelectRunningApp(a-standup) backfilled pinned v2 spec and persisted it without leaking a-release collab: \{saved_tabs_standup}",
+  )
+
+  // Switch back to a-release, then close a-release: falls back to a-standup v2 and keeps its session intact.
+  r.b.act(comma_app_state::AppAction::SelectRunningApp(Some("a-release")))
+  let mut saved_tabs_release = ""
+  for p in r.app.host.core.extra().prefs {
+    if p.0 == comma_app_state::workspace_tabs_pref {
+      saved_tabs_release = p.1
+    }
+  }
+  debug_assert(
+    r.b.model.app_spec.get() == Some(comma_app_state::MiniAppSpec::collab("a-release", "g-y", "t-y")) &&
+      saved_tabs_release.contains("\"appRunning\":\"a-release\"") &&
+      saved_tabs_release.contains("\"appCollab\":[\"g-y\",\"t-y\"]") &&
+      !saved_tabs_release.contains("appVersion"),
+    "SelectRunningApp(a-release) restored and persisted a-release collab spec: \{saved_tabs_release}",
+  )
+  r.b.mini_close_tab("a-release")
+  debug_assert(
+    r.b.mini_app_key("a-release").is_none() &&
+      r.b.mini_app_key("a-standup") == Some(key_v2) &&
+      r.app.host.core.mini_app_session(key_v2).is_some() &&
+      r.b.mini.pinned.get("a-standup") == Some(2L) &&
+      r.b.model.app_spec.get() == Some(comma_app_state::MiniAppSpec::versioned("a-standup", 2L, "", "")),
+    "closing a-release preserved a-standup v2 session key, pinned version, and app_spec",
+  )
+
+  // Full cross-tab round-trip: Cmd+click Home -> select Home -> select Apps tab back.
+  // a-standup v2 must stay alive with zero close/reopen (total open requests == 1)!
+  r.b.act(comma_app_state::AppAction::WorkspaceTabs(comma_app_state::WorkspaceTabAct::OpenTarget(
+    comma_app_state::WorkspaceTabTarget::TabRoute(comma_app_state::Route::Home),
+    true,
+  )))
+  let tabs_after_home = r.b.model.workspace_tabs.tabs.get()
+  let tab_home = tabs_after_home[tabs_after_home.length() - 1].id
+  r.b.act(comma_app_state::AppAction::WorkspaceTabs(comma_app_state::WorkspaceTabAct::Select(tab_home)))
+  r.b.act(comma_app_state::AppAction::WorkspaceTabs(comma_app_state::WorkspaceTabAct::Select(tab_apps)))
+  debug_assert(
+    r.b.mini_app_key("a-standup") == Some(key_v2) &&
+      r.app.host.core.mini_app_session(key_v2).is_some() &&
+      r.b.mini.pinned.get("a-standup") == Some(2L) &&
+      r.b.model.app_spec.get() == Some(comma_app_state::MiniAppSpec::versioned("a-standup", 2L, "", "")) &&
+      asked(r, "POST", "/v1/comma/apps/a-standup/open") == 1,
+    "Apps -> Home -> Apps round-trip preserved a-standup v2 session with zero reopen",
+  )
+  r.b.assert_current()
+}
+
+test "installed workspace app routes share link, collaboration, and gallery RunApp via explicit MiniAppSpec without deleting r.links" {
+  let r = signed_in()
+  r.b.model.set_workspace_tabs_enabled(true)
+  // Load workspace apps first so a-standup is known to be installed in ws_demo.
+  r.b.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Place(comma_app_state::Nav::Apps)))
+  debug_assert(r.b.mini_in_workspace("a-standup"), "a-standup is in ws_demo")
+
+  // Open a-standup explicitly via share link.
+  r.b.mini.links.set("a-standup", "tok_shared_demo")
+  let share_spec = comma_app_state::MiniAppSpec::share_link("a-standup")
+  r.b.act(comma_app_state::AppAction::SelectAppSpec(Some(share_spec)))
+  r.b.mini_ensure_spec(share_spec)
+  r.b.sync()
+  let key_link = r.b.mini_app_key("a-standup").unwrap_or("")
+  debug_assert(
+    key_link != "" &&
+      mini_last_open_header(r, "a-standup", "x-comma-app-via") == "link/tok_shared_demo",
+    "a-standup opened via share link",
+  )
+
+  // Open the same app via collaboration route: opens via collaboration/g1/t1 without deleting r.links.
+  r.b.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::OpenRoute("/collaborations/g1/t1/apps/a-standup")))
+  let key_collab = r.b.mini_app_key("a-standup").unwrap_or("")
+  debug_assert(
+    key_collab != "" &&
+      key_collab != key_link &&
+      r.app.host.core.mini_app_session(key_link).is_none() &&
+      r.b.mini.links.get("a-standup") == Some("tok_shared_demo") &&
+      r.b.mini.collab.get("a-standup") == Some(("g1", "t1")) &&
+      mini_last_open_header(r, "a-standup", "x-comma-app-via") == "collaboration/g1/t1",
+    "collaboration route opened via collaboration/g1/t1 while keeping r.links in memory",
+  )
+
+  // Launch from ws_demo gallery via RunApp: because a-standup is in workspace, opens via workspace/ws_demo.
+  r.b.act(comma_app_state::AppAction::RunApp(Some("a-standup")))
+  let key_ws = r.b.mini_app_key("a-standup").unwrap_or("")
+  debug_assert(
+    key_ws != "" &&
+      key_ws != key_collab &&
+      r.b.mini.links.get("a-standup") == Some("tok_shared_demo") &&
+      r.b.mini.collab.get("a-standup").is_none() &&
+      mini_last_open_header(r, "a-standup", "x-comma-app-via") == "workspace/ws_demo",
+    "gallery RunApp opened installed workspace app via workspace/ws_demo",
+  )
+  r.b.assert_current()
+}
+
+test "Apps unified ChatSidebar: multi-WorkspaceTab switching hides on clean gallery and restores running app sessions" {
+  let r = signed_in()
+  r.b.model.set_workspace_tabs_enabled(true)
+  r.b.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Place(comma_app_state::Nav::Apps)))
+  let tab1 = r.b.model.workspace_tabs.active_id.get()
+
+  // Tab 1: run a-standup -> global ChatSidebar opens and focuses app:a-standup.
+  r.b.act(comma_app_state::AppAction::RunApp(Some("a-standup")))
+  let key_standup = r.b.mini_app_key("a-standup").unwrap_or("")
+  debug_assert(
+    key_standup != "" &&
+      r.b.model.right_sidebar_open.get() &&
+      r.b.model.sidebar_view().active() == "app:a-standup",
+    "Tab 1 running a-standup opens ChatSidebar on app:a-standup",
+  )
+
+  // Cmd+click opens a clean Apps gallery tab (Tab 2) in background, then switch to Tab 2.
+  r.b.act(comma_app_state::AppAction::WorkspaceTabs(comma_app_state::WorkspaceTabAct::OpenTarget(
+    comma_app_state::WorkspaceTabTarget::TabRoute(comma_app_state::Route::Place(comma_app_state::Nav::Apps)),
+    true,
+  )))
+  let tabs_2 = r.b.model.workspace_tabs.tabs.get()
+  let tab2 = tabs_2[tabs_2.length() - 1].id
+  r.b.act(comma_app_state::AppAction::WorkspaceTabs(comma_app_state::WorkspaceTabAct::Select(tab2)))
+  let mut has_standup_tab = false
+  for item in r.b.model.sidebar_view().items {
+    if item.id() == "app:a-standup" {
+      has_standup_tab = true
+    }
+  }
+  debug_assert(
+    !r.b.model.right_sidebar_open.get() &&
+      has_standup_tab &&
+      r.b.mini_app_key("a-standup") == Some(key_standup) &&
+      r.app.host.core.mini_app_session(key_standup).is_some(),
+    "Tab 2 clean gallery hides right sidebar while keeping a-standup session and SideTab::App intact",
+  )
+
+  // From Tab 2, Cmd+click a-release card to open Tab 3 in background: Tab 2 stays collapsed.
+  r.b.act(comma_app_state::AppAction::WorkspaceTabs(comma_app_state::WorkspaceTabAct::OpenTargetWithView(
+    comma_app_state::WorkspaceTabTarget::TabRoute(comma_app_state::Route::Place(comma_app_state::Nav::Apps)),
+    comma_app_state::WorkspaceTabView::{ ..comma_app_state::WorkspaceTabView::default(), app_running: Some("a-release") },
+    true,
+  )))
+  let tabs_3 = r.b.model.workspace_tabs.tabs.get()
+  let tab3 = tabs_3[tabs_3.length() - 1].id
+  debug_assert(
+    r.b.model.workspace_tabs.active_id.get() == tab2 && !r.b.model.right_sidebar_open.get(),
+    "Cmd+click background Tab 3 keeps Tab 2 active and right sidebar collapsed",
+  )
+
+  // Switch to Tab 3: ChatSidebar opens and focuses app:a-release.
+  r.b.act(comma_app_state::AppAction::WorkspaceTabs(comma_app_state::WorkspaceTabAct::Select(tab3)))
+  debug_assert(
+    r.b.model.right_sidebar_open.get() &&
+      r.b.model.sidebar_view().active() == "app:a-release" &&
+      r.b.mini_app_key("a-release").is_some(),
+    "switching to Tab 3 opens ChatSidebar on app:a-release",
+  )
+
+  // Switch back to Tab 1: ChatSidebar stays open on app:a-standup without reopening its session.
+  r.b.act(comma_app_state::AppAction::WorkspaceTabs(comma_app_state::WorkspaceTabAct::Select(tab1)))
+  debug_assert(
+    r.b.model.right_sidebar_open.get() &&
+      r.b.model.sidebar_view().active() == "app:a-standup" &&
+      r.b.mini_app_key("a-standup") == Some(key_standup) &&
+      asked(r, "POST", "/v1/comma/apps/a-standup/open") == 1,
+    "switching back to Tab 1 restores ChatSidebar on app:a-standup without reopening session",
+  )
+  r.b.assert_current()
+}
+
+test "Apps unified ChatSidebar: ShareLink spec survives browser tab round-trip and mini_close_tab closes versioned/collab SideTab::App" {
+  let r = signed_in()
+  r.b.model.set_workspace_tabs_enabled(true)
+  r.b.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Place(comma_app_state::Nav::Apps)))
+
+  // Open a-standup via ShareLink spec: ChatSidebar opens app:a-standup and preserves MiniAppViaShareLink.
+  r.b.mini.links.set("a-standup", "tok_shared_roundtrip")
+  let share_spec = comma_app_state::MiniAppSpec::share_link("a-standup")
+  r.b.act(comma_app_state::AppAction::SelectAppSpec(Some(share_spec)))
+  r.b.mini_ensure_spec(share_spec)
+  r.b.sync()
+  debug_assert(
+    r.b.model.right_sidebar_open.get() &&
+      r.b.model.sidebar_view().active() == "app:a-standup" &&
+      r.b.model.app_spec.get() == Some(share_spec),
+    "SelectAppSpec(share_link) opens ChatSidebar on app:a-standup without clobbering MiniAppViaShareLink",
+  )
+
+  // Open a browser tab in ChatSidebar, switch away to it, then switch back to app:a-standup: ShareLink is preserved.
+  r.b.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::OpenBrowserTab("https://example.com")))
+  let browser_active = r.b.model.sidebar_view().active()
+  debug_assert(browser_active.starts_with("page:"), "switched to browser tab in ChatSidebar: \{browser_active}")
+  r.b.act(comma_app_state::AppAction::Sidebar(comma_app_state::SidebarAct::SelectTab("app:a-standup")))
+  debug_assert(
+    r.b.model.sidebar_view().active() == "app:a-standup" &&
+      r.b.model.app_spec.get() == Some(share_spec),
+    "switching from browser tab back to app:a-standup preserves MiniAppViaShareLink",
+  )
+
+  // Open a versioned tab and a collab tab, then verify mini_close_tab removes both suffixed SideTab::App entries.
+  let ver_spec = comma_app_state::MiniAppSpec::versioned("a-standup", 3L, "", "")
+  r.b.act(comma_app_state::AppAction::SelectAppSpec(Some(ver_spec)))
+  r.b.mini_ensure_spec(ver_spec)
+  r.b.sync()
+  debug_assert(
+    r.b.model.sidebar_view().active() == "app:a-standup@v3",
+    "versioned spec updates SideTab::App id to app:a-standup@v3: \{r.b.model.sidebar_view().active()}",
+  )
+  r.b.mini_close_tab("a-standup")
+  for item in r.b.model.sidebar_view().items {
+    debug_assert(
+      !item.id().starts_with("app:a-standup"),
+      "mini_close_tab removed versioned SideTab::App: \{item.id()}",
+    )
+  }
+
+  r.b.act(comma_app_state::AppAction::RunCollabApp("g-team", "t-plan", "a-release"))
+  debug_assert(
+    r.b.model.sidebar_view().active() == "app:a-release@v0:g-team/t-plan",
+    "collab spec opens suffixed SideTab::App: \{r.b.model.sidebar_view().active()}",
+  )
+  r.b.mini_close_tab("a-release")
+  for item in r.b.model.sidebar_view().items {
+    debug_assert(
+      !item.id().starts_with("app:a-release"),
+      "mini_close_tab removed collab SideTab::App: \{item.id()}",
+    )
+  }
+  r.b.assert_current()
+}
+
+test "Apps unified ChatSidebar: closing background app keeps browser focus and closing active app follows after_closed order" {
+  let r = signed_in()
+  r.b.model.set_workspace_tabs_enabled(true)
+  r.b.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Place(comma_app_state::Nav::Apps)))
+
+  // Open a-release and a-standup, then open and focus a Browser tab in ChatSidebar.
+  r.b.act(comma_app_state::AppAction::RunApp(Some("a-release")))
+  r.b.act(comma_app_state::AppAction::RunApp(Some("a-standup")))
+  r.b.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::OpenBrowserTab("https://example.com")))
+  let browser_active = r.b.model.sidebar_view().active()
+  debug_assert(browser_active.starts_with("page:"), "browser tab active: \{browser_active}")
+
+  // Closing background a-standup must fall back app_running to a-release without stealing focus from the Browser tab.
+  r.b.mini_close_tab("a-standup")
+  debug_assert(
+    r.b.model.sidebar_view().active() == browser_active &&
+      r.b.model.app_running.get() == Some("a-release") &&
+      r.b.mini.running == "a-release",
+    "closing background a-standup preserved browser tab focus (\{r.b.model.sidebar_view().active()}) and fell back to a-release",
+  )
+
+  // Open [A, B, C] in order, focus A, and close A -> must focus B (after_closed order), not C.
+  let r2 = signed_in()
+  r2.b.model.set_workspace_tabs_enabled(true)
+  r2.b.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Place(comma_app_state::Nav::Apps)))
+  r2.b.act(comma_app_state::AppAction::RunApp(Some("a-alpha")))
+  r2.b.act(comma_app_state::AppAction::RunApp(Some("a-beta")))
+  r2.b.act(comma_app_state::AppAction::RunApp(Some("a-gamma")))
+  r2.b.act(comma_app_state::AppAction::Sidebar(comma_app_state::SidebarAct::SelectTab("app:a-alpha")))
+  debug_assert(
+    r2.b.model.sidebar_view().active() == "app:a-alpha" && r2.b.model.app_running.get() == Some("a-alpha"),
+    "a-alpha is active before close",
+  )
+  r2.b.mini_close_tab("a-alpha")
+  debug_assert(
+    r2.b.model.sidebar_view().active() == "app:a-beta" &&
+      r2.b.model.app_running.get() == Some("a-beta") &&
+      r2.b.mini.running == "a-beta",
+    "closing active A in [A, B, C] focused B (after_closed order), got \{r2.b.model.sidebar_view().active()}",
+  )
+  r.b.assert_current()
+  r2.b.assert_current()
+}
+
+test "Apps unified ChatSidebar: cross-host WorkspaceTab switching into Apps never gets hijacked by kept place:apps" {
+  let r = signed_in()
+  r.b.model.set_workspace_tabs_enabled(true)
+  r.b.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Place(comma_app_state::Nav::Apps)))
+  let tab1 = r.b.model.workspace_tabs.active_id.get()
+
+  // Tab 1 (Apps): open a-standup.
+  r.b.act(comma_app_state::AppAction::RunApp(Some("a-standup")))
+  let key_standup = r.b.mini_app_key("a-standup").unwrap_or("")
+  debug_assert(
+    key_standup != "" &&
+      r.b.model.app_running.get() == Some("a-standup") &&
+      r.b.model.right_sidebar_open.get() &&
+      asked(r, "POST", "/v1/comma/apps/a-standup/open") == 1,
+    "Tab 1 opened a-standup",
+  )
+
+  // Open and switch to Tab 2 (Home) — saves place:apps into sidebar.kept.
+  r.b.act(comma_app_state::AppAction::WorkspaceTabs(comma_app_state::WorkspaceTabAct::OpenTarget(
+    comma_app_state::WorkspaceTabTarget::TabRoute(comma_app_state::Route::Home),
+    false,
+  )))
+  debug_assert(
+    r.b.model.route.get() == comma_app_state::Route::Home &&
+      r.b.model.app_running.get() is None &&
+      r.b.mini_app_key("a-standup") == Some(key_standup),
+    "Tab 2 Home cleared foreground app_running while preserving background a-standup session",
+  )
+
+  // Open and switch to clean Tab 3 (Apps gallery): must NOT be hijacked by kept place:apps SideTab::App(a-standup).
+  r.b.act(comma_app_state::AppAction::WorkspaceTabs(comma_app_state::WorkspaceTabAct::OpenTarget(
+    comma_app_state::WorkspaceTabTarget::TabRoute(comma_app_state::Route::Place(comma_app_state::Nav::Apps)),
+    false,
+  )))
+  debug_assert(
+    r.b.model.app_running.get() is None &&
+      !r.b.model.right_sidebar_open.get() &&
+      r.b.mini_app_key("a-standup") == Some(key_standup) &&
+      r.app.host.core.mini_app_session(key_standup).is_some() &&
+      asked(r, "POST", "/v1/comma/apps/a-standup/open") == 1,
+    "clean Tab 3 Apps stayed on gallery with app_running=None and a-standup session intact",
+  )
+
+  // Open and switch to Tab 4 (Apps with a-release): must run a-release without firing extra a-standup POST.
+  r.b.act(comma_app_state::AppAction::WorkspaceTabs(comma_app_state::WorkspaceTabAct::OpenTargetWithView(
+    comma_app_state::WorkspaceTabTarget::TabRoute(comma_app_state::Route::Place(comma_app_state::Nav::Apps)),
+    comma_app_state::WorkspaceTabView::{ ..comma_app_state::WorkspaceTabView::default(), app_running: Some("a-release") },
+    false,
+  )))
+  debug_assert(
+    r.b.model.app_running.get() == Some("a-release") &&
+      r.b.model.right_sidebar_open.get() &&
+      r.b.model.sidebar_view().active() == "app:a-release" &&
+      r.b.mini_app_key("a-release").is_some() &&
+      asked(r, "POST", "/v1/comma/apps/a-standup/open") == 1,
+    "Tab 4 Apps runs a-release without spurious a-standup open POST",
+  )
+
+  // Switch back to Tab 1: restores a-standup with zero extra POST.
+  r.b.act(comma_app_state::AppAction::WorkspaceTabs(comma_app_state::WorkspaceTabAct::Select(tab1)))
+  debug_assert(
+    r.b.model.app_running.get() == Some("a-standup") &&
+      r.b.model.right_sidebar_open.get() &&
+      r.b.model.sidebar_view().active() == "app:a-standup" &&
+      r.b.mini_app_key("a-standup") == Some(key_standup) &&
+      asked(r, "POST", "/v1/comma/apps/a-standup/open") == 1,
+    "switching back to Tab 1 restored a-standup with zero extra POST",
+  )
+  r.b.assert_current()
+}
+
+test "Apps unified ChatSidebar: closing foreground Apps WorkspaceTab onto Home tears down session and kept place:apps tabs" {
+  let r = signed_in()
+  r.b.model.set_workspace_tabs_enabled(true)
+  debug_assert(r.b.model.route.get() == comma_app_state::Route::Home, "Tab 1 starts on Home")
+
+  // Open foreground Tab 2 on Apps running a-standup.
+  r.b.act(comma_app_state::AppAction::WorkspaceTabs(comma_app_state::WorkspaceTabAct::OpenTargetWithView(
+    comma_app_state::WorkspaceTabTarget::TabRoute(comma_app_state::Route::Place(comma_app_state::Nav::Apps)),
+    comma_app_state::WorkspaceTabView::{ ..comma_app_state::WorkspaceTabView::default(), app_running: Some("a-standup") },
+    false,
+  )))
+  let tab2 = r.b.model.workspace_tabs.active_id.get()
+  debug_assert(
+    r.b.model.app_running.get() == Some("a-standup") &&
+      r.b.mini_app_key("a-standup").is_some() &&
+      r.b.model.right_sidebar_open.get(),
+    "Tab 2 Apps is running a-standup",
+  )
+
+  // Close foreground Tab 2 directly -> falls back to Tab 1 Home.
+  r.b.act(comma_app_state::AppAction::WorkspaceTabs(comma_app_state::WorkspaceTabAct::Close(tab2)))
+  debug_assert(
+    r.b.model.route.get() == comma_app_state::Route::Home &&
+      r.b.model.app_running.get() is None &&
+      r.b.mini_app_key("a-standup").is_none(),
+    "closing foreground Apps tab onto Home cleared app_running and closed a-standup session",
+  )
+
+  // Navigating to Apps on Tab 1 must NOT revive zombie SideTab::App from kept place:apps.
+  r.b.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Place(comma_app_state::Nav::Apps)))
+  debug_assert(
+    r.b.model.app_running.get() is None && !r.b.model.right_sidebar_open.get(),
+    "navigating to Apps after closing Apps tab shows clean gallery with no zombie SideTab::App",
+  )
+  r.b.assert_current()
+}
+
+test "Apps unified ChatSidebar: mini_close_tab order consistency with Browser tab and cross-host session isolation" {
+  // Part 1: [App a-alpha, Browser] with a-alpha active, calling mini_close_tab directly (settings delete/remove order).
+  let r = signed_in()
+  r.b.model.set_workspace_tabs_enabled(true)
+  r.b.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Place(comma_app_state::Nav::Apps)))
+  r.b.act(comma_app_state::AppAction::RunApp(Some("a-alpha")))
+  r.b.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::OpenBrowserTab("https://example.com")))
+  let browser_active = r.b.model.sidebar_view().active()
+  debug_assert(browser_active.starts_with("page:"), "browser tab opened: \{browser_active}")
+  r.b.act(comma_app_state::AppAction::Sidebar(comma_app_state::SidebarAct::SelectTab("app:a-alpha")))
+  debug_assert(r.b.model.sidebar_view().active() == "app:a-alpha", "app:a-alpha re-activated")
+
+  r.b.mini_close_tab("a-alpha")
+  debug_assert(
+    r.b.model.sidebar_view().active() == browser_active &&
+      r.b.model.app_running.get() is None &&
+      r.b.model.right_sidebar_open.get(),
+    "mini_close_tab on active sole app beside Browser tab landed focus on Browser tab with app_running=None",
+  )
+  r.b.assert_current()
+
+  // Part 2: Task "t-chat" runs a-standup in its sidebar; separate Apps WorkspaceTab runs a-release and closes it.
+  let r2 = signed_in()
+  r2.b.model.set_workspace_tabs_enabled(true)
+  r2.b.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Chat("t-chat")))
+  r2.b.act(comma_app_state::AppAction::Sidebar(comma_app_state::SidebarAct::OpenApp(comma_app_state::AppTab::{
+    app: "a-standup",
+    workspace: "ws_demo",
+    name: "Standup",
+    version: 0L,
+    collab_group: "",
+    collab_task: "",
+    share_link: false,
+  })))
+  let key_standup = r2.b.mini_app_key("a-standup").unwrap_or("")
+  debug_assert(
+    key_standup != "" && r2.b.model.sidebar_view().active() == "app:a-standup",
+    "t-chat sidebar opened a-standup",
+  )
+
+  // Open a new Apps WorkspaceTab and run a-release (never selected a-standup in Apps).
+  r2.b.act(comma_app_state::AppAction::WorkspaceTabs(comma_app_state::WorkspaceTabAct::OpenTarget(
+    comma_app_state::WorkspaceTabTarget::TabRoute(comma_app_state::Route::Place(comma_app_state::Nav::Apps)),
+    false,
+  )))
+  r2.b.act(comma_app_state::AppAction::RunApp(Some("a-release")))
+  debug_assert(
+    r2.b.model.app_running.get() == Some("a-release") &&
+      r2.b.model.sidebar_view().active() == "app:a-release" &&
+      r2.b.mini_app_key("a-release").is_some(),
+    "Apps tab opened a-release",
+  )
+
+  // Close a-release in Apps: Apps must NOT pull t-chat's a-standup into place:apps, and t-chat's session stays alive.
+  r2.b.mini_close_tab("a-release")
+  debug_assert(
+    r2.b.model.app_running.get() is None &&
+      !r2.b.model.right_sidebar_open.get() &&
+      r2.b.mini_app_key("a-release").is_none() &&
+      r2.b.mini_app_key("a-standup") == Some(key_standup) &&
+      r2.app.host.core.mini_app_session(key_standup).is_some(),
+    "closing a-release in Apps left Apps clean without pulling t-chat's a-standup, and kept t-chat's session alive",
+  )
+  r2.b.assert_current()
+}
+
+test "Apps unified ChatSidebar R2: installed app share-link session survives switching to another app and back without reopen" {
+  let (r, t) = ag_run()
+  let standup = cg_app("a-standup", "Standup Board", desc="Daily", ws="ws_1", installed=true)
+  let release = cg_app("a-release", "Release Checklist", desc="Ship", ws="ws_1", installed=true)
+  r.answer("GET", AG_LIST, 200, ag_list([standup, release]))
+  t.run_shown(300.0)
+
+  let token = "tok_installed_share_00000000000000000000000"
+  r.b.act(comma_app_state::AppAction::OpenLink(comma_app_state::AppLink::LinkMiniApp(token)))
+  r.answer("GET", "/v1/comma/apps/links/" + token, 200, "{\"app\":" + standup + ",\"version\":2}")
+  t.run_shown(300.0)
+  debug_assert(ag_header(r, "/v1/comma/apps/a-standup/open", "x-comma-app-via") == "link/" + token, "opened via share link token")
+  r.answer("POST", "/v1/comma/apps/a-standup/open", 200, cg_opened(standup, digest="standup-share"))
+  t.run_shown(300.0)
+  let key_first = r.b.mini_app_key("a-standup").unwrap_or("")
+  debug_assert(
+    key_first != "" &&
+      cg_opens(r, "a-standup") == 1 &&
+      r.b.model.app_spec.get() == Some(comma_app_state::MiniAppSpec::share_link("a-standup")),
+    "first share-link open established session and MiniAppViaShareLink spec",
+  )
+
+  // Switch to another installed app a-release via ordinary RunApp.
+  r.b.act(comma_app_state::AppAction::RunApp(Some("a-release")))
+  r.answer("POST", "/v1/comma/apps/a-release/open", 200, cg_opened(release, digest="release-ws"))
+  t.run_shown(300.0)
+  debug_assert(
+    r.b.model.app_running.get() == Some("a-release") &&
+      r.b.model.sidebar_view().active() == "app:a-release",
+    "switched to a-release",
+  )
+
+  // Click sidebar tab back to app:a-standup -> must preserve MiniAppViaShareLink and reuse the exact same session with 0 extra open POSTs.
+  r.b.act(comma_app_state::AppAction::Sidebar(comma_app_state::SidebarAct::SelectTab("app:a-standup")))
+  t.run_shown(300.0)
+  debug_assert(
+    r.b.mini_app_key("a-standup") == Some(key_first) &&
+      cg_opens(r, "a-standup") == 1 &&
+      r.b.model.app_spec.get() == Some(comma_app_state::MiniAppSpec::share_link("a-standup")) &&
+      r.b.model.sidebar_view().active() == "app:a-standup",
+    "returning to app:a-standup kept share-link session key and via without reopening: opens=\{cg_opens(r, "a-standup")}",
+  )
+  comma_app::set_web_views(None)
+  t.dispose()
+  r.b.assert_current()
+}
+
+test "Apps unified ChatSidebar R2: WorkspaceTab round-trip preserves Apps non-app sidebar focus and manual collapse state" {
+  let r = signed_in()
+  r.b.model.set_workspace_tabs_enabled(true)
+  r.b.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Place(comma_app_state::Nav::Apps)))
+  let tab1 = r.b.model.workspace_tabs.active_id.get()
+
+  // Tab 1: run a-standup, then open a browser tab so page:1 is the active sidebar tab.
+  r.b.act(comma_app_state::AppAction::RunApp(Some("a-standup")))
+  r.b.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::OpenBrowserTab("https://example.com")))
+  let page_id = r.b.model.sidebar_view().active()
+  debug_assert(
+    page_id.starts_with("page:") &&
+      r.b.model.app_running.get() == Some("a-standup") &&
+      r.b.model.right_sidebar_open.get(),
+    "Tab 1 has a-standup running with browser tab \{page_id} focused",
+  )
+
+  // Open Tab 2 Apps(a-release) in the background, then select Tab 2 -> auto-expands and focuses app:a-release.
+  r.b.act(comma_app_state::AppAction::WorkspaceTabs(comma_app_state::WorkspaceTabAct::OpenTargetWithView(
+    comma_app_state::WorkspaceTabTarget::TabRoute(comma_app_state::Route::Place(comma_app_state::Nav::Apps)),
+    comma_app_state::WorkspaceTabView::{ ..comma_app_state::WorkspaceTabView::default(), app_running: Some("a-release") },
+    true,
+  )))
+  let tabs = r.b.model.workspace_tabs.tabs.get()
+  let tab2 = tabs[tabs.length() - 1].id
+  r.b.act(comma_app_state::AppAction::WorkspaceTabs(comma_app_state::WorkspaceTabAct::Select(tab2)))
+  debug_assert(
+    r.b.model.app_running.get() == Some("a-release") &&
+      r.b.model.right_sidebar_open.get() &&
+      r.b.model.sidebar_view().active() == "app:a-release",
+    "Tab 2 first activation expanded sidebar and focused app:a-release",
+  )
+
+  // Switch back to Tab 1 -> must preserve browser tab focus instead of stealing focus back to app:a-standup.
+  r.b.act(comma_app_state::AppAction::WorkspaceTabs(comma_app_state::WorkspaceTabAct::Select(tab1)))
+  debug_assert(
+    r.b.model.app_running.get() == Some("a-standup") &&
+      r.b.model.right_sidebar_open.get() &&
+      r.b.model.sidebar_view().active() == page_id,
+    "returning to Tab 1 kept app_running=a-standup and browser focus \{page_id}, got \{r.b.model.sidebar_view().active()}",
+  )
+
+  // Manually collapse right sidebar in Tab 1, switch to Tab 2 and back to Tab 1 -> stays collapsed.
+  r.b.act(comma_app_state::AppAction::ToggleRightSidebar)
+  debug_assert(!r.b.model.right_sidebar_open.get(), "Tab 1 sidebar manually collapsed")
+  r.b.act(comma_app_state::AppAction::WorkspaceTabs(comma_app_state::WorkspaceTabAct::Select(tab2)))
+  debug_assert(r.b.model.right_sidebar_open.get() && r.b.model.sidebar_view().active() == "app:a-release", "Tab 2 remains expanded on app:a-release")
+  r.b.act(comma_app_state::AppAction::WorkspaceTabs(comma_app_state::WorkspaceTabAct::Select(tab1)))
+  debug_assert(
+    !r.b.model.right_sidebar_open.get() && r.b.model.app_running.get() == Some("a-standup"),
+    "returning to Tab 1 preserved manual collapsed sidebar state and app_running=a-standup",
+  )
+  r.b.assert_current()
+
+  // Gallery-only Apps tab (no running app): open browser tab, manually collapse sidebar, round-trip through Apps(a-release), and re-expand -> shows browser tab, NOT a-release.
+  let rg = signed_in()
+  rg.b.model.set_workspace_tabs_enabled(true)
+  rg.b.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Place(comma_app_state::Nav::Apps)))
+  let g_tab1 = rg.b.model.workspace_tabs.active_id.get()
+  rg.b.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::OpenBrowserTab("https://example.org")))
+  let g_page_id = rg.b.model.sidebar_view().active()
+  rg.b.act(comma_app_state::AppAction::ToggleRightSidebar)
+  debug_assert(
+    g_page_id.starts_with("page:") &&
+      rg.b.model.app_running.get() is None &&
+      !rg.b.model.right_sidebar_open.get(),
+    "gallery Tab 1 has collapsed browser tab \{g_page_id} and no running app",
+  )
+  rg.b.act(comma_app_state::AppAction::WorkspaceTabs(comma_app_state::WorkspaceTabAct::OpenTargetWithView(
+    comma_app_state::WorkspaceTabTarget::TabRoute(comma_app_state::Route::Place(comma_app_state::Nav::Apps)),
+    comma_app_state::WorkspaceTabView::{ ..comma_app_state::WorkspaceTabView::default(), app_running: Some("a-release") },
+    true,
+  )))
+  let g_tabs = rg.b.model.workspace_tabs.tabs.get()
+  let g_tab2 = g_tabs[g_tabs.length() - 1].id
+  rg.b.act(comma_app_state::AppAction::WorkspaceTabs(comma_app_state::WorkspaceTabAct::Select(g_tab2)))
+  debug_assert(rg.b.model.sidebar_view().active() == "app:a-release", "gallery Tab 2 focused app:a-release")
+  rg.b.act(comma_app_state::AppAction::WorkspaceTabs(comma_app_state::WorkspaceTabAct::Select(g_tab1)))
+  debug_assert(
+    !rg.b.model.right_sidebar_open.get() && rg.b.model.app_running.get() is None,
+    "gallery Tab 1 stayed collapsed with no running app",
+  )
+  rg.b.act(comma_app_state::AppAction::ToggleRightSidebar)
+  debug_assert(
+    rg.b.model.right_sidebar_open.get() &&
+      rg.b.model.sidebar_view().active() == g_page_id &&
+      rg.b.model.app_running.get() is None,
+    "re-expanding gallery Tab 1 restored browser tab \{g_page_id} instead of app:a-release, got \{rg.b.model.sidebar_view().active()}",
+  )
+  rg.b.assert_current()
+}
+
+test "Apps unified ChatSidebar R2: Cmd+W closing sole running app tears down session and never revives after Home -> Apps" {
+  let r = signed_in(platform=comma_app_state::Platform::MacOS)
+  r.b.model.set_workspace_tabs_enabled(true)
+  r.b.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Place(comma_app_state::Nav::Apps)))
+  r.b.act(comma_app_state::AppAction::RunApp(Some("a-standup")))
+  debug_assert(
+    r.b.model.app_running.get() == Some("a-standup") &&
+      r.b.model.right_sidebar_open.get() &&
+      r.b.mini_app_key("a-standup").is_some() &&
+      asked(r, "POST", "/v1/comma/apps/a-standup/open") == 1,
+    "sole app a-standup running in Apps",
+  )
+
+  // Press Cmd+W on macOS -> triggers SidebarKey::KeyCloseTab -> closes tab, clears app_spec/app_running, tears down Bridge session.
+  r.b.act(comma_app_state::AppAction::Key(
+    comma_app_state::KeyPress::{ code: "KeyW", meta: true, control: false, alt: false, shift: false },
+    100.0,
+    false,
+  ))
+  debug_assert(
+    !r.b.model.right_sidebar_open.get() &&
+      r.b.model.app_running.get() is None &&
+      r.b.model.app_spec.get() is None &&
+      r.b.mini_app_key("a-standup").is_none(),
+    "Cmd+W collapsed sidebar, cleared app_running/app_spec, and closed Bridge session",
+  )
+
+  // Navigate Home -> Apps -> must stay on clean gallery and never revive a-standup.
+  r.b.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Home))
+  r.b.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Place(comma_app_state::Nav::Apps)))
+  debug_assert(
+    r.b.model.app_running.get() is None &&
+      r.b.model.app_spec.get() is None &&
+      !r.b.model.right_sidebar_open.get() &&
+      asked(r, "POST", "/v1/comma/apps/a-standup/open") == 1,
+    "Home -> Apps stayed on clean gallery without reviving a-standup",
+  )
   r.b.assert_current()
 }

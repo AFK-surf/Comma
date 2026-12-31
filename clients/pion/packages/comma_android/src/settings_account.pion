@@ -225,8 +225,12 @@ fn usage_category(col : view::View, phone : Phone) -> Unit {
     match q {
       Some(q) => {
         confirmed.v = false
-        phone.dialog.show(title=said("settings_billing_confirm_change"), message=fn() { comma_app::quote_words(q, is_zh()) }, actions=fn() {
-          [mobile_ui::DialogAction::new(comma_app::msg("settings_billing_confirm"), on_press=fn() {
+        let plan_name = fn() {
+          let sf = m.settings_feed.get()
+          comma_app::billing_plan_display_name(sf.plans, sf.billing, q.plan)
+        }
+        phone.dialog.show(title=fn() { comma_app::plan_quote_title(q, plan_name()) }, message=fn() { comma_app::quote_words(q, is_zh()) }, cancel_label=fn() { comma_app::plan_quote_cancel(q) }, actions=fn() {
+          [mobile_ui::DialogAction::new(comma_app::plan_quote_confirm(q, plan_name()), on_press=fn() {
             confirmed.v = true
             set_do(m, comma_app_state::SettingsCmd::ConfirmChange)
           })]
@@ -303,7 +307,7 @@ fn own_billing(s : view::View, phone : Phone, b : comma_app_state::BillingView, 
       about(s, fn() { comma_app::msg("settings_billing_renewal_cancelled") + (if b.period_end_ms > 0L { comma_app::msg("phone_plan_ends", args=[("date", date_words(b.period_end_ms))]) } else { "" }) })
     } else {
       let _ = mobile_ui::DestructiveRow(s, title=said("settings_billing_cancel_renewal"), icon=invar_icons::close(), disabled=fn() { busy("billing:cancel") }, on_press=fn() {
-        phone.dialog.show(title=said("phone_cancel_renewal"), message=fn() { comma_app::msg("phone_plan_stays_until", args=[("date", date_words(b.period_end_ms))]) }, actions=fn() {
+        phone.dialog.show(title=said("phone_cancel_renewal"), message=fn() { comma_app::msg("phone_plan_stays_until", args=[("date", date_words(b.period_end_ms))]) }, cancel_label=said("settings_billing_keep_renewal"), actions=fn() {
           [mobile_ui::DialogAction::new(comma_app::msg("settings_billing_cancel_renewal"), on_press=fn() { set_do(m, comma_app_state::SettingsCmd::CancelRenewal) }, destructive=true)]
         })
       })

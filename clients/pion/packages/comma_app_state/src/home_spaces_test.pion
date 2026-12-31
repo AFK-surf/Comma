@@ -561,3 +561,32 @@ test "home asks: Small, Medium, Large and legacy regular round-trip through aske
   let legacy_restored = with_asked(base, legacy_raw)
   debug_assert(legacy_restored.widgets[0].size == WidgetSize::Small, "legacy regular -> Small")
 }
+
+test "onboarding persistence: preserve small pairs and move only live defaults" {
+  let m = hs_model()
+  let figma = HomeWidget::{ ..HomeWidget::new("fig", "b", HomeWidgetKind::HomePage, WidgetSize::Small), seed_key: "app:figma" }
+  let sun = HomeWidget::{ ..figma, id: "sun", space: "a", seed_key: "default:weather" }
+  let meet = home_builtin_widget("ws", "meetings", "a")
+  let layout = HomeLayout::{ ..hs_layout(), widgets: [meet, sun, figma] }
+  let _ = hs_do(m, SpacesAct::SpacesRows(layout, true, 0, "dev"))
+  let h = m.spaces_home
+  let writes = hs_wrote(h.place_starters(layout, "b", [figma, sun]))
+  debug_assert(writes.length() == 1 && writes[0] is HomeWrite::PlaceWidgets(xs) && xs.length() == 2 && xs[0].0.id == "fig" && !xs[0].0.beside && xs[1].0.id == "sun" && xs[1].0.beside)
+  debug_assert(h.layout.get().widget(meet.id) is Some(w) && w.space == "a")
+  for gone in [HomeWidget::{ ..sun, phase: "done" }, HomeWidget::{ ..sun, phase: "archived" }, HomeWidget::{ ..sun, removed_ms: 1L }, HomeWidget::{ ..sun, space: "elsewhere" }] {
+    let rows = HomeLayout::{ ..layout, widgets: [gone, figma] }
+    debug_assert(h.place_starters(rows, "b", [meet, figma, sun]).length() == 0)
+  }
+}
+
+test "onboarding persistence: pair Small starters even when no cards move from Home" {
+  let h = hs_model().spaces_home
+  let figma = HomeWidget::{ ..HomeWidget::new("fig", "b", HomeWidgetKind::HomePage, WidgetSize::Small), seed_key: "app:figma" }
+  let zoom = HomeWidget::{ ..figma, id: "zoom", seed_key: "app:zoom" }
+  let layout = HomeLayout::{ ..hs_layout(), widgets: [figma, zoom] }
+  let preview = [figma, HomeWidget::{ ..zoom, beside: true }]
+  let writes = hs_wrote(h.place_starters(layout, "b", preview))
+  debug_assert(writes.length() == 1 && writes[0] is HomeWrite::PlaceWidgets(xs) && xs.length() == 2 && xs[1].0.id == "zoom" && xs[1].0.beside)
+  debug_assert(h.layout.get().widgets == preview)
+  debug_assert(h.place_starters(h.layout.get(), "b", preview).length() == 0)
+}

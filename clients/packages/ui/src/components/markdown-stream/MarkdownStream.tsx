@@ -7,6 +7,7 @@ import type {
   ReactElement,
   ReactNode,
 } from "react";
+import { messages as catalog } from "@comma/i18n";
 import { useCommaMessages } from "@comma/i18n/react";
 import {
   createContext,
@@ -458,6 +459,14 @@ const memoCommaNode = <TNode extends MarkdownNode>(
     ) => boolean
   );
 
+const admonitionTitle = (node: MarkdownNode, m: typeof catalog) =>
+  asString(node.title) ||
+  asString(node.kind) ||
+  asString(node.name) ||
+  m.markdown_note();
+const containerTitle = (node: MarkdownNode, m: typeof catalog) =>
+  asString(node.name) || m.markdown_container();
+
 const completeBlurNodeTextContent = (node: MarkdownNode, final: boolean): string => {
   if (node.type === "code_block") return codeBlockContent(node);
   if (node.type === "footnote") {
@@ -468,11 +477,11 @@ const completeBlurNodeTextContent = (node: MarkdownNode, final: boolean): string
     return `[${asString(node.id)}]`;
   }
   if (node.type === "admonition") {
-    const title = asString(node.title) || asString(node.kind) || asString(node.name);
+    const title = admonitionTitle(node, catalog);
     return `${title}${nodeTextContent(node)}`;
   }
   if (node.type === "vmr_container") {
-    const title = asString(node.name) || "container";
+    const title = containerTitle(node, catalog);
     return `${title}${nodeTextContent(node)}`;
   }
   if (node.type === "math_block" || node.type === "math_inline") {
@@ -2636,8 +2645,7 @@ function CommaFootnoteAnchorNode(props: CommaNodeProps<MarkdownNode>) {
 
 function CommaAdmonitionNode(props: CommaNodeProps<MarkdownNode>) {
   const config = useContext(MarkdownStreamContext);
-  const kind = asString(props.node.kind) || asString(props.node.name) || "note";
-  const title = asString(props.node.title) || kind;
+  const title = admonitionTitle(props.node, useCommaMessages());
   if (
     !shouldRenderCompleteBlurContent(
       config.completeBlurTextQueue,
@@ -2668,7 +2676,7 @@ function CommaAdmonitionNode(props: CommaNodeProps<MarkdownNode>) {
 
 function CommaVmrContainerNode(props: CommaNodeProps<MarkdownNode>) {
   const config = useContext(MarkdownStreamContext);
-  const title = asString(props.node.name) || "container";
+  const title = containerTitle(props.node, useCommaMessages());
   if (
     !shouldRenderCompleteBlurContent(
       config.completeBlurTextQueue,
@@ -3651,7 +3659,15 @@ const CommaMermaidBlock = memo(
     const language = "mermaid";
     const [mode, setMode] = useState<MermaidMode>("preview");
     const [svg, setSvg] = useState("");
-    const [error, setError] = useState<string | null>(null);
+    const [failure, setFailure] = useState<
+      "unavailable" | "empty" | { detail: string } | null
+    >(null);
+    const error =
+      failure === "unavailable"
+        ? messages.markdown_renderer_unavailable()
+        : failure === "empty"
+          ? messages.markdown_empty_diagram_error()
+          : failure?.detail;
     const [rendering, setRendering] = useState(false);
     const [copied, setCopied] = useState(false);
     const reactId = useId();
@@ -3683,7 +3699,7 @@ const CommaMermaidBlock = memo(
 
       if (deferPreview || !trimmedCode) {
         setSvg("");
-        setError(null);
+        setFailure(null);
         setRendering(false);
         return;
       }
@@ -3698,7 +3714,8 @@ const CommaMermaidBlock = memo(
 
             const mermaid = resolveMermaidApi(moduleValue);
             if (!mermaid) {
-              throw new Error(messages.markdown_renderer_unavailable());
+              setFailure("unavailable");
+              return;
             }
 
             mermaid.initialize?.({
@@ -3719,14 +3736,17 @@ const CommaMermaidBlock = memo(
 
             const nextSvg = sanitizeMermaidSvg(result.svg ?? "");
             if (!nextSvg) {
-              throw new Error(messages.markdown_empty_diagram_error());
+              setFailure("empty");
+              return;
             }
 
             setSvg(nextSvg);
-            setError(null);
+            setFailure(null);
           } catch (caught) {
             if (cancelled) return;
-            setError(caught instanceof Error ? caught.message : String(caught));
+            setFailure({
+              detail: caught instanceof Error ? caught.message : String(caught),
+            });
           } finally {
             if (!cancelled) setRendering(false);
           }
@@ -3739,7 +3759,7 @@ const CommaMermaidBlock = memo(
         cancelled = true;
         timer();
       };
-    }, [code, deferPreview, isDark, loading, messages, renderIdPrefix]);
+    }, [code, deferPreview, isDark, loading, renderIdPrefix]);
 
     const copyCode = async () => {
       const success = await copyWithFeedback(async () => {

@@ -6,7 +6,7 @@ defmodule SalixStore.SlackSearchCatalog do
   catalog only through that installation's authenticated observation/discovery.
   The catalog narrows index work; current ProviderConnects records authorize
   returned candidates. No credentials or personal Slack ACLs are stored here.
-  Modeled in tla/salix/MessageSearchGroupScope.tla.
+  See `docs/storage-search.md`.
   """
   alias SalixStore.Repo
 

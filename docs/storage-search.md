@@ -98,9 +98,11 @@ Visibility is checked after ranking and before any content returns. A query rank
 
 Only immutable keys belong in PREWHERE before FINAL; never filter tombstones early. Before rolling back to a writer without frozen `source_write_id`, stop new-search results.
 
-### Slack index scheduling
+### Slack search tools and index scheduling
 
-Oban jobs in `slack_semantic.oban_jobs` survive releases. Live work dispatches before historical work; retries wait at most 5 minutes.
+- `im_api.slack.search`: deterministic keyword search over the local Slack message mirror (`query`, optional `count` or `limit` alias 1–50 default 30, `cursor`, `sort` `"timestamp"` only, `sort_dir` `"asc"`/`"desc"`). Conflicting `count` and `limit` values, unknown parameters, and unsupported modifiers fail with actionable errors; literal text containing `:` must be wrapped in double quotes.
+- `im_api.slack.message_search` (default `mode="hybrid"`) and `im_api.slack.semantic_search` (default `mode="semantic"`): group-scoped relevance search over retained messages and processed media (`query`, optional `mode`, `count` or `limit` alias 1–20 default 10, `channel`, `workspace`, `sender`, `kind`, `oldest`, `latest`; paginate with `cursor` alone).
+- Oban jobs in `slack_semantic.oban_jobs` survive releases. Live work dispatches before historical work; retries wait at most 5 minutes.
 
 ### Mail Task associations
 

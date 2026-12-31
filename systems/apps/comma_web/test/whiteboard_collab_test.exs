@@ -252,9 +252,16 @@ defmodule CommaWeb.WhiteboardCollabTest do
     end
   end
 
+  defmodule ImageBilling do
+    def acquire(_request), do: {:ok, %{id: "collab-image-hold"}}
+    def settle(_job, 1), do: :ok
+    def fail(_job), do: :ok
+  end
+
   setup do
     owner = CommaWeb.TestRepoSandbox.start_owner!(:transaction)
     start_supervised!(FakeSalixVfs)
+    SystemsRuntime.Test.put_env(:salix_agent, :media_billing_mod, ImageBilling)
 
     prev =
       for {app, key} <- [

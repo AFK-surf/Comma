@@ -1,0 +1,1049 @@
+// The onboarding's flow, without a view and without IO: which steps there are, where it stands, what its one button does,
+// and what it asks of the host. `ob_next` is the only way it changes. Everything that is already true somewhere else (a
+// tool connected, a channel linked, a permission granted) is read from `ObFacts` and never kept here, so an answer that
+// comes late, twice or not at all cannot leave the flow saying something the app does not.
+//
+// Nothing it waits for holds the person. Whatever is being read, signed in to, linked, allowed or made, the one button
+// goes on without it, and the ways past, back and out stay open. What was waited for is nobody's then: its answer finds no
+// attempt of its own left (`ObAsk`) and changes nothing.
+//
+// Comma may be restarted in the middle of it: macOS asks for that once Screen Recording is allowed. `ObFlow::resume` is
+// what to keep of it, and `ob_start` with that comes back to the step it was at, or to the first after it that still asks
+// for something.
+
+import "json"
+
+///|
+/// Device override while the desktop hosts coexist.
+pub let onboarding_v2_pref : String = "onboardingV2"
+
+///|
+/// The steps, in their order. There are never more than these.
+#derive(Eq)
+pub enum ObStep {
+  // What Comma can read: mail, calendar, code, chats.
+  ObTools
+  // Where the person reaches the Router from: this computer and a phone.
+  ObRouter
+  // What a Mac has to allow: seeing the screen, working in apps, telling.
+  ObMac
+  // The first Space: its name, its icon, its colours, its widgets.
+  ObSpace
+}
+
+///|
+/// All of them, in that order.
+pub let ob_all_steps : Array[ObStep] = [ObStep::ObTools, ObStep::ObRouter, ObStep::ObMac, ObStep::ObSpace]
+
+///|
+/// Where the whole of it stands. `ObEntering` is the welcome, which waits for its one button however long that is;
+/// `ObLeaving` is the way into Home.
+#derive(Eq)
+pub enum ObPhase {
+  ObEntering
+  ObAsking
+  ObLeaving
+  ObGone
+}
+
+///|
+/// What a Mac may allow, in the order it is asked.
+pub let ob_mac_grants : Array[String] = ["screenRecording", "accessibility", "notifications"]
+
+///|
+/// The tools offered, in the order they stand where nothing on the computer says otherwise.
+pub let ob_tool_ids : Array[String] = ["google", "github", "slack", "linear", "notion", "feishu", "lark"]
+
+///|
+/// The channels there may be, in the order they stand. A server offers those it has set up (`ObFacts::offers`).
+pub let ob_channel_ids : Array[String] = ["imessage", "telegram", "signal"]
+
+///|
+/// The Space, the tools and the channels as something asked for or read again (`ObAsk`, `ObFx::FxRead`), beside each
+/// tool's, channel's and grant's own id.
+pub let ob_space_ask : String = "space"
+
+pub let ob_tools_ask : String = "tools"
+
+pub let ob_channels_ask : String = "channels"
+
+// --- What the app knows -----------------------------------------------------------------------------------------------
+
+///|
+/// What the app knows of one thing that is kept elsewhere. Only what is known settles anything: one not told of yet, or
+/// whose read failed, passes over no step, and nothing is made a second time for want of an answer.
+#derive(Eq)
+pub enum ObFact[T] {
+  // Its read has not come back yet.
+  FactUnknown
+  FactKnown(T)
+  // There is no such thing here: not on this computer, or not with this server.
+  FactUnavailable
+  // Its read failed; it may be read again.
+  FactFailed
+}
+
+///|
+/// How a channel stands.
+#derive(Eq)
+pub enum ObLinkState {
+  // Being read.
+  LinkReading
+  // Not linked: it may be.
+  LinkOpen
+  // iMessage, over a line several people share: it asks whose account it will be first.
+  LinkAccount
+  // Under way: its code is there to be sent, or the browser is open.
+  LinkWaiting
+  // Its code's time is over, and nothing came of it.
+  LinkExpired
+  // There is a link, and it no longer works.
+  LinkRepair
+  // The last try was refused.
+  LinkRefused
+  // It could not be read.
+  LinkUnread
+  // Linked, and the link works. Nothing else is said to be.
+  LinkLive
+}
+
+///|
+/// A channel this server offers, as its row tells of it (`ob_channel_of`).
+#derive(Eq)
+pub struct ObChannel {
+  pub id : String
+  pub state : ObLinkState
+  // (who it is linked as, once it is: a number, an address, a name; "" not told)
+  pub who : String
+  // (while it is under way: the number or bot to write to, the account to write from ("" any), the words that link it
+  // ("" it is linked in the browser), and when all of that ends: Unix ms, 0 not told)
+  pub to : String
+  pub from : String
+  pub say : String
+  pub ends_ms : Int64
+  // (why its last try was refused, as the server names it; "" it was not, or not said)
+  pub why : String
+}
+
+///|
+/// A channel that is offered, with nothing else said of it.
+pub fn ObChannel::new(id : String, state~ : ObLinkState = ObLinkState::LinkOpen) -> ObChannel {
+  ObChannel::{ id, state, who: "", to: "", from: "", say: "", ends_ms: 0L, why: "" }
+}
+
+///|
+/// What the app knows now, read from where each is kept.
+#derive(Eq)
+pub struct ObFacts {
+  // (the tools whose plugin row says it is connected)
+  pub tools : ObFact[Array[String]]
+  // (the channels this server offers, in the order they stand)
+  pub channels : ObFact[Array[ObChannel]]
+  // (what the system of this Mac allows; elsewhere there is nothing of it to ask for)
+  pub permissions : ObFact[HostPermissions]
+  // (how many Spaces the person made: not the one every account has)
+  pub spaces : ObFact[Int]
+  pub online : Bool
+}
+
+///|
+/// Nothing told yet.
+pub fn ObFacts::untold() -> ObFacts {
+  ObFacts::{ tools: ObFact::FactUnknown, channels: ObFact::FactUnknown, permissions: ObFact::FactUnknown, spaces: ObFact::FactUnknown, online: true }
+}
+
+///|
+/// The tools known to be connected.
+pub fn ObFacts::connected(self : ObFacts) -> Array[String] {
+  match self.tools {
+    ObFact::FactKnown(ids) => ids
+    _ => []
+  }
+}
+
+///|
+/// The channels known to be offered.
+pub fn ObFacts::offers(self : ObFacts) -> Array[ObChannel] {
+  match self.channels {
+    ObFact::FactKnown(all) => all
+    _ => []
+  }
+}
+
+///|
+/// The channel `id`, where it is offered.
+pub fn ObFacts::channel(self : ObFacts, id : String) -> Option[ObChannel] {
+  for c in self.offers() {
+    if c.id == id {
+      return Some(c)
+    }
+  }
+  None
+}
+
+///|
+/// Whether the channel `id` is linked and the link works.
+pub fn ObFacts::live(self : ObFacts, id : String) -> Bool {
+  self.channel(id) is Some(c) && c.state == ObLinkState::LinkLive
+}
+
+///|
+/// Whether any channel is.
+pub fn ObFacts::reached(self : ObFacts) -> Bool {
+  for c in self.offers() {
+    if c.state == ObLinkState::LinkLive {
+      return true
+    }
+  }
+  false
+}
+
+// --- The flow ---------------------------------------------------------------------------------------------------------
+
+///|
+/// The Space being made: nothing of it is written before the last button is pressed.
+#derive(Eq)
+pub struct ObDraft {
+  pub name : String
+  pub icon : String
+  pub theme : SpaceTheme
+  // (of the widgets `ob_offered`, those taken out)
+  pub without : Array[String]
+}
+
+///|
+/// Its name as the app keeps one (`clean_space_name`); "" where nothing of what was written makes one.
+pub fn ObDraft::named(self : ObDraft) -> String {
+  clean_space_name(self.name)
+}
+
+///|
+/// Something asked for whose answer is waited for: the show it was asked in, what it is about, and which attempt of that
+/// show it is. An answer comes back with all three, so one to a show closed since, or to an attempt before this one, is
+/// nobody's.
+#derive(Eq)
+pub struct ObAsk {
+  pub show : Int
+  pub id : String
+  pub attempt : Int
+}
+
+///|
+/// How the Space being made stands with the server.
+#derive(Eq)
+pub enum ObSaveState {
+  SaveIdle
+  // Asked for, and not answered.
+  SaveSaving
+  // The server has it. Nothing else says so.
+  SaveConfirmed
+  // The server will not have it, and why, in words for the person ("" none).
+  SaveFailed(String)
+  // Nobody can say: the connection went before the answer. Asked for again under the same id, there is still one.
+  SaveUnknown
+}
+
+///|
+/// The flow. `steps` is fixed as the first of them comes: the row of steps never grows or shrinks under the person's eyes.
+#derive(Eq)
+pub struct ObFlow {
+  // (which time the onboarding is shown, where one app shows it more than once)
+  pub show : Int
+  pub platform : Platform
+  pub phase : ObPhase
+  pub steps : Array[ObStep]
+  pub at : Int
+  // (1 forward, -1 back: which way the last step came in)
+  pub way : Int
+  pub asks : Array[ObAsk]
+  pub failed : Array[String]
+  pub attempts : Int
+  // (the channel looked at and the grant picked, by the person or as it started: which of them it is now is told with
+  // what the app knows, `ob_channel` and `ob_grant_wanted`; and the account given for iMessage, "" none)
+  pub channel : String
+  pub grant : String
+  pub account : String
+  pub draft : ObDraft
+  // (the id the Space is made under, the same each time it is tried, in this run of Comma or the next)
+  pub space_id : String
+  pub save : ObSaveState
+  // (it has come back to this step before the app could say whether anything is left of it: told that nothing is, it goes
+  // on by itself)
+  pub landing : Bool
+}
+
+///|
+/// What is to be kept of the flow while it asks, for the next run of Comma to go on with (`ob_start`): its row of steps
+/// and the one it is at, the channel looked at, and the Space as it was drafted, under the id it may have been made by.
+#derive(Eq)
+pub struct ObResume {
+  pub steps : Array[ObStep]
+  pub step : ObStep
+  pub channel : String
+  pub draft : ObDraft
+  pub space_id : String
+}
+
+///|
+/// What happens to it.
+pub enum ObEvent {
+  // The one button of the step, or of the welcome.
+  ObMain
+  // On without what this step asks for.
+  ObPass
+  ObBack
+  // Out of all of it, from anywhere.
+  ObSkipAll
+  // The way into Home has ended.
+  ObLeft
+  // A tool, a channel or a grant asked for by its id. Looking at a channel (`ObLooked`) or picking the grant to be asked
+  // for next (`ObPicked`) asks for nothing.
+  ObAsked(String)
+  // The host's answer to this attempt: whether it went through.
+  ObAnswered(ObAsk, Bool)
+  // This attempt ended with nothing to say of it: the browser or the code closed, Comma in front again with nothing
+  // changed, or (the Space) the connection gone before the server answered.
+  ObCalledOff(ObAsk)
+  // The server's word on the Space of this id, to this attempt: whether it is there, and if not why, in words for the
+  // person ("" none).
+  ObSaved(String, Bool, ObAsk, String)
+  ObLooked(String)
+  ObPicked(String)
+  // The account iMessage is to be linked for, as the app keeps one ("" what is written is none yet).
+  ObAccount(String)
+  ObDraws(ObDraft)
+  // What the app knows has changed.
+  ObTold
+}
+
+///|
+/// What the host does for it. What carries an `ObAsk` is answered with that same one.
+#derive(Eq)
+pub enum ObFx {
+  // Open the tool's sign-in in the browser.
+  FxConnect(ObAsk)
+  // Start linking the channel: iMessage's code (for this account, where the line asks for one), Signal's line to send,
+  // Telegram's page in the browser.
+  FxLink(ObAsk, String)
+  // The system's own prompt for this grant.
+  FxAllow(ObAsk)
+  // The system's settings, where only they change it.
+  FxSettings(String)
+  // Read how this stands again: a grant, a channel, or one of `ob_tools_ask`, `ob_channels_ask` and `ob_space_ask`.
+  FxRead(String)
+  // The Space as drafted is to be there under this id: made, or brought up to the draft where an earlier try did make it.
+  // Answered by `ObEvent::ObSaved`, and by that alone.
+  FxMake(String, ObAsk, ObDraft)
+  // Home is next: sound fades, the overlay's window goes back to its usual level once `ObLeft` is told.
+  FxHome
+}
+
+///|
+/// What the step's one button does now. Every one but `ButtonUnnamed` does something when it is pressed.
+#derive(Eq)
+pub enum ObButton {
+  // Nothing done here yet: it goes on, and says that it skips.
+  ButtonSkip
+  ButtonNext
+  // Asks for this grant.
+  ButtonAllow(String)
+  // How this stands is being read: there is nothing to ask for yet, and pressed, it goes on without it.
+  ButtonChecking(String)
+  // How this stands could not be read: reads it again.
+  ButtonRetry(String)
+  // Opens the system's settings for it.
+  ButtonSettings(String)
+  // Starts linking this channel.
+  ButtonLink(String)
+  // Waits for an answer; pressed, it goes on without it.
+  ButtonWaiting(String)
+  ButtonMake
+  // What it needs is not written yet, the Space's name (`ob_space_ask`) or iMessage's account: nothing to press.
+  ButtonUnnamed(String)
+  // The Space is on its way; pressed, it goes into Home without waiting for the server.
+  ButtonMaking
+}
+
+///|
+/// Whether the button asks for something, so that the way on without it stands beside it.
+pub fn ObButton::asks(self : ObButton) -> Bool {
+  match self {
+    ObButton::ButtonAllow(_) | ObButton::ButtonChecking(_) | ObButton::ButtonRetry(_) | ObButton::ButtonSettings(_) | ObButton::ButtonLink(_) => true
+    // (past the Space there is only Home: the way out of all of it goes there)
+    ObButton::ButtonUnnamed(id) => id != ob_space_ask
+    _ => false
+  }
+}
+
+///|
+/// How a grant stands.
+#derive(Eq)
+pub enum ObGrant {
+  // Being read from the system.
+  GrantChecking
+  // To be asked for.
+  GrantWanted
+  // Refused, or given for chosen apps alone, which is not enough: the system's settings alone change it.
+  GrantRefused
+  GrantPartly
+  GrantGiven
+  // The system could not be read: it may be read again, and nobody is asked for it.
+  GrantUnread
+}
+
+///|
+/// The widgets a new Space may hold: those the connected tools brought, then the weather, which needs none.
+pub fn ob_offered(facts : ObFacts) -> Array[String] {
+  let out : Array[String] = []
+  for id in facts.connected() {
+    if id == "google" {
+      out.push("meetings")
+      out.push("gmail")
+    } else {
+      out.push(id)
+    }
+  }
+  out.push("weather")
+  out
+}
+
+///|
+/// The widgets it is made with: all of those but what was taken out. A tool connected later is in.
+pub fn ObDraft::widgets(self : ObDraft, facts : ObFacts) -> Array[String] {
+  let out : Array[String] = []
+  for id in ob_offered(facts) {
+    if !self.without.contains(id) {
+      out.push(id)
+    }
+  }
+  out
+}
+
+///|
+/// Starter cards created by the server. Meetings and weather move from Home.
+pub fn ObDraft::plugin_slugs(self : ObDraft, facts : ObFacts) -> Array[String] {
+  let slugs : Array[String] = []
+  for id in self.widgets(facts) {
+    let slug = match id {
+      "gmail" => "google"
+      "github" | "slack" | "linear" | "notion" | "feishu" | "lark" | "figma" | "zoom" => id
+      _ => continue
+    }
+    if !slugs.contains(slug) { slugs.push(slug) }
+  }
+  slugs
+}
+
+///|
+/// How the grant `id` stands.
+pub fn ob_grant(facts : ObFacts, id : String) -> ObGrant {
+  let p = match facts.permissions {
+    ObFact::FactKnown(p) => p
+    ObFact::FactUnknown => return ObGrant::GrantChecking
+    _ => return ObGrant::GrantUnread
+  }
+  // (macOS 27.3's "Choose Apps": whatever else is said of it, Comma may not work everywhere yet)
+  let some = id == "accessibility" && p.chosen_apps_only
+  match (match id { "screenRecording" => p.screen_recording; "accessibility" => p.accessibility; _ => p.notifications }) {
+    PermStatus::PermChecking => ObGrant::GrantChecking
+    // (being read again: what `reading` is of)
+    PermStatus::PermUnreadable => if p.reading && id != "notifications" { ObGrant::GrantChecking } else { ObGrant::GrantUnread }
+    _ if some => ObGrant::GrantPartly
+    PermStatus::PermUnknown => ObGrant::GrantWanted
+    PermStatus::PermDenied => ObGrant::GrantRefused
+    PermStatus::PermGranted => ObGrant::GrantGiven
+  }
+}
+
+///|
+/// Whether something is left to do about the grant `id`: it is not given whole yet, as far as the app knows.
+pub fn ob_grant_open(facts : ObFacts, id : String) -> Bool {
+  ob_grant(facts, id) != ObGrant::GrantGiven
+}
+
+///|
+/// The grant to be asked for: `from`, the one picked, while it is open; else the next open one after it, coming round, and
+/// one that could not be read only where nothing else is left.
+pub fn ob_grant_wanted(facts : ObFacts, from~ : String = "") -> Option[String] {
+  let n = ob_mac_grants.length()
+  let mut first = 0
+  for i, id in ob_mac_grants {
+    if id == from {
+      first = i
+    }
+  }
+  if ob_mac_grants[first] == from && ob_grant_open(facts, from) {
+    return Some(from)
+  }
+  let mut unread : Option[String] = None
+  for i in 0..<n {
+    let id = ob_mac_grants[(first + i) % n]
+    match ob_grant(facts, id) {
+      ObGrant::GrantGiven => ()
+      ObGrant::GrantUnread => if unread is None { unread = Some(id) }
+      _ => return Some(id)
+    }
+  }
+  unread
+}
+
+///|
+/// Whether nothing is left of `step` to ask for, as far as the app knows: what it was not told settles nothing.
+pub fn ob_settled(facts : ObFacts, step : ObStep) -> Bool {
+  match step {
+    ObStep::ObTools =>
+      match facts.tools {
+        ObFact::FactKnown(ids) => ids.length() > 0
+        t => t == ObFact::FactUnavailable
+      }
+    // (a server with no channel has the shortcut to tell of all the same)
+    ObStep::ObRouter => facts.reached()
+    ObStep::ObMac => facts.permissions == ObFact::FactUnavailable || ob_grant_wanted(facts) is None
+    ObStep::ObSpace =>
+      match facts.spaces {
+        ObFact::FactKnown(n) => n > 0
+        t => t == ObFact::FactUnavailable
+      }
+  }
+}
+
+// (whether what `step` is about has not been told yet)
+fn ob_untold(facts : ObFacts, step : ObStep) -> Bool {
+  match step {
+    ObStep::ObTools => facts.tools == ObFact::FactUnknown
+    ObStep::ObRouter => {
+      for c in facts.offers() {
+        if c.state == ObLinkState::LinkReading {
+          return true
+        }
+      }
+      facts.channels == ObFact::FactUnknown
+    }
+    ObStep::ObMac => {
+      for id in ob_mac_grants {
+        if ob_grant(facts, id) == ObGrant::GrantChecking {
+          return true
+        }
+      }
+      false
+    }
+    ObStep::ObSpace => facts.spaces == ObFact::FactUnknown
+  }
+}
+
+// (only a Mac has something to allow)
+fn ob_has(platform : Platform, step : ObStep) -> Bool {
+  step != ObStep::ObMac || platform == Platform::MacOS
+}
+
+///|
+/// The steps on this platform for someone who has `facts` already. A step whose every answer is known is not asked
+/// again: a person on a second computer meets only what this computer needs.
+pub fn ob_steps(platform : Platform, facts : ObFacts) -> Array[ObStep] {
+  let out : Array[ObStep] = []
+  for step in ob_all_steps {
+    if ob_has(platform, step) && !ob_settled(facts, step) {
+      out.push(step)
+    }
+  }
+  out
+}
+
+///|
+/// The channel looked at: the one picked while the server offers it, else the first it does ("": it offers none).
+pub fn ob_channel(s : ObFlow, facts : ObFacts) -> String {
+  let all = facts.offers()
+  if facts.channel(s.channel) is Some(_) { s.channel } else if all.length() > 0 { all[0].id } else { "" }
+}
+
+///|
+/// The flow as it starts, `space_id` the id its Space would be made under and `show` which time it is shown. With nothing
+/// left to ask it is over before it shows.
+/// `resume`, what the last run kept of it (`ObFlow::resume`): it is back without the welcome, in the same row of steps and
+/// with the same Space, at the step it was at or, where nothing of that is left, the next that still asks for something.
+pub fn ob_start(platform : Platform, facts : ObFacts, draft : ObDraft, space_id : String, show~ : Int = 1, resume~ : Option[ObResume] = None) -> ObFlow {
+  let s = ObFlow::{
+    show, platform,
+    phase: ObPhase::ObEntering,
+    steps: ob_steps(platform, facts),
+    at: 0,
+    way: 1,
+    asks: [],
+    failed: [],
+    attempts: 0,
+    channel: "",
+    grant: "",
+    account: "",
+    draft, space_id,
+    save: ObSaveState::SaveIdle,
+    landing: false,
+  }
+  let over = ObFlow::{ ..s, phase: ObPhase::ObGone }
+  if resume is Some(r) {
+    let steps : Array[ObStep] = []
+    let mut at = -1
+    for step in r.steps {
+      if ob_has(platform, step) {
+        if step == r.step {
+          at = steps.length()
+        }
+        steps.push(step)
+      }
+    }
+    // (one that names no step of its own row is none)
+    if at >= 0 {
+      let back = ObFlow::{ ..s, phase: ObPhase::ObAsking, steps, channel: r.channel, draft: r.draft, space_id: r.space_id }
+      return ob_land(back, facts, at).unwrap_or(over)
+    }
+  }
+  if s.steps.length() == 0 { over } else { s }
+}
+
+// (at the `from`th step or the first after it that something is left of, as far as the app knows; None: nothing is)
+fn ob_land(s : ObFlow, facts : ObFacts, from : Int) -> Option[ObFlow] {
+  for at in from..<s.steps.length() {
+    if !ob_settled(facts, s.steps[at]) {
+      return Some(ObFlow::{ ..s, at, landing: ob_untold(facts, s.steps[at]) })
+    }
+  }
+  None
+}
+
+///|
+/// What to keep of it now, for a run of Comma after this one; None: there is nothing to come back to.
+pub fn ObFlow::resume(self : ObFlow) -> Option[ObResume] {
+  if self.phase != ObPhase::ObAsking {
+    return None
+  }
+  Some(ObResume::{ steps: self.steps, step: self.step(), channel: self.channel, draft: self.draft, space_id: self.space_id })
+}
+
+///|
+/// The step it is at.
+pub fn ObFlow::step(self : ObFlow) -> ObStep {
+  if self.at < self.steps.length() { self.steps[self.at] } else { ObStep::ObSpace }
+}
+
+///|
+/// Whether the draft was made into a Space, as the server says.
+pub fn ObFlow::made(self : ObFlow) -> Bool {
+  self.save == ObSaveState::SaveConfirmed
+}
+
+///|
+/// The attempt under way for `id`, if one is.
+pub fn ObFlow::waits(self : ObFlow, id : String) -> Option[ObAsk] {
+  for a in self.asks {
+    if a.id == id {
+      return Some(a)
+    }
+  }
+  None
+}
+
+///|
+/// What its one button does now.
+pub fn ob_button(s : ObFlow, facts : ObFacts) -> ObButton {
+  match s.step() {
+    ObStep::ObTools =>
+      match facts.tools {
+        ObFact::FactFailed => ObButton::ButtonRetry(ob_tools_ask)
+        _ => if facts.connected().length() > 0 { ObButton::ButtonNext } else { ObButton::ButtonSkip }
+      }
+    ObStep::ObRouter =>
+      match (facts.channels, facts.channel(ob_channel(s, facts))) {
+        (ObFact::FactUnknown, _) => ObButton::ButtonChecking(ob_channels_ask)
+        (ObFact::FactFailed, _) => ObButton::ButtonRetry(ob_channels_ask)
+        (_, Some(c)) if !facts.reached() => ob_link_button(s, c)
+        _ => ObButton::ButtonNext
+      }
+    ObStep::ObMac =>
+      match ob_grant_wanted(facts, from=s.grant) {
+        None => ObButton::ButtonNext
+        Some(id) =>
+          match ob_grant(facts, id) {
+            ObGrant::GrantChecking => ObButton::ButtonChecking(id)
+            ObGrant::GrantUnread => ObButton::ButtonRetry(id)
+            g =>
+              if s.waits(id) is Some(_) {
+                ObButton::ButtonWaiting(id)
+              } else if g != ObGrant::GrantWanted || s.failed.contains(id) {
+                ObButton::ButtonSettings(id)
+              } else {
+                ObButton::ButtonAllow(id)
+              }
+          }
+      }
+    ObStep::ObSpace => {
+      let make = if s.draft.named() == "" { ObButton::ButtonUnnamed(ob_space_ask) } else { ObButton::ButtonMake }
+      match (s.save, facts.spaces) {
+        (ObSaveState::SaveSaving, _) => ObButton::ButtonMaking
+        // (tried already: tried again it is that same Space, whether or not the app shows it by now)
+        (ObSaveState::SaveFailed(_), _) | (ObSaveState::SaveUnknown, _) => make
+        (_, ObFact::FactKnown(0)) => make
+        // (not known whether there is one: none is made beside it)
+        (_, ObFact::FactUnknown) => ObButton::ButtonChecking(ob_space_ask)
+        (_, ObFact::FactFailed) => ObButton::ButtonRetry(ob_space_ask)
+        _ => ObButton::ButtonNext
+      }
+    }
+  }
+}
+
+///|
+/// What the one button does about the channel `c`, looked at while none is linked.
+fn ob_link_button(s : ObFlow, c : ObChannel) -> ObButton {
+  match c.state {
+    ObLinkState::LinkLive => ObButton::ButtonNext
+    ObLinkState::LinkReading => ObButton::ButtonChecking(c.id)
+    ObLinkState::LinkUnread => ObButton::ButtonRetry(c.id)
+    ObLinkState::LinkWaiting => ObButton::ButtonWaiting(c.id)
+    _ if s.waits(c.id) is Some(_) => ObButton::ButtonWaiting(c.id)
+    ObLinkState::LinkAccount if s.account == "" => ObButton::ButtonUnnamed(c.id)
+    _ => ObButton::ButtonLink(c.id)
+  }
+}
+
+fn ob_without(asks : Array[ObAsk], id : String) -> Array[ObAsk] {
+  let out : Array[ObAsk] = []
+  for a in asks {
+    if a.id != id {
+      out.push(a)
+    }
+  }
+  out
+}
+
+fn ob_less(ids : Array[String], id : String) -> Array[String] {
+  let out : Array[String] = []
+  for i in ids {
+    if i != id {
+      out.push(i)
+    }
+  }
+  out
+}
+
+// (into Home; nothing that was asked for is waited for any more)
+fn ob_leave(s : ObFlow) -> (ObFlow, Array[ObFx]) {
+  (ObFlow::{ ..s, phase: ObPhase::ObLeaving, asks: [], landing: false }, [ObFx::FxHome])
+}
+
+// (to the next step of its row that something is left of by now; past the last of them, Home)
+fn ob_go_on(s : ObFlow, facts : ObFacts) -> (ObFlow, Array[ObFx]) {
+  for at in (s.at + 1)..<s.steps.length() {
+    if !ob_settled(facts, s.steps[at]) {
+      return (ObFlow::{ ..s, at, way: 1 }, [])
+    }
+  }
+  ob_leave(s)
+}
+
+// (`id` asked for: a new attempt, any earlier one's answer nobody's from now on)
+fn ob_ask(s : ObFlow, id : String) -> (ObFlow, ObAsk) {
+  let ask = ObAsk::{ show: s.show, id, attempt: s.attempts + 1 }
+  let asks = ob_without(s.asks, id)
+  asks.push(ask)
+  (ObFlow::{ ..s, attempts: ask.attempt, asks, failed: ob_less(s.failed, id) }, ask)
+}
+
+// (whether it is the person who does it: from then on nothing goes by itself)
+fn ObEvent::acts(self : ObEvent) -> Bool {
+  match self {
+    ObEvent::ObTold | ObEvent::ObLeft | ObEvent::ObAnswered(_, _) | ObEvent::ObCalledOff(_) | ObEvent::ObSaved(_, _, _, _) => false
+    _ => true
+  }
+}
+
+///|
+/// The flow after `e`, and what the host is to do. What does not apply where it stands changes nothing.
+pub fn ob_next(was : ObFlow, facts : ObFacts, e : ObEvent) -> (ObFlow, Array[ObFx]) {
+  let s = if was.landing && e.acts() { ObFlow::{ ..was, landing: false } } else { was }
+  let still : (ObFlow, Array[ObFx]) = (s, [])
+  match (s.phase, e) {
+    (ObPhase::ObGone, _) => still
+    (ObPhase::ObLeaving, ObEvent::ObLeft) => (ObFlow::{ ..s, phase: ObPhase::ObGone }, [])
+    (ObPhase::ObLeaving, _) => still
+    (_, ObEvent::ObSkipAll) => ob_leave(s)
+    // (what the app came to know during the welcome counts: the steps are those that are left now)
+    (ObPhase::ObEntering, ObEvent::ObMain) => {
+      let begun = ObFlow::{ ..s, phase: ObPhase::ObAsking, steps: ob_steps(s.platform, facts) }
+      if begun.steps.length() == 0 { ob_leave(begun) } else { (begun, []) }
+    }
+    (ObPhase::ObEntering, _) => still
+    (_, ObEvent::ObAnswered(ask, ok)) =>
+      // (the Space is answered for by its server alone, `ObSaved`)
+      if !s.asks.contains(ask) || ask.id == ob_space_ask {
+        still
+      } else {
+        let failed = ob_less(s.failed, ask.id)
+        if !ok {
+          failed.push(ask.id)
+        }
+        (ObFlow::{ ..s, asks: ob_without(s.asks, ask.id), failed }, [])
+      }
+    (_, ObEvent::ObCalledOff(ask)) =>
+      if !s.asks.contains(ask) {
+        still
+      } else {
+        (ObFlow::{ ..s, asks: ob_without(s.asks, ask.id), save: if ask.id == ob_space_ask { ObSaveState::SaveUnknown } else { s.save } }, [])
+      }
+    (_, ObEvent::ObSaved(space, ok, ask, why)) =>
+      // Another device may have made the first Space. The attempt identifies the request.
+      if ask.id != ob_space_ask || !s.asks.contains(ask) || (ok && space == "") {
+        still
+      } else if ok {
+        ob_leave(ObFlow::{ ..s, space_id: space, save: ObSaveState::SaveConfirmed })
+      } else {
+        (ObFlow::{ ..s, asks: ob_without(s.asks, ask.id), save: ObSaveState::SaveFailed(why) }, [])
+      }
+    (_, ObEvent::ObTold) =>
+      if !s.landing || ob_untold(facts, s.step()) && !ob_settled(facts, s.step()) {
+        still
+      } else {
+        match ob_land(s, facts, s.at) {
+          Some(next) => (next, [])
+          None => ob_leave(s)
+        }
+      }
+    // (back from a Space on its way: it is not waited for any more; asked for again, it is the same one)
+    (_, ObEvent::ObBack) =>
+      if s.at > 0 {
+        (ObFlow::{ ..s, at: s.at - 1, way: -1, asks: ob_without(s.asks, ob_space_ask), save: ObSaveState::SaveIdle }, [])
+      } else {
+        still
+      }
+    (_, ObEvent::ObPass) => ob_go_on(s, facts)
+    (_, ObEvent::ObMain) =>
+      match ob_button(s, facts) {
+        ObButton::ButtonUnnamed(_) => still
+        ObButton::ButtonAllow(id) | ObButton::ButtonLink(id) => ob_next(s, facts, ObEvent::ObAsked(id))
+        ObButton::ButtonSettings(id) => (s, [ObFx::FxSettings(id)])
+        ObButton::ButtonRetry(id) => (s, [ObFx::FxRead(id)])
+        ObButton::ButtonMake => {
+          let (next, ask) = ob_ask(s, ob_space_ask)
+          (ObFlow::{ ..next, save: ObSaveState::SaveSaving }, [ObFx::FxMake(s.space_id, ask, ObDraft::{ ..s.draft, name: s.draft.named() })])
+        }
+        _ => ob_go_on(s, facts)
+      }
+    // (asked again while it waits: the sign-in is opened again under a new attempt. A grant still being read is not)
+    (_, ObEvent::ObAsked(id)) =>
+      if ob_mac_grants.contains(id) {
+        if ob_grant(facts, id) == ObGrant::GrantChecking {
+          return still
+        }
+        let (next, ask) = ob_ask(s, id)
+        (next, [ObFx::FxAllow(ask)])
+      } else if ob_channel_ids.contains(id) {
+        let (next, ask) = ob_ask(ObFlow::{ ..s, channel: id }, id)
+        (next, [ObFx::FxLink(ask, if id == "imessage" { s.account } else { "" })])
+      } else {
+        let (next, ask) = ob_ask(s, id)
+        (next, [ObFx::FxConnect(ask)])
+      }
+    (_, ObEvent::ObLooked(id)) => (ObFlow::{ ..s, channel: id }, [])
+    // (one given already is not asked for again: what the button asks for stays)
+    (_, ObEvent::ObPicked(id)) => if ob_grant_open(facts, id) { (ObFlow::{ ..s, grant: id }, []) } else { still }
+    // (another account than the one an answer is waited for, or than the one refused)
+    (_, ObEvent::ObAccount(account)) =>
+      if account == s.account {
+        still
+      } else {
+        (ObFlow::{ ..s, account, asks: ob_without(s.asks, "imessage"), failed: ob_less(s.failed, "imessage") }, [])
+      }
+    // (while it is being made nothing of it changes; a refusal goes with what was refused, but one that may be there may
+    // still be there under another name)
+    (_, ObEvent::ObDraws(draft)) =>
+      match s.save {
+        ObSaveState::SaveSaving => still
+        ObSaveState::SaveUnknown => (ObFlow::{ ..s, draft }, [])
+        _ => (ObFlow::{ ..s, draft, save: ObSaveState::SaveIdle }, [])
+      }
+    (_, ObEvent::ObLeft) => still
+  }
+}
+
+// --- Read from the app ------------------------------------------------------------------------------------------------
+
+///|
+/// The channel of `r`, its row in the app, at `now_ms`; None: this server does not offer it. It is linked (`LinkLive`)
+/// only where there is a link and nothing is wrong with it: an old one that no longer works is not, nor is one that could
+/// not be read.
+pub fn ob_channel_of(r : ChannelRow, now_ms : Int64) -> Option[ObChannel] {
+  let unread = r.issue == "unread"
+  if !r.linked && !unread && (!r.usable || r.state == ChannelState::ChannelUnavailable) {
+    return None
+  }
+  let c = ObChannel::new(r.id)
+  if r.linked && r.issue == "" {
+    // (Signal is linked chat by chat: the first with a person in it that has a name, or else a group's. The number in one
+    // is the one Comma answers at (`SignalBinding::number`), not theirs: with no name it is linked, and no more is said)
+    let mut who = r.who
+    for group in [false, true] {
+      for chat in r.chats {
+        if who == "" && chat.group == group {
+          who = chat.name
+        }
+      }
+    }
+    return Some(ObChannel::{ ..c, state: ObLinkState::LinkLive, who })
+  }
+  if r.state == ChannelState::ChannelLoading {
+    return Some(ObChannel::{ ..c, state: ObLinkState::LinkReading })
+  }
+  if unread {
+    return Some(ObChannel::{ ..c, state: ObLinkState::LinkUnread })
+  }
+  // (Signal's code is there only where it was asked for, in this run of Comma: without it there is nothing to send; and
+  // each of its codes tells its own end, the newest the last)
+  let signal = r.id == "signal"
+  let begun = if signal { r.code != "" } else { r.attempt || r.state == ChannelState::ChannelPending }
+  if begun {
+    let mut ends_ms = r.expires_ms
+    for claim in r.claims {
+      if claim.1 > ends_ms {
+        ends_ms = claim.1
+      }
+    }
+    let over = ends_ms > 0L && now_ms >= ends_ms
+    let (to, from) = if signal { (r.sender, "") } else { (if r.id == "telegram" && r.detail != "" { "@" + r.detail } else { r.detail }, r.sender) }
+    return Some(ObChannel::{ ..c, state: if over { ObLinkState::LinkExpired } else { ObLinkState::LinkWaiting }, to, from, say: r.code, ends_ms })
+  }
+  let state = if r.refused == "imessage_handle_required" || r.refused == "invalid_imessage_handle" {
+    ObLinkState::LinkAccount
+  } else if r.issue == "failed" || r.refused != "" {
+    ObLinkState::LinkRefused
+  } else if r.linked || r.issue != "" {
+    ObLinkState::LinkRepair
+  } else {
+    ObLinkState::LinkOpen
+  }
+  Some(ObChannel::{ ..c, state, why: r.refused })
+}
+
+///|
+/// The channels as the app has read them, at `now_ms`. None read is not none there: it has not been told yet.
+pub fn ob_channels_of(rows : Array[ChannelRow], now_ms : Int64) -> ObFact[Array[ObChannel]] {
+  let out : Array[ObChannel] = []
+  let mut told = false
+  for id in ob_channel_ids {
+    for r in rows {
+      if r.id == id {
+        told = true
+        if ob_channel_of(r, now_ms) is Some(c) {
+          out.push(c)
+        }
+      }
+    }
+  }
+  if !told { ObFact::FactUnknown } else if out.length() == 0 { ObFact::FactUnavailable } else { ObFact::FactKnown(out) }
+}
+
+///|
+/// What the app knows of all the onboarding asks for, read from where it keeps each: what follows this follows them. `mac`:
+/// this is Comma on a Mac, whose system has something to allow (in a browser it has not); `now_ms`: the time, by which a
+/// code is over.
+pub fn AppModel::onboarding_facts(self : AppModel, mac : Bool, now_ms : Int64, online~ : Bool = true) -> ObFacts {
+  let plugins = self.plugins.get()
+  let connected : Array[String] = []
+  for id in ob_tool_ids {
+    for p in plugins {
+      if ascii_lower(p.id) == id && p.status == PluginStatus::Connected {
+        connected.push(id)
+      }
+    }
+  }
+  // (read again, what was read before still stands)
+  let tools = match self.plugins_feed.get().load {
+    PluginsLoad::PluginsReady => ObFact::FactKnown(connected)
+    _ if plugins.length() > 0 => ObFact::FactKnown(connected)
+    PluginsLoad::PluginsFailed => ObFact::FactFailed
+    PluginsLoad::PluginsLoading => ObFact::FactUnknown
+  }
+  let allowed = self.host_permissions.get()
+  let mut made = 0
+  for s in self.spaces_home.layout.get().spaces {
+    if !s.is_default {
+      made += 1
+    }
+  }
+  ObFacts::{
+    tools,
+    channels: ob_channels_of(self.more.channels.get().channels, now_ms),
+    // (a Mac's are all there once they were read the first time)
+    permissions: if !mac { ObFact::FactUnavailable } else if allowed.available { ObFact::FactKnown(allowed) } else { ObFact::FactUnknown },
+    spaces: if self.spaces_home.ready.get() { ObFact::FactKnown(made) } else { ObFact::FactUnknown },
+    online,
+  }
+}
+
+fn ob_step_key(step : ObStep) -> String {
+  match step {
+    ObStep::ObTools => "tools"
+    ObStep::ObRouter => "router"
+    ObStep::ObMac => "mac"
+    ObStep::ObSpace => "space"
+  }
+}
+
+///|
+/// Only the draft and position survive a restart. Never keep an attempt, code or permission answer.
+pub fn ObResume::to_json(self : ObResume) -> String {
+  let steps : Array[json::Json] = []
+  for step in self.steps {
+    steps.push(json::Json::str(ob_step_key(step)))
+  }
+  let without : Array[json::Json] = []
+  for id in self.draft.without {
+    without.push(json::Json::str(id))
+  }
+  json::stringify(json::Json::obj([
+    ("steps", json::Json::arr(steps)),
+    ("step", json::Json::str(ob_step_key(self.step))),
+    ("channel", json::Json::str(self.channel)),
+    ("space_id", json::Json::str(self.space_id)),
+    ("draft", json::Json::obj([
+      ("name", json::Json::str(self.draft.name)),
+      ("icon", json::Json::str(self.draft.icon)),
+      ("theme", space_theme_json(self.draft.theme)),
+      ("without", json::Json::arr(without)),
+    ])),
+  ])).unwrap_or("")
+}
+
+///|
+/// Ignore unknown steps in the row, but never guess where to resume.
+pub fn parse_ob_resume(raw : String) -> Option[ObResume] {
+  guard json::parse(raw) is Ok(j) else { return None }
+  guard j.get_str("space_id") is Some(space_id) && space_id.trim(" \t\r\n").length() > 0 else { return None }
+  guard j.get_str("step") is Some(key) else { return None }
+  guard j.get_str("channel") is Some(channel) else { return None }
+  guard j.get("draft") is Some(d) else { return None }
+  guard d.get_str("name") is Some(name) else { return None }
+  guard d.get_str("icon") is Some(icon) else { return None }
+  guard d.get("theme") is Some(theme) else { return None }
+  guard d.get_array("without") is Some(removed) else { return None }
+  let without : Array[String] = []
+  for item in removed {
+    if item is json::Json::Str(id) {
+      without.push(id)
+    }
+  }
+  let steps : Array[ObStep] = []
+  for item in j.get_array("steps").unwrap_or([]) {
+    if item is json::Json::Str(id) {
+      for step in ob_all_steps {
+        if ob_step_key(step) == id && !steps.contains(step) {
+          steps.push(step)
+        }
+      }
+    }
+  }
+  for step in steps {
+    if ob_step_key(step) == key {
+      let draft = ObDraft::{ name, icon, theme: decode_space_theme(theme), without }
+      return Some(ObResume::{ steps, step, channel, draft, space_id })
+    }
+  }
+  None
+}

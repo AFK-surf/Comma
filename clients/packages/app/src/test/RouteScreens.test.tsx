@@ -1,3 +1,5 @@
+import { advance } from "@comma/test-utils/fake-clock";
+import { renderWithLocale } from "./renderWithLocale";
 import userEvent from "@testing-library/user-event";
 import {
   act,
@@ -359,6 +361,68 @@ describe("HomeRoute startup draft", () => {
       expect(harness.conversationChannel.send).not.toHaveBeenCalled();
     }
   );
+
+  it.each([
+    ["en", "zh-CN"],
+    ["zh-CN", "en"],
+  ] as const)(
+    "updates the same workspace error and retry action from %s to %s",
+    async (from, to) => {
+      harness.chatState = { status: "hidden" };
+      const { switchLocale } = renderWithLocale(homeUi(), from);
+      const error = await screen.findByTestId("workspace-resolution");
+      const title = {
+        en: "No workspace is available for chat.",
+        "zh-CN": "没有可用于聊天的工作区。",
+      };
+      expect(error).toHaveTextContent(title[from]);
+      switchLocale(to);
+      await advance(0);
+      expect(screen.getByTestId("workspace-resolution")).toBe(error);
+      expect(error).toHaveTextContent(title[to]);
+      await userEvent.click(
+        within(error).getByRole("button", { name: to === "en" ? "Retry" : "重试" })
+      );
+      expect(harness.retryWorkspaceChat).toHaveBeenCalledOnce();
+    }
+  );
+
+  it("translates a failed startup send until dismissed", async () => {
+    harness.resolveWorkspaceChat.mockRejectedValue(new Error("offline"));
+    const { switchLocale } = renderWithLocale(homeUi());
+    await userEvent.type(
+      screen.getByRole("textbox", { name: "AI prompt" }),
+      "retry me"
+    );
+    await userEvent.click(screen.getByRole("button", { name: "Send" }));
+    const error = await screen.findByTestId("home-pending-error");
+    expect(error).toHaveTextContent("Chat is temporarily unavailable");
+    switchLocale("zh-CN");
+    await advance(0);
+    expect(error).toHaveTextContent("聊天暂时不可用");
+    await userEvent.click(within(error).getByRole("button"));
+    switchLocale("en");
+    await advance(300);
+    await advance(300);
+    expect(screen.queryByTestId("home-pending-error")).toBeNull();
+  });
+
+  it("does not reopen a dismissed workspace error when the locale changes", async () => {
+    harness.chatState = { status: "hidden" };
+    const { switchLocale } = renderWithLocale(homeUi());
+    const error = await screen.findByTestId("workspace-resolution");
+    await userEvent.click(
+      within(error).getByRole("button", { name: "Dismiss notification" })
+    );
+    await advance(300);
+    await advance(300);
+    expect(screen.queryByTestId("workspace-resolution")).toBeNull();
+    switchLocale("zh-CN");
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(1000);
+    });
+    expect(screen.queryByTestId("workspace-resolution")).toBeNull();
+  });
 
   it("keeps recovery visible when workspace resolves before deferred dismissals run", async () => {
     const view = render(homeUi());
@@ -1908,7 +1972,7 @@ describe("HomeRoute default Two-Hemisphere Home", () => {
     await user.click(actionsButton);
     await user.click(screen.getByRole("menuitem", { name: "Leave task" }));
     await user.click(
-      within(screen.getByRole("dialog")).getByRole("button", { name: "Leave" })
+      within(screen.getByRole("dialog")).getByRole("button", { name: "Leave task" })
     );
 
     await waitFor(() => {

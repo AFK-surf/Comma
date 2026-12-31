@@ -64,6 +64,8 @@ struct BrowserPage {
   // (when it last asked for an App, and how many times on end)
   mut landed_at : Double
   mut landings : Int
+  // (when it last opened a background browser tab via Cmd/Ctrl+click or middle-click: isolated from Mini App landings)
+  mut tab_opened_at : Double
 }
 
 let browser_pages : Array[BrowserPage] = []
@@ -98,7 +100,7 @@ fn browser_page_of(tab : Int, view : Int) -> BrowserPage {
       return p
     }
   }
-  let p = BrowserPage::{ tab, view, popup: false, window_at: browser_never, spent: 0L, agent_at: browser_never, landed_at: browser_never, landings: 0 }
+  let p = BrowserPage::{ tab, view, popup: false, window_at: browser_never, spent: 0L, agent_at: browser_never, landed_at: browser_never, landings: 0, tab_opened_at: browser_never }
   browser_pages.push(p)
   p
 }

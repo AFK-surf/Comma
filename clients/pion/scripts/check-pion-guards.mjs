@@ -19,7 +19,7 @@ const rules = {
       "comma_mobile/src/new_task.pion": 10,
       "comma_mobile/src/overlay.pion": 1,
       "comma_mobile/src/root.pion": 1,
-      "comma_mobile/src/settings.pion": 27,
+      "comma_mobile/src/settings.pion": 25,
       "comma_ui_shots/src/composer.pion": 2,
       "comma_web/src/net.pion": 1,
     },
@@ -28,9 +28,9 @@ const rules = {
   // Only flag explicit `let _ =` discards. A named or returned view can be wired elsewhere.
   tooltip: {
     hint: "keep the button view and bind tooltip_node(layer, button, label)",
-    pattern: /\blet\s+_\s*=\s*(?:comma_ui\s*::\s*)?(?:icon_button_node|shell_icon_button_node(?:_toggle)?|toolbar_icon_button)\s*\(/g,
+    pattern:
+      /\blet\s+_\s*=\s*(?:comma_ui\s*::\s*)?(?:icon_button_node|shell_icon_button_node(?:_toggle)?|toolbar_icon_button)\s*\(/g,
     caps: {
-      "comma_app/src/apps.pion": 2,
       "comma_app/src/cards.pion": 2,
       "comma_app/src/chat.pion": 3,
       "comma_app/src/document_editor.pion": 1,
@@ -52,7 +52,8 @@ const rules = {
   // rejects Ok and expects Err is different: only catch two empty arms together.
   ignored_result: {
     hint: "assert success or report the fixture error in the Err arm",
-    pattern: /\bOk\s*\(\s*_\s*\)\s*=>\s*\(\s*\)\s*;?\s*Err\s*\(\s*_\s*\)\s*=>\s*\(\s*\)/g,
+    pattern:
+      /\bOk\s*\(\s*_\s*\)\s*=>\s*\(\s*\)\s*;?\s*Err\s*\(\s*_\s*\)\s*=>\s*\(\s*\)/g,
     caps: {
       "comma_app/src/drive_preview_parity_gate_test.pion": 1,
       "comma_app/src/file_preview_data_test.pion": 1,
@@ -67,7 +68,10 @@ function* sources(root) {
   for (const entry of readdirSync(root, { recursive: true, withFileTypes: true })) {
     if (!entry.isFile() || !entry.name.endsWith(".pion")) continue;
     const path = resolve(entry.parentPath, entry.name);
-    const file = path.slice(root.length + 1).split(sep).join("/");
+    const file = path
+      .slice(root.length + 1)
+      .split(sep)
+      .join("/");
     if (file.endsWith("_test.pion") || /(?:^|\/)src\//.test(file)) {
       yield [file, readFileSync(path, "utf8")];
     }
@@ -77,18 +81,26 @@ function* sources(root) {
 function locations(file, source) {
   const test = file.endsWith("_test.pion");
   const buttons = /^comma_(app|ui)\/src\//.test(file);
-  if (test ? !source.includes("Err") : !source.includes("en_zh") && !(buttons && source.includes("button"))) {
+  if (
+    test
+      ? !source.includes("Err")
+      : !source.includes("en_zh") && !(buttons && source.includes("button"))
+  ) {
     return {};
   }
   // Mask non-code without losing line numbers or joining identifiers.
-  const code = source.replace(/\/\/[^\n]*|\/\*[\s\S]*?\*\/|"(?:\\.|[^"\\\n])*"|'(?:\\.|[^'\\\n])*'/g,
-    (part) => part.replace(/[^\n]/g, " "));
+  const code = source.replace(
+    /\/\/[^\n]*|\/\*[\s\S]*?\*\/|"(?:\\.|[^"\\\n])*"|'(?:\\.|[^'\\\n])*'/g,
+    (part) => part.replace(/[^\n]/g, " ")
+  );
   const found = {};
   for (const [name, rule] of Object.entries(rules)) {
-    if (test !== (name === "ignored_result") || (name === "tooltip" && !buttons)) continue;
+    if (test !== (name === "ignored_result") || (name === "tooltip" && !buttons))
+      continue;
     for (const match of code.matchAll(rule.pattern)) {
       const before = code.slice(0, match.index);
-      if (name === "en_zh" && file.endsWith("/common.pion") && /\bfn\s+$/.test(before)) continue;
+      if (name === "en_zh" && file.endsWith("/common.pion") && /\bfn\s+$/.test(before))
+        continue;
       (found[name] ??= []).push(before.split("\n").length);
     }
   }
@@ -107,7 +119,9 @@ export function check(files) {
       // A count cannot identify which occurrence was inserted. Show every candidate.
       if (lines.length > cap) {
         for (const line of lines) {
-          errors.push(`packages/${file}:${line}: ${name} (${lines.length}/${cap}): ${hint}`);
+          errors.push(
+            `packages/${file}:${line}: ${name} (${lines.length}/${cap}): ${hint}`
+          );
         }
       }
     }
@@ -125,7 +139,9 @@ export function check(files) {
 }
 
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
-  const { errors, notes } = check(sources(fileURLToPath(new URL("../packages", import.meta.url))));
+  const { errors, notes } = check(
+    sources(fileURLToPath(new URL("../packages", import.meta.url)))
+  );
   for (const note of notes) console.warn(note);
   for (const error of errors) console.error(error);
   if (errors.length) process.exitCode = 1;

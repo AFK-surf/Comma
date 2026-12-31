@@ -21,9 +21,9 @@
     <string name="shell_retry">重试</string>
     <string name="shell_try_again">重试</string>
     <string name="shell_done">完成</string>
-    <string name="app_failure_network">无法连接服务器。请重试。</string>
-    <string name="app_failure_conflict">任务已有更新，请刷新后重试。</string>
-    <string name="app_failure_generic">操作未能完成。请重试。</string>
+    <string name="app_failure_network">无法连接服务器。重试。</string>
+    <string name="app_failure_conflict">任务已有更新，刷新后重试。</string>
+    <string name="app_failure_generic">操作未能完成。重试。</string>
     <string name="home_greeting_morning">早上好，%s。</string>
     <string name="home_greeting_afternoon">下午好，%s。</string>
     <string name="home_greeting_evening">晚上好，%s。</string>
@@ -46,15 +46,15 @@
     <string name="home_no_recent_filtered_tasks">最近的任务中没有符合这些筛选条件的</string>
     <string name="home_clear_filters">清除筛选</string>
     <string name="home_tasks_failed">无法加载任务</string>
-    <string name="home_tasks_failed_detail">请检查网络连接，然后重试。</string>
+    <string name="home_tasks_failed_detail">检查网络连接，然后重试。</string>
     <string name="routines_title">简报</string>
     <string name="routines_refresh">刷新简报</string>
-    <string name="routines_unavailable">无法加载简报。</string>
-    <string name="routines_rate_limited">一小时内刷新次数过多，请稍后再试。</string>
+    <string name="routines_unavailable">无法加载简报。重试。</string>
+    <string name="routines_rate_limited">一小时内刷新次数过多，稍后再试。</string>
     <string name="routines_connect_apps">连接你的应用</string>
     <string name="routines_connect_apps_detail">从 Gmail、日历和 GitHub 获取每日简报</string>
     <string name="routines_nothing_from">%s 目前没有需要你处理的事项。</string>
-    <string name="routines_reconnect">简报无法读取 %s，请在“设置 › 插件”中重新连接。</string>
+    <string name="routines_reconnect">简报无法读取 %s，在“设置 › 插件”中重新连接。</string>
     <string name="onboarding_greeting">你好，我是 Comma。</string>
     <string name="onboarding_greeting_named">你好，%s，我是 Comma。</string>
     <string name="onboarding_value_prop">我可以在后台帮你处理任务，让你始终走在工作前面。</string>
@@ -94,7 +94,7 @@
     <plurals name="routines_status_count"><item quantity="other">%1$d 件事需要你处理</item></plurals>
     <string name="routines_status_cleared">已全部清空</string>
     <string name="routines_cleared">简报已全部清空</string>
-    <string name="routines_dismiss_failed">无法移除这一条，请重试。</string>
+    <string name="routines_dismiss_failed">无法移除这一条，重试。</string>
     <string name="routines_platforms">平台</string>
     <string name="routines_card_position">第 %1$d 张，共 %2$d 张</string>
     <string name="task_status_switcher">任务状态</string>
@@ -109,9 +109,9 @@
     <string name="task_actions">任务操作</string>
     <string name="task_rename_title">重命名任务</string>
     <string name="task_rename_hint">标题</string>
-    <string name="task_archive_not_finished">请先结束任务再归档</string>
+    <string name="task_archive_not_finished">先结束任务再归档</string>
     <string name="task_archived_toast">已归档</string>
-    <string name="task_restore_busy">任务正在归档或恢复中，请稍后重试。</string>
+    <string name="task_restore_busy">任务正在归档或恢复中，稍后重试。</string>
     <string name="task_no_archived">没有已归档的任务</string>
     <string name="task_no_archived_detail">你归档的任务会显示在这里。</string>
     <string name="task_close">关闭任务</string>
@@ -204,7 +204,7 @@
     <string name="search_prompt">搜索任务</string>
     <string name="search_hint">搜索任务标题</string>
     <string name="search_no_results">没有匹配的任务</string>
-    <string name="search_failed">无法搜索任务</string>
+    <string name="search_failed">无法搜索任务。重试。</string>
     <string name="search_clear">清除搜索</string>
     <string name="labels_title">任务标签</string>
     <string name="labels_suggested">Comma 的建议</string>
@@ -233,7 +233,7 @@
     <string name="labels_proposal_other">标签变更</string>
     <string name="settings_workspace">工作区</string>
     <string name="settings_choose_workspace">选择工作区</string>
-    <string name="settings_workspace_switch_failed">无法切换工作区。请重试。</string>
+    <string name="settings_workspace_switch_failed">无法切换工作区。重试。</string>
     <string name="settings_section_comma">Comma</string>
     <string name="settings_notifications">通知</string>
     <string name="settings_task_labels">任务标签</string>

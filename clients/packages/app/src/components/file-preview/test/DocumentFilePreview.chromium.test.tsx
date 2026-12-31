@@ -1,3 +1,4 @@
+import { renderWithLocale } from "../../../test/renderWithLocale";
 import "@comma/ui/styles.css";
 import "@comma/app/styles.css";
 import { cleanup, render } from "@comma/test-utils/render";
@@ -867,6 +868,23 @@ it("draws the document's own pictures in a page that is read, from their files a
 
 const slashMenu = () =>
   document.querySelector<HTMLElement>("[data-testid='document-slash-menu']");
+
+it("translates an open slash menu without replacing the editor", async () => {
+  await browserPage.viewport(900, 900);
+  const { switchLocale } = renderWithLocale(
+    <Editable record={{ drafts: [], asked: [] }} text={sections(8)} />
+  );
+  await untilPage(() => editorPage() !== null);
+  const editor = editorPage()!;
+  const start = boxOfWords(editor, "What section 1 says, at some length.");
+  await press(start.right - 1, start.top + start.height / 2);
+  await userEvent.keyboard("{Enter}/");
+  await untilPage(() => slashMenu() !== null);
+  expect(slashMenu()!.textContent).toContain("Text");
+  switchLocale("zh-CN");
+  expect(editorPage()).toBe(editor);
+  expect(slashMenu()!.textContent).toContain("正文");
+});
 
 it("keeps the menu of blocks inside what is seen of the page: over the caret where the page ends under it", async () => {
   // The reader presses at the foot of the page: the window is tall enough to hold the whole panel, whatever size

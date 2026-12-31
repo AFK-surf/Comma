@@ -89,7 +89,7 @@ function SitePermissionMenuContent({
   const site = snapshot.site;
   const [device, setDevice] = useState<"microphone" | "camera">();
   const [busy, setBusy] = useState(false);
-  const [error, setError] = useState<string>();
+  const [failed, setFailed] = useState(false);
   const [changed, setChanged] = useState(false);
   const mediaName = (type: "microphone" | "camera") =>
     type === "microphone" ? (zh ? "麦克风" : "Microphone") : zh ? "摄像头" : "Camera";
@@ -138,15 +138,15 @@ function SitePermissionMenuContent({
   const act = async (action: WithoutGeneration<SitePermissionMenuAction>) => {
     if (busy) return;
     setBusy(true);
-    setError(undefined);
+    setFailed(false);
     try {
       await bridge.sitePermissionMenu.act({ ...action, generation });
       if (action.action === "change" || action.action === "reset") {
         setChanged(true);
         setDevice(undefined);
       }
-    } catch (cause) {
-      setError(cause instanceof Error ? cause.message : String(cause));
+    } catch {
+      setFailed(true);
     } finally {
       setBusy(false);
     }
@@ -325,12 +325,12 @@ function SitePermissionMenuContent({
               </Menu>
             ))}
         </ScrollArea>
-        {error && (
+        {failed && (
           <p
             role="alert"
             className="px-[calc(var(--spacing-sm)+var(--spacing-md))] py-sm text-xs text-error-primary"
           >
-            {error}
+            {messages.browser_menu_action_failed()}
           </p>
         )}
       </section>

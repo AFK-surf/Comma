@@ -832,7 +832,7 @@ describe("lanes T and R, assembled", () => {
         device_id: DEVICE,
       });
       expect(t.shown()?.items).toMatchObject([
-        { mailKey: "mail-t", lane: "T", primaryActionLabel: "Create Task" },
+        { mailKey: "mail-t", lane: "T", primaryActionLabel: "Create task" },
       ]);
 
       t.hostSays({

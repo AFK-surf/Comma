@@ -1,4 +1,6 @@
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { initializeCommaI18n } from "@comma/i18n";
+import { CommaI18nProvider } from "@comma/i18n/react";
+import { afterEach, describe, expect, it, onTestFinished, vi } from "vitest";
 
 vi.mock("mermaid", () => {
   const mermaid = {
@@ -699,6 +701,34 @@ describe("MarkdownStream", () => {
     } finally {
       scrollHeight.mockRestore();
     }
+  });
+
+  it("translates a Mermaid failure without restarting either diagram", async () => {
+    onTestFinished(() => {
+      initializeCommaI18n(["en"]);
+    });
+    const mermaid = vi.mocked((await import("mermaid")).default.render);
+    mermaid.mockClear();
+    const diagram = (
+      <MarkdownStream
+        content={["```mermaid", "flowchart TD", " A --> B", "```"].join("\n")}
+        final
+        streamId="stable-diagram"
+      />
+    );
+    const view = render(<CommaI18nProvider locale="en">{diagram}</CommaI18nProvider>);
+    await screen.findByTestId("mock-mermaid-svg");
+    expect(mermaid).toHaveBeenCalledOnce();
+    view.rerender(<CommaI18nProvider locale="zh-CN">{diagram}</CommaI18nProvider>);
+    expect(view.container.querySelector('[aria-busy="true"]')).toBeNull();
+    expect(mermaid).toHaveBeenCalledOnce();
+    view.unmount();
+    mermaid.mockResolvedValueOnce({ svg: "", diagramType: "flowchart" });
+    const failed = render(<CommaI18nProvider locale="en">{diagram}</CommaI18nProvider>);
+    await screen.findByText("Mermaid produced an empty SVG.");
+    failed.rerender(<CommaI18nProvider locale="zh-CN">{diagram}</CommaI18nProvider>);
+    expect(screen.getByText("Mermaid 生成了空的 SVG。")).toBeVisible();
+    expect(mermaid).toHaveBeenCalledTimes(2);
   });
 
   it("switches Mermaid modes and exposes icon-only copy feedback", async () => {

@@ -1038,6 +1038,7 @@ fn handle_post_thread_message_in_engine(
   req : station_mesh::TransportRequest,
   host : String,
   thread_id : Int64,
+  out_thread_pushes : Array[MeshThreadEntriesPush],
 ) -> (Int, station_mesh::TransportReply, Bool, Option[MeshReplayTarget], ImmArray[(String, Int64)]) {
   let db = engine.db().db()
   let empty_cancelled : ImmArray[(String, Int64)] = [].to_imm()
@@ -1437,6 +1438,12 @@ fn handle_post_thread_message_in_engine(
             let _ = fs::remove_file(w, station_store::thread_file(archive_dir, atid))
           }
         }
+        out_thread_pushes.push(MeshThreadEntriesPush::{
+          thread_id,
+          host: Some(host),
+          first_n: n,
+          last_n: n,
+        })
         let payload = base_codec::json_obj([("n", base_codec::json_int64(n))])
         let cancelled = tx_cancelled_sessions.to_imm()
         let wake = !is_stop || cancelled.length() > 0
@@ -1644,7 +1651,7 @@ fn handle_http_mesh_write_in_engine(
   now_fn : () -> Int64,
   advance_before_finish : () -> Unit,
   op : HttpMeshWriteOp,
-  on_post_commit : (ImmArray[(String, Int64)], ImmArray[Option[String]]) -> Unit,
+  on_post_commit : (ImmArray[(String, Int64)], ImmArray[Option[String]], ImmArray[MeshThreadEntriesPush]) -> Unit,
   requeue : (HttpMeshWriteOp) -> Bool,
 ) -> HttpMeshWriteSideEffects {
   let db = engine.db().db()
@@ -1657,6 +1664,7 @@ fn handle_http_mesh_write_in_engine(
     }
     _ => ()
   }
+  let thread_pushes : Array[MeshThreadEntriesPush] = []
   let (st, reply, wake, replay_target, cancelled_sessions, host, meta, write_kind) = match op {
     HttpMeshWriteOp::CreateSession(req, h, m) => {
       let (s, r, tgt) = handle_create_session_in_actor(w, data_dir, config_lock, m.uploads, db, archive_dir, start_ms, req, h)
@@ -1674,6 +1682,7 @@ fn handle_http_mesh_write_in_engine(
         req,
         h,
         tid,
+        thread_pushes,
       )
       req.release_budget()
       (s, r, wk, tgt, cancelled, h, m, MeshHttpWriteKind::PostThreadMessage(tid))
@@ -1733,7 +1742,7 @@ fn handle_http_mesh_write_in_engine(
   } else {
     [].to_imm()
   }
-  on_post_commit(cancelled_sessions, changed_hosts)
+  on_post_commit(cancelled_sessions, changed_hosts, thread_pushes.to_imm())
   mesh_write_sink_send(meta.sink, buf_reply)
   for waiter in waiters_to_notify {
     mesh_write_sink_send(waiter.sink, buf_reply)

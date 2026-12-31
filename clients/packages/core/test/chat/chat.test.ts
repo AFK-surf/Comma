@@ -1286,6 +1286,7 @@ describe("the workspace's chat", () => {
     expect(await refused).toMatchObject({
       code: "refused",
       message: "no plan serves claude-opus-5-5",
+      detail: { message: "no plan serves claude-opus-5-5" },
     });
   });
 
@@ -1393,7 +1394,7 @@ describe("the workspace's chat", () => {
     await t.time.pass(500);
     expect(await refused).toMatchObject({
       code: "invalid_params",
-      message: "This file type is not supported",
+      detail: { attachment: { code: "unsupported" } },
     });
     expect(t.api.seen("POST", "/v1/comma/groups/grp_1/files")).toHaveLength(0);
   });

@@ -79,7 +79,7 @@ export class DriveCatalog {
   // What topics show. Only the worker (one fiber) writes these, between builds: no build sees them change.
   #index = emptyIndex();
   #status: DriveSearchValue["status"];
-  #reason: string | undefined;
+  #failure: DriveSearchValue["failure"];
   #revision = 0;
   #accountKey: string | null = null;
   #hadSignedInAccount = false;
@@ -207,16 +207,22 @@ export class DriveCatalog {
           },
           onFailure: (error) => {
             if (epoch !== this.#accountEpoch) return;
-            this.#setStatus("error", error.message);
+            this.#setStatus("error", {
+              code: error.code,
+              ...(error.status === undefined ? {} : { status: error.status }),
+            });
           },
         })
       );
     });
   }
 
-  #setStatus(status: DriveSearchValue["status"], reason?: string): void {
+  #setStatus(
+    status: DriveSearchValue["status"],
+    failure?: DriveSearchValue["failure"]
+  ): void {
     this.#status = status;
-    this.#reason = reason;
+    this.#failure = failure;
     const { store } = this.#ctx.kernel;
     for (const topic of store.liveTopics())
       if (topic.topic === "driveSearch") store.invalidate(topic);
@@ -326,7 +332,7 @@ export class DriveCatalog {
     }
     const value: DriveSearchValue = {
       status: this.#status,
-      ...(this.#reason ? { reason: this.#reason } : {}),
+      ...(this.#failure ? { failure: this.#failure } : {}),
       revision: this.#revision,
       items,
       more: offset < count,

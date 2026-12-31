@@ -205,4 +205,63 @@ defmodule CommaWeb.LarkSuiteMemberReadinessTest do
       assert "docx:document:readonly" in legacy_scopes
     end
   end
+
+  test "app-unavailable baseline scopes stay ready across auth-code, device flow (cold ETS), and incremental auth without outbound HTTP",
+       ctx do
+    owner = SalixAgent.Principal.encode!({:comma_user, ctx.user_id})
+    omitted_scope = "calendar:calendar:readonly"
+    app_enabled = ScopeCatalog.member_baseline_scopes() -- [omitted_scope]
+
+    for provider <- ~w(feishu lark) do
+      AppScopes.reset_cache()
+
+      # 1. Auth-code negotiation records ONLY baseline gaps (never non-baseline desired scopes like im:message).
+      SystemsRuntime.put_env(:salix_store, :lark_app_scopes_fn, fn ^provider, _app ->
+        {:ok, MapSet.new(app_enabled)}
+      end)
+
+      assert {:ok, %{"state" => auth_state_id}} =
+               OAuthFlow.start_authorization(
+                 ctx.tenant_id,
+                 ctx.group_id,
+                 provider,
+                 %{
+                   "alias" => "#{provider}-member",
+                   "scopes" => SalixIM.Provider.Lark.Registration.desired_member_scopes(provider)
+                 },
+                 app_source: %{"kind" => "tenant_oauth_app"},
+                 comma_member: %{"user_id" => ctx.user_id, "workspace_id" => ctx.workspace["id"]},
+                 owner: owner,
+                 authorized_by: owner,
+                 baseline: ScopeCatalog.member_baseline_scopes(),
+                 fallback_mode: :baseline_cap
+               )
+
+      assert {:ok, state_rec} = SalixStore.OAuth.AuthState.get(auth_state_id)
+      assert state_rec["app_unavailable_scopes"] == [omitted_scope]
+      assert state_rec["app_client_id"] == "cli_member_#{provider}"
+
+      # 2. Readiness stays strictly local (zero HTTP, zero ETS dependency): cold ETS + raising probe still returns "ready".
+      AppScopes.reset_cache()
+
+      SystemsRuntime.put_env(:salix_store, :lark_app_scopes_fn, fn _provider, _app ->
+        raise "member readiness check must never probe app scopes over HTTP"
+      end)
+
+      seed_member_connection!(ctx, provider, app_enabled, %{
+        "app_unavailable_scopes" => state_rec["app_unavailable_scopes"],
+        "app_client_id" => state_rec["app_client_id"]
+      })
+
+      assert PluginConnections.member_sign_in_state(ctx.workspace, ctx.user_id, provider) ==
+               "ready"
+
+      # 3. A connection that fell back without live app-scope confirmation (empty app_unavailable_scopes)
+      #    still prompts reauthorization when a baseline scope is missing.
+      seed_member_connection!(ctx, provider, app_enabled)
+
+      assert PluginConnections.member_sign_in_state(ctx.workspace, ctx.user_id, provider) ==
+               "needs_reauthorization"
+    end
+  end
 end

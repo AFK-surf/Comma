@@ -1,3 +1,4 @@
+import { useCommaMessages } from "@comma/i18n/react";
 import type { ReactNode, RefObject } from "react";
 import { Button as AriaButton, Focusable } from "react-aria-components";
 import {
@@ -138,34 +139,37 @@ export const LeftRailItemControl = ({ item }: { item: LeftRailItem }) => {
   );
 };
 
-const defaultLeftRailItems: LeftRailItem[] = [
-  { icon: <HomeFilledIcon />, id: "home", label: "Home", selected: true },
-  { icon: <InboxIcon />, id: "inbox", label: "Inbox" },
-  { icon: <ListChecksIcon mode="raw" />, id: "tasks", label: "Tasks" },
-  { icon: <PuzzleIcon />, id: "plugins", label: "Plugins" },
+const defaultLeftRailItems = (
+  m: ReturnType<typeof useCommaMessages>
+): LeftRailItem[] => [
+  { icon: <HomeFilledIcon />, id: "home", label: m.nav_home(), selected: true },
+  { icon: <InboxIcon />, id: "inbox", label: m.nav_inbox() },
+  { icon: <ListChecksIcon mode="raw" />, id: "tasks", label: m.nav_tasks() },
+  { icon: <PuzzleIcon />, id: "plugins", label: m.nav_plugins() },
 ];
 
-const defaultLeftRailFooterItem: LeftRailItem = {
+const defaultLeftRailFooterItem = (
+  m: ReturnType<typeof useCommaMessages>
+): LeftRailItem => ({
   icon: <SettingsIcon />,
   id: "settings",
-  label: "Settings",
-};
+  label: m.nav_settings(),
+});
 
 /** The narrow app sidebar: a column of icon items with one item pinned to its foot. */
-export const LeftRail = ({
-  items = defaultLeftRailItems,
-  footerItem = defaultLeftRailFooterItem,
-  navLabel = "Primary",
-}: LeftRailProps) => (
-  <aside
-    className="flex h-full shrink-0 flex-col items-center justify-between py-md"
-    style={{ width: LEFT_RAIL_WIDTH }}
-  >
-    <nav aria-label={navLabel} className={leftRailNavClassName}>
-      {items.map((item) => (
-        <LeftRailItemControl item={item} key={item.id} />
-      ))}
-    </nav>
-    <LeftRailItemControl item={footerItem} />
-  </aside>
-);
+export const LeftRail = ({ items, footerItem, navLabel }: LeftRailProps) => {
+  const m = useCommaMessages();
+  return (
+    <aside
+      className="flex h-full shrink-0 flex-col items-center justify-between py-md"
+      style={{ width: LEFT_RAIL_WIDTH }}
+    >
+      <nav aria-label={navLabel ?? m.nav_primary()} className={leftRailNavClassName}>
+        {(items ?? defaultLeftRailItems(m)).map((item) => (
+          <LeftRailItemControl item={item} key={item.id} />
+        ))}
+      </nav>
+      <LeftRailItemControl item={footerItem ?? defaultLeftRailFooterItem(m)} />
+    </aside>
+  );
+};

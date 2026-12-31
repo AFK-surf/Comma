@@ -104,7 +104,7 @@ internal class ChatImageDraft(
         val view = repository.state.value
         val rows = if (session != null && repository.isCurrent(view)) view.attachments else emptyList()
         val ownerGroup = view.groupId?.takeIf(String::isNotBlank)
-        rows.map { row -> ShownAttachment(picked[row.id]?.attachment ?: session?.let { previews.get(it, row.id) } ?: row.attachment(ownerGroup), row.uploadState()) } +
+        rows.map { row -> ShownAttachment(picked[row.id]?.attachment ?: session?.let { previews.get(it, row.id) } ?: row.attachment(ownerGroup), row.uploadState(), row.error) } +
             entries.value.values.map { entry ->
                 ShownAttachment(entry.attachment,
                     if (entry is Entry.Preparing) AttachmentUploadState.Pending else AttachmentUploadState.Failed)

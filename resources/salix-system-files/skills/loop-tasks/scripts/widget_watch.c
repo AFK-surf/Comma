@@ -69,6 +69,8 @@ static char g_seq_str[24];
 static char g_dedup_key[128];
 static char g_notify_msg[512];
 static char g_widget_id[64];
+static char g_event_id[136];
+static sf_i64 g_event_ephemeral;
 
 static char g_fetch_tool[96];
 static char g_items_field[48];
@@ -214,17 +216,39 @@ static sf_i64 append_str(char *dst, sf_i64 pos, sf_i64 cap, const char *src) {
   return pos;
 }
 
-/* Safe wait: treats SF_CLOSED as clean shutdown and rejects unknown negative
- * errors without busy-spinning. */
+/* Safe wait: returns 0 on timeout/other event, 1 when a home_widget.refresh
+ * event arrived (event_id stored in g_event_id; g_event_ephemeral=1 skips
+ * redundant loop.ack for ephemeral pokes), SF_CLOSED on shutdown, or negative
+ * error. */
 static sf_i64 pause_for(sf_u64 ms) {
   sf_handle ev = sf_event_next(ms);
   if (ev >= 0) {
+    sf_i64 is_refresh = IS(ev, "topic", "home_widget.refresh") == 1;
+    if (is_refresh) {
+      if (read_text_bounded(ev, "event_id", g_event_id, sizeof(g_event_id)) <= 0) {
+        g_event_id[0] = 0;
+      }
+      sf_handle payload = GET(ev, "payload");
+      g_event_ephemeral = kind(payload) == SF_OBJECT && present(payload, "ephemeral");
+      drop(payload);
+    }
     drop(ev);
-    return 0;
+    return is_refresh ? 1 : 0;
   }
   if (ev == SF_TIMEOUT) return 0;
   if (ev == SF_CLOSED) return SF_CLOSED;
   return ev;
+}
+
+static sf_i64 ack_event(const char *event_id) {
+  if (!event_id || !event_id[0]) return 0;
+  sf_handle args = sf_json_object();
+  put_text(args, "event_id", event_id);
+  sf_handle reply = sf_host_call("loop.ack", args, 10000);
+  drop(args);
+  if (reply < 0) return reply;
+  drop(reply);
+  return 0;
 }
 
 /* Persist durable loop.state. Never mutates in-memory baseline on failure. */
@@ -386,7 +410,7 @@ static sf_i64 key_in_watch_list(const char *key, sf_handle watch_keys) {
   return 0;
 }
 
-static sf_i64 poll_once(sf_handle fetch_args, sf_handle default_watch_keys) {
+static sf_i64 poll_once(sf_handle fetch_args, sf_handle default_watch_keys, sf_i64 force_refresh) {
   /* 1. Retry any pending Level 1 notification; if still rate-limited, keep it
    *    queued and continue refreshing the card so Level 0 stays live. */
   if (kind(g_pending_notify) == SF_OBJECT) {
@@ -515,11 +539,12 @@ static sf_i64 poll_once(sf_handle fetch_args, sf_handle default_watch_keys) {
     diff_fp = (diff_fp ^ (sf_u64)length(next_baseline)) * 1099511628211ULL;
   }
 
-  /* 4. No change -> zero writes. */
-  if (changed_count == 0 && g_initialized) {
+  /* 4. No change -> zero writes on routine polls; manual refresh still writes
+   *    so the card's updated_at advances and SSE clears the client spinner. */
+  if (changed_count == 0 && g_initialized && !force_refresh) {
     drop(next_baseline);
     drop(rows);
-    return 0;
+    return 1;
   }
 
   /* 5. Level 0: silent in-place card refresh via home.widget.refresh. */
@@ -548,6 +573,12 @@ static sf_i64 poll_once(sf_handle fetch_args, sf_handle default_watch_keys) {
   if (!refreshed) {
     drop(next_baseline);
     return 0;
+  }
+
+  /* Manual refresh with unchanged data refreshed the card without mutating baseline. */
+  if (changed_count == 0 && g_initialized) {
+    drop(next_baseline);
+    return 1;
   }
 
   /* 6. Level 1: if watch target hit (after init) and no prior pending alert is
@@ -585,7 +616,8 @@ static sf_i64 poll_once(sf_handle fetch_args, sf_handle default_watch_keys) {
       g_initialized = 1;
       drop(g_pending_notify);
       g_pending_notify = batch;
-      return deliver_pending_notify();
+      sf_i64 dr = deliver_pending_notify();
+      return dr == SF_CLOSED ? SF_CLOSED : 1;
     }
     drop(batch);
     drop(next_baseline);
@@ -597,7 +629,7 @@ static sf_i64 poll_once(sf_handle fetch_args, sf_handle default_watch_keys) {
     drop(g_baseline);
     g_baseline = next_baseline;
     g_initialized = 1;
-    return 0;
+    return 1;
   }
   drop(next_baseline);
   return saved == SF_CLOSED ? SF_CLOSED : 0;
@@ -672,10 +704,22 @@ SF_MAIN sf_i64 main(void) {
       sf_i64 pr = pause_for((sf_u64)(due - now));
       if (pr == SF_CLOSED) return 0;
       if (pr < 0) return pr;
+      if (pr == 1) {
+        sf_i64 r = poll_once(fetch_args, default_watch, 1);
+        if (r == SF_CLOSED) return 0;
+        if (r > 0 && !g_event_ephemeral && g_event_id[0]) {
+          if (ack_event(g_event_id) == SF_CLOSED) return 0;
+        }
+        g_event_id[0] = 0;
+        g_event_ephemeral = 0;
+        if (r > 0 && sf_now_unix_ms() >= due) {
+          due = next_run_ms(due);
+        }
+      }
       continue;
     }
 
-    if (poll_once(fetch_args, default_watch) == SF_CLOSED) return 0;
+    if (poll_once(fetch_args, default_watch, 0) == SF_CLOSED) return 0;
     due = next_run_ms(due);
   }
   return due == SF_CLOSED ? 0 : due;

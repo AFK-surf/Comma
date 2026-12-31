@@ -256,6 +256,14 @@ export function runtimeBootstrap(
     const port = initial.ports[0]!;
     let worker: Worker | undefined;
     let cards: CardEngine | undefined;
+    let locale =
+      typeof initial.data.locale === "string" ? initial.data.locale.slice(0, 35) : "";
+    let copy = initial.data.copy;
+    const localeBindings: Array<() => void> = [];
+    const bindLocale = (refresh: () => void) => {
+      localeBindings.push(refresh);
+      refresh();
+    };
     // Card progress from init or, later, from another open copy of this widget.
     let cardProgress: unknown;
     let stopped = false;
@@ -442,9 +450,7 @@ export function runtimeBootstrap(
         logos,
         tokens,
         seed,
-        locale,
         timeZone,
-        copy,
         cardState,
         mapTiles,
         mapCredit,
@@ -457,7 +463,7 @@ export function runtimeBootstrap(
       const cardsFor = () =>
         (cards ??= createCards({
           seed: typeof seed === "string" ? seed.slice(0, 200) : "",
-          locale: typeof locale === "string" ? locale.slice(0, 35) : "",
+          locale,
           timeZone: typeof timeZone === "string" ? timeZone.slice(0, 64) : "",
           copy: copy && typeof copy === "object" ? copy : {},
           icons: icons && typeof icons === "object" ? icons : {},
@@ -945,19 +951,16 @@ export function runtimeBootstrap(
           const ms = Date.parse(iso);
           if (!Number.isFinite(ms)) return "";
           try {
-            return new Intl.DateTimeFormat(
-              typeof locale === "string" && locale ? locale.slice(0, 35) : undefined,
-              {
-                timeZone:
-                  typeof timeZone === "string" && timeZone
-                    ? timeZone.slice(0, 64)
-                    : undefined,
-                month: "short",
-                day: "numeric",
-                hour: "2-digit",
-                minute: "2-digit",
-              }
-            ).format(ms);
+            return new Intl.DateTimeFormat(locale || undefined, {
+              timeZone:
+                typeof timeZone === "string" && timeZone
+                  ? timeZone.slice(0, 64)
+                  : undefined,
+              month: "short",
+              day: "numeric",
+              hour: "2-digit",
+              minute: "2-digit",
+            }).format(ms);
           } catch {
             return "";
           }
@@ -968,7 +971,7 @@ export function runtimeBootstrap(
           if (!Number.isFinite(ms)) return "";
           const seconds = Math.round((Date.now() - ms) / 1000);
           if (seconds <= -60) return observedText(iso);
-          const zh = typeof locale === "string" && /^zh/i.test(locale);
+          const zh = /^zh/i.test(locale);
           if (seconds < 60) return zh ? "刚刚" : "now";
           const minutes = Math.round(seconds / 60);
           if (minutes < 60) return zh ? `${minutes} 分钟` : `${minutes}m`;
@@ -1003,7 +1006,6 @@ export function runtimeBootstrap(
           );
           if (!mark) return null;
           if (!said) return mark;
-          const zh = typeof locale === "string" && /^zh/i.test(locale);
           const [en, cn] = {
             done: ["Done", "已完成"],
             active: ["In progress", "进行中"],
@@ -1014,7 +1016,9 @@ export function runtimeBootstrap(
           mark.classList.add("dv-status");
           mark.removeAttribute("aria-hidden");
           mark.setAttribute("role", "img");
-          mark.setAttribute("aria-label", (zh ? cn : en)!);
+          bindLocale(() =>
+            mark.setAttribute("aria-label", /^zh/i.test(locale) ? cn! : en!)
+          );
           return mark;
         };
         const pill = (
@@ -1467,7 +1471,9 @@ export function runtimeBootstrap(
                 );
                 if (seen) {
                   const t = el("time");
-                  t.textContent = seen;
+                  bindLocale(() => {
+                    t.textContent = observedText(n.observedAt);
+                  });
                   t.setAttribute("datetime", String(n.observedAt));
                   foot.append(t);
                 }
@@ -1536,8 +1542,13 @@ export function runtimeBootstrap(
                 if (it.meta || since || it.badge || marks.endStatus || marks.endFaces) {
                   const end = el("small", "dv-row-end");
                   if (it.meta) end.append(words("span", undefined, it.meta));
-                  else if (since)
-                    end.append(Object.assign(el("span"), { textContent: since }));
+                  else if (since) {
+                    const elapsed = el("span");
+                    bindLocale(() => {
+                      elapsed.textContent = sinceText(it.at);
+                    });
+                    end.append(elapsed);
+                  }
                   if (marks.endFaces) end.append(faces(people));
                   const standing = it.badge
                     ? pill(marks.endStatus ? it : { tone }, it.badge)
@@ -2416,9 +2427,11 @@ export function runtimeBootstrap(
                   ? copy[key]
                   : fallback;
               const removed = el("small", "dv-del-dot");
-              removed.textContent = said("diffRemoved", "Removed");
               const added = el("small", "dv-add-dot");
-              added.textContent = said("diffAdded", "Added");
+              bindLocale(() => {
+                removed.textContent = said("diffRemoved", "Removed");
+                added.textContent = said("diffAdded", "Added");
+              });
               legend.append(removed, added);
               wrap.append(p, legend);
               return wrap;
@@ -2892,12 +2905,21 @@ export function runtimeBootstrap(
             )
           );
           const reported = new Set<string>();
-          const partFailed =
+          const partFailed = () =>
             typeof copy?.partFailed === "string" &&
             copy.partFailed.length > 0 &&
             copy.partFailed.length <= 120
               ? copy.partFailed
               : "This part couldn’t be shown";
+          // A failure can sit inside the part or beside it. Only the latter
+          // needs a separate removal entry in notes.
+          const failureLabels = new WeakMap<HTMLElement, Text>();
+          bindLocale(() => {
+            for (const part of ids.values()) {
+              const label = failureLabels.get(part);
+              if (label?.isConnected) label.data = partFailed();
+            }
+          });
           const failPart = (element: HTMLElement | undefined, reason: string) => {
             if (!reported.has(reason) && reported.size < 8) {
               reported.add(reason);
@@ -2917,7 +2939,9 @@ export function runtimeBootstrap(
               icon.append(markup.content.cloneNode(true));
               note.append(icon);
             }
-            note.append(document.createTextNode(partFailed));
+            const label = document.createTextNode(partFailed());
+            failureLabels.set(element, label);
+            note.append(label);
             // Elements that hold no text keep their place hidden, the note beside
             // them (beside its table for a table's rows).
             if (textless.has(element.localName)) {
@@ -3105,14 +3129,17 @@ export function runtimeBootstrap(
                   throw Error("Invalid chart data");
                 replaceContent(
                   element,
-                  cardsFor().chart({
-                    type: chart.type,
-                    labels: chart.labels,
-                    series: series.map((item) => ({
-                      name: item.name,
-                      values: item.values,
-                    })),
-                  })
+                  cardsFor().chart(
+                    {
+                      type: chart.type,
+                      labels: chart.labels,
+                      series: series.map((item) => ({
+                        name: item.name,
+                        values: item.values,
+                      })),
+                    },
+                    element
+                  )
                 );
                 element.setAttribute(
                   "aria-label",
@@ -3281,6 +3308,7 @@ export function runtimeBootstrap(
         mutationObserver = new MutationObserver(reportHeight);
         mutationObserver.observe(content, {
           childList: true,
+          characterData: true,
           subtree: true,
           attributes: true,
         });
@@ -3320,6 +3348,17 @@ export function runtimeBootstrap(
       if (event.data?.type === "state") {
         worker?.postMessage(event.data);
         onViewState?.(event.data.value);
+      }
+      if (
+        event.data?.type === "locale" &&
+        typeof event.data.locale === "string" &&
+        event.data.copy &&
+        typeof event.data.copy === "object"
+      ) {
+        locale = event.data.locale.slice(0, 35);
+        copy = event.data.copy;
+        cards?.receiveLocale(locale, copy);
+        for (const refresh of localeBindings) refresh();
       }
       if (event.data?.type === "theme") {
         applyTheme(event.data.theme);

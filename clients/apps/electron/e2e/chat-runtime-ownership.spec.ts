@@ -1333,7 +1333,7 @@ test(
 
       const failedRow = content.getByTestId("chat-failed-row");
       await expect(failedRow).toHaveCount(1);
-      await expect(failedRow).toContainText("Send failed");
+      await expect(failedRow).toContainText("Message couldn’t be sent. Try again.");
       await expect(failedRow).not.toContainText("runtime_message_500");
       await expect(failedRow.getByRole("button", { name: "Retry" })).toBeVisible();
 

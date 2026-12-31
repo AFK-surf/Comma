@@ -29,6 +29,18 @@ pub struct DockActs {
 /// Tasks that only show.
 pub let dock_acts_none : DockActs = DockActs::{ open: None, dismiss: None, reveal: None, archive: None, can_archive: fn(_id : String) { false }, layer: None }
 
+// Concentric geometry for the 36pt dock bubbles and their 24pt nested controls
+// (chat-task-dock.css `--comma-chat-dock-*`): top, bottom, and trailing
+// outer-to-inner insets all equal (36 - 24) / 2 = 6pt (`space_sm`), inner
+// corner radius = 12 - 6 = 6pt (`radius_sm`, matching comma_ui `Size::Small`),
+// and sibling action gap = 4pt (`space_xs`, tighter than the 6pt outer wall).
+let dock_bar_height : Double = comma_tokens::space_3xl + comma_tokens::space_lg
+let dock_control_height : Double = comma_tokens::space_3xl
+let dock_bar_radius : Double = comma_tokens::radius_xl
+let dock_control_inset : Double = (dock_bar_height - dock_control_height) / 2.0
+let dock_control_radius : Double = dock_bar_radius - dock_control_inset
+let dock_actions_gap : Double = comma_tokens::space_xs
+
 // (a Task with no name yet: `task.title || chat_ref_task`)
 fn dock_title(t : comma_app_state::DockTask) -> String {
   if t.item.title != "" { t.item.title } else { msg("chat_ref_task") }
@@ -84,7 +96,7 @@ fn dock_action(parent : view::View, label : () -> String, words : String, run : 
 // pointer is on the host, the keyboard is in it or the menu is open, on `ground` (which fades in over the `3xl` before
 // them), so a long name runs under them and nothing moves. On a touch screen (`(hover: none)`) they stand in the row.
 // `menu`: whether the menu is open; `keyed`: whether the keyboard shows in the host)
-fn dock_actions(host : view::View, t : () -> comma_app_state::DockTask, acts : DockActs, reveal : (comma_app_state::DockTask) -> Unit, menu : signals::Signal[Bool], keyed : () -> Bool, ground : (view::View) -> Int64, round : Double) -> Unit {
+fn dock_actions(host : view::View, t : () -> comma_app_state::DockTask, acts : DockActs, reveal : (comma_app_state::DockTask) -> Unit, menu : signals::Signal[Bool], keyed : () -> Bool, ground : (view::View) -> Int64, round : Double, end_inset~ : Double = comma_tokens::space_xs) -> Unit {
   let finger = fn() { ui::pointing() == ui::Pointing::Finger }
   let settled = fn() { acts.dismiss is Some(_) && !t().active() }
   let reveals = fn() { acts.reveal is Some(_) && t().reveals }
@@ -108,7 +120,7 @@ fn dock_actions(host : view::View, t : () -> comma_app_state::DockTask, acts : D
       .shrink(view::Live::Is(0.0))
       .lines_up(view::Live::Is(Some(view::Along::Middle)))
       .gap(view::Live::Is(comma_tokens::space_xxs))
-      .padding(view::Live::By(fn() { if finger() { (0.0, 0.0, 0.0, 0.0) } else { (comma_tokens::space_3xl, 0.0, comma_tokens::space_xs, 0.0) } }))
+      .padding(view::Live::By(fn() { if finger() { (0.0, 0.0, 0.0, 0.0) } else { (comma_tokens::space_3xl, 0.0, end_inset, 0.0) } }))
       .alpha(view::Live::By(fn() { if finger() || host.pointed() || host.pointed_in() || keyed() || menu.get() { 1.0 } else { 0.0 } }))
       row.show(fn() { !finger() }, at_once=true, contents=true, fn(under : view::View) -> Unit {
         let _ = under.box(fn(back : view::View) -> Unit {
@@ -257,7 +269,7 @@ fn dock_focus_bubble(slot : view::View, t : () -> comma_app_state::DockTask, sin
     let hand = comma_ui::eased_by(b, fn() { b.pointed() || b.pointed_in() || keyed() || open() || menu.get() }, comma_tokens::ms_feedback_out, comma_tokens::ease_smooth_out)
     let ground = fn(v : view::View) { let c = comma_ui::colors(); comma_ui::mix(c.bg_primary, hand.shown(v), c.ai_input_panel_bg_input) }
     let _ = b
-    .min_height(view::Live::Is(Some(comma_tokens::space_3xl + comma_tokens::space_lg)))
+    .min_height(view::Live::Is(Some(dock_bar_height)))
     .row(view::Live::Is(true))
     .lines_up(view::Live::Is(Some(view::Along::Middle)))
     .gap(view::Live::Is(comma_tokens::space_sm))
@@ -266,10 +278,10 @@ fn dock_focus_bubble(slot : view::View, t : () -> comma_app_state::DockTask, sin
     .min_width(view::Live::Is(Some(0.0)))
     .padding(view::Live::By(fn() {
       let line = comma_ui::default_border_width(b)
-      let end = if single && ui::pointing() != ui::Pointing::Finger { comma_tokens::space_md } else { comma_tokens::space_xs }
-      (comma_tokens::space_md + line, comma_tokens::space_xs, end + line, comma_tokens::space_xs)
+      let end = if single && ui::pointing() != ui::Pointing::Finger { comma_tokens::space_md + line } else { dock_control_inset }
+      (comma_tokens::space_md + line, comma_tokens::space_xs, end, comma_tokens::space_xs)
     }))
-    comma_ui::face(b, fn() { comma_tokens::radius_xl }, fn() { ground(b) }, edge=fn() { (comma_tokens::border_width_default, comma_ui::colors().border_primary) }, shadow=fn() { comma_ui::elevation(comma_tokens::shadow_xs, comma_tokens::shadow_dark_xs) })
+    comma_ui::face(b, fn() { dock_bar_radius }, fn() { ground(b) }, edge=fn() { (comma_tokens::border_width_default, comma_ui::colors().border_primary) }, shadow=fn() { comma_ui::elevation(comma_tokens::shadow_xs, comma_tokens::shadow_dark_xs) })
     let body = fn(c : view::View) {
       let _ = c.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_sm)).grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(comma_tokens::space_xl))).clips(view::Live::Is(true)).radius(view::Live::Is(comma_tokens::radius_md))
       dock_glyph(c, t)
@@ -289,11 +301,11 @@ fn dock_focus_bubble(slot : view::View, t : () -> comma_app_state::DockTask, sin
       None => { let _ = b.box(body) }
     }
     if single {
-      dock_actions(b, t, acts, reveal, menu, keyed, ground, comma_tokens::radius_xl - comma_tokens::border_width_default)
+      dock_actions(b, t, acts, reveal, menu, keyed, ground, dock_bar_radius - comma_tokens::border_width_default, end_inset=dock_control_inset)
     } else {
       let _ = b.box(fn(actions : view::View) -> Unit {
-        let _ = actions.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_xs)).shrink(view::Live::Is(0.0))
-        actions.show(fn() { acts.dismiss is Some(_) && !open() }, at_once=true, dismiss_all)
+        let _ = actions.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(dock_actions_gap)).shrink(view::Live::Is(0.0))
+        actions.show(fn() { acts.dismiss is Some(_) && !open() }, at_once=true, contents=true, dismiss_all)
         let _ = actions.box(fn(more : view::View) -> Unit {
           let _ = more.shrink(view::Live::Is(0.0))
           more.switch_by(count, fn(g : view::View, n : Int) -> Unit { dock_more_button(g, n - 1, toggle, open) })

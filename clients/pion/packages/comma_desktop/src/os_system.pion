@@ -155,9 +155,12 @@ pub struct OsSystem {
   // asked for whose window has not opened yet, the one opening first)
   mut cu_read : Option[ui::Worker[CuCmd, CuEv]]
   mut cu_open : Option[ui::Worker[CuCmd, CuEv]]
-  mut cu_last : Option[(Bool, Bool)]
+  mut cu_last : Option[CuGrants]
   mut cu_failed : Bool
   mut cu_reading : Bool
+  // A read begun before leaving Comma cannot answer a new request on return.
+  mut cu_read_stale : Bool
+  mut cu_reread_pending : Bool
   mut cu_opening : Array[String]
   // (how many times the system was read, how many grants asked for: what the tests read)
   pub mut reads : Int
@@ -178,7 +181,7 @@ pub fn install_os_system(
     mac_notice_auth_clear()
   }
   let effective_os = if mac { DesktopOs::MacOS } else if os == DesktopOs::MacOS { DesktopOs::Linux } else { os }
-  let o = OsSystem::{ bridge, ports, mac, os: effective_os, loc_worker: None, loc_epoch: 0, dock_shown: None, front: true, microphone: comma_app_state::PermStatus::PermChecking, answers: Map::new(), waited: false, cu_read: None, cu_open: None, cu_last: None, cu_failed: false, cu_reading: false, cu_opening: [], reads: 0, asked: [] }
+  let o = OsSystem::{ bridge, ports, mac, os: effective_os, loc_worker: None, loc_epoch: 0, dock_shown: None, front: signals::untracked(fn() { ui::app_visible() && ui::app_focused() }), microphone: comma_app_state::PermStatus::PermChecking, answers: Map::new(), waited: false, cu_read: None, cu_open: None, cu_last: None, cu_failed: false, cu_reading: false, cu_read_stale: false, cu_reread_pending: false, cu_opening: [], reads: 0, asked: [] }
   if !defer_location {
     o.refresh()
   } else {
@@ -211,31 +214,40 @@ fn OsSystem::grant_of(self : OsSystem, kind : hostapi::SystemPermission) -> comm
 
 // (one of the Computer Use helper's grants, `which` of its two: its last answer, kept over a read that fails; not
 // readable where a read failed before any, and being read again meanwhile (systemPermissions.ts `computerUseStatus`))
-fn OsSystem::computer_use_grant(self : OsSystem, which : ((Bool, Bool)) -> Bool) -> comma_app_state::PermStatus {
+fn OsSystem::computer_use_grant(self : OsSystem, which : (CuGrants) -> Bool) -> comma_app_state::PermStatus {
   match self.cu_last {
     Some(g) => if which(g) { comma_app_state::PermStatus::PermGranted } else { comma_app_state::PermStatus::PermUnknown }
     None => if self.cu_failed { comma_app_state::PermStatus::PermUnreadable } else { comma_app_state::PermStatus::PermChecking }
   }
 }
 
+// (whether Accessibility is the helper's for the apps chosen for it alone, as it last said)
+fn OsSystem::chosen_apps_only(self : OsSystem) -> Bool {
+  self.cu_last is Some(g) && g.chosen_apps_only
+}
+
 fn OsSystem::say_computer_use(self : OsSystem) -> Unit {
   let m = self.bridge.model
   let next = comma_app_state::HostPermissions::{
     ..signals::untracked(fn() { m.host_permissions.get() }),
-    accessibility: self.computer_use_grant(fn(g : (Bool, Bool)) { g.0 }),
-    screen_recording: self.computer_use_grant(fn(g : (Bool, Bool)) { g.1 }),
+    accessibility: self.computer_use_grant(fn(g : CuGrants) { g.accessibility }),
+    screen_recording: self.computer_use_grant(fn(g : CuGrants) { g.screen_recording }),
     reading: self.cu_reading,
+    chosen_apps_only: self.chosen_apps_only(),
   }
   let _ = m.dispatch(comma_app_state::AppAction::HostPermissionsLoaded(next))
   self.say_row("computerUse", self.granted(next, "computerUse"))
 }
 
-// (the helper's grants read: one read at a time, another asked for meanwhile is that one)
+// One worker read at a time. All returns during it need only one fresh helper process.
 fn OsSystem::read_computer_use(self : OsSystem) -> Unit {
-  if !self.mac || self.cu_reading {
+  if !self.mac { return }
+  if self.cu_reading {
+    self.cu_reread_pending = true
     return
   }
   self.cu_reading = true
+  self.cu_read_stale = !self.front
   self.cu_failed = false
   let sent = match self.cu_read {
     Some(w) => w.send(CuCmd::Read)
@@ -301,7 +313,13 @@ pub fn OsSystem::attach_computer_use(self : OsSystem, read : ui::Worker[CuCmd, C
             hostapi::log("[permissions] Computer Use grants not read: " + e)
           }
         }
-        self.say_computer_use()
+        // A reply from before the return cannot end the wait for the fresh read.
+        if self.cu_reread_pending {
+          self.cu_reread_pending = false
+          self.read_computer_use()
+        } else {
+          self.say_computer_use()
+        }
       }
       CuEv::Opened(id, wrong) => self.computer_use_opened(id, wrong)
     }
@@ -335,14 +353,15 @@ fn OsSystem::refresh_hostapi_permissions(self : OsSystem) -> Unit {
     self.microphone = mic
     comma_app_state::HostPermissions::{
       available: true,
-      accessibility: self.computer_use_grant(fn(g : (Bool, Bool)) { g.0 }),
-      screen_recording: self.computer_use_grant(fn(g : (Bool, Bool)) { g.1 }),
+      accessibility: self.computer_use_grant(fn(g : CuGrants) { g.accessibility }),
+      screen_recording: self.computer_use_grant(fn(g : CuGrants) { g.screen_recording }),
       notifications: self.notice_grant(),
       microphone: mic,
       camera: self.grant_of(hostapi::SystemPermission::Camera),
       calendar: now.calendar,
       location: now.location,
       reading: self.cu_reading,
+      chosen_apps_only: self.chosen_apps_only(),
     }
   } else {
     comma_app_state::HostPermissions::{
@@ -381,14 +400,15 @@ pub fn OsSystem::refresh(self : OsSystem) -> Unit {
         self.microphone = mic
         comma_app_state::HostPermissions::{
           available: true,
-          accessibility: self.computer_use_grant(fn(g : (Bool, Bool)) { g.0 }),
-          screen_recording: self.computer_use_grant(fn(g : (Bool, Bool)) { g.1 }),
+          accessibility: self.computer_use_grant(fn(g : CuGrants) { g.accessibility }),
+          screen_recording: self.computer_use_grant(fn(g : CuGrants) { g.screen_recording }),
           notifications: self.notice_grant(),
           microphone: mic,
           camera: self.grant_of(hostapi::SystemPermission::Camera),
           calendar: perm_of((self.ports.calendar_status)()),
           location: perm_of((self.ports.location_status)()),
           reading: self.cu_reading,
+          chosen_apps_only: self.chosen_apps_only(),
         }
       } else {
         comma_app_state::HostPermissions::{
@@ -419,7 +439,7 @@ fn OsSystem::granted(self : OsSystem, hp : comma_app_state::HostPermissions, id 
     "camera" => hp.camera == g
     "calendar" => hp.calendar == g
     "location" => hp.location == g
-    "computerUse" => hp.accessibility == g && hp.screen_recording == g
+    "computerUse" => hp.accessibility == g && !hp.chosen_apps_only && hp.screen_recording == g
     _ => false
   }
 }
@@ -567,6 +587,29 @@ pub fn OsSystem::request(self : OsSystem, id : String) -> Bool {
   opened
 }
 
+// Where a grant has already been refused or limited, asking again cannot change it.
+fn OsSystem::open_settings(self : OsSystem, id : String) -> Bool {
+  let opened = match id {
+    "computerUse" => {
+      let hp = self.bridge.model.host_permissions.untracked()
+      let pane = if hp.accessibility != comma_app_state::PermStatus::PermGranted || hp.chosen_apps_only {
+        hostapi::SystemPermission::Accessibility
+      } else {
+        hostapi::SystemPermission::ScreenRecording
+      }
+      (self.ports.open_settings)(pane)
+    }
+    "accessibility" => (self.ports.open_settings)(hostapi::SystemPermission::Accessibility)
+    "screenRecording" => (self.ports.open_settings)(hostapi::SystemPermission::ScreenRecording)
+    "notifications" => (self.ports.notices_settings)()
+    _ => false
+  }
+  if opened {
+    self.set_pending_perm(id)
+  }
+  opened
+}
+
 ///|
 /// A shell effect this module carries out (onboarding & Settings › Permissions / Privacy): whether it was its.
 pub fn OsSystem::effect(self : OsSystem, e : comma_app_state::Effect) -> Bool {
@@ -578,10 +621,18 @@ pub fn OsSystem::effect(self : OsSystem, e : comma_app_state::Effect) -> Bool {
       }
       true
     }
+    comma_app_state::Effect::OpenHostPermissionSettings(id) if self.mac => {
+      let opened = self.open_settings(id)
+      let _ = self.bridge.model.dispatch(comma_app_state::AppAction::HostPermissionAsked(id, opened))
+      true
+    }
     comma_app_state::Effect::ReadHostPermissions => {
       self.end_pending()
       self.refresh()
-      self.read_computer_use()
+      // Requests in the same foreground interval can share the current snapshot.
+      if !self.cu_reading || self.cu_read_stale {
+        self.read_computer_use()
+      }
       true
     }
     _ => false
@@ -605,7 +656,11 @@ pub fn OsSystem::dock(self : OsSystem, shown : Bool) -> Unit {
 pub fn OsSystem::follow(self : OsSystem, root : view::View) -> Unit {
   let m = self.bridge.model
   root.reacts(fn() { m.pref_on("showInDock", true) }, fn(on : Bool) { self.dock(on) })
-  root.reacts(fn() { ui::app_focused() }, fn(front : Bool) {
+  root.reacts(fn() { ui::app_visible() && ui::app_focused() }, fn(front : Bool) {
+    // read_grants_while_shown requests the read on return only while a grants view is mounted.
+    if !front && self.cu_reading {
+      self.cu_read_stale = true
+    }
     if front && !self.front {
       self.end_pending()
       self.refresh()

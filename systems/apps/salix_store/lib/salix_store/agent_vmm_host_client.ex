@@ -8,12 +8,11 @@ defmodule SalixStore.AgentVMMHostClient do
   generation and the Host connection epoch. Gateway connection and session
   maps remain transport-only state.
 
-  An operation runs on the node whose Agent VMM worker has that instance id
-  (`SalixStore.AgentVMM.Worker.session_call/5`).
+  An operation runs over the Host's active `ConnectorSocket` (`station_vmm`)
+  lease.
   """
 
   alias SalixStore.{AgentVMM, Compute, StationVMMLease}
-  alias SalixStore.AgentVMM.Worker
 
   defstruct [
     :session_id,
@@ -31,6 +30,7 @@ defmodule SalixStore.AgentVMMHostClient do
     station_vmm_env_id: nil,
     station_vmm_owner_node: nil,
     station_vmm_epoch: nil,
+    station_vmm_lease_expires_at: nil,
     station_vmm_boot: nil,
     station_vmm_scope_id: nil,
     station_vmm_capabilities: %{}
@@ -75,15 +75,17 @@ defmodule SalixStore.AgentVMMHostClient do
   end
 
   @doc "Call a typed host operation during provider bootstrap or cleanup."
-  def provider_call(operation, args, workload_id, expected \\ nil)
-      when is_atom(operation) and is_map(args) and is_binary(workload_id) do
+  def provider_call(operation, args, workload_id, expected \\ nil, opts \\ [])
+      when is_atom(operation) and is_map(args) and is_binary(workload_id) and is_list(opts) do
+    settlement = Keyword.get(opts, :settlement, false)
+
     with {:ok, name} <- operation_name(operation),
          {:ok, "workspace"} <- capability_for_transport_operation(name) do
       typed_call(
         name,
         maybe_request_id(operation, args),
         workload_id,
-        &resolve_provider(&1, expected)
+        &resolve_provider(&1, expected, settlement)
       )
     end
   end
@@ -155,6 +157,7 @@ defmodule SalixStore.AgentVMMHostClient do
       when is_map(image) and is_binary(workload_id) do
     with :ok <- validate_image_import(image),
          {:ok, resolved} <- resolve_provider(workload_id),
+         :ok <- lease_alive?(resolved),
          :ok <- authority_covers?(resolved.expires_at, image_import_authority_seconds()) do
       request_id = image_import_request_id(image, resolved.workload_generation, workload_id)
 
@@ -244,18 +247,23 @@ defmodule SalixStore.AgentVMMHostClient do
     end
   end
 
-  defp resolve_current(workload_id), do: resolve_target(workload_id, :command)
+  defp resolve_current(workload_id), do: resolve_target(workload_id, :command, false)
 
-  defp resolve_provider(workload_id), do: resolve_target(workload_id, :provider)
+  defp resolve_provider(workload_id, expected \\ nil, settlement \\ false)
 
-  defp resolve_provider(workload_id, nil), do: resolve_provider(workload_id)
+  defp resolve_provider(workload_id, nil, settlement),
+    do: resolve_target(workload_id, :provider, settlement)
 
-  defp resolve_provider(workload_id, %{
-         workload_generation: workload_generation,
-         allocation_id: allocation_id,
-         allocation_generation: allocation_generation
-       }) do
-    with {:ok, resolved} <- resolve_provider(workload_id),
+  defp resolve_provider(
+         workload_id,
+         %{
+           workload_generation: workload_generation,
+           allocation_id: allocation_id,
+           allocation_generation: allocation_generation
+         },
+         settlement
+       ) do
+    with {:ok, resolved} <- resolve_target(workload_id, :provider, settlement),
          true <-
            (resolved.workload_generation == workload_generation and
               resolved.allocation_id == allocation_id and
@@ -269,11 +277,12 @@ defmodule SalixStore.AgentVMMHostClient do
   # succeed. The authenticated socket still checks each auth operation context.
   # Ordinary commands and new main executions retain the update pause.
   defp resolve_execution(workload_id, action, kind) do
-    resolve_target(workload_id, {:execution, action, kind})
+    resolve_target(workload_id, {:execution, action, kind}, false)
   end
 
-  defp resolve_target(workload_id, authority) do
-    with {:ok, projection} <- AgentVMM.current_session_projection_for_workload(workload_id),
+  defp resolve_target(workload_id, authority, settlement) do
+    with {:ok, projection} <-
+           AgentVMM.current_session_projection_for_workload(workload_id, settlement),
          :ok <- target_admission(projection, authority) do
       resolve_session(projection)
     end
@@ -322,13 +331,9 @@ defmodule SalixStore.AgentVMMHostClient do
     station_vmm_active =
       station_vmm_routing_enabled?() and StationVMMLease.active_lease?(registration)
 
-    # A node that runs workers reaches every session through them. Whether the
-    # holding worker answers is known only when an operation runs. Hosts with an
-    # active ConnectorSocket (`station_vmm`) lease are directly reachable without
-    # a legacy worker.
-    if not is_nil(session_caller()) or Worker.enabled?() or
-         Worker.online?(session.gateway_instance_id) or
-         station_vmm_active do
+    # Hosts with an active ConnectorSocket (`station_vmm`) lease are directly
+    # reachable. Test suites may also inject a `:agent_vmm_session_caller`.
+    if not is_nil(session_caller()) or station_vmm_active do
       {:ok,
        %__MODULE__{
          session_id: session.id,
@@ -347,6 +352,8 @@ defmodule SalixStore.AgentVMMHostClient do
          station_vmm_owner_node: if(station_vmm_active, do: registration.station_vmm_owner_node),
          station_vmm_epoch:
            if(station_vmm_active, do: Integer.to_string(registration.station_vmm_epoch)),
+         station_vmm_lease_expires_at:
+           if(station_vmm_active, do: registration.station_vmm_lease_expires_at),
          station_vmm_boot:
            if(station_vmm_active, do: extract_station_vmm_boot(allocation.provider_observation)),
          station_vmm_scope_id: if(station_vmm_active, do: registration.group_id),
@@ -419,9 +426,12 @@ defmodule SalixStore.AgentVMMHostClient do
           )
 
         other ->
-          normalize_station_vmm_result(other)
+          normalize_station_vmm_result(other, resolved.station_vmm_scope_id)
       end
     else
+      {:error, _} = error ->
+        error
+
       _ ->
         legacy_worker_call(resolved.gateway_instance_id, session, operation, payload, timeout_ms)
     end
@@ -439,17 +449,7 @@ defmodule SalixStore.AgentVMMHostClient do
         mod.session_call(gateway_instance_id, session, operation, payload, timeout_ms)
 
       nil ->
-        if Worker.online?(gateway_instance_id) do
-          Worker.session_call(
-            gateway_instance_id,
-            session,
-            operation,
-            payload,
-            timeout_ms
-          )
-        else
-          {:error, :gateway_unavailable}
-        end
+        {:error, :gateway_unavailable}
     end
   end
 
@@ -588,19 +588,86 @@ defmodule SalixStore.AgentVMMHostClient do
           is_map(params["key"]) and is_map(params["overlay"]) and is_nil(params["definition"]) ->
             {:ok, "vmm.container." <> op, params}
 
+          present_string?(params["container_id"]) and is_nil(params["definition"]) ->
+            boot =
+              if is_map(params["boot"]) and is_map(params["boot"]["sandbox"]) do
+                params["boot"]
+              else
+                scope_id = resolved.station_vmm_scope_id || resolved.station_vmm_env_id
+                sandbox_id = params["container_id"]
+
+                generation_id =
+                  params["expected_generation_id"] ||
+                    "gen-" <>
+                      Integer.to_string(
+                        resolved.workload_generation || resolved.allocation_generation || 1
+                      )
+
+                instance_id =
+                  params["instance_id"] || resolved.container_instance_id ||
+                    "inst-" <>
+                      (:crypto.hash(:sha256, "#{scope_id}:#{sandbox_id}:#{generation_id}")
+                       |> Base.encode16(case: :lower)
+                       |> binary_part(0, 16))
+
+                boot_token_hash =
+                  :crypto.hash(
+                    :sha256,
+                    "boot:#{scope_id}:#{sandbox_id}:#{generation_id}:#{instance_id}"
+                  )
+                  |> :binary.bin_to_list()
+
+                %{
+                  "sandbox" => %{
+                    "scope_id" => scope_id,
+                    "sandbox_id" => sandbox_id,
+                    "generation_id" => generation_id
+                  },
+                  "instance_id" => instance_id,
+                  "boot_token_hash" => boot_token_hash
+                }
+              end
+
+            definition =
+              params
+              |> Map.take([
+                "container_id",
+                "image",
+                "entrypoint",
+                "command",
+                "env",
+                "read_only_root",
+                "log_limit_bytes",
+                "volumes",
+                "expected_generation_id"
+              ])
+              |> Enum.reject(fn {_k, v} -> is_nil(v) end)
+              |> Map.new()
+
+            normalized =
+              params
+              |> Map.put("boot", boot)
+              |> Map.put("definition", definition)
+              |> Map.put("start", %{"definition" => definition, "boot" => boot})
+
+            {:ok, "vmm.container." <> op, normalized}
+
           true ->
             :unmapped
         end
 
       "compute.container." <> op when op in ["stop", "delete"] ->
-        params = maybe_attach_station_vmm_boot(base, resolved.station_vmm_boot)
+        target_id = base["container_id"] || base["id"]
 
-        if has_station_vmm_boot?(params),
-          do: {:ok, "vmm.container." <> op, params},
-          else: :unmapped
+        case resolve_station_vmm_target_boot(base, target_id, resolved.station_vmm_boot) do
+          {:ok, params} -> {:ok, "vmm.container." <> op, params}
+          {:error, _} = error -> error
+          :unmapped -> :unmapped
+        end
 
       "compute.volume.list" ->
-        {:ok, "vmm.volume.list", base}
+        {:ok, "vmm.volume.list",
+         maybe_attach_station_vmm_scope(base, resolved.station_vmm_scope_id)}
 
       "compute.volume.create" ->
         params = maybe_attach_station_vmm_scope(base, resolved.station_vmm_scope_id)
@@ -668,6 +735,71 @@ defmodule SalixStore.AgentVMMHostClient do
 
   defp maybe_attach_station_vmm_boot(params, _), do: params
 
+  defp resolve_station_vmm_target_boot(params, target_id, fallback_boot) do
+    cond do
+      is_map(params["boot"]) ->
+        validate_station_vmm_target_boot(params, params["boot"], target_id)
+
+      present_string?(params["boot_json"]) ->
+        case Jason.decode(params["boot_json"]) do
+          {:ok, decoded} when is_map(decoded) ->
+            validate_station_vmm_target_boot(params, decoded, target_id)
+
+          _ ->
+            {:error, :mismatched_container_boot}
+        end
+
+      is_map(fallback_boot) ->
+        boot_id = station_vmm_boot_sandbox_id(fallback_boot)
+
+        cond do
+          present_string?(target_id) and boot_id != target_id ->
+            {:error, :mismatched_container_boot}
+
+          present_string?(boot_id) ->
+            {:ok, Map.put(params, "boot", fallback_boot)}
+
+          true ->
+            :unmapped
+        end
+
+      present_string?(target_id) ->
+        {:ok, params}
+
+      true ->
+        :unmapped
+    end
+  end
+
+  defp validate_station_vmm_target_boot(params, boot, target_id) do
+    boot_id = station_vmm_boot_sandbox_id(boot)
+
+    cond do
+      present_string?(target_id) and boot_id != target_id ->
+        {:error, :mismatched_container_boot}
+
+      not present_string?(boot_id) ->
+        {:error, :mismatched_container_boot}
+
+      true ->
+        {:ok, params}
+    end
+  end
+
+  defp station_vmm_boot_sandbox_id(%{"sandbox" => %{"sandbox_id" => id}})
+       when is_binary(id) and id != "",
+       do: id
+
+  defp station_vmm_boot_sandbox_id(%{"sandbox_id" => id})
+       when is_binary(id) and id != "",
+       do: id
+
+  defp station_vmm_boot_sandbox_id(%{"container_id" => id})
+       when is_binary(id) and id != "",
+       do: id
+
+  defp station_vmm_boot_sandbox_id(_), do: nil
+
   defp maybe_attach_station_vmm_scope(params, scope_id)
        when is_binary(scope_id) and scope_id != "" do
     if present_string?(params["scope_id"]),
@@ -694,18 +826,103 @@ defmodule SalixStore.AgentVMMHostClient do
 
   defp present_string?(value), do: is_binary(value) and value != ""
 
-  defp normalize_station_vmm_result({:ok, %{"status" => status, "body" => body}})
+  defp normalize_station_vmm_result({:ok, %{"status" => status, "body" => body}}, _scope_id)
        when is_integer(status),
        do: {:ok, status, body}
 
-  defp normalize_station_vmm_result({:ok, %{"error" => %{"code" => _} = err}}),
+  defp normalize_station_vmm_result({:ok, %{"error" => %{"code" => _} = err}}, _scope_id),
     do: {:ok, 503, err}
 
-  defp normalize_station_vmm_result({:ok, body}) when is_map(body),
+  defp normalize_station_vmm_result({:ok, %{"incarnation" => inc} = body}, _scope_id)
+       when is_map(inc) and not is_map_key(body, "container") do
+    {:ok, 200, Map.put(body, "container", normalize_station_vmm_container(inc))}
+  end
+
+  defp normalize_station_vmm_result({:ok, %{"containers" => entries} = body}, scope_id)
+       when is_list(entries) do
+    normalized =
+      entries
+      |> Enum.filter(&station_vmm_container_in_scope?(&1, scope_id))
+      |> Enum.map(&normalize_station_vmm_container/1)
+
+    {:ok, 200, Map.put(body, "containers", normalized)}
+  end
+
+  defp normalize_station_vmm_result({:ok, body}, _scope_id) when is_map(body),
     do: {:ok, 200, body}
 
-  defp normalize_station_vmm_result({:error, _reason}),
+  defp normalize_station_vmm_result({:error, _reason}, _scope_id),
     do: {:error, :gateway_unavailable}
+
+  defp station_vmm_container_in_scope?(
+         %{
+           "boot" => %{
+             "sandbox" => %{
+               "scope_id" => entry_scope,
+               "sandbox_id" => sandbox_id
+             }
+           }
+         },
+         scope_id
+       )
+       when is_binary(entry_scope) and entry_scope != "" and is_binary(sandbox_id) and
+              sandbox_id != "" do
+    if present_string?(scope_id), do: entry_scope == scope_id, else: true
+  end
+
+  defp station_vmm_container_in_scope?(_, _), do: false
+
+  defp normalize_station_vmm_container(entry) when is_map(entry) do
+    boot = if is_map(entry["boot"]), do: entry["boot"], else: %{}
+    sandbox = if is_map(boot["sandbox"]), do: boot["sandbox"], else: %{}
+
+    container_id =
+      entry["id"] || entry["container_id"] || sandbox["sandbox_id"] ||
+        boot["container_id"] || boot["sandbox_id"]
+
+    generation_id =
+      entry["generation_id"] || sandbox["generation_id"] || boot["generation_id"]
+
+    instance_id = entry["instance_id"] || boot["instance_id"]
+    vm_id = entry["vm_id"] || entry["l4h_vm_id"]
+    state = normalize_station_vmm_container_state(entry["state"], entry["quiesced"], vm_id)
+
+    base = %{
+      "id" => container_id,
+      "generation_id" => generation_id,
+      "instance_id" => instance_id,
+      "vm_id" => vm_id,
+      "state" => state,
+      "boot" => boot
+    }
+
+    if is_boolean(entry["quiesced"]), do: Map.put(base, "quiesced", entry["quiesced"]), else: base
+  end
+
+  defp normalize_station_vmm_container_state(state, true, _vm_id)
+       when state in ["verified", "running", "quiesced"],
+       do: "CONTAINER_STATE_STOPPED"
+
+  defp normalize_station_vmm_container_state(state, _quiesced, _vm_id)
+       when state in ["verified", "running", "CONTAINER_STATE_RUNNING"],
+       do: "CONTAINER_STATE_RUNNING"
+
+  defp normalize_station_vmm_container_state(state, _quiesced, _vm_id)
+       when state in ["quiesced", "stopped", "CONTAINER_STATE_STOPPED"],
+       do: "CONTAINER_STATE_STOPPED"
+
+  defp normalize_station_vmm_container_state(state, _quiesced, _vm_id)
+       when state in ["created", "CONTAINER_STATE_CREATED"],
+       do: "CONTAINER_STATE_CREATED"
+
+  defp normalize_station_vmm_container_state(nil, _quiesced, vm_id)
+       when is_binary(vm_id) and vm_id != "",
+       do: "CONTAINER_STATE_RUNNING"
+
+  defp normalize_station_vmm_container_state(nil, _quiesced, _vm_id),
+    do: "CONTAINER_STATE_CREATED"
+
+  defp normalize_station_vmm_container_state(other, _quiesced, _vm_id), do: other
 
   defp worker_result({:ok, status, body}, interpret), do: interpret.(status, body)
   defp worker_result({:error, _} = error, _interpret), do: error
@@ -1131,6 +1348,11 @@ defmodule SalixStore.AgentVMMHostClient do
       )
 
   defp unexpired(_), do: {:error, :expired}
+
+  defp lease_alive?(%__MODULE__{station_vmm_active: true, station_vmm_lease_expires_at: exp}),
+    do: unexpired(exp)
+
+  defp lease_alive?(_), do: :ok
 
   defp authority_covers?(%DateTime{} = expires_at, required_seconds) do
     if DateTime.compare(

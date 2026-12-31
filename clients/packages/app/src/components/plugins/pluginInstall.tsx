@@ -1,3 +1,4 @@
+import { coreErrorMessage } from "@comma/core/request-failure";
 import {
   useCall,
   useTopic,
@@ -34,7 +35,7 @@ export function usePluginInstall() {
       start: () => Promise<
         { authorizationUrl?: string; authorizationState?: string } | undefined
       >,
-      failureMessage: string
+      failureMessage: () => string
     ) => {
       const key = `${target.workspaceId}:${target.pluginId}`;
       const seq = (latest.current.get(key) ?? 0) + 1;
@@ -83,9 +84,10 @@ export function usePluginInstall() {
               workspace: workspaceId,
               ...(origin ? { origin } : {}),
             }),
-          origin === "onboarding"
-            ? messages.plugins_install_failed_app()
-            : messages.plugins_install_failed()
+          () =>
+            origin === "onboarding"
+              ? messages.plugins_install_failed_app()
+              : messages.plugins_install_failed()
         ),
       reauthorize: ({
         pluginId,
@@ -111,7 +113,7 @@ export function usePluginInstall() {
               plugin: pluginId,
               workspace: workspaceId,
             }),
-          messages.plugins_reauthorize_failed()
+          () => messages.plugins_reauthorize_failed()
         ),
       cancel: ({ pluginId, workspaceId }: Target) => {
         const key = `${workspaceId}:${pluginId}`;
@@ -187,7 +189,7 @@ function sayNotice(notice: PluginNotice, messages: Messages) {
     case "authorize":
       if (notice.url) {
         void openNativePlatformExternalUrl(notice.url).catch(() => {
-          toast.error(
+          toast.error(() =>
             app
               ? messages.plugins_install_failed_app()
               : messages.plugins_install_failed()
@@ -199,7 +201,7 @@ function sayNotice(notice: PluginNotice, messages: Messages) {
       const name = notice.connection
         ? reauthorizedConnectionNames[notice.connection]
         : undefined;
-      toast.success(
+      toast.success(() =>
         name
           ? messages.plugins_reauthorized_named({ name })
           : messages.plugins_reauthorized()
@@ -207,17 +209,17 @@ function sayNotice(notice: PluginNotice, messages: Messages) {
       return;
     }
     case "not_personal":
-      toast.error(messages.plugins_personal_source_not_personal());
+      toast.error(() => messages.plugins_personal_source_not_personal());
       return;
     case "install_timed_out":
-      toast.error(
+      toast.error(() =>
         app
           ? messages.plugins_install_request_timed_out_app()
           : messages.plugins_install_request_timed_out()
       );
       return;
     case "authorization_timed_out":
-      toast.error(
+      toast.error(() =>
         app
           ? messages.plugins_install_authorization_timed_out_app()
           : messages.plugins_install_authorization_timed_out()
@@ -225,47 +227,52 @@ function sayNotice(notice: PluginNotice, messages: Messages) {
       return;
     case "install_failed":
       toast.error(
-        app ? messages.plugins_install_failed_app() : messages.plugins_install_failed(),
+        () =>
+          app
+            ? messages.plugins_install_failed_app()
+            : messages.plugins_install_failed(),
         {
-          description: reasonDescription(notice.reason, messages),
+          description: () => reasonDescription(notice.reason, messages),
         }
       );
       return;
     case "reauthorize_failed":
-      toast.error(messages.plugins_reauthorize_failed(), {
-        description: reasonDescription(notice.reason, messages),
+      toast.error(() => messages.plugins_reauthorize_failed(), {
+        description: () => reasonDescription(notice.reason, messages),
       });
       return;
-    case "scan_failed":
+    case "scan_failed": {
+      const { message } = notice;
       toast.error(
-        notice.scanStep === "member"
-          ? notice.scan === "denied"
-            ? messages.plugins_scan_member_denied()
-            : notice.scan === "expired"
-              ? messages.plugins_scan_member_expired()
-              : messages.plugins_scan_member_failed()
-          : notice.scan === "denied"
-            ? messages.plugins_scan_denied()
-            : notice.scan === "expired"
-              ? messages.plugins_scan_expired()
-              : messages.plugins_scan_failed(),
-        notice.message
+        () =>
+          notice.scanStep === "member"
+            ? notice.scan === "denied"
+              ? messages.plugins_scan_member_denied()
+              : notice.scan === "expired"
+                ? messages.plugins_scan_member_expired()
+                : messages.plugins_scan_member_failed()
+            : notice.scan === "denied"
+              ? messages.plugins_scan_denied()
+              : notice.scan === "expired"
+                ? messages.plugins_scan_expired()
+                : messages.plugins_scan_failed(),
+        message
           ? {
-              description:
+              description: () =>
                 notice.scanStep === "member"
-                  ? memberSignInDescription(notice.message, messages)
-                  : notice.message,
+                  ? memberSignInDescription(message, messages)
+                  : message,
             }
           : notice.reason
-            ? { description: reasonDescription(notice.reason, messages) }
+            ? { description: () => reasonDescription(notice.reason, messages) }
             : {}
       );
       return;
+    }
     case "uninstall_failed":
-      toast.error(
-        messages.plugins_uninstall_failed(),
-        notice.message ? { description: notice.message } : {}
-      );
+      toast.error(() => messages.plugins_uninstall_failed(), {
+        description: () => coreErrorMessage(notice.failure),
+      });
   }
 }
 

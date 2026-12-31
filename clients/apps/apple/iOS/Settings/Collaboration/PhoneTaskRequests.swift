@@ -63,11 +63,16 @@ import CommaCore
 }
 
 struct PhoneTaskRequestsView: View {
+    private struct PendingCftUnlink {
+        let id: String
+        let name: String
+    }
+
     @State var model: PhoneTaskRequestsModel
     @State private var revoking: String?
     @State private var removingLink: String?
     @State private var deletingSent: String?
-    @State private var removingCftLink: String?
+    @State private var removingCftLink: PendingCftUnlink?
     @State private var acceptingInvitation = false
 
     var body: some View {
@@ -91,20 +96,27 @@ struct PhoneTaskRequestsView: View {
         .confirmationDialog("Unlink this account?", isPresented: Binding(get: { removingLink != nil }, set: { if !$0 { removingLink = nil } }), titleVisibility: .visible) {
             if let id = removingLink { Button("Unlink account", role: .destructive) { Task { _ = await model.scope.perform("taskRequests.removeLink", ["id": id], workspaceParameter: false) }; removingLink = nil } }
         }
-        .confirmationDialog("cft_link_remove_title", isPresented: Binding(get: { removingCftLink != nil }, set: { if !$0 { removingCftLink = nil } }), titleVisibility: .visible) {
+        .confirmationDialog(
+            removingCftLink.map { !$0.name.isEmpty ? String(localized: "Unlink “\($0.name)”?") : String(localized: "cft_link_remove_title") }
+                ?? String(localized: "cft_link_remove_title"),
+            isPresented: Binding(get: { removingCftLink != nil }, set: { if !$0 { removingCftLink = nil } }),
+            titleVisibility: .visible
+        ) {
             if let org = removingCftLink {
-                Button("Unlink account", role: .destructive) {
-                    Task { _ = await model.scope.perform("taskRequests.unlinkCft", ["org": org], workspaceParameter: false) }
+                Button("Unlink organization", role: .destructive) {
+                    Task { _ = await model.scope.perform("taskRequests.unlinkCft", ["org": org.id], workspaceParameter: false) }
                     removingCftLink = nil
                 }
+                Button("Keep link", role: .cancel) { removingCftLink = nil }
             }
         }
-        .confirmationDialog("Delete this request?", isPresented: Binding(get: { deletingSent != nil }, set: { if !$0 { deletingSent = nil } }), titleVisibility: .visible) {
+        .confirmationDialog("Remove request from your list?", isPresented: Binding(get: { deletingSent != nil }, set: { if !$0 { deletingSent = nil } }), titleVisibility: .visible) {
             if let id = deletingSent {
-                Button("Delete request", role: .destructive) {
+                Button("Remove request", role: .destructive) {
                     deletingSent = nil
                     Task { _ = await model.scope.perform("taskRequests.hide", ["request": id]) }
                 }
+                Button("Keep in list", role: .cancel) { deletingSent = nil }
             }
         } message: { Text("It will be removed from your lists across devices. The recipient's task is not affected.") }
         .disabled(model.scope.busy || !model.scope.current)
@@ -229,7 +241,7 @@ struct PhoneTaskRequestsView: View {
                             Task { _ = await model.scope.perform("taskRequests.withdraw", ["request": id]) }
                         }.font(.subheadline)
                     } else if let id = request.string("id") {
-                        Button("Delete", role: .destructive) { deletingSent = id }.font(.subheadline)
+                        Button("Remove from list", role: .destructive) { deletingSent = id }.font(.subheadline)
                     }
                 }.surfaceRowFrame()
             }
@@ -255,7 +267,14 @@ struct PhoneTaskRequestsView: View {
                     HStack {
                         description(link.string("org_name") ?? "", detail: String(localized: "cft_link_linked"))
                         Spacer()
-                        Button("Unlink", role: .destructive) { removingCftLink = link.string("org_id") }
+                        Button("Unlink", role: .destructive) {
+                            if let id = link.string("org_id") {
+                                removingCftLink = PendingCftUnlink(
+                                    id: id,
+                                    name: link.string("org_name")?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                                )
+                            }
+                        }
                     }.surfaceRowFrame()
                 }
                 if links.isEmpty { SettingsRow(Text("cft_link_empty")) }
@@ -445,7 +464,7 @@ struct PhoneRequestDetail: View {
                             }
                         } else {
                             Button(role: .destructive) { deleting = true } label: {
-                                Label { Text("Delete request") } icon: { MenuIcon.destructive("central-trash-can") }
+                                Label { Text("Remove from list") } icon: { MenuIcon.destructive("central-trash-can") }
                             }
                         }
                     } label: {
@@ -469,14 +488,15 @@ struct PhoneRequestDetail: View {
         } message: {
             Text("The sender will see your reason if you add one.")
         }
-        .confirmationDialog("Delete this request?", isPresented: $deleting, titleVisibility: .visible) {
-            Button("Delete request", role: .destructive) {
+        .confirmationDialog("Remove request from your list?", isPresented: $deleting, titleVisibility: .visible) {
+            Button("Remove request", role: .destructive) {
                 Task {
                     if await model.scope.perform("taskRequests.hide", ["request": id]) != nil {
                         dismiss()
                     }
                 }
             }
+            Button("Keep in list", role: .cancel) {}
         } message: { Text("It will be removed from your lists across devices. The recipient's task is not affected.") }
         .disabled(model.scope.busy || !model.scope.current)
     }

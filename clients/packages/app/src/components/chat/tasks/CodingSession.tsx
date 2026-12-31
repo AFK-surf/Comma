@@ -1,3 +1,4 @@
+import { coreErrorMessage, refusalMessage } from "@comma/core/request-failure";
 import type { ChatTaskRun } from "@comma/chat-contract";
 import type {
   CodingChanges,
@@ -308,7 +309,7 @@ export function CodingSandboxRow({ place }: { place: SandboxPlace }) {
 }
 
 /** Copies `text`, and says `done` once it is on the clipboard. */
-const copy = (text: string, done: string) =>
+const copy = (text: string, done: () => string) =>
   void nativePlatformClipboard.writeText(text).then(
     () => toast.success(done),
     () => undefined
@@ -436,7 +437,7 @@ function CodingScreenRow({
           task: coding.taskId,
         })
       )
-      .catch((error: unknown) => toast.error(screenRefusal(messages, error)))
+      .catch((error: unknown) => toast.error(() => screenRefusal(messages, error)))
       .finally(() => setOpening(false));
   };
   return (
@@ -497,7 +498,7 @@ export function CodingSandboxRows({
           call("coding.terminal", coding).then(({ url }) => url)
         );
     void opened
-      .catch(() => toast.error(messages.coding_terminal_unavailable()))
+      .catch(() => toast.error(() => messages.coding_terminal_unavailable()))
       .finally(() => setOpening(false));
   };
 
@@ -520,7 +521,7 @@ export function CodingSandboxRows({
             label={repo}
             onAction={(key) => {
               if (key === "github") void openNativePlatformExternalUrl(repoUrl);
-              else if (key === "copy") copy(repoUrl, messages.coding_link_copied());
+              else if (key === "copy") copy(repoUrl, messages.coding_link_copied);
               else if (key === "terminal") openTerminal();
             }}
           >
@@ -541,7 +542,7 @@ export function CodingSandboxRows({
             label={branch}
             note={branchNote}
             onAction={(key) => {
-              if (key === "copy") copy(branch, messages.coding_branch_copied());
+              if (key === "copy") copy(branch, messages.coding_branch_copied);
               else if (key === "terminal") openTerminal();
             }}
           >
@@ -674,7 +675,11 @@ export function usePullRequest(coding: CodingPanelTarget) {
     (failure: unknown) => {
       // Another surface's request was on its way (the core refuses a second): that one answers.
       if ((failure as { code?: unknown } | null)?.code === "busy") return;
-      toast.error(messages.coding_pr_failed({ reason: (failure as Error).message }));
+      toast.error(() =>
+        messages.coding_pr_failed({
+          reason: refusalMessage(failure) ?? coreErrorMessage(failure),
+        })
+      );
     },
     [messages]
   );
@@ -697,10 +702,10 @@ export function usePullRequest(coding: CodingPanelTarget) {
       () => call("coding.pullRequest", { ...coding, draft }),
       (made) =>
         // The card shows it in place; the toast opens it on GitHub for one who wants to go there now.
-        toast.success(messages.coding_pr_opened(), {
+        toast.success(() => messages.coding_pr_opened(), {
           actions: [
             {
-              label: messages.coding_pr_open(),
+              label: () => messages.coding_pr_open(),
               onPress: () => void openNativePlatformExternalUrl(made.url),
             },
           ],
@@ -710,7 +715,7 @@ export function usePullRequest(coding: CodingPanelTarget) {
     act(
       () => call("coding.updatePullRequest", { ...coding, ...changes }),
       () =>
-        toast.success(
+        toast.success(() =>
           changes.ready ? messages.coding_pr_readied() : messages.coding_pr_updated()
         )
     );
@@ -718,7 +723,7 @@ export function usePullRequest(coding: CodingPanelTarget) {
   const merge = (target: { number: number; headSha: string }) =>
     act(
       () => call("coding.mergePullRequest", { ...coding, ...target }),
-      () => toast.success(messages.coding_pr_merged())
+      () => toast.success(() => messages.coding_pr_merged())
     );
   return { busy, merge, open, pr, update };
 }
@@ -1296,7 +1301,7 @@ export function CodingChangesSection({
     else if (key === "github") void openNativePlatformExternalUrl(onGithub);
     else if (key === "copy")
       void nativePlatformClipboard.writeText(onGithub).then(
-        () => toast.success(messages.coding_link_copied()),
+        () => toast.success(() => messages.coding_link_copied()),
         () => undefined
       );
     else if (key === "draft") pullRequest.open(true);

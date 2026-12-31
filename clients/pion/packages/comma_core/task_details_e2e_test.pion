@@ -157,6 +157,8 @@ test "task details e2e: the task_run_blocked message stands until a switch or it
   h3.cmd(CoreCmd::OpenChat("g_1", "t1"))
   debug_assert(h3.answer_detail("g_1", "t1", td_page([blocked, td_msg("m5", 5, "system", "", ",\"metadata\":{\"message_type\":\"task_run_switched\"}", td_text("Switched"))]), kind="agent_task"), "history read")
   debug_assert(h3.core.task_run_blocked("t1") is None, "a switch ends it")
+  let chat = match h3.core.chats.get("t1") { Some(c) => c; None => panic("missing chat") }
+  debug_assert(chat.messages.length() == 2 && h3.core.history_rows(chat, false).length() == 1, "the switch stays in history but has no row")
 }
 
 test "task details e2e: its files read for its Files, its own alone" {
@@ -188,6 +190,8 @@ test "task details e2e: task_turn_failed stands until a switch, a newer run_bloc
   h3.cmd(CoreCmd::OpenChat("g_1", "t1"))
   debug_assert(h3.answer_detail("g_1", "t1", td_page([failed, td_msg("m5", 5, "system", "", ",\"metadata\":{\"message_type\":\"task_run_switched\"}", td_text("Switched"))]), kind="agent_task"), "history read")
   debug_assert(h3.core.task_turn_failed("t1") is None, "task_run_switched clears standing turn failure")
+  let chat = match h3.core.chats.get("t1") { Some(c) => c; None => panic("missing chat") }
+  debug_assert(chat.messages.length() == 2 && h3.core.history_rows(chat, false).length() == 1, "the switch stays in history but has no row")
   let h4 = td_host()
   h4.cmd(CoreCmd::OpenChat("g_1", "t1"))
   debug_assert(h4.answer_detail("g_1", "t1", td_page([failed, td_msg("m6", 6, "system", "", ",\"metadata\":{\"message_type\":\"task_run_blocked\",\"task_run_blocked\":{\"error\":\"Not signed in\"}}", td_text("Blocked"))]), kind="agent_task"), "history read")

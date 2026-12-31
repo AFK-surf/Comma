@@ -1,3 +1,4 @@
+import { renderWithLocale } from "./renderWithLocale";
 import userEvent from "@testing-library/user-event";
 import { initializeCommaI18n } from "@comma/i18n";
 import { CommaI18nProvider } from "@comma/i18n/react";
@@ -596,17 +597,17 @@ describe("LoginScreen on hosts with direct Google sign-in (Electron)", () => {
     expect(screen.getByRole("heading", { name: "欢迎使用 Comma" })).toBeVisible();
     expect(screen.getByRole("button", { name: "使用 Google 登录" })).toBeEnabled();
     const emailInput = screen.getByRole("textbox", { name: "邮箱" });
-    expect(emailInput).toHaveAttribute("placeholder", "你的邮箱地址");
+    expect(emailInput).toHaveAttribute("placeholder", "name@example.com");
 
     await user.type(emailInput, "not-an-email");
     await user.click(screen.getByRole("button", { name: "使用邮箱继续" }));
-    expect(screen.getByText("请输入有效的邮箱地址。")).toBeVisible();
+    expect(screen.getByText("输入有效的邮箱地址。")).toBeVisible();
 
     await user.clear(emailInput);
     await user.type(emailInput, "person@example.com");
     await user.click(screen.getByRole("button", { name: "使用邮箱继续" }));
     expect(await screen.findByRole("heading", { name: "查看你的邮箱" })).toBeVisible();
-    expect(screen.getByText("请输入发送至 person@example.com 的验证码")).toBeVisible();
+    expect(screen.getByText("输入发送至 person@example.com 的验证码")).toBeVisible();
     expect(screen.getByRole("textbox", { name: "验证码" })).toBeEnabled();
     expect(screen.getByText("60 秒后可重新发送")).toBeVisible();
     expect(screen.getByRole("button", { name: "使用其他邮箱" })).toBeEnabled();
@@ -693,6 +694,33 @@ describe("LoginScreen on browser hosts", () => {
       await screen.findByRole("button", { name: "Try without an account" })
     );
     expect(guest.start).toHaveBeenCalledOnce();
+  });
+
+  it("delivers the original Google control's result in the new language", async () => {
+    const teardown = vi.fn();
+    const authenticator = createStagedAuthenticator({
+      mountGoogleControl: vi.fn(async () => teardown),
+    });
+    delete authenticator.requestGoogleLogin;
+    const { switchLocale } = renderWithLocale(
+      <LoginScreen authenticator={authenticator} />
+    );
+    await act(async () => {});
+    const control = vi.mocked(authenticator.mountGoogleControl).mock.calls[0]![0];
+    switchLocale("zh-CN");
+    expect(authenticator.mountGoogleControl).toHaveBeenCalledOnce();
+    expect(teardown).not.toHaveBeenCalled();
+    act(() =>
+      control.onResult({
+        kind: "challenge",
+        purpose: "google_link",
+        challengeId: "demo",
+        email: "lin@example.com",
+      })
+    );
+    expect(screen.getByText("验证码已发送。")).toBeVisible();
+    switchLocale("en");
+    expect(screen.getByText("Verification code sent.")).toBeVisible();
   });
 
   it("keeps the legacy provider-mounted Google flow", () => {

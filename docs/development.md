@@ -52,11 +52,7 @@ Claim endpoints need HTTPS (HTTP only on localhost). The renderer never supplies
 
 ### Host preparation
 
-Preparation does not prove readiness: that needs Host health, a Gateway connection, and Salix admission. Traversal and symbolic links are rejected.
-
-## Local Agent VMM Worker
-
-Set `SALIX_AGENT_VMM_GATEWAY_ENABLED=true` and the worker variables in `systems/config/runtime.exs`; build with `make -C systems/gateway/salix-vmm-worker`. Certificate paths must exist inside the Salix container, and the Host must use an address the container resolves. A restart drops live sessions.
+Preparation does not prove readiness: that needs Host health, a `/v1/connect` station VMM lease, and Salix admission. Traversal and symbolic links are rejected.
 
 ## SSH terminal development
 

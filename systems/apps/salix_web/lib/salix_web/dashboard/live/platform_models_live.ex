@@ -7,7 +7,7 @@ defmodule SalixWeb.Dashboard.PlatformModelsLive do
   """
   use SalixWeb.Dashboard, :live_view
 
-  alias SalixAgent.{AccountPool, PlatformModels}
+  alias SalixAgent.{AccountPool, MediaBilling, PlatformModels}
   alias SalixWeb.Dashboard.{RoutingForm, RoutingModels}
 
   @routing_events ~w(change-routing add-routing remove-routing reset-routing save-routing refresh-routing-models import-routing export-routing routing-file-error)
@@ -124,13 +124,30 @@ defmodule SalixWeb.Dashboard.PlatformModelsLive do
         {tier, entry(fields)}
       end)
 
-    case PlatformModels.put(%{"name" => String.trim(params["name"] || ""), "tiers" => tiers}) do
+    result =
+      with {:ok, current} <- PlatformModels.get(),
+           :ok <-
+             MediaBilling.validate_transcription(
+               get_in(current, ["tiers", "transcription"]),
+               tiers["transcription"]
+             ) do
+        PlatformModels.put(
+          %{"name" => String.trim(params["name"] || ""), "tiers" => tiers},
+          current
+        )
+      end
+
+    case result do
       {:ok, _} ->
         {:noreply, socket |> put_flash(:info, "Platform model saved.") |> load()}
 
       {:error, :conflict} ->
         {:noreply,
          socket |> put_flash(:error, "Someone else saved first. Review, then retry.") |> load()}
+
+      {:error, :missing_pricing} ->
+        {:noreply,
+         assign(socket, form_error: "The transcription model needs an active positive price.")}
 
       {:error, _} ->
         {:noreply,

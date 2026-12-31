@@ -1,15 +1,16 @@
-import type { CommaLocale } from "@comma/i18n";
-import { CommaI18nProvider } from "@comma/i18n/react";
+import { messages, type CommaLocale } from "@comma/i18n";
+import { renderWithLocale } from "./renderWithLocale";
 import { chatAttachmentUploadMaxBytes } from "@comma/chat-contract";
 import type { FilesSaveDownloadResult } from "@comma/native-bridge";
 import { installNativeBridgeMock } from "@comma/test-utils/native-bridge";
-import { act, fireEvent, render, screen, waitFor } from "@comma/test-utils/render";
+import { act, fireEvent, screen, waitFor } from "@comma/test-utils/render";
 import { Toaster, toast } from "@comma/ui/components/toast";
 import { type ChatPanelMediaDownloadResult } from "@comma/ui/components/chat-panel";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { CoreError } from "@comma/core-client";
 import {
   createFileDownloadCapability,
+  FILE_DOWNLOAD_TOAST_ID,
   downloadFile,
   type FileDownloadRequest,
 } from "../runtime-files/fileDownloads";
@@ -33,17 +34,13 @@ const savedReport: Extract<FilesSaveDownloadResult, { status: "saved" }> = {
 };
 
 function renderToasts(locale: CommaLocale = "en") {
-  return render(
-    <CommaI18nProvider locale={locale}>
-      <Toaster />
-    </CommaI18nProvider>
-  );
+  return renderWithLocale(<Toaster />, locale);
 }
 
-async function runDownload(request: FileDownloadRequest, locale: CommaLocale = "en") {
+async function runDownload(request: FileDownloadRequest) {
   let result: ChatPanelMediaDownloadResult | undefined;
   await act(async () => {
-    result = await downloadFile(request, { locale });
+    result = await downloadFile(request);
   });
   return result;
 }
@@ -54,6 +51,70 @@ describe("file downloads", () => {
     document.querySelectorAll("iframe").forEach((frame) => frame.remove());
     Reflect.deleteProperty(globalThis, "commaNative");
     vi.restoreAllMocks();
+  });
+
+  describe.each([
+    ["en", "zh-CN"],
+    ["zh-CN", "en"],
+  ] as const)("while the language changes from %s to %s", (start, end) => {
+    it.each([
+      ["retrieval failure", messages.file_download_network_description],
+      ["save failure", messages.file_download_failed_description],
+      ["browser handoff", messages.file_download_started_browser_description],
+      ["blocked handoff", messages.file_download_browser_start_description],
+    ] as const)(
+      "shows the current language for %s and updates in place",
+      async (outcome, description) => {
+        const browser = outcome === "browser handoff" || outcome === "blocked handoff";
+        installNativeBridgeMock({ platform: browser ? "web" : "electron" });
+        if (outcome === "blocked handoff") {
+          vi.spyOn(HTMLIFrameElement.prototype, "src", "set").mockImplementation(() => {
+            throw new DOMException("Navigation denied", "SecurityError");
+          });
+        }
+        const { switchLocale } = renderToasts(start);
+        const fileName = "report.csv";
+        const pending = Promise.withResolvers<void>();
+        const result = downloadFile({
+          fileName,
+          resolve: async () => {
+            await pending.promise;
+            throw new Error("Offline");
+          },
+          save:
+            outcome === "save failure"
+              ? async () => {
+                  await pending.promise;
+                  return null;
+                }
+              : undefined,
+          link: browser
+            ? async () => {
+                await pending.promise;
+                return "http://localhost/files/report.csv";
+              }
+            : undefined,
+        });
+        switchLocale(end);
+        await act(async () => {
+          pending.resolve();
+          expect((await result).status).toBe(
+            outcome === "browser handoff" ? "started" : "error"
+          );
+        });
+        const title =
+          outcome === "browser handoff"
+            ? messages.file_download_started_title
+            : messages.file_download_failed_title;
+        const notice = await screen.findByTestId(FILE_DOWNLOAD_TOAST_ID);
+        expect(notice).toHaveTextContent(title(undefined, { locale: end }));
+        expect(notice).toHaveTextContent(description({ fileName }, { locale: end }));
+        switchLocale(start);
+        expect(screen.getByTestId(FILE_DOWNLOAD_TOAST_ID)).toBe(notice);
+        expect(notice).toHaveTextContent(title(undefined, { locale: start }));
+        expect(notice).toHaveTextContent(description({ fileName }, { locale: start }));
+      }
+    );
   });
 
   it("saves the resolved bytes through Main and names the file Main wrote", async () => {
@@ -498,7 +559,7 @@ describe("file downloads", () => {
     });
     renderToasts();
 
-    const capability = createFileDownloadCapability(resolveReport, { locale: "en" });
+    const capability = createFileDownloadCapability(resolveReport);
     let result: ChatPanelMediaDownloadResult | undefined;
     await act(async () => {
       result = await capability.execute({ fileName: "report.csv", kind: "file" });

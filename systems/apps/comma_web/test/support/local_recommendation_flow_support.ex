@@ -779,7 +779,7 @@ defmodule CommaWeb.LocalRecommendationFlowSupport do
     def list_connected_accounts(_settings, _group), do: {:ok, []}
     def list_connected_accounts_all(_settings, _group, _opts \\ []), do: {:ok, []}
 
-    def get_connected_account(_settings, id) do
+    def get_connected_account(_settings, id, _opts \\ []) do
       %{workspace: workspace} = SystemsRuntime.fetch_env!(:comma_web, :member_slack_test)
 
       {:ok,

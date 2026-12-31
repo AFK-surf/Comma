@@ -816,6 +816,11 @@ export function useDeviceSettingsCategory(
                 ...item,
                 content: item.local ? (
                   <>
+                    {local.legacyCliStationId ? (
+                      <p className="compute-muted compute-note">
+                        {m.settings_devices_legacy_cli_notice()}
+                      </p>
+                    ) : null}
                     {host}
                     {options?.proactivitySupported && options.localCli ? (
                       <DeviceLocalCliSection localCli={options.localCli} />
@@ -824,6 +829,11 @@ export function useDeviceSettingsCategory(
                 ) : undefined,
               }))}
               cloud={cloud ? card(cloud, false, true) : undefined}
+              notice={
+                local.legacyCliStationId
+                  ? m.settings_devices_legacy_cli_notice()
+                  : undefined
+              }
               workloads={workloads}
               workloadsFooter={workloadsFooter}
               openId={openDevice}

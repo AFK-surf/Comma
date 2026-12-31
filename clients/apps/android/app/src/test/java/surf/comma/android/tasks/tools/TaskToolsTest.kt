@@ -618,16 +618,29 @@ class TaskToolsTest {
         assertEquals(1, form1.runs.size)
         assertTrue(form1.profilesLoaded)
 
-        // 4. Remembered online station with 0 profiles is not overwritten.
+        // 4. Remembered online station with 0 profiles falls back non-destructively without overwriting choiceStore.
         val core4 = Core()
         val store4 = NewTaskChoiceStore.memory()
-        store4.update("wsp_1") { it.copy(machine = "st_empty") }
+        store4.update("wsp_1") { it.copy(machine = "st_empty", cloudModel = "gpt-5.5") }
         val form4 = form(core4, choiceStore = store4)
         form4.stationsChanged(TopicValue.Value(JSONObject().put("workspace", "wsp_1")
             .put("stations", JSONArray().put(JSONObject().put("id", "st_empty").put("name", "MacBook").put("link", JSONObject().put("state", "online"))))))
         core4.answer = { name, _ -> if (name == "stations.profiles") JSONArray() else null }
         form4.loadEnvironment()
-        assertEquals("st_empty", form4.environmentId)
+        assertEquals(NewTaskForm.SALIX, form4.environmentId)
+        assertEquals("gpt-5.5", form4.cloudModelId)
+        assertEquals("st_empty", store4.read("wsp_1")?.machine)
+
+        val store4b = NewTaskChoiceStore.memory()
+        store4b.update("wsp_1") { it.copy(machine = "st_empty") }
+        val form4b = form(core2, choiceStore = store4b)
+        form4b.stationsChanged(TopicValue.Value(JSONObject().put("workspace", "wsp_1")
+            .put("stations", JSONArray()
+                .put(JSONObject().put("id", "st_empty").put("name", "MacBook").put("link", JSONObject().put("state", "online")))
+                .put(JSONObject().put("id", "st_ready").put("name", "Studio").put("link", JSONObject().put("state", "online"))))))
+        form4b.loadEnvironment()
+        assertEquals("st_ready", form4b.environmentId)
+        assertEquals("st_empty", store4b.read("wsp_1")?.machine)
     }
 
     @Test

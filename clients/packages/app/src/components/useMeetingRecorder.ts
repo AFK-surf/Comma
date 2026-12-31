@@ -1,3 +1,9 @@
+import { useCommaMessages } from "@comma/i18n/react";
+import {
+  coreErrorMessage,
+  requestFailure,
+  type RequestFailure,
+} from "@comma/core/request-failure";
 import { useCall, useTopic, type MeetingRecorderValue } from "@comma/core-client";
 import { useCallback, useState } from "react";
 
@@ -26,7 +32,11 @@ const unavailable: MeetingRecorderValue = {
 export function useMeetingRecorder() {
   const state = useTopic({ topic: "meetingRecorder" }).value ?? unavailable;
   const call = useCall();
-  const [error, setError] = useState<string>();
+  const [requestError, setError] = useState<RequestFailure>();
+
+  const messages = useCommaMessages();
+  const error =
+    requestError && coreErrorMessage(requestError, messages.meeting_failure_network);
   const action = useCallback(
     (intent: "start" | "dismiss" | "pause" | "resume" | "stop" | "discard") => {
       if (!state.meeting) return;
@@ -36,9 +46,7 @@ export function useMeetingRecorder() {
         meetingKey: state.meeting.key,
         generation: state.generation,
       }).catch((failure: unknown) => {
-        setError(
-          failure instanceof Error ? failure.message : "Recording action failed."
-        );
+        setError(requestFailure(failure));
       });
     },
     [call, state.meeting, state.generation]
@@ -54,9 +62,7 @@ export function useMeetingRecorder() {
         ...(options?.manualOnly ? { manualOnly: true } : {}),
         ...(options?.occurrenceKey ? { occurrenceKey: options.occurrenceKey } : {}),
       }).catch((failure: unknown) => {
-        setError(
-          failure instanceof Error ? failure.message : "Recording action failed."
-        );
+        setError(requestFailure(failure));
         return null;
       });
     },

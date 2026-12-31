@@ -15,7 +15,7 @@ defmodule SalixWeb.StationTaskIndex do
   """
 
   alias SalixEnv.{Registry, StationConnection, StillfailDevices}
-  alias SalixStore.{StationMembers, StationTaskIndex, Stations}
+  alias SalixStore.{StationMembers, StationTaskIndex, Stations, StillfailStations}
 
   @pages_per_second 4
   @pg __MODULE__.PG
@@ -89,6 +89,10 @@ defmodule SalixWeb.StationTaskIndex do
            fn _record -> apply_page(station_id, view, params, device_cursor) end,
            lock: true
          ) do
+      {:ok, held, changed_groups, scope} when is_list(changed_groups) ->
+        Enum.each(changed_groups, &invalidated(&1, scope))
+        {:ok, held}
+
       {:ok, held, changed_group, scope} ->
         if changed_group, do: invalidated(changed_group, scope)
         {:ok, held}
@@ -105,8 +109,22 @@ defmodule SalixWeb.StationTaskIndex do
           {:error, :not_this_group}
 
         {:ok, held} ->
-          changed_group = if held != StationTaskIndex.held(station), do: station.group_id
-          {:ok, held, changed_group, :stillfail}
+          changed_groups =
+            if held != StationTaskIndex.held(station) do
+              [
+                station.group_id
+                | StillfailStations.all_linked_groups(
+                    station.tenant_id,
+                    station.group_id,
+                    view.device_id
+                  )
+              ]
+              |> Enum.uniq()
+            else
+              []
+            end
+
+          {:ok, held, changed_groups, :stillfail}
 
         result ->
           result
@@ -181,6 +199,22 @@ defmodule SalixWeb.StationTaskIndex do
   defp owned_desktop_device_owner(_view), do: {:error, :not_this_group}
 
   @doc """
+  Registers `module` so `module.stillfail_tasks_changed(group_id)` is called
+  whenever a Group's `still.fail` Task index or metadata changes (zero overhead
+  for non-`stillfail` stations).
+  """
+  @spec observe_stillfail_changes(module()) :: :ok
+  def observe_stillfail_changes(module) when is_atom(module) do
+    observers = SystemsRuntime.get_env(:salix_web, :stillfail_task_index_observers, [])
+
+    SystemsRuntime.put_env(
+      :salix_web,
+      :stillfail_task_index_observers,
+      Enum.uniq([module | observers])
+    )
+  end
+
+  @doc """
   Notifies global subscribers (`subscribe_all/1`) and the station task index
   observer that a Group's `still.fail` station visibility or identity metadata
   changed. Personal Comma member streams (`subscribe/2`) are not notified
@@ -212,6 +246,17 @@ defmodule SalixWeb.StationTaskIndex do
       rescue
         _ -> :ok
       end
+    end
+
+    if scope == :stillfail do
+      SystemsRuntime.get_env(:salix_web, :stillfail_task_index_observers, [])
+      |> Enum.each(fn mod ->
+        try do
+          _ = mod.stillfail_tasks_changed(group_id)
+        rescue
+          _ -> :ok
+        end
+      end)
     end
 
     :ok

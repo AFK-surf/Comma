@@ -253,10 +253,11 @@ defmodule CommaWeb.RecommendationRuntime do
          workspace,
          %RecommendationProfile{id: profile_id}
        ) do
-    if CommaWeb.ProactiveCheck.billing_cooldown_active?(profile_id) and
-         not CommaWeb.ProactiveCheck.billing_recovered?(workspace),
-       do: {:error, :insufficient_credits},
-       else: :ok
+    if CommaWeb.ProactiveCheck.billing_cooldown_active?(profile_id) do
+      CommaWeb.ProactiveCheck.Cooldowns.billing_recovery(workspace)
+    else
+      :ok
+    end
   end
 
   defp scheduled_billing_ready(_run, _workspace, _profile), do: :ok

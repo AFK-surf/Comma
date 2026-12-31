@@ -1,475 +1,96 @@
-// W1-9: Windows desktop onboarding global shortcut practice step (Alt + , by default, zero macOS TCC permissions).
-// Covers first-run auto-launch, Settings replay, reactive pref updates, mid-step rebind/clear, skip, AltGr (Ctrl+Alt
-// right Alt) distinction vs plain Alt and Ctrl+Alt shortcuts, repeated presses, and post-completion hotkey restoration
-// handoff (`onboarding_holds` + preserved `openCommaShortcut` pref).
-
+// Windows practice runs in the Router tab, including chords intercepted by the OS.
 import "comma_app_state"
-import "comma_i18n"
-import "comma_tokens"
-import "comma_ui"
-import "signals"
 import "ui"
 import "view"
 
-fn win_drawn_has(t : ui::Tester, needle : String) -> Bool {
-  for d in t.drawn() {
-    if d.words.contains(needle) && d.alpha > 0.01 {
-      return true
-    }
+fn win_router() -> ObPerf {
+  let p = ob_perf_start(platform=comma_app_state::Platform::Windows, at=Some(comma_app_state::ObStep::ObRouter))
+  p.t.run_for(1500.0)
+  p
+}
+
+fn win_practiced(p : ObPerf) -> Bool {
+  p.t.query(view::Role::Status, label=msg("onboarding_shortcut_done_title")).is_some()
+}
+
+test "W1-9: Windows catches paste and Alt+Space and restores capture after Tab" {
+  let p = win_router()
+  for pair in [("Ctrl+V", ui::mod_ctrl), ("Ctrl+Shift+V", ui::mod_ctrl | ui::mod_shift_key)] {
+    p.bind_shortcut(pair.0)
+    debug_assert(p.t.key_catching())
+    p.chord(1000 + 118, pair.1)
+    debug_assert(win_practiced(p) && !p.t.key_catching())
   }
-  false
+  p.bind_shortcut("Alt+Space")
+  debug_assert(p.t.key_catching())
+  p.chord(ui::key_tab, 0)
+  debug_assert(!p.t.key_catching())
+  p.chord(32, ui::mod_alt)
+  debug_assert(!win_practiced(p))
+  p.t.tap_text(msg("onboarding_v2_this_computer"))
+  p.t.run_for(100.0)
+  debug_assert(p.t.key_catching())
+  p.chord(ui::key_space, ui::mod_alt)
+  debug_assert(win_practiced(p) && !p.t.key_catching())
+  p.over()
 }
 
-fn win_drawn_y(t : ui::Tester, exact : String) -> Option[Double] {
-  for d in t.drawn() {
-    if d.words == exact && d.alpha > 0.01 {
-      return Some(d.y)
-    }
+test "W1-9: Windows edit commands 12/13/14 require the exact Ctrl+Shift+A/C/X chord" {
+  let p = win_router()
+  for pair in [("Ctrl+Shift+A", ui::key_code_select_all), ("Ctrl+Shift+C", ui::key_code_copy), ("Ctrl+Shift+X", ui::key_code_cut)] {
+    p.bind_shortcut(pair.0)
+    debug_assert(!p.t.key_catching())
+    p.chord(pair.1, 0)
+    debug_assert(!win_practiced(p))
+    p.chord(pair.1, ui::mod_ctrl | ui::mod_shift_key)
+    debug_assert(win_practiced(p))
   }
-  None
+  p.bind_shortcut("Alt+A")
+  p.chord(ui::key_code_select_all, ui::mod_ctrl)
+  debug_assert(!win_practiced(p))
+  p.chord(1000 + 97, ui::mod_alt)
+  debug_assert(win_practiced(p))
+  p.over()
 }
 
-fn win_shortcut_step(accel~ : String = "") -> (comma_app_state::AppModel, ui::Tester) {
-  let m = comma_app_state::AppModel::new(route=comma_app_state::Route::Home, platform=comma_app_state::Platform::Windows, tasks=[])
-  if accel != "" {
-    let _ = m.dispatch(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::SetPref(comma_app_state::open_comma_pref, accel))))
+test "W1-9: Windows Alt+0 rejects F7 code 48 and accepts character 1048" {
+  let p = win_router()
+  p.bind_shortcut("Alt+0")
+  p.chord(ui::key_code_f7, ui::mod_alt)
+  debug_assert(!win_practiced(p))
+  p.chord(1048, ui::mod_alt)
+  debug_assert(win_practiced(p))
+  p.over()
+}
+
+test "W1-9: Windows releasing Shift under AltGr neither practices Alt+, nor sticks" {
+  let p = win_router()
+  let altgr = ui::mod_ctrl | ui::mod_alt
+  p.t.hold_mods(altgr | ui::mod_shift_key)
+  p.t.hold_mods(altgr)
+  p.chord(1044, altgr)
+  debug_assert(!win_practiced(p))
+  p.t.hold_mods(ui::mod_alt)
+  p.chord(1044, ui::mod_alt)
+  p.t.hold_mods(0)
+  debug_assert(win_practiced(p))
+  p.over()
+}
+
+test "W1-9: clicking the shortcut row after iMessage editing restores paste capture" {
+  for platform in [comma_app_state::Platform::Windows, comma_app_state::Platform::MacOS] {
+    let account = comma_app_state::ObChannel::new("imessage", state=comma_app_state::ObLinkState::LinkAccount)
+    let p = ob_perf_start(platform~, at=Some(comma_app_state::ObStep::ObRouter), knows=fn(f) { ob_perf_channel(f, account) })
+    p.t.run_for(1500.0)
+    p.bind_shortcut("CmdOrCtrl+V")
+    p.t.click(view::Role::TextField, label=msg("settings_imessage_handle_label"))
+    debug_assert(!p.t.key_catching())
+    let mac = platform == comma_app_state::Platform::MacOS
+    p.t.tap_text(if mac { msg("onboarding_v2_this_mac") } else { msg("onboarding_v2_this_computer") })
+    p.t.run_for(100.0)
+    debug_assert(p.t.key_catching())
+    p.chord(1086, if mac { ui::mod_cmd } else { ui::mod_ctrl })
+    debug_assert(win_practiced(p))
+    p.over()
   }
-  let _ = m.dispatch(comma_app_state::AppAction::More(comma_app_state::MoreAct::OnboardingBeginDesktop(false, true)))
-  let _ = m.dispatch(comma_app_state::AppAction::More(comma_app_state::MoreAct::OnboardingStart))
-  let _ = m.dispatch(comma_app_state::AppAction::More(comma_app_state::MoreAct::OnboardingAnswer(comma_app_state::OnboardingResult::Apps([], true))))
-  let t = ui::Tester::tree(fn(root : view::View) { onboarding_sheet_tree(root, m) }, w=1440.0, h=900.0, theme=comma_ui::ui_theme, platform=3)
-  t.run_for(300.0)
-  (m, t)
-}
-
-test "W1-9: Windows first-run auto-launch enables shortcut step (Alt + Comma) and never opens macOS TCC permissions" {
-  let prev_locale = signals::untracked(fn() { locale() })
-  set_locale(comma_i18n::Locale::En)
-  comma_ui::set_dark(Some(false))
-  let m = comma_app_state::AppModel::new(route=comma_app_state::Route::Home, platform=comma_app_state::Platform::Windows, tasks=[])
-  let t = ui::Tester::tree(fn(root : view::View) { app_root(root, m) }, w=1440.0, h=900.0, theme=comma_ui::ui_theme, platform=3)
-  t.run_shown(100.0)
-  // Trigger first-run auto-launch once prefs settle.
-  m.act(comma_app_state::AppAction::PrefsReady)
-  t.run_shown(200.0)
-  let ob = signals::untracked(fn() { m.more.onboarding.get() })
-  let (has_desktop, items, has_shortcut) = match ob {
-    Some(o) => (o.desktop, o.items.copy(), o.shortcut)
-    None => (false, [], false)
-  }
-  debug_assert(has_desktop, "Windows first-run auto-launches desktop onboarding")
-  debug_assert(items == ["apps"], "Windows onboarding must NEVER include macOS permissions item, got " + items.join(","))
-  debug_assert(has_shortcut, "Windows first-run auto-launch enables shortcut step for default Alt+,")
-  debug_assert(m.onboarding_holds(), "onboarding holds global shortcut suspension while active")
-
-  // Advance straight through Apps -> Shortcut (skipping macOS TCC permissions entirely).
-  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::OnboardingStart))
-  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::OnboardingAnswer(comma_app_state::OnboardingResult::Apps([], true))))
-  t.run_for(400.0)
-  let phase_at_shortcut = match signals::untracked(fn() { m.more.onboarding.get() }) { Some(o) => Some(o.phase); None => None }
-  debug_assert(phase_at_shortcut == Some(comma_app_state::OnboardingPhase::Shortcut), "Windows enters Shortcut step immediately after Apps")
-  debug_assert(win_drawn_has(t, msg("onboarding_shortcut_eyebrow")), "Windows renders Shortcut eyebrow")
-  debug_assert(win_drawn_has(t, "alt") && win_drawn_has(t, ","), "Windows renders alt and comma keycaps for default Alt+,")
-  debug_assert(!win_drawn_has(t, "⌥") && !win_drawn_has(t, "option"), "Windows must not render macOS Option glyph/label")
-  let said = t.focus_said()
-  debug_assert(said.contains("Alt") && said.contains(msg("onboarding_shortcut_comma")), "Windows a11y label names Alt + Comma, got " + said)
-  t.dispose()
-  set_locale(prev_locale)
-}
-
-test "W1-9: Windows Settings replay opens shortcut step without macOS TCC permissions" {
-  let prev_locale = signals::untracked(fn() { locale() })
-  set_locale(comma_i18n::Locale::En)
-  comma_ui::set_dark(Some(false))
-  let m = comma_app_state::AppModel::new(route=comma_app_state::Route::Home, platform=comma_app_state::Platform::Windows, tasks=[])
-  // Mark onboarding already completed so auto-launch does not fire; open Settings › General to click Replay.
-  let _ = m.dispatch(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::SetPref("onboardingCompletedUserIds", "lin@example.com"))))
-  let _ = m.dispatch(comma_app_state::AppAction::OpenSettings(comma_app_state::SettingsTab::General))
-  let t = ui::Tester::tree(fn(root : view::View) { app_root(root, m) }, w=1440.0, h=900.0, theme=comma_ui::ui_theme, platform=3)
-  t.run_for(400.0)
-  t.wheel(820.0, 450.0, 2000.0)
-  t.run_for(200.0)
-  t.click(view::Role::Button, label=msg("settings_onboarding_replay_action"))
-  t.run_for(100.0)
-  let ob = signals::untracked(fn() { m.more.onboarding.get() })
-  let (has_desktop, items, has_shortcut) = match ob {
-    Some(o) => (o.desktop, o.items.copy(), o.shortcut)
-    None => (false, [], false)
-  }
-  t.dispose()
-  set_locale(prev_locale)
-  debug_assert(has_desktop, "Windows Settings replay launches desktop onboarding")
-  debug_assert(items == ["apps"], "Windows Settings replay must NEVER include macOS permissions, got " + items.join(","))
-  debug_assert(has_shortcut, "Windows Settings replay enables shortcut step")
-}
-
-test "W1-9: Windows reactive shortcut pref toggle during Conversation enters or skips Shortcut step" {
-  let prev_locale = signals::untracked(fn() { locale() })
-  set_locale(comma_i18n::Locale::En)
-  comma_ui::set_dark(Some(false))
-
-  // Case 1: started with cleared shortcut, then re-enabled to Alt+K while on Apps -> enters Shortcut instead of Welcome.
-  let m1 = comma_app_state::AppModel::new(route=comma_app_state::Route::Home, platform=comma_app_state::Platform::Windows, tasks=[], plugins=[])
-  let _ = m1.dispatch(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::SetPref(comma_app_state::open_comma_pref, ""))))
-  let _ = m1.dispatch(comma_app_state::AppAction::More(comma_app_state::MoreAct::OnboardingBeginDesktop(false, false)))
-  let _ = m1.dispatch(comma_app_state::AppAction::More(comma_app_state::MoreAct::OnboardingStart))
-  let t1 = ui::Tester::tree(fn(root : view::View) { onboarding_sheet_tree(root, m1) }, w=1440.0, h=900.0, theme=comma_ui::ui_theme, platform=3)
-  t1.run_for(700.0)
-  m1.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::SetPref(comma_app_state::open_comma_pref, "Alt+K"))))
-  t1.run_for(100.0)
-  t1.click(view::Role::Button, label=msg("onboarding_skip_for_now"))
-  t1.run_for(16000.0)
-  let entered_shortcut = win_drawn_has(t1, msg("onboarding_shortcut_eyebrow"))
-  let said1 = t1.focus_said()
-  t1.hold_mods(ui::mod_alt)
-  t1.key(1000 + 107, mods=ui::mod_alt)
-  t1.run_for(150.0)
-  let completed_alt_k = win_drawn_has(t1, msg("onboarding_shortcut_done_title"))
-  t1.key_release(1000 + 107, mods=0)
-  t1.hold_mods(0)
-  t1.dispose()
-  debug_assert(entered_shortcut && said1.contains("Alt") && said1.contains("K") && completed_alt_k, "Windows reactive enable on Apps must enter Shortcut with Alt + K and complete on press, got " + said1)
-
-  // Case 2: mid-step clear sets openCommaShortcut to "" -> skips cleanly to Welcome without falling back to default.
-  let (m2, t2) = win_shortcut_step()
-  debug_assert(win_drawn_has(t2, msg("onboarding_shortcut_eyebrow")), "Windows Shortcut mounted initially")
-  m2.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::SetPref(comma_app_state::open_comma_pref, ""))))
-  t2.run_shown(comma_tokens::ms_onboarding_sweep + 800.0)
-  let welcomed_on_clear = t2.query(view::Role::Button, label=msg("onboarding_welcome_action")) is Some(_)
-  t2.dispose()
-  set_locale(prev_locale)
-  debug_assert(welcomed_on_clear, "Windows mid-step shortcut clear skips cleanly to Welcome")
-}
-
-test "W1-9: Windows AltGr (Ctrl+Alt right Alt) does not falsely match Alt+, while plain Alt+, and Ctrl+Alt+Space work" {
-  let prev_locale = signals::untracked(fn() { locale() })
-  set_locale(comma_i18n::Locale::En)
-  comma_ui::set_dark(Some(false))
-
-  // 1. Default Alt+, on Windows: must NOT activate key_catcher_node so Start / Win+R pass through; holding AltGr (Ctrl+Alt)
-  //    and pressing comma must NOT light Alt or complete; shows wrong hint.
-  let (m, t) = win_shortcut_step()
-  debug_assert(!t.key_catching(), "default Alt+, must NOT activate key_catcher_node on Windows")
-  t.hold_mods(ui::mod_ctrl | ui::mod_alt)
-  t.run_for(50.0)
-  t.key(1000 + 44, mods=ui::mod_ctrl | ui::mod_alt)
-  t.run_for(120.0)
-  let altgr_done = win_drawn_has(t, msg("onboarding_shortcut_done_title"))
-  let altgr_wrong = win_drawn_has(t, msg("onboarding_shortcut_wrong", args=[("keys", "Alt and " + msg("onboarding_shortcut_comma"))]))
-  t.key_release(1000 + 44, mods=0)
-  t.hold_mods(0)
-  t.run_for(100.0)
-  debug_assert(!altgr_done, "AltGr (Ctrl+Alt)+comma must NOT complete Alt+, on Windows")
-  debug_assert(altgr_wrong, "AltGr (Ctrl+Alt)+comma must show wrong-key hint on Windows")
-
-  // 2. Plain Left Alt + comma completes cleanly after releasing AltGr.
-  t.hold_mods(ui::mod_alt)
-  t.key(1000 + 44, mods=ui::mod_alt)
-  t.run_for(120.0)
-  let plain_done = win_drawn_has(t, msg("onboarding_shortcut_done_title"))
-  t.key_release(1000 + 44, mods=0)
-  t.hold_mods(0)
-  t.dispose()
-  debug_assert(plain_done, "Plain Left Alt + comma completes default Windows shortcut")
-
-  // 3. Rebound Ctrl+Alt+Space on Windows: Ctrl+Alt IS required, stays on on_key_first (!key_catching), and completes.
-  let (_, t2) = win_shortcut_step(accel="Ctrl+Alt+Space")
-  debug_assert(!t2.key_catching(), "Ctrl+Alt+Space must NOT activate key_catcher_node on Windows")
-  debug_assert(win_drawn_has(t2, "ctrl") && win_drawn_has(t2, "alt") && win_drawn_has(t2, "space"), "Windows renders ctrl, alt, space keycaps")
-  t2.hold_mods(ui::mod_ctrl | ui::mod_alt)
-  t2.key(ui::key_space, mods=ui::mod_ctrl | ui::mod_alt)
-  t2.run_for(150.0)
-  let ctrl_alt_space_done = win_drawn_has(t2, msg("onboarding_shortcut_done_title"))
-  t2.key_release(ui::key_space, mods=0)
-  t2.hold_mods(0)
-  t2.dispose()
-  debug_assert(ctrl_alt_space_done, "Ctrl+Alt+Space completes when Windows shortcut requires Ctrl+Alt")
-
-  // 4. Rebound Alt+Shift+Space on Windows: stays on on_key_first (!key_catching) and completes normally.
-  let (_, t3) = win_shortcut_step(accel="Alt+Shift+Space")
-  debug_assert(!t3.key_catching(), "Alt+Shift+Space must NOT activate key_catcher_node on Windows")
-  t3.hold_mods(ui::mod_alt | ui::mod_shift_key)
-  t3.key(ui::key_space, mods=ui::mod_alt | ui::mod_shift_key)
-  t3.run_for(150.0)
-  let alt_shift_space_done = win_drawn_has(t3, msg("onboarding_shortcut_done_title"))
-  t3.key_release(ui::key_space, mods=0)
-  t3.hold_mods(0)
-  t3.dispose()
-  set_locale(prev_locale)
-  debug_assert(alt_shift_space_done, "Alt+Shift+Space completes on on_key_first without key_catcher_node")
-}
-
-test "W1-9: Windows mid-step rebind, repeated key presses, skip, and post-finish global shortcut restoration" {
-  let prev_locale = signals::untracked(fn() { locale() })
-  set_locale(comma_i18n::Locale::En)
-  comma_ui::set_dark(Some(false))
-
-  // 1. Mid-step rebind from Alt+, to Alt+Shift+K, repeated presses (pre-done & during 800ms hold), then finish restores hotkey.
-  let (m, t) = win_shortcut_step()
-  m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::SetPref(comma_app_state::open_comma_pref, "Alt+Shift+K"))))
-  t.run_for(200.0)
-  let said = t.focus_said()
-  debug_assert(said.contains("Alt") && said.contains("Shift") && said.contains("K"), "Windows rebind updates a11y label to Alt + Shift + K, got " + said)
-
-  // Repeated main key press without modifiers does not complete.
-  t.key(1000 + 75, mods=0)
-  t.key(1000 + 75, mods=0, repeat=true)
-  t.key_release(1000 + 75, mods=0)
-  t.run_for(100.0)
-  debug_assert(!win_drawn_has(t, msg("onboarding_shortcut_done_title")), "repeated bare K press must not complete Alt+Shift+K")
-
-  // Press Alt+Shift+K, then send repeated presses during the 800ms green hold: idempotent and transitions cleanly to Welcome.
-  t.hold_mods(ui::mod_alt | ui::mod_shift_key)
-  t.key(1000 + 75, mods=ui::mod_alt | ui::mod_shift_key)
-  t.run_for(120.0)
-  debug_assert(win_drawn_has(t, msg("onboarding_shortcut_done_title")), "Alt+Shift+K completes rebound Windows shortcut")
-  t.key(1000 + 75, mods=ui::mod_alt | ui::mod_shift_key, repeat=true)
-  t.key(1000 + 75, mods=ui::mod_alt | ui::mod_shift_key, repeat=true)
-  t.key_release(1000 + 75, mods=0)
-  t.hold_mods(0)
-  t.run_shown(comma_tokens::ms_onboarding_shortcut_done + comma_tokens::ms_onboarding_sweep + 500.0)
-  debug_assert(t.query(view::Role::Button, label=msg("onboarding_welcome_action")) is Some(_), "Welcome mounts after rebound Windows shortcut hold + sweep")
-  debug_assert(m.onboarding_holds(), "onboarding still holds global shortcut suspension on Welcome before Finish")
-
-  // Clicking Start chatting finishes onboarding, releases onboarding_holds so host re-registers openCommaShortcut, and preserves pref.
-  t.click(view::Role::Button, label=msg("onboarding_welcome_action"))
-  t.run_shown(300.0)
-  debug_assert(!m.onboarding_holds(), "finishing onboarding releases onboarding_holds so host restores global hotkey registration")
-  debug_assert(signals::untracked(fn() { m.pref(comma_app_state::open_comma_pref, comma_app_state::open_comma_default) }) == "Alt+Shift+K", "rebound openCommaShortcut pref preserved after onboarding finish")
-  t.dispose()
-
-  // 2. Skip button on default Alt+, (!key_catching()) and Finish restores default Alt+,.
-  let (ms, ts) = win_shortcut_step()
-  debug_assert(!ts.key_catching(), "default Alt+, stays on on_key_first (!key_catching)")
-  ts.click(view::Role::Button, label=msg("onboarding_shortcut_skip"))
-  ts.run_shown(comma_tokens::ms_onboarding_sweep + 500.0)
-  debug_assert(ts.query(view::Role::Button, label=msg("onboarding_welcome_action")) is Some(_), "Skip on Windows shortcut step goes to Welcome")
-  ts.click(view::Role::Button, label=msg("onboarding_welcome_action"))
-  ts.run_shown(300.0)
-  debug_assert(!ms.onboarding_holds(), "Finish after Skip releases onboarding_holds for global hotkey restoration")
-  debug_assert(signals::untracked(fn() { ms.pref(comma_app_state::open_comma_pref, comma_app_state::open_comma_default) }) == "Alt+,", "default Alt+, preserved after Skip + Finish")
-  ts.dispose()
-
-  // 3. Skip click & Tab->Enter while key_catcher_node is active (Ctrl+V) both release catcher and advance cleanly.
-  let (_, ts2) = win_shortcut_step(accel="Ctrl+V")
-  debug_assert(ts2.key_catching(), "Ctrl+V activates key_catcher_node")
-  ts2.click(view::Role::Button, label=msg("onboarding_shortcut_skip"))
-  ts2.run_shown(comma_tokens::ms_onboarding_sweep + 500.0)
-  debug_assert(!ts2.key_catching(), "leaving catcher-backed shortcut step via Skip releases key_catcher_node focus")
-  debug_assert(ts2.query(view::Role::Button, label=msg("onboarding_welcome_action")) is Some(_), "Skip on catcher-backed shortcut step goes to Welcome")
-  ts2.dispose()
-
-  let (_, tk) = win_shortcut_step(accel="Ctrl+V")
-  debug_assert(tk.key_catching(), "Ctrl+V starts with key_catcher_node focused")
-  tk.key(ui::key_tab, mods=0)
-  tk.run_for(50.0)
-  debug_assert(!tk.key_catching(), "Tab moves focus out of key_catcher_node to Skip button")
-  tk.key(ui::key_enter, mods=0)
-  tk.run_shown(comma_tokens::ms_onboarding_sweep + 500.0)
-  debug_assert(tk.query(view::Role::Button, label=msg("onboarding_welcome_action")) is Some(_), "Enter on focused Skip button advances to Welcome")
-  tk.dispose()
-  set_locale(prev_locale)
-}
-
-test "W1-9: Windows key_catcher_node handles Ctrl+V, Ctrl+Shift+V, Alt+Space (rejects bare 32), bare M mute, and Tab->click refocus" {
-  let prev_locale = signals::untracked(fn() { locale() })
-  set_locale(comma_i18n::Locale::En)
-  comma_ui::set_dark(Some(false))
-
-  // 1. Ctrl+V through active key_catcher_node: bare M toggles onboarding mute without wrong-key hint, then Ctrl+V completes.
-  let (_, tv) = win_shortcut_step(accel="Ctrl+V")
-  debug_assert(tv.key_catching(), "Ctrl+V step activates key_catcher_node")
-  debug_assert(tv.query(view::Role::Button, label=msg("onboarding_sound_muted")) is None, "sound starts unmuted before M press")
-  tv.key(1000 + 109, mods=0)
-  tv.key_release(1000 + 109, mods=0)
-  tv.run_for(80.0)
-  debug_assert(tv.query(view::Role::Button, label=msg("onboarding_sound_muted")) is Some(_), "bare M under active key_catcher_node toggles onboarding sound mute")
-  debug_assert(!win_drawn_has(tv, msg("onboarding_shortcut_wrong", args=[("keys", "Ctrl and V")])), "bare M mute must not trigger wrong-key hint")
-  tv.key(1000 + 109, mods=0)
-  tv.key_release(1000 + 109, mods=0)
-  tv.run_for(80.0)
-  debug_assert(tv.query(view::Role::Button, label=msg("onboarding_sound_muted")) is None, "second bare M under active key_catcher_node unmutes")
-  // Shift+M uppercase (1077) and Shift+m lowercase (1109) behave identically under key_catcher_node.
-  tv.hold_mods(ui::mod_shift_key)
-  tv.key(1000 + 77, mods=ui::mod_shift_key)
-  tv.key_release(1000 + 77, mods=ui::mod_shift_key)
-  tv.run_for(80.0)
-  debug_assert(tv.query(view::Role::Button, label=msg("onboarding_sound_muted")) is Some(_), "Shift+M (1077) under active key_catcher_node toggles onboarding sound mute")
-  debug_assert(!win_drawn_has(tv, msg("onboarding_shortcut_wrong", args=[("keys", "Ctrl and V")])), "Shift+M (1077) mute must not trigger wrong-key hint")
-  tv.key(1000 + 109, mods=ui::mod_shift_key)
-  tv.key_release(1000 + 109, mods=ui::mod_shift_key)
-  tv.hold_mods(0)
-  tv.run_for(80.0)
-  debug_assert(tv.query(view::Role::Button, label=msg("onboarding_sound_muted")) is None, "Shift+m (1109) under active key_catcher_node toggles onboarding sound back unmuted")
-  debug_assert(!win_drawn_has(tv, msg("onboarding_shortcut_wrong", args=[("keys", "Ctrl and V")])), "Shift+m (1109) mute must not trigger wrong-key hint")
-  tv.hold_mods(ui::mod_ctrl)
-  tv.key(1000 + 118, mods=ui::mod_ctrl)
-  tv.run_for(120.0)
-  debug_assert(win_drawn_has(tv, msg("onboarding_shortcut_done_title")), "Ctrl+V completes through key_catcher_node")
-  debug_assert(!tv.key_catching(), "key_catcher_node releases focus once Ctrl+V completes")
-  tv.key_release(1000 + 118, mods=0)
-  tv.hold_mods(0)
-  tv.dispose()
-
-  // 2. Ctrl+Shift+V through active key_catcher_node.
-  let (_, tsv) = win_shortcut_step(accel="Ctrl+Shift+V")
-  debug_assert(tsv.key_catching(), "Ctrl+Shift+V step activates key_catcher_node")
-  tsv.hold_mods(ui::mod_ctrl | ui::mod_shift_key)
-  tsv.key(1000 + 118, mods=ui::mod_ctrl | ui::mod_shift_key)
-  tsv.run_for(120.0)
-  debug_assert(win_drawn_has(tsv, msg("onboarding_shortcut_done_title")), "Ctrl+Shift+V completes through key_catcher_node")
-  debug_assert(!tsv.key_catching(), "key_catcher_node releases focus once Ctrl+Shift+V completes")
-  tsv.key_release(1000 + 118, mods=0)
-  tsv.hold_mods(0)
-  tsv.dispose()
-
-  // 3. Alt+Space through active key_catcher_node: bare code 32 (`key_code_delete_line_back`) rejected;
-  //    Tab to Skip -> click practice area restores key_catcher_node focus -> `ui::key_space` (1032) completes.
-  let (_, tsp) = win_shortcut_step(accel="Alt+Space")
-  debug_assert(tsp.key_catching(), "Alt+Space step activates key_catcher_node")
-  // Tab off catcher to Skip, verify bare 32 against `on_key_first` Space matching is rejected.
-  tsp.key(ui::key_tab, mods=0)
-  tsp.run_for(50.0)
-  debug_assert(!tsp.key_catching(), "Tab moves focus off Alt+Space key_catcher_node to Skip")
-  tsp.hold_mods(ui::mod_alt)
-  tsp.key(32, mods=ui::mod_alt)
-  tsp.run_for(120.0)
-  debug_assert(!win_drawn_has(tsp, msg("onboarding_shortcut_done_title")), "bare code 32 must NEVER match Space")
-  tsp.key_release(32, mods=0)
-  tsp.hold_mods(0)
-  // Click back on the practice area (keycap container center) -> restores key_catcher_node focus -> Alt+Space completes.
-  tsp.run_shown(1500.0)
-  let cap_y = win_drawn_y(tsp, "space").unwrap_or(450.0)
-  tsp.tap(720.0, cap_y)
-  tsp.run_for(80.0)
-  debug_assert(tsp.key_catching(), "clicking practice area after Tab restores key_catcher_node focus")
-  tsp.hold_mods(ui::mod_alt)
-  tsp.key(ui::key_space, mods=ui::mod_alt)
-  tsp.run_for(120.0)
-  debug_assert(win_drawn_has(tsp, msg("onboarding_shortcut_done_title")), "Alt+Space completes through re-focused key_catcher_node")
-  debug_assert(!tsp.key_catching(), "key_catcher_node releases focus once Alt+Space completes")
-  tsp.key_release(ui::key_space, mods=0)
-  tsp.hold_mods(0)
-  tsp.dispose()
-  set_locale(prev_locale)
-}
-
-test "W1-9: Windows Ctrl+Shift+A/C/X edit-command codes (12/13/14) and Alt+A wrong Ctrl+A symmetry" {
-  let prev_locale = signals::untracked(fn() { locale() })
-  set_locale(comma_i18n::Locale::En)
-  comma_ui::set_dark(Some(false))
-
-  let cases : Array[(String, Int, String)] = [
-    ("Ctrl+Shift+A", ui::key_code_select_all, "A"),
-    ("Ctrl+Shift+C", ui::key_code_copy, "C"),
-    ("Ctrl+Shift+X", ui::key_code_cut, "X"),
-  ]
-  for entry in cases {
-    let (accel, code, cap_name) = entry
-    let together_label = onboarding_name_list(["Ctrl", "Shift", cap_name])
-    let (_, t) = win_shortcut_step(accel=accel)
-    debug_assert(!t.key_catching(), accel + ": ordinary Ctrl+Shift+A/C/X stays on on_key_first (!key_catching)")
-    // Bare edit-command code without Ctrl must NOT match and MUST trigger wrong-key hint.
-    t.key(code, mods=0)
-    t.run_for(120.0)
-    debug_assert(!win_drawn_has(t, msg("onboarding_shortcut_done_title")), accel + ": bare edit-command code without Ctrl must not complete")
-    debug_assert(win_drawn_has(t, msg("onboarding_shortcut_wrong", args=[("keys", together_label)])), accel + ": bare edit-command code must show wrong-key hint")
-    t.key_release(code, mods=0)
-    // Native Windows Ctrl+Shift+A/C/X sends edit-command code 12/13/14 with Ctrl|Shift mods.
-    t.hold_mods(ui::mod_ctrl | ui::mod_shift_key)
-    t.key(code, mods=ui::mod_ctrl | ui::mod_shift_key)
-    t.run_for(120.0)
-    let done = win_drawn_has(t, msg("onboarding_shortcut_done_title"))
-    t.key_release(code, mods=0)
-    t.hold_mods(0)
-    t.dispose()
-    debug_assert(done, accel + ": Windows native edit-command code " + code.to_string() + " must complete")
-  }
-
-  // Target Alt+A (Ctrl NOT required): pressing Ctrl+A (edit code 12), releasing Ctrl, then releasing A must NOT stick
-  // the A keycap down and must show wrong-key hint.
-  let (_, ta) = win_shortcut_step(accel="Alt+A")
-  debug_assert(!ta.key_catching(), "Alt+A stays on on_key_first (!key_catching)")
-  ta.run_shown(1500.0)
-  let a_y0 = win_drawn_y(ta, "A").unwrap_or(-1.0)
-  debug_assert(a_y0 > 0.0, "A keycap rendered for Alt+A")
-  ta.hold_mods(ui::mod_ctrl)
-  ta.key(ui::key_code_select_all, mods=ui::mod_ctrl)
-  ta.run_shown(120.0)
-  debug_assert(!win_drawn_has(ta, msg("onboarding_shortcut_done_title")), "Ctrl+A must NOT complete Alt+A")
-  debug_assert(win_drawn_has(ta, msg("onboarding_shortcut_wrong", args=[("keys", "Alt and A")])), "Ctrl+A on Alt+A must show wrong-key hint")
-  // Release Ctrl first, then release A -> A keycap must stay at rest (never stuck depressed).
-  ta.hold_mods(0)
-  ta.key_release(ui::key_code_select_all, mods=0)
-  ta.run_shown(300.0)
-  let a_y_after = win_drawn_y(ta, "A").unwrap_or(-1.0)
-  ta.dispose()
-  set_locale(prev_locale)
-  debug_assert((a_y_after - a_y0).abs() < 0.5, "A keycap must not stick depressed after Ctrl+A -> release Ctrl -> release A on Alt+A")
-}
-
-test "W1-9: Windows Alt+0 rejects F7 function keycode 48 and completes only on character 1000+48" {
-  let prev_locale = signals::untracked(fn() { locale() })
-  set_locale(comma_i18n::Locale::En)
-  comma_ui::set_dark(Some(false))
-
-  let (_, t) = win_shortcut_step(accel="Alt+0")
-  // F7 is encoded as 48 (`ui::key_code_f7`), colliding with ASCII '0' (48); must NOT match Alt+0.
-  t.hold_mods(ui::mod_alt)
-  t.key(ui::key_code_f7, mods=ui::mod_alt)
-  t.run_for(120.0)
-  let f7_done = win_drawn_has(t, msg("onboarding_shortcut_done_title"))
-  let f7_wrong = win_drawn_has(t, msg("onboarding_shortcut_wrong", args=[("keys", "Alt and 0")]))
-  t.key_release(ui::key_code_f7, mods=0)
-  t.hold_mods(0)
-  t.run_for(100.0)
-  debug_assert(!f7_done, "Alt+F7 (code 48) must NEVER falsely match Alt+0")
-  debug_assert(f7_wrong, "Alt+F7 (code 48) must show wrong-key hint for Alt+0")
-
-  // Actual digit '0' arrives as 1000 + 48 and completes cleanly.
-  t.hold_mods(ui::mod_alt)
-  t.key(1000 + 48, mods=ui::mod_alt)
-  t.run_for(120.0)
-  let zero_done = win_drawn_has(t, msg("onboarding_shortcut_done_title"))
-  t.key_release(1000 + 48, mods=0)
-  t.hold_mods(0)
-  t.dispose()
-  set_locale(prev_locale)
-  debug_assert(zero_done, "Alt+0 (code 1000+48) must complete")
-}
-
-test "W1-9: Windows releasing Shift while holding AltGr (Ctrl+Alt) lifts Shift keycap immediately" {
-  let prev_locale = signals::untracked(fn() { locale() })
-  set_locale(comma_i18n::Locale::En)
-  comma_ui::set_dark(Some(false))
-
-  let (_, t) = win_shortcut_step(accel="Alt+Shift+K")
-  // Wait for staggered entrance animation to settle completely before measuring resting keycap y.
-  t.run_shown(1500.0)
-  let shift_y0 = win_drawn_y(t, "shift").unwrap_or(-1.0)
-  let alt_y0 = win_drawn_y(t, "alt").unwrap_or(-1.0)
-  debug_assert(shift_y0 > 0.0 && alt_y0 > 0.0, "shift and alt keycaps rendered")
-
-  // Hold Shift -> shift keycap depresses.
-  t.hold_mods(ui::mod_shift_key)
-  t.run_shown(300.0)
-  let shift_y_down = win_drawn_y(t, "shift").unwrap_or(-1.0)
-  debug_assert(shift_y_down > shift_y0 + 1.5, "holding Shift depresses shift keycap (y0=" + shift_y0.to_string() + ", down=" + shift_y_down.to_string() + ")")
-
-  // Add AltGr (Ctrl+Alt) while still holding Shift -> alt stays at rest, shift remains depressed!
-  t.hold_mods(ui::mod_shift_key | ui::mod_ctrl | ui::mod_alt)
-  t.run_shown(300.0)
-  let alt_y_altgr = win_drawn_y(t, "alt").unwrap_or(-1.0)
-  let shift_y_altgr = win_drawn_y(t, "shift").unwrap_or(-1.0)
-  debug_assert((alt_y_altgr - alt_y0).abs() < 0.5, "AltGr must not depress Alt keycap when Ctrl is not required")
-  debug_assert(shift_y_altgr > shift_y0 + 1.5, "Shift keycap must remain depressed while holding Shift+Ctrl+Alt before release")
-
-  // Release Shift while still holding AltGr (Ctrl+Alt) -> Shift must lift back to rest immediately!
-  t.hold_mods(ui::mod_ctrl | ui::mod_alt)
-  t.run_shown(300.0)
-  let shift_y_after = win_drawn_y(t, "shift").unwrap_or(-1.0)
-  t.hold_mods(0)
-  t.dispose()
-  set_locale(prev_locale)
-  debug_assert((shift_y_after - shift_y0).abs() < 0.5, "releasing Shift under AltGr must lift shift keycap immediately (y0=" + shift_y0.to_string() + ", after=" + shift_y_after.to_string() + ")")
 }

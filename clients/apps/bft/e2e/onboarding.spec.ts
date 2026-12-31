@@ -384,7 +384,7 @@ test("skipping asks first, then opens the dashboard", async ({ page }) => {
 
   await page.getByRole("button", { name: "Skip onboarding" }).click();
   const dialog = page.getByRole("dialog", { name: "Skip onboarding?" });
-  await dialog.getByRole("button", { name: "Cancel" }).click();
+  await dialog.getByRole("button", { name: "Continue setup" }).click();
   await expect(dialog).toHaveCount(0);
   expect(writes(requests)).toEqual([]);
 

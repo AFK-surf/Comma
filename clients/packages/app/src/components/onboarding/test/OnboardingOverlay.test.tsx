@@ -294,7 +294,7 @@ describe("OnboardingOverlay", () => {
         await pass(3000);
 
         expect(onExited).toHaveBeenCalledOnce();
-        expect(screen.queryByRole("heading", { name: "Comma is ready." })).toBeNull();
+        expect(screen.queryByRole("heading", { name: "Comma is ready" })).toBeNull();
         expect(screen.queryByRole("button", { name: "Start chatting" })).toBeNull();
         expect(screen.queryByText(greeting)).toBeNull();
       }
@@ -748,14 +748,12 @@ describe("OnboardingOverlay", () => {
     const start = await until(() =>
       screen.queryByRole("button", { name: "Start chatting" })
     );
-    expect(
-      screen.getByRole("heading", { name: "Atlas is ready." })
-    ).toBeInTheDocument();
+    expect(screen.getByRole("heading", { name: "Atlas is ready" })).toBeInTheDocument();
     expect(screen.getByText("Ask it for anything.")).toBeInTheDocument();
     expect(screen.queryByText("Allowed 2 of 3")).toBeNull();
     expect(start).toHaveFocus();
     // The focus lands on Start chatting: the page's words are read with it.
-    expect(start).toHaveAccessibleDescription("Atlas is ready. Ask it for anything.");
+    expect(start).toHaveAccessibleDescription("Atlas is ready Ask it for anything.");
     // The welcome page has no Close: the thread leaves with it.
     await eventually(() =>
       expect(screen.queryByRole("button", { name: "Close onboarding" })).toBeNull()
@@ -777,7 +775,7 @@ describe("OnboardingOverlay", () => {
 
     await eventually(() => expect(onExited).toHaveBeenCalledOnce());
     expect(screen.queryByText("No group chats", { exact: false })).toBeNull();
-    expect(screen.queryByRole("heading", { name: "Comma is ready." })).toBeNull();
+    expect(screen.queryByRole("heading", { name: "Comma is ready" })).toBeNull();
     expect(onSaveRouterName).not.toHaveBeenCalled();
   });
 
@@ -820,7 +818,7 @@ describe("OnboardingOverlay", () => {
       expect(button("Close onboarding")).toBeEnabled();
       // Nothing happens until the user presses it.
       await pass(1000);
-      expect(screen.queryByRole("heading", { name: "Atlas is ready." })).toBeNull();
+      expect(screen.queryByRole("heading", { name: "Atlas is ready" })).toBeNull();
     });
 
     it("says which keys to press when another key is pressed, once, however often", async () => {
@@ -875,16 +873,16 @@ describe("OnboardingOverlay", () => {
       expect(status(step)).toBeEmptyDOMElement();
       await keyDown(step, optionDown);
       expect(status(step)).toHaveTextContent(done);
-      expect(screen.getByRole("heading", { name: "Beautiful" })).toBeVisible();
+      expect(screen.getByRole("heading", { name: "Shortcut ready" })).toBeVisible();
       // Done: another key is no longer a wrong one.
       await keyDown(step, { code: "KeyY", key: "y" });
       expect(status(step)).toHaveTextContent(done);
 
       // A beat later the light clears the step for the welcome page.
       await pass(2000);
-      expect(screen.getByRole("heading", { name: "Atlas is ready." })).toBeVisible();
+      expect(screen.getByRole("heading", { name: "Atlas is ready" })).toBeVisible();
       expect(screen.getByRole("button", { name: "Start chatting" })).toHaveFocus();
-      expect(screen.queryByRole("group", { name: "Beautiful" })).toBeNull();
+      expect(screen.queryByRole("group", { name: "Shortcut ready" })).toBeNull();
     });
 
     it("counts the keys pressed one after the other", async () => {
@@ -931,7 +929,7 @@ describe("OnboardingOverlay", () => {
 
       await press(within(step).getByRole("button", { name: "Skip" }));
       await pass(2000);
-      expect(screen.getByRole("heading", { name: "Comma is ready." })).toBeVisible();
+      expect(screen.getByRole("heading", { name: "Comma is ready" })).toBeVisible();
       expect(onComplete).not.toHaveBeenCalled();
     });
 
@@ -945,7 +943,7 @@ describe("OnboardingOverlay", () => {
 
       rerender({ openShortcut: undefined });
       await pass(2000);
-      expect(screen.getByRole("heading", { name: "Comma is ready." })).toBeVisible();
+      expect(screen.getByRole("heading", { name: "Comma is ready" })).toBeVisible();
       expect(screen.queryByRole("group", { name: "Try Option + Comma" })).toBeNull();
     });
   });

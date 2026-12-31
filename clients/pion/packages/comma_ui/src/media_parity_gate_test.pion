@@ -269,6 +269,48 @@ test "P2-106 player: M mutes and back, > and < step the speed, a resting pointer
   t.dispose()
 }
 
+// React: chat-panel-image-group.css `.chat-panel-image-group-advance` (size-4xl, rounded-full, bg-popup-primary,
+// border-width-0-5 border-primary hairline, shadow-sm; hover: bg-secondary)
+test "deck chevrons keep opaque bg-popup-primary at rest in light and dark modes, with secondary hover" {
+  let prev_dark = dark_said.get()
+  for dark in [false, true] {
+    set_dark(Some(dark))
+    let mode = if dark { "dark" } else { "light" }
+    let imgs : Array[GroupImage] = []
+    for i in 0..<4 {
+      imgs.push(group_image("p\{i}", "Photo \{i + 1}"))
+    }
+    let t = layered(fn(p : view::View, _layer : Layer) {
+      let _ = image_group_node(p, imgs, start=true)
+    })
+    for i in 0..<4 {
+      t.add_image("p\{i}", 1200, 900)
+    }
+    t.run_shown(100.0)
+    let card = rect_of(t, view::Role::Button, "Photo 1")
+    hover(t, card)
+    let expected_rest = colors().bg_popup_primary
+    let expected_hover = colors().bg_secondary
+    let expected_edge = (comma_tokens::border_width_0_5, colors().border_primary)
+    for label in ["Next image", "Previous image"] {
+      let r = rect_of(t, view::Role::Button, label)
+      debug_assert(near(r.2, comma_tokens::space_4xl) && near(r.3, comma_tokens::space_4xl), "\{mode} \{label}: size-4xl")
+      let ground = drawn_in(t, r, fn(d : view::Drawn) { near(d.w, comma_tokens::space_4xl) && near(d.h, comma_tokens::space_4xl) && d.ground != 0L })
+      debug_assert(match ground {
+        Some(d) => d.ground == expected_rest && d.radius >= comma_tokens::space_4xl / 2.0 && d.edge == expected_edge
+        None => false
+      }, "\{mode} \{label}: opaque bg-popup-primary at rest, not hollow")
+    }
+    let next_r = rect_of(t, view::Role::Button, "Next image")
+    t.move_to(next_r.0 + next_r.2 / 2.0, next_r.1 + next_r.3 / 2.0)
+    t.run_shown(300.0)
+    let hovered = drawn_in(t, next_r, fn(d : view::Drawn) { near(d.w, comma_tokens::space_4xl) && near(d.h, comma_tokens::space_4xl) && d.ground != 0L })
+    debug_assert(match hovered { Some(d) => d.ground == expected_hover; None => false }, "\{mode} Next image: bg-secondary under pointer")
+    t.dispose()
+  }
+  set_dark(prev_dark)
+}
+
 // React: ChatPanelImageGroup.tsx's throw (FLIGHT_DURATION_MS, its keyframes) and the card's flight into the preview
 // (SHARED_OPEN_DURATION_MS); with motion reduced, there at once
 test "P2-403 deck: the front card thrown onto its pile over 320 ms; a card's picture flies into the preview over 280 ms" {

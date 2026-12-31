@@ -105,6 +105,10 @@ defmodule SalixMeet.Store do
   @doc """
   Return `{:ok, meeting_id, state}` when `group_id` already has an active Google
   Meet session for the same Meet code, or `:not_found`.
+
+  For dispatched `native_runtime` meetings, `state["runtime_liveness"]` distinguishes
+  confirmed `"live"` from `"unavailable"`, while confirmed `:none` is converged
+  under the generation fence and returns `:not_found`.
   """
   @spec find_active_google_meet(String.t() | nil, String.t() | nil, keyword()) ::
           {:ok, String.t(), map()} | :not_found
@@ -119,10 +123,149 @@ defmodule SalixMeet.Store do
          true <- is_binary(meeting_id) and meeting_id != "" and meeting_id != except,
          {:ok, doc, _etag} <- get(meeting_id),
          true <- active_google_meet_doc?(doc, group_id, code) do
-      {:ok, meeting_id, stringify(doc["state"] || %{})}
+      case reconcile_active_meeting_liveness(meeting_id, doc, opts) do
+        {:terminal, _converged} ->
+          :not_found
+
+        {:active, state} ->
+          if active_google_meet_doc?(%{"state" => state}, group_id, code),
+            do: {:ok, meeting_id, state},
+            else: :not_found
+      end
     else
       _ -> :not_found
     end
+  end
+
+  @doc """
+  Verify live runtime status for a non-terminal meeting document before reusing
+  or blocking a duplicate join.
+
+  - Non-dispatched or non-`native_runtime` meetings return `{:active, state}`.
+  - Dispatched `native_runtime` meetings probe live session status:
+    - `{:ok, :live}` -> `{:active, Map.put(state, "runtime_liveness", "live")}`
+    - `{:ok, :none}` -> generation-fenced convergence; `{:terminal, converged}`
+      when converged, or `{:active, fresh_state}` if concurrent state moved on.
+    - unavailable -> `{:active, Map.put(state, "runtime_liveness", "unavailable")}`
+      (fail-closed: keeps occupancy without claiming the bot is live).
+  """
+  @spec reconcile_active_meeting_liveness(String.t(), map(), keyword()) ::
+          {:active, map()} | {:terminal, map()}
+  def reconcile_active_meeting_liveness(meeting_id, doc, opts \\ [])
+      when is_binary(meeting_id) and is_map(doc) do
+    state = stringify(doc["state"] || %{})
+
+    cond do
+      state["status"] in SalixMeet.RuntimeEvents.terminal_statuses() ->
+        {:terminal, state}
+
+      Keyword.get(opts, :check_liveness, true) and native_runtime_dispatched?(doc) ->
+        case probe_native_session_status(meeting_id, state) do
+          {:ok, :live} ->
+            {:active, Map.put(state, "runtime_liveness", "live")}
+
+          {:ok, :none} ->
+            fenced_converge_active_meeting(meeting_id, state)
+
+          _unavailable ->
+            {:active, Map.put(state, "runtime_liveness", "unavailable")}
+        end
+
+      true ->
+        {:active, state}
+    end
+  end
+
+  defp fenced_converge_active_meeting(meeting_id, fallback_state) do
+    now_s = SystemsClock.system_time(:second)
+
+    case claim_native_liveness_probe(meeting_id, to_string(node())) do
+      {:ok, generation, fresh_doc} ->
+        fresh_state = stringify(fresh_doc["state"] || %{})
+
+        cond do
+          fresh_state["status"] in SalixMeet.RuntimeEvents.terminal_statuses() ->
+            {:terminal, fresh_state}
+
+          not native_runtime_dispatched?(fresh_doc) ->
+            {:active, fresh_state}
+
+          true ->
+            case probe_native_session_status(meeting_id, fresh_state) do
+              {:ok, :none} ->
+                case converge_native_runtime_lost(meeting_id,
+                       generation: generation,
+                       now_s: now_s,
+                       expected_native_node: fresh_state["native_node"],
+                       expected_dispatch_generation:
+                         get_in(fresh_state, ["join_dispatch", "generation"])
+                     ) do
+                  {:ok, :retryable, updated_doc, _etag} ->
+                    {:active, stringify(updated_doc["state"] || %{})}
+
+                  {:ok, _outcome, converged_doc, _etag} ->
+                    {:terminal, stringify(converged_doc["state"] || %{})}
+
+                  {:error, :already_terminal} ->
+                    reread_meeting_liveness(meeting_id, fresh_state, "unavailable")
+
+                  _other ->
+                    reread_meeting_liveness(meeting_id, fresh_state, "unavailable")
+                end
+
+              {:ok, :live} ->
+                _ = refresh_native_liveness(meeting_id, now_s, generation)
+                {:active, Map.put(fresh_state, "runtime_liveness", "live")}
+
+              _unavailable ->
+                {:active, Map.put(fresh_state, "runtime_liveness", "unavailable")}
+            end
+        end
+
+      {:error, :not_native_dispatched} ->
+        reread_meeting_liveness(meeting_id, fallback_state, nil)
+
+      _other ->
+        reread_meeting_liveness(meeting_id, fallback_state, "unavailable")
+    end
+  end
+
+  defp reread_meeting_liveness(meeting_id, fallback_state, fallback_liveness) do
+    case get(meeting_id) do
+      {:ok, doc, _etag} ->
+        state = stringify(doc["state"] || %{})
+
+        cond do
+          state["status"] in SalixMeet.RuntimeEvents.terminal_statuses() ->
+            {:terminal, state}
+
+          is_binary(fallback_liveness) and native_runtime_dispatched?(doc) ->
+            {:active, Map.put(state, "runtime_liveness", fallback_liveness)}
+
+          true ->
+            {:active, state}
+        end
+
+      _ ->
+        if is_binary(fallback_liveness),
+          do: {:active, Map.put(fallback_state, "runtime_liveness", fallback_liveness)},
+          else: {:active, fallback_state}
+    end
+  end
+
+  defp probe_native_session_status(meeting_id, state) do
+    SalixMeet.Ports.MeetingDispatch.session_status(%{
+      "meeting_id" => meeting_id,
+      "group_id" => state["group_id"],
+      "connect_id" => state["connect_id"],
+      "runtime_source" => state["runtime_source"],
+      "native_node" => state["native_node"],
+      "timeout_ms" => 1_500
+    })
+  rescue
+    _ -> {:ok, :unavailable}
+  catch
+    _, _ -> {:ok, :unavailable}
   end
 
   @doc "Read the meeting state object."
@@ -637,13 +780,6 @@ defmodule SalixMeet.Store do
   claimed generation, so exactly one probe's answer can act. A claim older
   than the probe TTL is stealable (its holder crashed mid-probe); the stale
   holder's late decision then loses the generation fence.
-
-  Modeled in `tla/salix/MeetingWatchdogProbe.tla`: the claim/steal/fenced-
-  decision transitions here must stay in sync with that spec. Safety is
-  `NoKillOverCurrentLiveAnswer` and `NoKillAfterAnchor`; progress is the
-  fault-free `EventuallySettled` theorem, where this TTL steal is the
-  load-bearing recovery for a holder that crashed mid-probe
-  (`_NoStealNoProgress` is its expected liveness counterexample).
   """
   @spec claim_watchdog_probe(String.t(), String.t(), keyword()) ::
           {:ok, String.t()} | {:error, term()}
@@ -691,8 +827,7 @@ defmodule SalixMeet.Store do
   Record a definitely-live runtime answer under the probe fence, pushing the
   watchdog anchor forward and releasing the probe claim. A generation mismatch
   means another sweep stole the probe; the late answer is dropped as
-  `{:error, :fenced}`. Modeled as the `LiveReadProceed`/`LiveReadDropped` and
-  `LiveCas*` transitions of `tla/salix/MeetingWatchdogProbe.tla`.
+  `{:error, :fenced}`.
   """
   def refresh_runtime_liveness(id, now_s, generation)
       when is_integer(now_s) and is_binary(generation) do
@@ -730,10 +865,7 @@ defmodule SalixMeet.Store do
   (or a liveness refresh) wins over a stale sweep decision. A meeting without
   a provider thread is terminalized with its delivery already closed as
   `failed_terminal` — publishing to a missing thread would only open a new
-  retry loop. Modeled as the `KillReadProceed`/`KillReadDropped` and
-  `KillCas*` transitions of `tla/salix/MeetingWatchdogProbe.tla`, whose
-  `NoKillOverCurrentLiveAnswer` invariant is exactly the generation-fence
-  requirement here.
+  retry loop.
   """
   @spec mark_runtime_lost(String.t(), keyword()) :: result() | {:error, term()}
   def mark_runtime_lost(id, opts \\ []), do: do_mark_runtime_lost(id, opts, 8)
@@ -785,6 +917,267 @@ defmodule SalixMeet.Store do
     end
   end
 
+  @doc false
+  def native_runtime_dispatched?(doc) when is_map(doc) do
+    state = stringify(doc["state"] || %{})
+    dispatch = stringify(state["join_dispatch"] || %{})
+
+    state["status"] not in @terminal_statuses and
+      state["runtime_source"] == "native_runtime" and
+      dispatch["status"] == "dispatched" and
+      trim(state["native_node"]) != ""
+  end
+
+  def native_runtime_dispatched?(_doc), do: false
+
+  @doc false
+  @spec join_dispatch_in_progress?(map(), integer()) :: boolean()
+  def join_dispatch_in_progress?(state, now \\ now_ms()) when is_map(state) do
+    dispatch = stringify(state["join_dispatch"] || %{})
+    dispatch["status"] == "dispatching" and not stale_dispatching?(dispatch, now)
+  end
+
+  @doc false
+  @spec claim_native_liveness_probe(String.t(), String.t(), keyword()) ::
+          {:ok, String.t(), doc()} | {:error, term()}
+  def claim_native_liveness_probe(id, node, opts \\ []),
+    do: do_claim_native_liveness_probe(id, node, opts, 8)
+
+  defp do_claim_native_liveness_probe(_id, _node, _opts, 0), do: {:error, :lost}
+
+  defp do_claim_native_liveness_probe(id, node, opts, retries) do
+    now = opts[:now] || now_ms()
+    probe_ttl = opts[:probe_ttl_ms] || @watchdog_probe_ttl_ms
+
+    with {:ok, doc, etag} <- get(id) do
+      state = stringify(doc["state"] || %{})
+      probe = stringify(state["watchdog_probe"] || %{})
+
+      cond do
+        not native_runtime_dispatched?(doc) ->
+          {:error, :not_native_dispatched}
+
+        is_integer(probe["claimed_at"]) and probe["claimed_at"] > now - probe_ttl ->
+          {:error, :probe_held}
+
+        true ->
+          generation = SalixStore.Crypto.hex(SystemsRuntime.Proc.random_bytes(12))
+
+          next_state =
+            Map.put(state, "watchdog_probe", %{
+              "node" => node,
+              "generation" => generation,
+              "dispatch_generation" => get_in(state, ["join_dispatch", "generation"]),
+              "claimed_at" => now
+            })
+
+          case cas_put(id, Map.put(doc, "state", next_state), etag) do
+            {:ok, updated_doc, _etag} -> {:ok, generation, updated_doc}
+            {:error, :lost} -> do_claim_native_liveness_probe(id, node, opts, retries - 1)
+            other -> other
+          end
+      end
+    end
+  end
+
+  @doc false
+  def refresh_native_liveness(id, now_s, generation)
+      when is_integer(now_s) and is_binary(generation) do
+    with {:ok, doc, _etag} <- get(id),
+         :ok <- require_watchdog_probe(doc, generation) do
+      update_state_retrying(id, fn state ->
+        state = stringify(state || %{})
+
+        cond do
+          state["status"] in @terminal_statuses ->
+            state
+
+          get_in(state, ["watchdog_probe", "generation"]) != generation ->
+            state
+
+          true ->
+            last = state["last_seen_live_at"]
+
+            state =
+              if not is_integer(last) or now_s - last > 30 do
+                Map.put(state, "last_seen_live_at", now_s)
+              else
+                state
+              end
+
+            state
+            |> Map.delete("runtime_unavailable_since")
+            |> Map.delete("watchdog_probe")
+        end
+      end)
+    end
+  end
+
+  @doc false
+  def mark_native_runtime_unavailable(id, now_s, generation)
+      when is_integer(now_s) and is_binary(generation) do
+    with {:ok, doc, _etag} <- get(id),
+         :ok <- require_watchdog_probe(doc, generation) do
+      update_state_retrying(id, fn state ->
+        state = stringify(state || %{})
+
+        cond do
+          state["status"] in @terminal_statuses ->
+            state
+
+          get_in(state, ["watchdog_probe", "generation"]) != generation ->
+            state
+
+          true ->
+            state =
+              if is_integer(state["runtime_unavailable_since"]) do
+                state
+              else
+                Map.put(state, "runtime_unavailable_since", now_s)
+              end
+
+            Map.delete(state, "watchdog_probe")
+        end
+      end)
+    end
+  end
+
+  @doc false
+  @spec converge_native_runtime_lost(String.t(), keyword()) ::
+          {:ok, :done | :failed, doc(), SalixStore.S3.etag()} | {:error, term()}
+  def converge_native_runtime_lost(id, opts \\ []),
+    do: do_converge_native_runtime_lost(id, opts, 8)
+
+  defp do_converge_native_runtime_lost(_id, _opts, 0), do: {:error, :lost}
+
+  defp do_converge_native_runtime_lost(id, opts, retries) do
+    now_s = opts[:now_s] || div(opts[:now] || now_ms(), 1000)
+    fenced? = Keyword.get(opts, :fenced, true)
+    expected_node = opts[:expected_native_node]
+    grace_s = opts[:require_unavailable_grace_s]
+    cutoff_s = opts[:cutoff_s] || @watchdog_cutoff_s
+
+    with {:ok, doc, etag} <- get(id),
+         :ok <-
+           if(fenced?,
+             do: require_watchdog_probe(doc, Keyword.fetch!(opts, :generation)),
+             else: :ok
+           ) do
+      state = stringify(doc["state"] || %{})
+
+      expected_dispatch_gen =
+        opts[:expected_dispatch_generation] ||
+          get_in(state, ["watchdog_probe", "dispatch_generation"])
+
+      current_dispatch_gen = get_in(state, ["join_dispatch", "generation"])
+
+      grace_satisfied? =
+        not is_integer(grace_s) or
+          match?({:eligible, _}, watchdog_eligibility(doc, now_s, cutoff_s)) or
+          (is_integer(state["runtime_unavailable_since"]) and
+             now_s - state["runtime_unavailable_since"] >= grace_s)
+
+      cond do
+        state["status"] in @terminal_statuses ->
+          {:error, :already_terminal}
+
+        not native_runtime_dispatched?(doc) ->
+          {:error, :fenced}
+
+        is_binary(expected_dispatch_gen) and expected_dispatch_gen != "" and
+            current_dispatch_gen != expected_dispatch_gen ->
+          {:error, :fenced}
+
+        is_binary(expected_node) and expected_node != "" and
+            state["native_node"] != expected_node ->
+          {:error, :native_node_changed}
+
+        not grace_satisfied? ->
+          {:error, :grace_not_elapsed}
+
+        true ->
+          dispatch = stringify(state["join_dispatch"] || %{})
+
+          {outcome_status, next_state} =
+            cond do
+              SalixMeet.RuntimeEvents.has_recorded_content?(state) ->
+                next =
+                  state
+                  |> Map.drop(~w(native_node watchdog_probe runtime_unavailable_since))
+                  |> Map.put("status", "done")
+                  |> Map.put(
+                    "joined_at",
+                    SalixMeet.RuntimeEvents.effective_joined_at(state, now_s)
+                  )
+                  |> Map.put("left_at", state["left_at"] || now_s)
+
+                {:done, next}
+
+              not SalixMeet.RuntimeEvents.valid_unix_seconds?(state["joined_at"]) and
+                calendar_autojoin_meeting?(id, state) and
+                not join_abandoned?(state, dispatch) and
+                join_attempts(dispatch) < @join_max_attempts and
+                is_integer(state["end_at"]) and now_s < state["end_at"] ->
+                retryable_dispatch =
+                  Map.merge(dispatch, %{
+                    "status" => "failed",
+                    "completed_at" => opts[:now] || now_ms(),
+                    "last_error" => ":runtime_lost"
+                  })
+
+                next =
+                  state
+                  |> Map.drop(~w(native_node watchdog_probe runtime_unavailable_since))
+                  |> Map.put("join_dispatch", retryable_dispatch)
+
+                {:retryable, next}
+
+              true ->
+                next =
+                  state
+                  |> Map.drop(~w(native_node watchdog_probe runtime_unavailable_since))
+                  |> Map.put("status", "failed")
+                  |> Map.put("left_at", state["left_at"] || now_s)
+                  |> Map.put("error", "meeting runtime lost before it reported completion")
+                  |> Map.put("watchdog", %{
+                    "reason" => "runtime_lost",
+                    "terminalized_at" => now_s
+                  })
+
+                next =
+                  if provider_thread_present?(state) do
+                    next
+                  else
+                    put_delivery(next, %{
+                      "status" => "failed_terminal",
+                      "failure_kind" => "runtime_lost_no_thread",
+                      "error" => "meeting runtime lost; no provider thread to notify",
+                      "updated_at" => now_ms()
+                    })
+                  end
+
+                {:failed, next}
+            end
+
+          case cas_put(id, Map.put(doc, "state", next_state), etag) do
+            {:ok, updated_doc, updated_etag} ->
+              {:ok, outcome_status, updated_doc, updated_etag}
+
+            {:error, :lost} ->
+              do_converge_native_runtime_lost(id, opts, retries - 1)
+
+            other ->
+              other
+          end
+      end
+    end
+  end
+
+  defp calendar_autojoin_meeting?(id, state) do
+    (is_binary(id) and String.starts_with?(id, "mtg-cal-")) or
+      get_in(state, ["source", "kind"]) == "calendar"
+  end
+
   defp provider_thread_present?(state) do
     case state["provider"] do
       "slack" ->
@@ -796,6 +1189,14 @@ defmodule SalixMeet.Store do
 
       "lark" ->
         stringify(state["lark_ref"] || %{}) |> map_size() > 0
+
+      "comma" ->
+        ref = stringify(state["comma_ref"] || %{})
+
+        trim(ref["conversation_id"]) != "" or
+          trim(ref["task_conversation_id"]) != "" or
+          ref["personal_bot"] == true or
+          map_size(stringify(ref["channel_origin"] || %{})) > 0
 
       _other ->
         false
@@ -912,9 +1313,15 @@ defmodule SalixMeet.Store do
           )
 
         true ->
-          {:error, :not_claimable}
+          not_claimable_error(doc, opts)
       end
     end
+  end
+
+  defp not_claimable_error(doc, opts) do
+    if Keyword.get(opts, :return_doc_on_not_claimable, false),
+      do: {:error, {:not_claimable, doc}},
+      else: {:error, :not_claimable}
   end
 
   defp claim_delivery_from_terminal_read(
@@ -968,8 +1375,8 @@ defmodule SalixMeet.Store do
       {:ok, doc, etag, claim} ->
         {:ok, :activation, doc, etag, claim}
 
-      {:error, :not_claimable} = error ->
-        error
+      {:error, :not_claimable} ->
+        not_claimable_error(doc, opts)
 
       {:error, reason} ->
         {:error, {:activation, reason}}
@@ -1266,7 +1673,10 @@ defmodule SalixMeet.Store do
                 "attempt_count" => join_attempts(dispatch) + 1
               }
 
-              next_state = Map.put(state, "join_dispatch", claimed)
+              next_state =
+                state
+                |> Map.drop(~w(watchdog_probe runtime_unavailable_since))
+                |> Map.put("join_dispatch", claimed)
 
               case cas_put(id, Map.put(doc, "state", next_state), etag) do
                 {:ok, claimed_doc, claimed_etag} ->
@@ -1292,7 +1702,11 @@ defmodule SalixMeet.Store do
                 "attempt_count" => join_attempts(dispatch) + live_bump
               }
 
-              next_state = Map.put(state, "join_dispatch", converged)
+              next_state =
+                state
+                |> Map.drop(~w(watchdog_probe runtime_unavailable_since))
+                |> Map.put("last_seen_live_at", div(now, 1_000))
+                |> Map.put("join_dispatch", converged)
 
               case cas_put(id, Map.put(doc, "state", next_state), etag) do
                 {:ok, converged_doc, converged_etag} ->
@@ -1341,6 +1755,7 @@ defmodule SalixMeet.Store do
 
           next_state =
             state
+            |> Map.drop(~w(watchdog_probe runtime_unavailable_since))
             |> mark_join_requested(now)
             |> Map.put("join_dispatch", claimed)
 
@@ -1367,28 +1782,87 @@ defmodule SalixMeet.Store do
     end
   end
 
-  defp do_checkpoint_join_dispatch(_id, _generation, _outcome, _opts, 0),
+  defp do_checkpoint_join_dispatch(
+         id,
+         generation,
+         outcome,
+         opts,
+         retries,
+         last_terminal_doc \\ nil
+       )
+
+  defp do_checkpoint_join_dispatch(_id, _generation, _outcome, _opts, 0, nil),
     do: {:error, :lost}
 
-  defp do_checkpoint_join_dispatch(id, generation, outcome, opts, retries) do
-    with {:ok, doc, etag} <- get(id),
-         state = stringify(doc["state"] || %{}),
-         dispatch = stringify(state["join_dispatch"] || %{}),
-         true <-
-           dispatch["status"] == "dispatching" and dispatch["generation"] == generation do
-      completed_at = opts[:now] || now_ms()
-      {next_doc, next_state} = checkpointed_join(doc, state, dispatch, outcome, completed_at)
+  defp do_checkpoint_join_dispatch(_id, _generation, _outcome, _opts, 0, last_terminal_doc),
+    do: {:error, {:terminal_checkpoint_failed, last_terminal_doc, :lost}}
 
-      case cas_put(id, Map.put(next_doc, "state", next_state), etag) do
-        {:error, :lost} ->
-          do_checkpoint_join_dispatch(id, generation, outcome, opts, retries - 1)
+  defp do_checkpoint_join_dispatch(id, generation, outcome, opts, retries, last_terminal_doc) do
+    case get(id) do
+      {:ok, doc, etag} ->
+        state = stringify(doc["state"] || %{})
+        dispatch = stringify(state["join_dispatch"] || %{})
+        completed_at = opts[:now] || now_ms()
 
-        other ->
-          other
-      end
-    else
-      false -> {:error, :fenced}
-      {:error, _} = error -> error
+        owns_dispatch? =
+          dispatch["status"] == "dispatching" and dispatch["generation"] == generation
+
+        cond do
+          outcome == :dispatched and state["status"] in @terminal_statuses ->
+            comp_token = SalixStore.Crypto.hex(SystemsRuntime.Proc.random_bytes(8))
+
+            next_dispatch =
+              if owns_dispatch? do
+                dispatch
+                |> Map.put("status", "abandoned")
+                |> Map.put("completed_at", completed_at)
+                |> Map.put("last_error", ":terminal_meeting")
+              else
+                dispatch
+              end
+
+            next_state =
+              state
+              |> Map.put("join_dispatch", next_dispatch)
+              |> Map.put("pending_compensating_leave", comp_token)
+              |> Map.delete("compensating_leave_unreachable_since")
+              |> Map.delete("pending_immediate_join")
+              |> Map.delete("pending_start_notice")
+              |> Map.delete("pending_trigger")
+              |> Map.delete("pending_triggers")
+
+            case cas_put(id, Map.put(doc, "state", next_state), etag) do
+              {:ok, terminal_doc, _abandoned_etag} ->
+                {:error, {:terminal_meeting, terminal_doc, comp_token}}
+
+              {:error, :lost} when retries > 1 ->
+                do_checkpoint_join_dispatch(id, generation, outcome, opts, retries - 1, doc)
+
+              {:error, reason} ->
+                {:error, {:terminal_checkpoint_failed, doc, reason}}
+            end
+
+          owns_dispatch? ->
+            {next_doc, next_state} =
+              checkpointed_join(doc, state, dispatch, outcome, completed_at)
+
+            case cas_put(id, Map.put(next_doc, "state", next_state), etag) do
+              {:error, :lost} ->
+                do_checkpoint_join_dispatch(id, generation, outcome, opts, retries - 1)
+
+              other ->
+                other
+            end
+
+          true ->
+            {:error, :fenced}
+        end
+
+      {:error, reason} when not is_nil(last_terminal_doc) ->
+        {:error, {:terminal_checkpoint_failed, last_terminal_doc, reason}}
+
+      {:error, reason} ->
+        {:error, reason}
     end
   end
 
@@ -1579,7 +2053,8 @@ defmodule SalixMeet.Store do
     # watchdog) converges it.
     dispatch = stringify(state["join_dispatch"] || %{})
 
-    if join_attempts(dispatch) >= @join_max_attempts do
+    if join_attempts(dispatch) >= @join_max_attempts and
+         state["status"] not in (["active", "processing"] ++ @terminal_statuses) do
       state
       |> Map.put("status", "failed")
       |> Map.put("error", inspect(reason))
@@ -1716,7 +2191,8 @@ defmodule SalixMeet.Store do
       google_meet_code(state["meet_url"]) == code and
       status not in @terminal_statuses and
       not join_abandoned?(state, dispatch) and
-      (status in ~w(active processing) or dispatch["status"] in ~w(dispatching dispatched))
+      (status in ~w(active processing) or dispatch["status"] in ~w(dispatching dispatched) or
+         state["pending_immediate_join"] == true)
   end
 
   defp project_existing(%{"id" => meeting_id, "state" => %{"group_id" => group_id}})

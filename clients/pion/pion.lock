@@ -550,8 +550,8 @@ subdir = ""
 [[package]]
 name = "sqlite"
 git = "https://github.com/AFK-surf/pion-packages.git"
-ref = "tag:sqlite-v0.1.29"
-rev = "376cc1f2c70369ed9b66db7fca8f2557c8d545f8"
+ref = "tag:sqlite-v0.1.33"
+rev = "856488ebe19dffa8e5a8f4f431c97fa0b5250750"
 subdir = "packages/sqlite"
 
 [[package]]

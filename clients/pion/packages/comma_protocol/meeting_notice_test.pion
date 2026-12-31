@@ -1,0 +1,16 @@
+import "json"
+
+test "only desktop meeting messages are notices" {
+  let kind = fn(t : String, w : String, more : String) {
+    let raw = "{\"message_id\":\"m\",\"kind\":\"message\",\"actor_type\":\"agent\",\"metadata\":{\"message_type\":\"" + t + "\"},\"content\":[{\"type\":\"text\",\"text\":\"" + w + "\"}]" + more + "}"
+    let j = match json::parse(raw) { Ok(v) => v; _ => abort("json") }
+    match decode_message(j, "$") { Ok(m) => meeting_message_kind(m); _ => abort("message") }
+  }
+  let opening = " Meeting detected. Waiting for recording. "
+  debug_assert(kind("meeting_context", opening, "") == Some("awaiting_recording"), "desktop")
+  debug_assert(kind("meeting_context", opening, ",\"platform_message\":{}") == None, "platform")
+  debug_assert(kind("meeting_context", "Sending Robin to join the meeting…", "") == None, "cloud")
+  debug_assert(kind("meeting_recording", "Meeting audio saved. Smart summary is off.", "") == Some("recording_saved_summary_off"), "summary off")
+  debug_assert(kind("meeting_recording_failed", "error", "") == Some("recording_failed"), "failure")
+  debug_assert(kind("meeting_recording", "Process this saved meeting recording in THIS Task.", "") == Some("recording_instructions"), "worker")
+}

@@ -29,6 +29,27 @@ defmodule SalixMeet.WatchdogTerminalizationTest do
     end
   end
 
+  defmodule WatchdogCommaChat do
+    def post(_group_id, _conversation_id, _agent_id, key, _text),
+      do: {:ok, %{"message_id" => key}}
+
+    def ensure_meeting_task(_group_id, _attrs), do: {:ok, nil}
+
+    def sync_live_status(group_id, state, phase) do
+      SystemsRuntime.Proc.send(
+        SystemsRuntime.fetch_env!(:salix_meet, :watchdog_test_pid),
+        {:comma_live_status, group_id, state["meeting_id"], phase}
+      )
+
+      :ok
+    end
+
+    def post_channel_reply(_group_id, _channel_origin, _agent_id, _kind, _text),
+      do: {:ok, %{"sent" => true}}
+
+    def publish_artifacts(_meeting_id, _state, _artifacts), do: {:ok, []}
+  end
+
   setup do
     previous_backend = SystemsRuntime.get_env(:salix_store, :s3_backend)
     previous_dispatch = SystemsRuntime.get_env(:salix_meet, :meeting_dispatch_mod)
@@ -450,5 +471,503 @@ defmodule SalixMeet.WatchdogTerminalizationTest do
   end
 
   describe "bounded retry convergence" do
+  end
+
+  describe "native runtime rolling-restart liveness convergence" do
+    defp seed_native_dispatched_meeting(opts) do
+      now_s = Keyword.fetch!(opts, :now_s)
+      meeting_id = "mtg-native-live-#{SystemsRuntime.Proc.unique_integer([:positive])}"
+      meet_url = Keyword.get(opts, :meet_url, "https://meet.google.com/abc-defg-hij")
+      captions = Keyword.get(opts, :captions, [])
+
+      state =
+        %{
+          "meeting_id" => meeting_id,
+          "tenant_id" => "ten-native",
+          "group_id" => Keyword.get(opts, :group_id, "grp-native"),
+          "provider" => "slack",
+          "connect_id" => "conn-native",
+          "meet_url" => meet_url,
+          "runtime_source" => "native_runtime",
+          "native_node" => "old-pod@10.0.0.1",
+          "status" => "active",
+          "join_requested_at" => (now_s - 300) * 1_000,
+          "joined_at" => now_s - 290,
+          "join_dispatch" => %{"status" => "dispatched", "attempt_count" => 1},
+          "slack_ref" => %{"channel_id" => "C1", "thread_ts" => "222.333"},
+          "captions" => captions
+        }
+        |> Map.merge(Keyword.get(opts, :extra_state, %{}))
+
+      assert {:ok, _doc, _etag} = Store.create_once(meeting_id, state: state)
+      meeting_id
+    end
+
+    test "lost native_runtime with >100 captions converges immediately on :none to done, unblocks rejoin, and rejects late callbacks" do
+      now_s = SystemsClock.system_time(:second)
+      group_id = "grp-native-done-#{SystemsRuntime.Proc.unique_integer([:positive])}"
+      meet_url = "https://meet.google.com/rst-uvwx-yza"
+
+      captions =
+        for i <- 1..105 do
+          %{"speaker" => "Alice", "text" => "line #{i}", "timestamp" => now_s - 200 + i}
+        end
+
+      meeting_id =
+        seed_native_dispatched_meeting(
+          now_s: now_s,
+          group_id: group_id,
+          meet_url: meet_url,
+          captions: captions
+        )
+
+      SystemsRuntime.put_env(:salix_meet, :watchdog_test_answer, {:ok, :none})
+
+      ExUnit.CaptureLog.capture_log(fn ->
+        assert :watchdog_terminalized = Delivery.deliver_one(meeting_id, watchdog_now_s: now_s)
+      end)
+
+      assert {:ok, doc, _etag} = Store.get(meeting_id)
+      assert doc["state"]["status"] == "done"
+      assert is_integer(doc["state"]["left_at"])
+      refute Map.has_key?(doc["state"], "native_node")
+      assert :not_found = Store.find_active_google_meet(group_id, meet_url)
+
+      # Late callback cannot overwrite terminal status.
+      late = %{
+        "type" => "meeting_runtime_update",
+        "meeting_id" => meeting_id,
+        "status" => "failed",
+        "error" => "late error"
+      }
+
+      assert {:ok, prepared} = RuntimeEvents.prepare(%{}, late)
+
+      ExUnit.CaptureLog.capture_log(fn ->
+        assert :ok = RuntimeEvents.apply(prepared, "native-late-failed")
+      end)
+
+      assert {:ok, after_late, _} = Store.get(meeting_id)
+      assert after_late["state"]["status"] == "done"
+      assert after_late["state"]["late_runtime_status"]["status"] == "failed"
+    end
+
+    test "unreachable native_runtime with captions waits out grace period then converges to done" do
+      now_s = SystemsClock.system_time(:second)
+
+      meeting_id =
+        seed_native_dispatched_meeting(
+          now_s: now_s,
+          captions: [%{"speaker" => "Alice", "text" => "recorded", "timestamp" => now_s - 100}]
+        )
+
+      SystemsRuntime.put_env(:salix_meet, :watchdog_test_answer, {:ok, :unavailable})
+
+      # First sweep records runtime_unavailable_since and skips.
+      assert :skipped =
+               Delivery.deliver_one(meeting_id,
+                 watchdog_now_s: now_s,
+                 native_unavailable_grace_s: 60
+               )
+
+      assert {:ok, doc1, _} = Store.get(meeting_id)
+      assert doc1["state"]["status"] == "active"
+      assert doc1["state"]["runtime_unavailable_since"] == now_s
+
+      # Within grace period: still skipped.
+      assert :skipped =
+               Delivery.deliver_one(meeting_id,
+                 watchdog_now_s: now_s + 30,
+                 native_unavailable_grace_s: 60
+               )
+
+      # Past grace period: converges to done.
+      ExUnit.CaptureLog.capture_log(fn ->
+        assert :watchdog_terminalized =
+                 Delivery.deliver_one(meeting_id,
+                   watchdog_now_s: now_s + 60,
+                   native_unavailable_grace_s: 60
+                 )
+      end)
+
+      assert {:ok, doc2, _} = Store.get(meeting_id)
+      assert doc2["state"]["status"] == "done"
+      refute Map.has_key?(doc2["state"], "runtime_unavailable_since")
+      refute Map.has_key?(doc2["state"], "native_node")
+    end
+
+    test "lost native_runtime without recorded content converges to failed runtime_lost" do
+      now_s = SystemsClock.system_time(:second)
+      meeting_id = seed_native_dispatched_meeting(now_s: now_s, captions: [])
+
+      SystemsRuntime.put_env(:salix_meet, :watchdog_test_answer, {:ok, :none})
+
+      ExUnit.CaptureLog.capture_log(fn ->
+        assert :watchdog_terminalized = Delivery.deliver_one(meeting_id, watchdog_now_s: now_s)
+      end)
+
+      assert {:ok, doc, _} = Store.get(meeting_id)
+      assert doc["state"]["status"] == "failed"
+      assert doc["state"]["left_at"] == now_s
+      assert doc["state"]["watchdog"]["reason"] == "runtime_lost"
+      refute Map.has_key?(doc["state"], "native_node")
+    end
+
+    test "healthy live native_runtime meeting within 30s does not write watchdog_probe or change ETag" do
+      now_s = SystemsClock.system_time(:second)
+      meeting_id = seed_native_dispatched_meeting(now_s: now_s, captions: [])
+
+      assert {:ok, _doc, _etag} =
+               Store.update_state_retrying(meeting_id, fn state ->
+                 Map.put(state, "last_seen_live_at", now_s - 10)
+               end)
+
+      assert {:ok, before_doc, before_etag} = Store.get(meeting_id)
+      SystemsRuntime.put_env(:salix_meet, :watchdog_test_answer, {:ok, :live})
+
+      assert :skipped = Delivery.deliver_one(meeting_id, watchdog_now_s: now_s)
+
+      assert {:ok, after_doc, after_etag} = Store.get(meeting_id)
+      assert after_etag == before_etag
+      assert after_doc == before_doc
+      refute Map.has_key?(after_doc["state"], "watchdog_probe")
+    end
+
+    test "find_active_google_meet immediately converges and unblocks when native_runtime reports :none" do
+      now_s = SystemsClock.system_time(:second)
+      group_id = "grp-rejoin-#{SystemsRuntime.Proc.unique_integer([:positive])}"
+      meet_url = "https://meet.google.com/bcd-efgh-ijk"
+
+      meeting_id =
+        seed_native_dispatched_meeting(
+          now_s: now_s,
+          group_id: group_id,
+          meet_url: meet_url,
+          captions: [%{"speaker" => "Bob", "text" => "still captured", "timestamp" => now_s - 50}]
+        )
+
+      SystemsRuntime.put_env(:salix_meet, :watchdog_test_answer, {:ok, :live})
+      assert {:ok, ^meeting_id, _state} = Store.find_active_google_meet(group_id, meet_url)
+
+      SystemsRuntime.put_env(:salix_meet, :watchdog_test_answer, {:ok, :none})
+      assert :not_found = Store.find_active_google_meet(group_id, meet_url)
+
+      assert {:ok, doc, _} = Store.get(meeting_id)
+      assert doc["state"]["status"] == "done"
+      refute Map.has_key?(doc["state"], "native_node")
+    end
+
+    test "find_active_google_meet fails closed when watchdog_probe is held" do
+      now_s = SystemsClock.system_time(:second)
+      group_id = "grp-held-#{SystemsRuntime.Proc.unique_integer([:positive])}"
+      meet_url = "https://meet.google.com/cde-fghi-jkl"
+
+      meeting_id =
+        seed_native_dispatched_meeting(
+          now_s: now_s,
+          group_id: group_id,
+          meet_url: meet_url
+        )
+
+      assert {:ok, _gen, _doc} =
+               Store.claim_native_liveness_probe(meeting_id, "other-node@10.0.0.9")
+
+      SystemsRuntime.put_env(:salix_meet, :watchdog_test_answer, {:ok, :none})
+      assert {:ok, ^meeting_id, _state} = Store.find_active_google_meet(group_id, meet_url)
+
+      assert {:ok, doc, _} = Store.get(meeting_id)
+      assert doc["state"]["status"] == "active"
+    end
+
+    test "old watchdog probe cannot kill a newly claimed join_dispatch round" do
+      now_s = SystemsClock.system_time(:second)
+      meeting_id = seed_native_dispatched_meeting(now_s: now_s, captions: [])
+
+      assert {:ok, old_gen, _doc} =
+               Store.claim_native_liveness_probe(meeting_id, "old-watchdog@10.0.0.1")
+
+      # Mark current join_dispatch as failed so a new retry round can claim it.
+      assert {:ok, _doc, _etag} =
+               Store.update_state_retrying(meeting_id, fn state ->
+                 put_in(state, ["join_dispatch", "status"], "failed")
+               end)
+
+      assert {:ok, :claimed, claimed_doc, _etag, _dispatch} =
+               Store.claim_join_dispatch(
+                 meeting_id,
+                 %{"generation" => "gen-retry-2", "claimed_by" => "node-2"},
+                 liveness: :none
+               )
+
+      refute Map.has_key?(claimed_doc["state"], "watchdog_probe")
+      refute Map.has_key?(claimed_doc["state"], "runtime_unavailable_since")
+
+      assert {:error, :fenced} =
+               Store.converge_native_runtime_lost(meeting_id,
+                 generation: old_gen,
+                 now_s: now_s,
+                 expected_native_node: "pod-1@10.0.0.1"
+               )
+
+      assert {:ok, doc, _etag} = Store.get(meeting_id)
+      assert doc["state"]["status"] == "active"
+      assert get_in(doc, ["state", "join_dispatch", "generation"]) == "gen-retry-2"
+    end
+
+    test "converge_native_runtime_lost rejects stale unavailable grace after concurrent :live refresh" do
+      now_s = SystemsClock.system_time(:second)
+      meeting_id = seed_native_dispatched_meeting(now_s: now_s, captions: [])
+
+      assert {:ok, _doc, _etag} =
+               Store.update_state_retrying(meeting_id, fn state ->
+                 Map.put(state, "runtime_unavailable_since", now_s - 120)
+               end)
+
+      # Worker B refreshes :live and clears runtime_unavailable_since.
+      assert {:ok, gen_b, _doc} = Store.claim_native_liveness_probe(meeting_id, "node-b")
+      assert {:ok, refreshed_doc, _etag} = Store.refresh_native_liveness(meeting_id, now_s, gen_b)
+      refute Map.has_key?(refreshed_doc["state"], "runtime_unavailable_since")
+
+      # Worker A claims a probe and tries to converge under require_unavailable_grace_s: 60.
+      assert {:ok, gen_a, _doc} = Store.claim_native_liveness_probe(meeting_id, "node-a")
+
+      assert {:error, :grace_not_elapsed} =
+               Store.converge_native_runtime_lost(meeting_id,
+                 generation: gen_a,
+                 now_s: now_s,
+                 expected_native_node: refreshed_doc["state"]["native_node"],
+                 require_unavailable_grace_s: 60
+               )
+
+      assert {:ok, doc, _etag} = Store.get(meeting_id)
+      assert doc["state"]["status"] == "active"
+    end
+
+    test "find_active_google_meet fails closed when native_node changes before fenced convergence" do
+      now_s = SystemsClock.system_time(:second)
+      group_id = "grp-race-#{SystemsRuntime.Proc.unique_integer([:positive])}"
+      meet_url = "https://meet.google.com/def-ghij-klm"
+
+      meeting_id =
+        seed_native_dispatched_meeting(
+          now_s: now_s,
+          group_id: group_id,
+          meet_url: meet_url
+        )
+
+      defmodule NodeChangeOnSecondProbeDispatch do
+        @behaviour SalixMeet.Ports.MeetingDispatch
+        @impl true
+        def join(_), do: {:error, :unused}
+        @impl true
+        def send_chat(_), do: {:error, :unused}
+        @impl true
+        def session_status(%{"meeting_id" => id}) do
+          count = SystemsRuntime.get_env(:salix_meet, :probe_race_count, 0) + 1
+          SystemsRuntime.put_env(:salix_meet, :probe_race_count, count)
+
+          if count == 2 do
+            {:ok, _doc, _etag} =
+              Store.update_state_retrying(id, &Map.put(&1, "native_node", "new-pod@10.0.0.2"))
+          end
+
+          {:ok, :none}
+        end
+      end
+
+      prev = SystemsRuntime.get_env(:salix_meet, :meeting_dispatch_mod)
+      SystemsRuntime.put_env(:salix_meet, :meeting_dispatch_mod, NodeChangeOnSecondProbeDispatch)
+      SystemsRuntime.put_env(:salix_meet, :probe_race_count, 0)
+
+      on_exit(fn ->
+        if is_nil(prev),
+          do: SystemsRuntime.delete_env(:salix_meet, :meeting_dispatch_mod),
+          else: SystemsRuntime.put_env(:salix_meet, :meeting_dispatch_mod, prev)
+
+        SystemsRuntime.delete_env(:salix_meet, :probe_race_count)
+      end)
+
+      assert {:ok, ^meeting_id, state} = Store.find_active_google_meet(group_id, meet_url)
+      assert state["native_node"] == "new-pod@10.0.0.2"
+
+      assert {:ok, doc, _} = Store.get(meeting_id)
+      assert doc["state"]["status"] == "active"
+    end
+
+    test "claim_join_dispatch :live recovery clears stale watchdog_probe and runtime_unavailable_since" do
+      now_s = SystemsClock.system_time(:second)
+      meeting_id = seed_native_dispatched_meeting(now_s: now_s, captions: [])
+
+      # Put the meeting into a failed join_dispatch with stale unavailable_since (>60s) and probe.
+      assert {:ok, _doc, _etag} =
+               Store.update_state_retrying(meeting_id, fn state ->
+                 state
+                 |> Map.put("runtime_unavailable_since", now_s - 61)
+                 |> Map.put("watchdog_probe", %{"generation" => "old-probe", "owner" => "old"})
+                 |> Map.put("join_dispatch", %{
+                   "status" => "failed",
+                   "generation" => "gen-1",
+                   "attempt_count" => 1,
+                   "last_error" => "transient"
+                 })
+               end)
+
+      claim = %{"generation" => "gen-2", "claimed_by" => "node-recover"}
+
+      assert {:ok, :dispatched, recovered_doc, _etag, _dispatch} =
+               Store.claim_join_dispatch(meeting_id, claim, liveness: :live)
+
+      refute Map.has_key?(recovered_doc["state"], "watchdog_probe")
+      refute Map.has_key?(recovered_doc["state"], "runtime_unavailable_since")
+      assert is_integer(recovered_doc["state"]["last_seen_live_at"])
+
+      # A subsequent single :unavailable probe must not immediately kill the recovered meeting.
+      assert {:ok, gen, _doc} = Store.claim_native_liveness_probe(meeting_id, "node-a")
+
+      assert {:error, :grace_not_elapsed} =
+               Store.converge_native_runtime_lost(meeting_id,
+                 generation: gen,
+                 now_s: now_s,
+                 expected_native_node: recovered_doc["state"]["native_node"],
+                 expected_dispatch_generation: "gen-2",
+                 require_unavailable_grace_s: 60
+               )
+
+      assert {:ok, doc, _etag} = Store.get(meeting_id)
+      assert doc["state"]["status"] == "active"
+    end
+
+    test "lost native_runtime for comma personal_bot without transcript publishes terminal status and syncs live status failed" do
+      now_s = SystemsClock.system_time(:second)
+
+      overrides = [
+        {:salix_meet, :comma_chat_mod, WatchdogCommaChat},
+        {:salix_meet, :agent_runtime_mod, SalixMeet.TestAgentRuntime},
+        {:salix_meet, :provider_mod, SalixMeet.ProviderDispatcher},
+        {:salix_meet, :meeting_status_notifier_mod, SalixMeet.ProviderDispatcher}
+      ]
+
+      previous =
+        Enum.map(overrides, fn {app, key, value} ->
+          old = SystemsRuntime.fetch_env(app, key)
+          SystemsRuntime.put_env(app, key, value)
+          {app, key, old}
+        end)
+
+      on_exit(fn ->
+        Enum.each(previous, fn
+          {app, key, {:ok, value}} -> SystemsRuntime.put_env(app, key, value)
+          {app, key, :error} -> SystemsRuntime.delete_env(app, key)
+        end)
+      end)
+
+      tenant_id = SalixStore.Ids.new_tenant_id()
+      group_id = SalixStore.Ids.new_group_id(tenant_id)
+
+      assert {:ok, _} =
+               S3.put(
+                 Keys.ctl_group(group_id),
+                 Jason.encode!(%{
+                   "tenant_id" => tenant_id,
+                   "group_id" => group_id,
+                   "name" => "Workspace",
+                   "created_at" => now_s,
+                   "updated_at" => now_s
+                 }),
+                 if_none_match: "*"
+               )
+
+      assert {:ok, _meeting_agent} = SalixMeet.Runtime.start_for_group(tenant_id, group_id)
+
+      meeting_id =
+        seed_native_dispatched_meeting(
+          now_s: now_s,
+          group_id: group_id,
+          captions: [],
+          extra_state: %{
+            "tenant_id" => tenant_id,
+            "provider" => "comma",
+            "meeting_agent_id" => "agt-meet-comma",
+            "comma_ref" => %{
+              "personal_bot" => true,
+              "task_conversation_id" => "conv-task-1"
+            }
+          }
+        )
+
+      SystemsRuntime.put_env(:salix_meet, :watchdog_test_answer, {:ok, :none})
+
+      ExUnit.CaptureLog.capture_log(fn ->
+        assert :watchdog_terminalized = Delivery.deliver_one(meeting_id, watchdog_now_s: now_s)
+      end)
+
+      assert {:ok, after_loss, _etag} = Store.get(meeting_id)
+      assert after_loss["state"]["status"] == "failed"
+      refute get_in(after_loss, ["state", "delivery", "status"]) == "failed_terminal"
+
+      assert :published = Delivery.deliver_one(meeting_id, watchdog_now_s: now_s)
+
+      assert {:ok, after_publish, _etag} = Store.get(meeting_id)
+      assert after_publish["state"]["delivery"]["status"] == "published"
+
+      settle_receive({:comma_live_status, ^group_id, ^meeting_id, "failed"})
+    end
+
+    test "calendar autojoin meeting losing native_runtime before joining becomes retryable instead of terminal failed" do
+      now_s = SystemsClock.system_time(:second)
+      meeting_id = "mtg-cal-retry-#{SystemsRuntime.Proc.unique_integer([:positive])}"
+
+      state = %{
+        "tenant_id" => "ten-native",
+        "group_id" => "grp-native",
+        "provider" => "slack",
+        "connect_id" => "conn-native",
+        "meet_url" => "https://meet.google.com/cal-retr-y01",
+        "runtime_source" => "native_runtime",
+        "native_node" => "old-pod@10.0.0.1",
+        "status" => "joining",
+        "join_requested_at" => (now_s - 60) * 1_000,
+        "joined_at" => nil,
+        "end_at" => now_s + 1_800,
+        "source" => %{"kind" => "calendar", "event_id" => "evt-cal-1"},
+        "join_dispatch" => %{
+          "status" => "dispatched",
+          "generation" => "gen-cal-1",
+          "claimed_by" => "node-1",
+          "claimed_at" => (now_s - 60) * 1_000,
+          "attempt_count" => 1
+        },
+        "slack_ref" => %{"channel_id" => "C1", "thread_ts" => "222.333"},
+        "captions" => []
+      }
+
+      assert {:ok, _doc, _etag} = Store.create_once(meeting_id, state: state)
+      SystemsRuntime.put_env(:salix_meet, :watchdog_test_answer, {:ok, :none})
+
+      ExUnit.CaptureLog.capture_log(fn ->
+        assert :skipped = Delivery.deliver_one(meeting_id, watchdog_now_s: now_s)
+      end)
+
+      settle_receive(
+        {:probe,
+         %{
+           "meeting_id" => ^meeting_id,
+           "native_node" => "old-pod@10.0.0.1",
+           "timeout_ms" => 1_500
+         }}
+      )
+
+      assert {:ok, updated_doc, _etag} = Store.get(meeting_id)
+      assert updated_doc["state"]["status"] == "joining"
+      assert updated_doc["state"]["join_dispatch"]["status"] == "failed"
+      assert updated_doc["state"]["join_dispatch"]["generation"] == "gen-cal-1"
+      assert updated_doc["state"]["join_dispatch"]["claimed_by"] == "node-1"
+      assert updated_doc["state"]["join_dispatch"]["attempt_count"] == 1
+      assert updated_doc["state"]["join_dispatch"]["last_error"] == ":runtime_lost"
+      refute Map.has_key?(updated_doc["state"], "native_node")
+      refute Map.has_key?(updated_doc["state"], "watchdog_probe")
+      refute Map.has_key?(updated_doc["state"], "runtime_unavailable_since")
+      assert Store.join_retry_candidate?(updated_doc)
+    end
   end
 end

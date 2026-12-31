@@ -1,4 +1,4 @@
-import { useCommaMessages } from "@comma/i18n/react";
+import { useCommaLocale, useCommaMessages } from "@comma/i18n/react";
 import { Button as AriaButton } from "react-aria-components";
 import { XIcon } from "../icons";
 import { cx, definedProps } from "../utils";
@@ -8,6 +8,7 @@ import {
   toastSecondaryAction,
   toastTertiaryAction,
 } from "./styles";
+import { resolveToastText } from "./useToastText";
 import type { ToastAction } from "./types";
 
 export const ToastCloseButton = ({ onPress }: { onPress?: () => void }) => (
@@ -22,13 +23,14 @@ export const ToastCloseButton = ({ onPress }: { onPress?: () => void }) => (
 );
 
 export const ToastActions = ({ actions }: { actions?: ToastAction[] }) => {
+  useCommaLocale();
   if (!actions?.length) return null;
 
   return (
     <div className={toastActionsRow}>
-      {actions.map((action) => (
+      {actions.map((action, index) => (
         <AriaButton
-          key={action.label}
+          key={index}
           type="button"
           {...definedProps({ onPress: action.onPress })}
           className={cx(
@@ -37,7 +39,7 @@ export const ToastActions = ({ actions }: { actions?: ToastAction[] }) => {
               : toastSecondaryAction
           )}
         >
-          {action.label}
+          {resolveToastText(action.label)}
         </AriaButton>
       ))}
     </div>

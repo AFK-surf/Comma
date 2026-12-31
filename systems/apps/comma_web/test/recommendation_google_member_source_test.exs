@@ -324,7 +324,7 @@ defmodule CommaWeb.RecommendationGoogleMemberSourceTest do
 
     assert {:error, :member_source_context_unavailable} = read.([{"blank", blank}])
 
-    assert {:error, :member_source_context_unavailable} =
+    assert {:error, {:member_provider_http, 500}} =
              read.([{"broken", {:error, {:member_provider_http, 500}}}])
 
     assert {:ok, %{"messages" => [%{"messageId" => "m2"}]} = partial, _} =

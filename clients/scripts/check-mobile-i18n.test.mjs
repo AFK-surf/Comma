@@ -3,7 +3,7 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
-import { checkApple, checkAndroid } from "./check-mobile-i18n.mjs";
+import { checkApple, checkAndroid, checkChineseTerms } from "./check-mobile-i18n.mjs";
 
 const pendingCatalog = (value) =>
   JSON.stringify({
@@ -27,10 +27,32 @@ const teamCatalog = (en, zh) =>
     },
   });
 
+test("Chinese messages keep product names and localize Comma Drive", () => {
+  const messages = {
+    Drive: "云盘的系统文件里的 Instructions.md",
+    sources: "Google Drive、OneDrive、iCloud Drive、WeCom Drive 和 Cua Driver",
+    save: "从 Google Drive 保存到 Drive。",
+    files: [{ match: { "countPlural=*": "查看System Files" } }],
+  };
+  assert.deepEqual(checkChineseTerms(messages, "zh-CN.json"), [
+    "zh-CN.json: use 云盘 or 系统文件 in save",
+    "zh-CN.json: use 云盘 or 系统文件 in files",
+  ]);
+});
+
+test("Apple checks Drive terms only in Chinese, including plural forms", () => {
+  const en = plural("Drive", "System Files");
+  assert.deepEqual(checkApple(teamCatalog(en, plural("云盘", "系统文件")), []), []);
+  assert.equal(checkApple(pendingCatalog("Drive"), []).length, 1);
+  const catalog = teamCatalog(en, plural("云盘", "System Files"));
+  assert.equal(checkApple(catalog, []).length, 1);
+});
+
 test("Apple checks visible translations and symbolic lookups", () => {
   assert.deepEqual(checkApple(pendingCatalog("待处理"), []), []);
   assert.throws(() => checkApple("{", []), SyntaxError);
   assert.equal(checkApple(pendingCatalog(" "), []).length, 1);
+  assert.equal(checkApple(pendingCatalog("请输入验证码"), []).length, 1);
   const lookup = 'String(localized: "task_requests_status_pending")';
   assert.equal(
     checkApple(pendingCatalog("待处理"), [["Requests.swift", lookup]]).length,
@@ -112,6 +134,17 @@ test("Android scans mixed resource files and reports all conflicts", (t) => {
   );
   put("values-zh", "auth.xml", '<string name="email">%2$d 邮箱 %1$s %%</string>');
   assert.deepEqual(checkAndroid(root), []);
+  put("values-zh-rCN", "files.xml", '<string name="files">Google Drive</string>');
+  assert.deepEqual(checkAndroid(root), []);
+  put(
+    "values-zh-rCN",
+    "files.xml",
+    '<string-array name="files"><item>Google</item><item>Drive</item></string-array>'
+  );
+  assert.deepEqual(checkAndroid(root), [
+    "Android: use 云盘 or 系统文件 in values-zh-rCN/files.xml: string-array/files",
+  ]);
+  put("values-zh-rCN", "files.xml", '<string name="files">云盘</string>');
   put("values-en", "auth.xml", '<string name="email">Email</string>');
   put(
     "values-zh",

@@ -1,5 +1,7 @@
 package surf.comma.android.ui.composer
 
+import surf.comma.android.media.AttachmentFailure
+
 /** Upload progress of one attachment. The composer only displays it; the host drives it. */
 sealed interface AttachmentUploadState {
     data object Pending : AttachmentUploadState
@@ -17,7 +19,7 @@ class ComposerModel(
     val maxAttachments: Int = MAX_ATTACHMENTS,
     private val newId: () -> String,
 ) {
-    data class Slot(val id: String, val state: AttachmentUploadState)
+    data class Slot(val id: String, val state: AttachmentUploadState, val failure: AttachmentFailure? = null)
 
     var text: String = ""
         private set
@@ -64,7 +66,7 @@ class ComposerModel(
     fun setAttachmentState(id: String, state: AttachmentUploadState): Boolean {
         val index = slots.indexOfFirst { it.id == id }
         if (index < 0) return false
-        slots[index] = slots[index].copy(state = state)
+        slots[index] = slots[index].copy(state = state, failure = null)
         return true
     }
 

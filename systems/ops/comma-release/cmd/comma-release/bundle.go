@@ -3,11 +3,9 @@ package main
 import (
 	"context"
 	"crypto/sha256"
-	"crypto/x509"
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
-	"encoding/pem"
 	"errors"
 	"fmt"
 	"net/url"
@@ -18,7 +16,7 @@ import (
 	"github.com/AFK-surf/comma/systems/ops/comma-release/release"
 )
 
-func buildBundle(ctx context.Context, spec release.EnvironmentSpec, gcloud, kubectl release.Runner) ([]byte, error) {
+func buildBundle(ctx context.Context, spec release.EnvironmentSpec, gcloud, _ release.Runner) ([]byte, error) {
 	if err := validateEnvironment(); err != nil {
 		return nil, err
 	}
@@ -81,9 +79,6 @@ func buildBundle(ctx context.Context, spec release.EnvironmentSpec, gcloud, kube
 	}
 	if _, reserved := salix["alert_router"]; reserved {
 		return nil, errors.New("SALIX_CONFIG_JSON must not set reserved alert_router config")
-	}
-	if err = injectAgentVMMTrustBundle(ctx, salix, kubectl, spec.Namespace); err != nil {
-		return nil, err
 	}
 	salixBaseURL, salixHost, salixSitesDomain, _, bridgeHost, err := releaseNetworkConfig(salix)
 	if err != nil {
@@ -191,9 +186,6 @@ func buildBundle(ctx context.Context, spec release.EnvironmentSpec, gcloud, kube
 	if manifest := os.Getenv("COMMA_STATION_RELEASE_MANIFEST_URL"); manifest != "" {
 		replacements["COMMA_STATION_RELEASE_MANIFEST_URL"] = manifest
 	}
-	if ip := os.Getenv("COMMA_VMM_REMOTE_IP"); ip != "" {
-		replacements["COMMA_VMM_REMOTE_IP"] = ip
-	}
 	if alertRouterEnabled {
 		replacements["ALERT_ROUTER_CONFIG_SECRET_NAME"] = byBase["alert-router-config"]
 		replacements["ALERT_ROUTER_CONFIG_SHA256"] = hashHex(alertRouterBody)
@@ -202,44 +194,6 @@ func buildBundle(ctx context.Context, spec release.EnvironmentSpec, gcloud, kube
 		replacements["COMMA_RELEASE_CONFIG_SECRET_NAME"] = byBase["salix-config"]
 	}
 	return json.Marshal(release.CandidateBundle{SchemaVersion: 1, Replacements: replacements, Resources: resources})
-}
-
-// injectAgentVMMTrustBundle binds Host control connections to the CA that actually
-// terminates the selected cluster's gateway. SALIX_CONFIG_JSON owns whether
-// remote connections is configured, while the release process owns discovery
-// of this infrastructure state. A missing or malformed CA fails the release
-// before it can publish a Host configuration that cannot connect.
-func injectAgentVMMTrustBundle(ctx context.Context, config map[string]any, kubectl release.Runner, namespace string) error {
-	agentVMM, ok := config["agent_vmm"].(map[string]any)
-	if !ok {
-		return nil
-	}
-	material, ok := agentVMM["connection_config"].(map[string]any)
-	if !ok {
-		return nil
-	}
-	enrollment, ok := material["remote_connection"].(map[string]any)
-	if !ok {
-		return errors.New("agent_vmm.connection_config.remote_connection must be an object")
-	}
-	encoded, err := kubectl.Run(ctx, nil, "-n", namespace, "get", "secret", "salix-vmm-gateway-tls", "-o", `jsonpath={.data.ca\.crt}`)
-	if err != nil {
-		return fmt.Errorf("read Agent VMM gateway trust bundle: %w", err)
-	}
-	certificatePEM, err := base64.StdEncoding.DecodeString(strings.TrimSpace(string(encoded)))
-	if err != nil {
-		return errors.New("Agent VMM gateway CA Secret must contain base64-encoded ca.crt")
-	}
-	block, rest := pem.Decode(certificatePEM)
-	if block == nil || block.Type != "CERTIFICATE" || len(strings.TrimSpace(string(rest))) != 0 {
-		return errors.New("Agent VMM gateway ca.crt must contain exactly one PEM certificate")
-	}
-	certificate, err := x509.ParseCertificate(block.Bytes)
-	if err != nil || !certificate.IsCA {
-		return errors.New("Agent VMM gateway ca.crt must contain a valid CA certificate")
-	}
-	enrollment["trust_bundle"] = base64.StdEncoding.EncodeToString(certificatePEM)
-	return nil
 }
 
 func alertRouterDesiredState(spec release.EnvironmentSpec) (bool, string, string, error) {

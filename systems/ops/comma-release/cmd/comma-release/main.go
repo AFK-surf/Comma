@@ -41,9 +41,6 @@ type exitError struct {
 func (e *exitError) Error() string { return e.err.Error() }
 
 func run(ctx context.Context, args []string, stdin io.Reader, stdout io.Writer) error {
-	if len(args) > 0 && args[0] == "vmm-certificates" {
-		return runVMMCertificates(ctx, args[1:], stdin, stdout)
-	}
 	if len(args) == 0 || len(args) > 3 {
 		return &exitError{exitUsage, errors.New("usage: comma-release <plan|status|observe|reconcile|prepare|migrate|sync-provider|finish-agent-configuration|apply|verify|recover|repair> [--resume-forward] [--retry-failed]")}
 	}

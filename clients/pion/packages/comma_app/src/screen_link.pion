@@ -314,7 +314,7 @@ pub fn screen_link_card(parent : view::View, m : comma_app_state::AppModel, link
       let tall = fn() { live() is Some(_) }
       let off = fn() { !display && there() is None }
       let _ = comma_ui::plain_button_node(slot, fn() { title() + " · " + msg("remote_screen_expand") }, fn() {
-        m.act(comma_app_state::AppAction::Sidebar(comma_app_state::SidebarAct::OpenScreen(link.device, link.screen)))
+        m.act(comma_app_state::AppAction::Sidebar(comma_app_state::SidebarAct::OpenScreenIn(link.device, link.screen, wants_primary_mod(m))))
       }, fn(b : view::View) {
         let md = comma_tokens::space_md
         let _ = b

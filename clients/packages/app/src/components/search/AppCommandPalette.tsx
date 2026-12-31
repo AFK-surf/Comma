@@ -15,6 +15,8 @@ import { useNavigate } from "@tanstack/react-router";
 import { useEffect, useMemo, useState, type ReactNode } from "react";
 import { useCall, type TaskFile, type TaskSearchResult } from "@comma/core-client";
 import { FileIcon, ImageIcon, VideoIcon } from "@comma/ui/components/icons";
+import { AppStoreConnectProviderLogo } from "@comma/ui/components/provider-brand-logos";
+import { useAscWorkspace } from "../app-store-connect/AscNewTabSection";
 import type { ChatSidebarActions } from "../chat-sidebar/ChatSidebarContext";
 import {
   runApplicationMenuCommand,
@@ -142,6 +144,7 @@ const actionValuePrefix = "action:";
 const menuValuePrefix = "menu:";
 const homeValuePrefix = "home:";
 const personalMeetingJoinValue = "personal-meeting:join";
+const ascOpenValue = "asc:open";
 const taskValuePrefix = "task:";
 const fileValuePrefix = "file:";
 
@@ -337,12 +340,15 @@ export function AppCommandPalette({
   onActionClose,
   onOpenChange,
   open,
+  openAsc,
   openFilePreview,
   runShortcut,
 }: {
   onActionClose: () => void;
   onOpenChange: (open: boolean) => void;
   open: boolean;
+  /** Opens App Store Connect overview in the active sidebar host; returns false if no host is active. */
+  openAsc?: ((workspaceId: string) => boolean) | undefined;
   /** Opens a found file in its Task's sidebar preview; without it a file opens its Task alone. */
   openFilePreview?: ChatSidebarActions["openFilePreview"] | undefined;
   /** Runs an app command; without it the palette offers only Tasks. */
@@ -358,6 +364,9 @@ export function AppCommandPalette({
   const newTask = useNewTaskDialog();
   const homeSpaces = useHomeSpacesShown();
   const activeWorkspace = useActiveWorkspace();
+  const ascWorkspaceId = useAscWorkspace(
+    open && openAsc ? (activeWorkspace?.workspace?.id ?? "") : null
+  );
   const personalMeetingBotEnabled = usePersonalMeetingBotEnabled();
   const personalMeetingJoin = useOptionalPersonalMeetingJoin();
   const canInvitePersonalMeetingBot =
@@ -524,10 +533,44 @@ export function AppCommandPalette({
         ];
       })()
     : [];
+  const ascItems: CommandPaletteItem<string>[] =
+    openAsc && ascWorkspaceId
+      ? (() => {
+          const title = m.asc_title();
+          const keywords = ["asc", "apple", "app store", "testflight", "xcode"];
+          if (
+            normalizedQuery &&
+            !titleMatches(
+              normalizedQuery,
+              title,
+              messages.asc_title(undefined, { locale: "en" }),
+              ...keywords
+            )
+          )
+            return [];
+          return [
+            {
+              icon: (
+                <span className="flex size-5 items-center justify-center [&>svg]:size-4">
+                  <AppStoreConnectProviderLogo />
+                </span>
+              ),
+              title: highlightedText(title, findTextHighlights(title, normalizedQuery)),
+              value: ascOpenValue,
+            },
+          ];
+        })()
+      : [];
   const actionGroup: CommandPaletteGroup<string> = {
     heading: m.search_palette_actions(),
     id: "actions",
-    items: [...actionItems, ...personalMeetingItems, ...homeItems, ...menuItems],
+    items: [
+      ...actionItems,
+      ...personalMeetingItems,
+      ...ascItems,
+      ...homeItems,
+      ...menuItems,
+    ],
   };
 
   const historyItems = recentTasks.map<CommandPaletteItem<string>>((task) => {
@@ -830,6 +873,13 @@ export function AppCommandPalette({
         if (item.value === personalMeetingJoinValue) {
           closeAfterAction();
           personalMeetingJoin?.openJoinDialog();
+          return;
+        }
+        if (item.value === ascOpenValue) {
+          closeAfterAction();
+          if (!ascWorkspaceId || !openAsc?.(ascWorkspaceId)) {
+            void navigate({ to: "/plugins" });
+          }
           return;
         }
         if (item.value.startsWith(menuValuePrefix)) {

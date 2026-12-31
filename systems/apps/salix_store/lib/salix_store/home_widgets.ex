@@ -37,6 +37,11 @@ defmodule SalixStore.HomeWidgets do
   @full_width_sizes ~w(medium large)
   @phases ~w(working pinned done archived)
   @placement_owners ~w(user agent)
+  @ephemeral_seed_keys ["default:weather", "default:next_holiday", "app:monoid"]
+
+  @doc "Single source of truth for system-managed live-projected onboarding seed keys."
+  @spec ephemeral_seed_keys() :: [String.t()]
+  def ephemeral_seed_keys, do: @ephemeral_seed_keys
 
   defmodule Row do
     @moduledoc false
@@ -1292,11 +1297,23 @@ defmodule SalixStore.HomeWidgets do
                   do: explicit_col,
                   else: existing_row.col || 0
 
+              ephemeral_unedited? =
+                existing_row.seed_key in @ephemeral_seed_keys and
+                  (existing_row.view_rev || 1) <= 1 and
+                  is_nil(existing_row.ui_ref)
+
               # Put back, it has what was done in it, and what is said of it now.
+              # For untouched ephemeral preset cards, never persist client-echoed
+              # viewer-projected ui_payload / state_json / synthetic ui_ref back into
+              # the shared DB row.
               state_json =
-                case validate_state_json(Map.merge(existing_row.state_json || %{}, state_json)) do
-                  {:ok, merged} -> merged
-                  {:error, reason} -> Repo.rollback(reason)
+                if ephemeral_unedited? do
+                  existing_row.state_json || %{}
+                else
+                  case validate_state_json(Map.merge(existing_row.state_json || %{}, state_json)) do
+                    {:ok, merged} -> merged
+                    {:error, reason} -> Repo.rollback(reason)
+                  end
                 end
 
               rev = HomeSpaces.bump_workspace_revision!(workspace_id, now)
@@ -1315,12 +1332,14 @@ defmodule SalixStore.HomeWidgets do
 
               restored_ui_payload =
                 cond do
+                  ephemeral_unedited? -> existing_row.ui_payload
                   not is_nil(ui_payload) -> ui_payload
                   ui_ref == existing_row.ui_ref -> existing_row.ui_payload
                   true -> nil
                 end
 
-              restored_ui_ref = ui_ref || existing_row.ui_ref
+              restored_ui_ref =
+                if ephemeral_unedited?, do: nil, else: ui_ref || existing_row.ui_ref
 
               restored_loop_id = loop_id || existing_row.loop_id
               restored_schedule_id = schedule_id || existing_row.schedule_id
@@ -1360,6 +1379,21 @@ defmodule SalixStore.HomeWidgets do
                     updated_at: now
                   ]
                 )
+
+              # Undo/unarchive of a seeded widget clears its dismissed_seed_keys
+              # tombstone so future reconnect/re-onboarding still works cleanly.
+              if is_binary(existing_row.seed_key) and existing_row.seed_key != "" do
+                Repo.query!(
+                  """
+                  UPDATE home_spaces
+                  SET dismissed_seed_keys = array_remove(dismissed_seed_keys, $1),
+                      updated_at = $2
+                  WHERE workspace_id = $3
+                    AND is_default = true
+                  """,
+                  [existing_row.seed_key, now, workspace_id]
+                )
+              end
 
               assert_owns? = attr(attrs, "owns_source") == true
 
@@ -1889,6 +1923,30 @@ defmodule SalixStore.HomeWidgets do
                   resolve_loop_conversation_id(workspace_id, final_loop_id, nil)
                 else
                   nil
+                end
+
+              # Never let PATCH on an untouched ephemeral preset widget persist
+              # client-echoed per-viewer projection counters into shared state_json.
+              ephemeral_unedited_patch? =
+                existing.seed_key in @ephemeral_seed_keys and
+                  (existing.view_rev || 1) <= 1 and
+                  is_nil(existing.ui_ref) and
+                  not bump_view_rev?
+
+              updates =
+                if ephemeral_unedited_patch? and Keyword.has_key?(updates, :state_json) do
+                  incoming_state = Keyword.get(updates, :state_json) || %{}
+
+                  allowed_patch =
+                    Map.take(incoming_state, ~w(kept removed_at _refreshed_at _ephemeral_view_rev))
+
+                  Keyword.put(
+                    updates,
+                    :state_json,
+                    Map.merge(existing.state_json || %{}, allowed_patch)
+                  )
+                else
+                  updates
                 end
 
               set_fields =
@@ -3517,7 +3575,7 @@ defmodule SalixStore.HomeWidgets do
                              not is_nil(w.loop_id) or
                              not is_nil(w.schedule_id) or
                              (w.view_rev > 1 and
-                                not (w.seed_key in ["default:weather", "default:next_holiday"] and
+                                not (w.seed_key in ^@ephemeral_seed_keys and
                                        is_nil(w.ui_ref) and
                                        fragment(
                                          "COALESCE(?->>'_ephemeral_view_rev', '') = CAST(? AS text)",
@@ -3593,33 +3651,7 @@ defmodule SalixStore.HomeWidgets do
                   to_insert
                   |> Enum.with_index()
                   |> Enum.map(fn {spec, idx} ->
-                    %{
-                      id: new_widget_id(),
-                      workspace_id: workspace_id,
-                      space_id: default_space.id,
-                      kind: spec.kind,
-                      size: spec.size,
-                      sort_order: base_order + idx,
-                      col: 0,
-                      title: spec.title,
-                      icon: spec.icon,
-                      phase: "pinned",
-                      placement_owner: "agent",
-                      ui_ref: nil,
-                      ui_payload: spec.ui_payload,
-                      view_rev: 1,
-                      loop_id: nil,
-                      schedule_id: nil,
-                      source_conversation_id: nil,
-                      source_message_id: nil,
-                      builtin_type: spec.builtin_type,
-                      seed_key: spec.seed_key,
-                      state_json: spec.state_json,
-                      revision: 0,
-                      archived_at: nil,
-                      created_at: now,
-                      updated_at: now
-                    }
+                    seed_entry(workspace_id, default_space.id, spec, base_order + idx, 0, now)
                   end)
 
                 {_count, inserted_rows} =
@@ -3695,6 +3727,229 @@ defmodule SalixStore.HomeWidgets do
   end
 
   def seed_widgets(_workspace_id, _specs, _opts), do: {:error, :invalid_arguments}
+
+  defp seed_entry(workspace_id, space_id, spec, order, revision, now) do
+    %{
+      id: new_widget_id(),
+      workspace_id: workspace_id,
+      space_id: space_id,
+      kind: spec.kind,
+      size: spec.size,
+      sort_order: order,
+      col: 0,
+      title: spec.title,
+      icon: spec.icon,
+      phase: "pinned",
+      placement_owner: "agent",
+      ui_ref: nil,
+      ui_payload: spec.ui_payload,
+      view_rev: 1,
+      loop_id: nil,
+      schedule_id: nil,
+      source_conversation_id: nil,
+      source_message_id: nil,
+      builtin_type: spec.builtin_type,
+      seed_key: spec.seed_key,
+      state_json: spec.state_json,
+      revision: revision,
+      archived_at: nil,
+      created_at: now,
+      updated_at: now
+    }
+  end
+
+  @doc """
+  Creates a Space and places selected starter cards under the same workspace lock.
+  Only a fresh Space can receive cards. Retries return the current layout without writing.
+  """
+  def create_onboarding_space(workspace_id, attrs, first?, specs, connected_keys) do
+    with {:ok, seeds} <- validate_seed_specs(specs) do
+      now = now_ms()
+
+      result =
+        Repo.transaction(fn ->
+          HomeSpaces.lock_workspace!(workspace_id, now)
+
+          {status, space, outcomes} =
+            case HomeSpaces.create_onboarding_in_tx!(workspace_id, attrs, first?, now) do
+              {:created, space, default} ->
+                {:created, space, place_starters!(space, default, seeds, connected_keys, now)}
+
+              {status, space} ->
+                {status, space, nil}
+            end
+
+          layout =
+            case get_layout(workspace_id) do
+              {:ok, layout} -> layout
+              {:error, reason} -> Repo.rollback(reason)
+            end
+
+          {status,
+           %{
+             "space" => HomeSpaces.to_map(space),
+             "layout" => layout,
+             "already_exists" => status == :already_exists,
+             "widget_outcomes" => outcomes || current_outcomes(seeds, space, layout)
+           }}
+        end)
+
+      case result do
+        {:ok, {:created, body}} -> broadcast_creation(workspace_id, body)
+        _ -> :ok
+      end
+
+      result
+    end
+  rescue
+    error ->
+      Logger.error("HomeWidgets.create_onboarding_space failed: #{inspect(error.__struct__)}")
+      {:error, :unavailable}
+  end
+
+  defp current_outcomes(seeds, space, layout) do
+    widgets = Map.new(layout["widgets"], &{&1["seed_key"], &1})
+
+    Enum.map(seeds, fn %{seed_key: key} ->
+      row = widgets[key]
+
+      cond do
+        key in layout["dismissed_seed_keys"] or
+            (not is_nil(row) and row["phase"] in ["archived", "done"]) ->
+          outcome(key, "dismissed")
+
+        row && row["space_id"] == space.id ->
+          outcome(key, "present", row["id"])
+
+        row ->
+          outcome(key, "elsewhere", row["id"])
+
+        true ->
+          outcome(key, "not_placed")
+      end
+    end)
+  end
+
+  defp place_starters!(_space, _default, [], _connected_keys, _now), do: []
+
+  defp place_starters!(space, default, seeds, connected_keys, now) do
+    keys = Enum.map(seeds, & &1.seed_key)
+
+    active =
+      from(w in Row,
+        where:
+          w.workspace_id == ^space.workspace_id and
+            is_nil(w.archived_at) and w.seed_key in ^keys
+      )
+      |> Repo.all()
+      |> Map.new(&{&1.seed_key, &1})
+
+    dismissed = default.dismissed_seed_keys || []
+
+    ids = Enum.map(active, fn {_, row} -> row.id end)
+
+    widgets_with_records =
+      from(r in RecordRow,
+        where: r.workspace_id == ^space.workspace_id and r.widget_id in ^ids,
+        distinct: true,
+        select: r.widget_id
+      )
+      |> Repo.all()
+      |> MapSet.new()
+
+    {results, _count} =
+      Enum.map_reduce(seeds, 0, fn spec, order ->
+        key = spec.seed_key
+        row = active[key]
+
+        cond do
+          key in dismissed or (not is_nil(row) and row.phase in ["archived", "done"]) ->
+            {outcome(key, "dismissed"), order}
+
+          row && row.space_id != default.id ->
+            {outcome(key, "moved_elsewhere", row.id), order}
+
+          row &&
+              (MapSet.member?(widgets_with_records, row.id) or not untouched_starter?(row, spec)) ->
+            {outcome(key, "edited", row.id), order}
+
+          is_nil(row) and not connected?(connected_keys, key) ->
+            {outcome(key, "not_connected"), order}
+
+          order >= @max_widgets_per_space ->
+            Repo.rollback(:widget_limit_reached)
+
+          row ->
+            query =
+              from(w in Row,
+                where:
+                  w.workspace_id == ^space.workspace_id and
+                    w.id == ^row.id and w.revision == ^row.revision and is_nil(w.archived_at)
+              )
+
+            case Repo.update_all(query,
+                   set: [
+                     space_id: space.id,
+                     sort_order: order,
+                     col: 0,
+                     revision: space.revision,
+                     updated_at: now
+                   ]
+                 ) do
+              {1, _} -> :ok
+              {0, _} -> Repo.rollback(:conflict)
+            end
+
+            {outcome(key, "moved", row.id), order + 1}
+
+          true ->
+            entry = seed_entry(space.workspace_id, space.id, spec, order, space.revision, now)
+            {1, _} = Repo.insert_all(Row, [entry])
+            {outcome(key, "created", entry.id), order + 1}
+        end
+      end)
+
+    results
+  end
+
+  defp connected?({:ok, keys}, key), do: MapSet.member?(keys, key)
+  defp connected?({:error, _}, _key), do: Repo.rollback(:unavailable)
+
+  # Inserting another widget can shift this one and change updated_at without a user edit.
+  defp untouched_starter?(row, spec) do
+    row.kind == "custom_ui" and row.phase == "pinned" and row.placement_owner == "agent" and
+      row.view_rev == 1 and is_nil(row.ui_ref) and is_nil(row.loop_id) and
+      is_nil(row.schedule_id) and
+      row.title == get_in(row.ui_payload, ["view", "title"]) and row.icon == spec.icon and
+      row.size == spec.size and row.state_json == spec.state_json and row.col == 0
+  end
+
+  defp outcome(key, status), do: %{"seed_key" => key, "status" => status, "reason" => status}
+  defp outcome(key, status, id), do: %{"seed_key" => key, "status" => status, "widget_id" => id}
+
+  defp broadcast_creation(workspace_id, body) do
+    space = body["space"]
+
+    HomeEvents.broadcast(workspace_id, "space.created", %{
+      "space" => space,
+      "space_id" => space["id"],
+      "revision" => space["revision"]
+    })
+
+    widgets = Map.new(body["layout"]["widgets"], &{&1["id"], &1})
+
+    for %{"widget_id" => id, "status" => status} when status in ["moved", "created"] <-
+          body["widget_outcomes"] do
+      type = if status == "moved", do: "widget.updated", else: "widget.created"
+
+      HomeEvents.broadcast(workspace_id, type, %{
+        "widget" => Map.fetch!(widgets, id),
+        "widget_id" => id,
+        "space_id" => space["id"],
+        "revision" => space["revision"]
+      })
+    end
+  end
 
   @doc """
   Stamps `home_workspace_revisions.defaults_seeded_at` once so subsequent
@@ -3808,6 +4063,41 @@ defmodule SalixStore.HomeWidgets do
   end
 
   def archive_unedited_seeded_widgets(_workspace_id, _seed_keys), do: {:error, :invalid_arguments}
+
+  @doc """
+  Fetches the active (non-archived) HomeWidget matching `(workspace_id, seed_key)`
+  using the partial unique index `(workspace_id, seed_key) WHERE archived_at IS NULL`.
+  """
+  @spec get_active_by_seed_key(String.t(), String.t()) ::
+          {:ok, widget_record()} | :not_found | {:error, term()}
+  def get_active_by_seed_key(workspace_id, seed_key)
+      when is_binary(workspace_id) and workspace_id != "" and is_binary(seed_key) and
+             seed_key != "" do
+    case Repo.one(
+           from(w in Row,
+             where:
+               w.workspace_id == ^workspace_id and w.seed_key == ^seed_key and
+                 is_nil(w.archived_at) and w.phase != "archived",
+             limit: 1
+           )
+         ) do
+      %Row{} = row ->
+        records = list_records_raw(workspace_id, row.id)
+
+        {:ok,
+         row
+         |> to_map()
+         |> Map.put("records", records)
+         |> attach_source_status(workspace_id)}
+
+      nil ->
+        :not_found
+    end
+  rescue
+    _ -> {:error, :unavailable}
+  end
+
+  def get_active_by_seed_key(_workspace_id, _seed_key), do: :not_found
 
   defp defaults_seeded_in_tx?(workspace_id) do
     case Repo.query!(
@@ -5103,9 +5393,11 @@ defmodule SalixStore.HomeWidgets do
         end
 
       true ->
-        case DynamicUIView.validate(Map.get(payload, "view"), Map.get(payload, "state")) do
+        view = Map.get(payload, "view")
+
+        case DynamicUIView.validate(view, Map.get(payload, "state")) do
           :ok ->
-            {:ok, payload}
+            {:ok, Map.put(payload, "view", DynamicUIView.normalize_icon_aliases(view))}
 
           {:error, field, message, _hint} ->
             {:error, {:invalid_field, "ui_payload.#{field}", message}}

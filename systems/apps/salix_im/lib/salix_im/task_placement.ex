@@ -783,6 +783,157 @@ defmodule SalixIM.TaskPlacement do
   def message({:group, reason}), do: "the Group is not usable here: #{inspect(reason)}"
   def message({:agent, reason}), do: "the Worker is not usable here: #{inspect(reason)}"
 
+  @doc """
+  Human-facing explanation of a placement refusal for Comma UI dialogs and Home
+  fast-path receipts. Uses localized Chinese copy when `opts[:locale]` is
+  Chinese (without exposing LLM tool syntax or raw Elixir terms), and falls
+  back to `message/1` for English callers.
+  """
+  @spec user_message(refusal(), keyword()) :: String.t()
+  def user_message(refusal, opts \\ []) do
+    if SalixIM.Locale.zh?(opts[:locale]) do
+      user_message_zh(refusal)
+    else
+      message(refusal)
+    end
+  end
+
+  defp user_message_zh({:model, :model_not_allowed}),
+    do: "组织策略不允许使用该模型，请选择其他模型或联系管理员开启。"
+
+  defp user_message_zh({:model, :model_not_served}),
+    do: "当前工作区没有可用账号支持该模型，请连接相应账号或更换其他模型。"
+
+  defp user_message_zh({:model, :pay_per_use_required}),
+    do: "该模型仅支持按量付费 API Key，请选择订阅可用的模型或启用按量付费。"
+
+  defp user_message_zh({:model, :model_selection_unsupported}),
+    do: "当前工作区不支持手动指定模型。"
+
+  defp user_message_zh({:model, {:not_on_station, _models}}),
+    do: "当前所选设备不支持该模型，请更换模型或执行环境。"
+
+  defp user_message_zh({:model, {:not_in_sandbox, _runtimes}}),
+    do: "当前沙箱环境没有支持该模型的可用账号，请更换模型或执行环境。"
+
+  defp user_message_zh({:model, {:not_on_stillfail, _models}}),
+    do: "当前 Monoid 工作区不支持该模型，请更换模型或使用默认设置。"
+
+  defp user_message_zh({:model, _reason}),
+    do: "当前无法使用该模型，请更换其他模型后重试。"
+
+  defp user_message_zh({:runs_on, {:billing_unavailable, decision}, _source}) do
+    reason =
+      (is_map(decision) && (Map.get(decision, :reason) || Map.get(decision, "reason"))) ||
+        "fee_control_error"
+
+    case reason do
+      "insufficient_credits" -> "工作区额度不足，请充值后重试。"
+      "account_inactive" -> "工作区计费账号当前不可用。"
+      "sandbox_restricted" -> "当前工作区不支持使用托管沙箱。"
+      _ -> "计费服务暂时不可用，请稍后再试。"
+    end
+  end
+
+  defp user_message_zh({:runs_on, {:billing_error, _reason}, _source}),
+    do: "计费服务暂时不可用，请稍后再试。"
+
+  defp user_message_zh({:runs_on, {:sandbox_limit, max}, _source}),
+    do: "当前工作区已达到同时运行 #{max} 个沙箱的上限，请先结束其他任务或稍后再试。"
+
+  defp user_message_zh({:runs_on, :device_offline, _source}),
+    do: "目标设备当前离线，请待设备上线后重试。"
+
+  defp user_message_zh({:runs_on, :device_not_found, _source}),
+    do: "未找到目标设备，请检查设备连接状态。"
+
+  defp user_message_zh({:runs_on, {:device_needs_access, _info}, _source}),
+    do: "目标设备尚未开启任务访问权限，请在设备设置中授权后重试。"
+
+  defp user_message_zh({:runs_on, {:device_needs_station, _info}, _source}),
+    do: "目标设备尚未就绪，请检查客户端连接状态后重试。"
+
+  defp user_message_zh({:runs_on, {:station_outdated, _info}, _source}),
+    do: "目标设备版本过旧，请更新后再试。"
+
+  defp user_message_zh({:runs_on, :sandbox_unavailable, _source}),
+    do: "当前工作区未开启沙箱环境。"
+
+  defp user_message_zh({:runs_on, :cloud_vm_disabled, _source}),
+    do: "当前工作区没有可用的云端虚拟机。"
+
+  defp user_message_zh({:runs_on, :cloud_vm_retired, _source}),
+    do: "该工作区的云端虚拟机已停用，请在设置中更新默认执行环境。"
+
+  defp user_message_zh({:runs_on, :cloud_vm_not_running, _source}),
+    do: "云端虚拟机未能及时启动，请稍后再试。"
+
+  defp user_message_zh({:runs_on, :github_not_connected, _source}),
+    do: "工作区尚未连接 GitHub 账号，请在「设置 › 插件」中连接后重试。"
+
+  defp user_message_zh({:runs_on, :github_reauthorization_required, _source}),
+    do: "工作区的 GitHub 授权已失效，请在「设置 › 插件」中重新登录。"
+
+  defp user_message_zh({:runs_on, :github_unavailable, _source}),
+    do: "暂时无法读取 GitHub 凭据，请稍后再试。"
+
+  defp user_message_zh({:runs_on, {:repo_not_found, repo}, _source}),
+    do: "当前连接的 GitHub 账号无法访问仓库 #{repo}，请检查仓库名称与权限。"
+
+  defp user_message_zh({:runs_on, :invalid_repo, _source}),
+    do: "仓库配置格式无效，请检查后重试。"
+
+  defp user_message_zh({:runs_on, {:pull_request_not_found, ref}, _source}),
+    do: "当前连接的 GitHub 账号无法访问 Pull Request #{ref}，请检查编号与权限。"
+
+  defp user_message_zh({:runs_on, {:pull_request_unreadable, ref}, _source}),
+    do: "暂时无法读取 Pull Request #{ref} 的信息，请稍后再试。"
+
+  defp user_message_zh({:runs_on, {:pull_request_branch_unusable, number}, _source}),
+    do: "Pull Request ##{number} 的源分支不存在或无法检出。"
+
+  defp user_message_zh({:runs_on, {:pull_request_not_open, number, _state}, _source}),
+    do: "Pull Request ##{number} 当前不是打开状态，无法继续在该分支上运行任务。"
+
+  defp user_message_zh({:runs_on, {:pull_request_from_fork, number}, _source}),
+    do: "Pull Request ##{number} 来自外部 Fork 仓库，沙箱无法直接推送。"
+
+  defp user_message_zh({:runs_on, :repo_requires_sandbox, _source}),
+    do: "关联代码仓库的任务需要在沙箱环境中运行。"
+
+  defp user_message_zh({:runs_on, :mini_app_requires_sandbox, _source}),
+    do: "构建应用需要在沙箱环境中运行。"
+
+  defp user_message_zh({:runs_on, :mini_app_repo_mismatch, _source}),
+    do: "所选仓库与应用对应的代码仓库不一致。"
+
+  defp user_message_zh({:runs_on, :mini_app_not_found, _source}),
+    do: "未找到对应的应用。"
+
+  defp user_message_zh({:runs_on, :mini_apps_unavailable, _source}),
+    do: "当前工作区未开启应用构建功能。"
+
+  defp user_message_zh({:runs_on, :station_for_loop, _source}),
+    do: "循环任务仅支持在云端或沙箱环境中运行。"
+
+  defp user_message_zh({:runs_on, _reason, _source}),
+    do: "当前执行环境不可用，请检查工作区设置或稍后再试。"
+
+  defp user_message_zh({:bound_runs_on, _bound}),
+    do: "当前执行器已绑定固定运行环境，无法按该配置启动任务。"
+
+  defp user_message_zh({:bound_model, _provider}),
+    do: "当前执行器已绑定固定模型运行时，无法使用该模型。"
+
+  defp user_message_zh({:group, _reason}),
+    do: "当前工作区状态异常，请稍后再试。"
+
+  defp user_message_zh({:agent, _reason}),
+    do: "当前执行器暂不可用，请稍后再试。"
+
+  defp user_message_zh(_other),
+    do: "请稍后再试。"
+
   # A Worker bound to a station (`station_binding`, `SalixAgent.StationBinding`)
   # runs each Task there: a Task that names no place or model takes the
   # binding's. A Task may name them itself only when they agree with the

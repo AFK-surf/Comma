@@ -47,7 +47,7 @@ interface Card {
 export class WidgetGridMotion implements HomeMover {
   layout: WidgetLayout = { rects: new Map(), height: 0 };
   rows: readonly WidgetRow[] = [];
-  private width = 0;
+  width = 0;
   /** The grid's own width changed since the widgets were last measured. */
   private reflows = true;
   private readonly cards = new Map<string | symbol, Card>();
@@ -57,6 +57,8 @@ export class WidgetGridMotion implements HomeMover {
   onHeight: (() => void) | undefined;
   /** Being dragged: it is drawn by the drag, over everything. */
   private held: string | undefined;
+  /** Being pulled to another size: it is drawn by the pull, in its own place. */
+  private sized: string | undefined;
   /** How high each responsive (`medium`/`large`) widget stands at the quantized grid width. */
   private readonly contents = new Map<string, number>();
   private readonly contentWidths = new Map<string, number>();
@@ -85,7 +87,7 @@ export class WidgetGridMotion implements HomeMover {
 
   private measure(node: HTMLElement): boolean {
     const { size, widgetId } = node.dataset;
-    if (!widgetId || (size !== "medium" && size !== "large") || widgetId === this.held)
+    if (!widgetId || (size !== "medium" && size !== "large") || this.away(widgetId))
       return false;
     const height = node.offsetHeight;
     if (!(height > 0)) return false;
@@ -129,6 +131,21 @@ export class WidgetGridMotion implements HomeMover {
     if (!this.seeded.delete(id)) return;
     this.contents.delete(id);
     this.contentWidths.delete(id);
+  }
+
+  /** Drawn by the hand that has it. */
+  private away(id: string | symbol) {
+    return id === this.held || id === this.sized;
+  }
+
+  contentOf(id: string) {
+    return this.contents.get(id) ?? 0;
+  }
+
+  setContent(id: string, height: number) {
+    this.contents.set(id, height);
+    this.contentWidths.set(id, this.width);
+    this.seeded.delete(id);
   }
 
   attach(id: string, node: HTMLElement): () => void {
@@ -324,7 +341,7 @@ export class WidgetGridMotion implements HomeMover {
         }
         moves = this.aim(card, rect, now, instant || fresh) || moves;
         if (card.grow) moves = true;
-        if (id !== this.held) this.write(card, now);
+        if (!this.away(id)) this.write(card, now);
       }
     }
     if (trailing && trailingSlot) {
@@ -375,7 +392,7 @@ export class WidgetGridMotion implements HomeMover {
   step(now: number) {
     let moves = false;
     for (const [id, card] of this.cards) {
-      if (id === this.held) continue;
+      if (this.away(id)) continue;
       const rests = this.settled(card, now);
       if (rests) this.aim(card, { x: card.x.target, y: card.y.target }, now, true);
       const { grow } = card;
@@ -429,6 +446,23 @@ export class WidgetGridMotion implements HomeMover {
   hold(id: string | undefined) {
     this.held = id;
     this.openSlot(uiClock.monotonic());
+  }
+
+  /** `id` is drawn by the pull on its corner. */
+  size(id: string | undefined) {
+    this.sized = id;
+  }
+
+  /** `id` stands in its place at once. */
+  stand(id: string) {
+    const card = this.cards.get(id);
+    const rect = this.layout.rects.get(id);
+    if (!card || !rect) return;
+    const now = uiClock.monotonic();
+    card.grow = undefined;
+    card.box = rect;
+    this.aim(card, rect, now, true);
+    this.write(card, now);
   }
 
   private openSlot(now: number) {

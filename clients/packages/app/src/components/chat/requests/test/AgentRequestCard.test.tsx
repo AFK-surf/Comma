@@ -313,7 +313,7 @@ describe("An Agent's connect-account request", () => {
       })
     );
     const card = screen.getByTestId("agent-request-card");
-    expect(within(card).getByRole("button", { name: "Submit" })).toBeTruthy();
+    expect(within(card).getByRole("button", { name: "Send code" })).toBeTruthy();
     await user.type(within(card).getByLabelText("Code from the page"), "4/abc{Enter}");
     expect(core.sentTo("agentRequests.fill")).toEqual([
       {

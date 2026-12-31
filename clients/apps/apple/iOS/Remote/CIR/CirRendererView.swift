@@ -23,6 +23,7 @@ struct CirCardView: View {
     var savedState: CirState? = nil
     var store: CommaStore? = nil
     var nowOverrideMs: Double? = nil
+    var containerWidth: CGFloat? = nil
     var callbacks: CirActionCallbacks = CirActionCallbacks()
 
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
@@ -35,6 +36,7 @@ struct CirCardView: View {
     @State private var localSwipe: [String: Double] = [:]
     @State private var copiedNodePath: String?
     @State private var clockNowMs: Double
+    @State private var measuredWidth: CGFloat = 0
 
     init(
         payload: CirPayload,
@@ -42,6 +44,7 @@ struct CirCardView: View {
         savedState: CirState? = nil,
         store: CommaStore? = nil,
         nowOverrideMs: Double? = nil,
+        containerWidth: CGFloat? = nil,
         callbacks: CirActionCallbacks = CirActionCallbacks()
     ) {
         self.payload = payload
@@ -49,6 +52,7 @@ struct CirCardView: View {
         self.savedState = savedState
         self.store = store
         self.nowOverrideMs = nowOverrideMs
+        self.containerWidth = containerWidth
         self.callbacks = callbacks
         _cirState = State(initialValue: CirVM.initState(payload, savedState: savedState))
         _clockNowMs = State(initialValue: Self.quantize(nowOverrideMs ?? Date().timeIntervalSince1970 * 1000.0, mode: payload.clock))
@@ -71,6 +75,7 @@ struct CirCardView: View {
             store: store,
             budget: CirRenderBudget(),
             leadFont: leadFont,
+            leadTraits: leadTraits,
             localTabs: $localTabs,
             localPages: $localPages,
             localCollapse: $localCollapse,
@@ -82,7 +87,9 @@ struct CirCardView: View {
             onExpand: callbacks.onExpand,
             onRefresh: callbacks.onRefresh
         )
-        let rootRoom = CirLeadRail.defaultRoom(for: size)
+        let explicitOrMeasured: CGFloat = if let cw = containerWidth, cw > 0 { cw } else { measuredWidth }
+        let hasMeasuredRoom = explicitOrMeasured > 0
+        let rootRoom = hasMeasuredRoom ? explicitOrMeasured : CirLeadRail.defaultRoom(for: size)
         let rootLeadWidth: CGFloat? = {
             guard payload.root >= 0, payload.root < payload.nodes.count,
                   payload.nodes[payload.root].type != .surface else { return nil }
@@ -98,8 +105,18 @@ struct CirCardView: View {
             )
         }()
         CirNodeView(context: context, nodeIndex: payload.root, nodePath: "r", depth: 0)
+            .frame(maxWidth: .infinity, alignment: .leading)
             .environment(\.cirScopeRoom, rootRoom)
+            .environment(\.cirHasMeasuredRoom, hasMeasuredRoom)
+            .environment(\.cirInsideSurface, false)
             .environment(\.cirLeadRailWidth, rootLeadWidth)
+            .onGeometryChange(for: CGFloat.self) { proxy in
+                proxy.size.width
+            } action: { w in
+                if containerWidth == nil, w > 0, abs(w - measuredWidth) > 0.5 {
+                    measuredWidth = w
+                }
+            }
             .onChange(of: payload) { _, newPayload in
                 cirState = CirVM.mergeUpdatedPayload(newPayload, existing: cirState)
             }
@@ -249,6 +266,7 @@ private struct CirRenderContext {
     let store: CommaStore?
     let budget: CirRenderBudget
     let leadFont: UIFont
+    let leadTraits: UITraitCollection
     let localTabs: Binding<[String: String]>
     let localPages: Binding<[String: Int]>
     let localCollapse: Binding<[String: Bool]>
@@ -266,7 +284,7 @@ private struct CirRenderContext {
         nextEnv.index = index
         return CirRenderContext(
             payload: payload, env: nextEnv, store: store, budget: budget,
-            leadFont: leadFont,
+            leadFont: leadFont, leadTraits: leadTraits,
             localTabs: localTabs, localPages: localPages, localCollapse: localCollapse,
             localSwipe: localSwipe, copiedNodePath: copiedNodePath,
             onInvokeHandler: onInvokeHandler, onBindChange: onBindChange,
@@ -354,19 +372,29 @@ private struct CirRenderContext {
     }
 }
 
-// MARK: - Match Size Resolver (aligned 1:1 with Web DeclarativeUiView & Pion cir_render)
+// MARK: - Match Size Resolver (aligned 1:1 with chat-contract viewTree.ts MATCH_CASE_FALLBACK)
 
-/// Resolves `Match` cases for `size` (strict 1:1 with Web `DeclarativeUiView` & Pion `cir_render`):
-/// 1. Exact size match (`cases[size]`)
-/// 2. Legacy `"regular"` alias (only when `size == .small`)
-/// 3. `"default"` fallback
-/// 4. On `.medium` only: `"large"`
+/// Single-source `Match.cases` size fallback order matching `MATCH_CASE_FALLBACK` in `viewTree.ts`:
+/// - `small`: `["small", "regular", "default"]`
+/// - `medium`: `["medium", "regular", "small", "default", "large"]`
+/// - `large`: `["large", "default"]`
+/// - `expanded`: `["expanded", "default", "large"]`
+/// - `chat`: `["chat", "default", "expanded", "large"]`
 enum CirMatchResolver {
+    static func fallbackKeys(for size: CirSize) -> [String] {
+        switch size {
+        case .small: ["small", "regular", "default"]
+        case .medium: ["medium", "regular", "small", "default", "large"]
+        case .large: ["large", "default"]
+        case .expanded: ["expanded", "default", "large"]
+        case .chat: ["chat", "default", "expanded", "large"]
+        }
+    }
+
     static func resolve(cases: [String: [Int]], size: CirSize) -> [Int]? {
-        if let direct = cases[size.rawValue] { return direct }
-        if size == .small, let reg = cases["regular"] { return reg }
-        if let def = cases["default"] { return def }
-        if size == .medium, let large = cases["large"] { return large }
+        for key in fallbackKeys(for: size) {
+            if let matched = cases[key] { return matched }
+        }
         return nil
     }
 }
@@ -383,8 +411,12 @@ private struct CirNodeView: View {
     @Environment(\.cirListHasLeadingSlot) private var listHasLeadingSlot
     @Environment(\.cirLeadRailWidth) private var envLeadRailWidth
     @Environment(\.cirScopeRoom) private var envScopeRoom
+    @Environment(\.cirHasMeasuredRoom) private var envHasMeasuredRoom
+    @Environment(\.cirInsideSurface) private var envInsideSurface
     @Environment(\.cirListMarker) private var envListMarker
     @Environment(\.cirListEffectiveLeadWidth) private var envListEffectiveLeadWidth
+    @Environment(\.cirMetricFontSize) private var envMetricFontSize
+    @Environment(\.cirMetricHideUnit) private var envMetricHideUnit
 
     var body: some View {
         if depth <= CirLimits.maxDepth,
@@ -593,7 +625,8 @@ private struct CirNodeView: View {
             }
 
             let baseRoom = envScopeRoom > 0 ? envScopeRoom : CirLeadRail.defaultRoom(for: size)
-            let scopeRoom = isRoot ? baseRoom : max(80, baseRoom - pad * 2)
+            let shouldDeductPad = envHasMeasuredRoom || envInsideSurface
+            let scopeRoom = shouldDeductPad ? max(1, baseRoom - pad * 2) : baseRoom
             let scopeLeadWidth = CirLeadRail.scopeWidth(
                 payload: context.payload,
                 rootIndex: nodeIndex,
@@ -606,7 +639,11 @@ private struct CirNodeView: View {
             )
             renderChildrenStack(node, spacing: bodyGap)
                 .environment(\.cirScopeRoom, scopeRoom)
+                .environment(\.cirHasMeasuredRoom, false)
+                .environment(\.cirInsideSurface, true)
                 .environment(\.cirLeadRailWidth, scopeLeadWidth)
+                .environment(\.cirMetricFontSize, nil)
+                .environment(\.cirMetricHideUnit, false)
 
             if (!isTile && (source != nil || observed != nil)) || (isTile && !isSmall && observed != nil) {
                 HStack(spacing: 8) {
@@ -641,8 +678,11 @@ private struct CirNodeView: View {
     @ViewBuilder private func renderInset(_ node: CirNode) -> some View {
         let gap = spacingFor(node.props["gap"]?.stringValue ?? "sm")
         let isCompact = context.env.size.isTile
+        let outerRoom = envScopeRoom > 0 ? envScopeRoom : CirLeadRail.defaultRoom(for: context.env.size)
+        let insetRoom = max(1, outerRoom - CirMetricLayout.insetHorizontalPadding)
         VStack(alignment: .leading, spacing: gap) {
             renderChildren(node)
+                .environment(\.cirScopeRoom, insetRoom)
         }
         .padding(.horizontal, 12)
         .padding(.vertical, isCompact ? 10 : 12)
@@ -679,9 +719,22 @@ private struct CirNodeView: View {
             guard entry.nodeIndex >= 0, entry.nodeIndex < context.payload.nodes.count else { return false }
             return context.withItem(entry.item, index: entry.index).when(context.payload.nodes[entry.nodeIndex])
         }.count
-        let childRoom = visibleCount > 1
-            ? max(80, floor((outerRoom - gap * CGFloat(visibleCount - 1)) / CGFloat(visibleCount)))
-            : outerRoom
+        let childRoom: CGFloat = {
+            guard visibleCount > 1 else { return outerRoom }
+            let totalGap: CGFloat = switch justify {
+            case "between": gap * CGFloat(visibleCount - 1) * 2
+            case "end": gap * CGFloat(visibleCount)
+            default: gap * CGFloat(visibleCount - 1)
+            }
+            return max(1, floor((outerRoom - totalGap) / CGFloat(visibleCount)))
+        }()
+        let rowMetricPlan = CirMetricLayout.planRow(
+            payload: context.payload,
+            rowNode: node,
+            env: context.env,
+            childRoom: childRoom,
+            traits: context.leadTraits
+        )
         HStack(alignment: align, spacing: gap) {
             if justify == "end" { Spacer(minLength: 0) }
             ForEach(Array(kids.enumerated()), id: \.offset) { idx, entry in
@@ -706,19 +759,26 @@ private struct CirNodeView: View {
                 )
                 .environment(\.cirScopeRoom, childRoom)
                 .environment(\.cirLeadRailWidth, childLead)
+                .environment(\.cirMetricFontSize, rowMetricPlan?.fontSize)
+                .environment(\.cirMetricHideUnit, rowMetricPlan?.hideInlineUnit ?? false)
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
     }
 
     @ViewBuilder private func renderGrid(_ node: CirNode) -> some View {
-        let rawCols = CirSafeInt.clamped(node.props["cols"]?.numberValue ?? 2, min: 1, max: 8)
-        let cols = max(1, min(context.env.size == .small ? 2 : 4, rawCols))
         let gap = spacingFor(node.props["gap"]?.stringValue ?? "sm")
-        let columns = Array(repeating: GridItem(.flexible(), spacing: gap, alignment: .top), count: cols)
         let kids = context.resolvedChildren(of: node)
         let outerRoom = envScopeRoom > 0 ? envScopeRoom : CirLeadRail.defaultRoom(for: context.env.size)
-        let colRoom = max(80, floor((outerRoom - gap * CGFloat(cols - 1)) / CGFloat(cols)))
+        let plan = CirMetricLayout.planGrid(
+            payload: context.payload,
+            gridNode: node,
+            env: context.env,
+            outerRoom: outerRoom,
+            gap: gap,
+            traits: context.leadTraits
+        )
+        let columns = Array(repeating: GridItem(.flexible(), spacing: gap, alignment: .top), count: plan.effectiveCols)
         LazyVGrid(columns: columns, alignment: .leading, spacing: gap) {
             ForEach(Array(kids.enumerated()), id: \.offset) { idx, entry in
                 let childCtx = context.withItem(entry.item, index: entry.index)
@@ -729,7 +789,7 @@ private struct CirNodeView: View {
                     rootPath: childPath,
                     env: childCtx.env,
                     localCollapse: context.localCollapse.wrappedValue,
-                    room: colRoom,
+                    room: plan.colRoom,
                     includeSelf: true,
                     font: context.leadFont
                 )
@@ -739,9 +799,12 @@ private struct CirNodeView: View {
                     nodePath: childPath,
                     depth: depth + 1
                 )
-                .environment(\.cirScopeRoom, colRoom)
+                .environment(\.cirScopeRoom, plan.colRoom)
                 .environment(\.cirLeadRailWidth, colLead)
+                .environment(\.cirMetricFontSize, plan.sharedFontSize)
+                .environment(\.cirMetricHideUnit, plan.hideInlineUnit)
                 .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+                .clipped()
             }
         }
     }
@@ -830,6 +893,22 @@ private struct CirNodeView: View {
         default: ""
         }
 
+        let resolvedMetricFit: (fontSize: CGFloat, hideUnit: Bool) = {
+            if let shared = envMetricFontSize {
+                return (shared, envMetricHideUnit)
+            }
+            let room = envScopeRoom > 0 ? envScopeRoom : CirLeadRail.defaultRoom(for: context.env.size)
+            let fit = CirMetricLayout.fitSingle(
+                displayValue: displayVal,
+                unit: unit,
+                room: room,
+                size: context.env.size,
+                traits: context.leadTraits
+            )
+            return (fit.fontSize, fit.hideInlineUnit)
+        }()
+        let visibleUnit = resolvedMetricFit.hideUnit ? nil : unit
+
         VStack(alignment: .leading, spacing: 2) {
             if let label {
                 Text(verbatim: label)
@@ -837,19 +916,25 @@ private struct CirNodeView: View {
                     .foregroundStyle(CommaTheme.textTertiary)
                     .lineLimit(1)
             }
-            ViewThatFits(in: .horizontal) {
-                HStack(alignment: .firstTextBaseline, spacing: 4) {
-                    metricValueAndUnit(displayVal: displayVal, unit: unit, isSmall: isSmall)
-                    if let deltaVal {
+            if let deltaVal {
+                ViewThatFits(in: .horizontal) {
+                    HStack(alignment: .firstTextBaseline, spacing: 4) {
+                        metricValueAndUnit(displayVal: displayVal, unit: visibleUnit, fullUnit: unit, fontSize: resolvedMetricFit.fontSize, fixedHorizontal: true)
+                        metricDeltaPill(text: deltaPrefix + deltaVal, color: deltaColor)
+                    }
+                    VStack(alignment: .leading, spacing: 4) {
+                        CirHorizontalClipLayout {
+                            metricValueAndUnit(displayVal: displayVal, unit: visibleUnit, fullUnit: unit, fontSize: resolvedMetricFit.fontSize, fixedHorizontal: false)
+                        }
+                        .clipped()
                         metricDeltaPill(text: deltaPrefix + deltaVal, color: deltaColor)
                     }
                 }
-                VStack(alignment: .leading, spacing: 4) {
-                    metricValueAndUnit(displayVal: displayVal, unit: unit, isSmall: isSmall)
-                    if let deltaVal {
-                        metricDeltaPill(text: deltaPrefix + deltaVal, color: deltaColor)
-                    }
+            } else {
+                CirHorizontalClipLayout {
+                    metricValueAndUnit(displayVal: displayVal, unit: visibleUnit, fullUnit: unit, fontSize: resolvedMetricFit.fontSize, fixedHorizontal: false)
                 }
+                .clipped()
             }
             if let caption {
                 Text(verbatim: caption)
@@ -858,24 +943,37 @@ private struct CirNodeView: View {
                     .lineLimit(isSmall ? 1 : 2)
             }
         }
+        .clipped()
     }
 
-    @ViewBuilder private func metricValueAndUnit(displayVal: String, unit: String?, isSmall: Bool) -> some View {
-        HStack(alignment: .firstTextBaseline, spacing: 3) {
-            Text(verbatim: displayVal)
-                .font(.system(size: isSmall ? 24 : 26, weight: .semibold, design: .default).monospacedDigit())
-                .foregroundStyle(CommaTheme.textPrimary)
-                .lineLimit(1)
-                .fixedSize(horizontal: true, vertical: false)
-                .contentTransition(.numericText())
+    @ViewBuilder private func metricValueAndUnit(displayVal: String, unit: String?, fullUnit: String?, fontSize: CGFloat, fixedHorizontal: Bool) -> some View {
+        let a11yText = fullUnit.map { "\(displayVal) \($0)" } ?? displayVal
+        HStack(alignment: .firstTextBaseline, spacing: CirMetricLayout.unitSpacing) {
+            if fixedHorizontal {
+                Text(verbatim: displayVal)
+                    .font(.system(size: fontSize, weight: .semibold, design: .default).monospacedDigit())
+                    .foregroundStyle(CommaTheme.textPrimary)
+                    .lineLimit(1)
+                    .fixedSize(horizontal: true, vertical: false)
+                    .contentTransition(.numericText())
+            } else {
+                Text(verbatim: displayVal)
+                    .font(.system(size: fontSize, weight: .semibold, design: .default).monospacedDigit())
+                    .foregroundStyle(CommaTheme.textPrimary)
+                    .lineLimit(1)
+                    .allowsTightening(false)
+                    .contentTransition(.numericText())
+            }
             if let unit {
                 Text(verbatim: unit)
                     .font(.footnote.weight(.medium))
                     .foregroundStyle(CommaTheme.textTertiary)
                     .lineLimit(1)
-                    .fixedSize(horizontal: true, vertical: false)
+                    .fixedSize(horizontal: fixedHorizontal, vertical: false)
             }
         }
+        .accessibilityElement(children: .combine)
+        .accessibilityLabel(Text(verbatim: a11yText))
     }
 
     @ViewBuilder private func metricDeltaPill(text: String, color: Color) -> some View {
@@ -886,7 +984,7 @@ private struct CirNodeView: View {
             .padding(.vertical, 2)
             .background(color.opacity(0.12), in: Capsule())
             .lineLimit(1)
-            .fixedSize(horizontal: true, vertical: false)
+            .truncationMode(.tail)
     }
 
     // MARK: - Progress / Gauge / Chart / RangeBar / Svg
@@ -1425,6 +1523,8 @@ private struct CirNodeView: View {
                     nodePath: "\(nodePath).t\(entry.origIdx)",
                     depth: depth + 1
                 )
+                .environment(\.cirMetricFontSize, nil)
+                .environment(\.cirMetricHideUnit, false)
             }
         }
     }
@@ -1631,7 +1731,7 @@ private struct CirNodeView: View {
     @ViewBuilder private func diffPane(node: CirNode, childSlot: Int, fallbackText: String) -> some View {
         let isSplit = node.props["mode"]?.stringValue == "split"
         let outerRoom = envScopeRoom > 0 ? envScopeRoom : CirLeadRail.defaultRoom(for: context.env.size)
-        let paneRoom = isSplit ? max(80, floor((outerRoom - 8) / 2 - 20)) : max(80, outerRoom - 20)
+        let paneRoom = isSplit ? max(1, floor((outerRoom - 8) / 2 - 20)) : max(1, outerRoom - 20)
         Group {
             if node.children.count > childSlot {
                 let childIdx = node.children[childSlot]
@@ -1649,6 +1749,8 @@ private struct CirNodeView: View {
                 CirNodeView(context: context, nodeIndex: childIdx, nodePath: childPath, depth: depth + 1)
                     .environment(\.cirScopeRoom, paneRoom)
                     .environment(\.cirLeadRailWidth, paneLead)
+                    .environment(\.cirMetricFontSize, nil)
+                    .environment(\.cirMetricHideUnit, false)
             } else {
                 Text(verbatim: fallbackText).font(.subheadline).foregroundStyle(CommaTheme.textSecondary)
             }
@@ -1699,6 +1801,8 @@ private struct CirNodeView: View {
 
             if isOpen {
                 renderChildrenStack(node, spacing: 8)
+                    .environment(\.cirMetricFontSize, nil)
+                    .environment(\.cirMetricHideUnit, false)
             }
         }
     }
@@ -1979,6 +2083,22 @@ private struct CirScopeRoomKey: EnvironmentKey {
     static let defaultValue: CGFloat = 0
 }
 
+private struct CirHasMeasuredRoomKey: EnvironmentKey {
+    static let defaultValue: Bool = false
+}
+
+private struct CirInsideSurfaceKey: EnvironmentKey {
+    static let defaultValue: Bool = false
+}
+
+private struct CirMetricFontSizeKey: EnvironmentKey {
+    static let defaultValue: CGFloat? = nil
+}
+
+private struct CirMetricHideUnitKey: EnvironmentKey {
+    static let defaultValue: Bool = false
+}
+
 extension EnvironmentValues {
     fileprivate var cirListHasLeadingSlot: Bool {
         get { self[CirListHasLeadingSlotKey.self] }
@@ -2003,6 +2123,22 @@ extension EnvironmentValues {
     fileprivate var cirScopeRoom: CGFloat {
         get { self[CirScopeRoomKey.self] }
         set { self[CirScopeRoomKey.self] = newValue }
+    }
+    fileprivate var cirHasMeasuredRoom: Bool {
+        get { self[CirHasMeasuredRoomKey.self] }
+        set { self[CirHasMeasuredRoomKey.self] = newValue }
+    }
+    fileprivate var cirInsideSurface: Bool {
+        get { self[CirInsideSurfaceKey.self] }
+        set { self[CirInsideSurfaceKey.self] = newValue }
+    }
+    fileprivate var cirMetricFontSize: CGFloat? {
+        get { self[CirMetricFontSizeKey.self] }
+        set { self[CirMetricFontSizeKey.self] = newValue }
+    }
+    fileprivate var cirMetricHideUnit: Bool {
+        get { self[CirMetricHideUnitKey.self] }
+        set { self[CirMetricHideUnitKey.self] = newValue }
     }
 }
 
@@ -2300,6 +2436,417 @@ enum CirLeadRail {
     }
 }
 
+/// Clips a single-line Metric horizontally to the proposed width without ellipsizing digits.
+private struct CirHorizontalClipLayout: Layout {
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+        guard let subview = subviews.first else { return .zero }
+        let ideal = subview.sizeThatFits(ProposedViewSize(width: nil, height: proposal.height))
+        let width = proposal.width.map { min(ideal.width, $0) } ?? ideal.width
+        return CGSize(width: max(0, width), height: ideal.height)
+    }
+
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+        guard let subview = subviews.first else { return }
+        subview.place(
+            at: CGPoint(x: bounds.minX, y: bounds.minY),
+            anchor: .topLeading,
+            proposal: ProposedViewSize(width: nil, height: bounds.height)
+        )
+    }
+}
+
+// MARK: - True CoreText Metric Autoshrink & Narrow Grid Column Folding
+
+/// Measures `Metric` values with real CoreText tabular metrics and computes a unified font size
+/// across all visible `Metric` nodes in the same `Grid` or `Row` (penetrating `Inset`, `Stack`, and active `Match`,
+/// stopping at nested `Grid`, `Row`, `Tabs`, `Surface`, or `Diff`).
+enum CirMetricLayout {
+    static let fontSteps: [CGFloat] = [36, 30, 24, 20, 18, 15, 13, 12]
+    static let minFontSize: CGFloat = 12
+    static let emergencyMinFontSize: CGFloat = 7
+    static let safetyMargin: CGFloat = 2
+    static let unitSpacing: CGFloat = 3
+    static let insetHorizontalPadding: CGFloat = 24
+    private static let cacheLimit = 512
+
+    struct MetricEntry: Equatable {
+        let value: String
+        let unit: String?
+        let insetPadding: CGFloat
+    }
+
+    struct GridPlan: Equatable {
+        let effectiveCols: Int
+        let colRoom: CGFloat
+        let sharedFontSize: CGFloat?
+        let hideInlineUnit: Bool
+        let isPureMetricGrid: Bool
+        let fitsAll: Bool
+    }
+
+    struct RowPlan: Equatable {
+        let fontSize: CGFloat
+        let hideInlineUnit: Bool
+        let fitsAll: Bool
+    }
+
+    private struct ValueCacheKey: Hashable {
+        let text: String
+        let pointSizeTenths: Int
+        let isBold: Bool
+    }
+
+    private final class WidthCache: @unchecked Sendable {
+        private let lock = NSLock()
+        private var store: [ValueCacheKey: CGFloat] = [:]
+
+        func get(_ key: ValueCacheKey) -> CGFloat? {
+            lock.lock()
+            defer { lock.unlock() }
+            return store[key]
+        }
+
+        func set(_ key: ValueCacheKey, value: CGFloat) {
+            lock.lock()
+            defer { lock.unlock() }
+            if store.count >= CirMetricLayout.cacheLimit {
+                store.removeAll(keepingCapacity: true)
+            }
+            store[key] = value
+        }
+    }
+
+    private static let valueCache = WidthCache()
+
+    static func valueFont(size: CGFloat, compatibleWith traits: UITraitCollection? = nil) -> UIFont {
+        let isBold = traits?.legibilityWeight == .bold
+        return UIFont.monospacedDigitSystemFont(ofSize: size, weight: isBold ? .bold : .semibold)
+    }
+
+    static func unitFont(compatibleWith traits: UITraitCollection? = nil) -> UIFont {
+        let base = UIFont.preferredFont(forTextStyle: .footnote, compatibleWith: traits)
+        let isBold = traits?.legibilityWeight == .bold
+        return UIFont.systemFont(ofSize: base.pointSize, weight: isBold ? .semibold : .medium)
+    }
+
+    static func measureValue(_ text: String, fontSize: CGFloat, traits: UITraitCollection? = nil) -> CGFloat {
+        guard !text.isEmpty else { return 0 }
+        let isBold = traits?.legibilityWeight == .bold
+        let key = ValueCacheKey(text: text, pointSizeTenths: Int((fontSize * 10).rounded()), isBold: isBold)
+        if let cached = valueCache.get(key) {
+            return cached
+        }
+        let w = ceil(NSAttributedString(string: text, attributes: [.font: valueFont(size: fontSize, compatibleWith: traits)]).size().width)
+        valueCache.set(key, value: w)
+        return w
+    }
+
+    static func measureUnit(_ text: String, traits: UITraitCollection? = nil) -> CGFloat {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return 0 }
+        let f = unitFont(compatibleWith: traits)
+        let isBold = traits?.legibilityWeight == .bold
+        let key = ValueCacheKey(text: "u:\(trimmed)", pointSizeTenths: Int((f.pointSize * 10).rounded()), isBold: isBold)
+        if let cached = valueCache.get(key) {
+            return cached
+        }
+        let w = ceil(NSAttributedString(string: trimmed, attributes: [.font: f]).size().width)
+        valueCache.set(key, value: w)
+        return w
+    }
+
+    static func maxFontSize(for size: CirSize, cols: Int) -> CGFloat {
+        if size == .small || cols >= 2 { return 24 }
+        return 30
+    }
+
+    private static func evalProp(_ payload: CirPayload, _ raw: CirValue?, _ env: CirEnv) -> CirValue {
+        guard let raw else { return .null }
+        if let obj = raw.objectValue, let exprRaw = obj["$expr"] {
+            return CirVM.evalExpr(payload, expr: CirExprRef.parse(exprRaw), env: env).value
+        }
+        return raw
+    }
+
+    private static func evalOptStr(_ payload: CirPayload, _ raw: CirValue?, _ env: CirEnv) -> String? {
+        guard let raw, !raw.isNull else { return nil }
+        let s = CirVM.toStr(evalProp(payload, raw, env)).trimmingCharacters(in: .whitespacesAndNewlines)
+        return s.isEmpty ? nil : s
+    }
+
+    private static func resolvedChildren(_ payload: CirPayload, _ node: CirNode, _ env: CirEnv) -> [(nodeIndex: Int, item: CirValue, index: Int)] {
+        if let each = node.each {
+            let listVal = CirVM.evalExpr(payload, expr: each.listExpr, env: env).value
+            guard case .array(let items) = listVal else { return [] }
+            return items.prefix(CirLimits.maxListItems).enumerated().map { (each.templateNode, $0.element, $0.offset) }
+        }
+        return node.children.enumerated().map { ($0.element, env.item, env.index) }
+    }
+
+    static func collectGridMetrics(
+        payload: CirPayload,
+        gridNode: CirNode,
+        env: CirEnv
+    ) -> (metrics: [MetricEntry], isPureMetricGrid: Bool) {
+        var metrics: [MetricEntry] = []
+        var isPure = true
+        var visited = 0
+
+        func visit(_ idx: Int, _ curEnv: CirEnv, _ insetPad: CGFloat, _ depth: Int) {
+            guard depth <= CirLimits.maxDepth,
+                  visited < CirLimits.maxRenderedNodes,
+                  idx >= 0, idx < payload.nodes.count else { return }
+            visited += 1
+            let node = payload.nodes[idx]
+            if let whenRef = node.when, !CirVM.toBool(CirVM.evalExpr(payload, expr: whenRef, env: curEnv).value) {
+                return
+            }
+            switch node.type {
+            case .metric:
+                let rawVal = evalProp(payload, node.props["value"], curEnv)
+                let displayVal = rawVal.numberValue.map(CirVM.formatFiniteNumber) ?? CirVM.toStr(rawVal)
+                let unit = evalOptStr(payload, node.props["unit"], curEnv)
+                metrics.append(MetricEntry(value: displayVal, unit: unit, insetPadding: insetPad))
+            case .inset:
+                for entry in resolvedChildren(payload, node, curEnv) {
+                    var childEnv = curEnv
+                    childEnv.item = entry.item
+                    childEnv.index = entry.index
+                    visit(entry.nodeIndex, childEnv, insetPad + insetHorizontalPadding, depth + 1)
+                }
+            case .stack:
+                for entry in resolvedChildren(payload, node, curEnv) {
+                    var childEnv = curEnv
+                    childEnv.item = entry.item
+                    childEnv.index = entry.index
+                    visit(entry.nodeIndex, childEnv, insetPad, depth + 1)
+                }
+            case .match:
+                if let targets = CirMatchResolver.resolve(cases: node.cases, size: curEnv.size) {
+                    for childIdx in targets {
+                        visit(childIdx, curEnv, insetPad, depth + 1)
+                    }
+                }
+            case .grid, .row, .tabs, .surface, .diff:
+                isPure = false
+                return
+            default:
+                isPure = false
+                return
+            }
+        }
+
+        for entry in resolvedChildren(payload, gridNode, env) {
+            var childEnv = env
+            childEnv.item = entry.item
+            childEnv.index = entry.index
+            visit(entry.nodeIndex, childEnv, 0, 0)
+        }
+        return (metrics, isPure && !metrics.isEmpty)
+    }
+
+    private static func fitEntries(
+        _ entries: [MetricEntry],
+        colRoom: CGFloat,
+        maxSize: CGFloat,
+        includeUnit: Bool,
+        traits: UITraitCollection? = nil
+    ) -> (fontSize: CGFloat, fitsAll: Bool) {
+        for step in fontSteps where step <= maxSize {
+            var allFit = true
+            for entry in entries {
+                let avail = max(1, colRoom - entry.insetPadding - safetyMargin)
+                var needed = measureValue(entry.value, fontSize: step, traits: traits)
+                if includeUnit, let unit = entry.unit, !unit.isEmpty {
+                    needed += unitSpacing + measureUnit(unit, traits: traits)
+                }
+                if needed > avail {
+                    allFit = false
+                    break
+                }
+            }
+            if allFit {
+                return (step, true)
+            }
+        }
+        return (minFontSize, false)
+    }
+
+    private static func fitEntriesProportional(
+        _ entries: [MetricEntry],
+        colRoom: CGFloat,
+        includeUnit: Bool,
+        traits: UITraitCollection? = nil
+    ) -> (fontSize: CGFloat, fitsAll: Bool) {
+        var minScale: CGFloat = 1
+        for entry in entries {
+            let avail = max(1, colRoom - entry.insetPadding - safetyMargin)
+            var needed = measureValue(entry.value, fontSize: minFontSize, traits: traits)
+            if includeUnit, let unit = entry.unit, !unit.isEmpty {
+                needed += unitSpacing + measureUnit(unit, traits: traits)
+            }
+            if needed > avail {
+                minScale = min(minScale, avail / needed)
+            }
+        }
+        var pt = max(emergencyMinFontSize, floor((minFontSize * minScale) * 2) / 2)
+        while pt > emergencyMinFontSize {
+            var allFit = true
+            for entry in entries {
+                let avail = max(1, colRoom - entry.insetPadding - safetyMargin)
+                var needed = measureValue(entry.value, fontSize: pt, traits: traits)
+                if includeUnit, let unit = entry.unit, !unit.isEmpty {
+                    needed += unitSpacing + measureUnit(unit, traits: traits)
+                }
+                if needed > avail {
+                    allFit = false
+                    break
+                }
+            }
+            if allFit { return (pt, true) }
+            pt = max(emergencyMinFontSize, pt - 0.5)
+        }
+        var fitsAtFloor = true
+        for entry in entries {
+            let avail = max(1, colRoom - entry.insetPadding - safetyMargin)
+            var needed = measureValue(entry.value, fontSize: emergencyMinFontSize, traits: traits)
+            if includeUnit, let unit = entry.unit, !unit.isEmpty {
+                needed += unitSpacing + measureUnit(unit, traits: traits)
+            }
+            if needed > avail {
+                fitsAtFloor = false
+                break
+            }
+        }
+        return (emergencyMinFontSize, fitsAtFloor)
+    }
+
+    static func planRow(
+        payload: CirPayload,
+        rowNode: CirNode,
+        env: CirEnv,
+        childRoom: CGFloat,
+        traits: UITraitCollection? = nil
+    ) -> RowPlan? {
+        let collected = collectGridMetrics(payload: payload, gridNode: rowNode, env: env)
+        guard !collected.metrics.isEmpty else { return nil }
+        let hasAnyUnit = collected.metrics.contains { $0.unit != nil }
+        let maxSize: CGFloat = 24
+        let withUnit = fitEntries(collected.metrics, colRoom: childRoom, maxSize: maxSize, includeUnit: true, traits: traits)
+        if withUnit.fitsAll {
+            return RowPlan(fontSize: withUnit.fontSize, hideInlineUnit: false, fitsAll: true)
+        }
+        if hasAnyUnit {
+            let withoutUnit = fitEntries(collected.metrics, colRoom: childRoom, maxSize: maxSize, includeUnit: false, traits: traits)
+            if withoutUnit.fitsAll {
+                return RowPlan(fontSize: withoutUnit.fontSize, hideInlineUnit: true, fitsAll: true)
+            }
+        }
+        let emerg = fitEntriesProportional(collected.metrics, colRoom: childRoom, includeUnit: false, traits: traits)
+        return RowPlan(fontSize: emerg.fontSize, hideInlineUnit: hasAnyUnit, fitsAll: emerg.fitsAll)
+    }
+
+    static func fitSingle(
+        displayValue: String,
+        unit: String?,
+        room: CGFloat,
+        size: CirSize,
+        traits: UITraitCollection? = nil
+    ) -> (fontSize: CGFloat, hideInlineUnit: Bool, fits: Bool) {
+        let entry = MetricEntry(value: displayValue, unit: unit, insetPadding: 0)
+        let maxSize = maxFontSize(for: size, cols: 1)
+        let withUnit = fitEntries([entry], colRoom: room, maxSize: maxSize, includeUnit: true, traits: traits)
+        if withUnit.fitsAll {
+            return (withUnit.fontSize, false, true)
+        }
+        if unit != nil {
+            let withoutUnit = fitEntries([entry], colRoom: room, maxSize: maxSize, includeUnit: false, traits: traits)
+            if withoutUnit.fitsAll {
+                return (withoutUnit.fontSize, true, true)
+            }
+        }
+        let emerg = fitEntriesProportional([entry], colRoom: room, includeUnit: false, traits: traits)
+        return (emerg.fontSize, unit != nil, emerg.fitsAll)
+    }
+
+    static func planGrid(
+        payload: CirPayload,
+        gridNode: CirNode,
+        env: CirEnv,
+        outerRoom: CGFloat,
+        gap: CGFloat,
+        traits: UITraitCollection? = nil
+    ) -> GridPlan {
+        let rawCols = CirSafeInt.clamped(gridNode.props["cols"]?.numberValue ?? 2, min: 1, max: 8)
+        let initialCols = max(1, min(env.size == .small ? 2 : 4, rawCols))
+        let initialColRoom = max(1, floor((outerRoom - gap * CGFloat(initialCols - 1)) / CGFloat(initialCols)))
+        let collected = collectGridMetrics(payload: payload, gridNode: gridNode, env: env)
+        guard !collected.metrics.isEmpty else {
+            return GridPlan(
+                effectiveCols: initialCols,
+                colRoom: initialColRoom,
+                sharedFontSize: nil,
+                hideInlineUnit: false,
+                isPureMetricGrid: false,
+                fitsAll: true
+            )
+        }
+
+        let hasAnyUnit = collected.metrics.contains { $0.unit != nil }
+
+        func tryCols(_ cols: Int) -> GridPlan? {
+            let colRoom = max(1, floor((outerRoom - gap * CGFloat(cols - 1)) / CGFloat(cols)))
+            let maxSize = maxFontSize(for: env.size, cols: cols)
+            let withUnit = fitEntries(collected.metrics, colRoom: colRoom, maxSize: maxSize, includeUnit: true, traits: traits)
+            if withUnit.fitsAll {
+                return GridPlan(
+                    effectiveCols: cols,
+                    colRoom: colRoom,
+                    sharedFontSize: withUnit.fontSize,
+                    hideInlineUnit: false,
+                    isPureMetricGrid: collected.isPureMetricGrid,
+                    fitsAll: true
+                )
+            }
+            if hasAnyUnit {
+                let withoutUnit = fitEntries(collected.metrics, colRoom: colRoom, maxSize: maxSize, includeUnit: false, traits: traits)
+                if withoutUnit.fitsAll {
+                    return GridPlan(
+                        effectiveCols: cols,
+                        colRoom: colRoom,
+                        sharedFontSize: withoutUnit.fontSize,
+                        hideInlineUnit: true,
+                        isPureMetricGrid: collected.isPureMetricGrid,
+                        fitsAll: true
+                    )
+                }
+            }
+            return nil
+        }
+
+        // Stage 1 & 2: requested columns (with unit, then without inline unit).
+        if let fit = tryCols(initialCols) { return fit }
+
+        // Stage 3a: 3/4-column Grid containing Metrics overflows at 12pt -> fold to 2 columns.
+        if initialCols >= 3, let fit2 = tryCols(2) { return fit2 }
+
+        // Stage 3b: still overflows at 2 columns -> fold to 1 column.
+        if initialCols >= 2, let fit1 = tryCols(1) { return fit1 }
+
+        // Stage 4: single-column proportional shrink down to 7pt so digits never ellipsize or clip.
+        let finalColRoom = max(1, outerRoom)
+        let emerg = fitEntriesProportional(collected.metrics, colRoom: finalColRoom, includeUnit: false, traits: traits)
+        return GridPlan(
+            effectiveCols: 1,
+            colRoom: finalColRoom,
+            sharedFontSize: emerg.fontSize,
+            hideInlineUnit: hasAnyUnit,
+            isPureMetricGrid: collected.isPureMetricGrid,
+            fitsAll: emerg.fitsAll
+        )
+    }
+}
+
 enum CirSemanticDedup {
     private static let brandSources: [String: Set<String>] = [
         "github": ["github"],
@@ -2322,6 +2869,7 @@ enum CirSemanticDedup {
         "feishu": ["feishu", "lark", "飞书"],
         "dropbox": ["dropbox"],
         "hubspot": ["hubspot"],
+        "monoid": ["monoid", "stillfail", "still.fail"],
     ]
 
     private static let statusIconRedundantBadges: [String: Set<String>] = [

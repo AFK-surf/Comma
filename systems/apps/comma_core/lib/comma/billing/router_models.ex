@@ -79,7 +79,7 @@ defmodule Comma.Billing.RouterModels do
   def normalize_models(_), do: {:error, :invalid_billing_policy}
 
   def free_call?(%{model_purpose: model_purpose, surface: "comma"} = fact)
-      when model_purpose in [:agent_main, :proactive] do
+      when model_purpose in [:agent_main, :proactive, :monoid_link_bot] do
     workspace_id = fact[:product_owner_id]
     agent_id = fact[:salix_agent_id]
 
@@ -133,6 +133,37 @@ defmodule Comma.Billing.RouterModels do
       {:ok, false}
     end
   end
+
+  @doc """
+  Checks whether an already-resolved LLM config for `workspace`'s router agent
+  is listed in `comma_billing_policy` with no explicit `settlement` override.
+  """
+  def free_model_config?(workspace, config) when is_map(workspace) and is_map(config) do
+    settlement = config["settlement"] || config[:settlement]
+
+    if settlement in ["record", "deduct"] or metered_im_guest_workspace?(workspace) do
+      {:ok, false}
+    else
+      case get() do
+        {:ok, %{models: [_ | _] = models}} ->
+          {:ok,
+           matches?(
+             models,
+             config["catalog_model"] || config[:catalog_model],
+             SalixAgent.LLMProvider.provider(config),
+             config["model"] || config[:model]
+           )}
+
+        {:ok, %{models: []}} ->
+          {:ok, false}
+
+        {:error, _} = error ->
+          error
+      end
+    end
+  end
+
+  def free_model_config?(_workspace, _config), do: {:ok, false}
 
   defp listed?(catalog_id, provider, sku) do
     with {:ok, policy} <- get(), do: {:ok, matches?(policy.models, catalog_id, provider, sku)}

@@ -60,7 +60,7 @@ test "P-664 a System File's page: its Space, Path, Size and Modified under it, n
 test "P-664 a System File opened from a link asks for the listing its size and time come from; listed again, they stay meanwhile" {
   let (m, fx, t) = sfp_tab("/memory/index.md")
   debug_assert(fx.contains(comma_app_state::Effect::More(comma_app_state::MoreCmd::ReadSystemFile("/memory/index.md"))) && fx.contains(comma_app_state::Effect::More(comma_app_state::MoreCmd::ListSystemFiles("/"))), "its text and the listing")
-  debug_assert(shows(t, msg("file_preview_loading")) && !shows(t, msg("drive_preview_meta_size")), "read, its facts not known yet")
+  debug_assert(t.query(view::Role::Status, label=msg("file_preview_loading")) is Some(_) && !shows(t, msg("file_preview_loading")) && !shows(t, msg("drive_preview_meta_size")), "PageLoading mark while read, its facts not known yet")
   let feed = comma_app_state::SystemFilesFeed::{ ..comma_app_state::system_files_none, files: [sfp_row("/memory/index.md", 2150L, 1719900000000L)], open: Some(("/memory/index.md", "Notes", "h1")) }
   sfp_feed(m, feed)
   t.run_for(300.0)

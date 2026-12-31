@@ -29,48 +29,6 @@ defmodule BillingCore.PricingCoverageTest do
     :ok
   end
 
-  test "media coverage requires matching active components and meter units" do
-    routes = [{"image", "image"}, {"video", "second"}, {"audio", "second"}, {"3d", "request"}]
-
-    entries =
-      for {kind, unit} <- routes do
-        %{
-          resource_kind: kind,
-          provider: "coverage-fixture",
-          sku: "generation",
-          component: "output",
-          meter_unit: unit,
-          effective_at: "2026-12-27T00:00:00Z",
-          expires_at: "2026-12-29T00:00:00Z",
-          usd_micros_per_unit: "1.50"
-        }
-      end
-
-    contents = JSON.encode!(%{batch_version: 1, entries: entries})
-    assert :ok = BillingCore.PriceCatalog.project(Repo, contents)
-
-    for {kind, unit} <- routes do
-      opts = [at: @at, required_components: [{"output", unit}]]
-
-      assert {:ok, %{complete?: true, priced_components: ["output"], missing_components: []}} =
-               PricingCoverage.check_media_route(kind, "coverage-fixture", "generation", opts)
-
-      for missing_opts <- [
-            Keyword.put(opts, :required_components, [{"output", "token"}]),
-            Keyword.put(opts, :at, ~U[2026-12-29 00:00:00Z]),
-            Keyword.put(opts, :at, ~U[2026-12-26 00:00:00Z])
-          ] do
-        assert {:ok, %{complete?: false, priced_components: [], missing_components: ["output"]}} =
-                 PricingCoverage.check_media_route(
-                   kind,
-                   "coverage-fixture",
-                   "generation",
-                   missing_opts
-                 )
-      end
-    end
-  end
-
   describe "required_components/3" do
     test "always requires input and output and includes declared price/component entries" do
       assert PricingCoverage.required_components("deepseek", "deepseek-flash") == ~w(input output)

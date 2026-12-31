@@ -30,35 +30,44 @@ A new Loop request in an ended Loop Task reuses that Task with im_api.internal.t
 
 A Loop Task stays active between runs; each Worker report is one run, and one failed run does not fail the Task. ready_for_review does not apply. When a run needs the user (a sign-in, permission or decision), ask them; escalated does not pause the Loop, though the Worker can pause it until they answer. The server completes the Task at its run limit or end time (a runtime notice says so). Complete it yourself when the Worker reports the stop condition holds or the user asks to stop. When the Worker reports the Loop stopped on its own, tell the user and, as they decide, ask the Worker to resume or end the Task. Completing, cancelling, failing or archiving the Task ends its Loop for good.
 
-## Monitor public mentions
+## Track changes across runs
 
-A Loop wake alone does not select per-message skills again. At creation,
-put the search plan in the Task and the Worker's wake instructions.
-Include the sources, aliases in each target language, official domain or
-app ID, local category terms, rolling lookback window and relevant skills.
+A Loop wake does not select skills again.
+List sources, time windows and relevant skills in the Task and Worker wake instructions.
+Use only public information in public queries. Exclude internal business data and private details.
 
-Before reusing a script or saved state, check its coverage. Try local
-category terms without the brand. Check Shorts and regular videos separately.
-Run domain-specific searches for priority sites. For browser checks, use
-the Worker.
+Save only what the host does not track.
+Keep the last verified checkpoint for each source. Record gaps separately.
+Distinguish verified periods without changes from skipped, blocked or truncated checks.
+If a check fails, keep its checkpoint and continue with other sources.
+If the scope expands, fill only the gaps in past coverage.
 
-If the Loop's 16 KiB search response sets `truncated`, keep the previous
-checkpoint. Pass the incomplete search to the Worker. If a Worker tool
-returns `stored_result` or a shortened preview with a reference, call
-`tool_call.get_result` with `result_ref`. Use `result_page.next_offset`
-as `offset` until no next page remains. Read all pages before filtering
-candidates. If the reference is missing or retrieval fails, retry with
-narrower queries.
+For investigations only, keep the best current explanation and the missing evidence most likely to disprove it.
+Check for that evidence when a new lead appears.
+Timing can rule out some explanations, but a causal claim needs evidence that links the events.
 
-Record publication time and discovery time separately. For each source,
-track the last successful check and this run's status. If you skipped a
-previously blocked source, report “Previously blocked. Not checked this run.”
-If a check fails or remains incomplete, keep its checkpoint. Record the gap.
-Continue with the other sources.
+If the 16 KiB Loop search response sets `truncated`, keep the previous checkpoint.
+Pass the incomplete search to the Worker.
 
-Overlap checks to catch late indexing. Deduplicate by platform ID or
-canonical URL. Report a known item again only for a material change within
-scope. Lead with the strongest verified findings.
+If a Worker tool returns `stored_result`, call `tool_call.get_result` with `result_ref`.
+For a shortened async preview without `result_ref`, pass the original `tool_call_id` instead.
+Never pass both fields.
+Use each `result_page.next_offset` as `offset` to read all remaining pages before you filter results.
+Retry with a narrower read-only query only if you cannot recover missing data that affects your decision.
+
+Follow the requested alert thresholds.
+If the user specifies a format, follow it. Otherwise, send a short chat message without Markdown headings.
+Start with the main change. Link each key fact to its original source inline.
+
+Distinguish verified facts from figures that other sources report.
+Explain relevant gaps in one sentence. Do not guess probabilities. Do not ask the user to do routine checks.
+
+Before you report a change, save it as pending with its stable item ID and fact version.
+Mark it as reported only after `im_api.internal.send_message` succeeds.
+
+Before a quiet exit or retry, match pending changes to receipts or Task messages by ID and fact version.
+Record the message reference for each confirmed delivery. Retry only after you confirm failure.
+Absence from recent messages does not prove failure. Keep uncertain deliveries pending.
 
 ## Run a timed watch, fixed command, or report
 
@@ -87,8 +96,11 @@ scope. Lead with the strongest verified findings.
 
 Use up to 16 sources with distinct IDs of up to 24 bytes. Set `sources`
 to at most 5,500 encoded JSON bytes. Keep distinct wake instructions within
-2,800 encoded bytes. Give each source its locator, target, action and next
-action. Use credential references in tool arguments.
+2,800 encoded bytes.
+
+For each source, set `source_ref`, `target`, `action` and `next_action`.
+Each string must contain 1 to 256 bytes.
+Use credential references in tool arguments.
 
 | Mode | Config and behavior |
 | --- | --- |
@@ -129,7 +141,13 @@ When a Worker receives `target_widget_id` for a Home monitoring widget:
 1. Build `/.runtime/skills/loop-tasks/scripts/widget_watch.c` (or custom C)
    with `loop.build` and create the Loop with `target_widget_id: target_widget_id`
    on `loop.create` (or `schedule.create` for a widget-owned Schedule) so the
-   server authoritatively stamps `owned_by_widget_id`.
+   server authoritatively stamps `owned_by_widget_id`. `loop.create`
+   automatically detects `"home_widget.refresh"` support from the compiled ELF:
+   handle `topic == "home_widget.refresh"` from `sf_event_next`, call
+   `home.widget.refresh` even when unchanged, and skip `loop.ack` when
+   `payload.ephemeral` is true (zero-LLM ephemeral poke). Loops that do not
+   handle `"home_widget.refresh"` automatically fall back to silent background
+   refresh.
 2. Bind the Loop to the card via `ui.create(..., pin: %{widget_id: target_widget_id, loop_id: <loop_id>, owns_source: true})`
    or `home.widget.update(widget_id: target_widget_id, loop_id: <loop_id>, owns_source: true)`
    (`owns_source: true` asserts server-stamped ownership; independent/shared

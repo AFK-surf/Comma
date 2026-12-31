@@ -1,7 +1,7 @@
 import { CoreClient, topicKey, type Topic } from "@comma/core-kernel/client";
 import { describe, expect, it } from "vitest";
 import { stationRunEfforts } from "../src/chat/public.ts";
-import type { ChatViewValue, StationProfile } from "../src/contract.ts";
+import type { ChatViewValue, StationProfile, StationsValue } from "../src/contract.ts";
 import {
   FakeHost,
   FakeStations,
@@ -319,5 +319,40 @@ describe("Tasks made on a station from here", () => {
     expect(
       await t.client.call("stations.profiles", { workspace: WS, station: "st_a" })
     ).toHaveLength(2);
+  });
+
+  it("projects connectorAuthRequired and noModels onto stations topic from GET /overview and clears them on recovery", async () => {
+    const t = setup();
+    const stationsTopic = t.watch<StationsValue>({ topic: "stations", workspace: WS });
+    t.a.profiles = [];
+    t.a.connectorState = "auth_required";
+    await t.time.pass(100);
+
+    expect(
+      await t.client.call("stations.profiles", { workspace: WS, station: "st_a" })
+    ).toEqual([]);
+    await t.time.pass(100);
+    expect(stationsTopic()?.stations[0]).toMatchObject({
+      id: "st_a",
+      connectorAuthRequired: true,
+      noModels: true,
+    });
+
+    // Once credentials recover and a runnable profile is served, both flags are omitted again.
+    t.a.connectorState = null;
+    t.a.profiles = [
+      {
+        id: "claude",
+        name: "Claude",
+        runtime: "claude",
+        model: "claude-sonnet-4-6",
+        models: ["claude-sonnet-4-6"],
+      },
+    ];
+    await t.client.call("stations.profiles", { workspace: WS, station: "st_a" });
+    await t.time.pass(100);
+    const recovered = stationsTopic()?.stations[0];
+    expect(recovered?.connectorAuthRequired).toBeUndefined();
+    expect(recovered?.noModels).toBeUndefined();
   });
 });

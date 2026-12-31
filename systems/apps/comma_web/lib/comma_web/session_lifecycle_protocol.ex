@@ -24,7 +24,8 @@ defmodule CommaWeb.SessionLifecycleProtocol do
       # tickets authorize and clients open with an Origin and no header of this
       # protocol.
       CommaWeb.StationEndpoints.public_path?(conn.request_path) or
-          CommaWeb.DictationSocket.public_path?(conn.request_path) ->
+        CommaWeb.DictationSocket.public_path?(conn.request_path) or
+          CommaWeb.ClientSurface.monoid_link_bearer?(conn) ->
         conn
 
       CommaWeb.ClientSurface.cookie?(conn) and conn.method != "OPTIONS" ->

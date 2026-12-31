@@ -3,7 +3,9 @@
 // - `PUT /threads/:id/status` (`marks.ts:52,154-161`, `store.ts:setTaskStatus`)
 // - `PUT /threads/:id/labels` (`marks.ts:163-173`, `store.ts:setTaskLabels`)
 // - `PUT /threads/:id/title`  (`marks.ts:39-42,147-152`, `store.ts:setThreadTitle`, returns `threadView`)
-// - `PUT /threads/:id/read`   (`marks.ts:55-58,142-146`, `store.ts:setRead`, allowed for `read_only`)
+// - `PUT /threads/:id/read`        (`marks.ts:55-58,142-146`, `store.ts:setRead`, allowed for `read_only`)
+// - `PUT /threads/:id/dismissed`   (`marks.ts:180-189`, `store.ts:dismiss`, allowed for `read_only`)
+// - `PUT /threads/:id/closed-card` (`marks.ts:191-200`, `store.ts:closeCard`, allowed for `read_only`)
 
 import "base_codec"
 import "json"
@@ -16,6 +18,8 @@ enum MeshThreadMarkKind {
   Labels
   Title
   Read
+  Dismissed
+  ClosedCard
 }
 
 /// Whole number `>= min` within JavaScript's safe integer range (`marks.ts:whole`).
@@ -106,9 +110,11 @@ fn handle_put_thread_mark_in_actor(
     _ => None
   }
 
-  let tx_res : Result[(base_codec::Json, ImmArray[String]), (Int, String)] = db.tx_err(fn(
+  let mut host_verified = false
+  let mut verified_card_author : Option[String] = None
+  let tx_res : Result[(base_codec::Json, MeshReplayTarget), (Int, String)] = db.tx_err(fn(
     d : sql_db::Db,
-  ) -> Result[(base_codec::Json, ImmArray[String]), (Int, String)] {
+  ) -> Result[(base_codec::Json, MeshReplayTarget), (Int, String)] {
     let borrowed = station_store::Store::from_borrowed_db(d, archive_dir, fn() { now })
     let t = match borrowed.get_thread(thread_id) {
       Ok(Some(row)) => row
@@ -116,7 +122,7 @@ fn handle_put_thread_mark_in_actor(
       Err(e) => return Err((500, e.message))
     }
     match borrowed.thread_host_of(thread_id) {
-      Ok(Some(h)) if h == host => ()
+      Ok(Some(h)) if h == host => host_verified = true
       Ok(_) => return Err((404, "unknown thread"))
       Err(e) => return Err((500, e.message))
     }
@@ -144,7 +150,7 @@ fn handle_put_thread_mark_in_actor(
             ("thread", base_codec::json_int64(t.id)),
             ("status", status_json),
           ]),
-          [].to_imm(),
+          MeshReplayTarget::ThreadMark(thread_id, [].to_imm()),
         ))
       }
       MeshThreadMarkKind::Labels => {
@@ -175,7 +181,7 @@ fn handle_put_thread_mark_in_actor(
             ("thread", base_codec::json_int64(t.id)),
             ("labels", labels_json),
           ]),
-          [].to_imm(),
+          MeshReplayTarget::ThreadMark(thread_id, [].to_imm()),
         ))
       }
       MeshThreadMarkKind::Title => {
@@ -221,7 +227,7 @@ fn handle_put_thread_mark_in_actor(
           }
         }
         match validate_mesh_thread_view(view) {
-          Ok(_) => Ok((view, vis_members.to_imm()))
+          Ok(_) => Ok((view, MeshReplayTarget::ThreadMark(thread_id, vis_members.to_imm())))
           Err(msg) => Err((500, "protocol boundary violation: " + msg))
         }
       }
@@ -244,18 +250,153 @@ fn handle_put_thread_mark_in_actor(
             ("thread", base_codec::json_int64(t.id)),
             ("n", base_codec::json_int64(updated_n)),
           ]),
-          [].to_imm(),
+          MeshReplayTarget::ThreadMark(thread_id, [].to_imm()),
+        ))
+      }
+      MeshThreadMarkKind::Dismissed => {
+        if body_too_large {
+          return Err((413, "request too large"))
+        }
+        let input = mesh_parse_json_object_body(req.body)?
+        let n = match mesh_mark_whole_i64(input, "n", 1L) {
+          Some(v) => v
+          None => return Err((400, "n must be an integer"))
+        }
+        let mut waiting = false
+        match d.each_row_args(
+          "SELECT author_kind, card, options FROM entries WHERE thread = ? AND n = ? LIMIT 1",
+          [sql_db::SqlArg::I64(t.id), sql_db::SqlArg::I64(n)],
+          fn(cur : sql_db::RowCursor) {
+            let ak = cur.str(0)
+            let card_col = cur.opt_str(1)
+            let options_col = cur.opt_str(2)
+            if ak == "agent" || station_store::card_of(card_col, options_col) is Some(_) {
+              waiting = true
+            }
+          },
+        ) {
+          Ok(_) => ()
+          Err(e) => return Err((500, e.message))
+        }
+        if !waiting {
+          return Err((404, "Nothing here awaits your answer"))
+        }
+        match borrowed.dismiss(viewer.email, t.id, n) {
+          Ok(()) => ()
+          Err(e) => return Err((500, e.message))
+        }
+        Ok((
+          base_codec::json_obj([
+            (
+              "dismissed",
+              base_codec::json_obj([
+                ("thread", base_codec::json_int64(t.id)),
+                ("n", base_codec::json_int64(n)),
+              ]),
+            ),
+          ]),
+          MeshReplayTarget::ThreadMark(thread_id, [].to_imm()),
+        ))
+      }
+      MeshThreadMarkKind::ClosedCard => {
+        if body_too_large {
+          return Err((413, "request too large"))
+        }
+        let input = mesh_parse_json_object_body(req.body)?
+        let n = match mesh_mark_whole_i64(input, "n", 1L) {
+          Some(v) => v
+          None => return Err((400, "n must be an integer"))
+        }
+        let option = match json_get_str(input, "option") {
+          Some(s) => js_trim(s)
+          None => ""
+        }
+        let option_id = match json_get_str(input, "optionId") {
+          Some(s) => {
+            let trimmed = js_trim(s)
+            if trimmed == "" { None } else { Some(trimmed) }
+          }
+          None => None
+        }
+        if option == "" && option_id is None {
+          return Err((400, "option must be one the agent offered"))
+        }
+        // In mixed-host threads, verify the card author session also belongs to `host` BEFORE
+        // touching `closed_cards` / `turns` / `reads` / `task_index`.
+        let mut entry_found = false
+        let mut entry_author = ""
+        let mut entry_card : Option[String] = None
+        let mut entry_options : Option[String] = None
+        match d.each_row_args(
+          "SELECT author, card, options FROM entries WHERE thread = ? AND n = ? AND kind = 'message' LIMIT 1",
+          [sql_db::SqlArg::I64(t.id), sql_db::SqlArg::I64(n)],
+          fn(cur : sql_db::RowCursor) {
+            entry_found = true
+            entry_author = cur.str(0)
+            entry_card = cur.opt_str(1)
+            entry_options = cur.opt_str(2)
+          },
+        ) {
+          Ok(_) => ()
+          Err(e) => return Err((500, e.message))
+        }
+        if entry_found && station_store::card_of(entry_card, entry_options) is Some(_) {
+          match borrowed.session_host_of(entry_author) {
+            Ok(Some(ah)) if ah == host => verified_card_author = Some(entry_author)
+            Ok(_) => {
+              host_verified = false
+              return Err((404, "unknown thread"))
+            }
+            Err(e) => return Err((500, e.message))
+          }
+        }
+        let closed = match station_store::db_close_card_in_tx(d, t.id, n, viewer.email, option, option_id, now, is_en) {
+          Ok(b) => b
+          Err(e) => return Err((500, e.message))
+        }
+        if !closed {
+          return Err((409, "This wait has changed; refresh and try again"))
+        }
+        match borrowed.set_read(viewer.email, t.id, n) {
+          Ok(_) => ()
+          Err(e) => return Err((500, e.message))
+        }
+        match station_store::db_index_task_in_tx(w, d, archive_dir, t.id) {
+          Ok(()) => ()
+          Err(e) => return Err((500, e.message))
+        }
+        Ok((
+          base_codec::json_obj([
+            (
+              "closedCard",
+              base_codec::json_obj([
+                ("thread", base_codec::json_int64(t.id)),
+                ("n", base_codec::json_int64(n)),
+              ]),
+            ),
+          ]),
+          MeshReplayTarget::SessionWithThreads(entry_author, [thread_id].to_imm()),
         ))
       }
     }
   }, fn(e : sql_db::SqlError) -> (Int, String) { (500, e.message) })
 
   match tx_res {
-    Ok((payload, vis_members)) => (
+    Ok((payload, replay_target)) => (
       200,
       mesh_base_json_reply(200, payload),
-      Some(MeshReplayTarget::ThreadMark(thread_id, vis_members)),
+      Some(replay_target),
     )
-    Err((st, msg)) => (st, mesh_http_error_reply(st, msg), None)
+    Err((st, msg)) => {
+      let err_target = if host_verified && st >= 400 && st < 500 {
+        match verified_card_author {
+          Some(author_skey) => Some(MeshReplayTarget::SessionWithThreads(author_skey, [thread_id].to_imm()))
+          None => Some(MeshReplayTarget::ThreadMark(thread_id, [].to_imm()))
+        }
+      } else {
+        None
+      }
+      (st, mesh_http_error_reply(st, msg), err_target)
+    }
   }
 }

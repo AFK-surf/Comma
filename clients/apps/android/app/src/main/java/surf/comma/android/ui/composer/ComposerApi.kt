@@ -5,6 +5,7 @@ import android.graphics.RectF
 import android.net.Uri
 import android.text.Layout
 import android.text.TextPaint
+import surf.comma.android.media.AttachmentFailure
 import surf.comma.android.media.PickedFile
 import surf.comma.android.media.ViewerImage
 
@@ -19,7 +20,11 @@ data class ComposerAttachment(val id: String, val uri: Uri, val file: PickedFile
 }
 
 /** A file of the draft as its host lists it, and how its upload goes. */
-data class ShownAttachment(val attachment: ComposerAttachment, val state: AttachmentUploadState)
+data class ShownAttachment(
+    val attachment: ComposerAttachment,
+    val state: AttachmentUploadState,
+    val failure: AttachmentFailure? = null,
+)
 
 /**
  * A frozen copy of what the user just sent, for the send transition. Everything is in window

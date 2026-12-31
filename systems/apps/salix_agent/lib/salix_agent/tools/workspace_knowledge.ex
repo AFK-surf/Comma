@@ -1,5 +1,5 @@
 defmodule SalixAgent.Tools.WorkspaceKnowledge do
-  @moduledoc "Unified workspace knowledge tools (`knowledge.search` read-only for Router and standard CFT Workers; `knowledge.record` and `knowledge.resolve` Router-only)."
+  @moduledoc "Unified workspace knowledge tools (`knowledge.search` read-only for Router and standard CFT Workers; `knowledge.record`, `knowledge.defer`, and `knowledge.resolve` Router-only)."
 
   alias SalixAgent.Ports.WorkspaceKnowledgeScope
   alias SalixAgent.Tools.{AsyncPolicy, Memory}
@@ -65,6 +65,16 @@ defmodule SalixAgent.Tools.WorkspaceKnowledge do
          },
          ~w(kind subject value)
        ), &__MODULE__.record/2, @auto_wait, [roles: ["router"], safety: "write"]},
+      {"knowledge.defer",
+       "After checking the original source, defer a due follow_up only if there is no new progress. Set next_check_at in UTC (ISO8601 or epoch ms, truncated to seconds) after now and within 90 days. An optional note records the check. Use knowledge.record for new evidence or knowledge.resolve for completed items.",
+       obj.(
+         %{
+           "entry_id" => str.(256),
+           "next_check_at" => %{"type" => ["string", "integer"]},
+           "note" => str.(500)
+         },
+         ~w(entry_id next_check_at)
+       ), &__MODULE__.defer/2, @auto_wait, [roles: ["router"], safety: "write"]},
       {"knowledge.resolve",
        "Mark an active workspace knowledge entry resolved when a project_fact or follow_up is completed/expired or a decision is obsolete or cancelled. Call knowledge.search first to confirm entry_id.",
        obj.(
@@ -334,11 +344,29 @@ defmodule SalixAgent.Tools.WorkspaceKnowledge do
     {old_id, old_ids} = {e["superseded_entry_id"], e["superseded_entry_ids"]}
 
     Map.take(e, ~w(disposition state entry_id))
+    |> maybe_put("reason", e["reason"])
+    |> maybe_put("superseded_by", e["superseded_by"])
+    |> maybe_put("active_entry_id", e["active_entry_id"])
     |> maybe_put("subject", e["subject"] || subject)
     |> maybe_put("next_check_at", if(e["state"] == "active", do: next_check_at_iso))
     |> maybe_put("superseded_entry_id", if(is_binary(old_id), do: old_id))
     |> maybe_put("superseded_entry_ids", if(is_list(old_ids) and old_ids != [], do: old_ids))
     |> Jason.encode!()
+  end
+
+  @doc false
+  def defer(args, ctx) when is_map(args) and is_map(ctx) do
+    {_aid, %{project_id: pid, agent_id: bft_aid}} = authorize_writer_scope!(ctx)
+    eid = opt_str!(args["entry_id"], "entry_id", 256, false) || raise("'entry_id' is required")
+    next = parse_next_check_at_ms!(args["next_check_at"])
+    note = parse_resolve_note!(args["note"])
+
+    case TriageProductRuntime.defer_due_follow_up(pid, bft_aid, eid, next, note) do
+      {:ok, res} -> Jason.encode!(res)
+      {:error, :not_due} -> raise "Only a due follow_up can be deferred."
+      {:error, :invalid} -> raise "'next_check_at' must be after now and within 90 days."
+      _ -> raise "Workspace knowledge defer is temporarily unavailable."
+    end
   end
 
   @doc false

@@ -144,7 +144,7 @@ defmodule Salix.Bindings.MeetingPlacementTest do
 
     assert {:ok, %{"meeting_id" => meeting_id}} = CommaProvider.join_from_router(ctx.source, %{})
     assert SystemsClock.monotonic_time(:millisecond) - started_at < 5_000
-    assert_received {:fake_session, _session, _opts}
+    settle_receive({:fake_session, _session, _opts})
     refute_received {:connected_request, _, _}
 
     assert {:ok, %{"state" => state}, _} = Store.get(meeting_id)
@@ -162,7 +162,7 @@ defmodule Salix.Bindings.MeetingPlacementTest do
 
     assert {:ok, %{"meeting_id" => meeting_id}} = CommaProvider.join_from_router(ctx.source, %{})
     assert SystemsClock.monotonic_time(:millisecond) - started_at < 5_000
-    assert_received {:fake_session, _session, _opts}
+    settle_receive({:fake_session, _session, _opts})
     refute_received {:connected_request, _, _}
 
     assert {:ok, %{"state" => state}, _} = Store.get(meeting_id)
@@ -241,11 +241,20 @@ defmodule Salix.Bindings.MeetingPlacementTest do
     override(:salix_meet, :runtime_base_url, base)
     assert SalixMeet.MeetingRuntimePolicy.default_source() == "connected_runtime"
     override(:salix_meet, :http_runtime_source, "native_runtime")
-    assert {:error, {:join_failed, _}} = CommaProvider.join_from_router(ctx.source, %{})
-    assert_received {:http_join, payload}
+    assert {:ok, %{"meeting_id" => meeting_id}} = CommaProvider.join_from_router(ctx.source, %{})
+    settle_receive({:http_join, payload})
+    assert payload["meeting_id"] == meeting_id
     assert payload["runtime_source"] == "native_runtime"
     assert payload["runtime_policy"] == %{"source" => "native_runtime", "join_as" => "guest"}
-    assert {:error, :join_liveness_unavailable} = JoinDispatch.run(payload["meeting_id"])
+
+    assert settle_until(fn ->
+             case Store.get(meeting_id) do
+               {:ok, %{"state" => %{"status" => "failed"}}, _} -> true
+               _ -> false
+             end
+           end)
+
+    assert {:error, :terminal_meeting} = JoinDispatch.run(payload["meeting_id"])
     refute_received {:http_join, _}
     refute_received {:fake_session, _, _}
   end

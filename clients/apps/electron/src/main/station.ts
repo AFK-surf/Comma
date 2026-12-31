@@ -9,6 +9,7 @@ import { homedir } from "node:os";
 import { delimiter, dirname, join } from "node:path";
 import { realMainClock, type MainClock } from "./clock";
 import type { ConnectorStation } from "./connector";
+import { carrierSocketPath } from "./modules/compute-node/carrier-socket";
 import type { StationHost } from "./modules/connector-runtime";
 
 const WINDOWS = process.platform === "win32";
@@ -92,7 +93,7 @@ export class LocalStation implements StationHost, ConnectorStation {
               this.#options.vmmDir ?? join(dirname(this.#options.data), "vmm");
             return {
               COMMA_VMM_POOL_DIR: join(vmmDir, "pool"),
-              COMMA_VMM_DOM0_SOCKET: join(vmmDir, "carrier.sock"),
+              COMMA_VMM_DOM0_SOCKET: carrierSocketPath(vmmDir),
               COMMA_VMM_CARRIER_LOCK: join(vmmDir, "instance", "carrier.lock"),
               COMMA_VMM_RESET_LEGACY_POOL: "1",
             };

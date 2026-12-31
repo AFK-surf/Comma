@@ -68,8 +68,8 @@ function sentence(
 }
 
 const english: ProactivityLabels = {
-  attach: "Apply",
-  copy: "Copy",
+  attach: "Attach",
+  copy: "Copy file",
   dismiss: "Dismiss",
   attachUnavailable: "Changed — copy or drag in",
   reason: (via, source, ageMs) =>
@@ -83,10 +83,10 @@ const english: ProactivityLabels = {
 };
 
 const chinese: ProactivityLabels = {
-  attach: "应用",
+  attach: "添加附件",
   copy: "复制文件",
   dismiss: "关闭",
-  attachUnavailable: "内容已变，请复制或拖入",
+  attachUnavailable: "内容已变，复制或拖入",
   reason: (via, source, ageMs) =>
     via === "T1" ? "适合这条消息" : sentence(chineseSentences, source, ageMs),
   source: (source) => sources[source ?? "user_dir_write"][2],
@@ -148,17 +148,17 @@ const chineseSources: Record<AnchorType, string> = {
 };
 
 const englishFailures: Record<string, string> = {
-  source_closed: "Source closed",
-  source_revoked: "Access revoked",
-  permission_unverifiable: "Can't verify access",
-  network: "You're offline",
+  source_closed: "Source closed. Reopen it to try again.",
+  source_revoked: "Access revoked. Reconnect in Plugins.",
+  permission_unverifiable: "Can't verify access. Check Plugins and try again.",
+  network: "You're offline. Check your connection and try again.",
 };
 
 const chineseFailures: Record<string, string> = {
-  source_closed: "来源已关闭",
-  source_revoked: "访问权限已撤销",
-  permission_unverifiable: "暂无法确认权限",
-  network: "网络未连接",
+  source_closed: "来源已关闭，重新打开后再试。",
+  source_revoked: "访问权限已撤销，前往“插件”重新连接。",
+  permission_unverifiable: "暂无法确认权限，检查“插件”后重试。",
+  network: "网络未连接，检查网络后重试。",
 };
 
 function spaced(text: string) {
@@ -169,15 +169,15 @@ function spaced(text: string) {
 
 const englishProposals: ProposalLabels = {
   preview: "Preview",
-  createTask: "Create Task",
-  openTask: "Open",
+  createTask: "Create task",
+  openTask: "Open task",
   dismiss: "Dismiss",
   discarded: "Draft discarded",
   undo: "Undo",
   previewFailed: "Couldn't load the draft. Open it in a window.",
   subtitle: (source, lane, state, artifactKind, deliverableFormat) =>
     state === "applying"
-      ? "Creating Task…"
+      ? "Creating task…"
       : state === "created"
         ? "Task created"
         : lane === "R"
@@ -193,14 +193,15 @@ const englishProposals: ProposalLabels = {
                     ? `Reply draft from ${englishSources[source]}`
                     : `PRD draft from ${englishSources[source]}`
           : `Task from ${englishSources[source]}`,
-  applyFailed: (code) => englishFailures[code ?? ""] ?? "Couldn't create Task",
+  applyFailed: (code) =>
+    englishFailures[code ?? ""] ?? "Couldn't create task. Try again later.",
 };
 
 const simplifiedChinese: ProposalLabels = {
   preview: "预览",
   createTask: "创建任务",
-  openTask: "打开",
-  dismiss: "忽略",
+  openTask: "打开任务",
+  dismiss: "关闭",
   discarded: "草稿已丢弃",
   undo: "撤销",
   previewFailed: "草稿暂时无法加载，可在窗口中打开",
@@ -224,7 +225,7 @@ const simplifiedChinese: ProposalLabels = {
                         : `根据${chineseSources[source]}起草的 PRD`
               : `来自${chineseSources[source]}的任务`
           ),
-  applyFailed: (code) => chineseFailures[code ?? ""] ?? "未能创建任务",
+  applyFailed: (code) => chineseFailures[code ?? ""] ?? "未能创建任务，稍后重试。",
 };
 
 export function proposalLabels(locale: string): ProposalLabels {

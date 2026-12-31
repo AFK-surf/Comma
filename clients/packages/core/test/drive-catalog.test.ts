@@ -191,7 +191,7 @@ describe("Drive search", () => {
     await t.settle(150);
     expect(all.value()).toMatchObject({
       status: "error",
-      reason: "The Drive daemon stopped.",
+      failure: { code: "unavailable" },
       revision: 1,
     });
     expect(all.paths()).toEqual(["Drive:a"]);
@@ -227,7 +227,7 @@ describe("Drive search", () => {
     await t.settle(1_000);
     expect(all.value()).toMatchObject({
       status: "error",
-      reason: "Drive file loading timed out. Try again.",
+      failure: { code: "timeout" },
       revision: 1,
     });
     expect(all.paths()).toEqual(["Drive:a"]);

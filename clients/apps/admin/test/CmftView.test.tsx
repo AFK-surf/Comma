@@ -1,7 +1,12 @@
-import { screen, within } from "@comma/test-utils/render";
+import { CommaI18nProvider } from "@comma/i18n/react";
+import { initializeCommaI18n } from "@comma/i18n";
+import { AdminRuntimeProvider } from "../src/adminRuntime";
+import { CmftPoolsPanel } from "../src/CmftPoolsPanel";
+import { AddAccountDialog } from "../src/CmftShared";
+import { render, screen, within } from "@comma/test-utils/render";
 import userEvent from "@testing-library/user-event";
 import { Effect } from "effect";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import type {
   AdminApiShape,
   CmftCommand,
@@ -315,6 +320,54 @@ async function mountCmft(api: Partial<AdminApiShape>) {
 }
 
 describe("CmftView", () => {
+  it("translates inventory filters without clearing a search", async () => {
+    onTestFinished(() => {
+      initializeCommaI18n(["en"]);
+    });
+    const { runtime, model } = mountModel(makeCmftModel, { api: createCmftApi() });
+    await runtime.runPromise(model.refresh);
+    const panel = (
+      <AdminRuntimeProvider runtime={runtime}>
+        <CmftPoolsPanel model={model} />
+      </AdminRuntimeProvider>
+    );
+    const view = render(<CommaI18nProvider locale="en">{panel}</CommaI18nProvider>);
+    await settle();
+    expect(screen.getByTestId("cmft-pools-panel")).toHaveTextContent("All providers");
+    await userEvent
+      .setup({ delay: null })
+      .type(screen.getByLabelText("Search accounts"), "Anthropic");
+    view.rerender(<CommaI18nProvider locale="zh-CN">{panel}</CommaI18nProvider>);
+    expect(screen.getByTestId("cmft-pools-panel")).toHaveTextContent("全部提供商");
+    expect(screen.getByLabelText("搜索账号")).toHaveValue("Anthropic");
+  });
+
+  it("keeps the provider and translates the unassigned choice in the open account dialog", async () => {
+    onTestFinished(() => {
+      initializeCommaI18n(["en"]);
+    });
+    const { runtime, model } = mountModel(makeCmftModel, { api: createCmftApi() });
+    const dialog = (
+      <AdminRuntimeProvider runtime={runtime}>
+        <AddAccountDialog
+          isOpen
+          model={model}
+          onClose={() => {}}
+          pools={[]}
+          swarmOptions={[]}
+        />
+      </AdminRuntimeProvider>
+    );
+    const view = render(<CommaI18nProvider locale="en">{dialog}</CommaI18nProvider>);
+    await settle();
+    expect(screen.getByRole("dialog")).toHaveTextContent(
+      "Leave unassigned (inventory)"
+    );
+    view.rerender(<CommaI18nProvider locale="zh-CN">{dialog}</CommaI18nProvider>);
+    expect(screen.getByRole("dialog")).toHaveTextContent("暂不分配（放入空闲库存）");
+    expect(screen.getByRole("dialog")).toHaveTextContent("Anthropic");
+  });
+
   it("renders human-readable Swarms table, KPI strip, and opens the CMFT active drawer", async () => {
     window.history.replaceState(null, "", "/?section=cmft");
     const api = createCmftApi();

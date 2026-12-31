@@ -57,7 +57,12 @@ fn AppModel::doc_takes(self : AppModel, a : DocArrival) -> Unit {
   let tabs = signals::untracked(fn() { self.more.preview_tabs.get() })
   let to = fn(ids : Array[String], was : String, now : String) -> Array[String] {
     let out : Array[String] = []
-    for id in ids { out.push(if id == was { now } else { id }) }
+    for id in ids {
+      let mapped = if id == was { now } else { id }
+      if !out.contains(mapped) {
+        out.push(mapped)
+      }
+    }
     out
   }
   let mut from = a.from
@@ -125,6 +130,9 @@ fn AppModel::doc_turned(self : AppModel, tab : String, key : String, agent : Boo
 // (file `key` opened by the person: a document has one tab in its conversation, whichever version is asked for
 // (`filePreviewTabId`), so that tab turns to it. None: it has no tab of another version)
 fn AppModel::doc_opened(self : AppModel, key : String) -> Option[Array[Effect]] {
+  if signals::untracked(fn() { self.more.preview_tabs.get() }).tabs.contains(key) {
+    return None
+  }
   let tab = signals::untracked(fn() { match self.chat_file_by_key(key) { Some(f) if doc_named(f.name) && !f.local => self.doc_tab(f); _ => "" } })
   if tab == "" || tab == key {
     return None

@@ -1,6 +1,11 @@
 import Foundation
 import CommaCore
 
+private func noticeText(_ message: Message) -> String? {
+    meetingNotice(message.metadata?["message_type"]?.string, message.text.trimmingCharacters(in: .whitespacesAndNewlines),
+                  hasFile: message.displayContent.contains { $0.type == "file" })
+}
+
 // MARK: - Row model
 
 enum ChatActorRole: Equatable { case router, worker }
@@ -40,6 +45,9 @@ struct ChatRow: Identifiable, Equatable {
         // A user's agent command (`<salix-command>…`) reads as `/command`, as the composer showed it, and the files
         // listed under the message read as chips, as the composer showed them.
         switch content {
+        case .message(let message) where message.platformMessage == nil && noticeText(message) != nil:
+            text = noticeText(message) ?? ""
+            files = []
         case .message(let message) where isUser:
             let split = AttachedFiles.split(message.text)
             text = AgentCommand.bubbleText(split.body); files = split.names
@@ -231,7 +239,7 @@ enum ChatTranscriptModel {
                 let targetText: String? = if let target {
                     quote(ModelMention.project(TaskMention.project(target.text).text).text)
                 } else if let preview = rows[first].message?.replyPreview, preview.messageID == root {
-                    quote(preview.text.isEmpty ? (preview.attachmentName ?? "") : preview.text)
+                    quote(meetingNoticePlainText(preview.text) ?? (preview.text.isEmpty ? (preview.attachmentName ?? "") : preview.text))
                 } else {
                     nil
                 }

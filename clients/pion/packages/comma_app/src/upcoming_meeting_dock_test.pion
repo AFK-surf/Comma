@@ -202,7 +202,8 @@ test "dock: a Task to review leads it with the same +N toggle as a card's, its c
   let count_w = umd_drawn_w(t, "+8")
   // (`.comma-chat-dock-more-btn`: 3xl high, `ps-md pe-xxs`, the count then `xxs` and its xl chevron)
   debug_assert((more.3 - comma_tokens::space_3xl).abs() < 0.5, "the toggle 24 high: \{umd_r(more)}")
-  debug_assert(count_w > 0.0 && (more.2 - (comma_tokens::space_md + comma_tokens::space_xxs + count_w + comma_tokens::space_xxs + comma_tokens::space_xl)).abs() < 1.0, "+8 and its chevron in the pill: \{umd_r(more)} (count \{count_w})")
+  let more_sides = comma_tokens::space_md + comma_tokens::space_xxs + 2.0 * comma_tokens::border_width_0_5
+  debug_assert(count_w > 0.0 && (more.2 - (more_sides + count_w + comma_tokens::space_xxs + comma_tokens::space_xl)).abs() < 1.0, "+8 and its chevron in the pill: \{umd_r(more)} (count \{count_w})")
   // (the running pill: as tall as the focus bubble, `3xl + lg`)
   let pill = t.get(view::Role::Button, label="1 in progress").rect
   debug_assert((pill.3 - (comma_tokens::space_3xl + comma_tokens::space_lg)).abs() < 0.5, "1 in progress 36 high: \{umd_r(pill)}")
@@ -357,4 +358,148 @@ test "dock: hovering attention focus buttons and single review task button paint
   }
   comma_ui::set_dark(Some(false))
   ui::set_pointing(None)
+}
+
+test "dock: attention focus bubble keeps concentric 6pt top/bottom/right insets, 4pt action gap, and Web countdown->dismiss->cta->+N order across 1x and 2x" {
+  let now = comma_app_state::fixture_now_ms
+  let q = fn(id : String, prompt : String, dismiss : Bool) {
+    comma_app_state::Card::Question(id, prompt, [
+      comma_app_state::Choice::{ id: "y", label: "Yes", detail: "", recommended: true },
+      comma_app_state::Choice::{ id: "n", label: "No", detail: "", recommended: false },
+    ], comma_app_state::QuestionMeta::{ multi: false, allow_other: true, dismiss })
+  }
+  for scale in [1.0, 2.0] {
+    let m = comma_app_state::AppModel::new(tasks=[
+      comma_app_state::TaskItem::{ id: "t-run", title: "Running item", state: comma_app_state::TaskState::InProgress, assignee: "Lin", priority: 1, updated_ms: now, report: "" },
+    ])
+    let t = page(m, scale~)
+    t.run_for(400.0)
+    m.act(comma_app_state::AppAction::ChatLoaded("home", [
+      comma_app_state::Message::{ id: "h1", from: "Comma", at_ms: now - 30000L, parts: [comma_app_state::Part::Card(q("q-1", "First question?", true)), comma_app_state::Part::TaskCard("t-run")] },
+      comma_app_state::Message::{ id: "h2", from: "Comma", at_ms: now - 20000L, parts: [comma_app_state::Part::Card(q("q-2", "Second question?", true))] },
+      comma_app_state::Message::{ id: "h3", from: "Comma", at_ms: now - 10000L, parts: [comma_app_state::Part::Card(q("q-3", "Third question?", true))] },
+    ]))
+    t.run_for(600.0)
+    let dis = t.get(view::Role::Button, label=msg("chat_question_dismiss_aria", args=[("title", "Third question?")])).rect
+    let cta = t.get(view::Role::Button, label=msg("chat_dock_action_answer")).rect
+    let more = t.get(view::Role::Button, label=msg("chat_dock_attention_more_aria", args=[("formattedCount", "3")])).rect
+    let pill = t.get(view::Role::Button, label="1 in progress").rect
+    // Find the enclosing 36pt focus bubble painted behind the controls
+    let mut focus : Option[(Double, Double, Double, Double)] = None
+    for d in t.drawn() {
+      if (d.h - dock_bar_height).abs() < 0.5 && d.y < more.1 && d.y + d.h > more.1 + more.3 && d.x < cta.0 && d.x + d.w > more.0 + more.2 && d.x + d.w <= pill.0 {
+        focus = Some((d.x, d.y, d.w, d.h))
+        break
+      }
+    }
+    guard focus is Some(fb) else { abort("scale \{scale}: focus bubble not found") }
+    debug_assert((fb.3 - pill.3).abs() < 0.5, "scale \{scale}: focus height == active pill height: \{umd_r(fb)} vs \{umd_r(pill)}")
+    let top_inset = more.1 - fb.1
+    let bot_inset = (fb.1 + fb.3) - (more.1 + more.3)
+    let right_inset = (fb.0 + fb.2) - (more.0 + more.2)
+    debug_assert((top_inset - dock_control_inset).abs() < 0.5, "scale \{scale}: top inset 6pt: \{top_inset}")
+    debug_assert((bot_inset - dock_control_inset).abs() < 0.5, "scale \{scale}: bottom inset 6pt: \{bot_inset}")
+    debug_assert((right_inset - dock_control_inset).abs() < 0.5, "scale \{scale}: right inset 6pt: \{right_inset}")
+    let dis_cta_gap = cta.0 - (dis.0 + dis.2)
+    let cta_more_gap = more.0 - (cta.0 + cta.2)
+    debug_assert((dis_cta_gap - dock_actions_gap).abs() < 0.5, "scale \{scale}: dismiss->cta gap 4pt: \{dis_cta_gap}")
+    debug_assert((cta_more_gap - dock_actions_gap).abs() < 0.5, "scale \{scale}: cta->+N gap 4pt: \{cta_more_gap}")
+    t.dispose()
+  }
+}
+
+test "dock: single-card focus bubble (rest == 0) keeps concentric 6pt top/bottom/right insets on CTA" {
+  let now = comma_app_state::fixture_now_ms
+  let q = comma_app_state::Card::Question("q-only", "Only question?", [
+    comma_app_state::Choice::{ id: "y", label: "Yes", detail: "", recommended: true },
+  ], comma_app_state::QuestionMeta::{ multi: false, allow_other: true, dismiss: true })
+  let m = comma_app_state::AppModel::new(tasks=[])
+  let t = page(m)
+  t.run_for(400.0)
+  m.act(comma_app_state::AppAction::ChatLoaded("home", [
+    comma_app_state::Message::{ id: "h1", from: "Comma", at_ms: now - 10000L, parts: [comma_app_state::Part::Card(q)] },
+  ]))
+  t.run_for(600.0)
+  let cta = t.get(view::Role::Button, label=msg("chat_dock_action_answer")).rect
+  let mut focus : Option[(Double, Double, Double, Double)] = None
+  for d in t.drawn() {
+    if (d.h - dock_bar_height).abs() < 0.5 && d.y < cta.1 && d.y + d.h > cta.1 + cta.3 && d.x < cta.0 && d.x + d.w > cta.0 + cta.2 {
+      focus = Some((d.x, d.y, d.w, d.h))
+      break
+    }
+  }
+  guard focus is Some(fb) else { abort("single-card focus bubble not found") }
+  let top_inset = cta.1 - fb.1
+  let bot_inset = (fb.1 + fb.3) - (cta.1 + cta.3)
+  let right_inset = (fb.0 + fb.2) - (cta.0 + cta.2)
+  debug_assert((top_inset - dock_control_inset).abs() < 0.5 && (bot_inset - dock_control_inset).abs() < 0.5 && (right_inset - dock_control_inset).abs() < 0.5, "single-card concentric 6pt insets: top=\{top_inset} bot=\{bot_inset} right=\{right_inset}")
+  t.dispose()
+}
+
+test "dock: multi-task focus bubble keeps concentric 6pt insets and leaves zero orphan gap when popover hides Dismiss all" {
+  let now = comma_app_state::fixture_now_ms
+  let review : Array[comma_app_state::TaskItem] = []
+  for i in 0..<4 {
+    review.push(comma_app_state::TaskItem::{ id: "t-r\{i}", title: "Review item \{i}", state: comma_app_state::TaskState::NeedsReview, assignee: "Lin", priority: 1, updated_ms: now - (i + 1).to_int64() * 1000L, report: "" })
+  }
+  let m = comma_app_state::AppModel::new(tasks=review)
+  let t = page(m)
+  t.run_for(400.0)
+  m.act(comma_app_state::AppAction::ChatLoaded("home", [
+    comma_app_state::Message::{ id: "h1", from: "Comma", at_ms: now, parts: [comma_app_state::Part::Markdown("Done.")] },
+  ]))
+  t.run_for(600.0)
+  let more_label = msg("chat_dock_attention_more_aria", args=[("formattedCount", "4")])
+  let da = t.get(view::Role::Button, label=msg("chat_task_dismiss_all_aria", args=[("formattedCount", "4")])).rect
+  let more = t.get(view::Role::Button, label=more_label).rect
+  let mut focus : Option[(Double, Double, Double, Double)] = None
+  for d in t.drawn() {
+    if (d.h - dock_bar_height).abs() < 0.5 && d.y < more.1 && d.y + d.h > more.1 + more.3 && d.x < da.0 && d.x + d.w > more.0 + more.2 {
+      focus = Some((d.x, d.y, d.w, d.h))
+      break
+    }
+  }
+  guard focus is Some(fb) else { abort("multi-task focus bubble not found") }
+  debug_assert(((fb.0 + fb.2) - (more.0 + more.2) - dock_control_inset).abs() < 0.5, "multi-task right inset 6pt")
+  debug_assert(((more.0 - (da.0 + da.2)) - dock_actions_gap).abs() < 0.5, "dismiss_all->+N gap 4pt")
+  // Open popover -> Dismiss all hides; +N stays pinned at exact 6pt right inset with no shift
+  t.click(view::Role::Button, label=more_label)
+  t.run_for(300.0)
+  let more_open = t.get(view::Role::Button, label=more_label).rect
+  debug_assert(((fb.0 + fb.2) - (more_open.0 + more_open.2) - dock_control_inset).abs() < 0.5, "open popover right inset stays 6pt")
+  t.dispose()
+}
+
+test "dock: narrow attention focus (<260pt) hides Dismiss cleanly with 4pt CTA->+N gap and 6pt right inset" {
+  let now = comma_app_state::fixture_now_ms
+  let q = fn(id : String, prompt : String) {
+    comma_app_state::Card::Question(id, prompt, [
+      comma_app_state::Choice::{ id: "y", label: "Yes", detail: "", recommended: true },
+    ], comma_app_state::QuestionMeta::{ multi: false, allow_other: true, dismiss: true })
+  }
+  let m = comma_app_state::AppModel::new(tasks=[], w=270.0, h=640.0)
+  // Narrow window so the focus bubble's room width is under 260pt
+  let t = page(m, w=270.0, h=640.0)
+  t.run_for(400.0)
+  m.act(comma_app_state::AppAction::ChatLoaded("home", [
+    comma_app_state::Message::{ id: "h1", from: "Comma", at_ms: now - 20000L, parts: [comma_app_state::Part::Card(q("q-1", "First?"))] },
+    comma_app_state::Message::{ id: "h2", from: "Comma", at_ms: now - 10000L, parts: [comma_app_state::Part::Card(q("q-2", "Second?"))] },
+  ]))
+  t.run_for(600.0)
+  let dis = t.query(view::Role::Button, label=msg("chat_question_dismiss_aria", args=[("title", "Second?")]))
+  let cta = t.get(view::Role::Button, label=msg("chat_dock_action_answer")).rect
+  let more = t.get(view::Role::Button, label=msg("chat_dock_attention_more_aria", args=[("formattedCount", "2")])).rect
+  let mut focus : Option[(Double, Double, Double, Double)] = None
+  for d in t.drawn() {
+    if (d.h - dock_bar_height).abs() < 0.5 && d.y < more.1 && d.y + d.h > more.1 + more.3 && d.x < cta.0 && d.x + d.w > more.0 + more.2 {
+      focus = Some((d.x, d.y, d.w, d.h))
+      break
+    }
+  }
+  guard focus is Some(fb) else { abort("narrow focus bubble not found") }
+  debug_assert(fb.2 < 260.0, "expected focus width < 260pt, got \{fb.2}")
+  debug_assert(dis is None, "narrow focus (<260pt) hides Dismiss")
+  debug_assert(((more.0 - (cta.0 + cta.2)) - dock_actions_gap).abs() < 0.5, "narrow CTA->+N gap stays 4pt")
+  debug_assert((((fb.0 + fb.2) - (more.0 + more.2)) - dock_control_inset).abs() < 0.5, "narrow right inset stays 6pt")
+  t.dispose()
 }

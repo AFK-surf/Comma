@@ -10,7 +10,7 @@ import "view"
 // (where Home's headline stands)
 fn sr_headline(t : ui::Tester) -> Double {
   for d in t.drawn() {
-    if d.words == "You start. Comma does the rest." {
+    if d.words == msg("chat_empty_title") {
       return d.x
     }
   }

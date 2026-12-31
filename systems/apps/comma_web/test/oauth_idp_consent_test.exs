@@ -178,6 +178,7 @@ defmodule CommaWeb.OauthIdpConsentTest do
 
       assert response.status == 200
       assert response.resp_body =~ "Sign in to VibeSketch"
+      assert response.resp_body =~ ">Allow VibeSketch</button>"
       assert response.resp_body =~ user["email"]
       assert response.resp_body =~ ~s(name="handle")
       assert response.resp_body =~ ~s(name="_csrf_token")
@@ -248,6 +249,82 @@ defmodule CommaWeb.OauthIdpConsentTest do
       assert response.status == 200
       refute response.resp_body =~ "<script>alert(1)</script>"
       assert response.resp_body =~ "&lt;script&gt;"
+      assert response.resp_body =~ ">允许访问</button>"
+    end
+
+    test "renders client-specific approve button, escapes HTML, and falls back for long names", %{
+      session_token: token,
+      user: user,
+      client: client
+    } do
+      {_verifier, challenge} = pkce_pair()
+
+      {:ok, short_hostile} =
+        Admin.create_client(%{
+          name: "<b>App</b>",
+          redirect_uris: [@redirect_uri],
+          supported_grant_types: ["authorization_code"],
+          access_token_ttl: 600,
+          authorization_code_ttl: 60,
+          id_token_ttl: 600,
+          id_token_signature_alg: "RS256",
+          pkce: true
+        })
+
+      {:ok, long_client} =
+        Admin.create_client(%{
+          name: "Very Long Third Party Application Name",
+          redirect_uris: [@redirect_uri],
+          supported_grant_types: ["authorization_code"],
+          access_token_ttl: 600,
+          authorization_code_ttl: 60,
+          id_token_ttl: 600,
+          id_token_signature_alg: "RS256",
+          pkce: true
+        })
+
+      en_hostile = get_consent(token, short_hostile, challenge)
+      assert en_hostile.status == 200
+      assert en_hostile.resp_body =~ ">Allow &lt;b&gt;App&lt;/b&gt;</button>"
+      refute en_hostile.resp_body =~ "<b>App</b>"
+
+      en_long = get_consent(token, long_client, challenge)
+      assert en_long.status == 200
+      assert en_long.resp_body =~ ">Allow access</button>"
+
+      {:ok, _} = Comma.Accounts.update_user(user["id"], %{"locale" => "zh-CN"})
+
+      zh_normal = get_consent(token, client, challenge)
+      assert zh_normal.status == 200
+      assert zh_normal.resp_body =~ ">授权 VibeSketch</button>"
+
+      zh_long = get_consent(token, long_client, challenge)
+      assert zh_long.status == 200
+      assert zh_long.resp_body =~ ">允许访问</button>"
+
+      {:ok, blank_client} =
+        Admin.create_client(%{
+          name: "Blank Name Temp",
+          redirect_uris: [@redirect_uri],
+          supported_grant_types: ["authorization_code"],
+          access_token_ttl: 600,
+          authorization_code_ttl: 60,
+          id_token_ttl: 600,
+          id_token_signature_alg: "RS256",
+          pkce: true
+        })
+
+      blank_client = Comma.Repo.update!(Ecto.Changeset.change(blank_client, name: "   "))
+
+      zh_blank = get_consent(token, blank_client, challenge)
+      assert zh_blank.status == 200
+      assert zh_blank.resp_body =~ ">允许访问</button>"
+
+      {:ok, _} = Comma.Accounts.update_user(user["id"], %{"locale" => "en"})
+
+      en_blank = get_consent(token, blank_client, challenge)
+      assert en_blank.status == 200
+      assert en_blank.resp_body =~ ">Allow access</button>"
     end
 
     test "without a session stashes the request and redirects to the login page",
@@ -594,7 +671,8 @@ defmodule CommaWeb.OauthIdpConsentTest do
         response = get_consent(token, client, challenge, overrides)
 
         assert response.status == 302
-        refute response.resp_body =~ "Continue"
+        refute response.resp_body =~ "Allow Monoid"
+        refute response.resp_body =~ ~s(name="decision")
         [location] = get_resp_header(response, "location")
         assert String.starts_with?(location, @redirect_uri)
         assert %{"state" => "opaque-state"} = URI.decode_query(URI.parse(location).query)

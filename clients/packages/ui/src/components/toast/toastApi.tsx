@@ -3,12 +3,18 @@ import { toast as sonnerToast, type ExternalToast } from "sonner";
 import { definedProps } from "../utils";
 import { FileTransferToast, type FileTransferToastProps } from "./FileTransferToast";
 import { Toast } from "./Toast";
-import type { ToastAction, ToastGlyph, ToastIntent, ToastVariant } from "./types";
+import type {
+  ToastAction,
+  ToastGlyph,
+  ToastIntent,
+  ToastText,
+  ToastVariant,
+} from "./types";
 
 export type ToastPosition = NonNullable<ExternalToast["position"]>;
 
 export type ToastOptions = {
-  description?: string;
+  description?: ToastText;
   intent?: ToastIntent;
   icon?: ToastGlyph;
   /** In place of the status icon: whom the toast is about, as their 20px avatar. */
@@ -103,11 +109,14 @@ export function setToastsEnabled(enabled: boolean) {
   toastsEnabled = enabled;
 }
 
-const showCommaToast = (title: string, options?: ToastOptions) => {
+const showCommaToast = (
+  title: ToastText,
+  options?: ToastOptions,
+  token = ++nextToastToken
+) => {
   if (!toastsEnabled) return "";
   const variant = resolveToastVariant(options);
   const intent = options?.intent ?? (variant === "action" ? "success" : "info");
-  const token = ++nextToastToken;
   const onClose = options?.onClose;
   const onAutoClose = options?.onAutoClose;
 
@@ -198,17 +207,28 @@ const showFileTransferToast = ({
  * inert by design (Side Chat and its child surfaces have no toast stack).
  */
 export const toast = Object.assign(
-  (title: string, options?: ToastOptions) => showCommaToast(title, options),
+  (title: ToastText, options?: ToastOptions) => showCommaToast(title, options),
   {
-    success: (title: string, options?: Omit<ToastOptions, "intent">) =>
+    success: (title: ToastText, options?: Omit<ToastOptions, "intent">) =>
       showCommaToast(title, { ...options, intent: "success" }),
-    info: (title: string, options?: Omit<ToastOptions, "intent">) =>
+    info: (title: ToastText, options?: Omit<ToastOptions, "intent">) =>
       showCommaToast(title, { ...options, intent: "info" }),
-    warning: (title: string, options?: Omit<ToastOptions, "intent">) =>
+    warning: (title: ToastText, options?: Omit<ToastOptions, "intent">) =>
       showCommaToast(title, { ...options, intent: "warning" }),
-    error: (title: string, options?: Omit<ToastOptions, "intent">) =>
+    error: (title: ToastText, options?: Omit<ToastOptions, "intent">) =>
       showCommaToast(title, { ...options, intent: "error" }),
     fileTransfer: showFileTransferToast,
+    /** Replace the content of a live notice. A dismissal takes effect before Sonner animates it out. */
+    update: (
+      id: string | number,
+      title: ToastText,
+      options?: Omit<ToastOptions, "id">
+    ) => {
+      // Sonner swaps the content asynchronously. A close on the previous
+      // content must still retire this same notice before the swap.
+      const token = liveToastTokens.get(id);
+      if (token !== undefined) showCommaToast(title, { ...options, id }, token);
+    },
     dismiss: (id?: string | number) => {
       if (!toastsEnabled) return id;
       if (id === undefined) liveToastTokens.clear();

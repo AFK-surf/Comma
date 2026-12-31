@@ -393,7 +393,7 @@ fn settled_pill(slot : view::View, m : comma_app_state::AppModel, r : comma_app_
 pub fn decide_ask_about(title : String, source_url : String, text : String, is_zh : Bool) -> String {
   let where_str = if source_url != "" { " " + source_url } else { "" }
   if is_zh {
-    "\{text}\n\n（关于待拍板「\{title}」\{where_str}）"
+    "\{text}\n\n（关于待拍板“\{title}”\{where_str}）"
   } else {
     "\{text}\n\n(About “\{title}”\{where_str})"
   }

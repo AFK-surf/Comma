@@ -43,6 +43,11 @@ defmodule CommaProduct.Telemetry do
     # Notice batches accepted from stations; APNs outcomes stay on apns_delivery.
     station_notify: "other",
     admin_command: "other",
+    admin_package_sale: "other",
+    admin_package_sale_claim: "other",
+    admin_package_sale_stripe: "stripe",
+    admin_package_sale_writeback: "other",
+    admin_package_sale_audit: "other",
     admin_create_user: "other",
     admin_update_user: "other",
     admin_set_admin_access: "other",
@@ -58,6 +63,7 @@ defmodule CommaProduct.Telemetry do
     admin_enable_oauth_client: "other"
   }
   @admin_operations %{
+    "update_package_purchasable" => :admin_package_sale,
     "create_user" => :admin_create_user,
     "update_user" => :admin_update_user,
     "set_admin_access" => :admin_set_admin_access,

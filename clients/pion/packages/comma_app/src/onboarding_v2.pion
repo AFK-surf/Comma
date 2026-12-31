@@ -1,0 +1,1533 @@
+// The onboarding, second version: one stage, one camera. It opens as the onboarding always has: the light comes up over the
+// desktop, Comma's mark through it, then its welcome and Start, which it waits for. That pressed, the light draws into the
+// stage and goes down, and Comma is there as a drawing of itself, in lines; each step makes the part of it that it is about
+// real, and the end makes all of it so, where its window will be. Come back to in the middle, after Comma was restarted
+// (`comma_app_state::ObResume`), its step is there as it stands: no welcome, no sound.
+// The window is laid out once and only looked at from nearer or farther (`ObStage::camera`). Its lines are
+// onboarding_v2_wire.pion, over them the real app, as much of it as a step is about (`ObLook`). What a step asks is at the
+// left (onboarding_v2_steps.pion); what it is for happens on the stage (onboarding_v2_demos.pion). What a Mac has to
+// allow is shown beside the window on the same plane (`ObStage::strip`): the camera runs past Comma to it, and on to Comma
+// come round, nothing fading into anything.
+//
+// The flow itself is `comma_app_state::ObFlow`. Nothing here keeps what is true elsewhere: a connected tool, a linked
+// channel, a grant are read through `ObHost::facts`, and change here as they do there.
+//
+// What moves is placed, clipped, faded or drawn by the light's shader: a frame of motion lays nothing out. Each motion
+// has an end, after which no frame is asked for.
+
+import "comma_app_state"
+import "comma_i18n"
+import "comma_tokens"
+import "comma_ui"
+import "dmath"
+import "signals"
+import "ui"
+import "view"
+
+///|
+/// Who draws the keys that close, fold and grow the main window in its bar: nobody (they stand elsewhere, or it fills the
+/// screen); macOS, its three lights at the start (`app_root`'s `traffic_lights`); or the app itself, at the end, where the
+/// system draws none (`ui::window_keys_own_now`).
+#derive(Eq)
+pub enum ObKeys {
+  KeysNone
+  KeysSystem
+  KeysOwn
+}
+
+///|
+/// What the onboarding needs of the app around it.
+pub struct ObHost {
+  // (what is so now, read inside whatever follows it; and the time by which a code in it is over, Unix ms)
+  pub facts : () -> comma_app_state::ObFacts
+  pub now_ms : () -> Int64
+  // (what the flow asks for)
+  pub carry : (comma_app_state::ObFx) -> Unit
+  // (where the main window stands or will stand, in the overlay's points: left, top, width, height; and who draws its keys)
+  pub window : (Double, Double, Double, Double)
+  pub keys : ObKeys
+  // (where the Dock stands under the overlay, and how much of the screen it takes: `dock_band`)
+  pub dock : () -> (Int, Double)
+  // (the app's window, on Home, in the node it is given, which is as large: `onboarding_home_preview_node`)
+  pub home : (view::View) -> Unit
+  // (tools found on this computer, first the likeliest)
+  pub found : Array[String]
+  // (the Space being made, shown in Home as it would be and written nowhere; None: Home as it is. That is told as soon as
+  // it is made or left, and as the onboarding goes: once made, the app has it, and open, before `ObSaved` is told)
+  pub preview : (Option[comma_app_state::ObDraft]) -> Unit
+}
+
+///|
+/// The flow told `e` by the app around it (an answer that came back), as by the person.
+pub fn onboarding_v2_tell(flow : signals::Signal[comma_app_state::ObFlow], host : ObHost, e : comma_app_state::ObEvent) -> Unit {
+  ob_tell(flow, host, signals::untracked(host.facts), e)
+}
+
+fn ob_tell(flow : signals::Signal[comma_app_state::ObFlow], host : ObHost, facts : comma_app_state::ObFacts, e : comma_app_state::ObEvent) -> Unit {
+  comma_ui::cause(fn() {
+    let (next, fx) = comma_app_state::ob_next(flow.untracked(), facts, e)
+    if next != flow.untracked() {
+      flow.set(next)
+    }
+    for x in fx {
+      (host.carry)(x)
+    }
+  })
+}
+
+///|
+/// The overlay's parts at a size: the left column and the stage beside it.
+pub struct ObFrame {
+  pub w : Double
+  pub h : Double
+  pub left : Double
+  pub pad : Double
+  pub column : Double
+  // (a short screen, or one zoomed: the column starts higher and stands closer, so the channels and the code under them
+  // have their room over the button)
+  pub tight : Bool
+  pub stage : (Double, Double, Double, Double)
+  // (the stage's own drawing is made for `ob_board` and scaled by this; and what the stage is in the drawing's points, as
+  // wide and as tall as that or more)
+  pub k : Double
+  pub room : (Double, Double)
+}
+
+// (the stage the demos are drawn for: what a 1440 × 900 screen leaves)
+let ob_board : (Double, Double) = (940.0, 876.0)
+
+// (the column of words: `w-90`)
+let ob_column : Double = comma_ui::tw(90.0)
+
+///|
+/// The parts for a `w` × `h` overlay. The left column keeps its reading width; the stage takes the rest, down to where it
+/// would be a sliver, where the column stands alone.
+pub fn ob_frame(w : Double, h : Double) -> ObFrame {
+  let inset = comma_tokens::space_lg
+  let alone = w < 2.0 * ob_column
+  let pad = if w >= 1280.0 { comma_tokens::space_7xl } else { comma_tokens::space_5xl }
+  let left = if alone { w } else { ob_column + pad + pad }
+  let room = left - 2.0 * pad
+  let column = if room < ob_column { room } else { ob_column }
+  let sw = if alone { 0.0 } else { w - left - inset }
+  let sh = h - 2.0 * inset
+  let (kx, ky) = (sw / ob_board.0, sh / ob_board.1)
+  let k = if kx < ky { kx } else { ky }
+  ObFrame::{ w, h, left, pad, column, tight: h < 820.0, stage: (if alone { w } else { left }, inset, sw, sh), k, room: if k > 0.0 { (sw / k, sh / k) } else { ob_board } }
+}
+
+// (whether less motion is asked for: then every step is looked at from one place, and is there at once)
+fn ob_still() -> Bool {
+  signals::untracked(fn() { ui::reduced_motion() })
+}
+
+// (how the camera sees the window: its top left corner in the overlay, and how large. The corner stays on the stage, the
+// window goes out of it at the right and at the foot, however low the window is and however tall the stage: it is looked
+// at from as near as that takes)
+fn ob_pose(f : ObFrame, step : Option[comma_app_state::ObStep], window : (Double, Double, Double, Double)) -> (Double, Double, Double) {
+  let (sx, sy, _, _) = f.stage
+  let (k, tall, wh) = (f.k, f.room.1, window.3)
+  let at = fn(top : Double, z : Double) -> (Double, Double, Double) { (sx + 44.0 * k, sy + top * k, z * k) }
+  let within = fn(low : Double, z : Double, high : Double) -> Double { if z < low { low } else if z > high { high } else { z } }
+  // (the Space whole, as far from the stage's foot as from its head)
+  let whole = at(44.0, within(0.5, (tall - 44.0 - comma_tokens::space_6xl) / (wh + comma_tokens::space_md), 1.6))
+  match step {
+    // (near its widgets: where they go out at the foot of Home's column is out of the stage, which cuts them itself)
+    Some(comma_app_state::ObStep::ObTools) => if ob_still() { whole } else { at(52.0, within(1.2, (tall - 52.0) / (wh - bar_high - page_fade_foot), 2.2)) }
+    Some(comma_app_state::ObStep::ObSpace) => whole
+    Some(_) => at(44.0, 1.0)
+    None => (window.0, window.1, 1.0)
+  }
+}
+
+///|
+/// The share of the way a part that starts at `from` and takes `ms` has gone at `t`, on `ease`.
+fn ob_part(t : Double, from : Double, ms : Double, ease~ : (Double) -> Double = ob_ease) -> Double {
+  if t <= from { 0.0 } else if t >= from + ms { 1.0 } else { ease((t - from) / ms) }
+}
+
+let ob_ease : (Double) -> Double = comma_ui::curve(comma_tokens::ease_surface_smooth_out)
+
+let ob_calm : (Double) -> Double = comma_ui::curve(comma_tokens::ease_light_sweep)
+
+// (the opening's: how the light comes up, how what stands on it comes in, and how the light lifts)
+let ob_dawns : (Double) -> Double = comma_ui::curve(comma_tokens::ease_calm_in_out)
+
+let ob_comes_in : (Double) -> Double = comma_ui::curve(comma_tokens::ease_calm_out)
+
+let ob_lifts : (Double) -> Double = comma_ui::curve(comma_tokens::ease_soft_in_out)
+
+let ob_linear : comma_tokens::Bezier = comma_tokens::Bezier::{ x1: 0.0, y1: 0.0, x2: 1.0, y2: 1.0 }
+
+fn ob_between(a : Double, b : Double, share : Double) -> Double {
+  a + (b - a) * share
+}
+
+// (the opening, at the pace it has always had: the mark comes once the light is up, then what it says
+// and the way in, at `intro_welcome_ms` and `intro_start_ms`; all of it is there by `ob_welcome_ms`)
+let ob_mark_ms : Double = comma_tokens::ms_onboarding_dim
+
+let ob_start_ms : Double = ob_mark_ms + intro_start_ms
+
+let ob_welcome_ms : Double = ob_start_ms + comma_tokens::ms_onboarding_intro_part_enter
+
+// (the mark's own loop, once it has come: its way into the comma within it, played once)
+let ob_loop_ms : Double = 2000.0
+
+// (a press this soon after another is the same one, twice: it takes no second step)
+let ob_press_ms : Double = 300.0
+
+// (Start pressed: what stands on the light goes and the light fills out, so the desktop is seen through it no more, by the
+// first share of the way; by the second it has drawn into its stage, off the page; and from the third on it goes down
+// there, as a light does that sets. Then the camera from one step to the next, the light turning with it)
+let ob_split_ms : Double = 1500.0
+
+let ob_filled : Double = 0.12
+
+let ob_drawn : Double = 0.7
+
+let ob_sinks : Double = 0.38
+
+let ob_camera_ms : Double = 900.0
+
+// (into Home: the stage goes back over the page, all of it by this share of the way, as its drawing comes true; then its
+// ground sinks and leaves the window where it stands)
+let ob_leave_ms : Double = 1300.0
+
+let ob_covered : Double = 0.36
+
+// --- The light ------------------------------------------------------------------------------------------------------
+
+///|
+/// The light it opens with, as a shader: the desktop's own (`light_field_shader`), laid out in a frame that draws in with
+/// the stage (`u5`: the overlay's size and the frame's corner; `u0`: the frame's size). `u6`: how much it has of a ground
+/// of its own, the light's over the app, through which nothing is seen; how high it still stands, and how far it has gone
+/// down; and how much there is of all of it. It goes down all but level, softly, and into nothing: no circle closes.
+fn ob_sky_shader() -> String {
+  let c = fn(n : Int64) { glc(n, 1.0) }
+  light_field_shader().replace("vec4 invar_frag(", "vec4 ob_field(")
+  // (the band along its foot stays as its veil lifts: without it the glow over it stands there alone, a dome)
+  .replace("vec4(FLOOR.rgb, fa), u1.x)", "vec4(FLOOR.rgb, fa), max(u1.x, invar_u(6).x))") +
+  "vec4 invar_frag(vec2 uv) {\n" +
+  "  vec4 u0 = invar_u(0);\n" +
+  "  vec4 u5 = invar_u(5);\n" +
+  "  vec4 u6 = invar_u(6);\n" +
+  "  vec2 q = (uv * u5.xy - u5.zw) / u0.xy;\n" +
+  // (how far from under the stage's foot, a little higher in the middle)
+  "  float d = length(vec2((q.x - 0.5) / 1.55, (q.y - 1.1) / 0.72));\n" +
+  "  q.y -= u6.z;\n" +
+  "  float y = max(q.y, 0.0);\n" +
+  "  vec4 day = stops4(y, " + c(comma_tokens::palette_brand_700) + ", " + c(comma_tokens::palette_brand_600) + ", " + c(comma_tokens::palette_brand_500) + ", " + c(comma_tokens::palette_brand_400) + ");\n" +
+  "  vec4 night = stops4(y, " + c(comma_tokens::palette_brand_800) + ", " + c(comma_tokens::palette_brand_700) + ", " + c(comma_tokens::palette_brand_600) + ", " + c(comma_tokens::palette_brand_500) + ");\n" +
+  "  vec4 acc = ob_field(q);\n" +
+  // (dithered as what lies over it is)
+  "  float n = fract(sin(dot(q * u0.xy, vec2(12.9898, 78.233))) * 43758.5453);\n" +
+  "  acc += vec4(mix(day, night, u0.w).rgb + vec3((n - 0.5) / 255.0), 1.0) * u6.x * (1.0 - acc.a);\n" +
+  "  float m = 1.0 - smoothstep(u6.y - " + glf(ob_sky_soft) + ", u6.y + " + glf(ob_sky_soft) + ", d);\n" +
+  // (by day it thins out through a lighter blue of its own: so deep a one turns grey over white)
+  "  vec3 ink = mix(" + c(comma_tokens::palette_brand_300) + ".rgb * acc.a, acc.rgb, mix(m, 1.0, u0.w));\n" +
+  "  return vec4(ink, acc.a) * m * u6.w;\n" +
+  "}\n"
+}
+
+// (how far its farthest corner is from there, and how softly it ends, either way)
+let ob_sky_far : Double = 1.57
+
+let ob_sky_soft : Double = 0.4
+
+///|
+/// The steps' light as a shader, on every backend: one wide glow from under the stage's foot, which each step moves a
+/// little, and the Space's own two colours across it once there is one. It lies over the drawing and under what is real,
+/// and is never more than a breath of colour: `u1.y` is the most of it there is. It reads no clock: all of it stands on the
+/// uniforms, which move only while something does.
+pub fn ob_light_shader() -> String {
+  let c = fn(n : Int64) { glc(n, 1.0) }
+  "float fall(float x) {\n" +
+  "  float t = 1.0 - clamp(x, 0.0, 1.0);\n" +
+  "  return t * t * (3.0 - 2.0 * t);\n" +
+  "}\n" +
+  "vec4 invar_frag(vec2 uv) {\n" +
+  "  vec4 u0 = invar_u(0);\n" +
+  "  vec4 u1 = invar_u(1);\n" +
+  "  vec4 u2 = invar_u(2);\n" +
+  "  vec4 u3 = invar_u(3);\n" +
+  "  vec4 u4 = invar_u(4);\n" +
+  "  vec2 S = u0.xy;\n" +
+  "  float dark = u0.z;\n" +
+  "  vec2 p = uv * S;\n" +
+  // (from under the foot, wider than it is high)
+  "  vec2 q = vec2((p.x - u1.x) / (u3.x * 1.55), (p.y - S.y * 1.1) / (S.y * 0.72));\n" +
+  "  float glow = fall(length(q)) * u1.y;\n" +
+  "  vec3 brand = mix(" + c(comma_tokens::palette_brand_400) + ".rgb, " + c(comma_tokens::palette_brand_500) + ".rgb, dark);\n" +
+  // (a Space's colours, from the corner its window stands in to the one it goes out at)
+  "  float along = clamp((p.x - u3.y) / (2.0 * u3.x) * 0.55 + uv.y * 0.45, 0.0, 1.0);\n" +
+  "  vec3 own = mix(u2.rgb, u4.rgb, smoothstep(0.0, 1.0, along));\n" +
+  // (all over the stage, as much at its head as at its foot; the glow is there under it still, but less of it)
+  "  float a = clamp(mix(glow, glow * 0.4 + u3.z, u2.w), 0.0, 1.0);\n" +
+  "  vec3 ink = mix(brand, own, u2.w);\n" +
+  // (dithered half a step of 8 bits: no bands in the long fades)
+  "  float n = fract(sin(dot(p, vec2(12.9898, 78.233))) * 43758.5453);\n" +
+  "  a = clamp(a + (n - 0.5) / 255.0 * step(0.002, a), 0.0, 1.0);\n" +
+  "  return vec4(ink * a, a);\n" +
+  "}\n"
+}
+
+// ((r, g, b) of `c`, 0 to 1)
+fn ob_rgb(c : Int64) -> (Double, Double, Double) {
+  let ch = fn(shift : Int) -> Double { ((c >> shift) & 0xFFL).to_double() / 255.0 }
+  (ch(24), ch(16), ch(8))
+}
+
+// (the flow told part by part: what reads one of them hears nothing of the others)
+struct ObNow {
+  phase : signals::Computed[comma_app_state::ObPhase]
+  // (the row of steps, and which of them it is at)
+  steps : signals::Computed[Array[comma_app_state::ObStep]]
+  at : signals::Computed[Int]
+  // (the step the column is about: none in the welcome; the last one still on the way into Home)
+  step : signals::Computed[Option[comma_app_state::ObStep]]
+  // (the step that shows: none before the light has drawn in, none on the way into Home)
+  shown : signals::Computed[Option[comma_app_state::ObStep]]
+  asks : signals::Computed[Array[comma_app_state::ObAsk]]
+  failed : signals::Computed[Array[String]]
+  channel : signals::Computed[String]
+  // (the grant to be asked for: its row is lit, the button asks for it, the stage tells what it is for. None: all given)
+  grant : signals::Computed[Option[String]]
+  draft : signals::Computed[comma_app_state::ObDraft]
+  save : signals::Computed[comma_app_state::ObSaveState]
+  act : signals::Computed[comma_app_state::ObButton]
+}
+
+fn ObNow::of(flow : signals::Signal[comma_app_state::ObFlow], facts : signals::Signal[comma_app_state::ObFacts]) -> ObNow {
+  ObNow::{
+    phase: signals::computed(fn(_) { flow.get().phase }),
+    steps: signals::computed(fn(_) { flow.get().steps }),
+    at: signals::computed(fn(_) { flow.get().at }),
+    step: signals::computed(fn(_) {
+      let s = flow.get()
+      // (nothing left to ask as it was begun: it has no step)
+      if s.phase == comma_app_state::ObPhase::ObEntering || s.steps.length() == 0 { None } else { Some(s.step()) }
+    }),
+    shown: signals::computed(fn(_) { let s = flow.get(); if s.phase == comma_app_state::ObPhase::ObAsking { Some(s.step()) } else { None } }),
+    asks: signals::computed(fn(_) { flow.get().asks }),
+    failed: signals::computed(fn(_) { flow.get().failed }),
+    channel: signals::computed(fn(_) { comma_app_state::ob_channel(flow.get(), facts.get()) }),
+    grant: signals::computed(fn(_) { comma_app_state::ob_grant_wanted(facts.get(), from=flow.get().grant) }),
+    draft: signals::computed(fn(_) { flow.get().draft }),
+    save: signals::computed(fn(_) { flow.get().save }),
+    act: signals::computed(fn(_) { comma_app_state::ob_button(flow.get(), facts.get()) }),
+  }
+}
+
+///|
+/// The onboarding while it is shown: its flow, its frame, and everything that moves.
+pub struct ObStage {
+  m : comma_app_state::AppModel
+  host : ObHost
+  flow : signals::Signal[comma_app_state::ObFlow]
+  // (what the host says is so, told on where it is another than it was, as a cause: what comes or goes with it makes its
+  // way there as with a press; and a turn of its own for what changes by the time alone (`ObStage::codes_end`))
+  facts : signals::Signal[comma_app_state::ObFacts]
+  tick : signals::Signal[Int]
+  now : ObNow
+  // (whether it is come back to in the middle, after Comma was restarted)
+  back : Bool
+  root : view::View
+  f : ObFrame
+  layer : comma_ui::Layer
+  sound : OnboardingSound
+  // (iMessage's account as it is being written: there still after another channel was looked at)
+  account : ui::Field
+  practiced : signals::Signal[Bool]
+  refocus_shortcut : signals::Ref[() -> Unit]
+  // (the opening's clock, in ms, and the mark's own loop's)
+  enter : comma_ui::Eased
+  loop : comma_ui::Eased
+  // (from Start pressed, 0, to the first step on its stage, 1, evenly: `fills`, `drawn` and `sky` say what goes when; then
+  // into Home)
+  split : comma_ui::Eased
+  leave : comma_ui::Eased
+  // (the camera: left, top, scale; and the scale it comes to: what the icons under it are made for, once a step)
+  camera : (comma_ui::Eased, comma_ui::Eased, comma_ui::Eased)
+  comes_to : signals::Signal[Double]
+  // (how far along the plane it stands: Home at 0, the Mac's window at 1, Home again at 2, come round out of sight)
+  strip : comma_ui::Eased
+  // (how much of the real app there is over its drawing; of Home's column beside its cards; and of the conversation that
+  // stands in its canvas for the Router)
+  real : comma_ui::Eased
+  column : comma_ui::Eased
+  talks : comma_ui::Eased
+  // (how much is built of what later steps show: a part at a time while the first is looked at, so none of them waits)
+  built : signals::Signal[Int]
+  // (how far along the steps the light has turned, and how much of the Space's colour it has taken)
+  turned : comma_ui::Eased
+  // (its colour at the top, at the foot, as red, green and blue; then how much)
+  tint : Array[comma_ui::Eased]
+  // (the Space's own ground as it was, and what its cards were painted on; and how far they have come to what they are)
+  ground : signals::Ref[Option[GroundPaint]]
+  card : signals::Ref[Int64]
+  grounds : comma_ui::Eased
+  // (the demos' clocks, in ms)
+  talk : comma_ui::Eased
+  work : comma_ui::Eased
+  // (which grant's part of the story plays; how much of what it puts on the stage is there, none for the moment it is cut
+  // to another; and how often it has been)
+  part : signals::Signal[Int]
+  dip : comma_ui::Eased
+  takes : signals::Ref[Int]
+  // (whether the hand that presses Send may, and how much of the system's word that Comma may tell is on what it told)
+  hand : comma_ui::Eased
+  word : comma_ui::Eased
+  // (how much of each channel's look the phone and its message wear, in the channels' order)
+  worn : Array[comma_ui::Eased]
+  // (what the one button says: what it does, but a wait only once it is long enough to be one; and whether what it waits
+  // for has taken so long that it is the way on without it)
+  said : signals::Signal[comma_app_state::ObButton]
+  long : signals::Signal[Bool]
+  // (whether the Space being made stands in Home)
+  shows : signals::Ref[Bool]
+  // (when something was asked for last, by it or by a row; whether its key is still down, and when that was last told)
+  pressed : signals::Ref[Double]
+  key : signals::Ref[Option[Double]]
+}
+
+// (by what is shown: what is pressed does what it said)
+fn ObStage::tell(self : ObStage, e : comma_app_state::ObEvent) -> Unit {
+  ob_tell(self.flow, self.host, self.facts.untracked(), e)
+}
+
+// (whether the light hides the desktop: what is under it is there from then on, and not before)
+fn ObStage::filled(self : ObStage, v : view::View) -> Bool {
+  self.split.shown(v) >= ob_filled
+}
+
+// (how far the light has drawn into its stage)
+fn ObStage::drawn(self : ObStage, v : view::View) -> Double {
+  ob_part(self.split.shown(v), ob_filled, ob_drawn - ob_filled, ease=ob_calm)
+}
+
+// (how far what stands on the light has gone: with Start, or with the light where all of it is closed there)
+fn ObStage::hushed(self : ObStage, v : view::View) -> Double {
+  let begun = self.split.shown(v)
+  ob_part(if begun > 0.0 { begun * ob_split_ms } else { self.leave.shown(v) * ob_leave_ms }, 0.0, intro_leave_ms)
+}
+
+// (how far the light has lifted off the desktop, closed there: after what stood on it)
+fn ObStage::lifted(self : ObStage, v : view::View) -> Double {
+  ob_part(self.leave.shown(v) * ob_leave_ms, comma_tokens::ms_dialog_exit, comma_tokens::ms_onboarding_exit, ease=ob_lifts)
+}
+
+// (how far the stage has gone back over the page, on the way into Home; then how far it has sunk)
+fn ObStage::covers(self : ObStage, v : view::View) -> Double {
+  ob_part(self.leave.shown(v), 0.0, ob_covered, ease=ob_calm)
+}
+
+fn ObStage::sunk(self : ObStage, v : view::View) -> Double {
+  ob_part(self.leave.shown(v), 0.5, 0.5, ease=ob_calm)
+}
+
+fn ObStage::phase(self : ObStage) -> comma_app_state::ObPhase {
+  self.now.phase.get()
+}
+
+fn ObStage::shown_step(self : ObStage) -> Option[comma_app_state::ObStep] {
+  self.now.shown.get()
+}
+
+// (whether an answer about `id` is waited for)
+fn ObStage::waits(self : ObStage, id : String) -> Bool {
+  for a in self.now.asks.get() {
+    if a.id == id {
+      return true
+    }
+  }
+  false
+}
+
+fn ObStage::failed(self : ObStage, id : String) -> Bool {
+  self.now.failed.get().contains(id)
+}
+
+///|
+/// The onboarding in `root`, over the whole of it. `flow` is its state (`comma_app_state::ob_start`'s), shown until
+/// `ObGone`; then the picture of Home alone is left, where the window stands, and the host hands over to that. One that has
+/// begun already comes into sight at its step.
+pub fn onboarding_v2_node(root : view::View, m : comma_app_state::AppModel, w : Double, h : Double, flow : signals::Signal[comma_app_state::ObFlow], host : ObHost, sound~ : Option[OnboardingSound] = None, elapsed~ : Option[Double] = None) -> Unit {
+  let _ = root.box(fn(all : view::View) -> Unit {
+    let _ = all.over(.Is(true))
+    let s = ObStage::new(all, own_layer(root, None), m, ob_frame(w, h), flow, host, sound~)
+    // (come back to, all of it is there at once: it comes into sight as one)
+    if s.back && elapsed is None && !ob_still() {
+      let come = comma_ui::Eased::new(0.0)
+      come.go(all, 1.0, comma_tokens::ms_dialog_enter, comma_tokens::ease_smooth_out)
+      let _ = all.group_alpha(.By(fn() { come.shown(all) }))
+    }
+    s.paper(all)
+    s.steps(all)
+    s.mark(all, false)
+    s.stage(all)
+    s.flights(all)
+    s.keys(all)
+    let age = elapsed.unwrap_or(0.0)
+    s.welcome(all, age)
+    s.moves(age)
+  })
+}
+
+// (everything as it stands before the first of it is drawn in `all`)
+fn ObStage::new(all : view::View, layer : comma_ui::Layer, m : comma_app_state::AppModel, f : ObFrame, flow : signals::Signal[comma_app_state::ObFlow], host : ObHost, sound~ : Option[OnboardingSound] = None) -> ObStage {
+  let back = flow.untracked().phase == comma_app_state::ObPhase::ObAsking
+  // (what has its end behind it where the welcome is)
+  let opened = fn(end : Double) -> comma_ui::Eased { comma_ui::Eased::new(if back { end } else { 0.0 }) }
+  let tick = signals::signal(0)
+  // (every part of the overlay reads its share of these two, through a computed that tells it of nothing else (`ObNow`):
+  // written by a press or an answer, never by a frame)
+  let facts = signals::broadcast_signal(signals::untracked(host.facts))
+  flow.set_broadcast(true)
+  all.reacts(fn() { let _ = tick.get(); (host.facts)() }, fn(now : comma_app_state::ObFacts) { comma_ui::cause(fn() { facts.set(now) }) }, at_start=false)
+  let now = ObNow::of(flow, facts)
+  let first = ob_pose(f, None, host.window)
+  let tint : Array[comma_ui::Eased] = []
+  for _ in 0..<7 {
+    tint.push(comma_ui::Eased::new(0.0))
+  }
+  let worn : Array[comma_ui::Eased] = []
+  for id in comma_app_state::ob_channel_ids {
+    worn.push(comma_ui::Eased::new(if id == ob_wears(now.channel.untracked()) { 1.0 } else { 0.0 }))
+  }
+  ObStage::{
+    m, host, flow, facts, tick, now, back, root: all, f, layer, worn,
+    sound: match sound { Some(session) => session; None => OnboardingSound::new(all, play=!back) },
+    account: ui::Field::new(text=flow.untracked().account),
+    practiced: signals::signal(false),
+    refocus_shortcut: signals::ref_new(fn() { () }),
+    enter: opened(ob_welcome_ms),
+    loop: opened(ob_loop_ms),
+    split: opened(1.0),
+    leave: comma_ui::Eased::new(0.0),
+    camera: (comma_ui::Eased::new(first.0), comma_ui::Eased::new(first.1), comma_ui::Eased::new(first.2)),
+    comes_to: signals::signal(first.2),
+    strip: comma_ui::Eased::new(0.0),
+    real: comma_ui::Eased::new(0.0),
+    column: comma_ui::Eased::new(0.0),
+    talks: comma_ui::Eased::new(0.0),
+    built: signals::signal(0),
+    turned: comma_ui::Eased::new(0.0),
+    tint,
+    ground: signals::ref_new(None),
+    card: signals::ref_new(0L),
+    grounds: comma_ui::Eased::new(1.0),
+    talk: comma_ui::Eased::new(0.0),
+    work: comma_ui::Eased::new(0.0),
+    part: signals::signal(0),
+    dip: comma_ui::Eased::new(1.0),
+    takes: signals::ref_new(0),
+    hand: comma_ui::Eased::new(0.0),
+    word: comma_ui::Eased::new(0.0),
+    said: signals::signal(now.act.untracked()),
+    long: signals::signal(false),
+    shows: signals::ref_new(false),
+    pressed: signals::ref_new(-ob_press_ms),
+    key: signals::ref_new(None),
+  }
+}
+
+// (what starts each motion: the flow's phase, its step, the draft's colours)
+fn ObStage::moves(self : ObStage, elapsed : Double) -> Unit {
+  let all = self.root
+  let quick = ob_still()
+  // A resize replaces the stage. Continue both linear clocks from the same welcome.
+  if !self.back {
+    if elapsed >= ob_welcome_ms {
+      self.enter.put(ob_welcome_ms)
+    } else {
+      self.enter.put(elapsed)
+      self.enter.go(all, ob_welcome_ms, ob_welcome_ms - elapsed, ob_linear)
+    }
+  }
+  let loop_at = ob_mark_ms + comma_tokens::ms_onboarding_logo_enter
+  let stops = if quick || self.back || elapsed >= loop_at + ob_loop_ms {
+    fn() { () }
+  } else if elapsed >= loop_at {
+    self.loop.put(elapsed - loop_at)
+    self.loop.go(all, ob_loop_ms, loop_at + ob_loop_ms - elapsed, ob_linear)
+    fn() { () }
+  } else {
+    ui::after(all, loop_at - elapsed, fn() { self.loop.go(all, ob_loop_ms, ob_loop_ms, ob_linear) })
+  }
+  all.reacts(fn() { self.phase() }, fn(p : comma_app_state::ObPhase) {
+    if p != comma_app_state::ObPhase::ObEntering {
+      stops()
+    }
+    match p {
+      comma_app_state::ObPhase::ObAsking => {
+        if !self.back {
+          self.split.go(all, 1.0, ob_split_ms, ob_linear)
+        }
+        self.builds()
+      }
+      comma_app_state::ObPhase::ObLeaving => {
+        self.sound.end()
+        self.leave.go(all, 1.0, ob_leave_ms, ob_linear)
+        let _ = ui::after(all, if quick { 1.0 } else { ob_leave_ms }, fn() { self.tell(comma_app_state::ObEvent::ObLeft) }, later=true)
+      }
+      // (closed while it still opened: nothing of that is to be seen any more, and nothing goes on with it)
+      comma_app_state::ObPhase::ObGone => {
+        self.enter.put(ob_welcome_ms)
+        self.loop.put(ob_loop_ms)
+      }
+      _ => ()
+    }
+  })
+  if self.back {
+    signals::untracked(fn() { self.turns_to(self.now.shown.get(), false, at_once=true) })
+  }
+  all.reacts(fn() { (self.now.shown.get(), self.phase() == comma_app_state::ObPhase::ObLeaving) }, fn(now : (Option[comma_app_state::ObStep], Bool)) {
+    let (step, leaves) = now
+    if step is Some(_) || leaves {
+      self.turns_to(step, leaves)
+    }
+  }, at_start=false)
+  // (come back to a step before the app could say whether anything is left of it: told that nothing is, it goes on)
+  all.reacts(fn() { if self.flow.get().landing { Some(self.facts.get()) } else { None } }, fn(told : Option[comma_app_state::ObFacts]) {
+    if told is Some(_) {
+      self.tell(comma_app_state::ObEvent::ObTold)
+    }
+  })
+  self.codes_end()
+  // (what the Mac allows, as the story has it: the hand that presses Send, the system's word on what is told; and the part
+  // the grant asked for is for. The word is seen where it came before the stage goes elsewhere for the next)
+  let had : signals::Ref[(Bool, Bool, Int)] = signals::ref_new((false, false, -1))
+  all.reacts(fn() {
+    let facts = self.facts.get()
+    let given = fn(id : String) -> Bool { comma_app_state::ob_grant(facts, id) == comma_app_state::ObGrant::GrantGiven }
+    (given("accessibility"), given("notifications"), if self.shown_step() == Some(comma_app_state::ObStep::ObMac) { self.story() } else { -1 })
+  }, fn(now : (Bool, Bool, Int)) {
+    let (hand, word, at) = now
+    let (had_hand, had_word, had_at) = had.v
+    had.v = now
+    let whole = fn(on : Bool) -> Double { if on { 1.0 } else { 0.0 } }
+    // (seen to change where the end of the story is on the stage; else so already when that comes)
+    let there = at >= 0 && self.work.shown(all) > ob_work_parts[2].0
+    if hand != had_hand {
+      if there { self.hand.go(all, whole(hand), ob_part_ms, comma_tokens::ease_smooth_out) } else { self.hand.put(whole(hand)) }
+    }
+    if word != had_word {
+      if !there { self.word.put(whole(word)) } else if word { self.word.spring(all, 1.0, 420.0, 0.6) } else { self.word.go(all, 0.0, comma_tokens::ms_state_change, comma_tokens::ease_smooth_out) }
+    }
+    // (where that is another now: one told again meanwhile is told to its end)
+    if at >= 0 && at != had_at && self.part.untracked() != at {
+      self.play(at, wait=if there && word && !had_word { ob_word_seen_ms } else { 0.0 })
+    }
+  })
+  // (the phone and its message change to the look of the channel looked at)
+  all.reacts(fn() { ob_wears(self.now.channel.get()) }, fn(id : String) {
+    for i, c in comma_app_state::ob_channel_ids {
+      self.worn[i].go(all, if c == id { 1.0 } else { 0.0 }, comma_tokens::ms_state_change, comma_tokens::ease_smooth_out)
+    }
+  }, at_start=false)
+  // (the Space being made stands in Home while it is drawn; made, or left, Home is what it is. Out of sight on the Mac's
+  // step it changes there, so what comes in for the last step is the Space already. None: as it is)
+  all.reacts(fn() -> Option[Option[(comma_app_state::ObDraft, Array[String])]] {
+    let step = self.now.shown.get()
+    if step == Some(comma_app_state::ObStep::ObSpace) || step == Some(comma_app_state::ObStep::ObMac) && self.away(all) {
+      let draft = self.now.draft.get()
+      Some(Some((ob_named(draft), draft.widgets(self.facts.get()))))
+    } else if step == Some(comma_app_state::ObStep::ObMac) {
+      None
+    } else {
+      Some(None)
+    }
+  }, fn(now : Option[Option[(comma_app_state::ObDraft, Array[String])]]) {
+    match now {
+      Some(Some(drawn)) => self.previews(Some(drawn.0))
+      Some(None) => self.previews(None)
+      None => ()
+    }
+  })
+  let _ = all.owns(fn() { self.previews(None) })
+  // (a wait is said once it is long enough to be one: till then the button that started it stands as it was. One come back
+  // to from another channel or grant is one already. What takes longer than it should is not waited for any more)
+  let stops_saying = signals::ref_new(fn() { () })
+  all.reacts(fn() { self.now.act.get() }, fn(act : comma_app_state::ObButton) {
+    (stops_saying.v)()
+    // (as a cause, which the time alone is not: one look of the button goes over into the other)
+    let later = fn(ms : Double, f : () -> Unit) { stops_saying.v = ui::after(all, ms, fn() { comma_ui::cause(f) }, later=true) }
+    self.long.set(false)
+    let started = match (act, self.said.untracked()) {
+      (comma_app_state::ObButton::ButtonWaiting(id), comma_app_state::ObButton::ButtonAllow(asked)) => id == asked
+      (comma_app_state::ObButton::ButtonWaiting(id), comma_app_state::ObButton::ButtonLink(asked)) => id == asked
+      _ => false
+    }
+    if started {
+      later(ob_wait_shows_ms, fn() { self.said.set(act) })
+      return
+    }
+    self.said.set(act)
+    match act {
+      comma_app_state::ObButton::ButtonChecking(_) => later(ob_checks_ms, fn() { self.long.set(true) })
+      comma_app_state::ObButton::ButtonMaking => later(ob_makes_ms, fn() { self.long.set(true) })
+      _ => ()
+    }
+  })
+  // (the Space's own ground goes over to the colours picked in the time the light takes, and its cards with it)
+  let (paint, card) = (self.ground_now(all), self.card_now(all))
+  let last : signals::Ref[Option[(GroundPaint, Int64)]] = signals::ref_new(None)
+  all.reacts(fn() { (paint(), card()) }, fn(to : (GroundPaint, Int64)) {
+    let going = self.grounds.shown(all)
+    match last.v {
+      Some((ground, card)) => {
+        self.ground.v = match self.ground.v {
+          Some(was) if going < 1.0 => Some(ground_paint_blend(was, ground, going, ob_ground()))
+          _ => Some(ground)
+        }
+        self.card.v = comma_ui::mix(card, going, self.card.v)
+      }
+      None => ()
+    }
+    last.v = Some(to)
+    if self.ground.v is Some(_) && self.shown_step() == Some(comma_app_state::ObStep::ObSpace) {
+      self.grounds.put(0.0)
+      self.grounds.go(all, 1.0, comma_tokens::ms_onboarding_exit, comma_tokens::ease_surface_smooth_out)
+    }
+  })
+  // (the light takes the Space's colours as they are picked, and keeps them on the way into Home: those its swatch
+  // shows, deeper, and deeper still by night)
+  all.reacts(fn() {
+    if self.now.step.get() == Some(comma_app_state::ObStep::ObSpace) { ob_tint(self.now.draft.get().theme, comma_ui::is_dark()) } else { None }
+  }, fn(to : Option[Array[Double]]) {
+    let share = self.tint[6]
+    match to {
+      Some(inks) => {
+        let fresh = share.shown(all) <= 0.0
+        for i, v in inks {
+          if fresh { self.tint[i].put(v) } else { self.tint[i].go(all, v, comma_tokens::ms_onboarding_exit, comma_tokens::ease_surface_smooth_out) }
+        }
+        share.go(all, 1.0, comma_tokens::ms_onboarding_exit, comma_tokens::ease_surface_smooth_out)
+      }
+      None => share.go(all, 0.0, comma_tokens::ms_onboarding_exit, comma_tokens::ease_surface_smooth_out)
+    }
+  }, at_start=self.back)
+}
+
+///|
+/// The camera, the window under it and the light go to where `step` has them, or, as it `leaves`, Home; and its story is
+/// told, from its start. `at_once`: they are there.
+fn ObStage::turns_to(self : ObStage, step : Option[comma_app_state::ObStep], leaves : Bool, at_once~ : Bool = false) -> Unit {
+  let all = self.root
+  let opens = self.split.shown(all) < 1.0
+  let ms = if step is None { ob_leave_ms * 0.72 } else if opens { ob_split_ms } else { ob_camera_ms }
+  let goes = fn(e : comma_ui::Eased, to : Double, ms : Double, ease : comma_tokens::Bezier, delay : Double, there : Bool) { if there { e.put(to) } else { e.go(all, to, ms, ease, delay~) } }
+  let sweep = comma_tokens::ease_light_sweep
+  let (router, mac, space) = (step == Some(comma_app_state::ObStep::ObRouter), step == Some(comma_app_state::ObStep::ObMac), step == Some(comma_app_state::ObStep::ObSpace))
+  let ahead = self.flow.untracked().way > 0
+  // (along the plane: past Comma to the Mac's window, and on to Comma come round, which is the same one: from either it
+  // is reached the way it lies. Where that window is not gone to, it stays at Comma)
+  let unseen = at_once || self.away(all)
+  let stood = self.strip.shown(all)
+  let rests = stood <= 0.0 || stood >= 2.0
+  if mac && rests {
+    self.strip.put(if ahead { 0.0 } else { 2.0 })
+  }
+  goes(self.strip, if mac { 1.0 } else if rests { stood } else if ahead || stood > 1.0 { 2.0 } else { 0.0 }, ms, sweep, 0.0, at_once)
+  // (the window goes out of sight as it stands, and stands as it will be seen before it comes in again)
+  if !mac || at_once {
+    let (x, y, k) = ob_pose(self.f, step, self.host.window)
+    let whole = fn(on : Bool) -> Double { if on { 1.0 } else { 0.0 } }
+    // (come back to beside the Mac's window, it stands as the Router left it)
+    let router = router || mac
+    let space = space || leaves && self.column.shown(all) > 0.0
+    self.comes_to.set(k)
+    goes(self.camera.0, x, ms, sweep, 0.0, unseen)
+    goes(self.camera.1, y, ms, sweep, 0.0, unseen)
+    goes(self.camera.2, k, ms, sweep, 0.0, unseen)
+    // (what is real goes before the drawing under it has moved, and comes once it has all but come to rest)
+    goes(self.real, whole(!router), ms * 0.42, comma_tokens::ease_smooth_out, if router { 0.0 } else { ms * 0.4 }, unseen)
+    goes(self.column, whole(space), ms * 0.42, comma_tokens::ease_smooth_out, if space { ms * 0.4 } else { 0.0 }, unseen)
+    goes(self.talks, whole(router), ms * 0.4, comma_tokens::ease_smooth_out, 0.0, unseen)
+  }
+  goes(self.turned, (self.now.at.untracked() + (if leaves { 2 } else { 1 })).to_double(), ob_camera_ms, sweep, 0.0, at_once)
+  // (the stories: each told once as its step comes, from its start)
+  if router {
+    self.talk.put(0.0)
+    self.talk.go(all, ob_talk_ms, ob_talk_ms, ob_linear, delay=ob_camera_ms * 0.5)
+  }
+  if mac {
+    let part = signals::untracked(fn() { self.story() })
+    if at_once {
+      // (nothing of it is on the stage yet that would have to go first)
+      self.work.put(ob_work_parts[part].0)
+    }
+    self.play(part)
+  }
+}
+
+///|
+/// The facts are told anew as the first of the codes waited for ends: nobody else says so then. One look at the clock at
+/// that moment, none before.
+fn ObStage::codes_end(self : ObStage) -> Unit {
+  let all = self.root
+  let stops = signals::ref_new(fn() { () })
+  all.reacts(fn() -> (Int64, Int) {
+    let mut first = 0L
+    for c in self.facts.get().offers() {
+      if c.state == comma_app_state::ObLinkState::LinkWaiting && c.ends_ms > 0L && (first == 0L || c.ends_ms < first) {
+        first = c.ends_ms
+      }
+    }
+    // (looked at too soon, it is looked at again)
+    (first, self.tick.get())
+  }, fn(ends : (Int64, Int)) {
+    (stops.v)()
+    stops.v = fn() { () }
+    if ends.0 > 0L {
+      let left = (ends.0 - (self.host.now_ms)()).to_double()
+      stops.v = ui::after(all, if left > 1.0 { left } else { 1.0 }, fn() { self.tick.set(self.tick.untracked() + 1) }, later=true)
+    }
+  })
+}
+
+// (the Space being made shown in Home, or Home as it is: told each time that changes)
+fn ObStage::previews(self : ObStage, draft : Option[comma_app_state::ObDraft]) -> Unit {
+  if draft is Some(_) || self.shows.v {
+    self.shows.v = draft is Some(_)
+    (self.host.preview)(draft)
+  }
+}
+
+// (a theme's first and last colour, each between what its swatch shows and the wheel's own; None: it has none)
+fn ob_tint(theme : comma_app_state::SpaceTheme, dark : Bool) -> Option[Array[Double]] {
+  let n = theme.points.length()
+  if n == 0 {
+    return None
+  }
+  let full = theme.intensity * 1.5
+  let stops = comma_app_state::derive_space_chrome_tokens(comma_app_state::SpaceTheme::{ mode: comma_app_state::SpaceThemeMode::ThemeLight, points: theme.points, intensity: if full > 1.0 { 1.0 } else { full }, grain: 0.0 }, false).stops
+  let ink = fn(at : Int, stop : Int64, deep : Double) { ob_rgb(comma_ui::mix(comma_app_state::wheel_color_at(theme.points[at].0, theme.points[at].1), deep, stop)) }
+  let (a, b) = (ink(0, stops[0], if dark { 0.9 } else { 0.55 }), ink(n - 1, stops[stops.length() - 1], if dark { 0.75 } else { 0.3 }))
+  Some([a.0, a.1, a.2, b.0, b.1, b.2])
+}
+
+fn ob_grant_at(id : String) -> Int {
+  ob_index(comma_app_state::ob_mac_grants, id)
+}
+
+// (whose look the phone wears: the channel looked at; where the server offers none, the first there may be)
+fn ob_wears(channel : String) -> String {
+  if channel == "" { comma_app_state::ob_channel_ids[0] } else { channel }
+}
+
+// (the Space being made, named as it will be kept, or as a new one while it has no name)
+fn ob_named(d : comma_app_state::ObDraft) -> comma_app_state::ObDraft {
+  let name = d.named()
+  comma_app_state::ObDraft::{ ..d, name: if name == "" { msg("onboarding_v2_space_unnamed") } else { name } }
+}
+
+// (what of the later steps is built already: one part a frame or two after the last, once the first step has come to rest)
+let ob_builds : Int = 8
+
+// (when the `i`th is, from when the first step came)
+fn ob_built_at(i : Int) -> Double {
+  ob_split_ms * 1.1 + 40.0 * i.to_double()
+}
+
+fn ObStage::builds(self : ObStage) -> Unit {
+  // (it is for the motion from one step to the next: where there is none a step is built as it comes)
+  if ob_still() {
+    return
+  }
+  let all = self.root
+  for i in 0..<ob_builds {
+    let _ = ui::after(all, ob_built_at(i), fn() { if self.built.untracked() <= i { self.built.set(i + 1) } }, later=true)
+  }
+}
+
+// (the part of the story the step is at: what the grant asked for is for; with all of them given, its end)
+fn ObStage::story(self : ObStage) -> Int {
+  match self.now.grant.get() {
+    Some(id) => ob_grant_at(id)
+    None => ob_work_parts.length() - 1
+  }
+}
+
+// (one grant's part of the story, to its end and no further, `wait` from now. Where the part before has come to its end it
+// goes on from there. Anywhere else it is a cut: what is on the stage goes, and this part comes, so nothing jumps from
+// where it was to where it would have been. Where it is not the part of the grant asked for, that one is told again after
+// it: the stage does not stay with what the button is not about)
+fn ObStage::play(self : ObStage, part : Int, wait~ : Double = 0.0) -> Unit {
+  let (from, to) = ob_work_parts[part]
+  let all = self.root
+  self.part.set(part)
+  self.takes.v += 1
+  let take = self.takes.v
+  // (unless something else is told by then)
+  let later = fn(ms : Double, f : () -> Unit) { let _ = ui::after(all, ms, fn() { if self.takes.v == take { f() } }, later=true) }
+  if self.now.grant.untracked() is Some(id) && ob_grant_at(id) != part {
+    later(wait + to - from + ob_told_again_ms, fn() {
+      let asked = signals::untracked(fn() { self.story() })
+      if asked != part && self.now.shown.untracked() == Some(comma_app_state::ObStep::ObMac) {
+        self.play(asked)
+      }
+    })
+  }
+  if ob_still() {
+    if wait > 0.0 { later(wait, fn() { self.work.put(to) }) } else { self.work.put(to) }
+    return
+  }
+  let runs = fn(at : Double, delay : Double) {
+    self.work.put(at)
+    self.work.go(all, to, to - at, ob_linear, delay~)
+  }
+  let strip = self.strip.shown(all)
+  if strip <= 0.0 || strip >= 2.0 {
+    self.dip.put(1.0)
+    runs(from, ob_camera_ms * 0.6)
+  } else if self.work.shown(all) == from {
+    self.dip.go(all, 1.0, comma_tokens::ms_icon_swap, comma_tokens::ease_smooth_out)
+    runs(from, wait + comma_tokens::ms_icon_swap)
+  } else {
+    self.dip.go(all, 0.0, comma_tokens::ms_dialog_exit, comma_tokens::ease_smooth_out, delay=wait)
+    later(wait + comma_tokens::ms_dialog_exit, fn() {
+      runs(from + ob_work_cut[part], 0.0)
+      self.dip.go(all, 1.0, comma_tokens::ms_icon_swap, comma_tokens::ease_smooth_out)
+    })
+  }
+}
+
+// (how long the system's word is looked at before the stage goes on; and what one told again leaves behind, once it is over)
+let ob_word_seen_ms : Double = 900.0
+
+let ob_told_again_ms : Double = 1500.0
+
+// (the page under all of it)
+fn ObStage::paper(self : ObStage, all : view::View) -> Unit {
+  let _ = all.box(fn(p : view::View) -> Unit {
+    let _ = p
+    .over(.Is(true))
+    .points(.Is(false))
+    .ground(.By(fn() { comma_ui::colors().bg_primary }))
+    .alpha(.By(fn() { self.page(p) }))
+  })
+}
+
+// (whether the page and its words are there under the stage: from the moment the light over it hides the desktop till the
+// stage is over them again)
+fn ObStage::page(self : ObStage, v : view::View) -> Double {
+  if self.filled(v) && self.covers(v) < 1.0 { 1.0 } else { 0.0 }
+}
+
+///|
+/// The stage: a hole over the whole overlay whose edges draw in to the stage's own and, at the end, out again. It stands
+/// over the page and its words, so it uncovers them as it draws in. Nothing in it is laid out again for that: its ground
+/// is drawn smaller, and what it holds is cut to it. Until the light in it hides the desktop, the light is all it holds.
+fn ObStage::stage(self : ObStage, all : view::View) -> Unit {
+  let f = self.f
+  let _ = all.box(fn(st : view::View) -> Unit {
+    let (sx, sy, sw, sh) = f.stage
+    let _ = st
+    .over(.Is(true))
+    .clips(.Is(true))
+    .points(.Is(false))
+    // (what is on it is looked at, not used)
+    .presses(.Is(false))
+    .hides(.Is(true))
+    .ground_drawn(.By(fn() {
+      let s = self.drawn(st) * (1.0 - self.covers(st))
+      let r = comma_tokens::radius_3xl * ob_part(s, 0.0, 0.1)
+      view::GroundShape::{ dx: sx * s, dy: sy * s, dw: (sw - f.w) * s, dh: (sh - f.h) * s, corners: Some((r, r, r, r)) }
+    }))
+    let _ = st.box(fn(g : view::View) -> Unit {
+      let _ = g.over(.Is(true)).points(.Is(false))
+      .ground(.By(ob_ground))
+      .alpha(.By(fn() { if self.filled(g) { 1.0 - self.sunk(g) } else { 0.0 } }))
+    })
+    self.drawing(st)
+    self.light(st)
+    self.home(st)
+    self.demos(st)
+    if !self.back {
+      self.sky(st)
+    }
+    self.mark(st, true)
+    // (its own hairline, over what goes out of it)
+    let _ = st.box(fn(rim : view::View) -> Unit {
+      let _ = rim.over(.Is(true), edges=(Some(sx), Some(sy), None, None)).width(.Is(Some(sw))).height(.Is(Some(sh))).points(.Is(false)).radius(.Is(comma_tokens::radius_3xl))
+      .edge(.By(fn() { (comma_tokens::border_width_default, comma_ui::alpha(comma_ui::colors().text_primary, if comma_ui::is_dark() { 0.07 } else { 0.04 })) }))
+      .alpha(.By(fn() { ob_part(self.split.shown(rim), 0.9, 0.1) * (1.0 - ob_part(self.leave.shown(rim), 0.0, 0.06)) }))
+    })
+  })
+}
+
+// (pixels to a point: a light this soft has nothing finer in it, and on a 2x screen a frame of it costs a sixteenth)
+let ob_light_grain : Double = 0.5
+
+// (the light it opens with: up over the desktop; then, as it is, into the stage, drawing in with it, and down off what
+// is on it to the breath of light the steps have)
+fn ObStage::sky(self : ObStage, st : view::View) -> Unit {
+  let f = self.f
+  let (sx, sy, sw, sh) = f.stage
+  let _ = st.box(fn(field : view::View) -> Unit {
+    let _ = field.over(.Is(true)).points(.Is(false))
+    let fills = fn() -> Double { ob_part(self.split.shown(field), 0.0, ob_filled, ease=fn(s) { s }) }
+    // (as far up as its own way has it, or as filling out has where that was cut short)
+    let up = fn() -> Double { let (own, cut_short) = (self.dawns(field), fills()); if own > cut_short { own } else { cut_short } }
+    let there = fn() -> Bool { self.split.shown(field) < 1.0 && self.lifted(field) < 1.0 }
+    let pass = ui::GpuPass::portable(ob_sky_shader())
+    let canvas = ui::GpuCanvas::new(field, cap=1.0)
+    let drawn = signals::signal(false)
+    let _ = field.box(fn(img : view::View) -> Unit {
+      let _ = canvas.show_in(img.over(.Is(true)).points(.Is(false)))
+    })
+    let still = light_drift(0.0)
+    field.reacts(fn() -> Array[Double] {
+      if !there() {
+        return []
+      }
+      let (t, s) = (self.split.shown(field), self.drawn(field))
+      let (side, band) = (self.host.dock)()
+      let w = ob_between(f.w, sw, s)
+      let down = ob_part(t, ob_sinks, 1.0 - ob_sinks, ease=ob_dawns)
+      [
+        if w < 1.0 { 1.0 } else { w }, ob_between(f.h, sh, s), 1.0, if comma_ui::is_dark() { 1.0 } else { 0.0 },
+        // (its veil lifts as its ground comes under it: no darker meanwhile)
+        up() * (1.0 - ob_part(t, 0.0, 2.0 * ob_filled, ease=ob_calm)), 0.0, 0.0, up(),
+        1.0, 0.0, side.to_double(), band,
+        floor_span, still[0], still[1], 0.0,
+        still[2], still[3], still[4], still[5],
+        f.w, f.h, sx * s, sy * s,
+        fills(), ob_between(ob_sky_far + ob_sky_soft, -ob_sky_soft, down), 0.45 * down * down, 1.0 - self.lifted(field),
+      ]
+    }, fn(u : Array[Double]) {
+      if u.length() == 0 {
+        canvas.drop()
+      } else if canvas.draw(pass, f.w * ob_light_grain, f.h * ob_light_grain, uniforms=u) && !drawn.untracked() {
+        drawn.set(true)
+      }
+    })
+    // (where no shader draws: its veil, its glow and its ground as plain falls of colour, in the same times)
+    field.show(fn() { !drawn.get() }, fn(flat : view::View) -> Unit {
+      let _ = flat.over(.Is(true)).points(.Is(false)).alpha(.By(fn() { if there() { (1.0 - self.lifted(flat)) * (1.0 - ob_part(self.split.shown(flat), ob_sinks, 1.0 - ob_sinks, ease=ob_dawns)) } else { 0.0 } }))
+      let layer = fn(top : Int64, bottom : Int64, much : () -> Double) {
+        let _ = flat.box(fn(l : view::View) -> Unit {
+          let _ = l.over(.Is(true)).points(.Is(false)).alpha(.By(much)).gradient(.Is(Some(paint_gradient(top, bottom))))
+        })
+      }
+      layer(with_alpha(comma_tokens::palette_brand_800, 0.78), with_alpha(comma_tokens::palette_brand_800, 0.34), up)
+      layer(comma_tokens::palette_brand_700, comma_tokens::palette_brand_400, fills)
+      layer(with_alpha(comma_tokens::palette_brand_900, 0.0), with_alpha(comma_tokens::palette_brand_25, 0.6), up)
+    })
+  })
+}
+
+// (how far the light has come up over the desktop, by its own clock)
+fn ObStage::dawns(self : ObStage, v : view::View) -> Double {
+  ob_part(self.enter.shown(v), 0.0, ob_mark_ms, ease=ob_dawns)
+}
+
+fn ObStage::light(self : ObStage, st : view::View) -> Unit {
+  let f = self.f
+  let _ = st.box(fn(field : view::View) -> Unit {
+    let _ = field.over(.Is(true)).points(.Is(false)).alpha(.By(fn() { if self.filled(field) { 1.0 - self.sunk(field) } else { 0.0 } }))
+    let pass = ui::GpuPass::portable(ob_light_shader())
+    let canvas = ui::GpuCanvas::new(field, cap=1.0)
+    let _ = field.box(fn(img : view::View) -> Unit {
+      let _ = canvas.show_in(img.over(.Is(true)).points(.Is(false)))
+    })
+    let (sx, _, sw, _) = f.stage
+    let half = (if sw > 0.0 { sw } else { f.w }) / 2.0
+    field.reacts(fn() {
+      let night = comma_ui::is_dark()
+      let c = fn(i : Int) { self.tint[i].shown(field) }
+      // (each step a little further along)
+      let lean = (dmath::sin(self.turned.shown(field) * 1.9) * 0.3) * half
+      [
+        f.w, f.h, if night { 1.0 } else { 0.0 }, 0.0,
+        sx + sw / 2.0 + lean, if night { 0.2 } else { 0.12 }, 0.0, 0.0,
+        c(0), c(1), c(2), c(6),
+        half, sx, if night { 0.05 } else { 0.1 }, 0.0,
+        c(3), c(4), c(5), 0.0,
+      ]
+    }, fn(u : Array[Double]) { let _ = canvas.draw(pass, f.w * ob_light_grain, f.h * ob_light_grain, uniforms=u) })
+  })
+}
+
+// --- The window -----------------------------------------------------------------------------------------------------
+
+///|
+/// How much of the app there is while it is looked at from the onboarding, part by part: its window's ground, its bar, its
+/// rail, what Home's column has beside its cards, the canvas; and how far what the cards are painted on has gone over from
+/// what it `was` to its own. Everywhere else all of it is there. `keys`: its bar has the window's own keys, though it
+/// stands in no such window yet.
+#derive(Eq)
+pub struct ObLook {
+  pub ground : Double
+  pub keys : Bool
+  pub bar : Double
+  pub rail : Double
+  pub column : Double
+  pub canvas : Double
+  pub was : Int64
+  pub cards : Double
+}
+
+let ob_look_whole : ObLook = ObLook::{ ground: 1.0, keys: false, bar: 1.0, rail: 1.0, column: 1.0, canvas: 1.0, was: 0L, cards: 1.0 }
+
+///|
+/// The onboarding's look at the app, for the parts of it that come one by one.
+pub let onboarding_look : ui::Context[ObLook] = ui::Context::new(fn() { ob_look_whole }, same=fn(a, b) { a == b })
+
+///|
+/// What a card of Home's is painted on, `own` by its Space's colours: while those are being picked it goes over to them
+/// with the Space's own ground.
+pub fn onboarding_card_ground(v : view::View, own : Int64) -> Int64 {
+  let look = onboarding_look.get(v)
+  if look.cards < 1.0 { comma_ui::mix(own, look.cards, look.was) } else { own }
+}
+
+///|
+/// `own`, the scope a page of Home's is drawn in, with its cards on that ground: a widget made by Comma paints itself on
+/// the one of the scope it stands in (`comma_ui::card_ground`).
+pub fn onboarding_card_scope(v : view::View, own : comma_ui::ThemeScope) -> comma_ui::ThemeScope {
+  comma_ui::ThemeScope::new(
+    fn() { if own.is_dark() { comma_ui::ScopeMode::ScopeDark } else { comma_ui::ScopeMode::ScopeLight } },
+    hue=fn() { own.sample() },
+    card=fn() { onboarding_card_ground(v, comma_ui::theme_scope(own, comma_ui::card_ground)) },
+  )
+}
+
+// (the drawing comes true: the window under it, then from the rail across)
+fn ObStage::look(self : ObStage, v : view::View) -> ObLook {
+  let t = self.leave.shown(v)
+  let part = fn(from : Double, ms : Double) -> Double { ob_part(t, from, ms, ease=ob_calm) }
+  let column = self.column.shown(v)
+  let own = part(0.34, 0.3)
+  ObLook::{ ground: part(0.26, 0.34), keys: self.host.keys == ObKeys::KeysOwn, rail: own, bar: part(0.4, 0.3), column: if column > own { column } else { own }, canvas: part(0.46, 0.36), was: self.card.v, cards: self.grounds.shown(v) }
+}
+
+// (whether the window is out of sight: the Mac's alone on the stage)
+fn ObStage::away(self : ObStage, v : view::View) -> Bool {
+  self.strip.shown(v) == 1.0
+}
+
+// (how far along the plane one window is from the other: whichever goes out at the left is out of the stage by then, on
+// the way into Home, where that is all of the overlay, out of this; and neither is ever over the other)
+fn ObStage::reach(self : ObStage, v : view::View) -> Double {
+  let (f, x) = (self.f, self.camera.0.shown(v))
+  let home = x - f.stage.0 + self.host.window.2 * self.camera.2.shown(v)
+  let desk = f.stage.0 + (ob_mail_at.0 + ob_mail_size(f).0) * f.k - x * (1.0 - self.leave.shown(v))
+  (if home > desk { home } else { desk }) + comma_tokens::space_7xl
+}
+
+// (how far across the stage Comma's window stands from its place, then the Mac's from its own: the plane as the camera
+// has run along it)
+fn ObStage::home_off(self : ObStage, v : view::View) -> Double {
+  let at = self.strip.shown(v)
+  (if at <= 1.0 { -at } else { 2.0 - at }) * self.reach(v)
+}
+
+fn ObStage::desk_off(self : ObStage, v : view::View) -> Double {
+  (1.0 - self.strip.shown(v)) * self.reach(v)
+}
+
+// (`win` as the camera sees Comma's window, `there` whether it is to be seen at all yet)
+fn ObStage::under_camera(self : ObStage, win : view::View, there : () -> Bool) -> Unit {
+  ob_seen_at.provide_by(win, fn() { self.comes_to.get() })
+  let _ = win
+  .scale(.By(fn() { self.camera.2.shown(win) }), about=view::Pivot::At(0.0, 0.0))
+  .drawn_off(.By(fn() { (self.camera.0.shown(win) + self.home_off(win), self.camera.1.shown(win)) }), exact=true)
+  .alpha(.By(fn() { if self.away(win) || !there() { 0.0 } else { 1.0 } }))
+}
+
+///|
+/// The app itself, laid out once in the size of its window, over its own drawing. The camera scales and moves it; until
+/// the end it is only looked at, and only what a step is about is there.
+fn ObStage::home(self : ObStage, st : view::View) -> Unit {
+  let (_, _, ww, wh) = self.host.window
+  let _ = st.box(fn(win : view::View) -> Unit {
+    let _ = win.over(.Is(true), edges=(Some(0.0), Some(0.0), None, None)).width(.Is(Some(ww))).height(.Is(Some(wh)))
+    // (closed before it was begun, the light lifts off it)
+    self.under_camera(win, fn() { self.filled(win) || self.leave.shown(win) > 0.0 })
+    // (the window's own ground and shadow, once it is a window)
+    let _ = win.box(fn(g : view::View) -> Unit {
+      let _ = g.over(.Is(true)).points(.Is(false)).alpha(.By(fn() { self.look(g).ground }))
+      comma_ui::face(g, fn() { comma_tokens::radius_xl }, fn() { comma_ui::colors().bg_window }, radius=comma_tokens::radius_xl, edge=fn() { (comma_tokens::border_width_0_5, comma_ui::colors().border_primary) }, shadow=fn() { comma_ui::elevation(comma_tokens::shadow_2xl, comma_tokens::shadow_dark_2xl) })
+    })
+    self.space_card(win)
+    let _ = win.box(fn(app : view::View) -> Unit {
+      let _ = app.over(.Is(true)).clips(.Is(true)).radius(.Is(comma_tokens::radius_xl)).alpha(.By(fn() { self.real.shown(app) }))
+      onboarding_look.provide_by(app, fn() { self.look(app) })
+      (self.host.home)(app)
+    })
+    // (macOS's lights, as it will draw them in the bar)
+    if self.host.keys == ObKeys::KeysSystem {
+      let _ = win.box(fn(lights : view::View) -> Unit {
+        let _ = lights.over(.Is(true)).points(.Is(false)).alpha(.By(fn() { self.look(lights).bar }))
+        let d = ob_traffic_side
+        for i, ink in ob_traffic {
+          ob_box(lights, ob_traffic_at(i) - d / 2.0, ob_bar_mid - d / 2.0, d, d, fn(b) { let _ = b.radius(.Is(d / 2.0)).ground(.Is(ink)) })
+        }
+      })
+    }
+    // (and the line the system draws round a window, over all that is in it)
+    let _ = win.box(fn(rim : view::View) -> Unit {
+      let _ = rim.over(.Is(true)).points(.Is(false)).radius(.Is(comma_tokens::radius_xl)).alpha(.By(fn() { self.look(rim).ground }))
+      .edge(.By(fn() { (comma_tokens::border_width_0_5, if comma_ui::is_dark() { comma_ui::alpha(comma_tokens::palette_alpha_white100, 0.18) } else { comma_ui::alpha(comma_ui::colors().text_primary, 0.1) }) }))
+    })
+    self.talk_in_home(win)
+  })
+}
+
+// (the ground of the Space being made, as its colours paint it; and what its cards are painted on. Both as light or dark
+// as the Space is, which the app beside it need not be)
+fn ObStage::ground_now(self : ObStage, v : view::View) -> () -> GroundPaint {
+  let theme = fn() { self.now.draft.get().theme }
+  let (tokens, own) = (space_tokens(theme), space_theme_scope(theme))
+  let plain = fn() -> Int64 { let c = comma_ui::colors(); if comma_ui::is_dark() { c.bg_primary } else { c.bg_secondary } }
+  v.memo_by(fn() { ground_paint_of(tokens(), comma_ui::theme_scope(own, plain)) }, fn(a, b) { a == b })
+}
+
+fn ObStage::card_now(self : ObStage, v : view::View) -> () -> Int64 {
+  let own = space_theme_scope(fn() { self.now.draft.get().theme })
+  v.memo_by(fn() { comma_ui::theme_scope(own, comma_ui::card_ground) }, fn(a, b) { a == b })
+}
+
+// (the column's place in the window, past it on every side by as much as its cards stand apart, over the lines it stands
+// between: what stands on it keeps the app's own places)
+let ob_space_card : (Double, Double, Double) = (ob_card_x - ob_card_gap, ob_canvas_y - comma_tokens::space_sm, ob_card_w + 2.0 * ob_card_gap)
+
+///|
+/// The Space being made, lifted off the drawing: under Home's column a card in the Space's colours. On the way into Home it
+/// comes down onto the window: its shadow and its line go and its foot draws in to the window's, while the window's own
+/// ground, in the same colours, comes over it. It is whole under that till that is.
+fn ObStage::space_card(self : ObStage, win : view::View) -> Unit {
+  let (x, y, w) = ob_space_card
+  let past = comma_tokens::space_md
+  let h = self.host.window.3 + past - y
+  let corner = widget_corner + ob_card_x - x
+  let down = fn(v : view::View) -> Double { ob_part(self.leave.shown(v), 0.18, 0.34, ease=ob_calm) }
+  let lies = fn(v : view::View) -> Unit { let _ = v.ground_drawn(.By(fn() { view::GroundShape::{ dx: 0.0, dy: 0.0, dw: 0.0, dh: -past * down(v), corners: None } })) }
+  let _ = win.box(fn(card : view::View) -> Unit {
+    let _ = card.over(.Is(true), edges=(Some(x), Some(y), None, None)).width(.Is(Some(w))).height(.Is(Some(h))).points(.Is(false))
+    .alpha(.By(fn() { if self.look(card).ground >= 1.0 { 0.0 } else { self.column.shown(card) } }))
+    lies(card)
+    comma_ui::face(card, fn() { corner }, fn() { comma_ui::colors().bg_primary }, radius=corner, shadow=fn() {
+      let up = 1.0 - down(card)
+      let out : Array[comma_tokens::ShadowLayer] = []
+      for l in comma_ui::elevation(point_floating_shadow_light, point_floating_shadow_dark) {
+        out.push(comma_tokens::ShadowLayer::{ ..l, color: comma_ui::alpha(l.color, up) })
+      }
+      out
+    })
+    let _ = card.box(fn(clip : view::View) -> Unit {
+      let _ = clip.over(.Is(true)).clips(.Is(true)).radius(.Is(corner))
+      lies(clip)
+      let paint = self.ground_now(clip)
+      let shown = fn(v : view::View) -> GroundPaint {
+        let share = self.grounds.shown(v)
+        match self.ground.v {
+          Some(was) if share < 1.0 => ground_paint_blend(was, paint(), share, ob_ground())
+          _ => paint()
+        }
+      }
+      let _ = space_ground_live_of(clip, shown, fn() { (w, h) }, fn() { false })
+    })
+    let _ = card.box(fn(rim : view::View) -> Unit {
+      let _ = rim.over(.Is(true)).radius(.Is(corner)).edge(.By(fn() { (comma_tokens::border_width_default, comma_ui::alpha(comma_ui::colors().text_primary, (if comma_ui::is_dark() { 0.12 } else { 0.08 }) * (1.0 - down(rim)))) }))
+      lies(rim)
+    })
+  })
+}
+
+// --- The mark -------------------------------------------------------------------------------------------------------
+
+// (the mark's side in the welcome, and at the head of the column)
+let ob_mark_large : Double = comma_tokens::space_8xl
+
+let ob_mark_small : Double = comma_tokens::space_3xl
+
+// (how far down the overlay it stands there: with what is said under it and the way in, a little over the middle)
+fn ObFrame::mark_at(self : ObFrame) -> Double {
+  self.h * 0.47 - (ob_mark_large + comma_tokens::space_3xl + comma_tokens::type_scale_display_lg.line + comma_tokens::space_4xl + comma_ui::Size::Large.height()) / 2.0
+}
+
+///|
+/// Comma's mark: up through the light, its loop played once, and there; then, Start pressed, up and over to the head of the
+/// column as the stage draws in. It is made twice in the same place, white on the light and dark on the page under it:
+/// whichever of the two covers a part of the way has it.
+fn ObStage::mark(self : ObStage, parent : view::View, lit : Bool) -> Unit {
+  let f = self.f
+  let from = ((f.w - ob_mark_large) / 2.0, f.mark_at())
+  let to = (f.pad, f.pad * 0.75)
+  // (up first, then across: an arc)
+  let across = fn(v : view::View) -> Double { self.mark_across(v) }
+  let upward = fn(v : view::View) -> Double { ob_part(self.split.shown(v), 0.0, 0.58, ease=ob_calm) }
+  // (as far in as its own way has it, or as it is on its way to the column where it was not in yet)
+  let come = fn(v : view::View) -> Double {
+    let cut_short = ob_part(self.split.shown(v), 0.0, 0.25)
+    if cut_short >= 1.0 {
+      return 1.0
+    }
+    let own = ob_part(self.enter.shown(v), ob_mark_ms, comma_tokens::ms_onboarding_logo_enter, ease=ob_comes_in)
+    if own > cut_short { own } else { cut_short }
+  }
+  let size = fn(v : view::View) -> Double { ob_between(comma_tokens::motion_scale_onboarding_logo, 1.0, come(v)) }
+  // (the one on the light: with it over the page again at the end; with what stood beside it where all of it is closed)
+  let there = fn(v : view::View) -> Double {
+    if !lit {
+      self.page(v)
+    } else if self.split.shown(v) > 0.0 {
+      1.0 - ob_part(self.leave.shown(v), ob_covered - 0.06, 0.22)
+    } else {
+      1.0 - self.hushed(v)
+    }
+  }
+  let _ = parent.box(fn(b : view::View) -> Unit {
+    let _ = b
+    .over(.Is(true), edges=(Some(0.0), Some(0.0), None, None))
+    .width(.Is(Some(ob_mark_large)))
+    .height(.Is(Some(ob_mark_large)))
+    .points(.Is(false))
+    .scale(.By(fn() { ob_between(size(b), ob_mark_small / ob_mark_large, across(b)) }), about=view::Pivot::At(0.0, 0.0))
+    .drawn_off(.By(fn() {
+      let half = ob_mark_large * (1.0 - size(b)) / 2.0
+      (ob_between(from.0 + half, to.0, across(b)), ob_between(from.1 + half + (1.0 - come(b)) * comma_tokens::motion_distance_reveal_item, to.1, upward(b)))
+    }), exact=true)
+    .alpha(.By(fn() { there(b) * come(b) }))
+    if lit {
+      let _ = b.says(.Is(Some(view::said(view::Role::Image, label="Comma"))))
+    }
+    // (its loop ends as it began; and it is white while there is light under it)
+    onboarding_intro_logo_node(b, ob_mark_large, fn() { let t = self.loop.shown(b); if t < ob_loop_ms { t } else { 0.0 } }, fn() { if lit && self.split.shown(b) < 1.0 { comma_tokens::palette_alpha_white100 } else { comma_ui::colors().text_primary } })
+  })
+}
+
+// (how far across the overlay the mark has come, on its way to the head of the column; and where its right side is)
+fn ObStage::mark_across(self : ObStage, v : view::View) -> Double {
+  ob_part(self.split.shown(v), 0.02, 0.66, ease=ob_calm)
+}
+
+fn ObStage::mark_end(self : ObStage, v : view::View) -> Double {
+  ob_between((self.f.w + ob_mark_large) / 2.0, self.f.pad + ob_mark_small, self.mark_across(v))
+}
+
+// (large letters stand closer together, `tracking-[-0.035em]`; Chinese ones as far apart as they are cut, their marks too)
+fn ob_tight() -> Double {
+  if locale() == comma_i18n::Locale::ZhCn { 0.0 } else { -0.035 }
+}
+
+// --- The welcome ----------------------------------------------------------------------------------------------------
+
+///|
+/// What stands on the light till it is begun, as the onboarding has always opened: Comma's name under its mark, the one
+/// button, and at the corner the sound and the way out of all of it. It waits there, however long that is.
+fn ObStage::welcome(self : ObStage, all : view::View, elapsed : Double) -> Unit {
+  let f = self.f
+  let here = fn() { self.phase() == comma_app_state::ObPhase::ObEntering }
+  // (out of sight at once (`hushed`), it is let go of when nothing moves)
+  all.show(here, leave=if ob_still() { intro_leave_ms } else { ob_split_ms }, fn(v : view::View) -> Unit {
+    let _ = v.over(.Is(true)).presses(.By(here)).hides(.By(fn() { !here() }))
+    // (one after another up into its place, and up out of it)
+    let comes = fn(p : view::View, at : Double) -> Unit {
+      let come = fn() -> Double { ob_part(self.enter.shown(p), ob_mark_ms + at, comma_tokens::ms_onboarding_intro_part_enter, ease=ob_comes_in) }
+      let _ = p.group_alpha(.By(fn() { come() * (1.0 - self.hushed(p)) }))
+      .drawn_off(.By(fn() { (0.0, comma_tokens::motion_distance_reveal_item * (1.0 - come() - 0.5 * self.hushed(p))) }), exact=true)
+    }
+    // (it takes a press, and the keyboard, from when it comes into sight)
+    let ready = signals::signal(ob_still() || elapsed >= ob_start_ms)
+    let _ = v.box(fn(mid : view::View) -> Unit {
+      let _ = mid.over(.Is(true), edges=(Some(0.0), Some(f.mark_at() + ob_mark_large + comma_tokens::space_3xl), Some(0.0), None)).gap(.Is(comma_tokens::space_4xl)).lines_up(.Is(Some(view::Along::Middle)))
+      let _ = mid.box(fn(t : view::View) -> Unit {
+        comes(t, intro_welcome_ms)
+        let role = comma_tokens::type_scale_display_lg
+        let _ = field_centered_words(t, fn() { msg("onboarding_intro_title") }, if locale() == comma_i18n::Locale::ZhCn { comma_ui::with_tracking(role, 0.0) } else { role }, fn() { comma_tokens::palette_alpha_white100 }, weight=comma_tokens::weight_semibold)
+      })
+      let _ = mid.box(fn(b : view::View) -> Unit {
+        comes(b, intro_start_ms)
+        let _ = b.hides(.By(fn() { !ready.get() }))
+        let start = onboarding_pill_button(b, fn() { msg("onboarding_intro_start") }, fn() { self.starts() }, disabled=fn() { !ready.get() })
+        start.reacts(fn() { ready.get() }, fn(on : Bool) {
+          if on {
+            let _ = start.ask_focus()
+          }
+        })
+      })
+    })
+    if !ready.untracked() {
+      let _ = ui::after(v, ob_start_ms - elapsed, fn() { if signals::untracked(here) { ready.set(true) } })
+    }
+    // (there from the first, for whoever wants none of it; the slider the sound opens goes with it)
+    let corner_in = fn(p : view::View) -> Double { ob_part(self.enter.shown(p), 0.0, comma_tokens::ms_dialog_enter) * (1.0 - self.hushed(p)) }
+    let floats = comma_ui::Layer::new()
+    comma_ui::layer_node(v, floats)
+    let _ = floats.node().alpha(.By(fn() { corner_in(floats.node()) }))
+    let _ = v.box(fn(corner : view::View) -> Unit {
+      let _ = corner.over(.Is(true), edges=(None, Some(comma_tokens::space_3xl), Some(comma_tokens::space_3xl), None)).row(.Is(true)).gap(.Is(comma_tokens::space_md))
+      .alpha(.By(fn() { corner_in(corner) }))
+      let _ = onboarding_sound_control(corner, floats, self.sound)
+      let _ = comma_ui::field_disc_button(corner, [ic("XIcon")], fn() { 0 }, fn() { msg("onboarding_close") }, fn() { self.tell(comma_app_state::ObEvent::ObSkipAll) })
+    })
+  })
+}
+
+///|
+/// Start pressed: off the welcome, once, into the first step.
+fn ObStage::starts(self : ObStage) -> Unit {
+  if self.flow.untracked().phase != comma_app_state::ObPhase::ObEntering {
+    return
+  }
+  self.pressed.v = self.root.cause_at()
+  self.sound.click()
+  // (its button goes, and the keys are the column's from here)
+  let _ = self.root.ask_focus()
+  self.tell(comma_app_state::ObEvent::ObMain)
+}
+
+// --- The keys -------------------------------------------------------------------------------------------------------
+
+///|
+/// ⌘↵ is the step's one button (Ctrl+Enter elsewhere), Esc goes a step back. In the welcome Enter and Space are Start's
+/// from the first moment, with its keys or without, whether it has the focus yet or no more.
+fn ObStage::keys(self : ObStage, all : view::View) -> Unit {
+  all.reacts(fn() { self.shortcut() }, fn(_) { self.practiced.set(false) }, at_start=false)
+  let handle = fn(k : view::Key) -> Bool {
+    let s = self.flow.untracked()
+    let with_it = (k.mods & (ui::mod_cmd | ui::mod_ctrl)) != 0
+    if is_media_mute_key(k) && !ui::field_has_focus() && (s.phase == comma_app_state::ObPhase::ObEntering || s.phase == comma_app_state::ObPhase::ObAsking) {
+      self.sound.toggle_muted()
+      return true
+    }
+    if s.phase == comma_app_state::ObPhase::ObEntering {
+      if k.code == ui::key_enter {
+        // (held on, it goes no further than this)
+        if !self.key_held(k.at) {
+          self.starts()
+        }
+        return true
+      }
+      if k.code == ui::key_space && !with_it {
+        self.starts()
+        return true
+      }
+      return false
+    }
+    if s.phase != comma_app_state::ObPhase::ObAsking {
+      return false
+    }
+    if s.step() == comma_app_state::ObStep::ObRouter && !ui::field_has_focus() && self.practice(k) {
+      return true
+    }
+    if k.code == ui::key_enter && with_it {
+      if !self.key_held(k.at) {
+        self.press_main()
+      }
+      true
+    } else if k.code == ui::key_escape && s.at > 0 {
+      self.tell(comma_app_state::ObEvent::ObBack)
+      true
+    } else {
+      false
+    }
+  }
+  let _ = all.on_key(handle)
+  let _ = ui::on_key_up(all, fn(k : view::Key) -> Bool {
+    if k.code == ui::key_enter {
+      self.key.v = None
+    }
+    false
+  })
+  let _ = all.focusable(.Is(true), keys=0)
+  let _ = all.ask_focus()
+
+  // Paste and system chords can bypass on_key. Use the same handler while the catcher owns focus.
+  let active = fn() -> Bool {
+    let s = self.flow.get()
+    s.phase == comma_app_state::ObPhase::ObAsking && s.step() == comma_app_state::ObStep::ObRouter &&
+      !self.practiced.get() && !ui::field_has_focus() && ob_shortcut_needs_key_catcher(self.m.platform, self.shortcut())
+  }
+  let catcher : signals::Ref[Option[view::View]] = signals::ref_new(None)
+  let focus = fn(want : Bool) {
+    match catcher.v {
+      Some(kc) if kc.alive() => ui::key_catcher_focus_set(kc, want)
+      _ => ()
+    }
+  }
+  let down = fn(code : Int, mods : Int) {
+    if code == ui::key_tab {
+      focus(false)
+    } else {
+      let _ = handle(view::Key::{ code: if code == 1000 + 77 { 1000 + 109 } else { code }, mods, at: all.cause_at() })
+    }
+  }
+  let kc = ui::key_catcher_node(all, msg("settings_press_shortcut"), fn(ev : ui::KeyIn) {
+    if !signals::untracked(active) { return }
+    match ev {
+      ui::KeyIn::Key(pressed, key, dom, km) => {
+        let code = key_code_from_key_in(key, dom)
+        if pressed {
+          down(code, mods_from_key_in(km))
+        } else if code == ui::key_enter {
+          self.key.v = None
+        }
+      }
+      ui::KeyIn::Text(s) =>
+        if s.length() == 1 {
+          down(1000 + s.code_unit_at(0), signals::untracked(fn() { ui::key_modifiers() }))
+        }
+    }
+  }, fn(v : view::View) -> Unit {
+    let _ = v.over(.Is(true)).width(.Is(Some(0.0))).height(.Is(Some(0.0)))
+  }, on=.By(active))
+  catcher.v = Some(kc)
+  self.refocus_shortcut.v = fn() {
+    let _ = all.ask_focus()
+    if signals::untracked(active) { focus(true) }
+  }
+  all.reacts(active, focus)
+  let _ = all.owns(fn() {
+    self.refocus_shortcut.v = fn() { () }
+    focus(false)
+  })
+}
+
+// (whether the button's key was down already: a key held goes on telling itself, and takes one step. Its release may be
+// told to another app, the browser it has just opened: a while after the last telling it is up)
+fn ObStage::key_held(self : ObStage, at : Double) -> Bool {
+  let held = match self.key.v {
+    Some(last) => at - last < 2.0 * ob_press_ms
+    None => false
+  }
+  self.key.v = Some(at)
+  held
+}
+
+// (Enter in a line that is written here: held, it is one press as well)
+fn ObStage::entered(self : ObStage, press : () -> Unit) -> Unit {
+  if !self.key_held(self.root.cause_at()) {
+    press()
+  }
+}
+
+///|
+/// The one button, pressed. The second press of a double click is not another step, nor is one on a wait not said yet, nor
+/// one where there is nothing to press; and the Space being made is waited for as long as that usually takes.
+fn ObStage::press_main(self : ObStage) -> Unit {
+  let at = self.root.cause_at()
+  let (act, long) = (self.now.act.untracked(), self.long.untracked())
+  if at - self.pressed.v < ob_press_ms || self.said.untracked() != act || ob_stands_still(act, long) || act == comma_app_state::ObButton::ButtonMaking && !long {
+    return
+  }
+  self.pressed.v = at
+  self.sound.click()
+  self.tell(comma_app_state::ObEvent::ObMain)
+}
+
+///|
+/// A tool or a channel asked for where it stands, rather than by the button: a double click opens the browser once.
+fn ObStage::asks(self : ObStage, id : String) -> Unit {
+  let at = self.root.cause_at()
+  if at - self.pressed.v < ob_press_ms {
+    return
+  }
+  self.pressed.v = at
+  self.tell(comma_app_state::ObEvent::ObAsked(id))
+}

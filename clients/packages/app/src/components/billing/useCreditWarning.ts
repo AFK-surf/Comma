@@ -1,6 +1,6 @@
 import { useCall, useTopic, type CreditWarning } from "@comma/core-client";
 import { useCallback, useEffect, useSyncExternalStore } from "react";
-import { messages, type CommaLocale } from "@comma/i18n";
+import { messages } from "@comma/i18n";
 import { toast } from "@comma/ui/components/toast";
 import {
   openUsageBillingSettings,
@@ -65,53 +65,48 @@ export function useCreditWarning(workspaceId: string | undefined, active: boolea
     if (!warning && presented?.workspace === workspaceId) clearToast();
   }, [key, warning, workspaceId]);
 
-  const showToast = useCallback(
-    (locale: CommaLocale) => {
-      // A Team Workspace's stop is not a toast: it stays above the input (CreditWarningToast).
-      if (!warning || warning.scope || !workspaceId || !key) return;
-      if (presented?.workspace === workspaceId && presented.warning === key) return;
-      const shown = { workspace: workspaceId, warning: key };
-      presented = shown;
-      const onClose = () => {
-        if (presented === shown) {
-          presented = undefined;
-          dismiss();
-        }
-      };
-      if (warning.threshold === 0) {
-        showOutOfCreditsToast(locale, onClose);
-        return;
+  const showToast = useCallback(() => {
+    // A Team Workspace's stop is not a toast: it stays above the input (CreditWarningToast).
+    if (!warning || warning.scope || !workspaceId || !key) return;
+
+    if (presented?.workspace === workspaceId && presented.warning === key) return;
+    const shown = { workspace: workspaceId, warning: key };
+    presented = shown;
+    const onClose = () => {
+      if (presented === shown) {
+        presented = undefined;
+        dismiss();
       }
-      const notify = warning.threshold === 50 ? toast.info : toast.warning;
-      notify(
-        messages.billing_low_credits_title({ percent: warning.percent }, { locale }),
+    };
+    if (warning.threshold === 0) {
+      showOutOfCreditsToast(onClose);
+      return;
+    }
+    const notify = warning.threshold === 50 ? toast.info : toast.warning;
+    notify(() => messages.billing_low_credits_title({ percent: warning.percent }), {
+      id: OUT_OF_CREDITS_TOAST_ID,
+      testId: OUT_OF_CREDITS_TOAST_ID,
+      icon: "gauge",
+      description: () =>
+        warning.threshold === 50
+          ? messages.billing_credits_reminder_detail()
+          : messages.billing_low_credits_detail(),
+      onClose,
+      actions: [
         {
-          id: OUT_OF_CREDITS_TOAST_ID,
-          testId: OUT_OF_CREDITS_TOAST_ID,
-          icon: "gauge",
-          description:
+          label: () =>
             warning.threshold === 50
-              ? messages.billing_credits_reminder_detail(undefined, { locale })
-              : messages.billing_low_credits_detail(undefined, { locale }),
-          onClose,
-          actions: [
-            {
-              label:
-                warning.threshold === 50
-                  ? messages.settings_usage_billing(undefined, { locale })
-                  : messages.chat_add_credits(undefined, { locale }),
-              onPress: () => {
-                if (presented === shown) presented = undefined;
-                dismiss();
-                openUsageBillingSettings("credit_warning");
-              },
-            },
-          ],
-        }
-      );
-    },
-    [dismiss, key, warning, workspaceId]
-  );
+              ? messages.settings_usage_billing()
+              : messages.chat_add_credits(),
+          onPress: () => {
+            if (presented === shown) presented = undefined;
+            dismiss();
+            openUsageBillingSettings("credit_warning");
+          },
+        },
+      ],
+    });
+  }, [dismiss, key, warning, workspaceId]);
 
   // The last surface showing the workspace went away: its toast goes too.
   useEffect(() => {

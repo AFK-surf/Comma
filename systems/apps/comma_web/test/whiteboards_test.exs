@@ -299,6 +299,29 @@ defmodule CommaWeb.WhiteboardsTest do
     end
   end
 
+  defmodule ImageBilling do
+    def acquire(request) do
+      case SystemsRuntime.get_env(:comma_web, :test_image_billing) do
+        nil -> {:ok, %{id: request.idempotency_key}}
+        callback -> callback.(request)
+      end
+    end
+
+    def settle(%{observer: observer, id: id}, quantity) do
+      send(observer, {:settle_image, id, quantity})
+      :ok
+    end
+
+    def settle(_job, _quantity), do: :ok
+
+    def fail(%{observer: observer, id: id}) do
+      send(observer, {:release_image, id})
+      :ok
+    end
+
+    def fail(_job), do: :ok
+  end
+
   setup do
     owner = CommaWeb.TestRepoSandbox.start_owner!(:transaction)
 
@@ -316,6 +339,7 @@ defmodule CommaWeb.WhiteboardsTest do
     prev_policy = SystemsRuntime.get_env(:salix_agent, :hosted_model_policy_mod)
     prev_media = SystemsRuntime.get_env(:salix_agent, :media_resolver)
     prev_group_ctx = SystemsRuntime.get_env(:salix_agent, :group_context_mod)
+    prev_billing = SystemsRuntime.get_env(:salix_agent, :media_billing_mod)
 
     SystemsRuntime.put_env(:comma_core, :salix_client, FakeSalixVfs)
     SystemsRuntime.put_env(:comma_web, :whiteboard_group_directory, FakeGroupDirectory)
@@ -325,6 +349,7 @@ defmodule CommaWeb.WhiteboardsTest do
     SystemsRuntime.put_env(:salix_agent, :hosted_model_policy_mod, FakeHostedModelPolicy)
     SystemsRuntime.put_env(:salix_agent, :media_resolver, FakeMediaResolver)
     SystemsRuntime.put_env(:salix_agent, :group_context_mod, FakeGroupContext)
+    SystemsRuntime.put_env(:salix_agent, :media_billing_mod, ImageBilling)
 
     on_exit(fn ->
       restore_env(:comma_core, :salix_client, prev_salix)
@@ -335,6 +360,7 @@ defmodule CommaWeb.WhiteboardsTest do
       restore_env(:salix_agent, :hosted_model_policy_mod, prev_policy)
       restore_env(:salix_agent, :media_resolver, prev_media)
       restore_env(:salix_agent, :group_context_mod, prev_group_ctx)
+      restore_env(:salix_agent, :media_billing_mod, prev_billing)
       CommaWeb.TestRepoSandbox.stop_owner(owner)
     end)
 
@@ -2017,6 +2043,102 @@ defmodule CommaWeb.WhiteboardsTest do
       assert resp.status == 503
       assert FakeImageOpRunner.calls() == []
     end
+  end
+
+  test "image-ops preholds both layers, settles each, and releases on failure", ctx do
+    upload_path = valid_upload_path("billing.png")
+    FakeSalixVfs.put_raw_file(ctx.group_id, upload_path, FakeImageOpRunner.png_bytes())
+    task_id = Ids.new_conversation_id()
+    FakeSalixVfs.put_conversation(ctx.group_id, task_id, %{"kind" => "agent_task"})
+    url = "/v1/comma/workspaces/#{ctx.workspace.id}/whiteboards/wb_billing/image-ops"
+
+    run = fn request_id, action ->
+      request(:post, url, ctx.owner,
+        json: %{
+          "client_request_id" => request_id,
+          "task_conversation_id" => task_id,
+          "action" => action,
+          "source_node_id" => "n_01",
+          "source_file_path" => upload_path
+        }
+      )
+    end
+
+    owner = SystemsRuntime.Proc.self()
+
+    allow = fn request ->
+      send(owner, {:hold_image, request})
+      {:ok, %{id: request.idempotency_key, observer: owner}}
+    end
+
+    SystemsRuntime.Test.put_env(:comma_web, :test_image_billing, allow)
+    assert run.("billing-split", "split_layers").status == 200
+
+    assert_received {:hold_image,
+                     %{
+                       billing_account_id: "acct_wb_test",
+                       resource_kind: "image",
+                       component: "image:medium",
+                       meter_unit: "image",
+                       quantity: 1,
+                       idempotency_key: first
+                     }}
+
+    assert_received {:hold_image,
+                     %{component: "image:medium", quantity: 1, idempotency_key: second}}
+
+    assert first != second
+    assert_received {:settle_image, ^first, 1}
+    assert_received {:settle_image, ^second, 1}
+    assert Enum.all?(FakeImageOpRunner.calls(), &(&1.opts[:quality] == "medium"))
+
+    FakeImageOpRunner.set_reply({:error, :provider_unavailable})
+    assert run.("billing-failure", "remove_bg").status == 503
+    assert_received {:hold_image, %{idempotency_key: failed}}
+    assert_received {:release_image, ^failed}
+    refute_received {:settle_image, ^failed, _}
+
+    FakeImageOpRunner.reset_calls()
+
+    SystemsRuntime.Test.put_env(:comma_web, :test_image_billing, fn request ->
+      [_agent, _session, call] = Jason.decode!(request.idempotency_key)
+
+      case Jason.decode!(call) do
+        [_, "foreground"] -> allow.(request)
+        [_, "background"] -> {:error, :insufficient_credits}
+      end
+    end)
+
+    assert run.("billing-insufficient", "split_layers").status == 402
+    assert_received {:hold_image, %{idempotency_key: held}}
+    assert_received {:release_image, ^held}
+    assert FakeImageOpRunner.calls() == []
+
+    SystemsRuntime.Test.put_env(:comma_web, :test_image_billing, fn _ ->
+      {:error, :missing_pricing}
+    end)
+
+    assert run.("billing-missing-price", "remove_bg").body["error"] == "image_pricing_unavailable"
+    assert FakeImageOpRunner.calls() == []
+
+    FakeMediaResolver.set_result(
+      {:ok,
+       %{
+         "image_config" => %{
+           "provider" => "openai",
+           "model" => "gpt-image-2",
+           "provider_config" => %{"account_pool" => "codex"},
+           "account_pool_tenant" => ctx.workspace.salix_tenant_id
+         }
+       }}
+    )
+
+    FakeImageOpRunner.set_reply(
+      {:ok, %{b64: Base.encode64(FakeImageOpRunner.png_bytes()), mime_type: "image/png"}}
+    )
+
+    assert run.("tenant-codex", "upscale").status == 200
+    assert length(FakeImageOpRunner.calls()) == 1
   end
 
   test "image-ops split_layers executes foreground and background in parallel", ctx do

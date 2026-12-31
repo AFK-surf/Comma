@@ -32,10 +32,13 @@ defmodule CommaWeb.RecommendationMemberRead do
     end
   end
 
+  @throttle_min_backoff_ms 1_000
+
   @doc """
   Runs one idempotent read by the deadline. A transient failure is retried once
   when the remaining time can hold another attempt of the same length. A
-  throttled attempt first waits as long as it took.
+  throttled attempt waits at least 1 second (or as long as it took, if longer)
+  when the remaining budget allows.
   """
   def request(deadline, fun) do
     started = now()
@@ -49,9 +52,16 @@ defmodule CommaWeb.RecommendationMemberRead do
           not transient?(reason) ->
             error
 
-          throttled?(reason) and remaining > 3 * spent ->
-            SystemsClock.sleep(spent)
-            within(deadline, fun)
+          throttled?(reason) ->
+            delay = max(spent, @throttle_min_backoff_ms)
+            min_retry_ms = max(spent, 1)
+
+            if remaining >= delay + min_retry_ms do
+              SystemsClock.sleep(delay)
+              within(deadline, fun)
+            else
+              error
+            end
 
           remaining > 2 * spent ->
             within(deadline, fun)

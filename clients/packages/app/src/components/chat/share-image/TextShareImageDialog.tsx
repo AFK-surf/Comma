@@ -1,5 +1,5 @@
 /* oxlint-disable jsx-a11y/prefer-tag-over-role -- The image preview must remain a canvas for PNG export. */
-import { useCommaLocale, useCommaMessages } from "@comma/i18n/react";
+import { useCommaMessages } from "@comma/i18n/react";
 import { uiClock, type CancelUiTimer } from "@comma/ui/clock";
 import { Button, CloseButton } from "@comma/ui/components/Button";
 import { CheckIcon, CopyIcon, DownloadIcon } from "@comma/ui/components/icons";
@@ -63,7 +63,6 @@ export function TextShareImageDialog({
   iosStoreUrl = COMMA_IOS_STORE_URL,
   androidStoreUrl = COMMA_ANDROID_STORE_URL,
 }: TextShareImageDialogProps) {
-  const locale = useCommaLocale();
   const messages = useCommaMessages();
   const titleId = useId();
 
@@ -197,13 +196,10 @@ export function TextShareImageDialog({
     setSaving(true);
     try {
       const blob = await canvasToPngBlob(canvas);
-      await downloadFile(
-        {
-          fileName: shareFileName(dateLabel),
-          resolve: async () => blob,
-        },
-        { locale }
-      );
+      await downloadFile({
+        fileName: shareFileName(dateLabel),
+        resolve: async () => blob,
+      });
     } catch {
       toast.error(messages.chat_share_image_save_failed(), {
         id: "share-image-save-failed",
@@ -212,7 +208,7 @@ export function TextShareImageDialog({
     } finally {
       setSaving(false);
     }
-  }, [dateLabel, locale, messages, saving]);
+  }, [dateLabel, messages, saving]);
 
   if (!activePayload || !slice) {
     return null;

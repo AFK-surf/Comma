@@ -249,11 +249,57 @@ defmodule SalixAgent.ToolCallProvenance do
       (present?(origin["source_actor_type"]) and present?(origin["source_participant_id"])) or
         (present?(origin["actor_type"]) and present?(origin["actor_id"]))
 
-    if sender? and Enum.all?(@source_scope, &present?(origin[&1])) and kind_of(origin) == :source do
-      Map.drop(origin, @message_fields)
-    else
-      origin
+    cond do
+      sender? and Enum.all?(@source_scope, &present?(origin[&1])) and kind_of(origin) == :source ->
+        Map.drop(origin, @message_fields)
+
+      home_widget_refresh_origin?(origin) ->
+        home_widget_refresh_key(origin)
+
+      true ->
+        origin
     end
+  end
+
+  # Concurrent `home_widget_refresh` triggers by the same person carry distinct
+  # `schedule_id` / `target_widget_id` values. Coalesce them under that person's
+  # delegated identity while keeping all remaining authority and scope fields
+  # identical; non-widget schedules, station schedules, Loops, creator-less
+  # schedules, and mixed/mismatched origins stay fail-closed.
+  defp home_widget_refresh_origin?(origin) when is_map(origin) do
+    origin["provider"] == "schedule" and
+      origin["home_widget_refresh"] == true and
+      present?(origin["target_widget_id"]) and
+      not present?(origin["device_id"]) and
+      case SalixAgent.Principal.from_origin(origin) do
+        {:schedule, "widget_refresh:" <> widget_part, {:comma_user, _}} ->
+          present?(widget_part) and not String.starts_with?(widget_part, "station:")
+
+        {:schedule, "widget_refresh:" <> widget_part, {:provider_user, _, _}} ->
+          present?(widget_part) and not String.starts_with?(widget_part, "station:")
+
+        _ ->
+          false
+      end
+  end
+
+  defp home_widget_refresh_origin?(_origin), do: false
+
+  defp home_widget_refresh_key(origin) do
+    {:schedule, _id, person} = SalixAgent.Principal.from_origin(origin)
+
+    authority_rest =
+      case origin["authority"] do
+        %{} = authority -> Map.delete(authority, "principal")
+        other -> other
+      end
+
+    scope =
+      origin
+      |> Map.drop(@message_fields)
+      |> Map.drop(~w(schedule_id target_widget_id authority))
+
+    {:home_widget_refresh, person, authority_rest, scope}
   end
 
   # The person a send answers: the waiting person whose ledger entry has this

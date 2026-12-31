@@ -422,10 +422,11 @@ internal class RootPage(private val ctx: SettingsContext) : SettingsPage {
         when (outcome) {
             is AccountDeletion.CodeSent -> askDeletionCode(outcome.challengeId)
             AccountDeletion.Deleted -> Unit
-            AccountDeletion.SubscriptionActive -> ConfirmDialog(activity,
+            AccountDeletion.SubscriptionActive -> NoticeDialog(
+                activity,
                 activity.getString(R.string.settings_delete_account_subscription_title),
                 activity.getString(R.string.settings_delete_account_subscription_message),
-                activity.getString(R.string.settings_ok), destructive = false) {}.show()
+            ).show()
             AccountDeletion.InvalidCode -> {
                 ctx.toast(activity.getString(R.string.settings_delete_account_invalid_code), failure = true)
                 challengeId?.let(::askDeletionCode)

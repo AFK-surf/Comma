@@ -26,11 +26,13 @@ export function MessageInlineVideo({
   overlay,
   position,
   source,
+  originalFileName = source.fileName,
   testId,
 }: InlineMediaFileOptions & {
   /** The message is an agent's: its video may open in its Task's whiteboard. */
   fromAgent?: boolean | undefined;
   mediaType: InlineVideoMediaType;
+  originalFileName?: string;
   /** Painted over the player and, before it, over the box it opens in. */
   overlay?: ReactNode;
   testId: string;
@@ -72,7 +74,7 @@ export function MessageInlineVideo({
             conversationId: source.conversationId,
             messageId: source.messageId,
             attachmentIndex: source.attachmentIndex,
-            fileName: source.fileName,
+            fileName: originalFileName,
             mimeType: source.mimeType,
           })
         );
@@ -95,6 +97,7 @@ export function MessageInlineVideo({
                 onContextMenu: (event) => {
                   if (!(event.currentTarget instanceof HTMLVideoElement)) return;
                   openMediaMenu(event, {
+                    originalFileName,
                     fileName: source.fileName,
                     kind: "video",
                     video: event.currentTarget,
@@ -120,7 +123,7 @@ export function MessageInlineVideo({
               conversationId: source.conversationId,
               messageId: source.messageId,
               attachmentIndex: source.attachmentIndex,
-              fileName: source.fileName,
+              fileName: originalFileName,
               mimeType: mediaType,
               ...(source.blobUuid ? { blobUuid: source.blobUuid } : {}),
             }))
@@ -133,7 +136,7 @@ export function MessageInlineVideo({
                     conversationId: source.conversationId,
                     messageId: source.messageId,
                     attachmentIndex: source.attachmentIndex,
-                    fileName: source.fileName,
+                    fileName: originalFileName,
                     mimeType: mediaType,
                     ...(source.size !== undefined ? { size: source.size } : {}),
                     ...(source.blobUuid ? { blobUuid: source.blobUuid } : {}),

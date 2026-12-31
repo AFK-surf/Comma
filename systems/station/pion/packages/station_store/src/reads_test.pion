@@ -518,3 +518,124 @@ test "three-way SQL host ownership parity (joined_at/rowid tie-break, home=NULL/
   store.close(w)
   expect(fs::remove_all(w, dir) is Ok(_), "cleanup")
 }
+
+test "dismiss and close_card: viewer isolation, option matching, stale/answered/composing/duplicate rejection, turn update" (w : World) {
+  let dir = reads_temp_dir(w, "card-marks")
+  let db_path = fs::join(dir, "station.db")
+  let store = unwrap_open(w, Store::open(w, db_path, None, fn() -> Int64 { 1700000010000L }), "open")
+
+  unwrap_ok(store.insert_session(make_session("s-card", "tok-card", 1700000010000L)), "ins s-card")
+  let th = unwrap_ok(store.open_thread_of("ember", "EMBER", "c-card-1", Some("Card Test"), Some("lin@example.com"), Some("s-card")), "open th")
+  let _ = unwrap_ok(store.join_thread(th.id, "s-card", "ember"), "join th")
+
+  let close_card_json = base_codec::json_obj([
+    ("type", base_codec::json_str("options")),
+    (
+      "options",
+      base_codec::json_arr([
+        base_codec::json_obj([
+          ("id", base_codec::json_str("opt_reply")),
+          ("label", base_codec::json_str("Ask more")),
+          ("action", base_codec::json_str("reply")),
+        ]),
+        base_codec::json_obj([
+          ("id", base_codec::json_str("opt_close")),
+          ("label", base_codec::json_str("  Done  ")),
+          ("action", base_codec::json_str("close")),
+        ]),
+      ]),
+    ),
+  ])
+
+  // match_close_card_option unit checks (id precedence, label trim, reply rejected, multiple rejected).
+  expect(match_close_card_option(close_card_json, "Done", None) == Some("Done"), "match by trimmed label")
+  expect(match_close_card_option(close_card_json, "Wrong", Some("opt_close")) == Some("Done"), "match by option_id")
+  expect(match_close_card_option(close_card_json, "Done", Some("bad_id")) is None, "bad option_id must not fall back to label")
+  expect(match_close_card_option(close_card_json, "Ask more", None) is None, "reply option must not match close")
+  let multi_card = base_codec::json_obj([
+    ("type", base_codec::json_str("options")),
+    ("multiple", base_codec::json_bool(true)),
+    ("options", base_codec::json_arr([base_codec::json_obj([("label", base_codec::json_str("Done")), ("action", base_codec::json_str("close"))])])),
+  ])
+  expect(match_close_card_option(multi_card, "Done", None) is None, "multiple:true card must not close")
+
+  // Insert first card, then supersede with second card.
+  let (n1, _) = unwrap_ok(
+    store.insert_message(
+      w,
+      NewMessage::{
+        thread: th.id, ts: "1.1", author_kind: "agent", author: "s-card", text: "first?",
+        attachments: [], quotes: [], declared: Some("need_human"), client: None, profile: None,
+        card: Some(close_card_json), options: None, at: Some(1700000010100L),
+        milestones: None, deliver_to_slots: None, visible_to_slots: None,
+      },
+    ),
+    "insert n1",
+  )
+  let (n2, _) = unwrap_ok(
+    store.insert_message(
+      w,
+      NewMessage::{
+        thread: th.id, ts: "1.2", author_kind: "agent", author: "s-card", text: "second?",
+        attachments: [], quotes: [], declared: Some("need_human"), client: None, profile: None,
+        card: Some(close_card_json), options: None, at: Some(1700000010200L),
+        milestones: None, deliver_to_slots: None, visible_to_slots: None,
+      },
+    ),
+    "insert n2",
+  )
+
+  // dismiss is viewer-scoped and idempotent.
+  unwrap_ok(store.dismiss("lin@example.com", th.id, n2), "dismiss lin 1")
+  unwrap_ok(store.dismiss("lin@example.com", th.id, n2), "dismiss lin 2 idempotent")
+  let d_lin = unwrap_ok(store.dismissed_for_viewer("lin@example.com"), "dismissed lin")
+  let d_bob = unwrap_ok(store.dismissed_for_viewer("bob@example.com"), "dismissed bob")
+  let k2 = th.id.to_string() + ":" + n2.to_string()
+  expect(d_lin.get(k2) == Some(true), "lin must see dismissed")
+  expect(d_bob.get(k2) is None, "bob must not see lin's dismiss")
+
+  // Stale card n1 cannot be closed.
+  expect(unwrap_ok(store.close_card("lin@example.com", th.id, n1, "Done"), "close stale n1") == false, "stale n1 must return false")
+
+  // While agent turn is running (ended_at IS NULL), close_card returns false.
+  expect(
+    store.db().run_args(
+      "INSERT INTO turns (id, session_key, kind, started_at, ended_at, declared, about_thread, about_n) VALUES ('t1', 's-card', 'input', 1700000010000, NULL, NULL, ?, ?)",
+      [sql_db::SqlArg::I64(th.id), sql_db::SqlArg::I64(n2)],
+    ) is Ok(_),
+    "insert running turn",
+  )
+  expect(unwrap_ok(store.close_card("lin@example.com", th.id, n2, "Done"), "close while composing") == false, "composing must return false")
+
+  // End turn in need_human state -> valid close succeeds and updates turn to final + localized need.
+  expect(
+    store.db().run_args(
+      "UPDATE turns SET ended_at = 1700000010300, outcome = 'completed', declared = 'need_human' WHERE id = 't1'",
+      [],
+    ) is Ok(_),
+    "end turn need_human",
+  )
+  expect(unwrap_ok(store.close_card("lin@example.com", th.id, n2, "Done", is_en=true), "close n2 valid") == true, "valid close must return true")
+  expect(unwrap_ok(store.pending_card(th.id), "pending cleared") is None, "pending_card must be None after close")
+  // Duplicate close returns false.
+  expect(unwrap_ok(store.close_card("lin@example.com", th.id, n2, "Done", is_en=true), "duplicate close") == false, "duplicate close must return false")
+
+  let mut turn_declared = ""
+  let mut turn_need = ""
+  expect(
+    store.db().each_row_args(
+      "SELECT declared, need FROM turns WHERE id = 't1'",
+      [],
+      fn(cur : sql_db::RowCursor) {
+        turn_declared = cur.str(0)
+        turn_need = cur.str(1)
+      },
+    ) is Ok(_),
+    "query updated turn",
+  )
+  expect(turn_declared == "final", "turn declared must become final, got " + turn_declared)
+  expect(turn_need == "Chose “Done”", "turn need must be localized, got " + turn_need)
+
+  store.close(w)
+  expect(fs::remove_all(w, dir) is Ok(_), "cleanup")
+}

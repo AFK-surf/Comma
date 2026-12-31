@@ -304,11 +304,11 @@ export function useWidgetMode(
           name
         );
         if (onShow)
-          toast.info(messages.home_widget_making(), {
+          toast.info(() => messages.home_widget_making(), {
             id: "home-widget-asked",
             actions: [
               {
-                label: messages.home_widget_in_space({ space: name }),
+                label: () => messages.home_widget_in_space({ space: nameOf(space.id) }),
                 onPress: () => {
                   layout.dispatch({ type: "space.activate", id: space.id });
                   onShow();

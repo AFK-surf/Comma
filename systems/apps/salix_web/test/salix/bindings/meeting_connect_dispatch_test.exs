@@ -158,4 +158,43 @@ defmodule Salix.Bindings.MeetingConnectDispatchTest do
     assert {:ok, %{"state" => %{"runtime_target" => %{"source" => "native_runtime"}}}, _etag} =
              Store.get(meeting_id)
   end
+
+  test "MeetingNativeRuntime.leave returns :runtime_unreachable when remote native_node is unreachable" do
+    meeting_id = "mtg-unreachable-#{SystemsRuntime.Proc.unique_integer([:positive])}"
+
+    assert {:ok, _doc, _etag} =
+             Store.create_once(meeting_id,
+               state: %{
+                 "group_id" => "group-unreachable",
+                 "runtime_source" => "native_runtime",
+                 "native_node" => "unreachable_node@127.0.0.1",
+                 "status" => "active"
+               }
+             )
+
+    assert {:error, :runtime_unreachable} =
+             Salix.Bindings.MeetingNativeRuntime.leave(%{
+               "meeting_id" => meeting_id,
+               "native_node" => "unreachable_node@127.0.0.1"
+             })
+
+    unknown_node = "never_seen_node_#{SystemsRuntime.Proc.unique_integer([:positive])}@127.0.0.1"
+
+    assert {:ok, _doc, _etag} =
+             Store.update_state_retrying(meeting_id, &Map.put(&1, "native_node", unknown_node))
+
+    assert {:error, :runtime_unreachable} =
+             Salix.Bindings.MeetingNativeRuntime.leave(%{
+               "meeting_id" => meeting_id,
+               "native_node" => unknown_node
+             })
+
+    assert {:ok, :unavailable} =
+             Salix.Bindings.MeetingNativeRuntime.session_status(%{
+               "meeting_id" => meeting_id,
+               "timeout_ms" => 100
+             })
+
+    assert_raise ArgumentError, fn -> String.to_existing_atom(unknown_node) end
+  end
 end

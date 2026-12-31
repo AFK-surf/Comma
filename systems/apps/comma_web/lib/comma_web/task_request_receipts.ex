@@ -300,11 +300,20 @@ defmodule CommaWeb.TaskRequestReceipts do
 
   # Files stay in the recipient's Workspace: the sender learns only that there were some.
   @files_only_reply "The task finished with file attachments only; attachments are not shared outside the recipient's workspace."
+  @files_only_reply_zh "该任务仅生成了文件附件；附件不会跨工作区共享。"
 
   defp empty_result(request, group, task, status) do
-    if Comma.CftPersonalHandoff.cft_personal?(request),
-      do: store_result(request, group, task, "", status),
-      else: store_result(request, group, task, @files_only_reply, status)
+    if Comma.CftPersonalHandoff.cft_personal?(request) do
+      store_result(request, group, task, "", status)
+    else
+      reply =
+        if is_binary(request.sender_user_id) and
+             Comma.Locale.zh?(Comma.Accounts.locale(request.sender_user_id)),
+           do: @files_only_reply_zh,
+           else: @files_only_reply
+
+      store_result(request, group, task, reply, status)
+    end
   end
 
   defp store_result(request, group, task, reply, status) do

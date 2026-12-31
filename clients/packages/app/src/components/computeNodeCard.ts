@@ -15,7 +15,17 @@ export interface ComputeCard {
   status: ComputeNodeStatus;
   downloadPercent?: number | undefined;
   usedBytes?: number | undefined;
-  errorReason?: string | undefined;
+  errorMessage?: string | undefined;
+  details?: {
+    vm: string;
+    process?: string | undefined;
+    quota?: string | undefined;
+    images?: string | undefined;
+    runtime: string;
+    state: string;
+    cache: string;
+    errorReason?: string | undefined;
+  };
   action?: ComputeCardAction | undefined;
   secondaryAction?: ComputeCardAction | undefined;
 }
@@ -37,6 +47,19 @@ export function formatSandboxBytes(bytes: number | undefined): string {
     return `${Math.round(bytes / kb)} KB`;
   }
   return `${Math.round(bytes)} B`;
+}
+
+function sandboxErrorMessage(code: ComputeNodeState["errorCode"], m: Messages): string {
+  switch (code) {
+    case "download_failed":
+      return m.compute_sandbox_download_failed();
+    case "prepare_failed":
+      return m.compute_sandbox_prepare_failed();
+    case "stopped_unexpectedly":
+      return m.compute_sandbox_stopped_unexpectedly();
+    default:
+      return m.compute_sandbox_start_failed();
+  }
 }
 
 export function computeNodeCard(
@@ -64,10 +87,37 @@ export function computeNodeCard(
       status: "migrating",
     };
   }
+  const showBytes = (bytes: number | undefined) =>
+    bytes === undefined ? "—" : formatSandboxBytes(bytes);
+  const count = state.runningSandboxes ?? 0;
+  const details: NonNullable<ComputeCard["details"]> = {
+    vm:
+      count === 0
+        ? m.compute_sandbox_vm_standby()
+        : count === 1
+          ? m.compute_sandbox_vm_single()
+          : m.compute_sandbox_vm_running({ count: String(count) }),
+    process: state.carrierPid
+      ? m.compute_sandbox_carrier_pid({ pid: String(state.carrierPid) })
+      : undefined,
+    quota:
+      state.cpus && state.memoryBytes
+        ? m.compute_sandbox_quota_value({
+            cpus: String(state.cpus),
+            memory: String(state.memoryBytes / 1024 ** 3),
+          })
+        : undefined,
+    images: state.imageCount?.toString(),
+    runtime: showBytes(state.runtimeBytes),
+    state: showBytes(state.stateBytes),
+    cache: showBytes(state.cacheBytes),
+    errorReason: state.status === "error" ? state.errorReason : undefined,
+  };
   if (state.status === "ready") {
     return {
       status: "ready",
       usedBytes: state.usedBytes ?? 0,
+      details,
       action: {
         id: "clear_cache",
         label: m.compute_sandbox_clear_cache(),
@@ -82,7 +132,8 @@ export function computeNodeCard(
   }
   return {
     status: "error",
-    errorReason: state.errorReason ?? m.compute_sandbox_start_failed(),
+    errorMessage: sandboxErrorMessage(state.errorCode, m),
+    details,
     action: {
       id: "retry",
       label: m.compute_sandbox_retry(),

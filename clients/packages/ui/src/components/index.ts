@@ -172,6 +172,7 @@ export type {
   ToastOptions,
   ToastPosition,
   ToastProps,
+  ToastText,
   ToastVariant,
 } from "./toast";
 export {

@@ -153,6 +153,7 @@ it("forwards the rendered <video> element when opening in Whiteboard without rea
         <MessageInlineVideo
           active
           fromAgent
+          originalFileName=""
           mediaType="video/mp4"
           onUnavailable={vi.fn()}
           position={0}
@@ -170,6 +171,7 @@ it("forwards the rendered <video> element when opening in Whiteboard without rea
   expect(opened).toHaveLength(1);
   expect(opened[0]?.kind).toBe("video");
   expect(opened[0]?.video).toBe(video);
+  expect(opened[0]?.fileName).toBe("");
   expect(core.sentTo("files.read")).toEqual([]);
   expect(core.sentTo("files.readRange")).toEqual([]);
 });

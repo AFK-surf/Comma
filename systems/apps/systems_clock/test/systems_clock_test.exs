@@ -350,6 +350,82 @@ defmodule SystemsClockTest do
              ~r/\{:ran_since_quiet, \[\{#{Regex.escape(inspect(waiter))}/
   end
 
+  test "settle revisits a jump when a process arms an earlier timer" do
+    arm_during_jump()
+    SystemsClock.send_after(self(), :later, 100)
+
+    assert SystemsClock.settle(
+             until: fn ->
+               receive do
+                 :later -> true
+               after
+                 0 -> false
+               end
+             end
+           )
+
+    assert_received {:first_timer, 10}
+    assert_received {:second_timer, 15}
+  end
+
+  test "run_for revisits its final jump when a process arms an earlier timer" do
+    arm_during_jump()
+
+    assert :ok = SystemsClock.run_for(100)
+    assert_received {:first_timer, 10}
+    assert_received {:second_timer, 15}
+    assert SystemsClock.monotonic_time(:millisecond) == 100
+  end
+
+  test "run_for settles a timer armed at the endpoint before returning" do
+    arm_during_jump()
+
+    assert :ok = SystemsClock.run_for(10)
+    assert_received {:first_timer, 10}
+    refute_received {:second_timer, _}
+    assert SystemsClock.monotonic_time(:millisecond) == 10
+
+    assert :ok = SystemsClock.run_for(5)
+    assert_received {:second_timer, 15}
+  end
+
+  defp arm_during_jump do
+    test = self()
+    gate = make_ref()
+
+    worker =
+      InScope.start(fn ->
+        receive do
+          ^gate ->
+            SystemsClock.send_after(self(), :first, 10)
+            send(test, {:armed, gate})
+        end
+
+        receive do
+          :first ->
+            send(test, {:first_timer, SystemsClock.monotonic_time(:millisecond)})
+            SystemsClock.send_after(self(), :second, 5)
+        end
+
+        receive do
+          :second -> send(test, {:second_timer, SystemsClock.monotonic_time(:millisecond)})
+        end
+      end)
+
+    on_exit(fn -> Process.exit(worker, :kill) end)
+
+    SystemsClock.manual(
+      epoch: ~U[2026-01-01 00:00:00Z],
+      scope: ["Elixir.SystemsClockTest.InScope"],
+      before_jump: fn ->
+        unless Process.put(gate, true) do
+          send(worker, gate)
+          receive do: ({:armed, ^gate} -> :ok)
+        end
+      end
+    )
+  end
+
   # A read of a process's info not answered in time goes on in the reader
   # (suspended here, as by a loaded machine) after the clock is replaced.
   @tag timeout: 20_000

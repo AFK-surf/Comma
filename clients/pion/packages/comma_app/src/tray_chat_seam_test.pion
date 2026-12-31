@@ -3040,3 +3040,55 @@ test "tray_seam D1-3p: tray_doorway_top_margin truth table" {
   debug_assert(tray_doorway_top_margin(0, false, true, false) == gap_before(0, 0), "D1-3p: agent after prose -> gap_before(0, 0)")
   debug_assert(tray_doorway_top_margin(1, false, true, false) == gap_before(1, 0), "D1-3p: agent after code -> gap_before(1, 0)")
 }
+
+test "composer paste: folder paths route through tray handoff and whiteboard forward" {
+  set_locale(comma_i18n::Locale::En)
+  let m = seam_model()
+  m.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Place(comma_app_state::Nav::Drive)))
+  let (ctx, spy) = seam_make_ctx(m)
+  let got_paths : Array[(String, Array[String])] = []
+  let prev_drop = composer_path_drop.v
+  composer_path_drop.v = Some(fn(th : String, ps : Array[ui::DroppedPath]) {
+    got_paths.push((th, dropped_folder_paths(ps)))
+  })
+  let f = ui::Field::new()
+  let t = ui::Tester::tree(fn(root : view::View) {
+    chat_tray.provide_is(root, Some(ctx))
+    let _ = compact_composer(root, f, fn(_s : String) { () }, keeps_draft=false, dictates=m)
+  }, w=400.0, h=200.0, theme=comma_ui::ui_theme, platform=0)
+  t.set_a11y(true)
+  t.run_for(100.0)
+  let cf = t.get(view::Role::TextField, label=msg("chat_send_message"))
+  t.tap(cf.rect.0 + cf.rect.2 * 0.5, cf.rect.1 + cf.rect.3 * 0.5)
+  t.run_for(50.0)
+  t.clipboard_gives_files([], text="tray-dir", folders=["/Users/lin/tray-dir"])
+  t.key(ui::key_of_char('v'), mods=ui::mod_cmd)
+  t.run_for(150.0)
+  debug_assert(spy.to_main_n.v == 1 && m.route.get() == comma_app_state::Route::Home, "tray folder paste navigates to Home and opens main window")
+  debug_assert(got_paths.length() == 1 && got_paths[0].0 == "home" && got_paths[0].1 == ["/Users/lin/tray-dir"], "tray folder paste routed path")
+  debug_assert(f.text() == "", "bare folder name not inserted in tray field: " + f.text())
+  t.dispose()
+
+  // Whiteboard forward_composer_clip_got with folders + files routes both without inserting bare folder name text.
+  let m2 = comma_app_state::AppModel::new()
+  let f2 = ui::Field::new()
+  let t2 = ui::Tester::tree(fn(root : view::View) {
+    let _ = compact_composer(root, f2, fn(_s : String) { () }, model=m2)
+  }, w=800.0, h=600.0, theme=comma_ui::ui_theme, platform=0)
+  t2.run_shown(100.0)
+  f2.focus()
+  t2.run_shown(50.0)
+  let got_files : Array[String] = []
+  let prev_files = composer_files_drop.v
+  composer_files_drop.v = Some(fn(_th : String, fs : Array[(String, Bytes)]) {
+    for item in fs { got_files.push(item.0) }
+  })
+  forward_composer_clip_got(m2, ui::Clipboard::{ text: "wb-dir", html: "", picture: ui::ClipPicture::NoPicture, files: [("a.txt", "a".to_bytes())], folders: ["/Users/lin/wb-dir"] })
+  debug_assert(got_paths.length() == 2 && got_paths[1].1 == ["/Users/lin/wb-dir"], "whiteboard forward routed folder path")
+  debug_assert(got_files == ["a.txt"], "whiteboard forward also routed sibling file")
+  debug_assert(f2.text() == "", "bare folder name was not inserted as plain text: " + f2.text())
+
+  composer_path_drop.v = prev_drop
+  composer_files_drop.v = prev_files
+  t2.dispose()
+}

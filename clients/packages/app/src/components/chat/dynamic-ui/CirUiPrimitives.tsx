@@ -11,7 +11,12 @@ import {
   type ViewSvgShape,
 } from "@comma/chat-contract/dynamic-ui-view";
 import { Button } from "@comma/ui/components/Button";
-import { ArrowUpRightIcon, CheckIcon, XIcon } from "@comma/ui/components/icons";
+import {
+  ArrowUpRightIcon,
+  CheckIcon,
+  ReloadIcon,
+  XIcon,
+} from "@comma/ui/components/icons";
 import { cx } from "@comma/ui/components/utils";
 import { uiClock, type CancelUiTimer } from "@comma/ui/clock";
 import type { FileSource } from "@comma/core-client";
@@ -679,10 +684,12 @@ export function CirClockView({
 export function CirActionButton({
   label,
   className,
+  isRefreshing = false,
   onPress,
 }: {
   label: string;
   className: string;
+  isRefreshing?: boolean | undefined;
   onPress: () => Promise<boolean> | boolean;
 }) {
   const messages = useCommaMessages();
@@ -708,10 +715,14 @@ export function CirActionButton({
 
   return (
     <Button
+      data-refreshing={isRefreshing ? "true" : undefined}
       hierarchy="secondary-gray"
+      isDisabled={isRefreshing}
+      isPending={isRefreshing}
       size="medium"
-      className={className}
+      className={cx(className, isRefreshing && "relative cursor-not-allowed")}
       onPress={() => {
+        if (isRefreshing) return;
         const res = onPress();
         if (typeof res === "boolean") {
           if (res) markCopied();
@@ -722,7 +733,20 @@ export function CirActionButton({
         }
       }}
     >
-      {copied ? (
+      {isRefreshing ? (
+        <span
+          aria-busy="true"
+          className="relative inline-flex items-center justify-center"
+        >
+          <span className="opacity-0">{label}</span>
+          <span
+            aria-hidden
+            className="comma-widget-button-refreshing pointer-events-none absolute inset-0 flex items-center justify-center"
+          >
+            <ReloadIcon className="size-3.5" />
+          </span>
+        </span>
+      ) : copied ? (
         <span className="inline-flex items-center gap-xs">
           <CheckIcon aria-hidden className="size-3.5" />
           {messages.chat_copied()}

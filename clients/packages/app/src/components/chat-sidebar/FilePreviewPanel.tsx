@@ -263,7 +263,7 @@ export function FilePreviewPanel({
     owner?: object;
     key?: string;
     blob?: Blob;
-    error?: string;
+    error?: "failed" | "too_large";
   }>({});
   const state = loaded.owner === beginAttempt && loaded.key === key ? loaded : {};
   // A document's tab keeps the version it shows until the next one is read, so the page changes from one to the
@@ -285,8 +285,7 @@ export function FilePreviewPanel({
     let current = true;
     setState({ owner: beginAttempt, key });
     const clearRevoked = () => {
-      if (current)
-        setState({ owner: beginAttempt, key, error: messages.file_preview_failed() });
+      if (current) setState({ owner: beginAttempt, key, error: "failed" });
     };
     signal.addEventListener("abort", clearRevoked, { once: true });
     // One byte past what a text preview shows tells it whether the file goes on.
@@ -312,8 +311,8 @@ export function FilePreviewPanel({
             key,
             error:
               error instanceof CoreError && error.code === "too_large"
-                ? messages.file_preview_too_large()
-                : messages.file_preview_failed(),
+                ? "too_large"
+                : "failed",
           });
       }
     );
@@ -323,7 +322,7 @@ export function FilePreviewPanel({
       controller.abort();
       attempt.release();
     };
-  }, [call, key, kind, source, beginAttempt, messages, reads]);
+  }, [call, key, kind, source, beginAttempt, reads]);
   // The desktop saves it into Downloads as it arrives, and a browser downloads
   // it from its media URL: either at any size.
   const save = useMemo(() => saveConversationFile(call, source), [call, source]);
@@ -345,16 +344,14 @@ export function FilePreviewPanel({
                     ),
                   ],
                   { type: "text/markdown;charset=utf-8" }
-                ),
-              { locale }
+                )
             )
           : createFileDownloadCapability(
               (signal) => resolveConversationFile(call, source, signal),
-              { locale },
               { save, link, parts }
             ),
     }),
-    [call, kind, source, locale, save, link, parts]
+    [call, kind, source, save, link, parts]
   );
   // A passage a reader asks to have changed is staged with the chat's next message, as a picked element is.
   const stage = useStageDraftSelection();
@@ -813,7 +810,13 @@ export function FilePreviewPanel({
       mediaUrl={mediaUrl}
       mediaKey={key}
       ranged={ranged}
-      error={stream?.status === "failed" ? messages.file_preview_failed() : state.error}
+      error={
+        stream?.status === "failed" || state.error === "failed"
+          ? messages.file_preview_failed()
+          : state.error === "too_large"
+            ? messages.file_preview_too_large()
+            : undefined
+      }
       {...(reads === "none"
         ? { placeholder: messages.file_preview_unavailable() }
         : {})}

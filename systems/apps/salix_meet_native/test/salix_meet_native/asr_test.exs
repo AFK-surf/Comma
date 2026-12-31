@@ -141,7 +141,11 @@ defmodule SalixMeetNative.ASRTest do
     end
 
     assert {:ok, %{audio: _}} = settled_await(Task.async(fn -> Recorder.finish(recorder) end))
-    assert_received {:meet_asr, %{"speaker" => "Alice", "text" => "hello", "source" => "live"}}
+
+    assert_received {:meet_asr, %{"speaker" => "Alice", "text" => "hello", "source" => "live"},
+                     :only}
+
+    refute_received {:meet_asr, _, _}
     refute_received {:meet_asr, _}
   end
 

@@ -1,7 +1,10 @@
+import { initializeCommaI18n, messages, type CommaLocale } from "@comma/i18n";
+import { CommaI18nProvider } from "@comma/i18n/react";
 import { useEffect, useState } from "react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { act, render, screen } from "@comma/test-utils/render";
 import { toastLayout } from "../../../tokens";
+import { ToastActions } from "../ToastActions";
 import { Toaster } from "../Toaster";
 import {
   claimToastObstructionRight,
@@ -9,6 +12,12 @@ import {
   toastObstructionRightProperty,
 } from "../toastObstruction";
 import { setToastsEnabled, toast } from "../toastApi";
+
+const tree = (locale: CommaLocale) => (
+  <CommaI18nProvider locale={locale}>
+    <Toaster />
+  </CommaI18nProvider>
+);
 
 // The width is written on the toast host, never on the document root, so a
 // per-frame republish invalidates the stack alone.
@@ -26,10 +35,121 @@ const obstruction = () =>
 // first toast, which is why each case publishes before querying.
 describe("Toaster", () => {
   afterEach(() => {
+    initializeCommaI18n(["en"]);
     setToastsEnabled(true);
     act(() => {
       toast.dismissAll();
     });
+  });
+
+  it("translates a standalone action without a parent toast", () => {
+    const actions = (
+      <ToastActions actions={[{ label: () => messages.home_review_undo() }]} />
+    );
+    const { rerender } = render(
+      <CommaI18nProvider locale="en">{actions}</CommaI18nProvider>
+    );
+    const undo = screen.getByRole("button", { name: "Undo" });
+    rerender(<CommaI18nProvider locale="zh-CN">{actions}</CommaI18nProvider>);
+    expect(screen.getByRole("button", { name: "撤销" })).toBe(undo);
+    rerender(<CommaI18nProvider locale="en">{actions}</CommaI18nProvider>);
+    expect(screen.getByRole("button", { name: "Undo" })).toBe(undo);
+  });
+
+  it.each(["close", "dismiss"])(
+    "keeps text, action identity and dismissal across language changes (%s)",
+    async (how) => {
+      const { rerender } = render(tree("en"));
+      const onPress = vi.fn();
+      const id = toast.error(() => messages.chat_dictation_permission_title(), {
+        description: () => messages.chat_dictation_permission_detail(),
+        actions: [
+          { label: () => messages.chat_voice_capture_open_settings(), onPress },
+        ],
+        testId: "permission",
+      });
+      const notice = await screen.findByTestId("permission");
+      const button = screen.getByRole("button", { name: "Open Settings" });
+      for (const locale of ["zh-CN", "en"] as const) {
+        rerender(tree(locale));
+        expect(screen.getByTestId("permission")).toBe(notice);
+        expect(notice).toHaveTextContent(
+          messages.chat_dictation_permission_title(undefined, { locale })
+        );
+        expect(notice).toHaveTextContent(
+          messages.chat_dictation_permission_detail(undefined, { locale })
+        );
+        expect(
+          screen.getByRole("button", {
+            name: locale === "en" ? "Open Settings" : "打开设置",
+          })
+        ).toBe(button);
+        act(() => button.click());
+      }
+      expect(onPress).toHaveBeenCalledTimes(2);
+      act(() => {
+        if (how === "close")
+          screen.getByRole("button", { name: "Dismiss notification" }).click();
+        else toast.dismiss(id);
+      });
+      await act(() => vi.advanceTimersByTimeAsync(300));
+      await act(() => vi.advanceTimersByTimeAsync(300));
+      for (const locale of ["zh-CN", "en"] as const) {
+        rerender(tree(locale));
+        await act(() => vi.advanceTimersByTimeAsync(300));
+        expect(screen.queryByTestId("permission")).toBeNull();
+      }
+    }
+  );
+
+  it.each(["close", "dismiss", "dismissAll"] as const)(
+    "updates only a live toast and ignores updates after %s",
+    async (how) => {
+      render(<Toaster />);
+      const id = toast.error("Unavailable", {
+        actions: [{ label: "Retry" }],
+        testId: "notice",
+      });
+      const notice = await screen.findByTestId("notice");
+      act(() => {
+        toast.update(id, "暂时不可用", {
+          intent: "error",
+          actions: [{ label: "重试" }],
+          testId: "notice",
+        });
+      });
+      await act(() => vi.advanceTimersByTimeAsync(0));
+      expect(screen.getByTestId("notice")).toBe(notice);
+      expect(notice).toHaveTextContent("暂时不可用");
+      expect(screen.getByRole("button", { name: "重试" })).toBeInTheDocument();
+      act(() => {
+        if (how === "close")
+          screen.getByRole("button", { name: "Dismiss notification" }).click();
+        else if (how === "dismiss") toast.dismiss(id);
+        else toast.dismissAll();
+        toast.update(id, "Stale", { duration: Infinity });
+      });
+      await act(() => vi.advanceTimersByTimeAsync(300));
+      await act(() => vi.advanceTimersByTimeAsync(300));
+      expect(screen.queryByText("Stale")).toBeNull();
+      expect(screen.queryByTestId("notice")).toBeNull();
+    }
+  );
+
+  it("honours a close while Sonner is still applying an update", async () => {
+    render(<Toaster />);
+    const id = toast.error("First", { duration: Infinity });
+    const close = await screen.findByRole("button", { name: "Dismiss notification" });
+    act(() => {
+      toast.update(id, "Second", { duration: Infinity });
+      close.click();
+    });
+    await act(() => vi.advanceTimersByTimeAsync(300));
+    await act(() => vi.advanceTimersByTimeAsync(300));
+    act(() => toast.update(id, "Third"));
+    await act(() => vi.advanceTimersByTimeAsync(0));
+    expect(screen.queryByText("Third")).toBeNull();
+    expect(screen.queryByText("Second")).toBeNull();
   });
 
   it("anchors the stack to the window's own bottom-right corner", async () => {

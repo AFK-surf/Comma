@@ -655,7 +655,7 @@ it.each(["en", "zh-CN"] as const)(
       await screen.findByText(zh ? "无法复制图片。" : "Could not copy the image.")
     ).toBeInTheDocument();
     expect(button).toHaveAccessibleName(
-      zh ? "复制图片失败，请重试" : "Copy image failed. Try again"
+      zh ? "复制图片失败，重试" : "Copy image failed. Try again"
     );
   }
 );

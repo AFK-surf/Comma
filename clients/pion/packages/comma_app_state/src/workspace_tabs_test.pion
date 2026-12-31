@@ -978,3 +978,660 @@ test "workspace tabs: 65-tab bounded persistence preserves active 65th tab & tas
   debug_assert(decoded[0].id != decoded[1].id && decoded[1].id != decoded[2].id, "duplicate IDs deduplicated cleanly")
   debug_assert(act == decoded[0].id, "missing activeId falls back to first sanitized tab")
 }
+
+test "workspace tabs: cmd_click preserves active tab view across same-Place OpenTarget, WorkspaceTabView isolation, and ChatSidebar background open" {
+  // --- D1: OpenTarget never dedupe-swallows same-Place tabs ---
+  let m = wt_desktop_model()
+  let _ = m.dispatch(AppAction::AccountSwitched("user-cmd"))
+  let _ = m.dispatch(AppAction::Surface(SurfaceAct::WorkspacesLoaded([wt_ws("ws-cmd", "Cmd")], "ws-cmd")))
+  let home1 = m.workspace_tabs.active_id.get()
+  debug_assert(m.workspace_tabs.tabs.get().length() == 1, "starts with 1 Home tab")
+  // Same-Place background OpenTarget(Home, true) MUST create a second tab while preserving active_id.
+  let _ = m.dispatch(AppAction::WorkspaceTabs(WorkspaceTabAct::OpenTarget(WorkspaceTabTarget::TabRoute(Route::Home), true)))
+  debug_assert(
+    m.workspace_tabs.tabs.get().length() == 2 && m.workspace_tabs.active_id.get() == home1,
+    "OpenTarget(Home, true) creates a second Home tab without leaving active tab",
+  )
+  // Same-Place foreground OpenTarget(Home, false) MUST also create a new tab and activate it.
+  let _ = m.dispatch(AppAction::WorkspaceTabs(WorkspaceTabAct::OpenTarget(WorkspaceTabTarget::TabRoute(Route::Home), false)))
+  let home3 = m.workspace_tabs.active_id.get()
+  debug_assert(
+    m.workspace_tabs.tabs.get().length() == 3 && home3 != home1,
+    "OpenTarget(Home, false) creates and activates a new same-Place tab",
+  )
+  // Legitimate dedup preserved: workspace_tabs_focus_or_navigate (⌘K) still focuses an existing matching tab.
+  let _ = m.dispatch(AppAction::Navigate(Route::Place(Nav::Drive)))
+  let tabs_before_palette = m.workspace_tabs.tabs.get().length()
+  let _ = m.workspace_tabs_focus_or_navigate(WorkspaceTabTarget::TabRoute(Route::Home))
+  debug_assert(
+    m.workspace_tabs.tabs.get().length() == tabs_before_palette && m.route.get() == Route::Home,
+    "workspace_tabs_focus_or_navigate still deduplicates to existing Home tab",
+  )
+
+  // --- D2: WorkspaceTabView per-tab isolation across all 7 sub-views ---
+  // 1. Home Spaces (including ready == false protection on snapshot_into_tab)
+  let hm = wt_desktop_model()
+  let _ = hm.dispatch(AppAction::AccountSwitched("user-cmd"))
+  let _ = hm.dispatch(AppAction::Surface(SurfaceAct::WorkspacesLoaded([wt_ws("ws-cmd", "Cmd")], "ws-cmd")))
+  let sp_home = HomeSpace::new("home", "Home", is_default=true)
+  let sp_work = HomeSpace::new("sp-work", "Work", is_default=false)
+  let _ = hm.dispatch(AppAction::Spaces(SpacesAct::SpacesRows(HomeLayout::{ key: "ws-cmd", dismissed: [], dismissed_loops: [], spaces: [sp_home, sp_work], widgets: [] }, true, 0, "")))
+  let h_tab1 = hm.workspace_tabs.active_id.get()
+  debug_assert(hm.spaces_home.active.get() == "home", "initial active Home space is home")
+  let _ = hm.dispatch(AppAction::WorkspaceTabs(WorkspaceTabAct::OpenTargetWithView(
+    WorkspaceTabTarget::TabRoute(Route::Home),
+    WorkspaceTabView::{ ..WorkspaceTabView::default(), home_space: "sp-work" },
+    true,
+  )))
+  let h_tab2 = hm.workspace_tabs.tabs.get()[1].id
+  debug_assert(
+    hm.workspace_tabs.active_id.get() == h_tab1 && hm.spaces_home.active.get() == "home",
+    "Cmd+click Home space keeps active tab and active space untouched",
+  )
+  let _ = hm.dispatch(AppAction::WorkspaceTabs(WorkspaceTabAct::Select(h_tab2)))
+  debug_assert(hm.spaces_home.active.get() == "sp-work", "selecting tab 2 activates sp-work")
+  let _ = hm.dispatch(AppAction::WorkspaceTabs(WorkspaceTabAct::Select(h_tab1)))
+  debug_assert(hm.spaces_home.active.get() == "home", "switching back restores home space")
+  // Cold boot ready == false must not overwrite tab.view.home_space with default "home".
+  hm.spaces_home.ready.set(false)
+  let cold_tab = WorkspaceTab::new("wtab-cold", WorkspaceTabTarget::TabRoute(Route::Home), view=WorkspaceTabView::{ ..WorkspaceTabView::default(), home_space: "sp-work" })
+  let snapped_cold = hm.snapshot_into_tab(cold_tab, target=Some(cold_tab.target))
+  debug_assert(snapped_cold.view.home_space == "sp-work", "snapshot_into_tab preserves home_space while spaces_home.ready is false")
+  hm.spaces_home.ready.set(true)
+
+  // 2. Drive space / path / view isolation
+  let _ = hm.dispatch(AppAction::Navigate(Route::Place(Nav::Drive)))
+  hm.drive_spaces.set([
+    DriveSpace::{ id: "sp-a", name: "Space A", remote: false, synced: true, writable: true },
+    DriveSpace::{ id: "sp-b", name: "Space B", remote: false, synced: true, writable: true },
+  ])
+  let _ = hm.dispatch(AppAction::OpenDriveSpace("sp-a"))
+  let _ = hm.dispatch(AppAction::OpenDrivePath(["docs"]))
+  let _ = hm.dispatch(AppAction::SetDriveView(DriveView::DriveList))
+  let d_tab1 = hm.workspace_tabs.active_id.get()
+  let _ = hm.dispatch(AppAction::WorkspaceTabs(WorkspaceTabAct::OpenTargetWithView(
+    WorkspaceTabTarget::TabRoute(Route::Place(Nav::Drive)),
+    WorkspaceTabView::{ ..WorkspaceTabView::default(), drive_space: "sp-b", drive_path: ["design"], drive_view: Some(DriveView::DriveGrid) },
+    true,
+  )))
+  let d_tab2 = hm.workspace_tabs.tabs.get()[hm.workspace_tabs.tabs.get().length() - 1].id
+  debug_assert(
+    hm.workspace_tabs.active_id.get() == d_tab1 &&
+      hm.drive.get().space == "sp-a" &&
+      hm.drive.get().path == ["docs"] &&
+      hm.drive.get().view == DriveView::DriveList,
+    "background Drive tab preserves active Drive space/path/view",
+  )
+  let _ = hm.dispatch(AppAction::WorkspaceTabs(WorkspaceTabAct::Select(d_tab2)))
+  debug_assert(
+    hm.drive.get().space == "sp-b" && hm.drive.get().path == ["design"] && hm.drive.get().view == DriveView::DriveGrid,
+    "activating Drive tab 2 restores sp-b / design / DriveGrid",
+  )
+  let _ = hm.dispatch(AppAction::WorkspaceTabs(WorkspaceTabAct::Select(d_tab1)))
+  debug_assert(
+    hm.drive.get().space == "sp-a" && hm.drive.get().path == ["docs"] && hm.drive.get().view == DriveView::DriveList,
+    "switching back restores sp-a / docs / DriveList",
+  )
+
+  // 3. Tasks view (Board vs List) & task_facets + Effect::SetTaskFacets
+  let _ = hm.dispatch(AppAction::Navigate(Route::Tasks(TasksView::Board, None, None)))
+  let t_tab1 = hm.workspace_tabs.active_id.get()
+  let filt_facets = task_facets_only(task_by_status, "running")
+  let fx_bg_tasks = hm.dispatch(AppAction::WorkspaceTabs(WorkspaceTabAct::OpenTargetWithView(
+    WorkspaceTabTarget::TabRoute(Route::Tasks(TasksView::List, None, None)),
+    WorkspaceTabView::{ ..WorkspaceTabView::default(), task_facets: Some(filt_facets) },
+    true,
+  )))
+  let t_tab2 = hm.workspace_tabs.tabs.get()[hm.workspace_tabs.tabs.get().length() - 1].id
+  debug_assert(
+    hm.workspace_tabs.active_id.get() == t_tab1 &&
+      hm.tasks_view.get() == TasksView::Board &&
+      hm.task_facets.get() == task_facets_none &&
+      !fx_bg_tasks.contains(Effect::SetTaskFacets(filt_facets)),
+    "background filtered Tasks tab leaves active Board view and facets untouched without emitting SetTaskFacets",
+  )
+  let fx_sel_tasks = hm.dispatch(AppAction::WorkspaceTabs(WorkspaceTabAct::Select(t_tab2)))
+  debug_assert(
+    hm.tasks_view.get() == TasksView::List &&
+      hm.task_facets.get() == filt_facets &&
+      fx_sel_tasks.contains(Effect::SetTaskFacets(filt_facets)),
+    "activating Tasks tab 2 syncs tasks_view=List, task_facets, and emits Effect::SetTaskFacets",
+  )
+  let fx_back_tasks = hm.dispatch(AppAction::WorkspaceTabs(WorkspaceTabAct::Select(t_tab1)))
+  debug_assert(
+    hm.tasks_view.get() == TasksView::Board &&
+      hm.task_facets.get() == task_facets_none &&
+      fx_back_tasks.contains(Effect::SetTaskFacets(task_facets_none)),
+    "switching back restores Board and task_facets_none with Effect::SetTaskFacets",
+  )
+
+  // 4. Inbox section
+  let _ = hm.dispatch(AppAction::Navigate(Route::Place(Nav::Inbox)))
+  let _ = hm.dispatch(AppAction::RouterThreads(RtAct::InboxSection(InboxSection::InboxAll)))
+  let ib_tab1 = hm.workspace_tabs.active_id.get()
+  let _ = hm.dispatch(AppAction::WorkspaceTabs(WorkspaceTabAct::OpenTargetWithView(
+    WorkspaceTabTarget::TabRoute(Route::Place(Nav::Inbox)),
+    WorkspaceTabView::{ ..WorkspaceTabView::default(), inbox_section: Some(InboxSection::InboxThreads) },
+    true,
+  )))
+  let ib_tab2 = hm.workspace_tabs.tabs.get()[hm.workspace_tabs.tabs.get().length() - 1].id
+  debug_assert(hm.rt.inbox_section.get() == InboxSection::InboxAll, "background Inbox section preserves InboxAll")
+  let _ = hm.dispatch(AppAction::WorkspaceTabs(WorkspaceTabAct::Select(ib_tab2)))
+  debug_assert(hm.rt.inbox_section.get() == InboxSection::InboxThreads, "activating Inbox tab 2 switches to InboxThreads")
+  let _ = hm.dispatch(AppAction::WorkspaceTabs(WorkspaceTabAct::Select(ib_tab1)))
+  debug_assert(hm.rt.inbox_section.get() == InboxSection::InboxAll, "switching back restores InboxAll")
+
+  // 5. People & Plugins & Apps (Apps RunApp deferred until activation!)
+  let _ = hm.dispatch(AppAction::Navigate(Route::Place(Nav::People)))
+  let _ = hm.dispatch(AppAction::OpenPerson(Some("p-lin")))
+  let p_tab1 = hm.workspace_tabs.active_id.get()
+  let _ = hm.dispatch(AppAction::WorkspaceTabs(WorkspaceTabAct::OpenTargetWithView(
+    WorkspaceTabTarget::TabRoute(Route::Place(Nav::People)),
+    WorkspaceTabView::{ ..WorkspaceTabView::default(), person_open: Some("p-kai") },
+    true,
+  )))
+  let p_tab2 = hm.workspace_tabs.tabs.get()[hm.workspace_tabs.tabs.get().length() - 1].id
+  debug_assert(hm.person_open.get() == Some("p-lin"), "background People tab preserves p-lin")
+  let _ = hm.dispatch(AppAction::WorkspaceTabs(WorkspaceTabAct::Select(p_tab2)))
+  debug_assert(hm.person_open.get() == Some("p-kai"), "activating People tab 2 opens p-kai")
+  let _ = hm.dispatch(AppAction::WorkspaceTabs(WorkspaceTabAct::Select(p_tab1)))
+  debug_assert(hm.person_open.get() == Some("p-lin"), "switching back restores p-lin")
+
+  let _ = hm.dispatch(AppAction::Navigate(Route::Place(Nav::Plugins)))
+  let _ = hm.dispatch(AppAction::OpenPlugin(Some("pl-a")))
+  let pl_tab1 = hm.workspace_tabs.active_id.get()
+  let _ = hm.dispatch(AppAction::WorkspaceTabs(WorkspaceTabAct::OpenTargetWithView(
+    WorkspaceTabTarget::TabRoute(Route::Place(Nav::Plugins)),
+    WorkspaceTabView::{ ..WorkspaceTabView::default(), plugin_open: Some("pl-b") },
+    true,
+  )))
+  let pl_tab2 = hm.workspace_tabs.tabs.get()[hm.workspace_tabs.tabs.get().length() - 1].id
+  debug_assert(hm.plugin_open.get() == Some("pl-a"), "background Plugins tab preserves pl-a")
+  let _ = hm.dispatch(AppAction::WorkspaceTabs(WorkspaceTabAct::Select(pl_tab2)))
+  debug_assert(hm.plugin_open.get() == Some("pl-b"), "activating Plugins tab 2 opens pl-b")
+  let _ = hm.dispatch(AppAction::WorkspaceTabs(WorkspaceTabAct::Select(pl_tab1)))
+  debug_assert(hm.plugin_open.get() == Some("pl-a"), "switching back restores pl-a")
+
+  let _ = hm.dispatch(AppAction::Navigate(Route::Place(Nav::Apps)))
+  let _ = hm.dispatch(AppAction::SetAppsView(AppsView::Gallery))
+  let _ = hm.dispatch(AppAction::RunApp(None))
+  let a_tab1 = hm.workspace_tabs.active_id.get()
+  let fx_bg_app = hm.dispatch(AppAction::WorkspaceTabs(WorkspaceTabAct::OpenTargetWithView(
+    WorkspaceTabTarget::TabRoute(Route::Place(Nav::Apps)),
+    WorkspaceTabView::{ ..WorkspaceTabView::default(), apps_view: Some(AppsView::AppsList), app_running: Some("a-standup") },
+    true,
+  )))
+  let a_tab2 = hm.workspace_tabs.tabs.get()[hm.workspace_tabs.tabs.get().length() - 1].id
+  debug_assert(
+    hm.apps_view.get() == AppsView::Gallery &&
+      hm.app_running.get() is None &&
+      !fx_bg_app.contains(Effect::RunApp("a-standup")) &&
+      !fx_bg_app.contains(Effect::RunAppSpec(MiniAppSpec::auto("a-standup"))),
+    "background Apps tab does NOT emit Effect::RunApp/RunAppSpec prematurely and preserves active gallery",
+  )
+  let fx_sel_app = hm.dispatch(AppAction::WorkspaceTabs(WorkspaceTabAct::Select(a_tab2)))
+  debug_assert(
+    hm.apps_view.get() == AppsView::AppsList &&
+      hm.app_running.get() == Some("a-standup") &&
+      hm.app_spec.get() == Some(MiniAppSpec::auto("a-standup")) &&
+      fx_sel_app.contains(Effect::RunAppSpec(MiniAppSpec::auto("a-standup"))),
+    "activating Apps tab 2 sets AppsList, app_running, app_spec, and emits Effect::RunAppSpec",
+  )
+  // Duplicate, Close + ReopenClosed (⇧⌘T), JSON codec round-trip, and AccountSwitched zero-leak
+  let _ = hm.dispatch(AppAction::WorkspaceTabs(WorkspaceTabAct::Duplicate(a_tab2)))
+  let a_dup = hm.active_workspace_tab()
+  debug_assert(a_dup.view.apps_view == Some(AppsView::AppsList) && a_dup.view.app_running == Some("a-standup"), "Duplicate preserves WorkspaceTabView")
+  let _ = hm.dispatch(AppAction::WorkspaceTabs(WorkspaceTabAct::Close(a_dup.id)))
+  let _ = hm.dispatch(AppAction::WorkspaceTabs(WorkspaceTabAct::ReopenClosed))
+  debug_assert(
+    hm.active_workspace_tab().view.app_running == Some("a-standup") && hm.app_running.get() == Some("a-standup"),
+    "ReopenClosed preserves WorkspaceTabView",
+  )
+  let raw_json = encode_workspace_tabs_for_test("ws-cmd", hm.workspace_tabs.tabs.get(), hm.workspace_tabs.active_id.get(), uid="user-cmd")
+  guard decode_workspace_tabs_for_test(raw_json, "ws-cmd", expected_uid="user-cmd") is Some((dec_tabs, _, _)) else {
+    debug_assert(false, "WorkspaceTabView JSON must round-trip")
+    return
+  }
+  let mut found_drive_view = false
+  let mut found_app_view = false
+  for dt in dec_tabs {
+    if dt.view.drive_space == "sp-b" && dt.view.drive_path == ["design"] && dt.view.drive_view == Some(DriveView::DriveGrid) {
+      found_drive_view = true
+    }
+    if dt.view.apps_view == Some(AppsView::AppsList) && dt.view.app_running == Some("a-standup") {
+      found_app_view = true
+    }
+  }
+  debug_assert(found_drive_view && found_app_view, "JSON codec round-tripped Drive and Apps WorkspaceTabView fields")
+  let _ = hm.dispatch(AppAction::AccountSwitched("user-other"))
+  debug_assert(
+    hm.workspace_tabs.tabs.get().length() == 1 && hm.active_workspace_tab().view == WorkspaceTabView::default(),
+    "AccountSwitched wipes all WorkspaceTabView with zero cross-account leak",
+  )
+
+  // --- P1: Fresh root tabs (OpenTarget / NewTab) reset deep sub-views to clean defaults and preserve Tab 1 ---
+  let rm = wt_desktop_model()
+  let _ = rm.dispatch(AppAction::AccountSwitched("user-root"))
+  let _ = rm.dispatch(AppAction::Surface(SurfaceAct::WorkspacesLoaded([wt_ws("ws-root", "Root")], "ws-root")))
+  let _ = rm.dispatch(AppAction::Spaces(SpacesAct::SpacesRows(HomeLayout::{
+    key: "ws-root",
+    dismissed: [],
+    dismissed_loops: [],
+    spaces: [HomeSpace::new("home", "Home", is_default=true), HomeSpace::new("sp-work", "Work", is_default=false)],
+    widgets: [],
+  }, true, 0, "")))
+  // Home: Tab 1 on sp-work -> NewTab & OpenTarget(Home, true) reset to "home", switching back restores "sp-work"
+  let _ = rm.dispatch(AppAction::Spaces(SpacesAct::SpacesOpen("sp-work")))
+  let r_home_deep = rm.workspace_tabs.active_id.get()
+  let _ = rm.dispatch(AppAction::WorkspaceTabs(WorkspaceTabAct::NewTab))
+  debug_assert(rm.spaces_home.active.get() == "home", "NewTab from sp-work resets to default home space")
+  let _ = rm.dispatch(AppAction::WorkspaceTabs(WorkspaceTabAct::Select(r_home_deep)))
+  debug_assert(rm.spaces_home.active.get() == "sp-work", "switching back restores sp-work")
+  let _ = rm.dispatch(AppAction::WorkspaceTabs(WorkspaceTabAct::OpenTarget(WorkspaceTabTarget::TabRoute(Route::Home), true)))
+  let r_home_bg = rm.workspace_tabs.tabs.get()[rm.workspace_tabs.tabs.get().length() - 1].id
+  let _ = rm.dispatch(AppAction::WorkspaceTabs(WorkspaceTabAct::Select(r_home_bg)))
+  debug_assert(rm.spaces_home.active.get() == "home", "background root Home tab resets to home space")
+  let _ = rm.dispatch(AppAction::WorkspaceTabs(WorkspaceTabAct::Select(r_home_deep)))
+  debug_assert(rm.spaces_home.active.get() == "sp-work", "switching back still restores sp-work")
+
+  // Drive: Tab 1 on sp-b/["design"]/DriveGrid -> OpenTarget(Drive, true) resets to path=[] and DriveList
+  rm.drive_spaces.set([
+    DriveSpace::{ id: "sp-a", name: "Space A", remote: false, synced: true, writable: true },
+    DriveSpace::{ id: "sp-b", name: "Space B", remote: false, synced: true, writable: true },
+  ])
+  let _ = rm.dispatch(AppAction::Navigate(Route::Place(Nav::Drive)))
+  let _ = rm.dispatch(AppAction::OpenDriveSpace("sp-b"))
+  let _ = rm.dispatch(AppAction::OpenDrivePath(["design"]))
+  let _ = rm.dispatch(AppAction::SetDriveView(DriveView::DriveGrid))
+  let r_drive_deep = rm.workspace_tabs.active_id.get()
+  let _ = rm.dispatch(AppAction::WorkspaceTabs(WorkspaceTabAct::OpenTarget(WorkspaceTabTarget::TabRoute(Route::Place(Nav::Drive)), true)))
+  let r_drive_root = rm.workspace_tabs.tabs.get()[rm.workspace_tabs.tabs.get().length() - 1].id
+  let _ = rm.dispatch(AppAction::WorkspaceTabs(WorkspaceTabAct::Select(r_drive_root)))
+  debug_assert(
+    rm.drive.get().path.length() == 0 && rm.drive.get().view == DriveView::DriveList,
+    "root Drive tab resets path to [] and view to DriveList",
+  )
+  let _ = rm.dispatch(AppAction::WorkspaceTabs(WorkspaceTabAct::Select(r_drive_deep)))
+  debug_assert(
+    rm.drive.get().space == "sp-b" && rm.drive.get().path == ["design"] && rm.drive.get().view == DriveView::DriveGrid,
+    "switching back restores sp-b / design / DriveGrid",
+  )
+
+  // Inbox: Tab 1 on InboxThreads -> OpenTarget(Inbox, true) resets to InboxAll
+  let _ = rm.dispatch(AppAction::Navigate(Route::Place(Nav::Inbox)))
+  let _ = rm.dispatch(AppAction::RouterThreads(RtAct::InboxSection(InboxSection::InboxThreads)))
+  let r_inbox_deep = rm.workspace_tabs.active_id.get()
+  let _ = rm.dispatch(AppAction::WorkspaceTabs(WorkspaceTabAct::OpenTarget(WorkspaceTabTarget::TabRoute(Route::Place(Nav::Inbox)), true)))
+  let r_inbox_root = rm.workspace_tabs.tabs.get()[rm.workspace_tabs.tabs.get().length() - 1].id
+  let _ = rm.dispatch(AppAction::WorkspaceTabs(WorkspaceTabAct::Select(r_inbox_root)))
+  debug_assert(rm.rt.inbox_section.get() == InboxSection::InboxAll, "root Inbox tab resets to InboxAll")
+  let _ = rm.dispatch(AppAction::WorkspaceTabs(WorkspaceTabAct::Select(r_inbox_deep)))
+  debug_assert(rm.rt.inbox_section.get() == InboxSection::InboxThreads, "switching back restores InboxThreads")
+
+  // People: Tab 1 on Some("p-lin") -> OpenTarget(People, true) resets to None
+  let _ = rm.dispatch(AppAction::Navigate(Route::Place(Nav::People)))
+  let _ = rm.dispatch(AppAction::OpenPerson(Some("p-lin")))
+  let r_people_deep = rm.workspace_tabs.active_id.get()
+  let _ = rm.dispatch(AppAction::WorkspaceTabs(WorkspaceTabAct::OpenTarget(WorkspaceTabTarget::TabRoute(Route::Place(Nav::People)), true)))
+  let r_people_root = rm.workspace_tabs.tabs.get()[rm.workspace_tabs.tabs.get().length() - 1].id
+  let _ = rm.dispatch(AppAction::WorkspaceTabs(WorkspaceTabAct::Select(r_people_root)))
+  debug_assert(rm.person_open.get() is None, "root People tab resets person_open to None")
+  let _ = rm.dispatch(AppAction::WorkspaceTabs(WorkspaceTabAct::Select(r_people_deep)))
+  debug_assert(rm.person_open.get() == Some("p-lin"), "switching back restores p-lin")
+
+  // Plugins: Tab 1 on Some("pl-a") -> OpenTarget(Plugins, true) resets to None
+  let _ = rm.dispatch(AppAction::Navigate(Route::Place(Nav::Plugins)))
+  let _ = rm.dispatch(AppAction::OpenPlugin(Some("pl-a")))
+  let r_plugins_deep = rm.workspace_tabs.active_id.get()
+  let _ = rm.dispatch(AppAction::WorkspaceTabs(WorkspaceTabAct::OpenTarget(WorkspaceTabTarget::TabRoute(Route::Place(Nav::Plugins)), true)))
+  let r_plugins_root = rm.workspace_tabs.tabs.get()[rm.workspace_tabs.tabs.get().length() - 1].id
+  let _ = rm.dispatch(AppAction::WorkspaceTabs(WorkspaceTabAct::Select(r_plugins_root)))
+  debug_assert(rm.plugin_open.get() is None, "root Plugins tab resets plugin_open to None")
+  let _ = rm.dispatch(AppAction::WorkspaceTabs(WorkspaceTabAct::Select(r_plugins_deep)))
+  debug_assert(rm.plugin_open.get() == Some("pl-a"), "switching back restores pl-a")
+
+  // Apps: Tab 1 on AppsList + Some("a-standup") -> OpenTarget(Apps, true) resets to Gallery + None
+  let _ = rm.dispatch(AppAction::Navigate(Route::Place(Nav::Apps)))
+  let _ = rm.dispatch(AppAction::SetAppsView(AppsView::AppsList))
+  let _ = rm.dispatch(AppAction::RunApp(Some("a-standup")))
+  let r_apps_deep = rm.workspace_tabs.active_id.get()
+  let _ = rm.dispatch(AppAction::WorkspaceTabs(WorkspaceTabAct::OpenTarget(WorkspaceTabTarget::TabRoute(Route::Place(Nav::Apps)), true)))
+  let r_apps_root = rm.workspace_tabs.tabs.get()[rm.workspace_tabs.tabs.get().length() - 1].id
+  let _ = rm.dispatch(AppAction::WorkspaceTabs(WorkspaceTabAct::Select(r_apps_root)))
+  debug_assert(
+    rm.apps_view.get() == AppsView::Gallery && rm.app_running.get() is None,
+    "root Apps tab resets apps_view to Gallery and app_running to None",
+  )
+  let _ = rm.dispatch(AppAction::WorkspaceTabs(WorkspaceTabAct::Select(r_apps_deep)))
+  debug_assert(
+    rm.apps_view.get() == AppsView::AppsList && rm.app_running.get() == Some("a-standup"),
+    "switching back restores AppsList and a-standup",
+  )
+
+  // --- D3: ChatSidebar & BrowserTab background open ---
+  let sm = wt_desktop_model()
+  // When sidebar is closed, background OpenBrowserTabIn opens sidebar and selects the new tab.
+  let _ = sm.dispatch(AppAction::Surface(SurfaceAct::OpenBrowserTabIn("https://one.example.com", true)))
+  debug_assert(sm.right_sidebar_open.get() && sm.ui.browser_tabs.get().length() == 1, "closed sidebar opens visibly")
+  let first_bid = sm.ui.browser_at.get()
+  // When sidebar is already open on first_bid, background OpenBrowserTabIn appends tab WITHOUT stealing focus.
+  let _ = sm.dispatch(AppAction::Surface(SurfaceAct::OpenBrowserTabIn("https://two.example.com", true)))
+  debug_assert(
+    sm.ui.browser_tabs.get().length() == 2 &&
+      sm.ui.browser_at.get() == first_bid &&
+      sm.sidebar_tab.get() == SidebarTab::Browser,
+    "OpenBrowserTabIn(..., true) keeps active browser_at untouched when sidebar is open",
+  )
+  // Background SideTab::Link and SideTab::Screen also keep browser_at & active sidebar panel untouched.
+  let _ = sm.dispatch(AppAction::Sidebar(SidebarAct::OpenLinkIn("https://mail.google.com/mail/u/0/#inbox/demo", "", true)))
+  let _ = sm.dispatch(AppAction::Sidebar(SidebarAct::OpenScreenIn("dev-1", "display", true)))
+  debug_assert(
+    sm.sidebar.tabs.get().length() == 2 &&
+      sm.sidebar_view().active() == "page:\{first_bid}" &&
+      sm.ui.browser_at.get() == first_bid,
+    "SidebarAct::OpenLinkIn / OpenScreenIn(..., true) keep active sidebar tab focused",
+  )
+
+  // --- R2-1: People TogetherDraft + together_text preserved per tab in memory, NEVER persisted to JSON ---
+  let pm = wt_desktop_model()
+  let _ = pm.dispatch(AppAction::Surface(SurfaceAct::WorkspacesLoaded([wt_ws("ws-1", "Team")], "ws-1")))
+  let _ = pm.dispatch(AppAction::Navigate(Route::Place(Nav::People)))
+  let _ = pm.dispatch(AppAction::People(PeopleAct::TogetherOpen(["u-1"], false)))
+  let _ = pm.dispatch(AppAction::People(PeopleAct::TogetherTyped("Secret draft message")))
+  let p_tab1 = pm.workspace_tabs.active_id.get()
+  let p_fx = pm.dispatch(AppAction::WorkspaceTabs(WorkspaceTabAct::OpenTargetWithView(
+    WorkspaceTabTarget::TabRoute(Route::Place(Nav::People)),
+    WorkspaceTabView::{ ..WorkspaceTabView::default(), person_open: Some("u-2") },
+    true,
+  )))
+  let p_tab2 = pm.workspace_tabs.tabs.get()[pm.workspace_tabs.tabs.get().length() - 1].id
+  // Verify persisted JSON never leaks TogetherDraft or together_text.
+  let mut persisted_people_json = ""
+  for e in p_fx {
+    match e {
+      Effect::Settings(SettingsCmd::SetPref(k, v)) if k == workspace_tabs_pref => persisted_people_json = v
+      _ => ()
+    }
+  }
+  debug_assert(
+    persisted_people_json != "" && !persisted_people_json.contains("Secret draft message") && !persisted_people_json.contains("together"),
+    "TogetherDraft and together_text are NEVER serialized into preference JSON",
+  )
+  let _ = pm.dispatch(AppAction::WorkspaceTabs(WorkspaceTabAct::Select(p_tab2)))
+  debug_assert(
+    pm.person_open.get() == Some("u-2") && pm.together.get() is None && pm.together_text.get() == "",
+    "switching to People person tab clears live together state",
+  )
+  let _ = pm.dispatch(AppAction::WorkspaceTabs(WorkspaceTabAct::Select(p_tab1)))
+  debug_assert(
+    pm.together.get() is Some(_) && pm.together_text.get() == "Secret draft message",
+    "switching back to People together tab restores TogetherDraft and together_text",
+  )
+  // --- R3-2: Duplicating a People TogetherDraft tab mints a fresh idempotency key while preserving draft text ---
+  let orig_tg_key = match pm.together.get() {
+    Some(d) => d.key
+    None => ""
+  }
+  let _ = pm.dispatch(AppAction::WorkspaceTabs(WorkspaceTabAct::Duplicate(p_tab1)))
+  let dup_tg_key = match pm.together.get() {
+    Some(d) => d.key
+    None => ""
+  }
+  debug_assert(
+    orig_tg_key != "" && dup_tg_key != "" && dup_tg_key != orig_tg_key && pm.together_text.get() == "Secret draft message",
+    "Duplicate People TogetherDraft minted a distinct key (\{orig_tg_key} vs \{dup_tg_key}) and preserved text",
+  )
+  let _ = pm.dispatch(AppAction::WorkspaceTabs(WorkspaceTabAct::Select(p_tab1)))
+  debug_assert(
+    match pm.together.get() {
+      Some(d) => d.key == orig_tg_key
+      None => false
+    },
+    "original People tab kept its original TogetherDraft key",
+  )
+
+  // --- R2-2: Inbox Route::InboxOpen(thread) restores InboxThreads after switching through InboxAll ---
+  let im = wt_desktop_model()
+  let _ = im.dispatch(AppAction::Navigate(Route::Place(Nav::Inbox)))
+  let _ = im.dispatch(AppAction::RouterThreads(RtAct::InboxSection(InboxSection::InboxThreads)))
+  let _ = im.dispatch(AppAction::Navigate(Route::InboxOpen(inbox_thread_id("root-42"))))
+  let i_thread_tab = im.workspace_tabs.active_id.get()
+  let _ = im.dispatch(AppAction::WorkspaceTabs(WorkspaceTabAct::OpenTargetWithView(
+    WorkspaceTabTarget::TabRoute(Route::Place(Nav::Inbox)),
+    WorkspaceTabView::{ ..WorkspaceTabView::default(), inbox_section: Some(InboxSection::InboxAll) },
+    true,
+  )))
+  let i_all_tab = im.workspace_tabs.tabs.get()[im.workspace_tabs.tabs.get().length() - 1].id
+  let _ = im.dispatch(AppAction::WorkspaceTabs(WorkspaceTabAct::Select(i_all_tab)))
+  debug_assert(im.rt.inbox_section.get() == InboxSection::InboxAll, "InboxAll tab set InboxAll")
+  let _ = im.dispatch(AppAction::WorkspaceTabs(WorkspaceTabAct::Select(i_thread_tab)))
+  debug_assert(
+    im.rt.inbox_section.get() == InboxSection::InboxThreads,
+    "returning to InboxOpen(thread) tab restored InboxThreads instead of staying on InboxAll",
+  )
+
+  // --- R3-3: Non-thread InboxOpen opened while underlying rt.inbox_section == InboxThreads keeps route open & normalizes to InboxAll ---
+  let im2 = wt_desktop_model()
+  let _ = im2.dispatch(AppAction::Navigate(Route::Place(Nav::Inbox)))
+  let _ = im2.dispatch(AppAction::RouterThreads(RtAct::InboxSection(InboxSection::InboxThreads)))
+  let _ = im2.dispatch(AppAction::Navigate(Route::InboxOpen("t-1")))
+  let _ = im2.dispatch(AppAction::WorkspaceTabs(WorkspaceTabAct::OpenTargetWithView(
+    WorkspaceTabTarget::TabRoute(Route::InboxOpen("t-2")),
+    WorkspaceTabView::{ ..WorkspaceTabView::default(), inbox_section: Some(InboxSection::InboxThreads) },
+    true,
+  )))
+  let t2_tab = im2.workspace_tabs.tabs.get()[im2.workspace_tabs.tabs.get().length() - 1].id
+  let _ = im2.dispatch(AppAction::WorkspaceTabs(WorkspaceTabAct::OpenTargetWithView(
+    WorkspaceTabTarget::TabRoute(Route::Place(Nav::Inbox)),
+    WorkspaceTabView::{ ..WorkspaceTabView::default(), inbox_section: Some(InboxSection::InboxAll) },
+    true,
+  )))
+  let all_tab2 = im2.workspace_tabs.tabs.get()[im2.workspace_tabs.tabs.get().length() - 1].id
+  let _ = im2.dispatch(AppAction::WorkspaceTabs(WorkspaceTabAct::Select(all_tab2)))
+  let _ = im2.dispatch(AppAction::WorkspaceTabs(WorkspaceTabAct::Select(t2_tab)))
+  debug_assert(
+    im2.route.get() == Route::InboxOpen("t-2") && im2.rt.inbox_section.get() == InboxSection::InboxAll,
+    "activating non-thread InboxOpen(t-2) normalized incompatible InboxThreads to InboxAll without kicking back to Place(Nav::Inbox)",
+  )
+
+  // --- R2-3: ChatSidebar eviction at cap (4 Screens / 24 Histories / 32 Browser tabs) protects oldest active tab ---
+  let ev = wt_desktop_model()
+  let _ = ev.dispatch(AppAction::Settings(SettingsAction::Do(SettingsCmd::SetPref("sessionHistoryEnabled", "true"))))
+  for idx in 1..<5 {
+    let _ = ev.dispatch(AppAction::Sidebar(SidebarAct::OpenScreen("dev-\{idx}", "display")))
+  }
+  let first_screen_id = ev.sidebar.tabs.get()[0].id()
+  let _ = ev.dispatch(AppAction::Sidebar(SidebarAct::SelectTab(first_screen_id)))
+  debug_assert(ev.sidebar_view().active() == first_screen_id, "1st screen tab is active")
+  let _ = ev.dispatch(AppAction::Sidebar(SidebarAct::OpenScreenIn("dev-5", "display", true)))
+  let mut has_first_screen = false
+  for st in ev.sidebar.tabs.get() {
+    if st.id() == first_screen_id {
+      has_first_screen = true
+    }
+  }
+  debug_assert(
+    ev.sidebar.tabs.get().length() == 4 &&
+      has_first_screen &&
+      ev.sidebar_view().active() == first_screen_id,
+    "opening 5th Screen in background evicted non-active tab and preserved active 1st Screen",
+  )
+  for idx in 1..<25 {
+    let _ = ev.dispatch(AppAction::Sidebar(SidebarAct::OpenHistory(HistoryTab::{ conversation: "c-\{idx}", participant: "p-\{idx}", name: "Hist \{idx}" })))
+  }
+  let first_hist_id = SidebarItem::SideHistory(ev.sidebar.histories.get()[0]).id()
+  let _ = ev.dispatch(AppAction::Sidebar(SidebarAct::SelectTab(first_hist_id)))
+  debug_assert(ev.sidebar_view().active() == first_hist_id, "1st history tab is active")
+  let _ = ev.dispatch(AppAction::Sidebar(SidebarAct::OpenHistoryIn(HistoryTab::{ conversation: "c-25", participant: "p-25", name: "Hist 25" }, true)))
+  let mut has_first_hist = false
+  for hh in ev.sidebar.histories.get() {
+    if SidebarItem::SideHistory(hh).id() == first_hist_id {
+      has_first_hist = true
+    }
+  }
+  debug_assert(
+    ev.sidebar.histories.get().length() == 24 &&
+      has_first_hist &&
+      ev.sidebar_view().active() == first_hist_id,
+    "opening 25th History in background evicted non-active tab and preserved active 1st History",
+  )
+  // 32 Browser tabs full cap: select 1st browser tab, open 33rd in background -> both 1st (active) and 33rd are preserved.
+  for idx in 1..<33 {
+    let _ = ev.dispatch(AppAction::Surface(SurfaceAct::OpenBrowserTab("https://site-\{idx}.example.com")))
+  }
+  let first_browser_id = ev.ui.browser_tabs.get()[0].id
+  let _ = ev.dispatch(AppAction::Surface(SurfaceAct::SelectBrowserTab(first_browser_id)))
+  debug_assert(ev.ui.browser_at.get() == first_browser_id, "1st browser tab is active")
+  let _ = ev.dispatch(AppAction::Surface(SurfaceAct::OpenBrowserTabIn("https://site-33.example.com", true)))
+  let mut has_first_browser = false
+  let mut has_33rd_browser = false
+  for bt in ev.ui.browser_tabs.get() {
+    if bt.id == first_browser_id {
+      has_first_browser = true
+    }
+    if bt.url == browser_address("https://site-33.example.com") {
+      has_33rd_browser = true
+    }
+  }
+  debug_assert(
+    ev.ui.browser_tabs.get().length() == 32 &&
+      ev.ui.browser_at.get() == first_browser_id &&
+      has_first_browser &&
+      has_33rd_browser,
+    "opening 33rd Browser tab in background preserved active 1st tab and new 33rd tab at cap 32",
+  )
+
+  // --- R2-4 & R3-5: task_facets JSON encode/decode round-trip (including empty narrowed [] = exclude all) ---
+  let tf_val = TaskFacetChoice::{
+    narrowed: [(task_by_status, ["running", "needs_review"])],
+    dates: [("created", "last_7_days")],
+  }
+  let tf_tab = WorkspaceTab::new(
+    "wtab-tf",
+    WorkspaceTabTarget::TabRoute(Route::Tasks(TasksView::Board, None, None)),
+    view=WorkspaceTabView::{ ..WorkspaceTabView::default(), task_facets: Some(tf_val) },
+  )
+  let tf_json = encode_tab_json(tf_tab)
+  let tf_decoded = decode_tab_json(tf_json, fn() { "wtab-fb" })
+  debug_assert(
+    match tf_decoded {
+      Some(dt) => dt.view.task_facets == Some(tf_val)
+      None => false
+    },
+    "task_facets (narrowed + dates) survives encode_tab_json / decode_tab_json round-trip",
+  )
+  let tf_empty = TaskFacetChoice::{
+    narrowed: [(task_by_status, [])],
+    dates: [],
+  }
+  let tf_empty_tab = WorkspaceTab::new(
+    "wtab-tf-empty",
+    WorkspaceTabTarget::TabRoute(Route::Tasks(TasksView::Board, None, None)),
+    view=WorkspaceTabView::{ ..WorkspaceTabView::default(), task_facets: Some(tf_empty) },
+  )
+  let tf_empty_decoded = decode_tab_json(encode_tab_json(tf_empty_tab), fn() { "wtab-fb2" })
+  debug_assert(
+    match tf_empty_decoded {
+      Some(dt) => dt.view.task_facets == Some(tf_empty)
+      None => false
+    },
+    "task_facets empty narrowed [] (exclude all) survives encode_tab_json / decode_tab_json round-trip",
+  )
+
+  // --- PreviewTabs::open_in at cap 32 protects oldest active file tab ---
+  let mut pt = PreviewTabs::new()
+  for idx in 1..<(PREVIEW_TABS_MAX + 1) {
+    pt = pt.open("f-\{idx}")
+  }
+  pt = pt.open("f-1")
+  debug_assert(pt.active == Some("f-1") && pt.tabs.length() == PREVIEW_TABS_MAX, "f-1 is active at cap")
+  let pt2 = pt.open_in("f-33", background=true)
+  debug_assert(
+    pt2.tabs.length() == PREVIEW_TABS_MAX &&
+      pt2.active == Some("f-1") &&
+      pt2.tabs.contains("f-1") &&
+      pt2.tabs.contains("f-33"),
+    "PreviewTabs::open_in(background=true) protected oldest active file f-1 and kept new f-33",
+  )
+
+  // --- SidebarAct::OpenBoardIn / OpenAscIn / OpenSandboxScreenIn / OpenChangesIn preserve active browser tab ---
+  let sb = wt_desktop_model()
+  let _ = sb.dispatch(AppAction::Settings(SettingsAction::Do(SettingsCmd::SetPref("whiteboardEnabled", "true"))))
+  let _ = sb.dispatch(AppAction::Surface(SurfaceAct::OpenBrowserTab("https://docs.example.com/start")))
+  let sb_bid = sb.ui.browser_at.get()
+  let _ = sb.dispatch(AppAction::Sidebar(SidebarAct::OpenBoardIn("wb_bg_1", "Board 1", true)))
+  let _ = sb.dispatch(AppAction::Sidebar(SidebarAct::OpenAscIn("ws_1", "testflight", true)))
+  let _ = sb.dispatch(AppAction::Sidebar(SidebarAct::OpenSandboxScreenIn("dev-sbx", "t-1", true)))
+  let _ = sb.dispatch(AppAction::Sidebar(SidebarAct::OpenChangesIn("t-1", "a.pion", true)))
+  let _ = sb.dispatch(AppAction::More(MoreAct::PreviewOpenIn("att:m1:0", true)))
+  let sb_ids : Array[String] = []
+  for it in sb.sidebar_view().items {
+    sb_ids.push(it.id())
+  }
+  debug_assert(
+    sb.sidebar_view().active() == "page:\{sb_bid}" &&
+      sb.sidebar_tab.get() == SidebarTab::Browser &&
+      sb_ids.contains("board:wb_bg_1") &&
+      sb_ids.contains("asc:ws_1:testflight") &&
+      sb_ids.contains("screen:dev-sbx") &&
+      sb_ids.contains("changes:t-1") &&
+      sb_ids.contains("file:att:m1:0"),
+    "all SidebarAct::Open*In and MoreAct::PreviewOpenIn background variants preserved active browser tab",
+  )
+}
+
+test "WorkspaceTabView JSON round-trip preserves versioned collab MiniAppSpec and never persists share-link scope" {
+  let ver_spec = MiniAppSpec::versioned("a-standup", 2L, "g-1", "t-1")
+  let ver_tab = WorkspaceTab::new(
+    "wtab-ver",
+    WorkspaceTabTarget::TabRoute(Route::Place(Nav::Apps)),
+    view=WorkspaceTabView::{
+      ..WorkspaceTabView::default(),
+      apps_view: Some(AppsView::Gallery),
+      app_running: Some("a-standup"),
+      app_spec: Some(ver_spec),
+    },
+  )
+  let ver_json = encode_tab_json(ver_tab)
+  match decode_tab_json(ver_json, fn() { "wtab-fb-ver" }) {
+    Some(dt) =>
+      debug_assert(
+        dt.view.app_running == Some("a-standup") &&
+          dt.view.app_spec == Some(MiniAppSpec::versioned("a-standup", 2L, "g-1", "t-1")),
+        "versioned collab MiniAppSpec round-tripped with version 2 and MiniAppViaCollab(g-1, t-1)",
+      )
+    None => debug_assert(false, "versioned MiniAppSpec tab must decode")
+  }
+
+  let share_tab = WorkspaceTab::new(
+    "wtab-ext",
+    WorkspaceTabTarget::TabRoute(Route::Place(Nav::Apps)),
+    view=WorkspaceTabView::{
+      ..WorkspaceTabView::default(),
+      app_running: Some("a-ext"),
+      app_spec: Some(MiniAppSpec::share_link("a-ext")),
+    },
+  )
+  let share_json = encode_tab_json(share_tab)
+  let share_text = match json::stringify(share_json) {
+    Ok(s) => s
+    Err(_) => ""
+  }
+  debug_assert(
+    share_text != "" &&
+      !share_text.contains("share") &&
+      !share_text.contains("token") &&
+      !share_text.contains("appCollab") &&
+      !share_text.contains("appVersion"),
+    "share-link MiniAppSpec never persists share scope or tokens to JSON",
+  )
+  match decode_tab_json(share_json, fn() { "wtab-fb-ext" }) {
+    Some(dt) =>
+      debug_assert(
+        dt.view.app_running == Some("a-ext") &&
+          dt.view.app_spec == Some(MiniAppSpec::auto("a-ext")),
+        "share-link MiniAppSpec deserializes back to MiniAppViaAuto",
+      )
+    None => debug_assert(false, "share-link MiniAppSpec tab must decode")
+  }
+}

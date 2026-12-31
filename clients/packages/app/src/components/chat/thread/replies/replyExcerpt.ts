@@ -1,3 +1,4 @@
+import { resolveMeetingMessageText } from "../rows/meetingMessageCopy";
 import type { useCommaMessages } from "@comma/i18n/react";
 import type { ChatMessage } from "@comma/core/chat";
 import {
@@ -62,6 +63,8 @@ export function replyExcerpt(
   messagesApi: ReturnType<typeof useCommaMessages>,
   options?: { preferQuestion?: boolean | undefined }
 ) {
+  const notice = resolveMeetingMessageText(target, messagesApi);
+  if (notice) return notice;
   if (options?.preferQuestion) {
     const questionPart = target.parts?.find((part) => part.kind === "question");
     if (questionPart?.kind === "question") {

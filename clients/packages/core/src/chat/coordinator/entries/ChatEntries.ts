@@ -72,8 +72,7 @@ export class ChatEntries {
       env: options.env,
       findExternalQuestion,
       getClientDeviceId,
-      // Read when an entry opens: a host whose language can change (Electron
-      // Main follows the account language) exposes it as a getter.
+      // Open entries read the account language each time they need it.
       get locale() {
         return options.locale ?? baseLocale;
       },

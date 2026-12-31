@@ -2,7 +2,7 @@
 <%!-- Classic EEx does NOT auto-escape: every assign is HTML-escaped by --%>
 <%!-- CommaWeb.OauthIdpConsent.render_consent/1 before it reaches this template. --%>
 <%!-- Never add an assign here without escaping it there first. --%>
-<%!-- Assigns: @client_name (untrusted text — truncated ≤40 chars), @client_initial, --%>
+<%!-- Assigns: @client_name (untrusted text — truncated ≤40 chars), @client_initial, @approve_label, --%>
 <%!--          @user_name, @user_initial, @user_email, @redirect_host, @handle, @csrf_token, @brand; --%>
 <%!--          @brand_logo is a boolean (show the Comma mark only for the Comma brand). --%>
 <%!-- CSP (RFC §6.2): default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'. --%>
@@ -64,8 +64,8 @@ h1{margin:14px 0 0;font-size:24px;line-height:32px;font-weight:500;letter-spacin
 .share-row dt{font-size:13px}
 .share-row dd{margin:0;font-size:12px;color:var(--fg-tertiary);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 form{margin:20px 0 0;width:100%;display:flex;gap:12px}
-.btn{flex:1;height:44px;border-radius:16px;padding:0;font:inherit;font-size:13px;font-weight:500;
- cursor:pointer;box-shadow:var(--shadow)}
+.btn{flex:1;min-width:0;height:44px;border-radius:16px;padding:0 12px;font:inherit;font-size:13px;font-weight:500;
+ cursor:pointer;box-shadow:var(--shadow);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .btn:focus-visible{outline:2px solid var(--brand);outline-offset:2px}
 .btn-secondary{background:var(--btn-bg);border:1px solid var(--btn-border);color:var(--btn-fg)}
 .btn-secondary:hover{background:var(--btn-hover)}
@@ -105,7 +105,7 @@ form{margin:20px 0 0;width:100%;display:flex;gap:12px}
     <input type="hidden" name="_csrf_token" value="<%= @csrf_token %>">
     <input type="hidden" name="handle" value="<%= @handle %>">
     <button type="submit" name="decision" value="deny" class="btn btn-secondary"><%= if @lang == "zh-Hans" do %>取消<% else %>Cancel<% end %></button>
-    <button type="submit" name="decision" value="approve" class="btn btn-primary"><%= if @lang == "zh-Hans" do %>继续<% else %>Continue<% end %></button>
+    <button type="submit" name="decision" value="approve" class="btn btn-primary"><%= @approve_label %></button>
   </form>
   <p class="footnote"><%= if @lang == "zh-Hans" do %>你将返回 <strong><%= @redirect_host %></strong>。<br><%= @client_name %> 无权访问你的 <%= @brand %> 工作区或任务。<% else %>You’ll be sent back to <strong><%= @redirect_host %></strong>.<br><%= @client_name %> won’t get access to your <%= @brand %> workspace or tasks.<% end %></p>
 </main>

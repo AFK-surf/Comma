@@ -820,7 +820,7 @@ defmodule SalixWeb.ConnectorSocket do
         {:push, {:text, Protocol.encode(reply)}, state}
 
       {:error, reason} ->
-        reply = %{"id" => id, "type" => "error", "error" => to_string(reason)}
+        reply = %{"id" => id, "type" => "error", "error" => format_request_error(reason)}
         {:push, {:text, Protocol.encode(reply)}, state}
     end
   end
@@ -989,19 +989,20 @@ defmodule SalixWeb.ConnectorSocket do
         cursor = state.device_task_index
 
         start_request_reply(id, %{state | task_index_window: window}, fn ->
-          case SalixWeb.StationTaskIndex.receive_page(station_id, view, params, cursor) do
-            {:ok, held} ->
-              SystemsRuntime.Proc.send(socket, {:device_task_index_held, held})
-              %{"id" => id, "type" => "response", "result" => held}
+          run_index_request(id, "task.index", station_id, view, fn ->
+            case SalixWeb.StationTaskIndex.receive_page(station_id, view, params, cursor) do
+              {:ok, held} ->
+                SystemsRuntime.Proc.send(socket, {:device_task_index_held, held})
+                {:ok, held}
 
-            {:error, reason} ->
-              log_index_error("task.index", reason, station_id, view)
-              %{"id" => id, "type" => "error", "error" => to_string(reason)}
-          end
+              error ->
+                error
+            end
+          end)
         end)
 
       {:error, reason} ->
-        reply = %{"id" => id, "type" => "error", "error" => to_string(reason)}
+        reply = %{"id" => id, "type" => "error", "error" => index_error_code(reason)}
         {:push, {:text, Protocol.encode(reply)}, state}
     end
   end
@@ -1016,18 +1017,13 @@ defmodule SalixWeb.ConnectorSocket do
         params = m["params"] || %{}
 
         start_request_reply(id, %{state | stats_index_window: window}, fn ->
-          case SalixWeb.StationStatsIndex.receive_page(station_id, view, params) do
-            {:ok, held} ->
-              %{"id" => id, "type" => "response", "result" => held}
-
-            {:error, reason} ->
-              log_index_error("stats.index", reason, station_id, view)
-              %{"id" => id, "type" => "error", "error" => to_string(reason)}
-          end
+          run_index_request(id, "stats.index", station_id, view, fn ->
+            SalixWeb.StationStatsIndex.receive_page(station_id, view, params)
+          end)
         end)
 
       {:error, reason} ->
-        reply = %{"id" => id, "type" => "error", "error" => to_string(reason)}
+        reply = %{"id" => id, "type" => "error", "error" => index_error_code(reason)}
         {:push, {:text, Protocol.encode(reply)}, state}
     end
   end
@@ -1184,7 +1180,7 @@ defmodule SalixWeb.ConnectorSocket do
             {:push, {:text, Protocol.encode(reply)}, state}
 
           {:error, reason} ->
-            reply = %{"id" => id, "type" => "error", "error" => to_string(reason)}
+            reply = %{"id" => id, "type" => "error", "error" => format_request_error(reason)}
             {:push, {:text, Protocol.encode(reply)}, state}
         end
     end
@@ -1302,6 +1298,51 @@ defmodule SalixWeb.ConnectorSocket do
 
   defp handle_message(_other, state), do: {:ok, state}
 
+  @doc false
+  def run_index_request(id, method, station_id, view, fun) when is_function(fun, 0) do
+    case fun.() do
+      {:ok, held} ->
+        %{"id" => id, "type" => "response", "result" => held}
+
+      {:error, reason} ->
+        index_error_reply(id, method, reason, station_id, view)
+    end
+  rescue
+    error in [DBConnection.ConnectionError] ->
+      index_error_reply(
+        id,
+        method,
+        {:repo_unavailable, Exception.message(error)},
+        station_id,
+        view
+      )
+  catch
+    :exit, reason when reason not in [:normal, :shutdown, :killed] ->
+      if match?({:shutdown, _}, reason) do
+        exit(reason)
+      else
+        index_error_reply(id, method, {:repo_unavailable, reason}, station_id, view)
+      end
+  end
+
+  @doc false
+  def index_error_reply(id, method, reason, station_id, view) do
+    log_index_error(method, reason, station_id, view)
+    %{"id" => id, "type" => "error", "error" => index_error_code(reason)}
+  end
+
+  @doc false
+  def index_error_code({:stillfail_directory_unavailable, _}), do: "rate_limited"
+  def index_error_code({:repo_unavailable, _}), do: "rate_limited"
+  def index_error_code(reason) when is_atom(reason), do: Atom.to_string(reason)
+  def index_error_code(reason) when is_binary(reason), do: reason
+  def index_error_code({tag, _}) when is_atom(tag), do: Atom.to_string(tag)
+  def index_error_code(_reason), do: "internal_error"
+
+  defp format_request_error(reason) when is_atom(reason), do: Atom.to_string(reason)
+  defp format_request_error(reason) when is_binary(reason), do: reason
+  defp format_request_error(reason), do: inspect(reason)
+
   defp log_index_error(_method, :rate_limited, _station_id, _view), do: :ok
 
   defp log_index_error(method, reason, station_id, view) do
@@ -1387,8 +1428,11 @@ defmodule SalixWeb.ConnectorSocket do
           end
 
         case result do
-          {:error, reason} -> %{"id" => id, "type" => "error", "error" => inspect(reason)}
-          reply -> reply
+          {:error, reason} ->
+            %{"id" => id, "type" => "error", "error" => format_request_error(reason)}
+
+          reply ->
+            reply
         end
       end
 

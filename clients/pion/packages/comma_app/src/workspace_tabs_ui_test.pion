@@ -711,3 +711,664 @@ test "workspace tabs UI: tab context menu matches standard menu enter/exit timin
   ui::set_pointing(None)
   t.dispose()
 }
+
+test "workspace tabs UI: cmd_click preserves active tab view across same-Place, sub-views, and sidebar links" {
+  comma_ui::set_chrome_mode(comma_ui::ScopeMode::ScopeLight)
+  ui::set_pointing(Some(ui::Pointing::Mouse))
+  let m = comma_app_state::AppModel::new(
+    route=comma_app_state::Route::Home,
+    platform=comma_app_state::Platform::MacOS,
+    w=1440.0,
+    h=900.0,
+  )
+  m.set_workspace_tabs_enabled(true)
+  let ws_list = [
+    comma_app_state::WorkspaceRef::{ id: "ws-1", name: "Team", kind: "team", org_name: "Team", icon_hash: "", status: "", org_status: None },
+  ]
+  m.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::WorkspacesLoaded(ws_list, "ws-1")))
+  let sp_home = comma_app_state::HomeSpace::new("home", "Home", is_default=true)
+  let sp_eng = comma_app_state::HomeSpace::new("sp-eng", "Engineering", is_default=false)
+  m.act(comma_app_state::AppAction::Spaces(comma_app_state::SpacesAct::SpacesRows(comma_app_state::HomeLayout::{ key: "ws-1", dismissed: [], dismissed_loops: [], spaces: [sp_home, sp_eng], widgets: [] }, true, 0, "")))
+  m.drive_spaces.set([
+    comma_app_state::DriveSpace::{ id: "sp-1", name: "Shared", remote: false, synced: true, writable: true },
+    comma_app_state::DriveSpace::{ id: "sp-2", name: "Archive", remote: false, synced: true, writable: true },
+  ])
+  m.files.set([
+    comma_app_state::DriveFile::{ id: "fld-1", space: "sp-1", path: [], name: "Specs", folder: true, size: 0L, modified_ms: 0L, versions: 0, kind: comma_app_state::FileKind::KindOther, body: "", mime: "" },
+  ])
+  m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Loaded(comma_app_state::SettingsFeed::{
+    ..comma_app_state::settings_feed_empty,
+    team: true,
+    labels: Some([
+      comma_app_state::LabelRow::{ id: "lbl-urgent", name: "Urgent", color: "error", description: "", created_ms: 0L, task_count: None },
+    ]),
+    people: Some([
+      comma_app_state::PersonRow::{ id: "u-1", name: "Lin", email: "lin@example.com", sends: None, receives: "", blocked: false, avatar: "" },
+      comma_app_state::PersonRow::{ id: "u-2", name: "Kai", email: "kai@example.com", sends: None, receives: "", blocked: false, avatar: "" },
+    ]),
+  })))
+  m.act(comma_app_state::AppAction::TasksLoaded([
+    comma_app_state::TaskItem::{
+      id: "t-chip-1",
+      title: "Chip Task",
+      state: comma_app_state::TaskState::InProgress,
+      assignee: "Lin",
+      priority: 0,
+      updated_ms: comma_app_state::fixture_now_ms,
+      report: "",
+    },
+  ]))
+  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::TaskMeta([
+    comma_app_state::TaskMeta::{
+      requested_by_avatar: "",
+      host: None,
+      id: "t-chip-1",
+      activity: "active",
+      labels: ["lbl-urgent"],
+      origin: "",
+      pull: None,
+      repeats: None,
+      together: [],
+      together_count: 0,
+      runs_on: None,
+      requested_by: "",
+      requested_by_id: "",
+      created_ms: 0L,
+      client_platform: "",
+    },
+  ]))))
+  m.act(comma_app_state::AppAction::ChatLoaded("t-chip-1", [
+    ctc_reply("a-link-1", 5L, "Open [the invite](https://mail.google.com/mail/u/0/#inbox/demo) now."),
+  ]))
+  let t = ui::Tester::tree(fn(root : view::View) { app_root(root, m) }, w=1440.0, h=900.0)
+  t.run_shown(200.0)
+
+  // 1. Same-Place Cmd+click on Home left-nav button + Cmd+click Home Space bar icon ("Engineering")
+  let home_tab = m.workspace_tabs.active_id.get()
+  t.hold_mods(ui::mod_cmd)
+  t.click(view::Role::Button, label=msg("nav_home"))
+  t.click(view::Role::Tab, label="Engineering")
+  t.hold_mods(0)
+  t.run_shown(150.0)
+  debug_assert(
+    m.workspace_tabs.active_id.get() == home_tab &&
+      m.route.get() == comma_app_state::Route::Home &&
+      m.spaces_home.active.get() == "home" &&
+      m.workspace_tabs.tabs.get().length() == 3,
+    "Cmd+click same-Place Home and Home Space bar kept active tab and home space intact",
+  )
+  let eng_tab = m.workspace_tabs.tabs.get()[2].id
+  m.act(comma_app_state::AppAction::WorkspaceTabs(comma_app_state::WorkspaceTabAct::Select(eng_tab)))
+  t.run_shown(150.0)
+  debug_assert(m.spaces_home.active.get() == "sp-eng", "activating background Engineering tab switched space to sp-eng")
+  m.act(comma_app_state::AppAction::WorkspaceTabs(comma_app_state::WorkspaceTabAct::Select(home_tab)))
+  t.run_shown(150.0)
+  debug_assert(m.spaces_home.active.get() == "home", "switching back restored home space")
+
+  // 2. Drive: Cmd+click another space ("Archive") and folder ("Specs")
+  m.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Place(comma_app_state::Nav::Drive)))
+  m.act(comma_app_state::AppAction::OpenDriveSpace("sp-1"))
+  t.run_shown(150.0)
+  let drive_tab = m.workspace_tabs.active_id.get()
+  let tabs_before_drive = m.workspace_tabs.tabs.get().length()
+  t.hold_mods(ui::mod_cmd)
+  t.click(view::Role::Button, label="Archive")
+  t.click(view::Role::Button, label=msg("drive_folder_row_open", args=[("name", "Specs")]))
+  t.hold_mods(0)
+  t.run_shown(150.0)
+  debug_assert(
+    m.workspace_tabs.active_id.get() == drive_tab &&
+      m.drive.get().space == "sp-1" &&
+      m.drive.get().path.length() == 0 &&
+      m.workspace_tabs.tabs.get().length() == tabs_before_drive + 2,
+    "Cmd+click Drive space & folder kept active Drive space=sp-1 and root path",
+  )
+  let sp2_tab = m.workspace_tabs.tabs.get()[tabs_before_drive].id
+  let specs_tab = m.workspace_tabs.tabs.get()[tabs_before_drive + 1].id
+  m.act(comma_app_state::AppAction::WorkspaceTabs(comma_app_state::WorkspaceTabAct::Select(sp2_tab)))
+  t.run_shown(150.0)
+  debug_assert(m.drive.get().space == "sp-2" && m.drive.get().path.length() == 0, "Drive Archive tab opened sp-2")
+  m.act(comma_app_state::AppAction::WorkspaceTabs(comma_app_state::WorkspaceTabAct::Select(specs_tab)))
+  t.run_shown(150.0)
+  debug_assert(m.drive.get().space == "sp-1" && m.drive.get().path == ["Specs"], "Drive Specs tab opened sp-1/Specs")
+
+  // 3. Tasks: Cmd+click view picker ("List") and rendered task label chip ("Urgent")
+  m.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Tasks(comma_app_state::TasksView::Board, None, None)))
+  t.run_shown(150.0)
+  let tasks_tab = m.workspace_tabs.active_id.get()
+  let tabs_before_tasks = m.workspace_tabs.tabs.get().length()
+  t.click(view::Role::Button, label=msg("tasks_list_view"))
+  t.run_shown(150.0)
+  t.hold_mods(ui::mod_cmd)
+  t.click(view::Role::Button, label=msg("tasks_list"))
+  t.hold_mods(0)
+  t.run_shown(150.0)
+  t.hold_mods(ui::mod_cmd)
+  t.tap_text("Urgent")
+  t.hold_mods(0)
+  t.run_shown(150.0)
+  debug_assert(
+    m.workspace_tabs.active_id.get() == tasks_tab &&
+      m.tasks_view.get() == comma_app_state::TasksView::Board &&
+      m.task_facets.get() == comma_app_state::task_facets_none &&
+      m.workspace_tabs.tabs.get().length() == tabs_before_tasks + 2,
+    "Cmd+click Tasks List picker & rendered label chip kept active Board view and empty facets",
+  )
+  let list_tab = m.workspace_tabs.tabs.get()[tabs_before_tasks].id
+  let filt_tab = m.workspace_tabs.tabs.get()[tabs_before_tasks + 1].id
+  m.act(comma_app_state::AppAction::WorkspaceTabs(comma_app_state::WorkspaceTabAct::Select(list_tab)))
+  t.run_shown(150.0)
+  debug_assert(m.tasks_view.get() == comma_app_state::TasksView::List, "background List tab activated List view")
+  m.act(comma_app_state::AppAction::WorkspaceTabs(comma_app_state::WorkspaceTabAct::Select(filt_tab)))
+  t.run_shown(150.0)
+  debug_assert(
+    m.task_facets.get() == comma_app_state::task_facets_only(comma_app_state::task_by_label, "lbl-urgent"),
+    "background filtered Tasks tab activated Urgent label facet",
+  )
+
+  // 4. People & Plugins & ChatSidebar link
+  m.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Place(comma_app_state::Nav::People)))
+  m.act(comma_app_state::AppAction::OpenPerson(Some("u-1")))
+  t.run_shown(150.0)
+  let people_tab = m.workspace_tabs.active_id.get()
+  let tabs_before_people = m.workspace_tabs.tabs.get().length()
+  t.hold_mods(ui::mod_cmd)
+  t.click(view::Role::Button, label="Kai")
+  t.hold_mods(0)
+  t.run_shown(150.0)
+  debug_assert(
+    m.workspace_tabs.active_id.get() == people_tab &&
+      m.person_open.get() == Some("u-1") &&
+      m.workspace_tabs.tabs.get().length() == tabs_before_people + 1,
+    "Cmd+click People row kept active person u-1",
+  )
+  let kai_tab = m.workspace_tabs.tabs.get()[tabs_before_people].id
+  m.act(comma_app_state::AppAction::WorkspaceTabs(comma_app_state::WorkspaceTabAct::Select(kai_tab)))
+  t.run_shown(150.0)
+  debug_assert(m.person_open.get() == Some("u-2"), "activating Kai tab opened u-2")
+
+  // 4b. People TogetherDraft: type text in composer, Cmd+click "Kai" to open background tab,
+  // switch to Kai and back -> composer text and TogetherDraft MUST be preserved!
+  m.act(comma_app_state::AppAction::WorkspaceTabs(comma_app_state::WorkspaceTabAct::Select(people_tab)))
+  m.act(comma_app_state::AppAction::People(comma_app_state::PeopleAct::TogetherOpen(["u-1"], false)))
+  t.run_shown(150.0)
+  t.type_text("Ship v2 together")
+  t.run_shown(150.0)
+  debug_assert(m.together_text.get() == "Ship v2 together", "typing in Together composer updates m.together_text")
+  let tabs_before_tg = m.workspace_tabs.tabs.get().length()
+  t.hold_mods(ui::mod_cmd)
+  t.click(view::Role::Button, label="Kai")
+  t.hold_mods(0)
+  t.run_shown(150.0)
+  debug_assert(
+    m.workspace_tabs.active_id.get() == people_tab &&
+      m.together.get() is Some(_) &&
+      m.together_text.get() == "Ship v2 together" &&
+      m.workspace_tabs.tabs.get().length() == tabs_before_tg + 1,
+    "Cmd+click Kai from People TogetherDraft kept active TogetherDraft and text",
+  )
+  let tg_kai_tab = m.workspace_tabs.tabs.get()[tabs_before_tg].id
+  m.act(comma_app_state::AppAction::WorkspaceTabs(comma_app_state::WorkspaceTabAct::Select(tg_kai_tab)))
+  t.run_shown(150.0)
+  debug_assert(m.person_open.get() == Some("u-2") && m.together.get() is None, "switched to Kai tab")
+  m.act(comma_app_state::AppAction::WorkspaceTabs(comma_app_state::WorkspaceTabAct::Select(people_tab)))
+  t.run_shown(150.0)
+  debug_assert(
+    m.together.get() is Some(_) && m.together_text.get() == "Ship v2 together",
+    "switching back restored TogetherDraft and typed composer text",
+  )
+  let tg_fx = effects_of(m)
+  t.click(view::Role::Button, label=msg("station_task_together_start"))
+  t.run_shown(150.0)
+  let mut started_tg = false
+  for e in tg_fx {
+    match e {
+      comma_app_state::Effect::StartTogether(_, ws, with, _, words) =>
+        started_tg = ws == "ws-1" && with == ["u-1"] && words == "Ship v2 together"
+      _ => ()
+    }
+  }
+  debug_assert(started_tg, "clicking station_task_together_start after tab restore submitted Effect::StartTogether")
+
+  m.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Place(comma_app_state::Nav::Plugins)))
+  m.act(comma_app_state::AppAction::OpenPlugin(None))
+  t.run_shown(150.0)
+  let pl_tab = m.workspace_tabs.active_id.get()
+  let tabs_before_pl = m.workspace_tabs.tabs.get().length()
+  let first_plugin = m.plugins.get()[0]
+  t.hold_mods(ui::mod_cmd)
+  t.click(view::Role::Button, label=msg("plugins_view_details", args=[("name", first_plugin.name)]))
+  t.hold_mods(0)
+  t.run_shown(150.0)
+  debug_assert(
+    m.workspace_tabs.active_id.get() == pl_tab &&
+      m.plugin_open.get() is None &&
+      m.workspace_tabs.tabs.get().length() == tabs_before_pl + 1,
+    "Cmd+click Plugin tile kept active Plugins list intact",
+  )
+  let pl_bg_tab = m.workspace_tabs.tabs.get()[tabs_before_pl].id
+  m.act(comma_app_state::AppAction::WorkspaceTabs(comma_app_state::WorkspaceTabAct::Select(pl_bg_tab)))
+  t.run_shown(150.0)
+  debug_assert(m.plugin_open.get() == Some(first_plugin.id), "activating background Plugin tab opened plugin detail")
+
+  // P1 UI regression: while viewing a Plugin detail, Cmd+clicking left-nav "Plugins" opens a clean root Plugins tab
+  // (plugin_open == None) and switching back still preserves the original Plugin detail!
+  let tabs_before_nav_pl = m.workspace_tabs.tabs.get().length()
+  t.hold_mods(ui::mod_cmd)
+  t.click(view::Role::Button, label=msg("nav_plugins"))
+  t.hold_mods(0)
+  t.run_shown(150.0)
+  debug_assert(
+    m.workspace_tabs.active_id.get() == pl_bg_tab &&
+      m.plugin_open.get() == Some(first_plugin.id) &&
+      m.workspace_tabs.tabs.get().length() == tabs_before_nav_pl + 1,
+    "Cmd+click left-nav Plugins kept active Plugin detail tab untouched",
+  )
+  let pl_root_tab = m.workspace_tabs.tabs.get()[tabs_before_nav_pl].id
+  m.act(comma_app_state::AppAction::WorkspaceTabs(comma_app_state::WorkspaceTabAct::Select(pl_root_tab)))
+  t.run_shown(150.0)
+  debug_assert(m.plugin_open.get() is None, "selecting Cmd+clicked left-nav root Plugins tab resets plugin_open to None")
+  m.act(comma_app_state::AppAction::WorkspaceTabs(comma_app_state::WorkspaceTabAct::Select(pl_bg_tab)))
+  t.run_shown(150.0)
+  debug_assert(m.plugin_open.get() == Some(first_plugin.id), "switching back restores Plugin detail")
+
+  // ChatSidebar link with Cmd held: click real rendered chat link in Task chat and verify active sidebar tab is preserved
+  m.act(comma_app_state::AppAction::Navigate(m.task_detail_route("t-chip-1")))
+  m.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::OpenBrowserTab("https://docs.example.com/start")))
+  t.run_shown(150.0)
+  let active_sb_bid = m.ui.browser_at.get()
+  let (lx, ly) = clh_at(t, "the invite")
+  t.hold_mods(ui::mod_cmd)
+  t.tap(lx, ly)
+  t.hold_mods(0)
+  t.run_shown(150.0)
+  debug_assert(
+    m.ui.browser_at.get() == active_sb_bid &&
+      m.sidebar_view().active() == "page:\{active_sb_bid}" &&
+      m.sidebar.tabs.get().length() == 1,
+    "Cmd+click rendered chat link added background SideTab without stealing active sidebar tab",
+  )
+
+  comma_ui::set_chrome_mode(comma_ui::ScopeMode::ScopeAuto)
+  ui::set_pointing(None)
+  t.dispose()
+
+  // 5. Narrow single-column Inbox (w=760.0): expanding list then Cmd+clicking a task row MUST NOT trigger split.reveal()
+  comma_ui::set_chrome_mode(comma_ui::ScopeMode::ScopeLight)
+  ui::set_pointing(Some(ui::Pointing::Mouse))
+  let inb_tasks = [
+    comma_app_state::TaskItem::{
+      ..comma_app_state::fixture_tasks()[0],
+      id: "t-inb-1",
+      title: "Alpha Incident",
+    },
+    comma_app_state::TaskItem::{
+      ..comma_app_state::fixture_tasks()[0],
+      id: "t-inb-2",
+      title: "Beta Incident",
+    },
+  ]
+  let mn = comma_app_state::AppModel::new(
+    route=comma_app_state::Route::InboxOpen("t-inb-1"),
+    tasks=inb_tasks,
+    platform=comma_app_state::Platform::MacOS,
+    w=760.0,
+    h=900.0,
+  )
+  mn.set_workspace_tabs_enabled(true)
+  let tn = ui::Tester::tree(fn(root : view::View) { app_root(root, mn) }, w=760.0, h=900.0)
+  tn.run_shown(200.0)
+  // Expand the narrow Inbox list (shows list over detail in single-column mode).
+  mn.act(comma_app_state::AppAction::TogglePageSidebar)
+  tn.run_shown(200.0)
+  debug_assert(
+    match mn.page_side.get() {
+      Some(ps) => ps.shown
+      None => false
+    },
+    "narrow Inbox list expanded before Cmd+click",
+  )
+  let inb_tabs_before = mn.workspace_tabs.tabs.get().length()
+  let inb_act_before = mn.workspace_tabs.active_id.get()
+  tn.hold_mods(ui::mod_cmd)
+  tn.click(view::Role::Button, label=inbox_task_label(mn, inb_tasks[1]))
+  tn.hold_mods(0)
+  tn.run_shown(200.0)
+  debug_assert(
+    mn.workspace_tabs.active_id.get() == inb_act_before &&
+      mn.route.get() == comma_app_state::Route::InboxOpen("t-inb-1") &&
+      mn.workspace_tabs.tabs.get().length() == inb_tabs_before + 1 &&
+      match mn.page_side.get() {
+        Some(ps) => ps.shown
+        None => false
+      },
+    "narrow Inbox Cmd+click opened background tab without collapsing list via split.reveal()",
+  )
+  tn.dispose()
+
+  // 6. Cross-space widget reply card & standalone screen_link_card real Cmd+click
+  let mc = comma_app_state::AppModel::new(
+    route=comma_app_state::Route::Home,
+    platform=comma_app_state::Platform::MacOS,
+    w=1440.0,
+    h=900.0,
+  )
+  mc.set_workspace_tabs_enabled(true)
+  let w_eng = comma_app_state::HomeWidget::{
+    ..comma_app_state::HomeWidget::new(
+      "w-eng-1",
+      "sp-eng",
+      comma_app_state::HomeWidgetKind::HomeBuiltin("meetings"),
+      comma_app_state::WidgetSize::Small,
+      title="Deploy Board",
+    ),
+    kept: true,
+  }
+  mc.act(comma_app_state::AppAction::Spaces(comma_app_state::SpacesAct::SpacesRows(
+    comma_app_state::HomeLayout::{ key: "ws-1", dismissed: [], dismissed_loops: [], spaces: [sp_home, sp_eng], widgets: [w_eng] },
+    true,
+    0,
+    "",
+  )))
+  mc.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::DevicesLoaded(comma_app_state::DevicesFeed::{
+    ..mc.devices.get(),
+    workspace: "ws-1",
+    rows: [
+      comma_app_state::DeviceRow::{
+        id: "dev-1",
+        name: "Mac Display",
+        kind: "computer",
+        connected: true,
+        access: "full",
+        station_id: "st-1",
+        link: "",
+        screen_view: true,
+        tasks_readiness: "ready",
+        task_models: [],
+        os: "macos",
+        source: "",
+        hostname: "",
+        cpu_model: "",
+        memory_gb: 0,
+        os_version: "",
+        disconnected_at: 0L,
+        runtimes: [],
+      },
+    ],
+  })))
+  mc.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::OpenBrowserTab("https://docs.example.com/start")))
+  let mc_bid = mc.ui.browser_at.get()
+  let tc = ui::Tester::tree(fn(root : view::View) {
+    let _ = root.box(fn(box_ : view::View) {
+      let _ = w2_user_widget_reply_card(box_, "w-eng-1", "Meetings", "meetings", "Engineering", model=mc)
+      screen_link_card(box_, mc, ScreenLink::{ device: "dev-1", screen: "display", label: "Mac Display" })
+    })
+  }, w=600.0, h=400.0)
+  tc.run_shown(150.0)
+  tc.hold_mods(ui::mod_cmd)
+  tc.click(view::Role::Button, label="Meetings, Engineering")
+  tc.click(view::Role::Button, label="Mac Display · " + msg("remote_screen_expand"))
+  tc.hold_mods(0)
+  tc.run_shown(150.0)
+  debug_assert(
+    mc.spaces_home.active.get() == "home" &&
+      mc.sidebar_view().active() == "page:\{mc_bid}" &&
+      mc.ui.browser_at.get() == mc_bid &&
+      mc.sidebar.tabs.get().length() == 2,
+    "Cmd+click cross-space widget reply card and screen_link_card: space=\{mc.spaces_home.active.get()} active=\{mc.sidebar_view().active()} bid=\{mc_bid} bat=\{mc.ui.browser_at.get()} tabs=\{mc.sidebar.tabs.get().length()}",
+  )
+  comma_ui::set_chrome_mode(comma_ui::ScopeMode::ScopeAuto)
+  ui::set_pointing(None)
+  tc.dispose()
+}
+
+test "ChatSidebar Cmd+click across Mini App card, sandbox screen expand, coding changes button & menu, and file preview preserves active sidebar web tab" {
+  comma_ui::set_chrome_mode(comma_ui::ScopeMode::ScopeLight)
+  ui::set_pointing(Some(ui::Pointing::Mouse))
+  let cp = cu_port()
+  cp.now.set(ScreenNow::ScreenLive)
+  set_screen_view(Some(cp.port()))
+
+  let m = comma_app_state::AppModel::new(
+    route=comma_app_state::Route::Tasks(comma_app_state::TasksView::Board, None, Some("t-q4")),
+    platform=comma_app_state::Platform::MacOS,
+    w=1440.0,
+    h=900.0,
+  )
+  m.set_workspace_tabs_enabled(true)
+  m.user_id.set("u_lin")
+  tcm_work(m, comma_app_state::WorkFeed::Me("u_lin"))
+  let coding_row = comma_app_state::CodingTask::{
+    ..cs_coding("t-q4"),
+    changes: Some(cpg_changes()),
+    pull_known: true,
+  }
+  tcm_work(m, comma_app_state::WorkFeed::Coding([coding_row]))
+  more_fed(m, comma_app_state::MoreFeed::ChatFiles([
+    comma_app_state::ChatFile::{
+      message: "m1",
+      index: 0,
+      name: "notes.md",
+      mime: "text/markdown",
+      kind: "file",
+      path: "",
+      size: 1024L,
+      local: false,
+      hosted: false,
+    },
+  ]))
+  // Open an active sidebar browser tab first.
+  m.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::OpenBrowserTab("https://docs.example.com/start")))
+  let active_bid = m.ui.browser_at.get()
+  debug_assert(m.sidebar_view().active() == "page:\{active_bid}", "browser tab is initially active")
+
+  let mini_card = comma_app_state::MiniAppCard::{
+    id: "mc-1",
+    app_id: "a-standup",
+    version: 2L,
+    name: "Standup Board",
+    summary: "",
+    conversation_id: "t-q4",
+    group_id: "g-1",
+    review_version: 0L,
+    collab_group: "g-collab",
+    collab_task: "t-collab",
+    gone: "",
+  }
+  let said = cs_thread("t-q4", cs_started).1
+
+  let previous_chat_layer = chat_layer()
+  let t = ui::Tester::tree(fn(root : view::View) {
+    let layer = comma_ui::Layer::new()
+    comma_ui::layer_node(root, layer)
+    set_chat_layer(layer)
+    let f = Frame::{ layer, model: m }
+    let _ = root.box(fn(col : view::View) {
+      let _ = col.fill().gap(view::Live::Is(comma_tokens::space_md))
+      let _ = mini_app_message_card(col, m, mini_card)
+      coding_changes_section(col, f, "t-q4")
+      let _ = plain_button(col, fn() { "Preview notes.md" }, fn() {
+        preview_in_sidebar(m, "att:m1:0")
+      }, fn(b : view::View) {
+        let _ = words_node(b, fn() { "notes.md" }, comma_tokens::type_small, fn() { comma_ui::colors().text_primary })
+      })
+      let _ = col.box(fn(pane : view::View) {
+        let _ = pane.width(view::Live::Is(Some(800.0))).height(view::Live::Is(Some(320.0)))
+        coding_screen_inline(pane, pane, f, "t-q4", fn() { said }, fn() { false })
+      })
+    })
+    coding_screens(f)
+  }, w=1440.0, h=900.0)
+  t.run_for(1200.0)
+
+  // 1. Cmd+click Mini App card cover button
+  t.hold_mods(ui::mod_cmd)
+  t.click(view::Role::Button, label=msg("mini_app_open_beside_chat") + " Standup Board")
+  t.hold_mods(0)
+  // 2. Hover sandbox screen card to reveal overlay buttons, then Cmd+click expand button
+  let sr = t.get(view::Role::Group, label=msg("coding_screen_live")).rect
+  t.move_to(sr.0 + sr.2 * 0.5, sr.1 + sr.3 * 0.5)
+  t.run_for(400.0)
+  t.hold_mods(ui::mod_cmd)
+  let eb = t.get(view::Role::Button, label=msg("remote_screen_expand")).rect
+  t.tap(eb.0 + eb.2 * 0.5, eb.1 + eb.3 * 0.5)
+  // 3. Cmd+click coding changes "+N -M" button
+  let (adds, dels) = comma_app_state::changed_lines(cpg_changes().files)
+  let changes_btn_label = msg("coding_changes_totals", args=[("additions", counted(adds)), ("deletions", counted(dels))]) + " · " + msg("coding_view_changes")
+  t.click(view::Role::Button, label=changes_btn_label)
+  // 4. Cmd+click chat file preview entry
+  t.click(view::Role::Button, label="Preview notes.md")
+  t.hold_mods(0)
+  t.run_shown(150.0)
+
+  // Also test hovering & opening the coding changes overflow menu and Cmd+clicking the "View changes" menu item.
+  let (mx, my) = cpg_middle(t.get(view::Role::Button, label=msg("coding_changes_menu")).rect)
+  t.move_to(mx, my)
+  t.run_for(300.0)
+  t.click(view::Role::Button, label=msg("coding_changes_menu"))
+  t.run_for(300.0)
+  t.hold_mods(ui::mod_cmd)
+  t.click(view::Role::MenuItem, label=msg("coding_view_changes"))
+  t.hold_mods(0)
+  t.run_shown(150.0)
+
+  let sv = m.sidebar_view()
+  let ids : Array[String] = []
+  for item in sv.items {
+    ids.push(item.id())
+  }
+  let ids_s = ids.join(", ")
+  debug_assert(
+    ids.contains("app:a-standup@v2:g-collab/t-collab") &&
+      ids.contains("screen:dev_sbx") &&
+      ids.contains("changes:t-q4") &&
+      ids.contains("file:att:m1:0"),
+    "all 4 background sidebar entries were added to sidebar items: \{ids_s}",
+  )
+  debug_assert(
+    sv.active() == "page:\{active_bid}" &&
+      m.ui.browser_at.get() == active_bid &&
+      m.sidebar_tab.get() == comma_app_state::SidebarTab::Browser &&
+      m.app_running.get() is None,
+    "active sidebar browser tab and app_running stayed untouched after all 4 Cmd+clicks: active=\{sv.active()}",
+  )
+
+  // Verify stored AppTab carries pinned version & collab metadata, and selecting it restores RunMiniAppVersion.
+  let mut app_tab_ok = false
+  for st in m.sidebar.tabs.get() {
+    match st {
+      comma_app_state::SideTab::App(a) if a.app == "a-standup" && a.version == 2L && a.collab_group == "g-collab" && a.collab_task == "t-collab" =>
+        app_tab_ok = true
+      _ => ()
+    }
+  }
+  debug_assert(app_tab_ok, "AppTab retained version=2 and collab metadata")
+  let select_fx = m.dispatch(comma_app_state::AppAction::Sidebar(comma_app_state::SidebarAct::SelectTab("app:a-standup@v2:g-collab/t-collab")))
+  let mut restored_v2 = false
+  for fx in select_fx {
+    match fx {
+      comma_app_state::Effect::RunMiniAppVersion("a-standup", 2L, "t-q4", "g-collab", "t-collab") => restored_v2 = true
+      _ => ()
+    }
+  }
+  debug_assert(restored_v2 && m.app_running.get() == Some("a-standup"), "selecting versioned SideTab::App emitted RunMiniAppVersion(v2)")
+
+  t.dispose()
+  chat_layer_ref.v = previous_chat_layer
+  set_screen_view(None)
+  comma_ui::set_chrome_mode(comma_ui::ScopeMode::ScopeAuto)
+  ui::set_pointing(None)
+}
+
+test "Chat attachment Cmd+click on same-named Markdown plan.md v2 keeps active plan.md v1 tab and content untouched" {
+  let m = comma_app_state::AppModel::new(
+    route=comma_app_state::Route::Tasks(comma_app_state::TasksView::Board, None, Some("t-doc")),
+    platform=comma_app_state::Platform::MacOS,
+    w=1280.0,
+    h=1400.0,
+    tasks=[comma_app_state::TaskItem::{ ..comma_app_state::fixture_tasks()[0], id: "t-doc", title: "Launch plan" }],
+    threads=[("t-doc", [
+      comma_app_state::Message::{ id: "m1", from: "Comma", at_ms: 1796880000000L, parts: [comma_app_state::Part::Markdown("Draft 1")] },
+      comma_app_state::Message::{ id: "m2", from: "Comma", at_ms: 1796883600000L, parts: [comma_app_state::Part::Markdown("Draft 2")] },
+    ])],
+  )
+  let v1 = comma_app_state::ChatFile::{ message: "m1", index: 0, kind: "file", name: "plan.md", mime: "text/markdown", size: 20L, local: false, path: "", hosted: false }
+  let v2 = comma_app_state::ChatFile::{ ..v1, message: "m2", index: 0 }
+  let k1 = comma_app_state::chat_file_key(v1)
+  let k2 = comma_app_state::chat_file_key(v2)
+  more_fed(m, comma_app_state::MoreFeed::ChatFiles([v1, v2]))
+  more_fed(m, comma_app_state::MoreFeed::DocumentSources([("m1", "g", "t-doc"), ("m2", "g", "t-doc")]))
+  more_fed(m, comma_app_state::MoreFeed::Media(k1, comma_app_state::MediaState::MediaHere("# Plan v1\n\nAlpha body.".to_bytes(), "text/markdown")))
+  more_fed(m, comma_app_state::MoreFeed::Media(k2, comma_app_state::MediaState::MediaHere("# Plan v2\n\nBeta body.".to_bytes(), "text/markdown")))
+
+  let t = page(m, w=1280.0, h=1400.0)
+  t.run_for(400.0)
+  let card_label = msg("common_open") + " plan.md"
+  let btns = t.all(view::Role::Button, label=card_label)
+  debug_assert(btns.length() == 2, "rendered both plan.md attachment cards: \{btns.length()}")
+
+  // 1. Normal click on first plan.md (m1) opens sidebar preview on att:m1:0 (earlier version v1).
+  let (x1, y1) = cpg_middle(btns[0].rect)
+  t.tap(x1, y1)
+  t.run_for(300.0)
+  debug_assert(
+    m.right_sidebar_open.get() &&
+      m.sidebar_view().active() == "file:" + k1 &&
+      m.more.preview_tabs.get().tabs == [k1] &&
+      m.more.preview_tabs.get().active == Some(k1) &&
+      t.query(view::Role::Group, label=msg("file_preview_document_earlier")) is Some(_),
+    "normal click opened plan.md v1 (earlier version) in sidebar: active=\{m.sidebar_view().active()}",
+  )
+
+  // 2. Cmd+click on second plan.md (m2) opens att:m2:0 as a separate background tab without replacing att:m1:0.
+  let btns2 = t.all(view::Role::Button, label=card_label)
+  let (x2, y2) = cpg_middle(btns2[1].rect)
+  t.hold_mods(ui::mod_cmd)
+  t.tap(x2, y2)
+  t.hold_mods(0)
+  t.run_for(300.0)
+  let pt = m.more.preview_tabs.get()
+  let pt_tabs_s = pt.tabs.join(",")
+  debug_assert(
+    pt.tabs == [k1, k2] &&
+      pt.active == Some(k1) &&
+      m.sidebar_view().active() == "file:" + k1 &&
+      t.query(view::Role::Group, label=msg("file_preview_document_earlier")) is Some(_),
+    "Cmd+click on same-named plan.md v2 preserved active plan.md v1 tab and content: tabs=\{pt_tabs_s} active=\{m.sidebar_view().active()}",
+  )
+
+  // 3. Without closing k2, normal click (no Cmd) on m2 activates existing k2 tab without creating duplicate [k2, k2].
+  let btns2b = t.all(view::Role::Button, label=card_label)
+  let (x2b, y2b) = cpg_middle(btns2b[1].rect)
+  t.tap(x2b, y2b)
+  t.run_for(300.0)
+  let pt2b = m.more.preview_tabs.get()
+  let pt2b_tabs_s = pt2b.tabs.join(",")
+  debug_assert(
+    pt2b.tabs == [k1, k2] &&
+      pt2b.active == Some(k2) &&
+      m.sidebar_view().active() == "file:" + k2 &&
+      t.query(view::Role::Group, label=msg("file_preview_document_earlier")) is None &&
+      t.query(view::Role::Group, label=msg("file_preview_document_editor")) is Some(_),
+    "normal click on already-open plan.md v2 activated existing tab without duplicating: tabs=\{pt2b_tabs_s} active=\{m.sidebar_view().active()}",
+  )
+
+  // 4. Close k2, then normal click (no Cmd) on m2 still uses doc_opened single-document in-place switching.
+  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::PreviewClose(k2)))
+  t.run_for(200.0)
+  let btns3 = t.all(view::Role::Button, label=card_label)
+  let (x3, y3) = cpg_middle(btns3[1].rect)
+  t.tap(x3, y3)
+  t.run_for(300.0)
+  let pt3 = m.more.preview_tabs.get()
+  let pt3_tabs_s = pt3.tabs.join(",")
+  debug_assert(
+    pt3.tabs == [k2] &&
+      pt3.active == Some(k2) &&
+      m.sidebar_view().active() == "file:" + k2 &&
+      t.query(view::Role::Group, label=msg("file_preview_document_earlier")) is None &&
+      t.query(view::Role::Group, label=msg("file_preview_document_editor")) is Some(_),
+    "normal click on plan.md v2 switched the document tab in place: tabs=\{pt3_tabs_s} active=\{m.sidebar_view().active()}",
+  )
+  t.dispose()
+}

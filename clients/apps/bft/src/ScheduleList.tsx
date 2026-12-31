@@ -398,13 +398,18 @@ export function ScheduleList({
                       expanded={isExpanded}
                       key={key}
                       manage={manage}
-                      onDelete={() =>
-                        schedule.type === "loop"
+                      onDelete={() => {
+                        const rowTitle =
+                          schedule.target === "task"
+                            ? (schedule.task_title ?? undefined)
+                            : (schedule.prompt ?? undefined);
+                        return schedule.type === "loop"
                           ? confirm.ask({
-                              title: t.endTitle,
+                              title: t.endTitle(rowTitle),
                               description:
                                 schedule.target === "task" ? t.endTaskBody : t.endBody,
-                              confirmLabel: t.end,
+                              cancelLabel: t.keepLoop,
+                              confirmLabel: t.endConfirm,
                               action: () =>
                                 api
                                   .manageLoop(org, schedule.project, schedule.id, "end")
@@ -412,16 +417,17 @@ export function ScheduleList({
                                   .then(onChanged),
                             })
                           : confirm.ask({
-                              title: t.deleteTitle,
+                              title: t.deleteTitle(rowTitle),
                               description: t.deleteBody,
-                              confirmLabel: t.delete,
+                              cancelLabel: t.keepSchedule,
+                              confirmLabel: t.deleteConfirm,
                               action: () =>
                                 api
                                   .deleteSchedule(org, schedule.project, schedule.id)
                                   .then(() => undefined, settle)
                                   .then(onChanged),
-                            })
-                      }
+                            });
+                      }}
                       onEdit={() => setEditing(schedule)}
                       onPause={(paused) =>
                         write.run(

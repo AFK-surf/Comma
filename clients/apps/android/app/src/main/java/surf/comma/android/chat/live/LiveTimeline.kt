@@ -156,6 +156,10 @@ class MessageWriters(
 
 /** Display strings the mapping needs; the defaults are only for tests. */
 data class LiveLabels(
+    val meetingWaiting: String = "Meeting detected. Waiting for recording.",
+    val meetingSaved: String = "Meeting recording saved.",
+    val meetingOff: String = "Meeting audio saved. Smart summary is off.",
+    val meetingFailed: String = "Could not import the meeting recording from the desktop device after retries. Keep Comma open on the recording device, or upload the audio file directly to this task.",
     val replyErrorTitle: String = "回复出错了",
     val replyErrorDetail: String = "请稍后再试。",
     val interactiveUnavailable: String = "交互内容暂不可用",
@@ -391,7 +395,7 @@ private class RowBuilder(
     fun message(key: String, message: LiveMessage, labels: LiveLabels, replyPreview: ReplyPreviewRef? = null) {
         val start = rows.size
         messageEntries[message.messageId] = key
-        messageRows(key, message, labels)
+        messageRows(key, message.forDisplay(labels, bubble = true), labels)
         if (rows.size > start) {
             entryRows[key] = rows[start].id
             if (replyPreview != null && rows[start].cardKind == null) {
@@ -885,7 +889,7 @@ private fun resolveReplyPreviews(
                             it.messageId == rootId || it.messageId == message.replyToMessageId
                         }
                         val quoted = if (preview != null) {
-                            collapseReplyQuote(preview.text)
+                            collapseReplyQuote(meetingExcerpt(preview.text)?.label(labels) ?: preview.text)
                                 .ifEmpty { preview.attachmentName?.trim().orEmpty() }
                                 .ifEmpty { labels.replyAttachment }
                         } else {
@@ -1076,10 +1080,51 @@ fun entryText(
     state: ConversationState, key: String, tasks: KnownTasks = KnownTasks(), labels: LiveLabels = LiveLabels(),
 ): String? = state.timeline.firstOrNull { it.key == key }?.let { entryText(it, tasks, labels) }
 
+internal enum class MeetingExcerpt(val resource: Int) {
+    WAITING(surf.comma.android.R.string.meeting_context_awaiting_recording),
+    SAVED(surf.comma.android.R.string.meeting_recording_saved),
+    OFF(surf.comma.android.R.string.meeting_recording_saved_summary_off),
+    FAILED(surf.comma.android.R.string.meeting_recording_import_failed);
+
+    fun label(labels: LiveLabels): String = when (this) {
+        WAITING -> labels.meetingWaiting
+        SAVED -> labels.meetingSaved
+        OFF -> labels.meetingOff
+        FAILED -> labels.meetingFailed
+    }
+}
+
+internal fun meetingExcerpt(text: String): MeetingExcerpt? {
+    val body = text.trim()
+    return when {
+        body == "Meeting detected. Waiting for recording." -> MeetingExcerpt.WAITING
+        body.startsWith(RECORDING_PROMPT) -> MeetingExcerpt.SAVED
+        body == "Meeting audio saved. Smart summary is off." -> MeetingExcerpt.OFF
+        body.startsWith("Could not import the meeting recording from the desktop device after retries.") -> MeetingExcerpt.FAILED
+        else -> null
+    }
+}
+
+private const val RECORDING_PROMPT = "Process this saved meeting recording"
+
+private fun LiveMessage.forDisplay(labels: LiveLabels, bubble: Boolean = false): LiveMessage {
+    if (platformSource != null || messageType !in setOf("meeting_context", "meeting_recording", "meeting_recording_failed")) return this
+    val body = parts.filterIsInstance<MessagePart.Text>().joinToString("\n") { it.text }.trim()
+    val notice = when {
+        messageType == "meeting_recording_failed" -> labels.meetingFailed
+        messageType == "meeting_context" && body == "Meeting detected. Waiting for recording." -> labels.meetingWaiting
+        messageType == "meeting_recording" && body == "Meeting audio saved. Smart summary is off." -> labels.meetingOff
+        messageType == "meeting_recording" && body.startsWith(RECORDING_PROMPT) ->
+            if (bubble && attachments.isNotEmpty()) "" else labels.meetingSaved
+        else -> return this
+    }
+    return copy(parts = if (notice.isEmpty()) emptyList() else listOf(MessagePart.Text(notice)), markdown = null)
+}
+
 private fun entryText(entry: TimelineEntry, tasks: KnownTasks, labels: LiveLabels): String = when (entry) {
     is TimelineEntry.Message -> buildString {
         val words = HashMap<Int, String>()
-        val message = entry.message
+        val message = entry.message.forDisplay(labels)
         inlineTasks(message.markdown?.let(::JSONArray) ?: partsTree(message.parts), message.parts, labels, tasks, words)
         message.parts.forEachIndexed { index, part ->
             when (part) {
@@ -1105,7 +1150,7 @@ fun entryBlocks(
     state: ConversationState, key: String, tasks: KnownTasks = KnownTasks(), labels: LiveLabels = LiveLabels(),
 ): List<MessageContent>? {
     val entry = state.timeline.firstOrNull { it.key == key } ?: return null
-    val message = (entry as? TimelineEntry.Message)?.message
+    val message = (entry as? TimelineEntry.Message)?.message?.forDisplay(labels)
     val markdown = message?.markdown
         ?: return listOf(MessageContent.Paragraph(MarkdownText.plain(entryText(entry, tasks, labels))))
     return MarkdownTree.blocks(inlineTasks(JSONArray(markdown), message.parts, labels, tasks)) { element ->

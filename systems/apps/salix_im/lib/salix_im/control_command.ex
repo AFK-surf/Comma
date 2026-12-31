@@ -128,6 +128,7 @@ defmodule SalixIM.ControlCommand do
   require Logger
 
   alias SalixIM.GroupDirectory
+  alias SalixIM.Locale
   alias SalixIM.Ports.AgentControl
   alias SalixIM.Ports.AgentWorkspace
   alias SalixIM.ProviderConnects
@@ -179,6 +180,20 @@ defmodule SalixIM.ControlCommand do
   • help — this list
   """
 
+  @help_zh """
+  支持的指令（需放入 salix-command 块中发送）：
+  • status — 查看模型、上下文代次与用量、缓存状态
+  • schedules — 查看当前分组的公开定时任务与后台循环
+  • handover — 立即开启新的上下文代次（保持同一会话，由 Agent 按需回读上下文）
+  • handover auto on、off 或 default — 设置本会话冷缓存自动切换策略
+  • clear — 开启全新的上下文代次，默认不回读历史内容（保持同一会话）
+  • compact — handover 的旧称
+  • ls PATH — 列出工作区目录，例如 ls / 或 ls /artifacts
+  • cat PATH — 查看工作区文件内容
+  使用 ls 与 cat 前需先在控制台开启本分组的 VFS 指令权限。
+  • help — 显示此帮助列表
+  """
+
   @type command ::
           :status
           | :schedules
@@ -220,9 +235,13 @@ defmodule SalixIM.ControlCommand do
   """
   @spec parse(term()) :: parsed() | :none
   def parse(content) when is_binary(content) do
-    case Regex.named_captures(@block_regex, content) do
-      %{"body" => body} -> parse_body(body)
-      nil -> :none
+    if :binary.match(content, "<salix-command>") == :nomatch do
+      :none
+    else
+      case Regex.named_captures(@block_regex, content) do
+        %{"body" => body} -> parse_body(body)
+        nil -> :none
+      end
     end
   end
 
@@ -412,8 +431,12 @@ defmodule SalixIM.ControlCommand do
   # allowance. One pool would let the parked work starve the apology for it.
   defp respond_busy(agent_id, metadata) do
     text =
-      "Salix is running too many commands right now and did not start this one. " <>
-        "Please try again shortly."
+      if Locale.zh?(metadata["locale"]) do
+        "当前正在执行的指令过多，本次未启动，请稍后再试。"
+      else
+        "Salix is running too many commands right now and did not start this one. " <>
+          "Please try again shortly."
+      end
 
     observability = SystemsObservability.Context.capture()
 
@@ -447,9 +470,11 @@ defmodule SalixIM.ControlCommand do
   def run(group_id, parsed, metadata, agent_id, session_id)
       when is_binary(group_id) and is_map(metadata) and is_binary(agent_id) and
              is_binary(session_id) do
+    zh? = Locale.zh?(metadata["locale"])
+
     text =
       provider_text(group_id, parsed, metadata) ||
-        execute_for_group(group_id, parsed, agent_id, session_id)
+        execute_for_group(group_id, parsed, agent_id, session_id, zh?)
 
     log(group_id, parsed, metadata, :executed)
     respond(agent_id, metadata, text)
@@ -465,110 +490,169 @@ defmodule SalixIM.ControlCommand do
   defp provider_text(_group_id, _parsed, _metadata), do: nil
 
   # Read the current group setting inside the execution task, not at enqueue time.
-  defp execute_for_group(group_id, {:ok, {command, _path}} = parsed, agent_id, session_id)
+  defp execute_for_group(group_id, {:ok, {command, _path}} = parsed, agent_id, session_id, zh?)
        when command in [:ls, :cat] do
     case GroupDirectory.get_group(group_id) do
       {:ok, %{"control_command_vfs_enabled" => true}} ->
-        execute(parsed, agent_id, session_id)
+        execute(parsed, agent_id, session_id, zh?)
 
       _ ->
-        "VFS control commands are disabled for this agent group. " <>
-          "Enable VFS control commands in the Salix dashboard group overview to use ls or cat."
+        if zh? do
+          "当前分组未开启 VFS 控制指令权限，请在控制台的分组概览中开启后再使用 ls 或 cat。"
+        else
+          "VFS control commands are disabled for this agent group. " <>
+            "Enable VFS control commands in the Salix dashboard group overview to use ls or cat."
+        end
     end
   end
 
-  defp execute_for_group(group_id, {:ok, :schedules}, agent_id, _session_id),
-    do: SalixIM.ControlCommand.Schedules.render(group_id, agent_id)
+  defp execute_for_group(group_id, {:ok, :schedules}, agent_id, _session_id, zh?),
+    do: SalixIM.ControlCommand.Schedules.render(group_id, agent_id, locale: if(zh?, do: "zh-CN"))
 
-  defp execute_for_group(_group_id, parsed, agent_id, session_id),
-    do: execute(parsed, agent_id, session_id)
+  defp execute_for_group(_group_id, parsed, agent_id, session_id, zh?),
+    do: execute(parsed, agent_id, session_id, zh?)
 
-  defp execute({:error, {:unknown_command, name}}, _agent_id, _session_id),
-    do: String.trim("Unknown Salix command: #{display_name(name)}\n\n" <> @help)
+  defp execute({:error, {:unknown_command, name}}, _agent_id, _session_id, true),
+    do: String.trim("未知指令：#{display_name(name, true)}\n\n" <> @help_zh)
 
-  defp execute({:error, {:missing_path, name}}, _agent_id, _session_id),
+  defp execute({:error, {:unknown_command, name}}, _agent_id, _session_id, false),
+    do: String.trim("Unknown Salix command: #{display_name(name, false)}\n\n" <> @help)
+
+  defp execute({:error, {:missing_path, name}}, _agent_id, _session_id, true),
+    do: String.trim("指令 #{name} 需要提供路径，例如 #{name} /artifacts\n\n" <> @help_zh)
+
+  defp execute({:error, {:missing_path, name}}, _agent_id, _session_id, false),
     do: String.trim("Salix command #{name} needs a path, e.g. #{name} /artifacts\n\n" <> @help)
 
-  defp execute({:error, {:bad_argument, "schedules"}}, _agent_id, _session_id),
+  defp execute({:error, {:bad_argument, "schedules"}}, _agent_id, _session_id, true),
+    do: String.trim("指令 schedules 不接受参数。\n\n" <> @help_zh)
+
+  defp execute({:error, {:bad_argument, "schedules"}}, _agent_id, _session_id, false),
     do: String.trim("Salix command schedules takes no argument.\n\n" <> @help)
 
-  defp execute({:error, {:bad_argument, name}}, _agent_id, _session_id),
+  defp execute({:error, {:bad_argument, name}}, _agent_id, _session_id, true),
+    do: String.trim("指令 #{name} 不接受参数，或仅支持 auto on / off / default。\n\n" <> @help_zh)
+
+  defp execute({:error, {:bad_argument, name}}, _agent_id, _session_id, false),
     do:
       String.trim(
         "Salix command #{name} takes no argument, or auto on, off, or default.\n\n" <> @help
       )
 
-  defp execute({:ok, :help}, _agent_id, _session_id), do: String.trim(@help)
+  defp execute({:ok, :help}, _agent_id, _session_id, true), do: String.trim(@help_zh)
+  defp execute({:ok, :help}, _agent_id, _session_id, false), do: String.trim(@help)
 
-  defp execute({:ok, :status}, agent_id, session_id) do
+  defp execute({:ok, :status}, agent_id, session_id, zh?) do
     case AgentControl.session_status(agent_id, session_id) do
-      {:ok, status} -> status_text(status)
-      {:error, reason} -> "Salix status is unavailable right now — #{failure(:status, reason)}."
+      {:ok, status} ->
+        status_text(status, zh?)
+
+      {:error, reason} ->
+        if zh?,
+          do: "暂时无法获取当前状态 — #{failure(:status, reason, true)}。",
+          else: "Salix status is unavailable right now — #{failure(:status, reason, false)}."
     end
   end
 
-  defp execute({:ok, :compact}, agent_id, session_id),
+  defp execute({:ok, :compact}, agent_id, session_id, true),
     do:
-      "compact is now handover: no summary is written; a new context generation starts.\n" <>
-        handover(agent_id, session_id, "afresh")
+      "compact 已更名为 handover，切换时不会生成摘要。\n" <>
+        handover(agent_id, session_id, "afresh", true)
 
-  defp execute({:ok, :handover}, agent_id, session_id),
-    do: handover(agent_id, session_id, "afresh")
+  defp execute({:ok, :compact}, agent_id, session_id, false),
+    do:
+      "compact is now handover. It does not write a summary.\n" <>
+        handover(agent_id, session_id, "afresh", false)
 
-  defp execute({:ok, :clear}, agent_id, session_id),
-    do: handover(agent_id, session_id, "clear")
+  defp execute({:ok, :handover}, agent_id, session_id, zh?),
+    do: handover(agent_id, session_id, "afresh", zh?)
 
-  defp execute({:ok, {:handover_auto, choice}}, agent_id, session_id) do
+  defp execute({:ok, :clear}, agent_id, session_id, zh?),
+    do: handover(agent_id, session_id, "clear", zh?)
+
+  defp execute({:ok, {:handover_auto, choice}}, agent_id, session_id, zh?) do
     case AgentControl.set_handover_cold_cache(agent_id, session_id, choice) do
       {:ok, _result} ->
-        case choice do
-          true -> "Cold-cache handover is on for this session."
-          false -> "Cold-cache handover is off for this session."
-          nil -> "Cold-cache handover follows the Group default for this session."
+        case {choice, zh?} do
+          {true, true} -> "已为本会话开启冷缓存自动切换。"
+          {false, true} -> "已为本会话关闭冷缓存自动切换。"
+          {nil, true} -> "本会话的冷缓存自动切换已恢复跟随分组默认设置。"
+          {true, false} -> "Cold-cache handover is on for this session."
+          {false, false} -> "Cold-cache handover is off for this session."
+          {nil, false} -> "Cold-cache handover follows the Group default for this session."
         end
 
       {:error, reason} ->
-        "Handover setting failed — #{failure(:handover, reason)}."
+        if zh?,
+          do: "更新切换策略失败 — #{failure(:handover, reason, true)}。",
+          else: "Handover setting failed — #{failure(:handover, reason, false)}."
     end
   end
 
-  defp execute({:ok, {:ls, path}}, agent_id, _session_id) do
+  defp execute({:ok, {:ls, path}}, agent_id, _session_id, zh?) do
     case AgentWorkspace.list(agent_id, path) do
-      {:ok, entries} -> ls_text(path, entries)
+      {:ok, entries} ->
+        ls_text(path, entries, zh?)
+
       # `ls` on a file names the file, the way a shell does, instead of
       # pretending the path does not exist.
-      {:file, entry} -> "#{path} (#{bytes(entry["size"])})"
-      {:error, :not_found} -> "No such path: #{path}"
-      {:error, reason} -> "Salix could not list #{path} — #{failure(:ls, reason)}."
+      {:file, entry} ->
+        "#{path} (#{bytes(entry["size"], zh?)})"
+
+      {:error, :not_found} ->
+        if zh?, do: "路径不存在：#{path}", else: "No such path: #{path}"
+
+      {:error, reason} ->
+        if zh?,
+          do: "无法列出 #{path} — #{failure(:ls, reason, true)}。",
+          else: "Salix could not list #{path} — #{failure(:ls, reason, false)}."
     end
   end
 
-  defp execute({:ok, {:cat, path}}, agent_id, _session_id) do
+  defp execute({:ok, {:cat, path}}, agent_id, _session_id, zh?) do
     # The manifest is consulted BEFORE the body is fetched, so a directory and
     # a missing path are told apart. Reading first cannot: a directory has no
     # manifest entry of its own, so it fails exactly like a typo, and the
     # sender is left guessing which of the two they did.
     case AgentWorkspace.list(agent_id, path) do
-      {:file, _entry} -> cat_text(agent_id, path)
-      {:ok, _entries} -> "#{path} is a directory — list it with: ls #{path}"
-      {:error, :not_found} -> "No such file: #{path}"
-      {:error, reason} -> "Salix could not read #{path} — #{failure(:cat, reason)}."
+      {:file, _entry} ->
+        cat_text(agent_id, path, zh?)
+
+      {:ok, _entries} ->
+        if zh?,
+          do: "#{path} 是一个目录，请使用 ls #{path} 查看。",
+          else: "#{path} is a directory — list it with: ls #{path}"
+
+      {:error, :not_found} ->
+        if zh?, do: "文件不存在：#{path}", else: "No such file: #{path}"
+
+      {:error, reason} ->
+        if zh?,
+          do: "无法读取 #{path} — #{failure(:cat, reason, true)}。",
+          else: "Salix could not read #{path} — #{failure(:cat, reason, false)}."
     end
   end
 
-  defp cat_text(agent_id, path) do
+  defp cat_text(agent_id, path, zh?) do
     case AgentWorkspace.read_stream(agent_id, path) do
       {:ok, _stream, 0, _filename} ->
-        "#{path} is empty (0 bytes)."
+        if zh?, do: "#{path} 为空文件（0 字节）。", else: "#{path} is empty (0 bytes)."
 
       {:ok, stream, size, _filename} ->
         case head_bytes(stream, @cat_max_bytes) do
-          {:ok, head} -> cat_body(path, head, size)
-          {:error, reason} -> "Salix could not read #{path} — #{failure(:cat, reason)}."
+          {:ok, head} ->
+            cat_body(path, head, size, zh?)
+
+          {:error, reason} ->
+            if zh?,
+              do: "无法读取 #{path} — #{failure(:cat, reason, true)}。",
+              else: "Salix could not read #{path} — #{failure(:cat, reason, false)}."
         end
 
       {:error, reason} ->
-        "Salix could not read #{path} — #{failure(:cat, reason)}."
+        if zh?,
+          do: "无法读取 #{path} — #{failure(:cat, reason, true)}。",
+          else: "Salix could not read #{path} — #{failure(:cat, reason, false)}."
     end
   end
 
@@ -595,18 +679,32 @@ defmodule SalixIM.ControlCommand do
       {:error, {:unavailable, {:stream_read_failed, {kind, reason}}}}
   end
 
-  defp cat_body(path, head, size) do
+  defp cat_body(path, head, size, zh?) do
     truncated_at_cap? = byte_size(head) == @cat_max_bytes and byte_size(head) < size
 
     case text_head(head, truncated_at_cap?) do
       :not_text ->
-        "#{path} (#{bytes(size)}) is not UTF-8 text, so it cannot be shown in chat."
+        if zh? do
+          "#{path}（#{bytes(size, true)}）不是 UTF-8 文本文件，无法在对话中显示。"
+        else
+          "#{path} (#{bytes(size, false)}) is not UTF-8 text, so it cannot be shown in chat."
+        end
 
       {:ok, text} ->
         header =
-          if byte_size(head) < size,
-            do: "#{path} (#{bytes(size)}, showing the first #{bytes(byte_size(head))})",
-            else: "#{path} (#{bytes(size)})"
+          cond do
+            byte_size(head) < size and zh? ->
+              "#{path}（#{bytes(size, true)}，仅展示前 #{bytes(byte_size(head), true)}）"
+
+            byte_size(head) < size ->
+              "#{path} (#{bytes(size, false)}, showing the first #{bytes(byte_size(head), false)})"
+
+            zh? ->
+              "#{path}（#{bytes(size, true)}）"
+
+            true ->
+              "#{path} (#{bytes(size, false)})"
+          end
 
         header <> "\n" <> text
     end
@@ -636,22 +734,35 @@ defmodule SalixIM.ControlCommand do
 
   defp text_result(text), do: if(String.contains?(text, <<0>>), do: :not_text, else: {:ok, text})
 
-  defp ls_text(path, []), do: "#{path} is empty."
+  defp ls_text(path, [], true), do: "#{path} 为空。"
+  defp ls_text(path, [], false), do: "#{path} is empty."
 
-  defp ls_text(path, entries) do
+  defp ls_text(path, entries, zh?) do
     shown = Enum.take(entries, @ls_max_entries)
     hidden = length(entries) - length(shown)
-    header = "#{path} (#{number(length(entries))} #{plural(length(entries), "entry", "entries")})"
-    lines = Enum.map(shown, &("• " <> ls_entry(path, &1)))
+
+    header =
+      if zh? do
+        "#{path}（共 #{number(length(entries))} 项）"
+      else
+        "#{path} (#{number(length(entries))} #{plural(length(entries), "entry", "entries")})"
+      end
+
+    lines = Enum.map(shown, &("• " <> ls_entry(path, &1, zh?)))
 
     # A truncated listing that did not say so would read as the whole
     # directory, which is worse than a long message.
-    more = if hidden > 0, do: ["… and #{number(hidden)} more"], else: []
+    more =
+      cond do
+        hidden > 0 and zh? -> ["… 还有 #{number(hidden)} 项未展示"]
+        hidden > 0 -> ["… and #{number(hidden)} more"]
+        true -> []
+      end
 
     Enum.join([header] ++ lines ++ more, "\n")
   end
 
-  defp ls_entry(path, entry) do
+  defp ls_entry(path, entry, zh?) do
     prefix = dir_prefix(path)
     full = trim(entry["path"])
     name = String.replace_prefix(full, prefix, "")
@@ -659,7 +770,7 @@ defmodule SalixIM.ControlCommand do
 
     # Directory entries already carry a trailing `/` from the workspace, which
     # is the only thing distinguishing them in a flat list.
-    if entry["kind"] == "dir", do: name, else: "#{name} (#{bytes(entry["size"])})"
+    if entry["kind"] == "dir", do: name, else: "#{name} (#{bytes(entry["size"], zh?)})"
   end
 
   defp dir_prefix("/"), do: "/"
@@ -671,111 +782,216 @@ defmodule SalixIM.ControlCommand do
   # The reply is chat-facing, so it carries a bounded phrase; the raw reason is
   # logged here because nothing else logs it — `run/5` only records that the
   # command executed, so without this line the detail would exist nowhere.
-  defp failure(kind, reason) do
+  defp failure(kind, reason, zh?) do
     Logger.warning("salix control command #{kind} failed: #{inspect(reason)}")
-    describe(reason)
+    describe(reason, zh?)
   end
 
-  defp handover(agent_id, session_id, mode) do
+  defp handover(agent_id, session_id, mode, zh?) do
     case AgentControl.handover_session(agent_id, session_id, mode) do
       {:ok, %{"status" => "handed_over"}} ->
-        "Started a new context generation (same session).\n" <> context_line(agent_id, session_id)
+        line =
+          if zh?,
+            do: "已开启新的上下文代次（保持同一会话）。\n",
+            else: "Started a new context generation (same session).\n"
 
-      {:ok, %{"status" => status} = result} ->
-        "Handover did not run (#{status}#{handover_reason(result)}).\n" <>
-          context_line(agent_id, session_id)
+        line <> context_line(agent_id, session_id, zh?)
+
+      {:ok, %{"status" => status} = result} when status in ["noop", "skipped"] ->
+        reason = handover_reason(result["reason"], zh?)
+
+        line =
+          if zh?,
+            do: "未执行上下文切换：#{reason}。\n",
+            else: "Handover did not run. #{reason}.\n"
+
+        line <> context_line(agent_id, session_id, zh?)
 
       {:ok, _result} ->
-        "Handover finished.\n" <> context_line(agent_id, session_id)
+        line = if zh?, do: "暂时无法确认上下文切换结果。\n", else: "The handover result is unknown.\n"
+        line <> context_line(agent_id, session_id, zh?)
 
       {:error, :compact_result_wait_timeout} ->
-        "The handover result is not available yet. The result wait timed out, " <>
-          "but the handover may still complete. Use status to check the session."
+        if zh? do
+          "暂时未能获取切换结果（等待超时），但切换仍可能在后台完成，请稍后发送 status 查看会话状态。"
+        else
+          "The handover result is not available yet. The result wait timed out, " <>
+            "but the handover may still complete. Use status to check the session."
+        end
 
       {:error, reason} ->
-        "Handover failed — #{failure(:handover, reason)}."
+        if zh?,
+          do: "上下文切换失败 — #{failure(:handover, reason, true)}。",
+          else: "Handover failed — #{failure(:handover, reason, false)}."
     end
   end
 
-  defp handover_reason(%{"reason" => reason}) when is_binary(reason) and reason != "",
-    do: ": " <> reason
+  defp handover_reason(reason, zh?) do
+    case reason do
+      "no_new_live_messages" ->
+        if zh?, do: "当前没有新的对话消息", else: "There are no new messages"
 
-  defp handover_reason(_result), do: ""
+      "session_active" ->
+        if zh?, do: "会话仍在处理中", else: "The session is still busy"
 
-  # A best-effort trailer: the handover itself already succeeded, so a status
-  # read that fails afterwards must not turn the reply into a failure report.
-  # It still logs — this is the one failure that would otherwise vanish.
-  defp context_line(agent_id, session_id) do
+      "visible_reply_repair_required" ->
+        if zh?, do: "需要先补发上一条回复", else: "The previous reply must be sent first"
+
+      "below_threshold" ->
+        if zh?, do: "尚未达到切换条件", else: "The handover threshold has not been reached"
+
+      "no_tool_closed_boundary" ->
+        if zh?, do: "工具调用和结果需要保留在同一段上下文中", else: "Tool calls and their results must stay together"
+
+      _ ->
+        if zh?, do: "原因未知", else: "The reason is unknown"
+    end
+  end
+
+  # A failed status read must not change the reported handover outcome.
+  defp context_line(agent_id, session_id, zh?) do
     case AgentControl.session_status(agent_id, session_id) do
       {:ok, status} ->
-        "Context: " <> context_usage(status)
+        prefix = if zh?, do: "上下文：", else: "Context: "
+        prefix <> context_usage(status, zh?)
 
       {:error, reason} ->
         Logger.warning("salix control command context trailer failed: #{inspect(reason)}")
-        "Context usage is unavailable right now."
+
+        if zh?,
+          do: "暂时无法获取上下文用量。",
+          else: "Context usage is unavailable right now."
     end
   end
 
-  defp status_text(status) do
+  defp status_text(status, true) do
     """
-    Salix status
-    • Model: #{model_label(status)}
-    • Context: #{context_usage(status)}
-    • Generation: #{generation_label(status)}
-    • Cache: #{cache_label(status)}
-    • Messages: #{messages_label(status)}
-    • Session: #{session_label(status)}
+    会话状态
+    • 模型：#{model_label(status, true)}
+    • 上下文：#{context_usage(status, true)}
+    • 代次：#{generation_label(status, true)}
+    • 缓存：#{cache_label(status, true)}
+    • 消息数：#{messages_label(status, true)}
+    • 会话：#{session_label(status, true)}
     """
     |> String.trim()
   end
 
-  defp session_label(status) do
-    id = blank_default(status["session_id"], "unknown")
+  defp status_text(status, false) do
+    """
+    Salix status
+    • Model: #{model_label(status, false)}
+    • Context: #{context_usage(status, false)}
+    • Generation: #{generation_label(status, false)}
+    • Cache: #{cache_label(status, false)}
+    • Messages: #{messages_label(status, false)}
+    • Session: #{session_label(status, false)}
+    """
+    |> String.trim()
+  end
+
+  defp session_label(status, zh?) do
+    id = blank_default(status["session_id"], if(zh?, do: "未知", else: "unknown"))
 
     state =
-      case trim(status["activity_status"]) do
-        "" -> trim(status["status"])
+      case session_code(status["activity_status"]) do
+        "" -> session_code(status["status"])
         activity -> activity
       end
 
-    if state == "", do: id, else: id <> " (" <> state <> ")"
+    case state do
+      "" -> id
+      _ when zh? -> "#{id}（#{session_state(state, true)}）"
+      _ -> "#{id} (#{session_state(state, false)})"
+    end
   end
 
-  defp model_label(status) do
-    model = blank_default(status["model"], "unknown")
+  defp session_code(nil), do: ""
+  defp session_code(value) when is_binary(value), do: String.trim(value)
+  defp session_code(_value), do: :unknown
+
+  defp session_state(state, zh?) do
+    case state do
+      "idle" -> if zh?, do: "空闲", else: "idle"
+      "active" -> if zh?, do: "处理中", else: "active"
+      "thinking" -> if zh?, do: "思考中", else: "thinking"
+      "execution" -> if zh?, do: "执行中", else: "executing"
+      "messaging" -> if zh?, do: "正在发送消息", else: "sending a message"
+      "waiting" -> if zh?, do: "等待中", else: "waiting"
+      "failed" -> if zh?, do: "失败", else: "failed"
+      "paused" -> if zh?, do: "已暂停", else: "paused"
+      "running" -> if zh?, do: "运行中", else: "running"
+      "error" -> if zh?, do: "出错", else: "error"
+      "stopped" -> if zh?, do: "已停止", else: "stopped"
+      "archived" -> if zh?, do: "已归档", else: "archived"
+      "completed" -> if zh?, do: "已完成", else: "completed"
+      _ -> if zh?, do: "状态未知", else: "unknown"
+    end
+  end
+
+  defp model_label(status, zh?) do
+    model = blank_default(status["model"], if(zh?, do: "未知", else: "unknown"))
     provider = trim(status["provider"])
 
     if provider == "", do: model, else: model <> " (" <> provider <> ")"
   end
 
-  defp generation_label(status) do
+  defp generation_label(status, zh?) do
     case status["generation"] do
       generation when is_integer(generation) -> number(generation)
-      _ -> "unknown"
+      _ -> if zh?, do: "未知", else: "unknown"
     end
   end
 
-  defp cache_label(status) do
-    case status["cache"] do
-      %{"state" => state} = cache ->
-        case cache["pending_handover"] do
-          reason when is_binary(reason) -> "#{state} (handover before the next round: #{reason})"
-          _ -> state
-        end
+  defp cache_label(%{"cache" => cache}, zh?) when is_map(cache) do
+    state =
+      case cache["state"] do
+        "warm" -> if zh?, do: "热缓存", else: "warm"
+        "cold" -> if zh?, do: "冷缓存", else: "cold"
+        "none" -> if zh?, do: "无缓存", else: "none"
+        _ -> if zh?, do: "未知", else: "unknown"
+      end
+
+    case cache["pending_handover"] do
+      reason when is_binary(reason) and reason != "" ->
+        label = pending_reason(reason, zh?)
+
+        if zh?,
+          do: "#{state}（下一轮前将切换上下文：#{label}）",
+          else: "#{state} (handover before the next round: #{label})"
 
       _ ->
-        "unknown"
+        state
     end
   end
 
-  defp context_usage(status) do
+  defp cache_label(_status, zh?), do: if(zh?, do: "未知", else: "unknown")
+
+  defp pending_reason(reason, zh?) do
+    case reason do
+      "context_limit" -> if zh?, do: "上下文即将达到上限", else: "context window nearly full"
+      "context_cap" -> if zh?, do: "上下文已超过软上限", else: "context above the soft cap"
+      "context_overflow" -> if zh?, do: "上下文已超出容量", else: "context window exceeded"
+      "model_or_profile_switch" -> if zh?, do: "模型或配置已更改", else: "model or configuration changed"
+      "cold_cache" -> if zh?, do: "缓存已过期", else: "cache expired"
+      _ -> if zh?, do: "原因未知", else: "unknown reason"
+    end
+  end
+
+  defp context_usage(status, zh?) do
     used = status["estimated_context_tokens"]
     window = status["context_tokens"]
     cap = status["context_cap"]
 
     cond do
+      is_integer(used) and is_integer(window) and window > 0 and is_integer(cap) and zh? ->
+        "#{number(used)} / #{number(window)} tokens（#{percent(used, window)}%，软上限 #{number(cap)}）"
+
       is_integer(used) and is_integer(window) and window > 0 and is_integer(cap) ->
         "#{number(used)} / #{number(window)} tokens (#{percent(used, window)}%, soft cap #{number(cap)})"
+
+      is_integer(used) and is_integer(window) and window > 0 and zh? ->
+        "#{number(used)} / #{number(window)} tokens（#{percent(used, window)}%）"
 
       is_integer(used) and is_integer(window) and window > 0 ->
         "#{number(used)} / #{number(window)} tokens (#{percent(used, window)}%)"
@@ -783,20 +999,32 @@ defmodule SalixIM.ControlCommand do
       is_integer(used) ->
         "#{number(used)} tokens"
 
+      zh? ->
+        "未知"
+
       true ->
         "unknown"
     end
   end
 
-  defp messages_label(status) do
+  defp messages_label(status, zh?) do
     count = status["message_count"]
     compacted = status["compacted_through"]
 
-    base = if is_integer(count), do: number(count), else: "unknown"
+    base =
+      cond do
+        is_integer(count) -> number(count)
+        zh? -> "未知"
+        true -> "unknown"
+      end
 
-    if is_integer(compacted) and compacted > 0,
-      do: base <> " (generation starts after ##{number(compacted)})",
-      else: base
+    if is_integer(compacted) and compacted > 0 do
+      if zh?,
+        do: base <> "（当前代次从 ##{number(compacted)} 之后开始）",
+        else: base <> " (generation starts after ##{number(compacted)})"
+    else
+      base
+    end
   end
 
   # ---- reply ----
@@ -948,17 +1176,25 @@ defmodule SalixIM.ControlCommand do
 
   # ---- formatting ----
 
-  defp display_name(""), do: "(empty)"
-  defp display_name(name), do: name
+  defp display_name("", true), do: "（空）"
+  defp display_name("", false), do: "(empty)"
+  defp display_name(name, _zh?), do: name
 
   defp plural(1, singular, _plural), do: singular
   defp plural(_count, _singular, plural), do: plural
 
-  defp bytes(0), do: "0 bytes"
-  defp bytes(1), do: "1 byte"
-  defp bytes(size) when is_integer(size) and size > 0 and size < 1024, do: "#{number(size)} bytes"
+  defp bytes(0, true), do: "0 字节"
+  defp bytes(0, false), do: "0 bytes"
+  defp bytes(1, true), do: "1 字节"
+  defp bytes(1, false), do: "1 byte"
 
-  defp bytes(size) when is_integer(size) and size > 0 do
+  defp bytes(size, true) when is_integer(size) and size > 0 and size < 1024,
+    do: "#{number(size)} 字节"
+
+  defp bytes(size, false) when is_integer(size) and size > 0 and size < 1024,
+    do: "#{number(size)} bytes"
+
+  defp bytes(size, _zh?) when is_integer(size) and size > 0 do
     {value, unit} =
       cond do
         size < 1024 * 1024 -> {size / 1024, "KB"}
@@ -971,7 +1207,8 @@ defmodule SalixIM.ControlCommand do
 
   # A manifest entry with no size is a shape this module does not control, so
   # it must not render as "0 bytes" — that would claim an empty file.
-  defp bytes(_size), do: "unknown size"
+  defp bytes(_size, true), do: "未知大小"
+  defp bytes(_size, false), do: "unknown size"
 
   defp percent(used, window), do: round(used * 100 / window)
 
@@ -993,13 +1230,26 @@ defmodule SalixIM.ControlCommand do
   # structs — paths, config, provider text — into a customer's Slack channel.
   # Known reasons get a sentence a person can act on; everything else degrades
   # to a bounded atom, with the raw term left to `failure/2`'s log line.
-  defp describe(:internal_runtime_only),
+  defp describe(:internal_runtime_only, true),
+    do: "当前分组运行在外部运行时上，无法通过内置指令管理"
+
+  defp describe(:internal_runtime_only, false),
     do: "this group's agent runs on an external runtime, which Salix does not manage"
 
-  defp describe(:agent_control_not_configured), do: "the agent runtime is not available here"
-  defp describe(reason) when is_atom(reason) and not is_nil(reason), do: to_string(reason)
-  defp describe({reason, _detail}) when is_atom(reason), do: to_string(reason)
-  defp describe(_reason), do: "unavailable"
+  defp describe(:agent_control_not_configured, true), do: "当前运行时暂不可用"
+
+  defp describe(:agent_control_not_configured, false),
+    do: "the agent runtime is not available here"
+
+  defp describe({:compact_failed_hard, _detail}, true), do: "无法创建新的上下文"
+
+  defp describe({:compact_failed_hard, _detail}, false),
+    do: "could not start a new context generation"
+
+  defp describe(_reason, true), do: "服务暂时不可用"
+  defp describe(reason, false) when is_atom(reason) and not is_nil(reason), do: to_string(reason)
+  defp describe({reason, _detail}, false) when is_atom(reason), do: to_string(reason)
+  defp describe(_reason, false), do: "unavailable"
 
   defp blank_default(value, fallback) do
     case trim(value) do

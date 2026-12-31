@@ -975,17 +975,26 @@ Slack 文档（Canvas） & \code{document_text} & 去掉脚本和样式后提取
 工具 & 默认模式 & 说明 \\
 \midrule
 \endhead
+\code{slack.search} & 关键词 & 基于本地消息镜像的确定性关键词检索（支持 \code{in:}、\code{from:}、\code{after:}、\code{before:}、\code{has:file}；含冒号的字面量需加双引号）。 \\
 \code{slack.message_search} & 混合 & 在 Group 所有已连接的 Slack 工作区中检索消息和已处理的文件。 \\
 \code{slack.semantic_search} & 语义 & 同一索引，默认使用语义模式。 \\
 \bottomrule
 \end{longtable}
 
-\textbf{参数：}
+\textbf{参数（\code{slack.search}）：}
+
+\begin{itemize}
+  \item \code{query}：必填关键词查询，最多 8 个词项；支持 \code{OR}、\code{-term}、双引号短语及 \code{in:} / \code{from:} / \code{after:} / \code{before:} / \code{has:file}。
+  \item \code{count}（兼容别名 \code{limit}）：每页条数，1 到 50，默认 30；不可同时传冲突值。
+  \item \code{cursor}、\code{sort}（仅支持 \code{timestamp}）、\code{sort\_dir}（\code{asc} 或 \code{desc}，默认 \code{desc}）。
+\end{itemize}
+
+\textbf{参数（\code{slack.message\_search} / \code{slack.semantic\_search}）：}
 
 \begin{itemize}
   \item \code{query}：查询，1 到 4,096 字节，可以用自然语言。
   \item \code{mode}：\code{keyword}（关键词）、\code{semantic}（语义）或 \code{hybrid}（混合）。
-  \item \code{count}：结果数，1 到 20，默认 10。
+  \item \code{count}（兼容别名 \code{limit}）：结果数，1 到 20，默认 10；不可同时传冲突值。
   \item 可选过滤：\code{channel}（频道 ID）、\code{workspace}、\code{sender}、\code{kind}、\code{oldest}、\code{latest}。
   \item 翻页时只传 \code{cursor}。
 \end{itemize}

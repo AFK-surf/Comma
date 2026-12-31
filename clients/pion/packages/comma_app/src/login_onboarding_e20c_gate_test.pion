@@ -1,6 +1,4 @@
-// Wave E-20C R2 gate tests covering P1-178, P1-115 (incl. P1-3/P1-4 failure recovery), P2-204 (P1-10 real local
-// compute gating), P2-207 (P1-1/P1-2 web-only guest + desktop hide), P1-123 (P1-6/P1-7/P1-8/P1-9 real contracts),
-// P1-240 (P1-5 userId isolation), P2-1 (focus handoff), and P2-2 (recommendations start).
+// Cold start, kept accounts and the first desktop login.
 
 import "comma_app_state"
 import "comma_i18n"
@@ -83,94 +81,37 @@ test "P1-115 / P1-3 / P1-4: kept accounts switch failure resets busy; forget doe
   t.dispose()
 }
 
-test "P1-123 / P1-240 / W1-9: Windows first login auto-triggers desktop onboarding with Connect apps -> Shortcut -> Welcome (no forced Name or macOS Permissions)" {
-  let m = comma_app_state::AppModel::new(route=comma_app_state::Route::Home, platform=comma_app_state::Platform::Windows, tasks=[])
-  let _ = m.dispatch(comma_app_state::AppAction::AccountSwitched("u-win"))
+fn e20c_desktop(platform : comma_app_state::Platform) -> Unit {
+  let m = comma_app_state::AppModel::new(route=comma_app_state::Route::Home, platform~, tasks=[], plugins=[])
+  m.act(comma_app_state::AppAction::AccountSwitched("new"))
   let t = e20c_tree(fn(root : view::View) { app_root(root, m) }, w=1440.0, h=900.0)
   m.act(comma_app_state::AppAction::PrefsReady)
-  // Wait for 3s dim + 880ms Start arrival + 700ms part enter
-  t.run_for(comma_tokens::ms_onboarding_dim + 1600.0)
-  debug_assert((match signals::untracked(fn() { m.more.onboarding.get() }) { Some(o) => o.desktop && o.phase == comma_app_state::OnboardingPhase::Intro; None => false }), "Windows enters desktop onboarding Intro, not Web card")
-  debug_assert(e20c_drawn_has(t, msg("onboarding_intro_title")), "Windows Intro shown")
-
-  t.click(view::Role::Button, label=msg("onboarding_intro_start"))
-  // 150ms leave + 640ms mark travel + 400ms first line -> hurry to Apps card
-  t.run_for(1300.0)
-  t.click(view::Role::Button, label=msg("onboarding_continue"))
-  t.run_for(500.0)
-  debug_assert(e20c_drawn_has(t, msg("onboarding_question_apps")), "Windows reaches Connect apps step")
-
-  t.click(view::Role::Button, label=msg("onboarding_continue"))
-  // 150ms reply + 892ms land + 1000ms bridge + 2500ms recap/beat + 892ms land + 1200ms shortcut beat + 440ms settle
-  t.run_for(8600.0)
-  debug_assert(e20c_drawn_has(t, msg("onboarding_shortcut_eyebrow")) && !e20c_drawn_has(t, msg("onboarding_question_permissions")), "Windows skips forced Name and macOS-only Permissions straight to Shortcut step")
-  t.click(view::Role::Button, label=msg("onboarding_shortcut_skip"))
-  t.run_for(comma_tokens::ms_onboarding_sweep + 800.0)
-  debug_assert(t.query(view::Role::Button, label=msg("onboarding_welcome_action")) is Some(_), "Windows reaches Welcome after Shortcut step")
+  let r = obh_router(t, m)
+  if platform == comma_app_state::Platform::MacOS {
+    debug_assert(r.steps == comma_app_state::ob_all_steps)
+    obh_pass(t)
+    t.run_for(1800.0)
+    let _ = obh_at(m, comma_app_state::ObStep::ObMac)
+  } else {
+    debug_assert(r.steps == [comma_app_state::ObStep::ObTools, comma_app_state::ObStep::ObRouter, comma_app_state::ObStep::ObSpace])
+  }
+  obh_pass(t)
+  t.run_for(1800.0)
+  let _ = obh_at(m, comma_app_state::ObStep::ObSpace)
+  obh_pass(t)
+  t.run_for(1500.0)
+  debug_assert(m.pref("onboardingCompletedUserIds", "") == "new" && m.pref("onboardingResume:new", "") == "")
+  debug_assert(m.route.untracked() == comma_app_state::Route::Home && m.onboarding_handoff_rev.untracked() == 1)
+  debug_assert(m.more.onboarding_v2_show.untracked() == 0 && !m.more.onboarding_v2_leaving.untracked())
   t.dispose()
 }
 
-test "P1-123 / P1-6 / P1-7 / P1-8 / P1-9 / P2-1: real desktop onboarding 6 steps with PATCH confirm, live plugins, real permissions, real Alt+, shortcut & back reset" {
-  let m = comma_app_state::AppModel::new(route=comma_app_state::Route::Home, platform=comma_app_state::Platform::MacOS, tasks=[])
-  let t = e20c_tree(fn(root : view::View) { app_root(root, m) }, w=1440.0, h=900.0)
-  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::OnboardingBegin(true, true)))
-  t.run_for(comma_tokens::ms_onboarding_dim + 1600.0)
-  debug_assert(e20c_drawn_has(t, msg("onboarding_intro_title")), "Step 1: Intro shown")
+test "P1-123 / W1-9: Windows first login reaches Home in three steps" {
+  e20c_desktop(comma_app_state::Platform::Windows)
+}
 
-  // Step 1 -> Step 2 (Connect apps: reads real m.plugins, never fabricates Connected, frameless multi-turn flow with no Back / progress counter)
-  t.click(view::Role::Button, label=msg("onboarding_intro_start"))
-  t.run_for(1300.0)
-  t.click(view::Role::Button, label=msg("onboarding_continue"))
-  t.run_for(500.0)
-  debug_assert(e20c_drawn_has(t, msg("onboarding_question_apps")), "Step 2: Connect apps shown")
-  debug_assert(e20c_drawn_has(t, msg("onboarding_greeting_value")), "Step 2: Comma greeting bubble shown in conversation thread")
-  debug_assert(e20c_drawn_has(t, msg("onboarding_apps_connected")), "live connected plugins from m.plugins render Connected indicator")
-  debug_assert(t.query(view::Role::Button, label=msg("auth_back")) is None, "frameless onboarding has no Back button")
-  debug_assert(!e20c_drawn_has(t, msg("web_intro_step", args=[("current", "2"), ("total", "6")])), "frameless onboarding has no N of M progress counter")
-  t.click(view::Role::Button, label=msg("onboarding_continue"))
-  t.run_for(2300.0)
-  t.click(view::Role::Button, label=msg("onboarding_continue"))
-  t.run_for(500.0)
-
-  // Step 3 (Permissions, straight after Connect apps with no forced naming): clicking Allow never fabricates Allowed; only HostPermissionsLoaded(PermGranted) does
-  debug_assert(e20c_drawn_has(t, msg("onboarding_question_permissions")), "Step 3: Permissions shown")
-  let fx_perm = m.dispatch(comma_app_state::AppAction::RequestHostPermission("screenRecording"))
-  debug_assert(fx_perm == [comma_app_state::Effect::RequestHostPermission("screenRecording")], "requests real host permission")
-  debug_assert(!e20c_drawn_has(t, msg("onboarding_permissions_allowed")), "clicking Allow never fabricates Allowed")
-  t.click(view::Role::Button, label=msg("onboarding_skip_for_now"))
-  // Final turn plays reply (150ms) + 892ms send land -> bridge (1000ms) -> recap (2500ms) + 892ms send land -> shortcut (3500ms) + 440ms recede arm
-  t.run_for(9900.0)
-
-  // Step 5 (Shortcut): reads real default Alt+, (⌥ + , on macOS), wrong key shows hint pill & shakes, real Alt+, holds 800ms then sweeps 1000ms to Welcome
-  debug_assert(e20c_drawn_has(t, msg("onboarding_shortcut_eyebrow")), "Step 5: Shortcut shown")
-  debug_assert(e20c_drawn_has(t, "⌥") && e20c_drawn_has(t, ","), "renders real default Alt+, physical keycaps")
-  t.key(1000 + 120)
-  t.run_for(250.0)
-  debug_assert(t.query(view::Role::Status, label=msg("onboarding_shortcut_wrong", args=[("keys", msg("onboarding_list_pair", args=[("first", "Option"), ("second", msg("onboarding_shortcut_comma"))]))])) is Some(_), "wrong key shows calm shortcut hint pill")
-  t.key(1000 + 44, mods=ui::mod_alt)
-  t.run_for(250.0)
-  debug_assert(e20c_drawn_has(t, msg("onboarding_shortcut_done_title")), "stays on green Beautiful state during 800ms hold")
-  debug_assert(t.query(view::Role::Button, label=msg("onboarding_welcome_action")) is None, "does not skip 800ms hold + 1000ms sweep")
-  t.run_for(comma_tokens::ms_onboarding_shortcut_done + comma_tokens::ms_onboarding_sweep + 400.0)
-  debug_assert(t.query(view::Role::Button, label=msg("onboarding_welcome_action")) is Some(_), "real Alt+, advances after 800ms hold + 1000ms sweep to Step 6 Welcome")
-  debug_assert(t.query(view::Role::Button, label=msg("auth_back")) is None, "Welcome has no Back button")
-
-  // Returning to Shortcut via state action initializes fresh unlit state and Skip is enabled
-  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::OnboardingBack))
-  t.run_for(600.0)
-  debug_assert(t.query(view::Role::Button, label=msg("onboarding_shortcut_skip"), disabled=false) is Some(_), "Skip re-enabled after returning from Welcome")
-  t.click(view::Role::Button, label=msg("onboarding_shortcut_skip"))
-  t.run_for(comma_tokens::ms_onboarding_sweep + 400.0)
-
-  // Finish records completion, increments onboarding_handoff_rev, and gives keyboard focus to Home composer (P2-1)
-  let h0 = signals::untracked(fn() { m.onboarding_handoff_rev.get() })
-  t.click(view::Role::Button, label=msg("onboarding_welcome_action"))
-  t.run_for(comma_tokens::ms_dialog_exit + comma_tokens::ms_onboarding_exit + 300.0)
-  debug_assert(onboarding_completed(m), "finishing desktop onboarding records completion")
-  debug_assert(signals::untracked(fn() { m.onboarding_handoff_rev.get() }) == h0 + 1, "Start chatting announces composer handoff")
-  t.type_text("hello")
-  debug_assert(t.get(view::Role::TextField, label=msg("chat_composer_placeholder")).value == "hello", "direct input reaches composer, focus=" + t.focus_said())
-  t.dispose()
+test "P1-123: macOS first login reaches Home through all four steps" {
+  e20c_desktop(comma_app_state::Platform::MacOS)
 }
 
 test "P1-240 / P1-5: user_id isolation and direct AccountSwitched triggers onboarding for unfinished B" {
@@ -178,19 +119,19 @@ test "P1-240 / P1-5: user_id isolation and direct AccountSwitched triggers onboa
   let _ = m.dispatch(comma_app_state::AppAction::AccountSwitched("u-a"))
   let t = e20c_tree(fn(root : view::View) { app_root(root, m) }, w=1440.0, h=900.0)
   m.act(comma_app_state::AppAction::PrefsReady)
-  t.run_for(comma_tokens::ms_onboarding_dim + 1600.0)
-  debug_assert(e20c_drawn_has(t, msg("onboarding_intro_title")), "account A auto-triggers onboarding")
+  t.run_for(4500.0)
+  debug_assert(m.more.onboarding_v2_show.untracked() > 0 && e20c_drawn_has(t, msg("onboarding_intro_title")), "account A auto-triggers onboarding")
 
   t.click(view::Role::Button, label=msg("onboarding_close"))
-  t.run_for(comma_tokens::ms_dialog_exit + comma_tokens::ms_onboarding_exit + 200.0)
+  t.run_for(1400.0)
   debug_assert(onboarding_completed(m), "account A recorded under user_id u-a")
 
   // Direct SignedIn(A) -> SignedIn(B) switch via AccountSwitched clears A's Exit and triggers B automatically
   let a = signals::untracked(fn() { m.account.get() })
   m.act(comma_app_state::AppAction::AccountLoaded(comma_app_state::Account::{ ..a, email: "maya@example.com" }))
   m.act(comma_app_state::AppAction::AccountSwitched("u-b"))
-  t.run_for(comma_tokens::ms_onboarding_dim + 1600.0)
+  t.run_for(4500.0)
   debug_assert(!onboarding_completed(m), "unfinished account B is not marked completed")
-  debug_assert(e20c_drawn_has(t, msg("onboarding_intro_title")), "unfinished account B auto-triggers onboarding after direct switch")
+  debug_assert(m.more.onboarding_v2_show.untracked() > 0 && e20c_drawn_has(t, msg("onboarding_intro_title")), "unfinished account B auto-triggers onboarding after direct switch")
   t.dispose()
 }

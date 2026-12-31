@@ -1,0 +1,278 @@
+// Home as the onboarding shows it (onboarding_v2_home.pion) against the app's own window, which takes its place in the end:
+// what the one draws the other does, to the last letter. And it is no more than a picture of that window: alone or beside
+// it, it asks for nothing, and takes nothing of what a window has once.
+
+import "comma_app_state"
+import "comma_ui"
+import "signals"
+import "ui"
+import "view"
+
+// (`make` in a window of its own, come to rest; `front`: this app's, else another's is in front and nobody has the keyboard)
+fn ohv_window(make : (view::View) -> Unit, w~ : Double = 1200.0, h~ : Double = 776.0, dark~ : Bool = false, platform~ : Int = 0, front~ : Bool = false) -> ui::Tester {
+  let t = ui::Tester::tree(make, w~, h~, scale=2.0, dark~, platform~, window_inset=true, theme=comma_ui::ui_theme)
+  t.app_state(true, front)
+  t.run_for(2000.0)
+  t
+}
+
+fn ohv_app(m : comma_app_state::AppModel) -> (view::View) -> Unit {
+  fn(root : view::View) { app_root(root, m, traffic_lights=true, workspace_tabs=true) }
+}
+
+// (`draws`: the Space that is being made, with what will stand on it; None: Home as the app has it)
+fn ohv_preview(m : comma_app_state::AppModel, draws : signals::Signal[Option[(comma_app_state::HomeSpace, Array[comma_app_state::HomeWidget])]]) -> (view::View) -> Unit {
+  fn(root : view::View) {
+    let _ = root.box(fn(v : view::View) -> Unit {
+      let _ = v.over(.Is(true))
+      onboarding_home_preview_node(v, m, traffic_lights=true, draws=fn() { draws.get() })
+    })
+  }
+}
+
+fn ohv_none() -> signals::Signal[Option[(comma_app_state::HomeSpace, Array[comma_app_state::HomeWidget])]] {
+  signals::signal(None)
+}
+
+// (a Space as the onboarding drafts it, on what Google and GitHub bring)
+fn ohv_draft(theme : comma_app_state::SpaceTheme) -> (comma_app_state::HomeSpace, Array[comma_app_state::HomeWidget]) {
+  let facts = comma_app_state::ObFacts::{ ..ob_perf_facts(comma_app_state::Platform::MacOS), tools: comma_app_state::ObFact::FactKnown(["google", "github"]) }
+  ob_perf_space(comma_app_state::ObDraft::{ ..ob_perf_draft, name: "Garden", theme }, facts)
+}
+
+// (how many of the lines that say what a frame drew are not the same in both, and the first of them; "" none)
+fn ohv_unlike(a : String, b : String) -> String {
+  if a == b {
+    return ""
+  }
+  let lines = fn(s : String) -> Array[String] {
+    let out : Array[String] = []
+    for line in s.split("\n") {
+      out.push(line.to_string())
+    }
+    out
+  }
+  let (xs, ys) = (lines(a), lines(b))
+  let first : Array[String] = []
+  let mut n = 0
+  for i in 0..<(if xs.length() > ys.length() { xs.length() } else { ys.length() }) {
+    let x = if i < xs.length() { xs[i] } else { "nothing" }
+    let y = if i < ys.length() { ys[i] } else { "nothing" }
+    if x != y {
+      n += 1
+      if first.length() < 4 {
+        first.push("#\{i} \{x}\n     \{y}")
+      }
+    }
+  }
+  "\{n} of \{xs.length()} and \{ys.length()}:\n  \{first.join("\n  ")}"
+}
+
+test "onboarding v2 home: it draws what the app's own window does, whatever its colours, by day and by night" {
+  let wrong : Array[String] = []
+  for size in [(1200.0, 776.0), (900.0, 776.0)] {
+    let (w, h) = size
+    for dark in [false, true] {
+      for name in ["plain", "glacier"] {
+        let m = ob_wire_model(w, h)
+        // (as the system is, here as there)
+        comma_ui::set_dark(None)
+        let home = comma_app_state::HomeSpace::{ ..m.spaces_home.layout.untracked().home(), theme: ob_theme(name) }
+        let _ = m.dispatch(comma_app_state::AppAction::Spaces(comma_app_state::SpacesAct::SpacesUpdate(home)))
+        // (first the picture of it: nothing of the app's own window is there yet to take its colours from)
+        let drawn = fn(make : (view::View) -> Unit) -> String {
+          let t = ohv_window(make, w~, h~, dark~)
+          let text = t.drawn_instances_text()
+          t.dispose()
+          text
+        }
+        let shown = drawn(ohv_preview(m, ohv_none()))
+        let unlike = ohv_unlike(shown, drawn(ohv_app(m)))
+        if unlike != "" {
+          wrong.push("\{w} by \{h}, \{name}, \{if dark { "dark" } else { "light" }}: \{unlike}")
+        }
+      }
+    }
+  }
+  comma_ui::set_dark(Some(false))
+  debug_assert(wrong.length() == 0, wrong.join("\n"))
+}
+
+test "onboarding v2 home: a Space being made is seen in it alone, and made, nothing changes for that, here or in the app's window" {
+  let m = ob_wire_model(1200.0, 776.0)
+  comma_ui::set_dark(None)
+  let draws = ohv_none()
+  let t = ohv_window(ohv_preview(m, draws))
+  let home = t.drawn_instances_text()
+  let tell = fn(now : Option[(comma_app_state::HomeSpace, Array[comma_app_state::HomeWidget])]) {
+    comma_ui::cause(fn() { draws.set(now) })
+    t.run_for(2000.0)
+  }
+  let has = fn() -> (comma_app_state::HomeLayout, String, comma_app_state::ObFact[Int]) {
+    (m.spaces_home.layout.untracked(), m.spaces_home.active.untracked(), signals::untracked(fn() { m.onboarding_facts(true, ob_perf_now) }).spaces)
+  }
+  let was = has()
+  debug_assert(was.2 == comma_app_state::ObFact::FactKnown(1) && t.find("Garden") is None, "one Space of the reader's own, and Home open")
+  let (space, widgets) = ohv_draft(ob_theme("glacier"))
+  tell(Some((space, widgets)))
+  let drawn = t.drawn_instances_text()
+  debug_assert(t.find("Garden") is Some(_) && drawn != home, "it is there, and open")
+  debug_assert(has() == was, "and the app has none of it")
+  // (the server says how Home stands meanwhile: it is on it still, in the app no more than before)
+  let _ = m.dispatch(comma_app_state::AppAction::Spaces(comma_app_state::SpacesAct::SpacesRows(comma_app_state::HomeLayout::{ ..was.0, dismissed: ["clock"] }, true, 0, "")))
+  t.run_for(500.0)
+  let unlike = ohv_unlike(drawn, t.drawn_instances_text())
+  debug_assert(unlike == "", "told of Home meanwhile: \{unlike}")
+  debug_assert(has().2 == was.2 && has().1 == was.1, "nor has the app now")
+  // (left, Home is as it was; begun again, it is as it was)
+  tell(None)
+  let unlike = ohv_unlike(home, t.drawn_instances_text())
+  debug_assert(unlike == "", "left: \{unlike}")
+  tell(Some((space, widgets)))
+  let unlike = ohv_unlike(drawn, t.drawn_instances_text())
+  debug_assert(unlike == "", "begun again: \{unlike}")
+  // (made: the app has it, and Home is as the app has it. Nothing is laid out for that, for it is all there)
+  comma_ui::cause(fn() {
+    for a in [comma_app_state::SpacesAct::SpacesRows(m.spaces_home.layout.untracked().with_space(space, widgets), true, 0, ""), comma_app_state::SpacesAct::SpacesOpen(space.id)] {
+      let _ = m.dispatch(comma_app_state::AppAction::Spaces(a))
+    }
+  })
+  let mut laid = 0
+  for i in 0..<120 {
+    if i == 20 {
+      comma_ui::cause(fn() { draws.set(None) })
+    }
+    t.frame()
+    laid += t.frame_perf().tree_laid
+  }
+  debug_assert(laid == 0, "\{laid} laid out again as it is made")
+  debug_assert(has().1 == space.id && has().2 == comma_app_state::ObFact::FactKnown(2), "the app has it, and open")
+  let unlike = ohv_unlike(drawn, t.drawn_instances_text())
+  debug_assert(unlike == "", "made: \{unlike}")
+  t.dispose()
+  let own = ohv_window(ohv_app(m))
+  let unlike = ohv_unlike(drawn, own.drawn_instances_text())
+  own.dispose()
+  comma_ui::set_dark(Some(false))
+  debug_assert(unlike == "", "the app's own window: \{unlike}")
+}
+
+// (what a window has once and what the app keeps of where it is, in words; `own`: the layer its chat's cards stood in)
+fn ohv_once(m : comma_app_state::AppModel, t : ui::Tester, own : Option[comma_ui::Layer], when : String) -> String {
+  let hue = match comma_ui::shell_chrome.sample() { Some(h) => "\{h.h}"; None => "none" }
+  let side = match m.page_side.untracked() { Some(s) => "\{s.shown}, crowded \{s.crowded}"; None => "none" }
+  let keyboard = match t.focused() { Some(n) => "\{n.label} at \{n.rect.0}, \{n.rect.1}, which has \"\{n.value}\""; None => "nobody" }
+  let snap = t.window_snap_rect()
+  let layer = match (own, chat_layer_ref.v) { (Some(a), Some(b)) => physical_equal(a, b); _ => false }
+  let said = signals::untracked(fn() -> String {
+    "it is told of \{m.rev.get()} changes; its page's sidebar \{side}, \{m.side_min.get()} wide at the least; to decide \{m.ui.deck_open_asked.get()}, \{m.ui.deck_open.get()}; \{m.ui.notice_queue.get().length()} notices; \{m.workspace_tabs.tabs.get().length()} tabs"
+  })
+  "\{when}: \{said}; its chrome dark \{signals::untracked(fn() { comma_ui::shell_chrome.is_dark() })}, hue \{hue}; the rest dark \{signals::untracked(comma_ui::dark_override) == Some(true)}; maximize at \{snap.0}, \{snap.1}; its chat's cards in its own layer \{layer}; the keyboard with \{keyboard}"
+}
+
+let ohv_written : String = "written in"
+
+// (the app's own window as someone uses it, with the picture of Home over it for a while where `beside`: all it asked its
+// host for, and at each turn what it has once)
+fn ohv_goes(beside : Bool) -> (Array[comma_app_state::Effect], Array[String]) {
+  let m = ob_wire_model(1200.0, 776.0)
+  let fx : Array[comma_app_state::Effect] = []
+  m.on_effect(fn(e : comma_app_state::Effect) { fx.push(e) })
+  let (there, draws) = (signals::signal(false), ohv_none())
+  // (a window that draws its own keys)
+  let t = ohv_window(fn(root : view::View) {
+    app_root(root, m, workspace_tabs=true)
+    // (in a place and a size of its own: what it told of where it stands would be another place)
+    root.show(fn() { there.get() }, fn(v : view::View) -> Unit {
+      let _ = v.over(.Is(true), edges=(Some(40.0), Some(30.0), None, None)).width(.Is(Some(1000.0))).height(.Is(Some(700.0)))
+      ohv_preview(m, draws)(v)
+    }, at_once=true)
+  }, platform=3, front=true)
+  let own = chat_layer_ref.v
+  let said : Array[String] = []
+  let turn = fn(when : String, f : () -> Unit) {
+    f()
+    t.run_for(1500.0)
+    said.push(ohv_once(m, t, own, when))
+  }
+  let does = fn(when : String, f : () -> Unit) { turn(when, fn() { comma_ui::cause(f) }) }
+  turn("opened", fn() { () })
+  // (it stands in the picture all the same)
+  turn("its page's sidebar folded", fn() { m.act(comma_app_state::AppAction::TogglePageSidebar) })
+  does("the picture comes", fn() { there.set(beside) })
+  turn("another app in front", fn() { t.app_state(true, false) })
+  turn("in front again", fn() { t.app_state(true, true) })
+  does("a Space is being made", fn() { draws.set(Some(ohv_draft(comma_app_state::SpaceTheme::{ ..ob_theme("glacier"), mode: comma_app_state::SpaceThemeMode::ThemeDark }))) })
+  does("and is not", fn() { draws.set(None) })
+  does("its composer asked for", fn() { focus_composer_of("home") })
+  turn(ohv_written, fn() { t.type_text("Water the plants") })
+  turn("another page", fn() { m.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Place(comma_app_state::Nav::Apps))) })
+  turn("and Home", fn() { m.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Home)) })
+  does("the picture goes", fn() { there.set(false) })
+  t.dispose()
+  (fx, said)
+}
+
+test "onboarding v2 home: beside the app's own window it asks for nothing, and takes nothing that is that window's" {
+  let (alone, beside) = (ohv_goes(false), ohv_goes(true))
+  let wrong : Array[String] = []
+  for i, said in alone.1 {
+    if beside.1[i] != said {
+      wrong.push("alone   \{said}\n  beside  \{beside.1[i]}")
+    }
+  }
+  debug_assert(wrong.length() == 0, wrong.join("\n"))
+  debug_assert(beside.0 == alone.0, "\{beside.0.length()} things asked of the host, \{alone.0.length()} by the app alone")
+  // (each of these is something, so that another would be seen: here the composer has the keyboard)
+  let mut written = ""
+  for said in alone.1 {
+    if said.starts_with(ohv_written) {
+      written = said
+    }
+  }
+  debug_assert(written.contains("sidebar false, crowded false") && !written.contains("maximize at 0, 0") && written.contains("own layer true") && written.contains("which has \"Water the plants\""), written)
+}
+
+test "onboarding v2 home: alone it moves none of the window's buttons, and no web view is made in it" {
+  let m = ob_wire_model(1200.0, 776.0)
+  let downs : Array[Double] = []
+  for make in [ohv_preview(m, ohv_none()), ohv_app(m)] {
+    let t = ohv_window(make)
+    downs.push(t.window_buttons_down().0)
+    t.dispose()
+  }
+  debug_assert(downs[0] == 0.0 && downs[1] == comma_ui::desktop_traffic_lights_buttons_down, "macOS's lights are moved by \{downs[0]}, and by the app by \{downs[1]}")
+  // (a host that makes one wherever it is asked to: a page runs in one place at a time)
+  let asked = signals::ref_new(0)
+  set_web_views(Some(fn(_slot : view::View, _what : WebSlot) -> Bool { asked.v += 1; true }))
+  let made : Array[Bool] = []
+  for seen in [m, m.as_view_only()] {
+    let t = ohv_window(fn(root : view::View) {
+      app_frame(root, seen, fn(page : view::View, _f : Frame) -> Unit { made.push(try_web_slot(page, WebSlot::CaptchaSlot)) }, workspace_tabs=true)
+    })
+    t.dispose()
+  }
+  set_web_views(None)
+  debug_assert(made == [true, false] && asked.v == 1, "\{made.length()} slots, \{asked.v} asked for")
+}
+
+test "onboarding v2 home: what is written in the onboarding has its editing menu, seen and pressed as any, with Home there too" {
+  // (Home comes with a layer of its own, made after the onboarding's, for what floats over it: one there takes no press)
+  let p = ob_perf_start(at=Some(comma_app_state::ObStep::ObSpace))
+  p.t.run_for(ob_built_at(ob_builds) + 100.0)
+  let on = fn(role : view::Role, name : String) -> (Double, Double) {
+    let r = p.t.get(role, label=name).rect
+    (r.0 + r.2 / 2.0, r.1 + r.3 / 2.0)
+  }
+  let (x, y) = on(view::Role::TextField, msg("home_space_name"))
+  p.t.right_click(x, y)
+  p.t.run_for(500.0)
+  let (x, y) = on(view::Role::MenuItem, msg("common_select_all"))
+  p.t.tap_once(x, y)
+  p.t.run_for(500.0)
+  p.t.type_text("Garden")
+  p.t.run_for(500.0)
+  debug_assert(p.flow.untracked().draft.name == "Garden", "all of its name picked and written over: \{p.flow.untracked().draft.name}")
+  debug_assert(p.t.query(view::Role::MenuItem, label=msg("common_select_all")) is None, "and the menu is gone")
+  p.over()
+}

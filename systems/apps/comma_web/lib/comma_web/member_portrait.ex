@@ -226,7 +226,7 @@ defmodule CommaWeb.MemberPortrait do
 
             case ProactivePeriodicRetry.disposition(reason, job) do
               {:cancel, cancel_reason} = disposition ->
-                if ProactiveSourceError.billing_denied?(cancel_reason) do
+                if ProactiveSourceError.billing_cooldown_denial?(cancel_reason) do
                   ProactiveCheck.record_billing_cancel_streak(job, profile.id)
                 end
 

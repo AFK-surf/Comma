@@ -1,4 +1,4 @@
-import { formatNumber } from "@comma/i18n";
+import { formatNumber, meetingExcerpt, type CommaLocale } from "@comma/i18n";
 import { useCommaLocale, useCommaMessages } from "@comma/i18n/react";
 import {
   memo,
@@ -85,12 +85,10 @@ export interface TaskFeedEntryRowProps {
   unread?: boolean | undefined;
 }
 
-function primaryFeedCopy(entry: TaskFeedEntry): string {
+function primaryFeedCopy(entry: TaskFeedEntry, locale: CommaLocale): string {
   const outcome = entry.outcomeText?.trim();
   if (outcome) return outcome;
-  const trigger = entry.triggerText?.trim();
-  if (trigger) return trigger;
-  return "";
+  return meetingExcerpt(entry.triggerText, locale);
 }
 
 function avatarSurfaceClass(status: TaskStatusBucket): string {
@@ -421,7 +419,7 @@ export const TaskFeedEntryRow = memo(function TaskFeedEntryRow({
   );
 
   const hasEarlierSteps = earlierMilestones.length > 0;
-  const primaryCopy = primaryFeedCopy(entry);
+  const primaryCopy = primaryFeedCopy(entry, locale);
 
   const visibleThreadSteps = useMemo<VisibleThreadStep[]>(() => {
     const toStep = (milestone: TaskFeedMilestone, idx: number): VisibleThreadStep => {

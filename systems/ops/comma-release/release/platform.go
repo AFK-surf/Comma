@@ -28,10 +28,9 @@ type EnvironmentSpec struct {
 	Project                string   `json:"project"`
 	Cluster                string   `json:"cluster"`
 	Location               string   `json:"location"`
-	RequireProvider        bool     `json:"requireProvider"`
-	PublicHosts            []string `json:"publicHosts"`
-	AgentVmmGatewayEnabled bool     `json:"agentVmmGatewayEnabled"`
-	ComputeRuntimeBaseURL  string   `json:"computeRuntimeBaseURL"`
+	RequireProvider       bool     `json:"requireProvider"`
+	PublicHosts           []string `json:"publicHosts"`
+	ComputeRuntimeBaseURL string   `json:"computeRuntimeBaseURL"`
 	// LmhubUserAgent is the user agent the internal LMHub gateway admits this
 	// environment by; empty sends none.
 	LmhubUserAgent string `json:"lmhubUserAgent,omitempty"`
@@ -2211,23 +2210,11 @@ func (p KubectlPlatform) buildHelmValues(replacements map[string]string) ([]byte
 		"maintenance":    map[string]any{"enabled": false},
 		"workloads":      map[string]any{"commaReplicas": commaReplicas, "collectorReplicas": 2},
 		"alertRouter":    map[string]any{"enabled": alertRouterEnabled, "replicas": 2},
-		"runtime":        map[string]any{"traceSampleRatio": replacements["COMMA_TRACE_SAMPLE_RATIO"], "claimWriterFenceEpoch": replacements["COMMA_LEGACY_MESSAGE_EVENT_CLAIM_WRITER_FENCE_EPOCH"], "cloudSqlInstanceConnectionName": replacements["INSTANCE_CONNECTION_NAME"], "agentVmmGatewayEnabled": p.Spec.AgentVmmGatewayEnabled, "computeRuntimeBaseURL": p.Spec.ComputeRuntimeBaseURL, "lmhubUserAgent": p.Spec.LmhubUserAgent},
+		"runtime":        map[string]any{"traceSampleRatio": replacements["COMMA_TRACE_SAMPLE_RATIO"], "claimWriterFenceEpoch": replacements["COMMA_LEGACY_MESSAGE_EVENT_CLAIM_WRITER_FENCE_EPOCH"], "cloudSqlInstanceConnectionName": replacements["INSTANCE_CONNECTION_NAME"], "computeRuntimeBaseURL": p.Spec.ComputeRuntimeBaseURL, "lmhubUserAgent": p.Spec.LmhubUserAgent},
 		"config":         map[string]any{"salixChecksum": replacements["SALIX_CONFIG_SHA256"], "alertRouterChecksum": alertRouterChecksum},
-		"references":     map[string]any{"commaSecrets": replacements["COMMA_SECRETS_NAME"], "salixConfigSecret": replacements["SALIX_CONFIG_SECRET_NAME"], "alertRouterConfigSecret": alertRouterConfigSecret, "agentVmmGatewayTlsSecret": "salix-vmm-gateway-tls", "computeWorkloadCredentialSecret": "salix-compute-runtime", "salixTlsSecret": replacements["SALIX_TLS_SECRET_NAME"], "salixSitesTlsSecret": replacements["SALIX_SITES_TLS_SECRET_NAME"], "teamsTlsSecret": replacements["TEAMS_TLS_SECRET_NAME"]},
+		"references":     map[string]any{"commaSecrets": replacements["COMMA_SECRETS_NAME"], "salixConfigSecret": replacements["SALIX_CONFIG_SECRET_NAME"], "alertRouterConfigSecret": alertRouterConfigSecret, "computeWorkloadCredentialSecret": "salix-compute-runtime", "salixTlsSecret": replacements["SALIX_TLS_SECRET_NAME"], "salixSitesTlsSecret": replacements["SALIX_SITES_TLS_SECRET_NAME"], "teamsTlsSecret": replacements["TEAMS_TLS_SECRET_NAME"]},
 		"ssh":            map[string]any{"enabled": p.Spec.SSHEnabled},
 		"network":        map[string]any{"staticIpName": replacements["COMMA_STATIC_IP"], "salixHost": replacements["SALIX_HOST"], "salixSitesDomain": replacements["SALIX_SITES_DOMAIN"], "bridgeHost": replacements["BRIDGE_HOST"]},
-	}
-	if p.Spec.AgentVmmGatewayEnabled && replacements["COMMA_VMM_REMOTE_IP"] != "" {
-		values["vmmRemote"] = map[string]any{
-			"enabled":        true,
-			"port":           7443,
-			"containerPort":  7443,
-			"loadBalancerIP": replacements["COMMA_VMM_REMOTE_IP"],
-			"annotations": map[string]string{
-				"cloud.google.com/l4-rbs":       "enabled",
-				"cloud.google.com/network-tier": "Premium",
-			},
-		}
 	}
 	if manifest := replacements["COMMA_STATION_RELEASE_MANIFEST_URL"]; manifest != "" {
 		values["stations"] = map[string]any{"releaseManifestUrl": manifest}

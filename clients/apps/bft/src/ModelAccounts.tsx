@@ -67,6 +67,8 @@ type DialogState =
 const isKey = (account: BftAccount) => account.credential_kind === "provider_api_key";
 const identity = (account: BftAccount) =>
   account.name ?? account.email ?? t.identityUnknown;
+const accountLabel = (account: BftAccount) =>
+  (account.name ?? account.email ?? "").trim();
 const providerName = (provider: string | null) =>
   (provider && t.providers[provider]) ?? provider ?? "";
 const resetPending = (account: BftAccount) =>
@@ -252,8 +254,9 @@ export function AccountsSection({
     const write = () => fresh(api.updateModelAccount(org, account.id, change, cursor));
     if (isKey(account) && !account.disabled) {
       confirm.ask({
-        title: t.disableTitle,
+        title: t.disableTitle(accountLabel(account)),
         description: t.disableBody,
+        cancelLabel: t.keepEnabled,
         confirmLabel: t.disableConfirm,
         action: () => write().then(apply),
       });
@@ -274,13 +277,16 @@ export function AccountsSection({
       });
   };
 
-  const remove = (account: BftAccount) =>
-    confirm.ask({
-      title: isKey(account) ? t.removeKeyTitle : t.removeTitle,
+  const remove = (account: BftAccount) => {
+    const label = accountLabel(account);
+    return confirm.ask({
+      title: isKey(account) ? t.removeKeyTitle(label) : t.removeTitle(label),
       description: isKey(account) ? t.removeKeyBody : t.removeBody,
-      confirmLabel: t.remove,
+      cancelLabel: isKey(account) ? t.keepKey : t.keepSubscription,
+      confirmLabel: isKey(account) ? t.removeKeyConfirm : t.removeConfirm,
       action: () => fresh(api.deleteModelAccount(org, account, cursor)).then(apply),
     });
+  };
 
   return (
     <FormSection

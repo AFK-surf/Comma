@@ -39,6 +39,7 @@ export type TaskActivityMessage = Pick<
   | "createdAt"
   | "display"
   | "messageId"
+  | "messageType"
   | "milestones"
   | "participantId"
   | "role"
@@ -48,14 +49,19 @@ export type TaskActivityMessage = Pick<
   | "text"
 >;
 
-/** Whether a transcript shows the message: one that only records milestones is shown nowhere but the Activity. */
-export function shownInTranscript(message: Pick<ChatMessage, "milestones">): boolean {
-  return message.milestones?.standalone !== true;
+/** Keep Worker handoffs for clearing Task errors and standalone milestones for Activity. */
+export function shownInTranscript(
+  message: Pick<ChatMessage, "actorType" | "messageType" | "milestones">
+): boolean {
+  return (
+    message.milestones?.standalone !== true &&
+    !(message.actorType === "system" && message.messageType === "task_run_switched")
+  );
 }
 
 const transcripts = new WeakMap<readonly ChatMessage[], ChatMessage[]>();
 
-/** The messages a transcript shows; the same list while it holds no milestone-only message, and the same answer per list. */
+/** The messages a transcript shows; the same list when all messages are visible, and the same answer per list. */
 export function transcriptMessages(messages: ChatMessage[]): ChatMessage[] {
   if (messages.every(shownInTranscript)) return messages;
   let shown = transcripts.get(messages);

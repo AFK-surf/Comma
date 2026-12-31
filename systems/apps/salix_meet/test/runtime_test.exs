@@ -733,6 +733,359 @@ defmodule SalixMeet.RuntimeTest do
              Runtime.leave("grp_1", done_id)
   end
 
+  test "leave reconciles native_runtime :not_found to done when recorded content exists, or cancelled otherwise" do
+    prev_dispatch = SystemsRuntime.get_env(:salix_meet, :meeting_dispatch_mod)
+
+    defmodule NotFoundLeaveDispatch do
+      @behaviour SalixMeet.Ports.MeetingDispatch
+      @impl true
+      def join(_), do: {:error, :unused}
+      @impl true
+      def send_chat(_), do: {:error, :unused}
+      @impl true
+      def session_status(_), do: {:ok, :none}
+      @impl true
+      def leave(_payload), do: {:error, :not_found}
+    end
+
+    SystemsRuntime.put_env(:salix_meet, :meeting_dispatch_mod, NotFoundLeaveDispatch)
+    on_exit(fn -> restore_env(:salix_meet, :meeting_dispatch_mod, prev_dispatch) end)
+
+    recorded_id = "mtg-leave-rec-#{SystemsRuntime.Proc.unique_integer([:positive])}"
+    blank_id = "mtg-leave-blank-#{SystemsRuntime.Proc.unique_integer([:positive])}"
+    outgoing_id = "mtg-leave-out-#{SystemsRuntime.Proc.unique_integer([:positive])}"
+    unreadable_id = "mtg-leave-unread-#{SystemsRuntime.Proc.unique_integer([:positive])}"
+    denied_id = "mtg-leave-denied-#{SystemsRuntime.Proc.unique_integer([:positive])}"
+
+    {:ok, _, _} =
+      Store.create_once(recorded_id,
+        state: %{
+          "tenant_id" => "tnt_1",
+          "group_id" => "grp_1",
+          "status" => "joining",
+          "runtime_source" => "native_runtime",
+          "native_node" => "dead@node",
+          "captions" => [
+            %{"speaker" => "Alice", "text" => "Important decision", "timestamp" => 1_750_000_200}
+          ]
+        }
+      )
+
+    {:ok, _, _} =
+      Store.create_once(blank_id,
+        state: %{
+          "tenant_id" => "tnt_1",
+          "group_id" => "grp_1",
+          "status" => "active",
+          "runtime_source" => "native_runtime",
+          "native_node" => "dead@node",
+          "captions" => [%{"speaker" => "Alice", "text" => "   "}]
+        }
+      )
+
+    {:ok, _, _} =
+      Store.create_once(outgoing_id,
+        state: %{
+          "tenant_id" => "tnt_1",
+          "group_id" => "grp_1",
+          "status" => "active",
+          "runtime_source" => "native_runtime",
+          "native_node" => "dead@node",
+          "chats" => [%{"direction" => "outgoing", "text" => "hello from bot"}]
+        }
+      )
+
+    {:ok, _, _} =
+      Store.create_once(unreadable_id,
+        state: %{
+          "tenant_id" => "tnt_1",
+          "group_id" => "grp_1",
+          "status" => "active",
+          "runtime_source" => "native_runtime",
+          "native_node" => "dead@node",
+          "artifacts" => %{"transcript" => %{"url" => "https://example.com/t.txt"}}
+        }
+      )
+
+    {:ok, _, _} =
+      Store.create_once(denied_id,
+        state: %{
+          "tenant_id" => "tnt_1",
+          "group_id" => "grp_1",
+          "status" => "joining",
+          "runtime_source" => "native_runtime",
+          "native_node" => "dead@node",
+          "reason_code" => "admission_denied",
+          "captions" => [%{"speaker" => "Alice", "text" => "ignored"}]
+        }
+      )
+
+    assert {:ok, %{"meeting_id" => ^recorded_id, "status" => "done"}} =
+             Runtime.leave("grp_1", recorded_id)
+
+    assert {:ok, rec_doc, _} = Store.get(recorded_id)
+    assert rec_doc["state"]["status"] == "done"
+    assert rec_doc["state"]["joined_at"] == 1_750_000_200
+    assert is_integer(rec_doc["state"]["left_at"])
+    refute Map.has_key?(rec_doc["state"], "native_node")
+
+    for id <- [blank_id, outgoing_id, unreadable_id, denied_id] do
+      assert {:ok, %{"meeting_id" => ^id, "status" => "cancelled"}} = Runtime.leave("grp_1", id)
+      assert {:ok, doc, _} = Store.get(id)
+      assert doc["state"]["status"] == "cancelled"
+      refute Map.has_key?(doc["state"], "native_node")
+    end
+  end
+
+  test "leave retries live dispatch when native_node changes concurrently after :not_found" do
+    prev_dispatch = SystemsRuntime.get_env(:salix_meet, :meeting_dispatch_mod)
+    meeting_id = "mtg-leave-reattach-#{SystemsRuntime.Proc.unique_integer([:positive])}"
+    SystemsRuntime.put_env(:salix_meet, :leave_race_meeting_id, meeting_id)
+
+    defmodule ReattachingLeaveDispatch do
+      @behaviour SalixMeet.Ports.MeetingDispatch
+      @impl true
+      def join(_), do: {:error, :unused}
+      @impl true
+      def send_chat(_), do: {:error, :unused}
+      @impl true
+      def session_status(_), do: {:ok, :live}
+
+      @impl true
+      def leave(%{"native_node" => "old@node"}) do
+        id = SystemsRuntime.fetch_env!(:salix_meet, :leave_race_meeting_id)
+        {:ok, _, _} = Store.update_state_retrying(id, &Map.put(&1, "native_node", "new@node"))
+        {:error, :not_found}
+      end
+
+      def leave(%{"native_node" => "new@node"}), do: :ok
+    end
+
+    SystemsRuntime.put_env(:salix_meet, :meeting_dispatch_mod, ReattachingLeaveDispatch)
+
+    on_exit(fn ->
+      restore_env(:salix_meet, :meeting_dispatch_mod, prev_dispatch)
+      SystemsRuntime.delete_env(:salix_meet, :leave_race_meeting_id)
+    end)
+
+    {:ok, _, _} =
+      Store.create_once(meeting_id,
+        state: %{
+          "tenant_id" => "tnt_1",
+          "group_id" => "grp_1",
+          "status" => "active",
+          "runtime_source" => "native_runtime",
+          "native_node" => "old@node"
+        }
+      )
+
+    assert {:ok, %{"meeting_id" => ^meeting_id, "status" => "leaving"}} =
+             Runtime.leave("grp_1", meeting_id)
+  end
+
+  test "cancel_pre_dispatch propagates transient S3 errors without overwriting active state" do
+    meeting_id = "mtg-leave-s3err-#{SystemsRuntime.Proc.unique_integer([:positive])}"
+
+    {:ok, _, _} =
+      Store.create_once(meeting_id,
+        state: %{
+          "tenant_id" => "tnt_1",
+          "group_id" => "grp_1",
+          "status" => "active",
+          "runtime_source" => "automatic"
+        }
+      )
+
+    :ok = SalixStore.S3.Fake.set_fault({:fail, 503, :put, Keys.meet_state(meeting_id)})
+    assert {:error, {:http, 503}} = Runtime.leave("grp_1", meeting_id)
+    assert {:ok, doc, _} = Store.get(meeting_id)
+    assert doc["state"]["status"] == "active"
+  end
+
+  test "leave returns :join_in_progress without recursing when pre-dispatch join is dispatching without a target" do
+    meeting_id = "mtg-leave-norecurse-#{SystemsRuntime.Proc.unique_integer([:positive])}"
+    now_ms = SystemsClock.system_time(:millisecond)
+
+    {:ok, _, _} =
+      Store.create_once(meeting_id,
+        state: %{
+          "tenant_id" => "tnt_1",
+          "group_id" => "grp_1",
+          "status" => "joining",
+          "runtime_source" => "automatic",
+          "join_dispatch" => %{
+            "status" => "dispatching",
+            "generation" => "gen-in-flight",
+            "claimed_at" => now_ms
+          }
+        }
+      )
+
+    assert {:error, :join_in_progress} = Runtime.leave("grp_1", meeting_id)
+    assert {:ok, doc, _} = Store.get(meeting_id)
+    assert doc["state"]["status"] == "joining"
+  end
+
+  test "leave returns :join_in_progress instead of cancelling when native_runtime is mid-dispatch and returns :not_found" do
+    meeting_id = "mtg-leave-mid-dispatch-#{SystemsRuntime.Proc.unique_integer([:positive])}"
+    now_ms = SystemsClock.system_time(:millisecond)
+
+    {:ok, _, _} =
+      Store.create_once(meeting_id,
+        state: %{
+          "tenant_id" => "tnt_1",
+          "group_id" => "grp_1",
+          "status" => "joining",
+          "runtime_source" => "native_runtime",
+          "join_dispatch" => %{
+            "status" => "dispatching",
+            "generation" => "gen-mid-1",
+            "claimed_at" => now_ms
+          }
+        }
+      )
+
+    defmodule NotFoundMidDispatch do
+      @behaviour SalixMeet.Ports.MeetingDispatch
+      @impl true
+      def join(_), do: {:error, :unused}
+      @impl true
+      def send_chat(_), do: {:error, :unused}
+      @impl true
+      def session_status(_), do: {:ok, :none}
+      @impl true
+      def leave(_), do: {:error, :not_found}
+    end
+
+    prev = SystemsRuntime.get_env(:salix_meet, :meeting_dispatch_mod)
+    SystemsRuntime.put_env(:salix_meet, :meeting_dispatch_mod, NotFoundMidDispatch)
+    on_exit(fn -> restore_env(:salix_meet, :meeting_dispatch_mod, prev) end)
+
+    assert {:error, :join_in_progress} = Runtime.leave("grp_1", meeting_id)
+    assert {:ok, doc, _} = Store.get(meeting_id)
+    assert doc["state"]["status"] == "joining"
+  end
+
+  test "leave returns :leave_retry_exhausted when native_node keeps changing past retry budget" do
+    meeting_id = "mtg-leave-exhaust-#{SystemsRuntime.Proc.unique_integer([:positive])}"
+
+    {:ok, _, _} =
+      Store.create_once(meeting_id,
+        state: %{
+          "tenant_id" => "tnt_1",
+          "group_id" => "grp_1",
+          "status" => "active",
+          "runtime_source" => "native_runtime",
+          "native_node" => "pod-0@10.0.0.1"
+        }
+      )
+
+    defmodule AlwaysMovingNodeDispatch do
+      @behaviour SalixMeet.Ports.MeetingDispatch
+      @impl true
+      def join(_), do: {:error, :unused}
+      @impl true
+      def send_chat(_), do: {:error, :unused}
+      @impl true
+      def session_status(_), do: {:ok, :none}
+      @impl true
+      def leave(%{"meeting_id" => id}) do
+        n = SystemsRuntime.get_env(:salix_meet, :moving_node_seq, 0) + 1
+        SystemsRuntime.put_env(:salix_meet, :moving_node_seq, n)
+
+        {:ok, _, _} =
+          Store.update_state_retrying(id, &Map.put(&1, "native_node", "pod-#{n}@10.0.0.1"))
+
+        {:error, :not_found}
+      end
+    end
+
+    prev = SystemsRuntime.get_env(:salix_meet, :meeting_dispatch_mod)
+    SystemsRuntime.put_env(:salix_meet, :meeting_dispatch_mod, AlwaysMovingNodeDispatch)
+    SystemsRuntime.put_env(:salix_meet, :moving_node_seq, 0)
+
+    on_exit(fn ->
+      restore_env(:salix_meet, :meeting_dispatch_mod, prev)
+      SystemsRuntime.delete_env(:salix_meet, :moving_node_seq)
+    end)
+
+    assert {:error, :leave_retry_exhausted} = Runtime.leave("grp_1", meeting_id)
+    assert {:ok, doc, _} = Store.get(meeting_id)
+    assert doc["state"]["status"] == "active"
+  end
+
+  test "leave retries live dispatch instead of cancelling when same-node redispatch finishes before :not_found" do
+    meeting_id = "mtg-leave-same-node-gen-#{SystemsRuntime.Proc.unique_integer([:positive])}"
+    now_ms = SystemsClock.system_time(:millisecond)
+
+    {:ok, _, _} =
+      Store.create_once(meeting_id,
+        state: %{
+          "tenant_id" => "tnt_1",
+          "group_id" => "grp_1",
+          "status" => "joining",
+          "runtime_source" => "native_runtime",
+          "native_node" => "pod-1@10.0.0.1",
+          "join_dispatch" => %{
+            "status" => "dispatched",
+            "generation" => "gen-1",
+            "claimed_at" => now_ms - 10_000,
+            "completed_at" => now_ms - 9_000
+          }
+        }
+      )
+
+    defmodule SameNodeRedispatchLeave do
+      @behaviour SalixMeet.Ports.MeetingDispatch
+      @impl true
+      def join(_), do: {:error, :unused}
+      @impl true
+      def send_chat(_), do: {:error, :unused}
+      @impl true
+      def session_status(_), do: {:ok, :live}
+
+      @impl true
+      def leave(%{"meeting_id" => id}) do
+        n = SystemsRuntime.get_env(:salix_meet, :same_node_leave_calls, 0) + 1
+        SystemsRuntime.put_env(:salix_meet, :same_node_leave_calls, n)
+
+        if n == 1 do
+          now = SystemsClock.system_time(:millisecond)
+
+          {:ok, _, _} =
+            Store.update_state_retrying(id, fn st ->
+              Map.put(st, "join_dispatch", %{
+                "status" => "dispatched",
+                "generation" => "gen-2",
+                "claimed_at" => now,
+                "completed_at" => now
+              })
+            end)
+
+          {:error, :not_found}
+        else
+          :ok
+        end
+      end
+    end
+
+    prev = SystemsRuntime.get_env(:salix_meet, :meeting_dispatch_mod)
+    SystemsRuntime.put_env(:salix_meet, :meeting_dispatch_mod, SameNodeRedispatchLeave)
+    SystemsRuntime.put_env(:salix_meet, :same_node_leave_calls, 0)
+
+    on_exit(fn ->
+      restore_env(:salix_meet, :meeting_dispatch_mod, prev)
+      SystemsRuntime.delete_env(:salix_meet, :same_node_leave_calls)
+    end)
+
+    assert {:ok, %{"meeting_id" => ^meeting_id, "status" => "leaving"}} =
+             Runtime.leave("grp_1", meeting_id)
+
+    assert SystemsRuntime.get_env(:salix_meet, :same_node_leave_calls) == 2
+    assert {:ok, doc, _} = Store.get(meeting_id)
+    assert doc["state"]["status"] == "joining"
+  end
+
   defp put_group!(tenant_id, group_id) do
     now = SystemsClock.system_time(:second)
 

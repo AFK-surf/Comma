@@ -23,7 +23,12 @@ defmodule SalixAgent.Browser do
   def capture_size, do: @capture_size
 
   @doc "Whether the tenant's Browser Run settings can capture a page."
-  def capture_available?(tenant_id), do: match?({:ok, _}, capture_settings(tenant_id))
+  def capture_available?(tenant_id), do: capture_access(tenant_id) == :ok
+
+  @doc "Checks access to a capture, including one already stored."
+  def capture_access(tenant_id) do
+    with {:ok, _settings} <- capture_settings(tenant_id), do: :ok
+  end
 
   @doc "A JPEG of a public page's first screen, outside any Runtime Session's browser."
   def capture_page(tenant_id, url) do

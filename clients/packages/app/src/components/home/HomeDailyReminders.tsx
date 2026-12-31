@@ -1439,7 +1439,7 @@ function HomeDailyCollabRow({
           actions={[
             {
               hierarchy: "secondary-gray",
-              label: messages.people_cancel(),
+              label: messages.people_member_leave_stay(),
               onPress: () => setConfirmingLeave(false),
             },
             {
@@ -1456,7 +1456,11 @@ function HomeDailyCollabRow({
           onOpenChange={(open) => {
             if (!open) setConfirmingLeave(false);
           }}
-          title={messages.people_member_leave_title()}
+          title={
+            collab.title.trim()
+              ? messages.people_member_leave_title_named({ title: collab.title.trim() })
+              : messages.people_member_leave_title()
+          }
         />
       ) : null}
       {confirmingClose && hostedCollabTask ? (

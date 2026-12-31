@@ -1,3 +1,4 @@
+import { attachmentErrorMessage } from "../src/chat/model/attachmentFailure.ts";
 // A Task a station hosts, as the pages that show a Task see it: its conversation view (`chatView`) is its station's
 // chat in a Task conversation's shape, and what a page does to a Task (sends, files picked or given, a question card's
 // answer, its name, labels and status) is done on the station.
@@ -757,6 +758,47 @@ describe("a Task a station hosts", () => {
         "- notes.pdf (local path: /Users/me/notes.pdf)",
     });
     expect(t.a.writes.some((w) => w.path.startsWith("/uploads/parts"))).toBe(false);
+  });
+
+  it("keeps a station attachment limit and a failed local read translatable", async () => {
+    const t = setup();
+    await t.time.pass(500);
+    await t.client.call("chatView.attachConversationFiles", {
+      ...view,
+      files: [
+        {
+          conversationId: "cnv_1",
+          messageId: "m1",
+          index: 0,
+          name: "large.zip",
+          size: 1024 ** 3 + 1,
+        },
+      ],
+    });
+    await t.client.call("chatView.attachLocalFiles", {
+      ...view,
+      files: [
+        {
+          localFileRef: "lfi1_" + "b".repeat(43),
+          mediaType: "application/zip",
+          name: "missing.zip",
+          size: 1,
+        },
+      ],
+    });
+    await t.time.pass(500);
+    const errors = t.state().draftAttachments.map((file) => file.error);
+    expect(errors).toEqual([
+      { code: "too_large", limit: 1024 ** 3 },
+      { code: "upload" },
+    ]);
+    for (const locale of ["zh-CN", "en", "zh-CN"] as const) {
+      expect(errors.map((error) => attachmentErrorMessage(error, locale))).toEqual(
+        locale === "en"
+          ? ["The file exceeds the 1024 MB limit", "Upload failed"]
+          : ["文件超过 1024 MB 上限", "上传失败"]
+      );
+    }
   });
 
   it("keeps a failed file for each one a pick could not get, which picking again settles", async () => {
@@ -1540,5 +1582,42 @@ describe("a Task a station hosts", () => {
     expect(await pending).toMatchObject({ status: code });
     await t.time.pass(100);
     checkConfirmed();
+  });
+
+  it("prefillDraft writes into an empty draft, merges after existing text, deduplicates repeats, and never sends", async () => {
+    const t = setup();
+    await t.time.pass(500);
+    const postsBefore = t.a.asked.filter((r) => r.startsWith("POST ")).length;
+
+    // 1. Empty draft: writes directly.
+    await t.client.call("chatView.prefillDraft", {
+      ...view,
+      draft: "Fix App Store Connect issue",
+    });
+    await t.time.pass(50);
+    expect(t.state().draft).toBe("Fix App Store Connect issue");
+
+    // 2. Existing draft "before": merges with blank line separator.
+    await t.client.call("chatView.setDraft", { ...view, draft: "before" });
+    await t.time.pass(50);
+    expect(t.state().draft).toBe("before");
+
+    await t.client.call("chatView.prefillDraft", {
+      ...view,
+      draft: "Fix App Store Connect issue",
+    });
+    await t.time.pass(50);
+    expect(t.state().draft).toBe("before\n\nFix App Store Connect issue");
+
+    // 3. Repeating the same prefillDraft is a no-op (no duplicate append).
+    await t.client.call("chatView.prefillDraft", {
+      ...view,
+      draft: "Fix App Store Connect issue",
+    });
+    await t.time.pass(50);
+    expect(t.state().draft).toBe("before\n\nFix App Store Connect issue");
+
+    // 4. Never triggers any message send.
+    expect(t.a.asked.filter((r) => r.startsWith("POST ")).length).toBe(postsBefore);
   });
 });

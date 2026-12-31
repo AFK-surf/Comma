@@ -31,7 +31,7 @@ defmodule SalixStore.DynamicUIView do
   # The glyphs every client draws (viewTree.ts `VIEW_ICONS`).
   @glyphs ~w(sun moon cloud partly-cloudy rain snow clock calendar location bell check info tag train airplane car shopping-bag git-pr git-merge git-commit git-branch circle-dot file-text users message-square check-circle alert-circle)
   # The services every client draws as their own logos (viewTree.ts `VIEW_BRANDS`).
-  @brands ~w(github linear jira slack notion figma stripe google gmail google-calendar google-drive google-meet zoom microsoft-teams outlook telegram wechat feishu dropbox hubspot)
+  @brands ~w(github linear jira slack notion figma stripe google gmail google-calendar google-drive google-meet zoom microsoft-teams outlook telegram wechat feishu dropbox hubspot monoid)
   @icons @glyphs ++ @brands
   @statuses ~w(done active waiting failed todo)
   @max_people 12
@@ -63,7 +63,7 @@ defmodule SalixStore.DynamicUIView do
   def validate(view, state, limits) when is_map(view) do
     with :ok <- validate_state(state),
          {:ok, _count} <- within(view, 0, 0, @limits[limits]),
-         {:ok, _count} <- validate_node(view, 0, 0) do
+         {:ok, _count} <- validate_node(view, {0, "view"}, 0) do
       :ok
     end
   end
@@ -126,6 +126,42 @@ defmodule SalixStore.DynamicUIView do
   end
 
   @doc """
+  Normalizes legacy brand icon aliases (`stillfail`, `still.fail`, `still-fail`)
+  to canonical `"monoid"` across a validated V5 view tree so persisted raw V5
+  payloads always store the canonical brand name.
+  """
+  @spec normalize_icon_aliases(term()) :: term()
+  def normalize_icon_aliases(%{} = node) do
+    Map.new(node, fn
+      {"icon", value} when is_binary(value) ->
+        {"icon", canonicalize_icon_alias(value)}
+
+      {key, value} ->
+        {key, normalize_icon_aliases(value)}
+    end)
+  end
+
+  def normalize_icon_aliases(nodes) when is_list(nodes),
+    do: Enum.map(nodes, &normalize_icon_aliases/1)
+
+  def normalize_icon_aliases(other), do: other
+
+  defp canonicalize_icon_alias(value) when is_binary(value) do
+    trimmed = String.trim(value)
+
+    if String.starts_with?(trimmed, "https://") or String.starts_with?(trimmed, "http://") do
+      value
+    else
+      normalized =
+        trimmed
+        |> String.downcase()
+        |> String.replace(~r/[\s_]+/, "-")
+
+      if normalized in ["stillfail", "still.fail", "still-fail"], do: "monoid", else: value
+    end
+  end
+
+  @doc """
   The tree with what its author meant but left out, where only one reading is possible. Takes a
   tree `validate/3` has not seen yet and leaves whatever is malformed as it is.
 
@@ -163,9 +199,15 @@ defmodule SalixStore.DynamicUIView do
     if String.starts_with?(trimmed, "https://") or String.starts_with?(trimmed, "http://") do
       trimmed
     else
-      trimmed
-      |> String.downcase()
-      |> String.replace(~r/[\s_]+/, "-")
+      normalized =
+        trimmed
+        |> String.downcase()
+        |> String.replace(~r/[\s_]+/, "-")
+
+      case normalized do
+        s when s in ["stillfail", "still.fail", "still-fail"] -> "monoid"
+        other -> other
+      end
     end
   end
 
@@ -492,23 +534,24 @@ defmodule SalixStore.DynamicUIView do
     end
   end
 
-  defp validate_node(_node, _depth, _count) do
-    {:error, "view", "Each view node must be a JSON object", "Pass an object with a valid type"}
+  defp validate_node(_node, {_, path}, _count) do
+    {:error, "view", "Each view node must be a JSON object (at #{path})",
+     "Pass an object with a valid type"}
   end
 
-  defp validate_children(children, depth, count, field_name \\ "children")
+  defp validate_children(children, loc, count, segment \\ "children", label \\ nil)
 
-  defp validate_children(children, depth, count, _field_name) when is_list(children) do
-    Enum.reduce_while(children, {:ok, count}, fn child, {:ok, acc} ->
-      case validate_node(child, depth + 1, acc) do
+  defp validate_children(children, {depth, path}, count, segment, _) when is_list(children) do
+    Enum.reduce_while(Enum.with_index(children), {:ok, count}, fn {child, i}, {:ok, acc} ->
+      case validate_node(child, {depth + 1, "#{path}.#{segment}[#{i}]"}, acc) do
         {:ok, next} -> {:cont, {:ok, next}}
         error -> {:halt, error}
       end
     end)
   end
 
-  defp validate_children(_children, _depth, _count, field_name) do
-    {:error, "view", "#{field_name} must be a list of nodes",
+  defp validate_children(_children, _loc, _count, segment, label) do
+    {:error, "view", "#{label || segment} must be a list of nodes",
      "Provide a JSON array of view nodes"}
   end
 
@@ -553,7 +596,7 @@ defmodule SalixStore.DynamicUIView do
 
   defp validate_typed_node("inset", node, depth, count) do
     with :ok <- optional_enum(node["gap"], @gaps, "inset.gap") do
-      validate_children(node["children"], depth, count, "inset.children")
+      validate_children(node["children"], depth, count, "children", "inset.children")
     end
   end
 
@@ -651,7 +694,8 @@ defmodule SalixStore.DynamicUIView do
     end
   end
 
-  defp validate_typed_node("table", node, _depth, count) do
+  defp validate_typed_node("table", node, {_, path}, count) do
+    prefix = if path == "view", do: "table", else: "#{path} (table)"
     cols = node["columns"]
     rows = node["rows"]
     align = node["align"]
@@ -661,9 +705,13 @@ defmodule SalixStore.DynamicUIView do
         {:error, "view", "table.columns must have 1 to 6 column labels",
          "Pass 1 to 6 column headings"}
 
-      not Enum.all?(cols, &(is_binary(&1) and String.length(&1) <= 80)) ->
-        {:error, "view", "table.columns entries must be strings up to 80 characters",
-         "Use short column headings"}
+      idx = Enum.find_index(cols, &(not is_binary(&1) or String.length(&1) > 80)) ->
+        col = Enum.at(cols, idx)
+        got = if is_binary(col), do: "#{String.length(col)} characters", else: json_type(col)
+
+        {:error, "view",
+         "#{prefix}.columns[#{idx}] must be a string up to 80 characters, got #{got}",
+         "Pass plain string column headings such as [\"Name\", \"Status\"], not column objects"}
 
       not is_list(rows) or length(rows) > 24 ->
         {:error, "view", "table.rows must be a list of at most 24 rows",
@@ -678,12 +726,14 @@ defmodule SalixStore.DynamicUIView do
       true ->
         col_count = length(cols)
 
-        Enum.find_value(rows, {:ok, count}, fn
-          row when is_list(row) and length(row) == col_count ->
+        Enum.find_value(Enum.with_index(rows), {:ok, count}, fn
+          {row, _} when is_list(row) and length(row) == col_count ->
             Enum.find_value(row, nil, &validate_table_cell/1)
 
-          _ ->
-            {:error, "view", "Each table row must have #{col_count} cells matching columns",
+          {row, i} ->
+            got = if is_list(row), do: "#{length(row)} cells", else: json_type(row)
+
+            {:error, "view", "#{prefix}.rows[#{i}] must have #{col_count} cells, got #{got}",
              "Ensure every row has the same number of cells as columns"}
         end)
     end
@@ -768,8 +818,8 @@ defmodule SalixStore.DynamicUIView do
           {:error, "view", "tabs.items must have 1 to 8 tabs", "Provide 1 to 8 tab items"}
 
         true ->
-          Enum.reduce_while(items, {:ok, {count, MapSet.new()}}, fn
-            item, {:ok, {acc, seen}} when is_map(item) ->
+          Enum.reduce_while(Enum.with_index(items), {:ok, {count, MapSet.new()}}, fn
+            {item, i}, {:ok, {acc, seen}} when is_map(item) ->
               id = item["id"]
 
               with :ok <- required_text(id, "tabs.items[].id", 64),
@@ -780,7 +830,9 @@ defmodule SalixStore.DynamicUIView do
                    {:error, "view", "Duplicate tab id #{inspect(id)}",
                     "Use unique ids for each tab"}}
                 else
-                  case validate_children(item["body"], depth, acc, "tabs.items[].body") do
+                  body = "items[#{i}].body"
+
+                  case validate_children(item["body"], depth, acc, body, "tabs.items[].body") do
                     {:ok, next} -> {:cont, {:ok, {next, MapSet.put(seen, id)}}}
                     err -> {:halt, err}
                   end
@@ -807,7 +859,7 @@ defmodule SalixStore.DynamicUIView do
          :ok <- optional_text(node["subtitle"], "collapse.subtitle", 200),
          :ok <- optional_bool(node["open"], "collapse.open"),
          :ok <- optional_state_key(node["bind"], "collapse.bind") do
-      validate_children(node["body"], depth, count, "collapse.body")
+      validate_children(node["body"], depth, count, "body", "collapse.body")
     end
   end
 
@@ -996,8 +1048,17 @@ defmodule SalixStore.DynamicUIView do
     end
   end
 
-  defp validate_typed_node(type, _node, _depth, _count) do
-    {:error, "view", "Unsupported view node type #{inspect(type)}",
+  defp validate_typed_node(type, node, {_, path}, _) when type in [nil, ""] do
+    keys = node |> Map.keys() |> Enum.sort() |> Enum.take(6) |> Enum.join(", ")
+
+    {:error, "view", "missing required \"type\" at #{path} (keys: #{keys})",
+     "Add a valid \"type\" field such as surface, stack, row, kv, table, text, metric, list, or divider"}
+  end
+
+  defp validate_typed_node(type, _node, {_, path}, _count) do
+    location = if path == "view", do: "", else: " at #{path}"
+
+    {:error, "view", "Unsupported view node type #{inspect(type)}#{location}",
      "Use stack, row, grid, surface, inset, list, divider, text, metric, badge, progress, kv, table, chart, tabs, collapse, toggle, slider, stepper, segmented, button, link, diff, range_bar, gauge, or svg; a card template is html/script with comma.card, not a view node"}
   end
 
@@ -1340,6 +1401,13 @@ defmodule SalixStore.DynamicUIView do
      "Pass the exact words to set in ink, such as [\"16 min ago\"]"}
   end
 
+  defp json_type(nil), do: "null"
+  defp json_type(v) when is_map(v), do: "object"
+  defp json_type(v) when is_list(v), do: "array"
+  defp json_type(v) when is_boolean(v), do: "boolean"
+  defp json_type(v) when is_number(v), do: "number"
+  defp json_type(_), do: "string"
+
   defp validate_table_cell(cell)
        when is_nil(cell) or is_boolean(cell) or is_number(cell) do
     nil
@@ -1460,11 +1528,19 @@ defmodule SalixStore.DynamicUIView do
   defp required_text_or_number(val, _field) when is_number(val), do: :ok
 
   defp required_text_or_number(val, field) when is_binary(val) do
-    if String.trim(val) != "" and String.length(val) <= 400 do
-      :ok
-    else
-      {:error, "view", "#{field} must be non-empty text or a number",
-       "Provide a number or non-empty string"}
+    len = String.length(val)
+
+    cond do
+      String.trim(val) == "" ->
+        {:error, "view", "#{field} must be non-empty text or a number",
+         "Provide a number or non-empty string"}
+
+      len > 400 ->
+        {:error, "view", "#{field} has #{len} chars (must be <= 400 chars)",
+         "Shorten the value or move long explanations to a text node"}
+
+      true ->
+        :ok
     end
   end
 
@@ -1548,7 +1624,13 @@ defmodule SalixStore.DynamicUIView do
   defp optional_icon(nil, _field), do: :ok
 
   defp optional_icon(val, field) when is_binary(val) do
-    if val in @icons or valid_public_https_icon_url?(val) do
+    normalized =
+      case val |> String.trim() |> String.downcase() |> String.replace(~r/[\s_]+/, "-") do
+        s when s in ["stillfail", "still.fail", "still-fail"] -> "monoid"
+        other -> other
+      end
+
+    if val in @icons or normalized in @icons or valid_public_https_icon_url?(val) do
       :ok
     else
       {:error, "view", "#{field} must be a supported icon name or a public HTTPS URL",

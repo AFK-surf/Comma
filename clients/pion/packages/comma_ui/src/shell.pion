@@ -475,8 +475,9 @@ pub fn window_bar_node(
 /// buttons after a divider (`comma-window-buttons flex gap-xs`; the divider `mx-xs h-4 w-px bg-border-primary`), close
 /// in the danger tone (iconRegistry.ts WindowMinimizeIcon, WindowMaximizeIcon, WindowRestoreIcon, WindowCloseIcon).
 /// Each frame the maximize button's place is told to the host, which makes it the system's there
-/// (Windows 11's Snap Layouts as the pointer rests on it); told none once the buttons go.
-pub fn window_buttons_node(parent : view::View, loc : () -> comma_i18n::Locale, layer? : Layer) -> view::View {
+/// (Windows 11's Snap Layouts as the pointer rests on it); told none once the buttons go, and nothing at all where the
+/// buttons are only a picture of the window's (`snaps` false).
+pub fn window_buttons_node(parent : view::View, loc : () -> comma_i18n::Locale, layer? : Layer, snaps~ : Bool = true) -> view::View {
   parent.box(fn(g : view::View) -> Unit {
     let _ = g.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_xs)).shrink(view::Live::Is(0.0))
     let _ = g.box(fn(d : view::View) -> Unit {
@@ -517,6 +518,9 @@ pub fn window_buttons_node(parent : view::View, loc : () -> comma_i18n::Locale, 
     match layer {
       Some(l) => tooltip_node(l, close_btn, close_label, side=view::Side::Bottom)
       None => ()
+    }
+    if !snaps {
+      return
     }
     let hook = ui::on_before_frame(fn() {
       let (x, y, w, h) = max_slot.rect()

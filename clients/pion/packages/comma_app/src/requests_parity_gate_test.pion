@@ -302,14 +302,18 @@ fn rp_feed(more : Bool, reply : String) -> comma_app_state::SettingsFeed {
   }
 }
 
-fn rp_inbox(feed : comma_app_state::SettingsFeed) -> (comma_app_state::AppModel, Array[comma_app_state::Effect], ui::Tester) {
-  let m = comma_app_state::AppModel::new(tasks=[])
-  let fx = effects_of(m)
+fn rp_open_inbox(m : comma_app_state::AppModel, feed : comma_app_state::SettingsFeed) -> Unit {
   // (no computer reached, and Comma's own model: a request waits in the cloud)
   m.act(comma_app_state::AppAction::NewTaskPlacesKnown(Some([]), true))
   m.act(comma_app_state::AppAction::NewTaskModelsLoaded([comma_app_state::NewTaskModel::{ id: "", name: "", vendor: "comma", family: "", efforts: [], explicit: false, default: true }]))
   m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Loaded(feed)))
   m.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Place(comma_app_state::Nav::Inbox)))
+}
+
+fn rp_inbox(feed : comma_app_state::SettingsFeed) -> (comma_app_state::AppModel, Array[comma_app_state::Effect], ui::Tester) {
+  let m = comma_app_state::AppModel::new(tasks=[])
+  let fx = effects_of(m)
+  rp_open_inbox(m, feed)
   let t = page(m)
   t.set_a11y(true)
   t.run_for(400.0)
@@ -371,7 +375,13 @@ test "Inbox: requests are rows of the list among the Tasks by time, each a stand
 }
 
 test "Inbox: a waiting request opens with its whole words and where its Task runs; Create task accepts it there and its Task opens in its place; Decline declines it" {
-  let (m, fx, t) = rp_inbox(rp_feed(false, "pending_review"))
+  // Home keeps its widgets while the Inbox is open. Accepting a request refreshes the Tasks they read.
+  let m = hsp_model()
+  let fx = effects_of(m)
+  let t = hsp_app(m)
+  t.set_a11y(true)
+  rp_open_inbox(m, rp_feed(false, "pending_review"))
+  t.run_for(400.0)
   t.click(view::Role::Button, label="Audit release notes")
   t.run_for(400.0)
   debug_assert(m.route.get() == comma_app_state::Route::InboxOpen("task-request:rq-1"), "the request is open in the detail pane")
@@ -379,11 +389,13 @@ test "Inbox: a waiting request opens with its whole words and where its Task run
   debug_assert(shows(t, msg("station_task_cloud")) && shows(t, msg("task_requests_accept")), "where it runs, and Create task")
   t.click(view::Role::Button, label=msg("task_requests_accept"))
   t.run_for(200.0)
-  debug_assert(rp_settings(fx).contains(comma_app_state::SettingsCmd::AcceptTaskRequestOn("rq-1", comma_app_state::RequestPlace::RequestCloudImplicit)), "accepted in the cloud on its default model")
+  assert(rp_settings(fx).contains(comma_app_state::SettingsCmd::AcceptTaskRequestOn("rq-1", comma_app_state::RequestPlace::RequestCloudImplicit)), "accepted in the cloud on its default model")
+  m.act(comma_app_state::AppAction::TasksLoaded([tbp_task("t1", "Audit release notes", comma_app_state::TaskState::InProgress)]))
+  t.run_for(200.0)
   // The host says the Task it became: it opens where the request was, and Back does not return to the request.
   m.act(comma_app_state::AppAction::InboxRequestAccepted("rq-1", "t1"))
   t.run_for(400.0)
-  debug_assert(m.route.get() == comma_app_state::Route::InboxOpen("t1"), "the new Task opens in the request's place")
+  assert(m.route.get() == comma_app_state::Route::InboxOpen("t1"), "the new Task opens in the request's place")
   // One accepted while another page shows opens nothing.
   m.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Home))
   m.act(comma_app_state::AppAction::InboxRequestAccepted("rq-1", "t2"))

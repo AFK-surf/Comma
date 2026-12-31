@@ -13,6 +13,7 @@ defmodule SalixWeb.Application do
     :ok = SalixWeb.LocalOAuthMock.configure!()
     Salix.App.configure()
     SalixWeb.ConnectorTaskAdmission.initialize()
+    SalixWeb.SiteFiles.create_table()
     SalixEnv.Registry.observe_device_connects(SalixAgent.Loops)
 
     opts = [strategy: :one_for_one, name: SalixWeb.Supervisor]

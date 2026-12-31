@@ -1,5 +1,8 @@
 import type { ReactNode } from "react";
 
+/** A getter reads the current language while the notification is mounted. */
+export type ToastText = string | (() => string);
+
 export type ToastVariant = "single" | "description" | "action";
 
 export type ToastIntent = "info" | "success" | "warning" | "error";
@@ -11,14 +14,14 @@ export type ToastIntent = "info" | "success" | "warning" | "error";
 export type ToastGlyph = "gauge";
 
 export interface ToastAction {
-  label: string;
+  label: ToastText;
   onPress?: () => void;
   hierarchy?: "secondary-gray" | "tertiary-gray";
 }
 
 export interface ToastProps {
-  title: string;
-  description?: string;
+  title: ToastText;
+  description?: ToastText;
   variant?: ToastVariant;
   intent?: ToastIntent;
   icon?: ToastGlyph;

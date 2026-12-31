@@ -139,6 +139,7 @@ export function useImagePreviews({
             { attachment, call, messageId, previewUrl: preview.url, sourceContext },
             signal
           );
+        const originalFileName = attachment.fileName || attachment.title || "";
         const hasRemoteSource = Boolean(
           sourceContext &&
           (attachment.attachmentIndex !== undefined ||
@@ -170,7 +171,7 @@ export function useImagePreviews({
                   conversationId: sourceContext.conversationId,
                   messageId,
                   attachmentIndex: attachment.attachmentIndex,
-                  fileName: attachmentLabel(attachment, messagesApi),
+                  fileName: originalFileName,
                   ...(attachment.mimeType ? { mimeType: attachment.mimeType } : {}),
                   ...(attachment.blobRef?.uuid
                     ? { blobUuid: attachment.blobRef.uuid }
@@ -184,7 +185,7 @@ export function useImagePreviews({
                         conversationId: sourceContext.conversationId,
                         messageId,
                         attachmentIndex: attachment.attachmentIndex!,
-                        fileName: attachmentLabel(attachment, messagesApi),
+                        fileName: originalFileName,
                         ...(attachment.mimeType
                           ? { mimeType: attachment.mimeType }
                           : {}),
@@ -209,7 +210,7 @@ export function useImagePreviews({
                           conversationId: sourceContext.conversationId,
                           messageId,
                           attachmentIndex: attachment.attachmentIndex,
-                          fileName: attachmentLabel(attachment, messagesApi),
+                          fileName: originalFileName,
                         })
                       );
                     },
@@ -219,6 +220,7 @@ export function useImagePreviews({
                 ? {
                     onContextMenu: (event) =>
                       openImageMenu(event, {
+                        originalFileName,
                         fileName: attachmentLabel(attachment, messagesApi),
                         kind: "image",
                         ...(attachment.blobRef?.uuid

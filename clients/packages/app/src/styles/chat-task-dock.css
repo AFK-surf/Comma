@@ -10,6 +10,22 @@
   --comma-chat-task-row-block: calc(
     var(--text-sm--line-height) + 2 * var(--spacing-xs)
   );
+  /* Concentric geometry for the 36px dock bubbles and their 24px nested
+     controls: top, bottom, and trailing outer-to-inner insets all equal
+     (36 - 24) / 2 = 6px (--spacing-sm), inner radius = 12 - 6 = 6px
+     (--radius-sm, matching Button size="small"). */
+  --comma-chat-dock-bar-height: calc(var(--spacing-3xl) + var(--spacing-lg));
+  --comma-chat-dock-control-height: var(--spacing-3xl);
+  --comma-chat-dock-bar-radius: var(--radius-xl);
+  --comma-chat-dock-inset: calc(
+    (var(--comma-chat-dock-bar-height) - var(--comma-chat-dock-control-height)) / 2
+  );
+  --comma-chat-dock-control-radius: calc(
+    var(--comma-chat-dock-bar-radius) - var(--comma-chat-dock-inset)
+  );
+  --comma-chat-dock-trailing-padding: calc(
+    var(--comma-chat-dock-inset) - var(--border-width-default)
+  );
   --comma-chat-dock-attention-bg: var(--color-ai-input-panel-bg-input);
   --comma-chat-dock-attention-bg-hover: var(--color-bg-primary);
   --comma-chat-dock-attention-border: var(--color-border-primary);
@@ -32,7 +48,11 @@
 
 .comma-chat-dock-pill-labels {
   display: inline-flex;
+  align-items: center;
   gap: var(--spacing-md);
+}
+
+.comma-chat-dock-pill-labels > span {
 }
 
 .comma-chat-dock-focus-wrap {
@@ -48,11 +68,14 @@
   display: flex;
   align-items: center;
   gap: var(--spacing-sm);
-  min-block-size: calc(var(--spacing-3xl) + var(--spacing-lg));
+  min-block-size: var(--comma-chat-dock-bar-height);
+  /* Keep block padding at --spacing-xs so min-block-size governs the 36px
+     bar height (flush with active-pill even when Blink snaps 0.5px borders
+     to 1px in layout), while trailing padding matches the 6px concentric inset. */
   padding-block: var(--spacing-xs);
-  padding-inline: var(--spacing-md) var(--spacing-xs);
+  padding-inline: var(--spacing-md) var(--comma-chat-dock-trailing-padding);
   border: var(--border-width-default) solid var(--comma-chat-dock-attention-border);
-  border-radius: var(--radius-xl);
+  border-radius: var(--comma-chat-dock-bar-radius);
   background: var(--comma-chat-dock-attention-bg);
   box-shadow: var(--shadow-xs);
   transition: background-color var(--motion-duration-feedback-out)
@@ -85,7 +108,7 @@
   content: "";
   position: absolute;
   inset: 0;
-  border-radius: var(--radius-xl);
+  border-radius: var(--comma-chat-dock-bar-radius);
 }
 
 .comma-chat-dock-focus:has(.comma-chat-dock-focus-main:hover) .comma-chat-dock-cta {
@@ -158,6 +181,8 @@
   font-weight: var(--font-weight-medium);
   font-variant-numeric: tabular-nums;
   line-height: var(--text-xs--line-height);
+  text-box-trim: trim-both;
+  text-box-edge: cap alphabetic;
   padding-inline-end: var(--spacing-xxs);
   white-space: nowrap;
 }
@@ -171,10 +196,10 @@
   flex: none;
   align-items: center;
   justify-content: center;
-  block-size: var(--spacing-3xl);
+  block-size: var(--comma-chat-dock-control-height);
   padding-inline: var(--spacing-md);
   border: var(--border-width-default) solid var(--color-border-primary);
-  border-radius: var(--radius-md);
+  border-radius: var(--comma-chat-dock-control-radius);
   background: var(--color-bg-primary);
   color: var(--color-text-primary);
   font-size: var(--text-xs);
@@ -192,11 +217,11 @@
   flex: none;
   align-items: center;
   gap: var(--spacing-xxs);
-  block-size: var(--spacing-3xl);
+  block-size: var(--comma-chat-dock-control-height);
   /* The chevron's box is blank at its sides, so its end takes less. */
   padding-inline: var(--spacing-md) var(--spacing-xxs);
   border: var(--border-width-default) solid var(--comma-chat-dock-attention-border);
-  border-radius: var(--radius-md);
+  border-radius: var(--comma-chat-dock-control-radius);
   background: var(--color-bg-primary);
   color: var(--color-text-secondary);
   font-size: var(--text-xs);
@@ -206,6 +231,13 @@
   transition:
     background-color var(--motion-duration-feedback-out) var(--motion-easing-smooth-out),
     color var(--motion-duration-feedback-out) var(--motion-easing-smooth-out);
+}
+
+/* Trim the count span to its cap-alphabetic bounds so Blink's odd half-leading
+   floor on 12px/18px text does not float digits above the centered chevron. */
+.comma-chat-dock-more-btn > span {
+  text-box-trim: trim-both;
+  text-box-edge: cap alphabetic;
 }
 
 .comma-chat-dock-more-btn:hover,
@@ -245,7 +277,7 @@
   align-items: center;
   gap: var(--spacing-xxs);
   padding-inline-start: var(--spacing-3xl);
-  padding-inline-end: var(--spacing-xs);
+  padding-inline-end: var(--comma-chat-dock-trailing-padding);
   pointer-events: none;
 }
 
@@ -287,7 +319,7 @@
 
 @media (hover: none) {
   .comma-chat-dock-focus[data-single-task="true"] {
-    padding-inline-end: var(--spacing-xs);
+    padding-inline-end: var(--comma-chat-dock-trailing-padding);
   }
 
   .comma-chat-dock-single-actions {
@@ -306,10 +338,10 @@
   flex: none;
   align-items: center;
   gap: var(--spacing-sm);
-  min-block-size: calc(var(--spacing-3xl) + var(--spacing-lg));
+  min-block-size: var(--comma-chat-dock-bar-height);
   padding-inline: var(--spacing-md) var(--spacing-xs);
   border: var(--border-width-default) solid var(--color-border-primary);
-  border-radius: var(--radius-xl);
+  border-radius: var(--comma-chat-dock-bar-radius);
   background: var(--color-ai-input-panel-bg-input);
   box-shadow: var(--shadow-xs);
   color: var(--color-text-secondary);
@@ -432,10 +464,10 @@
   flex: none;
   align-items: center;
   justify-content: center;
-  block-size: var(--spacing-3xl);
+  block-size: var(--comma-chat-dock-control-height);
   padding-inline: var(--spacing-sm);
   border: 0;
-  border-radius: var(--radius-sm);
+  border-radius: var(--comma-chat-dock-control-radius);
   background: transparent;
   color: var(--color-text-tertiary);
   font-size: var(--text-xs);
@@ -1778,4 +1810,78 @@
 
 :root[data-comma-reduced-motion="true"] .comma-chat-media-generating-card {
   animation: none;
+}
+
+/* Optimistic dismiss Undo toast: floating above the dock bar when other items
+   remain, inline at the exact 36px dock-bar height when all items were cleared,
+   or tucked into the popover footer when the popover stays open. */
+.comma-chat-dock-undo-toast {
+  position: absolute;
+  inset-block-end: calc(100% + var(--spacing-xs));
+  inset-inline-start: 0;
+  z-index: 25;
+  display: inline-flex;
+  align-items: center;
+  gap: var(--spacing-sm);
+  min-block-size: var(--comma-chat-dock-bar-height);
+  padding-block: var(--spacing-xs);
+  padding-inline: var(--spacing-md) var(--comma-chat-dock-trailing-padding);
+  border: var(--border-width-default) solid var(--comma-chat-dock-attention-border);
+  border-radius: var(--comma-chat-dock-bar-radius);
+  background: var(--comma-chat-dock-attention-bg);
+  box-shadow: var(--shadow-sm);
+}
+
+.comma-chat-dock-undo-toast[data-inline="true"] {
+  position: relative;
+  inset: auto;
+  z-index: 1;
+  box-shadow: var(--shadow-xs);
+}
+
+.comma-chat-dock-undo-footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--spacing-sm);
+  margin-block-start: var(--spacing-xs);
+  padding-block-start: var(--spacing-xs);
+  border-block-start: var(--border-width-default) solid var(--color-border-secondary);
+}
+
+.comma-chat-dock-undo-text {
+  color: var(--color-text-secondary);
+  font-size: var(--text-xs);
+  font-weight: var(--font-weight-regular);
+  line-height: var(--text-xs--line-height);
+  white-space: nowrap;
+}
+
+.comma-chat-dock-undo-btn {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  justify-content: center;
+  block-size: var(--comma-chat-dock-control-height);
+  padding-inline: var(--spacing-sm);
+  border: 0;
+  border-radius: var(--comma-chat-dock-control-radius);
+  background: transparent;
+  color: var(--color-text-primary);
+  font-size: var(--text-xs);
+  font-weight: var(--font-weight-medium);
+  line-height: var(--text-xs--line-height);
+  white-space: nowrap;
+  cursor: pointer;
+  transition: background-color var(--motion-duration-feedback-out)
+    var(--motion-easing-smooth-out);
+}
+
+.comma-chat-dock-undo-btn:hover {
+  background: var(--color-bg-quaternary);
+}
+
+.comma-chat-dock-undo-btn[data-focus-visible] {
+  outline: none;
+  box-shadow: var(--shadow-focus-gray);
 }

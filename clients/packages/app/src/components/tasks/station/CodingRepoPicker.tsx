@@ -1,3 +1,8 @@
+import {
+  coreErrorMessage,
+  requestFailure,
+  type RequestFailure,
+} from "@comma/core/request-failure";
 /* oxlint-disable jsx-a11y/no-autofocus -- Search is the picker's primary keyboard interaction when it opens. */
 import type { CodingRepo } from "@comma/core/contract";
 import { useCall } from "@comma/core-client";
@@ -171,7 +176,7 @@ export function CodingRepoPicker({
   const [orgLoaded, setOrgLoaded] = useState(false);
   const [orgLoadingMore, setOrgLoadingMore] = useState(false);
   const [orgLoadMoreFailed, setOrgLoadMoreFailed] = useState(false);
-  const [orgError, setOrgError] = useState<string | null>(null);
+  const [orgError, setOrgError] = useState<RequestFailure | null>(null);
   const [orgFallbackLocal, setOrgFallbackLocal] = useState(false);
   const [retryCounter, setRetryCounter] = useState(0);
 
@@ -346,7 +351,7 @@ export function CodingRepoPicker({
         (failure: unknown) => {
           if (!live || searchGenRef.current !== gen) return;
           setOrgLoading(false);
-          setOrgError(failure instanceof Error ? failure.message : "");
+          setOrgError(requestFailure(failure));
         }
       );
     };
@@ -665,7 +670,9 @@ export function CodingRepoPicker({
                 className="flex flex-col items-center gap-xs px-lg py-lg text-center text-sm text-tertiary"
                 role="alert"
               >
-                <p className="m-0">{orgError || messages.coding_repo_none()}</p>
+                <p className="m-0">
+                  {coreErrorMessage(orgError, messages.repo_snapshot_repos_failed)}
+                </p>
                 <Button
                   hierarchy="link-gray"
                   onPress={() => setRetryCounter((n) => n + 1)}

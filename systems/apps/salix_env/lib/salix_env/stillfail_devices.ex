@@ -268,6 +268,19 @@ defmodule SalixEnv.StillfailDevices do
   def exists?(_group_id), do: {:error, :invalid_group_id}
 
   @doc """
+  Whether the Group has at least one paired still.fail station with a claimed
+  Monoid `workspace_id` (indexed Postgres check, zero S3 reads).
+  """
+  @spec has_claimed_workspace?(String.t()) :: {:ok, boolean()} | {:error, term()}
+  def has_claimed_workspace?(group_id) when is_binary(group_id) do
+    with {:ok, tenant_id} <- tenant_for_group(group_id) do
+      StillfailStations.has_claimed_workspace?(tenant_id, group_id)
+    end
+  end
+
+  def has_claimed_workspace?(_group_id), do: {:error, :invalid_group_id}
+
+  @doc """
   The Group's still.fail devices: id, name (what its station called itself
   as it connected: its still.fail workspace and its own name; nil before it
   first connected), its still.fail workspace's id (nil before it first

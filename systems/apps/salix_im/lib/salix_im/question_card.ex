@@ -90,8 +90,16 @@ defmodule SalixIM.QuestionCard do
           "items" => %{
             "type" => "object",
             "properties" => %{
-              "label" => %{"type" => "string"},
-              "detail" => %{"type" => "string"},
+              "label" => %{
+                "type" => "string",
+                "description" =>
+                  "Self-contained choice label (at most 24 chars for Slack one-click buttons)."
+              },
+              "detail" => %{
+                "type" => "string",
+                "description" =>
+                  "Omit for Slack one-click buttons (put option trade-offs in view or text instead); setting detail renders radio buttons with a Confirm button on Slack."
+              },
               "recommended" => %{"type" => "boolean"}
             },
             "required" => ["label"]

@@ -58,4 +58,7 @@ defmodule SalixStore.OAuth.Adapters.Lark do
   @impl true
   def token_refused?(host, status, body),
     do: LarkSuite.token_refused?(@region, host, status, body)
+
+  def token_expired?(host, status, body),
+    do: LarkSuite.token_expired?(@region, host, status, body)
 end

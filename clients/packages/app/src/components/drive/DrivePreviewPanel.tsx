@@ -1,3 +1,4 @@
+import { coreErrorMessage } from "@comma/core/request-failure";
 import type { AttachmentUploadInput } from "@comma/core/chat";
 import { formatDate } from "@comma/i18n";
 import { useCommaLocale, useCommaMessages } from "@comma/i18n/react";
@@ -84,7 +85,7 @@ export function DrivePreviewPanel({
   const sourceKey = file
     ? JSON.stringify([file.id, file.deviceId, file.contentsHash])
     : fileId;
-  const [failure, setFailure] = useState<{ sourceKey: string; message: string }>();
+  const [failedSource, setFailedSource] = useState<string>();
   const [stream, setStream] = useState<{ sourceKey: string; url: string }>();
   const kind = file ? driveFileKind(file) : undefined;
   // Audio and video play from a ranged stream; nothing else needs them whole.
@@ -98,7 +99,7 @@ export function DrivePreviewPanel({
     if (!current) return;
     let active = true;
     const failed = () => {
-      if (active) setFailure({ sourceKey, message: messages.file_preview_failed() });
+      if (active) setFailedSource(sourceKey);
     };
     if (current.blob === undefined && streamable && node) {
       void openDriveStream(current, driveStreamMediaType(current.name)).then((url) => {
@@ -113,17 +114,7 @@ export function DrivePreviewPanel({
     return () => {
       active = false;
     };
-  }, [
-    call,
-    node,
-    fileId,
-    sourceKey,
-    hasBlob,
-    streamable,
-    wantsVersions,
-    store,
-    messages,
-  ]);
+  }, [call, node, fileId, sourceKey, hasBlob, streamable, wantsVersions, store]);
   const [copied, setCopied] = useState(false);
   const copiedTimerRef = useRef<CancelUiTimer | null>(null);
 
@@ -142,13 +133,13 @@ export function DrivePreviewPanel({
             fileName: file.name,
             capability: {
               execute: async () =>
-                (await downloadDriveFile(file, { call, bridge, locale }))
+                (await downloadDriveFile(file, { call, bridge }))
                   ? { status: "success" }
                   : { status: "error", code: "unknown", retryable: true },
             },
           }
         : undefined,
-    [bridge, call, file, locale]
+    [bridge, call, file]
   );
   const blob = file?.blob;
   const fileName = file?.name;
@@ -189,11 +180,9 @@ export function DrivePreviewPanel({
       try {
         await call("drive.settle", { file: file.id, version: version.id });
       } catch (error) {
-        toast.error(messages.drive_versions_keep_failed_title(), {
-          description:
-            error instanceof Error && error.message
-              ? error.message
-              : messages.drive_node_rejected_description(),
+        toast.error(() => messages.drive_versions_keep_failed_title(), {
+          description: () =>
+            coreErrorMessage(error, messages.drive_node_rejected_description),
           id: `comma-drive-version-${fileId}`,
           testId: `comma-drive-version-${fileId}`,
         });
@@ -202,8 +191,9 @@ export function DrivePreviewPanel({
       const device =
         store.getSnapshot().devices.find((entry) => entry.id === version.deviceId)
           ?.label ?? version.deviceId;
-      toast.success(messages.drive_versions_kept_title({ device }), {
-        description: messages.drive_versions_kept_description({ fileName: file.name }),
+      toast.success(() => messages.drive_versions_kept_title({ device }), {
+        description: () =>
+          messages.drive_versions_kept_description({ fileName: file.name }),
         id: `comma-drive-version-${fileId}`,
         testId: `comma-drive-version-${fileId}`,
       });
@@ -217,10 +207,11 @@ export function DrivePreviewPanel({
       await copyImageBlob(file.blob);
     } catch {
       // A clipboard that refused the image used to fail silently; say so.
-      toast.error(messages.drive_preview_copy_failed_title(), {
-        description: messages.drive_preview_copy_failed_description({
-          name: file.name,
-        }),
+      toast.error(() => messages.drive_preview_copy_failed_title(), {
+        description: () =>
+          messages.drive_preview_copy_failed_description({
+            name: file.name,
+          }),
         id: "comma-drive-preview-copy",
         testId: "comma-drive-preview-copy",
       });
@@ -229,8 +220,8 @@ export function DrivePreviewPanel({
     setCopied(true);
     if (copiedTimerRef.current) copiedTimerRef.current();
     copiedTimerRef.current = uiClock.after(1400, () => setCopied(false));
-    toast.success(messages.drive_preview_copied_title(), {
-      description: messages.drive_preview_copied_description({ name: file.name }),
+    toast.success(() => messages.drive_preview_copied_title(), {
+      description: () => messages.drive_preview_copied_description({ name: file.name }),
       id: "comma-drive-preview-copy",
       testId: "comma-drive-preview-copy",
     });
@@ -288,18 +279,20 @@ export function DrivePreviewPanel({
             // reading this message is meant to replace that one.
             if (changed)
               setEditing((current) => current && { ...current, hash: detail?.hash });
-            toast.error(messages.drive_editor_save_failed_title(), {
-              description: changed
-                ? messages.drive_editor_changed_description({ name: file.name })
-                : messages.drive_editor_save_failed_description({ name: file.name }),
+            toast.error(() => messages.drive_editor_save_failed_title(), {
+              description: () =>
+                changed
+                  ? messages.drive_editor_changed_description({ name: file.name })
+                  : messages.drive_editor_save_failed_description({ name: file.name }),
               id: `comma-drive-save-${file.id}`,
               testId: `comma-drive-save-${file.id}`,
             });
             throw error;
           }
           setEditing(undefined);
-          toast.success(messages.drive_editor_saved_title(), {
-            description: messages.drive_editor_saved_description({ name: file.name }),
+          toast.success(() => messages.drive_editor_saved_title(), {
+            description: () =>
+              messages.drive_editor_saved_description({ name: file.name }),
             id: `comma-drive-save-${file.id}`,
             testId: `comma-drive-save-${file.id}`,
           });
@@ -322,7 +315,9 @@ export function DrivePreviewPanel({
       blob={file.blob}
       mediaUrl={stream?.sourceKey === sourceKey ? stream.url : undefined}
       error={
-        !file.blob && failure?.sourceKey === sourceKey ? failure.message : undefined
+        !file.blob && failedSource === sourceKey
+          ? messages.file_preview_failed()
+          : undefined
       }
       panelId={panelId}
       testId="drive-preview-panel"

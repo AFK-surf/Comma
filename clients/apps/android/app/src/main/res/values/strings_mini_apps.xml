@@ -73,7 +73,7 @@
     <string name="mini_apps_shared_title">Shared app</string>
     <string name="mini_apps_shared_loading">Loading shared app…</string>
     <string name="mini_apps_shared_failed">The shared app could not load. Try again.</string>
-    <string name="mini_apps_shared_revoked">This link expired, was revoked, or its app is unavailable.</string>
+    <string name="mini_apps_shared_revoked">This link expired, was revoked, or its app is unavailable. Ask the sender for a new link.</string>
     <string name="mini_apps_by">By %s</string>
     <string name="mini_apps_run_shared">Run shared app</string>
     <string name="mini_apps_install_title">Install in a workspace</string>
@@ -89,8 +89,8 @@
     <string name="mini_apps_follow_live">Follow live version</string>
     <string name="mini_apps_install">Install app</string>
     <string name="mini_apps_install_version">Install v%d</string>
-    <string name="mini_apps_install_failed">The app could not be installed. The link or your workspace access may have changed.</string>
-    <string name="mini_apps_link_invalid">This app link is invalid or belongs to another Comma environment.</string>
+    <string name="mini_apps_install_failed">The app could not be installed. Check the link or your workspace access and try again.</string>
+    <string name="mini_apps_link_invalid">This app link is invalid or belongs to another Comma environment. Check the link and try again.</string>
     <string name="mini_app_menu">App menu</string>
     <string name="mini_app_immersive">Immersive mode</string>
     <string name="mini_app_reload">Reload app</string>

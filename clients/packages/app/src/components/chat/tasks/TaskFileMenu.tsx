@@ -212,17 +212,14 @@ export function useTaskFileMenu({
                 // The download reports its own outcome.
                 act(
                   () =>
-                    downloadFile(
-                      {
-                        fileName: file.file_name,
-                        resolve: (signal) =>
-                          resolveConversationFile(call, source, signal),
-                        save: saveConversationFile(call, source),
-                        link: conversationFileLink(call, source),
-                        parts: readConversationFileParts(call, source),
-                      },
-                      { locale }
-                    ),
+                    downloadFile({
+                      fileName: file.file_name,
+                      resolve: (signal) =>
+                        resolveConversationFile(call, source, signal),
+                      save: saveConversationFile(call, source),
+                      link: conversationFileLink(call, source),
+                      parts: readConversationFileParts(call, source),
+                    }),
                   () => undefined
                 )
               }

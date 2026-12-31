@@ -1,4 +1,4 @@
-import { useCommaLocale, useCommaMessages } from "@comma/i18n/react";
+import { useCommaMessages } from "@comma/i18n/react";
 import { cx } from "@comma/ui/components/utils";
 import { Outlet, useNavigate, useParams } from "@tanstack/react-router";
 import {
@@ -9,10 +9,7 @@ import {
   useState,
   type ReactNode,
 } from "react";
-import {
-  productInboxErrorMessage,
-  useProductInboxProjection,
-} from "../../product-inbox";
+import { useProductInboxProjection } from "../../product-inbox";
 import { useSelectWorkspace, useWorkspacePreference } from "../activeWorkspace";
 import { useHomeSpacesEnabled } from "../homeSpacesFlag";
 import { RouteSplit } from "../shell/RouteSplit";
@@ -28,11 +25,11 @@ import {
   InboxThreadsFilterMenu,
   useInboxThreadsRail,
 } from "./threads/InboxThreads";
+import type { InboxLoadError } from "./useInboxSyncToasts";
 import type { InboxSection } from "./threads/inboxSection";
 
 /** Product inbox route backed by the host-owned cross-platform projection. */
 export function InboxRoute() {
-  const locale = useCommaLocale();
   const homeSpaces = useHomeSpacesEnabled();
   const params = useParams({ strict: false }) as {
     conversationId?: string;
@@ -123,7 +120,7 @@ export function InboxRoute() {
       }
     : undefined;
   const [loadMoreState, setLoadMoreState] = useState<{
-    error?: string;
+    error?: InboxLoadError;
     pending: boolean;
   }>({ pending: false });
   // The inbox follows the workspace the app works in, once the core has read it.
@@ -167,15 +164,14 @@ export function InboxRoute() {
     } catch (error) {
       // The core says why with the list's own error code.
       setLoadMoreState({
-        error: productInboxErrorMessage(
-          (error as { code?: string }).code,
-          locale,
-          (error as { status?: number }).status
-        ),
+        error: {
+          code: (error as { code?: string }).code,
+          status: (error as { status?: number }).status,
+        },
         pending: false,
       });
     }
-  }, [loadMoreState.pending, locale, refresh, result]);
+  }, [loadMoreState.pending, refresh, result]);
 
   if (!result) {
     return (

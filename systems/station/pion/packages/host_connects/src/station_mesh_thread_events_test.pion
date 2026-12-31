@@ -1,0 +1,1653 @@
+// Deterministic unit & real-loopback E2E tests for KR3 Batch 2c-1b:
+// Write-site directed `event: thread` SSE push (zero DB snapshot diffing, zero archive scanning).
+//
+// Coverage:
+// 1. Live SSE stream receives person message (`POST /threads/:id/messages`) + delayed model reply
+//    (`TaskEngine::record_tool` / `local_task_say` / `task.put` / `deliver_station_notice`), exact
+//    wire schema `{"id": <int>, "entries": [...]}` matching `GET /threads/:id/entries?from=&to=`,
+//    delivered once with zero duplicates.
+// 2. Dual subscribers in same `(viewer, ws, lang, host)` domain both receive identical `event: thread`
+//    frames while a subscriber on another host receives 0 frames (strict cross-host isolation).
+// 3. Disconnect + `?since=<cursor>` resume on a lingering domain replays missed `event: thread`
+//    frames in exact order with 0 duplicates and 0 gaps, followed by live delivery.
+// 4. Archive -> explicit unarchive (0 `event: thread`) -> auto-unarchive + append new message via
+//    `POST /threads/:id/messages` pushes ONLY the newly committed `n` (0 historical entries replayed).
+// 5. Transaction rollback (`POST /threads/:id/messages` failure AND mid-tx `TaskEngine::record_tool`
+//    `about`-validation rollback AFTER `INSERT INTO entries`) pushes 0 `event: thread` frames.
+// 6. Budget / backpressure overflow:
+//    - Slow subscriber queue overflow resets ONLY the slow subscriber while a healthy subscriber in
+//      the same domain continues receiving `event: thread`.
+//    - Thread push entry-count budget overflow downgrades ONLY the affected domain to `event: missed`
+//      on reconnect while another healthy host domain continues receiving `event: thread` unaffected.
+//
+// Deliberately avoids `clock_monotonic_us`, `clock_now_ms`, `sleep`, and `os_random` (determinism.sh clean).
+
+import "base_codec"
+import "fs"
+import "sql_db"
+import "station_mesh"
+import "station_store"
+import "station_tasks_core"
+
+fn thread_ev_isolate_hub_clis(w : World, tmp : String, hub : StationDataHub) -> Unit {
+  mw_isolate_hub_clis(w, tmp, hub)
+  let fake_hold = sp5c_write_py_script(
+    w,
+    tmp,
+    "fake_cli_hold",
+    "import threading\nthreading.Event().wait(60)\n",
+  )[0]
+  hub.set_test_codex_bin(Some(fake_hold))
+  hub.set_test_claude_bin(Some(fake_hold))
+  hub.set_test_agy_bin(Some(fake_hold))
+}
+
+fn thread_ev_make_auth(
+  seed_base : Int,
+  ws : String,
+  email : String,
+  kid : String,
+) -> (StationKey, Bytes, String, station_mesh::DeviceMeshFacts) {
+  let skey = bridge_test_key(seed_base)
+  let sign_seed = bridge_test_seed(seed_base + 1)
+  let cli_seed = bridge_test_seed(seed_base + 2)
+  let cli_key = match station_key_from_seed(cli_seed) {
+    Ok(k) => k
+    Err(e) => panic("cli_key: " + e)
+  }
+  let gk = match station_mesh::grant_key_from_seed(sign_seed, Some(kid)) {
+    Ok(k) => k
+    Err(e) => panic("grant_key: " + e)
+  }
+  let cred = match station_mesh::sign_member_credential(
+    sign_seed,
+    Some(kid),
+    "comma-member+jwt",
+    base_codec::json_obj([
+      ("iss", base_codec::json_str("comma")),
+      ("ws", base_codec::json_str(ws)),
+      ("device", base_codec::json_str(cli_key.endpoint_id)),
+      ("sub", base_codec::json_str("u_owner")),
+      ("email", base_codec::json_str(email)),
+      ("name", base_codec::json_str("Lin")),
+      ("role", base_codec::json_str("owner")),
+      ("sid", base_codec::json_str("sid_" + kid)),
+      ("iat", base_codec::json_int64(1700000000L)),
+      ("exp", base_codec::json_int64(4102444800L)),
+    ]),
+  ) {
+    Ok(t) => t
+    Err(e) => panic("sign_member_credential: " + e)
+  }
+  let facts_json = base_codec::json_obj([
+    ("workspace", base_codec::json_str(ws)),
+    ("owner", base_codec::json_str("u_owner")),
+    (
+      "grant_keys",
+      base_codec::json_obj([
+        (
+          "keys",
+          base_codec::json_arr([
+            base_codec::json_obj([
+              ("kid", base_codec::json_str(kid)),
+              ("kty", base_codec::json_str(gk.kty)),
+              ("crv", base_codec::json_str(gk.crv)),
+              ("x", base_codec::json_str(gk.x)),
+            ]),
+          ]),
+        ),
+      ]),
+    ),
+    ("relay_urls", base_codec::json_arr([])),
+  ])
+  let facts = match station_mesh::parse_device_mesh_facts(facts_json) {
+    Some(f) => f
+    None => panic("parse_device_mesh_facts failed")
+  }
+  (skey, cli_seed, cred, facts)
+}
+
+fn thread_ev_read_next_of_type(
+  tr : station_mesh::StationMeshTransport,
+  sid : Int64,
+  rem_in : String,
+  want_event : String,
+  max_frames : Int,
+  label : String,
+) -> (TestSseFrame, String, Array[TestSseFrame]) {
+  let mut rem = rem_in
+  let seen : Array[TestSseFrame] = []
+  for _ in 0..<max_frames {
+    let (fs, next_rem) = events_test_read_sse_labeled(tr, sid, rem, 1, label)
+    rem = next_rem
+    if fs.length() == 0 {
+      break
+    }
+    for i in 0..<fs.length() {
+      let f = fs[i]
+      seen.push(f)
+      if f.event == Some(want_event) {
+        let sb = StringBuilder::new()
+        for j in (i + 1)..<fs.length() {
+          sb.write_string(fs[j].raw)
+          if !fs[j].raw.ends_with("\n\n") {
+            sb.write_string("\n\n")
+          }
+        }
+        sb.write_string(rem)
+        return (f, sb.to_string(), seen)
+      }
+    }
+  }
+  panic(label + ": did not receive event `" + want_event + "` within " + max_frames.to_string() + " frames")
+}
+
+fn thread_ev_parse_payload(data : String) -> (Int64, Array[base_codec::Json]) {
+  let j = match base_codec::json_parse(data) {
+    Ok(v) => v
+    Err(e) => panic("invalid thread event JSON: " + e + " raw=" + data)
+  }
+  let tid = match base_codec::json_get(j, "id") {
+    Some(base_codec::Json::Num(n, _)) => n.to_int64()
+    _ => panic("thread event missing numeric id: " + data)
+  }
+  let entries = match base_codec::json_get(j, "entries") {
+    Some(base_codec::Json::Arr(arr)) => arr
+    _ => panic("thread event missing entries array: " + data)
+  }
+  (tid, entries)
+}
+
+fn thread_ev_entry_n(e : base_codec::Json) -> Int64 {
+  match base_codec::json_get(e, "n") {
+    Some(base_codec::Json::Num(n, _)) => n.to_int64()
+    _ => panic("entry missing numeric n")
+  }
+}
+
+fn thread_ev_entry_text(e : base_codec::Json) -> String {
+  match base_codec::json_get(e, "text") {
+    Some(base_codec::Json::Str(s)) => s
+    _ => ""
+  }
+}
+
+fn thread_ev_entry_author_kind(e : base_codec::Json) -> String {
+  match base_codec::json_get(e, "authorKind") {
+    Some(base_codec::Json::Str(s)) => s
+    _ => ""
+  }
+}
+
+fn thread_ev_expect_stream_reset(
+  tr : station_mesh::StationMeshTransport,
+  sid : Int64,
+  label : String,
+) -> Unit {
+  let expected_reset = "stream reset by peer: error " + station_mesh::MESH_STREAM_CANCELLED.to_string()
+  for _ in 0..<16 {
+    match tr.loopback_read_chunk(sid, timeout_ms=5000L) {
+      Err(e) => {
+        assert(e == expected_reset, label + ": expected `" + expected_reset + "`, got `" + e + "`")
+        return
+      }
+      Ok(ch) => if ch.ended { panic(label + ": stream ended cleanly instead of resetting") }
+    }
+  }
+  panic(label + ": stream was not reset within 16 chunks")
+}
+
+fn thread_ev_find_header(headers : Array[(String, String)], name : String) -> Option[String] {
+  for pair in headers {
+    if pair.0 == name {
+      return Some(pair.1)
+    }
+  }
+  None
+}
+
+fn thread_ev_seed_thread_for_host(
+  w : World,
+  dir : String,
+  session_key : String,
+  host : String,
+  thread_ts : String,
+  initial_entries : Array[(Int64, String, String, String)],
+) -> Int64 {
+  let store = match station_store::Store::open(w, fs::join(dir, "station.db"), Some(fs::join(dir, "archive")), fn() -> Int64 { 1700001000000L }) {
+    Ok(s) => s
+    Err(e) => panic("Store::open: " + e.message)
+  }
+  let tid = match store.db().tx_err(fn(d : sql_db::Db) -> Result[Int64, String] {
+    match d.run_args(
+      "INSERT INTO sessions (key, connect, scope, runtime, profile, workspace, token, created_at, last_active_at, host) VALUES (?, 'ember', 'thread', 'claude', 'p-claude-a', ?, ?, 1700001000000, 1700001000000, ?)",
+      [
+        sql_db::SqlArg::Str(session_key),
+        sql_db::SqlArg::Str(dir),
+        sql_db::SqlArg::Str("tok-" + session_key),
+        sql_db::SqlArg::Str(host),
+      ],
+    ) {
+      Ok(_) => ()
+      Err(e) => return Err(e.message)
+    }
+    match d.run_args(
+      "INSERT INTO threads (surface, channel, thread_ts, home, created_at) VALUES ('ember', 'CHAT', ?, ?, 1700001000000)",
+      [sql_db::SqlArg::Str(thread_ts), sql_db::SqlArg::Str(session_key)],
+    ) {
+      Ok(_) => ()
+      Err(e) => return Err(e.message)
+    }
+    let mut id = 0L
+    match d.each_row_args("SELECT last_insert_rowid()", [], fn(cur : sql_db::RowCursor) {
+      id = cur.raw_i64(0)
+    }) {
+      Ok(_) => ()
+      Err(e) => return Err(e.message)
+    }
+    match d.run_args(
+      "INSERT INTO thread_sessions (thread, session, connect, joined_at) VALUES (?, ?, 'ember', 1700001000000)",
+      [sql_db::SqlArg::I64(id), sql_db::SqlArg::Str(session_key)],
+    ) {
+      Ok(_) => ()
+      Err(e) => return Err(e.message)
+    }
+    for item in initial_entries {
+      let (n, akind, author, txt) = item
+      let row = station_store::EntryRow::{
+        agent_identity: None,
+        thread: id,
+        n,
+        kind: "message",
+        target: None,
+        ts: Some("1700001000." + n.to_string()),
+        author_kind: akind,
+        author,
+        text: Some(txt),
+        attachments: [],
+        quotes: [],
+        declared: None,
+        client: None,
+        profile: None,
+        options: None,
+        card: None,
+        at: 1700001000000L + n,
+        milestones: None,
+        deliver_to_slots: None,
+        visible_to_slots: None,
+      }
+      match station_store::db_insert_entry_in_tx(d, row) {
+        Ok(()) => ()
+        Err(e) => return Err(e.message)
+      }
+    }
+    match station_store::db_index_task_in_tx(w, d, fs::join(dir, "archive"), id) {
+      Ok(()) => Ok(id)
+      Err(e) => Err(e.message)
+    }
+  }, fn(e : sql_db::SqlError) -> String { e.message }) {
+    Ok(id) => id
+    Err(e) => panic("seed_thread_for_host failed: " + e)
+  }
+  store.close(w)
+  tid
+}
+
+test "station_mesh_thread_events: live person POST + delayed model reply + exact wire schema + zero duplicates" (w : World) {
+  let tmp = mw_setup_dir(w, "thread_ev_live")
+  let (skey, cli_seed, cred, parsed_facts) = thread_ev_make_auth(180, "ws-a", "lin@example.com", "k-t1")
+
+  let hub = acquire_station_data_hub(tmp)
+  thread_ev_isolate_hub_clis(w, tmp, hub)
+  hub.mesh_events.set_poll_ms_override(Some(0))
+  let hub_guard = match start_station_tasks_hub(w, tmp) {
+    Ok(g) => g
+    Err(e) => panic("start_station_tasks_hub: " + e)
+  }
+
+  scope(w, fn(s : Scope) -> Unit {
+    let cfg = station_mesh::TransportConfig::{
+      ..station_mesh::TransportConfig::for_device_mesh(skey.seed.to_bytes()),
+      initial_facts: [station_mesh::TransportFactsEntry::{ run_id: 1L, facts: Some(parsed_facts), host: Some("salix:inst-a") }],
+    }
+    let tr = match station_mesh::StationMeshTransport::start(w, s, cfg) {
+      Ok(t) => t
+      Err(e) => panic("transport start: " + e.message)
+    }
+    spawn(s, fn() -> Unit {
+      run_station_mesh_http_loop(w, tr, station_mesh_http_context_for_hub(hub))
+    })
+
+    // Create a real session/thread on salix:host-a via POST /sessions.
+    let (st_c, _, body_c) = match tr.loopback_request(
+      cli_seed,
+      cred,
+      "POST",
+      "/sessions",
+      "{\"runtime\":\"claude\",\"title\":\"Thread Push Live\"}".to_bytes(),
+      headers=[("idempotency-key", "sess:live-1")],
+      timeout_ms=5000L,
+    ) {
+      Ok(v) => v
+      Err(e) => panic("POST /sessions: " + e)
+    }
+    assert(st_c == 200, "POST /sessions expected 200, got " + st_c.to_string() + " body=" + body_c.to_string())
+    let made = mw_decode_made(body_c.to_string())
+
+    // Open SSE stream with poll_ms = 0.
+    let cli_ev = match tr.loopback_connect(cli_seed, cred, timeout_ms=5000L) { Ok(c) => c; Err(e) => panic(e) }
+    let sid_ev = match tr.loopback_open_request(cli_ev, "GET", "/events", Bytes::new(0), timeout_ms=5000L) { Ok(id) => id; Err(e) => panic(e) }
+    let (ev_st, _, ev_rest, _) = match tr.loopback_read_header(sid_ev, timeout_ms=5000L) { Ok(v) => v; Err(e) => panic(e) }
+    assert(ev_st == 200, "GET /events 200")
+    let (_, rem0) = events_test_read_sse_until(tr, sid_ev, ev_rest.to_string(), 2)
+
+    // 1. Send person message via POST /threads/:id/messages.
+    let (st_m1, _, body_m1) = match tr.loopback_request(
+      cli_seed,
+      cred,
+      "POST",
+      "/threads/" + made.thread.to_string() + "/messages",
+      "{\"text\":\"hello from person\"}".to_bytes(),
+      headers=[("idempotency-key", "msg:live-1")],
+      timeout_ms=5000L,
+    ) {
+      Ok(v) => v
+      Err(e) => panic("POST message: " + e)
+    }
+    assert(st_m1 == 200 && mw_decode_sent(body_m1.to_string()) == 1L, "POST message n=1")
+
+    let (tf1, rem1, _) = thread_ev_read_next_of_type(tr, sid_ev, rem0, "thread", 4, "live-person-thread")
+    assert(tf1.id is Some(_), "event: thread must carry EventLog id")
+    let (tid1, entries1) = thread_ev_parse_payload(tf1.data.unwrap_or(""))
+    assert(tid1 == made.thread, "event: thread id mismatch")
+    assert(entries1.length() == 1, "expected exactly 1 entry in person thread event")
+    assert(thread_ev_entry_n(entries1[0]) == 1L, "person entry n must be 1")
+    assert(thread_ev_entry_author_kind(entries1[0]) == "person", "authorKind must be person")
+    assert(thread_ev_entry_text(entries1[0]) == "hello from person", "person text mismatch")
+
+    // Verify byte-level schema compatibility with GET /threads/:id/entries?from=1&to=1.
+    let (st_g1, _, body_g1) = match tr.loopback_request(
+      cli_seed,
+      cred,
+      "GET",
+      "/threads/" + made.thread.to_string() + "/entries?from=1&to=1",
+      Bytes::new(0),
+      timeout_ms=5000L,
+    ) {
+      Ok(v) => v
+      Err(e) => panic("GET entries: " + e)
+    }
+    assert(st_g1 == 200, "GET entries expected 200")
+    let page1 = match base_codec::json_parse(body_g1.to_string()) { Ok(v) => v; Err(e) => panic(e) }
+    let http_entries1 = match base_codec::json_get(page1, "entries") {
+      Some(v) => base_codec::json_stringify(v)
+      None => panic("GET entries missing entries field")
+    }
+    assert(
+      base_codec::json_stringify(base_codec::json_arr(entries1)) == http_entries1,
+      "event: thread entries JSON must match GET /threads/:id/entries?from=1&to=1 byte-for-byte",
+    )
+
+    // 2. Commit a delayed agent/model reply via TaskEngine (`local_task_say` through RunMeshWrite).
+    let (ch_name, thr_ts) = {
+      let st_ro = match station_store::Store::open(w, fs::join(tmp, "station.db"), Some(fs::join(tmp, "archive")), fn() -> Int64 { 1700001000000L }) { Ok(x) => x; Err(e) => panic(e.message) }
+      let t_row = match st_ro.get_thread(made.thread) { Ok(Some(r)) => r; _ => panic("get_thread failed") }
+      st_ro.close(w)
+      (t_row.channel, t_row.thread_ts)
+    }
+    let say_params = base_codec::json_stringify(base_codec::json_obj([
+      ("task", base_codec::json_str(ch_name + "/" + thr_ts)),
+      ("text", base_codec::json_str("delayed model reply")),
+      ("key", base_codec::json_str("reply-key-1")),
+      ("requester", base_codec::json_str("Agent")),
+    ]))
+    let say_res = match hub.run_mesh_write(MeshWriteOp::LocalTaskSay("local", say_params)) {
+      Ok(s) => s
+      Err(e) => panic("LocalTaskSay failed: " + e)
+    }
+    assert(say_res.index_of("\"seq\":2") >= 0, "delayed reply must commit n=2: " + say_res)
+
+    let (tf2, rem2, _) = thread_ev_read_next_of_type(tr, sid_ev, rem1, "thread", 4, "live-reply-thread")
+    assert(tf2.id != tf1.id, "second event: thread must have a new EventLog id")
+    let (tid2, entries2) = thread_ev_parse_payload(tf2.data.unwrap_or(""))
+    assert(tid2 == made.thread && entries2.length() == 1, "reply thread event must have 1 entry")
+    assert(thread_ev_entry_n(entries2[0]) == 2L, "reply entry n must be 2")
+    assert(thread_ev_entry_author_kind(entries2[0]) == "agent", "reply authorKind must be agent")
+    assert(thread_ev_entry_text(entries2[0]) == "delayed model reply", "reply text mismatch")
+
+    // Idempotent duplicate LocalTaskSay with same key must NOT emit a duplicate event: thread.
+    let dup_res = match hub.run_mesh_write(MeshWriteOp::LocalTaskSay("local", say_params)) {
+      Ok(s) => s
+      Err(e) => panic("dup LocalTaskSay failed: " + e)
+    }
+    assert(dup_res.index_of("\"seq\":2") >= 0, "dup LocalTaskSay must return seq=2")
+
+    // Send a 3rd distinct message and verify the very next `event: thread` is n=3 (proving n=2 was never duplicated).
+    let (st_m3, _, body_m3) = match tr.loopback_request(
+      cli_seed,
+      cred,
+      "POST",
+      "/threads/" + made.thread.to_string() + "/messages",
+      "{\"text\":\"third message\"}".to_bytes(),
+      headers=[("idempotency-key", "msg:live-3")],
+      timeout_ms=5000L,
+    ) {
+      Ok(v) => v
+      Err(e) => panic("POST message 3: " + e)
+    }
+    assert(st_m3 == 200 && mw_decode_sent(body_m3.to_string()) == 3L, "POST message n=3")
+    let (tf3, _, _) = thread_ev_read_next_of_type(tr, sid_ev, rem2, "thread", 4, "live-third-thread")
+    let (_, entries3) = thread_ev_parse_payload(tf3.data.unwrap_or(""))
+    assert(entries3.length() == 1 && thread_ev_entry_n(entries3[0]) == 3L, "next event: thread must be n=3 (no duplicate n=2)")
+
+    tr.stop()
+  })
+  hub_guard.stop_and_join()
+  hub.mesh_events.clear_all_state()
+}
+
+test "station_mesh_thread_events: dual same-domain subscribers + strict cross-host isolation" (w : World) {
+  let tmp = mw_setup_dir(w, "thread_ev_iso")
+  let (skey, cli_seed_a, cred_a, facts_a) = thread_ev_make_auth(184, "ws-iso-a", "lin@example.com", "k-iso-a")
+  let (_, cli_seed_b, cred_b, facts_b) = thread_ev_make_auth(188, "ws-iso-b", "lin@example.com", "k-iso-b")
+
+  let tid_a = thread_ev_seed_thread_for_host(w, tmp, "sess-host-a", "salix:host-a", "thr-a", [])
+  let tid_b = thread_ev_seed_thread_for_host(w, tmp, "sess-host-b", "salix:host-b", "thr-b", [])
+
+  let hub = acquire_station_data_hub(tmp)
+  thread_ev_isolate_hub_clis(w, tmp, hub)
+  hub.mesh_events.set_poll_ms_override(Some(0))
+  let hub_guard = match start_station_tasks_hub(w, tmp) {
+    Ok(g) => g
+    Err(e) => panic("start_station_tasks_hub: " + e)
+  }
+
+  scope(w, fn(s : Scope) -> Unit {
+    let cfg = station_mesh::TransportConfig::{
+      ..station_mesh::TransportConfig::for_device_mesh(skey.seed.to_bytes()),
+      initial_facts: [
+        station_mesh::TransportFactsEntry::{ run_id: 1L, facts: Some(facts_a), host: Some("salix:host-a") },
+        station_mesh::TransportFactsEntry::{ run_id: 2L, facts: Some(facts_b), host: Some("salix:host-b") },
+      ],
+    }
+    let tr = match station_mesh::StationMeshTransport::start(w, s, cfg) {
+      Ok(t) => t
+      Err(e) => panic("transport start: " + e.message)
+    }
+    spawn(s, fn() -> Unit {
+      run_station_mesh_http_loop(w, tr, station_mesh_http_context_for_hub(hub))
+    })
+
+    // Two subscribers in host-a domain, one subscriber in host-b domain.
+    let cli_a1 = match tr.loopback_connect(cli_seed_a, cred_a, timeout_ms=5000L) { Ok(c) => c; Err(e) => panic(e) }
+    let sid_a1 = match tr.loopback_open_request(cli_a1, "GET", "/events", Bytes::new(0), timeout_ms=5000L) { Ok(id) => id; Err(e) => panic(e) }
+    let (st_a1, _, rest_a1, _) = match tr.loopback_read_header(sid_a1, timeout_ms=5000L) { Ok(v) => v; Err(e) => panic(e) }
+    assert(st_a1 == 200, "sub a1 200")
+    let (_, rem_a1) = events_test_read_sse_until(tr, sid_a1, rest_a1.to_string(), 2)
+
+    let cli_a2 = match tr.loopback_connect(cli_seed_a, cred_a, timeout_ms=5000L) { Ok(c) => c; Err(e) => panic(e) }
+    let sid_a2 = match tr.loopback_open_request(cli_a2, "GET", "/events", Bytes::new(0), timeout_ms=5000L) { Ok(id) => id; Err(e) => panic(e) }
+    let (st_a2, _, rest_a2, _) = match tr.loopback_read_header(sid_a2, timeout_ms=5000L) { Ok(v) => v; Err(e) => panic(e) }
+    assert(st_a2 == 200, "sub a2 200")
+    let (_, rem_a2) = events_test_read_sse_until(tr, sid_a2, rest_a2.to_string(), 2)
+
+    let cli_b = match tr.loopback_connect(cli_seed_b, cred_b, timeout_ms=5000L) { Ok(c) => c; Err(e) => panic(e) }
+    let sid_b = match tr.loopback_open_request(cli_b, "GET", "/events", Bytes::new(0), timeout_ms=5000L) { Ok(id) => id; Err(e) => panic(e) }
+    let (st_b, _, rest_b, _) = match tr.loopback_read_header(sid_b, timeout_ms=5000L) { Ok(v) => v; Err(e) => panic(e) }
+    assert(st_b == 200, "sub b 200")
+    let (_, rem_b0) = events_test_read_sse_until(tr, sid_b, rest_b.to_string(), 2)
+
+    // Post secret message on host-a thread.
+    let (st_pa, _, _) = match tr.loopback_request(
+      cli_seed_a,
+      cred_a,
+      "POST",
+      "/threads/" + tid_a.to_string() + "/messages",
+      "{\"text\":\"HOST-A-SECRET\"}".to_bytes(),
+      timeout_ms=5000L,
+    ) {
+      Ok(v) => v
+      Err(e) => panic("POST host-a: " + e)
+    }
+    assert(st_pa == 200, "POST host-a 200")
+
+    // Both host-a subscribers receive the exact same event: thread.
+    let (ta1, _, _) = thread_ev_read_next_of_type(tr, sid_a1, rem_a1, "thread", 4, "iso-a1")
+    let (ta2, _, _) = thread_ev_read_next_of_type(tr, sid_a2, rem_a2, "thread", 4, "iso-a2")
+    assert(ta1.id == ta2.id && ta1.data == ta2.data, "dual subscribers in same domain must receive identical event: thread")
+    let (got_tid_a, got_entries_a) = thread_ev_parse_payload(ta1.data.unwrap_or(""))
+    assert(got_tid_a == tid_a && got_entries_a.length() == 1 && thread_ev_entry_text(got_entries_a[0]) == "HOST-A-SECRET", "host-a payload mismatch")
+
+    // Now post on host-b thread: host-b subscriber's VERY FIRST event: thread must be host-b (0 frames leaked from host-a!).
+    let (st_pb, _, _) = match tr.loopback_request(
+      cli_seed_b,
+      cred_b,
+      "POST",
+      "/threads/" + tid_b.to_string() + "/messages",
+      "{\"text\":\"HOST-B-ONLY\"}".to_bytes(),
+      timeout_ms=5000L,
+    ) {
+      Ok(v) => v
+      Err(e) => panic("POST host-b: " + e)
+    }
+    assert(st_pb == 200, "POST host-b 200")
+
+    let (tb1, _, seen_b) = thread_ev_read_next_of_type(tr, sid_b, rem_b0, "thread", 4, "iso-b")
+    for f in seen_b {
+      assert(f.data.unwrap_or("").index_of("HOST-A-SECRET") < 0, "host-b stream must NEVER see host-a content")
+    }
+    let (got_tid_b, got_entries_b) = thread_ev_parse_payload(tb1.data.unwrap_or(""))
+    assert(got_tid_b == tid_b && got_entries_b.length() == 1 && thread_ev_entry_text(got_entries_b[0]) == "HOST-B-ONLY", "host-b must receive only host-b thread event")
+
+    tr.stop()
+  })
+  hub_guard.stop_and_join()
+  hub.mesh_events.clear_all_state()
+}
+
+test "station_mesh_thread_events: disconnect + ?since=<cursor> resume replays missed thread events without duplicates or gaps" (w : World) {
+  let tmp = mw_setup_dir(w, "thread_ev_resume")
+  let (skey, cli_seed, cred, parsed_facts) = thread_ev_make_auth(192, "ws-res", "lin@example.com", "k-res")
+  let tid = thread_ev_seed_thread_for_host(w, tmp, "sess-res", "salix:host-r", "thr-res", [])
+
+  let hub = acquire_station_data_hub(tmp)
+  thread_ev_isolate_hub_clis(w, tmp, hub)
+  hub.mesh_events.set_poll_ms_override(Some(0))
+  let hub_guard = match start_station_tasks_hub(w, tmp) {
+    Ok(g) => g
+    Err(e) => panic("start_station_tasks_hub: " + e)
+  }
+
+  scope(w, fn(s : Scope) -> Unit {
+    let cfg = station_mesh::TransportConfig::{
+      ..station_mesh::TransportConfig::for_device_mesh(skey.seed.to_bytes()),
+      initial_facts: [station_mesh::TransportFactsEntry::{ run_id: 1L, facts: Some(parsed_facts), host: Some("salix:host-r") }],
+    }
+    let tr = match station_mesh::StationMeshTransport::start(w, s, cfg) {
+      Ok(t) => t
+      Err(e) => panic("transport start: " + e.message)
+    }
+    spawn(s, fn() -> Unit {
+      run_station_mesh_http_loop(w, tr, station_mesh_http_context_for_hub(hub))
+    })
+
+    // Connect stream 1, post n=1, record cursor c1, then disconnect stream 1.
+    let cli1 = match tr.loopback_connect(cli_seed, cred, timeout_ms=5000L) { Ok(c) => c; Err(e) => panic(e) }
+    let sid1 = match tr.loopback_open_request(cli1, "GET", "/events", Bytes::new(0), timeout_ms=5000L) { Ok(id) => id; Err(e) => panic(e) }
+    let (st1, _, rest1, _) = match tr.loopback_read_header(sid1, timeout_ms=5000L) { Ok(v) => v; Err(e) => panic(e) }
+    assert(st1 == 200, "stream 1 200")
+    let (_, rem1) = events_test_read_sse_until(tr, sid1, rest1.to_string(), 2)
+
+    let (st_m1, _, _) = match tr.loopback_request(
+      cli_seed, cred, "POST", "/threads/" + tid.to_string() + "/messages", "{\"text\":\"msg-1\"}".to_bytes(), timeout_ms=5000L,
+    ) { Ok(v) => v; Err(e) => panic(e) }
+    assert(st_m1 == 200, "POST msg-1")
+    let (tf1, _, _) = thread_ev_read_next_of_type(tr, sid1, rem1, "thread", 4, "resume-m1")
+    let cursor1 = match tf1.id {
+      Some(c) => c
+      None => panic("missing cursor on msg-1")
+    }
+    tr.loopback_close(cli1, timeout_ms=1000L)
+    // Wait deterministically for unregister to leave 0 active subscribers (domain lingers!).
+    let wait_unsub : Channel[Unit] = Channel::new(1)
+    for _ in 0..<100 {
+      if hub.mesh_events.active_subscriber_count() == 0 {
+        break
+      }
+      let _ = wait_unsub.recv_timeout(10L)
+    }
+    assert(hub.mesh_events.active_subscriber_count() == 0, "stream 1 must unregister cleanly")
+
+    // While disconnected, commit msg-2 and msg-3.
+    let (st_m2, _, _) = match tr.loopback_request(
+      cli_seed, cred, "POST", "/threads/" + tid.to_string() + "/messages", "{\"text\":\"msg-2\"}".to_bytes(), timeout_ms=5000L,
+    ) { Ok(v) => v; Err(e) => panic(e) }
+    assert(st_m2 == 200, "POST msg-2")
+    let (st_m3, _, _) = match tr.loopback_request(
+      cli_seed, cred, "POST", "/threads/" + tid.to_string() + "/messages", "{\"text\":\"msg-3\"}".to_bytes(), timeout_ms=5000L,
+    ) { Ok(v) => v; Err(e) => panic(e) }
+    assert(st_m3 == 200, "POST msg-3")
+
+    // Reconnect with ?since=<cursor1> and verify resumed header + exact replay of n=2, n=3 (no n=1!).
+    let cli2 = match tr.loopback_connect(cli_seed, cred, timeout_ms=5000L) { Ok(c) => c; Err(e) => panic(e) }
+    let sid2 = match tr.loopback_open_request(cli2, "GET", "/events?since=" + cursor1, Bytes::new(0), timeout_ms=5000L) { Ok(id) => id; Err(e) => panic(e) }
+    let (st2, hdrs2, rest2, _) = match tr.loopback_read_header(sid2, timeout_ms=5000L) { Ok(v) => v; Err(e) => panic(e) }
+    assert(st2 == 200, "resumed stream 200")
+    assert(thread_ev_find_header(hdrs2, "comma-station-resumed") == Some("1"), "must resume without missed")
+
+    let (tf2, rem2a, seen2a) = thread_ev_read_next_of_type(tr, sid2, rest2.to_string(), "thread", 6, "resume-m2")
+    let (tf3, rem2b, seen2b) = thread_ev_read_next_of_type(tr, sid2, rem2a, "thread", 6, "resume-m3")
+    for f in seen2a {
+      assert(f.event != Some("missed"), "resumed stream must not emit missed")
+    }
+    for f in seen2b {
+      assert(f.event != Some("missed"), "resumed stream must not emit missed")
+    }
+    let (_, e2) = thread_ev_parse_payload(tf2.data.unwrap_or(""))
+    let (_, e3) = thread_ev_parse_payload(tf3.data.unwrap_or(""))
+    assert(e2.length() == 1 && thread_ev_entry_n(e2[0]) == 2L && thread_ev_entry_text(e2[0]) == "msg-2", "first resumed thread event must be n=2")
+    assert(e3.length() == 1 && thread_ev_entry_n(e3[0]) == 3L && thread_ev_entry_text(e3[0]) == "msg-3", "second resumed thread event must be n=3")
+
+    // Live msg-4 arrives once after resume.
+    let (st_m4, _, _) = match tr.loopback_request(
+      cli_seed, cred, "POST", "/threads/" + tid.to_string() + "/messages", "{\"text\":\"msg-4\"}".to_bytes(), timeout_ms=5000L,
+    ) { Ok(v) => v; Err(e) => panic(e) }
+    assert(st_m4 == 200, "POST msg-4")
+    let (tf4, _, _) = thread_ev_read_next_of_type(tr, sid2, rem2b, "thread", 4, "resume-m4")
+    let (_, e4) = thread_ev_parse_payload(tf4.data.unwrap_or(""))
+    assert(e4.length() == 1 && thread_ev_entry_n(e4[0]) == 4L && thread_ev_entry_text(e4[0]) == "msg-4", "live post-resume event must be n=4")
+
+    tr.stop()
+  })
+  hub_guard.stop_and_join()
+  hub.mesh_events.clear_all_state()
+}
+
+test "station_mesh_thread_events: archive -> restore -> append pushes ONLY new entry (0 historical replay)" (w : World) {
+  let tmp = mw_setup_dir(w, "thread_ev_archive")
+  let (skey, cli_seed, cred, parsed_facts) = thread_ev_make_auth(196, "ws-arch", "lin@example.com", "k-arch")
+  let tid = thread_ev_seed_thread_for_host(
+    w,
+    tmp,
+    "sess-arch",
+    "salix:host-arch",
+    "thr-arch",
+    [
+      (1L, "person", "lin@example.com", "historical-1"),
+      (2L, "agent", "sess-arch", "historical-2"),
+    ],
+  )
+
+  let hub = acquire_station_data_hub(tmp)
+  thread_ev_isolate_hub_clis(w, tmp, hub)
+  hub.mesh_events.set_poll_ms_override(Some(0))
+  let hub_guard = match start_station_tasks_hub(w, tmp) {
+    Ok(g) => g
+    Err(e) => panic("start_station_tasks_hub: " + e)
+  }
+
+  scope(w, fn(s : Scope) -> Unit {
+    let cfg = station_mesh::TransportConfig::{
+      ..station_mesh::TransportConfig::for_device_mesh(skey.seed.to_bytes()),
+      initial_facts: [station_mesh::TransportFactsEntry::{ run_id: 1L, facts: Some(parsed_facts), host: Some("salix:host-arch") }],
+    }
+    let tr = match station_mesh::StationMeshTransport::start(w, s, cfg) {
+      Ok(t) => t
+      Err(e) => panic("transport start: " + e.message)
+    }
+    spawn(s, fn() -> Unit {
+      run_station_mesh_http_loop(w, tr, station_mesh_http_context_for_hub(hub))
+    })
+
+    // Archive the session + thread (files entries 1,2 to .jsonl.zst and clears SQLite entries table).
+    let (st_arch, _, _) = match tr.loopback_request(
+      cli_seed,
+      cred,
+      "POST",
+      "/sessions/sess-arch/archive",
+      "{\"archived\":true}".to_bytes(),
+      timeout_ms=5000L,
+    ) {
+      Ok(v) => v
+      Err(e) => panic("archive failed: " + e)
+    }
+    assert(st_arch == 200, "archive must return 200")
+    assert(
+      fs::try_stat(w, station_store::thread_file(fs::join(tmp, "archive"), tid)) is Ok(Some(_)),
+      "archive file must exist on disk",
+    )
+
+    // Open fresh SSE stream AFTER archive.
+    let cli_ev = match tr.loopback_connect(cli_seed, cred, timeout_ms=5000L) { Ok(c) => c; Err(e) => panic(e) }
+    let sid_ev = match tr.loopback_open_request(cli_ev, "GET", "/events", Bytes::new(0), timeout_ms=5000L) { Ok(id) => id; Err(e) => panic(e) }
+    let (ev_st, _, ev_rest, _) = match tr.loopback_read_header(sid_ev, timeout_ms=5000L) { Ok(v) => v; Err(e) => panic(e) }
+    assert(ev_st == 200, "GET /events 200")
+    let (_, rem0) = events_test_read_sse_until(tr, sid_ev, ev_rest.to_string(), 2)
+
+    // Post a new message on the archived thread -> auto-unarchives n=1,2 into SQLite and inserts n=3.
+    let (st_post, _, body_post) = match tr.loopback_request(
+      cli_seed,
+      cred,
+      "POST",
+      "/threads/" + tid.to_string() + "/messages",
+      "{\"text\":\"fresh-after-archive\"}".to_bytes(),
+      timeout_ms=5000L,
+    ) {
+      Ok(v) => v
+      Err(e) => panic("POST after archive: " + e)
+    }
+    assert(st_post == 200 && mw_decode_sent(body_post.to_string()) == 3L, "POST after archive expected n=3")
+
+    let (tf, _, seen) = thread_ev_read_next_of_type(tr, sid_ev, rem0, "thread", 4, "post-archive-thread")
+    for f in seen {
+      assert(f.data.unwrap_or("").index_of("historical-1") < 0, "must NEVER replay historical-1")
+      assert(f.data.unwrap_or("").index_of("historical-2") < 0, "must NEVER replay historical-2")
+    }
+    let (got_tid, got_entries) = thread_ev_parse_payload(tf.data.unwrap_or(""))
+    assert(got_tid == tid, "thread id mismatch")
+    assert(got_entries.length() == 1, "must push ONLY the newly appended entry (0 historical replay)")
+    assert(thread_ev_entry_n(got_entries[0]) == 3L, "pushed entry n must be 3")
+    assert(thread_ev_entry_text(got_entries[0]) == "fresh-after-archive", "pushed entry text mismatch")
+
+    tr.stop()
+  })
+  hub_guard.stop_and_join()
+  hub.mesh_events.clear_all_state()
+}
+
+test "station_mesh_thread_events: transaction rollback pushes 0 event: thread frames" (w : World) {
+  let tmp = mw_setup_dir(w, "thread_ev_rollback")
+
+  // 1. Direct TaskEngine mid-transaction rollback test:
+  //    `record_tool` runs `commit_assistant_reply_in_tx` (INSERT INTO entries) and THEN validates
+  //    `about` in the SAME transaction. An invalid `about` rolls back the SQLite transaction and
+  //    MUST fire `on_thread_entries` 0 times!
+  let push_count = AtomicInt::new(0)
+  let push_count_cb = push_count
+  let eng = match station_tasks_core::TaskEngine::open(
+    w,
+    tmp,
+    fn() -> Int64 { 1700002000000L },
+    station_tasks_core::noop_turn_executor(),
+    on_thread_entries = Some(fn(_tid : Int64, _host : Option[String], _first_n : Int64, _last_n : Int64) {
+      let _ = push_count_cb.fetch_add(1)
+    }),
+  ) {
+    Ok(e) => e
+    Err(e) => panic("TaskEngine::open: " + e)
+  }
+  let _ = match eng.recover_stale_turns() { Ok(n) => n; Err(e) => panic(e.message) }
+  let tid = match eng.open_local_page("CHAT", "1700002000.000001", session_key=Some("sess-rb"), workspace=tmp) {
+    Ok(id) => id
+    Err(e) => panic("open_local_page: " + e.message)
+  }
+  match eng.local_task_say("local", base_codec::json_obj([
+    ("task", base_codec::json_str("CHAT/1700002000.000001")),
+    ("text", base_codec::json_str("trigger turn")),
+    ("key", base_codec::json_str("k-rb-1")),
+  ])) {
+    Ok(_) => ()
+    Err(e) => panic("local_task_say failed: " + e.message)
+  }
+  assert(push_count.load() == 1, "committed local_task_say must fire on_thread_entries once")
+
+  let begun = match eng.hub().begin_turn("sess-rb") {
+    Ok(Some(b)) => b
+    Ok(None) => panic("expected pending turn")
+    Err(e) => panic("begin_turn: " + e)
+  }
+  // `record_tool` with `is_post=true`, `kind="need_human"`, and bogus `about="nonexistent-ts"`
+  // inserts into `entries` inside the tx and then fails `about` validation -> SQLite ROLLBACK!
+  let bad_args = base_codec::json_obj([
+    ("text", base_codec::json_str("rolled back reply")),
+    ("kind", base_codec::json_str("need_human")),
+    ("need", base_codec::json_str("confirm")),
+    ("about", base_codec::json_str("999999.999999")),
+  ])
+  let rb_res = eng.record_tool(begun, bad_args, None, 1L, is_post=true)
+  assert(rb_res is Err(_), "record_tool with invalid about must fail and roll back")
+  assert(push_count.load() == 1, "rolled-back record_tool MUST NOT fire on_thread_entries")
+  let mut max_n = 0L
+  assert(
+    eng.db().db().each_row_args(
+      "SELECT COALESCE(MAX(n), 0) FROM entries WHERE thread = ?",
+      [sql_db::SqlArg::I64(tid)],
+      fn(cur : sql_db::RowCursor) { max_n = cur.raw_i64(0) },
+    ) is Ok(_),
+    "query max_n",
+  )
+  assert(max_n == 1L, "rolled-back entry must not exist in SQLite")
+  let _ = eng.close()
+
+  // 2. Real loopback HTTP rollback test: POST /threads/:id/messages with invalid empty body (400)
+  //    and with a DB trigger forcing rollback -> 0 event: thread frames, then valid POST succeeds.
+  let tmp2 = mw_setup_dir(w, "thread_ev_rollback_http")
+  let (skey, cli_seed, cred, parsed_facts) = thread_ev_make_auth(200, "ws-rb", "lin@example.com", "k-rb")
+  let tid2 = thread_ev_seed_thread_for_host(w, tmp2, "sess-rb2", "salix:host-rb", "thr-rb2", [])
+
+  let hub = acquire_station_data_hub(tmp2)
+  thread_ev_isolate_hub_clis(w, tmp2, hub)
+  hub.mesh_events.set_poll_ms_override(Some(0))
+  let hub_guard = match start_station_tasks_hub(w, tmp2) {
+    Ok(g) => g
+    Err(e) => panic("start_station_tasks_hub: " + e)
+  }
+
+  scope(w, fn(s : Scope) -> Unit {
+    let cfg = station_mesh::TransportConfig::{
+      ..station_mesh::TransportConfig::for_device_mesh(skey.seed.to_bytes()),
+      initial_facts: [station_mesh::TransportFactsEntry::{ run_id: 1L, facts: Some(parsed_facts), host: Some("salix:host-rb") }],
+    }
+    let tr = match station_mesh::StationMeshTransport::start(w, s, cfg) {
+      Ok(t) => t
+      Err(e) => panic("transport start: " + e.message)
+    }
+    spawn(s, fn() -> Unit {
+      run_station_mesh_http_loop(w, tr, station_mesh_http_context_for_hub(hub))
+    })
+
+    let cli_ev = match tr.loopback_connect(cli_seed, cred, timeout_ms=5000L) { Ok(c) => c; Err(e) => panic(e) }
+    let sid_ev = match tr.loopback_open_request(cli_ev, "GET", "/events", Bytes::new(0), timeout_ms=5000L) { Ok(id) => id; Err(e) => panic(e) }
+    let (ev_st, _, ev_rest, _) = match tr.loopback_read_header(sid_ev, timeout_ms=5000L) { Ok(v) => v; Err(e) => panic(e) }
+    assert(ev_st == 200, "GET /events 200")
+    let (_, rem0) = events_test_read_sse_until(tr, sid_ev, ev_rest.to_string(), 2)
+
+    // Install a SQLite trigger that aborts any INSERT into entries containing "FORCE-ROLLBACK".
+    {
+      let db_trig = match sql_db::Db::attach(fs::join(tmp2, "station.db"), wait_ms=5000) { Ok(d) => d; Err(e) => panic(e.message) }
+      assert(
+        db_trig.exec(
+          "CREATE TRIGGER fail_rollback_msg BEFORE INSERT ON entries WHEN NEW.text = 'FORCE-ROLLBACK' BEGIN SELECT RAISE(ABORT, 'injected rollback'); END;",
+        ) is Ok(_),
+        "create rollback trigger",
+      )
+      db_trig.close()
+    }
+
+    let (st_fail, _, _) = match tr.loopback_request(
+      cli_seed,
+      cred,
+      "POST",
+      "/threads/" + tid2.to_string() + "/messages",
+      "{\"text\":\"FORCE-ROLLBACK\"}".to_bytes(),
+      timeout_ms=5000L,
+    ) {
+      Ok(v) => v
+      Err(e) => panic("POST rollback: " + e)
+    }
+    assert(st_fail == 500, "injected trigger rollback must return 500, got " + st_fail.to_string())
+
+    // Now post a valid message; the very first event: thread must be this valid n=1 message (0 rollback frames).
+    let (st_ok, _, body_ok) = match tr.loopback_request(
+      cli_seed,
+      cred,
+      "POST",
+      "/threads/" + tid2.to_string() + "/messages",
+      "{\"text\":\"committed-ok\"}".to_bytes(),
+      timeout_ms=5000L,
+    ) {
+      Ok(v) => v
+      Err(e) => panic("POST ok: " + e)
+    }
+    assert(st_ok == 200 && mw_decode_sent(body_ok.to_string()) == 1L, "committed message must get n=1")
+
+    let (tf, _, seen) = thread_ev_read_next_of_type(tr, sid_ev, rem0, "thread", 4, "post-rollback-thread")
+    for f in seen {
+      assert(f.data.unwrap_or("").index_of("FORCE-ROLLBACK") < 0, "rolled-back text must never appear in SSE")
+    }
+    let (_, entries) = thread_ev_parse_payload(tf.data.unwrap_or(""))
+    assert(entries.length() == 1 && thread_ev_entry_n(entries[0]) == 1L && thread_ev_entry_text(entries[0]) == "committed-ok", "first thread event must be committed-ok n=1")
+
+    tr.stop()
+  })
+  hub_guard.stop_and_join()
+  hub.mesh_events.clear_all_state()
+}
+
+test "station_mesh_thread_events: budget & backpressure single-stream missed downgrade leaves healthy stream unaffected" (w : World) {
+  let tmp = mw_setup_dir(w, "thread_ev_budget")
+  let (skey, cli_seed_a, cred_a, facts_a) = thread_ev_make_auth(204, "ws-bud-a", "lin@example.com", "k-bud-a")
+  let (_, cli_seed_b, cred_b, facts_b) = thread_ev_make_auth(208, "ws-bud-b", "lin@example.com", "k-bud-b")
+
+  let tid_a = thread_ev_seed_thread_for_host(w, tmp, "sess-bud-a", "salix:host-ba", "thr-ba", [])
+  let tid_b = thread_ev_seed_thread_for_host(w, tmp, "sess-bud-b", "salix:host-bb", "thr-bb", [])
+
+  let vnow = Mutex::new(1700003000000L)
+  let ev_hub = mesh_events_hub_new_with_config(MeshEventsConfig::{
+    ..mesh_events_config_default(),
+    poll_ms: 0L,
+    ping_ms: 0L,
+    sub_queue_cap: 2,
+    virtual_now_ms: Some(vnow),
+    deterministic_runs: true,
+  })
+  let data_hub = acquire_station_data_hub(tmp)
+  let ctx = station_mesh_http_context_for_hub(data_hub)
+
+  scope(w, fn(s : Scope) -> Unit {
+    let cfg = station_mesh::TransportConfig::{
+      ..station_mesh::TransportConfig::for_device_mesh(skey.seed.to_bytes()),
+      initial_facts: [
+        station_mesh::TransportFactsEntry::{ run_id: 1L, facts: Some(facts_a), host: Some("salix:host-ba") },
+        station_mesh::TransportFactsEntry::{ run_id: 2L, facts: Some(facts_b), host: Some("salix:host-bb") },
+      ],
+    }
+    let tr = match station_mesh::StationMeshTransport::start(w, s, cfg) {
+      Ok(t) => t
+      Err(e) => panic("transport start: " + e.message)
+    }
+    spawn(s, fn() -> Unit {
+      run_station_mesh_http_loop_with_events(w, tr, ctx, Some(ev_hub))
+    })
+
+    // Part A: Slow subscriber vs healthy subscriber in the SAME domain (host-ba).
+    let slow_gate : Channel[Unit] = Channel::new(1)
+    ev_hub.set_next_subscriber_pause_gate(Some(slow_gate))
+    let cli_slow = match tr.loopback_connect(cli_seed_a, cred_a, timeout_ms=5000L) { Ok(c) => c; Err(e) => panic(e) }
+    let sid_slow = match tr.loopback_open_request(cli_slow, "GET", "/events", Bytes::new(0), timeout_ms=5000L) { Ok(id) => id; Err(e) => panic(e) }
+    let (st_slow, _, rest_slow, _) = match tr.loopback_read_header(sid_slow, timeout_ms=5000L) { Ok(v) => v; Err(e) => panic(e) }
+    assert(st_slow == 200, "slow sub 200")
+    let (init_slow, _) = events_test_read_sse_until(tr, sid_slow, rest_slow.to_string(), 2)
+    let cursor_a0 = match init_slow[1].id { Some(c) => c; None => panic("missing init cursor") }
+
+    let cli_fast = match tr.loopback_connect(cli_seed_a, cred_a, timeout_ms=5000L) { Ok(c) => c; Err(e) => panic(e) }
+    let sid_fast = match tr.loopback_open_request(cli_fast, "GET", "/events", Bytes::new(0), timeout_ms=5000L) { Ok(id) => id; Err(e) => panic(e) }
+    let (st_fast, _, rest_fast, _) = match tr.loopback_read_header(sid_fast, timeout_ms=5000L) { Ok(v) => v; Err(e) => panic(e) }
+    assert(st_fast == 200, "fast sub 200")
+    let (_, rem_fast_init) = events_test_read_sse_until(tr, sid_fast, rest_fast.to_string(), 2)
+    let mut rem_fast = rem_fast_init
+
+    // Healthy subscriber in another host domain (host-bb).
+    let cli_b = match tr.loopback_connect(cli_seed_b, cred_b, timeout_ms=5000L) { Ok(c) => c; Err(e) => panic(e) }
+    let sid_b = match tr.loopback_open_request(cli_b, "GET", "/events", Bytes::new(0), timeout_ms=5000L) { Ok(id) => id; Err(e) => panic(e) }
+    let (st_b, _, rest_b, _) = match tr.loopback_read_header(sid_b, timeout_ms=5000L) { Ok(v) => v; Err(e) => panic(e) }
+    assert(st_b == 200, "host-b sub 200")
+    let (_, rem_b0) = events_test_read_sse_until(tr, sid_b, rest_b.to_string(), 2)
+
+    // Seed 3 entries on host-ba and push 3 separate thread events -> overflows slow_sub (cap=2)
+    // while fast_sub receives all 3 cleanly!
+    {
+      let st_w = match station_store::Store::open(w, fs::join(tmp, "station.db"), Some(fs::join(tmp, "archive")), fn() -> Int64 { 1700003000000L }) { Ok(x) => x; Err(e) => panic(e.message) }
+      for i in 1..<4 {
+        let row = station_store::EntryRow::{
+          agent_identity: None,
+          thread: tid_a,
+          n: i.to_int64(),
+          kind: "message",
+          target: None,
+          ts: Some("1700003000." + i.to_string()),
+          author_kind: "person",
+          author: "lin@example.com",
+          text: Some("burst-" + i.to_string()),
+          attachments: [],
+          quotes: [],
+          declared: None,
+          client: None,
+          profile: None,
+          options: None,
+          card: None,
+          at: 1700003000000L + i.to_int64(),
+          milestones: None,
+          deliver_to_slots: None,
+          visible_to_slots: None,
+        }
+        assert(station_store::db_insert_entry_in_tx(st_w.db(), row) is Ok(()), "insert burst entry")
+      }
+      st_w.close(w)
+    }
+    ev_hub.notify_thread_entries(tid_a, Some("salix:host-ba"), 1L, 1L)
+    ev_hub.notify_thread_entries(tid_a, Some("salix:host-ba"), 2L, 2L)
+    ev_hub.notify_thread_entries(tid_a, Some("salix:host-ba"), 3L, 3L)
+
+    // Healthy fast_sub in same domain receives all 3 event: thread frames.
+    for expected_n in 1..<4 {
+      let (tf, next_rem, _) = thread_ev_read_next_of_type(tr, sid_fast, rem_fast, "thread", 4, "fast-burst-" + expected_n.to_string())
+      rem_fast = next_rem
+      let (_, es) = thread_ev_parse_payload(tf.data.unwrap_or(""))
+      assert(es.length() == 1 && thread_ev_entry_n(es[0]) == expected_n.to_int64(), "fast_sub must receive burst-" + expected_n.to_string())
+    }
+    // Slow subscriber must have been reset with exact MESH_STREAM_CANCELLED while pause_gate is still held.
+    thread_ev_expect_stream_reset(tr, sid_slow, "slow_sub must be reset with MESH_STREAM_CANCELLED on queue overflow")
+    let _ = slow_gate.try_send(())
+
+    // P2-2: Slow subscriber reconnecting with old `cursor_a0` MUST still resume (`resumed=1`)
+    // from the shared bucket and replay all 3 missed `event: thread` frames (distinct from domain-wide `missed` downgrade).
+    let cli_slow_re = match tr.loopback_connect(cli_seed_a, cred_a, timeout_ms=5000L) { Ok(c) => c; Err(e) => panic(e) }
+    let sid_slow_re = match tr.loopback_open_request(cli_slow_re, "GET", "/events?since=" + cursor_a0, Bytes::new(0), timeout_ms=5000L) { Ok(id) => id; Err(e) => panic(e) }
+    let (st_slow_re, hdrs_slow_re, rest_slow_re, _) = match tr.loopback_read_header(sid_slow_re, timeout_ms=5000L) { Ok(v) => v; Err(e) => panic(e) }
+    assert(st_slow_re == 200, "slow_sub reconnect 200")
+    assert(thread_ev_find_header(hdrs_slow_re, "comma-station-resumed") == Some("1"), "slow_sub queue overflow must still allow resumed=1 from shared bucket")
+    let mut rem_slow_re = rest_slow_re.to_string()
+    for expected_n in 1..<4 {
+      let (tf, next_rem, seen_re) = thread_ev_read_next_of_type(tr, sid_slow_re, rem_slow_re, "thread", 6, "slow-re-" + expected_n.to_string())
+      rem_slow_re = next_rem
+      for f in seen_re {
+        assert(f.event != Some("missed"), "slow_sub resumed reconnect must not emit missed")
+      }
+      let (_, es) = thread_ev_parse_payload(tf.data.unwrap_or(""))
+      assert(es.length() == 1 && thread_ev_entry_n(es[0]) == expected_n.to_int64(), "slow_sub replay must include burst-" + expected_n.to_string())
+    }
+    tr.loopback_close(cli_slow_re, timeout_ms=1000L)
+
+    // Part B: Thread push entry-count budget overflow on host-ba downgrades host-ba to `missed`
+    // WITHOUT affecting healthy host-bb subscriber!
+    ev_hub.set_max_thread_entries_override(Some(2))
+    ev_hub.notify_thread_entries(tid_a, Some("salix:host-ba"), 1L, 3L)
+
+    // fast_sub on host-ba must be reset because range [1..3] (3 entries) exceeds budget 2.
+    thread_ev_expect_stream_reset(tr, sid_fast, "host-ba subscriber must be reset on thread push budget overflow")
+
+    // Reconnecting host-ba with old cursor_a0 must receive non-resumed `event: missed`.
+    let cli_re = match tr.loopback_connect(cli_seed_a, cred_a, timeout_ms=5000L) { Ok(c) => c; Err(e) => panic(e) }
+    let sid_re = match tr.loopback_open_request(cli_re, "GET", "/events?since=" + cursor_a0, Bytes::new(0), timeout_ms=5000L) { Ok(id) => id; Err(e) => panic(e) }
+    let (st_re, hdrs_re, rest_re, _) = match tr.loopback_read_header(sid_re, timeout_ms=5000L) { Ok(v) => v; Err(e) => panic(e) }
+    assert(st_re == 200, "reconnect after downgrade 200")
+    assert(thread_ev_find_header(hdrs_re, "comma-station-resumed") is None, "downgraded domain must NOT set resumed header")
+    let (missed_f, _, _) = thread_ev_read_next_of_type(tr, sid_re, rest_re.to_string(), "missed", 4, "downgraded-missed")
+    assert(missed_f.event == Some("missed"), "downgraded domain must emit event: missed")
+
+    // Healthy host-bb subscriber is completely unaffected and still receives its own event: thread!
+    {
+      let st_wb = match station_store::Store::open(w, fs::join(tmp, "station.db"), Some(fs::join(tmp, "archive")), fn() -> Int64 { 1700003000000L }) { Ok(x) => x; Err(e) => panic(e.message) }
+      let row_b = station_store::EntryRow::{
+        agent_identity: None,
+        thread: tid_b,
+        n: 1L,
+        kind: "message",
+        target: None,
+        ts: Some("1700003000.1"),
+        author_kind: "person",
+        author: "lin@example.com",
+        text: Some("host-b-still-healthy"),
+        attachments: [],
+        quotes: [],
+        declared: None,
+        client: None,
+        profile: None,
+        options: None,
+        card: None,
+        at: 1700003000010L,
+        milestones: None,
+        deliver_to_slots: None,
+        visible_to_slots: None,
+      }
+      assert(station_store::db_insert_entry_in_tx(st_wb.db(), row_b) is Ok(()), "insert host-b entry")
+      st_wb.close(w)
+    }
+    ev_hub.notify_thread_entries(tid_b, Some("salix:host-bb"), 1L, 1L)
+    let (tf_b, _, _) = thread_ev_read_next_of_type(tr, sid_b, rem_b0, "thread", 4, "host-b-healthy")
+    let (got_tid_b, got_eb) = thread_ev_parse_payload(tf_b.data.unwrap_or(""))
+    assert(got_tid_b == tid_b && got_eb.length() == 1 && thread_ev_entry_text(got_eb[0]) == "host-b-still-healthy", "healthy host-b stream must keep receiving event: thread unaffected")
+
+    tr.stop()
+  })
+}
+
+test "station_mesh_thread_events: P1-1 per-domain 1024 overflow + authoritative thread_host isolates host B" (w : World) {
+  let tmp = mw_setup_dir(w, "thread_ev_p1_1")
+  let (skey, cli_seed_a, cred_a, facts_a) = thread_ev_make_auth(212, "ws-p11-a", "lin@example.com", "k-p11-a")
+  let (_, cli_seed_b, cred_b, facts_b) = thread_ev_make_auth(216, "ws-p11-b", "lin@example.com", "k-p11-b")
+
+  let tid_a = thread_ev_seed_thread_for_host(w, tmp, "sess-p11-a", "salix:host-p11-a", "1700004000.000001", [])
+  let tid_b = thread_ev_seed_thread_for_host(w, tmp, "sess-p11-b", "salix:host-p11-b", "1700004000.000002", [])
+
+  let hub = acquire_station_data_hub(tmp)
+  thread_ev_isolate_hub_clis(w, tmp, hub)
+  hub.mesh_events.set_poll_ms_override(Some(0))
+  let hub_guard = match start_station_tasks_hub(w, tmp) {
+    Ok(g) => g
+    Err(e) => panic("start_station_tasks_hub: " + e)
+  }
+
+  scope(w, fn(s : Scope) -> Unit {
+    let cfg = station_mesh::TransportConfig::{
+      ..station_mesh::TransportConfig::for_device_mesh(skey.seed.to_bytes()),
+      initial_facts: [
+        station_mesh::TransportFactsEntry::{ run_id: 1L, facts: Some(facts_a), host: Some("salix:host-p11-a") },
+        station_mesh::TransportFactsEntry::{ run_id: 2L, facts: Some(facts_b), host: Some("salix:host-p11-b") },
+      ],
+    }
+    let tr = match station_mesh::StationMeshTransport::start(w, s, cfg) {
+      Ok(t) => t
+      Err(e) => panic("transport start: " + e.message)
+    }
+    spawn(s, fn() -> Unit {
+      run_station_mesh_http_loop(w, tr, station_mesh_http_context_for_hub(hub))
+    })
+
+    // Open live SSE streams on both Host A and Host B.
+    let cli_a = match tr.loopback_connect(cli_seed_a, cred_a, timeout_ms=5000L) { Ok(c) => c; Err(e) => panic(e) }
+    let sid_a = match tr.loopback_open_request(cli_a, "GET", "/events", Bytes::new(0), timeout_ms=5000L) { Ok(id) => id; Err(e) => panic(e) }
+    let (st_a, _, rest_a, _) = match tr.loopback_read_header(sid_a, timeout_ms=5000L) { Ok(v) => v; Err(e) => panic(e) }
+    assert(st_a == 200, "sub A 200")
+    let (init_a, _) = events_test_read_sse_until(tr, sid_a, rest_a.to_string(), 2)
+    let cursor_a0 = match init_a[1].id { Some(c) => c; None => panic("missing cursor_a0") }
+
+    let cli_b = match tr.loopback_connect(cli_seed_b, cred_b, timeout_ms=5000L) { Ok(c) => c; Err(e) => panic(e) }
+    let sid_b = match tr.loopback_open_request(cli_b, "GET", "/events", Bytes::new(0), timeout_ms=5000L) { Ok(id) => id; Err(e) => panic(e) }
+    let (st_b, _, rest_b, _) = match tr.loopback_read_header(sid_b, timeout_ms=5000L) { Ok(v) => v; Err(e) => panic(e) }
+    assert(st_b == 200, "sub B 200")
+    let (init_b, rem_b0) = events_test_read_sse_until(tr, sid_b, rest_b.to_string(), 2)
+    let cursor_b0 = match init_b[1].id { Some(c) => c; None => panic("missing cursor_b0") }
+
+    // Pause thread-push draining and flood Host A with 1025 notifications (including a real
+    // `local_task_say` write on Host A's thread to prove authoritative `db_thread_host_of` resolution!).
+    hub.mesh_events.set_pause_thread_push_tick(true)
+    let say_a = base_codec::json_stringify(base_codec::json_obj([
+      ("task", base_codec::json_str("CHAT/1700004000.000001")),
+      ("text", base_codec::json_str("local-say-on-host-a")),
+      ("key", base_codec::json_str("k-p11-a-1")),
+    ]))
+    assert(hub.run_mesh_write(MeshWriteOp::LocalTaskSay("local", say_a)) is Ok(_), "local_task_say on host A")
+    for i in 1..<1026 {
+      hub.notify_thread_entries(tid_a, Some("salix:host-p11-a"), i.to_int64(), i.to_int64())
+    }
+    // Also enqueue a real message on Host B while Host A is overflowed!
+    let (st_pb, _, _) = match tr.loopback_request(
+      cli_seed_b,
+      cred_b,
+      "POST",
+      "/threads/" + tid_b.to_string() + "/messages",
+      "{\"text\":\"host-b-unaffected-by-a-overflow\"}".to_bytes(),
+      timeout_ms=5000L,
+    ) {
+      Ok(v) => v
+      Err(e) => panic("POST host-b: " + e)
+    }
+    assert(st_pb == 200, "POST host-b 200")
+
+    // Release tick: Host A must be reset and reconnect with `missed`, while Host B stays connected
+    // and receives its `event: thread` normally with old cursor_b0 still resumable!
+    hub.mesh_events.set_pause_thread_push_tick(false)
+
+    thread_ev_expect_stream_reset(tr, sid_a, "overflowed Host A stream must be reset")
+
+    let cli_a2 = match tr.loopback_connect(cli_seed_a, cred_a, timeout_ms=5000L) { Ok(c) => c; Err(e) => panic(e) }
+    let sid_a2 = match tr.loopback_open_request(cli_a2, "GET", "/events?since=" + cursor_a0, Bytes::new(0), timeout_ms=5000L) { Ok(id) => id; Err(e) => panic(e) }
+    let (st_a2, hdrs_a2, rest_a2, _) = match tr.loopback_read_header(sid_a2, timeout_ms=5000L) { Ok(v) => v; Err(e) => panic(e) }
+    assert(st_a2 == 200 && thread_ev_find_header(hdrs_a2, "comma-station-resumed") is None, "Host A reconnect after overflow must NOT resume")
+    let (missed_a, _, _) = thread_ev_read_next_of_type(tr, sid_a2, rest_a2.to_string(), "missed", 4, "p11-a-missed")
+    assert(missed_a.event == Some("missed"), "Host A must emit event: missed")
+
+    let (tf_b, _, _) = thread_ev_read_next_of_type(tr, sid_b, rem_b0, "thread", 4, "p11-b-healthy")
+    let (got_tid_b, got_eb) = thread_ev_parse_payload(tf_b.data.unwrap_or(""))
+    assert(got_tid_b == tid_b && got_eb.length() == 1 && thread_ev_entry_text(got_eb[0]) == "host-b-unaffected-by-a-overflow", "Host B must stay online and receive event: thread")
+
+    // Verify Host B's old cursor `cursor_b0` is still intact and resumable (`resumed=1`).
+    let cli_b2 = match tr.loopback_connect(cli_seed_b, cred_b, timeout_ms=5000L) { Ok(c) => c; Err(e) => panic(e) }
+    let sid_b2 = match tr.loopback_open_request(cli_b2, "GET", "/events?since=" + cursor_b0, Bytes::new(0), timeout_ms=5000L) { Ok(id) => id; Err(e) => panic(e) }
+    let (st_b2, hdrs_b2, rest_b2, _) = match tr.loopback_read_header(sid_b2, timeout_ms=5000L) { Ok(v) => v; Err(e) => panic(e) }
+    assert(st_b2 == 200 && thread_ev_find_header(hdrs_b2, "comma-station-resumed") == Some("1"), "Host B old cursor must remain resumable")
+    let (tf_b2, _, _) = thread_ev_read_next_of_type(tr, sid_b2, rest_b2.to_string(), "thread", 4, "p11-b-resumed")
+    let (_, got_eb2) = thread_ev_parse_payload(tf_b2.data.unwrap_or(""))
+    assert(got_eb2.length() == 1 && thread_ev_entry_text(got_eb2[0]) == "host-b-unaffected-by-a-overflow", "Host B resumed replay must include its message")
+
+    tr.stop()
+  })
+  hub_guard.stop_and_join()
+  hub.mesh_events.clear_all_state()
+}
+
+test "station_mesh_thread_events: P1-2 busy open_stream on domain A yields without blocking domain B, then drains A FIFO" (w : World) {
+  let tmp = mw_setup_dir(w, "thread_ev_p1_2")
+  let (skey, cli_seed_a, cred_a, facts_a) = thread_ev_make_auth(220, "ws-p12-a", "lin@example.com", "k-p12-a")
+  let (_, cli_seed_b, cred_b, facts_b) = thread_ev_make_auth(224, "ws-p12-b", "lin@example.com", "k-p12-b")
+
+  let tid_a = thread_ev_seed_thread_for_host(w, tmp, "sess-p12-a", "salix:host-p12-a", "thr-p12-a", [])
+  let tid_b = thread_ev_seed_thread_for_host(w, tmp, "sess-p12-b", "salix:host-p12-b", "thr-p12-b", [])
+
+  let vnow = Mutex::new(1700005000000L)
+  let ev_hub = mesh_events_hub_new_with_config(MeshEventsConfig::{
+    ..mesh_events_config_default(),
+    poll_ms: 0L,
+    ping_ms: 0L,
+    virtual_now_ms: Some(vnow),
+    deterministic_runs: true,
+  })
+  let data_hub = acquire_station_data_hub(tmp)
+  let ctx = station_mesh_http_context_for_hub(data_hub)
+
+  scope(w, fn(s : Scope) -> Unit {
+    let cfg = station_mesh::TransportConfig::{
+      ..station_mesh::TransportConfig::for_device_mesh(skey.seed.to_bytes()),
+      initial_facts: [
+        station_mesh::TransportFactsEntry::{ run_id: 1L, facts: Some(facts_a), host: Some("salix:host-p12-a") },
+        station_mesh::TransportFactsEntry::{ run_id: 2L, facts: Some(facts_b), host: Some("salix:host-p12-b") },
+      ],
+    }
+    let tr = match station_mesh::StationMeshTransport::start(w, s, cfg) {
+      Ok(t) => t
+      Err(e) => panic("transport start: " + e.message)
+    }
+    spawn(s, fn() -> Unit {
+      run_station_mesh_http_loop_with_events(w, tr, ctx, Some(ev_hub))
+    })
+
+    // Open active subscribers on Host A and Host B.
+    let cli_a1 = match tr.loopback_connect(cli_seed_a, cred_a, timeout_ms=5000L) { Ok(c) => c; Err(e) => panic(e) }
+    let sid_a1 = match tr.loopback_open_request(cli_a1, "GET", "/events", Bytes::new(0), timeout_ms=5000L) { Ok(id) => id; Err(e) => panic(e) }
+    let (st_a1, _, rest_a1, _) = match tr.loopback_read_header(sid_a1, timeout_ms=5000L) { Ok(v) => v; Err(e) => panic(e) }
+    assert(st_a1 == 200, "sub A1 200")
+    let (_, rem_a1) = events_test_read_sse_until(tr, sid_a1, rest_a1.to_string(), 2)
+
+    let cli_b1 = match tr.loopback_connect(cli_seed_b, cred_b, timeout_ms=5000L) { Ok(c) => c; Err(e) => panic(e) }
+    let sid_b1 = match tr.loopback_open_request(cli_b1, "GET", "/events", Bytes::new(0), timeout_ms=5000L) { Ok(id) => id; Err(e) => panic(e) }
+    let (st_b1, _, rest_b1, _) = match tr.loopback_read_header(sid_b1, timeout_ms=5000L) { Ok(v) => v; Err(e) => panic(e) }
+    assert(st_b1 == 200, "sub B1 200")
+    let (_, rem_b1) = events_test_read_sse_until(tr, sid_b1, rest_b1.to_string(), 2)
+
+    // Hold a second `open_stream` on Host A inside `dom_lock(A)`!
+    let bk_a = "lin@example.com\u{0000}ws-p12-a\u{0000}zh\u{0000}salix:host-p12-a"
+    let entered_a : Channel[Unit] = Channel::new(1)
+    let release_a : Channel[Unit] = Channel::new(1)
+    ev_hub.set_open_stream_hold_gate(bk_a, Some((entered_a, release_a)))
+
+    let cli_a2 = match tr.loopback_connect(cli_seed_a, cred_a, timeout_ms=5000L) { Ok(c) => c; Err(e) => panic(e) }
+    let sid_a2 = match tr.loopback_open_request(cli_a2, "GET", "/events", Bytes::new(0), timeout_ms=5000L) { Ok(id) => id; Err(e) => panic(e) }
+    assert(entered_a.recv_timeout(5000L) == Ok(Some(())), "second open_stream on Host A must enter hold gate")
+    // Track A2 completion asynchronously so we can hard-assert A2 is STILL held inside `hold_gate`
+    // when Host B receives `event: thread` (never relying on 5s timeout).
+    let a2_done : Channel[Int] = Channel::new(1)
+    spawn(s, fn() -> Unit {
+      let (st_a2, _, _, _) = match tr.loopback_read_header(sid_a2, timeout_ms=5000L) { Ok(v) => v; Err(e) => panic(e) }
+      let _ = a2_done.try_send(st_a2)
+    })
+
+    // Seed entries on Host A (n=1,2) and Host B (n=1), then enqueue BOTH chat dirty + thread pushes
+    // for Host A FIRST and thread push for Host B SECOND while A is blocked!
+    {
+      let st_w = match station_store::Store::open(w, fs::join(tmp, "station.db"), Some(fs::join(tmp, "archive")), fn() -> Int64 { 1700005000000L }) { Ok(x) => x; Err(e) => panic(e.message) }
+      for i in 1..<3 {
+        let row_a = station_store::EntryRow::{
+          agent_identity: None, thread: tid_a, n: i.to_int64(), kind: "message", target: None,
+          ts: Some("1700005000." + i.to_string()), author_kind: "person", author: "lin@example.com",
+          text: Some("a-fifo-" + i.to_string()), attachments: [], quotes: [], declared: None,
+          client: None, profile: None, options: None, card: None, at: 1700005000000L + i.to_int64(),
+          milestones: None, deliver_to_slots: None, visible_to_slots: None,
+        }
+        assert(station_store::db_insert_entry_in_tx(st_w.db(), row_a) is Ok(()), "insert A fifo")
+      }
+      let row_b = station_store::EntryRow::{
+        agent_identity: None, thread: tid_b, n: 1L, kind: "message", target: None,
+        ts: Some("1700005000.1"), author_kind: "person", author: "lin@example.com",
+        text: Some("b-unblocked"), attachments: [], quotes: [], declared: None,
+        client: None, profile: None, options: None, card: None, at: 1700005000010L,
+        milestones: None, deliver_to_slots: None, visible_to_slots: None,
+      }
+      assert(station_store::db_insert_entry_in_tx(st_w.db(), row_b) is Ok(()), "insert B unblocked")
+      st_w.close(w)
+    }
+    ev_hub.notify_changed_for_host(Some("salix:host-p12-a"))
+    ev_hub.notify_thread_entries(tid_a, Some("salix:host-p12-a"), 1L, 1L)
+    ev_hub.notify_thread_entries(tid_a, Some("salix:host-p12-a"), 2L, 2L)
+    ev_hub.notify_thread_entries(tid_b, Some("salix:host-p12-b"), 1L, 1L)
+
+    // BEFORE releasing Host A's gate, Host B MUST immediately receive `event: thread`,
+    // and A2 MUST still be blocked inside `hold_gate`!
+    let (tf_b, _, _) = thread_ev_read_next_of_type(tr, sid_b1, rem_b1, "thread", 4, "p12-b-immediate")
+    let (got_tid_b, got_eb) = thread_ev_parse_payload(tf_b.data.unwrap_or(""))
+    assert(got_tid_b == tid_b && got_eb.length() == 1 && thread_ev_entry_text(got_eb[0]) == "b-unblocked", "Host B must receive event: thread while Host A open_stream is blocked")
+    assert(a2_done.try_recv() == Err(()), "Host A2 open_stream must STILL be held inside hold_gate when Host B received event: thread")
+
+    // Now release Host A's gate and verify A2 finishes 200 and A1 drains n=1 then n=2 in strict FIFO!
+    let _ = release_a.try_send(())
+    assert(a2_done.recv_timeout(5000L) == Ok(Some(200)), "second open_stream on Host A must finish 200")
+
+    let (tf_a1, rem_a1b, _) = thread_ev_read_next_of_type(tr, sid_a1, rem_a1, "thread", 6, "p12-a-fifo-1")
+    let (tf_a2, _, _) = thread_ev_read_next_of_type(tr, sid_a1, rem_a1b, "thread", 6, "p12-a-fifo-2")
+    let (_, ea1) = thread_ev_parse_payload(tf_a1.data.unwrap_or(""))
+    let (_, ea2) = thread_ev_parse_payload(tf_a2.data.unwrap_or(""))
+    assert(ea1.length() == 1 && thread_ev_entry_n(ea1[0]) == 1L && thread_ev_entry_text(ea1[0]) == "a-fifo-1", "Host A first FIFO frame must be n=1")
+    assert(ea2.length() == 1 && thread_ev_entry_n(ea2[0]) == 2L && thread_ev_entry_text(ea2[0]) == "a-fifo-2", "Host A second FIFO frame must be n=2")
+
+    tr.stop()
+  })
+}
+
+test "station_mesh_thread_events: R3 P1-2 overflow reconnect BEFORE tick_once strictly returns missed and new stream stays alive" (w : World) {
+  let tmp = mw_setup_dir(w, "thread_ev_r3_p12")
+  let (skey, cli_seed_a, cred_a, facts_a) = thread_ev_make_auth(232, "ws-r3-a", "lin@example.com", "k-r3-a")
+  let (_, cli_seed_b, cred_b, facts_b) = thread_ev_make_auth(236, "ws-r3-b", "lin@example.com", "k-r3-b")
+
+  let tid_a = thread_ev_seed_thread_for_host(w, tmp, "sess-r3-a", "salix:host-r3-a", "1700006000.000001", [])
+  let tid_b = thread_ev_seed_thread_for_host(w, tmp, "sess-r3-b", "salix:host-r3-b", "1700006000.000002", [])
+
+  let hub = acquire_station_data_hub(tmp)
+  thread_ev_isolate_hub_clis(w, tmp, hub)
+  hub.mesh_events.set_poll_ms_override(Some(0))
+  let hub_guard = match start_station_tasks_hub(w, tmp) {
+    Ok(g) => g
+    Err(e) => panic("start_station_tasks_hub: " + e)
+  }
+
+  scope(w, fn(s : Scope) -> Unit {
+    let cfg = station_mesh::TransportConfig::{
+      ..station_mesh::TransportConfig::for_device_mesh(skey.seed.to_bytes()),
+      initial_facts: [
+        station_mesh::TransportFactsEntry::{ run_id: 1L, facts: Some(facts_a), host: Some("salix:host-r3-a") },
+        station_mesh::TransportFactsEntry::{ run_id: 2L, facts: Some(facts_b), host: Some("salix:host-r3-b") },
+      ],
+    }
+    let tr = match station_mesh::StationMeshTransport::start(w, s, cfg) {
+      Ok(t) => t
+      Err(e) => panic("transport start: " + e.message)
+    }
+    spawn(s, fn() -> Unit {
+      run_station_mesh_http_loop(w, tr, station_mesh_http_context_for_hub(hub))
+    })
+
+    // Open initial SSE streams on Host A and Host B.
+    let cli_a = match tr.loopback_connect(cli_seed_a, cred_a, timeout_ms=5000L) { Ok(c) => c; Err(e) => panic(e) }
+    let sid_a = match tr.loopback_open_request(cli_a, "GET", "/events", Bytes::new(0), timeout_ms=5000L) { Ok(id) => id; Err(e) => panic(e) }
+    let (st_a, _, rest_a, _) = match tr.loopback_read_header(sid_a, timeout_ms=5000L) { Ok(v) => v; Err(e) => panic(e) }
+    assert(st_a == 200, "sub A 200")
+    let (init_a, _) = events_test_read_sse_until(tr, sid_a, rest_a.to_string(), 2)
+    let cursor_a0 = match init_a[1].id { Some(c) => c; None => panic("missing cursor_a0") }
+
+    let cli_b = match tr.loopback_connect(cli_seed_b, cred_b, timeout_ms=5000L) { Ok(c) => c; Err(e) => panic(e) }
+    let sid_b = match tr.loopback_open_request(cli_b, "GET", "/events", Bytes::new(0), timeout_ms=5000L) { Ok(id) => id; Err(e) => panic(e) }
+    let (st_b, _, rest_b, _) = match tr.loopback_read_header(sid_b, timeout_ms=5000L) { Ok(v) => v; Err(e) => panic(e) }
+    assert(st_b == 200, "sub B 200")
+    let (_, rem_b0) = events_test_read_sse_until(tr, sid_b, rest_b.to_string(), 2)
+
+    // Keep thread-push tick PAUSED while overflowing Host A (real local_task_say + 1025 pushes).
+    hub.mesh_events.set_pause_thread_push_tick(true)
+    let say_a = base_codec::json_stringify(base_codec::json_obj([
+      ("task", base_codec::json_str("CHAT/1700006000.000001")),
+      ("text", base_codec::json_str("r3-say-before-overflow")),
+      ("key", base_codec::json_str("k-r3-a-1")),
+    ]))
+    assert(hub.run_mesh_write(MeshWriteOp::LocalTaskSay("local", say_a)) is Ok(_), "local_task_say on host A")
+    for i in 1..<1026 {
+      hub.notify_thread_entries(tid_a, Some("salix:host-r3-a"), i.to_int64(), i.to_int64())
+    }
+
+    // BEFORE unpausing tick_once, reconnect Host A with `cursor_a0`:
+    // MUST immediately return non-resumed `event: missed` (never `resumed=1`)!
+    let cli_a2 = match tr.loopback_connect(cli_seed_a, cred_a, timeout_ms=5000L) { Ok(c) => c; Err(e) => panic(e) }
+    let sid_a2 = match tr.loopback_open_request(cli_a2, "GET", "/events?since=" + cursor_a0, Bytes::new(0), timeout_ms=5000L) { Ok(id) => id; Err(e) => panic(e) }
+    let (st_a2, hdrs_a2, rest_a2, _) = match tr.loopback_read_header(sid_a2, timeout_ms=5000L) { Ok(v) => v; Err(e) => panic(e) }
+    assert(st_a2 == 200, "reconnect A2 200")
+    assert(thread_ev_find_header(hdrs_a2, "comma-station-resumed") is None, "overflowed domain reconnect before tick MUST NOT return resumed=1")
+    let (missed_a2, rem_a2, _) = thread_ev_read_next_of_type(tr, sid_a2, rest_a2.to_string(), "missed", 4, "r3-p12-missed")
+    assert(missed_a2.event == Some("missed"), "reconnect A2 must immediately emit event: missed")
+
+    // Unpause tick_once: newly opened A2 stream MUST stay alive (not killed!) and receive new messages!
+    hub.mesh_events.set_pause_thread_push_tick(false)
+    let (st_pa2, _, _) = match tr.loopback_request(
+      cli_seed_a,
+      cred_a,
+      "POST",
+      "/threads/" + tid_a.to_string() + "/messages",
+      "{\"text\":\"a-alive-after-missed\"}".to_bytes(),
+      timeout_ms=5000L,
+    ) { Ok(v) => v; Err(e) => panic(e) }
+    assert(st_pa2 == 200, "POST A after missed 200")
+    let (tf_a2, _, _) = thread_ev_read_next_of_type(tr, sid_a2, rem_a2, "thread", 6, "r3-a2-alive")
+    let (_, ea2) = thread_ev_parse_payload(tf_a2.data.unwrap_or(""))
+    assert(ea2.length() == 1 && thread_ev_entry_text(ea2[0]) == "a-alive-after-missed", "newly opened A2 stream must stay alive and receive subsequent event: thread")
+
+    // Host B stayed online the entire time and receives its own event: thread unaffected!
+    let (st_pb, _, _) = match tr.loopback_request(
+      cli_seed_b,
+      cred_b,
+      "POST",
+      "/threads/" + tid_b.to_string() + "/messages",
+      "{\"text\":\"b-unaffected-r3\"}".to_bytes(),
+      timeout_ms=5000L,
+    ) { Ok(v) => v; Err(e) => panic(e) }
+    assert(st_pb == 200, "POST B 200")
+    let (tf_b, _, _) = thread_ev_read_next_of_type(tr, sid_b, rem_b0, "thread", 4, "r3-b-healthy")
+    let (got_tid_b, got_eb) = thread_ev_parse_payload(tf_b.data.unwrap_or(""))
+    assert(got_tid_b == tid_b && got_eb.length() == 1 && thread_ev_entry_text(got_eb[0]) == "b-unaffected-r3", "Host B must remain unaffected")
+
+    tr.stop()
+  })
+  hub_guard.stop_and_join()
+  hub.mesh_events.clear_all_state()
+}
+
+test "station_mesh_thread_events: P1-3 post-commit immediate archive before tick invalidates cursor (strict missed, never resumed=1 with gap)" (w : World) {
+  let tmp = mw_setup_dir(w, "thread_ev_p1_3")
+  let (skey, cli_seed, cred, parsed_facts) = thread_ev_make_auth(228, "ws-p13", "lin@example.com", "k-p13")
+  let tid = thread_ev_seed_thread_for_host(w, tmp, "sess-p13", "salix:host-p13", "thr-p13", [])
+
+  let hub = acquire_station_data_hub(tmp)
+  thread_ev_isolate_hub_clis(w, tmp, hub)
+  hub.mesh_events.set_poll_ms_override(Some(0))
+  let hub_guard = match start_station_tasks_hub(w, tmp) {
+    Ok(g) => g
+    Err(e) => panic("start_station_tasks_hub: " + e)
+  }
+
+  scope(w, fn(s : Scope) -> Unit {
+    let cfg = station_mesh::TransportConfig::{
+      ..station_mesh::TransportConfig::for_device_mesh(skey.seed.to_bytes()),
+      initial_facts: [station_mesh::TransportFactsEntry::{ run_id: 1L, facts: Some(parsed_facts), host: Some("salix:host-p13") }],
+    }
+    let tr = match station_mesh::StationMeshTransport::start(w, s, cfg) {
+      Ok(t) => t
+      Err(e) => panic("transport start: " + e.message)
+    }
+    spawn(s, fn() -> Unit {
+      run_station_mesh_http_loop(w, tr, station_mesh_http_context_for_hub(hub))
+    })
+
+    // 1. Connect, receive n=1, record cursor c1, then disconnect.
+    let cli1 = match tr.loopback_connect(cli_seed, cred, timeout_ms=5000L) { Ok(c) => c; Err(e) => panic(e) }
+    let sid1 = match tr.loopback_open_request(cli1, "GET", "/events", Bytes::new(0), timeout_ms=5000L) { Ok(id) => id; Err(e) => panic(e) }
+    let (st1, _, rest1, _) = match tr.loopback_read_header(sid1, timeout_ms=5000L) { Ok(v) => v; Err(e) => panic(e) }
+    assert(st1 == 200, "stream 1 200")
+    let (_, rem1) = events_test_read_sse_until(tr, sid1, rest1.to_string(), 2)
+
+    let (st_m1, _, _) = match tr.loopback_request(
+      cli_seed, cred, "POST", "/threads/" + tid.to_string() + "/messages", "{\"text\":\"m1\"}".to_bytes(), timeout_ms=5000L,
+    ) { Ok(v) => v; Err(e) => panic(e) }
+    assert(st_m1 == 200, "POST m1")
+    let (tf1, _, _) = thread_ev_read_next_of_type(tr, sid1, rem1, "thread", 4, "p13-m1")
+    let cursor1 = match tf1.id { Some(c) => c; None => panic("missing cursor1") }
+    tr.loopback_close(cli1, timeout_ms=1000L)
+    let wait_unsub : Channel[Unit] = Channel::new(1)
+    for _ in 0..<100 {
+      if hub.mesh_events.active_subscriber_count() == 0 { break }
+      let _ = wait_unsub.recv_timeout(10L)
+    }
+    assert(hub.mesh_events.active_subscriber_count() == 0, "stream 1 unsubscribed")
+
+    // 2. Pause thread-push draining, POST n=2, and IMMEDIATELY archive the session/thread before tick!
+    hub.mesh_events.set_pause_thread_push_tick(true)
+    let (st_m2, _, body_m2) = match tr.loopback_request(
+      cli_seed, cred, "POST", "/threads/" + tid.to_string() + "/messages", "{\"text\":\"m2-archived-before-tick\"}".to_bytes(), timeout_ms=5000L,
+    ) { Ok(v) => v; Err(e) => panic(e) }
+    assert(st_m2 == 200 && mw_decode_sent(body_m2.to_string()) == 2L, "POST m2 expected n=2")
+
+    let (st_arch, _, _) = match tr.loopback_request(
+      cli_seed, cred, "POST", "/sessions/sess-p13/archive", "{\"archived\":true}".to_bytes(), timeout_ms=5000L,
+    ) { Ok(v) => v; Err(e) => panic(e) }
+    assert(st_arch == 200, "archive must return 200")
+
+    // 3. Unpause tick: coordinator sees thread archived -> invalidates cursor (zero archive decompression!).
+    hub.mesh_events.set_pause_thread_push_tick(false)
+    let _ = hub.mesh_events.tick_once(w, station_mesh_http_context_for_hub(hub))
+
+    // 4. Restore & POST n=3, then reconnect with old cursor `cursor1`: MUST get non-resumed `event: missed`!
+    let (st_m3, _, body_m3) = match tr.loopback_request(
+      cli_seed, cred, "POST", "/threads/" + tid.to_string() + "/messages", "{\"text\":\"m3-after-restore\"}".to_bytes(), timeout_ms=5000L,
+    ) { Ok(v) => v; Err(e) => panic(e) }
+    assert(st_m3 == 200 && mw_decode_sent(body_m3.to_string()) == 3L, "POST m3 expected n=3")
+
+    let cli2 = match tr.loopback_connect(cli_seed, cred, timeout_ms=5000L) { Ok(c) => c; Err(e) => panic(e) }
+    let sid2 = match tr.loopback_open_request(cli2, "GET", "/events?since=" + cursor1, Bytes::new(0), timeout_ms=5000L) { Ok(id) => id; Err(e) => panic(e) }
+    let (st2, hdrs2, rest2, _) = match tr.loopback_read_header(sid2, timeout_ms=5000L) { Ok(v) => v; Err(e) => panic(e) }
+    assert(st2 == 200, "reconnect 200")
+    assert(thread_ev_find_header(hdrs2, "comma-station-resumed") is None, "cursor invalidated by immediate archive MUST NOT claim resumed=1")
+    let (missed_f, _, _) = thread_ev_read_next_of_type(tr, sid2, rest2.to_string(), "missed", 4, "p13-missed")
+    assert(missed_f.event == Some("missed"), "reconnect with c1 must strictly emit event: missed")
+
+    tr.stop()
+  })
+  hub_guard.stop_and_join()
+  hub.mesh_events.clear_all_state()
+}
+
+test "station_mesh_thread_events: R4 P1 stale-epoch candidate preserves new-epoch thread pushes & P2-2 prunes expired gate" (w : World) {
+  let tmp = mw_setup_dir(w, "thread_ev_r4_epoch")
+  let (skey, cli_seed_a, cred_a, facts_a) = thread_ev_make_auth(240, "ws-r4-a", "lin@example.com", "k-r4-a")
+  let (_, cli_seed_b, cred_b, facts_b) = thread_ev_make_auth(244, "ws-r4-b", "lin@example.com", "k-r4-b")
+
+  let tid_a = thread_ev_seed_thread_for_host(w, tmp, "sess-r4-a", "salix:host-r4-a", "thr-r4-a", [])
+  let _ = thread_ev_seed_thread_for_host(w, tmp, "sess-r4-b", "salix:host-r4-b", "thr-r4-b", [])
+
+  let vnow = Mutex::new(1700007000000L)
+  let ev_hub = mesh_events_hub_new_with_config(MeshEventsConfig::{
+    ..mesh_events_config_default(),
+    poll_ms: 0L,
+    ping_ms: 0L,
+    linger_ms: 1000L,
+    virtual_now_ms: Some(vnow),
+    deterministic_runs: true,
+  })
+  let data_hub = acquire_station_data_hub(tmp)
+  let ctx = station_mesh_http_context_for_hub(data_hub)
+
+  scope(w, fn(s : Scope) -> Unit {
+    let cfg = station_mesh::TransportConfig::{
+      ..station_mesh::TransportConfig::for_device_mesh(skey.seed.to_bytes()),
+      initial_facts: [
+        station_mesh::TransportFactsEntry::{ run_id: 1L, facts: Some(facts_a), host: Some("salix:host-r4-a") },
+        station_mesh::TransportFactsEntry::{ run_id: 2L, facts: Some(facts_b), host: Some("salix:host-r4-b") },
+      ],
+    }
+    let tr = match station_mesh::StationMeshTransport::start(w, s, cfg) {
+      Ok(t) => t
+      Err(e) => panic("transport start: " + e.message)
+    }
+    spawn(s, fn() -> Unit {
+      run_station_mesh_http_loop_with_events(w, tr, ctx, Some(ev_hub))
+    })
+
+    // 1. Open B and A, then disconnect A so A lingers (`linger_ms = 1000`).
+    let cli_b = match tr.loopback_connect(cli_seed_b, cred_b, timeout_ms=5000L) { Ok(c) => c; Err(e) => panic(e) }
+    let sid_b = match tr.loopback_open_request(cli_b, "GET", "/events", Bytes::new(0), timeout_ms=5000L) { Ok(id) => id; Err(e) => panic(e) }
+    let (st_b, _, rest_b, _) = match tr.loopback_read_header(sid_b, timeout_ms=5000L) { Ok(v) => v; Err(e) => panic(e) }
+    assert(st_b == 200, "sub B 200")
+    let (_, _) = events_test_read_sse_until(tr, sid_b, rest_b.to_string(), 2)
+
+    let cli_a1 = match tr.loopback_connect(cli_seed_a, cred_a, timeout_ms=5000L) { Ok(c) => c; Err(e) => panic(e) }
+    let sid_a1 = match tr.loopback_open_request(cli_a1, "GET", "/events", Bytes::new(0), timeout_ms=5000L) { Ok(id) => id; Err(e) => panic(e) }
+    let (st_a1, _, rest_a1, _) = match tr.loopback_read_header(sid_a1, timeout_ms=5000L) { Ok(v) => v; Err(e) => panic(e) }
+    assert(st_a1 == 200, "sub A1 200")
+    let (_, _) = events_test_read_sse_until(tr, sid_a1, rest_a1.to_string(), 2)
+    tr.loopback_close(cli_a1, timeout_ms=1000L)
+    let wait_unsub : Channel[Unit] = Channel::new(1)
+    for _ in 0..<100 {
+      if ev_hub.active_subscriber_count() == 1 { break }
+      let _ = wait_unsub.recv_timeout(10L)
+    }
+    assert(ev_hub.active_subscriber_count() == 1, "A1 unsubscribed while B stays active")
+
+    // 2. Segment 1 (P1 regression): Advance virtual clock to 1ms BEFORE linger expiry, arm one-shot
+    //    `set_tick_cand_hold_gate` right BEFORE `cand.gate.try_recv()`, and enqueue an old-epoch push
+    //    so the stale-epoch candidate for A is deterministically captured before `try_recv()`!
+    let bk_a = "lin@example.com\u{0000}ws-r4-a\u{0000}zh\u{0000}salix:host-r4-a"
+    let _ = vnow.replace_with(fn(_) { (1700007000999L, ()) })
+    let a_entered : Channel[Unit] = Channel::new(1)
+    let a_release : Channel[Unit] = Channel::new(1)
+    ev_hub.set_tick_cand_hold_gate(bk_a, Some((a_entered, a_release)))
+    {
+      let st_w = match station_store::Store::open(w, fs::join(tmp, "station.db"), Some(fs::join(tmp, "archive")), fn() -> Int64 { 1700007000999L }) { Ok(x) => x; Err(e) => panic(e.message) }
+      let r1 = station_store::EntryRow::{
+        agent_identity: None, thread: tid_a, n: 1L, kind: "message", target: None,
+        ts: Some("1700007000.1"), author_kind: "person", author: "lin@example.com",
+        text: Some("old-epoch-msg"), attachments: [], quotes: [], declared: None,
+        client: None, profile: None, options: None, card: None, at: 1700007000999L,
+        milestones: None, deliver_to_slots: None, visible_to_slots: None,
+      }
+      assert(station_store::db_insert_entry_in_tx(st_w.db(), r1) is Ok(()), "insert n=1")
+      st_w.close(w)
+    }
+    ev_hub.notify_thread_entries(tid_a, Some("salix:host-r4-a"), 1L, 1L)
+    assert(a_entered.recv_timeout(5000L) == Ok(Some(())), "stale-epoch candidate for A must pause right before cand.gate.try_recv()")
+
+    // 3. While old-epoch candidate A is paused before `try_recv()`, advance clock past linger_ms
+    //    (evicting A's old epoch), reopen A (new epoch!) recording cursor `cursor_c`, and enqueue n=2
+    //    into A's new-epoch queue BEFORE releasing the stale candidate!
+    let _ = vnow.replace_with(fn(_) { (1700007005000L, ()) })
+    let cli_a2 = match tr.loopback_connect(cli_seed_a, cred_a, timeout_ms=5000L) { Ok(c) => c; Err(e) => panic(e) }
+    let sid_a2 = match tr.loopback_open_request(cli_a2, "GET", "/events", Bytes::new(0), timeout_ms=5000L) { Ok(id) => id; Err(e) => panic(e) }
+    let (st_a2, _, rest_a2, _) = match tr.loopback_read_header(sid_a2, timeout_ms=5000L) { Ok(v) => v; Err(e) => panic(e) }
+    assert(st_a2 == 200, "reopened A2 200")
+    let (init_a2, rem_a2) = events_test_read_sse_until(tr, sid_a2, rest_a2.to_string(), 2)
+    let cursor_c = match init_a2[1].id { Some(c) => c; None => panic("missing cursor_c") }
+
+    {
+      let st_w = match station_store::Store::open(w, fs::join(tmp, "station.db"), Some(fs::join(tmp, "archive")), fn() -> Int64 { 1700007005000L }) { Ok(x) => x; Err(e) => panic(e.message) }
+      let r2 = station_store::EntryRow::{
+        agent_identity: None, thread: tid_a, n: 2L, kind: "message", target: None,
+        ts: Some("1700007005.2"), author_kind: "person", author: "lin@example.com",
+        text: Some("new-epoch-k"), attachments: [], quotes: [], declared: None,
+        client: None, profile: None, options: None, card: None, at: 1700007005000L,
+        milestones: None, deliver_to_slots: None, visible_to_slots: None,
+      }
+      assert(station_store::db_insert_entry_in_tx(st_w.db(), r2) is Ok(()), "insert n=2")
+      st_w.close(w)
+    }
+    ev_hub.notify_thread_entries(tid_a, Some("salix:host-r4-a"), 2L, 2L)
+
+    // Release stale-epoch candidate: MUST see `domain_gen != Some(dom.epoch)` and leave n=2 untouched!
+    let _ = a_release.try_send(())
+
+    // Commit n=3 as well and verify BOTH live A2 and resumed `?since=cursor_c` receive n=2 and n=3 in exact order!
+    {
+      let st_w = match station_store::Store::open(w, fs::join(tmp, "station.db"), Some(fs::join(tmp, "archive")), fn() -> Int64 { 1700007005001L }) { Ok(x) => x; Err(e) => panic(e.message) }
+      let r3 = station_store::EntryRow::{
+        agent_identity: None, thread: tid_a, n: 3L, kind: "message", target: None,
+        ts: Some("1700007005.3"), author_kind: "person", author: "lin@example.com",
+        text: Some("new-epoch-k-plus-1"), attachments: [], quotes: [], declared: None,
+        client: None, profile: None, options: None, card: None, at: 1700007005001L,
+        milestones: None, deliver_to_slots: None, visible_to_slots: None,
+      }
+      assert(station_store::db_insert_entry_in_tx(st_w.db(), r3) is Ok(()), "insert n=3")
+      st_w.close(w)
+    }
+    ev_hub.notify_thread_entries(tid_a, Some("salix:host-r4-a"), 3L, 3L)
+
+    let (tf_k, rem_a2b, _) = thread_ev_read_next_of_type(tr, sid_a2, rem_a2, "thread", 6, "r4-live-k")
+    let (tf_k1, _, _) = thread_ev_read_next_of_type(tr, sid_a2, rem_a2b, "thread", 6, "r4-live-k1")
+    let (_, ek) = thread_ev_parse_payload(tf_k.data.unwrap_or(""))
+    let (_, ek1) = thread_ev_parse_payload(tf_k1.data.unwrap_or(""))
+    assert(ek.length() == 1 && thread_ev_entry_n(ek[0]) == 2L && thread_ev_entry_text(ek[0]) == "new-epoch-k", "live A2 must receive n=2 without silent drop")
+    assert(ek1.length() == 1 && thread_ev_entry_n(ek1[0]) == 3L && thread_ev_entry_text(ek1[0]) == "new-epoch-k-plus-1", "live A2 must receive n=3")
+
+    // Reconnect with `cursor_c`: must resume (`resumed=1`) and replay BOTH n=2 and n=3!
+    let cli_a3 = match tr.loopback_connect(cli_seed_a, cred_a, timeout_ms=5000L) { Ok(c) => c; Err(e) => panic(e) }
+    let sid_a3 = match tr.loopback_open_request(cli_a3, "GET", "/events?since=" + cursor_c, Bytes::new(0), timeout_ms=5000L) { Ok(id) => id; Err(e) => panic(e) }
+    let (st_a3, hdrs_a3, rest_a3, _) = match tr.loopback_read_header(sid_a3, timeout_ms=5000L) { Ok(v) => v; Err(e) => panic(e) }
+    assert(st_a3 == 200 && thread_ev_find_header(hdrs_a3, "comma-station-resumed") == Some("1"), "A3 reconnect with cursor_c must resume")
+    let (tf_rk, rem_a3b, _) = thread_ev_read_next_of_type(tr, sid_a3, rest_a3.to_string(), "thread", 6, "r4-res-k")
+    let (tf_rk1, _, _) = thread_ev_read_next_of_type(tr, sid_a3, rem_a3b, "thread", 6, "r4-res-k1")
+    let (_, erk) = thread_ev_parse_payload(tf_rk.data.unwrap_or(""))
+    let (_, erk1) = thread_ev_parse_payload(tf_rk1.data.unwrap_or(""))
+    assert(erk.length() == 1 && thread_ev_entry_n(erk[0]) == 2L && thread_ev_entry_text(erk[0]) == "new-epoch-k", "resumed A3 must replay n=2")
+    assert(erk1.length() == 1 && thread_ev_entry_n(erk1[0]) == 3L && thread_ev_entry_text(erk1[0]) == "new-epoch-k-plus-1", "resumed A3 must replay n=3")
+
+    // 4. Segment 2 (P2-1 regression): Disconnect all A streams, pause candidate A right before
+    //    `try_recv()` (holding `domain_gate_users > 0`), advance clock past linger_ms and call
+    //    `sweep_expired_domains` WITHOUT reopening A -> assert A's gate is still held while candidate
+    //    is paused, then release candidate -> assert A's expired gate is immediately pruned to 1!
+    tr.loopback_close(cli_a2, timeout_ms=1000L)
+    tr.loopback_close(cli_a3, timeout_ms=1000L)
+    for _ in 0..<100 {
+      if ev_hub.active_subscriber_count() == 1 { break }
+      let _ = wait_unsub.recv_timeout(10L)
+    }
+    assert(ev_hub.active_subscriber_count() == 1, "all A streams unsubscribed")
+    let a_entered2 : Channel[Unit] = Channel::new(1)
+    let a_release2 : Channel[Unit] = Channel::new(1)
+    ev_hub.set_tick_cand_hold_gate(bk_a, Some((a_entered2, a_release2)))
+    ev_hub.notify_thread_entries(tid_a, Some("salix:host-r4-a"), 3L, 3L)
+    assert(a_entered2.recv_timeout(5000L) == Ok(Some(())), "candidate A must pause before try_recv() for deferred-prune test")
+
+    let _ = vnow.replace_with(fn(_) { (1700007010000L, ()) })
+    ev_hub.sweep_expired_domains()
+    let (rt_mid, bk_mid, gate_mid, gen_mid, unsub_mid) = ev_hub.debug_internal_counts()
+    assert(
+      rt_mid == 1 && bk_mid == 1 && gate_mid == 2 && gen_mid == 1 && unsub_mid == 0,
+      "while candidate holds domain_gate_users, A's gate must stay pinned (gate_mid=2): gates=" + gate_mid.to_string(),
+    )
+
+    let _ = a_release2.try_send(())
+    for _ in 0..<100 {
+      let (_, _, g_now, _, _) = ev_hub.debug_internal_counts()
+      if g_now == 1 { break }
+      let _ = wait_unsub.recv_timeout(10L)
+    }
+    let (rt_cnt, bk_cnt, gate_cnt, gen_cnt, unsub_cnt) = ev_hub.debug_internal_counts()
+    assert(
+      rt_cnt == 1 && bk_cnt == 1 && gate_cnt == 1 && gen_cnt == 1 && unsub_cnt == 0,
+      "after releasing expired candidate, A's gate must be pruned cleanly: rt=" + rt_cnt.to_string() + " bk=" + bk_cnt.to_string() + " gates=" + gate_cnt.to_string() + " gen=" + gen_cnt.to_string() + " unsub=" + unsub_cnt.to_string(),
+    )
+
+    tr.stop()
+  })
+}

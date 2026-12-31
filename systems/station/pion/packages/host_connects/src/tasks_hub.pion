@@ -249,6 +249,9 @@ fn station_tasks_runtime_start(
       dir_e,
       clock_fn,
       station_tasks_core::noop_turn_executor(),
+      on_thread_entries = Some(fn(tid : Int64, host : Option[String], first_n : Int64, last_n : Int64) {
+        hub_e.notify_thread_entries(tid, host, first_n, last_n)
+      }),
     ) {
       Ok(eng) => eng
       Err(e) => {
@@ -727,10 +730,17 @@ fn station_tasks_runtime_start(
             mesh_now_fn,
             advance_before_finish,
             op,
-            fn(cancelled : ImmArray[(String, Int64)], changed_hosts : ImmArray[Option[String]]) -> Unit {
+            fn(
+              cancelled : ImmArray[(String, Int64)],
+              changed_hosts : ImmArray[Option[String]],
+              thread_pushes : ImmArray[MeshThreadEntriesPush],
+            ) -> Unit {
               for pair in cancelled {
                 let (skey, old_gen) = pair
                 cancel_interrupted_in_actor(skey, old_gen)
+              }
+              for p in thread_pushes {
+                hub_e.notify_thread_entries(p.thread_id, p.host, p.first_n, p.last_n)
               }
               for h in changed_hosts {
                 hub_e.notify_chats_changed(h)

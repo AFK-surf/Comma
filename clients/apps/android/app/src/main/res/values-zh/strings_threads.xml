@@ -16,9 +16,9 @@
     <string name="thread_reply_hint">回复…</string>
     <string name="thread_send">发送</string>
     <string name="thread_open_in_chat">在聊天中查看</string>
-    <string name="thread_load_failed">回复串加载失败</string>
+    <string name="thread_load_failed">无法加载此回复串。检查网络后重试。</string>
     <string name="thread_not_found">这个回复串已不存在</string>
-    <string name="thread_send_failed">没有发出去，请再试一次</string>
+    <string name="thread_send_failed">没有发出去，再试一次</string>
     <string name="thread_you">你</string>
     <string name="inbox_tab_all">全部</string>
     <string name="inbox_tab_tasks">任务</string>

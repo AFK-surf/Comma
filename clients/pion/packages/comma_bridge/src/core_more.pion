@@ -24,8 +24,12 @@ struct KeptFile {
   path : String
   size : Int64
   workspace_id : String
+  // came from a disk-path intake (`attach_paths` / `upload_queued_path`), where `bytes` holds at most a thumbnail preview
+  from_path : Bool
   // a camera photo still to be made a JPEG: never sent as it is
   photo : Bool
+  // deferred while New Task is probing an auto-picked computer before its profiles settle
+  mut probe_held : Bool
 }
 
 struct MoreLink {
@@ -248,6 +252,12 @@ fn choice_of_lost(l : comma_core::LostWorkspaceInfo) -> comma_app_state::Workspa
   comma_app_state::WorkspaceChoice::{ id: l.id, name: l.name, org_name: l.org_name, own: false }
 }
 
+// Whether an attachment in `thread` should hold off starting its upload while New Task is probing an auto-picked
+// computer whose runnable profiles have not answered yet.
+fn Bridge::holding_new_task_upload(self : Bridge, thread : String) -> Bool {
+  thread == comma_app_state::new_task_thread && self.model.is_probing_new_task_auto_computer()
+}
+
 // Each attachment as its upload stands, plus live byte progress for every in-flight attachment.
 fn Bridge::attachments_from_core(self : Bridge) -> Unit {
   let core = self.ports.core
@@ -256,28 +266,49 @@ fn Bridge::attachments_from_core(self : Bridge) -> Unit {
   let progress : Array[(String, Int64)] = []
   for t in x.attachments.by {
     let mut next = t.1
+    let holding_probe = self.holding_new_task_upload(t.0)
     for it in t.1.items {
       let core_st = core.group_upload(it.key)
+      if t.0 == comma_app_state::new_task_thread && holding_probe {
+        if core_st is Some(_) && !(core_st is Some(comma_core::GroupUpload::UploadFailed(_))) {
+          (self.ports.dispatch)(comma_core::CoreCmd::CancelGroupUpload(it.key))
+          if x.file_kept(it.key) is Some(f) {
+            f.probe_held = true
+          }
+        }
+        continue
+      }
+      let held_ready = match x.file_kept(it.key) {
+        Some(f) => f.probe_held
+        None => false
+      }
+      let target_changed = match core_st {
+        Some(_) => core.upload_station(it.key) != self.attachment_station(t.0)
+        None => false
+      }
+      let failed_in_core = match core_st {
+        Some(comma_core::GroupUpload::UploadFailed(e)) => !(held_ready && e == "cancelled")
+        _ => false
+      }
       if t.0 == comma_app_state::new_task_thread && !(it.status is comma_app_state::AttachmentStatus::AttachFailed(_)) &&
-        !(core_st is Some(comma_core::GroupUpload::UploadFailed(_))) &&
-        core.upload_station(it.key) != self.attachment_station(t.0) {
+        !failed_in_core &&
+        (target_changed || held_ready) {
         // The first message can already own the receipt while the task awaits its send acknowledgement.
         if signals::untracked(fn() { self.model.new_task.get() }) is Some(d) {
           if d.stage == comma_app_state::NewTaskStage::NewTaskStarting { continue }
         }
-        // A receipt belongs to one computer. Reuse the retained draft on the newly selected computer.
-        let station = self.attachment_station(t.0)
-        (self.ports.dispatch)(comma_core::CoreCmd::CancelGroupUpload(it.key))
-        if station != "" {
-          if x.file_kept(it.key) is Some(f) {
-            (self.ports.dispatch)(comma_core::CoreCmd::UploadStationFile(it.key, t.0, station, f.name, f.path, f.size, to_imm(f.bytes)))
-            // Core can reject the file before it registers the upload.
-            next = match core.group_upload(it.key) {
-              Some(comma_core::GroupUpload::UploadFailed(e)) => next.uploaded(it.key, Err(e))
-              _ => next.mark_uploading(it.key)
-            }
-            continue
+        // A receipt belongs to one computer. Reuse the retained draft on the newly selected computer or cloud.
+        if core_st is Some(_) && !(core_st is Some(comma_core::GroupUpload::UploadFailed(_))) {
+          (self.ports.dispatch)(comma_core::CoreCmd::CancelGroupUpload(it.key))
+        }
+        if x.file_kept(it.key) is Some(f) {
+          self.send_kept(t.0, f)
+          // Core can reject the file synchronously before it registers the upload.
+          next = match core.group_upload(it.key) {
+            Some(comma_core::GroupUpload::UploadFailed(e)) if e != "cancelled" => next.uploaded(it.key, Err(e))
+            _ => next.mark_uploading(it.key)
           }
+          continue
         }
         next = next.uploaded(it.key, Err("cancelled"))
         continue
@@ -356,7 +387,7 @@ fn Bridge::keep_files(self : Bridge) -> Unit {
     for i, f in self.surf.waiting {
       if !taken.contains(i) && f.0 == a.name && f.1.length().to_int64() == a.size {
         taken.push(i)
-        x.kept.push(KeptFile::{ key, name: f.0, bytes: f.1, path: "", size: f.1.length().to_int64(), workspace_id: f.2, photo: false })
+        x.kept.push(KeptFile::{ key, name: f.0, bytes: f.1, path: "", size: f.1.length().to_int64(), workspace_id: f.2, from_path: false, photo: false, probe_held: false })
         break
       }
     }
@@ -545,7 +576,7 @@ pub fn Bridge::photo_made(self : Bridge, key : String, name : String, bytes : By
   let all = self.more.attachments
   match (self.more.file_kept(key), all.thread_of(key)) {
     (Some(f), Some(t)) => {
-      let made = KeptFile::{ ..f, name, bytes, path: "", size: bytes.length().to_int64(), photo: false }
+      let made = KeptFile::{ ..f, name, bytes, path: "", size: bytes.length().to_int64(), from_path: false, photo: false }
       for i in 0..<self.more.kept.length() {
         if self.more.kept[i].key == key { self.more.kept[i] = made }
       }
@@ -582,7 +613,7 @@ pub fn Bridge::hold_unmade_photo(self : Bridge, photo : HeldPhoto, why : String)
     let items = draft.items.copy()
     items.push(comma_app_state::DraftAttachment::{ key: photo.key, name: photo.name, size: photo.size, pasted: false, disk: false, status: comma_app_state::AttachmentStatus::AttachFailed(why) })
     self.more.attachments = all.with(photo.thread, { ..draft, items })
-    self.more.kept.push(KeptFile::{ key: photo.key, name: photo.name, bytes: photo.bytes, path: photo.path, size: photo.size, workspace_id: comma_app_state::quick_chat_thread_workspace(photo.thread).unwrap_or(""), photo: true })
+    self.more.kept.push(KeptFile::{ key: photo.key, name: photo.name, bytes: photo.bytes, path: photo.path, size: photo.size, workspace_id: comma_app_state::quick_chat_thread_workspace(photo.thread).unwrap_or(""), from_path: photo.path != "", photo: true, probe_held: false })
   }
   self.sync()
 }
@@ -753,26 +784,40 @@ fn Bridge::attach_now(self : Bridge, thread : String, files : Array[(String, Str
   let start = self.admit_uploads(thread, sizes, pasted, true, comma_app_state::ATTACHMENT_MAX_BYTES)
   let explicit_ws = comma_app_state::quick_chat_thread_workspace(thread).unwrap_or("")
   let photos = self.holds_photos(thread)
+  let holding = self.holding_new_task_upload(thread)
+  let to_send : Array[KeptFile] = []
   for f in files {
     if start.contains(f.0) {
-      let kept = KeptFile::{ key: f.0, name: f.1, bytes: f.2, path: "", size: f.2.length().to_int64(), workspace_id: explicit_ws, photo: photos && comma_app_state::is_camera_photo(f.1) }
+      let is_photo = photos && comma_app_state::is_camera_photo(f.1)
+      let kept = KeptFile::{ key: f.0, name: f.1, bytes: f.2, path: "", size: f.2.length().to_int64(), workspace_id: explicit_ws, from_path: false, photo: is_photo, probe_held: !is_photo && holding }
       self.more.kept.push(kept)
-      self.send_kept(thread, kept)
+      if !kept.probe_held {
+        to_send.push(kept)
+      }
     }
+  }
+  for kept in to_send {
+    self.send_kept(thread, kept)
   }
 }
 
 // A file `thread`'s message holds sent into its station's, its Task's or its workspace's files; a camera photo made a
 // JPEG first.
 fn Bridge::send_kept(self : Bridge, thread : String, f : KeptFile) -> Unit {
+  if !f.photo && self.holding_new_task_upload(thread) {
+    f.probe_held = true
+    return
+  }
+  f.probe_held = false
   let station = self.attachment_station(thread)
   if f.photo {
     self.make_held_photo(thread, f)
   } else if station != "" {
-    (self.ports.dispatch)(comma_core::CoreCmd::UploadStationFile(f.key, thread, station, f.name, f.path, f.size, to_imm(f.bytes)))
-  } else if self.upload_to_task(thread, f.key, f.name, f.path, f.size, f.bytes) {
+    let raw_bytes = if f.from_path { ImmArray::new() } else { to_imm(f.bytes) }
+    (self.ports.dispatch)(comma_core::CoreCmd::UploadStationFile(f.key, thread, station, f.name, f.path, f.size, raw_bytes))
+  } else if self.upload_to_task(thread, f.key, f.name, f.path, f.size, if f.from_path { Bytes::new(0) } else { f.bytes }) {
     ()
-  } else if f.path != "" {
+  } else if f.from_path {
     let ws = if f.workspace_id != "" { f.workspace_id } else { self.upload_workspace_for(thread) }
     (self.ports.dispatch)(comma_core::CoreCmd::UploadGroupFilePath(f.key, ws, f.name, f.path, f.size))
   } else if f.workspace_id != "" {
@@ -800,6 +845,8 @@ pub fn Bridge::attach_paths(self : Bridge, thread : String, files : Array[(Strin
   let ws = self.upload_workspace_for(thread)
   let explicit_ws = comma_app_state::quick_chat_thread_workspace(thread).unwrap_or("")
   let kept_ws = if explicit_ws != "" { explicit_ws } else { ws }
+  let holding = self.holding_new_task_upload(thread)
+  let to_send : Array[KeptFile] = []
   for f in files {
     if start.contains(f.0) {
       if use_local_snap && f.2 != "" && !comma_app_state::is_local_image_name(f.1) {
@@ -807,14 +854,16 @@ pub fn Bridge::attach_paths(self : Bridge, thread : String, files : Array[(Strin
         self.more.attachments = self.more.attachments.with(thread, self.more.attachments.of(thread).mark_local_staged(f.0))
       } else {
         let preview_bytes = previews.get(f.0).unwrap_or(Bytes::new(0))
-        self.more.kept.push(KeptFile::{ key: f.0, name: f.1, bytes: preview_bytes, path: f.2, size: f.3, workspace_id: kept_ws, photo: false })
-        if station != "" {
-          (self.ports.dispatch)(comma_core::CoreCmd::UploadStationFile(f.0, thread, station, f.1, f.2, f.3, ImmArray::new()))
-        } else if !self.upload_to_task(thread, f.0, f.1, f.2, f.3, Bytes::new(0)) {
-          (self.ports.dispatch)(comma_core::CoreCmd::UploadGroupFilePath(f.0, ws, f.1, f.2, f.3))
+        let kept = KeptFile::{ key: f.0, name: f.1, bytes: preview_bytes, path: f.2, size: f.3, workspace_id: kept_ws, from_path: true, photo: false, probe_held: holding }
+        self.more.kept.push(kept)
+        if !holding {
+          to_send.push(kept)
         }
       }
     }
+  }
+  for kept in to_send {
+    self.send_kept(thread, kept)
   }
   self.sync()
 }
@@ -878,7 +927,7 @@ pub fn Bridge::fail_group_upload(self : Bridge, key : String, reason : String) -
 /// already-submitted `key` without touching composer chips.
 pub fn Bridge::upload_queued_bytes(self : Bridge, workspace_id : String, key : String, name : String, bytes : Bytes, thread~ : String = "") -> Unit {
   if self.qc.is_claimed_key(key) {
-    self.qc.claimed_files.set(key, KeptFile::{ key, name, bytes, path: "", size: bytes.length().to_int64(), workspace_id, photo: false })
+    self.qc.claimed_files.set(key, KeptFile::{ key, name, bytes, path: "", size: bytes.length().to_int64(), workspace_id, from_path: false, photo: false, probe_held: false })
   }
   if !self.upload_to_task(thread, key, name, "", bytes.length().to_int64(), bytes) {
     (self.ports.dispatch)(comma_core::CoreCmd::UploadGroupFileIn(key, workspace_id, name, to_imm(bytes)))
@@ -891,7 +940,7 @@ pub fn Bridge::upload_queued_bytes(self : Bridge, workspace_id : String, key : S
 /// already-submitted `key` without touching composer chips.
 pub fn Bridge::upload_queued_path(self : Bridge, workspace_id : String, key : String, name : String, path : String, size : Int64, thread~ : String = "") -> Unit {
   if self.qc.is_claimed_key(key) {
-    self.qc.claimed_files.set(key, KeptFile::{ key, name, bytes: Bytes::new(0), path, size, workspace_id, photo: false })
+    self.qc.claimed_files.set(key, KeptFile::{ key, name, bytes: Bytes::new(0), path, size, workspace_id, from_path: true, photo: false, probe_held: false })
   }
   self.note_mixed_disk_upload(key, name, size)
   if !self.upload_to_task(thread, key, name, path, size, Bytes::new(0)) {

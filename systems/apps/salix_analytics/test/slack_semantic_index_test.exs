@@ -377,7 +377,6 @@ defmodule SalixAnalytics.SlackSemanticIndexTest do
          client_id: "test",
          client_secret: "test"
        ]},
-      {:salix_im, :slack_semantic_reader, SlackSemanticIndex},
       {:salix_analytics, :slack_semantic_file_source, nil},
       {:salix_im, :slack_message_mirror_mod, SalixAnalytics.SlackMirror},
       {:salix_im, :slack_message_mirror_reader_mod, SalixAnalytics.SlackMirror.Reader},
@@ -400,45 +399,6 @@ defmodule SalixAnalytics.SlackSemanticIndexTest do
     end)
 
     %{database: database, state: state}
-  end
-
-  test "background pass indexes canonical payload text and agent reads a scoped hit", ctx do
-    message!(ctx.database, %{"text" => "old writer text"})
-
-    insert!(
-      ctx.database,
-      "slack_message_payloads",
-      Map.merge(@scope, %{
-        "event_date" => "2026-05-28",
-        "message_ts_us" => @ts,
-        "version" => 2,
-        "text" => "deploy rollback",
-        "body_text" => "Block Kit explanation"
-      })
-    )
-
-    assert {:ok, %{documents: 1, chunks: 1}} = pass()
-    assert {:ok, %{"messages" => [hit], "coverage" => coverage}} = tool()
-    assert hit["text"] == "deploy rollback\nBlock Kit explanation"
-    assert hit["channel"] == @scope["channel_id"]
-    assert coverage["kind"] == "messages_and_attachments"
-    assert coverage["best_effort"]
-    assert {:ok, %{documents: 0}} = pass()
-
-    for {field, other} <- [
-          {"tenant_id", "other-tenant"},
-          {"workspace_id", "other-workspace"},
-          {"channel_id", "C999"}
-        ] do
-      assert {:ok, []} =
-               SlackSemanticIndex.search(
-                 Map.put(@scope, field, other),
-                 "query",
-                 @ts - 1,
-                 @ts + 1,
-                 10
-               )
-    end
   end
 
   test "production queues page historical work and repair a missed local offer", ctx do
@@ -654,8 +614,11 @@ defmodule SalixAnalytics.SlackSemanticIndexTest do
             try do
               eventually(
                 fn ->
-                  assert {:ok, []} =
-                           SlackSemanticIndex.missing_documents(@scope, timestamp, timestamp + 1)
+                  assert String.trim(
+                           sql!(
+                             "SELECT count() FROM #{ctx.database}.slack_message_search_components FINAL WHERE tenant_id = '#{@scope["tenant_id"]}' AND workspace_id = '#{@scope["workspace_id"]}' AND channel_id = '#{@scope["channel_id"]}' AND message_ts_us = #{timestamp}"
+                           )
+                         ) != "0"
                 end,
                 300
               )
@@ -785,9 +748,8 @@ defmodule SalixAnalytics.SlackSemanticIndexTest do
 
     message!(ctx.database, %{"text" => "target among many monthly partitions"})
     assert {:ok, [%{"message_ts_us" => @ts}]} = SlackSemanticIndex.message_page(@scope, @ts + 1)
-    assert :ok = SlackSemanticIndexer.index_message(@scope, @ts)
-    assert {:ok, %{"messages" => [hit]}} = tool()
-    assert hit["text"] =~ "target among many monthly partitions"
+    assert {:ok, [%{"source_text" => text}]} = SlackSemanticIndex.source_document(@scope, @ts)
+    assert text =~ "target among many monthly partitions"
   end
 
   test "one installation cannot consume another installation's historical file discovery", ctx do
@@ -1536,352 +1498,6 @@ defmodule SalixAnalytics.SlackSemanticIndexTest do
     end)
   end
 
-  test "late vectors and equal-version changed source text cannot expose an edit or tombstone",
-       ctx do
-    message!(ctx.database, %{"text" => "old content"})
-    assert {:ok, %{documents: 1}} = pass()
-
-    old_document =
-      sql!("SELECT * FROM #{ctx.database}.slack_semantic_documents FORMAT JSONEachRow")
-      |> Jason.decode!()
-      |> Map.delete("indexed_at")
-
-    message!(ctx.database, %{"text" => "edited content", "version" => 2})
-    assert {:ok, %{"messages" => []}} = tool()
-    assert {:ok, %{documents: 1}} = pass()
-    assert {:ok, %{"messages" => [%{"text" => "edited content\n"}]}} = tool()
-    insert!(ctx.database, "slack_semantic_documents", old_document)
-    assert {:ok, %{"messages" => []}} = tool()
-    assert {:ok, %{documents: 1}} = pass()
-    message!(ctx.database, %{"text" => "same version replacement", "version" => 2})
-    assert {:ok, %{"messages" => []}} = tool()
-    message!(ctx.database, %{"text" => "", "version" => 3, "deleted" => true})
-    assert {:ok, %{"messages" => []}} = tool()
-    assert {:ok, %{documents: 0}} = pass()
-  end
-
-  test "a payload-only edit suppresses the old semantic document", ctx do
-    message!(ctx.database, %{"text" => "old"})
-    assert {:ok, %{documents: 1}} = pass()
-
-    insert!(
-      ctx.database,
-      "slack_message_payloads",
-      Map.merge(@scope, %{
-        "event_date" => "2026-05-28",
-        "message_ts_us" => @ts,
-        "version" => 10,
-        "text" => "payload edit",
-        "body_text" => ""
-      })
-    )
-
-    assert {:ok, %{"messages" => []}} = tool()
-    assert {:ok, %{documents: 1}} = pass()
-    assert {:ok, %{"messages" => [%{"text" => "payload edit\n"}]}} = tool()
-  end
-
-  test "GPU failure halfway through a document publishes no partial result and later pass retries",
-       ctx do
-    message!(ctx.database, %{"text" => String.duplicate("长", 900)})
-    Agent.update(ctx.state, &%{&1 | mode: :fail_second})
-    assert {:error, :semantic_unavailable} = pass()
-
-    assert String.trim(sql!("SELECT count() FROM #{ctx.database}.slack_semantic_documents")) ==
-             "0"
-
-    Agent.update(ctx.state, &%{&1 | mode: :ok})
-    assert {:ok, %{documents: 1, chunks: 3}} = pass()
-  end
-
-  test "semantic search verifies access while another channel check is in flight", ctx do
-    message!(ctx.database, %{"text" => "deploy rollback"})
-    assert {:ok, %{documents: 1}} = pass()
-    Agent.update(ctx.state, &%{&1 | mode: :hold_other_channel})
-
-    other =
-      SystemsRuntime.Task.async(fn ->
-        Slack.API.request_form(
-          Slack.API.installation(connect()),
-          "conversations.info",
-          %{"channel" => "C999"},
-          timeout_ms: 5000
-        )
-      end)
-
-    request =
-      SystemsRuntime.Proc.receive do
-        {:held_channel_check, request} -> request
-      end
-
-    try do
-      assert {:ok, %{"messages" => [hit]}} = tool()
-      assert hit["text"] == "deploy rollback\n"
-      calls = Agent.get(ctx.state, & &1.calls)
-
-      assert Enum.count(calls, fn {path, body} ->
-               path == "/api/conversations.info" and URI.decode_query(body)["channel"] == "C123"
-             end) == 2
-    after
-      SystemsRuntime.Proc.send(request, :release)
-      SystemsRuntime.Task.await(other, :infinity)
-    end
-  end
-
-  test "denied or revoked channel membership never returns indexed content", ctx do
-    message!(ctx.database, %{"text" => "private"})
-    assert {:ok, %{documents: 1}} = pass()
-    Agent.update(ctx.state, &%{&1 | member: false, calls: []})
-    assert {:error, _} = tool()
-    refute Enum.any?(Agent.get(ctx.state, & &1.calls), &(elem(&1, 0) == "/embed"))
-    Agent.update(ctx.state, &%{&1 | member: :revoke_after_check})
-    assert {:error, _} = tool()
-  end
-
-  test "busy, malformed, oversized, slow, dead GPU and missing index only fail the optional tool",
-       ctx do
-    message!(ctx.database, %{"text" => "ordinary history"})
-    assert {:ok, %{documents: 1}} = pass()
-
-    for mode <- [:busy, :invalid, :oversized, :slow] do
-      Agent.update(ctx.state, &%{&1 | mode: mode})
-      # Only the stalled encode waits out its 2.5 s budget, on a clock this
-      # test drives.
-      if mode == :slow, do: drive_clock(ctx)
-      started = SystemsClock.monotonic_time(:millisecond)
-      assert {:error, _} = tool()
-      assert SystemsClock.monotonic_time(:millisecond) - started < 5500
-      release_clock()
-
-      assert {:ok, %{"messages" => [%{"text" => "ordinary history"}]}} = history()
-    end
-
-    cfg = SystemsRuntime.get_env(:salix_analytics, :slack_semantic_search)
-
-    SystemsRuntime.put_env(
-      :salix_analytics,
-      :slack_semantic_search,
-      Keyword.put(cfg, :url, "http://127.0.0.1:1/embed")
-    )
-
-    assert {:error, _} = tool()
-    SystemsRuntime.put_env(:salix_analytics, :slack_semantic_search, cfg)
-    Agent.update(ctx.state, &%{&1 | mode: :ok})
-    sql!("DROP TABLE #{ctx.database}.slack_semantic_documents")
-    assert {:error, _} = tool()
-    assert {:ok, %{"messages" => [_]}} = history()
-  end
-
-  test "an undrained edit suppresses the otherwise current semantic hit", ctx do
-    message!(ctx.database, %{"text" => "before edit"})
-    assert {:ok, %{documents: 1}} = pass()
-
-    assert :ok =
-             SalixStore.SlackMirrorOutbox.append(
-               Map.merge(@scope, %{
-                 "message_ts" => "1780000000.000001",
-                 "message_ts_us" => @ts,
-                 "text" => "pending edit"
-               })
-             )
-
-    on_exit(fn ->
-      SalixStore.Repo.query!("DELETE FROM slack_mirror_outbox WHERE row->>'tenant_id' = $1", [
-        @scope["tenant_id"]
-      ])
-    end)
-
-    assert {:ok, %{"messages" => []}} = tool()
-  end
-
-  test "a stalled background encoder does not block ordinary ingress, history or keyword search",
-       ctx do
-    message!(ctx.database, %{"text" => "ordinary history"})
-    Agent.update(ctx.state, &%{&1 | mode: :hold_first})
-    # A stopped clock: the encoder stalls for as long as the test runs, and the
-    # ordinary paths must finish without any clock time passing.
-    SystemsClock.manual(scope: ["Elixir.Salix"])
-    on_exit(&SystemsClock.reset/0)
-
-    worker = SystemsRuntime.Proc.spawn(fn -> pass() end)
-
-    settle_receive({:held_encode, request})
-
-    try do
-      started = SystemsClock.monotonic_time(:millisecond)
-
-      assert :ok =
-               SalixIM.SlackMessageMirror.observe(connect(), %{
-                 "team_id" => "T123",
-                 "event_id" => "Ev-semantic-isolation",
-                 "event_time" => 1_780_000_001,
-                 "event" => %{
-                   "type" => "message",
-                   "channel" => "C123",
-                   "user" => "U777",
-                   "ts" => "1780000001.000001",
-                   "text" => "mainline message"
-                 }
-               })
-
-      assert {:ok, %{"messages" => [%{"text" => "ordinary history"}]}} = history()
-
-      assert {:ok, %{"messages" => [_]}} =
-               Slack.call(%{}, connect(), "slack.search", %{"query" => "history"})
-
-      assert SystemsClock.monotonic_time(:millisecond) == started
-      monitor = SystemsRuntime.Proc.monitor(worker)
-      SystemsRuntime.Proc.exit(worker, :kill)
-      settle_receive({:DOWN, ^monitor, :process, ^worker, :killed})
-      assert {:ok, %{"messages" => [_]}} = history()
-    after
-      # Let Bandit drain the held request before its supervisor shuts down.
-      SystemsRuntime.Proc.send(request, :release)
-    end
-
-    on_exit(fn ->
-      SalixStore.Repo.query!("DELETE FROM slack_mirror_outbox WHERE row->>'tenant_id' = $1", [
-        @scope["tenant_id"]
-      ])
-    end)
-  end
-
-  test "neighboring channel payloads do not consume the selected channel read budget", ctx do
-    # One physical granule straddles the selected and neighboring channel.
-    # Filtering after payload reads would spend over 64 MiB on unrelated text.
-    for table <- ~w(slack_messages slack_message_payloads) do
-      sql!("""
-      CREATE TABLE #{ctx.database}.#{table}_wide AS #{ctx.database}.#{table}
-      ENGINE = ReplacingMergeTree(version) PARTITION BY toYYYYMM(event_date)
-      ORDER BY (tenant_id, workspace_id, channel_id, message_ts_us)
-      SETTINGS index_granularity_bytes = 0
-      """)
-
-      sql!("DROP TABLE #{ctx.database}.#{table}")
-      sql!("RENAME TABLE #{ctx.database}.#{table}_wide TO #{ctx.database}.#{table}")
-
-      sql!("""
-      INSERT INTO #{ctx.database}.#{table}
-        (event_date, tenant_id, workspace_id, channel_id, message_ts_us, version, text, payload)
-      SELECT toDate('2026-05-28'), 'semantic-tenant', 'T123',
-        if(number = 0, 'C123', 'C124'), #{@ts} + number, 1,
-        if(number = 0, 'scoped document', repeat('x', 270000)),
-        if(number = 0, '{"files":[{"id":"F123","mimetype":"video/mp4"}]}', '{}')
-      FROM numbers(257)
-      """)
-    end
-
-    # The canonical timestamp is intentionally set separately from the key.
-    message!(ctx.database, %{"text" => "scoped document", "version" => 2})
-    assert {:ok, %{documents: 1}} = pass()
-
-    assert {:ok, [%{"file_id" => "F123"}]} =
-             SlackSemanticIndex.missing_files(@scope, @ts - 1, @ts + 1)
-
-    assert {:ok, %{files: 1}} = file_pass()
-    assert {:ok, %{"messages" => hits}} = tool()
-    assert length(hits) == 2
-    assert Enum.all?(hits, &(&1["channel"] == "C123"))
-  end
-
-  for layout <- ~w(Compact Wide) do
-    @layout layout
-    test "default window searches #{@layout} parts within the interactive read budget", ctx do
-      recent = SystemsClock.system_time(:microsecond) - 1_000_000
-      older = recent - 7 * 86_400 * 1_000_000
-      min_wide_bytes = if @layout == "Compact", do: 1_000_000_000, else: 0
-      min_wide_rows = if @layout == "Compact", do: 1_000_000, else: 0
-
-      # A selected message shares a physical granule with wide neighboring
-      # channel bodies. Compact parts read those bodies even with PREWHERE;
-      # the explicit narrow-window tests never included this older granule.
-      for table <- ~w(slack_messages slack_message_payloads) do
-        sql!("""
-        CREATE TABLE #{ctx.database}.#{table}_layout AS #{ctx.database}.#{table}
-        ENGINE = ReplacingMergeTree(version) PARTITION BY toYYYYMM(event_date)
-        ORDER BY (tenant_id, workspace_id, channel_id, message_ts_us)
-        SETTINGS min_bytes_for_wide_part = #{min_wide_bytes}, min_rows_for_wide_part = #{min_wide_rows},
-          index_granularity_bytes = 256000000
-        """)
-
-        sql!("DROP TABLE #{ctx.database}.#{table}")
-        sql!("RENAME TABLE #{ctx.database}.#{table}_layout TO #{ctx.database}.#{table}")
-
-        sql!("""
-        INSERT INTO #{ctx.database}.#{table}
-          (event_date, tenant_id, workspace_id, channel_id, message_ts_us, version, text)
-        SELECT toDate(fromUnixTimestamp64Micro(toInt64(#{older}), 'UTC')),
-          'semantic-tenant', 'T123', if(number = 0, 'C123', 'C124'), #{older} + number, 1,
-          if(number = 0, 'older message', repeat('x', 32768))
-        FROM numbers(1153)
-        """)
-      end
-
-      assert String.trim(
-               sql!("""
-               SELECT DISTINCT part_type FROM system.parts
-               WHERE active AND database = '#{ctx.database}'
-                 AND table IN ('slack_messages', 'slack_message_payloads')
-               FORMAT TSV
-               """)
-             ) == @layout
-
-      current_message!(ctx.database, recent, "default window rollback")
-      assert :ok = SlackSemanticIndexer.index_message(@scope, recent)
-
-      assert {:ok, %{"messages" => [%{"text" => "default window rollback\n"}]}} =
-               tool(%{
-                 "oldest" => slack_timestamp(recent),
-                 "latest" => slack_timestamp(recent + 1)
-               })
-
-      assert {:ok, %{"messages" => [hit], "coverage" => coverage}} =
-               Slack.call(%{}, connect(), "slack.semantic_search", %{
-                 "channel" => "C123",
-                 "query" => "rollback"
-               })
-
-      assert hit["text"] == "default window rollback\n"
-      assert hit["ts"] == slack_timestamp(recent)
-      assert {:ok, oldest} = SalixIM.SlackMessageMirror.Row.slack_ts_micros(coverage["oldest"])
-      assert {:ok, latest} = SalixIM.SlackMessageMirror.Row.slack_ts_micros(coverage["latest"])
-      assert latest - oldest == 14 * 86_400 * 1_000_000
-      assert oldest < older and recent < latest
-    end
-  end
-
-  test "a physical source backlog cannot exceed the optional ClickHouse read budget", ctx do
-    sql!("""
-    INSERT INTO #{ctx.database}.slack_messages
-      (event_date, tenant_id, workspace_id, channel_id, message_ts_us, message_ts, version, text)
-    SELECT toDate('2026-05-28'), 'semantic-tenant', 'T123', 'C123',
-      #{@ts} + number, concat('1780000000.', leftPad(toString(number + 1), 6, '0')),
-      1, 'many source messages'
-    FROM numbers(70000)
-    """)
-
-    # All newer messages are already indexed: finding the one oldest gap
-    # requires reading the large source/index window, even with LIMIT 20.
-    sql!("""
-    INSERT INTO #{ctx.database}.slack_semantic_documents
-      (event_date, tenant_id, workspace_id, channel_id, message_ts_us,
-       source_version, payload_version, source_text, chunks, embeddings)
-    SELECT toDate('2026-05-28'), 'semantic-tenant', 'T123', 'C123',
-      #{@ts} + number + 1, 1, 0, 'many source messages\\n',
-      ['many source messages'], [arrayResize([toFloat32(1)], 256, toFloat32(0))]
-    FROM numbers(69999)
-    """)
-
-    assert {:error, :read_over_budget} =
-             SlackSemanticIndexer.run([@scope], latest: @ts + 70001, pace_ms: 0)
-
-    refute Enum.any?(Agent.get(ctx.state, & &1.calls), &(elem(&1, 0) == "/embed"))
-
-    # The larger interactive byte allowance does not remove its row ceiling.
-    assert {:error, "Semantic search exceeded its read budget; narrow oldest/latest."} =
-             tool(%{"latest" => slack_timestamp(@ts + 70001)})
-  end
-
   test "production cannot enable semantic workers or queries with a legacy switch", ctx do
     message!(ctx.database, %{"text" => "ordinary history"})
     config = SystemsRuntime.fetch_env!(:salix_analytics, :slack_semantic_search)
@@ -1893,8 +1509,8 @@ defmodule SalixAnalytics.SlackSemanticIndexTest do
         Keyword.merge(config, environment: environment, enabled: true)
       )
 
+      refute SlackSemanticIndex.active?()
       assert SlackSemanticIndex.children() == []
-      assert {:error, _} = tool()
 
       assert {:cancel, :indexing_disabled} =
                SalixAnalytics.SlackSemanticJob.perform(%Oban.Job{
@@ -1915,7 +1531,7 @@ defmodule SalixAnalytics.SlackSemanticIndexTest do
           [environment: "staging", url: "http://127.0.0.1:1/embed"]
         ] do
       SystemsRuntime.put_env(:salix_analytics, :slack_semantic_search, config)
-      assert {:error, _} = tool()
+      assert {:error, :semantic_unavailable} = SlackSemanticIndex.embed("rollback")
       assert {:ok, %{"messages" => [_]}} = history()
     end
 
@@ -1931,115 +1547,6 @@ defmodule SalixAnalytics.SlackSemanticIndexTest do
     assert {:ok, %{"messages" => [%{"text" => "ordinary history"}]}} = history()
     assert SystemsRuntime.Proc.alive?(pid)
     refute_receive :gpu_started
-  end
-
-  test "query parameters and work scopes reject unbounded requests before network", ctx do
-    assert {:error, _} = tool(%{"count" => 21})
-    assert {:error, _} = tool(%{"oldest" => "1.000000"})
-    assert {:error, _} = tool(%{"channel" => "all"})
-    assert {:error, _} = tool(%{"query" => String.duplicate("x", 4097)})
-    assert Agent.get(ctx.state, & &1.calls) == []
-    assert_raise ArgumentError, fn -> SlackSemanticIndexer.run(List.duplicate(@scope, 9)) end
-  end
-
-  test "all attachment modalities share vector retrieval and retain file locators", ctx do
-    payload = Jason.encode!(%{"files" => [%{"id" => "F123", "mimetype" => "video/mp4"}]})
-    message!(ctx.database, %{"payload" => payload})
-    assert {:ok, [row]} = SlackSemanticIndex.missing_files(@scope, @ts - 1, @ts + 1)
-    assert row["file_id"] == "F123"
-    assert {:ok, _} = file_pass()
-    assert {:ok, []} = SlackSemanticIndex.missing_files(@scope, @ts - 1, @ts + 1)
-    assert {:ok, %{"messages" => [hit]}} = tool()
-    assert hit["file_id"] == "F123"
-    assert hit["content_kind"] in ~w(image video_segment ocr_text asr_transcript document_text)
-    assert is_integer(hit["page"])
-    assert hit["segment_end_ms"] > hit["segment_start_ms"]
-
-    kinds =
-      sql!(
-        "SELECT arrayJoin(kinds) AS kind FROM #{ctx.database}.slack_semantic_files FORMAT JSONEachRow"
-      )
-
-    assert Enum.all?(
-             ~w(image video_segment ocr_text asr_transcript document_text),
-             &String.contains?(kinds, &1)
-           )
-
-    Agent.update(ctx.state, &%{&1 | mode: :file_deleted})
-    assert {:ok, %{"messages" => []}} = tool()
-    Agent.update(ctx.state, &%{&1 | mode: :ok})
-    message!(ctx.database, %{"payload" => Jason.encode!(%{"files" => []})})
-    assert {:ok, %{"messages" => []}} = tool()
-  end
-
-  test "interrupted media stream never publishes partial vectors and later pass retries", ctx do
-    message!(ctx.database, %{"payload" => Jason.encode!(%{"files" => [%{"id" => "F123"}]})})
-
-    for mode <- [:media_partial, :upload_failure] do
-      Agent.update(ctx.state, &%{&1 | mode: mode})
-      assert {:error, :semantic_unavailable} = file_pass()
-      assert String.trim(sql!("SELECT count() FROM #{ctx.database}.slack_semantic_files")) == "0"
-    end
-
-    assert {:ok, %{"messages" => []}} = tool()
-    Agent.update(ctx.state, &%{&1 | mode: :ok})
-    assert {:ok, _} = file_pass()
-    assert {:ok, %{"messages" => [_]}} = tool()
-    message!(ctx.database, %{"version" => 3, "deleted" => true})
-    assert {:ok, %{"messages" => []}} = tool()
-  end
-
-  test "Block Kit file references and repeated messages produce one file candidate", ctx do
-    payload =
-      Jason.encode!(%{
-        "blocks" => [
-          %{
-            "type" => "section",
-            "accessory" => %{"type" => "image", "slack_file" => %{"id" => "F123"}}
-          }
-        ]
-      })
-
-    message!(ctx.database, %{"payload" => payload})
-
-    message!(ctx.database, %{
-      "payload" => payload,
-      "message_ts_us" => @ts + 1,
-      "message_ts" => "1780000000.000002"
-    })
-
-    scope = Map.merge(@scope, %{"group_id" => "test-group", "connect_id" => "test-connect"})
-
-    assert {:ok, _} =
-             SlackSemanticIndexer.run([scope],
-               latest: @ts + 2,
-               pace_ms: 0,
-               file_source: FileSource
-             )
-
-    assert {:ok, %{"messages" => [%{"file_id" => "F123"}]}} =
-             tool(%{"latest" => "1780000000.000003"})
-
-    assert String.trim(sql!("SELECT count() FROM #{ctx.database}.slack_semantic_files")) == "2"
-  end
-
-  test "real background acquisition resolves its exact connect and streams through Slack and GPU",
-       ctx do
-    scope = seed_file_connect()
-    message!(ctx.database, %{"payload" => Jason.encode!(%{"files" => [%{"id" => "F123"}]})})
-
-    assert {:ok, _} =
-             SlackSemanticIndexer.run([scope],
-               latest: @ts + 1,
-               pace_ms: 0,
-               file_source: SalixIM.SlackSemanticFiles
-             )
-
-    assert_received {:file_download, ["Bearer test-token"]}
-    assert {:ok, %{"messages" => [%{"file_id" => "F123"}]}} = tool()
-    calls = Agent.get(ctx.state, & &1.calls)
-    assert {"/media/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "source bytes"} in calls
-    assert String.trim(sql!("SELECT count() FROM #{ctx.database}.slack_semantic_files")) == "1"
   end
 
   test "background file acquisition refuses cross-tenant connects, oversized files and credential redirects",
@@ -2095,7 +1602,12 @@ defmodule SalixAnalytics.SlackSemanticIndexTest do
     SystemsClock.manual(scope: ["Elixir.Salix"])
     on_exit(&SystemsClock.reset/0)
     Agent.update(ctx.state, &%{&1 | mode: :media_slow})
-    task = SystemsRuntime.Task.async(fn -> file_pass() end)
+
+    task =
+      SystemsRuntime.Task.async(fn ->
+        FileSource.extract(@scope, "F123", &SlackSemanticIndex.media/2)
+      end)
+
     settle_receive({:held_media, request})
 
     try do
@@ -2135,28 +1647,6 @@ defmodule SalixAnalytics.SlackSemanticIndexTest do
 
     :ok = SalixStore.SlackSearchCatalog.remember_connects([record])
     scope
-  end
-
-  defp file_pass do
-    scope = Map.merge(@scope, %{"group_id" => "test-group", "connect_id" => "test-connect"})
-    SlackSemanticIndexer.run([scope], latest: @ts + 1, pace_ms: 0, file_source: FileSource)
-  end
-
-  defp pass, do: SlackSemanticIndexer.run([@scope], latest: @ts + 1, pace_ms: 0)
-
-  defp tool(extra \\ %{}) do
-    params =
-      Map.merge(
-        %{
-          "channel" => "C123",
-          "query" => "rollback",
-          "oldest" => "1780000000.000000",
-          "latest" => "1780000000.000002"
-        },
-        extra
-      )
-
-    Slack.call(%{}, connect(), "slack.semantic_search", params)
   end
 
   defp history,

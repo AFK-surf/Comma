@@ -1,3 +1,5 @@
+import { coreErrorMessage } from "@comma/core/request-failure";
+import { useCommaMessages } from "@comma/i18n/react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   useCall,
@@ -88,6 +90,7 @@ function useSearchPage(
       : null,
     { lingerMs: 0 }
   );
+  const messages = useCommaMessages();
   const query = asking?.query ?? null;
   // A larger page of the same query keeps the smaller one on screen until it comes.
   const last = useRef<{ query: string; page: Page } | null>(null);
@@ -98,7 +101,12 @@ function useSearchPage(
       const kept = last.current?.query === query ? last.current.page : null;
       return kept
         ? { ...kept, status: "loading" }
-        : { items: [], status: "loading", more: false, error: search.error?.message };
+        : {
+            items: [],
+            status: "loading",
+            more: false,
+            error: search.error ? coreErrorMessage(search.error) : undefined,
+          };
     }
     const items = value.items.map((item) => mentionItem(item, store, call));
     return {
@@ -106,13 +114,15 @@ function useSearchPage(
       status: value.status === "loading" && items.length === 0 ? "loading" : "ready",
       error:
         value.status === "error"
-          ? value.reason
+          ? coreErrorMessage(value.failure, messages.drive_load_failed)
           : value.status === "unavailable"
-            ? "Drive is unavailable."
-            : search.error?.message,
+            ? messages.chat_menu_drive_unavailable()
+            : search.error
+              ? coreErrorMessage(search.error)
+              : undefined,
       more: value.more,
     };
-  }, [call, query, search.error, search.value, store]);
+  }, [call, messages, query, search.error, search.value, store]);
   useEffect(() => {
     if (query !== null && search.value) last.current = { query, page };
   });

@@ -163,7 +163,11 @@ describe("a conversation renderer on the core protocol", () => {
   });
 
   it.each([
-    { reason: "server", error: undefined, label: "Send failed" },
+    {
+      reason: "server",
+      error: undefined,
+      label: "Message couldn’t be sent. Try again.",
+    },
     {
       reason: "billing",
       error: "Billing is temporarily unavailable. Try again later.",

@@ -166,6 +166,9 @@ describe("station turn failure parsing and projection", () => {
       "agent_task",
       "task_1"
     );
+    expect(
+      taskTurnFailedOf("agent_task", switched.slice(0, 1)).taskTurnFailed
+    ).toBeDefined();
     expect(taskTurnFailedOf("agent_task", switched).taskTurnFailed).toBeUndefined();
   });
 

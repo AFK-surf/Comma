@@ -19,6 +19,7 @@ defmodule CommaWeb.ClientSurface do
     "/v1/comma/integrations/line/webhook"
   ]
   @public_auth_paths [
+    "/v1/comma/auth/afk-id",
     "/v1/comma/auth/apple/attempt",
     "/v1/comma/auth/apple",
     "/v1/comma/auth/apple/link/verify",
@@ -119,6 +120,18 @@ defmodule CommaWeb.ClientSurface do
 
   def admin_cookie_origin?(_origin), do: false
 
+  @spec monoid_link_origin?(String.t() | nil) :: boolean()
+  def monoid_link_origin?(origin) when is_binary(origin) do
+    origin in SystemsRuntime.get_env(:comma_web, :monoid_link_origins, [])
+  end
+
+  def monoid_link_origin?(_origin), do: false
+
+  @spec monoid_link_path?(String.t()) :: boolean()
+  def monoid_link_path?(path) when is_binary(path) do
+    path == "/v1/comma/auth/afk-id" or path_prefix?(path, "/v1/comma/monoid-link")
+  end
+
   @spec origin_scope_violation?(String.t() | nil, String.t()) :: boolean()
   def origin_scope_violation?(origin, path) when is_binary(path) do
     String.starts_with?(path, "/v1/") and
@@ -134,6 +147,9 @@ defmodule CommaWeb.ClientSurface do
 
   @spec admin_cookie?(Plug.Conn.t()) :: boolean()
   def admin_cookie?(conn), do: conn.assigns[:comma_client_surface] == :admin_cookie
+
+  @spec monoid_link_bearer?(Plug.Conn.t()) :: boolean()
+  def monoid_link_bearer?(conn), do: conn.assigns[:comma_client_surface] == :monoid_link_bearer
 
   @spec cookie?(Plug.Conn.t()) :: boolean()
   def cookie?(conn), do: web_cookie?(conn) or admin_cookie?(conn)

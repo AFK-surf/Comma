@@ -1,8 +1,10 @@
 import { installNativeBridgeMock } from "@comma/test-utils/native-bridge";
 import { act, render, screen, within } from "@comma/test-utils/render";
 import userEvent from "@testing-library/user-event";
-import { afterEach, beforeEach, expect, it, vi } from "vitest";
-import type { ComputeNodeState } from "@comma/native-bridge";
+import { afterEach, beforeEach, expect, it, onTestFinished, vi } from "vitest";
+import { initializeCommaI18n, type CommaLocale } from "@comma/i18n";
+import { CommaI18nProvider } from "@comma/i18n/react";
+import { computeNodeStateSchema, type ComputeNodeState } from "@comma/native-bridge";
 
 const mock = vi.hoisted(() => ({
   available: true,
@@ -15,6 +17,7 @@ const mock = vi.hoisted(() => ({
   rows: [] as Record<string, unknown>[],
   observationPaused: false,
   refresh: vi.fn(),
+  openLogs: vi.fn(),
   configure: vi.fn(),
   clearCache: vi.fn(),
   retry: vi.fn(),
@@ -34,6 +37,7 @@ vi.mock("../useComputeNode", async (original) => ({
     error: null,
     state: mock.state,
     refresh: mock.refresh,
+    openLogs: mock.openLogs,
     configure: mock.configure,
     clearCache: mock.clearCache,
     retry: mock.retry,
@@ -180,7 +184,10 @@ it("renders error state with human-readable reason, Retry, and Disable buttons",
     revision: 5,
   };
   const card = await show();
-  expect(card.getByText("Local virtualization unavailable")).toBeTruthy();
+  expect(card.getByRole("alert").textContent).toBe(
+    "Sandbox failed to start, local environment not ready"
+  );
+  expect(card.queryByText("Local virtualization unavailable")).toBeNull();
   const retry = card.getByRole("button", { name: "Retry" });
   await userEvent.click(retry);
   expect(mock.retry).toHaveBeenCalledTimes(1);
@@ -188,6 +195,57 @@ it("renders error state with human-readable reason, Retry, and Disable buttons",
   await userEvent.click(disable);
   expect(mock.configure).toHaveBeenCalledWith({ desiredEnabled: false });
 });
+
+const startFailed = "Sandbox failed to start, local environment not ready";
+const startFailedZh = "沙箱启动失败，本地环境未就绪";
+
+const localizedView = (locale: CommaLocale) => (
+  <CommaI18nProvider locale={locale}>
+    <Harness />
+  </CommaI18nProvider>
+);
+
+it.each([
+  ["download_failed", "Failed to download the sandbox image", "沙箱镜像下载失败"],
+  ["prepare_failed", "Failed to prepare the local sandbox", "本地沙箱准备失败"],
+  [
+    "stopped_unexpectedly",
+    "The local sandbox stopped unexpectedly",
+    "本地沙箱意外停止",
+  ],
+  ["start_failed", startFailed, startFailedZh],
+  ["future_error", startFailed, startFailedZh],
+  [undefined, startFailed, startFailedZh],
+] as const)(
+  "updates the mounted sandbox alert for %s in both languages",
+  (errorCode, en, zh) => {
+    onTestFinished(() => {
+      initializeCommaI18n(["en"]);
+    });
+    const diagnostic = "Failed to open /private/runtime";
+    mock.state = computeNodeStateSchema.parse({
+      status: "error",
+      desiredEnabled: true,
+      eligible: true,
+      revision: 5,
+      errorCode,
+      errorReason: diagnostic,
+    });
+    const { rerender, container } = render(localizedView("en"));
+    const check = (expected: string, previous: string) => {
+      const alert = screen.getByRole("alert");
+      expect(alert.textContent).toBe(expected);
+      expect(within(alert).getByText(expected)).toBeVisible();
+      expect(container.textContent).not.toContain(diagnostic);
+      expect(container.textContent).not.toContain(previous);
+    };
+    check(en, zh);
+    rerender(localizedView("zh-CN"));
+    check(zh, en);
+    rerender(localizedView("en"));
+    check(en, zh);
+  }
+);
 
 it("hides the sandbox card on ineligible desktop hosts", async () => {
   mock.state = {
@@ -199,4 +257,52 @@ it("hides the sandbox card on ineligible desktop hosts", async () => {
   render(<Harness />);
   await act(async () => {});
   expect(screen.queryByRole("region", { name: "Sandbox" })).toBeNull();
+});
+
+it("shows sandbox observations inside the card and refreshes on expansion", async () => {
+  mock.state = {
+    ...mock.state,
+    status: "ready",
+    usedBytes: 1_550_000_000,
+    runtimeBytes: 1_000_000_000,
+    stateBytes: 500_000_000,
+    cacheBytes: 50_000_000,
+    cpus: 4,
+    memoryBytes: 4 * 1024 ** 3,
+    runningSandboxes: 2,
+    carrierPid: 42,
+    imageCount: 3,
+  };
+  const card = await show();
+  expect(card.queryByText("Physical disk usage")).toBeNull();
+  expect(mock.refresh).not.toHaveBeenCalled();
+  const user = userEvent.setup();
+  await user.click(card.getByRole("button", { name: "Details" }));
+  expect(mock.refresh).toHaveBeenCalledTimes(1);
+  expect(card.getByText("Running (2 sandboxes)")).toBeVisible();
+  expect(card.getByText("Carrier PID 42")).toBeVisible();
+  expect(card.getByText("4 vCPU, 4 GB")).toBeVisible();
+  expect(card.getByText("500 MB")).toBeVisible();
+  await user.click(card.getByRole("button", { name: "Refresh" }));
+  expect(mock.refresh).toHaveBeenCalledTimes(2);
+  await user.click(card.getByRole("button", { name: "Open logs" }));
+  expect(mock.openLogs).toHaveBeenCalledOnce();
+  await user.click(card.getByRole("button", { name: "Hide details" }));
+  expect(card.queryByText("Physical disk usage")).toBeNull();
+  expect(mock.refresh).toHaveBeenCalledTimes(2);
+});
+
+it("only shows raw error diagnostics when details are expanded", async () => {
+  mock.state = {
+    ...mock.state,
+    status: "error",
+    runningSandboxes: 0,
+    errorReason: "Sandbox guest fixture stopped",
+  };
+  const card = await show();
+  expect(card.queryByText(mock.state.errorReason!)).toBeNull();
+  await userEvent.setup().click(card.getByRole("button", { name: "Details" }));
+  expect(card.getByText("Standing by (0 sandboxes)")).toBeVisible();
+  expect(card.getByText(mock.state.errorReason!)).toBeVisible();
+  expect(card.queryByText("Host process")).toBeNull();
 });

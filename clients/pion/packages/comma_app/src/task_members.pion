@@ -389,8 +389,14 @@ pub fn task_members_section(p : view::View, f : Frame, id : String) -> Unit {
     })
   })
   // (leaving cannot be undone: it asks first)
-  comma_ui::dialog_node(f.layer, leaving, fn() { msg("people_member_leave_title") }, description=fn() { msg("people_member_leave_description") }, actions=fn(a : view::View) {
-    let _ = comma_ui::dialog_action_node(a, fn() { msg("people_cancel") }, fn() { comma_ui::cause(fn() { leaving.set(false) }) })
+  comma_ui::dialog_node(f.layer, leaving, fn() {
+    let title = match comma_app_state::find_task(m.tasks.get(), id) {
+      Some(t) => t.title.trim(" \t\r\n").to_string()
+      None => ""
+    }
+    if title != "" { msg("people_member_leave_title_named", args=[("title", title)]) } else { msg("people_member_leave_title") }
+  }, description=fn() { msg("people_member_leave_description") }, actions=fn(a : view::View) {
+    let _ = comma_ui::dialog_action_node(a, fn() { msg("people_member_leave_stay") }, fn() { comma_ui::cause(fn() { leaving.set(false) }) })
     let _ = comma_ui::dialog_action_node(a, fn() { msg("people_member_leave_confirm") }, fn() {
       comma_ui::cause(fn() { leaving.set(false) })
       match signals::untracked(fn() { m.task_people(id) }) {

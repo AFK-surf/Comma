@@ -1,0 +1,1047 @@
+// Stress & regression suite for PR 1:
+// - Scheme A: Home tile deterministic height budget (0 overlap, 0 orphan heading, 0 trailing divider,
+//   0 invisible clicks, 0 dead whitespace, overflow entry) across static v5 & CIR live nodes, plus
+//   live list row-count jumps 5 -> 2 -> 1 -> 0 -> 3.
+// - Scheme B: Real measured metric font-size ladder (down to type_mini 12pt), uniform Grid sizing,
+//   no ellipsis, no horizontal collision, 240..420pt continuous width scan, 4-col auto-fold to 2x2,
+//   and bidirectional rolling_number size lock ($12,580 <-> $980).
+// - Scheme C: Small tile Grid cols > 2 capped to 2.
+// - Perf invariants: Large natural height without dead whitespace (9e90731d02a) and scroll tree_laid == 0 (35b35fbba38).
+
+import "comma_app_state"
+import "comma_ui"
+import "signals"
+import "ui"
+import "view"
+
+fn htf_assert_no_text_overlap(t : ui::Tester, context : String) -> Unit {
+  let texts : Array[(String, Double, Double, Double, Double)] = []
+  for d in t.drawn() {
+    if d.words != "" && d.w > 0.5 && d.h > 0.5 {
+      texts.push((d.words, d.x, d.y, d.w, d.h))
+    }
+  }
+  for i in 0..<texts.length() {
+    let a = texts[i]
+    for j in (i + 1)..<texts.length() {
+      let b = texts[j]
+      let x_ov = a.1 < b.1 + b.3 - 1.0 && b.1 < a.1 + a.3 - 1.0
+      let y_ov = a.2 < b.2 + b.4 - 1.0 && b.2 < a.2 + a.4 - 1.0
+      debug_assert(!(x_ov && y_ov), "\{context}: text overlap between '\{a.0}' (\{a.1},\{a.2} \{a.3}x\{a.4}) and '\{b.0}' (\{b.1},\{b.2} \{b.3}x\{b.4})")
+    }
+  }
+}
+
+fn htf_has_text(t : ui::Tester, needle : String) -> Bool {
+  for d in t.drawn() {
+    if d.words.contains(needle) { return true }
+  }
+  false
+}
+
+fn htf_text_rect(t : ui::Tester, exact : String) -> Option[(Double, Double, Double, Double)] {
+  for d in t.drawn() {
+    if d.words == exact && d.w > 0.5 && d.h > 0.5 {
+      return Some((d.x, d.y, d.w, d.h))
+    }
+  }
+  None
+}
+
+fn htf_agenda_v5_payload() -> String {
+  "{\"version\":5,\"summary\":\"Today Agenda\",\"view\":{\"type\":\"surface\",\"title\":\"Today Agenda\",\"icon\":\"calendar\",\"source\":\"Calendar & Tasks\",\"children\":[" +
+  "{\"type\":\"grid\",\"cols\":4,\"children\":[{\"type\":\"metric\",\"label\":\"Due\",\"value\":4},{\"type\":\"metric\",\"label\":\"Meetings\",\"value\":3},{\"type\":\"metric\",\"label\":\"Done\",\"value\":7},{\"type\":\"metric\",\"label\":\"Blocked\",\"value\":1}]}," +
+  "{\"type\":\"divider\"}," +
+  "{\"type\":\"inset\",\"children\":[{\"type\":\"text\",\"role\":\"caption\",\"text\":\"Focus window 14:00-16:00 · 2 tasks due before 18:00\"}]}," +
+  "{\"type\":\"stack\",\"gap\":\"xs\",\"children\":[{\"type\":\"text\",\"role\":\"label\",\"text\":\"Priority Tasks\"},{\"type\":\"list\",\"items\":[" +
+  "{\"title\":\"Finalize Q3 API spec\",\"meta\":\"10:00\",\"status\":\"active\",\"action\":{\"request\":\"Open Q3 API spec\"}}," +
+  "{\"title\":\"Review PR from lin@example.com\",\"meta\":\"11:30\",\"status\":\"waiting\",\"action\":{\"request\":\"Review PR\"}}," +
+  "{\"title\":\"Sync design tokens\",\"meta\":\"14:00\",\"status\":\"todo\",\"action\":{\"request\":\"Sync tokens\"}}," +
+  "{\"title\":\"Ship staging checklist\",\"meta\":\"17:00\",\"status\":\"todo\",\"action\":{\"request\":\"Ship checklist\"}}" +
+  "]}]}," +
+  "{\"type\":\"divider\"}," +
+  "{\"type\":\"stack\",\"gap\":\"xs\",\"children\":[{\"type\":\"text\",\"role\":\"label\",\"text\":\"Upcoming Meetings\"},{\"type\":\"list\",\"items\":[" +
+  "{\"title\":\"Weekly Design Review\",\"lead\":\"14:30\",\"meta\":\"30m\",\"action\":{\"request\":\"Join design review\"}}," +
+  "{\"title\":\"Backend Sync with Alex\",\"lead\":\"16:00\",\"meta\":\"45m\",\"action\":{\"request\":\"Join backend sync\"}}," +
+  "{\"title\":\"Release Readiness\",\"lead\":\"17:30\",\"meta\":\"30m\",\"action\":{\"request\":\"Join release readiness\"}}" +
+  "]}]}" +
+  "]}}"
+}
+
+fn htf_sales_payload(orders : String, revenue : String, conv : String) -> String {
+  "{\"version\":5,\"summary\":\"Daily Sales\",\"view\":{\"type\":\"surface\",\"title\":\"Daily Sales\",\"icon\":\"shopping-bag\",\"source\":\"Store Analytics\",\"children\":[" +
+  "{\"type\":\"grid\",\"cols\":3,\"children\":[" +
+  "{\"type\":\"metric\",\"label\":\"Orders\",\"value\":\"" + orders + "\"}," +
+  "{\"type\":\"metric\",\"label\":\"Revenue\",\"value\":\"" + revenue + "\"}," +
+  "{\"type\":\"metric\",\"label\":\"Conversion\",\"value\":\"" + conv + "\"}" +
+  "]},{\"type\":\"divider\"},{\"type\":\"text\",\"role\":\"caption\",\"text\":\"Updated 09:30 · Peak hour 14:00\"}]}}"
+}
+
+fn htf_4col_long_payload() -> String {
+  "{\"version\":5,\"summary\":\"Revenue Breakdown\",\"view\":{\"type\":\"surface\",\"title\":\"Revenue Breakdown\",\"icon\":\"stripe\",\"source\":\"Billing\",\"children\":[" +
+  "{\"type\":\"grid\",\"cols\":4,\"children\":[" +
+  "{\"type\":\"metric\",\"label\":\"Gross\",\"value\":\"$123,456.78\"}," +
+  "{\"type\":\"metric\",\"label\":\"ARR\",\"value\":\"$1,234,567\"}," +
+  "{\"type\":\"metric\",\"label\":\"Refunds\",\"value\":\"-$42,890\"}," +
+  "{\"type\":\"metric\",\"label\":\"Net MRR\",\"value\":\"$98,765\"}" +
+  "]},{\"type\":\"divider\"},{\"type\":\"text\",\"role\":\"caption\",\"text\":\"Q4 consolidated ledger · lin@example.com\"}]}}"
+}
+
+test "home_tile_fit: Today Agenda Large/Medium/Small has 0 overlap, 0 orphan heading, 0 hidden clicks, and overflow entry" {
+  let payload = htf_agenda_v5_payload()
+  for spec in [(ViewSize::Large, 320.0, 320.0, "Large"), (ViewSize::Medium, 320.0, 192.0, "Medium"), (ViewSize::Small, 154.0, 154.0, "Small")] {
+    let (sz, cw, ch, tag) = spec
+    let expanded = signals::ref_new(0)
+    let m = comma_app_state::AppModel::new()
+    let t = ui::Tester::tree(fn(root : view::View) {
+      let _ = root.box(fn(card : view::View) -> Unit {
+        let _ = card.width(view::Live::Is(Some(cw))).min_height(view::Live::Is(Some(154.0))).max_height(view::Live::Is(Some(ch)))
+        let _ = ui_widget_node(
+          card, m,
+          comma_app_state::UiWidget::{ ..du_widget, payload_json: payload, state_key: "htf-agenda-" + tag },
+          size=sz,
+          expand=fn() { expanded.v += 1 },
+          host_room=fn() { cw - comma_tokens::space_xl * 2.0 },
+          host_max_height=fn() { ch },
+        )
+      })
+    }, w=400.0, h=400.0, theme=comma_ui::ui_theme, platform=0)
+    t.run_for(200.0)
+    htf_assert_no_text_overlap(t, "Today Agenda " + tag)
+    // If "PRIORITY TASKS" or "UPCOMING MEETINGS" heading is drawn, its height must be >= 15.5pt (never squished).
+    match htf_text_rect(t, "PRIORITY TASKS") {
+      Some(hr) => debug_assert(hr.3 >= 15.5, "\{tag}: PRIORITY TASKS heading must not be squished (h=\{hr.3})")
+      None => ()
+    }
+    match htf_text_rect(t, "UPCOMING MEETINGS") {
+      Some(hr) => debug_assert(hr.3 >= 15.5, "\{tag}: UPCOMING MEETINGS heading must not be squished (h=\{hr.3})")
+      None => ()
+    }
+    // Zero silent row drops: if fewer than all 4 priority tasks are drawn on screen,
+    // either a paginator ("1 / ") OR a "more" overflow entry must be visible.
+    let mut visible_priority = 0
+    for title in ["Finalize Q3 API spec", "Review PR from lin@example.com", "Sync design tokens", "Ship staging checklist"] {
+      if htf_has_text(t, title) { visible_priority += 1 }
+    }
+    let has_paginator = htf_has_text(t, "1 / ")
+    let mut has_more = false
+    for d in t.drawn() {
+      if d.alpha > 0.0 && (d.words.contains("more") || d.words.contains("还有")) {
+        has_more = true
+        break
+      }
+    }
+    if sz is ViewSize::Large {
+      debug_assert(visible_priority >= 1, "Large Today Agenda must visibly render at least 1 priority task row (got \{visible_priority})")
+      match htf_text_rect(t, "Finalize Q3 API spec") {
+        Some(r) => debug_assert(r.1 + r.3 <= ch + 0.5, "Large Today Agenda first task row bottom (\{r.1 + r.3}) must stay within clip_bottom (\{ch})")
+        None => debug_assert(false, "Large Today Agenda must draw 'Finalize Q3 API spec'")
+      }
+    }
+    if visible_priority < 4 {
+      debug_assert(has_paginator || has_more, "\{tag}: silent row drop! only \{visible_priority}/4 priority tasks drawn with neither paginator nor more entry")
+    }
+    // If "UPCOMING MEETINGS" heading is drawn, at least one meeting row must be drawn (no orphan heading).
+    if htf_has_text(t, "UPCOMING MEETINGS") {
+      debug_assert(htf_has_text(t, "Weekly Design Review"), "\{tag}: UPCOMING MEETINGS heading must not be orphaned")
+    } else {
+      // Hidden meeting items must not be exposed as clickable buttons.
+      debug_assert(t.query(view::Role::Button, label="Weekly Design Review") is None, "\{tag}: hidden row must not be clickable")
+    }
+    // Overflow entry must appear when blocks are hidden, align left edge within 0.5pt, not span full width, and fire expand on tap.
+    if !htf_has_text(t, "Weekly Design Review") {
+      debug_assert(has_more, "\{tag}: expected overflow entry when blocks are hidden")
+      let mut found_more_btn : Option[(Double, Double, Double, Double)] = None
+      for c in ["1", "2", "3", "4", "5", "6", "7"] {
+        let lbl = msg("home_running_more", args=[("count", c)])
+        match t.query(view::Role::Button, label=lbl) {
+          Some(btn) => {
+            found_more_btn = Some(btn.rect)
+            // Verify text left edge aligns with body left edge (<= 0.5pt) and button is not full-width.
+            match (htf_text_rect(t, lbl), htf_text_rect(t, "Due")) {
+              (Some(mr), Some(dr)) => {
+                debug_assert((mr.0 - dr.0).abs() <= 0.5, "\{tag}: 'more' text left (\{mr.0}) must align with body left (\{dr.0}) within 0.5pt")
+              }
+              _ => ()
+            }
+            debug_assert(btn.rect.2 < cw * 0.6, "\{tag}: 'more' button width (\{btn.rect.2}) must not span full row (\{cw})")
+            break
+          }
+          None => ()
+        }
+      }
+      match found_more_btn {
+        Some(r) => {
+          t.tap(r.0 + r.2 * 0.5, r.1 + r.3 * 0.5)
+          t.run_for(50.0)
+          debug_assert(expanded.v == 1, "\{tag}: tapping overflow entry fires expand")
+        }
+        None => ()
+      }
+    }
+    t.dispose()
+  }
+}
+
+test "home_tile_fit: Live CIR list row-count jumps 5 -> 2 -> 1 -> 0 -> 3 with 0 overlap and 0 crash" {
+  let cir_doc = "{\"version\":6,\"format\":\"cir/1\",\"summary\":\"Live Tasks\",\"clock\":\"none\",\"consts\":[0,1,2,3,5],\"data\":{\"all\":[" +
+  "{\"t\":\"Task Alpha\"},{\"t\":\"Task Beta\"},{\"t\":\"Task Gamma\"},{\"t\":\"Task Delta\"},{\"t\":\"Task Epsilon\"}" +
+  "]},\"state\":{\"n\":{\"type\":\"number\",\"init\":5,\"persist\":false}},\"exprs\":[" +
+  "[\"slice\",[\"data\",\"all\"],[\"const\",0],[\"state\",\"n\"]]," +
+  "[\"get\",[\"item\"],\"t\"]" +
+  "],\"handlers\":[[[\"set\",\"n\",[\"const\",2]]],[[\"set\",\"n\",[\"const\",1]]],[[\"set\",\"n\",[\"const\",0]]],[[\"set\",\"n\",[\"const\",3]]]],\"nodes\":[" +
+  "{\"type\":\"Surface\",\"props\":{\"title\":\"Live Tasks\"},\"children\":[1,2,3]}," +
+  "{\"type\":\"Row\",\"props\":{\"gap\":\"xs\"},\"children\":[4,5,6,7]}," +
+  "{\"type\":\"Text\",\"props\":{\"role\":\"label\",\"text\":\"Queue\"}}," +
+  "{\"type\":\"List\",\"each\":{\"listExpr\":0,\"templateNode\":8}}," +
+  "{\"type\":\"Button\",\"props\":{\"label\":\"N2\"},\"onPress\":0}," +
+  "{\"type\":\"Button\",\"props\":{\"label\":\"N1\"},\"onPress\":1}," +
+  "{\"type\":\"Button\",\"props\":{\"label\":\"N0\"},\"onPress\":2}," +
+  "{\"type\":\"Button\",\"props\":{\"label\":\"N3\"},\"onPress\":3}," +
+  "{\"type\":\"Item\",\"props\":{\"title\":{\"$expr\":1}}}" +
+  "],\"root\":0}"
+  let m = comma_app_state::AppModel::new()
+  let t = ui::Tester::tree(fn(root : view::View) {
+    let _ = root.box(fn(card : view::View) -> Unit {
+      let _ = card.width(view::Live::Is(Some(320.0))).min_height(view::Live::Is(Some(154.0))).max_height(view::Live::Is(Some(240.0)))
+      let _ = ui_widget_node(
+        card, m,
+        comma_app_state::UiWidget::{ ..du_widget, payload_json: cir_doc, state_key: "htf-live-jumps" },
+        size=ViewSize::Large,
+        expand=fn() { () },
+        host_room=fn() { 288.0 },
+        host_max_height=fn() { 240.0 },
+      )
+    })
+  }, w=400.0, h=360.0, theme=comma_ui::ui_theme, platform=0)
+  t.run_for(100.0)
+  htf_assert_no_text_overlap(t, "CIR live n=5")
+  for step in [("N2", "n=2"), ("N1", "n=1"), ("N0", "n=0"), ("N3", "n=3")] {
+    let b = t.get(view::Role::Button, label=step.0).rect
+    t.tap(b.0 + b.2 * 0.5, b.1 + b.3 * 0.5)
+    t.run_for(100.0)
+    htf_assert_no_text_overlap(t, "CIR live " + step.1)
+  }
+  debug_assert(htf_has_text(t, "Task Alpha") && htf_has_text(t, "Task Gamma"), "n=3 renders 3 items cleanly")
+  t.dispose()
+}
+
+test "home_tile_fit: Daily Sales 295pt/310pt/320pt and 240..420pt scan — uniform Grid size, no ellipsis, 4-col auto-fold, Small 2-col cap" {
+  let sales = htf_sales_payload("12,580", "$2,280", "18.4%")
+  let m = comma_app_state::AppModel::new()
+  let width_sig = signals::signal(295.0)
+  let t = ui::Tester::tree(fn(root : view::View) {
+    let _ = root.box(fn(card : view::View) -> Unit {
+      let _ = card.width(view::Live::By(fn() { Some(width_sig.get()) })).min_height(view::Live::Is(Some(154.0))).max_height(view::Live::Is(Some(220.0)))
+      let _ = ui_widget_node(
+        card, m,
+        comma_app_state::UiWidget::{ ..du_widget, payload_json: sales, state_key: "htf-sales-scan" },
+        size=ViewSize::Large,
+        expand=fn() { () },
+        host_room=fn() { width_sig.get() - comma_tokens::space_xl * 2.0 },
+        host_max_height=fn() { 220.0 },
+      )
+    })
+  }, w=480.0, h=300.0, theme=comma_ui::ui_theme, platform=0)
+  for w in [240.0, 260.0, 280.0, 295.0, 310.0, 320.0, 360.0, 420.0] {
+    width_sig.set(w)
+    t.run_for(60.0)
+    htf_assert_no_text_overlap(t, "Daily Sales w=\{w}")
+    for d in t.drawn() {
+      debug_assert(!d.words.contains("...") && !d.words.contains("…"), "w=\{w}: no ellipsis on metric '\{d.words}'")
+    }
+    let r1 = htf_text_rect(t, "12,580")
+    let r2 = htf_text_rect(t, "$2,280")
+    let r3 = htf_text_rect(t, "18.4%")
+    debug_assert(r1 is Some(_) && r2 is Some(_) && r3 is Some(_), "w=\{w}: all 3 full figures must render without truncation")
+    match (r1, r2, r3) {
+      (Some(a), Some(b), Some(c)) => {
+        debug_assert((a.3 - b.3).abs() <= 1.0 && (b.3 - c.3).abs() <= 1.0, "w=\{w}: uniform Grid font height (\{a.3}, \{b.3}, \{c.3})")
+        let col_w = (w - comma_tokens::space_xl * 2.0 - comma_tokens::space_lg * 2.0) / 3.0
+        debug_assert(a.2 <= col_w + 1.0 && b.2 <= col_w + 1.0 && c.2 <= col_w + 1.0, "w=\{w}: metric drawn widths (\{a.2}, \{b.2}, \{c.2}) must fit within col_w=\{col_w}")
+      }
+      _ => ()
+    }
+  }
+  t.dispose()
+
+  // 4-col narrow long numbers auto-fold to 2x2 at 295pt
+  let fold_payload = htf_4col_long_payload()
+  let tf = ui::Tester::tree(fn(root : view::View) {
+    let _ = root.box(fn(card : view::View) -> Unit {
+      let _ = card.width(view::Live::Is(Some(295.0))).min_height(view::Live::Is(Some(154.0))).max_height(view::Live::Is(Some(240.0)))
+      let _ = ui_widget_node(
+        card, m,
+        comma_app_state::UiWidget::{ ..du_widget, payload_json: fold_payload, state_key: "htf-4col-fold" },
+        size=ViewSize::Large,
+        expand=fn() { () },
+        host_room=fn() { 295.0 - comma_tokens::space_xl * 2.0 },
+        host_max_height=fn() { 240.0 },
+      )
+    })
+  }, w=400.0, h=300.0, theme=comma_ui::ui_theme, platform=0)
+  tf.run_for(100.0)
+  htf_assert_no_text_overlap(tf, "4-col narrow fold")
+  let g1 = htf_text_rect(tf, "$123,456.78")
+  let g2 = htf_text_rect(tf, "$1,234,567")
+  let g3 = htf_text_rect(tf, "-$42,890")
+  let g4 = htf_text_rect(tf, "$98,765")
+  debug_assert(g1 is Some(_) && g2 is Some(_) && g3 is Some(_) && g4 is Some(_), "all 4 long numbers render whole")
+  match (g1, g2, g3, g4) {
+    (Some(a), Some(b), Some(c), Some(d)) => {
+      debug_assert((a.1 - b.1).abs() <= 1.0 && (c.1 - d.1).abs() <= 1.0 && c.1 > a.1 + 15.0, "4-col narrow auto-folds to 2x2: y=(\{a.1}, \{b.1}, \{c.1}, \{d.1})")
+      let col2_w = (295.0 - comma_tokens::space_xl * 2.0 - comma_tokens::space_xl) / 2.0
+      debug_assert(a.2 <= col2_w + 1.0 && b.2 <= col2_w + 1.0, "4-col folded metric widths (\{a.2}, \{b.2}) must fit within 2-col room=\{col2_w}")
+    }
+    _ => ()
+  }
+  // Check "1 more" button text left edge aligns with "Gross" within 0.5pt and is not full-width.
+  let more1 = msg("home_running_more", args=[("count", "1")])
+  match (htf_text_rect(tf, more1), htf_text_rect(tf, "Gross")) {
+    (Some(mr), Some(gr)) => {
+      debug_assert((mr.0 - gr.0).abs() <= 0.5, "4col-fold '1 more' left (\{mr.0}) must align with 'Gross' left (\{gr.0}) within 0.5pt")
+    }
+    _ => ()
+  }
+  match tf.query(view::Role::Button, label=more1) {
+    Some(btn) => debug_assert(btn.rect.2 < 295.0 * 0.5, "4col-fold '1 more' button width (\{btn.rect.2}) must not span full row")
+    None => ()
+  }
+  tf.dispose()
+
+  // Scheme C: Small tile caps cols > 2 to 2
+  let ts = ui::Tester::tree(fn(root : view::View) {
+    let _ = root.box(fn(card : view::View) -> Unit {
+      let _ = card.width(view::Live::Is(Some(154.0))).height(view::Live::Is(Some(154.0)))
+      let _ = ui_widget_node(
+        card, m,
+        comma_app_state::UiWidget::{ ..du_widget, payload_json: sales, state_key: "htf-small-cap" },
+        size=ViewSize::Small,
+        expand=fn() { () },
+        host_room=fn() { 154.0 - comma_tokens::space_xl * 2.0 },
+        host_max_height=fn() { 154.0 },
+      )
+    })
+  }, w=200.0, h=200.0, theme=comma_ui::ui_theme, platform=0)
+  ts.run_for(100.0)
+  htf_assert_no_text_overlap(ts, "Small 3-col capped to 2")
+  match (htf_text_rect(ts, "12,580"), htf_text_rect(ts, "$2,280"), htf_text_rect(ts, "18.4%")) {
+    (Some(a), Some(b), Some(c)) => {
+      debug_assert((a.1 - b.1).abs() <= 1.0 && c.1 > a.1 + 10.0, "Small tile caps 3-col Grid to 2 cols")
+    }
+    _ => ()
+  }
+  ts.dispose()
+}
+
+test "home_tile_fit: rolling number bidirectional lock ($12,580 <-> $980) holds Grid size with no jump" {
+  ui::set_reduced_motion(Some(false))
+  let payload = signals::signal(htf_sales_payload("$12,580", "$2,280", "18.4%"))
+  let m = comma_app_state::AppModel::new()
+  let t = ui::Tester::tree(fn(root : view::View) {
+    let _ = root.box(fn(card : view::View) -> Unit {
+      let _ = card.width(view::Live::Is(Some(295.0))).min_height(view::Live::Is(Some(154.0))).max_height(view::Live::Is(Some(220.0)))
+      ui_widget_live_node(
+        card, m,
+        fn() { comma_app_state::UiWidget::{ ..du_widget, payload_json: payload.get(), state_key: "htf-roll-lock" } },
+        size=fn() { ViewSize::Large },
+        expand=fn() { () },
+        host_room=fn() { 295.0 - comma_tokens::space_xl * 2.0 },
+        host_max_height=fn() { 220.0 },
+      )
+    })
+  }, w=360.0, h=280.0, theme=comma_ui::ui_theme, platform=0)
+  t.frame(ms=16.0)
+  let h_before = match htf_text_rect(t, "$12,580") { Some(r) => r.3; None => 0.0 }
+  debug_assert(h_before > 0.0, "initial $12,580 rendered")
+  // Downsize: $12,580 -> $980 (must lock at min(fit($12,580), fit($980)) across roll)
+  payload.set(htf_sales_payload("$980", "$2,280", "18.4%"))
+  t.frame(ms=16.0)
+  t.advance(2050.0)
+  t.frame(ms=16.0)
+  t.run_for(1200.0)
+  let h_after_down = match htf_text_rect(t, "$980") { Some(r) => r.3; None => 0.0 }
+  debug_assert((h_after_down - h_before).abs() <= 1.0, "downsize roll keeps locked size (\{h_before} vs \{h_after_down})")
+  // Upsize: $980 -> $12,580 (must lock at smaller size before/during/after roll)
+  payload.set(htf_sales_payload("$12,580", "$2,280", "18.4%"))
+  t.frame(ms=16.0)
+  t.advance(2050.0)
+  t.frame(ms=16.0)
+  t.run_for(1200.0)
+  let h_after_up = match htf_text_rect(t, "$12,580") { Some(r) => r.3; None => 0.0 }
+  debug_assert((h_after_up - h_before).abs() <= 1.0, "upsize roll keeps locked size (\{h_before} vs \{h_after_up})")
+  t.dispose()
+}
+
+test "home_tile_fit: Large natural height has no dead whitespace and scroll emits tree_laid == 0" {
+  let short_payload = "{\"version\":5,\"summary\":\"Quick KPI\",\"view\":{\"type\":\"surface\",\"title\":\"Quick KPI\",\"children\":[{\"type\":\"grid\",\"cols\":2,\"children\":[{\"type\":\"metric\",\"label\":\"Active\",\"value\":42},{\"type\":\"metric\",\"label\":\"Latency\",\"value\":\"18ms\"}]},{\"type\":\"text\",\"role\":\"caption\",\"text\":\"All regions healthy\"}]}}"
+  let m = comma_app_state::AppModel::new()
+  let card_h_ref = signals::ref_new(0.0)
+  let sc = view::Scroll::new()
+  let t = ui::Tester::tree(fn(root : view::View) {
+    let _ = root.box(fn(vp : view::View) -> Unit {
+      let _ = vp.width(view::Live::Is(Some(360.0))).height(view::Live::Is(Some(240.0)))
+      let _ = vp.scrolls(sc, fn(col : view::View) -> Unit {
+        let _ = col.width(view::Live::Is(Some(320.0))).gap(view::Live::Is(12.0))
+        for i in 0..<3 {
+          col.box(fn(card : view::View) -> Unit {
+            let _ = card.width(view::Live::Is(Some(320.0))).min_height(view::Live::Is(Some(154.0))).max_height(view::Live::Is(Some(320.0)))
+            if i == 0 {
+              let _ = card.on_layout(fn(_x, _y, _w, h) { card_h_ref.v = h })
+            }
+            let _ = ui_widget_node(
+              card, m,
+              comma_app_state::UiWidget::{ ..du_widget, payload_json: short_payload, state_key: "htf-nat-\{i}" },
+              size=ViewSize::Large,
+              expand=fn() { () },
+              host_room=fn() { 288.0 },
+              host_max_height=fn() { 320.0 },
+            )
+          })
+        }
+      })
+    })
+  }, w=400.0, h=300.0, theme=comma_ui::ui_theme, platform=0)
+  t.run_for(120.0)
+  debug_assert(card_h_ref.v >= 154.0 && card_h_ref.v < 210.0, "Large short card keeps natural height without dead whitespace: \{card_h_ref.v}")
+  // Scroll and verify tree_laid == 0
+  t.wheel(180.0, 120.0, -80.0)
+  t.frame(ms=16.0)
+  debug_assert(t.frame_perf().tree_laid == 0, "scrolling home tiles must emit tree_laid == 0 (got \{t.frame_perf().tree_laid})")
+  t.dispose()
+}
+
+test "home_tile_fit: Medium side-by-side split, Inset-with-List bleed, Stage 4 ultra-long 1-col shrink, and CIR v1 live rolling lock" {
+  let m = comma_app_state::AppModel::new()
+
+  // 1. Medium side-by-side split: $1,234,567 beside sparkline at 320pt must stay inside left column without colliding into chart.
+  let med_split = "{\"version\":5,\"summary\":\"ARR Trend\",\"view\":{\"type\":\"surface\",\"title\":\"ARR Trend\",\"children\":[" +
+  "{\"type\":\"metric\",\"label\":\"Annual Run Rate\",\"value\":\"$1,234,567\",\"delta\":{\"value\":\"+12%\",\"direction\":\"up\"}}," +
+  "{\"type\":\"chart\",\"chart\":\"line\",\"labels\":[\"Mon\",\"Tue\",\"Wed\",\"Thu\",\"Fri\"],\"values\":[10,14,12,18,22]}" +
+  "]}}"
+  let tm = ui::Tester::tree(fn(root : view::View) {
+    let _ = root.box(fn(card : view::View) -> Unit {
+      let _ = card.width(view::Live::Is(Some(320.0))).height(view::Live::Is(Some(154.0)))
+      let _ = ui_widget_node(
+        card, m,
+        comma_app_state::UiWidget::{ ..du_widget, payload_json: med_split, state_key: "htf-med-split" },
+        size=ViewSize::Medium,
+        host_room=fn() { 320.0 - comma_tokens::space_xl * 2.0 },
+        host_max_height=fn() { 154.0 },
+      )
+    })
+  }, w=360.0, h=200.0, theme=comma_ui::ui_theme, platform=0)
+  tm.run_for(100.0)
+  htf_assert_no_text_overlap(tm, "Medium side-by-side split")
+  match htf_text_rect(tm, "$1,234,567") {
+    Some(r) => {
+      let left_limit = comma_tokens::space_xl + (288.0 - comma_tokens::space_xl) * 0.48 + 2.0
+      debug_assert(r.0 + r.2 <= left_limit, "Medium split metric right (\{r.0 + r.2}) must stay inside left column (\{left_limit})")
+    }
+    None => debug_assert(false, "Medium split metric $1,234,567 must render")
+  }
+  tm.dispose()
+
+  // 2. Inset wrapping List inside Large tile: horizontal bleed preserved and zero overlap.
+  let inset_list = "{\"version\":5,\"summary\":\"Inset Queue\",\"view\":{\"type\":\"surface\",\"title\":\"Inset Queue\",\"children\":[" +
+  "{\"type\":\"text\",\"role\":\"label\",\"text\":\"Active Items\"}," +
+  "{\"type\":\"inset\",\"children\":[{\"type\":\"list\",\"items\":[" +
+  "{\"title\":\"Item One\",\"action\":{\"request\":\"One\"}}," +
+  "{\"title\":\"Item Two\",\"action\":{\"request\":\"Two\"}}," +
+  "{\"title\":\"Item Three\",\"action\":{\"request\":\"Three\"}}" +
+  "]}]}" +
+  "]}}"
+  let ti = ui::Tester::tree(fn(root : view::View) {
+    let _ = root.box(fn(card : view::View) -> Unit {
+      let _ = card.width(view::Live::Is(Some(320.0))).min_height(view::Live::Is(Some(154.0))).max_height(view::Live::Is(Some(240.0)))
+      let _ = ui_widget_node(
+        card, m,
+        comma_app_state::UiWidget::{ ..du_widget, payload_json: inset_list, state_key: "htf-inset-list" },
+        size=ViewSize::Large,
+        host_room=fn() { 288.0 },
+        host_max_height=fn() { 240.0 },
+      )
+    })
+  }, w=360.0, h=280.0, theme=comma_ui::ui_theme, platform=0)
+  ti.run_for(100.0)
+  htf_assert_no_text_overlap(ti, "Inset wrapping List")
+  match htf_text_rect(ti, "ACTIVE ITEMS") {
+    Some(hr) => debug_assert(hr.3 >= 15.5, "Inset+List paired heading must not squish (h=\{hr.3})")
+    None => ()
+  }
+  debug_assert(htf_has_text(ti, "Item One") && htf_has_text(ti, "Item Three"), "Inset+List renders all items cleanly")
+  ti.dispose()
+
+  // 3. Stage 4 ultra-long amount: 4-col -> 2-col -> 1-col + proportional shrink so width <= col_w (no digit clipping).
+  let ultra_payload = "{\"version\":5,\"summary\":\"Treasury\",\"view\":{\"type\":\"surface\",\"title\":\"Treasury\",\"children\":[" +
+  "{\"type\":\"grid\",\"cols\":4,\"children\":[" +
+  "{\"type\":\"metric\",\"label\":\"Total Assets\",\"value\":\"$1,234,567,890,123.45\"}," +
+  "{\"type\":\"metric\",\"label\":\"Liquid Cash\",\"value\":\"$987,654,321.00\"}" +
+  "]}]}}"
+  let tu = ui::Tester::tree(fn(root : view::View) {
+    let _ = root.box(fn(card : view::View) -> Unit {
+      let _ = card.width(view::Live::Is(Some(240.0))).min_height(view::Live::Is(Some(154.0))).max_height(view::Live::Is(Some(260.0)))
+      let _ = ui_widget_node(
+        card, m,
+        comma_app_state::UiWidget::{ ..du_widget, payload_json: ultra_payload, state_key: "htf-ultra-1col" },
+        size=ViewSize::Large,
+        host_room=fn() { 240.0 - comma_tokens::space_xl * 2.0 },
+        host_max_height=fn() { 260.0 },
+      )
+    })
+  }, w=300.0, h=300.0, theme=comma_ui::ui_theme, platform=0)
+  tu.run_for(100.0)
+  htf_assert_no_text_overlap(tu, "Stage 4 ultra-long 1-col")
+  match (htf_text_rect(tu, "$1,234,567,890,123.45"), htf_text_rect(tu, "$987,654,321.00")) {
+    (Some(a), Some(b)) => {
+      debug_assert(b.1 > a.1 + 12.0, "Stage 4 ultra-long grid folds to 1 column (y_a=\{a.1}, y_b=\{b.1})")
+      let single_w = 240.0 - comma_tokens::space_xl * 2.0
+      debug_assert(a.2 <= single_w + 1.0, "Stage 4 ultra-long metric width (\{a.2}) must fit single col (\{single_w})")
+    }
+    _ => debug_assert(false, "Stage 4 ultra-long metrics must render completely")
+  }
+  tu.dispose()
+
+  // 4. CIR v1 live rolling number lock: sibling metrics in Grid share locked size during refresh.
+  ui::set_reduced_motion(Some(false))
+  let make_cir_sales = fn(orders : String) -> String {
+    "{\"version\":6,\"format\":\"cir/1\",\"summary\":\"CIR Sales\",\"clock\":\"none\",\"consts\":[],\"data\":{\"orders\":\"" + orders + "\",\"rev\":\"$2,280\"},\"state\":{},\"exprs\":[[\"data\",\"orders\"],[\"data\",\"rev\"]],\"handlers\":[],\"nodes\":[" +
+    "{\"type\":\"Surface\",\"props\":{\"title\":\"CIR Sales\"},\"children\":[1]}," +
+    "{\"type\":\"Grid\",\"props\":{\"cols\":2},\"children\":[2,3]}," +
+    "{\"type\":\"Metric\",\"props\":{\"label\":\"Orders\",\"value\":{\"$expr\":0}}}," +
+    "{\"type\":\"Metric\",\"props\":{\"label\":\"Revenue\",\"value\":{\"$expr\":1}}}" +
+    "],\"root\":0}"
+  }
+  let cir_sig = signals::signal(make_cir_sales("$12,580"))
+  let tc = ui::Tester::tree(fn(root : view::View) {
+    let _ = root.box(fn(card : view::View) -> Unit {
+      let _ = card.width(view::Live::Is(Some(260.0))).min_height(view::Live::Is(Some(154.0))).max_height(view::Live::Is(Some(220.0)))
+      ui_widget_live_node(
+        card, m,
+        fn() { comma_app_state::UiWidget::{ ..du_widget, payload_json: cir_sig.get(), state_key: "htf-cir-roll" } },
+        size=fn() { ViewSize::Large },
+        host_room=fn() { 260.0 - comma_tokens::space_xl * 2.0 },
+        host_max_height=fn() { 220.0 },
+      )
+    })
+  }, w=320.0, h=260.0, theme=comma_ui::ui_theme, platform=0)
+  tc.frame(ms=16.0)
+  let h0 = match htf_text_rect(tc, "$12,580") { Some(r) => r.3; None => 0.0 }
+  debug_assert(h0 > 0.0, "CIR v1 initial metric rendered")
+  cir_sig.set(make_cir_sales("$980"))
+  tc.frame(ms=16.0)
+  tc.advance(2050.0)
+  tc.frame(ms=16.0)
+  tc.run_for(1200.0)
+  match (htf_text_rect(tc, "$980"), htf_text_rect(tc, "$2,280")) {
+    (Some(a), Some(b)) => {
+      debug_assert((a.3 - b.3).abs() <= 1.0, "CIR v1 sibling metrics share unified size (\{a.3} vs \{b.3})")
+      debug_assert((a.3 - h0).abs() <= 1.0, "CIR v1 rolling lock holds size across downsize (\{h0} vs \{a.3})")
+    }
+    _ => debug_assert(false, "CIR v1 metrics must remain rendered after roll")
+  }
+  tc.dispose()
+}
+
+test "home_tile_fit: CIR live List shrink 5 -> 2 -> 0 and when=false clears ghost more; Medium/Small 8-row Table reports N more" {
+  let m = comma_app_state::AppModel::new()
+
+  // 1. Medium CIR live List shrinks 5 -> 2 -> 0 and hides via when=false: ghost "more" must clear to 0 and disappear.
+  let live_shrink_doc = "{\"version\":6,\"format\":\"cir/1\",\"summary\":\"Live Shrink\",\"clock\":\"none\",\"consts\":[0,2,5,false],\"data\":{\"all\":[" +
+  "{\"t\":\"Row One\"},{\"t\":\"Row Two\"},{\"t\":\"Row Three\"},{\"t\":\"Row Four\"},{\"t\":\"Row Five\"}" +
+  "]},\"state\":{\"n\":{\"type\":\"number\",\"init\":5,\"persist\":false},\"show\":{\"type\":\"boolean\",\"init\":true,\"persist\":false}},\"exprs\":[" +
+  "[\"slice\",[\"data\",\"all\"],[\"const\",0],[\"state\",\"n\"]]," +
+  "[\"get\",[\"item\"],\"t\"]," +
+  "[\"state\",\"show\"]" +
+  "],\"handlers\":[[[\"set\",\"n\",[\"const\",2]]],[[\"set\",\"n\",[\"const\",0]]],[[\"set\",\"show\",[\"const\",false]]]],\"nodes\":[" +
+  "{\"type\":\"Surface\",\"props\":{\"title\":\"Live Shrink\"},\"children\":[1,2]}," +
+  "{\"type\":\"Row\",\"props\":{\"gap\":\"xs\"},\"children\":[3,4,5]}," +
+  "{\"type\":\"List\",\"when\":2,\"each\":{\"listExpr\":0,\"templateNode\":6}}," +
+  "{\"type\":\"Button\",\"props\":{\"label\":\"S2\"},\"onPress\":0}," +
+  "{\"type\":\"Button\",\"props\":{\"label\":\"S0\"},\"onPress\":1}," +
+  "{\"type\":\"Button\",\"props\":{\"label\":\"Hide\"},\"onPress\":2}," +
+  "{\"type\":\"Item\",\"props\":{\"title\":{\"$expr\":1}}}" +
+  "],\"root\":0}"
+  let tl = ui::Tester::tree(fn(root : view::View) {
+    let _ = root.box(fn(card : view::View) -> Unit {
+      let _ = card.width(view::Live::Is(Some(320.0))).height(view::Live::Is(Some(154.0)))
+      let _ = ui_widget_node(
+        card, m,
+        comma_app_state::UiWidget::{ ..du_widget, payload_json: live_shrink_doc, state_key: "htf-ghost-more" },
+        size=ViewSize::Medium,
+        expand=fn() { () },
+        host_room=fn() { 288.0 },
+        host_max_height=fn() { 154.0 },
+      )
+    })
+  }, w=360.0, h=200.0, theme=comma_ui::ui_theme, platform=0)
+  tl.run_for(120.0)
+  let has_more_drawn = fn(tester : ui::Tester) -> Bool {
+    for d in tester.drawn() {
+      if d.alpha > 0.0 && (d.words.contains("more") || d.words.contains("还有")) { return true }
+    }
+    false
+  }
+  debug_assert(has_more_drawn(tl), "n=5 in 154px Medium must show 'N more' for cropped rows")
+  // Shrink to n=2 (fits inside 154px) -> 'more' must clear.
+  let b2 = tl.get(view::Role::Button, label="S2").rect
+  tl.tap(b2.0 + b2.2 * 0.5, b2.1 + b2.3 * 0.5)
+  tl.run_for(120.0)
+  let b0 = tl.get(view::Role::Button, label="S0").rect
+  tl.tap(b0.0 + b0.2 * 0.5, b0.1 + b0.3 * 0.5)
+  tl.run_for(120.0)
+  debug_assert(!has_more_drawn(tl), "n=0 must clear ghost 'N more' completely")
+  tl.dispose()
+
+  // Hide list via when=false while rows were dropped -> owns() cleanup must clear ghost 'N more'.
+  let th = ui::Tester::tree(fn(root : view::View) {
+    let _ = root.box(fn(card : view::View) -> Unit {
+      let _ = card.width(view::Live::Is(Some(320.0))).height(view::Live::Is(Some(154.0)))
+      let _ = ui_widget_node(
+        card, m,
+        comma_app_state::UiWidget::{ ..du_widget, payload_json: live_shrink_doc, state_key: "htf-ghost-hide" },
+        size=ViewSize::Medium,
+        expand=fn() { () },
+        host_room=fn() { 288.0 },
+        host_max_height=fn() { 154.0 },
+      )
+    })
+  }, w=360.0, h=200.0, theme=comma_ui::ui_theme, platform=0)
+  th.run_for(120.0)
+  debug_assert(has_more_drawn(th), "before hide: n=5 shows 'N more'")
+  let bh = th.get(view::Role::Button, label="Hide").rect
+  th.tap(bh.0 + bh.2 * 0.5, bh.1 + bh.3 * 0.5)
+  th.run_for(120.0)
+  debug_assert(!has_more_drawn(th), "when=false unmount must clear ghost 'N more'")
+  th.dispose()
+
+  // 2. Medium & Small 8-row Table cropping reports 'N more' (zero silent drop).
+  let table8_payload = "{\"version\":5,\"summary\":\"Jobs\",\"view\":{\"type\":\"surface\",\"title\":\"Jobs\",\"children\":[" +
+  "{\"type\":\"table\",\"columns\":[\"Job\",\"Status\"],\"rows\":[" +
+  "[\"Build 1\",\"ok\"],[\"Build 2\",\"ok\"],[\"Build 3\",\"ok\"],[\"Build 4\",\"ok\"]," +
+  "[\"Build 5\",\"ok\"],[\"Build 6\",\"ok\"],[\"Build 7\",\"ok\"],[\"Build 8\",\"ok\"]" +
+  "]}]}}"
+  for spec in [(ViewSize::Medium, 320.0, 154.0, "Medium"), (ViewSize::Small, 154.0, 154.0, "Small")] {
+    let (sz, cw, ch, tag) = spec
+    let tt = ui::Tester::tree(fn(root : view::View) {
+      let _ = root.box(fn(card : view::View) -> Unit {
+        let _ = card.width(view::Live::Is(Some(cw))).height(view::Live::Is(Some(ch)))
+        let _ = ui_widget_node(
+          card, m,
+          comma_app_state::UiWidget::{ ..du_widget, payload_json: table8_payload, state_key: "htf-tbl8-" + tag },
+          size=sz,
+          expand=fn() { () },
+          host_room=fn() { cw - comma_tokens::space_xl * 2.0 },
+          host_max_height=fn() { ch },
+        )
+      })
+    }, w=360.0, h=200.0, theme=comma_ui::ui_theme, platform=0)
+    tt.run_for(120.0)
+    htf_assert_no_text_overlap(tt, "8-row Table " + tag)
+    debug_assert(has_more_drawn(tt), "\{tag} 8-row Table must show 'N more' for cropped rows")
+    tt.dispose()
+  }
+}
+
+
+test "home_tile_fit: two-group dynamic single-row lists (items add/remove) have 0 overlap, 0 orphan heading, 0 ghost more" {
+  let cir_doc = "{\"version\":6,\"format\":\"cir/1\",\"summary\":\"Two Dynamic Lists\",\"clock\":\"none\",\"consts\":[0,1,2],\"data\":{" +
+  "\"gh\":[{\"t\":\"PR #9801 Home tile fit\"},{\"t\":\"PR #9812 Delegated identity\"}]," +
+  "\"st\":[{\"t\":\"tokyo-mac-studio-0\"},{\"t\":\"pvg-office-1\"}]" +
+  "},\"state\":{\"g\":{\"type\":\"number\",\"init\":1,\"persist\":false},\"s\":{\"type\":\"number\",\"init\":1,\"persist\":false}},\"exprs\":[" +
+  "[\"slice\",[\"data\",\"gh\"],[\"const\",0],[\"state\",\"g\"]]," +
+  "[\"slice\",[\"data\",\"st\"],[\"const\",0],[\"state\",\"s\"]]," +
+  "[\"get\",[\"item\"],\"t\"]" +
+  "],\"handlers\":[" +
+  "[[\"set\",\"g\",[\"const\",2]],[\"set\",\"s\",[\"const\",2]]]," +
+  "[[\"set\",\"g\",[\"const\",1]],[\"set\",\"s\",[\"const\",0]]]," +
+  "[[\"set\",\"g\",[\"const\",0]],[\"set\",\"s\",[\"const\",1]]]," +
+  "[[\"set\",\"g\",[\"const\",1]],[\"set\",\"s\",[\"const\",1]]]" +
+  "],\"nodes\":[" +
+  "{\"type\":\"Surface\",\"props\":{\"title\":\"Ops Pulse\"},\"children\":[1,2,3,4,5]}," +
+  "{\"type\":\"Row\",\"props\":{\"gap\":\"xs\"},\"children\":[6,7,8,9]}," +
+  "{\"type\":\"Text\",\"props\":{\"role\":\"label\",\"text\":\"GITHUB\"}}," +
+  "{\"type\":\"List\",\"each\":{\"listExpr\":0,\"templateNode\":10}}," +
+  "{\"type\":\"Text\",\"props\":{\"role\":\"label\",\"text\":\"STATION\"}}," +
+  "{\"type\":\"List\",\"each\":{\"listExpr\":1,\"templateNode\":10}}," +
+  "{\"type\":\"Button\",\"props\":{\"label\":\"BOTH2\"},\"onPress\":0}," +
+  "{\"type\":\"Button\",\"props\":{\"label\":\"G1S0\"},\"onPress\":1}," +
+  "{\"type\":\"Button\",\"props\":{\"label\":\"G0S1\"},\"onPress\":2}," +
+  "{\"type\":\"Button\",\"props\":{\"label\":\"BOTH1\"},\"onPress\":3}," +
+  "{\"type\":\"Item\",\"props\":{\"title\":{\"$expr\":2}}}" +
+  "],\"root\":0}"
+  let m = comma_app_state::AppModel::new()
+  let t = ui::Tester::tree(fn(root : view::View) {
+    let _ = root.box(fn(card : view::View) -> Unit {
+      let _ = card.width(view::Live::Is(Some(320.0))).min_height(view::Live::Is(Some(154.0))).max_height(view::Live::Is(Some(320.0)))
+      let _ = ui_widget_node(
+        card, m,
+        comma_app_state::UiWidget::{ ..du_widget, payload_json: cir_doc, state_key: "htf-two-group-dyn" },
+        size=ViewSize::Large,
+        expand=fn() { () },
+        host_room=fn() { 288.0 },
+        host_max_height=fn() { 320.0 },
+      )
+    })
+  }, w=400.0, h=400.0, theme=comma_ui::ui_theme, platform=0)
+  let check_no_ghost_more = fn(ctx : String) -> Unit {
+    for d in t.drawn() {
+      if d.alpha > 0.0 {
+        debug_assert(!d.words.contains("more") && !d.words.contains("还有"), "\{ctx}: unexpected ghost more '\{d.words}'")
+      }
+    }
+  }
+  t.run_for(100.0)
+  htf_assert_no_text_overlap(t, "two-group init (1,1)")
+  debug_assert(htf_has_text(t, "PR #9801 Home tile fit") && htf_has_text(t, "tokyo-mac-studio-0"), "init (1,1) shows both items")
+  check_no_ghost_more("two-group init (1,1)")
+
+  for step in [("BOTH2", "2,2"), ("G1S0", "1,0"), ("G0S1", "0,1"), ("BOTH1", "1,1")] {
+    let b = t.get(view::Role::Button, label=step.0).rect
+    t.tap(b.0 + b.2 * 0.5, b.1 + b.3 * 0.5)
+    t.run_for(100.0)
+    htf_assert_no_text_overlap(t, "two-group " + step.1)
+    if step.0 == "BOTH2" {
+      debug_assert(htf_has_text(t, "PR #9801 Home tile fit") && htf_has_text(t, "tokyo-mac-studio-0"), "BOTH2 renders both groups")
+    } else if step.0 == "G1S0" {
+      debug_assert(htf_has_text(t, "PR #9801 Home tile fit"), "G1S0 keeps GH item")
+      debug_assert(!htf_has_text(t, "tokyo-mac-studio-0"), "G1S0 hides ST item")
+      check_no_ghost_more("two-group G1S0")
+    } else if step.0 == "G0S1" {
+      debug_assert(!htf_has_text(t, "PR #9801 Home tile fit"), "G0S1 hides GH item")
+      debug_assert(htf_has_text(t, "tokyo-mac-studio-0"), "G0S1 shows ST item")
+      check_no_ghost_more("two-group G0S1")
+    } else if step.0 == "BOTH1" {
+      debug_assert(htf_has_text(t, "PR #9801 Home tile fit") && htf_has_text(t, "tokyo-mac-studio-0"), "BOTH1 restores both items")
+      check_no_ghost_more("two-group BOTH1")
+    }
+  }
+  t.dispose()
+}
+
+
+fn htf_visible_words(t : ui::Tester) -> Array[String] {
+  let out : Array[String] = []
+  for d in t.drawn() {
+    if d.words != "" && d.alpha > 0.0 && d.w > 0.5 && d.h > 0.5 {
+      out.push(d.words)
+    }
+  }
+  out
+}
+
+fn htf_assert_all_within_height(t : ui::Tester, max_h : Double, context : String) -> Unit {
+  for d in t.drawn() {
+    if d.words != "" && d.alpha > 0.0 && d.w > 0.5 && d.h > 0.5 {
+      debug_assert(
+        d.y + d.h <= max_h + 1.0,
+        "\{context}: text '\{d.words}' clipped at bottom (\{d.y + d.h} > \{max_h})"
+      )
+    }
+  }
+}
+
+fn htf_today_subtitle_payload() -> String {
+  "{\"version\":5,\"summary\":\"Today\",\"view\":{\"type\":\"surface\",\"title\":\"Today\",\"icon\":\"calendar\",\"source\":\"Apr 15\",\"children\":[" +
+  "{\"type\":\"grid\",\"cols\":4,\"children\":[{\"type\":\"metric\",\"label\":\"Events\",\"value\":3},{\"type\":\"metric\",\"label\":\"Open PRs\",\"value\":4},{\"type\":\"metric\",\"label\":\"Review\",\"value\":2},{\"type\":\"metric\",\"label\":\"Alerts\",\"value\":1}]}," +
+  "{\"type\":\"inset\",\"children\":[{\"type\":\"text\",\"role\":\"caption\",\"text\":\"Next up: Design review in 25m · Room 4B\"}]}," +
+  "{\"type\":\"text\",\"role\":\"label\",\"text\":\"CALENDAR\"}," +
+  "{\"type\":\"list\",\"items\":[{\"title\":\"C0 Design review\",\"subtitle\":\"10:00 - 11:00 · Room 4B\"},{\"title\":\"C1 Infra sync\",\"subtitle\":\"14:00 - 14:30 · Meet\"}]}," +
+  "{\"type\":\"text\",\"role\":\"label\",\"text\":\"GITHUB\"}," +
+  "{\"type\":\"list\",\"items\":[{\"title\":\"G0 PR #9821 Home tile fit\",\"subtitle\":\"AFK-surf/Cue · CI running\"},{\"title\":\"G1 PR #9815 Pion grid cap\",\"subtitle\":\"AFK-surf/Cue · Approved\"},{\"title\":\"G2 PR #9801 Surface budget\",\"subtitle\":\"AFK-surf/Cue · Merged\"}]}" +
+  "]}}"
+}
+
+fn htf_four_group_payload() -> String {
+  "{\"version\":5,\"summary\":\"Four Groups\",\"view\":{\"type\":\"surface\",\"title\":\"Four Groups\",\"children\":[" +
+  "{\"type\":\"text\",\"role\":\"label\",\"text\":\"GROUP A\"}," +
+  "{\"type\":\"list\",\"items\":[{\"title\":\"A0 Alpha zero\"},{\"title\":\"A1 Alpha one\"}]}," +
+  "{\"type\":\"text\",\"role\":\"label\",\"text\":\"GROUP B\"}," +
+  "{\"type\":\"list\",\"items\":[{\"title\":\"B0 Beta zero\"},{\"title\":\"B1 Beta one\"}]}," +
+  "{\"type\":\"text\",\"role\":\"label\",\"text\":\"GROUP C\"}," +
+  "{\"type\":\"list\",\"items\":[{\"title\":\"C0 Gamma zero\"},{\"title\":\"C1 Gamma one\"}]}," +
+  "{\"type\":\"text\",\"role\":\"label\",\"text\":\"GROUP D\"}," +
+  "{\"type\":\"list\",\"items\":[{\"title\":\"D0 Delta zero\"},{\"title\":\"D1 Delta one\"}]}" +
+  "]}}"
+}
+
+fn htf_count_paginators(t : ui::Tester) -> Int {
+  let mut count = 0
+  for w in htf_visible_words(t) {
+    if w.contains("1 /") || w.contains("1/") {
+      count += 1
+    }
+  }
+  count
+}
+
+fn htf_list2_list8_payload() -> String {
+  "{\"version\":5,\"summary\":\"Short + Long\",\"view\":{\"type\":\"surface\",\"title\":\"Short + Long\",\"children\":[{\"type\":\"stack\",\"gap\":\"xs\",\"children\":[{\"type\":\"text\",\"role\":\"label\",\"text\":\"SHORT\"},{\"type\":\"list\",\"items\":[{\"title\":\"S0 Alpha\"},{\"title\":\"S1 Beta\"}]}]},{\"type\":\"stack\",\"gap\":\"xs\",\"children\":[{\"type\":\"text\",\"role\":\"label\",\"text\":\"LONG\"},{\"type\":\"list\",\"items\":[{\"title\":\"L0 Row\"},{\"title\":\"L1 Row\"},{\"title\":\"L2 Row\"},{\"title\":\"L3 Row\"},{\"title\":\"L4 Row\"},{\"title\":\"L5 Row\"},{\"title\":\"L6 Row\"},{\"title\":\"L7 Row\"}]}]}]}}"
+}
+
+fn htf_list2_table8_payload() -> String {
+  "{\"version\":5,\"summary\":\"List + Table\",\"view\":{\"type\":\"surface\",\"title\":\"List + Table\",\"children\":[{\"type\":\"stack\",\"gap\":\"xs\",\"children\":[{\"type\":\"text\",\"role\":\"label\",\"text\":\"SHORT\"},{\"type\":\"list\",\"items\":[{\"title\":\"S0 Alpha\"},{\"title\":\"S1 Beta\"}]}]},{\"type\":\"stack\",\"gap\":\"xs\",\"children\":[{\"type\":\"text\",\"role\":\"label\",\"text\":\"METRICS\"},{\"type\":\"table\",\"columns\":[{\"label\":\"Service\"},{\"label\":\"P99\",\"align\":\"right\"}],\"rows\":[[\"T0 Api\",\"12ms\"],[\"T1 Auth\",\"18ms\"],[\"T2 Sync\",\"21ms\"],[\"T3 Search\",\"29ms\"],[\"T4 Worker\",\"33ms\"],[\"T5 Edge\",\"41ms\"],[\"T6 Queue\",\"47ms\"],[\"T7 Cache\",\"52ms\"]]}]}]}}"
+}
+
+test "home tile fit: Large 280..380 height sweep has zero overlap, orphan headings, or silent drops" {
+  let heights : Array[Double] = [
+    280.0, 286.0, 292.0, 298.0, 304.0, 310.0, 316.0, 322.0, 328.0,
+    334.0, 340.0, 346.0, 352.0, 358.0, 364.0, 370.0, 376.0, 380.0,
+  ]
+  let scenarios : Array[(String, String, Array[(String, String)], Array[Array[String]])] = [
+    (
+      "Today Agenda",
+      htf_agenda_v5_payload(),
+      [("Priority Tasks", "Finalize Q3 API spec"), ("Upcoming Meetings", "Weekly Design Review")],
+      [
+        ["Finalize Q3 API spec", "Review PR from lin@example.com", "Sync design tokens", "Ship staging checklist"],
+        ["Weekly Design Review", "Backend Sync with Alex", "Release Readiness"],
+      ],
+    ),
+    (
+      "Today subtitle lists",
+      htf_today_subtitle_payload(),
+      [("CALENDAR", "C0 Design review"), ("GITHUB", "G0 PR #9821 Home tile fit")],
+      [
+        ["C0 Design review", "C1 Infra sync"],
+        [
+          "G0 PR #9821 Home tile fit",
+          "G1 PR #9815 Pion grid cap",
+          "G2 PR #9801 Surface budget",
+        ],
+      ],
+    ),
+    (
+      "4-group list",
+      htf_four_group_payload(),
+      [("GROUP A", "A0 Alpha zero"), ("GROUP B", "B0 Beta zero"), ("GROUP C", "C0 Gamma zero"), ("GROUP D", "D0 Delta zero")],
+      [
+        ["A0 Alpha zero", "A1 Alpha one"],
+        ["B0 Beta zero", "B1 Beta one"],
+        ["C0 Gamma zero", "C1 Gamma one"],
+        ["D0 Delta zero", "D1 Delta one"],
+      ],
+    ),
+    (
+      "List(2)+List(8)",
+      htf_list2_list8_payload(),
+      [("SHORT", "S0 Alpha"), ("LONG", "L0 Row")],
+      [
+        ["S0 Alpha", "S1 Beta"],
+        ["L0 Row", "L1 Row", "L2 Row", "L3 Row", "L4 Row", "L5 Row", "L6 Row", "L7 Row"],
+      ],
+    ),
+    (
+      "List(2)+Table(8)",
+      htf_list2_table8_payload(),
+      [("SHORT", "S0 Alpha"), ("METRICS", "T0 Api")],
+      [
+        ["S0 Alpha", "S1 Beta"],
+        ["T0 Api", "T1 Auth", "T2 Sync", "T3 Search", "T4 Worker", "T5 Edge", "T6 Queue", "T7 Cache"],
+      ],
+    ),
+  ]
+  for sc in scenarios {
+    let (name, payload, headings, lists) = sc
+    for h in heights {
+      let m = comma_app_state::AppModel::new()
+      let t = ui::Tester::tree(fn(root : view::View) {
+        let _ = root.box(fn(card : view::View) -> Unit {
+          let _ = card.width(view::Live::Is(Some(320.0))).min_height(view::Live::Is(Some(154.0))).max_height(view::Live::Is(Some(h)))
+          let _ = ui_widget_node(
+            card, m,
+            comma_app_state::UiWidget::{ ..du_widget, payload_json: payload, state_key: "htf-sweep-\{name}-\{h}" },
+            size=ViewSize::Large,
+            expand=fn() { () },
+            host_room=fn() { 288.0 },
+            host_max_height=fn() { h },
+          )
+        })
+      }, w=400.0, h=460.0, theme=comma_ui::ui_theme, platform=0)
+      t.run_for(120.0)
+      let ctx = "\{name} @ h=\{h}"
+      htf_assert_no_text_overlap(t, ctx)
+      htf_assert_all_within_height(t, h, ctx)
+      for hd in headings {
+        if htf_has_text(t, hd.0) {
+          debug_assert(htf_has_text(t, hd.1), "\{ctx}: orphan heading '\{hd.0}' without row '\{hd.1}'")
+        }
+      }
+      let mut incomplete_lists = 0
+      for rows in lists {
+        let mut missing = false
+        for r in rows {
+          if !htf_has_text(t, r) { missing = true }
+        }
+        if missing { incomplete_lists += 1 }
+      }
+      if incomplete_lists > 0 {
+        let has_more = htf_has_text(t, "more") || htf_has_text(t, "还有")
+        let pag_count = htf_count_paginators(t)
+        debug_assert(
+          has_more || pag_count >= incomplete_lists,
+          "\{ctx}: silent row drop (incomplete_lists=\{incomplete_lists}, paginators=\{pag_count}, has_more=\{has_more})"
+        )
+      }
+      t.dispose()
+    }
+  }
+}
+
+test "home tile fit: Large resize 200->440->200 and 280->310->340->380->340->310->280 has zero hysteresis" {
+  let payload = htf_agenda_v5_payload()
+  let agenda_lists : Array[Array[String]] = [
+    ["Finalize Q3 API spec", "Review PR from lin@example.com", "Sync design tokens", "Ship staging checklist"],
+    ["Weekly Design Review", "Backend Sync with Alex", "Release Readiness"],
+  ]
+  let check_clean = fn(t : ui::Tester, h : Double, ctx : String) -> Unit {
+    htf_assert_no_text_overlap(t, ctx)
+    htf_assert_all_within_height(t, h, ctx)
+    let mut incomplete = 0
+    for rows in agenda_lists {
+      let mut missing = false
+      for r in rows {
+        if !htf_has_text(t, r) { missing = true }
+      }
+      if missing { incomplete += 1 }
+    }
+    if incomplete > 0 {
+      let has_more = htf_has_text(t, "more") || htf_has_text(t, "还有")
+      let pag_count = htf_count_paginators(t)
+      debug_assert(
+        has_more || pag_count >= incomplete,
+        "\{ctx}: silent row drop (incomplete=\{incomplete}, paginators=\{pag_count}, has_more=\{has_more})"
+      )
+    }
+  }
+  let assert_same_words = fn(a : Array[String], b : Array[String], label : String) -> Unit {
+    debug_assert(a.length() == b.length(), "\{label}: len \{a.length()} vs \{b.length()}")
+    for i in 0..<a.length() {
+      debug_assert(a[i] == b[i], "\{label}: diff at \{i}: '\{a[i]}' vs '\{b[i]}'")
+    }
+  }
+
+  // 1. Extreme round-trip: 200 -> 440 -> 200
+  {
+    let h_sig = signals::signal(200.0)
+    let m = comma_app_state::AppModel::new()
+    let t = ui::Tester::tree(fn(root : view::View) {
+      let _ = root.box(fn(card : view::View) -> Unit {
+        let _ = card.width(view::Live::Is(Some(320.0))).min_height(view::Live::Is(Some(154.0))).max_height(view::Live::By(fn() { Some(h_sig.get()) }))
+        let _ = ui_widget_node(
+          card, m,
+          comma_app_state::UiWidget::{ ..du_widget, payload_json: payload, state_key: "htf-hyst-200-440" },
+          size=ViewSize::Large,
+          expand=fn() { () },
+          host_room=fn() { 288.0 },
+          host_max_height=fn() { h_sig.get() },
+        )
+      })
+    }, w=400.0, h=500.0, theme=comma_ui::ui_theme, platform=0)
+    t.run_for(120.0)
+    let w200_a = htf_visible_words(t)
+    check_clean(t, 200.0, "hyst 200 up")
+    h_sig.set(440.0)
+    t.run_for(120.0)
+    check_clean(t, 440.0, "hyst 440 peak")
+    h_sig.set(200.0)
+    t.run_for(120.0)
+    let w200_b = htf_visible_words(t)
+    check_clean(t, 200.0, "hyst 200 down")
+    assert_same_words(w200_a, w200_b, "resize 200->440->200")
+    t.dispose()
+  }
+
+  // 2. Stepped round-trip covering intermediate heights: 280 -> 310 -> 340 -> 380 -> 340 -> 310 -> 280
+  {
+    let h_sig = signals::signal(280.0)
+    let m = comma_app_state::AppModel::new()
+    let t = ui::Tester::tree(fn(root : view::View) {
+      let _ = root.box(fn(card : view::View) -> Unit {
+        let _ = card.width(view::Live::Is(Some(320.0))).min_height(view::Live::Is(Some(154.0))).max_height(view::Live::By(fn() { Some(h_sig.get()) }))
+        let _ = ui_widget_node(
+          card, m,
+          comma_app_state::UiWidget::{ ..du_widget, payload_json: payload, state_key: "htf-hyst-stepped" },
+          size=ViewSize::Large,
+          expand=fn() { () },
+          host_room=fn() { 288.0 },
+          host_max_height=fn() { h_sig.get() },
+        )
+      })
+    }, w=400.0, h=500.0, theme=comma_ui::ui_theme, platform=0)
+    t.run_for(120.0)
+    let up280 = htf_visible_words(t)
+    check_clean(t, 280.0, "stepped 280 up")
+
+    h_sig.set(310.0)
+    t.run_for(120.0)
+    let up310 = htf_visible_words(t)
+    check_clean(t, 310.0, "stepped 310 up")
+
+    h_sig.set(340.0)
+    t.run_for(120.0)
+    let up340 = htf_visible_words(t)
+    check_clean(t, 340.0, "stepped 340 up")
+
+    h_sig.set(380.0)
+    t.run_for(120.0)
+    check_clean(t, 380.0, "stepped 380 peak")
+
+    h_sig.set(340.0)
+    t.run_for(120.0)
+    let dn340 = htf_visible_words(t)
+    check_clean(t, 340.0, "stepped 340 down")
+    assert_same_words(up340, dn340, "stepped 340 up vs down")
+
+    h_sig.set(310.0)
+    t.run_for(120.0)
+    let dn310 = htf_visible_words(t)
+    check_clean(t, 310.0, "stepped 310 down")
+    assert_same_words(up310, dn310, "stepped 310 up vs down")
+
+    h_sig.set(280.0)
+    t.run_for(120.0)
+    let dn280 = htf_visible_words(t)
+    check_clean(t, 280.0, "stepped 280 down")
+    assert_same_words(up280, dn280, "stepped 280 up vs down")
+    t.dispose()
+  }
+}
+
+test "home tile fit: Small solo 4-metric Grid (shown == 1) clamps figures <= 20pt without clipping" {
+  let payload =
+    "{\"version\":5,\"summary\":\"Solo Metrics\",\"view\":{\"type\":\"surface\",\"title\":\"Solo Metrics\",\"children\":[" +
+    "{\"type\":\"grid\",\"cols\":4,\"children\":[" +
+    "{\"type\":\"metric\",\"label\":\"Due\",\"value\":14}," +
+    "{\"type\":\"metric\",\"label\":\"Meetings\",\"value\":32}," +
+    "{\"type\":\"metric\",\"label\":\"Done\",\"value\":87}," +
+    "{\"type\":\"metric\",\"label\":\"Blocked\",\"value\":19}" +
+    "]}]}}"
+  let m = comma_app_state::AppModel::new()
+  let t = ui::Tester::tree(fn(root : view::View) {
+    let _ = root.box(fn(card : view::View) -> Unit {
+      let _ = card.width(view::Live::Is(Some(154.0))).min_height(view::Live::Is(Some(154.0))).max_height(view::Live::Is(Some(154.0)))
+      let _ = ui_widget_node(
+        card, m,
+        comma_app_state::UiWidget::{ ..du_widget, payload_json: payload, state_key: "htf-small-solo-4m" },
+        size=ViewSize::Small,
+        expand=fn() { () },
+        host_room=fn() { 130.0 },
+        host_max_height=fn() { 154.0 },
+      )
+    })
+  }, w=220.0, h=220.0, theme=comma_ui::ui_theme, platform=0)
+  t.run_for(120.0)
+  htf_assert_no_text_overlap(t, "small solo 4-metric")
+  htf_assert_all_within_height(t, 154.0, "small solo 4-metric")
+  for v in ["14", "32", "87", "19"] {
+    match htf_text_rect(t, v) {
+      Some((_, y, _, h)) => {
+        debug_assert(h <= 28.0, "small solo 4-metric figure '\{v}' height \{h} > 28 (cap not clamped to 20pt)")
+        debug_assert(y + h <= 154.0 + 0.5, "small solo 4-metric figure '\{v}' clipped: \{y + h} > 154")
+      }
+      None => debug_assert(false, "small solo 4-metric missing value '\{v}'")
+    }
+  }
+  t.dispose()
+}

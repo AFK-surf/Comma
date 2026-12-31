@@ -40,7 +40,7 @@ defmodule CommaWeb.LocalRecommendationFlowResilienceTest do
   defmodule ExpiredComposioStub do
     def get(_tenant), do: {:ok, %{}}
 
-    def get_connected_account(_settings, id) do
+    def get_connected_account(_settings, id, _opts \\ []) do
       fixture = SystemsRuntime.fetch_env!(:comma_web, :expired_composio_fixture)
 
       {:ok,
@@ -738,8 +738,11 @@ defmodule CommaWeb.LocalRecommendationFlowResilienceTest do
                SystemsClock.utc_now()
              )
 
-    # 3. Scheduled Routine short-circuits with :insufficient_credits during ProactiveCheck
-    # billing cooldown before collecting external sources.
+    # 3. The recovery probe confirms the balance is still exhausted.
+    previous_metering = SystemsRuntime.get_env(:salix_agent, :llm_metering_mod)
+    SystemsRuntime.put_env(:salix_agent, :llm_metering_mod, NoCredits)
+    on_exit(fn -> restore_env(:salix_agent, :llm_metering_mod, previous_metering) end)
+
     now = SystemsClock.utc_now()
 
     %Oban.Job{

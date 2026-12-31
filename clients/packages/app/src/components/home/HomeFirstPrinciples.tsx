@@ -333,7 +333,7 @@ function peerSummary(item: HomeReviewItem): string | undefined {
 function askAboutCard(item: HomeReviewItem, text: string, isZh: boolean): string {
   const where = item.sourceUrl ? ` ${item.sourceUrl}` : "";
   return isZh
-    ? `${text}\n\n（关于待拍板「${item.title}」${where}）`
+    ? `${text}\n\n（关于待拍板“${item.title}”${where}）`
     : `${text}\n\n(About “${item.title}”${where})`;
 }
 

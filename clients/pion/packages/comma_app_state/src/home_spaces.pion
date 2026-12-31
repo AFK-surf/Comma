@@ -38,6 +38,17 @@ struct WidgetDraft {
 }
 
 ///|
+/// Freeze the selection at submit time. Connections can change before the reply.
+#derive(Eq)
+pub struct OnboardingSpace {
+  pub workspace : String
+  pub space : HomeSpace
+  pub ask : ObAsk
+  pub preview : Array[HomeWidget]
+  pub slugs : Array[String]
+}
+
+///|
 /// What changes Home's Spaces.
 #derive(Eq)
 pub enum SpacesAct {
@@ -46,6 +57,8 @@ pub enum SpacesAct {
   SpacesRows(HomeLayout, Bool, Int, String)
   // The workspace has no layout yet (none read, or another workspace's being read).
   SpacesNone
+  SpacesMake(OnboardingSpace)
+  SpacesMade(OnboardingSpace, String, Bool, Array[(String, String)])
   SpacesOpen(String)
   // The next (1) or previous (-1) Space.
   SpacesStep(Int)
@@ -89,6 +102,8 @@ pub enum SpacesAct {
   SpacesAskAgain(String)
   // A widget opened whole beside the conversation (`SideTab::Widget`).
   SpacesExpand(String)
+  // Same as `SpacesExpand`, optionally in the background when the sidebar is already open on an active tab.
+  SpacesExpandIn(String, Bool)
   // What was asked for by name is done, on Home's left side.
   SpacesCommand(HomeCommand)
 }
@@ -97,6 +112,7 @@ pub enum SpacesAct {
 /// What Home's Spaces ask of the host: these writes, in this order.
 #derive(Eq)
 pub enum SpacesFx {
+  SpacesMake(OnboardingSpace)
   SpacesWrite(Array[HomeWrite])
   SpacesRefreshWidget(String)
 }
@@ -116,6 +132,8 @@ pub struct HomeSpacesModel {
   drafts : signals::Signal[Array[WidgetDraft]]
   // A widget Comma pinned -> the one that waited for it, whose place and card it keeps.
   pub faces : signals::Signal[Array[(String, String)]]
+  // Attempt, landed (or requested) Space, and whether the host may open it.
+  pub saved : signals::Signal[Option[(ObAsk, String, Bool)]]
   // Asked for by name from elsewhere, till Home is there to do it.
   pub asked : signals::Signal[Option[HomeCommand]]
   // The open Space's theme is to be picked: the panel is the column's own.
@@ -128,7 +146,7 @@ pub struct HomeSpacesModel {
   // The widgets whose page this device put on Home itself: one Comma pins of the same page takes their place.
   mut ours : Array[String]
   mut failures : Int
-  mut seed : String
+  pub mut seed : String
   mut made : Int
   mut undo : Array[(Int, HomeEdit)]
   // Widget ids currently refreshing silently in place.
@@ -156,6 +174,7 @@ fn HomeSpacesModel::new() -> HomeSpacesModel {
     writing: signals::broadcast_signal(None),
     drafts: signals::signal([]),
     faces: signals::broadcast_signal([]),
+    saved: signals::signal(None),
     asked: signals::signal(None),
     theme_asked: signals::signal(false),
     created: "",
@@ -293,6 +312,14 @@ fn deterministic_uuid(seed : String, tag : String, n : Int) -> String {
   let g3 = ((lo >> 48) & 0x3FFFL) | 0x8000L
   let g4 = lo & 0xFFFFFFFFFFFFL
   hex_bytes(g0, 4) + "-" + hex_bytes(g1, 2) + "-" + hex_bytes(g2, 2) + "-" + hex_bytes(g3, 2) + "-" + hex_bytes(g4, 6)
+}
+
+///|
+/// Reserve the draft's id before the first layout arrives. A retry uses the id kept in ObResume.
+pub fn HomeSpacesModel::onboarding_space_id(self : HomeSpacesModel, owner : String, workspace_id : String, now_ms : Int64, show : Int) -> String {
+  self.made += 1
+  let seed = "\{self.seed}|\{owner}|\{workspace_id}|\{now_ms}|\{show}"
+  "hsp_" + deterministic_uuid(seed, "hsp", self.made)
 }
 
 fn HomeSpacesModel::fresh_space_id(self : HomeSpacesModel) -> String {
@@ -517,6 +544,29 @@ fn AppModel::spaces_act(self : AppModel, a : SpacesAct) -> Array[Effect] {
       }
       none
     }
+    SpacesAct::SpacesMake(make) => {
+      h.saved.set(None)
+      [Effect::Spaces(SpacesFx::SpacesMake(make))]
+    }
+    SpacesAct::SpacesMade(make, id, existing, faces) => {
+      if id == "" || layout.key != make.workspace || layout.space(id) is None {
+        h.saved.set(Some((make.ask, make.space.id, false)))
+        return none
+      }
+      let known = h.faces.get().copy()
+      let mapped : Map[String, Bool] = Map::new()
+      for pair in known { mapped.set(pair.0, true) }
+      for pair in faces {
+        if !mapped.contains(pair.0) && layout.widget(pair.0) is Some(_) {
+          known.push(pair)
+          mapped.set(pair.0, true)
+        }
+      }
+      if known.length() != h.faces.get().length() { h.faces.set(known) }
+      let out = if existing { none } else { h.place_starters(layout, id, make.preview) }
+      h.saved.set(Some((make.ask, id, true)))
+      out
+    }
     SpacesAct::SpacesOpen(id) => {
       if layout.space(id) is Some(_) {
         h.pane.set(SpacesPane::PaneWidgets)
@@ -572,7 +622,7 @@ fn AppModel::spaces_act(self : AppModel, a : SpacesAct) -> Array[Effect] {
     }
     SpacesAct::SpacesCreate(name, icon, theme) => {
       let id = h.fresh_space_id()
-      let out = self.edit_spaces(HomeEdit::SpaceCreate(HomeSpace::{ id, name, icon, theme, is_default: false }))
+      let out = self.edit_spaces(HomeEdit::SpaceCreate(HomeSpace::{ ..HomeSpace::new(id, name, icon=icon), theme }))
       if h.layout.get().space(id) is Some(_) {
         h.created = id
         h.pane.set(SpacesPane::PaneWidgets)
@@ -803,10 +853,11 @@ fn AppModel::spaces_act(self : AppModel, a : SpacesAct) -> Array[Effect] {
         None => none
       }
     }
-    SpacesAct::SpacesExpand(id) => {
+    SpacesAct::SpacesExpand(id) => self.apply_spaces(SpacesAct::SpacesExpandIn(id, false))
+    SpacesAct::SpacesExpandIn(id, bg) => {
       match self.standing_widget(id) {
         // (one being made has nothing to open yet)
-        Some(w) if !w.making() => self.sidebar_open_tab(SideTab::Widget(id))
+        Some(w) if !w.making() => self.sidebar_open_tab(SideTab::Widget(id), background=bg)
         _ => none
       }
     }
@@ -1035,6 +1086,45 @@ fn AppModel::space_full(self : AppModel, id : String, words : String) -> Bool {
     self.say_space_full(id, words)
   }
   full
+}
+
+// Only the two default cards can cross Spaces here. A missing or retired
+// card stays gone, and another device's placement wins.
+fn HomeSpacesModel::place_starters(self : HomeSpacesModel, layout : HomeLayout, id : String, preview : Array[HomeWidget]) -> Array[Effect] {
+  let home = layout.home().id
+  let places : Array[WidgetPlace] = []
+  let seed = fn(w : HomeWidget) {
+    if w.kind == HomeWidgetKind::HomeBuiltin("meetings") { "builtin:meetings" } else { w.seed_key }
+  }
+  let live : Map[String, HomeWidget] = Map::new()
+  for w in layout.widgets {
+    if w.removed_ms != 0L || w.phase == "archived" || w.phase == "done" { continue }
+    let key = seed(w)
+    if key == "" { continue }
+    if w.space == id || w.space == home && (key == "builtin:meetings" || key == "default:weather") {
+      live.set(key, w)
+    }
+  }
+  let mut small = false
+  for card in preview {
+    let key = seed(card)
+    if live.get(key) is Some(w) {
+      live.remove(key)
+      let pair = card.size == WidgetSize::Small
+      places.push(WidgetPlace::{ id: w.id, size: card.size, beside: pair && small })
+      small = pair && !small
+    }
+  }
+  if places.length() == 0 { return [] }
+  let next = arrange(layout, id, places)
+  if next == layout { return [] }
+  let items : Array[(HomeWidget, Int)] = []
+  for i, p in places {
+    if next.widget(p.id) is Some(w) { items.push((w, i)) }
+  }
+  self.layout.set(next)
+  self.settled = false
+  [Effect::Spaces(SpacesFx::SpacesWrite([HomeWrite::PlaceWidgets(items)]))]
 }
 
 // An edit, shown now and written after; nothing before the server's layout is here.

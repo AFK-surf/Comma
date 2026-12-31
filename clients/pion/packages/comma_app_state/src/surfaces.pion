@@ -357,6 +357,7 @@ pub enum PaletteEntry {
   PaletteFile(String)
   PaletteMenu(MenuCommand)
   PaletteMeetingBot
+  PaletteAsc
   PaletteHome(HomeCommand)
   PaletteHit(String, String, String)
   PaletteTaskFile(String, String, String, Int)
@@ -859,6 +860,7 @@ pub fn palette_groups(
   english~ : (Shortcut) -> String = fn(_s : Shortcut) { "" },
   menus~ : Array[(MenuCommand, String, String)] = [],
   meeting_bot~ : Option[(String, String)] = None,
+  asc~ : Option[(String, String)] = None,
   home~ : Array[(HomeCommand, String, String)] = [],
   found~ : Option[PaletteFound] = None,
   task_groups~ : Array[(String, String)] = [],
@@ -880,6 +882,15 @@ pub fn palette_groups(
       }
       if q == "" || title_matches(q, names) {
         actions.push(PaletteEntry::PaletteMeetingBot)
+      }
+    }
+    None => ()
+  }
+  match asc {
+    Some((t, en)) => {
+      let names = [t, en, "asc", "apple", "app store", "testflight", "xcode"]
+      if q == "" || title_matches(q, names) {
+        actions.push(PaletteEntry::PaletteAsc)
       }
     }
     None => ()

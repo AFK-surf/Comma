@@ -304,7 +304,7 @@ class ComposerView @JvmOverloads constructor(
             }
             thumb.state = state
         }
-        model.showAttachments(shown.map { ComposerModel.Slot(it.attachment.id, it.state) })
+        model.showAttachments(shown.map { ComposerModel.Slot(it.attachment.id, it.state, it.failure) })
         render(animate = true)
     }
 
@@ -725,7 +725,11 @@ class ComposerView @JvmOverloads constructor(
         if (submitting || dictation.busy) return
         if (!model.canSend) {
             when (model.sendBlock) {
-                ComposerModel.SendBlock.UPLOAD_FAILED -> toast(R.string.composer_uploads_failed)
+                ComposerModel.SendBlock.UPLOAD_FAILED -> {
+                    val reason = model.attachments.firstOrNull { it.state == AttachmentUploadState.Failed }?.failure
+                    if (reason == null) toast(R.string.composer_uploads_failed)
+                    else Toast.makeText(context, reason.message(context), Toast.LENGTH_SHORT).show()
+                }
                 ComposerModel.SendBlock.UPLOADING -> toast(R.string.composer_uploads_pending)
                 else -> Unit
             }

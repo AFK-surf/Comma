@@ -272,37 +272,45 @@ defmodule CommaWeb.WindowTasks do
   defp error(conn, {:error, :machine_offline}) do
     Logger.info("window task refused reason=:machine_offline")
 
-    json(conn, 409, %{
-      error: "machine_offline",
-      message: "That Monoid workspace is offline. Try again when it is back, or choose another."
-    })
+    message =
+      if zh_conn?(conn),
+        do: "该 Monoid 工作区当前离线，请待恢复后再试或选择其他工作区。",
+        else: "That Monoid workspace is offline. Try again when it is back, or choose another."
+
+    json(conn, 409, %{error: "machine_offline", message: message})
   end
 
   defp error(conn, {:error, :work_device_offline}) do
     Logger.info("window task refused reason=:work_device_offline")
 
-    json(conn, 409, %{
-      error: "machine_offline",
-      message: "That computer is offline. Try again when it is back, or choose another."
-    })
+    message =
+      if zh_conn?(conn),
+        do: "该电脑当前离线，请待恢复后再试或选择其他设备。",
+        else: "That computer is offline. Try again when it is back, or choose another."
+
+    json(conn, 409, %{error: "machine_offline", message: message})
   end
 
   defp error(conn, {:error, :work_device_not_found}) do
     Logger.info("window task refused reason=:work_device_not_found")
 
-    json(conn, 409, %{
-      error: "refused",
-      message: "That computer is not one of your connected computers in this workspace."
-    })
+    message =
+      if zh_conn?(conn),
+        do: "该电脑未连接到当前工作区，请重新选择设备。",
+        else: "That computer is not one of your connected computers in this workspace."
+
+    json(conn, 409, %{error: "refused", message: message})
   end
 
   defp error(conn, {:error, {:runs_on, :device_offline, _source} = reason}) do
     Logger.info("window task refused reason=#{inspect(reason)}")
 
-    json(conn, 409, %{
-      error: "machine_offline",
-      message: "That Monoid workspace is offline. Try again when it is back, or choose another."
-    })
+    message =
+      if zh_conn?(conn),
+        do: "该 Monoid 工作区当前离线，请待恢复后再试或选择其他工作区。",
+        else: "That Monoid workspace is offline. Try again when it is back, or choose another."
+
+    json(conn, 409, %{error: "machine_offline", message: message})
   end
 
   defp error(conn, {:error, {:billing_unavailable, decision}}) do
@@ -327,7 +335,9 @@ defmodule CommaWeb.WindowTasks do
   # Anything else may pass when the same request comes again, and may even have
   # made the Task, so the window tries again under the same client_request_id.
   defp error(conn, {:error, reason}) do
-    case SalixIM.ModelMentionTask.refusal_message(reason) do
+    locale = Comma.Locale.resolve(conn.assigns[:comma_user], conn)
+
+    case SalixIM.ModelMentionTask.refusal_message(reason, locale: locale) do
       {:ok, message} ->
         Logger.info("window task refused reason=#{inspect(reason)}")
         json(conn, 409, %{error: "refused", message: message})
@@ -337,6 +347,9 @@ defmodule CommaWeb.WindowTasks do
         json(conn, 503, %{error: "task_unavailable"})
     end
   end
+
+  defp zh_conn?(conn),
+    do: Comma.Locale.zh?(Comma.Locale.resolve(conn.assigns[:comma_user], conn))
 
   defp json(conn, status, body) do
     conn

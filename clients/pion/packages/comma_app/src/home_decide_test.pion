@@ -384,7 +384,7 @@ test "Home Spaces: P-491 failed Home attachment preserves review and inline foll
 
 test "decisions: what is asked of Comma about a card names it and its link" {
   debug_assert(decide_ask_about("Ship Q4", "https://example.com/q4", "Wait until Friday", false) == "Wait until Friday\n\n(About “Ship Q4” https://example.com/q4)", "in English")
-  debug_assert(decide_ask_about("发版", "https://example.com/q4", "改到周五", true) == "改到周五\n\n（关于待拍板「发版」 https://example.com/q4）", "in Chinese")
+  debug_assert(decide_ask_about("发版", "https://example.com/q4", "改到周五", true) == "改到周五\n\n（关于待拍板“发版” https://example.com/q4）", "in Chinese")
 }
 
 test "decisions: the arrows move from card to card, E leaves the one they are on, Undo puts it back under them, and a card asked for is brought to the top" {

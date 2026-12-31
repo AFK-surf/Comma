@@ -636,7 +636,7 @@ test "paste: ⌘V alone where a message is written reads the clipboard; elsewher
   let b = signed_in_bridge()
   let held : Array[comma_host::ClipSaid] = []
   for _i in 0..<4 {
-    held.push(comma_host::ClipSaid::{ text: "", png: Bytes::new(0), files: [("a.txt", "a".to_bytes())], picture_problem: "" })
+    held.push(comma_host::ClipSaid::{ text: "", png: Bytes::new(0), files: [("a.txt", "a".to_bytes())], folders: [], picture_problem: "" })
   }
   let clip = comma_host::install_clipboard(b, port=comma_host::fake_clip_port(held, []))
   let cmd = ui::mod_cmd

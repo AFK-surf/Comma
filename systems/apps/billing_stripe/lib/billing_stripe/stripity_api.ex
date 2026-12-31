@@ -69,7 +69,7 @@ defmodule BillingStripe.StripityAPI do
 
   @impl true
   def update_price(id, params, opts) do
-    # Bound the SDK's retries while the Admin command holds its database locks.
+    # Bound the SDK's retries for each Admin sale attempt.
     task = SystemsRuntime.Task.async(fn -> Stripe.Price.update(id, params, opts) end)
 
     case SystemsRuntime.Task.yield(task, 12_000) ||

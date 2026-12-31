@@ -22,15 +22,24 @@ defmodule Comma.HomeOnboarding do
 
   require Logger
 
-  alias Comma.HomeOnboarding.{Geo, Holidays, Weather}
+  alias Comma.HomeOnboarding.{Geo, Holidays, Monoid, Weather}
   alias Comma.PluginInstallations
-  alias SalixStore.{DynamicUIView, HomeWidgets}
+  alias SalixStore.{DynamicUIView, HomeWidgets, Ids, StillfailStations}
 
   @whitelisted_slugs MapSet.new(~w(
     google google-workspace github slack linear notion feishu lark figma zoom
   ))
 
-  @ephemeral_seed_keys MapSet.new(["default:weather", "default:next_holiday"])
+  @doc "Single source of truth for system-managed live-projected onboarding seed keys."
+  @spec ephemeral_seed_keys() :: [String.t()]
+  def ephemeral_seed_keys, do: HomeWidgets.ephemeral_seed_keys()
+
+  @doc "Whether `seed_key` is a system-managed live-projected onboarding seed key."
+  @spec ephemeral_seed_key?(String.t() | term()) :: boolean()
+  def ephemeral_seed_key?(seed_key) when is_binary(seed_key),
+    do: seed_key in ephemeral_seed_keys()
+
+  def ephemeral_seed_key?(_), do: false
 
   @doc "Whether `plugin_slug` is an explicitly whitelisted content integration."
   @spec supported_plugin_slug?(String.t() | term()) :: boolean()
@@ -107,6 +116,87 @@ defmodule Comma.HomeOnboarding do
   def cleanup_for_uninstalled_plugin(_workspace, _plugin_slug, _opts), do: {:ok, 0}
 
   @doc """
+  Idempotently seeds the preset `app:monoid` widget when `workspace_or_group_id`
+  has at least one paired Monoid (`still.fail`) workspace. Uses
+  `only_if_onboarding_home?: false` so both fresh empty Homes and existing
+  workspaces connecting Monoid for the first time receive the card, while still
+  respecting `dismissed_seed_keys` and deduplicating active cards.
+  """
+  @spec seed_monoid_if_connected(map() | String.t(), keyword()) ::
+          {:ok, [map()]} | {:error, term()}
+  def seed_monoid_if_connected(workspace_or_group_id, opts \\ [])
+
+  def seed_monoid_if_connected(workspace_or_group_id, opts) when is_list(opts) do
+    group_id = resolve_group_id(workspace_or_group_id)
+
+    if is_nil(group_id) or not monoid_connected?(group_id, opts) do
+      {:ok, []}
+    else
+      # Always persist a viewer-neutral empty template; never write any member's
+      # personal sessions into the shared `home_widgets` row.
+      spec = Monoid.seed_widget_spec()
+
+      HomeWidgets.seed_widgets(group_id, [spec],
+        only_if_onboarding_home?: false,
+        mark_defaults_seeded?: false
+      )
+    end
+  rescue
+    e ->
+      Logger.warning(
+        "HomeOnboarding.seed_monoid_if_connected failed open: #{inspect(e.__struct__)}"
+      )
+
+      {:ok, []}
+  end
+
+  def seed_monoid_if_connected(_workspace, _opts), do: {:ok, []}
+
+  @doc """
+  Archives an unedited (`view_rev == 1`, `loop_id == nil`) preset `app:monoid`
+  card when the Group no longer has any `still.fail` station, without writing
+  to `dismissed_seed_keys` so reconnecting Monoid later re-seeds cleanly.
+  """
+  @spec cleanup_monoid_if_disconnected(map() | String.t(), keyword()) ::
+          {:ok, non_neg_integer()} | {:error, term()}
+  def cleanup_monoid_if_disconnected(workspace_or_group_id, opts \\ [])
+
+  def cleanup_monoid_if_disconnected(workspace_or_group_id, opts) when is_list(opts) do
+    group_id = resolve_group_id(workspace_or_group_id)
+
+    if is_nil(group_id) do
+      {:ok, 0}
+    else
+      has_claimed? =
+        case Keyword.fetch(opts, :has_stillfail_station?) do
+          {:ok, bool} when is_boolean(bool) ->
+            bool
+
+          _ ->
+            case has_claimed_stillfail_workspace?(group_id) do
+              {:ok, bool} -> bool
+              _ -> true
+            end
+        end
+
+      if has_claimed? do
+        {:ok, 0}
+      else
+        HomeWidgets.archive_unedited_seeded_widgets(group_id, [Monoid.seed_key()])
+      end
+    end
+  rescue
+    e ->
+      Logger.warning(
+        "HomeOnboarding.cleanup_monoid_if_disconnected failed open: #{inspect(e.__struct__)}"
+      )
+
+      {:ok, 0}
+  end
+
+  def cleanup_monoid_if_disconnected(_workspace, _opts), do: {:ok, 0}
+
+  @doc """
   Seeds the two zero-auth default `1×1` widgets (`default:weather`, `default:next_holiday`)
   into the default Space when `defaults_seeded_at` is nil and the workspace has no
   non-builtin widget history.
@@ -159,13 +249,22 @@ defmodule Comma.HomeOnboarding do
 
   def reconcile_layout(workspace, layout, geo_or_fun, opts)
       when is_map(workspace) and is_map(layout) and is_list(opts) do
+    group_id = resolve_group_id(workspace)
+    widgets = Map.get(layout, "widgets") || []
+    dismissed_seed_keys = MapSet.new(Map.get(layout, "dismissed_seed_keys") || [])
+
+    # Compensate stale untouched `app:monoid` cards even before `defaults_seeded_at`
+    # is stamped (e.g., if a cascaded borrowing unlink happened while no observer ran).
+    {widgets, archived_stale_monoid?} =
+      compensate_disconnected_monoid(group_id, widgets, opts)
+
     if not is_nil(Map.get(layout, "defaults_seeded_at")) do
-      :noop
+      case reconcile_connected_monoid(group_id, widgets, dismissed_seed_keys, opts) do
+        :noop when archived_stale_monoid? -> {:seeded, []}
+        other -> other
+      end
     else
-      group_id = resolve_group_id(workspace)
       workspace_id = workspace["id"]
-      widgets = Map.get(layout, "widgets") || []
-      dismissed_seed_keys = MapSet.new(Map.get(layout, "dismissed_seed_keys") || [])
       dismissed_builtins = MapSet.new(Map.get(layout, "dismissed_builtin_types") || [])
 
       onboarding_home? =
@@ -180,7 +279,11 @@ defmodule Comma.HomeOnboarding do
 
       if not onboarding_home? do
         _ = HomeWidgets.mark_defaults_seeded(group_id)
-        :noop
+
+        case reconcile_connected_monoid(group_id, widgets, dismissed_seed_keys, opts) do
+          :noop when archived_stale_monoid? -> {:seeded, []}
+          other -> other
+        end
       else
         viewer_locale = locale(opts)
         geo = Map.put(normalize_geo(resolve_lazy_geo(geo_or_fun)), :locale, viewer_locale)
@@ -219,13 +322,21 @@ defmodule Comma.HomeOnboarding do
                  MapSet.member?(dismissed_builtins, bt))
           end)
 
-        combined_specs = default_specs ++ plugin_specs
+        monoid_specs =
+          if monoid_connected?(group_id, opts) do
+            [Monoid.seed_widget_spec()]
+          else
+            []
+          end
+
+        combined_specs = default_specs ++ plugin_specs ++ monoid_specs
 
         case HomeWidgets.seed_widgets(group_id, combined_specs,
                only_if_onboarding_home?: true,
                mark_defaults_seeded?: true
              ) do
           {:ok, [_ | _] = inserted} -> {:seeded, inserted}
+          _ when archived_stale_monoid? -> {:seeded, []}
           _ -> :noop
         end
       end
@@ -246,7 +357,7 @@ defmodule Comma.HomeOnboarding do
     geo =
       if Enum.any?(
            widgets,
-           &(untouched?(&1) and MapSet.member?(@ephemeral_seed_keys, &1["seed_key"]))
+           &(untouched?(&1) and &1["seed_key"] in ["default:weather", "default:next_holiday"])
          ),
          do: resolve_lazy_geo(geo_or_fun)
 
@@ -258,8 +369,9 @@ defmodule Comma.HomeOnboarding do
   def refresh_ephemeral_layout(layout, _, _), do: layout
 
   @doc """
-  Returns true when `widget` is an active, system-managed `default:weather` or
-  `default:next_holiday` onboarding widget whose view has not been edited by a user or agent.
+  Returns true when `widget` is an active, system-managed ephemeral onboarding
+  widget (`ephemeral_seed_keys/0`) whose view has not been edited by a user or
+  agent.
   """
   @spec ephemeral_unmodified?(map()) :: boolean()
   def ephemeral_unmodified?(%{"seed_key" => sk} = widget) when is_binary(sk) do
@@ -269,7 +381,7 @@ defmodule Comma.HomeOnboarding do
       view_rev = widget["view_rev"] || 1
       ephemeral_rev = get_in(widget, ["state_json", "_ephemeral_view_rev"])
 
-      MapSet.member?(@ephemeral_seed_keys, sk) and
+      ephemeral_seed_key?(sk) and
         is_nil(widget["ui_ref"]) and
         (view_rev == 1 or ephemeral_rev == view_rev)
     end
@@ -307,7 +419,18 @@ defmodule Comma.HomeOnboarding do
   def project_widget(widget, geo_or_fun, opts \\ []) do
     if untouched?(widget), do: project_starter(widget, geo_or_fun, opts), else: widget
   rescue
-    _ -> widget
+    _ ->
+      if is_map(widget) and widget["seed_key"] == Monoid.seed_key() and
+           ephemeral_unmodified?(widget) do
+        fallback = Monoid.seed_widget_spec(opts)
+
+        widget
+        |> Map.merge(Map.take(fallback, ~w(ui_payload state_json)))
+        |> Map.put("title", projected_title(widget, fallback))
+        |> Map.put("icon", projected_icon(widget, fallback))
+      else
+        widget
+      end
   end
 
   defp project_starter(%{"kind" => "builtin", "builtin_type" => "meetings"} = widget, _, opts) do
@@ -319,6 +442,13 @@ defmodule Comma.HomeOnboarding do
   end
 
   defp project_starter(widget, geo_or_fun, opts) do
+    opts =
+      if Keyword.has_key?(opts, :group_id) do
+        opts
+      else
+        Keyword.put(opts, :group_id, widget["workspace_id"])
+      end
+
     with %{} = spec <- starter(widget["seed_key"], geo_or_fun, opts) do
       projected =
         widget
@@ -351,6 +481,7 @@ defmodule Comma.HomeOnboarding do
   end
 
   defp default_title?(%{"seed_key" => "app:feishu"}, title), do: title in ["Feishu", "飞书"]
+  defp default_title?(%{"seed_key" => "app:monoid"}, title), do: title == "Monoid"
 
   defp default_title?(%{"seed_key" => "default:weather"} = widget, title) do
     case get_in(widget, ["state_json", "city"]) do
@@ -378,6 +509,10 @@ defmodule Comma.HomeOnboarding do
     Holidays.build_widget_spec(location, opts[:now] || SystemsClock.utc_now())
   end
 
+  defp starter("app:monoid", _geo, opts) do
+    Monoid.build_widget_spec(Keyword.get(opts, :group_id), opts)
+  end
+
   defp starter("app:gmail" = key, _, opts) do
     Enum.find(plugin_specs("google", nil, opts), &(&1["seed_key"] == key))
   end
@@ -390,6 +525,46 @@ defmodule Comma.HomeOnboarding do
 
   defp locale(opts),
     do: Comma.Locale.normalize(opts[:locale]) || Comma.Locale.resolve(opts[:user], nil)
+
+  @doc "Resolve only app cards for the requested integrations. Meetings stays on Home."
+  def create_space(workspace, %{"onboarding" => config} = params, opts) do
+    with %{"plugin_slugs" => slugs} when is_list(slugs) <- config,
+         true <- Map.keys(config) -- ~w(plugin_slugs only_if_first_custom_space) == [],
+         first? when is_boolean(first?) <- Map.get(config, "only_if_first_custom_space", false),
+         true <- length(slugs) <= 32,
+         slugs = slugs |> Enum.map(&normalize_slug/1) |> Enum.uniq(),
+         true <- Enum.all?(slugs, &MapSet.member?(@whitelisted_slugs, &1)),
+         true <- Map.keys(params) -- ~w(id name icon theme sort_order onboarding) == [] do
+      specs = selected_apps(slugs, opts)
+
+      # Resolve Comma data before Salix locks the workspace. Only a missing seed needs it.
+      connected_keys =
+        if specs == [] do
+          {:ok, MapSet.new()}
+        else
+          with {:ok, ids} <- PluginInstallations.installed_plugin_ids(workspace["id"]) do
+            {:ok, ids |> selected_apps(opts) |> MapSet.new(& &1["seed_key"])}
+          end
+        end
+
+      HomeWidgets.create_onboarding_space(
+        resolve_group_id(workspace),
+        params,
+        first?,
+        specs,
+        connected_keys
+      )
+    else
+      _ -> {:error, :invalid_arguments}
+    end
+  end
+
+  defp selected_apps(slugs, opts) do
+    slugs
+    |> Enum.flat_map(&plugin_specs(&1, nil, opts))
+    |> Enum.filter(&String.starts_with?(&1["seed_key"], "app:"))
+    |> Enum.uniq_by(& &1["seed_key"])
+  end
 
   @doc "Starter cards for a supported integration."
   def plugin_specs(plugin_slug, _plugin_meta \\ nil, opts \\ []) when is_binary(plugin_slug) do
@@ -573,6 +748,22 @@ defmodule Comma.HomeOnboarding do
     }
   end
 
+  defp app_starter_attrs("app:monoid", zh) do
+    %{
+      seed_key: "app:monoid",
+      size: "medium",
+      title: "Monoid",
+      icon: "monoid",
+      subtitle: if(zh, do: "待我处理与运行中会话", else: "Needs you & running sessions"),
+      body: if(zh, do: "已连接，随时同步最新会话状态。", else: "Connected — live session status."),
+      request:
+        if(zh,
+          do: "调用 internal.station_task.list（source: \"stillfail\"）获取当前 Monoid 工作区中待我处理与进行中的最新会话状态并更新此小组件。",
+          else: "Call internal.station_task.list (source: \"stillfail\") to fetch the latest Monoid sessions waiting on me or currently running and update this widget."
+        )
+    }
+  end
+
   defp app_starter_attrs("app:zoom", zh) do
     %{
       seed_key: "app:zoom",
@@ -653,6 +844,102 @@ defmodule Comma.HomeOnboarding do
       "state_json" => state
     }
   end
+
+  defp compensate_disconnected_monoid(group_id, widgets, opts) do
+    monoid_key = Monoid.seed_key()
+
+    active_monoid =
+      Enum.find(widgets, fn w ->
+        w["phase"] != "archived" and w["seed_key"] == monoid_key
+      end)
+
+    if is_binary(group_id) and group_id != "" and is_map(active_monoid) and
+         ephemeral_unmodified?(active_monoid) and monoid_definitely_disconnected?(group_id, opts) do
+      case HomeWidgets.archive_unedited_seeded_widgets(group_id, [monoid_key]) do
+        {:ok, count} when count > 0 ->
+          remaining = Enum.reject(widgets, &(&1["id"] == active_monoid["id"]))
+          {remaining, true}
+
+        _ ->
+          {widgets, false}
+      end
+    else
+      {widgets, false}
+    end
+  end
+
+  defp reconcile_connected_monoid(group_id, widgets, dismissed_seed_keys, opts) do
+    monoid_key = Monoid.seed_key()
+
+    active_monoid =
+      Enum.find(widgets, fn w ->
+        w["phase"] != "archived" and w["seed_key"] == monoid_key
+      end)
+
+    cond do
+      is_nil(group_id) ->
+        :noop
+
+      is_map(active_monoid) ->
+        :noop
+
+      MapSet.member?(dismissed_seed_keys, monoid_key) ->
+        :noop
+
+      not monoid_connected?(group_id, opts) ->
+        :noop
+
+      true ->
+        spec = Monoid.seed_widget_spec()
+
+        case HomeWidgets.seed_widgets(group_id, [spec],
+               only_if_onboarding_home?: false,
+               mark_defaults_seeded?: false
+             ) do
+          {:ok, [_ | _] = inserted} -> {:seeded, inserted}
+          _ -> :noop
+        end
+    end
+  end
+
+  defp monoid_definitely_disconnected?(group_id, opts) do
+    case Keyword.fetch(opts, :monoid_connected?) do
+      {:ok, false} ->
+        true
+
+      {:ok, true} ->
+        false
+
+      _ ->
+        case has_claimed_stillfail_workspace?(group_id) do
+          {:ok, false} -> true
+          _ -> false
+        end
+    end
+  end
+
+  defp monoid_connected?(group_id, opts) do
+    case Keyword.fetch(opts, :monoid_connected?) do
+      {:ok, bool} when is_boolean(bool) ->
+        bool
+
+      _ ->
+        case has_claimed_stillfail_workspace?(group_id) do
+          {:ok, true} -> true
+          _ -> false
+        end
+    end
+  end
+
+  defp has_claimed_stillfail_workspace?(group_id) when is_binary(group_id) and group_id != "" do
+    if Ids.valid_group_id?(group_id) do
+      StillfailStations.has_claimed_workspace?(Ids.tenant_id_from_group!(group_id), group_id)
+    else
+      {:ok, false}
+    end
+  end
+
+  defp has_claimed_stillfail_workspace?(_), do: {:ok, false}
 
   defp fetch_installed_slugs(workspace_id, opts) do
     case Keyword.get(opts, :installed_plugin_ids) do

@@ -26,6 +26,8 @@ defmodule CommaWeb.MemberSourceTriggers do
   # the waiting read.
   @spacing_s 15
 
+  def spacing_s, do: @spacing_s
+
   @doc """
   Whether `toolkit`'s configured trigger covers every lane collected for it.
   Partial-coverage triggers (such as `OUTLOOK_MESSAGE_TRIGGER`, which watches

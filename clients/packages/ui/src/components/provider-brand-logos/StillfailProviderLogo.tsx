@@ -19,6 +19,15 @@ export function StillfailProviderLogo(props: ProviderBrandLogoProps) {
       xmlns="http://www.w3.org/2000/svg"
     >
       <rect width="32" height="32" rx="7.2" fill="#1C1D20" />
+      <rect
+        x="0.5"
+        y="0.5"
+        width="31"
+        height="31"
+        rx="6.7"
+        stroke="#FFFFFF"
+        strokeOpacity="0.14"
+      />
       <path
         d="M12.48 15.23C12.48 16.4 11.54 17.34 10.37 17.34C9.2 17.34 8.26 16.4 8.26 15.23C8.26 14.06 9.2 13.12 10.37 13.12C11.54 13.12 12.48 14.06 12.48 15.23Z"
         fill="#FFFFFF"

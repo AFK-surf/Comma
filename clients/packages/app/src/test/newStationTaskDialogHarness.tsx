@@ -1,3 +1,4 @@
+import { renderWithLocale } from "./renderWithLocale";
 import { createScriptedCore } from "@comma/test-utils/scripted-core";
 import { render, screen } from "@comma/test-utils/render";
 import { Toaster } from "@comma/ui/components/toast";
@@ -170,7 +171,7 @@ export const renderRequestDialog = (
           ? { workspace: "w1", targets, swarmTargets }
           : undefined,
   });
-  return render(core.wrap(dialog));
+  return renderWithLocale(core.wrap(dialog));
 };
 
 export const companyTargets = [

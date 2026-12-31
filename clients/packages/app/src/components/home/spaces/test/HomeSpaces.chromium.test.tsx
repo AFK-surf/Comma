@@ -1,3 +1,4 @@
+import { renderWithLocale } from "../../../../test/renderWithLocale";
 import {
   CoreProvider,
   type CoreClient,
@@ -113,6 +114,8 @@ const viewOf = (widget: HomeWidgetRecord): HomeWidgetView | undefined =>
         renderBody: (size) =>
           widget.id === "Form" ? (
             <Form />
+          ) : widget.id === "Long" && size === "large" ? (
+            <div style={{ height: 230 }}>Long large</div>
           ) : widget.ui ? (
             <p>{`${widget.id} ${size}`}</p>
           ) : null,
@@ -121,7 +124,7 @@ const viewOf = (widget: HomeWidgetRecord): HomeWidgetView | undefined =>
 function Home({ layout }: { layout: HomeLayoutAdapter }) {
   const [open, setOpen] = useState(false);
   return (
-    <CommaI18nProvider locale="en">
+    <>
       <SpaceChromeFrame>
         <SpaceChrome
           style={{
@@ -154,7 +157,7 @@ function Home({ layout }: { layout: HomeLayoutAdapter }) {
         </SpaceChrome>
       </SpaceChromeFrame>
       <Toaster />
-    </CommaI18nProvider>
+    </>
   );
 }
 const asked = vi.fn<SendToComma>();
@@ -183,9 +186,9 @@ async function home(...actions: HomeLayoutAction[]) {
   };
   for (const action of actions) layout.dispatch(action);
   layout.dispatch({ type: "space.activate", id: homeDefaultSpaceId });
-  render(<Home layout={layout} />);
+  const { switchLocale: setLocale } = renderWithLocale(<Home layout={layout} />);
   await frames(60);
-  return layout;
+  return Object.assign(layout, { setLocale });
 }
 
 /** Moves the UI clock on, then lets the browser lay out and its resize observers answer. */
@@ -428,11 +431,16 @@ it("puts back only the widget taken off: one sent to another Space since stays t
 });
 
 it("takes a widget off from a right click, and Undo puts it back where it was", async () => {
-  await home(...pages);
+  const { setLocale } = await home(...pages);
   const before = box(card("Weather"));
   await choose("Weather", "Remove");
   expect(screen.queryByRole("listitem", { name: "Weather" })).toBeNull();
   const undo = await noticed();
+  setLocale("zh-CN");
+  expect(screen.getByText("已移除“Weather”")).toBeInTheDocument();
+  expect(screen.getByRole("button", { name: "撤销" })).toBe(undo);
+  setLocale("en");
+  expect(screen.getByRole("button", { name: "Undo" })).toBe(undo);
   // The notice has slid in: a press does not chase it.
   for (const animation of document.getAnimations()) animation.finish();
   await act(() => userEvent.click(undo));
@@ -560,6 +568,150 @@ it("carries a widget over another and leaves the two in the new order", async ()
       .widgets.filter(({ kind }) => kind === "custom_ui")
       .map(({ id }) => id)
   ).toEqual(["Checks", "Weather"]);
+});
+
+const edit = async () => {
+  await act(() =>
+    userEvent.click(screen.getAllByTestId("home-space-dot")[0]!, { button: "right" })
+  );
+  await frames(20);
+  const menu = within(screen.getByTestId("home-space-menu"));
+  await act(async () => menu.getByText("Edit layout").click());
+  await frames(60);
+};
+/** Takes the widget's corner and pulls it `x` and `y` further, still held. */
+const pull = async (name: string, x: number, y: number) => {
+  const grip = within(card(name)).getByRole("button", { name: "Size" });
+  const { bottom, right } = box(card(name));
+  await fire(grip, "pointerdown", right, bottom);
+  await fire(window, "pointermove", right + x, bottom + y);
+  await frames(40);
+  return { x: right + x, y: bottom + y };
+};
+
+it("pulls a widget to medium, large, and back to small by its corner, the others making room before it is let go", async () => {
+  const layout = await home(...pages);
+  await edit();
+  const sizes = () => layout.state().widgets.map(({ id, size }) => `${id} ${size}`);
+  const saved = sizes();
+  const cell = box(card("Weather")).width;
+  const top = box(card("Checks")).top;
+
+  // Short of half way it is as large as it is pulled, and takes no other size.
+  let at = await pull("Weather", 40, 30);
+  expect(box(card("Weather")).width).toBeCloseTo(cell + 40, 0);
+  expect(box(card("Weather")).height).toBeCloseTo(cell + 30, 0);
+  expect(screen.getByText("Weather small")).toBeVisible();
+  // Past half way across (without pulling down) turns into medium.
+  await fire(window, "pointermove", at.x + 80, at.y);
+  await frames(40);
+  expect(screen.getByText("Weather medium")).toBeVisible();
+  expect(box(card("Checks")).top).toBeGreaterThan(top + 100);
+  expect(sizes()).toEqual(saved);
+  await fire(window, "pointerup", at.x + 80, at.y);
+  await frames(60);
+  expect(box(card("Weather")).width).toBeCloseTo(cell * 2 + 12, 0);
+  expect(sizes()).toContain("Weather medium");
+
+  // Pulling down from medium turns into large.
+  at = await pull("Weather", 0, cell);
+  expect(screen.getByText("Weather large")).toBeVisible();
+  await fire(window, "pointerup", at.x, at.y);
+  await frames(60);
+  expect(sizes()).toContain("Weather large");
+
+  // Pulling left from large turns back to small.
+  at = await pull("Weather", -cell, 0);
+  expect(screen.getByText("Weather small")).toBeVisible();
+  await fire(window, "pointerup", at.x, at.y);
+  await frames(60);
+  expect(box(card("Weather")).width).toBeCloseTo(cell, 0);
+  expect(box(card("Checks")).top).toBeCloseTo(top, 0);
+  expect(sizes()).toContain("Weather small");
+});
+
+it("pulls the widget at the far side towards the near one, and Escape puts all back and goes on editing", async () => {
+  const layout = await home(...pages);
+  await edit();
+  const before = layout.state().widgets;
+  const was = box(card("Checks"));
+  const other = box(card("Weather"));
+  await pull("Checks", 100, 0);
+  expect(box(card("Checks")).right).toBeCloseTo(was.right, 0);
+  expect(box(card("Checks")).width).toBeCloseTo(was.width + 100, 0);
+  expect(box(card("Weather")).top).toBeGreaterThan(other.top);
+  await act(() => userEvent.keyboard("{Escape}"));
+  await frames(60);
+  expect(box(card("Checks"))).toEqual(was);
+  expect(box(card("Weather"))).toEqual(other);
+  expect(screen.getByText("Checks small")).toBeVisible();
+  expect(layout.state().widgets).toEqual(before);
+  expect(screen.getByTestId("home-space-edit-done")).toBeVisible();
+});
+
+it("leaves a widget's whole corner to be taken where the sidebar's edge lies over it", async () => {
+  await home(...pages);
+  const grip = within(card("Weather")).getByTestId("home-widget-grip");
+  const { bottom, right } = box(card("Weather"));
+  const seam = document.createElement("button");
+  seam.dataset.railSeam = "";
+  seam.style.cssText = `position:fixed;z-index:9;top:0;bottom:0;width:12px;left:${right - 4}px`;
+  document.body.append(seam);
+  try {
+    const beside = () => document.elementFromPoint(right - 2, bottom - 3);
+    expect(beside()).toBe(seam);
+    await act(() => userEvent.hover(card("Weather")));
+    expect(beside()).toBe(grip);
+    expect(document.elementFromPoint(right - 2, bottom - 60)).toBe(seam);
+    await act(() => userEvent.unhover(card("Weather")));
+    expect(beside()).toBe(seam);
+  } finally {
+    seam.remove();
+  }
+});
+
+it("resizes a widget by the corner that comes with the pointer, with the layout not edited", async () => {
+  const layout = await home(...pages);
+  const grip = within(card("Weather")).getByTestId("home-widget-grip");
+  await act(() => userEvent.hover(screen.getByTestId("fp-greeting-column")));
+  const { bottom: foot, right: end } = box(card("Weather"));
+  expect(document.elementFromPoint(end - 3, foot - 3)).not.toBe(grip);
+  await act(() => userEvent.hover(card("Weather")));
+  const { bottom, right } = box(card("Weather"));
+  expect(document.elementFromPoint(right - 3, bottom - 3)).toBe(grip);
+  const at = await pull("Weather", box(card("Weather")).width, 0);
+  await fire(window, "pointerup", at.x, at.y);
+  await frames(60);
+  expect(layout.state().widgets).toContainEqual(
+    expect.objectContaining({ id: "Weather", size: "medium" })
+  );
+  expect(screen.queryByTestId("home-space-edit-done")).toBeNull();
+});
+
+it("makes the room a long page will take while its widget is still pulled, and lands there", async () => {
+  await home(...pages, { type: "widget.add", widget: kept("Long") });
+  await edit();
+  const cell = box(card("Long")).width;
+  const at = await pull("Long", cell * 0.8, cell);
+  const made = box(card("Checks")).top;
+  expect(made).toBeGreaterThan(box(card("Long")).top + 230);
+  await fire(window, "pointerup", at.x, at.y);
+  await frames(60);
+  expect(box(card("Long")).bottom + 12).toBeCloseTo(made, 0);
+  expect(box(card("Checks")).top).toBeCloseTo(made, 0);
+});
+
+it("turns a widget's size from the keyboard at its corner", async () => {
+  await home(...pages);
+  await edit();
+  const grip = within(card("Weather")).getByRole("button", { name: "Size" });
+  grip.focus();
+  await act(() => userEvent.keyboard("{Enter}"));
+  await frames(60);
+  expect(screen.getByText("Weather medium")).toBeVisible();
+  await act(() => userEvent.keyboard("{Enter}"));
+  await frames(60);
+  expect(screen.getByText("Weather large")).toBeVisible();
 });
 
 it("holds the place of a page being made, and shows the page in it", async () => {
@@ -1384,7 +1536,7 @@ it("sizes responsive Medium/Large cards to natural bounded height, caps Small at
   expect(box(card("Overflow")).height).toBeLessThanOrEqual(380.5);
   expect(box(card("Overflow")).height).toBeGreaterThanOrEqual(360);
 
-  // 7. Edit layout size pill on a compact Large card never overlaps its title.
+  // 7. Edit layout corner grip on a compact Large card never overlaps its title.
   rerender(<Harness railWidth={width} rich={false} />);
   await frames(60);
   await act(() => userEvent.click(card("Gmail"), { button: "right" }));
@@ -1395,8 +1547,8 @@ it("sizes responsive Medium/Large cards to natural bounded height, caps Small at
   await frames(20);
   const gmailCard = card("Gmail");
   const titleEl = within(gmailCard).getByText("Gmail");
-  const sizeGroup = within(gmailCard).getByRole("group", { name: "Size" });
-  expect(box(sizeGroup).top).toBeGreaterThanOrEqual(box(titleEl).bottom - 1);
+  const gripEl = within(gmailCard).getByTestId("home-widget-grip");
+  expect(box(gripEl).top).toBeGreaterThanOrEqual(box(titleEl).bottom - 1);
 });
 
 function anchorWidgetBody(widget: HomeWidgetRecord, expanded: boolean) {

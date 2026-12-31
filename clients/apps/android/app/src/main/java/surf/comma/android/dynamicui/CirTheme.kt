@@ -177,6 +177,7 @@ internal class CirTheme(context: Context, val dark: Boolean) {
             "feishu" to setOf("feishu", "lark", "飞书"),
             "dropbox" to setOf("dropbox"),
             "hubspot" to setOf("hubspot"),
+            "monoid" to setOf("monoid", "stillfail", "still.fail"),
         )
 
         @ColorInt

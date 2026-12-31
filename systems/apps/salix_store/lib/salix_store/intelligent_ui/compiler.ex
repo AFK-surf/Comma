@@ -42,9 +42,17 @@ defmodule SalixStore.IntelligentUI.Compiler do
   @max_path_segments 16
   @max_summary_chars 4000
   @max_title_chars 200
-  @max_regular_metrics 2
-  @max_regular_list_items 4
-  @max_regular_actions 1
+  @max_small_metrics 2
+  @max_small_list_items 4
+  @max_small_actions 1
+  @max_medium_metrics 4
+  @max_medium_list_items 6
+  @max_medium_actions 2
+  @max_large_metrics 6
+  @max_large_list_items 12
+  @max_large_actions 4
+  @max_tile_count_cap 10_000
+  @zero_tile_counts %{metrics: 0, list_items: 0, actions: 0}
 
   @forbidden_keys MapSet.new(["__proto__", "constructor", "prototype"])
   @state_key_re ~r/\A[a-zA-Z_][a-zA-Z0-9_.]{0,63}\z/
@@ -68,11 +76,14 @@ defmodule SalixStore.IntelligentUI.Compiler do
   )
   @allowed_brand_icons ~w(
     github linear jira slack notion figma stripe google gmail google-calendar google-drive
-    google-meet zoom microsoft-teams outlook telegram wechat feishu dropbox hubspot
+    google-meet zoom microsoft-teams outlook telegram wechat feishu dropbox hubspot monoid
   )
   @icon_aliases %{
     "git-pull-request" => "git-pr",
-    "gcal" => "calendar"
+    "gcal" => "calendar",
+    "stillfail" => "monoid",
+    "still.fail" => "monoid",
+    "still-fail" => "monoid"
   }
   @allowed_icons MapSet.new(@allowed_glyph_icons ++ @allowed_brand_icons)
 
@@ -311,7 +322,7 @@ defmodule SalixStore.IntelligentUI.Compiler do
   - `:data` — external JSON map bound to `useData(...)` (overrides inline default)
   - `:summary` — explicit standalone plain-text summary (1..4000 chars)
   - `:title` — optional title override
-  - `:home_widget` — when `true`, enforces `$size == "regular"` tile budgets
+  - `:home_widget` — when `true`, enforces `$size == "small"` (legacy `"regular"`) tile budgets
   """
   @spec compile(String.t(), keyword()) :: {:ok, map()} | compile_error()
   def compile(source, opts \\ [])
@@ -4205,93 +4216,522 @@ defmodule SalixStore.IntelligentUI.Compiler do
     end
   end
 
-  # P0-4: O(N) topological evaluation of `$size == "regular"` visibility budgets
-  defp maybe_check_regular_budget(_cir, false), do: :ok
+  # P0-4: O(N) topological evaluation of `$size == "small"` (hard) and
+  # `"medium"` / `"large"` (soft advisory) visibility budgets.
+  defp maybe_check_small_budget(_cir, false), do: :ok
 
-  defp maybe_check_regular_budget(cir, true) do
-    exprs = cir["exprs"] || []
-    nodes = cir["nodes"] || []
-    root = cir["root"]
+  defp maybe_check_small_budget(cir, true) do
+    counts = count_tile_nodes(cir, "small")
 
-    # Precompute every expr[0..n-1] in ONE linear topological pass!
-    eval_table = eval_exprs_topological(exprs, "small")
-    nodes_tuple = List.to_tuple(nodes)
-
-    counts =
-      count_regular_nodes(root, nodes_tuple, eval_table, %{metrics: 0, list_items: 0, actions: 0})
+    match_hint =
+      "Use <Match small={...} medium={...} large={...} default={...}> to tailor each Home tile size."
 
     cond do
-      counts.metrics > @max_regular_metrics ->
+      counts.metrics > @max_small_metrics ->
         {:error, "layout",
-         "Regular tile budget exceeded: #{counts.metrics} Metric nodes (max #{@max_regular_metrics})",
-         "Gate extra metrics behind `$size != \"regular\"` or `<Match>`"}
+         "Small tile budget exceeded: #{counts.metrics} Metric nodes (max #{@max_small_metrics})",
+         match_hint}
 
-      counts.list_items > @max_regular_list_items ->
+      counts.list_items > @max_small_list_items ->
         {:error, "layout",
-         "Regular tile budget exceeded: #{counts.list_items} static list items (max #{@max_regular_list_items})",
-         "Gate extra list items behind `$size != \"regular\"` or `<Match>`"}
+         "Small tile budget exceeded: #{counts.list_items} static list items (max #{@max_small_list_items})",
+         match_hint}
 
-      counts.actions > @max_regular_actions ->
+      counts.actions > @max_small_actions ->
         {:error, "layout",
-         "Regular tile budget exceeded: #{counts.actions} interactive buttons (max #{@max_regular_actions})",
-         "Gate extra buttons behind `$size != \"regular\"` or `<Match>`"}
+         "Small tile budget exceeded: #{counts.actions} interactive buttons (max #{@max_small_actions})",
+         match_hint}
 
       true ->
         :ok
     end
   end
 
-  defp eval_exprs_topological(exprs, size_val) do
+  @doc """
+  Evaluates O(N) topological tile budgets for `medium` and `large` Home widget sizes
+  and returns soft advisory messages without rejecting compilation.
+
+  Options:
+  - `:home_widget` — when `false`, returns `[]` (unpinned Chat cards are unrestricted).
+  """
+  @spec tile_budget_advisories(term(), keyword()) :: [String.t()]
+  def tile_budget_advisories(cir, opts \\ [])
+
+  def tile_budget_advisories(cir, opts) when is_map(cir) and is_list(opts) do
+    if Keyword.get(opts, :home_widget, true) == true do
+      medium_counts = count_tile_nodes(cir, "medium")
+      large_counts = count_tile_nodes(cir, "large")
+
+      build_size_advisories("Medium", medium_counts, %{
+        metrics: @max_medium_metrics,
+        list_items: @max_medium_list_items,
+        actions: @max_medium_actions
+      }) ++
+        build_size_advisories("Large", large_counts, %{
+          metrics: @max_large_metrics,
+          list_items: @max_large_list_items,
+          actions: @max_large_actions
+        })
+    else
+      []
+    end
+  end
+
+  def tile_budget_advisories(_cir, _opts), do: []
+
+  defp build_size_advisories(label, counts, limits) do
+    match_hint =
+      "Use <Match small={...} medium={...} large={...} default={...}> to tailor each tile size (pass `widget_id` when updating an existing widget)."
+
+    []
+    |> maybe_append_advisory(
+      counts.metrics > limits.metrics,
+      "#{label} tile advisory: #{counts.metrics} Metric nodes (recommended max #{limits.metrics}). #{match_hint}"
+    )
+    |> maybe_append_advisory(
+      counts.list_items > limits.list_items,
+      "#{label} tile advisory: #{counts.list_items} static list items (recommended max #{limits.list_items}). #{match_hint}"
+    )
+    |> maybe_append_advisory(
+      counts.actions > limits.actions,
+      "#{label} tile advisory: #{counts.actions} interactive buttons (recommended max #{limits.actions}). #{match_hint}"
+    )
+  end
+
+  defp maybe_append_advisory(acc, false, _msg), do: acc
+  defp maybe_append_advisory(acc, true, msg), do: acc ++ [msg]
+
+  defp count_tile_nodes(cir, size_val) do
+    consts = cir["consts"] || []
+    exprs = cir["exprs"] || []
+    nodes = cir["nodes"] || []
+    handlers = cir["handlers"] || []
+    root = cir["root"]
+
+    if is_list(consts) and is_list(exprs) and is_list(nodes) and is_list(handlers) and
+         is_integer(root) and nodes != [] do
+      consts_tuple = List.to_tuple(consts)
+      exprs_tuple = List.to_tuple(exprs)
+      nodes_tuple = List.to_tuple(nodes)
+      handlers_tuple = List.to_tuple(handlers)
+
+      has_explicit_medium? =
+        cir_has_explicit_medium?(root, nodes_tuple, exprs_tuple, consts_tuple, handlers_tuple)
+
+      eval_ctx = %{
+        consts: consts_tuple,
+        exprs: exprs_tuple,
+        size: size_val,
+        explicit_medium?: has_explicit_medium?
+      }
+
+      # Precompute every expr[0..n-1] in ONE linear topological pass!
+      eval_table = eval_exprs_topological(exprs, eval_ctx)
+
+      {counts, _memo} =
+        count_nodes_for_size(
+          root,
+          nodes_tuple,
+          eval_table,
+          eval_ctx,
+          MapSet.new(),
+          %{}
+        )
+
+      counts
+    else
+      @zero_tile_counts
+    end
+  end
+
+  # Reachable scan parity with cirVm.ts `cirHasExplicitMedium`: ignores unreferenced orphan
+  # nodes/exprs and only treats reachable Match.cases["medium"] or reachable eq/neq comparing
+  # $size against "medium" as explicit medium authoring.
+  defp cir_has_explicit_medium?(root, nodes_tuple, exprs_tuple, consts_tuple, handlers_tuple) do
+    ctx = %{
+      nodes: nodes_tuple,
+      exprs: exprs_tuple,
+      consts: consts_tuple,
+      handlers: handlers_tuple
+    }
+
+    init_seen = %{nodes: MapSet.new(), exprs: MapSet.new(), handlers: MapSet.new()}
+    {found?, _seen} = medium_walk_node(root, 0, ctx, init_seen)
+    found?
+  end
+
+  defp medium_walk_node(idx, depth, ctx, seen)
+       when is_integer(idx) and depth <= @max_depth and idx >= 0 and idx < tuple_size(ctx.nodes) do
+    if MapSet.member?(seen.nodes, idx) do
+      {false, seen}
+    else
+      seen = %{seen | nodes: MapSet.put(seen.nodes, idx)}
+      node = elem(ctx.nodes, idx)
+
+      if is_map(node) do
+        medium_scan_node_fields(node, depth, ctx, seen)
+      else
+        {false, seen}
+      end
+    end
+  end
+
+  defp medium_walk_node(_idx, _depth, _ctx, seen), do: {false, seen}
+
+  defp medium_scan_node_fields(node, depth, ctx, seen) do
+    checks = [
+      fn s ->
+        if is_nil(node["when"]),
+          do: {false, s},
+          else: medium_scan_expr_slot(node["when"], 0, ctx, s)
+      end,
+      fn s ->
+        if is_nil(node["onPress"]),
+          do: {false, s},
+          else: medium_scan_handler(node["onPress"], ctx, s)
+      end,
+      fn s ->
+        if is_nil(node["onChange"]),
+          do: {false, s},
+          else: medium_scan_handler(node["onChange"], ctx, s)
+      end,
+      fn s ->
+        if is_nil(node["props"]),
+          do: {false, s},
+          else: medium_scan_props(node["props"], 0, ctx, s)
+      end,
+      fn s -> medium_scan_match_cases(node, depth, ctx, s) end,
+      fn s -> medium_scan_each(node["each"], depth, ctx, s) end,
+      fn s ->
+        medium_any_reduce(node["children"] || [], s, fn child_idx, acc ->
+          medium_walk_node(child_idx, depth + 1, ctx, acc)
+        end)
+      end
+    ]
+
+    medium_any_reduce(checks, seen, fn check, acc -> check.(acc) end)
+  end
+
+  defp medium_scan_match_cases(%{"type" => "Match", "cases" => cases}, depth, ctx, seen)
+       when is_map(cases) do
+    if Map.has_key?(cases, "medium") do
+      {true, seen}
+    else
+      targets =
+        cases
+        |> Map.values()
+        |> Enum.flat_map(fn
+          list when is_list(list) -> list
+          idx when is_integer(idx) -> [idx]
+          _ -> []
+        end)
+
+      medium_any_reduce(targets, seen, fn child_idx, acc ->
+        medium_walk_node(child_idx, depth + 1, ctx, acc)
+      end)
+    end
+  end
+
+  defp medium_scan_match_cases(_node, _depth, _ctx, seen), do: {false, seen}
+
+  defp medium_scan_each(%{} = each, depth, ctx, seen) do
+    checks = [
+      fn s ->
+        if is_nil(each["listExpr"]),
+          do: {false, s},
+          else: medium_scan_expr_slot(each["listExpr"], 0, ctx, s)
+      end,
+      fn s ->
+        if is_integer(each["templateNode"]),
+          do: medium_walk_node(each["templateNode"], depth + 1, ctx, s),
+          else: {false, s}
+      end
+    ]
+
+    medium_any_reduce(checks, seen, fn check, acc -> check.(acc) end)
+  end
+
+  defp medium_scan_each(_each, _depth, _ctx, seen), do: {false, seen}
+
+  defp medium_scan_props(_val, depth, _ctx, seen) when depth > @max_expr_depth, do: {false, seen}
+
+  defp medium_scan_props(%{"$expr" => slot}, _depth, ctx, seen) do
+    medium_scan_expr_slot(slot, 0, ctx, seen)
+  end
+
+  defp medium_scan_props(%{} = map, depth, ctx, seen) do
+    medium_any_reduce(Map.values(map), seen, fn v, acc ->
+      medium_scan_props(v, depth + 1, ctx, acc)
+    end)
+  end
+
+  defp medium_scan_props(list, depth, ctx, seen) when is_list(list) do
+    medium_any_reduce(list, seen, fn item, acc ->
+      medium_scan_props(item, depth + 1, ctx, acc)
+    end)
+  end
+
+  defp medium_scan_props(_val, _depth, _ctx, seen), do: {false, seen}
+
+  defp medium_scan_handler(h_idx, ctx, seen)
+       when is_integer(h_idx) and h_idx >= 0 and h_idx < tuple_size(ctx.handlers) do
+    if MapSet.member?(seen.handlers, h_idx) do
+      {false, seen}
+    else
+      seen = %{seen | handlers: MapSet.put(seen.handlers, h_idx)}
+      ops = elem(ctx.handlers, h_idx)
+
+      if is_list(ops) do
+        medium_any_reduce(ops, seen, fn op, acc -> medium_scan_handler_op(op, ctx, acc) end)
+      else
+        {false, seen}
+      end
+    end
+  end
+
+  defp medium_scan_handler(_h_idx, _ctx, seen), do: {false, seen}
+
+  defp medium_scan_handler_op(["set", _k, val_slot | _], ctx, seen) do
+    medium_scan_expr_slot(val_slot, 0, ctx, seen)
+  end
+
+  defp medium_scan_handler_op(["inc", _k | rest], ctx, seen) do
+    slots = rest |> Enum.take(3) |> Enum.reject(&is_nil/1)
+
+    medium_any_reduce(slots, seen, fn slot, acc ->
+      medium_scan_expr_slot(slot, 0, ctx, acc)
+    end)
+  end
+
+  defp medium_scan_handler_op([op, arg_slot | _], ctx, seen)
+       when op in ["copy", "request", "openUrl"] do
+    medium_scan_expr_slot(arg_slot, 0, ctx, seen)
+  end
+
+  defp medium_scan_handler_op(_op, _ctx, seen), do: {false, seen}
+
+  defp medium_scan_expr_id(id, depth, ctx, seen)
+       when is_integer(id) and depth <= @max_expr_depth and id >= 0 and id < tuple_size(ctx.exprs) do
+    if MapSet.member?(seen.exprs, id) do
+      {false, seen}
+    else
+      seen = %{seen | exprs: MapSet.put(seen.exprs, id)}
+      medium_scan_inline_expr(elem(ctx.exprs, id), depth + 1, ctx, seen)
+    end
+  end
+
+  defp medium_scan_expr_id(_id, _depth, _ctx, seen), do: {false, seen}
+
+  defp medium_scan_expr_slot(_slot, depth, _ctx, seen) when depth > @max_expr_depth,
+    do: {false, seen}
+
+  defp medium_scan_expr_slot(id, depth, ctx, seen) when is_integer(id) do
+    medium_scan_expr_id(id, depth, ctx, seen)
+  end
+
+  defp medium_scan_expr_slot(expr, depth, ctx, seen) do
+    medium_scan_inline_expr(expr, depth, ctx, seen)
+  end
+
+  defp medium_scan_inline_expr(_expr, depth, _ctx, seen) when depth > @max_expr_depth,
+    do: {false, seen}
+
+  defp medium_scan_inline_expr(%{"$expr" => slot}, depth, ctx, seen) do
+    medium_scan_expr_slot(slot, depth + 1, ctx, seen)
+  end
+
+  defp medium_scan_inline_expr(["const" | _], _depth, _ctx, seen), do: {false, seen}
+
+  defp medium_scan_inline_expr(["ref", id | _], depth, ctx, seen) when is_integer(id) do
+    medium_scan_expr_id(id, depth + 1, ctx, seen)
+  end
+
+  defp medium_scan_inline_expr([op, a, b | rest], depth, ctx, seen) when op in ["eq", "neq"] do
+    explicit? =
+      (deref_size_env?(a, ctx.exprs) and
+         deref_const_string(b, ctx.exprs, ctx.consts) == "medium") or
+        (deref_size_env?(b, ctx.exprs) and
+           deref_const_string(a, ctx.exprs, ctx.consts) == "medium")
+
+    if explicit? do
+      {true, seen}
+    else
+      medium_any_reduce([a, b | rest], seen, fn arg, acc ->
+        medium_scan_inline_expr(arg, depth + 1, ctx, acc)
+      end)
+    end
+  end
+
+  defp medium_scan_inline_expr([op, list_arg, cb_arg | rest], depth, ctx, seen)
+       when op in ["filter", "map", "sortBy"] do
+    steps = [
+      fn s -> medium_scan_inline_expr(list_arg, depth + 1, ctx, s) end,
+      fn s -> medium_scan_expr_slot(cb_arg, depth + 1, ctx, s) end,
+      fn s ->
+        medium_any_reduce(rest, s, fn arg, acc ->
+          medium_scan_inline_expr(arg, depth + 1, ctx, acc)
+        end)
+      end
+    ]
+
+    medium_any_reduce(steps, seen, fn step, acc -> step.(acc) end)
+  end
+
+  defp medium_scan_inline_expr([_op | args], depth, ctx, seen) when is_list(args) do
+    medium_any_reduce(args, seen, fn arg, acc ->
+      medium_scan_inline_expr(arg, depth + 1, ctx, acc)
+    end)
+  end
+
+  defp medium_scan_inline_expr(_expr, _depth, _ctx, seen), do: {false, seen}
+
+  defp medium_any_reduce(enum, seen, fun) do
+    Enum.reduce_while(enum, {false, seen}, fn item, {false, acc_seen} ->
+      case fun.(item, acc_seen) do
+        {true, next_seen} -> {:halt, {true, next_seen}}
+        {false, next_seen} -> {:cont, {false, next_seen}}
+      end
+    end)
+  end
+
+  defp deref_cir_expr(expr, exprs_tuple, hops \\ 0)
+
+  defp deref_cir_expr(["ref", id], exprs_tuple, hops)
+       when is_integer(id) and id >= 0 and id < tuple_size(exprs_tuple) and hops < 8 do
+    deref_cir_expr(elem(exprs_tuple, id), exprs_tuple, hops + 1)
+  end
+
+  defp deref_cir_expr(expr, _exprs_tuple, _hops), do: expr
+
+  defp deref_size_env?(expr, exprs_tuple) do
+    deref_cir_expr(expr, exprs_tuple) == ["env", "size"]
+  end
+
+  defp deref_const_string(expr, exprs_tuple, consts_tuple) do
+    case deref_cir_expr(expr, exprs_tuple) do
+      s when is_binary(s) ->
+        s
+
+      ["const", idx] when is_integer(idx) and idx >= 0 and idx < tuple_size(consts_tuple) ->
+        case elem(consts_tuple, idx) do
+          s when is_binary(s) -> s
+          _ -> nil
+        end
+
+      _ ->
+        nil
+    end
+  end
+
+  defp normalize_view_size("regular"), do: "small"
+  defp normalize_view_size(s), do: s
+
+  defp view_size_matches?(actual, candidate, has_explicit_medium?)
+       when is_binary(actual) and is_binary(candidate) do
+    norm = normalize_view_size(candidate)
+
+    cond do
+      actual == norm -> true
+      actual == "medium" and not has_explicit_medium? and norm == "small" -> true
+      true -> false
+    end
+  end
+
+  defp eval_exprs_topological(exprs, eval_ctx) do
     {table, _} =
       Enum.reduce(exprs, {%{}, 0}, fn expr, {acc, idx} ->
-        val = eval_size_expr_fast(expr, acc, size_val)
+        val = eval_size_expr_fast(expr, acc, eval_ctx)
         {Map.put(acc, idx, val), idx + 1}
       end)
 
     table
   end
 
-  defp eval_size_expr_fast(["env", "size"], _table, size_val), do: {:known, size_val}
+  defp eval_size_expr_fast(["env", "size"], _table, eval_ctx), do: {:known, eval_ctx.size}
 
-  defp eval_size_expr_fast(["ref", id], table, _size_val) when is_integer(id),
+  defp eval_size_expr_fast(["const", idx], _table, eval_ctx)
+       when is_integer(idx) and idx >= 0 and idx < tuple_size(eval_ctx.consts),
+       do: {:known, elem(eval_ctx.consts, idx)}
+
+  defp eval_size_expr_fast(["ref", id], table, _eval_ctx) when is_integer(id),
     do: Map.get(table, id, :unknown)
 
-  defp eval_size_expr_fast(v, _table, _size_val)
+  defp eval_size_expr_fast(v, _table, _eval_ctx)
        when is_nil(v) or is_boolean(v) or is_number(v) or is_binary(v),
        do: {:known, v}
 
-  defp eval_size_expr_fast(["eq", a, b], table, size_val) do
-    case {eval_size_expr_fast(a, table, size_val), eval_size_expr_fast(b, table, size_val)} do
+  defp eval_size_expr_fast([op, a, b], table, eval_ctx) when op in ["eq", "neq"] do
+    case {eval_size_expr_fast(a, table, eval_ctx), eval_size_expr_fast(b, table, eval_ctx)} do
       {{:known, x}, {:known, y}} ->
-        {:known, normalize_cir_size_cmp(x, a, b) === normalize_cir_size_cmp(y, a, b)}
+        same =
+          cond do
+            deref_size_env?(a, eval_ctx.exprs) and is_binary(y) ->
+              view_size_matches?(eval_ctx.size, y, eval_ctx.explicit_medium?)
+
+            deref_size_env?(b, eval_ctx.exprs) and is_binary(x) ->
+              view_size_matches?(eval_ctx.size, x, eval_ctx.explicit_medium?)
+
+            true ->
+              x === y
+          end
+
+        {:known, if(op == "eq", do: same, else: not same)}
 
       _ ->
         :unknown
     end
   end
 
-  defp eval_size_expr_fast(["neq", a, b], table, size_val) do
-    case {eval_size_expr_fast(a, table, size_val), eval_size_expr_fast(b, table, size_val)} do
-      {{:known, x}, {:known, y}} ->
-        {:known, normalize_cir_size_cmp(x, a, b) !== normalize_cir_size_cmp(y, a, b)}
+  defp eval_size_expr_fast(["includes", hay, needle], table, eval_ctx) do
+    case {eval_size_expr_fast(hay, table, eval_ctx), eval_size_expr_fast(needle, table, eval_ctx)} do
+      {{:known, h}, {:known, n}} when is_list(h) ->
+        {:known, Enum.any?(Enum.take(h, 256), &(&1 === n))}
+
+      {{:known, h}, {:known, n}} ->
+        {:known, String.contains?(summary_to_str(h), summary_to_str(n))}
 
       _ ->
         :unknown
     end
   end
 
-  defp eval_size_expr_fast(["not", a], table, size_val) do
-    case eval_size_expr_fast(a, table, size_val) do
+  defp eval_size_expr_fast(["concat" | parts], table, eval_ctx) do
+    Enum.reduce_while(parts, {:known, []}, fn part, {:known, acc} ->
+      case eval_size_expr_fast(part, table, eval_ctx) do
+        {:known, v} -> {:cont, {:known, [summary_to_str(v) | acc]}}
+        _ -> {:halt, :unknown}
+      end
+    end)
+    |> case do
+      {:known, chunks_rev} ->
+        joined = chunks_rev |> Enum.reverse() |> IO.iodata_to_binary()
+        {:known, String.slice(joined, 0, @max_summary_chars)}
+
+      _ ->
+        :unknown
+    end
+  end
+
+  defp eval_size_expr_fast(["not", a], table, eval_ctx) do
+    case eval_size_expr_fast(a, table, eval_ctx) do
       {:known, x} -> {:known, not cir_truthy?(x)}
+      :truthy -> {:known, false}
+      :falsy -> {:known, true}
       :unknown -> :unknown
     end
   end
 
-  defp eval_size_expr_fast(["and" | args], table, size_val) do
-    Enum.reduce_while(args, {:known, true}, fn arg, _acc ->
-      case eval_size_expr_fast(arg, table, size_val) do
+  defp eval_size_expr_fast(["and" | args], table, eval_ctx) do
+    Enum.reduce_while(args, {:known, true}, fn arg, acc ->
+      case eval_size_expr_fast(arg, table, eval_ctx) do
         {:known, v} ->
-          if cir_truthy?(v), do: {:cont, {:known, true}}, else: {:halt, {:known, false}}
+          if cir_truthy?(v), do: {:cont, acc}, else: {:halt, {:known, false}}
+
+        :truthy ->
+          {:cont, acc}
+
+        :falsy ->
+          {:halt, {:known, false}}
 
         :unknown ->
           {:cont, :unknown}
@@ -4299,39 +4739,68 @@ defmodule SalixStore.IntelligentUI.Compiler do
     end)
   end
 
-  defp eval_size_expr_fast(["or" | args], table, size_val) do
+  defp eval_size_expr_fast(["or" | args], table, eval_ctx) do
     Enum.reduce_while(args, {:known, false}, fn arg, acc ->
-      case eval_size_expr_fast(arg, table, size_val) do
-        {:known, v} -> if cir_truthy?(v), do: {:halt, {:known, true}}, else: {:cont, acc}
-        :unknown -> {:cont, :unknown}
+      case eval_size_expr_fast(arg, table, eval_ctx) do
+        {:known, v} ->
+          if cir_truthy?(v), do: {:halt, {:known, true}}, else: {:cont, acc}
+
+        :truthy ->
+          {:halt, {:known, true}}
+
+        :falsy ->
+          {:cont, acc}
+
+        :unknown ->
+          {:cont, :unknown}
       end
     end)
   end
 
-  defp eval_size_expr_fast(["andVal", a, b], table, size_val) do
-    case eval_size_expr_fast(a, table, size_val) do
+  defp eval_size_expr_fast(["andVal", a, b], table, eval_ctx) do
+    case eval_size_expr_fast(a, table, eval_ctx) do
       {:known, v} ->
-        if cir_truthy?(v), do: eval_size_expr_fast(b, table, size_val), else: {:known, v}
+        if cir_truthy?(v), do: eval_size_expr_fast(b, table, eval_ctx), else: {:known, v}
+
+      :truthy ->
+        eval_size_expr_fast(b, table, eval_ctx)
+
+      :falsy ->
+        :falsy
 
       :unknown ->
-        :unknown
+        case eval_size_expr_fast(b, table, eval_ctx) do
+          {:known, v} -> if cir_truthy?(v), do: :unknown, else: :falsy
+          :falsy -> :falsy
+          _ -> :unknown
+        end
     end
   end
 
-  defp eval_size_expr_fast(["orVal", a, b], table, size_val) do
-    case eval_size_expr_fast(a, table, size_val) do
+  defp eval_size_expr_fast(["orVal", a, b], table, eval_ctx) do
+    case eval_size_expr_fast(a, table, eval_ctx) do
       {:known, v} ->
-        if cir_truthy?(v), do: {:known, v}, else: eval_size_expr_fast(b, table, size_val)
+        if cir_truthy?(v), do: {:known, v}, else: eval_size_expr_fast(b, table, eval_ctx)
+
+      :falsy ->
+        eval_size_expr_fast(b, table, eval_ctx)
+
+      :truthy ->
+        :truthy
 
       :unknown ->
-        :unknown
+        case eval_size_expr_fast(b, table, eval_ctx) do
+          {:known, v} -> if cir_truthy?(v), do: :truthy, else: :unknown
+          :truthy -> :truthy
+          _ -> :unknown
+        end
     end
   end
 
-  defp eval_size_expr_fast(["plus", a, b], table, size_val) do
-    case {eval_size_expr_fast(a, table, size_val), eval_size_expr_fast(b, table, size_val)} do
+  defp eval_size_expr_fast(["plus", a, b], table, eval_ctx) do
+    case {eval_size_expr_fast(a, table, eval_ctx), eval_size_expr_fast(b, table, eval_ctx)} do
       {{:known, x}, {:known, y}} when is_binary(x) or is_binary(y) ->
-        {:known, summary_to_str(x) <> summary_to_str(y)}
+        {:known, String.slice(summary_to_str(x) <> summary_to_str(y), 0, @max_summary_chars)}
 
       {{:known, x}, {:known, y}} when is_number(x) and is_number(y) ->
         try do
@@ -4345,23 +4814,25 @@ defmodule SalixStore.IntelligentUI.Compiler do
     end
   end
 
-  defp eval_size_expr_fast(["if", c, t, e], table, size_val) do
-    case eval_size_expr_fast(c, table, size_val) do
+  defp eval_size_expr_fast(["if", c, t, e], table, eval_ctx) do
+    case eval_size_expr_fast(c, table, eval_ctx) do
       {:known, v} ->
         if cir_truthy?(v),
-          do: eval_size_expr_fast(t, table, size_val),
-          else: eval_size_expr_fast(e, table, size_val)
+          do: eval_size_expr_fast(t, table, eval_ctx),
+          else: eval_size_expr_fast(e, table, eval_ctx)
+
+      :truthy ->
+        eval_size_expr_fast(t, table, eval_ctx)
+
+      :falsy ->
+        eval_size_expr_fast(e, table, eval_ctx)
 
       :unknown ->
         :unknown
     end
   end
 
-  defp eval_size_expr_fast(_, _table, _size_val), do: :unknown
-
-  defp normalize_cir_size_cmp("regular", ["env", "size"], _b), do: "small"
-  defp normalize_cir_size_cmp("regular", _a, ["env", "size"]), do: "small"
-  defp normalize_cir_size_cmp(val, _a, _b), do: val
+  defp eval_size_expr_fast(_, _table, _eval_ctx), do: :unknown
 
   defp cir_truthy?(false), do: false
   defp cir_truthy?(nil), do: false
@@ -4370,56 +4841,144 @@ defmodule SalixStore.IntelligentUI.Compiler do
   defp cir_truthy?(""), do: false
   defp cir_truthy?(_), do: true
 
-  defp count_regular_nodes(idx, nodes_tuple, eval_table, counts)
+  defp expr_val_visible?({:known, v}), do: cir_truthy?(v)
+  defp expr_val_visible?(:truthy), do: true
+  defp expr_val_visible?(:falsy), do: false
+  defp expr_val_visible?(:unknown), do: true
+
+  defp count_nodes_for_size(idx, nodes_tuple, eval_table, eval_ctx, in_stack, memo)
        when is_integer(idx) and idx >= 0 and idx < tuple_size(nodes_tuple) do
-    node = elem(nodes_tuple, idx)
+    cond do
+      Map.has_key?(memo, idx) ->
+        {Map.fetch!(memo, idx), memo}
 
-    visible? =
-      case node["when"] do
-        nil ->
-          true
+      MapSet.member?(in_stack, idx) ->
+        {@zero_tile_counts, memo}
 
-        expr_id when is_integer(expr_id) ->
-          case Map.get(eval_table, expr_id, :unknown) do
-            {:known, v} -> cir_truthy?(v)
-            :unknown -> true
-          end
+      true ->
+        node = elem(nodes_tuple, idx)
 
-        inline_expr ->
-          case eval_size_expr_fast(inline_expr, eval_table, "small") do
-            {:known, v} -> cir_truthy?(v)
-            :unknown -> true
-          end
-      end
+        if not node_visible_for_size?(node, eval_table, eval_ctx) do
+          {@zero_tile_counts, Map.put(memo, idx, @zero_tile_counts)}
+        else
+          self_counts = node_self_counts(node)
+          next_stack = MapSet.put(in_stack, idx)
 
-    if not visible? do
-      counts
-    else
-      counts =
-        case node["type"] do
-          "Metric" -> %{counts | metrics: counts.metrics + 1}
-          "Button" -> %{counts | actions: counts.actions + 1}
-          "Item" -> %{counts | list_items: counts.list_items + 1}
-          _ -> counts
+          {children_counts, memo} =
+            case node["type"] do
+              "Match" ->
+                cases = node["cases"] || %{}
+                target = match_case_for_size(cases, eval_ctx.size) |> List.wrap()
+                sum_children_counts(target, nodes_tuple, eval_table, eval_ctx, next_stack, memo)
+
+              "Tabs" ->
+                max_children_counts(
+                  node["children"] || [],
+                  nodes_tuple,
+                  eval_table,
+                  eval_ctx,
+                  next_stack,
+                  memo
+                )
+
+              _ ->
+                sum_children_counts(
+                  node["children"] || [],
+                  nodes_tuple,
+                  eval_table,
+                  eval_ctx,
+                  next_stack,
+                  memo
+                )
+            end
+
+          total = add_tile_counts(self_counts, children_counts)
+          {total, Map.put(memo, idx, total)}
         end
-
-      case node["type"] do
-        "Match" ->
-          cases = node["cases"] || %{}
-          target = Map.get(cases, "small", Map.get(cases, "regular", Map.get(cases, "default")))
-
-          target
-          |> List.wrap()
-          |> Enum.reduce(counts, &count_regular_nodes(&1, nodes_tuple, eval_table, &2))
-
-        _ ->
-          (node["children"] || [])
-          |> Enum.reduce(counts, &count_regular_nodes(&1, nodes_tuple, eval_table, &2))
-      end
     end
   end
 
-  defp count_regular_nodes(_idx, _nodes_tuple, _eval_table, counts), do: counts
+  defp count_nodes_for_size(_idx, _nodes_tuple, _eval_table, _eval_ctx, _in_stack, memo),
+    do: {@zero_tile_counts, memo}
+
+  defp node_visible_for_size?(node, eval_table, eval_ctx) do
+    case node["when"] do
+      nil ->
+        true
+
+      expr_id when is_integer(expr_id) ->
+        eval_table |> Map.get(expr_id, :unknown) |> expr_val_visible?()
+
+      inline_expr ->
+        inline_expr |> eval_size_expr_fast(eval_table, eval_ctx) |> expr_val_visible?()
+    end
+  end
+
+  defp node_self_counts(%{"type" => "Metric"}), do: %{@zero_tile_counts | metrics: 1}
+  defp node_self_counts(%{"type" => "Button"}), do: %{@zero_tile_counts | actions: 1}
+  defp node_self_counts(%{"type" => "Item"}), do: %{@zero_tile_counts | list_items: 1}
+  defp node_self_counts(_), do: @zero_tile_counts
+
+  defp sum_children_counts(children, nodes_tuple, eval_table, eval_ctx, in_stack, memo) do
+    Enum.reduce(children, {@zero_tile_counts, memo}, fn child_idx, {acc, acc_memo} ->
+      {child_counts, next_memo} =
+        count_nodes_for_size(child_idx, nodes_tuple, eval_table, eval_ctx, in_stack, acc_memo)
+
+      {add_tile_counts(acc, child_counts), next_memo}
+    end)
+  end
+
+  defp max_children_counts(children, nodes_tuple, eval_table, eval_ctx, in_stack, memo) do
+    Enum.reduce(children, {@zero_tile_counts, memo}, fn child_idx, {acc, acc_memo} ->
+      {child_counts, next_memo} =
+        count_nodes_for_size(child_idx, nodes_tuple, eval_table, eval_ctx, in_stack, acc_memo)
+
+      {max_tile_counts(acc, child_counts), next_memo}
+    end)
+  end
+
+  defp add_tile_counts(a, b) do
+    %{
+      metrics: min(a.metrics + b.metrics, @max_tile_count_cap),
+      list_items: min(a.list_items + b.list_items, @max_tile_count_cap),
+      actions: min(a.actions + b.actions, @max_tile_count_cap)
+    }
+  end
+
+  defp max_tile_counts(a, b) do
+    %{
+      metrics: max(a.metrics, b.metrics),
+      list_items: max(a.list_items, b.list_items),
+      actions: max(a.actions, b.actions)
+    }
+  end
+
+  # Single source of truth parity with viewTree.ts MATCH_CASE_FALLBACK.
+  defp match_case_for_size(cases, "small") when is_map(cases) do
+    Enum.find_value(["small", "regular", "default"], &Map.get(cases, &1))
+  end
+
+  defp match_case_for_size(cases, "medium") when is_map(cases) do
+    Enum.find_value(["medium", "regular", "small", "default", "large"], &Map.get(cases, &1))
+  end
+
+  defp match_case_for_size(cases, "large") when is_map(cases) do
+    Enum.find_value(["large", "default"], &Map.get(cases, &1))
+  end
+
+  defp match_case_for_size(cases, "expanded") when is_map(cases) do
+    Enum.find_value(["expanded", "default", "large"], &Map.get(cases, &1))
+  end
+
+  defp match_case_for_size(cases, "chat") when is_map(cases) do
+    Enum.find_value(["chat", "default", "expanded", "large"], &Map.get(cases, &1))
+  end
+
+  defp match_case_for_size(cases, size_val) when is_map(cases) do
+    Map.get(cases, size_val, Map.get(cases, "default"))
+  end
+
+  defp match_case_for_size(_cases, _size_val), do: nil
 
   # ============================================================================
   # P0-5: Full Trust-Boundary Validator (`validate_cir/1`)
@@ -4430,7 +4989,7 @@ defmodule SalixStore.IntelligentUI.Compiler do
   Matches PR 1 `validateCirPayload` and enforces all security & complexity caps.
 
   Options:
-  - `:home_widget` — when `true`, also enforces `$size == "regular"` tile budgets.
+  - `:home_widget` — when `true`, also enforces `$size == "small"` (legacy `"regular"`) tile budgets.
   """
   @spec validate_cir(term(), keyword()) :: :ok | compile_error()
   def validate_cir(payload, opts \\ [])
@@ -4444,7 +5003,7 @@ defmodule SalixStore.IntelligentUI.Compiler do
          :ok <- validate_cir_exprs(payload["exprs"]),
          :ok <- validate_cir_handlers(payload["handlers"], length(payload["exprs"])),
          :ok <- validate_cir_nodes(payload),
-         :ok <- maybe_check_regular_budget(payload, home_widget?),
+         :ok <- maybe_check_small_budget(payload, home_widget?),
          :ok <- check_total_payload_bytes(payload) do
       :ok
     end

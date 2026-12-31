@@ -10,12 +10,12 @@
     <!-- Task files -->
     <string name="task_files_title">任务文件</string>
     <string name="task_files_search">搜索已加载文件</string>
-    <string name="task_files_indexing">正在为较早的任务文件建立索引，请稍后刷新。</string>
+    <string name="task_files_indexing">正在为较早的任务文件建立索引，稍后刷新。</string>
     <string name="task_files_refresh">刷新</string>
     <string name="task_files_empty">暂无文件</string>
     <string name="task_files_loading">正在加载…</string>
     <string name="task_files_load_more">加载更多</string>
-    <string name="task_files_failed">无法加载任务文件</string>
+    <string name="task_files_failed">无法加载任务文件。重试。</string>
     <string name="task_files_actions">%1$s 的操作</string>
     <string name="task_files_preview">预览</string>
     <string name="task_files_add_to_context">添加到上下文</string>
@@ -43,7 +43,7 @@
     <string name="remote_browser_clear_title">清除浏览器存储？</string>
     <string name="remote_browser_clear_message">将移除此浏览器中保存的网站会话。</string>
     <string name="remote_browser_clear_confirm">清除存储</string>
-    <string name="remote_browser_failed">浏览器连接失败。</string>
+    <string name="remote_browser_failed">浏览器连接失败。重试。</string>
 
     <!-- Code review -->
     <string name="coding_review_title">代码审查</string>
@@ -61,8 +61,8 @@
     <string name="coding_all_changes">所有更改</string>
     <string name="coding_uncommitted">未提交的更改</string>
     <string name="coding_no_changes">没有更改</string>
-    <string name="coding_truncated">部分更改过大，无法显示。请在 GitHub 上审查完整分支。</string>
-    <string name="coding_no_diff">此文件没有文本差异，请打开 PR 审查。</string>
+    <string name="coding_truncated">部分更改过大，无法显示。在 GitHub 上审查完整分支。</string>
+    <string name="coding_no_diff">此文件没有文本差异，打开 PR 审查。</string>
     <string name="coding_pull_request">PR</string>
     <string name="coding_checks">检查</string>
     <string name="coding_checks_summary">%1$d 项通过 · %2$d 项失败 · 共 %3$d 项</string>
@@ -104,16 +104,16 @@
     <string name="new_task_station_count">共 %1$d 台 station</string>
     <string name="new_task_default_station">默认</string>
     <string name="new_task_builtin_model">Comma 内置</string>
-    <string name="new_task_models_unavailable">此工作空间无法使用模型设置。</string>
+    <string name="new_task_models_unavailable">此工作区无法使用模型设置。</string>
     <string name="new_task_create">创建 Task</string>
     <string name="new_task_default_branch">默认分支</string>
     <string name="new_task_more_branches">加载更多分支</string>
     <string name="new_task_model">模型</string>
     <string name="new_task_model_account">模型与账号</string>
-    <string name="new_task_confirm">确认</string>
+    <string name="new_task_confirm">选择仓库</string>
     <string name="new_task_search_owners">搜索组织</string>
     <string name="new_task_search_in">在 %1$s 中搜索</string>
     <string name="new_task_organizations">组织</string>
-    <string name="new_task_refine">请缩小搜索范围以查看更多结果。</string>
+    <string name="new_task_refine">缩小搜索范围以查看更多结果。</string>
     <string name="new_task_no_results">无结果</string>
 </resources>

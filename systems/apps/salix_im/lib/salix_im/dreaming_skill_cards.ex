@@ -33,23 +33,23 @@ defmodule SalixIM.DreamingSkillCards do
   @labels %{
     "zh-CN" => %{
       title: "Skill 下发审批",
-      asks: "CXO 提议把 Skill「%{name}」下发给以下部门 Swarm：%{targets}",
+      asks: "CXO 提议把 Skill“%{name}”下发给以下部门 Swarm：%{targets}",
       description: "说明：%{description}",
       hint: "批准后 Skill 只会加到没有同名 Skill 的 Swarm；部门已有的同名 Skill 保持不变。",
       approve: "批准下发",
-      reject: "拒绝",
+      reject: "拒绝下发",
       approved: "%{who} 已批准",
       rejected: "%{who} 已拒绝",
       revoked: "%{who} 已撤回",
       delivery: "已下发 %{distributed} 个，同名跳过 %{skipped}，失败 %{failed}",
-      delivering: "正在下发……",
+      delivering: "正在下发…",
       expired: "这个提案已不能处理",
       done_approved: "已批准",
       done_rejected: "已拒绝",
       not_yours: "这张卡片不是发给你的，不能由你处理。",
       not_owner: "你已不是组织 Owner，不能处理这个提案。",
-      failed: "没能处理这个提案，请稍后再试。",
-      too_long: "这个 Skill 正文太长，卡片显示不全，不能在卡片上批准。请在后台或 API 看完全文后再批准。"
+      failed: "无法处理这个提案，稍后重试。",
+      too_long: "这个 Skill 正文太长，卡片显示不全，不能在卡片上批准。前往后台或通过 API 看完全文后再批准。"
     },
     "en" => %{
       title: "Skill delivery approval",
@@ -57,8 +57,8 @@ defmodule SalixIM.DreamingSkillCards do
       description: "Description: %{description}",
       hint:
         "Approve to add the Skill to each Swarm that has no Skill of that name. A Swarm's own Skill of that name stays as it is.",
-      approve: "Approve",
-      reject: "Reject",
+      approve: "Approve delivery",
+      reject: "Reject delivery",
       approved: "Approved by %{who}",
       rejected: "Rejected by %{who}",
       revoked: "Revoked by %{who}",

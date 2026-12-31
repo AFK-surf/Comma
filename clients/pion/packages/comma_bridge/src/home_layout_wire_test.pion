@@ -124,9 +124,9 @@ test "home layout: after each edit, the server's rows read back as the layout sh
   let (small, large) = (comma_app_state::WidgetSize::Small, comma_app_state::WidgetSize::Large)
     let collabs_id = comma_app_state::home_builtin_widget("ws", "collabs", "a").id
     let steps : Array[(String, comma_app_state::HomeEdit)] = [
-    ("a Space made", comma_app_state::HomeEdit::SpaceCreate(comma_app_state::HomeSpace::{ id: "c", name: "Trip", icon: "airplane", theme, is_default: false })),
+    ("a Space made", comma_app_state::HomeEdit::SpaceCreate(comma_app_state::HomeSpace::{ ..comma_app_state::HomeSpace::new("c", "Trip", icon="airplane"), theme })),
     ("Spaces in a new order", comma_app_state::HomeEdit::SpaceMove("c", 0)),
-    ("the first Space named", comma_app_state::HomeEdit::SpaceUpdate(comma_app_state::HomeSpace::{ id: "a", name: "Today", icon: "sun", theme, is_default: true })),
+    ("the first Space named", comma_app_state::HomeEdit::SpaceUpdate(comma_app_state::HomeSpace::{ ..first.spaces[0], name: "Today", icon: "sun", theme })),
     ("a widget made", comma_app_state::HomeEdit::WidgetAdd(made, [], false)),
     ("two side by side", comma_app_state::HomeEdit::WidgetsArrange("b", [place("w1", small, false), place("w3", small, true)], [])),
     ("one elsewhere", comma_app_state::HomeEdit::WidgetsArrange("c", [place("w3", large, false)], [])),
@@ -141,7 +141,11 @@ test "home layout: after each edit, the server's rows read back as the layout sh
     debug_assert(now != rows_layout("ws", rows), step.0 + ": changes nothing")
     rows = hlw_kept(rows, now)
     let back = rows_layout("ws", rows)
-    debug_assert(back.spaces == now.spaces, step.0 + ": Spaces")
+    debug_assert(back.spaces.length() == now.spaces.length(), step.0 + ": Space count")
+    for i, space in now.spaces {
+      let kept = back.spaces[i]
+      debug_assert(kept == comma_app_state::HomeSpace::{ ..space, expected_revision: kept.expected_revision }, step.0 + ": Spaces")
+    }
     debug_assert(back.dismissed == now.dismissed, step.0 + ": taken off")
     for s in now.spaces {
       let (x, y) = (hlw_of(back, s.id), hlw_of(now, s.id))
@@ -514,4 +518,28 @@ test "home layout: P0-4 user_parts_of_decoded normalizes legacy New widget prefi
     }
   }
   debug_assert(!saw_multi_copy, "colon on line 2 must not trigger first-line New widget normalization")
+}
+
+test "Home projects seed identity and fences the edit at the revision that was shown" {
+  let rows = hlw_rows()
+  let layout = rows_layout("ws", comma_protocol::HomeLayoutRows::{ ..rows, widgets: [comma_protocol::HomeWidgetRow::{ ..rows.widgets[0], seed_key: "app:gmail" }] })
+  debug_assert(layout.widgets[0].seed_key == "app:gmail", "server seed identity")
+  let edited = comma_app_state::HomeSpace::{ ..layout.spaces[0], name: "Work" }
+  let req = home_request(comma_app_state::HomeWrite::PutSpace(edited, 0, false), fn(_ : String) { "" })
+  debug_assert(req.verb == "PATCH" && comma_protocol::kept_json(req.body).get("expected_revision") is Some(json::Json::Int(1L)), "fence on the shown Space")
+}
+
+test "Space edits preserve the shown revision, undo clears it and metadata alone writes nothing" {
+  let layout = rows_layout("ws", hlw_rows())
+  let original = layout.spaces[1]
+  let renamed = layout.after(comma_app_state::HomeEdit::SpaceUpdate(comma_app_state::HomeSpace::new("b", "Changed")))
+  debug_assert(renamed.spaces[1].expected_revision == Some(1L), "new values keep the original base")
+  let writes = comma_app_state::home_writes(layout, renamed)
+  let req = home_request(writes[0], fn(_ : String) { "" })
+  debug_assert(req.tail == "spaces/b" && comma_protocol::kept_json(req.body).get("expected_revision") is Some(json::Json::Int(1L)), "guarded patch")
+  let metadata = layout.after(comma_app_state::HomeEdit::SpaceUpdate(comma_app_state::HomeSpace::{ ..original, expected_revision: Some(3L) }))
+  debug_assert(metadata.spaces[1].expected_revision == Some(3L) && comma_app_state::home_writes(layout, metadata).length() == 0, "no metadata patch")
+  let deleted = layout.after(comma_app_state::HomeEdit::SpaceDelete("b"))
+  let restored = deleted.after(comma_app_state::HomeEdit::SpaceRestore(original, 1, []))
+  debug_assert(restored.spaces[1].expected_revision is None, "undo must wait for the new server version")
 }

@@ -209,5 +209,28 @@ defmodule CommaWeb.ProactivePeriodicRetryTest do
     refute ProactiveSourceError.billing_cancel_errors?([
              %{"error" => "... failed with {:cancel, {:provider_unavailable, \"http_401\", nil}}"}
            ])
+
+    for code <- ["model_not_in_plan", "hosted_model_policy_conflict", "pricing_unavailable"] do
+      reason = {:billing_unavailable, %{reason: code}}
+      errors = [%{"error" => "failed with #{inspect({:cancel, reason})}"}]
+
+      assert ProactiveSourceError.billing_denied?(reason)
+      refute ProactiveSourceError.billing_cooldown_denial?(reason)
+      refute ProactiveSourceError.billing_cancel_errors?(errors)
+      assert ProactiveSourceError.provider_cancel_errors?(errors)
+    end
+  end
+
+  test "only a funding refusal in a fee control decision starts billing cooldown" do
+    exhausted = %BillingCore.FeeControl.Decision{reason: "insufficient_credits"}
+    restricted = %BillingCore.FeeControl.Decision{reason: "model_not_in_plan"}
+
+    assert CommaWeb.ProactiveSourceError.billing_cooldown_denial?(
+             {:billing_unavailable, exhausted}
+           )
+
+    refute CommaWeb.ProactiveSourceError.billing_cooldown_denial?(
+             {:billing_unavailable, restricted}
+           )
   end
 end

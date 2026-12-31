@@ -26,6 +26,7 @@ defmodule CommaWeb.Whiteboards do
   alias Comma.{Repo, Whiteboards}
   alias Comma.Data.TaskCollaborator
   alias Comma.Stations.Members, as: StationMembers
+  alias SalixAgent.MediaBilling
 
   @max_prompt_bytes 8_000
   @max_title_bytes 256
@@ -1510,23 +1511,31 @@ defmodule CommaWeb.Whiteboards do
                  "working",
                  %{worker: image_op_worker(action, image_config)}
                ),
-             {:ok, stored, output_mime, layers} <-
-               execute_and_store_image_op(
-                 action,
-                 board_id,
-                 user_prompt,
-                 image_config,
-                 workspace,
-                 group_scope,
-                 router_agent_id,
-                 user,
-                 request_id,
-                 source_title,
-                 source_file_path,
-                 source_mime,
-                 source_bytes
-               ) do
-          {:ok, stored, output_mime, layers}
+             billing_owner = fetch_billing_owner(workspace),
+             billing_ctx = %{
+               agent_id: router_agent_id,
+               session_id: "whiteboard:" <> board_id,
+               tool_call_id: Jason.encode!([user["id"], request_id, action]),
+               billing_context: billing_owner
+             } do
+          with_image_op_holds(image_op_routes(image_config), billing_ctx, fn ->
+            execute_and_store_image_op(
+              action,
+              board_id,
+              user_prompt,
+              image_config,
+              workspace,
+              group_scope,
+              router_agent_id,
+              user,
+              request_id,
+              source_title,
+              source_file_path,
+              source_mime,
+              source_bytes,
+              billing_owner
+            )
+          end)
         end
 
       case result do
@@ -1754,12 +1763,11 @@ defmodule CommaWeb.Whiteboards do
   defp filter_tenant_media(media) do
     image_config =
       case media["image_config"] do
-        %{"credential_scope" => "tenant"} = cfg -> cfg
+        %{} = cfg -> if MediaBilling.tenant_funded?(cfg), do: cfg, else: %{}
         _ -> %{}
       end
 
-    # Platform image_ops_config is never tenant-billed; clear it under restricted plans
-    # so requests fall back only to a trusted tenant-scoped image_config (e.g. Codex).
+    # Restricted plans use only the trusted tenant image route.
     media
     |> Map.put("image_config", image_config)
     |> Map.put("image_ops_config", %{})
@@ -1784,6 +1792,54 @@ defmodule CommaWeb.Whiteboards do
       {:ok, cfg}
     else
       {:error, not_configured_error}
+    end
+  end
+
+  defp image_op_routes(%{foreground: fg, background: bg}),
+    do: [{"foreground", fg}, {"background", bg}]
+
+  defp image_op_routes(config), do: [{"image", config}]
+
+  defp with_image_op_holds([], _ctx, run), do: run.()
+
+  defp with_image_op_holds([{layer, config} | rest], ctx, run) do
+    component = "image:" <> image_op_quality(config)
+    ctx_for_layer = %{ctx | tool_call_id: Jason.encode!([ctx.tool_call_id, layer])}
+
+    case MediaBilling.acquire(ctx_for_layer, config, "image", component, "image", 1, 180_000) do
+      {:ok, %{idempotent: true}} ->
+        {:error, :image_op_already_started}
+
+      {:ok, :exempt} ->
+        with_image_op_holds(rest, ctx, run)
+
+      {:ok, job} ->
+        finish_image_op(job, fn -> with_image_op_holds(rest, ctx, run) end)
+
+      {:error, _} = error ->
+        error
+    end
+  end
+
+  defp finish_image_op(job, run) do
+    with {:ok, _, _, _} = result <- run.(),
+         :ok <- MediaBilling.settle(job, 1) do
+      result
+    else
+      {:error, _} = error ->
+        MediaBilling.fail(job)
+        error
+    end
+  catch
+    kind, reason ->
+      MediaBilling.fail(job)
+      :erlang.raise(kind, reason, __STACKTRACE__)
+  end
+
+  defp image_op_quality(config) do
+    case config["quality"] do
+      quality when quality in ~w(low medium high) -> quality
+      _ -> "medium"
     end
   end
 
@@ -1841,7 +1897,8 @@ defmodule CommaWeb.Whiteboards do
          source_title,
          source_file_path,
          source_mime,
-         source_bytes
+         source_bytes,
+         billing_owner
        ) do
     {fg_config, bg_config} =
       case image_config do
@@ -1852,7 +1909,6 @@ defmodule CommaWeb.Whiteboards do
     native_transparent? = SalixMedia.ImageGen.supports_transparent_background?(fg_config)
 
     with {:ok, fg_chroma_ffmpeg} <- preflight_chroma_key_ffmpeg(not native_transparent?) do
-      billing_owner = fetch_billing_owner(workspace)
       source_dimensions = parse_image_dimensions(source_bytes)
 
       layer_specs = [
@@ -1978,7 +2034,8 @@ defmodule CommaWeb.Whiteboards do
          source_title,
          source_file_path,
          source_mime,
-         source_bytes
+         source_bytes,
+         billing_owner
        ) do
     with {:ok, output_bytes, output_mime} <-
            execute_image_op(
@@ -1991,7 +2048,8 @@ defmodule CommaWeb.Whiteboards do
              request_id,
              source_file_path,
              source_mime,
-             source_bytes
+             source_bytes,
+             billing_owner: billing_owner
            ),
          display_name =
            build_image_op_filename(source_title, source_file_path, action, output_mime),
@@ -2028,7 +2086,7 @@ defmodule CommaWeb.Whiteboards do
          source_file_path,
          source_mime,
          source_bytes,
-         exec_opts \\ []
+         exec_opts
        ) do
     native_transparent? = SalixMedia.ImageGen.supports_transparent_background?(image_config)
 
@@ -2055,14 +2113,8 @@ defmodule CommaWeb.Whiteboards do
         }
       ]
 
-      billing_owner =
-        case Keyword.fetch(exec_opts, :billing_owner) do
-          {:ok, %{} = bo} -> bo
-          _ -> fetch_billing_owner(workspace)
-        end
-
       billing_context =
-        Map.merge(billing_owner, %{
+        Map.merge(Keyword.fetch!(exec_opts, :billing_owner), %{
           "salix_tenant_id" => workspace.salix_tenant_id,
           "entrypoint" => "whiteboard_image_op",
           "owner_user_id" => user["id"],
@@ -2110,8 +2162,15 @@ defmodule CommaWeb.Whiteboards do
           allow_api_key: true,
           entrypoint: "whiteboard_image_op",
           model_purpose: :image_generation,
+          # The media job settles usage. The LLM seam still records provider usage.
           settlement: "record"
         ] ++ dimension_opts ++ capability_opts
+
+      opts =
+        if not MediaBilling.tenant_funded?(image_config) and
+             SalixMedia.ImageGen.supports_size?(image_config),
+           do: Keyword.put(opts, :quality, image_op_quality(image_config)),
+           else: opts
 
       identity = [
         agent_id: router_agent_id,
@@ -2496,6 +2555,15 @@ defmodule CommaWeb.Whiteboards do
 
   defp image_op_error(conn, {:error, :file_too_large}),
     do: json(conn, 413, %{"error" => "payload_too_large"})
+
+  defp image_op_error(conn, {:error, :insufficient_credits}),
+    do: json(conn, 402, %{"error" => "insufficient_credits"})
+
+  defp image_op_error(conn, {:error, :missing_pricing}),
+    do: json(conn, 503, %{"error" => "image_pricing_unavailable"})
+
+  defp image_op_error(conn, {:error, :image_op_already_started}),
+    do: json(conn, 409, %{"error" => "image_op_already_started"})
 
   defp image_op_error(conn, {:error, :image_unconfigured}) do
     json(conn, 503, %{

@@ -1,5 +1,5 @@
 import { uiClock } from "@comma/ui/clock";
-import { messages, type CommaLocale } from "@comma/i18n";
+import { getLocale, messages, type CommaLocale } from "@comma/i18n";
 import { toast } from "@comma/ui/components/toast";
 import { openNativePlatformExternalUrl } from "../../nativePlatformActions";
 import type {
@@ -249,35 +249,35 @@ export function stopNotice(
 /** The toast for a participant that stopped for lack of funds. */
 export function showFundingStopToast(
   status: ChatParticipantStatus,
-  locale: CommaLocale,
   creditsContext?: CreditsStopContext
 ) {
   const kind = fundingStopKind(status.issue, status.issueDetail);
   if (kind === undefined) return;
   if (kind === "credits") {
-    showOutOfCreditsToast(locale, undefined, {
+    showOutOfCreditsToast(undefined, {
       isTeamWorkspace: creditsContext?.isTeamWorkspace,
       exhaustionScope:
         status.issueDetail?.exhaustionScope ?? creditsContext?.exhaustionScope,
     });
     return;
   }
-  const notice = stopNotice(status, locale, creditsContext);
+  const current = () => stopNotice(status, getLocale(), creditsContext);
+  const notice = current();
   if (!notice) return;
   const options = {
     actions: notice.actions.map((action, index) => ({
-      label: action.label,
+      label: () => current()?.actions[index]?.label ?? action.label,
       ...(index > 0 ? { hierarchy: "tertiary-gray" as const } : {}),
       onPress: () => {
         toast.dismiss(FUNDING_STOP_TOAST_ID);
         action.run();
       },
     })),
-    description: notice.detail,
+    description: () => current()?.detail ?? notice.detail,
     icon: "gauge" as const,
     id: FUNDING_STOP_TOAST_ID,
     testId: FUNDING_STOP_TOAST_ID,
   };
-  if (kind === "provider") toast.error(notice.title, options);
-  else toast.warning(notice.title, options);
+  if (kind === "provider") toast.error(() => current()?.title ?? notice.title, options);
+  else toast.warning(() => current()?.title ?? notice.title, options);
 }

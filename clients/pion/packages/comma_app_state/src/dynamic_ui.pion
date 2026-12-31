@@ -24,12 +24,12 @@ pub struct UiWidget {
 
 ///|
 /// What a generated UI's page asked: its `state` or `cards` saved (key, kind, JSON text), a link opened, its proposal
-/// (the words it asked to send) put in its thread's composer; and what the core keeps for those shown.
+/// (the words it asked to send, their way back, the control that asked, "" unknown) put in its thread's composer; and what the core keeps for those shown.
 #derive(Eq)
 pub enum UiAct {
   UiSave(String, String, String)
   UiOpenLink(String)
-  UiAddToChat(UiWidget, String, String)
+  UiAddToChat(UiWidget, String, String, String)
   // (the host's: what the core keeps for the generated UI shown, key, state, cards)
   UiSavedLoaded(Array[(String, String, String)])
 }
@@ -117,13 +117,31 @@ fn AppModel::ui_act(self : AppModel, a : UiAct) -> Array[Effect] {
       }
       []
     }
-    UiAct::UiAddToChat(w, proposal, back_label) => {
+    UiAct::UiAddToChat(w, proposal, back_label, asker) => {
       if proposal == "" || dynamic_ui_units(proposal) > dynamic_ui_text_max {
         return []
       }
       let words = dynamic_ui_proposal_words(w, proposal, back_label)
       let now = signals::untracked(fn() { self.draft_for(w.thread) })
-      self.dispatch(AppAction::More(MoreAct::Do(MoreCmd::SetDraft(w.thread, if now == "" { words } else { now + "\n\n" + words }))))
+      // (the same control's last ones, still there as it put them, give way: another answer, not a second one)
+      let by = if asker == "" { "" } else { w.id + "/" + asker }
+      let mut last = ""
+      let put : Array[(String, String)] = []
+      for e in self.ui_put.untracked() { if by != "" && e.0 == by { last = e.1 } else { put.push(e) } }
+      let at = if last != "" { now.index_of(last) } else { -1 }
+      let next = if at >= 0 {
+        now.slice(0, at).to_string() + words + now.slice(at + last.length(), now.length()).to_string()
+      } else if now == "" {
+        words
+      } else {
+        now + "\n\n" + words
+      }
+      if by != "" { put.push((by, words)); self.ui_put.set(put) }
+      let effects = self.dispatch(AppAction::More(MoreAct::Do(MoreCmd::SetDraft(w.thread, next))))
+      // (the composer takes the caret, and shows where they landed, as with a follow-up taken in)
+      self.ui.glint_thread.set(w.thread)
+      self.ui.glint.set(self.ui.next())
+      effects
     }
   }
 }

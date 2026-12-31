@@ -3,6 +3,7 @@ package surf.comma.android.dynamicui
 import android.content.Context
 import android.graphics.Canvas
 import android.graphics.Color
+import android.graphics.Paint
 import android.graphics.Path
 import android.graphics.RectF
 import android.graphics.Typeface
@@ -95,16 +96,51 @@ class CirCardView(context: Context) : FrameLayout(context) {
     private var updatingInputProgrammatically = false
     private var lastBuiltRoomPx: Int = 0
     private var hasLeadRail: Boolean = false
+    private var hasResponsiveRoom: Boolean = false
+
+    override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
+        val mode = MeasureSpec.getMode(widthMeasureSpec)
+        val specW = MeasureSpec.getSize(widthMeasureSpec)
+        val specAvail = specW - paddingLeft - paddingRight
+        if (payload != null && (hasLeadRail || hasResponsiveRoom || size.isTile) && specAvail > 0) {
+            val targetRoom = targetRoomForWidthPx(specAvail)
+            val shouldRebuild = when (mode) {
+                MeasureSpec.EXACTLY, MeasureSpec.AT_MOST -> targetRoom != lastBuiltRoomPx
+                else -> false
+            }
+            if (shouldRebuild) {
+                rebuild(roomOverridePx = targetRoom)
+            }
+        }
+        super.onMeasure(widthMeasureSpec, heightMeasureSpec)
+    }
 
     override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
         super.onSizeChanged(w, h, oldw, oldh)
         val avail = w - paddingLeft - paddingRight
-        if (payload != null && hasLeadRail && avail > 0 && avail != lastBuiltRoomPx) {
-            lastBuiltRoomPx = avail
-            post {
-                if (payload != null && isAttachedToWindow) rebuild()
+        if (payload != null && (hasLeadRail || hasResponsiveRoom || size.isTile) && avail > 0) {
+            val targetRoom = targetRoomForWidthPx(avail)
+            if (targetRoom != lastBuiltRoomPx) {
+                post {
+                    val curAvail = width - paddingLeft - paddingRight
+                    if (payload != null && isAttachedToWindow && curAvail > 0) {
+                        val curTarget = targetRoomForWidthPx(curAvail)
+                        if (curTarget != lastBuiltRoomPx) rebuild(roomOverridePx = curTarget)
+                    }
+                }
             }
         }
+    }
+
+    private fun targetRoomForWidthPx(availPx: Int): Int {
+        if (!size.isTile) return availPx
+        val tileDp = when (size) {
+            CirSize.SMALL -> CirTheme.SMALL_TILE_DP
+            CirSize.MEDIUM -> CirTheme.MEDIUM_TILE_W_DP
+            else -> CirTheme.LARGE_TILE_DP
+        }
+        val defaultTilePx = (tileDp * resources.displayMetrics.density).roundToInt()
+        return min(defaultTilePx, availPx)
     }
 
     init {
@@ -157,9 +193,16 @@ class CirCardView(context: Context) : FrameLayout(context) {
 
     override fun onAttachedToWindow() {
         super.onAttachedToWindow()
+        val avail = width - paddingLeft - paddingRight
+        val targetRoom = if (avail > 0) targetRoomForWidthPx(avail) else 0
+        val needsRoomRebuild = payload != null && (hasLeadRail || hasResponsiveRoom || size.isTile) && targetRoom > 0 && targetRoom != lastBuiltRoomPx
         if (mediaScope == null) {
             mediaScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
-            if (payload != null && enableMediaLoading) rebuild()
+            if (payload != null && (enableMediaLoading || needsRoomRebuild)) {
+                rebuild(roomOverridePx = if (needsRoomRebuild) targetRoom else 0)
+            }
+        } else if (needsRoomRebuild) {
+            rebuild(roomOverridePx = targetRoom)
         }
         scheduleClockIfNeeded()
     }
@@ -212,7 +255,7 @@ class CirCardView(context: Context) : FrameLayout(context) {
         clockHandler.postDelayed(tick, stepMs)
     }
 
-    private fun rebuild() {
+    private fun rebuild(roomOverridePx: Int = 0) {
         cancelMedia()
         clockUpdaters.clear()
         val focusedEdit = findFocus() as? EditText
@@ -222,22 +265,38 @@ class CirCardView(context: Context) : FrameLayout(context) {
         removeAllViews()
         val p = payload ?: return
         hasLeadRail = false
+        hasResponsiveRoom = false
         val dark = darkOverride ?: AppearanceStore.isNight(context)
         val theme = CirTheme(context, dark)
-        lastBuiltRoomPx = defaultScopeRoomPx(theme, size)
+        val defaultRoom = defaultScopeRoomPx(theme, size)
+        val effectiveRoom = if (roomOverridePx > 0) {
+            if (size.isTile) min(defaultRoom, roomOverridePx) else roomOverridePx
+        } else {
+            defaultRoom
+        }
+        lastBuiltRoomPx = effectiveRoom
         val env = CirVm.Env(size = size, nowMs = nowMs, state = state)
         val ctx = RenderCtx(p, theme, env)
+        ctx.scopeRoomPx = effectiveRoom
         val rootNode = p.nodes.getOrNull(p.root)
         if (rootNode != null && rootNode.type != "Surface") {
-            ctx.scopeRoomPx = defaultScopeRoomPx(theme, size)
             ctx.scopeLeadWidthPx = computeScopeLeadWidthPx(ctx, rootNode, "r", env, ctx.scopeRoomPx, includeSelf = true)
         }
         val rootView = renderNode(ctx, p.root, env, 0, "r")
         if (rootView != null) {
             val lp = when (size) {
-                CirSize.SMALL -> LayoutParams(theme.dp(CirTheme.SMALL_TILE_DP), theme.dp(CirTheme.SMALL_TILE_DP))
-                CirSize.MEDIUM -> LayoutParams(theme.dp(CirTheme.MEDIUM_TILE_W_DP), theme.dp(CirTheme.MEDIUM_TILE_H_DP))
-                CirSize.LARGE -> LayoutParams(theme.dp(CirTheme.LARGE_TILE_DP), theme.dp(CirTheme.LARGE_TILE_DP))
+                CirSize.SMALL -> LayoutParams(
+                    min(theme.dp(CirTheme.SMALL_TILE_DP), effectiveRoom),
+                    theme.dp(CirTheme.SMALL_TILE_DP)
+                )
+                CirSize.MEDIUM -> LayoutParams(
+                    min(theme.dp(CirTheme.MEDIUM_TILE_W_DP), effectiveRoom),
+                    theme.dp(CirTheme.MEDIUM_TILE_H_DP)
+                )
+                CirSize.LARGE -> LayoutParams(
+                    min(theme.dp(CirTheme.LARGE_TILE_DP), effectiveRoom),
+                    theme.dp(CirTheme.LARGE_TILE_DP)
+                )
                 CirSize.CHAT, CirSize.EXPANDED -> LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT)
             }
             addView(rootView, lp)
@@ -338,8 +397,14 @@ class CirCardView(context: Context) : FrameLayout(context) {
         var inMultiColRow = false
         var scopeRoomPx: Int = 0
         var scopeLeadWidthPx: Int? = null
+        var metricSharedSp: Float? = null
+        var metricHideUnit: Boolean = false
         val leadWidthCache = HashMap<String, Int>()
         var leadPaint: TextPaint? = null
+        val metricWidthCache = HashMap<String, Int>()
+        val metricPaintCache = HashMap<Int, TextPaint>()
+        var metricBasePaint: TextPaint? = null
+        var metricUnitPaint: TextPaint? = null
         var titleLineHeightPx: Int = 0
 
         fun canRender(): Boolean = ++renderedNodes <= CirContract.MAX_RENDERED_NODES
@@ -562,13 +627,19 @@ class CirCardView(context: Context) : FrameLayout(context) {
         val bodyGap = t.dp(if (ctx.compact) 8f else 10f)
         val prevRoom = ctx.scopeRoomPx
         val prevLead = ctx.scopeLeadWidthPx
+        val prevMetricSp = ctx.metricSharedSp
+        val prevMetricHideUnit = ctx.metricHideUnit
         val outerRoom = if (prevRoom > 0) prevRoom else defaultScopeRoomPx(t, env.size)
-        val surfaceRoom = max(t.dp(80f), outerRoom - padPx * 2)
+        val surfaceRoom = max(1, outerRoom - padPx * 2)
         ctx.scopeRoomPx = surfaceRoom
         ctx.scopeLeadWidthPx = computeScopeLeadWidthPx(ctx, node, path, env, surfaceRoom, includeSelf = false)
+        ctx.metricSharedSp = null
+        ctx.metricHideUnit = false
         val children = expandChildren(ctx, node, env, depth, path)
         ctx.scopeRoomPx = prevRoom
         ctx.scopeLeadWidthPx = prevLead
+        ctx.metricSharedSp = prevMetricSp
+        ctx.metricHideUnit = prevMetricHideUnit
         for ((idx, child) in children.withIndex()) {
             val lp = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply {
                 if (idx > 0) topMargin = bodyGap
@@ -631,9 +702,15 @@ class CirCardView(context: Context) : FrameLayout(context) {
             orientation = LinearLayout.VERTICAL
             background = t.roundedBg(t.bgSecondary, 14f, t.borderSecondary, 0.5f)
             setPadding(pad, pad, pad, pad)
+            clipChildren = true
+            clipToPadding = true
         }
         val gap = gapPx(t, node.props.optString("gap"), 6f)
+        val prevRoom = ctx.scopeRoomPx
+        val outerRoom = if (prevRoom > 0) prevRoom else defaultScopeRoomPx(t, env.size)
+        ctx.scopeRoomPx = max(1, outerRoom - pad * 2)
         val children = expandChildren(ctx, node, env, depth, path)
+        ctx.scopeRoomPx = prevRoom
         for ((idx, child) in children.withIndex()) {
             box.addView(child, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply {
                 if (idx > 0) topMargin = gap
@@ -690,16 +767,29 @@ class CirCardView(context: Context) : FrameLayout(context) {
                 }
             }
         }
-        val childRoom = if (visibleCount > 1) {
-            max(t.dp(80f), (outerRoom - gap * (visibleCount - 1)) / visibleCount)
+        val childRoom = if (!wrap && visibleCount > 1) {
+            max(1, (outerRoom - gap * (visibleCount - 1)) / visibleCount)
         } else {
             outerRoom
+        }
+        val prevMetricSp = ctx.metricSharedSp
+        val prevMetricHideUnit = ctx.metricHideUnit
+        val rowPlan = if (!wrap) planRowMetrics(ctx, node, env, childRoom) else null
+        if (rowPlan != null) {
+            hasResponsiveRoom = true
+            ctx.metricSharedSp = rowPlan.first
+            ctx.metricHideUnit = rowPlan.second
+        } else {
+            ctx.metricSharedSp = null
+            ctx.metricHideUnit = false
         }
         if (isBlockRow && !wrap) ctx.inMultiColRow = true
         val children = expandScopedChildren(ctx, node, env, depth, path, childRoom)
         ctx.inMultiColRow = prevMulti
         ctx.scopeRoomPx = prevRoom
         ctx.scopeLeadWidthPx = prevLead
+        ctx.metricSharedSp = prevMetricSp
+        ctx.metricHideUnit = prevMetricHideUnit
 
         if (wrap) {
             return WrapRowLayout(context, gap, gap).apply {
@@ -733,24 +823,44 @@ class CirCardView(context: Context) : FrameLayout(context) {
 
     private fun renderGrid(ctx: RenderCtx, node: CirNode, env: CirVm.Env, depth: Int, path: String): View {
         val t = ctx.theme
-        val cols = node.props.optInt("cols", 2).coerceIn(1, 4)
-        val gap = gapPx(t, node.props.optString("gap"), 8f)
+        hasResponsiveRoom = true
+        val gap = gapPx(t, node.props.optString("gap"), 6f)
         val prevMulti = ctx.inMultiColRow
         val prevRoom = ctx.scopeRoomPx
         val prevLead = ctx.scopeLeadWidthPx
+        val prevMetricSp = ctx.metricSharedSp
+        val prevMetricHideUnit = ctx.metricHideUnit
         val outerRoom = if (prevRoom > 0) prevRoom else defaultScopeRoomPx(t, env.size)
-        val colRoom = max(t.dp(80f), (outerRoom - gap * (cols - 1)) / cols)
+        val plan = planMetricGrid(ctx, node, env, outerRoom, gap)
+        val cols = plan.effectiveCols
+        val colRoom = plan.colRoomPx
         if (cols > 1) ctx.inMultiColRow = true
+        ctx.metricSharedSp = plan.sharedSp
+        ctx.metricHideUnit = plan.hideInlineUnit
         val children = expandScopedChildren(ctx, node, env, depth, path, colRoom)
         ctx.inMultiColRow = prevMulti
         ctx.scopeRoomPx = prevRoom
         ctx.scopeLeadWidthPx = prevLead
-        val outer = LinearLayout(context).apply { orientation = LinearLayout.VERTICAL }
+        ctx.metricSharedSp = prevMetricSp
+        ctx.metricHideUnit = prevMetricHideUnit
+        val outer = LinearLayout(context).apply {
+            orientation = LinearLayout.VERTICAL
+            clipChildren = true
+            clipToPadding = true
+        }
         var idx = 0
         while (idx < children.size) {
-            val row = LinearLayout(context).apply { orientation = LinearLayout.HORIZONTAL }
+            val row = LinearLayout(context).apply {
+                orientation = LinearLayout.HORIZONTAL
+                clipChildren = true
+                clipToPadding = true
+            }
             for (c in 0 until cols) {
                 val cell = if (idx < children.size) children[idx++] else View(context)
+                if (cell is ViewGroup) {
+                    cell.clipChildren = true
+                    cell.clipToPadding = true
+                }
                 row.addView(cell, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
                     if (c > 0) marginStart = gap
                 })
@@ -768,16 +878,11 @@ class CirCardView(context: Context) : FrameLayout(context) {
     }
 
     /**
-     * Exact Match fallback aligned with Web/Pion:
-     * exact size -> (small tries regular) -> default -> (medium tries large).
+     * Exact Match fallback aligned 1:1 with `MATCH_CASE_FALLBACK` in `viewTree.ts`.
      */
     private fun renderMatch(ctx: RenderCtx, node: CirNode, env: CirVm.Env, depth: Int, path: String): View? {
         val cases = node.cases ?: return null
-        val target = cases[env.size.wire]
-            ?: (if (env.size == CirSize.SMALL) cases["regular"] else null)
-            ?: cases["default"]
-            ?: (if (env.size == CirSize.MEDIUM) cases["large"] else null)
-            ?: return null
+        val target = CirMatchResolver.resolve(cases, env.size) ?: return null
         if (target.size == 1) return renderNode(ctx, target[0], env, depth + 1, "$path.m0")
         val stack = LinearLayout(context).apply { orientation = LinearLayout.VERTICAL }
         val gap = ctx.theme.dp(8f)
@@ -899,14 +1004,19 @@ class CirCardView(context: Context) : FrameLayout(context) {
 
     private fun renderMetric(ctx: RenderCtx, node: CirNode, env: CirVm.Env): View {
         val t = ctx.theme
+        hasResponsiveRoom = true
         val p = node.props
         val label = ctx.str(p, "label", env)
         val value = ctx.str(p, "value", env).orEmpty()
-        val unit = ctx.str(p, "unit", env)
+        val unit = ctx.str(p, "unit", env)?.trim()?.takeIf { it.isNotEmpty() }
         val caption = ctx.str(p, "caption", env)
         val deltaObj = p.optJSONObject("delta")
 
-        val box = LinearLayout(context).apply { orientation = LinearLayout.VERTICAL }
+        val box = LinearLayout(context).apply {
+            orientation = LinearLayout.VERTICAL
+            clipChildren = true
+            clipToPadding = true
+        }
         if (!label.isNullOrBlank()) {
             box.addView(TextView(context).apply {
                 text = label
@@ -916,14 +1026,20 @@ class CirCardView(context: Context) : FrameLayout(context) {
                 ellipsize = TextUtils.TruncateAt.END
             })
         }
-        val valueSp = when {
-            env.size == CirSize.SMALL -> 22f
-            ctx.compact || ctx.inMultiColRow -> 24f
-            else -> 26f
+        val (valueSp, hideUnit) = if (ctx.metricSharedSp != null) {
+            ctx.metricSharedSp!! to ctx.metricHideUnit
+        } else {
+            val roomPx = if (ctx.scopeRoomPx > 0) ctx.scopeRoomPx else defaultScopeRoomPx(t, env.size)
+            fitSingleMetric(ctx, value, unit, roomPx, env.size)
         }
         val valueGroup = LinearLayout(context).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.BOTTOM
+            clipChildren = true
+            clipToPadding = true
+            if (!unit.isNullOrBlank()) {
+                contentDescription = "$value $unit"
+            }
         }
         valueGroup.addView(TextView(context).apply {
             text = value
@@ -935,13 +1051,16 @@ class CirCardView(context: Context) : FrameLayout(context) {
             setTextColor(t.textPrimary)
             includeFontPadding = false
             maxLines = 1
+            ellipsize = null
+            setHorizontallyScrolling(true)
         })
-        if (!unit.isNullOrBlank()) {
+        if (!hideUnit && !unit.isNullOrBlank()) {
             valueGroup.addView(TextView(context).apply {
                 text = unit
                 t.applyType(this, Level.SMALL, DesignFonts.medium, tabular = true)
                 setTextColor(t.textTertiary)
                 maxLines = 1
+                setHorizontallyScrolling(true)
             }, LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply {
                 marginStart = t.dp(3f)
                 bottomMargin = t.dp(2f)
@@ -972,6 +1091,7 @@ class CirCardView(context: Context) : FrameLayout(context) {
                 background = t.roundedBg(t.toneSoftBg(deltaTone), 6f)
                 setPadding(t.dp(6f), t.dp(2f), t.dp(6f), t.dp(2f))
                 maxLines = 1
+                ellipsize = TextUtils.TruncateAt.END
             }
         }
 
@@ -1376,7 +1496,7 @@ class CirCardView(context: Context) : FrameLayout(context) {
 
     private fun defaultScopeRoomPx(t: CirTheme, sz: CirSize): Int {
         val measured = width - paddingLeft - paddingRight
-        if (measured > 0) return measured
+        if (measured > 0) return targetRoomForWidthPx(measured)
         return when (sz) {
             CirSize.SMALL -> t.dp(CirTheme.SMALL_TILE_DP)
             CirSize.MEDIUM -> t.dp(CirTheme.MEDIUM_TILE_W_DP)
@@ -1499,11 +1619,7 @@ class CirCardView(context: Context) : FrameLayout(context) {
                     "Surface", "Grid", "Row", "Diff" -> return
                     "Match" -> {
                         val cases = node.cases ?: return
-                        val target = cases[curEnv.size.wire]
-                            ?: (if (curEnv.size == CirSize.SMALL) cases["regular"] else null)
-                            ?: cases["default"]
-                            ?: (if (curEnv.size == CirSize.MEDIUM) cases["large"] else null)
-                            ?: return
+                        val target = CirMatchResolver.resolve(cases, curEnv.size) ?: return
                         for ((mi, childIdx) in target.withIndex()) {
                             val child = ctx.payload.nodes.getOrNull(childIdx) ?: continue
                             visitNode(child, "$path.m$mi", curEnv, depth + 1)
@@ -2187,9 +2303,13 @@ class CirCardView(context: Context) : FrameLayout(context) {
         } else if (node.children.size >= 2) {
             val prevRoom = ctx.scopeRoomPx
             val prevLead = ctx.scopeLeadWidthPx
+            val prevMetricSp = ctx.metricSharedSp
+            val prevMetricHideUnit = ctx.metricHideUnit
+            ctx.metricSharedSp = null
+            ctx.metricHideUnit = false
             val outerRoom = if (prevRoom > 0) prevRoom else defaultScopeRoomPx(t, env.size)
             val isSplit = p.optString("mode") == "split"
-            val paneRoom = if (isSplit) max(t.dp(80f), (outerRoom - t.dp(8f)) / 2) else outerRoom
+            val paneRoom = if (isSplit) max(1, (outerRoom - t.dp(8f)) / 2) else outerRoom
             for (slot in 0..1) {
                 val childIdx = node.children[slot]
                 val childNode = ctx.payload.nodes.getOrNull(childIdx)
@@ -2210,6 +2330,8 @@ class CirCardView(context: Context) : FrameLayout(context) {
             }
             ctx.scopeRoomPx = prevRoom
             ctx.scopeLeadWidthPx = prevLead
+            ctx.metricSharedSp = prevMetricSp
+            ctx.metricHideUnit = prevMetricHideUnit
         }
         return box
     }
@@ -2286,7 +2408,13 @@ class CirCardView(context: Context) : FrameLayout(context) {
         val activeIdx = tabIds.indexOf(activeId)
         val (activeOrigIdx, activeTab) = tabEntries[activeIdx]
         val bodyGap = t.dp(8f)
+        val prevMetricSp = ctx.metricSharedSp
+        val prevMetricHideUnit = ctx.metricHideUnit
+        ctx.metricSharedSp = null
+        ctx.metricHideUnit = false
         val bodyViews = expandChildren(ctx, activeTab, env, depth, "$path.t$activeOrigIdx")
+        ctx.metricSharedSp = prevMetricSp
+        ctx.metricHideUnit = prevMetricHideUnit
         for ((idx, child) in bodyViews.withIndex()) {
             box.addView(child, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply {
                 if (idx > 0) topMargin = bodyGap
@@ -2332,7 +2460,14 @@ class CirCardView(context: Context) : FrameLayout(context) {
         })
         box.addView(head)
         if (isOpen) {
-            for (child in expandChildren(ctx, node, env, depth, "$path.col")) {
+            val prevMetricSp = ctx.metricSharedSp
+            val prevMetricHideUnit = ctx.metricHideUnit
+            ctx.metricSharedSp = null
+            ctx.metricHideUnit = false
+            val bodyViews = expandChildren(ctx, node, env, depth, "$path.col")
+            ctx.metricSharedSp = prevMetricSp
+            ctx.metricHideUnit = prevMetricHideUnit
+            for (child in bodyViews) {
                 box.addView(child, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply {
                     topMargin = t.dp(6f)
                 })
@@ -2661,7 +2796,368 @@ class CirCardView(context: Context) : FrameLayout(context) {
         }
     }
 
+    private data class MetricEntry(
+        val value: String,
+        val unit: String?,
+        val insetPadPx: Int,
+    )
+
+    private data class MetricGridPlan(
+        val effectiveCols: Int,
+        val colRoomPx: Int,
+        val sharedSp: Float?,
+        val hideInlineUnit: Boolean,
+        val isPureMetricGrid: Boolean,
+        val fitsAll: Boolean,
+    )
+
+    private fun metricValuePaint(ctx: RenderCtx, sp: Float): TextPaint {
+        val key = (sp * 10f).toInt()
+        ctx.metricPaintCache[key]?.let { return it }
+        val base = ctx.metricBasePaint ?: TextPaint(TextView(context).paint).also { ctx.metricBasePaint = it }
+        val tp = TextPaint(base).apply {
+            typeface = DesignFonts.inter(context, DesignFonts.semibold)
+            fontFeatureSettings = "tnum"
+            textSize = TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_SP, sp, resources.displayMetrics)
+            letterSpacing = -0.02f
+        }
+        ctx.metricPaintCache[key] = tp
+        return tp
+    }
+
+    private fun metricUnitPaint(ctx: RenderCtx): TextPaint {
+        ctx.metricUnitPaint?.let { return it }
+        val probe = TextView(context)
+        ctx.theme.applyType(probe, Level.SMALL, DesignFonts.medium, tabular = true)
+        val tp = TextPaint(probe.paint)
+        ctx.metricUnitPaint = tp
+        return tp
+    }
+
+    private fun measureMetricValuePx(ctx: RenderCtx, text: String, sp: Float): Int {
+        if (text.isEmpty()) return 0
+        val key = "v:${(sp * 10f).toInt()}:$text"
+        ctx.metricWidthCache[key]?.let { return it }
+        val measured = ceil(metricValuePaint(ctx, sp).measureText(text)).toInt() + 1
+        if (ctx.metricWidthCache.size >= 512) ctx.metricWidthCache.clear()
+        ctx.metricWidthCache[key] = measured
+        return measured
+    }
+
+    private fun measureMetricUnitPx(ctx: RenderCtx, unit: String): Int {
+        val trimmed = unit.trim()
+        if (trimmed.isEmpty()) return 0
+        val key = "u:$trimmed"
+        ctx.metricWidthCache[key]?.let { return it }
+        val measured = ceil(metricUnitPaint(ctx).measureText(trimmed)).toInt() + 1
+        if (ctx.metricWidthCache.size >= 512) ctx.metricWidthCache.clear()
+        ctx.metricWidthCache[key] = measured
+        return measured
+    }
+
+    private fun maxMetricSp(size: CirSize, cols: Int): Float =
+        if (size == CirSize.SMALL || cols >= 2) 24f else 30f
+
+    private fun collectGridMetrics(
+        ctx: RenderCtx,
+        gridNode: CirNode,
+        env: CirVm.Env,
+    ): Pair<List<MetricEntry>, Boolean> {
+        val metrics = ArrayList<MetricEntry>()
+        var isPure = true
+        var visited = 0
+        val insetPadPx = ctx.theme.dp(if (ctx.compact) 10f else 12f) * 2
+
+        fun visit(nodeIdx: Int, curEnv: CirVm.Env, curInsetPadPx: Int, depth: Int) {
+            if (depth > CirContract.MAX_DEPTH || visited >= CirContract.MAX_RENDERED_NODES) return
+            val node = ctx.payload.nodes.getOrNull(nodeIdx) ?: return
+            visited += 1
+            if (node.whenExpr != null && !CirVm.toBool(CirVm.evalExpr(ctx.payload, node.whenExpr, curEnv).value)) {
+                return
+            }
+            when (node.type) {
+                "Metric" -> {
+                    val value = ctx.str(node.props, "value", curEnv).orEmpty()
+                    val unit = ctx.str(node.props, "unit", curEnv)?.trim()?.takeIf { it.isNotEmpty() }
+                    metrics.add(MetricEntry(value = value, unit = unit, insetPadPx = curInsetPadPx))
+                }
+                "Inset" -> {
+                    val nextPad = curInsetPadPx + insetPadPx
+                    for (ci in node.children) visit(ci, curEnv, nextPad, depth + 1)
+                    node.each?.let { each ->
+                        val listVal = CirVm.evalExpr(ctx.payload, each.listExpr, curEnv).value
+                        if (listVal is CirValue.Arr) {
+                            val lim = min(listVal.items.size, CirContract.MAX_LIST_ITEMS)
+                            for (i in 0 until lim) {
+                                visit(each.templateNode, curEnv.copy(item = listVal.items[i], index = i), nextPad, depth + 1)
+                            }
+                        }
+                    }
+                }
+                "Stack" -> {
+                    for (ci in node.children) visit(ci, curEnv, curInsetPadPx, depth + 1)
+                    node.each?.let { each ->
+                        val listVal = CirVm.evalExpr(ctx.payload, each.listExpr, curEnv).value
+                        if (listVal is CirValue.Arr) {
+                            val lim = min(listVal.items.size, CirContract.MAX_LIST_ITEMS)
+                            for (i in 0 until lim) {
+                                visit(each.templateNode, curEnv.copy(item = listVal.items[i], index = i), curInsetPadPx, depth + 1)
+                            }
+                        }
+                    }
+                }
+                "Match" -> {
+                    val cases = node.cases ?: return
+                    val target = CirMatchResolver.resolve(cases, curEnv.size) ?: return
+                    for (childIdx in target) visit(childIdx, curEnv, curInsetPadPx, depth + 1)
+                }
+                "Grid", "Row", "Tabs", "Surface", "Diff" -> {
+                    isPure = false
+                    return
+                }
+                else -> {
+                    isPure = false
+                    return
+                }
+            }
+        }
+
+        for (ci in gridNode.children) visit(ci, env, 0, 0)
+        gridNode.each?.let { each ->
+            val listVal = CirVm.evalExpr(ctx.payload, each.listExpr, env).value
+            if (listVal is CirValue.Arr) {
+                val lim = min(listVal.items.size, CirContract.MAX_LIST_ITEMS)
+                for (i in 0 until lim) {
+                    visit(each.templateNode, env.copy(item = listVal.items[i], index = i), 0, 0)
+                }
+            }
+        }
+        return metrics to (isPure && metrics.isNotEmpty())
+    }
+
+    private fun fitMetricEntries(
+        ctx: RenderCtx,
+        entries: List<MetricEntry>,
+        colRoomPx: Int,
+        maxSp: Float,
+        includeUnit: Boolean,
+    ): Pair<Float, Boolean> {
+        val safetyPx = ctx.theme.dp(2f)
+        val unitGapPx = ctx.theme.dp(3f)
+        for (step in METRIC_FONT_STEPS) {
+            if (step > maxSp) continue
+            var allFit = true
+            for (entry in entries) {
+                val avail = max(1, colRoomPx - entry.insetPadPx - safetyPx)
+                var needed = measureMetricValuePx(ctx, entry.value, step)
+                if (includeUnit && !entry.unit.isNullOrBlank()) {
+                    needed += unitGapPx + measureMetricUnitPx(ctx, entry.unit)
+                }
+                if (needed > avail) {
+                    allFit = false
+                    break
+                }
+            }
+            if (allFit) return step to true
+        }
+        return METRIC_MIN_SP to false
+    }
+
+    private fun fitMetricEntriesProportional(
+        ctx: RenderCtx,
+        entries: List<MetricEntry>,
+        colRoomPx: Int,
+        includeUnit: Boolean,
+    ): Pair<Float, Boolean> {
+        val safetyPx = ctx.theme.dp(2f)
+        val unitGapPx = ctx.theme.dp(3f)
+        var minScale = 1f
+        for (entry in entries) {
+            val avail = max(1, colRoomPx - entry.insetPadPx - safetyPx)
+            val needed = measureMetricValuePx(ctx, entry.value, METRIC_MIN_SP) +
+                (if (includeUnit && !entry.unit.isNullOrBlank()) unitGapPx + measureMetricUnitPx(ctx, entry.unit) else 0)
+            if (needed > avail) {
+                minScale = min(minScale, avail.toFloat() / needed.toFloat())
+            }
+        }
+        var sp = max(METRIC_EMERGENCY_MIN_SP, floor((METRIC_MIN_SP * minScale) * 2f) / 2f)
+        while (sp > METRIC_EMERGENCY_MIN_SP) {
+            var allFit = true
+            for (entry in entries) {
+                val avail = max(1, colRoomPx - entry.insetPadPx - safetyPx)
+                val needed = measureMetricValuePx(ctx, entry.value, sp) +
+                    (if (includeUnit && !entry.unit.isNullOrBlank()) unitGapPx + measureMetricUnitPx(ctx, entry.unit) else 0)
+                if (needed > avail) {
+                    allFit = false
+                    break
+                }
+            }
+            if (allFit) return sp to true
+            sp = max(METRIC_EMERGENCY_MIN_SP, sp - 0.5f)
+        }
+        var fitsAtFloor = true
+        for (entry in entries) {
+            val avail = max(1, colRoomPx - entry.insetPadPx - safetyPx)
+            val needed = measureMetricValuePx(ctx, entry.value, METRIC_EMERGENCY_MIN_SP) +
+                (if (includeUnit && !entry.unit.isNullOrBlank()) unitGapPx + measureMetricUnitPx(ctx, entry.unit) else 0)
+            if (needed > avail) {
+                fitsAtFloor = false
+                break
+            }
+        }
+        return METRIC_EMERGENCY_MIN_SP to fitsAtFloor
+    }
+
+    private fun planRowMetrics(
+        ctx: RenderCtx,
+        rowNode: CirNode,
+        env: CirVm.Env,
+        childRoomPx: Int,
+    ): Pair<Float, Boolean>? {
+        val (metrics, _) = collectGridMetrics(ctx, rowNode, env)
+        if (metrics.isEmpty()) return null
+        val hasAnyUnit = metrics.any { !it.unit.isNullOrBlank() }
+        val maxSp = 24f
+        val (spWithUnit, fitsWithUnit) = fitMetricEntries(ctx, metrics, childRoomPx, maxSp, includeUnit = true)
+        if (fitsWithUnit) return spWithUnit to false
+        val (spNoUnit, fitsNoUnit) = if (hasAnyUnit) {
+            fitMetricEntries(ctx, metrics, childRoomPx, maxSp, includeUnit = false)
+        } else {
+            spWithUnit to false
+        }
+        if (fitsNoUnit) return spNoUnit to hasAnyUnit
+        val (emergSp, _) = fitMetricEntriesProportional(ctx, metrics, childRoomPx, includeUnit = false)
+        return emergSp to hasAnyUnit
+    }
+
+    private fun fitSingleMetric(
+        ctx: RenderCtx,
+        value: String,
+        unit: String?,
+        roomPx: Int,
+        size: CirSize,
+    ): Pair<Float, Boolean> {
+        val cleanUnit = unit?.trim()?.takeIf { it.isNotEmpty() }
+        val entries = listOf(MetricEntry(value = value, unit = cleanUnit, insetPadPx = 0))
+        val maxSp = maxMetricSp(size, cols = 1)
+        val (spWithUnit, fitsWithUnit) = fitMetricEntries(ctx, entries, roomPx, maxSp, includeUnit = true)
+        if (fitsWithUnit) return spWithUnit to false
+        val (spNoUnit, fitsNoUnit) = if (cleanUnit != null) {
+            fitMetricEntries(ctx, entries, roomPx, maxSp, includeUnit = false)
+        } else {
+            spWithUnit to false
+        }
+        if (fitsNoUnit) return spNoUnit to (cleanUnit != null)
+        val (emergSp, _) = fitMetricEntriesProportional(ctx, entries, roomPx, includeUnit = false)
+        return emergSp to (cleanUnit != null)
+    }
+
+    private fun planMetricGrid(
+        ctx: RenderCtx,
+        gridNode: CirNode,
+        env: CirVm.Env,
+        outerRoomPx: Int,
+        gapPx: Int,
+    ): MetricGridPlan {
+        val maxCols = if (env.size == CirSize.SMALL) 2 else 4
+        val initialCols = gridNode.props.optInt("cols", 2).coerceIn(1, maxCols)
+        val initialColRoom = max(1, (outerRoomPx - gapPx * (initialCols - 1)) / initialCols)
+        val (metrics, isPure) = collectGridMetrics(ctx, gridNode, env)
+        if (metrics.isEmpty()) {
+            return MetricGridPlan(
+                effectiveCols = initialCols,
+                colRoomPx = initialColRoom,
+                sharedSp = null,
+                hideInlineUnit = false,
+                isPureMetricGrid = false,
+                fitsAll = true,
+            )
+        }
+
+        val hasAnyUnit = metrics.any { !it.unit.isNullOrBlank() }
+
+        fun tryCols(cols: Int): MetricGridPlan? {
+            val colRoom = max(1, (outerRoomPx - gapPx * (cols - 1)) / cols)
+            val maxSp = maxMetricSp(env.size, cols)
+            val (spWithUnit, fitsWithUnit) = fitMetricEntries(ctx, metrics, colRoom, maxSp, includeUnit = true)
+            if (fitsWithUnit) {
+                return MetricGridPlan(
+                    effectiveCols = cols,
+                    colRoomPx = colRoom,
+                    sharedSp = spWithUnit,
+                    hideInlineUnit = false,
+                    isPureMetricGrid = isPure,
+                    fitsAll = true,
+                )
+            }
+            if (hasAnyUnit) {
+                val (spNoUnit, fitsNoUnit) = fitMetricEntries(ctx, metrics, colRoom, maxSp, includeUnit = false)
+                if (fitsNoUnit) {
+                    return MetricGridPlan(
+                        effectiveCols = cols,
+                        colRoomPx = colRoom,
+                        sharedSp = spNoUnit,
+                        hideInlineUnit = true,
+                        isPureMetricGrid = isPure,
+                        fitsAll = true,
+                    )
+                }
+            }
+            return null
+        }
+
+        // Stage 1 & 2: try requested cols (with unit, then without inline unit).
+        tryCols(initialCols)?.let { return it }
+
+        // Stage 3a: 3/4-col Grid containing Metrics overflows at 12sp -> fold to 2 columns.
+        if (initialCols >= 3) {
+            tryCols(2)?.let { return it }
+        }
+
+        // Stage 3b: still overflows at 2 columns -> fold to 1 column.
+        if (initialCols >= 2) {
+            tryCols(1)?.let { return it }
+        }
+
+        // Stage 4: single-column proportional shrink down to 7sp so digits stay complete on line 0.
+        val finalCols = 1
+        val finalColRoom = max(1, outerRoomPx)
+        val (emergSp, emergFits) = fitMetricEntriesProportional(ctx, metrics, finalColRoom, includeUnit = false)
+        return MetricGridPlan(
+            effectiveCols = finalCols,
+            colRoomPx = finalColRoom,
+            sharedSp = emergSp,
+            hideInlineUnit = hasAnyUnit,
+            isPureMetricGrid = isPure,
+            fitsAll = emergFits,
+        )
+    }
+
     companion object {
         private val SPAN_START_RE = Regex("^(\\d{1,2}:\\d{2})\\s*[-–—~～至]")
+        internal val METRIC_FONT_STEPS = floatArrayOf(36f, 30f, 24f, 20f, 18f, 15f, 13f, 12f)
+        internal const val METRIC_MIN_SP = 12f
+        internal const val METRIC_EMERGENCY_MIN_SP = 7f
+    }
+}
+
+/**
+ * Single-source `Match.cases` size fallback order aligned 1:1 with `MATCH_CASE_FALLBACK` in `viewTree.ts`.
+ */
+internal object CirMatchResolver {
+    private val FALLBACKS: Map<CirSize, List<String>> = mapOf(
+        CirSize.SMALL to listOf("small", "regular", "default"),
+        CirSize.MEDIUM to listOf("medium", "regular", "small", "default", "large"),
+        CirSize.LARGE to listOf("large", "default"),
+        CirSize.EXPANDED to listOf("expanded", "default", "large"),
+        CirSize.CHAT to listOf("chat", "default", "expanded", "large"),
+    )
+
+    fun resolve(cases: Map<String, List<Int>>, size: CirSize): List<Int>? {
+        val order = FALLBACKS[size] ?: return null
+        for (key in order) {
+            cases[key]?.let { return it }
+        }
+        return null
     }
 }

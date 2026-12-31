@@ -22,6 +22,7 @@ test "Home follows the page language once per change at the same revision" {
     debug_assert(id != -1 && id != previous, "new reader")
     if previous != -1 {
       debug_assert(h.closed_streams.contains(previous), "old reader retired")
+      debug_assert(!h.core.home_layout().authoritative_snapshot, "waiting for the new locale")
       if h.core.home_layout().rows is Some(old) {
         debug_assert(old.widgets.length() == 1, "keep the mounted card until the snapshot")
       }
@@ -36,6 +37,7 @@ test "Home follows the page language once per change at the same revision" {
     let label = if tag == "en" { "Update now" } else { "立即更新" }
     let draft = if tag == "en" { "Read mail" } else { "阅读邮件" }
     hl_card(h, tag)
+    debug_assert(h.core.home_layout().authoritative_snapshot, "fresh localized snapshot")
     match h.core.home_layout().rows {
       Some(rows) => {
         let w = rows.widgets[0]
@@ -410,4 +412,243 @@ test "home layout: Refresh sends POST /home/widgets/:id/refresh, deduplicates, a
   // Deliver SSE widget.updated -> clears refreshing automatically
   let _ = h.stream_push(hl_events, "event: layout_changed\ndata: {\"type\":\"widget.updated\",\"widget_id\":\"w1\",\"revision\":2,\"widget\":{\"id\":\"w1\",\"space_id\":\"s1\",\"kind\":\"custom_ui\",\"title\":\"Stats Fresh\",\"sort_order\":0,\"revision\":2}}\n\n")
   debug_assert(h.core.home_layout().refreshing.length() == 0, "SSE widget.updated cleared refreshing")
+}
+
+test "Home distinguishes restored rows from an identical live snapshot and reconciles 409" {
+  let h = hl_open()
+  debug_assert(h.core.home_layout().authoritative_snapshot, "snapshot received")
+  h.cmd(CoreCmd::HomeLayout(HomeLayoutCmd::Close))
+  h.cmd(CoreCmd::HomeLayout(HomeLayoutCmd::Open))
+  let cached = h.core.home_layout()
+  debug_assert(cached.rows is Some(_) && !cached.authoritative_snapshot, "cache alone")
+  let ver = h.core.version_home_layout()
+  debug_assert(h.stream_accept(hl_events, 200, ""), "reopen")
+  let _ = h.stream_push(hl_events, hl_snapshot)
+  debug_assert(h.core.home_layout().authoritative_snapshot && h.core.version_home_layout() > ver, "publish even equal rows")
+  let edit = comma_protocol::home_update_space_request("sp_1", [("name", comma_protocol::jstr("Local"))], expected_revision=Some(1L))
+  h.cmd(CoreCmd::HomeLayout(HomeLayoutCmd::Write(ImmArray::from_array([edit]))))
+  debug_assert(h.respond("PATCH", "/v1/comma/workspaces/ws_1/home/spaces/sp_1", 409, "{\"error\":\"conflict\"}"), "conflict")
+  debug_assert(!h.core.home_layout().settled && hl_waiting(h) == "GET layout", "must reread")
+  debug_assert(h.respond("GET", "/v1/comma/workspaces/ws_1/home/layout", 200, "{\"revision\":3,\"spaces\":[{\"id\":\"sp_1\",\"name\":\"Remote\",\"revision\":2},{\"id\":\"sp_2\",\"name\":\"New\",\"sort_order\":1,\"revision\":3}],\"widgets\":[]}"), "reconcile")
+  debug_assert(h.core.home_layout().settled && hl_names(h) == "Remote New", "keep the other device's changes")
+}
+
+test "Home accepts the first space another device made from the atomic reply without waiting for SSE" {
+  let h = hl_open()
+  let req = comma_protocol::home_onboarding_space_request("mine", [], [])
+  h.cmd(CoreCmd::HomeLayout(HomeLayoutCmd::Write(ImmArray::from_array([req]))))
+  debug_assert(h.respond("POST", "/v1/comma/workspaces/ws_1/home/spaces", 200, "{\"space\":{\"id\":\"other\"},\"already_exists\":true,\"layout\":{\"revision\":2,\"spaces\":[{\"id\":\"sp_1\",\"name\":\"Home\",\"revision\":1},{\"id\":\"other\",\"name\":\"Shared\",\"sort_order\":1,\"revision\":2}],\"widgets\":[]}}"), "already exists")
+  let v = h.core.home_layout()
+  debug_assert(v.onboarding_result is Some(r) && r.already_exists && hl_names(h) == "Home Shared", "use the returned snapshot")
+}
+
+test "Home drops snapshot authority on stream loss until a fresh snapshot arrives" {
+  let h = hl_open()
+  let version = h.core.version_home_layout()
+  debug_assert(h.stream_end(hl_events, None), "stream ended")
+  debug_assert(!h.core.home_layout().authoritative_snapshot && h.core.version_home_layout() > version, "publish disconnection")
+  h.advance(comma_protocol::AGENT_REQUESTS_RETRY_MS[0])
+  debug_assert(h.stream_accept(hl_events, 200, "") && !h.core.home_layout().authoritative_snapshot, "reader alone is insufficient")
+  let _ = h.stream_push(hl_events, hl_snapshot)
+  debug_assert(h.core.home_layout().authoritative_snapshot, "fresh snapshot")
+}
+
+fn hl_queue(h : FakeHost, req : comma_protocol::HomeRequest) -> Unit {
+  h.cmd(CoreCmd::HomeLayout(HomeLayoutCmd::Write(ImmArray::from_array([req]))))
+}
+
+test "Home chains the revision of each acknowledged edit into the pending edit" {
+  let h = hl_open()
+  let path = "/v1/comma/workspaces/ws_1/home/spaces/sp_1"
+  let edit = fn(name : String, rev : Int64) {
+    comma_protocol::home_update_space_request("sp_1", [("name", comma_protocol::jstr(name))], expected_revision=Some(rev))
+  }
+  hl_queue(h, edit("A", 1L))
+  hl_queue(h, edit("B", 1L))
+  debug_assert(hl_body(h) == edit("A", 1L).body, "first already in flight")
+  debug_assert(h.respond("PATCH", path, 200, "{\"space\":{\"id\":\"sp_1\",\"name\":\"A\",\"revision\":2}}"), "first")
+  debug_assert(hl_body(h) == edit("B", 2L).body, "second uses acknowledged revision")
+  // The model still shows its optimistic layout until the queue drains.
+  hl_queue(h, edit("C", 1L))
+  debug_assert(h.respond("PATCH", path, 200, "{\"space\":{\"id\":\"sp_1\",\"name\":\"B\",\"revision\":3}}"), "second")
+  debug_assert(hl_body(h) == edit("C", 3L).body, "third uses acknowledged revision")
+  debug_assert(h.respond("PATCH", path, 200, "{\"space\":{\"id\":\"sp_1\",\"name\":\"C\",\"revision\":4}}"), "third")
+  debug_assert(h.core.home_layout().settled && h.core.home_layout().failures == 0, "settled")
+  hl_queue(h, edit("D", 1L))
+  debug_assert(hl_body(h) == edit("D", 1L).body, "do not carry acknowledgments into a new batch")
+}
+
+test "Home edits made during undo use the restored Space revision" {
+  let h = hl_open()
+  let base = "/v1/comma/workspaces/ws_1/home/spaces"
+  let _ = h.stream_push(hl_events, "event: layout_changed\ndata: {\"type\":\"space.created\",\"space\":{\"id\":\"sp_2\",\"name\":\"Work\",\"revision\":2}}\n\n")
+  hl_queue(h, comma_protocol::HomeRequest::{ verb: "DELETE", tail: "spaces/sp_2", body: "" })
+  hl_queue(h, hl_space("sp_2", "Work"))
+  debug_assert(h.respond("DELETE", base + "/sp_2", 200, "{\"space_id\":\"sp_2\",\"moved_to_space_id\":\"sp_1\",\"moved_widget_ids\":[]}"), "deleted")
+  hl_queue(h, hl_patch("spaces/sp_2", "{\"name\":\"New\"}"))
+  debug_assert(h.respond("POST", base, 201, "{\"space\":{\"id\":\"sp_2\",\"name\":\"Work\",\"revision\":8}}"), "restored")
+  debug_assert(hl_waiting(h) == "PATCH spaces/sp_2" && hl_body(h).contains("\"expected_revision\":8"), hl_body(h))
+  debug_assert(h.respond("PATCH", base + "/sp_2", 200, "{\"space\":{\"id\":\"sp_2\",\"name\":\"New\",\"revision\":9}}"), "edited")
+  debug_assert(h.core.home_layout().settled && h.core.home_layout().failures == 0, "settled")
+}
+
+test "Home reconciles 409 before resuming independent records and Space writes" {
+  for creating in [false, true] {
+    let h = hl_open()
+    let base = "/v1/comma/workspaces/ws_1/home/"
+    let patch = hl_patch("spaces/sp_2", "{\"name\":\"Local\",\"expected_revision\":1}")
+    let first = if creating { hl_space("sp_2", "Work") } else { patch }
+    hl_queue(h, first)
+    hl_queue(h, comma_protocol::home_records_request("other", [("cups", "2")]))
+    hl_queue(h, patch)
+    hl_queue(h, hl_space("sp_3", "Trip"))
+    debug_assert(h.respond(first.verb, base + first.tail, 409, "{\"error\":\"conflict\"}"), "conflict")
+    debug_assert(hl_waiting(h) == "GET layout", "pause other writes")
+    debug_assert(h.respond("GET", base + "layout", 200, "{\"spaces\":[{\"id\":\"sp_1\",\"name\":\"Home\",\"revision\":1},{\"id\":\"sp_2\",\"name\":\"Remote\",\"revision\":2}],\"widgets\":[]}"), "snapshot")
+    debug_assert(hl_waiting(h) == "PUT widgets/other/records" && hl_body(h).contains("\"cups\":2"), "keep records")
+    debug_assert(h.respond("PUT", base + "widgets/other/records", 200, "{}"), "records")
+    debug_assert(hl_waiting(h) == "POST spaces" && hl_body(h).contains("sp_3"), "skip the conflicting edit only")
+    debug_assert(h.respond("POST", base + "spaces", 201, "{\"space\":{\"id\":\"sp_3\",\"name\":\"Trip\",\"revision\":3}}"), "independent Space")
+    debug_assert(h.core.home_layout().settled && hl_names(h).contains("Remote"), "remote value kept")
+  }
+}
+
+let hl_spaces_path : String = "/v1/comma/workspaces/ws_1/home/spaces"
+
+fn hl_three_spaces() -> FakeHost {
+  let h = hl_open()
+  let _ = h.stream_push(hl_events, "event: snapshot\ndata: {\"revision\":3,\"spaces\":[{\"id\":\"sp_1\",\"name\":\"Home\",\"is_default\":true,\"revision\":1},{\"id\":\"sp_2\",\"name\":\"Work\",\"sort_order\":1,\"revision\":2},{\"id\":\"sp_3\",\"name\":\"Trip\",\"sort_order\":2,\"revision\":3}],\"widgets\":[]}\n\n")
+  h
+}
+
+fn hl_order(ids : String) -> comma_protocol::HomeRequest {
+  comma_protocol::HomeRequest::{ verb: "POST", tail: "spaces/reorder", body: "{\"space_ids\":[\{ids}]}" }
+}
+
+fn hl_order_reply(h : FakeHost, spaces : String, stream_first : Bool) -> Unit {
+  if stream_first {
+    debug_assert(h.stream_push(hl_events, "event: layout_changed\ndata: {\"type\":\"spaces.reordered\",\"revision\":9,\"spaces\":[\{spaces}]}\n\n"), "our reorder event")
+  }
+  debug_assert(h.respond("POST", hl_spaces_path + "/reorder", 200, "{\"spaces\":[\{spaces}]}"), "order confirmed")
+}
+
+fn hl_rename(id : String, rev : Int64) -> comma_protocol::HomeRequest {
+  comma_protocol::home_update_space_request(id, [("name", comma_protocol::jstr("New"))], expected_revision=Some(rev))
+}
+
+test "Home undo restores the middle Space and advances edits queued during and after both POSTs" {
+  for timing in ["restore", "reorder", "after"] {
+    for stream_first in [true, false] {
+      let h = hl_three_spaces()
+      hl_queue(h, comma_protocol::HomeRequest::{ verb: "DELETE", tail: "spaces/sp_2", body: "" })
+      hl_queue(h, hl_space("sp_2", "Work"))
+      hl_queue(h, hl_order("\"sp_1\",\"sp_2\",\"sp_3\""))
+      debug_assert(h.respond("DELETE", hl_spaces_path + "/sp_2", 200, "{\"space_id\":\"sp_2\",\"moved_to_space_id\":\"sp_1\",\"moved_widget_ids\":[],\"revision\":7}"), "deleted")
+      let edit = hl_patch("spaces/sp_2", "{\"name\":\"New\"}")
+      if timing == "restore" { hl_queue(h, edit) }
+      debug_assert(h.respond("POST", hl_spaces_path, 201, "{\"space\":{\"id\":\"sp_2\",\"name\":\"Work\",\"sort_order\":2,\"revision\":8}}"), "restored")
+      if timing == "reorder" { hl_queue(h, edit) }
+      if timing == "after" { hl_queue(h, comma_protocol::home_records_request("other", [("cups", "2")])) }
+      hl_order_reply(h, "{\"id\":\"sp_1\",\"name\":\"Home\",\"revision\":9},{\"id\":\"sp_2\",\"name\":\"Work\",\"sort_order\":1,\"revision\":9},{\"id\":\"sp_3\",\"name\":\"Trip\",\"sort_order\":2,\"revision\":9}", stream_first)
+      if timing == "after" {
+        hl_queue(h, edit)
+        debug_assert(h.respond("PUT", "/v1/comma/workspaces/ws_1/home/widgets/other/records", 200, "{}"), "batch still open")
+      }
+      debug_assert(hl_body(h) == hl_rename("sp_2", 9L).body, "after undo and reorder: " + hl_body(h))
+      debug_assert(h.respond("PATCH", hl_spaces_path + "/sp_2", 200, "{\"space\":{\"id\":\"sp_2\",\"name\":\"New\",\"revision\":10}}"), "edited")
+      debug_assert(h.core.home_layout().failures == 0 && h.core.home_layout().settled, "undo settled")
+    }
+  }
+}
+
+test "Home advances each requested Space through drag and edit, including an earlier PATCH" {
+  for stream_first in [false, true] {
+    let h = hl_three_spaces()
+    hl_queue(h, hl_rename("sp_2", 2L))
+    hl_queue(h, hl_order("\"sp_3\",\"sp_2\""))
+    hl_queue(h, hl_rename("sp_2", 2L))
+    debug_assert(h.respond("PATCH", hl_spaces_path + "/sp_2", 200, "{\"space\":{\"id\":\"sp_2\",\"name\":\"New\",\"revision\":6}}"), "first edit")
+    hl_queue(h, hl_rename("sp_3", 3L))
+    hl_order_reply(h, "{\"id\":\"sp_3\",\"name\":\"Trip\",\"revision\":9},{\"id\":\"sp_2\",\"name\":\"New\",\"sort_order\":1,\"revision\":9}", stream_first)
+    debug_assert(hl_body(h) == hl_rename("sp_2", 9L).body, "PATCH then reorder: " + hl_body(h))
+    debug_assert(h.respond("PATCH", hl_spaces_path + "/sp_2", 200, "{\"space\":{\"id\":\"sp_2\",\"name\":\"New\",\"revision\":10}}"), "second edit")
+    debug_assert(hl_body(h) == hl_rename("sp_3", 9L).body, "edit during drag: " + hl_body(h))
+    debug_assert(h.respond("PATCH", hl_spaces_path + "/sp_3", 200, "{\"space\":{\"id\":\"sp_3\",\"name\":\"New\",\"revision\":11}}"), "other Space")
+    debug_assert(h.core.home_layout().failures == 0 && h.core.home_layout().settled, "drag settled")
+  }
+}
+
+test "Home keeps a stale edit guarded when reorder includes a remote rename, even if SSE arrives first" {
+  for stream_first in [false, true] {
+    let h = hl_three_spaces()
+    hl_queue(h, hl_order("\"sp_2\",\"sp_1\""))
+    hl_queue(h, hl_rename("sp_2", 2L))
+    hl_order_reply(h, "{\"id\":\"sp_2\",\"name\":\"Remote\",\"revision\":9}", stream_first)
+    debug_assert(hl_body(h) == hl_rename("sp_2", 2L).body, "remote edits must conflict")
+    debug_assert(h.respond("PATCH", hl_spaces_path + "/sp_2", 409, "{\"error\":\"conflict\"}"), "conflict")
+    debug_assert(h.respond("GET", "/v1/comma/workspaces/ws_1/home/layout", 200, "{\"revision\":9,\"spaces\":[{\"id\":\"sp_2\",\"name\":\"Remote\",\"revision\":9}],\"widgets\":[]}"), "reconcile")
+    debug_assert(hl_names(h).contains("Remote") && h.core.home_layout().settled && h.core.home_layout().failures == 1, "remote name kept")
+  }
+}
+
+test "Home skips unrequested rows and unrelated stream revisions during reorder" {
+  for rev in [0, 7, 10] {
+    let h = hl_three_spaces()
+    hl_queue(h, hl_order(if rev == 0 { "\"sp_1\"" } else { "\"sp_2\"" }))
+    hl_queue(h, hl_rename("sp_2", 2L))
+    if rev != 0 {
+      let _ = h.stream_push(hl_events, "event: layout_changed\ndata: {\"type\":\"space.updated\",\"space\":{\"id\":\"sp_2\",\"name\":\"Work\",\"revision\":\{rev}}}\n\n")
+    }
+    hl_order_reply(h, "{\"id\":\"sp_2\",\"name\":\"Work\",\"revision\":9}", false)
+    debug_assert(hl_body(h) == hl_rename("sp_2", 2L).body, "unrelated revision: " + hl_body(h))
+  }
+}
+
+test "Home preserves conflict checks across remote icon and theme changes during drag" {
+  for field in ["\"icon\":\"star\"", "\"theme\":{\"color\":\"blue\"}"] {
+    let h = hl_three_spaces()
+    hl_queue(h, hl_order("\"sp_2\",\"sp_1\""))
+    hl_queue(h, hl_rename("sp_2", 2L))
+    hl_order_reply(h, "{\"id\":\"sp_2\",\"name\":\"Work\",\"revision\":9,\{field}}", true)
+    debug_assert(hl_body(h) == hl_rename("sp_2", 2L).body, "changed field: " + field)
+  }
+}
+
+test "home layout: SSE widget.refresh_settled clears refreshing immediately and deduped remaining_ms bounds fallback timer" {
+  let h = hl_open()
+  let _ = h.stream_push(hl_events, "event: snapshot\ndata: {\"revision\":1,\"spaces\":[{\"id\":\"s1\",\"name\":\"Home\",\"is_default\":true,\"revision\":1}],\"widgets\":[{\"id\":\"w1\",\"space_id\":\"s1\",\"kind\":\"custom_ui\",\"title\":\"Feishu\",\"sort_order\":0,\"revision\":1}]}\n\n")
+  h.cmd(CoreCmd::HomeLayout(HomeLayoutCmd::Refresh("w1")))
+  debug_assert(h.respond("POST", "/v1/comma/workspaces/ws_1/home/widgets/w1/refresh", 202, "{\"status\":\"queued\",\"mode\":\"background\",\"deduped\":false,\"widget_id\":\"w1\"}"), "POST refresh responded")
+  debug_assert(h.core.home_layout().refreshing == ["w1"], "refreshing before settled")
+  // Zero-PG-write widget.refresh_settled clears refreshing immediately without changing widget revision
+  let _ = h.stream_push(hl_events, "event: layout_changed\ndata: {\"type\":\"widget.refresh_settled\",\"workspace_id\":\"ws_1\",\"widget_id\":\"w1\",\"outcome\":\"settled\"}\n\n")
+  debug_assert(h.core.home_layout().refreshing.length() == 0, "SSE widget.refresh_settled cleared refreshing immediately")
+  // Deduped response with remaining_ms=5000 clears on 5000ms timer instead of waiting full 48000ms
+  h.cmd(CoreCmd::HomeLayout(HomeLayoutCmd::Refresh("w1")))
+  debug_assert(h.respond("POST", "/v1/comma/workspaces/ws_1/home/widgets/w1/refresh", 202, "{\"status\":\"in_progress\",\"mode\":\"background\",\"deduped\":true,\"widget_id\":\"w1\",\"remaining_ms\":5000}"), "POST deduped responded")
+  debug_assert(h.core.home_layout().refreshing == ["w1"], "refreshing during remaining_ms")
+  h.advance(5000L)
+  debug_assert(h.core.home_layout().refreshing.length() == 0, "remaining_ms timer cleared refreshing at 5000ms")
+}
+
+test "onboarding persistence: failure consumes no previous success and never retries in the background" {
+  let h = hl_open()
+  let req = comma_protocol::home_onboarding_space_request("mine", [], [])
+  let path = "/v1/comma/workspaces/ws_1/home/spaces"
+  hl_queue(h, req)
+  debug_assert(h.respond("POST", path, 201, "{\"space\":{\"id\":\"mine\",\"revision\":3}}"))
+  debug_assert(h.core.home_layout().onboarding_result is Some(_))
+  for i, status in [422, 500, 0] {
+    hl_queue(h, req)
+    debug_assert(h.core.home_layout().onboarding_result is None)
+    if status == 0 {
+      debug_assert(h.fail("POST", path, "offline"))
+    } else {
+      debug_assert(h.respond("POST", path, status, "{}"))
+    }
+    let v = h.core.home_layout()
+    debug_assert(v.settled && v.onboarding_result is None && v.failures == i + 1)
+    h.advance(comma_protocol::AGENT_REQUESTS_RETRY_MS[0])
+    debug_assert(hl_waiting(h) == "")
+  }
 }

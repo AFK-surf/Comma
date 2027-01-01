@@ -246,11 +246,18 @@ export const aiInputAttachment =
  * feedback uses the action-specific 0.94 scale in that stylesheet.
  */
 export const aiInputAttachmentClose =
-  "comma-ai-input-attachment-close absolute top-sm right-sm inline-flex size-4 items-center justify-center rounded-full border-[0.5px] border-button-secondary-border bg-ai-input-panel-bg-tag p-xxs text-ai-input-panel-icon-fg outline-none " +
+  "comma-ai-input-attachment-close absolute top-sm right-sm inline-flex size-4 items-center justify-center rounded-full border-[0.5px] border-button-secondary-border bg-ai-input-panel-bg-tag p-xxs text-ai-input-panel-icon-fg outline-none focus-visible:shadow-focus-gray";
+
+/**
+ * Hides the remove control until the tile is hovered or focused. A failed
+ * upload keeps it visible: the file blocks Send until it is removed, and a
+ * touch screen has no hover.
+ */
+export const aiInputAttachmentCloseOnHover =
   "opacity-0 " +
   "group-hover/attachment:opacity-100 " +
   "group-focus-within/attachment:opacity-100 " +
-  "focus-visible:opacity-100 focus-visible:shadow-focus-gray";
+  "focus-visible:opacity-100";
 
 /** Recording row replaces the toolbar controls while voice dictation is active. */
 export const aiInputVoiceRecording =

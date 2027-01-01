@@ -169,7 +169,6 @@ struct ConversationComposer: View {
                     .font(.body).foregroundStyle(fillHidesText ? Color.clear : CommaTheme.textPrimary)
                     // Dictating, the waveform takes the text's place, one row high.
                     .opacity(dictation.busy ? 0 : 1)
-                    .autocorrectionDisabled()
                     .lineLimit(dictation.busy ? 1...1 : inline ? 1...2 : 1...6).focused(focus)
                     // A hardware keyboard's Return submits a vertical field and takes its focus; the software
                     // keyboard's still types a line break. Return sends, as Messages does on the iPad, and Shift- or

@@ -1265,3 +1265,224 @@ test "meetingHideRecorder still surfaces in-app Open Settings and Stop when susp
   t.dispose()
   r.b.assert_current()
 }
+
+test "New task: Create stays enabled during Uploading/Preparing, queues submit until upload finishes, and fails open on upload error" {
+  let hold = NtHold::{ on: false }
+  let shell : Array[comma_app_state::Effect] = []
+  let r = nt_run(hold, shell)
+  let m = r.b.model
+  let (t, _root) = nt_window(r)
+
+  // 1) Preparing -> Uploading handoff: Create is enabled even with empty prompt; clicking enters NewTaskStarting and auto-submits once upload completes.
+  r.b.act(comma_app_state::AppAction::OpenNewTask)
+  t.run_shown(400.0)
+  hold.on = true
+  comma_app::set_preparing_files([comma_app::PreparingFile::{ thread: comma_app_state::new_task_thread, key: "prep-nt-1", name: "fast.png", size: 6000000L }])
+  t.run_shown(200.0)
+  let create_btn = comma_app::msg("station_task_create")
+  debug_assert(!t.get(view::Role::Button, label=create_btn).disabled, "Create stays clickable while attachment is Preparing")
+  t.click(view::Role::Button, label=create_btn)
+  t.run_shown(200.0)
+  debug_assert(m.new_task_awaiting_uploads.get(), "queued awaiting preparing + upload")
+  debug_assert(m.new_task.get() is Some(d) && d.stage == comma_app_state::NewTaskStage::NewTaskStarting, "dialog immediately enters NewTaskStarting")
+  debug_assert(nt_bodies(r, "POST", ws_tasks).length() == 0, "no StartTask POST sent while Preparing")
+  // Worker finishes fitting and hands off to upload before clearing preparing
+  r.b.picked(comma_app_state::PickFor::PickNewTask, [("fast.jpg", "JPG".to_bytes())])
+  r.b.sync()
+  comma_app::set_preparing_files([])
+  t.run_shown(200.0)
+  debug_assert(m.new_task_awaiting_uploads.get() && nt_bodies(r, "POST", ws_tasks).length() == 0, "still waiting while upload is in flight")
+  debug_assert(r.app.host.respond("POST", "/v1/comma/groups/g_demo/files", 201, "{\"path\":\"/uploads/fast.jpg\",\"name\":\"fast.jpg\",\"size\":3}"), "upload completes")
+  r.b.sync()
+  t.run_shown(200.0)
+  let bodies = nt_bodies(r, "POST", ws_tasks)
+  debug_assert(bodies.length() == 1 && bodies[0].contains("fast.jpg (workspace file: /uploads/fast.jpg)"), "StartTask auto-sent with uploaded path: \{bodies.length()}")
+  debug_assert(r.app.host.respond("POST", ws_tasks, 201, "{\"task_id\":\"t-fast\",\"group_id\":\"g_demo\"}"), "task created")
+  r.b.sync()
+  t.run_shown(400.0)
+  debug_assert(nt_draft(m) is None, "dialog closed once task started")
+
+  // 2) Preparing + upload failure while awaiting: Create via ⌘↩ enters NewTaskStarting, then upload 500 unlocks back to NewTaskEditing.
+  hold.on = false
+  r.b.act(comma_app_state::AppAction::OpenNewTask)
+  t.run_shown(400.0)
+  nt_type(t, "Inspect capture")
+  hold.on = true
+  r.b.picked(comma_app_state::PickFor::PickNewTask, [("fail.jpg", "JPG".to_bytes())])
+  r.b.sync()
+  t.run_shown(200.0)
+  debug_assert(!t.get(view::Role::Button, label=create_btn).disabled, "Create clickable with text + uploading image")
+  t.key(ui::key_enter, mods=ui::mod_cmd)
+  t.run_shown(200.0)
+  debug_assert(m.new_task_awaiting_uploads.get() && m.new_task.get() is Some(d) && d.stage == comma_app_state::NewTaskStage::NewTaskStarting, "⌘↩ queued submit during Uploading")
+  debug_assert(r.app.host.respond("POST", "/v1/comma/groups/g_demo/files", 500, "{\"error\":\"internal_error\"}"), "upload fails with 500")
+  r.b.sync()
+  t.run_shown(200.0)
+  debug_assert(!m.new_task_awaiting_uploads.get(), "awaiting cleared after upload failure")
+  debug_assert(m.new_task.get() is Some(d) && d.stage == comma_app_state::NewTaskStage::NewTaskEditing, "dialog fails open back to NewTaskEditing")
+  debug_assert(t.get(view::Role::Button, label=create_btn).disabled, "Create disabled while failed attachment stands")
+  debug_assert(nt_bodies(r, "POST", ws_tasks).length() == 1, "no second StartTask sent on upload error")
+  t.dispose()
+  r.b.assert_current()
+}
+
+test "New task: prior StartTask 500 does not cancel queued retry with uploading image; single POST sent on upload 201 with same key" {
+  let hold = NtHold::{ on: false }
+  let shell : Array[comma_app_state::Effect] = []
+  let r = nt_run(hold, shell)
+  let m = r.b.model
+  let (t, _root) = nt_window(r)
+
+  r.b.act(comma_app_state::AppAction::OpenNewTask)
+  t.run_shown(400.0)
+  nt_type(t, "Retry with image")
+  let orig_key = match nt_draft(m) { Some(d) => d.key; None => "" }
+  debug_assert(orig_key != "", "draft key present")
+
+  // First Create attempt fails with HTTP 500 -> Core retains StartFailed for orig_key
+  hold.on = true
+  let create_btn = comma_app::msg("station_task_create")
+  t.click(view::Role::Button, label=create_btn)
+  t.run_shown(200.0)
+  debug_assert(r.app.host.respond("POST", ws_tasks, 500, "{\"error\":\"internal_error\"}"), "first POST /tasks fails with 500")
+  r.b.sync()
+  t.run_shown(200.0)
+  debug_assert(match nt_draft(m) { Some(d) => d.key == orig_key && d.stage is comma_app_state::NewTaskStage::NewTaskRefused(_); None => false }, "draft keeps orig_key in NewTaskRefused")
+
+  // User attaches an uploading image and immediately clicks Create -> must stay queued across Bridge::sync()
+  r.b.picked(comma_app_state::PickFor::PickNewTask, [("retry.jpg", "JPG".to_bytes())])
+  r.b.sync()
+  t.run_shown(200.0)
+  t.click(view::Role::Button, label=create_btn)
+  r.b.sync()
+  t.run_shown(200.0)
+  debug_assert(m.new_task_awaiting_uploads.get(), "still awaiting upload after sync despite prior 500")
+  debug_assert(match nt_draft(m) { Some(d) => d.key == orig_key && d.stage == comma_app_state::NewTaskStage::NewTaskStarting; None => false }, "not reverted by stale StartFailed")
+  debug_assert(nt_bodies(r, "POST", ws_tasks).length() == 1, "no duplicate POST /tasks before upload completes")
+
+  // Upload completes -> exactly 1 retry POST /tasks sent with same idempotency key and uploaded path
+  debug_assert(r.app.host.respond("POST", "/v1/comma/groups/g_demo/files", 201, "{\"path\":\"/uploads/retry.jpg\",\"name\":\"retry.jpg\",\"size\":3}"), "upload 201")
+  r.b.sync()
+  t.run_shown(200.0)
+  let bodies = nt_bodies(r, "POST", ws_tasks)
+  debug_assert(bodies.length() == 2, "exactly 1 retry POST /tasks emitted: \{bodies.length()}")
+  let crid0 = nt_field(bodies[0], "client_request_id")
+  debug_assert(crid0 != "" && nt_field(bodies[1], "client_request_id") == crid0, "reuses original draft idempotency key")
+  debug_assert(bodies[1].contains("retry.jpg (workspace file: /uploads/retry.jpg)"), "retry POST carries uploaded file path")
+  debug_assert(r.app.host.respond("POST", ws_tasks, 201, "{\"task_id\":\"t-retry\",\"group_id\":\"g_demo\"}"), "retry 201")
+  r.b.sync()
+  t.run_shown(400.0)
+  debug_assert(nt_draft(m) is None, "dialog closes cleanly after retry succeeds")
+  t.dispose()
+  r.b.assert_current()
+}
+
+test "New task: offline personal computer holds upload via probe_held (0 cloud /files POSTs) and fails open on Create" {
+  let hold = NtHold::{ on: false }
+  let shell : Array[comma_app_state::Effect] = []
+  let r = nt_run(hold, shell)
+  let m = r.b.model
+  let (t, _root) = nt_window(r)
+
+  r.b.act(comma_app_state::AppAction::OpenNewTask)
+  r.b.act(comma_app_state::AppAction::NewTaskPlacesKnown(Some([("st_lab", true)]), true))
+  r.b.act(comma_app_state::AppAction::NewTaskSetTarget(comma_app_state::NewTaskTarget::TargetComputer("st_lab")))
+  let run = comma_app_state::NewTaskComputerRun::{ key: "codex", profile: "p", profile_name: "Default", runtime: "codex", model: "", efforts: [] }
+  r.b.act(comma_app_state::AppAction::NewTaskComputerRunsLoaded(comma_app_state::NewTaskComputerRuns::{ station: "st_lab", loading: false, failed: "", runs: [run] }))
+  r.b.sync()
+  t.run_shown(200.0)
+
+  // Personal computer st_lab transitions to online=false while preparing + Create queued -> fails open and holds uploads via probe_held (0 cloud POST/PUT /files).
+  hold.on = true
+  r.b.act(comma_app_state::AppAction::NewTaskPreparing(true))
+  r.b.act(comma_app_state::AppAction::NewTaskSubmit)
+  debug_assert(m.new_task_awaiting_uploads.get(), "Create queued while preparing on online st_lab")
+  // Computer drops offline (still listed with online=false) before transcode finishes.
+  r.b.act(comma_app_state::AppAction::NewTaskPlacesKnown(Some([("st_lab", false)]), true))
+  r.b.sync()
+  debug_assert(!m.new_task_awaiting_uploads.get(), "awaiting cleared when computer goes online=false")
+  debug_assert(match nt_draft(m) { Some(d) => d.stage == comma_app_state::NewTaskStage::NewTaskEditing; None => false }, "dialog unlocks to NewTaskEditing on online=false")
+  // Transcode finishes and attaches image while st_lab is offline -> must stay probe_held with 0 cloud POST/PUT uploads.
+  r.b.act(comma_app_state::AppAction::NewTaskPreparing(false))
+  r.b.picked(comma_app_state::PickFor::PickNewTask, [("secret.png", "PNG".to_bytes())])
+  r.b.sync()
+  // Also stays held if st_lab disappears from roster completely.
+  r.b.act(comma_app_state::AppAction::NewTaskPlacesKnown(Some([]), true))
+  r.b.sync()
+  t.run_shown(200.0)
+
+  // Verify 0 cloud /v1/comma/groups/.../files uploads (POST or PUT) and 0 /tasks POSTs.
+  let mut cloud_uploads = 0
+  for s in r.app.host.sent {
+    if (s.req.method == "POST" || s.req.method == "PUT") && s.req.path.contains("/files") {
+      cloud_uploads = cloud_uploads + 1
+    }
+  }
+  debug_assert(cloud_uploads == 0, "offline personal computer must never silently upload to cloud GroupFiles: \{cloud_uploads}")
+  debug_assert(nt_bodies(r, "POST", ws_tasks).length() == 0, "no StartTask sent while computer offline")
+  debug_assert(match nt_draft(m) { Some(d) => d.stage == comma_app_state::NewTaskStage::NewTaskEditing; None => false }, "dialog remains unlocked in NewTaskEditing")
+  t.dispose()
+  r.b.assert_current()
+}
+
+test "New task: session CAS upload cache settles identical simple group upload in 0 extra HTTP requests and clears on SignOut" {
+  let hold = NtHold::{ on: false }
+  let shell : Array[comma_app_state::Effect] = []
+  let r = nt_run(hold, shell)
+  let bytes_to_imm = fn(b : Bytes) -> ImmArray[Byte] {
+    let a : Array[Byte] = []
+    for i in 0..<b.length() { a.push(b[i]) }
+    a.to_imm()
+  }
+
+  hold.on = true
+  let payload = bytes_to_imm("CAS-PAYLOAD-BYTES".to_bytes())
+  r.app.host.cmd(comma_core::CoreCmd::UploadGroupFile("cas-k1", "shot.jpg", payload))
+  let mut uploads_after_first = 0
+  for s in r.app.host.sent {
+    if s.req.method == "POST" && s.req.path == "/v1/comma/groups/g_demo/files" {
+      uploads_after_first = uploads_after_first + 1
+    }
+  }
+  debug_assert(uploads_after_first == 1, "first upload hits network once")
+  debug_assert(r.app.host.respond("POST", "/v1/comma/groups/g_demo/files", 201, "{\"path\":\"/uploads/cas-shot.jpg\",\"name\":\"shot.jpg\",\"size\":17}"), "first upload 201")
+  debug_assert(r.app.host.core.group_upload("cas-k1") == Some(comma_core::GroupUpload::Uploaded("/uploads/cas-shot.jpg")), "first key uploaded")
+
+  // Identical (group, name, bytes) under a second key settles synchronously with 0 new HTTP requests.
+  r.app.host.cmd(comma_core::CoreCmd::UploadGroupFile("cas-k2", "shot.jpg", payload))
+  let mut uploads_after_second = 0
+  for s in r.app.host.sent {
+    if s.req.method == "POST" && s.req.path == "/v1/comma/groups/g_demo/files" {
+      uploads_after_second = uploads_after_second + 1
+    }
+  }
+  debug_assert(uploads_after_second == 1, "CAS hit sends 0 extra HTTP POSTs: \{uploads_after_second}")
+  debug_assert(r.app.host.core.group_upload("cas-k2") == Some(comma_core::GroupUpload::Uploaded("/uploads/cas-shot.jpg")), "second key reuses cached /uploads path")
+
+  // Different bytes under same name must miss CAS and hit the network.
+  let payload2 = bytes_to_imm("CAS-DIFFERENT-BYTES".to_bytes())
+  r.app.host.cmd(comma_core::CoreCmd::UploadGroupFile("cas-k3", "shot.jpg", payload2))
+  let mut uploads_after_third = 0
+  for s in r.app.host.sent {
+    if s.req.method == "POST" && s.req.path == "/v1/comma/groups/g_demo/files" {
+      uploads_after_third = uploads_after_third + 1
+    }
+  }
+  debug_assert(uploads_after_third == 2, "different content misses CAS and uploads: \{uploads_after_third}")
+
+  // SignOut clears the session CAS cache; after signing back in, uploading `payload` hits the network again.
+  hold.on = false
+  r.b.sign_out()
+  r.b.act(comma_app_state::AppAction::TypeEmail("lin@example.com"))
+  r.b.act(comma_app_state::AppAction::SubmitEmail)
+  r.b.act(comma_app_state::AppAction::TypeCode("424242"))
+  hold.on = true
+  r.app.host.cmd(comma_core::CoreCmd::UploadGroupFile("cas-k4", "shot.jpg", payload))
+  let mut uploads_after_signout = 0
+  for s in r.app.host.sent {
+    if s.req.method == "POST" && s.req.path == "/v1/comma/groups/g_demo/files" {
+      uploads_after_signout = uploads_after_signout + 1
+    }
+  }
+  debug_assert(uploads_after_signout == 3, "SignOut clears CAS so subsequent session uploads fresh: \{uploads_after_signout}")
+}

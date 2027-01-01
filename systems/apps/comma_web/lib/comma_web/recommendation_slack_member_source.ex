@@ -28,7 +28,7 @@ defmodule CommaWeb.RecommendationSlackMemberSource do
   # the member, direct messages (1:1 and multi-party DMs where someone else spoke
   # last), and threads the member joined whose latest message is from someone
   # else. Option `targets` (`CommaWeb.MemberPortrait.targets/1`) adds the last
-  # day of the channels where the member's work is reported; `targeted/5` keeps
+  # day of the channels where the member's work is reported; `targeted/7` keeps
   # bot posts and requests, at most #{@targets_total}.
   def read(request, now, expected_subject \\ nil, opts \\ []) do
     targets = opts[:targets] || %{}
@@ -55,7 +55,8 @@ defmodule CommaWeb.RecommendationSlackMemberSource do
          {:ok, in_places, place_failures} <-
            target_searches(
              request,
-             targets["channels"] || [],
+             targets,
+             now,
              since,
              tenant_id,
              team,
@@ -107,7 +108,7 @@ defmodule CommaWeb.RecommendationSlackMemberSource do
         |> Enum.take(@targets_total)
 
       # A message in two lists keeps its stronger relation and its full text:
-      # `targeted/5` shortens its own copies.
+      # `targeted/7` shortens its own copies.
       {lists, _seen} =
         [mentions, direct, threads, targeted_items]
         |> Enum.map_reduce(MapSet.new(), fn list, seen ->
@@ -646,9 +647,10 @@ defmodule CommaWeb.RecommendationSlackMemberSource do
 
   defp ts_after?(_a, _b), do: false
 
-  defp target_searches(_request, [], _since, _tenant_id, _team, _user), do: {:ok, [], []}
+  defp target_searches(request, targets, now, since, tenant_id, team, user) do
+    channels = Enum.take(targets["channels"] || [], 8)
+    terms = targets["terms"] || []
 
-  defp target_searches(request, channels, since, tenant_id, team, user) do
     {local_hits, fallback_queries} =
       Enum.reduce(channels, {[], []}, fn name, {hits, queries} ->
         case SlackLocalMirror.fetch_target_search(
@@ -667,76 +669,113 @@ defmodule CommaWeb.RecommendationSlackMemberSource do
         end
       end)
 
-    local_results = Enum.reverse(local_hits)
+    misses = fallback_queries |> Enum.reverse() |> Enum.take(8 - min(2, length(terms)))
+    slots = 8 - length(misses)
 
-    case Enum.reverse(fallback_queries) do
-      [] ->
-        {:ok, local_results, []}
+    offset =
+      if length(terms) > slots, do: rem(div(DateTime.to_unix(now), 900), length(terms)), else: 0
 
-      queries ->
-        case slack_searches(request, Enum.map(queries, &{&1, @target_count})) do
-          {:ok, remote_matches, failures} ->
-            Enum.each(remote_matches, &SlackLocalMirror.register_channels(team, user, &1))
-            {:ok, local_results ++ remote_matches, failures}
+    {before, after_offset} = Enum.split(terms, offset)
+    selected = Enum.take(after_offset ++ before, slots)
+    queries = misses ++ Enum.map(selected, &~s("#{&1}" -is:dm -is:mpim after:#{since}))
 
-          # The direct relationships stay readable when no target is.
-          {:error, reason} ->
-            {:ok, local_results, [reason]}
-        end
+    local =
+      local_hits
+      |> Enum.reverse()
+      |> Enum.map(&{:channel, &1})
+
+    case slack_searches(request, Enum.map(queries, &{&1, @target_count})) do
+      {:ok, remote, failures} ->
+        {channels, hits} = Enum.split(remote, length(misses))
+
+        work =
+          Enum.zip_with(hits, selected, fn matches, term ->
+            Enum.filter(matches, fn m ->
+              not dm_or_mpim?(m["channel"]) and not match?(%{"id" => "D" <> _}, m["channel"]) and
+                Comma.ProactiveText.term_in_text?(term, m["text"])
+            end)
+          end)
+
+        Enum.each(channels ++ work, &SlackLocalMirror.register_channels(team, user, &1))
+
+        tagged =
+          local ++
+            Enum.map(channels, &{:channel, &1}) ++
+            Enum.map(work, &{:term, &1})
+
+        {:ok, tagged, failures}
+
+      {:error, reason} ->
+        {:ok, local, [reason]}
     end
   end
 
   @per_target_links 2
 
-  # Per channel: the latest message of each thread, not the member's own and
-  # not a thread they joined, that a bot or integration posted, asks someone
-  # for something, names a watched portrait term, or shares a public content
-  # link for downstream unfurling, at most #{@per_target}, its text cut to
-  # #{@target_bytes} characters. Priority items (bots, asks, watched terms)
-  # always rank ahead of link-only posts, which are capped at #{@per_target_links}
-  # per channel so casual link shares cannot crowd out real alerts.
   defp targeted(results, request, user, joined, own_activity, terms, team) do
-    channel_candidates =
-      Enum.map(results, fn matches ->
-        matches
-        |> Enum.uniq_by(&{get_in(&1, ["channel", "id"]), slack_thread(&1) || &1["ts"]})
-        |> Enum.reject(&(&1["user"] == user))
-        |> Enum.reject(fn match ->
-          channel_id = get_in(match, ["channel", "id"])
-          thread_id = slack_thread(match) || match["ts"]
-          MapSet.member?(joined, {channel_id, thread_id}) or already_replied?(match, own_activity)
-        end)
+    target_candidates =
+      Enum.map(results, fn {kind, matches} ->
+        candidates =
+          matches
+          |> Enum.uniq_by(&{get_in(&1, ["channel", "id"]), slack_thread(&1) || &1["ts"]})
+          |> Enum.reject(&(&1["user"] == user))
+          |> Enum.reject(fn match ->
+            channel_id = get_in(match, ["channel", "id"])
+            thread_id = slack_thread(match) || match["ts"]
+
+            MapSet.member?(joined, {channel_id, thread_id}) or
+              already_replied?(match, own_activity)
+          end)
+
+        {kind, candidates}
       end)
 
+    channel_candidates = Enum.map(target_candidates, &elem(&1, 1))
     bot_ids = resolve_targeted_mention_bots(request, team, user, channel_candidates, terms)
 
-    Enum.flat_map(channel_candidates, fn candidates ->
-      priority =
-        Enum.filter(candidates, fn match ->
-          text = match["text"] || ""
+    {priority_lists, link_lists} =
+      target_candidates
+      |> Enum.map(fn {kind, candidates} ->
+        priority =
+          candidates
+          |> Enum.filter(fn match ->
+            text = match["text"] || ""
 
-          bot?(match) or mentions_term?(text, terms) or
-            (Regex.match?(@asks, text) and
-               not addressed_to_others_only?(text, user, team, bot_ids))
-        end)
+            bot?(match) or mentions_term?(text, terms) or
+              (Regex.match?(@asks, text) and
+                 not addressed_to_others_only?(text, user, team, bot_ids))
+          end)
+          |> Enum.take(@per_target)
 
-      priority_keys = MapSet.new(priority, &{get_in(&1, ["channel", "id"]), &1["ts"]})
+        link_only =
+          if kind == :channel do
+            remaining = max(@per_target - length(priority), 0)
+            priority_keys = MapSet.new(priority, &{get_in(&1, ["channel", "id"]), &1["ts"]})
 
-      link_only =
-        candidates
-        |> Enum.reject(&MapSet.member?(priority_keys, {get_in(&1, ["channel", "id"]), &1["ts"]}))
-        |> Enum.reject(&addressed_to_others_only?(&1["text"] || "", user, team, bot_ids))
-        |> Enum.filter(&has_external_url?(&1["text"] || ""))
-        |> Enum.take(@per_target_links)
+            candidates
+            |> Enum.reject(
+              &MapSet.member?(priority_keys, {get_in(&1, ["channel", "id"]), &1["ts"]})
+            )
+            |> Enum.reject(&addressed_to_others_only?(&1["text"] || "", user, team, bot_ids))
+            |> Enum.filter(&has_external_url?(&1["text"] || ""))
+            |> Enum.take(min(@per_target_links, remaining))
+          else
+            []
+          end
 
-      (priority ++ link_only)
-      |> Enum.take(@per_target)
-      |> Enum.map(fn match ->
-        match
-        |> Map.update("text", "", &String.slice(&1, 0, @target_bytes))
-        |> Map.put("memberRelation", "posted_where_your_work_is")
+        {Enum.map(priority, &format_targeted_match/1),
+         Enum.map(link_only, &format_targeted_match/1)}
       end)
-    end)
+      |> Enum.unzip()
+
+    (interleave(priority_lists) ++ interleave(link_lists))
+    |> Enum.uniq_by(& &1["permalink"])
+  end
+
+  defp format_targeted_match(match) do
+    match
+    |> Map.update("text", "", &String.slice(&1, 0, @target_bytes))
+    |> Map.put("memberRelation", "posted_where_your_work_is")
   end
 
   defp resolve_targeted_mention_bots(request, team, user, channel_candidates, terms) do
@@ -1218,6 +1257,8 @@ defmodule CommaWeb.RecommendationSlackMemberSource do
 
   # Runs searches in parallel; one failing search leaves
   # the others readable; the source fails only when none can be read.
+  defp slack_searches(_, []), do: {:ok, [], []}
+
   defp slack_searches(request, queries) do
     results = RecommendationMemberRead.map(queries, &slack_search(request, &1), 3)
 

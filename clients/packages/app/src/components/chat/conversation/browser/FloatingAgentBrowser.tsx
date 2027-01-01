@@ -97,10 +97,12 @@ type Gesture = {
 export function FloatingAgentBrowser({
   area,
   browserKey,
+  headerOffsetKey,
   children,
 }: {
   area: RefObject<HTMLElement | null>;
   browserKey?: string | undefined;
+  headerOffsetKey?: boolean | string | undefined;
   children: ReactNode;
 }) {
   const root = useRef<HTMLDivElement>(null);
@@ -161,6 +163,19 @@ export function FloatingAgentBrowser({
     if (root.current) observer.observe(root.current);
     return () => observer.disconnect();
   }, [area, measureArea]);
+
+  useLayoutEffect(() => {
+    const next = measureArea();
+    if (!next) return;
+    setBounds((current) =>
+      current &&
+      current.width === next.width &&
+      current.height === next.height &&
+      current.top === next.top
+        ? current
+        : next
+    );
+  }, [headerOffsetKey, measureArea]);
 
   const placed = spot && bounds ? placeWindow(spot, bounds, shape) : undefined;
   const activeAnim = useRef<Animation | null>(null);

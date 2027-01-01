@@ -7,7 +7,14 @@ import {
 import { installNativeBridgeMock } from "@comma/test-utils/native-bridge";
 import { createScriptedCore } from "@comma/test-utils/scripted-core";
 import { advance, flush } from "@comma/test-utils/fake-clock";
-import { act, cleanup, render, screen, within } from "@comma/test-utils/render";
+import {
+  act,
+  cleanup,
+  fireEvent,
+  render,
+  screen,
+  within,
+} from "@comma/test-utils/render";
 import { Toaster, toast } from "@comma/ui/components/toast";
 import {
   RouterProvider,
@@ -1874,4 +1881,348 @@ it("promotes a cold-start computer that arrives online after a 0-model station f
   expect(screen.getByRole("button", { name: "Model" })).toHaveTextContent(
     /claude-sonnet-4-6|Claude Sonnet/i
   );
+});
+
+it("compacts an opaque PNG over 1.5 MB to JPEG via fitImageAttachment before uploading to cloud or station", async () => {
+  const createBitmap = vi.fn(async () => ({
+    width: 2592,
+    height: 1158,
+    close: vi.fn(),
+  }));
+  const jpegBytes = new Uint8Array([0xff, 0xd8, 0xff, 0xd9]);
+  vi.stubGlobal("createImageBitmap", createBitmap);
+  vi.stubGlobal(
+    "OffscreenCanvas",
+    class {
+      constructor(
+        readonly width: number,
+        readonly height: number
+      ) {}
+      getContext() {
+        return {
+          drawImage: () => undefined,
+          getImageData: () => ({
+            data: new Uint8ClampedArray([255, 255, 255, 255]),
+          }),
+        };
+      }
+      async convertToBlob({ type }: { quality?: number; type: string }) {
+        return new Blob([jpegBytes], { type });
+      }
+    }
+  );
+  try {
+    const core = createScriptedCore({
+      values: (topic) =>
+        topic.topic === "stations"
+          ? {
+              workspace: "w1",
+              loading: false,
+              stations: [station("st_mac", "MacBook", "online")],
+            }
+          : topic.topic === "models"
+            ? workspaceModels
+            : undefined,
+      calls: (name, params) => {
+        if (name === "stations.profiles")
+          return [
+            {
+              id: "work",
+              name: "Work",
+              runtimes: ["codex"],
+              model: "gpt-5.5",
+              models: [],
+            },
+          ];
+        if (name === "stations.upload") {
+          const p = params as { name: string };
+          return { name: p.name, path: `/tmp/${p.name}`, size: jpegBytes.length };
+        }
+        if (name === "chat.uploadTaskFile") {
+          const p = params as { name: string };
+          return { name: p.name, path: `/uploads/${p.name}`, size: jpegBytes.length };
+        }
+        return null;
+      },
+    });
+    renderDialog(core);
+    await flush();
+
+    const bigPng = new File(
+      [new Uint8Array([0x89, 0x50, 0x4e, 0x47])],
+      "screenshot.png",
+      {
+        type: "image/png",
+      }
+    );
+    Object.defineProperty(bigPng, "size", { value: 6_000_000 });
+    await user().upload(fileInput(), bigPng);
+    await flush();
+    await advance(50);
+    await flush();
+
+    expect(core.sentTo("stations.upload")).toEqual([
+      {
+        workspace: "w1",
+        station: "st_mac",
+        name: "screenshot.jpg",
+        bytes: "/9j/2Q==",
+      },
+    ]);
+    expect(createBitmap).toHaveBeenCalledTimes(1);
+
+    // Switching to Cloud reuses the cached fitted JPEG without re-decoding.
+    await user().click(screen.getByRole("button", { name: "Task" }));
+    await flush();
+    await advance(50);
+    await flush();
+    expect(core.sentTo("chat.uploadTaskFile")).toEqual([
+      {
+        workspaceId: "w1",
+        name: "screenshot.jpg",
+        bytes: jpegBytes,
+      },
+    ]);
+    expect(createBitmap).toHaveBeenCalledTimes(1);
+  } finally {
+    vi.unstubAllGlobals();
+  }
+});
+
+it("transcodes HEIC to JPEG via whiteboard.transcodeImage on macOS New Task without unsupported toast", async () => {
+  const heicBytes = new Uint8Array([0x00, 0x00, 0x00, 0x18]);
+  const jpegBytes = new Uint8Array([0xff, 0xd8, 0xff, 0xd9]);
+
+  installNativeBridgeMock({ os: "macos" });
+  const coreMac = createScriptedCore({
+    values: (topic) =>
+      topic.topic === "stations"
+        ? { workspace: "w1", loading: false, stations: [] }
+        : topic.topic === "models"
+          ? workspaceModels
+          : undefined,
+    calls: (name, params) => {
+      if (name === "whiteboard.transcodeImage") {
+        return {
+          bytes: jpegBytes,
+          name: "IMG_1.jpg",
+          mediaType: "image/jpeg",
+        };
+      }
+      if (name === "chat.uploadTaskFile") {
+        const p = params as { name: string };
+        return { name: p.name, path: `/uploads/${p.name}`, size: jpegBytes.length };
+      }
+      return null;
+    },
+  });
+  renderDialogWithToaster(coreMac);
+  await flush();
+
+  const heic = new File([heicBytes], "IMG_1.HEIC", { type: "image/heic" });
+  fireEvent.change(fileInput(), { target: { files: [heic] } });
+  await flush();
+  await advance(50);
+  await flush();
+
+  expect(coreMac.sentTo("whiteboard.transcodeImage")).toEqual([
+    {
+      bytes: heicBytes,
+      name: "IMG_1.HEIC",
+      mediaType: "image/heic",
+    },
+  ]);
+  expect(coreMac.sentTo("chat.uploadTaskFile")).toEqual([
+    {
+      workspaceId: "w1",
+      name: "IMG_1.jpg",
+      bytes: jpegBytes,
+    },
+  ]);
+  expect(screen.queryByTestId("chat-heic-unsupported")).toBeNull();
+});
+
+it("turns HEIC away with chat-heic-unsupported toast on non-macOS browsers", async () => {
+  const heicBytes = new Uint8Array([0x00, 0x00, 0x00, 0x18]);
+  const coreWeb = createScriptedCore({
+    values: (topic) =>
+      topic.topic === "stations"
+        ? { workspace: "w1", loading: false, stations: [] }
+        : topic.topic === "models"
+          ? workspaceModels
+          : undefined,
+    calls: () => null,
+  });
+  renderDialogWithToaster(coreWeb);
+  await flush();
+
+  const heicWeb = new File([heicBytes], "IMG_1.HEIC", { type: "image/heic" });
+  fireEvent.change(fileInput(), { target: { files: [heicWeb] } });
+  await flush();
+
+  expect(coreWeb.sentTo("whiteboard.transcodeImage")).toEqual([]);
+  expect(coreWeb.sentTo("chat.uploadTaskFile")).toEqual([]);
+  expect(screen.getByTestId("chat-heic-unsupported")).toBeVisible();
+});
+
+it("unmounting NewStationTaskDialog during delayed macOS HEIC transcode cancels upload with zero RPCs and zero leaked blob URLs", async () => {
+  const heicBytes = new Uint8Array([0x00, 0x00, 0x00, 0x18]);
+  const jpegBytes = new Uint8Array([0xff, 0xd8, 0xff, 0xd9]);
+  let resolveTranscode!: (value: {
+    bytes: Uint8Array;
+    name: string;
+    mediaType: string;
+  }) => void;
+  const transcodePending = new Promise<{
+    bytes: Uint8Array;
+    name: string;
+    mediaType: string;
+  }>((resolve) => {
+    resolveTranscode = resolve;
+  });
+
+  installNativeBridgeMock({ os: "macos" });
+  const createObjectURL = vi.spyOn(URL, "createObjectURL");
+  const core = createScriptedCore({
+    values: (topic) =>
+      topic.topic === "stations"
+        ? { workspace: "w1", loading: false, stations: [] }
+        : topic.topic === "models"
+          ? workspaceModels
+          : undefined,
+    calls: (name, params) => {
+      if (name === "whiteboard.transcodeImage") return transcodePending;
+      if (name === "chat.uploadTaskFile") {
+        const p = params as { name: string };
+        return { name: p.name, path: `/uploads/${p.name}`, size: jpegBytes.length };
+      }
+      return null;
+    },
+  });
+  const { unmount } = renderDialogWithToaster(core);
+  await flush();
+
+  const heic = new File([heicBytes], "IMG_UNMOUNT.HEIC", { type: "image/heic" });
+  fireEvent.change(fileInput(), { target: { files: [heic] } });
+  await flush();
+  expect(core.sentTo("whiteboard.transcodeImage")).toHaveLength(1);
+
+  // Close/unmount dialog while HEIC transcode is still in flight, then resolve transcode.
+  unmount();
+  resolveTranscode({
+    bytes: jpegBytes,
+    name: "IMG_UNMOUNT.jpg",
+    mediaType: "image/jpeg",
+  });
+  await flush();
+  await advance(50);
+  await flush();
+
+  expect(core.sentTo("chat.uploadTaskFile")).toEqual([]);
+  expect(core.sentTo("stations.upload")).toEqual([]);
+  expect(createObjectURL).not.toHaveBeenCalled();
+  createObjectURL.mockRestore();
+});
+
+it("scopes station CAS to one uncommitted draft while reusing immutable cloud VFS receipts across tasks", async () => {
+  let stationUploadCount = 0;
+  const imgBytes = new Uint8Array([0x89, 0x50, 0x4e, 0x47]);
+  const makeImg = () => new File([imgBytes], "snap.png", { type: "image/png" });
+  const core = createScriptedCore({
+    values: (topic) =>
+      topic.topic === "stations"
+        ? {
+            workspace: "w1",
+            loading: false,
+            stations: [station("st_mac", "MacBook", "online")],
+          }
+        : topic.topic === "models"
+          ? workspaceModels
+          : undefined,
+    calls: (name, params) => {
+      if (name === "stations.profiles")
+        return [
+          {
+            id: "work",
+            name: "Work",
+            runtimes: ["codex"],
+            model: "gpt-5.5",
+            models: [],
+          },
+        ];
+      if (name === "stations.upload") {
+        stationUploadCount += 1;
+        const p = params as { name: string };
+        return {
+          name: p.name,
+          path: `/tmp/staging-${stationUploadCount}-${p.name}`,
+          size: imgBytes.length,
+        };
+      }
+      if (name === "stations.newTask") {
+        return {
+          session: `s_codex_${stationUploadCount}`,
+          thread: stationUploadCount,
+          groupId: "g1",
+          conversationId: `station:st_mac:${stationUploadCount}`,
+        };
+      }
+      if (name === "chat.uploadTaskFile") {
+        const p = params as { name: string };
+        return { name: p.name, path: `/uploads/${p.name}`, size: imgBytes.length };
+      }
+      if (name === "chat.startTask") return cloudTask;
+      return null;
+    },
+  });
+
+  // 1) Task A on MacBook: switch MacBook -> Cloud -> MacBook within one uncommitted draft reuses draftStationCas (1 station upload), then submit Task A.
+  const first = renderDialog(core);
+  await flush();
+  await user().upload(fileInput(), makeImg());
+  await flush();
+  await advance(50);
+  await flush();
+  expect(core.sentTo("stations.upload")).toHaveLength(1);
+
+  await user().click(screen.getByRole("button", { name: "Task" }));
+  await flush();
+  expect(core.sentTo("chat.uploadTaskFile")).toHaveLength(1);
+
+  await user().click(screen.getByRole("button", { name: "MacBook" }));
+  await flush();
+  await advance(50);
+  await flush();
+  expect(core.sentTo("stations.upload")).toHaveLength(1);
+
+  await user().click(screen.getByRole("button", { name: "Create" }));
+  await flush();
+  expect(core.sentTo("stations.newTask")).toHaveLength(1);
+  first.unmount();
+
+  // 2) Reopen New Task for Task B on MacBook with identical image: MUST re-upload fresh staging file (stations.upload called 2 times).
+  const second = renderDialog(core);
+  await flush();
+  await user().upload(fileInput(), makeImg());
+  await flush();
+  await advance(50);
+  await flush();
+  expect(core.sentTo("stations.upload")).toHaveLength(2);
+  await user().click(screen.getByRole("button", { name: "Create" }));
+  await flush();
+  expect(core.sentTo("stations.newTask")).toHaveLength(2);
+  second.unmount();
+
+  // 3) Reopen New Task on Cloud with identical image across tasks A & B: immutable Router VFS receipt reused (chat.uploadTaskFile stays 1).
+  const third = renderDialog(core);
+  await flush();
+  await user().click(screen.getByRole("button", { name: "Task" }));
+  await flush();
+  await user().upload(fileInput(), makeImg());
+  await flush();
+  expect(core.sentTo("chat.uploadTaskFile")).toHaveLength(1);
+  await user().click(screen.getByRole("button", { name: "Create task" }));
+  await flush();
+  expect(core.sentTo("chat.startTask")).toHaveLength(1);
+  third.unmount();
 });

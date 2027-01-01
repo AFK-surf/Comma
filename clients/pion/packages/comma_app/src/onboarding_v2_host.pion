@@ -5,7 +5,24 @@ import "signals"
 import "ui"
 import "view"
 
+let ob_default : signals::Ref[Bool] = signals::ref_new(false)
 let ob_shows : signals::Ref[Int] = signals::ref_new(0)
+
+///|
+/// The default where this device has no explicit choice.
+pub fn set_onboarding_v2_default(on : Bool) -> Unit {
+  ob_default.v = on
+}
+
+///|
+/// Whether to mount the multi-tab introduction.
+pub fn onboarding_v2_enabled(m : comma_app_state::AppModel) -> Bool {
+  match m.pref(comma_app_state::onboarding_v2_pref, "") {
+    "1" | "true" => true
+    "0" | "false" => false
+    _ => ob_default.v
+  }
+}
 
 fn ob_resume_pref_key(acct : String) -> String {
   "onboardingResume:" + acct

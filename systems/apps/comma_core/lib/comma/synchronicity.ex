@@ -28,6 +28,7 @@ defmodule Comma.Synchronicity do
   alias Comma.Data.Workspace
   alias Comma.Repo
   alias Comma.Salix.Client, as: Salix
+  alias Comma.Synchronicity.Singleflight
 
   @max_provision_limit 1_000
   # Cooldown for automatic self-heal enqueues from read paths (`status/1` and
@@ -46,6 +47,8 @@ defmodule Comma.Synchronicity do
   @default_network "default"
   # The binding source Comma writes; an operator's row says `manual`.
   @binding_source "comma"
+  @singleflight_budget_ms 25_000
+  @http_budget_ms 24_000
 
   @doc "Queue Drive setup for an active standard Workspace, including retries after repair."
   def enqueue(workspace_id) when is_binary(workspace_id) do
@@ -74,33 +77,59 @@ defmodule Comma.Synchronicity do
           | {:error, :owner_not_found}
           | {:error, :workspace_not_found}
   def provision_workspace(%Workspace{} = workspace) do
-    case owner(workspace.owner_user_id) do
-      {:ok, owner} ->
-        measured(:synchronicity_provision, fn ->
-          with {:ok, %{sync_org_id: org_id, sync_network_id: network_id} = result} <-
-                 client().provision_workspace(
-                   workspace.id,
-                   workspace.name || "Workspace",
-                   owner
-                 ),
-               :ok <- persist_sync_ids(workspace.id, org_id, network_id) do
-            {:ok, result}
-          end
-        end)
+    deadline_ms = effective_deadline_ms(@singleflight_budget_ms)
 
-      {:error, :not_found} ->
-        {:error, :owner_not_found}
-    end
+    Singleflight.run(
+      {:provision_workspace, workspace.id},
+      fn ->
+        case owner(workspace.owner_user_id) do
+          {:ok, owner} ->
+            measured(:synchronicity_provision, fn ->
+              with {:ok, current_ws} <- fetch_workspace(workspace.id),
+                   {:ok, %{sync_org_id: org_id, sync_network_id: network_id} = result} <-
+                     run_client_within_budget(deadline_ms, fn ->
+                       client().provision_workspace(
+                         current_ws.id,
+                         current_ws.name || "Workspace",
+                         owner
+                       )
+                     end),
+                   :ok <-
+                     verify_workspace_snapshot(
+                       current_ws.id,
+                       current_ws.sync_org_id,
+                       current_ws.sync_network_id
+                     ),
+                   :ok <- maybe_invalidate_stale_binding(current_ws, result),
+                   :ok <-
+                     persist_sync_ids(
+                       current_ws.id,
+                       current_ws.sync_org_id,
+                       current_ws.sync_network_id,
+                       org_id,
+                       network_id
+                     ) do
+                {:ok, result}
+              end
+            end)
+
+          {:error, :not_found} ->
+            {:error, :owner_not_found}
+        end
+      end,
+      deadline_ms: deadline_ms
+    )
   end
 
   @doc """
   Guarantees the Workspace's group holds a Drive binding Comma minted: a
   member org key for the Workspace's Synchronicity org, minted through the
   provisioning secret and stored as the group's `Salix.Control.DriveBindings`
-  row with `source: "comma"`. Idempotent: a Comma-minted binding is left alone,
-  and so is any row an operator owns (`source: "manual"`), enabled or not:
-  a binding an operator disabled stays disabled. Only a group with no row at
-  all gets a key.
+  row with `source: "comma"`. Idempotent: a complete Comma-minted binding is
+  left alone, and so is any row an operator owns (`source: "manual"`) or
+  disabled (`enabled: false`). A group with no row or an incomplete enabled
+  `"comma"` row is repaired or minted without overwriting operator-owned or
+  disabled rows.
 
   Minting is not itself idempotent on the control plane, so a key that
   cannot be stored is revoked again rather than left as an orphan. A
@@ -109,7 +138,7 @@ defmodule Comma.Synchronicity do
   retries those and answers `{:error, {:retryable, {:revoke_pending, ...}}}`
   while any remains, so the Drive job keeps retrying.
   """
-  @spec ensure_agent_key(Workspace.t()) ::
+  @spec ensure_agent_key(Workspace.t(), map() | nil) ::
           {:ok, :present | :minted | :manual}
           | Comma.Synchronicity.Client.key_error()
           | {:error, :owner_not_found}
@@ -117,24 +146,66 @@ defmodule Comma.Synchronicity do
           | {:error, :not_configured}
           | {:error, {:retryable, {:revoke_pending, %{key_ids: [String.t()], reason: term()}}}}
           | {:error, term()}
-  def ensure_agent_key(%Workspace{id: workspace_id}) do
+  def ensure_agent_key(%Workspace{id: workspace_id}, provisioned \\ nil) do
     with true <- configured?() || {:error, :not_configured},
-         {:ok, workspace} <- fetch_workspace(workspace_id) do
+         {:ok, workspace} <- fetch_workspace(workspace_id),
+         :ok <- verify_workspace_matches_provisioned(workspace, provisioned) do
+      provisioned_org_id = is_map(provisioned) && present_or_nil(provisioned[:sync_org_id])
+      require_org_id_match? = is_binary(provisioned_org_id)
+      target_org_id = provisioned_org_id || present_or_nil(workspace.sync_org_id)
+      target_org_slug = is_map(provisioned) && present_or_nil(provisioned[:sync_org_slug])
+
       case Salix.drive_binding(workspace_scope(workspace)) do
-        {:ok, %{"source" => @binding_source} = binding} ->
+        {:ok, %{"source" => @binding_source, "enabled" => false} = binding} ->
           settle_retired_keys(workspace, retired_key_ids(binding), :present)
+
+        {:ok, %{"source" => @binding_source} = binding} ->
+          cond do
+            binding_org_mismatch?(
+              binding,
+              target_org_id,
+              target_org_slug,
+              require_org_id_match?
+            ) ->
+              mint_agent_key(workspace, binding, target_org_id)
+
+            incomplete_comma_binding?(binding) ->
+              repair_comma_binding(workspace, binding, target_org_id)
+
+            true ->
+              settle_retired_keys(workspace, retired_key_ids(binding), :present)
+          end
 
         {:ok, _operator_owned} ->
           {:ok, :manual}
 
         {:error, :not_found} ->
-          mint_agent_key(workspace, nil, [])
+          mint_agent_key(workspace, nil, target_org_id)
 
         {:error, reason} ->
           {:error, {:retryable, {:drive_binding, reason}}}
       end
     end
   end
+
+  defp verify_workspace_matches_provisioned(%Workspace{} = workspace, provisioned)
+       when is_map(provisioned) do
+    expected_org_id = present_or_nil(provisioned[:sync_org_id])
+    expected_network_id = present_or_nil(provisioned[:sync_network_id])
+
+    org_mismatch? =
+      is_binary(expected_org_id) and present_or_nil(workspace.sync_org_id) != expected_org_id
+
+    network_mismatch? =
+      is_binary(expected_network_id) and
+        present_or_nil(workspace.sync_network_id) != expected_network_id
+
+    if org_mismatch? or network_mismatch?,
+      do: {:error, {:retryable, :concurrent_workspace_update}},
+      else: :ok
+  end
+
+  defp verify_workspace_matches_provisioned(_workspace, _provisioned), do: :ok
 
   @doc """
   Replaces the Workspace's Comma-minted agent key with a fresh one and revokes
@@ -164,13 +235,13 @@ defmodule Comma.Synchronicity do
          {:ok, workspace} <- fetch_workspace(workspace_id) do
       case Salix.drive_binding(workspace_scope(workspace)) do
         {:ok, %{"source" => @binding_source} = binding} ->
-          mint_agent_key(workspace, binding["api_key_id"], retired_key_ids(binding))
+          mint_agent_key(workspace, binding, present_or_nil(workspace.sync_org_id))
 
         {:ok, _operator_owned} ->
           {:ok, :manual}
 
         {:error, :not_found} ->
-          mint_agent_key(workspace, nil, [])
+          mint_agent_key(workspace, nil, present_or_nil(workspace.sync_org_id))
 
         {:error, reason} ->
           {:error, {:retryable, {:drive_binding, reason}}}
@@ -180,12 +251,14 @@ defmodule Comma.Synchronicity do
 
   @doc """
   Queues Drive provisioning for an active standard Workspace when automatic
-  self-heal detects missing Synchronicity ids or a missing Salix Drive binding.
+  self-heal detects missing Synchronicity ids, a missing Salix Drive binding,
+  or an incomplete enabled `"comma"` binding.
 
-  Deduplicates against any in-flight job and cools down for 10 minutes after a
-  recent terminal attempt so read paths cannot cause a retry storm. Explicit
-  operator repair still uses `enqueue/1`, which retries immediately after a
-  cancelled or discarded job.
+  Deduplicates against in-flight jobs and cools down for 10 minutes after a
+  recent cancelled or discarded attempt so read paths cannot cause a retry
+  storm, while excluding `:completed` jobs so a Workspace whose binding later
+  disappears can self-heal immediately. Explicit operator repair still uses
+  `enqueue/1`, which retries immediately after a cancelled or discarded job.
   """
   @spec ensure_enqueued(Workspace.t()) :: {:ok, Oban.Job.t() | :skipped} | {:error, term()}
   def ensure_enqueued(%Workspace{id: workspace_id, status: "active", kind: "standard"}) do
@@ -197,7 +270,15 @@ defmodule Comma.Synchronicity do
           unique: [
             period: @auto_enqueue_cooldown_seconds,
             fields: [:worker, :args],
-            states: :all,
+            states: [
+              :suspended,
+              :available,
+              :scheduled,
+              :executing,
+              :retryable,
+              :cancelled,
+              :discarded
+            ],
             timestamp: :scheduled_at
           ]
         )
@@ -208,6 +289,167 @@ defmodule Comma.Synchronicity do
   end
 
   def ensure_enqueued(_workspace), do: {:ok, :skipped}
+
+  @doc """
+  Triggers a fresh background reprovisioning check after an explicit
+  control-plane mismatch (`:not_provisioned` on `enroll_device` or `:auth` on a
+  Comma-managed Drive key). Invalidates any in-flight `provision_workspace`
+  Singleflight entry and, when a main job is already `:executing`, queues at
+  most one bounded `"recheck" => true` follow-up job so the workspace receives
+  a fresh post-failure verification without read-path enqueue storms.
+  """
+  @spec request_reprovision(Workspace.t()) :: {:ok, Oban.Job.t() | :skipped} | {:error, term()}
+  def request_reprovision(%Workspace{id: workspace_id, status: "active", kind: "standard"} = ws) do
+    if configured?() do
+      Singleflight.invalidate({:provision_workspace, workspace_id})
+
+      case ensure_enqueued(ws) do
+        {:ok, %Oban.Job{conflict?: true, state: "executing"}} ->
+          Oban.insert(
+            Comma.Oban,
+            Comma.Workers.SynchronicityProvision.new(
+              %{"workspace_id" => workspace_id, "recheck" => true},
+              unique: [
+                period: :infinity,
+                fields: [:worker, :args],
+                states: [:suspended, :available, :scheduled, :executing, :retryable]
+              ]
+            )
+          )
+
+        other ->
+          other
+      end
+    else
+      {:ok, :skipped}
+    end
+  end
+
+  def request_reprovision(_workspace), do: {:ok, :skipped}
+
+  @doc """
+  Best-effort self-heal when a Drive read receives `{:error, :auth}` (`401`) on
+  a group's binding: atomically invalidates an enabled Comma-managed key under
+  a row-locked `if_api_key` CAS against `failed_api_key` and enqueues a fresh
+  reprovisioning check. Late `401`s carrying an older key after background
+  rotation has already installed a new key are ignored, and operator-owned
+  (`"manual"`) or disabled bindings are never touched.
+  """
+  @spec handle_drive_auth_failure_for_group(String.t() | nil, String.t() | nil) ::
+          {:ok, Oban.Job.t() | :skipped} | {:error, term()}
+  def handle_drive_auth_failure_for_group(group_id, failed_api_key)
+      when is_binary(group_id) and group_id != "" and is_binary(failed_api_key) do
+    if configured?() and present_string?(failed_api_key) do
+      case Repo.one(
+             from(w in Workspace,
+               where:
+                 w.salix_group_id == ^group_id and w.kind == "standard" and w.status == "active",
+               limit: 1
+             )
+           ) do
+        %Workspace{} = workspace ->
+          patch = %{
+            "invalidate_comma_key" => true,
+            "if_api_key" => failed_api_key,
+            "api_key" => "",
+            "api_key_id" => "",
+            "source" => @binding_source,
+            "if_comma_enabled" => true
+          }
+
+          case Salix.put_drive_binding(workspace_scope(workspace), patch) do
+            {:ok, _stored} ->
+              request_reprovision(workspace)
+
+            {:error, :stale_api_key} ->
+              handle_stale_auth_failure(workspace)
+
+            {:error, :operator_owned} ->
+              {:ok, :skipped}
+
+            _ ->
+              {:ok, :skipped}
+          end
+
+        nil ->
+          {:ok, :skipped}
+      end
+    else
+      {:ok, :skipped}
+    end
+  end
+
+  def handle_drive_auth_failure_for_group(_group_id, _failed_api_key), do: {:ok, :skipped}
+
+  defp handle_stale_auth_failure(%Workspace{} = workspace) do
+    case Salix.drive_binding(workspace_scope(workspace)) do
+      {:ok, %{"source" => @binding_source, "enabled" => enabled} = current}
+      when enabled != false ->
+        if present_string?(current["api_key"]) do
+          # Background self-heal already rotated to a fresh key; leave it intact.
+          {:ok, :skipped}
+        else
+          # Another request already invalidated the dead key; ensure a job exists without
+          # disturbing an executing job with a redundant recheck.
+          ensure_enqueued(workspace)
+        end
+
+      {:error, :not_found} ->
+        ensure_enqueued(workspace)
+
+      _ ->
+        {:ok, :skipped}
+    end
+  end
+
+  @doc """
+  Verifies that an enabled Comma-managed Drive binding's `sync_org_id` still
+  matches the active standard Workspace owning `group_id`. When both sides carry
+  non-blank org ids and they disagree, queues background reprovisioning and
+  returns `{:error, :not_configured}` so mounts never read from a stale org.
+  Blank `binding_sync_org_id` returns `:ok` for rolling-upgrade compatibility.
+  """
+  @spec validate_group_binding_org(String.t() | nil, String.t() | nil) ::
+          :ok | {:error, :not_configured | :unavailable}
+  def validate_group_binding_org(group_id, binding_sync_org_id)
+      when is_binary(group_id) and group_id != "" and is_binary(binding_sync_org_id) do
+    if configured?() and present_string?(binding_sync_org_id) do
+      try do
+        case Repo.one(
+               from(w in Workspace,
+                 where:
+                   w.salix_group_id == ^group_id and w.kind == "standard" and w.status == "active",
+                 limit: 1
+               )
+             ) do
+          %Workspace{sync_org_id: ws_org_id} = ws when is_binary(ws_org_id) ->
+            if present_string?(ws_org_id) and
+                 String.trim(ws_org_id) != String.trim(binding_sync_org_id) do
+              try do
+                _ = ensure_enqueued(ws)
+              rescue
+                _ -> :ok
+              catch
+                _, _ -> :ok
+              end
+
+              {:error, :not_configured}
+            else
+              :ok
+            end
+
+          _ ->
+            :ok
+        end
+      rescue
+        _ -> {:error, :unavailable}
+      end
+    else
+      :ok
+    end
+  end
+
+  def validate_group_binding_org(_group_id, _binding_sync_org_id), do: :ok
 
   @doc """
   Queues Drive provisioning for the active standard Workspace that owns
@@ -227,8 +469,11 @@ defmodule Comma.Synchronicity do
            ) do
         %Workspace{} = workspace ->
           case Salix.drive_binding(workspace_scope(workspace)) do
-            {:ok, _existing} ->
-              {:ok, :skipped}
+            {:ok, binding} ->
+              if incomplete_comma_binding?(binding) or
+                   stale_comma_binding_org?(binding, workspace),
+                 do: ensure_enqueued(workspace),
+                 else: {:ok, :skipped}
 
             {:error, :not_found} ->
               ensure_enqueued(workspace)
@@ -345,16 +590,17 @@ defmodule Comma.Synchronicity do
 
   defp provision_and_bind(%Workspace{} = workspace) do
     with {:ok, result} <- provision_workspace(workspace),
-         {:ok, _agent_key} <- maybe_ensure_agent_key(workspace) do
+         {:ok, _agent_key} <- maybe_ensure_agent_key(workspace, result) do
       {:ok, result}
     end
   end
 
   defp maybe_ensure_agent_key(
-         %Workspace{status: "active", kind: "standard", salix_group_id: group_id} = workspace
+         %Workspace{status: "active", kind: "standard", salix_group_id: group_id} = workspace,
+         provisioned
        )
        when is_binary(group_id) and group_id != "" do
-    case ensure_agent_key(workspace) do
+    case ensure_agent_key(workspace, provisioned) do
       {:error, {:retryable, {:drive_binding, :salix_client_not_configured}}} ->
         {:ok, :skipped}
 
@@ -363,7 +609,7 @@ defmodule Comma.Synchronicity do
     end
   end
 
-  defp maybe_ensure_agent_key(_workspace), do: {:ok, :skipped}
+  defp maybe_ensure_agent_key(_workspace, _provisioned), do: {:ok, :skipped}
 
   @doc """
   Enrolls the current user's device (its public node key `nk`) into their
@@ -371,26 +617,75 @@ defmodule Comma.Synchronicity do
   session endpoint `PUT /v1/comma/me/synchronicity/devices/current`. The Workspace
   must already be provisioned (its `sync_network_id` filled by convergence).
   """
-  @spec enroll_device(String.t(), String.t() | nil, String.t() | nil) ::
+  @spec enroll_device(String.t(), String.t() | nil, String.t() | nil, keyword()) ::
           Comma.Synchronicity.Client.device_ok()
           | Comma.Synchronicity.Client.device_error()
           | {:error, :not_configured}
           | {:error, :workspace_not_found}
+          | {:error, :team_workspace_device_enroll_forbidden}
           | {:error, :owner_not_found}
-  def enroll_device(user_id, nk, label, opts \\ []) when is_binary(user_id) do
+  def enroll_device(user_id, nk, label, opts \\ []) when is_binary(user_id) and is_list(opts) do
     if configured?() do
       with {:ok, nk} <- present(nk, :nk),
-           {:ok, label} <- present(label, :label),
-           {:ok, workspace} <- enroll_workspace(user_id, Keyword.get(opts, :workspace_id)),
-           :ok <- provisioned(workspace),
-           {:ok, owner} <- owner_or_error(user_id) do
-        measured(:synchronicity_enroll, fn ->
-          client().enroll_device(workspace.id, nk, label, owner)
-        end)
+           {:ok, label} <- present(label, :label) do
+        deadline_ms = SystemsClock.monotonic_time(:millisecond) + @singleflight_budget_ms
+
+        case Keyword.get(opts, :workspace_id) do
+          workspace_id when is_binary(workspace_id) and workspace_id != "" ->
+            Singleflight.run(
+              {:enroll_device, workspace_id, nk, label, user_id},
+              fn ->
+                do_enroll_device(user_id, workspace_id, nk, label, deadline_ms, false)
+              end,
+              deadline_ms: deadline_ms
+            )
+
+          workspace_opt ->
+            Singleflight.run(
+              {:enroll_device_default, user_id, nk, label},
+              fn ->
+                do_enroll_device(user_id, workspace_opt, nk, label, deadline_ms, true)
+              end,
+              deadline_ms: deadline_ms
+            )
+        end
       end
     else
       {:error, :not_configured}
     end
+  end
+
+  defp do_enroll_device(user_id, workspace_opt, nk, label, deadline_ms, coalesce_workspace?) do
+    with {:ok, workspace} <- enroll_workspace(user_id, workspace_opt),
+         :ok <- provisioned(workspace),
+         {:ok, owner} <- owner_or_error(user_id) do
+      if coalesce_workspace? do
+        Singleflight.run(
+          {:enroll_device, workspace.id, nk, label, user_id},
+          fn ->
+            execute_enroll_device(workspace, nk, label, owner, deadline_ms)
+          end,
+          deadline_ms: deadline_ms
+        )
+      else
+        execute_enroll_device(workspace, nk, label, owner, deadline_ms)
+      end
+    end
+  end
+
+  defp execute_enroll_device(workspace, nk, label, owner, deadline_ms) do
+    result =
+      measured(:synchronicity_enroll, fn ->
+        run_client_within_budget(deadline_ms, fn ->
+          client().enroll_device(workspace.id, nk, label, owner)
+        end)
+      end)
+
+    if result == {:error, :not_provisioned} do
+      _ = request_reprovision(workspace)
+    end
+
+    result
   end
 
   defp enroll_workspace(user_id, nil), do: workspace_for_owner(user_id)
@@ -417,21 +712,26 @@ defmodule Comma.Synchronicity do
   provisioned (its network assigned), and that network id. A local read with no
   S2S call. Backs `GET /v1/comma/me/synchronicity/status`.
   """
-  @spec status(String.t()) ::
+  @spec status(String.t(), keyword()) ::
           {:ok,
            %{
              configured: boolean(),
              provisioned: boolean(),
              status: String.t(),
              network_id: String.t() | nil,
+             org_slug: String.t() | nil,
              agent_access: boolean()
            }}
-          | {:error, :workspace_not_found}
-  def status(user_id) when is_binary(user_id) do
+          | {:error, :workspace_not_found | :team_workspace_device_enroll_forbidden}
+  def status(user_id, opts \\ []) when is_binary(user_id) and is_list(opts) do
     if configured?() do
-      case workspace_for_owner(user_id) do
+      case enroll_workspace(user_id, Keyword.get(opts, :workspace_id)) do
         {:ok, %Workspace{sync_network_id: network_id} = workspace} when is_binary(network_id) ->
-          if is_nil(workspace.sync_org_id), do: _ = ensure_enqueued(workspace)
+          {agent_access, org_slug, binding_needs_enqueue?} = binding_status(workspace)
+
+          if is_nil(workspace.sync_org_id) or binding_needs_enqueue? do
+            _ = ensure_enqueued(workspace)
+          end
 
           {:ok,
            %{
@@ -439,7 +739,8 @@ defmodule Comma.Synchronicity do
              provisioned: true,
              status: "ready",
              network_id: network_id,
-             agent_access: agent_access_or_enqueue?(workspace)
+             org_slug: org_slug,
+             agent_access: agent_access
            }}
 
         {:ok, %Workspace{} = workspace} ->
@@ -451,10 +752,11 @@ defmodule Comma.Synchronicity do
              provisioned: false,
              status: "provisioning",
              network_id: nil,
+             org_slug: nil,
              agent_access: false
            }}
 
-        {:error, :workspace_not_found} = error ->
+        {:error, _reason} = error ->
           error
       end
     else
@@ -464,6 +766,7 @@ defmodule Comma.Synchronicity do
          provisioned: false,
          status: "unconfigured",
          network_id: nil,
+         org_slug: nil,
          agent_access: false
        }}
     end
@@ -514,7 +817,11 @@ defmodule Comma.Synchronicity do
         where:
           workspace.owner_user_id == ^user_id and workspace.kind == "standard" and
             workspace.status != "deleted",
-        order_by: [asc: workspace.inserted_at, asc: workspace.id],
+        order_by: [
+          asc: fragment("CASE WHEN ? = 'active' THEN 0 ELSE 1 END", workspace.status),
+          asc: workspace.inserted_at,
+          asc: workspace.id
+        ],
         limit: 1
       )
 
@@ -527,18 +834,195 @@ defmodule Comma.Synchronicity do
   defp provisioned(%Workspace{sync_network_id: id}) when is_binary(id), do: :ok
   defp provisioned(_workspace), do: {:error, :not_provisioned}
 
-  defp persist_sync_ids(workspace_id, org_id, network_id)
+  defp effective_deadline_ms(budget_ms) when is_integer(budget_ms) and budget_ms >= 0 do
+    local_deadline = SystemsClock.monotonic_time(:millisecond) + budget_ms
+
+    case Process.get(:synchronicity_http_deadline_ms) do
+      caller_deadline when is_integer(caller_deadline) -> min(local_deadline, caller_deadline)
+      _ -> local_deadline
+    end
+  end
+
+  defp check_caller_deadline do
+    case Process.get(:synchronicity_http_deadline_ms) do
+      caller_deadline when is_integer(caller_deadline) ->
+        if SystemsClock.monotonic_time(:millisecond) >= caller_deadline,
+          do: {:error, {:retryable, :timeout}},
+          else: :ok
+
+      _ ->
+        :ok
+    end
+  end
+
+  defp run_client_within_budget(deadline_ms, fun) when is_integer(deadline_ms) do
+    remaining_ms = deadline_ms - SystemsClock.monotonic_time(:millisecond)
+
+    if remaining_ms <= 0 do
+      {:error, {:retryable, :singleflight_timeout}}
+    else
+      bounded_fun = fn ->
+        prev = Process.put(:synchronicity_http_deadline_ms, deadline_ms)
+
+        try do
+          fun.()
+        after
+          if is_nil(prev),
+            do: Process.delete(:synchronicity_http_deadline_ms),
+            else: Process.put(:synchronicity_http_deadline_ms, prev)
+        end
+      end
+
+      if remaining_ms < @http_budget_ms do
+        case SystemsClock.run_bounded(bounded_fun, remaining_ms) do
+          {:ok, result} -> result
+          :timeout -> {:error, {:retryable, :singleflight_timeout}}
+          {:exit, {kind, reason}} -> :erlang.raise(kind, reason, [])
+          {:exit, reason} -> exit(reason)
+        end
+      else
+        bounded_fun.()
+      end
+    end
+  end
+
+  defp verify_workspace_snapshot(workspace_id, prev_org_id, prev_network_id) do
+    case Repo.get(Workspace, workspace_id) do
+      %Workspace{status: status, sync_org_id: cur_org_id, sync_network_id: cur_net_id}
+      when status != "deleted" ->
+        if cur_org_id == prev_org_id and cur_net_id == prev_network_id,
+          do: :ok,
+          else: {:error, {:retryable, :concurrent_workspace_update}}
+
+      _ ->
+        {:error, :workspace_not_found}
+    end
+  end
+
+  defp maybe_invalidate_stale_binding(
+         %Workspace{
+           sync_org_id: prev_org_id,
+           sync_network_id: prev_network_id,
+           salix_group_id: group_id
+         } = workspace,
+         %{sync_org_id: new_org_id, sync_network_id: new_network_id} = result
+       )
+       when is_binary(group_id) and group_id != "" do
+    org_changed? =
+      (present_string?(prev_org_id) and prev_org_id != new_org_id) or
+        (present_string?(prev_network_id) and prev_network_id != new_network_id)
+
+    target_slug = present_or_nil(result[:sync_org_slug])
+
+    if org_changed? or is_nil(prev_org_id) or is_binary(target_slug) do
+      case Salix.drive_binding(workspace_scope(workspace)) do
+        {:ok, %{"source" => @binding_source, "enabled" => false}} ->
+          :ok
+
+        {:ok, %{"source" => @binding_source} = binding} ->
+          stored_org_id = present_or_nil(binding["sync_org_id"])
+          stored_slug = present_or_nil(binding["org_slug"])
+
+          already_matches_target? =
+            stored_org_id == new_org_id and
+              (is_nil(target_slug) or stored_slug == target_slug)
+
+          needs_invalidation? =
+            not already_matches_target? and
+              (org_changed? or
+                 (is_binary(stored_org_id) and stored_org_id != new_org_id) or
+                 (is_binary(target_slug) and is_binary(stored_slug) and stored_slug != target_slug))
+
+          if needs_invalidation? do
+            with :ok <- verify_workspace_snapshot(workspace.id, prev_org_id, prev_network_id) do
+              invalidate_comma_binding(workspace, binding, new_org_id)
+            end
+          else
+            :ok
+          end
+
+        {:ok, _operator_owned} ->
+          :ok
+
+        {:error, reason} when reason in [:not_found, :salix_client_not_configured] ->
+          :ok
+
+        {:error, reason} ->
+          {:error, {:retryable, {:drive_binding, reason}}}
+      end
+    else
+      :ok
+    end
+  end
+
+  defp maybe_invalidate_stale_binding(_workspace, _result), do: :ok
+
+  defp invalidate_comma_binding(%Workspace{} = workspace, binding, new_org_id) do
+    if not present_string?(binding["org_slug"]) do
+      :ok
+    else
+      patch =
+        %{
+          "invalidate_comma_key" => true,
+          "api_key" => "",
+          "api_key_id" => "",
+          "add_retired_key_ids" => List.wrap(present_or_nil(binding["api_key_id"])),
+          "source" => @binding_source,
+          "if_comma_enabled" => true
+        }
+        |> Map.merge(snapshot_cas_attrs(binding))
+        |> then(fn map ->
+          if present_string?(new_org_id), do: Map.put(map, "sync_org_id", new_org_id), else: map
+        end)
+
+      case Salix.put_drive_binding(workspace_scope(workspace), patch) do
+        {:ok, _} ->
+          :ok
+
+        {:error, :concurrent_binding_update} ->
+          {:error, {:retryable, :concurrent_workspace_update}}
+
+        {:error, :operator_owned} ->
+          :ok
+
+        {:error, :salix_client_not_configured} ->
+          :ok
+
+        {:error, reason} ->
+          {:error, {:retryable, {:drive_binding, reason}}}
+      end
+    end
+  end
+
+  defp persist_sync_ids(workspace_id, prev_org_id, prev_network_id, org_id, network_id)
        when is_binary(org_id) and is_binary(network_id) do
+    query =
+      from(w in Workspace,
+        where:
+          w.id == ^workspace_id and w.status != "deleted" and
+            fragment("? IS NOT DISTINCT FROM ?", w.sync_org_id, ^prev_org_id) and
+            fragment("? IS NOT DISTINCT FROM ?", w.sync_network_id, ^prev_network_id)
+      )
+
     case Repo.update_all(
-           from(w in Workspace, where: w.id == ^workspace_id and w.status != "deleted"),
+           query,
            set: [
              sync_org_id: org_id,
              sync_network_id: network_id,
              updated_at: SystemsClock.timestamp(:utc_datetime_usec)
            ]
          ) do
-      {1, _} -> :ok
-      {0, _} -> {:error, :workspace_not_found}
+      {1, _} ->
+        :ok
+
+      {0, _} ->
+        case Repo.get(Workspace, workspace_id) do
+          %Workspace{status: status} when status != "deleted" ->
+            {:error, {:retryable, :concurrent_workspace_update}}
+
+          _ ->
+            {:error, :workspace_not_found}
+        end
     end
   end
 
@@ -563,94 +1047,288 @@ defmodule Comma.Synchronicity do
   end
 
   # The agent can reach the Drive: a stored binding that is enabled and
-  # carries a key, whoever wrote it. When no binding row exists at all for an
-  # active standard Workspace, queue bounded background provisioning so legacy
-  # or previously failed Workspaces self-heal without touching operator-disabled
-  # or manual rows.
-  defp agent_access_or_enqueue?(workspace) do
+  # carries a key, whoever wrote it. Returns whether background self-heal
+  # should be enqueued so `status/2` enqueues at most once per request.
+  defp binding_status(workspace) do
     case Salix.drive_binding(workspace_scope(workspace)) do
-      {:ok, %{"enabled" => enabled, "api_key" => api_key}} ->
-        enabled != false and is_binary(api_key) and api_key != ""
+      {:ok, binding} ->
+        org_slug = if present_string?(binding["org_slug"]), do: binding["org_slug"], else: nil
+
+        cond do
+          incomplete_comma_binding?(binding) ->
+            {false, nil, true}
+
+          stale_comma_binding_org?(binding, workspace) ->
+            {false, nil, true}
+
+          true ->
+            {binding["enabled"] != false and present_string?(binding["api_key"]), org_slug, false}
+        end
 
       {:error, :not_found} ->
-        _ = ensure_enqueued(workspace)
-        false
+        {false, nil, true}
 
       _ ->
-        false
+        {false, nil, false}
     end
   end
 
-  defp retired_key_ids(binding) do
+  defp stale_comma_binding_org?(%{"source" => @binding_source} = binding, %Workspace{
+         sync_org_id: ws_org_id
+       }) do
+    stored_org_id = present_or_nil(binding["sync_org_id"])
+    target_org_id = present_or_nil(ws_org_id)
+
+    binding["enabled"] != false and is_binary(stored_org_id) and is_binary(target_org_id) and
+      stored_org_id != target_org_id
+  end
+
+  defp stale_comma_binding_org?(_binding, _workspace), do: false
+
+  defp incomplete_comma_binding?(%{"source" => @binding_source} = binding) do
+    binding["enabled"] != false and
+      (binding["configured"] == false or
+         binding["api_key_configured"] == false or
+         not effective_base_url_present?(binding) or
+         not present_string?(binding["org_slug"]) or
+         not present_string?(binding["network"]) or
+         not present_string?(binding["space"]) or
+         (not Map.has_key?(binding, "api_key_configured") and
+            not present_string?(binding["api_key"])))
+  end
+
+  defp incomplete_comma_binding?(_binding), do: false
+
+  defp effective_base_url_present?(binding) do
+    if Map.has_key?(binding, "effective_base_url"),
+      do: present_string?(binding["effective_base_url"]),
+      else: present_string?(binding["base_url"])
+  end
+
+  defp present_string?(value), do: is_binary(value) and String.trim(value) != ""
+
+  defp present_or_nil(value) do
+    if present_string?(value), do: String.trim(value), else: nil
+  end
+
+  defp binding_org_mismatch?(binding, target_org_id, target_org_slug, require_org_id_match?) do
+    stored_org_id = present_or_nil(binding["sync_org_id"])
+    stored_org_slug = present_or_nil(binding["org_slug"])
+
+    org_id_mismatch? =
+      cond do
+        require_org_id_match? and is_binary(target_org_id) ->
+          stored_org_id != target_org_id
+
+        is_binary(stored_org_id) and is_binary(target_org_id) ->
+          stored_org_id != target_org_id
+
+        true ->
+          false
+      end
+
+    org_id_mismatch? or (is_binary(target_org_slug) and stored_org_slug != target_org_slug)
+  end
+
+  defp snapshot_cas_attrs(nil), do: %{"if_not_exists" => true}
+
+  defp snapshot_cas_attrs(binding) when is_map(binding) do
+    %{
+      "if_prev_api_key_id" => String.trim(to_string(binding["api_key_id"] || "")),
+      "if_prev_sync_org_id" => String.trim(to_string(binding["sync_org_id"] || "")),
+      "if_prev_org_slug" => String.trim(to_string(binding["org_slug"] || ""))
+    }
+  end
+
+  defp repair_comma_binding(%Workspace{} = workspace, binding, target_org_id) do
+    if present_string?(binding["api_key"]) and present_string?(binding["org_slug"]) and
+         binding["api_key_configured"] != false do
+      patch =
+        %{
+          "fill_defaults" => true,
+          "default_base_url" => config!().base_url,
+          "source" => @binding_source,
+          "enabled" => true,
+          "if_comma_enabled" => true
+        }
+        |> Map.merge(snapshot_cas_attrs(binding))
+
+      case Salix.put_drive_binding(workspace_scope(workspace), patch) do
+        {:ok, stored} ->
+          settle_retired_keys(workspace, retired_key_ids(stored), :present)
+
+        {:error, :concurrent_binding_update} ->
+          {:error, {:retryable, :concurrent_workspace_update}}
+
+        {:error, :operator_owned} ->
+          {:ok, :manual}
+
+        {:error, reason} ->
+          {:error, {:retryable, {:drive_binding, reason}}}
+      end
+    else
+      mint_agent_key(workspace, binding, target_org_id)
+    end
+  end
+
+  defp retired_key_ids(binding) when is_map(binding) do
     binding["retired_key_ids"]
     |> List.wrap()
     |> Enum.filter(&(is_binary(&1) and &1 != ""))
   end
 
+  defp retired_key_ids(_binding), do: []
+
   # Mints a key for the Workspace's org and stores it as the group's Drive
-  # binding. `replaced_key_id` (nil for a first key) joins `retired` in the
-  # stored row before any revocation is attempted, so a revocation the
-  # control plane does not confirm is never forgotten. A key the binding
-  # store refuses is revoked again rather than orphaned.
-  defp mint_agent_key(%Workspace{} = workspace, replaced_key_id, retired) do
-    with {:ok, owner} <- owner_or_error(workspace.owner_user_id),
-         {:ok, key} <-
-           measured(:synchronicity_agent_key, fn ->
+  # binding. `prev_binding` (nil for a first key) supplies exact row-lock CAS
+  # preconditions and any replaced/retired key ids before revocation is
+  # attempted, so a concurrent rotation or org rebuild is never clobbered. A key
+  # the binding store refuses is revoked again rather than orphaned.
+  defp mint_agent_key(%Workspace{} = workspace, prev_binding, target_org_id) do
+    with :ok <- check_caller_deadline(),
+         {:ok, owner} <- owner_or_error(workspace.owner_user_id),
+         :ok <- check_caller_deadline() do
+      case measured(:synchronicity_agent_key, fn ->
              client().mint_api_key(workspace.id, owner, @agent_key_name)
            end) do
-      retired =
-        (retired ++ List.wrap(replaced_key_id))
-        |> Enum.filter(&(is_binary(&1) and &1 != ""))
-        |> Enum.uniq()
+        {:ok, key} ->
+          store_minted_agent_key(workspace, prev_binding, target_org_id, key)
 
-      binding = %{
-        "base_url" => config!().base_url,
-        "org_slug" => key.org_slug,
-        "network" =>
-          if(is_binary(key.network) and key.network != "",
-            do: key.network,
-            else: @default_network
-          ),
-        "space" => @default_space,
-        "api_key" => key.token,
-        "api_key_id" => key.key_id,
-        "retired_key_ids" => retired,
-        "source" => @binding_source,
-        "enabled" => true
-      }
+        {:error, {:invalid, {:malformed_success_body, orphan_key_id}}} ->
+          revoke_orphan(workspace.id, orphan_key_id)
+          {:error, {:invalid, :malformed_success_body}}
 
-      case Salix.put_drive_binding(workspace_scope(workspace), binding) do
-        {:ok, _stored} ->
-          settle_retired_keys(workspace, retired, :minted)
-
-        {:error, reason} ->
-          revoke_orphan(workspace.id, key.key_id)
-          {:error, {:retryable, {:drive_binding, reason}}}
+        {:error, _reason} = error ->
+          error
       end
     end
   end
 
-  # Revokes every retired key and records the ones the control plane did
-  # not confirm gone. `:not_found` is gone. The outcome is `{:ok, outcome}`
-  # only when nothing remains: a rotation whose old key may still work is
-  # not a success, and the retained ids make the next call retry it.
+  defp store_minted_agent_key(%Workspace{} = workspace, prev_binding, target_org_id, key) do
+    replaced_key_id = if is_map(prev_binding), do: prev_binding["api_key_id"], else: nil
+
+    retired =
+      (retired_key_ids(prev_binding) ++ List.wrap(replaced_key_id))
+      |> Enum.filter(&(is_binary(&1) and &1 != ""))
+      |> Enum.uniq()
+
+    minted_org_id = present_or_nil(key[:org_id])
+
+    cond do
+      is_nil(minted_org_id) ->
+        revoke_orphan(workspace.id, key.key_id)
+        {:error, {:invalid, :malformed_success_body}}
+
+      (present_string?(target_org_id) and minted_org_id != String.trim(target_org_id)) or
+          not workspace_matches_org?(workspace.id, minted_org_id) ->
+        revoke_orphan(workspace.id, key.key_id)
+        {:error, {:retryable, :concurrent_workspace_update}}
+
+      true ->
+        binding =
+          %{
+            "base_url" => config!().base_url,
+            "org_slug" => key.org_slug,
+            "sync_org_id" => minted_org_id,
+            "network" =>
+              if(is_binary(key.network) and key.network != "",
+                do: key.network,
+                else: @default_network
+              ),
+            "space" => @default_space,
+            "api_key" => key.token,
+            "api_key_id" => key.key_id,
+            "add_retired_key_ids" => retired,
+            "source" => @binding_source,
+            "enabled" => true,
+            "if_comma_enabled" => true
+          }
+          |> Map.merge(snapshot_cas_attrs(prev_binding))
+
+        case Salix.put_drive_binding(workspace_scope(workspace), binding) do
+          {:ok, stored} ->
+            to_settle =
+              case retired_key_ids(stored) do
+                [] -> retired
+                stored_retired -> stored_retired
+              end
+
+            settle_retired_keys(workspace, to_settle, :minted)
+
+          {:error, :concurrent_binding_update} ->
+            revoke_orphan(workspace.id, key.key_id)
+            {:error, {:retryable, :concurrent_workspace_update}}
+
+          {:error, :operator_owned} ->
+            revoke_orphan(workspace.id, key.key_id)
+            {:ok, :manual}
+
+          {:error, reason} ->
+            revoke_orphan(workspace.id, key.key_id)
+            {:error, {:retryable, {:drive_binding, reason}}}
+        end
+    end
+  end
+
+  defp workspace_matches_org?(workspace_id, target_org_id) do
+    Repo.exists?(
+      from(w in Workspace,
+        where:
+          w.id == ^workspace_id and w.status != "deleted" and
+            w.sync_org_id == ^target_org_id
+      )
+    )
+  end
+
+  # Revokes every retired key and removes only the confirmed-revoked ids from
+  # the locked row via `remove_retired_key_ids`, so concurrent rotations adding
+  # new retired ids are never clobbered. `:not_found` is gone.
   defp settle_retired_keys(_workspace, [], outcome), do: {:ok, outcome}
 
   defp settle_retired_keys(%Workspace{} = workspace, retired, outcome) do
-    {remaining, reasons} =
-      Enum.reduce(retired, {[], []}, fn key_id, {remaining, reasons} ->
-        case client().revoke_api_key(workspace.id, key_id) do
-          :ok -> {remaining, reasons}
-          {:error, :not_found} -> {remaining, reasons}
-          {:error, reason} -> {[key_id | remaining], [reason | reasons]}
+    revoke_deadline_ms = effective_deadline_ms(60_000)
+
+    {revoked_ids, tried_failed_ids, untried_ids, reasons} =
+      Enum.reduce(retired, {[], [], [], []}, fn key_id,
+                                                {revoked, tried_failed, untried, reasons} ->
+        if SystemsClock.monotonic_time(:millisecond) >= revoke_deadline_ms do
+          {revoked, tried_failed, [key_id | untried], [:revoke_budget_exceeded | reasons]}
+        else
+          prev_deadline = Process.put(:synchronicity_http_deadline_ms, revoke_deadline_ms)
+
+          res =
+            try do
+              client().revoke_api_key(workspace.id, key_id)
+            after
+              if is_nil(prev_deadline),
+                do: Process.delete(:synchronicity_http_deadline_ms),
+                else: Process.put(:synchronicity_http_deadline_ms, prev_deadline)
+            end
+
+          case res do
+            :ok -> {[key_id | revoked], tried_failed, untried, reasons}
+            {:error, :not_found} -> {[key_id | revoked], tried_failed, untried, reasons}
+            {:error, reason} -> {revoked, [key_id | tried_failed], untried, [reason | reasons]}
+          end
         end
       end)
 
-    remaining = Enum.reverse(remaining)
+    revoked_ids = Enum.reverse(revoked_ids)
+    tried_failed_ids = Enum.reverse(tried_failed_ids)
+    untried_ids = Enum.reverse(untried_ids)
+    remaining = untried_ids ++ tried_failed_ids
 
-    if remaining != retired do
-      case Salix.put_drive_binding(workspace_scope(workspace), %{"retired_key_ids" => remaining}) do
+    if revoked_ids != [] or (tried_failed_ids != [] and untried_ids != []) do
+      case Salix.put_drive_binding(workspace_scope(workspace), %{
+             "remove_retired_key_ids" => revoked_ids,
+             "defer_retired_key_ids" => tried_failed_ids,
+             "source" => @binding_source,
+             "if_comma_source" => true
+           }) do
         {:ok, _stored} ->
+          :ok
+
+        {:error, :operator_owned} ->
           :ok
 
         {:error, reason} ->

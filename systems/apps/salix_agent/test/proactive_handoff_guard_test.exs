@@ -436,4 +436,185 @@ defmodule SalixAgent.ProactiveHandoffGuardTest do
 
     assert ^with_act = ProactiveHandoffGuard.guard(with_act, post_compaction, "router")
   end
+
+  test "open-web discovery blocks notify and outbound sends even after 2 refusals until non-empty web.read_pages succeeds on exact candidate URL, while allowing quiet" do
+    cand_url = "https://events.example.com/shanghai/fgo-fes-2027"
+    cand_digest = Base.encode16(:crypto.hash(:sha256, cand_url), case: :lower)
+    open_web_key = Jason.encode!(["internal:open_web", cand_digest])
+
+    origin = %{
+      "provider" => "internal",
+      "source_actor_type" => "system",
+      "conversation_id" => "home-1",
+      "source_message_id" => "src_ow_1",
+      "proactive_handoff" => true,
+      "proactive_handoff_key" => open_web_key,
+      "proactive_handoff_generation" => 1
+    }
+
+    # Simulate 3 prior refusals — open-web write-gate MUST NOT fail open.
+    refusals = [
+      %{id: 2, role: "tool", tool_call_id: "r1", guidance_reason: "unrecorded_proactive_handoff"},
+      %{id: 3, role: "tool", tool_call_id: "r2", guidance_reason: "unrecorded_proactive_handoff"},
+      %{id: 4, role: "tool", tool_call_id: "r3", guidance_reason: "unverified_open_web_discovery"}
+    ]
+
+    sess = session(origin, refusals)
+
+    assert ProactiveHandoffGuard.activation_read_page_urls(sess) == []
+    assert :none == ProactiveHandoffGuard.single_handoff_notify_target(sess, "router")
+
+    notify_call =
+      {:assistant, "",
+       [
+         %{
+           id: "n1",
+           name: "call",
+           args: %{
+             "tool" => "proactive.act",
+             "params" => %{"action" => "notify", "key" => open_web_key}
+           }
+         }
+       ]}
+
+    {:assistant, "", [refused_notify]} =
+      ProactiveHandoffGuard.guard(notify_call, sess, "router")
+
+    assert refused_notify[:guidance_reason] == "unverified_open_web_discovery"
+
+    single_turn_reply =
+      {:assistant, "",
+       [
+         %{
+           id: "e_reply",
+           name: "end_turn",
+           args: %{
+             "outcome" => "done",
+             "reply" => %{
+               "tool" => "im_api.internal.send_message",
+               "params" => %{"connect_id" => "internal", "conversation_id" => "home-1"}
+             }
+           }
+         }
+       ]}
+
+    {:assistant, "", [refused_reply]} =
+      ProactiveHandoffGuard.guard(single_turn_reply, sess, "router")
+
+    assert refused_reply[:guidance_reason] == "unverified_open_web_discovery"
+
+    # Quiet action + no_reply pass unobstructed even without web.read_pages.
+    quiet_call =
+      {:assistant, "",
+       [
+         %{
+           id: "q1",
+           name: "call",
+           args: %{
+             "tool" => "proactive.act",
+             "params" => %{"action" => "quiet", "key" => open_web_key}
+           }
+         }
+       ]}
+
+    assert ^quiet_call = ProactiveHandoffGuard.guard(quiet_call, sess, "router")
+
+    # Empty web.read_pages text (even with non-empty highlights) does NOT unlock notify.
+    empty_read_msgs =
+      refusals ++
+        [
+          %{
+            id: 5,
+            role: "assistant",
+            tool_calls: [
+              %{id: "wr_empty", name: "web.read_pages", args: %{"urls" => [cand_url]}}
+            ]
+          },
+          %{
+            id: 6,
+            role: "tool",
+            tool_call_id: "wr_empty",
+            content:
+              Jason.encode!(%{
+                "count" => 1,
+                "results" => [
+                  %{"url" => cand_url, "text" => "   ", "highlights" => ["snippet only"]}
+                ]
+              })
+          }
+        ]
+
+    empty_read_session = session(origin, empty_read_msgs)
+    assert ProactiveHandoffGuard.activation_read_page_urls(empty_read_session) == []
+
+    # Reading a different URL on the SAME host does NOT satisfy exact-URL verification.
+    same_host_other_url = "https://events.example.com/shanghai/unrelated-page"
+
+    same_host_msgs =
+      empty_read_msgs ++
+        [
+          %{
+            id: 7,
+            role: "assistant",
+            tool_calls: [
+              %{id: "wr_other", name: "web.read_pages", args: %{"urls" => [same_host_other_url]}}
+            ]
+          },
+          %{
+            id: 8,
+            role: "tool",
+            tool_call_id: "wr_other",
+            content:
+              Jason.encode!(%{
+                "count" => 1,
+                "results" => [%{"url" => same_host_other_url, "text" => "Unrelated event page"}]
+              })
+          }
+        ]
+
+    same_host_session = session(origin, same_host_msgs)
+
+    assert ProactiveHandoffGuard.activation_read_page_urls(same_host_session) == [
+             same_host_other_url
+           ]
+
+    assert :none ==
+             ProactiveHandoffGuard.single_handoff_notify_target(same_host_session, "router")
+
+    {:assistant, "", [refused_same_host]} =
+      ProactiveHandoffGuard.guard(notify_call, same_host_session, "router")
+
+    assert refused_same_host[:guidance_reason] == "unverified_open_web_discovery"
+
+    # Non-empty web.read_pages on the exact candidate URL unlocks notify.
+    verified_msgs =
+      same_host_msgs ++
+        [
+          %{
+            id: 9,
+            role: "assistant",
+            tool_calls: [
+              %{
+                id: "wr_ok",
+                name: "call",
+                args: %{"tool" => "web.read_pages", "params" => %{"urls" => [cand_url]}}
+              }
+            ]
+          },
+          %{
+            id: 10,
+            role: "tool",
+            tool_call_id: "wr_ok",
+            content:
+              Jason.encode!(%{
+                "count" => 1,
+                "results" => [%{"url" => cand_url, "text" => "上海静安大悦城北座3F 免费预约"}]
+              })
+          }
+        ]
+
+    verified_session = session(origin, verified_msgs)
+    assert cand_url in ProactiveHandoffGuard.activation_read_page_urls(verified_session)
+    assert ^notify_call = ProactiveHandoffGuard.guard(notify_call, verified_session, "router")
+  end
 end

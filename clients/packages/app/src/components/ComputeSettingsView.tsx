@@ -4,6 +4,7 @@ import { Button } from "@comma/ui/components/Button";
 import { InputField } from "@comma/ui/components/input";
 import { SettingsControlView } from "@comma/ui/components/settings-panel";
 import {
+  ChevronDownIcon,
   CodeIcon,
   CubeIcon,
   ExclamationTriangleIcon,
@@ -23,15 +24,6 @@ import type { useComputeSettingsController } from "./useComputeSettingsControlle
 import type { ComputeWorkload as CommaComputeWorkload } from "@comma/core/contract";
 import { needsDesktopApp } from "./DesktopAppPrompt";
 import { formatSandboxBytes } from "./computeNodeCard";
-
-function SandboxFact({ label, value }: { label: string; value: string }) {
-  return (
-    <div className="min-w-0">
-      <dt className="text-xs text-tertiary">{label}</dt>
-      <dd className="wrap-anywhere text-primary">{value}</dd>
-    </div>
-  );
-}
 
 type Controller = ReturnType<typeof useComputeSettingsController>;
 
@@ -230,27 +222,15 @@ export function ComputeSettingsView({
             action={
               !unavailable && card.action ? (
                 <div className="inline-flex flex-wrap items-center justify-end gap-sm">
-                  {details && (
-                    <Button
-                      hierarchy="tertiary-gray"
-                      size="medium"
-                      aria-expanded={expanded}
-                      {...(expanded ? { "aria-controls": detailsId } : {})}
-                      isDisabled={!expanded && !c.canRun()}
-                      onPress={() => {
-                        setExpanded(!expanded);
-                        if (!expanded) void c.node.refresh();
-                      }}
-                    >
-                      {expanded
-                        ? m.compute_sandbox_hide_details()
-                        : m.compute_sandbox_details()}
-                    </Button>
-                  )}
                   {act(
                     card.action.label,
                     () => {
-                      if (card.action?.id === "retry") setExpanded(false);
+                      if (
+                        card.action?.id === "retry" ||
+                        card.action?.id === "disable"
+                      ) {
+                        setExpanded(false);
+                      }
                       c.run(card.action!.id);
                     },
                     !c.canRun(),
@@ -259,11 +239,41 @@ export function ComputeSettingsView({
                   {card.secondaryAction
                     ? act(
                         card.secondaryAction.label,
-                        () => c.run(card.secondaryAction!.id),
+                        () => {
+                          if (card.secondaryAction?.id === "disable") {
+                            setExpanded(false);
+                          }
+                          c.run(card.secondaryAction!.id);
+                        },
                         !c.canRun(),
                         card.secondaryAction.hierarchy
                       )
                     : null}
+                  {details && (
+                    <Button
+                      hierarchy="tertiary-gray"
+                      size="medium"
+                      iconOnly
+                      aria-label={
+                        expanded
+                          ? m.compute_sandbox_hide_details()
+                          : m.compute_sandbox_details()
+                      }
+                      aria-expanded={expanded}
+                      {...(expanded ? { "aria-controls": detailsId } : {})}
+                      isDisabled={!expanded && !c.canRun()}
+                      onPress={() => {
+                        setExpanded(!expanded);
+                        if (!expanded) void c.node.refresh();
+                      }}
+                      iconLeading={
+                        <ChevronDownIcon
+                          aria-hidden="true"
+                          className={`size-4 shrink-0 text-fg-quaternary transition-transform duration-[var(--motion-duration-disclosure-turn)] ease-out motion-reduce:transition-none${expanded ? " rotate-180" : ""}`}
+                        />
+                      }
+                    />
+                  )}
                 </div>
               ) : undefined
             }
@@ -271,63 +281,87 @@ export function ComputeSettingsView({
             <div className="compute-row-description">{renderSandboxDescription()}</div>
           </Row>
           {expanded && details && (
-            <div
-              id={detailsId}
-              className="flex flex-col gap-xl border-t border-primary px-xl py-lg text-sm"
-            >
-              <dl className="grid grid-cols-2 gap-x-xl gap-y-md tabular-nums">
-                <SandboxFact label={m.compute_sandbox_vm()} value={details.vm} />
-                {details.process && (
-                  <SandboxFact
-                    label={m.compute_sandbox_process()}
-                    value={details.process}
-                  />
-                )}
-                <SandboxFact
-                  label={m.compute_sandbox_quota()}
-                  value={details.quota ?? "—"}
-                />
-                <SandboxFact
-                  label={m.compute_sandbox_images()}
-                  value={details.images ?? "—"}
-                />
-              </dl>
-              <div className="flex flex-col gap-sm">
-                <div className="text-secondary">{m.compute_sandbox_disk()}</div>
-                <dl className="grid grid-cols-2 gap-x-xl gap-y-md tabular-nums">
-                  <SandboxFact
-                    label={m.compute_sandbox_runtime_bytes()}
-                    value={details.runtime}
-                  />
-                  <SandboxFact
-                    label={m.compute_sandbox_state_bytes()}
-                    value={details.state}
-                  />
-                  <SandboxFact
-                    label={m.compute_sandbox_cache_bytes()}
-                    value={details.cache}
-                  />
-                </dl>
-                <div className="text-xs text-tertiary">
-                  {m.compute_sandbox_sparse_limit()}
+            <div id={detailsId} className="border-t-[0.5px] border-primary">
+              <dl className="m-0 text-sm tabular-nums">
+                <div className="flex items-baseline justify-between gap-xl px-xl py-md">
+                  <dt className="shrink-0 text-tertiary">{m.compute_sandbox_vm()}</dt>
+                  <dd className="m-0 min-w-0 max-w-[65%] wrap-anywhere text-right text-primary">
+                    {details.vm}
+                  </dd>
                 </div>
-              </div>
+                <div className="flex items-baseline justify-between gap-xl border-t-[0.5px] border-primary px-xl py-md">
+                  <dt className="shrink-0 text-tertiary">
+                    {m.compute_sandbox_quota()}
+                  </dt>
+                  <dd className="m-0 min-w-0 max-w-[65%] wrap-anywhere text-right text-primary">
+                    {details.quota ?? "—"}
+                  </dd>
+                </div>
+                <div className="flex items-baseline justify-between gap-xl border-t-[0.5px] border-primary px-xl py-md">
+                  <dt className="shrink-0 text-tertiary">
+                    {m.compute_sandbox_images()}
+                  </dt>
+                  <dd className="m-0 min-w-0 max-w-[65%] wrap-anywhere text-right text-primary">
+                    {details.images ?? "—"}
+                  </dd>
+                </div>
+                {details.process && (
+                  <div className="flex items-baseline justify-between gap-xl border-t-[0.5px] border-primary px-xl py-md">
+                    <dt className="shrink-0 text-tertiary">
+                      {m.compute_sandbox_process()}
+                    </dt>
+                    <dd className="m-0 min-w-0 max-w-[65%] wrap-anywhere text-right font-mono text-primary">
+                      {details.process}
+                    </dd>
+                  </div>
+                )}
+                <div className="flex items-start justify-between gap-xl border-t-[0.5px] border-primary px-xl py-md">
+                  <dt className="shrink-0 text-tertiary">{m.compute_sandbox_disk()}</dt>
+                  <dd className="m-0 flex min-w-0 max-w-[65%] flex-col items-end gap-xxs text-right">
+                    <span className="wrap-anywhere text-primary">
+                      {details.diskUsage ?? "—"}
+                    </span>
+                    {details.diskBreakdown && (
+                      <span className="wrap-anywhere text-xs text-tertiary">
+                        {details.diskBreakdown}
+                      </span>
+                    )}
+                  </dd>
+                </div>
+              </dl>
               {details.errorReason && (
-                <p className="wrap-anywhere whitespace-pre-wrap font-mono text-error-primary">
-                  {details.errorReason}
-                </p>
+                <div className="px-xl pb-md">
+                  <p className="m-0 wrap-anywhere whitespace-pre-wrap rounded-md bg-secondary px-md py-sm font-mono text-xs text-error-primary">
+                    {details.errorReason}
+                  </p>
+                </div>
               )}
-              <div className="flex flex-wrap-reverse gap-sm">
-                {act(
-                  m.compute_sandbox_refresh(),
-                  () => void c.node.refresh(),
-                  !c.canRun()
-                )}
-                {act(
-                  m.compute_sandbox_open_logs(),
-                  () => void c.node.openLogs(),
-                  !c.canRun()
-                )}
+              <div className="flex flex-wrap items-center gap-xs border-t-[0.5px] border-primary px-sm py-sm">
+                <Button
+                  hierarchy="tertiary-gray"
+                  size="medium"
+                  isDisabled={!c.canRun()}
+                  onPress={() => void c.node.openLogs()}
+                >
+                  {m.compute_sandbox_open_logs()}
+                </Button>
+                <Button
+                  hierarchy="tertiary-gray"
+                  size="medium"
+                  isDisabled={!c.canRun() || !details.hasCache}
+                  onPress={() => c.run("clear_cache")}
+                >
+                  {m.compute_sandbox_clear_cache()}
+                </Button>
+                <Button
+                  hierarchy="tertiary-gray"
+                  size="medium"
+                  iconLeading={<ReloadIcon className="size-3.5" />}
+                  isDisabled={!c.canRun()}
+                  onPress={() => void c.node.refresh()}
+                >
+                  {m.compute_sandbox_refresh()}
+                </Button>
               </div>
             </div>
           )}

@@ -404,11 +404,66 @@ pub fn AppModel::new_task_files(self : AppModel) -> (Array[(String, String)], Bo
   (out, waiting)
 }
 
+///|
+/// Whether the New task window has any file staged, uploading, uploaded, or being prepared on the files worker.
+pub fn AppModel::new_task_has_files(self : AppModel) -> Bool {
+  self.pasted_for(new_task_thread).items.length() > 0 ||
+    self.attachments_for(new_task_thread).length() > 0 ||
+    self.new_task_preparing.get() ||
+    self.new_task_clip_waiting.get()
+}
+
+///|
+/// Whether any attachment on the New task window failed to upload or was refused.
+pub fn AppModel::new_task_files_failed(self : AppModel) -> Bool {
+  for it in self.pasted_for(new_task_thread).items {
+    if it.status is AttachmentStatus::AttachFailed(_) {
+      return true
+    }
+  }
+  for a in self.attachments_for(new_task_thread) {
+    if a.stage is AttachStage::AttachRefused(_) {
+      return true
+    }
+  }
+  false
+}
+
+fn AppModel::new_task_files_state(self : AppModel) -> (Array[(String, String)], Bool, Bool) {
+  let out : Array[(String, String)] = []
+  let mut in_flight = self.new_task_preparing.get() || self.new_task_clip_waiting.get()
+  let mut failed = false
+  for it in self.pasted_for(new_task_thread).items {
+    match it.status {
+      AttachmentStatus::Uploaded(p) => out.push((it.name, p))
+      AttachmentStatus::AttachFailed(_) => failed = true
+      _ => in_flight = true
+    }
+  }
+  for a in self.attachments_for(new_task_thread) {
+    match a.stage {
+      AttachStage::Attached(p) => out.push((a.name, p))
+      AttachStage::AttachRefused(_) => failed = true
+      AttachStage::Attaching => in_flight = true
+    }
+  }
+  (out, in_flight, failed)
+}
+
 // (the window's files let go: each taken off its thread, the host told)
 fn AppModel::let_go_new_task_files(self : AppModel) -> Array[Effect] {
   let out : Array[Effect] = []
   for it in signals::untracked(fn() { self.pasted_for(new_task_thread) }).items {
     for e in self.apply(AppAction::More(MoreAct::Do(MoreCmd::RemoveAttachment(it.key)))) {
+      out.push(e)
+    }
+  }
+  let picked_ids : Array[Int] = []
+  for a in signals::untracked(fn() { self.attachments_for(new_task_thread) }) {
+    picked_ids.push(a.id)
+  }
+  for id in picked_ids {
+    for e in self.apply(AppAction::Surface(SurfaceAct::RemoveAttachment(id))) {
       out.push(e)
     }
   }
@@ -427,6 +482,38 @@ fn new_task_toast_key(key : String) -> String {
 
 fn AppModel::say_new_task_making(self : AppModel, p : NewTaskPending) -> Unit {
   self.say("", said="station_task_creating", detail=new_task_preview(p.text), key=new_task_toast_key(p.key), stays=true)
+}
+
+fn AppModel::new_task_target_ready_now(self : AppModel) -> Bool {
+  let place = match signals::untracked(fn() { self.new_task_place_now() }) {
+    NewTaskPlaceNow::PlaceReady(t) => t
+    _ => return false
+  }
+  match place {
+    NewTaskTarget::TargetRepo(owner, name, _) => owner.trim(" ").to_string() != "" && name.trim(" ").to_string() != ""
+    NewTaskTarget::TargetCloud => signals::untracked(fn() { self.new_task_model_now() }) is Some(_)
+    NewTaskTarget::TargetComputer(station) if signals::untracked(fn() { self.workspace_team.get() }) =>
+      match signals::untracked(fn() { (self.new_task_model_now(), self.new_task_work_device(station)) }) {
+        (Some(_), Some(_)) => true
+        _ => false
+      }
+    NewTaskTarget::TargetComputer(station) => {
+      let online = match signals::untracked(fn() { self.new_task_roster.get() }) {
+        Some(r) => {
+          let mut found_online = false
+          for x in r {
+            if x.0 == station && x.1 {
+              found_online = true
+            }
+          }
+          found_online
+        }
+        None => true
+      }
+      online && signals::untracked(fn() { self.new_task_computer_run_now(station) }) is Some(_)
+    }
+    _ => true
+  }
 }
 
 // Create (or Send, or Start together) pressed in the window.
@@ -461,9 +548,10 @@ fn AppModel::submit_new_task(self : AppModel) -> Array[Effect] {
     for pair in d.collaborators { people.push(pair.0) }
     return [Effect::StartCollaboration(d.key, d.collaborator_workspace, people, words)]
   }
-  // (its files go with it, listed after its words; one still uploading or failed holds it back)
-  let (files, waiting) = signals::untracked(fn() { self.new_task_files() })
-  if waiting || (words == "" && files.length() == 0) {
+  // (its files go with it, listed after its words; failed files block, in-flight files queue submit)
+  let (files, any_in_flight, any_failed) = signals::untracked(fn() { self.new_task_files_state() })
+  let has_any = signals::untracked(fn() { self.new_task_has_files() })
+  if any_failed || (words == "" && !has_any) {
     return none
   }
   // (only a place ready makes the Task, and it goes where it says: `new_task_place_now`)
@@ -471,6 +559,15 @@ fn AppModel::submit_new_task(self : AppModel) -> Array[Effect] {
     NewTaskPlaceNow::PlaceReady(t) => t
     _ => return none
   }
+  if !self.new_task_target_ready_now() {
+    return none
+  }
+  if any_in_flight {
+    self.new_task_awaiting_uploads.set(true)
+    self.new_task.set(Some(NewTaskDraft::{ ..d, stage: NewTaskStage::NewTaskStarting }))
+    return none
+  }
+  self.new_task_awaiting_uploads.set(false)
   let sent = compose_with_attachments(words, files)
   match place {
     NewTaskTarget::TargetRepo(owner, name, _) => {
@@ -530,6 +627,44 @@ fn AppModel::submit_new_task(self : AppModel) -> Array[Effect] {
   }
 }
 
+// Re-evaluates a New task submit queued behind in-flight attachment preparation/uploads:
+// - fails open back to NewTaskEditing on any failure (never deadlocks in NewTaskStarting);
+// - waits while any upload/prep is still running;
+// - dispatches `submit_new_task()` once all attachments settle ready.
+fn AppModel::settle_awaited_new_task(self : AppModel) -> Array[Effect] {
+  if !signals::untracked(fn() { self.new_task_awaiting_uploads.get() }) {
+    return []
+  }
+  let d = match signals::untracked(fn() { self.new_task.get() }) {
+    Some(d) => d
+    None => {
+      self.new_task_awaiting_uploads.set(false)
+      return []
+    }
+  }
+  if !self.new_task_target_ready_now() {
+    self.new_task_awaiting_uploads.set(false)
+    self.new_task.set(Some(NewTaskDraft::{ ..d, stage: NewTaskStage::NewTaskEditing }))
+    return []
+  }
+  let (files, any_in_flight, any_failed) = signals::untracked(fn() { self.new_task_files_state() })
+  if any_failed {
+    self.new_task_awaiting_uploads.set(false)
+    self.new_task.set(Some(NewTaskDraft::{ ..d, stage: NewTaskStage::NewTaskEditing }))
+    return []
+  }
+  if any_in_flight {
+    return []
+  }
+  self.new_task_awaiting_uploads.set(false)
+  self.new_task.set(Some(NewTaskDraft::{ ..d, stage: NewTaskStage::NewTaskEditing }))
+  let words = d.text.trim(" ").to_string()
+  if words == "" && files.length() == 0 {
+    return []
+  }
+  self.submit_new_task()
+}
+
 // The Task (or the request) asked for under `key` made: `conv` its conversation (a request's id).
 fn AppModel::new_task_made(self : AppModel, key : String, conv : String) -> Array[Effect] {
   let none : Array[Effect] = []
@@ -540,6 +675,7 @@ fn AppModel::new_task_made(self : AppModel, key : String, conv : String) -> Arra
   match signals::untracked(fn() { self.new_task.get() }) {
     Some(d) =>
       if d.key == key {
+        self.new_task_awaiting_uploads.set(false)
         self.new_task.set(None)
         self.new_task_open.set(false)
         if d.asking {
@@ -594,6 +730,7 @@ fn AppModel::new_task_refused(self : AppModel, key : String, why : String) -> Ar
   match signals::untracked(fn() { self.new_task.get() }) {
     Some(d) =>
       if d.key == key {
+        self.new_task_awaiting_uploads.set(false)
         self.new_task.set(Some(NewTaskDraft::{ ..d, stage: NewTaskStage::NewTaskRefused(why) }))
         return none
       }
@@ -725,7 +862,7 @@ fn AppModel::new_task_act(self : AppModel, a : AppAction) -> Array[Effect] {
       if signals::untracked(fn() { self.new_task_models.get() }) != xs {
         self.new_task_models.set(xs)
       }
-      none
+      self.settle_awaited_new_task()
     }
     AppAction::NewTaskModelsLoading(on) => {
       if signals::untracked(fn() { self.new_task_models_loading.get() }) != on {

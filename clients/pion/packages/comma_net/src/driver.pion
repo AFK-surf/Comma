@@ -120,6 +120,8 @@ pub enum HostCall {
   ProviderFetch(Int, String, ImmArray[(String, String)], String, Int)
   // A call to Bluetooth setup (`Effect::DeviceSetup`): this host has none, so it is refused (`NetEvent::DeviceSetupDone`).
   DeviceSetup(Int)
+  // Best-effort HTTPS Keep-Alive connection prewarm to the API origin (`Effect::PrewarmHttp`).
+  Prewarm(String)
 }
 
 pub fn host_call(base : String, e : comma_core::Effect) -> HostCall {
@@ -181,6 +183,7 @@ pub fn host_call(base : String, e : comma_core::Effect) -> HostCall {
     comma_core::Effect::OpenBrowser(url) => HostCall::OpenBrowser(url)
     comma_core::Effect::ProviderFetch(id, url, hs, body, max) => HostCall::ProviderFetch(id, url, hs.to_imm(), body, max)
     comma_core::Effect::DeviceSetup(id, _, _) => HostCall::DeviceSetup(id)
+    comma_core::Effect::PrewarmHttp => HostCall::Prewarm(base)
   }
 }
 
@@ -798,6 +801,11 @@ pub fn NetHost::call(self : NetHost, w : World, s : Scope, c : HostCall) -> Unit
     HostCall::OpenBrowser(url) => events.send(NetEvent::OpenBrowser(url))
     HostCall::ProviderFetch(id, url, hs, body, max) => self.start_provider_fetch(w, s, id, url, hs, body, max)
     HostCall::DeviceSetup(id) => { let _ = self.events.send(NetEvent::DeviceSetupDone(id, "unsupported")) }
+    HostCall::Prewarm(base) =>
+      match parse_origin(base) {
+        Ok(o) if o.scheme == "https" => spawn(s, fn() -> Unit { prewarm_origin(w, o) })
+        _ => ()
+      }
   }
 }
 

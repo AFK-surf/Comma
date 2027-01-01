@@ -7,7 +7,7 @@ defmodule SalixAnalytics.SlackMessageSearchIndexTest do
   @siphash_in_pattern ~r/sipHash128\(connect_id,\s*workspace_id,\s*channel_id,\s*message_ts_us,\s*change_epoch,\s*message_identity,\s*payload_identity\)\s+IN\s*\(\s*SELECT\s+sipHash128\(connect_id,\s*workspace_id,\s*channel_id,\s*message_ts_us,\s*change_epoch,\s*message_identity,\s*payload_identity\)/i
 
   describe "candidates_sql/2 branch pruning, single-pass pos, and sipHash128 join" do
-    test "semantic mode avoids SELECT * and chunks/file_id, preserves two-stage FINAL, and uses sipHash128" do
+    test "semantic mode avoids SELECT * and chunks/file_id, omits kinds when unfiltered, preserves two-step top-N late materialization, and uses sipHash128" do
       sql = SlackMessageSearchIndex.candidates_sql(:semantic)
 
       refute sql =~ ~r/SELECT\s+\*/i
@@ -17,16 +17,22 @@ defmodule SalixAnalytics.SlackMessageSearchIndexTest do
       refute sql =~ ~r/\bends\b/
       refute sql =~ ~r/\bfile_id\b/
       assert sql =~ ~r/\bembeddings\b/
-      assert sql =~ ~r/\bkinds\b/
+      refute sql =~ ~r/\bkinds\b/
 
       assert sql =~
-               ~r/build_id IN \(SELECT build_id FROM \{\{database\}\}\.slack_message_search_components FINAL/
+               ~r/build_id IN \(\s*SELECT build_id\s+FROM \{\{database\}\}\.slack_message_search_components FINAL/
 
+      assert sql =~ ~r/\(connect_id, workspace_id, channel_id, message_ts_us\) IN \(/
+      assert sql =~ ~r/INNER JOIN \(/
       assert sql =~ @siphash_in_pattern
       refute sql =~ @tuple_in_pattern
+
+      filtered_sql = SlackMessageSearchIndex.candidates_sql(:semantic, "ocr_text")
+      assert filtered_sql =~ ~r/\bkinds\b/
+      assert filtered_sql =~ ~r/has\(kinds, \{kind:String\}\)/
     end
 
-    test "keyword mode with empty kind keeps UNION ALL, uses lowerUTF8 LIKE skip-index predicate, and semi-joins matched attachments" do
+    test "keyword mode with empty kind keeps UNION ALL, uses non-FINAL skip-index prefilter on both documents and attachments, and drops WITH matched" do
       sql = SlackMessageSearchIndex.candidates_sql(:keyword)
 
       refute sql =~ ~r/SELECT\s+\*/i
@@ -37,21 +43,25 @@ defmodule SalixAnalytics.SlackMessageSearchIndexTest do
 
       [branch1, branch2] = String.split(sql, "UNION ALL", parts: 2)
 
-      assert length(Regex.scan(~r/positionCaseInsensitiveUTF8/, branch1)) == 1
       assert branch1 =~ ~r/lowerUTF8\(search_text\) LIKE \{query_like_lower:String\}/
+      assert branch1 =~ ~r/FROM \{\{database\}\}\.slack_message_search_documents FINAL/
+      assert branch1 =~ ~r/FROM \{\{database\}\}\.slack_message_search_documents\s+PREWHERE/
 
-      assert branch2 =~ ~r/WITH matched AS \(/
+      refute branch2 =~ ~r/WITH matched AS \(/
 
       assert branch2 =~
                ~r/FROM \{\{database\}\}\.slack_message_search_components FINAL\s+PREWHERE[\s\S]*?AND file_id != ''\s+WHERE/
+
+      assert branch2 =~
+               ~r/FROM \{\{database\}\}\.slack_message_search_components\s+PREWHERE[\s\S]*?AND file_id != ''\s+WHERE/
+
+      assert branch2 =~
+               ~r/lowerUTF8\(arrayStringConcat\(chunks, ' '\)\) LIKE \{query_like_lower:String\}/
 
       assert branch2 =~ ~r/actor_id=\{sender:String\}/
 
       assert branch2 =~
                ~r/arrayExists\(c -> positionCaseInsensitiveUTF8\(c, \{query:String\}\) > 0, chunks\)/
-
-      assert branch2 =~
-               ~r/\(connect_id, workspace_id, channel_id, message_ts_us\) IN \(\s*SELECT connect_id, workspace_id, channel_id, message_ts_us FROM matched/
 
       refute branch2 =~ @siphash_in_pattern
       refute branch2 =~ @tuple_in_pattern
@@ -66,36 +76,41 @@ defmodule SalixAnalytics.SlackMessageSearchIndexTest do
       refute sql =~ ~r/\bUNION ALL\b/
       assert sql =~ ~r/FROM \{\{database\}\}\.slack_message_search_documents FINAL/
       assert sql =~ ~r/lowerUTF8\(search_text\) LIKE \{query_like_lower:String\}/
-      assert length(Regex.scan(~r/positionCaseInsensitiveUTF8/, sql)) == 1
     end
 
-    test "keyword mode with attachment kind prunes document branch and UNION ALL while semi-joining matched attachments" do
+    test "keyword mode with attachment kind prunes document branch and UNION ALL while prefiltering attachments" do
       sql = SlackMessageSearchIndex.candidates_sql(:keyword, "document_text")
 
       refute sql =~ ~r/'lexical' AS component/
       refute sql =~ ~r/\bUNION ALL\b/
-      assert sql =~ ~r/WITH matched AS \(/
+      refute sql =~ ~r/WITH matched AS \(/
 
       assert sql =~
                ~r/FROM \{\{database\}\}\.slack_message_search_components FINAL\s+PREWHERE[\s\S]*?AND file_id != ''\s+WHERE/
+
+      assert sql =~
+               ~r/lowerUTF8\(arrayStringConcat\(chunks, ' '\)\) LIKE \{query_like_lower:String\}/
 
       assert sql =~ ~r/actor_id=\{sender:String\}/
 
       assert sql =~
                ~r/arrayExists\(c -> positionCaseInsensitiveUTF8\(c, \{query:String\}\) > 0, chunks\)/
 
-      assert sql =~
-               ~r/\(connect_id, workspace_id, channel_id, message_ts_us\) IN \(\s*SELECT connect_id, workspace_id, channel_id, message_ts_us FROM matched/
-
       refute sql =~ @siphash_in_pattern
       refute sql =~ @tuple_in_pattern
     end
 
-    test "query_like_pattern downcases, escapes LIKE wildcards including Unicode, and bounds long probes" do
+    test "query_like_pattern downcases, escapes LIKE wildcards including Unicode, wildcards ICU folding edge chars, and bounds long probes" do
       assert SlackMessageSearchIndex.query_like_pattern("Deploy") == "%deploy%"
       assert SlackMessageSearchIndex.query_like_pattern("100%_a\\b") == "%100\\%\\_a\\\\b%"
+      assert SlackMessageSearchIndex.query_like_pattern("100%") == "%100\\%%"
       assert SlackMessageSearchIndex.query_like_pattern("部署 Rollback") == "%部署 rollback%"
       assert SlackMessageSearchIndex.query_like_pattern("Über") == "%über%"
+      assert SlackMessageSearchIndex.query_like_pattern("阿木") == "%阿木%"
+      assert SlackMessageSearchIndex.query_like_pattern("ΣΣ") == "%"
+      assert SlackMessageSearchIndex.query_like_pattern("fooΣΣbar") == "%foo%bar%"
+      assert SlackMessageSearchIndex.query_like_pattern("İ") == "%"
+      assert SlackMessageSearchIndex.query_like_pattern("AΣ\u0301") == "%a%"
 
       long = String.duplicate("跨边界检索", 90)
       pattern = SlackMessageSearchIndex.query_like_pattern(long)
@@ -220,9 +235,12 @@ defmodule SalixAnalytics.SlackMessageSearchIndexTest do
                )
 
       assert_received {:req, kw_params, kw_ct, kw_body}
+      assert kw_params["max_rows_to_read"] == "8388608"
+      assert kw_params["max_bytes_to_read"] == Integer.to_string(2 * 1024 * 1024 * 1024)
       assert kw_params["max_execution_time"] == "4"
-      assert kw_params["max_threads"] == "2"
+      assert kw_params["max_threads"] == "4"
       assert kw_params["max_memory_usage"] == Integer.to_string(256 * 1024 * 1024)
+      assert kw_params["max_block_size"] == "4096"
       refute Map.has_key?(kw_params, "param_query_like_lower")
       refute Map.has_key?(kw_params, "param_query")
       assert kw_ct =~ "multipart/form-data; boundary="

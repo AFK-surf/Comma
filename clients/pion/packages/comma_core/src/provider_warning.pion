@@ -1,0 +1,109 @@
+// The current workspace's provider warning (provider-warning.ts): a subscription it depends on that the provider signed
+// out, until the person signs in again, and whether they closed its notice for this sign-out. The server decides which
+// profile, if any (`GET …/provider-warning`, `POST …/provider-warning/dismiss`); the pages word it.
+//
+// Bounds: no timer, and nothing until an app that shows it asks (`ExtraCmd::ReadProviderWarning`). From then on a
+// workspace is read once as it becomes the current one, as the app asks again (its window focused, a chat stopped on a
+// sign-in: at most once per the interval it gives), and after this device reads the workspace's profiles again or
+// changes one (a sign-in finished). One read runs at a time: one asked meanwhile makes it read once more when it ends.
+
+import "comma_protocol"
+import "comma_workspace"
+import "json"
+
+fn Core::read_provider_warning(self : Core) -> Unit {
+  let x = self.extra
+  let ws = x.workspace
+  // (only a workspace known to be the person's own: a team's runs on the organization's models, and a guest has no
+  // account to sign in with)
+  let own = match self.ws_meta.get(ws) { Some((kind, _, _)) => comma_workspace::workspace_grants(kind).plan_sign_in; None => false }
+  if !x.provider_warning_shown || !own {
+    return
+  }
+  if x.reading.contains("provider_warning") {
+    x.provider_warning_reread = true
+    return
+  }
+  x.provider_warning_reread = false
+  self.extra_read("provider_warning", comma_protocol::provider_warning_path(ws), ExtraReq::ProviderWarning(ws, x.workspace_epoch, x.provider_warning_changes))
+  if x.reading.contains("provider_warning") {
+    x.provider_warning_read_ms = Some(self.now_ms())
+  }
+}
+
+// (asked by the app: read unless it was within `min_interval_ms`)
+fn Core::ask_provider_warning(self : Core, min_interval_ms : Int64) -> Unit {
+  let _ = self.extra_ws()
+  let x = self.extra
+  x.provider_warning_shown = true
+  match x.provider_warning_read_ms {
+    Some(at) if self.now_ms() - at < min_interval_ms => ()
+    _ => self.read_provider_warning()
+  }
+}
+
+// (the workspaces told: the current one's first read, where none went out yet)
+fn Core::start_provider_warning(self : Core) -> Unit {
+  if self.extra.provider_warning_read_ms is None {
+    self.read_provider_warning()
+  }
+}
+
+// (one sign-out of one profile)
+fn sign_out_key(w : comma_protocol::ProviderWarning) -> String {
+  w.epoch + ":" + w.profile_id
+}
+
+// (closed at once: the server's answer, or the next read, says what holds; another sign-out shows by now: what was
+// closed is gone already)
+fn Core::dismiss_provider_warning(self : Core, profile : String, epoch : String) -> Unit {
+  let x = self.extra
+  match x.provider_warning {
+    Some(w) if !w.dismissed && w.profile_id == profile && w.epoch == epoch => {
+      x.provider_warning = Some(comma_protocol::ProviderWarning::{ ..w, dismissed: true })
+      x.provider_warning_changes = x.provider_warning_changes + 1
+      let key = sign_out_key(w)
+      if self.extra_request("POST", comma_protocol::provider_warning_dismiss_path(x.workspace), Some(comma_protocol::provider_warning_dismiss_body(w)), ExtraReq::ProviderWarningDismissed(x.workspace, x.workspace_epoch, key, x.provider_warning_changes)) {
+        x.provider_warning_closing.set(key, true)
+      }
+      self.bump_extra()
+    }
+    _ => ()
+  }
+}
+
+// (a failed read leaves what is shown; one begun before the notice was closed, or before that was answered, may say what
+// held before it: read again. Until the close is answered, a read may still say that sign-out is open)
+fn Core::provider_warning_answered(self : Core, changes : Int, r : Result[json::Json, String]) -> Unit {
+  let x = self.extra
+  self.extra_done("provider_warning")
+  if changes != x.provider_warning_changes {
+    x.provider_warning_reread = true
+  } else {
+    match then(r, comma_protocol::decode_provider_warning) {
+      Ok(w) => {
+        x.provider_warning = match w {
+          Some(at) if x.provider_warning_closing.contains(sign_out_key(at)) => Some(comma_protocol::ProviderWarning::{ ..at, dismissed: true })
+          _ => w
+        }
+        x.provider_warning_changes = x.provider_warning_changes + 1
+      }
+      Err(_) => ()
+    }
+  }
+  if x.provider_warning_reread {
+    self.read_provider_warning()
+  }
+}
+
+// (the close answered: shown where nothing was read since it was asked, else the server says what holds)
+fn Core::provider_warning_dismissed(self : Core, sign_out : String, changes : Int, r : Result[json::Json, String]) -> Unit {
+  let x = self.extra
+  let newest = changes == x.provider_warning_changes
+  x.provider_warning_closing.remove(sign_out)
+  x.provider_warning_changes = x.provider_warning_changes + 1
+  match then(r, comma_protocol::decode_provider_warning) {
+    Ok(w) => if newest { x.provider_warning = w } else if w != x.provider_warning { self.read_provider_warning() }
+    Err(_) => ()
+  }
+}

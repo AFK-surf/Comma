@@ -166,7 +166,7 @@ fn task_rail_chat(p : view::View, f : Frame, id : String, label : () -> String, 
     }, above=fn(v : view::View) {
       coding_pull_prompt(v, f, id)
       doc_import_prompt(v, f, id)
-    }, model=m, thread=id)
+    }, drops=fn() { held.get() }, model=m, thread=id)
     // (`task-details.css .comma-task-panel-float`, over the conversation)
     let _ = page.box(fn(top : view::View) -> Unit {
       // (`p-xxs` inside `border: 1px solid`, one on every screen)
@@ -178,10 +178,6 @@ fn task_rail_chat(p : view::View, f : Frame, id : String, label : () -> String, 
       chat_sync_paused_node(top, m, id, words=false)
       acts(top)
       task_details_toggle_floating(top, f, id)
-    })
-    let _ = page.box(fn(ov : view::View) -> Unit {
-      let _ = ov.over(view::Live::Is(true), edges=(Some(0.0), Some(0.0), Some(0.0), Some(0.0))).points(view::Live::Is(false))
-      let _ = comma_ui::drop_overlay_node(ov, fn() { held.get() }, fn() { msg("ui_ai_drop_anything_here") }, fn() { msg("chat_attachments_go_with_next") })
     })
   })
 }

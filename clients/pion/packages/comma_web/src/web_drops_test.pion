@@ -38,8 +38,8 @@ fn wd_failed(b : comma_bridge::Bridge) -> Bool {
 }
 
 test "web drops: files let go on Home light it while held, then go on its message once read, a folder's entry left out" {
-  // Home Spaces composer / drop overlay grows by one chip/overlay row in one frame during hold/drop.
-  ui::sizes_steady_known([("", 1)])
+  // Home's composer shell grows from 37pt to 138pt and shifts the dock bar above it in one frame during hold/drop.
+  ui::sizes_steady_known([("", 2)])
   let b = start_app("home", Some(false), false)
   let (t, _) = wd_page(b)
   t.picks_by_hand()

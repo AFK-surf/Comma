@@ -386,14 +386,15 @@ let ob_line_at : (Double, Double, Double, Double) = (492.0, 262.0, 408.0, 88.0)
 fn ObStage::seen(self : ObStage, b : view::View) -> Unit {
   let t = self.work
   let c = fn() { comma_ui::colors() }
-  let there = fn(v : view::View, from : Double, ms : Double) -> Double { let at = t.shown(v); ob_part(at, from, ms) * (1.0 - ob_part(at, 3000.0, 200.0)) * self.dip.shown(v) }
+  let shown = fn(v : view::View, from : Double, ms : Double) -> Double { let at = t.shown(v); ob_part(at, from, ms) * (1.0 - ob_part(at, 3000.0, 200.0)) }
+  let there = fn(v : view::View, from : Double, ms : Double) -> Double { shown(v, from, ms) * self.dip.shown(v) }
   let (lx, ly, lw, lh) = ob_line_at
   ob_box(b, lx, ly, lw, lh, fn(slot) {
     let _ = slot.lies_along(.Is(view::Lies::Middle))
     let _ = slot.box(fn(line : view::View) -> Unit {
       let _ = line.padding(.Is((comma_tokens::space_lg, comma_ui::tw(2.5), comma_tokens::space_lg, comma_ui::tw(2.5))))
       let _ = line.box(fn(m : view::View) -> Unit {
-        let _ = m.over(.Is(true)).alpha(.By(fn() { there(m, 500.0, 260.0) })).scale(.By(fn() { 1.02 - 0.02 * there(m, 500.0, 320.0) }))
+        let _ = m.over(.Is(true)).alpha(.By(fn() { there(m, 500.0, 260.0) })).scale(.By(fn() { 1.02 - 0.02 * shown(m, 500.0, 320.0) }))
         comma_ui::face(m, fn() { comma_tokens::radius_lg }, fn() { comma_ui::alpha(c().bg_brand_solid, if comma_ui::is_dark() { 0.12 } else { 0.06 }) }, radius=comma_tokens::radius_lg, edge=fn() { (1.5, c().bg_brand_solid) })
       })
       let _ = words_node(line, fn() { msg("onboarding_v2_story_mail_line") }, comma_tokens::type_regular, fn() { c().text_primary }, wrap=true)
@@ -403,8 +404,7 @@ fn ObStage::seen(self : ObStage, b : view::View) -> Unit {
   let answer = msg("onboarding_v2_story_mail_answer")
   let w = comma_ui::tw(95.0)
   ob_at(b, lx - comma_tokens::space_7xl - comma_tokens::space_2xl, ly + lh + comma_tokens::space_sm, w, fn(p) {
-    let at = fn() { there(p, 820.0, 380.0) }
-    let _ = p.group_alpha(.By(at)).scale(.By(fn() { 0.96 + 0.04 * at() }), about=view::Pivot::At(0.24, 0.0))
+    let _ = p.group_alpha(.By(fn() { there(p, 820.0, 380.0) })).scale(.By(fn() { 0.96 + 0.04 * shown(p, 820.0, 380.0) }), about=view::Pivot::At(0.24, 0.0))
     ob_card(p, comma_tokens::radius_2xl, ground=fn() { c().main_panel_bg })
     let pad = comma_tokens::space_xl
     let _ = p.box(fn(head : view::View) -> Unit {
@@ -595,12 +595,13 @@ fn ObStage::capsule(self : ObStage, b : view::View) -> Unit {
       let _ = words_node(x, fn() { says }, comma_tokens::type_small, fn() { let c = comma_ui::colors(); comma_ui::mix(c.text_tertiary, past(x), c.text_primary) }, weight=comma_tokens::weight_medium, max_lines=1).alpha(.By(fn() { 1.0 - 0.5 * up() }))
     })
   }
+  let pill_shut = fn(v : view::View) -> Double { let at = t.shown(v); (full - CUA_PILL_H) * (1.0 - ob_part(at, 3200.0, 420.0) * (1.0 - ob_part(at, 6560.0, 200.0, ease=ob_dawns))) }
   ob_at(b, (wide - full) / 2.0, foot, full, fn(pill) {
     let _ = pill.height(.Is(Some(CUA_PILL_H))).row(.Is(true)).lines_up(.Is(Some(view::Along::Middle))).lies_along(.Is(view::Lies::End)).padding(.Is((0.0, 0.0, CUA_BUTTON_IN, 0.0))).clips(.Is(true))
     .alpha(.By(fn() { during(pill, 3100.0, 120.0, 6720.0, 140.0) }))
     // (its button is at the capsule's middle while it is all there is of it)
-    .ground_drawn(.By(fn() { let shut = (full - CUA_PILL_H) * (1.0 - during(pill, 3200.0, 420.0, 6560.0, 200.0)); view::GroundShape::{ dx: shut, dy: 0.0, dw: -shut, dh: 0.0, corners: None } }))
-    .drawn_off(.By(fn() { let shut = (full - CUA_PILL_H) * (1.0 - during(pill, 3200.0, 420.0, 6560.0, 200.0)); (-shut / 2.0, 10.0 * (1.0 - ob_part(t.shown(pill), 3100.0, 360.0))) }), exact=true)
+    .ground_drawn(.By(fn() { let shut = pill_shut(pill); view::GroundShape::{ dx: shut, dy: 0.0, dw: -shut, dh: 0.0, corners: None } }))
+    .drawn_off(.By(fn() { let shut = pill_shut(pill); (-shut / 2.0, 10.0 * (1.0 - ob_part(t.shown(pill), 3100.0, 360.0))) }), exact=true)
     cua_dress(pill, CUA_PILL_H)
     let room = full - CUA_LEAD - CUA_TRAIL - CUA_BUTTON - CUA_BUTTON_IN
     let _ = pill.box(fn(r) {

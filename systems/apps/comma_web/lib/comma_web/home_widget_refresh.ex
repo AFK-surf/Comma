@@ -35,6 +35,7 @@ defmodule CommaWeb.HomeWidgetRefresh do
   use GenServer
 
   alias Comma.HomeOnboarding
+  alias CommaWeb.{MemberSourceIngest, Proactive}
   alias SalixAgent.Principal
   alias SalixStore.{HomeEvents, HomeWidgets, Loops}
 
@@ -222,24 +223,38 @@ defmodule CommaWeb.HomeWidgetRefresh do
 
     with {:ok, widget} <- HomeWidgets.get(group_id, widget_id),
          :ok <- ensure_refreshable(widget) do
+      mode = classify_widget(widget, group_id, opts[:user])
+
       case claim_inflight(group_id, widget_id, now_ms, ttl_ms) do
         {:deduped, remaining_ms} ->
           {:ok, :in_progress,
            %{
              "status" => "in_progress",
-             "mode" => mode_name(classify_widget(widget)),
+             "mode" => mode_name(mode),
              "deduped" => true,
              "widget_id" => widget_id,
              "remaining_ms" => remaining_ms
            }}
 
         :claimed ->
-          dispatch_refresh(workspace, group_id, widget, now_ms, opts)
+          dispatch_refresh(workspace, group_id, widget, now_ms, opts, mode)
       end
     end
   end
 
   def refresh(_workspace, _widget_id, _opts), do: {:error, :not_found}
+
+  defp classify_widget(widget, group, user) do
+    if HomeOnboarding.slack_starter?(widget) do
+      case HomeOnboarding.slack_source(widget, group, user) do
+        {:slack, _, ids} -> {:slack, ids}
+        status when status in [:unbound, false] -> :custom
+        _ -> :unavailable
+      end
+    else
+      classify_widget(widget)
+    end
+  end
 
   @spec classify_widget(map()) ::
           {:loop, String.t()}
@@ -255,6 +270,9 @@ defmodule CommaWeb.HomeWidgetRefresh do
       is_binary(loop_id) ->
         {:loop, loop_id}
 
+      seed_key == "app:slack" ->
+        :custom
+
       HomeOnboarding.ephemeral_unmodified?(widget) ->
         {:onboarding, seed_key}
 
@@ -268,9 +286,11 @@ defmodule CommaWeb.HomeWidgetRefresh do
 
   def classify_widget(_), do: :custom
 
+  defp mode_name({:slack, _}), do: "onboarding"
   defp mode_name({:loop, _}), do: "loop"
   defp mode_name({:onboarding, _}), do: "onboarding"
   defp mode_name({:builtin, _}), do: "builtin"
+  defp mode_name(:unavailable), do: "onboarding"
   defp mode_name(:custom), do: "background"
 
   defp ensure_refreshable(%{"phase" => "working"}), do: {:error, :widget_still_creating}
@@ -284,8 +304,25 @@ defmodule CommaWeb.HomeWidgetRefresh do
 
   defp ensure_refreshable(%{}), do: :ok
 
-  defp dispatch_refresh(workspace, group_id, widget, now_ms, opts) do
-    case classify_widget(widget) do
+  defp dispatch_refresh(workspace, group_id, widget, now_ms, opts, mode) do
+    case mode do
+      :unavailable ->
+        clear(group_id, widget["id"])
+        {:error, :unavailable}
+
+      {:slack, ids} ->
+        owner = opts[:user]["id"]
+
+        with {:ok, automatic} <- Proactive.automatic?(group_id, owner),
+             ingest = [source_ids: ids, manual_refresh: true, first_audit_proactive: automatic],
+             {:ok, _} <- MemberSourceIngest.ingest(workspace, owner, ingest) do
+          refresh_onboarding_widget(group_id, widget, "app:slack", now_ms, opts)
+        else
+          _ ->
+            clear(group_id, widget["id"])
+            {:error, :unavailable}
+        end
+
       {:loop, loop_id} ->
         refresh_loop_widget(workspace, group_id, widget, loop_id, now_ms, opts)
 

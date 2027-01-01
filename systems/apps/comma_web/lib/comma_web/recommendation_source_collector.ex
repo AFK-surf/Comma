@@ -150,6 +150,10 @@ defmodule CommaWeb.RecommendationSourceCollector do
     {source_truncated?, data} = Map.pop(data, :source_truncated, false)
     {source_lanes, data} = Map.pop(data, :source_lanes, [])
     {answered_threads, data} = Map.pop(data, :source_answered_threads, %{})
+    {source_incremental?, data} = Map.pop(data, :source_incremental, false)
+    {source_removed_thread_ids, data} = Map.pop(data, :source_removed_thread_ids, [])
+    {source_removed_message_ids, data} = Map.pop(data, :source_removed_message_ids, [])
+    {source_sync_cursor, data} = Map.pop(data, :source_sync_cursor, nil)
     {data, contexts} = CommaWeb.RecommendationSourceContext.separate(data)
     {data, quotes} = CommaWeb.RecommendationSourceQuote.separate(data)
     {data, bodies} = separate_message_bodies(data)
@@ -183,6 +187,26 @@ defmodule CommaWeb.RecommendationSourceCollector do
     fact =
       if is_map(answered_threads) and map_size(answered_threads) > 0,
         do: Map.put(fact, "answeredThreads", answered_threads),
+        else: fact
+
+    fact =
+      if source_incremental? == true,
+        do: Map.put(fact, "incremental", true),
+        else: fact
+
+    fact =
+      if is_list(source_removed_thread_ids) and source_removed_thread_ids != [],
+        do: Map.put(fact, "removedThreadIds", source_removed_thread_ids),
+        else: fact
+
+    fact =
+      if is_list(source_removed_message_ids) and source_removed_message_ids != [],
+        do: Map.put(fact, "removedMessageIds", source_removed_message_ids),
+        else: fact
+
+    fact =
+      if is_map(source_sync_cursor) and map_size(source_sync_cursor) > 0,
+        do: Map.put(fact, "syncCursor", source_sync_cursor),
         else: fact
 
     {:ok, fact, warnings}
@@ -618,13 +642,18 @@ defmodule CommaWeb.RecommendationSourceCollector do
   defp restore_message_bodies(bounded, _bodies), do: bounded
 
   defp failure(source, reason) do
-    %{
+    base = %{
       "appId" => source["appId"],
       "class" => CommaWeb.ProactiveSourceError.failure_class(reason),
       "message" => reason |> inspect() |> String.slice(0, 240),
       "sourceId" => source["connectionId"],
       "transient" => transient_failure?(reason)
     }
+
+    case RecommendationMemberRead.retry_after_ms(reason) do
+      ms when is_integer(ms) -> Map.put(base, "retryAfterMs", ms)
+      nil -> base
+    end
   end
 
   @doc false

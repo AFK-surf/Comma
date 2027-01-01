@@ -264,7 +264,7 @@ test "Home discovers its Router browser from participant SSE and stops watching 
     None => debug_assert(false, "Home renders the server binding")
   }
   let (t, _) = nt_window(r)
-  debug_assert(t.all(view::Role::Button, label=comma_app::msg("chat_browser_open")).length() == 1, "Home has a Browser button")
+  debug_assert(t.all(view::Role::Button, label=comma_app::msg("chat_browser_open")).length() == 0, "Home does not render a top-right Browser button")
   t.dispose()
   r.b.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Place(comma_app_state::Nav::Inbox)))
   r.b.sync()
@@ -494,5 +494,53 @@ test "agent browser P1 #3: card arriving before participant_id stays open on tas
   r.b.sync()
   debug_assert(m.agent_browser.get().place == comma_app_state::AgentBrowserPlace::Closed, "leaving conversation closes Floating even without participant_id")
   debug_assert(h.core.browser_view() is None, "core browser view closed on leave")
+  r.b.assert_current()
+}
+
+test "Home handoff_pending without card re-opens Inline across Home -> Inbox -> Home and stops once control returns to agent" {
+  let r = signed_in()
+  let h = r.app.host
+  let m = r.b.model
+  let path = "/v1/comma/workspaces/ws_demo/browsers?conversation_id=r-demo&participant_id=p_1"
+  r.b.act(comma_app_state::AppAction::SendTo("home", "Open dashboard"))
+  r.b.sync()
+  debug_assert(h.stream_push("/v1/comma/groups/g_demo/conversations/r-demo/events", "event: participant_status\ndata: {\"type\":\"participant_status\",\"conversation_id\":\"r-demo\",\"participant_id\":\"p_1\",\"state\":\"active\"}\n\n"), "Home stream open")
+  r.b.sync()
+  let handoff_json = "{\"browsers\":[{\"agent_id\":\"ag_hp\",\"session_id\":\"s_hp\",\"status\":\"ready\",\"control\":\"handoff_pending\",\"busy\":false,\"shared_storage\":false,\"storage_error\":null,\"updated_at\":\"2026-12-30T10:00:00Z\"}]}"
+  let agent_json = "{\"browsers\":[{\"agent_id\":\"ag_hp\",\"session_id\":\"s_hp\",\"status\":\"ready\",\"control\":\"agent\",\"busy\":false,\"shared_storage\":false,\"storage_error\":null,\"updated_at\":\"2026-12-30T10:01:00Z\"}]}"
+  h.cmd(comma_core::CoreCmd::RefreshSessionBrowser)
+  debug_assert(h.respond("GET", path, 200, handoff_json), "initial handoff_pending answered")
+  r.b.sync()
+  debug_assert(m.agent_browser.get().place == comma_app_state::AgentBrowserPlace::Inline, "Home opens handoff_pending inline initially")
+  let (t1, _) = nt_window(r)
+  debug_assert(t1.all(view::Role::Region, label=comma_app::msg("chat_browser_panel")).length() == 1, "one inline panel mounted on Home")
+  t1.dispose()
+
+  // Navigate Home -> Inbox: closes inline view cleanly.
+  r.b.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Place(comma_app_state::Nav::Inbox)))
+  r.b.sync()
+  debug_assert(m.agent_browser.get().place == comma_app_state::AgentBrowserPlace::Closed && h.core.browser_view() is None, "leaving Home closes inline browser")
+
+  // Navigate Inbox -> Home while still handoff_pending: auto-restores one inline panel.
+  r.b.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Home))
+  r.b.sync()
+  h.cmd(comma_core::CoreCmd::RefreshSessionBrowser)
+  debug_assert(h.respond("GET", path, 200, handoff_json), "return handoff_pending answered")
+  r.b.sync()
+  debug_assert(m.agent_browser.get().place == comma_app_state::AgentBrowserPlace::Inline, "returning to Home re-opens handoff_pending inline")
+  let (t2, _) = nt_window(r)
+  debug_assert(t2.all(view::Role::Region, label=comma_app::msg("chat_browser_panel")).length() == 1, "exactly one inline panel after Home return")
+  t2.dispose()
+
+  // Once backend transitions to control: "agent", leaving and returning to Home must NOT auto-open again.
+  r.b.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Place(comma_app_state::Nav::Inbox)))
+  r.b.sync()
+  debug_assert(m.agent_browser.get().place == comma_app_state::AgentBrowserPlace::Closed, "closed on second leave")
+  r.b.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Home))
+  r.b.sync()
+  h.cmd(comma_core::CoreCmd::RefreshSessionBrowser)
+  debug_assert(h.respond("GET", path, 200, agent_json), "agent control answered on second return")
+  r.b.sync()
+  debug_assert(m.agent_browser.get().place == comma_app_state::AgentBrowserPlace::Closed, "control=agent does not auto-open on Home return")
   r.b.assert_current()
 }

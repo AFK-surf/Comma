@@ -1298,3 +1298,57 @@ test "ab_b64_decode decodes standard, padded, url-safe, and whitespace base64 ac
   let url_safe = ab_b64_decode("-_8=")
   debug_assert(url_safe.length() == 2 && url_safe[0] == 0xFB.to_byte() && url_safe[1] == 0xFF.to_byte(), "url-safe - and _ decoded")
 }
+
+test "Home omits top-right Cloud browser button and 44pt header row while keeping sync-paused status and inline browser" {
+  let m = comma_app_state::AppModel::new(
+    chat=[comma_app_state::Message::{ id: "m-1", from: "You", at_ms: comma_app_state::fixture_now_ms, parts: [comma_app_state::Part::Said("Check dashboard")] }],
+    tasks=[],
+    w=1440.0,
+    h=900.0,
+  )
+  m.ui.workspace_id.set("ws_home")
+  m.more.home_conversation.set("c_home")
+  let b = comma_app_state::AgentBrowserBinding::{
+    workspace_id: "ws_home",
+    agent_id: "ag_home",
+    session_id: "s_home",
+    conversation_id: "c_home",
+    participant_id: "p_1",
+    shared_storage: true,
+  }
+  m.act(comma_app_state::AppAction::AgentBrowser(comma_app_state::AgentBrowserAct::SetHeaderBinding(Some(b))))
+  m.act(comma_app_state::AppAction::AgentBrowser(comma_app_state::AgentBrowserAct::OpenFromHeader))
+  let t = page(m)
+  t.run_for(300.0)
+  debug_assert(t.all(view::Role::Button, label=msg("chat_browser_open")).length() == 0, "Home never shows top-right Cloud browser trigger")
+  debug_assert(t.query(view::Role::Button, label=msg("chat_browser_hide")) is None, "Home inline fallback dock hides dead-end close button")
+  let panel_before = t.get(view::Role::Region, label=msg("chat_browser_panel")).rect
+  debug_assert(panel_before.2 > 300.0 && panel_before.3 > 150.0, "inline browser still renders on Home")
+
+  // Popping out to floating shows Hide button, and clicking Hide returns to inline on Home instead of dead-ending Closed.
+  t.click(view::Role::Button, label=msg("chat_browser_pop_out"))
+  t.run_for(300.0)
+  debug_assert(m.agent_browser.get().place == comma_app_state::AgentBrowserPlace::Floating, "popped out to floating on Home")
+  debug_assert(t.query(view::Role::Button, label=msg("chat_browser_hide")) is Some(_), "floating browser shows Hide button")
+  t.click(view::Role::Button, label=msg("chat_browser_hide"))
+  t.run_for(300.0)
+  debug_assert(m.agent_browser.get().place == comma_app_state::AgentBrowserPlace::Inline, "hiding floating browser on Home returns to inline")
+  debug_assert(t.query(view::Role::Button, label=msg("chat_browser_hide")) is None, "returned inline browser on Home omits Hide button")
+
+  // When Home chat sync pauses, the 44pt status row appears and shows the sync-paused indicator without adding a Cloud browser button.
+  m.chat_sync_paused.set(["home"])
+  t.run_for(300.0)
+  debug_assert(t.query(view::Role::Status, label=msg("chat_stale")) is Some(_), "sync-paused status appears in Home top row")
+  debug_assert(t.all(view::Role::Button, label=msg("chat_browser_open")).length() == 0, "Cloud browser button stays absent even when sync paused")
+  let panel_paused = t.get(view::Role::Region, label=msg("chat_browser_panel")).rect
+  debug_assert(panel_paused.1 >= panel_before.1 + comma_ui::tw(11.0) - 1.0, "sync-paused row adds 44pt header height only while paused")
+
+  // Clear sync pause and verify floating browser on Home can sit near the top of the outlet without a 44pt header offset.
+  m.chat_sync_paused.set([])
+  m.act(comma_app_state::AppAction::AgentBrowser(comma_app_state::AgentBrowserAct::SetPlace(comma_app_state::AgentBrowserPlace::Floating)))
+  m.act(comma_app_state::AppAction::AgentBrowser(comma_app_state::AgentBrowserAct::SetSpot(comma_app_state::FloatingSpot::{ x: 24.0, y: 0.0, width: 480.0 })))
+  t.run_for(300.0)
+  let floated = t.get(view::Role::Region, label=msg("chat_browser_panel")).rect
+  debug_assert(floated.1 < comma_app_state::window_bar_height + comma_ui::tw(11.0), "floating browser on Home is not pushed below a nonexistent 44pt header")
+  t.dispose()
+}

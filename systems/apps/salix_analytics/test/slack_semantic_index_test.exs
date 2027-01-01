@@ -748,7 +748,10 @@ defmodule SalixAnalytics.SlackSemanticIndexTest do
 
     message!(ctx.database, %{"text" => "target among many monthly partitions"})
     assert {:ok, [%{"message_ts_us" => @ts}]} = SlackSemanticIndex.message_page(@scope, @ts + 1)
-    assert {:ok, [%{"source_text" => text}]} = SlackSemanticIndex.source_document(@scope, @ts)
+
+    assert {:ok, [%{"source_text" => text}]} =
+             SalixAnalytics.SlackMessageSearchIndex.source(@scope, @ts)
+
     assert text =~ "target among many monthly partitions"
   end
 

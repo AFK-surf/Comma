@@ -9,6 +9,13 @@ defmodule CommaWeb.Application do
     register_notifier(CommaWeb.PubSubNotifier)
     register_im_notifier()
     SystemsRuntime.put_env(:salix_im, :product_activity_observer, Comma.Analytics)
+
+    SystemsRuntime.put_env(
+      :salix_im,
+      :photon_delivery_guard_redis,
+      Comma.MiniApps.RateLimit.Redis
+    )
+
     SystemsRuntime.put_env(:salix_im, :wechat_command_handler, CommaWeb.WeChatCommands)
     SystemsRuntime.put_env(:comma_core, :salix_client, CommaWeb.SalixClient)
     SystemsRuntime.put_env(:salix_agent, :agent_management_ports, CommaWeb.AgentManagement)

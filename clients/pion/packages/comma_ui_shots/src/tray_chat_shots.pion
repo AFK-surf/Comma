@@ -135,9 +135,12 @@ fn tray_chat_dock_shot_model() -> comma_app_state::AppModel {
   m
 }
 
-fn tray_chat_shot_canvas(dark : Bool, expanded_h~ : Double = comma_app::TRAY_CHAT_EXPANDED_HEIGHT, open_at_ms~ : Double = -1.0, close_at_ms~ : Double = -1.0, with_doorway~ : Bool = false, with_doorways_stack~ : Bool = false, plus_off~ : Bool = false, with_dock_tasks~ : Bool = false) -> (view::View) -> Unit {
+fn tray_chat_shot_canvas(dark : Bool, expanded_h~ : Double = comma_app::TRAY_CHAT_EXPANDED_HEIGHT, open_at_ms~ : Double = -1.0, close_at_ms~ : Double = -1.0, with_doorway~ : Bool = false, with_doorways_stack~ : Bool = false, plus_off~ : Bool = false, with_dock_tasks~ : Bool = false, assistant_name~ : String = "") -> (view::View) -> Unit {
   fn(root : view::View) {
     let m = if with_dock_tasks { tray_chat_dock_shot_model() } else { tray_chat_shot_model() }
+    if assistant_name != "" {
+      let _ = m.dispatch(comma_app_state::AppAction::RouterNamed(assistant_name))
+    }
     if plus_off {
       m.act(comma_app_state::AppAction::HomeChatSaid("provisioning"))
     }
@@ -347,6 +350,10 @@ fn tray_chat_any_wanted(wanted : (String) -> Bool) -> Bool {
     "tray-chat-call-fly-tsv",
     "tray-chat-call-fly-close-light",
     "tray-chat-call-fly-open-light",
+    "tray-chat-pill-long-latin-light",
+    "tray-chat-pill-long-latin-dark",
+    "tray-chat-pill-long-zh-light",
+    "tray-chat-pill-expanded-long-latin-light",
   ] {
     if wanted(name) {
       return true
@@ -506,6 +513,39 @@ fn tray_chat_shots(dir : String, wanted : (String) -> Bool) -> Int {
     if !ok { failed += 1 }
   }
 
+  // Long assistant name pill shots (fictional names: Mac compact light/dark with call button, Chinese light, expanded light).
+  let pill_long_latin = "lin.example.longname.0123456789.abcdefghijklmnopqrstuvwxyz Router"
+  let pill_long_zh = "示例用的一个特别特别特别特别特别特别特别特别长的路由助手名字"
+  for dark in [false, true] {
+    let mode = if dark { "dark" } else { "light" }
+    let name = "tray-chat-pill-long-latin-\{mode}"
+    if wanted(name) {
+      comma_ui::set_dark(Some(dark))
+      comma_ui::set_theme(Some(comma_tokens::default_theme))
+      let path = "\{dir}/\{name}.png"
+      let ok = film::picture(tray_chat_call_shot_canvas(dark, assistant_name=pill_long_latin), path=path, w=w, h=h_compact, scale=2.0, dark=dark, at=600.0, theme=comma_ui::ui_theme)
+      film::say("shots: \{path} \{if ok { "ok" } else { "failed" }}")
+      if !ok { failed += 1 }
+    }
+  }
+  if wanted("tray-chat-pill-long-zh-light") {
+    comma_ui::set_dark(Some(false))
+    comma_ui::set_theme(Some(comma_tokens::default_theme))
+    let path = "\{dir}/tray-chat-pill-long-zh-light.png"
+    let ok = film::picture(tray_chat_shot_canvas(false, assistant_name=pill_long_zh), path=path, w=w, h=h_compact, scale=2.0, dark=false, at=600.0, theme=comma_ui::ui_theme)
+    film::say("shots: \{path} \{if ok { "ok" } else { "failed" }}")
+    if !ok { failed += 1 }
+  }
+  if wanted("tray-chat-pill-expanded-long-latin-light") {
+    comma_ui::set_dark(Some(false))
+    comma_ui::set_theme(Some(comma_tokens::default_theme))
+    let path = "\{dir}/tray-chat-pill-expanded-long-latin-light.png"
+    let script = "wait 550\ntap " + comma_app::msg("router_chat_expand") + "\nwait 600"
+    let ok = film::picture(tray_chat_shot_canvas(false, assistant_name=pill_long_latin), path=path, w=w, h=h_expanded, scale=2.0, dark=false, script=script, at=1200.0, theme=comma_ui::ui_theme)
+    film::say("shots: \{path} \{if ok { "ok" } else { "failed" }}")
+    if !ok { failed += 1 }
+  }
+
   // PR2 M1 voice call shots (fictional data, light & dark) + real-speed film (light).
   failed += tray_chat_call_shots(dir, wanted)
   // W2-2 Windows tray chat panel shots (before/after, 2x & 3x, 4 edges + overflow, filmstrips, reduced motion, 60fps MP4).
@@ -543,9 +583,13 @@ fn tray_chat_call_shot_canvas(
   connected_at_ms~ : Int64 = 0L,
   ran_ms_fixed~ : Int64 = 0L,
   film_timeline~ : Bool = false,
+  assistant_name~ : String = "",
 ) -> (view::View) -> Unit {
   fn(root : view::View) {
     let m = tray_chat_call_shot_model(phase~, muted~, connected_at_ms~)
+    if assistant_name != "" {
+      let _ = m.dispatch(comma_app_state::AppAction::RouterNamed(assistant_name))
+    }
     let open_sig = signals::signal(true)
     open_sig.set_broadcast(true)
     let rev_sig = signals::signal(1)
@@ -1702,9 +1746,13 @@ fn tray_chat_win_shot_canvas(
   anchor_bottom : Bool,
   open_at_ms~ : Double = -1.0,
   close_at_ms~ : Double = -1.0,
+  assistant_name~ : String = "",
 ) -> (view::View) -> Unit {
   fn(root : view::View) {
     let m = tray_chat_win_shot_model()
+    if assistant_name != "" {
+      let _ = m.dispatch(comma_app_state::AppAction::RouterNamed(assistant_name))
+    }
     let open_sig = signals::signal(open_at_ms < 0.0)
     open_sig.set_broadcast(true)
     let rev_sig = signals::signal(if open_at_ms < 0.0 { 1 } else { 0 })
@@ -1786,6 +1834,7 @@ fn tray_chat_win_any_wanted(wanted : (String) -> Bool) -> Bool {
   for name in [
     "tray-chat-win-reduced-open-000ms-light",
     "tray-chat-win-reduced-expand-000ms-light",
+    "tray-chat-win-pill-long-latin-light",
     "tray-chat-win-m1",
     "tray-chat-win-m1-reduced",
   ] {
@@ -1948,6 +1997,18 @@ fn tray_chat_win_shots(dir : String, wanted : (String) -> Bool) -> Int {
       prepare="wait 100", script=win_expand_script, at=16.0, theme=comma_ui::ui_theme,
     )
     ui::set_reduced_motion(None)
+    film::say("shots: \{path} \{if ok { "ok" } else { "failed" }}")
+    if !ok { failed += 1 }
+  }
+
+  if wanted("tray-chat-win-pill-long-latin-light") {
+    comma_ui::set_dark(Some(false))
+    comma_ui::set_theme(Some(comma_tokens::default_theme))
+    let path = "\{dir}/tray-chat-win-pill-long-latin-light.png"
+    let ok = film::picture(
+      tray_chat_win_shot_canvas(false, "bottom", w_bot, h_compact, px_bot, py_compact, exp_h_compact, true, assistant_name="lin.example.longname.0123456789.abcdefghijklmnopqrstuvwxyz Router"),
+      path=path, w=w_bot, h=h_compact, scale=2.0, dark=false, at=450.0, theme=comma_ui::ui_theme,
+    )
     film::say("shots: \{path} \{if ok { "ok" } else { "failed" }}")
     if !ok { failed += 1 }
   }

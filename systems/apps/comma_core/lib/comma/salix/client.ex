@@ -697,10 +697,14 @@ defmodule Comma.Salix.Client do
   @callback collaboration_group_workspace_id(group_id :: String.t()) ::
               {:ok, String.t()} | {:error, term()}
 
+  @callback home_slack_items(group_id :: String.t(), user :: map(), profile :: term()) ::
+              {:ok, [map()]} | {:error, term()}
+
   @optional_callbacks drive_binding: 1,
                       put_drive_binding: 2,
                       list_groups_conversations: 3,
-                      collaboration_group_workspace_id: 1
+                      collaboration_group_workspace_id: 1,
+                      home_slack_items: 3
 
   def impl, do: SystemsRuntime.get_env(:comma_core, :salix_client, Comma.Salix.Runtime)
 
@@ -751,6 +755,9 @@ defmodule Comma.Salix.Client do
 
   def collaboration_group_workspace_id(group_id),
     do: call_optional(:collaboration_group_workspace_id, [group_id])
+
+  def home_slack_items(group_id, user, profile),
+    do: call_optional(:home_slack_items, [group_id, user, profile])
 
   def drive_binding(workspace), do: call_optional(:drive_binding, [workspace])
 

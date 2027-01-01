@@ -12,7 +12,7 @@ fn Core::acct_key(self : Core, what : String) -> String {
 
 fn Core::restore_cache(self : Core, entries : Array[(String, String)]) -> Unit {
   for e in entries {
-    if e.0.starts_with("acct:") {
+    if e.0.starts_with("acct:") || e.0 == DRIVE_NODE_OWNERS_KEY {
       self.kept.set(e.0, e.1)
     }
   }
@@ -327,6 +327,8 @@ fn Core::on_workspaces(self : Core, v : json::Json, request~ : Int = 0) -> Unit 
       self.apply_desktop_flags(request, v)
       self.put_kept("workspaces", cacheable_workspaces(v))
       self.pick_default_workspace()
+      self.reconcile_drive_node_domain()
+      self.reopen_drive_node()
       self.prune_removed_task_previews()
       self.kept_sync()
       let next_group = self.current_group()
@@ -454,6 +456,8 @@ fn Core::on_bootstrap(self : Core, v : json::Json) -> Unit {
         self.request_workspaces()
       } else {
         self.pick_default_workspace()
+        self.reconcile_drive_node_domain()
+        self.reopen_drive_node()
       }
     }
     Ok(comma_protocol::WorkspaceBootstrap::Provisioning(_, retry)) => {
@@ -545,6 +549,8 @@ fn Core::select_workspace(self : Core, id : String) -> Unit {
     self.abort_all_group_uploads(clear=true)
     self.forget_team_files()
     self.forget_agent_browser()
+    self.on_drive_node_workspace_switched()
+    self.reopen_drive_node()
     self.clear_session_history(HistorySlot::HistoryPanel)
     self.clear_session_history(HistorySlot::HistoryCard)
     self.clear_session_history(HistorySlot::HistoryPreview)

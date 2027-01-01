@@ -1,0 +1,95 @@
+// A plan signed out, from the server's answer to the window's notice and back: said once, its close and its sign-in
+// sent to the server, and taken away as the plan signs in again.
+
+import "comma_app"
+import "comma_app_state"
+import "comma_core"
+import "comma_i18n"
+import "comma_ui"
+import "ui"
+import "view"
+
+let PW_PATH : String = "/v1/comma/workspaces/ws_personal/provider-warning"
+
+fn pw_answer(host : comma_core::FakeHost, settle : () -> Unit, body : String) -> Unit {
+  debug_assert(host.respond("GET", PW_PATH, 200, body), "asked for")
+  settle()
+}
+
+fn pw_warning(epoch : String, dismissed : Bool) -> String {
+  "{\"warning\":{\"profile_id\":\"p_1\",\"provider\":\"claude\",\"account_label\":\"lin@example.com\",\"epoch\":\"" + epoch + "\",\"dismissed\":" + (if dismissed { "true" } else { "false" }) + "}}"
+}
+
+fn pw_read(b : Bridge, settle : () -> Unit) -> Unit {
+  b.act(comma_app_state::AppAction::Rich(comma_app_state::RichCardAct::ReadProviderWarning(0L)))
+  settle()
+}
+
+test "provider warning: the server's answer makes the window's notice; closing it is sent; the plan signed in takes all away" {
+  let (host, b, settle) = signed_in_fake()
+  pw_read(b, settle)
+  pw_answer(host, settle, pw_warning("e1", false))
+  let said = match b.model.ui.notice.get() { Some(x) => Some(x); None => None }
+  debug_assert(match said { Some(x) => x.said == "provider_sign_in_expired_title" && x.said_args == [("provider", "Claude")] && x.said_detail_args == [("account", "lin@example.com")] && x.stays && x.actions.length() == 1; None => false }, "names the plan and its account, until it is closed")
+  debug_assert(match b.model.provider_warning() { Some(w) => !w.dismissed; None => false }, "known to the account menu")
+  b.act(comma_app_state::AppAction::Rich(comma_app_state::RichCardAct::DismissProviderWarning("p_1", "e1")))
+  settle()
+  debug_assert(host.respond("POST", PW_PATH + "/dismiss", 200, pw_warning("e1", true)), "closed on the server")
+  settle()
+  debug_assert(match b.model.provider_warning() { Some(w) => w.dismissed; None => false }, "closed, the account menu still leads to it")
+  pw_read(b, settle)
+  pw_answer(host, settle, "{\"warning\":null}")
+  debug_assert(b.model.provider_warning() is None, "signed in again: nothing left")
+}
+
+let PW_PROFILES : String = "/v1/comma/workspaces/ws_personal/subscription-accounts?view=profiles&after="
+
+fn pw_profiles(id : String, status : String, next : String) -> String {
+  "{\"accounts\":[{\"id\":\"" + id + "\",\"name\":\"lin@example.com\",\"credential_kind\":\"subscription_oauth\",\"source\":\"claude\",\"disabled\":false,\"status\":\"" + status + "\",\"version\":\"v1\"}],\"next\":\"" + next + "\"}"
+}
+
+test "provider warning: a next page of profiles refused ends the sign-in's wait at once, said on the page, and it can be asked again" {
+  let (host, b, settle) = signed_in_fake()
+  comma_app::set_locale(comma_i18n::Locale::En)
+  let t = ui::Tester::tree(fn(root : view::View) { render_app(root, b) }, w=1440.0, h=900.0, dark=false, theme=comma_ui::ui_theme, platform=0)
+  t.frame()
+  let m = b.model
+  let asks = fn() {
+    b.act(comma_app_state::AppAction::Rich(comma_app_state::RichCardAct::ReconnectProvider("p_1", "claude", "e1")))
+    settle()
+    t.frame()
+    debug_assert(m.provider_reconnect() is Some(_), "waits for the profiles")
+    debug_assert(host.respond("GET", PW_PROFILES, 200, pw_profiles("p_0", "active", "c1")), "read again")
+    settle()
+    t.frame()
+    debug_assert(m.provider_reconnect() is Some(_), "not on the first page: the next one is read")
+  }
+  asks()
+  // (nothing else answers or is asked after it: the pages are told by this answer alone)
+  debug_assert(host.respond("GET", PW_PROFILES + "c1", 500, "{\"error\":\"internal\"}"), "the next page refused")
+  settle()
+  t.run_shown(400.0)
+  debug_assert(m.settings_feed.get().profile_found == Some((1, "")), "the pages are told")
+  debug_assert(m.provider_reconnect() is None, "waits no longer")
+  debug_assert(as_shows(t, comma_app::msg("settings_providers_error")), "said on the page")
+  asks()
+  debug_assert(host.respond("GET", PW_PROFILES + "c1", 200, pw_profiles("p_1", "active", "")), "the next page")
+  settle()
+  t.run_shown(400.0)
+  debug_assert(m.provider_reconnect() is None && m.models_page.get() == comma_app_state::ModelsPage::ModelsProfile("p_1"), "found, signed in by now: its page")
+  // (asked for by hand from the list, the same)
+  m.models_page.set(comma_app_state::ModelsPage::ModelsRoot)
+  b.act(comma_app_state::AppAction::Rich(comma_app_state::RichCardAct::ReconnectProvider("p_0", "claude", "e1")))
+  settle()
+  debug_assert(host.respond("GET", PW_PROFILES, 200, pw_profiles("p_0", "active", "c1")), "the list from its first page")
+  settle()
+  t.run_shown(400.0)
+  m.models_page.set(comma_app_state::ModelsPage::ModelsRoot)
+  b.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::MoreProfiles)))
+  settle()
+  debug_assert(host.respond("GET", PW_PROFILES + "c1", 503, "{\"error\":\"busy\"}"), "refused")
+  settle()
+  t.run_shown(400.0)
+  debug_assert(as_shows(t, comma_app::msg("settings_providers_error")), "said too")
+  t.dispose()
+}

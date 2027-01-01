@@ -14,8 +14,9 @@ defmodule SalixAgent.AgentModel do
   no choice.
   """
 
-  alias SalixAgent.{Control, HostedModelPolicy, ModelChoice, PlatformModels}
+  alias SalixAgent.{Control, HostedModelPolicy, ModelChoice, PlatformModels, TaskModel}
   alias SalixAgent.AgentManagement.Ports
+  alias SalixStore.{CasRecord, Ids, Keys}
 
   @typedoc """
   `:pinned` for the Agent's own choice, `:platform_default` when it follows
@@ -135,6 +136,144 @@ defmodule SalixAgent.AgentModel do
       _ -> %{}
     end
   end
+
+  @doc """
+  The effective model choice for a Worker Session without an explicit
+  `session_model`, governed by the product's model policy
+  (`SalixAgent.AgentManagement.Ports.govern_model/3`).
+
+  Strictly scoped to `role == "worker"` — Routers and Meeting Agents never
+  read `default_task_model`.
+
+  Priority:
+    1. Group `default_task_model` (`SalixAgent.TaskModel.of_group/1`),
+       including explicit `@platform` built-in model so it outranks any stale
+       legacy `rec["model"]` left on `group["task_agent_id"]`.
+    2. Non-default custom Worker's own `rec["model"]` (when the Group has no
+       `default_task_model` and `agent_id != group["task_agent_id"]`).
+    3. Product / organization default Task model
+       (`SalixAgent.AgentManagement.Ports.default_task_model/1`). On
+       `:execution`, a read `{:error, reason}` fails closed rather than
+       silently running the wrong model; only `{:ok, nil}` falls through.
+    4. `TaskAgent`'s own `rec["model"]` fallback, else the platform `worker`
+       default (`%{"kind" => "platform", "tier" => "worker"}`).
+  """
+  @spec worker_session_choice(map(), :execution | :selection) ::
+          {:ok, map(), source()} | {:error, term()}
+  def worker_session_choice(rec, purpose \\ :execution)
+
+  def worker_session_choice(%{"role" => "worker"} = rec, purpose)
+      when purpose in [:execution, :selection] do
+    with {:ok, group} <- read_worker_group(rec["group_id"], purpose) do
+      worker_session_choice_for_group(rec, group, purpose)
+    end
+  end
+
+  def worker_session_choice(rec, purpose)
+      when is_map(rec) and purpose in [:execution, :selection] do
+    governed_choice(rec, purpose)
+  end
+
+  @doc false
+  @spec worker_session_choice_for_group(map(), map(), :execution | :selection) ::
+          {:ok, map(), source()} | {:error, term()}
+  def worker_session_choice_for_group(rec, group, purpose \\ :execution)
+
+  def worker_session_choice_for_group(%{"role" => "worker"} = rec, group, purpose)
+      when is_map(group) and purpose in [:execution, :selection] do
+    with {:ok, choice, source} <- raw_worker_session_choice(rec, group, purpose),
+         do: govern(rec, choice, source, purpose)
+  end
+
+  def worker_session_choice_for_group(rec, _group, purpose)
+      when is_map(rec) and purpose in [:execution, :selection] do
+    governed_choice(rec, purpose)
+  end
+
+  defp raw_worker_session_choice(rec, group, purpose) do
+    group_default = TaskModel.of_group(group)
+
+    task_agent? =
+      is_binary(group["task_agent_id"]) and group["task_agent_id"] == rec["agent_id"]
+
+    worker_model = if ModelChoice.value?(rec["model"]), do: rec["model"]
+
+    cond do
+      not is_nil(group_default) ->
+        {:ok, group_default, :pinned}
+
+      not task_agent? and not is_nil(worker_model) ->
+        {:ok, worker_model, :pinned}
+
+      true ->
+        case product_default_task_model(rec, purpose) do
+          {:ok, %{} = choice} ->
+            {:ok, choice, :pinned}
+
+          {:ok, nil} ->
+            if worker_model,
+              do: {:ok, worker_model, :pinned},
+              else: platform_default("worker")
+
+          {:error, _reason} = error ->
+            error
+        end
+    end
+  end
+
+  defp read_worker_group(group_id, purpose) when is_binary(group_id) and group_id != "" do
+    if Ids.valid_group_id?(group_id) do
+      case CasRecord.get(Keys.ctl_group(group_id)) do
+        {:ok, group} when is_map(group) -> {:ok, group}
+        {:error, :not_found} -> {:ok, %{}}
+        {:error, _reason} when purpose == :selection -> {:ok, %{}}
+        {:error, _reason} = error -> error
+      end
+    else
+      {:ok, %{}}
+    end
+  end
+
+  defp read_worker_group(_group_id, _purpose), do: {:ok, %{}}
+
+  defp product_default_task_model(rec, purpose) do
+    scope = scope(rec)
+
+    if is_binary(scope.tenant_id) and scope.tenant_id != "" and
+         is_binary(scope.group_id) and scope.group_id != "" do
+      case Ports.default_task_model(scope) do
+        {:ok, nil} ->
+          {:ok, nil}
+
+        {:ok, choice} ->
+          if TaskModel.valid_default?(choice),
+            do: {:ok, choice},
+            else: {:ok, nil}
+
+        {:error, _reason} when purpose == :selection ->
+          {:ok, nil}
+
+        {:error, _reason} = error ->
+          error
+      end
+    else
+      {:ok, nil}
+    end
+  end
+
+  @doc """
+  The live LLM options for a Worker Session without an explicit `session_model`,
+  resolving `default_task_model` dynamically at runtime with handover defaults.
+  Non-worker roles delegate to `resolve_llm/1`.
+  """
+  @spec resolve_worker_session_llm(map()) :: {:ok, term()} | {:error, term()}
+  def resolve_worker_session_llm(%{"role" => "worker"} = rec) do
+    with {:ok, choice, _source} <- worker_session_choice(rec, :execution),
+         {:ok, llm} <- ModelChoice.resolve_llm(choice, rec["tenant_id"]),
+         do: {:ok, with_handover(llm, rec)}
+  end
+
+  def resolve_worker_session_llm(rec) when is_map(rec), do: resolve_llm(rec)
 
   @doc """
   The live LLM options of an Agent record, with the record's own handover

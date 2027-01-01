@@ -78,6 +78,7 @@ fn df_host() -> SynchHost {
   let bridge = comma_bridge::Bridge::new(demo.ports(fn(_u : String) { () }, platform_now(), false))
   // (a workspace that may use this computer's Drive: the node's state is shown)
   bridge.model.workspace_local_drive.set(true)
+  bridge.model.workspace_shows_local_node.set(true)
   SynchHost::{ bridge, worker: SynchLink::new(), local_root: "", node: "", recordings_root: "", recordings: [] }
 }
 

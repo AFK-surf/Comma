@@ -5,7 +5,7 @@ defmodule CommaWeb.IMessageGroupReplyTest do
 
   alias Comma.{IMessageLinks, Repo}
   alias CommaWeb.{IMessageGroupReply, IMessageIntegration}
-  alias SalixIM.{PhotonIMessage, ProviderConnects}
+  alias SalixIM.{PhotonDeliveryGuard, PhotonIMessage, ProviderConnects}
 
   @project "pho_prj_00000000000000000000000002"
   @webhook_secret "whsec_" <> Base.encode64("photon group reply test secret")
@@ -104,6 +104,9 @@ defmodule CommaWeb.IMessageGroupReplyTest do
       do: SalixStore.S3.Fake.reset(),
       else: start_supervised!(SalixStore.S3.Fake)
 
+    for space <- [@group_space, @dm_space_alice, @dm_space_bob],
+        do: PhotonDeliveryGuard.reset(space)
+
     test_pid = SystemsRuntime.Proc.self()
     handler_id = "imessage-group-reply-test-#{SystemsRuntime.Proc.unique_integer([:positive])}"
 
@@ -115,6 +118,9 @@ defmodule CommaWeb.IMessageGroupReplyTest do
     )
 
     on_exit(fn ->
+      for space <- [@group_space, @dm_space_alice, @dm_space_bob],
+          do: PhotonDeliveryGuard.reset(space)
+
       SalixAgent.TestSupport.stop_all_agents()
       :telemetry.detach(handler_id)
       CommaWeb.TestRepoSandbox.stop_owner(comma_owner)
@@ -300,6 +306,35 @@ defmodule CommaWeb.IMessageGroupReplyTest do
       assert IMessageLinks.photon_claim_code?(@stranger, claim.code)
       assert {:error, :imessage_not_linked} = IMessageLinks.resolve_sender(@stranger)
       refute_received {:photon_http, _, _, _, _}
+    end
+
+    test "non-self group inbound resets a paused group Space while is_from_me never does" do
+      now_ms = SystemsClock.system_time(:millisecond)
+
+      for i <- 1..3 do
+        PhotonDeliveryGuard.record_failure(%{
+          message_id: "grp-fail-#{i}",
+          space_id: @group_space,
+          content_type: "text",
+          failure_code: "MESSAGE_DELIVERY_FAILED",
+          failure_status: 502,
+          created_at_ms: now_ms
+        })
+      end
+
+      assert {:error, %{"code" => "imessage_delivery_paused"}} =
+               PhotonDeliveryGuard.check_send(@group_space)
+
+      {self_ev, _} = group_plain_event("grp-self-1", @alice, "echo")
+      self_ev = put_in(self_ev, ["message", "is_from_me"], true)
+      assert :ok = IMessageIntegration.handle_event(self_ev)
+
+      assert {:error, %{"code" => "imessage_delivery_paused"}} =
+               PhotonDeliveryGuard.check_send(@group_space)
+
+      {human_ev, _} = group_plain_event("grp-human-1", @alice, "still there?")
+      assert :ok = IMessageIntegration.handle_event(human_ev)
+      assert :ok = PhotonDeliveryGuard.check_send(@group_space)
     end
 
     test "unpaid bound user stays silent in group and gets at most 1 DM notice per day (zh/en) cleared on delete",
@@ -1391,9 +1426,7 @@ defmodule CommaWeb.IMessageGroupReplyTest do
                    send(test_pid, :ssrf_escaped)
                    {:ok, []}
                  end,
-                 web_search: fn query, opts ->
-                   send(test_pid, {:search_provider, query, opts[:provider]})
-
+                 web_search: fn query, _opts ->
                    {:ok,
                     [%{"title" => "Result", "url" => "https://example.com", "text" => query}]}
                  end,
@@ -1457,7 +1490,6 @@ defmodule CommaWeb.IMessageGroupReplyTest do
       refute_received :ssrf_escaped
       assert_received {:group_reply_outcome, "replied"}
       assert_received {:ssrf_and_cap_results, [r1, r2, r3, r4, r5]}
-      for query <- ~w(q1 q2 q3), do: assert_received({:search_provider, ^query, :exa})
       assert r1 == %{"error" => "invalid_or_private_url"}
       assert r2["ok"] == true
       assert r3["ok"] == true
@@ -1478,10 +1510,7 @@ defmodule CommaWeb.IMessageGroupReplyTest do
                    :ok
                  end,
                  list_space_messages: fn _, _, _ -> {:ok, []} end,
-                 web_search: fn _, opts ->
-                   send(test_pid, {:loop_search_provider, opts[:provider]})
-                   {:ok, []}
-                 end,
+                 web_search: fn _, _ -> {:ok, []} end,
                  llm_complete: fn _, _, _, _ ->
                    {:assistant, "", [%{id: "loop", name: "web_search", args: %{"query" => "x"}}]}
                  end,
@@ -1492,7 +1521,6 @@ defmodule CommaWeb.IMessageGroupReplyTest do
                )
 
       assert_received {:group_reply_outcome, "model_failed"}
-      assert_received {:loop_search_provider, :exa}
       assert_received {:loop_typing, true}
       assert_received {:loop_typing, false}
       refute_received :unexpected_loop_send

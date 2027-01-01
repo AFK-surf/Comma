@@ -601,13 +601,30 @@ defmodule CommaWeb.ProactiveReplay do
 
     request = fn "GET", url, _opts ->
       case URI.parse(url).path do
-        "/v1.0/me" -> {:ok, %{"id" => owner["user"], "mail" => owner["mail"]}}
-        "/v1.0/me/mailFolders/inbox/messages" -> {:ok, %{"value" => inbox}}
-        "/v1.0/me/mailFolders/junkemail/messages" -> {:ok, %{"value" => junk}}
-        "/v1.0/me/mailFolders/SentItems/messages" -> {:ok, %{"value" => []}}
-        "/v1.0/me/mailFolders/inbox" -> {:ok, %{"id" => "inbox", "parentFolderId" => "root"}}
-        "/v1.0/me/messages" -> {:ok, %{"value" => []}}
-        "/v1.0/me/calendarView" -> {:ok, %{"value" => []}}
+        "/v1.0/me" ->
+          {:ok, %{"id" => owner["user"], "mail" => owner["mail"]}}
+
+        path
+        when path in [
+               "/v1.0/me/mailFolders/inbox/messages",
+               "/v1.0/me/mailFolders/inbox/messages/delta"
+             ] ->
+          {:ok, %{"value" => inbox}}
+
+        "/v1.0/me/mailFolders/junkemail/messages" ->
+          {:ok, %{"value" => junk}}
+
+        "/v1.0/me/mailFolders/SentItems/messages" ->
+          {:ok, %{"value" => []}}
+
+        "/v1.0/me/mailFolders/inbox" ->
+          {:ok, %{"id" => "inbox", "parentFolderId" => "root"}}
+
+        "/v1.0/me/messages" ->
+          {:ok, %{"value" => []}}
+
+        "/v1.0/me/calendarView" ->
+          {:ok, %{"value" => []}}
       end
     end
 

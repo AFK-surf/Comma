@@ -233,16 +233,6 @@ end
 local_comma_environment? = comma_environment in ["local", "development", "dev", "test"]
 config :comma_core, selfhost: comma_environment == "selfhost", environment: comma_environment
 
-web_search_provider =
-  case System.get_env("SALIX_WEB_SEARCH_PROVIDER") do
-    nil -> :exa
-    "exa" -> :exa
-    "vertex_grounding" -> :vertex_grounding
-    _ -> raise "SALIX_WEB_SEARCH_PROVIDER must be exa or vertex_grounding"
-  end
-
-config :salix_agent, :web_search_provider, web_search_provider
-
 if value = System.get_env("COMMA_TO_CFT_SWARM_REQUESTS_ENABLED") do
   config :comma_core, :comma_to_cft_swarm_requests_enabled, value in ["1", "true"]
 end

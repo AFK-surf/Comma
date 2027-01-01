@@ -9,6 +9,12 @@ import { act } from "react";
 import { ParticipantStatusSlot } from "../ActivityLine";
 import type { ActivityFocus, ActivityFocusTask } from "../activityFocus";
 import type { ChatActivity, ChatParticipantStatus } from "@comma/core/chat";
+import { createScriptedCore, resolvedWorkspace } from "@comma/test-utils/scripted-core";
+import { CommaAuthContext, type CommaAuthContextValue } from "../../../../auth-context";
+import {
+  requestedProviderReconnect,
+  takeProviderReconnect,
+} from "../../../../models/providerReconnect";
 
 beforeEach(() => {
   initializeCommaI18n(["en"]);
@@ -62,6 +68,38 @@ function statusView(
     </CommaI18nProvider>
   );
 }
+
+/** The slot of a chat stopped on a plan that was signed out, in `workspace` (null: not known yet). */
+const signedOutPlan = (
+  workspace: { kind?: string } | null,
+  over: Partial<ChatParticipantStatus> = {},
+  guest = false
+) =>
+  createScriptedCore({
+    values: ({ topic }) =>
+      topic !== "workspace"
+        ? undefined
+        : workspace
+          ? { status: "ready", workspace: { id: "ws-1", name: "Mine", ...workspace } }
+          : { status: "loading", workspace: null },
+  }).wrap(
+    <CommaAuthContext value={{ isGuest: guest } as CommaAuthContextValue}>
+      <CommaI18nProvider locale="zh-CN">
+        <ParticipantStatusSlot
+          participantStatus={{
+            conversationId: "cnv_1",
+            issue: "subscription_authentication_required",
+            issueDetail: { source: "codex", profileId: "prof_1" },
+            participantId: "ptp_1",
+            state: "error",
+            status: "private upstream diagnostic",
+            updatedAt: 1_791_244_815,
+            ...over,
+          }}
+        />
+      </CommaI18nProvider>
+    </CommaAuthContext>
+  );
 
 describe("Task activity summary", () => {
   it.each(["comma", undefined])(
@@ -130,24 +168,29 @@ describe("Task activity summary", () => {
     );
   });
 
-  it("shows a Worker subscription reauthorization error even while the Router is thinking", () => {
+  it("shows a Worker subscription reauthorization error even while the Router is thinking", async () => {
+    const core = createScriptedCore({
+      values: ({ topic }) =>
+        topic === "workspace" ? resolvedWorkspace("ws-1") : undefined,
+    });
     render(
-      statusView([
-        router,
-        {
-          ...worker,
-          issue: "subscription_authentication_required",
-          issueDetail: { source: "claude", profileId: "prof_1" },
-          state: "error",
-          status:
-            "error: the model subscription needs reauthorization in Settings > Model & API",
-        },
-      ])
+      core.wrap(
+        statusView([
+          router,
+          {
+            ...worker,
+            issue: "subscription_authentication_required",
+            issueDetail: { source: "claude", profileId: "prof_1" },
+            state: "error",
+            status:
+              "error: the model subscription needs reauthorization in Settings > Model & API",
+          },
+        ])
+      )
     );
+    expect(await screen.findByRole("button", { name: "Sign in again" })).toBeVisible();
     const alert = screen.getByRole("alert");
-    expect(alert).toHaveTextContent(
-      "Worker · Your Claude subscription needs reauthorization. Open Settings → Model & API, reauthorize the subscription, then retry your message."
-    );
+    expect(alert).toHaveTextContent("Worker · Claude sign-in expired");
     expect(alert).not.toHaveTextContent("Router is thinking");
   });
 
@@ -1043,29 +1086,45 @@ describe("ParticipantStatusSlot", () => {
   // the runtime also settles the session's own activity to error with a stable
   // reason code. That one survives a reload, and carries localized copy rather
   // than the runtime's English text.
-  it("identifies subscription authorization and tells the member where to recover", () => {
-    const view = render(
-      <CommaI18nProvider locale="zh-CN">
-        <ParticipantStatusSlot
-          participantStatus={{
-            conversationId: "cnv_1",
-            issue: "subscription_authentication_required",
-            issueDetail: { source: "codex" },
-            participantId: "ptp_1",
-            state: "error",
-            status: "private upstream diagnostic",
-            updatedAt: 1_791_244_815,
-          }}
-        />
-      </CommaI18nProvider>
-    );
-    expect(view.getByRole("alert")).toHaveTextContent(
-      "ChatGPT 订阅账号需要重新授权。在“设置 → 模型与 API”中重新授权，再重试消息。"
-    );
+  it("names a plan that was signed out and signs it in again from there", async () => {
+    const view = render(signedOutPlan({ kind: "standard" }));
+    await userEvent.click(await view.findByRole("button", { name: "重新登录" }));
+    expect(view.getByRole("alert")).toHaveTextContent("ChatGPT 登录已过期");
     expect(view.getByRole("alert")).not.toHaveTextContent(
       "private upstream diagnostic"
     );
+    expect(window.location.hash).toBe("#/settings?category=models");
+    expect(requestedProviderReconnect()).toEqual({
+      workspace: "ws-1",
+      profile: "prof_1",
+      source: "codex",
+    });
+    takeProviderReconnect();
   });
+
+  it.each([
+    ["a Team Workspace", { kind: "team" }, false],
+    ["a guest's workspace", { kind: "guest" }, false],
+    ["a guest Session", {}, true],
+    ["a workspace not read yet", null, false],
+  ])(
+    "sends nobody to their own settings for the plans of %s",
+    async (_name, workspace, guest) => {
+      const view = render(signedOutPlan(workspace, {}, guest));
+      await act(async () => {});
+      expect(view.getByRole("alert")).toHaveTextContent(
+        "ChatGPT 登录已过期。请联系此工作区的管理者重新登录"
+      );
+      expect(view.getByRole("alert")).not.toHaveTextContent("设置");
+      expect(view.queryByRole("button")).toBeNull();
+      view.unmount();
+
+      const unnamed = render(signedOutPlan(workspace, { issueDetail: {} }, guest));
+      await act(async () => {});
+      expect(unnamed.getByRole("alert")).toHaveTextContent("模型订阅登录已过期。");
+      expect(unnamed.queryByRole("button")).toBeNull();
+    }
+  );
 
   it("says when a model request failed and what started its round", () => {
     // The line stays under the newest message, so it names the failure time

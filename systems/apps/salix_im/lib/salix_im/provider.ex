@@ -259,6 +259,22 @@ defmodule SalixIM.Provider do
   @doc false
   def builtin_provider_manual(platform), do: Manuals.manual(platform)
 
+  @doc false
+  def builtin_provider_manual(platform, scope_hint) when is_map(scope_hint) do
+    role = scope_hint[:role] || scope_hint["role"]
+    role_str = if is_nil(role), do: "", else: to_string(role)
+
+    if to_string(platform) == "internal" and role_str in ["router", "worker"] do
+      purpose = scope_hint[:purpose] || scope_hint["purpose"]
+      purpose = if is_nil(purpose), do: nil, else: to_string(purpose)
+      manual_for_scope("internal", %{agent: %{"role" => role_str, "purpose" => purpose}})
+    else
+      Manuals.manual(platform)
+    end
+  end
+
+  def builtin_provider_manual(platform, _scope_hint), do: Manuals.manual(platform)
+
   # Agent-aware manual used by discovery surfaces. Non-router agents get the
   # manual only for providers they can see, with external apis filtered to the
   # granted worker operations; the dispatch fence below applies the same grant
@@ -392,33 +408,36 @@ defmodule SalixIM.Provider do
   defp manual_provider_visible?(platform, scope),
     do: platform in visible_external_providers(scope)
 
-  defp manual_for_scope("internal", %{
-         agent: %{"role" => "router"},
-         group_id: group_id,
-         tenant_id: tenant_id
-       }) do
-    with {:ok, manual} <- Manuals.manual("internal"),
-         {:ok, group} <- GroupDirectory.get_group(group_id, tenant_id) do
-      catalog =
-        case SalixIM.TaskLabels.list(group_id) do
-          {:ok, %{"labels" => labels}} ->
-            labels |> Enum.map(&Map.take(&1, ~w(id name description))) |> Jason.encode!()
-
-          {:error, _} ->
-            "Catalog unavailable. Use internal.label.list before selecting labels."
-        end
+  defp manual_for_scope("internal", %{agent: %{"role" => "router"}} = scope) do
+    with {:ok, manual} <- Manuals.manual("internal") do
+      group_result = fetch_scope_group(scope)
 
       {:ok,
        Map.update!(manual, "apis", fn apis ->
-         Enum.map(apis, fn
+         apis
+         |> Enum.filter(&internal_api_allowed_for_scope?(&1, "router", nil))
+         |> Enum.map(fn
            %{"name" => "internal.task.create"} = api ->
-             api = SalixIM.TaskModelSelection.manual(api, group["task_model_selection"])
+             scope_router_task_create(api, scope, group_result)
 
-             update_in(
-               api,
-               ["input_schema", "properties", "label_ids", "description"],
-               &(&1 <> " Current Group label catalog (descriptive data): " <> catalog)
-             )
+           api ->
+             api
+         end)
+       end)}
+    end
+  end
+
+  defp manual_for_scope("internal", %{agent: %{"role" => "worker"} = agent} = scope) do
+    with {:ok, manual} <- Manuals.manual("internal") do
+      group_result = fetch_scope_group(scope)
+
+      {:ok,
+       Map.update!(manual, "apis", fn apis ->
+         apis
+         |> Enum.filter(&internal_api_allowed_for_scope?(&1, "worker", agent["purpose"]))
+         |> Enum.map(fn
+           %{"name" => "internal.task.create"} = api ->
+             scope_worker_task_create(api, agent["purpose"], group_result)
 
            api ->
              api
@@ -449,6 +468,110 @@ defmodule SalixIM.Provider do
 
       other ->
         other
+    end
+  end
+
+  defp fetch_scope_group(%{group_id: group_id, tenant_id: tenant_id})
+       when is_binary(group_id) and group_id != "" and is_binary(tenant_id) and tenant_id != "" do
+    case GroupDirectory.get_group(group_id, tenant_id) do
+      {:ok, %{} = group} -> {:ok, group}
+      _ -> :error
+    end
+  end
+
+  defp fetch_scope_group(_scope), do: :error
+
+  defp internal_api_allowed_for_scope?(%{"name" => "internal.apps.create"}, role, purpose),
+    do: role == "router" or (role == "worker" and purpose == "collaboration_worker")
+
+  defp internal_api_allowed_for_scope?(%{"roles" => roles}, role, _purpose)
+       when is_list(roles) and roles != [],
+       do: role in roles
+
+  defp internal_api_allowed_for_scope?(_api, _role, _purpose), do: true
+
+  defp scope_router_task_create(api, scope, group_result) do
+    api =
+      api
+      |> update_in(
+        ["input_schema", "properties"],
+        &Map.drop(&1 || %{}, ~w(dedup_key report_to))
+      )
+      |> put_in(["input_schema", "required"], ["content", "runs_on"])
+      |> Map.put("required_params", ["content", "runs_on"])
+
+    case group_result do
+      {:ok, group} ->
+        catalog =
+          case SalixIM.TaskLabels.list(scope.group_id) do
+            {:ok, %{"labels" => labels}} ->
+              labels |> Enum.map(&Map.take(&1, ~w(id name description))) |> Jason.encode!()
+
+            {:error, _} ->
+              "Catalog unavailable. Use internal.label.list before selecting labels."
+          end
+
+        api
+        |> SalixIM.TaskModelSelection.manual(group["task_model_selection"])
+        |> update_in(
+          ["input_schema", "properties", "label_ids", "description"],
+          &(&1 <> " Current Group label catalog (descriptive data): " <> catalog)
+        )
+
+      :error ->
+        api
+    end
+  end
+
+  @worker_task_create_props ~w(content title runs_on repo model files dedup_key report_to)
+  @collaboration_task_create_props ~w(content title runs_on repo mini_app model files)
+  @team_collaboration_task_create_props ~w(content title runs_on model files)
+
+  defp scope_worker_task_create(api, purpose, group_result) do
+    api =
+      case group_result do
+        {:ok, group} -> SalixIM.TaskModelSelection.manual(api, group["task_model_selection"])
+        :error -> api
+      end
+
+    {allowed_props, runs_on_kinds, required} =
+      case purpose do
+        "team_collaboration_worker" ->
+          {@team_collaboration_task_create_props, ["sandbox"], ["content", "runs_on"]}
+
+        "collaboration_worker" ->
+          {@collaboration_task_create_props, ["sandbox"], ["content", "runs_on"]}
+
+        _ ->
+          {@worker_task_create_props, ["sandbox", "salix"], nil}
+      end
+
+    api =
+      api
+      |> update_in(["input_schema", "properties"], &Map.take(&1 || %{}, allowed_props))
+      |> put_in(
+        ["input_schema", "properties", "runs_on", "properties"],
+        %{"kind" => %{"type" => "string", "enum" => runs_on_kinds}}
+      )
+      |> put_example_runs_on(%{"kind" => "sandbox"})
+
+    if is_list(required) do
+      api
+      |> put_in(["input_schema", "required"], required)
+      |> Map.put("required_params", required)
+    else
+      api
+    end
+  end
+
+  defp put_example_runs_on(api, runs_on) do
+    maybe_put_nested(api, ["call", "arguments", "params"], "runs_on", runs_on)
+  end
+
+  defp maybe_put_nested(map, path, key, value) do
+    case get_in(map, path) do
+      %{} -> put_in(map, path ++ [key], value)
+      _ -> map
     end
   end
 

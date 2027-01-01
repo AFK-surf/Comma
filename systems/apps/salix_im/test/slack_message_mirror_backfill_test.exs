@@ -3,8 +3,8 @@ defmodule SalixIM.SlackMessageMirrorBackfillTest do
   One backfill pass against scripted Slack, a scripted writer, and the real
   ledger.
 
-  The rules under test are the ones `tla/salix/SlackMirrorBackfill.tla` proves
-  the code has to keep: write before commit, replies to the end or not at all,
+  The rules under test are the invariants the code has to keep: write before
+  commit, replies to the end or not at all,
   resume from the watermark, and stop at the floor or at Slack's end.
   """
   use SystemsClock.Case, async: false

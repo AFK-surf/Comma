@@ -42,6 +42,7 @@ defmodule SalixIM.MixProject do
       {:mint_web_socket, "~> 1.0.6"},
       {:protobuf, "~> 0.17"},
       {:jason, "~> 1.4"},
+      {:redix, "~> 1.5"},
       {:ex_json_schema, "~> 0.11"},
       {:mdex, "~> 0.13"},
       # 0.2.3 makes native AST conversion stack-safe for nested message markup.

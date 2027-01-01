@@ -74,6 +74,9 @@ defmodule CommaWeb.MonoidLinkFreeRouterBillingTest do
     def status(_server, _home, _room, _opts), do: {:ok, %{"computers" => []}}
 
     @impl true
+    def meeting_ticket(_server, _home, _room, _opts), do: {:error, :no_active_meeting}
+
+    @impl true
     def leave(_server, _home, _room, _opts), do: :ok
 
     @impl true

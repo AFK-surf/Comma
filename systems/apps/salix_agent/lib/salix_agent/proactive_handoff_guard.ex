@@ -30,6 +30,7 @@ defmodule SalixAgent.ProactiveHandoffGuard do
   alias SalixAgent.{InternalSession, Principal}
 
   @reason "unrecorded_proactive_handoff"
+  @open_web_reason "unverified_open_web_discovery"
   @max_refusals 2
   @recording_actions ~w(notify quiet snooze)
   @personal_send_tools ~w(
@@ -40,6 +41,15 @@ defmodule SalixAgent.ProactiveHandoffGuard do
   )
 
   def reason, do: @reason
+  def open_web_reason, do: @open_web_reason
+
+  defp open_web_verification_guidance do
+    "This activation carries an open-web discovery handoff (`internal:open_web`) that has not " <>
+      "been independently verified with web.read_pages in this turn. Call web.read_pages on the " <>
+      "candidate URL to verify live dates, venue, and booking details before calling " <>
+      "proactive.act(action=\"notify\") or sending a message, or record " <>
+      "proactive.act(action=\"quiet\") if it is not worth notifying."
+  end
 
   @doc "The guidance a refused `end_turn` returns."
   def guidance do
@@ -71,30 +81,43 @@ defmodule SalixAgent.ProactiveHandoffGuard do
   def guard(response, session, role, _phase) when InternalSession.is_session(session) do
     with {:ok, calls, put} when calls != [] <- calls(response),
          true <- role in ["router", :router],
-         true <- proactive_handoff_active?(session),
-         true <- unrecorded_in_activation?(session) do
-      {_handoff_keys, has_human?} = activation_handoff_info(session)
-      actions = if has_human?, do: ["handled" | @recording_actions], else: @recording_actions
-      batch_records_act? = Enum.any?(calls, &(proactive_act_key(&1, actions) != :none))
-      handoff_home_ids = activation_handoff_home_ids(session)
+         true <- proactive_handoff_active?(session) do
+      cond do
+        # Deterministic open-web write-gate: runs BEFORE the 2-refusal fail-open
+        # branch so an unverified open-web discovery can NEVER notify or send
+        # without a successful non-empty web.read_pages in this activation,
+        # while quiet/snooze remain unobstructed.
+        open_web_unverified_handoff?(session) ->
+          guard_unverified_open_web(calls, put, response, session)
 
-      {guarded_calls, changed?} =
-        Enum.map_reduce(calls, false, fn call, acc ->
-          cond do
-            guarded_end_turn?(call) and not batch_records_act? and
-                not (length(calls) == 1 and single_handoff_terminal_reply?(call, session, role)) ->
-              {refusal(call, guidance()), true}
+        unrecorded_in_activation?(session) ->
+          {_handoff_keys, has_human?} = activation_handoff_info(session)
+          actions = if has_human?, do: ["handled" | @recording_actions], else: @recording_actions
+          batch_records_act? = Enum.any?(calls, &(proactive_act_key(&1, actions) != :none))
+          handoff_home_ids = activation_handoff_home_ids(session)
 
-            not has_human? and not batch_records_act? and
-                premature_outbound_send?(call, handoff_home_ids) ->
-              {refusal(call, send_guidance()), true}
+          {guarded_calls, changed?} =
+            Enum.map_reduce(calls, false, fn call, acc ->
+              cond do
+                guarded_end_turn?(call) and not batch_records_act? and
+                    not (length(calls) == 1 and
+                             single_handoff_terminal_reply?(call, session, role)) ->
+                  {refusal(call, guidance()), true}
 
-            true ->
-              {call, acc}
-          end
-        end)
+                not has_human? and not batch_records_act? and
+                    premature_outbound_send?(call, handoff_home_ids) ->
+                  {refusal(call, send_guidance()), true}
 
-      if changed?, do: put.(guarded_calls), else: response
+                true ->
+                  {call, acc}
+              end
+            end)
+
+          if changed?, do: put.(guarded_calls), else: response
+
+        true ->
+          response
+      end
     else
       _ -> response
     end
@@ -147,6 +170,7 @@ defmodule SalixAgent.ProactiveHandoffGuard do
          "system" <- field(single, :source_actor_type),
          home_id when is_binary(home_id) and home_id != "" <- field(single, :conversation_id),
          key when is_binary(key) and key != "" <- field(single, :proactive_handoff_key),
+         false <- open_web_handoff_key?(key) and not open_web_key_verified?(session, key),
          generation when is_integer(generation) and generation >= 1 <-
            field(single, :proactive_handoff_generation) do
       {:ok, %{key: key, generation: generation, conversation_id: home_id}}
@@ -156,6 +180,187 @@ defmodule SalixAgent.ProactiveHandoffGuard do
   end
 
   def single_handoff_notify_target(_session, _role), do: :none
+
+  @doc """
+  Extracts verified URLs read via successful non-empty `web.read_pages` tool
+  results during the current activation.
+  """
+  @spec activation_read_page_urls(term()) :: [String.t()]
+  def activation_read_page_urls(session) when InternalSession.is_session(session) do
+    ack = InternalSession.last_ack_message_id(session) || 0
+    compacted = InternalSession.compacted_through(session) || 0
+    scan_after = max(ack, compacted)
+
+    case InternalSession.get(session, :messages) do
+      messages when is_list(messages) ->
+        read_call_ids =
+          for msg <- messages,
+              id = field(msg, :id),
+              is_integer(id) and id > scan_after and field(msg, :role) == "assistant",
+              call <- List.wrap(field(msg, :tool_calls)),
+              {tool_name, _params} = unwrapped_tool_call(call),
+              tool_name == "web.read_pages",
+              cid = field(call, :id),
+              is_binary(cid) and cid != "",
+              into: MapSet.new(),
+              do: cid
+
+        if MapSet.size(read_call_ids) == 0 do
+          []
+        else
+          for msg <- messages,
+              id = field(msg, :id),
+              is_integer(id) and id > scan_after and field(msg, :role) == "tool",
+              not tool_call_failed?(msg),
+              cid = field(msg, :tool_call_id),
+              MapSet.member?(read_call_ids, cid),
+              url <- extract_verified_read_urls(field(msg, :content)),
+              uniq: true,
+              do: url
+        end
+
+      _ ->
+        []
+    end
+  end
+
+  def activation_read_page_urls(_session), do: []
+
+  @doc "Canonicalizes a public HTTP(S) URL (trimmed, lowercase scheme/host, no `#fragment`)."
+  @spec normalize_open_web_url(String.t()) :: String.t() | nil
+  def normalize_open_web_url(url) when is_binary(url) do
+    case URI.parse(String.trim(url)) do
+      %URI{scheme: s, host: h} = uri when is_binary(s) and is_binary(h) and h != "" ->
+        %{uri | scheme: String.downcase(s), host: String.downcase(h), fragment: nil}
+        |> URI.to_string()
+
+      _ ->
+        nil
+    end
+  end
+
+  def normalize_open_web_url(_), do: nil
+
+  @doc "True when `candidate_url` matches a non-empty `text` page read in `read_urls`."
+  @spec open_web_url_verified?([String.t()], String.t() | nil) :: boolean()
+  def open_web_url_verified?(read_urls, candidate_url)
+      when is_list(read_urls) and is_binary(candidate_url) do
+    case normalize_open_web_url(candidate_url) do
+      nil -> false
+      target -> Enum.any?(read_urls, &(normalize_open_web_url(&1) == target))
+    end
+  end
+
+  def open_web_url_verified?(_, _), do: false
+
+  defp open_web_unverified_handoff?(session) do
+    {handoff_keys, _} = activation_handoff_info(session)
+    open_keys = Enum.filter(handoff_keys, &open_web_handoff_key?/1)
+    open_keys != [] and Enum.any?(open_keys, &(not open_web_key_verified?(session, &1)))
+  end
+
+  defp open_web_key_verified?(session, key) do
+    with {:ok, digest} <- open_web_handoff_digest(key) do
+      MapSet.member?(activation_read_page_digests(session), digest)
+    else
+      _ -> false
+    end
+  end
+
+  defp activation_read_page_digests(session) do
+    for url <- activation_read_page_urls(session),
+        norm = normalize_open_web_url(url),
+        is_binary(norm),
+        into: MapSet.new() do
+      :crypto.hash(:sha256, norm) |> Base.encode16(case: :lower)
+    end
+  end
+
+  defp open_web_handoff_key?(key), do: match?({:ok, _}, open_web_handoff_digest(key))
+
+  defp open_web_handoff_digest(key) when is_binary(key) do
+    case Jason.decode(key) do
+      {:ok, ["internal:open_web", d]} when is_binary(d) and d != "" -> {:ok, String.downcase(d)}
+      _ -> :error
+    end
+  end
+
+  defp open_web_handoff_digest(_), do: :error
+
+  defp guard_unverified_open_web(calls, put, response, session) do
+    handoff_home_ids = activation_handoff_home_ids(session)
+    {handoff_keys, has_human?} = activation_handoff_info(session)
+    quiet_or_snooze? = Enum.any?(calls, &(proactive_act_key(&1, ~w(quiet snooze)) != :none))
+
+    {guarded_calls, changed?} =
+      Enum.map_reduce(calls, false, fn call, acc ->
+        refuse? =
+          proactive_act_key(call, ~w(notify)) != :none or
+            (not has_human? and premature_outbound_send?(call, handoff_home_ids)) or
+            (guarded_end_turn?(call) and
+               (carried_any_reply?(call) or
+                  (not quiet_or_snooze? and unrecorded_open_web_keys?(session, handoff_keys))))
+
+        if refuse?,
+          do: {refusal(call, open_web_verification_guidance(), @open_web_reason), true},
+          else: {call, acc}
+      end)
+
+    if changed?, do: put.(guarded_calls), else: response
+  end
+
+  defp carried_any_reply?(call) do
+    args = field(call, :args)
+    is_map(args) and field(args, :no_reply) != true and is_map(field(args, :reply))
+  end
+
+  defp unrecorded_open_web_keys?(session, handoff_keys) do
+    ack = InternalSession.last_ack_message_id(session) || 0
+    compacted = InternalSession.compacted_through(session) || 0
+    scan_after = max(ack, compacted)
+    messages = InternalSession.get(session, :messages) || []
+    rejected_ids = rejected_tool_call_ids(messages, scan_after)
+    recorded = recorded_proactive_acts(messages, scan_after, rejected_ids, ~w(quiet snooze))
+    open_keys = Enum.filter(handoff_keys, &open_web_handoff_key?/1)
+    Enum.any?(open_keys, fn k -> not Enum.any?(recorded, &(&1 == k)) end)
+  end
+
+  defp extract_verified_read_urls(content) do
+    raw =
+      cond do
+        is_binary(content) ->
+          content
+
+        is_list(content) ->
+          content
+          |> Enum.filter(
+            &(is_map(&1) and field(&1, :type) == "text" and is_binary(field(&1, :text)))
+          )
+          |> Enum.map_join("\n", &field(&1, :text))
+
+        true ->
+          ""
+      end
+
+    case Jason.decode(raw) do
+      {:ok, %{"results" => results}} when is_list(results) ->
+        for %{} = item <- results,
+            non_empty_page_body?(item),
+            raw_url <- [item["url"], item["final_url"], item["requested_url"]],
+            is_binary(raw_url),
+            trimmed = String.trim(raw_url),
+            trimmed != "",
+            uniq: true,
+            do: trimmed
+
+      _ ->
+        []
+    end
+  end
+
+  defp non_empty_page_body?(item) when is_map(item) do
+    is_binary(item["text"]) and String.trim(item["text"]) != ""
+  end
 
   @doc """
   Atomically commits `proactive.act` `notify` immediately before executing a
@@ -464,7 +669,7 @@ defmodule SalixAgent.ProactiveHandoffGuard do
     end
   end
 
-  defp refusal(call, message) do
+  defp refusal(call, message, reason \\ @reason) do
     original_name = field(call, :name) || "end_turn"
 
     call
@@ -473,10 +678,11 @@ defmodule SalixAgent.ProactiveHandoffGuard do
     |> Map.delete("name")
     |> Map.put(:guidance_error, message)
     |> Map.put(:guidance_tool, original_name)
-    |> Map.put(:guidance_reason, @reason)
+    |> Map.put(:guidance_reason, reason)
   end
 
-  defp refusal?(call), do: is_map(call) and field(call, :guidance_reason) == @reason
+  defp refusal?(call),
+    do: is_map(call) and field(call, :guidance_reason) in [@reason, @open_web_reason]
 
   defp model_call(call) do
     if refusal?(call),

@@ -56,6 +56,7 @@ defmodule Comma.ObanPlugins.OperationLifeline do
         state.conf,
         fn ->
           rescue_jobs(state.conf, state.rescue_after, state.limit)
+          rescue_drive_jobs(state.conf, state.rescue_after, state.limit)
           rescue_recommendation_jobs(state.conf, state.limit)
           Comma.Analytics.ProfileSweep.rescue_jobs(state.conf)
         end,
@@ -99,6 +100,54 @@ defmodule Comma.ObanPlugins.OperationLifeline do
       from(job in Oban.Job,
         join: candidate in subquery(candidates),
         on: candidate.id == job.id,
+        update: [
+          set: [
+            state: "available",
+            max_attempts: fragment("GREATEST(?, ? + 1)", job.max_attempts, job.attempt)
+          ]
+        ],
+        select: map(job, [:id, :queue, :state, :max_attempts])
+      )
+
+    Repo.update_all(conf, query, [])
+  end
+
+  @doc false
+  def rescue_drive_jobs(conf, rescue_after, limit \\ 1_000)
+      when is_integer(rescue_after) and rescue_after > 0 and is_integer(limit) and limit > 0 do
+    cutoff = DateTime.add(SystemsClock.utc_now(), -rescue_after, :millisecond)
+
+    candidates =
+      from(job in Oban.Job,
+        where:
+          job.state == "executing" and
+            job.worker == "Comma.Workers.SynchronicityProvision" and
+            fragment(
+              "COALESCE(?, ?, ?) < ?",
+              job.attempted_at,
+              job.scheduled_at,
+              job.inserted_at,
+              ^cutoff
+            ),
+        order_by: [asc: job.attempted_at, asc: job.id],
+        limit: ^limit,
+        select: map(job, [:id, :attempt])
+      )
+
+    query =
+      from(job in Oban.Job,
+        join: candidate in subquery(candidates),
+        on: candidate.id == job.id and candidate.attempt == job.attempt,
+        where:
+          job.state == "executing" and
+            job.worker == "Comma.Workers.SynchronicityProvision" and
+            fragment(
+              "COALESCE(?, ?, ?) < ?",
+              job.attempted_at,
+              job.scheduled_at,
+              job.inserted_at,
+              ^cutoff
+            ),
         update: [
           set: [
             state: "available",

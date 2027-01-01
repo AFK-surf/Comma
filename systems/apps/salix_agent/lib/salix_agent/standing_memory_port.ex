@@ -28,6 +28,17 @@ defmodule SalixAgent.StandingMemoryPort do
               agent_id :: String.t()
             ) :: {:ok, eligibility(), map() | nil} | {:error, term()}
 
+  @type loop_living_context :: %{
+          optional(:focus_status) => :ok | :unavailable,
+          optional(:focus_lines) => [String.t()],
+          optional(:focus_fp) => String.t() | nil,
+          optional(:home_updates) => [String.t()],
+          optional(:home_seq) => non_neg_integer() | nil
+        }
+  @type loop_living_result :: {:ok, loop_living_context() | nil} | :unavailable
+
+  @callback loop_living_context(String.t(), String.t(), map(), pos_integer()) ::
+              loop_living_result()
   @callback personal_provider_user_owner?(
               group_id :: String.t(),
               connect_id :: String.t(),
@@ -35,7 +46,68 @@ defmodule SalixAgent.StandingMemoryPort do
               owner_user_id :: String.t()
             ) :: boolean()
 
-  @optional_callbacks eligibility_with_memory: 3, personal_provider_user_owner?: 4
+  @optional_callbacks eligibility_with_memory: 3,
+                      loop_living_context: 4,
+                      personal_provider_user_owner?: 4
+
+  @doc """
+  Reads bounded, owner-verified living context (closed portrait focus lines and
+  sanitized direct Home follow-ups after `since_home_seq`) for a Task Loop.
+  Fails closed to `:unavailable` when unconfigured or not exported.
+  """
+  @spec loop_living_context(String.t(), String.t(), map(), integer()) :: loop_living_result()
+  def loop_living_context(tenant_id, group_id, opts, budget_ms)
+      when is_binary(tenant_id) and tenant_id != "" and is_binary(group_id) and group_id != "" and
+             is_map(opts) and is_integer(budget_ms) and budget_ms > 0 do
+    mod = SystemsRuntime.get_env(:salix_agent, :standing_memory_port_mod)
+
+    with true <-
+           is_atom(mod) and not is_nil(mod) and Code.ensure_loaded?(mod) and
+             function_exported?(mod, :loop_living_context, 4),
+         {:ok, payload} <- mod.loop_living_context(tenant_id, group_id, opts, budget_ms) do
+      validate_loop_living_context(payload)
+    else
+      _ -> :unavailable
+    end
+  rescue
+    _ -> :unavailable
+  catch
+    _, _ -> :unavailable
+  end
+
+  def loop_living_context(_, _, _, _), do: :unavailable
+
+  defp validate_loop_living_context(nil), do: {:ok, nil}
+
+  defp validate_loop_living_context(%{} = payload) do
+    focus_status = Map.get(payload, :focus_status, :ok)
+    focus_lines = Map.get(payload, :focus_lines, [])
+    home_updates = Map.get(payload, :home_updates, [])
+    focus_fp = Map.get(payload, :focus_fp)
+    home_seq = Map.get(payload, :home_seq)
+
+    valid? =
+      focus_status in [:ok, :unavailable] and
+        is_list(focus_lines) and Enum.all?(focus_lines, &is_binary/1) and
+        is_list(home_updates) and Enum.all?(home_updates, &is_binary/1) and
+        (is_nil(focus_fp) or is_binary(focus_fp)) and
+        (is_nil(home_seq) or (is_integer(home_seq) and home_seq >= 0))
+
+    if valid? do
+      {:ok,
+       %{
+         focus_status: focus_status,
+         focus_lines: focus_lines,
+         focus_fp: focus_fp,
+         home_updates: home_updates,
+         home_seq: home_seq
+       }}
+    else
+      :unavailable
+    end
+  end
+
+  defp validate_loop_living_context(_), do: :unavailable
 
   @doc "Whether a `StandingMemoryPort` adapter is currently registered."
   @spec configured?() :: boolean()

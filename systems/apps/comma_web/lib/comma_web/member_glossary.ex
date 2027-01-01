@@ -69,8 +69,7 @@ defmodule CommaWeb.MemberGlossary do
     HomeMail,
     ProactiveCheck,
     ProactivePeriodicRetry,
-    RecommendationRenderer,
-    RecommendationRuntime
+    RecommendationRenderer
   }
 
   alias Salix.Bindings.MeetingGlossary
@@ -220,9 +219,16 @@ defmodule CommaWeb.MemberGlossary do
 
     with {:ok, billing} <- billing(workspace),
          :ok <- authorize_storage_write(agent, MeetingGlossary.path(), billing),
-         {:ok, model} <- RecommendationRuntime.model(agent),
          {:ok, answer} <-
-           RecommendationRenderer.glossary(workspace, model, owner, input, @timeout_ms),
+           CommaWeb.ProactiveModel.run_with_fallback(
+             workspace,
+             @timeout_ms,
+             fn model, remaining_ms ->
+               RecommendationRenderer.glossary(workspace, model, owner, input, remaining_ms)
+             end,
+             caller: "member_glossary",
+             agent_id: agent
+           ),
          do: build(answer, material, people, file)
   end
 

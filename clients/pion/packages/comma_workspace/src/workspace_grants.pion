@@ -63,6 +63,7 @@ pub struct WorkspaceGrants {
   pub local_drive : Bool
   pub preferred_recovery_workspace : Bool
   pub personal_meeting_bot : Bool
+  pub plan_sign_in : Bool
   pub org_settings : Bool
   pub org_people : Bool
   pub org_plugins : Bool
@@ -85,6 +86,7 @@ pub let no_grants : WorkspaceGrants = WorkspaceGrants::{
   local_drive: false,
   preferred_recovery_workspace: false,
   personal_meeting_bot: false,
+  plan_sign_in: false,
   org_settings: false,
   org_people: false,
   org_plugins: false,
@@ -112,6 +114,7 @@ let standard_grants : WorkspaceGrants = WorkspaceGrants::{
   local_drive: true,
   preferred_recovery_workspace: true,
   personal_meeting_bot: true,
+  plan_sign_in: true,
 }
 
 // (`teamCapabilities`)

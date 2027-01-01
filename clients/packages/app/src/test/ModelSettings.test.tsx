@@ -15,7 +15,8 @@ import type {
   LocalStationSetAccountSourceInput,
 } from "@comma/native-bridge";
 import { advance, flush } from "@comma/test-utils/fake-clock";
-import { createScriptedCore } from "@comma/test-utils/scripted-core";
+import { createScriptedCore, resolvedWorkspace } from "@comma/test-utils/scripted-core";
+import { stubProperty } from "@comma/test-utils/stub-property";
 import { act, render, screen, waitFor, within } from "@comma/test-utils/render";
 import userEvent from "@testing-library/user-event";
 import { readFileSync } from "node:fs";
@@ -23,6 +24,11 @@ import { resolve } from "node:path";
 import { Toaster } from "@comma/ui/components/toast";
 import { beforeEach, expect, it, vi } from "vitest";
 import { CommaWebClientSettingsProvider } from "../components/commaClientSettings";
+import {
+  openProviderReconnect,
+  requestedProviderReconnect,
+  type ProviderReconnect,
+} from "../components/models/providerReconnect";
 import { useModelsCategory } from "../components/models/useModelsCategory";
 import {
   RouterProvider,
@@ -137,6 +143,10 @@ type State = {
 };
 type Answer = (params: Record<string, unknown>) => unknown;
 
+/** A profile as the page is given it. */
+const shownProfile = (profile: ModelProfile, shown = catalog) =>
+  modelsView(shown, [profile]).profiles![0]!;
+
 /**
  * The page over a core that keeps `state`: it sends the page what the core
  * would for it, and answers each call by `answers` (else with nothing). A new
@@ -153,12 +163,14 @@ async function openModels(
     ...router,
     ...(state.routerModel ? { selection: state.routerModel } : {}),
   };
+  let working = workspace;
   const scripted = createScriptedCore({
-    values: (topic): ModelsValue | undefined => {
+    values: (topic): ModelsValue | object | undefined => {
+      if (topic.topic === "workspace") return resolvedWorkspace(working);
       if (topic.topic !== "models") return undefined;
       const shown = state.catalog ?? catalog;
       return {
-        workspace,
+        workspace: working,
         catalog: shown,
         ...modelsView(shown, state.profiles),
         cloudTaskModels: [],
@@ -230,6 +242,13 @@ async function openModels(
     called: (name: string) => calls.filter(([n]) => n === name).map(([, p]) => p),
     /** The core sends what it keeps now. */
     changed: () => scripted.changed("models"),
+    cancelled: scripted.cancelledTo,
+    /** The app works in another workspace now. */
+    workIn: async (id: string) => {
+      working = id;
+      act(() => scripted.changed("workspace"));
+      await flush();
+    },
   };
 }
 
@@ -474,6 +493,104 @@ it("offers a Codex quota reset on a signed-in plan, and renewal on an expired on
   expect(
     within(screen.getByRole("status")).getByRole("button", { name: "Sign in again" })
   ).toBeInTheDocument();
+});
+
+const lapsed: ModelProfile = { ...codex, status: "expired" };
+const askReconnect = (target: Omit<ProviderReconnect, "workspace">) =>
+  act(async () => openProviderReconnect({ workspace, ...target }));
+const neverAnswered = () => new Promise(() => {});
+
+it("signs in the plan asked for elsewhere, once, as the core reads it now", async () => {
+  installNativeBridgeMock({ platform: "electron" });
+  // Open and working a moment ago: what the page shows decides nothing.
+  const t = await openModels(
+    { profiles: [structuredClone(codex)] },
+    {
+      "models.findProfile": () => shownProfile(lapsed),
+      "models.signIn.loopback": neverAnswered,
+    }
+  );
+  await askReconnect({ profile: codex.id, source: "codex" });
+  await flush();
+  expect(t.called("models.findProfile")).toEqual([
+    { workspace, profile: codex.id, source: "codex" },
+  ]);
+  expect(t.called("models.signIn.loopback")).toEqual([
+    { workspace, provider: "codex", account: codex.id, version: "v1" },
+  ]);
+  expect(
+    settingsContent().getByText("Sign in to member@example.com again")
+  ).toBeVisible();
+  expect(requestedProviderReconnect()).toBeUndefined();
+  act(() => t.changed());
+  await flush();
+  expect(t.called("models.signIn.loopback")).toHaveLength(1);
+});
+
+it("waits for a press the browser would open a window for", async () => {
+  stubProperty(navigator, "userActivation", { value: { isActive: false } });
+  const t = await openModels(
+    { profiles: [structuredClone(lapsed)] },
+    { "models.findProfile": () => shownProfile(lapsed) }
+  );
+  await askReconnect({ source: "codex" });
+  await flush();
+  expect(t.called("models.signIn.begin")).toEqual([]);
+  expect(
+    settingsContent().getByRole("button", { name: "Sign in again" })
+  ).toBeEnabled();
+});
+
+it("shows the plan's page when it is signed in again already", async () => {
+  const t = await openModels(
+    { profiles: [structuredClone(codex)] },
+    { "models.findProfile": () => shownProfile(codex) }
+  );
+  await askReconnect({ profile: codex.id, source: "codex" });
+  await flush();
+  expect(t.called("models.signIn.begin")).toEqual([]);
+  expect(pageRow("manage.enabled").getByRole("switch")).toBeChecked();
+});
+
+it("drops a sign-in asked for in one workspace once the app works in another", async () => {
+  installNativeBridgeMock({ platform: "electron" });
+  const t = await openModels(
+    { profiles: [structuredClone(lapsed)] },
+    { "models.findProfile": neverAnswered }
+  );
+  await askReconnect({ profile: codex.id });
+  await t.workIn("wsp_other");
+  expect(t.cancelled("models.findProfile")).toHaveLength(1);
+  expect(requestedProviderReconnect()).toBeUndefined();
+
+  // Asked for where the app no longer works: nothing is read for it.
+  await askReconnect({ profile: codex.id });
+  await flush();
+  expect(t.called("models.findProfile")).toHaveLength(1);
+  expect(requestedProviderReconnect()).toBeUndefined();
+  expect(t.called("models.signIn.loopback")).toEqual([]);
+});
+
+it("says when the plan asked for could not be read, and can be asked again", async () => {
+  installNativeBridgeMock({ platform: "electron" });
+  let online = false;
+  const t = await openModels(
+    { profiles: [structuredClone(openrouterKey)] },
+    {
+      "models.findProfile": () => {
+        if (!online) throw new Error("unavailable");
+        return shownProfile(lapsed);
+      },
+      "models.signIn.loopback": neverAnswered,
+    }
+  );
+  await askReconnect({ profile: codex.id });
+  await flush();
+  expect(screen.getByText("Something went wrong. Try again.")).toBeVisible();
+  online = true;
+  await askReconnect({ profile: codex.id });
+  await flush();
+  expect(t.called("models.signIn.loopback")).toHaveLength(1);
 });
 
 it("shows an expired plan's switch off and locked, on or off, with renewal beside it", async () => {

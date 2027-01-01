@@ -18,6 +18,8 @@ defmodule SalixIM.PhotonIMessage do
 
   require Logger
 
+  alias SalixIM.PhotonDeliveryGuard
+
   @base_url "https://api.photon.codes"
   @max_image_bytes 20 * 1024 * 1024
   @max_model_image_source_bytes 10 * 1024 * 1024
@@ -207,7 +209,8 @@ defmodule SalixIM.PhotonIMessage do
            failure_detail: failure_detail,
            failure_message:
              failure_detail || failure_title || bounded_failure_text(failure["message"]),
-           message_transport: message_transport(message)
+           message_transport: message_transport(message),
+           created_at_ms: parse_iso8601_ms(message["createdAt"])
          }}
 
       _other ->
@@ -261,6 +264,15 @@ defmodule SalixIM.PhotonIMessage do
   end
 
   defp bounded_field_text(_value, _max_len), do: nil
+
+  defp parse_iso8601_ms(value) when is_binary(value) do
+    case DateTime.from_iso8601(value) do
+      {:ok, dt, _offset} -> DateTime.to_unix(dt, :millisecond)
+      _ -> nil
+    end
+  end
+
+  defp parse_iso8601_ms(_value), do: nil
 
   defp space_id_from(%{"space" => %{"id" => id}}) when is_binary(id), do: id
   defp space_id_from(%{"spaceId" => id}) when is_binary(id), do: id
@@ -1574,18 +1586,28 @@ defmodule SalixIM.PhotonIMessage do
     if byte_size(upload.data) > @max_image_bytes do
       {:error, :imessage_image_too_large}
     else
+      key = idempotency_key("send")
       filename = upload.filename || "image"
 
-      case upload_attachment(filename, byte_size(upload.data), [upload.data], @request_timeout_ms) do
-        {:ok, attachment_id} ->
-          send_attachment(sender_id, space_id, attachment_id, parent_id)
-
-        {:error, :too_large} ->
-          {:error, :imessage_image_too_large}
-
-        {:error, _} ->
-          {:error, :imessage_image_unavailable}
-      end
+      with_reserved_upload(
+        space_id,
+        key,
+        fn ->
+          case upload_attachment(
+                 filename,
+                 byte_size(upload.data),
+                 [upload.data],
+                 @request_timeout_ms
+               ) do
+            {:ok, attachment_id} -> {:ok, attachment_id}
+            {:error, :too_large} -> {:error, :imessage_image_too_large}
+            {:error, _} -> {:error, :imessage_image_unavailable}
+          end
+        end,
+        fn attachment_id, reservation ->
+          send_attachment(sender_id, space_id, attachment_id, parent_id, key, reservation)
+        end
+      )
     end
   end
 
@@ -1606,25 +1628,35 @@ defmodule SalixIM.PhotonIMessage do
       do: file_too_large(size)
 
   def send_file(sender_id, space_id, %{stream: stream, size: size} = file, parent_id) do
+    key = idempotency_key("send")
     filename = Path.basename(to_string(file[:filename] || "file"))
 
-    case upload_attachment(filename, size, stream, @upload_timeout_ms) do
-      {:ok, attachment_id} ->
-        send_attachment(sender_id, space_id, attachment_id, parent_id)
+    with_reserved_upload(
+      space_id,
+      key,
+      fn ->
+        case upload_attachment(filename, size, stream, @upload_timeout_ms) do
+          {:ok, attachment_id} ->
+            {:ok, attachment_id}
 
-      {:error, :too_large} ->
-        file_too_large(size)
+          {:error, :too_large} ->
+            file_too_large(size)
 
-      {:error, _} ->
-        # The upload did not finish, so no Message names the file.
-        {:error,
-         %{
-           "code" => "imessage_upload_failed",
-           "delivery_status" => "not_sent",
-           "retryable" => true,
-           "message" => "Photon did not accept the file upload. Nothing was sent."
-         }}
-    end
+          {:error, _} ->
+            # The upload did not finish, so no Message names the file.
+            {:error,
+             %{
+               "code" => "imessage_upload_failed",
+               "delivery_status" => "not_sent",
+               "retryable" => true,
+               "message" => "Photon did not accept the file upload. Nothing was sent."
+             }}
+        end
+      end,
+      fn attachment_id, reservation ->
+        send_attachment(sender_id, space_id, attachment_id, parent_id, key, reservation)
+      end
+    )
   end
 
   defp file_too_large(size) do
@@ -1645,12 +1677,15 @@ defmodule SalixIM.PhotonIMessage do
          "message" => message
        }}
 
-  defp send_attachment(sender_id, space_id, attachment_id, parent_id) do
+  defp send_attachment(sender_id, space_id, attachment_id, parent_id, key, reservation) do
     send_content(
       sender_id,
       space_id,
       %{"type" => "attachment", "attachmentId" => attachment_id},
-      parent_id
+      parent_id,
+      key,
+      nil,
+      reservation: reservation
     )
   end
 
@@ -1691,54 +1726,156 @@ defmodule SalixIM.PhotonIMessage do
     end
   end
 
-  defp send_content(sender_id, space_id, content, parent_id, explicit_key \\ nil, since \\ nil) do
-    body = %{"spaceId" => space_id, "senderId" => sender_id, "content" => content}
-    body = if parent_id, do: Map.put(body, "parentMessageId", parent_id), else: body
+  defp reserve_send(space_id, key) do
+    if configured?(), do: PhotonDeliveryGuard.admit_send(space_id, key), else: {:ok, :bypassed}
+  end
 
-    key = explicit_key || idempotency_key("send")
-    since = since || SystemsClock.system_time(:millisecond)
-    deadline = SystemsClock.monotonic_time(:millisecond) + @send_budget_ms
-    result = post_message(body, key, deadline, 1)
+  defp with_reserved_upload(space_id, key, upload_fun, send_fun) do
+    with {:ok, reservation} <- reserve_send(space_id, key) do
+      uploaded =
+        try do
+          upload_fun.()
+        rescue
+          exception ->
+            PhotonDeliveryGuard.release_send(space_id, reservation)
+            reraise exception, __STACKTRACE__
+        catch
+          kind, reason ->
+            PhotonDeliveryGuard.release_send(space_id, reservation)
+            :erlang.raise(kind, reason, __STACKTRACE__)
+        end
 
-    # These observed v2 refusals prove that the reply send was rejected before
-    # dispatch. Never downgrade an ambiguous send.
-    case result do
-      {:error,
-       {:photon, 409,
-        %{"code" => "SPACE_NOT_SENDABLE", "detail" => "Replies are not supported for this Space"} =
-            problem}}
-      when is_binary(parent_id) ->
-        reply_fallback_or_reject(sender_id, space_id, content, explicit_key, since, problem)
+      case uploaded do
+        {:ok, attachment_id} ->
+          send_fun.(attachment_id, reservation)
 
-      {:error, {:photon, 422, %{"code" => "MESSAGE_TYPE_UNSUPPORTED"} = problem}}
-      when is_binary(parent_id) ->
-        reply_fallback_or_reject(sender_id, space_id, content, explicit_key, since, problem)
-
-      {:error, {:photon, 422, %{"code" => "UNSUPPORTED_CONTENT"} = problem}} ->
-        if content["type"] == "reaction",
-          do: reaction_unsupported(problem),
-          else: sent(result, space_id, content)
-
-      _ ->
-        result |> sent(space_id, content) |> offer_resend(content, key, since, parent_id)
+        error ->
+          PhotonDeliveryGuard.release_send(space_id, reservation)
+          error
+      end
     end
   end
 
-  defp reply_fallback_or_reject(sender_id, space_id, content, explicit_key, since, problem) do
+  defp send_content(
+         sender_id,
+         space_id,
+         content,
+         parent_id,
+         explicit_key \\ nil,
+         since \\ nil,
+         opts \\ []
+       ) do
+    with :ok <- require_configured() do
+      body = %{"spaceId" => space_id, "senderId" => sender_id, "content" => content}
+      body = if parent_id, do: Map.put(body, "parentMessageId", parent_id), else: body
+
+      key = explicit_key || idempotency_key("send")
+      since = since || SystemsClock.system_time(:millisecond)
+
+      with {:ok, reservation} <- acquire_send_reservation(space_id, key, opts) do
+        deadline = SystemsClock.monotonic_time(:millisecond) + @send_budget_ms
+        result = post_message(body, key, deadline, 1)
+
+        # These observed v2 refusals prove that the reply send was rejected before
+        # dispatch. Never downgrade an ambiguous send.
+        case result do
+          {:error,
+           {:photon, 409,
+            %{
+              "code" => "SPACE_NOT_SENDABLE",
+              "detail" => "Replies are not supported for this Space"
+            } =
+                problem}}
+          when is_binary(parent_id) ->
+            reply_fallback_or_reject(
+              sender_id,
+              space_id,
+              content,
+              explicit_key,
+              since,
+              problem,
+              reservation
+            )
+
+          {:error, {:photon, 422, %{"code" => "MESSAGE_TYPE_UNSUPPORTED"} = problem}}
+          when is_binary(parent_id) ->
+            reply_fallback_or_reject(
+              sender_id,
+              space_id,
+              content,
+              explicit_key,
+              since,
+              problem,
+              reservation
+            )
+
+          {:error, {:photon, 422, %{"code" => "UNSUPPORTED_CONTENT"} = problem}} ->
+            outcome =
+              if content["type"] == "reaction",
+                do: reaction_unsupported(problem),
+                else: sent(result, space_id, content)
+
+            maybe_release_reservation(space_id, reservation, outcome)
+            outcome
+
+          _ ->
+            outcome =
+              result |> sent(space_id, content) |> offer_resend(content, key, since, parent_id)
+
+            maybe_release_reservation(space_id, reservation, outcome)
+            outcome
+        end
+      end
+    end
+  end
+
+  defp acquire_send_reservation(space_id, key, opts) do
+    case Keyword.fetch(opts, :reservation) do
+      {:ok, reservation} -> PhotonDeliveryGuard.revalidate_send(space_id, reservation, key)
+      :error -> PhotonDeliveryGuard.admit_send(space_id, key)
+    end
+  end
+
+  defp maybe_release_reservation(space_id, reservation, outcome) do
+    case outcome do
+      {:error, %{"delivery_status" => "not_sent"}} ->
+        PhotonDeliveryGuard.release_send(space_id, reservation)
+
+      {:error, :imessage_unavailable} ->
+        PhotonDeliveryGuard.release_send(space_id, reservation)
+
+      _ ->
+        :ok
+    end
+  end
+
+  defp reply_fallback_or_reject(
+         sender_id,
+         space_id,
+         content,
+         explicit_key,
+         since,
+         problem,
+         reservation
+       ) do
     case content["type"] do
       type when type in ["text", "attachment"] ->
         fallback_key =
           if is_binary(explicit_key) and explicit_key != "",
             do: binary_part(explicit_key, 0, min(byte_size(explicit_key), 58)) <> "-plain",
-            else: nil
+            else: idempotency_key("send")
 
         with {:ok, message} <-
-               send_content(sender_id, space_id, content, nil, fallback_key, since) do
+               send_content(sender_id, space_id, content, nil, fallback_key, since,
+                 reservation: reservation
+               ) do
           {:ok, Map.put(message, "reply_fallback", "ordinary_message")}
         end
 
       "reaction" ->
-        reaction_unsupported(problem)
+        outcome = reaction_unsupported(problem)
+        maybe_release_reservation(space_id, reservation, outcome)
+        outcome
     end
   end
 

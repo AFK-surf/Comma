@@ -39,6 +39,15 @@ defmodule SalixIM.LarkSocketTest do
               }
             }
 
+          {:url, url} ->
+            %{
+              "code" => 0,
+              "data" => %{
+                "URL" => url,
+                "ClientConfig" => %{"PingInterval" => 120}
+              }
+            }
+
           {:refuse, code} ->
             %{"code" => code, "msg" => "refused"}
         end
@@ -93,7 +102,7 @@ defmodule SalixIM.LarkSocketTest do
         else: SystemsRuntime.delete_env(:salix_im, :lark_socket_base_url)
     end)
 
-    :ok
+    {:ok, endpoints: endpoints}
   end
 
   @connect %{
@@ -350,5 +359,95 @@ defmodule SalixIM.LarkSocketTest do
 
     assert :ignore ==
              LarkSocket.init(connect: @connect, handler: fn _c, _e -> {:ok, %{}} end)
+  end
+
+  test "handles a frame delivered in the same TCP chunk as the 101 upgrade response", %{
+    endpoints: endpoints
+  } do
+    envelope = %{"header" => %{"event_type" => "im.message.receive_v1", "event_id" => "ev-early"}}
+    ws_frame = encode_server_binary_frame(Frame.encode(event("m-early", Jason.encode!(envelope))))
+
+    {:ok, listen} =
+      :gen_tcp.listen(0, [:binary, active: false, reuseaddr: true, ip: {127, 0, 0, 1}])
+
+    {:ok, port} = :inet.port(listen)
+    on_exit(fn -> :gen_tcp.close(listen) end)
+
+    Agent.update(endpoints, fn _ ->
+      [{:url, "ws://127.0.0.1:#{port}/ws?device_id=d1&service_id=7"}]
+    end)
+
+    server =
+      start_supervised!(
+        {Task,
+         fn ->
+           case :gen_tcp.accept(listen) do
+             {:ok, sock} ->
+               request = read_http_headers(sock, "")
+               key = extract_ws_key!(request)
+
+               accept =
+                 :crypto.hash(:sha, key <> "258EAFA5-E914-47DA-95CA-C5AB0DC85B11")
+                 |> Base.encode64()
+
+               response =
+                 "HTTP/1.1 101 Switching Protocols\r\n" <>
+                   "Upgrade: websocket\r\n" <>
+                   "Connection: Upgrade\r\n" <>
+                   "Sec-WebSocket-Accept: #{accept}\r\n\r\n"
+
+               :ok = :gen_tcp.send(sock, IO.iodata_to_binary([response, ws_frame]))
+
+               SystemsRuntime.Proc.receive do
+                 :stop -> :ok
+               end
+
+               :gen_tcp.close(sock)
+
+             {:error, :closed} ->
+               :ok
+           end
+         end}
+      )
+
+    test = SystemsRuntime.Proc.self()
+
+    start_supervised!(
+      {LarkSocket,
+       connect: @connect,
+       task_supervisor: start_supervised!(SystemsRuntime.TaskSupervisor),
+       handler: fn _connect, received ->
+         SystemsRuntime.Proc.send(test, {:handled, received})
+         {:ok, %{}}
+       end,
+       catch_up: catch_up(test)}
+    )
+
+    settle_receive(
+      {:fake_lark, :endpoint, %{"AppID" => "cli_scan", "AppSecret" => "scan-secret"}}
+    )
+
+    settle_receive({:handled, ^envelope})
+    SystemsRuntime.Proc.send(server, :stop)
+  end
+
+  defp encode_server_binary_frame(bytes) when byte_size(bytes) < 126,
+    do: <<0x82, byte_size(bytes), bytes::binary>>
+
+  defp encode_server_binary_frame(bytes) when byte_size(bytes) < 65_536,
+    do: <<0x82, 126, byte_size(bytes)::16, bytes::binary>>
+
+  defp read_http_headers(sock, acc) do
+    if String.contains?(acc, "\r\n\r\n") do
+      acc
+    else
+      {:ok, chunk} = :gen_tcp.recv(sock, 0)
+      read_http_headers(sock, acc <> chunk)
+    end
+  end
+
+  defp extract_ws_key!(request) do
+    [_, key] = Regex.run(~r/\r\nsec-websocket-key:\s*([^\r\n]+)/i, request)
+    String.trim(key)
   end
 end

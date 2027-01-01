@@ -419,21 +419,6 @@ export function AgentBrowserPanel({
           tab={session.tab}
           viewport={session.viewport}
         />
-        {/* While the agent drives the browser, a thin brand edge marks the screen as its own. */}
-        {session.status === "agent" && session.hasFrame && !screenError ? (
-          <span
-            aria-hidden
-            className={`pointer-events-none absolute inset-0 ring-2 ring-border-brand ring-inset${
-              !session.controlling
-                ? place === "inline"
-                  ? " rounded-b-[calc(var(--radius-2xl)-1px)]"
-                  : place === "floating"
-                    ? " rounded-b-[calc(var(--radius-xl)-1px)]"
-                    : ""
-                : ""
-            }`}
-          />
-        ) : null}
         {screenError ? (
           <div className="absolute inset-0 flex items-center justify-center p-xl">
             <div className="flex max-w-[var(--container-xs)] flex-col items-center gap-md rounded-xl border border-secondary bg-primary p-xl text-center shadow-lg">

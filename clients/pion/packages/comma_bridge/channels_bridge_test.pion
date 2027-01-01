@@ -100,6 +100,7 @@ test "channels P1-257, P1-259, P2-349, P2-351: what the server says, as the rows
 }
 
 fn cb_sheet(b : Bridge) -> ui::Tester {
+  b.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::SetPref("onboardingV2", "1"))))
   b.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::OnboardingReplayDesktop(false, false)))
   let t = ui::Tester::tree(fn(root : view::View) { comma_app::onboarding_sheet_tree(root, b.model) }, w=1440.0, h=900.0, theme=comma_ui::ui_theme)
   t.app_state(true, true)
@@ -290,6 +291,7 @@ test "onboarding return: focus recovers pending iMessage and Signal and renders 
 test "onboarding: 100x show, switch and share with Settings balance each personal channel" {
   let r = signed_in()
   let b = r.b
+  b.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::SetPref(comma_app_state::onboarding_v2_pref, "true"))))
   for i in 0..<100 {
     r.cmds.clear()
     b.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::OnboardingBeginDesktop(false, true)))

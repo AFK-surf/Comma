@@ -8,13 +8,16 @@ import "view"
 
 // Keep the real app reaction mounted across sync. Even an intro that immediately exits
 // is a false start because it could already have opened a separate desktop window.
-fn check_intro_identity(switching : Bool) -> Unit {
+fn check_intro_identity(v2 : Bool, switching : Bool) -> Unit {
   let (h, sigs, b) = ctw_rig()
   let m = b.model
   let user = if switching { "alice" } else { "bob" }
   h.seed_credential("tok_1", "s_1", user, user + "@example.com")
   h.start()
   h.cmd(comma_core::CoreCmd::Extra(comma_core::ExtraCmd::SetPref("onboardingCompletedUserIds", "alice\nbob@example.com")))
+  if v2 {
+    h.cmd(comma_core::CoreCmd::Extra(comma_core::ExtraCmd::SetPref("onboardingV2", "true")))
+  }
   b.enable_auto_onboarding()
   if !switching {
     // Device preferences can be ready while the saved session is still being verified.
@@ -36,21 +39,29 @@ fn check_intro_identity(switching : Bool) -> Unit {
     debug_assert(h.respond("GET", "/v1/comma/auth/session", 200, ctw_probe("s_2", "bob", "bob@example.com")))
     ctw_sync(h, sigs, b)
   }
-  debug_assert(m.prefs_ready.untracked())
+  debug_assert(m.prefs_ready.untracked() && comma_app::onboarding_v2_enabled(m) == v2)
   debug_assert(m.user_id.untracked() == "bob" && m.account.untracked().email == "bob@example.com" && comma_app::onboarding_completed(m))
   debug_assert(opened.length() == 0 && m.more.onboarding.untracked() is None, "a completed account started onboarding before layout")
   b.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::OnboardingReplayDesktop(true, true)))
   t.frame(ms=16.0)
   debug_assert(opened == ["bob"] && m.more.onboarding.untracked() is Some(o) && o.replay && o.phase == comma_app_state::OnboardingPhase::Intro)
   t.run_for(100.0)
-  debug_assert(m.more.onboarding_v2_show.untracked() > 0)
+  debug_assert((m.more.onboarding_v2_show.untracked() > 0) == v2)
   t.dispose()
 }
 
-test "onboarding identity: cold sign-in sees the legacy email before launch" {
-  check_intro_identity(false)
+test "onboarding identity: v1 cold sign-in sees the legacy email before launch" {
+  check_intro_identity(false, false)
 }
 
-test "onboarding identity: direct switch sees the legacy email before launch" {
-  check_intro_identity(true)
+test "onboarding identity: v2 cold sign-in sees the legacy email before launch" {
+  check_intro_identity(true, false)
+}
+
+test "onboarding identity: v1 direct switch sees the legacy email before launch" {
+  check_intro_identity(false, true)
+}
+
+test "onboarding identity: v2 direct switch sees the legacy email before launch" {
+  check_intro_identity(true, true)
 }

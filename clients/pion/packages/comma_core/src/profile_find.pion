@@ -1,0 +1,110 @@
+// The profile whose sign-in a page was asked to renew (models.ts `models.findProfile`): the current workspace's profiles
+// read again for it, a page at a time, until it shows.
+//
+// Bounds: nothing until asked (`ExtraCmd::FindProfile`); one page at a time, `FIND_PROFILE_PAGES` at most; a later ask
+// takes the place of the one before, and another workspace or Model & API left ends it.
+
+import "comma_protocol"
+
+// (25 profiles each)
+let FIND_PROFILE_PAGES : Int = 20
+
+// The ask: its number, the profile's id ("" any), else the source whose first plan that was signed out is wanted; the
+// pages read for it, and whether a read it can go by was asked for.
+struct ProfileFind {
+  no : Int
+  profile : String
+  source : String
+  mut pages : Int
+  mut asked : Bool
+}
+
+///|
+/// What came of ask `no`: the profile's id, or "" where none is (the last page read, or `failed` a page that could not
+/// be read, which the models' own error says).
+#derive(Eq)
+pub struct ProfileFound {
+  pub no : Int
+  pub id : String
+  pub failed : Bool
+}
+
+// (Model & API opening reads the profiles itself: the ask goes by that read)
+fn Core::find_profile(self : Core, ws : String, no : Int, asked_ws : String, profile : String, source : String) -> Unit {
+  let x = self.extra
+  x.profile_found = None
+  x.profile_find = Some(ProfileFind::{ no, profile, source, pages: 0, asked: false })
+  if asked_ws != ws || (profile == "" && source == "") {
+    self.profile_find_ends("", false)
+  } else if x.models_shown == "models" {
+    x.profiles_read_error = None
+    x.profiles_stale_retries = 0
+    self.sync_models_error()
+    self.read_profiles(ws)
+    self.profile_find_asked()
+  }
+  self.bump_extra()
+}
+
+// (the profiles were asked for since; a read that could not even go out ends it)
+fn Core::profile_find_asked(self : Core) -> Unit {
+  match self.extra.profile_find {
+    Some(f) => {
+      f.asked = true
+      if !self.extra.reading.contains("profiles") {
+        self.profile_find_ends("", true)
+      }
+    }
+    None => ()
+  }
+}
+
+fn Core::profile_find_ends(self : Core, id : String, failed : Bool) -> Unit {
+  let x = self.extra
+  match x.profile_find {
+    Some(f) => x.profile_found = Some(ProfileFound::{ no: f.no, id, failed })
+    None => ()
+  }
+  x.profile_find = None
+}
+
+// (a page of profiles was read, or not: found, the last page, or the next one asked for)
+fn Core::profile_find_read(self : Core, ok : Bool) -> Unit {
+  let x = self.extra
+  let f = match x.profile_find {
+    Some(f) if f.asked && !x.reading.contains("profiles") => f
+    _ => return
+  }
+  if !ok {
+    return self.profile_find_ends("", true)
+  }
+  for p in x.profiles {
+    if (if f.profile != "" { p.id == f.profile } else { p.source == f.source && sign_in_lapsed(p) }) {
+      return self.profile_find_ends(p.id, false)
+    }
+  }
+  if x.profiles_next == "" || f.pages + 1 >= FIND_PROFILE_PAGES {
+    return self.profile_find_ends("", false)
+  }
+  // (a page asked for before is still out, of the list before this one: once it ends, this is asked again)
+  if x.reading.contains("profiles_more") {
+    return
+  }
+  f.pages = f.pages + 1
+  self.read_more_profiles(x.workspace)
+  if !x.reading.contains("profiles_more") {
+    self.profile_find_ends("", true)
+  }
+}
+
+// (model-view.ts `signInLapsed`; a Gemini plan signs in on a Station only)
+fn sign_in_lapsed(p : comma_protocol::ModelProfile) -> Bool {
+  p.subscription && p.source != "gemini" && p.status != "active" && p.status != "connected" && p.status != "checking"
+}
+
+fn Core::read_more_profiles(self : Core, ws : String) -> Unit {
+  let x = self.extra
+  if x.profiles_next != "" {
+    self.extra_read("profiles_more", comma_protocol::model_profiles_after_path(ws, x.profiles_next), ExtraReq::MoreProfiles(ws, x.workspace_epoch, x.profiles_gen))
+  }
+}

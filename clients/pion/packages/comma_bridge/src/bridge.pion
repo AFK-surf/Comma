@@ -98,6 +98,7 @@ pub struct Bridge {
   mut space_mode_seen : Option[comma_app_state::SpaceThemeMode]
   mut locale_seen : Option[comma_core::LocalePref]
   mut login_seen : comma_app_state::LoginStage
+  mut last_prewarmed_new_task_key : String
   mut trouble_seen : comma_app_state::LoginTrouble
   mut verified : String
   mut open_conv : String
@@ -313,6 +314,7 @@ pub fn Bridge::new(ports : BridgePorts, w~ : Double = 1280.0, h~ : Double = 820.
     space_mode_seen: None,
     locale_seen: None,
     login_seen: signals::untracked(fn() { m.login.get() }),
+    last_prewarmed_new_task_key: "",
     trouble_seen: comma_app_state::LoginTrouble::NoTrouble,
     verified: "",
     open_conv: "",
@@ -440,6 +442,12 @@ pub fn Bridge::new(ports : BridgePorts, w~ : Double = 1280.0, h~ : Double = 820.
   b.install_apps_host()
   b.install_new_task_source()
   b
+}
+
+///|
+/// Speculatively warms an HTTPS Keep-Alive connection to the API origin before an upload starts.
+pub fn Bridge::prewarm_http(self : Bridge) -> Unit {
+  (self.ports.dispatch)(comma_core::CoreCmd::PrewarmHttp)
 }
 
 // What a person did, with the effects the model returns carried out.
@@ -656,6 +664,8 @@ pub fn Bridge::effect(self : Bridge, e : comma_app_state::Effect) -> Unit {
       }
     comma_app_state::Effect::DismissCreditWarning => send(comma_core::CoreCmd::Extra(comma_core::ExtraCmd::DismissCreditWarning))
     comma_app_state::Effect::WatchCreditWarning(active) => send(comma_core::CoreCmd::Extra(comma_core::ExtraCmd::WatchCreditWarning(active)))
+    comma_app_state::Effect::ReadProviderWarning(min_interval_ms) => send(comma_core::CoreCmd::Extra(comma_core::ExtraCmd::ReadProviderWarning(min_interval_ms)))
+    comma_app_state::Effect::DismissProviderWarning(profile, epoch) => send(comma_core::CoreCmd::Extra(comma_core::ExtraCmd::DismissProviderWarning(profile, epoch)))
     // (the Mac apps are the desktop host's: the others have none and never say a snapshot)
     comma_app_state::Effect::MacApps(_) => (self.shell)(e)
     comma_app_state::Effect::Blender(comma_app_state::BlenderFx::BlenderInstallOn(ws)) => self.install_blender(ws)
@@ -2303,6 +2313,14 @@ fn Bridge::from_model(self : Bridge) -> Unit {
   let m = self.model
   let s = self.ports.signals
   let send = self.ports.dispatch
+  match m.new_task.get() {
+    Some(d) if d.key != "" =>
+      if d.key != self.last_prewarmed_new_task_key {
+        self.last_prewarmed_new_task_key = d.key
+        self.prewarm_http()
+      }
+    _ => self.last_prewarmed_new_task_key = ""
+  }
   let login = m.login.get()
   if login != self.login_seen {
     let was = self.login_seen

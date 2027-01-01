@@ -19,7 +19,9 @@ defmodule SalixAgent.LlmResolver do
 
   @callback resolve(agent_id :: String.t()) :: {:ok, map() | nil} | {:error, term()}
   @callback resolve_record(agent_record :: map()) :: {:ok, map() | nil} | {:error, term()}
-  @optional_callbacks resolve_record: 1
+  @callback resolve_worker_session_record(agent_record :: map()) ::
+              {:ok, map() | nil} | {:error, term()}
+  @optional_callbacks resolve_record: 1, resolve_worker_session_record: 1
 
   @triage_effort_floor_order ~w(medium)
   @effort_rank %{
@@ -52,7 +54,7 @@ defmodule SalixAgent.LlmResolver do
     result =
       case session_model(session) do
         nil ->
-          case resolve_runtime(agent_id) do
+          case resolve_default_session_runtime(agent_id) do
             {:ok, llm} -> {:ok, apply_voice_cua_model(llm, agent_id, session)}
             other -> other
           end
@@ -67,6 +69,26 @@ defmodule SalixAgent.LlmResolver do
     case result do
       {:ok, llm} -> {:ok, apply_triage_reasoning_floor(llm, session)}
       other -> other
+    end
+  end
+
+  defp resolve_default_session_runtime(agent_id) do
+    if dynamic_worker_session_resolver?() do
+      case SalixAgent.Control.get_record(agent_id) do
+        {:ok, %{"role" => "worker"} = record} ->
+          resolve_worker_session_runtime(agent_id, record)
+
+        {:ok, record} ->
+          resolve_runtime(agent_id, record)
+
+        {:error, :not_found} ->
+          {:ok, []}
+
+        {:error, reason} ->
+          {:error, {:llm_resolver, reason}}
+      end
+    else
+      resolve_runtime(agent_id)
     end
   end
 
@@ -256,6 +278,46 @@ defmodule SalixAgent.LlmResolver do
       {:ok, llm} -> {:ok, llm}
       {:error, reason} -> {:error, {:llm_resolver, reason}}
     end
+  end
+
+  @doc false
+  @spec dynamic_worker_session_resolver?() :: boolean()
+  def dynamic_worker_session_resolver? do
+    case SystemsRuntime.get_env(:salix_agent, :llm_resolver) do
+      nil ->
+        false
+
+      mod ->
+        SystemsRuntime.Proc.ensure_loaded?(mod) and
+          function_exported?(mod, :resolve_worker_session_record, 1)
+    end
+  end
+
+  @doc false
+  @spec resolve_worker_session_runtime(String.t(), map()) :: {:ok, term()} | {:error, term()}
+  def resolve_worker_session_runtime(agent_id, %{"role" => "worker"} = agent_record)
+      when is_binary(agent_id) do
+    case SystemsRuntime.get_env(:salix_agent, :llm_resolver) do
+      nil ->
+        {:ok, []}
+
+      mod ->
+        if SystemsRuntime.Proc.ensure_loaded?(mod) and
+             function_exported?(mod, :resolve_worker_session_record, 1) do
+          case mod.resolve_worker_session_record(agent_record) do
+            {:ok, nil} -> {:ok, []}
+            {:ok, llm} -> {:ok, llm}
+            {:error, reason} -> {:error, {:llm_resolver, reason}}
+          end
+        else
+          resolve_runtime(agent_id, agent_record)
+        end
+    end
+  end
+
+  def resolve_worker_session_runtime(agent_id, agent_record)
+      when is_binary(agent_id) and is_map(agent_record) do
+    resolve_runtime(agent_id, agent_record)
   end
 
   @doc false

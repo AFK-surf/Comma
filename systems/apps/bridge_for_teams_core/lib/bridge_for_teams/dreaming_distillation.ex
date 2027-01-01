@@ -133,8 +133,8 @@ defmodule BridgeForTeams.DreamingDistillation do
         with {:ok, user} <- live_owner(org.id, user_id, true),
              {:ok, changes} <- changes(attrs),
              current = lock_schedule!(org.id),
-             :ok <- enable_allowed(org.id, current, changes),
-             {:ok, updated} <- write_schedule(current, user, changes) do
+             {:ok, enabled_at} <- enable_allowed(org.id, current, changes),
+             {:ok, updated} <- write_schedule(current, user, changes, enabled_at) do
           audit(org.id, user, "dreaming_schedule.updated", "dreaming_schedule", org.id, opts, %{
             "enabled" => updated.enabled,
             "period" => updated.period
@@ -314,12 +314,7 @@ defmodule BridgeForTeams.DreamingDistillation do
   defp window(org, schedule, trigger) do
     now = second(now())
     period = Map.fetch!(@periods, schedule.period)
-    floor = second(org.cxo_global_read_enabled_at)
-
-    floor =
-      if DateTime.compare(floor, org.cxo_global_read_enabled_at) == :lt,
-        do: DateTime.add(floor, 1),
-        else: floor
+    floor = ceil_second(org.cxo_global_read_enabled_at)
 
     since =
       case schedule.last_window_until_at do
@@ -901,21 +896,21 @@ defmodule BridgeForTeams.DreamingDistillation do
 
   defp enable_allowed(org_id, %DreamingSchedule{enabled: false}, %{enabled: true}) do
     with {:ok, _cxo} <- active_cxo(org_id) |> required(:cxo_swarm_required),
-         %Organization{cxo_global_read_enabled_at: %DateTime{}} <-
+         %Organization{cxo_global_read_enabled_at: %DateTime{} = enabled_at} <-
            Repo.one(from(o in Organization, where: o.id == ^org_id, lock: "FOR SHARE")) do
-      :ok
+      {:ok, enabled_at}
     else
       {:error, _reason} = error -> error
       _off -> {:error, :cxo_global_read_required}
     end
   end
 
-  defp enable_allowed(_org_id, _schedule, _changes), do: :ok
+  defp enable_allowed(_org_id, _schedule, _changes), do: {:ok, nil}
 
   defp required({:ok, _} = ok, _reason), do: ok
   defp required({:error, _}, reason), do: {:error, reason}
 
-  defp write_schedule(current, user, %{enabled: enabled, period: period}) do
+  defp write_schedule(current, user, %{enabled: enabled, period: period}, enabled_at) do
     period = if period == :keep, do: current.period, else: period
     enabled = if enabled == :keep, do: current.enabled, else: enabled
     now = now_usec()
@@ -923,10 +918,12 @@ defmodule BridgeForTeams.DreamingDistillation do
     turned_on? = enabled and not current.enabled
     changed_period? = period != current.period
 
-    # Turned on, it starts from now: the time it was off is not distilled.
+    # Turned on, it starts from now and never earlier than the CXO global read:
+    # the time it was off is not distilled, and next_run_at matches the first
+    # window end instead of waking up early on a sub-second enabled_at.
     cursor =
       if turned_on?,
-        do: second(now()),
+        do: later(second(now()), ceil_second(enabled_at)),
         else: current.last_window_until_at
 
     next_run_at =
@@ -1113,6 +1110,11 @@ defmodule BridgeForTeams.DreamingDistillation do
 
   # A whole second, kept at microsecond precision for the `_usec` columns.
   defp second(%DateTime{} = at), do: %{DateTime.truncate(at, :second) | microsecond: {0, 6}}
+
+  defp ceil_second(%DateTime{} = at) do
+    floor = second(at)
+    if DateTime.compare(floor, at) == :lt, do: DateTime.add(floor, 1), else: floor
+  end
 
   defp later(a, b), do: if(DateTime.compare(a, b) == :lt, do: b, else: a)
   defp earlier(a, b), do: if(DateTime.compare(a, b) == :gt, do: b, else: a)

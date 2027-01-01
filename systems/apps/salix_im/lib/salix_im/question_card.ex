@@ -4,10 +4,11 @@ defmodule SalixIM.QuestionCard do
   `question` parameter of the send operations, as still.fail asks in Slack.
 
     * `{"type": "options", "options": [{"label", "detail", "recommended"}]}`:
-      one to six options, shown in the order given with the recommended one
-      moved last (highlighted `primary` on Slack one-click buttons for 1-3
-      short single-select options without `detail`, and preselected on radio
-      or dropdown controls), and a button that sends the choice.
+      Slack shows one-click buttons for 1 to 3 single-select options with
+      labels of at most 24 characters. It lists details above the buttons.
+      Longer labels or 4 to 6 options use radio buttons and a confirm button.
+      The recommended option comes last. It has the `primary` button style
+      or starts selected on radio buttons and dropdowns.
     * `{"type": "text", "placeholder": ...}`: a field and a button that sends
       what was written in it.
 
@@ -72,8 +73,10 @@ defmodule SalixIM.QuestionCard do
       "type" => "object",
       "description" =>
         "Optional decision card on this message, for a real choice that blocks progress. " <>
-          "type=options: 1-6 options {label, detail?, recommended?}, each a complete answer on its own; " <>
-          "the recommended one is shown last (highlighted primary on Slack one-click buttons for 1-3 short options without detail, preselected on radio/dropdown controls), so when the text lists the options too, list them in that order. " <>
+          "type=options: 1-6 options {label, detail?, recommended?}, each a complete answer on its own. " <>
+          "List the recommended option last to match the card (primary button or preselected radio/dropdown choice). " <>
+          "Slack lists details above one-click buttons for 1-3 single-select options with labels up to 24 characters. " <>
+          "Longer labels or 4-6 options use radio buttons and a confirm button. " <>
           "type=text: a field for a value the person must write, with an optional placeholder. " <>
           "assignee names who decides: a Slack user ID (U...), a Feishu or Lark open_id (ou_...) or their email; " <>
           "the card mentions them and waits for them. Without it, the person whose message you answer decides. " <>
@@ -98,7 +101,7 @@ defmodule SalixIM.QuestionCard do
               "detail" => %{
                 "type" => "string",
                 "description" =>
-                  "Omit for Slack one-click buttons (put option trade-offs in view or text instead); setting detail renders radio buttons with a Confirm button on Slack."
+                  "Optional trade-off or explanation. Slack lists it above one-click buttons."
               },
               "recommended" => %{"type" => "boolean"}
             },

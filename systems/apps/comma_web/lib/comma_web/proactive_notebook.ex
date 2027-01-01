@@ -287,6 +287,73 @@ defmodule CommaWeb.ProactiveNotebook do
       "source_health" => source_health(states),
       "routine_sources" => routine_sources(workspace, owner, states)
     }
+    |> then(fn lists ->
+      if opts[:direct_home] == true and private?(workspace, owner) do
+        known = MapSet.new(lists["next_actions"] ++ lists["waiting"], & &1["url"])
+
+        recent =
+          for i <- visible_items(opts[:profile], nil, opts[:rules], 8, known) do
+            body = if is_binary(i.excerpt) and i.excerpt != "", do: i.excerpt, else: i.title
+
+            author =
+              clean(i.quote["author"]) || clean(get_in(i.facts, ["userNames", i.facts["sender"]]))
+
+            %{
+              "title" =>
+                body
+                |> Comma.ProviderDisplay.humanize_text(i.facts)
+                |> String.replace(~r/\s+/u, " ")
+                |> String.trim()
+                |> String.slice(0, 240),
+              "author" => author,
+              "channel" => Comma.ProviderDisplay.channel_label(i.toolkit, i.facts["channelName"]),
+              "url" => i.url,
+              "source" => i.toolkit,
+              "time" => DateTime.to_iso8601(i.changed_at),
+              "status" => if(is_nil(i.attention), do: "unscreened", else: "screened")
+            }
+            |> Map.reject(fn {_key, v} -> v in [nil, ""] end)
+          end
+
+        focus =
+          workspace
+          |> CommaWeb.StandingMemoryAdapter.closed_portrait_statements()
+          |> CommaWeb.MemberPortrait.entries()
+          |> Enum.take(8)
+
+        Map.merge(lists, %{"focus" => focus, "recent_pool" => recent})
+      else
+        lists
+      end
+    end)
+  end
+
+  def visible_items(profile, toolkit, rules, limit, known \\ MapSet.new())
+  def visible_items(nil, _, _, _, _), do: []
+
+  def visible_items(profile, toolkit, rules, limit, known) do
+    filter_items(
+      Comma.MemberSourceItems.current_for_toolkit(profile, toolkit).items,
+      rules,
+      limit,
+      known
+    )
+  end
+
+  def filter_items(items, rules, limit, known) do
+    items
+    |> Stream.reject(fn i ->
+      item = %{"url" => i.url, "facts" => i.facts, "toolkit" => i.toolkit}
+      key = SalixIM.ProactiveScope.key_from_item(item)
+
+      MapSet.member?(known, i.url) or get_in(rules, [key, "mode"]) == "muted" or
+        (i.toolkit == "slack" and not CommaWeb.ProactiveBriefing.reply_target?(item))
+    end)
+    |> Enum.take(limit)
+    |> Enum.map(fn i ->
+      title = Comma.ProviderDisplay.humanize_text(i.title, i.facts)
+      %{i | title: String.slice(title, 0, 90)}
+    end)
   end
 
   @doc """
@@ -471,7 +538,9 @@ defmodule CommaWeb.ProactiveNotebook do
   grants that need member reconnection.
   """
   def source_health(states) when is_list(states) do
-    Enum.map(states, fn state ->
+    states
+    |> Enum.reject(&(&1.source_id == Comma.MemberSourceItems.discovery_source_id()))
+    |> Enum.map(fn state ->
       name = if state.app in [nil, ""], do: state.toolkit, else: state.app
       class = if is_map(state.failure), do: state.failure["class"]
 
@@ -551,9 +620,21 @@ defmodule CommaWeb.ProactiveNotebook do
   @doc "The owner's Home matters the notebook lists."
   def matters(conversation, owner) do
     MailInteraction.entries(conversation)
-    |> Enum.filter(fn {_key, entry} -> entry["owner_id"] == owner end)
+    |> Enum.filter(fn {_key, entry} ->
+      entry["owner_id"] == owner and visible_open_web_matter?(entry)
+    end)
     |> Enum.sort_by(&elem(&1, 0))
     |> Enum.map(&elem(&1, 1))
+  end
+
+  defp visible_open_web_matter?(entry) do
+    if entry["account_id"] == Comma.MemberSourceItems.discovery_source_id() do
+      match?(%{"decision" => "notify"}, entry["decision"]) and
+        is_nil(entry["pending"]) and
+        entry["state"] not in ["quiet", "snoozed", "failed"]
+    else
+      true
+    end
   end
 
   defp profile(workspace, owner) do

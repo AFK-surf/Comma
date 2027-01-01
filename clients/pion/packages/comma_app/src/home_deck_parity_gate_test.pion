@@ -188,7 +188,7 @@ test "home deck: a Task card with no report reads its result (the first eight at
 
 // --- P2-112: files held over Router Chat ---------------------------------------------------------------------------
 
-test "home: files held over Router Chat light its composer (138 tall, the dashed brand frame inset md, Drop anything here); over the deck it rests; taken away it rests at once" {
+test "home: files held over Router Chat light its composer (138 tall, the dashed brand frame inset md, Drop anything here, underlying pill hidden); over the deck it rests; taken away it rests at once" {
   let m = comma_app_state::AppModel::new(tasks=[])
   let t = hd_page(m)
   let c = comma_ui::colors()
@@ -210,26 +210,129 @@ test "home: files held over Router Chat light its composer (138 tall, the dashed
     }
     None
   }
+  let composer_controls_drawn = fn() -> Bool {
+    for d in t.drawn() {
+      if d.alpha > 0.05 && d.y < fy0 + fh0 + 12.0 && d.y + d.h > fy0 - 12.0 {
+        if d.ground == c.ai_input_panel_bg_input && d.h < 60.0 {
+          return true
+        }
+        if (d.ground == c.button_primary_bg || d.ground == c.bg_quaternary) && (d.w - 30.0).abs() < 1.0 && (d.h - 30.0).abs() < 1.0 {
+          return true
+        }
+      }
+    }
+    false
+  }
   // (the window's drop host says where files are held: comma_host drops.pion)
   let hold = fn(at : Option[(Double, Double)]) { m.act(comma_app_state::AppAction::FilesHeld(at)) }
-  debug_assert(shell() is None && !hd_shows(t, msg("ui_ai_drop_anything_here")), "at rest")
+  debug_assert(shell() is None && !hd_shows(t, msg("ui_ai_drop_anything_here")) && composer_controls_drawn(), "at rest")
   hold(Some((fx0 + fw0 / 2.0, fy0 - 200.0)))
   t.run_shown(250.0)
-  debug_assert(hd_shows(t, msg("ui_ai_drop_anything_here")), "Drop anything here: " + hd_words(t).join(" | "))
-  match (shell(), frame()) {
-    (Some(s), Some(f)) => {
+  debug_assert(hd_shows(t, msg("ui_ai_drop_anything_here")) && hd_shows(t, msg("ui_ai_drop_types_hint")), "Drop anything here + subtitle: " + hd_words(t).join(" | "))
+  debug_assert(!composer_controls_drawn(), "underlying compact composer pill & toolbar buttons hidden under drop overlay")
+  match (shell(), frame(), hd_drawn(t, msg("ui_ai_drop_types_hint"))) {
+    (Some(s), Some(f), Some(sub)) => {
       debug_assert(s.h >= 138.0, "the composer at least 138 tall: \{s.h}")
       debug_assert((f.x - s.x - comma_tokens::space_md).abs() < 1.0 && (s.y + s.h - (f.y + f.h) - comma_tokens::space_md).abs() < 1.0, "the dashed frame `inset-md`: \{f.x - s.x}, \{s.y + s.h - (f.y + f.h)}")
+      debug_assert(sub.y > f.y && sub.y + sub.h < f.y + f.h, "subtitle sits wholly inside dashed brand frame without bottom clipping")
     }
-    _ => debug_assert(false, "the lit composer and its dashed brand frame")
+    _ => debug_assert(false, "the lit composer, its dashed brand frame, and unclipped subtitle")
   }
   hold(None)
   t.run_shown(100.0)
-  debug_assert(shell() is None && !hd_shows(t, msg("ui_ai_drop_anything_here")), "taken away: at rest within 100ms")
+  debug_assert(shell() is None && !hd_shows(t, msg("ui_ai_drop_anything_here")) && !hd_shows(t, msg("ui_ai_drop_types_hint")) && composer_controls_drawn(), "taken away: at rest within 100ms")
   // (held over the greeting rail: Router Chat's composer is not where they go)
   hold(Some((180.0, 300.0)))
   t.run_shown(250.0)
   debug_assert(shell() is None && !hd_shows(t, msg("ui_ai_drop_anything_here")), "over the greeting rail: at rest")
+  t.dispose()
+}
+
+test "task conversation: files held over a Task light its composer (138 tall, Drop anything here + types hint, underlying controls hidden)" {
+  let m = comma_app_state::AppModel::new(
+    route=comma_app_state::Route::Tasks(comma_app_state::TasksView::Board, None, Some("t-drop")),
+    tasks=[hd_task("t-drop", "Fix composer drop UI", comma_app_state::TaskState::InProgress)],
+  )
+  let t = hd_page(m)
+  let c = comma_ui::colors()
+  let field = t.get(view::Role::TextField, label=msg("chat_composer_placeholder"))
+  let (fx0, fy0, fw0, fh0) = field.rect
+  let controls_drawn = fn() -> Bool {
+    for d in t.drawn() {
+      if d.alpha > 0.05 && d.x >= fx0 - 48.0 && d.x + d.w <= fx0 + fw0 + 80.0 && d.y < fy0 + fh0 && d.y + d.h > fy0 {
+        if (d.ground == c.button_primary_bg || d.ground == c.bg_quaternary) && (d.w - 30.0).abs() < 1.0 && (d.h - 30.0).abs() < 1.0 {
+          return true
+        }
+      }
+    }
+    false
+  }
+  debug_assert(controls_drawn(), "Task composer controls visible at rest")
+  t.hold_files(Some((fx0 + fw0 / 2.0, fy0)))
+  t.run_shown(250.0)
+  debug_assert(hd_shows(t, msg("ui_ai_drop_anything_here")) && hd_shows(t, msg("ui_ai_drop_types_hint")), "Task composer drop overlay lit: " + hd_words(t).join(" | "))
+  debug_assert(!controls_drawn(), "Task composer controls hidden while files held")
+  t.hold_files(None)
+  t.run_shown(100.0)
+  debug_assert(!hd_shows(t, msg("ui_ai_drop_anything_here")) && controls_drawn(), "Task composer restored once files taken away")
+  t.dispose()
+}
+
+test "home: while files are held over Router Chat, hidden composer buttons take no press and the field keeps focus and mid-draft caret" {
+  let m = comma_app_state::AppModel::new(tasks=[])
+  let fx = effects_of(m)
+  let t = hd_page(m)
+  let c = comma_ui::colors()
+  let add_rect = t.get(view::Role::Button, label=msg("ui_ai_add_attachment")).rect
+  let (fx0, fy0, fw0, fh0) = t.get(view::Role::TextField, label=msg("chat_composer_placeholder")).rect
+  let shell_now = fn() -> Option[view::Drawn] {
+    for d in t.drawn() {
+      if d.ground == c.ai_input_panel_bg_input && d.alpha > 0.5 && d.y < fy0 + fh0 && d.y + d.h > fy0 {
+        return Some(d)
+      }
+    }
+    None
+  }
+  let (sx0, sy0) = match shell_now() {
+    Some(s) => (s.x, s.y)
+    None => {
+      debug_assert(false, "composer shell at rest")
+      (0.0, 0.0)
+    }
+  }
+  let (add_dx, add_dy) = (add_rect.0 - sx0, add_rect.1 - sy0)
+  t.tap(fx0 + 16.0, fy0 + fh0 / 2.0)
+  t.run_shown(50.0)
+  t.type_text("ab")
+  t.key(ui::key_code_left)
+  t.run_shown(50.0)
+  let picks_before = fn() -> Int {
+    let mut n = 0
+    for e in fx {
+      if e is comma_app_state::Effect::Surface(comma_app_state::SurfaceFx::PickFilesFor(_, _)) { n += 1 }
+    }
+    n
+  }
+  let p0 = picks_before()
+  m.act(comma_app_state::AppAction::FilesHeld(Some((fx0 + fw0 / 2.0, fy0 - 200.0))))
+  t.run_shown(250.0)
+  let (sx1, sy1) = match shell_now() {
+    Some(s) => (s.x, s.y)
+    None => {
+      debug_assert(false, "expanded composer shell while files held")
+      (0.0, 0.0)
+    }
+  }
+  // Tap directly over the hidden `+` attachment button at its live shifted position inside the 138pt shell.
+  t.tap(sx1 + add_dx + add_rect.2 / 2.0, sy1 + add_dy + add_rect.3 / 2.0)
+  t.run_shown(50.0)
+  debug_assert(picks_before() == p0, "hidden Add attachment button must not fire while drop overlay is active")
+  m.act(comma_app_state::AppAction::FilesHeld(None))
+  t.run_shown(100.0)
+  // Without re-focusing, typing inserts at the preserved mid-draft caret (`a|b` -> `aXb`).
+  t.type_text("X")
+  t.run_shown(50.0)
+  debug_assert(m.draft_for("home") == "aXb", "focus and mid-draft caret preserved across drag: " + m.draft_for("home"))
   t.dispose()
 }
 

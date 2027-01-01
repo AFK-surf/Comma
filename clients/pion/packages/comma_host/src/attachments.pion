@@ -72,6 +72,18 @@ pub let IMAGE_EDGE_MAX : Int = 4096
 pub let IMAGE_PIXELS_MAX : Int = 16777216
 
 ///|
+/// Size thresholds above which opaque PNG / JPEG uploads are compacted to JPEG (quality 85) when that cuts size at
+/// least in half; smaller images stay untouched on the 0 ms header fast path.
+///|
+/// Opaque PNGs larger than this (1.0 MB) are compacted to JPEG (quality 82) when JPEG cuts size by at least 2x;
+/// smaller screenshots and any PNG with alpha < 255 or APNG stay lossless and byte-identical.
+pub let PNG_COMPACT_MIN_BYTES : Int = 1000000
+
+///|
+/// JPEGs larger than this (1.5 MB) are re-encoded at quality 82 when that cuts size by at least 2x.
+pub let JPEG_COMPACT_MIN_BYTES : Int = 1500000
+
+///|
 /// Pre-decode guard against decompression bombs: refuse to decode any image whose header claims more than 32,768 px on
 /// either side or more than 100,000,000 total pixels (~400 MiB RGBA).
 pub let IMAGE_DECODE_EDGE_MAX : Int = 32768
@@ -224,28 +236,200 @@ fn decoded(name : String, b : Bytes) -> Option[(Int, Int, FixedArray[Byte])] {
   }
 }
 
-// Whether `b` is a picture past the bounds, by its header alone (nothing decoded).
-fn wants_fitting(name : String, b : Bytes) -> Bool {
-  if !is_upload_image(name) || ext_of(name) == ".gif" {
+///|
+/// Whether `b` is an animated PNG (APNG): valid PNG signature followed by an `acTL` chunk before the first `IDAT`
+/// chunk. O(header) scan with zero pixel decoding so multi-frame APNGs stay untouched like `.gif`.
+pub fn is_animated_png(b : Bytes) -> Bool {
+  let n = b.length()
+  if n < 8 {
     return false
   }
+  if b[0].to_int() != 0x89 || b[1].to_int() != 0x50 || b[2].to_int() != 0x4E || b[3].to_int() != 0x47 ||
+    b[4].to_int() != 0x0D || b[5].to_int() != 0x0A || b[6].to_int() != 0x1A || b[7].to_int() != 0x0A {
+    return false
+  }
+  let n64 = n.to_int64()
+  let mut pos = 8
+  while pos + 12 <= n {
+    let clen = (b[pos].to_int().to_int64() << 24) |
+      (b[pos + 1].to_int().to_int64() << 16) |
+      (b[pos + 2].to_int().to_int64() << 8) |
+      b[pos + 3].to_int().to_int64()
+    if clen < 0L || pos.to_int64() + 12L + clen > n64 {
+      return false
+    }
+    let t0 = b[pos + 4].to_int()
+    let t1 = b[pos + 5].to_int()
+    let t2 = b[pos + 6].to_int()
+    let t3 = b[pos + 7].to_int()
+    // "acTL"
+    if t0 == 0x61 && t1 == 0x63 && t2 == 0x54 && t3 == 0x4C {
+      return true
+    }
+    // "IDAT" or "IEND"
+    if (t0 == 0x49 && t1 == 0x44 && t2 == 0x41 && t3 == 0x54) ||
+      (t0 == 0x49 && t1 == 0x45 && t2 == 0x4E && t3 == 0x44) {
+      return false
+    }
+    pos = pos + 12 + clen.to_int()
+  }
+  false
+}
+
+fn is_opaque_rgba(px : FixedArray[Byte]) -> Bool {
+  let mut i = 3
+  while i < px.length() {
+    if px[i].to_int() < 255 {
+      return false
+    }
+    i = i + 4
+  }
+  true
+}
+
+// Whether `b` is a picture past the bounds, by its header alone (nothing decoded).
+fn wants_fitting(name : String, b : Bytes) -> Bool {
+  let e = ext_of(name)
+  if !is_upload_image(name) || e == ".gif" || (e == ".png" && is_animated_png(b)) {
+    return false
+  }
+  let compact_min = if e == ".png" {
+    PNG_COMPACT_MIN_BYTES
+  } else if e == ".jpg" || e == ".jpeg" {
+    JPEG_COMPACT_MIN_BYTES
+  } else {
+    ATTACH_FILE_MAX
+  }
   match pixels::image_size(b) {
-    Some((w, h)) => b.length() > ATTACH_FILE_MAX || w > IMAGE_EDGE_MAX || h > IMAGE_EDGE_MAX || w.to_int64() * h.to_int64() > IMAGE_PIXELS_MAX.to_int64()
+    Some((w, h)) => b.length() > compact_min || w > IMAGE_EDGE_MAX || h > IMAGE_EDGE_MAX || w.to_int64() * h.to_int64() > IMAGE_PIXELS_MAX.to_int64()
     None => b.length() > ATTACH_FILE_MAX
   }
+}
+
+let FIT_CACHE_MAX_ENTRIES : Int = 16
+
+let FIT_CACHE_MAX_BYTES : Int = 16000000
+
+struct FitCacheEntry {
+  ext : String
+  src_len : Int
+  h1 : Int64
+  h2 : Int64
+  out_ext : String
+  out_data : String
+}
+
+let fit_image_cache : Mutex[Array[FitCacheEntry]] = Mutex::new([])
+
+// 8-byte-unrolled full-byte 128-bit digest for bounded `fit_image` memoization.
+fn bytes_digest_128(b : Bytes) -> (Int64, Int64) {
+  let mut h1 = -3750763034362895579L
+  let mut h2 = 7664345821815920749L
+  let n = b.length()
+  let mut i = 0
+  while i + 7 < n {
+    let w0 = b[i].to_int().to_int64() |
+      (b[i + 1].to_int().to_int64() << 8) |
+      (b[i + 2].to_int().to_int64() << 16) |
+      (b[i + 3].to_int().to_int64() << 24)
+    let w1 = b[i + 4].to_int().to_int64() |
+      (b[i + 5].to_int().to_int64() << 8) |
+      (b[i + 6].to_int().to_int64() << 16) |
+      (b[i + 7].to_int().to_int64() << 24)
+    h1 = (h1 ^ w0) * 1099511628211L
+    h1 = (h1 ^ w1) * 1099511628211L
+    h2 = (h2 ^ (w0 + i.to_int64() * 31L + 1L)) * 6364136223846793005L + 1442695040888963407L
+    h2 = (h2 ^ (w1 + (i + 4).to_int64() * 31L + 1L)) * 6364136223846793005L + 1442695040888963407L
+    i = i + 8
+  }
+  while i < n {
+    let x = b[i].to_int().to_int64()
+    h1 = (h1 ^ x) * 1099511628211L
+    h2 = (h2 ^ (x + i.to_int64() * 31L + 1L)) * 6364136223846793005L + 1442695040888963407L
+    i = i + 1
+  }
+  h1 = h1 ^ n.to_int64()
+  h2 = h2 ^ (n.to_int64() * -7046029254386353131L)
+  (h1, h2)
+}
+
+fn fit_cache_lookup(ext : String, src_len : Int, h1 : Int64, h2 : Int64) -> Option[(String, String)] {
+  let mut found : Option[(String, String)] = None
+  fit_image_cache.with_lock(fn(entries : Array[FitCacheEntry]) -> Unit {
+    for e in entries {
+      if e.ext == ext && e.src_len == src_len && e.h1 == h1 && e.h2 == h2 {
+        found = Some((e.out_ext, e.out_data))
+        break
+      }
+    }
+  })
+  found
+}
+
+fn fit_cache_put(ext : String, src_len : Int, h1 : Int64, h2 : Int64, out_ext : String, out_data : String) -> Unit {
+  let add_len = out_data.length()
+  if add_len > FIT_CACHE_MAX_BYTES {
+    return
+  }
+  fit_image_cache.with_lock(fn(entries : Array[FitCacheEntry]) -> Unit {
+    let mut i = 0
+    while i < entries.length() {
+      let e = entries[i]
+      if e.ext == ext && e.src_len == src_len && e.h1 == h1 && e.h2 == h2 {
+        let _ = entries.remove(i)
+      } else {
+        i = i + 1
+      }
+    }
+    let mut total = 0
+    for e in entries {
+      total = total + e.out_data.length()
+    }
+    while entries.length() >= FIT_CACHE_MAX_ENTRIES || (entries.length() > 0 && total + add_len > FIT_CACHE_MAX_BYTES) {
+      let evicted = entries.remove(0)
+      total = total - evicted.out_data.length()
+    }
+    entries.push(FitCacheEntry::{ ext, src_len, h1, h2, out_ext, out_data })
+  })
 }
 
 ///|
 /// A picture the server would refuse or could not read back, made to fit (React's `fitImageAttachment`): scaled down
 /// to `IMAGE_EDGE_MAX` on its longest edge and `IMAGE_PIXELS_MAX` pixels; a PNG stays one when that is within
-/// `ATTACH_FILE_MAX` bytes, else a JPEG (quality 85), smaller at each step (1, 0.75, 0.5, 0.35, 0.25) until it is. React
-/// keeps a picture that is not opaque as a WebP; no WebP encoder is here, so it goes over white as a JPEG. Any other
-/// file, a GIF (only its first frame would stay), and a picture that does not decode or shrink enough, as it is; given up
-/// (as it is too) once `gone`.
+/// `ATTACH_FILE_MAX` bytes, else a JPEG (quality 82), smaller at each step (1, 0.75, 0.5, 0.35, 0.25) until it is.
+/// Opaque PNGs over `PNG_COMPACT_MIN_BYTES` (and JPEGs over `JPEG_COMPACT_MIN_BYTES`) are also compacted to JPEG
+/// (quality 82) when that cuts size by at least 2x. React keeps a picture that is not opaque as a WebP; no WebP
+/// encoder is here, so it goes over white as a JPEG. Any other file, a GIF (only its first frame would stay), and a
+/// picture that does not decode or shrink enough, as it is; given up (as it is too) once `gone`.
 pub fn fit_image(name : String, b : Bytes, gone~ : () -> Bool = fn() { false }) -> (String, Bytes) {
-  if !wants_fitting(name, b) {
+  if !wants_fitting(name, b) || gone() {
     return (name, b)
   }
+  let src_ext = ext_of(name)
+  let (h1, h2) = bytes_digest_128(b)
+  match fit_cache_lookup(src_ext, b.length(), h1, h2) {
+    Some((cached_ext, cached_data)) =>
+      if cached_data.length() == 0 {
+        return (name, b)
+      } else if !gone() {
+        return (renamed(name, cached_ext), cached_data.to_bytes())
+      } else {
+        return (name, b)
+      }
+    None => ()
+  }
+  let (out_name, out_bytes) = fit_image_uncached(name, b, gone~)
+  if !gone() {
+    if physical_equal(out_bytes, b) {
+      fit_cache_put(src_ext, b.length(), h1, h2, "", "")
+    } else {
+      fit_cache_put(src_ext, b.length(), h1, h2, ext_of(out_name), out_bytes.to_string())
+    }
+  }
+  (out_name, out_bytes)
+}
+
+fn fit_image_uncached(name : String, b : Bytes, gone~ : () -> Bool = fn() { false }) -> (String, Bytes) {
   match pixels::image_size(b) {
     Some((hw, hh)) =>
       if hw <= 0 || hh <= 0 || hw > IMAGE_DECODE_EDGE_MAX || hh > IMAGE_DECODE_EDGE_MAX || hw.to_int64() * hh.to_int64() > IMAGE_DECODE_PIXELS_MAX {
@@ -271,6 +455,12 @@ pub fn fit_image(name : String, b : Bytes, gone~ : () -> Bool = fn() { false }) 
     fit = by_pixels
   }
   if fit >= 1.0 && b.length() <= ATTACH_FILE_MAX {
+    if !gone() && is_opaque_rgba(px) {
+      let jpeg = pixels::jpeg(sw, sh, px, quality=82)
+      if jpeg.length() > 0 && jpeg.length() <= ATTACH_FILE_MAX && jpeg.length() * 2 <= b.length() {
+        return (renamed(name, ".jpg"), jpeg)
+      }
+    }
     return (name, b)
   }
   let w = scaled(sw, fit)
@@ -279,6 +469,12 @@ pub fn fit_image(name : String, b : Bytes, gone~ : () -> Bool = fn() { false }) 
   if ext_of(name) == ".png" {
     let png = pixels::png(w, h, unpremultiplied(at_fit))
     if png.length() <= ATTACH_FILE_MAX {
+      if png.length() > PNG_COMPACT_MIN_BYTES && !gone() && is_opaque_rgba(px) {
+        let jpeg = pixels::jpeg(w, h, over_white(at_fit), quality=82)
+        if jpeg.length() > 0 && jpeg.length() <= ATTACH_FILE_MAX && jpeg.length() * 2 <= png.length() {
+          return (renamed(name, ".jpg"), jpeg)
+        }
+      }
       return (renamed(name, ".png"), png)
     }
   }
@@ -289,7 +485,7 @@ pub fn fit_image(name : String, b : Bytes, gone~ : () -> Bool = fn() { false }) 
     let sw2 = scaled(sw, fit * scale)
     let sh2 = scaled(sh, fit * scale)
     let step = if scale == 1.0 { at_fit } else { drawn(sw, sh, px, sw2, sh2) }
-    let jpeg = pixels::jpeg(sw2, sh2, over_white(step), quality=85)
+    let jpeg = pixels::jpeg(sw2, sh2, over_white(step), quality=82)
     if jpeg.length() <= ATTACH_FILE_MAX {
       return (renamed(name, ".jpg"), jpeg)
     }
@@ -596,6 +792,9 @@ pub enum FilesEv {
   // allowing the upload itself to stream directly from disk via 1-RTT `Effect::HttpFile`.
   FittedUnchanged(Int, String, String)
   HeldRead(Int, String, Result[String, Option[Refusal]])
+  // Host-held camera photo was read cleanly (handle already released) but JPEG transcoding failed:
+  // carries the bounded original bytes back so in-place RetryAttachment can re-attempt transcoding.
+  HeldPhotoRetryable(Int, String, String, Refusal)
   OfficeRead(Int, comma_app::OfficeSaid)
   Compared(Int, comma_app::CompareSaid)
   FolderRead(Int, ImmArray[String], ImmArray[String], Int)
@@ -769,6 +968,44 @@ pub fn files_step_with(read_file : (String, Int64) -> Result[Bytes, String], cmd
             _ => emit(FilesEv::HeldRead(id, name, Err(Some(Refusal::NotConverted(name)))))
           }
         _ => emit(FilesEv::HeldRead(id, name, Err(Some(Refusal::Incomplete(name)))))
+      }
+    }
+    FilesCmd::ReadHeld(id, name, hid, expected_size, max_bytes, gone) => {
+      if gone.load() != 0 {
+        hostapi::picked_release(hid)
+        emit(FilesEv::HeldRead(id, name, Err(None)))
+        return
+      }
+      match read_held_bounded_with(hid, name, expected_size, max_bytes, fn() { gone.load() != 0 }) {
+        Ok(raw) => {
+          if gone.load() != 0 {
+            emit(FilesEv::HeldRead(id, name, Err(None)))
+            return
+          }
+          if comma_app_state::is_camera_photo(name) {
+            match jpeg(raw) {
+              Some(b) if b.length() > 0 && b.length() <= ATTACH_FILE_MAX => emit(FilesEv::HeldRead(id, jpeg_name(name), Ok(b.to_string())))
+              _ =>
+                if raw.length() > 0 && raw.length() <= ATTACH_FILE_MAX {
+                  emit(FilesEv::HeldPhotoRetryable(id, name, raw.to_string(), Refusal::NotConverted(name)))
+                } else {
+                  emit(FilesEv::HeldRead(id, name, Err(Some(Refusal::NotConverted(name)))))
+                }
+            }
+            return
+          }
+          let (n, b) = if wants_fitting(name, raw) {
+            fit_image(name, raw, gone=fn() { gone.load() != 0 })
+          } else {
+            (name, raw)
+          }
+          if gone.load() != 0 {
+            emit(FilesEv::HeldRead(id, name, Err(None)))
+          } else {
+            emit(FilesEv::HeldRead(id, n, Ok(b.to_string())))
+          }
+        }
+        Err(r) => emit(FilesEv::HeldRead(id, name, Err(r)))
       }
     }
     // (a path said to be empty may be one the system could not look at, as a drop says both: opened here, and refused
@@ -1035,6 +1272,9 @@ fn files_host_pending(thread : String) -> (Int, Int, Int64) {
     return (0, 0, 0L)
   }
   let h = files_hosts[0]
+  if thread == comma_app_state::new_task_thread {
+    h.prune_stale_new_task()
+  }
   let mut n = 0
   let mut local = 0
   let mut bytes = 0L
@@ -1084,6 +1324,7 @@ enum BatchTarget {
 // was refused; `ended` told once none is left.
 struct TakenBatch {
   thread : String
+  new_task_key : String
   target : BatchTarget
   workspace : String
   account : String
@@ -1132,6 +1373,9 @@ fn thread_attach_count(m : comma_app_state::AppModel, thread : String) -> Int {
 }
 
 fn keep_refusals(bridge : comma_bridge::Bridge, thread : String, refused : Array[Refusal]) -> Unit {
+  if thread == comma_app_state::new_task_thread && refused.length() > 0 {
+    bridge.act(comma_app_state::AppAction::NewTaskCancelAwaited)
+  }
   let rows : Array[(String, String)] = []
   for r in refused {
     let name = match r {
@@ -1193,6 +1437,7 @@ fn FilesHost::make_held(self : FilesHost, p : comma_bridge::HeldPhoto) -> Unit {
   self.next = self.next + 1
   self.batches.push(TakenBatch::{
     thread: p.thread,
+    new_task_key: self.new_task_key_for(p.thread),
     target: BatchTarget::HeldPhoto(p.key),
     workspace: self.workspace_for(p.thread),
     account: self.account(),
@@ -1235,12 +1480,16 @@ fn FilesHost::fail_overdue_photos(self : FilesHost) -> Unit {
         continue
       }
       f.gone.store(1)
+      release_pending_held(f)
       if self.fitting == f.id { self.fitting = 0 }
       f.refusal = Some(Refusal::NotConverted(f.name))
       f.held_failed = true
       f.reserved_bytes = 0L
       f.phase = FilePhase::FileReady
       failed = true
+      if b.thread == comma_app_state::new_task_thread && b.new_task_key == self.new_task_key_for(b.thread) {
+        self.bridge.act(comma_app_state::AppAction::NewTaskCancelAwaited)
+      }
     }
   }
   if failed { self.send_next() }
@@ -1331,8 +1580,10 @@ pub fn take_files_for(bridge : comma_bridge::Bridge, thread : String, given : Ar
     return
   }
   keep_refusals(bridge, thread, pre.refused)
+  bridge.prewarm_http()
   let h = files_hosts[0]
-  let batch = TakenBatch::{ thread, target: BatchTarget::AttachThread(thread), workspace: h.workspace_for(thread), account: h.account(), files: [], refused: pre.refused, attached: false, reported: pre.refused.length(), submitted: false, local_over_total: false, ended }
+  h.prune_stale_new_task()
+  let batch = TakenBatch::{ thread, new_task_key: h.new_task_key_for(thread), target: BatchTarget::AttachThread(thread), workspace: h.workspace_for(thread), account: h.account(), files: [], refused: pre.refused, attached: false, reported: pre.refused.length(), submitted: false, local_over_total: false, ended }
   for f in pre.taken {
     h.next = h.next + 1
     let _ = h.bridge.model.note_attachment_order(preparing_key(h.next))
@@ -1422,16 +1673,18 @@ fn FilesHost::look_first(self : FilesHost, thread : String, paths : Array[ui::Dr
     let _ = m.note_attachment_order(key)
     keys.set(p.path, key)
   }
-  let account = self.account()
-  let workspace = self.workspace()
+  let intake_scope = capture_intake_scope(self.bridge, thread)
   self.next = self.next + 1
   let id = self.next
   let intake = comma_app_state::look_intake(id)
   self.looks.set(id, fn(sizes : Array[Int64]) {
-    let signed_out = signals::untracked(fn() { m.route.get() }) == comma_app_state::Route::Login
-    if signed_out || self.workspace() != workspace || self.account() != account {
+    if !intake_scope_valid(self.bridge, intake_scope) {
+      let nt_stale = thread == comma_app_state::new_task_thread && intake_scope.new_task_key != new_task_key_of(m, thread)
       forget_orders(m, keys)
       end_intake(m, intake, false)
+      if nt_stale {
+        ended(false, [])
+      }
       return
     }
     end_intake(m, intake, self.take_looked(thread, paths, looked, sizes, keys, ended))
@@ -1583,8 +1836,10 @@ fn take_upload_paths(bridge : comma_bridge::Bridge, thread : String, paths : Arr
     ended(true, refused)
     return all_taken
   }
+  bridge.prewarm_http()
   let h = files_hosts[0]
-  let batch = TakenBatch::{ thread, target: BatchTarget::AttachThread(thread), workspace: h.workspace_for(thread), account: h.account(), files: [], refused, attached: false, reported: refused.length(), submitted: false, local_over_total: false, ended }
+  h.prune_stale_new_task()
+  let batch = TakenBatch::{ thread, new_task_key: h.new_task_key_for(thread), target: BatchTarget::AttachThread(thread), workspace: h.workspace_for(thread), account: h.account(), files: [], refused, attached: false, reported: refused.length(), submitted: false, local_over_total: false, ended }
   for i, f in admitted {
     h.next = h.next + 1
     m.transfer_attachment_order(admitted_keys[i], preparing_key(h.next))
@@ -1623,6 +1878,7 @@ pub fn rebind_file_bytes(bridge : comma_bridge::Bridge, conv : String, crid : St
   h.next = h.next + 1
   let batch = TakenBatch::{
     thread: conv,
+    new_task_key: "",
     target: BatchTarget::RebindSend(conv, crid, att_id),
     workspace: h.workspace(),
     account: h.account(),
@@ -1667,6 +1923,7 @@ pub fn rebind_file_path(bridge : comma_bridge::Bridge, conv : String, crid : Str
   h.next = h.next + 1
   let batch = TakenBatch::{
     thread: conv,
+    new_task_key: "",
     target: BatchTarget::RebindSend(conv, crid, att_id),
     workspace: h.workspace(),
     account: h.account(),
@@ -1703,8 +1960,12 @@ fn enqueue_held_attachments(
     return
   }
   let h = files_hosts[0]
+  h.bridge.prewarm_http()
+  h.prune_stale_new_task()
+  let photos = makes_jpegs(h.bridge, thread)
   let batch = TakenBatch::{
     thread,
+    new_task_key: h.new_task_key_for(thread),
     target: BatchTarget::AttachThread(thread),
     workspace: h.workspace_for(thread),
     account: h.account(),
@@ -1730,6 +1991,7 @@ fn enqueue_held_attachments(
       expected_size~,
       max_bytes~,
       reserved_bytes=if expected_size > 0L { expected_size } else { 0L },
+      photo=photos && comma_app_state::is_camera_photo(name),
     ))
   }
   match comma_app_state::quick_chat_thread_workspace(thread) {
@@ -1759,6 +2021,7 @@ fn rebind_file_held(
   let disp_size = if expected_size > 0L { expected_size } else { 1L }
   let batch = TakenBatch::{
     thread: conv,
+    new_task_key: "",
     target: BatchTarget::RebindSend(conv, crid, att_id),
     workspace: h.workspace(),
     account: h.account(),
@@ -1802,19 +2065,105 @@ fn FilesHost::in_flight_bytes_excluding(self : FilesHost, skip_id : Int) -> Int6
   total
 }
 
+// Unified async intake boundary shared across ClipboardHost, PickWait, and FilesHost so every async OS read
+// (clipboard, file picker, stat look, background fit/transcode) validates the exact same (account, workspace, draft) scope.
+struct IntakeScope {
+  thread : String
+  workspace : String
+  account : String
+  new_task_key : String
+}
+
+fn empty_intake_scope() -> IntakeScope {
+  IntakeScope::{ thread: "", workspace: "", account: "", new_task_key: "" }
+}
+
+fn workspace_for_thread(m : comma_app_state::AppModel, thread : String) -> String {
+  match comma_app_state::quick_chat_thread_workspace(thread) {
+    Some(ws) if ws != "" => ws
+    _ => signals::untracked(fn() { m.ui.workspace_id.get() })
+  }
+}
+
+fn new_task_key_of(m : comma_app_state::AppModel, thread : String) -> String {
+  if thread != comma_app_state::new_task_thread {
+    return ""
+  }
+  match signals::untracked(fn() { m.new_task.get() }) {
+    Some(d) => d.key
+    None => ""
+  }
+}
+
+fn capture_intake_scope(bridge : comma_bridge::Bridge, thread : String) -> IntakeScope {
+  let m = bridge.model
+  IntakeScope::{
+    thread,
+    workspace: workspace_for_thread(m, thread),
+    account: signals::untracked(fn() { m.account.get().email }),
+    new_task_key: new_task_key_of(m, thread),
+  }
+}
+
+fn intake_scope_valid(bridge : comma_bridge::Bridge, sc : IntakeScope) -> Bool {
+  let m = bridge.model
+  if signals::untracked(fn() { m.route.get() }) == comma_app_state::Route::Login {
+    return false
+  }
+  let cur_ws = if comma_app_state::quick_chat_thread_workspace(sc.thread).is_some() {
+    signals::untracked(fn() { m.quick_chat_workspace() })
+  } else {
+    signals::untracked(fn() { m.ui.workspace_id.get() })
+  }
+  let cur_acct = signals::untracked(fn() { m.account.get().email })
+  if (sc.workspace != "" && sc.workspace != cur_ws) || (sc.account != "" && sc.account != cur_acct) {
+    return false
+  }
+  sc.thread != comma_app_state::new_task_thread || sc.new_task_key == new_task_key_of(m, sc.thread)
+}
+
 fn FilesHost::workspace(self : FilesHost) -> String {
   signals::untracked(fn() { self.bridge.model.ui.workspace_id.get() })
 }
 
 fn FilesHost::workspace_for(self : FilesHost, thread : String) -> String {
-  match comma_app_state::quick_chat_thread_workspace(thread) {
-    Some(ws) if ws != "" => ws
-    _ => self.workspace()
-  }
+  workspace_for_thread(self.bridge.model, thread)
 }
 
 fn FilesHost::account(self : FilesHost) -> String {
   signals::untracked(fn() { self.bridge.model.account.get().email })
+}
+
+fn FilesHost::new_task_key_for(self : FilesHost, thread : String) -> String {
+  new_task_key_of(self.bridge.model, thread)
+}
+
+// Discards any pending New Task batches bound to an older/closed draft so preparing images never bleed into a reopened draft.
+fn FilesHost::prune_stale_new_task(self : FilesHost) -> Unit {
+  if self.batches.length() == 0 {
+    return
+  }
+  let cur_key = self.new_task_key_for(comma_app_state::new_task_thread)
+  let keep : Array[TakenBatch] = []
+  let mut pruned = false
+  for b in self.batches {
+    if b.thread == comma_app_state::new_task_thread && b.new_task_key != cur_key {
+      for f in b.files {
+        if self.fitting == f.id { self.fitting = 0 }
+        self.bridge.model.forget_attachment_order(preparing_key(f.id))
+        self.give_up(b, f)
+      }
+      pruned = true
+    } else {
+      keep.push(b)
+    }
+  }
+  if pruned {
+    self.batches.clear()
+    self.batches.extend(keep)
+    self.say()
+    self.send_next()
+  }
 }
 
 fn preparing_key(id : Int) -> String {
@@ -1836,11 +2185,15 @@ fn FilesHost::mark_submitted(self : FilesHost, keys : Array[String]) -> Unit {
 // The files on their way told to the composers (only composer-attached batches; never re-select jobs for old sends).
 fn FilesHost::say(self : FilesHost) -> Unit {
   let out : Array[comma_app::PreparingFile] = []
+  let mut has_nt = false
   for b in self.batches {
     match b.target {
       BatchTarget::AttachThread(_) => {
         for f in b.files {
           if !f.name.ends_with("/") {
+            if b.thread == comma_app_state::new_task_thread {
+              has_nt = true
+            }
             out.push(comma_app::PreparingFile::{ thread: b.thread, key: preparing_key(f.id), name: f.name, size: f.size })
           }
         }
@@ -1850,6 +2203,9 @@ fn FilesHost::say(self : FilesHost) -> Unit {
     }
   }
   comma_app::set_preparing_files(out)
+  if signals::untracked(fn() { self.bridge.model.new_task_preparing.get() }) != has_nt {
+    self.bridge.act(comma_app_state::AppAction::NewTaskPreparing(has_nt))
+  }
 }
 
 // The next picture to the worker, one at a time: an Office file opened meanwhile waits for one of them at most, and one let
@@ -2018,6 +2374,24 @@ fn FilesHost::heard(self : FilesHost, ev : FilesEv) -> Unit {
       self.send_next()
       ui::wake_after(1.0)
     }
+    FilesEv::HeldPhotoRetryable(id, name, raw_str, refusal) => {
+      if self.fitting == id { self.fitting = 0 }
+      for b in self.batches {
+        for f in b.files {
+          if f.id == id {
+            f.held = 0
+            f.name = name
+            f.bytes = raw_str.to_bytes()
+            f.reserved_bytes = 0L
+            f.held_failed = true
+            f.refusal = Some(refusal)
+            f.phase = FilePhase::FileReady
+          }
+        }
+      }
+      self.send_next()
+      ui::wake_after(1.0)
+    }
   }
 }
 
@@ -2046,6 +2420,10 @@ fn FilesHost::let_go(self : FilesHost, key : String) -> Unit {
 // Before each frame: what is ready goes on its message, in order; what was for another account's or workspace's message
 // by now is let go of.
 fn FilesHost::tick(self : FilesHost) -> Unit {
+  if self.batches.length() == 0 {
+    return
+  }
+  self.prune_stale_new_task()
   if self.batches.length() == 0 {
     return
   }
@@ -2078,6 +2456,9 @@ fn FilesHost::tick(self : FilesHost) -> Unit {
       b.files.clear()
       let mut i = 0
       if rest[0].held_failed {
+        if b.thread == comma_app_state::new_task_thread && b.new_task_key == self.new_task_key_for(b.thread) {
+          self.bridge.act(comma_app_state::AppAction::NewTaskCancelAwaited)
+        }
         if self.photo_failed(b, rest[0]) { rowed = b.refused.length() - 1 }
         i = 1
       } else {
@@ -2150,6 +2531,9 @@ fn FilesHost::tick(self : FilesHost) -> Unit {
 // `f` of `b` could not be had: a message sent with it fails; a camera photo stays on the message it was put on, failed,
 // to be tried again. Whether it has its row there, its refusal the batch's last.
 fn FilesHost::photo_failed(self : FilesHost, b : TakenBatch, f : TakenFile) -> Bool {
+  if b.thread == comma_app_state::new_task_thread && b.new_task_key == self.new_task_key_for(b.thread) {
+    self.bridge.act(comma_app_state::AppAction::NewTaskCancelAwaited)
+  }
   let words = match f.refusal {
     Some(Refusal::NotConverted(_)) | None => comma_app::msg("chat_upload_failed")
     Some(r) => refusal_words([r])
@@ -2163,7 +2547,8 @@ fn FilesHost::photo_failed(self : FilesHost, b : TakenBatch, f : TakenFile) -> B
     BatchTarget::AttachThread(_) if f.refusal is Some(r) => {
       b.refused.push(r)
       if !f.submitted && !self.bridge.has_queued_upload(pk) {
-        self.bridge.hold_unmade_photo(comma_bridge::HeldPhoto::{ key: pk, thread: b.thread, name: f.name, size: f.size, bytes: f.bytes, path: f.path }, words)
+        let sz = if f.bytes.length() > 0 { f.bytes.length().to_int64() } else { f.size }
+        self.bridge.hold_unmade_photo(comma_bridge::HeldPhoto::{ key: pk, thread: b.thread, name: f.name, size: sz, bytes: f.bytes, path: f.path }, words)
         return true
       }
     }
@@ -2272,8 +2657,13 @@ fn FilesHost::attach(self : FilesHost, b : TakenBatch, f : TakenFile) -> Unit {
   for x in signals::untracked(fn() { m.attachments_for(b.thread) }) {
     before_ids.push(x.id)
   }
+  let before_pasted : Array[String] = []
+  for x in signals::untracked(fn() { m.pasted_for(b.thread) }).items {
+    before_pasted.push(x.key)
+  }
   b.attached = true
   self.bridge.picked_for(b.thread, comma_app_state::PickFor::PickAttach, a.taken)
+  let mut transferred = false
   for x in signals::untracked(fn() { m.attachments_for(b.thread) }) {
     if !before_ids.contains(x.id) {
       let picked_k = comma_app_state::picked_key(x.id)
@@ -2281,7 +2671,16 @@ fn FilesHost::attach(self : FilesHost, b : TakenBatch, f : TakenFile) -> Unit {
       if comma_app_state::quick_chat_thread_workspace(b.thread).is_some() {
         self.bridge.note_quick_chat_prep_alias(pk, picked_k)
       }
+      transferred = true
       break
+    }
+  }
+  if !transferred {
+    for x in signals::untracked(fn() { m.pasted_for(b.thread) }).items {
+      if !before_pasted.contains(x.key) {
+        m.transfer_attachment_order(pk, x.key)
+        break
+      }
     }
   }
 }

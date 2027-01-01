@@ -46,8 +46,7 @@ defmodule CommaWeb.ProactiveFirstAudit do
     ProactiveOtpFastPath,
     ProactiveSourceError,
     ProactiveTrust,
-    RecommendationRenderer,
-    RecommendationRuntime
+    RecommendationRenderer
   }
 
   alias SalixAgent.ModelChoice
@@ -419,19 +418,25 @@ defmodule CommaWeb.ProactiveFirstAudit do
           fun.(messages, max_tokens: @llm_max_tokens, timeout_ms: @llm_timeout_ms)
 
         _ ->
-          with {:ok, model} <- RecommendationRuntime.model(workspace["router_agent_id"]),
-               true <- ModelChoice.value?(model) do
-            RecommendationRenderer.run_json_judgment(
-              workspace,
-              model,
-              messages,
-              @llm_max_tokens,
-              @llm_timeout_ms,
-              "first_audit"
-            )
-          else
-            _ -> {:error, :recommendation_model_unavailable}
-          end
+          CommaWeb.ProactiveModel.run_with_fallback(
+            workspace,
+            @llm_timeout_ms,
+            fn model, remaining_ms ->
+              if ModelChoice.value?(model) do
+                RecommendationRenderer.run_json_judgment(
+                  workspace,
+                  model,
+                  messages,
+                  @llm_max_tokens,
+                  remaining_ms,
+                  "first_audit"
+                )
+              else
+                {:error, :recommendation_model_unavailable}
+              end
+            end,
+            caller: "proactive_first_audit"
+          )
       end
 
     case selection_result do

@@ -824,10 +824,10 @@ pub fn question_card(parent : view::View, m : comma_app_state::AppModel, c : com
           if !card.alive() {
             return
           }
-          // Only steal focus and scroll into sight when the thread is at/following its foot; mounting a historical
-          // open QuestionCard while scrolling up must never hijack focus or jump the viewport.
+          // Only steal focus and scroll into sight when the thread is truly at its foot (not capped at a sent turn's
+          // top or scrolled up browsing history).
           match card.scroll_holding() {
-            Some(sc) if !sc.follows_now() && !sc.at_foot_now() => return
+            Some(sc) if !sc.at_foot_now() => return
             _ => ()
           }
           let from = match came.v {
@@ -1590,7 +1590,30 @@ pub fn agent_request_card(parent : view::View, m : comma_app_state::AppModel, a 
       if a.status == "pending" && seconds.get() == 0 { comma_app_state::AskEnd::AskExpired } else { a.end(0L) }
     }
     let open = fn() { end() == comma_app_state::AskEnd::AskOpen }
-    let morph = agent_morph(slot, open, compact=a.kind is comma_app_state::AskKind::AskTaskCreate(_, _, _))
+    let browser_mount_id = match a.kind {
+      comma_app_state::AskKind::AskBrowserControl(_, _, _) => {
+        ab_card_mount_serial.v = ab_card_mount_serial.v + 1
+        ab_card_mount_serial.v
+      }
+      _ => 0
+    }
+    let hide_outer_edge = fn() -> Bool {
+      if !open() {
+        return false
+      }
+      match a.kind {
+        comma_app_state::AskKind::AskBrowserControl(agent_id, session_id, _) => {
+          let st = m.agent_browser.get()
+          let same = match st.binding {
+            Some(b) => b.agent_id == agent_id && b.session_id == session_id
+            None => false
+          }
+          same && st.place == comma_app_state::AgentBrowserPlace::Inline && st.active_inline_mount_id == browser_mount_id
+        }
+        _ => false
+      }
+    }
+    let morph = agent_morph(slot, open, compact=a.kind is comma_app_state::AskKind::AskTaskCreate(_, _, _), hide_edge=hide_outer_edge)
     let slot = morph.body
     morph.panel(open, fn(card : view::View) -> Unit {
       let _ = card.says(view::Live::Is(Some(view::said(view::Role::Group, label=a.title))))
@@ -1792,8 +1815,7 @@ pub fn agent_request_card(parent : view::View, m : comma_app_state::AppModel, a 
               }
             }
           }
-          ab_card_mount_serial.v = ab_card_mount_serial.v + 1
-          let my_mount_id = ab_card_mount_serial.v
+          let my_mount_id = browser_mount_id
           let opened_binding : signals::Ref[Option[comma_app_state::AgentBrowserBinding]] = signals::ref_new(None)
           card.reacts(
             fn() { find_binding(m.agent_browser.get()) },
@@ -3686,7 +3708,7 @@ fn forward_people_picker(parent : view::View, layer : comma_ui::Layer, m : comma
 // AgentCard.tsx: measure the new shape independently of the clipping viewport.
 // Swap the text in one tree; a receipt never paints over a live question.
 // `compact` (`.comma-agent-card[data-compact]`: `width: container-xs`): narrower while open, its receipt as wide as any.
-fn agent_morph(slot : view::View, open : () -> Bool, compact~ : Bool = false) -> AgentMorph {
+fn agent_morph(slot : view::View, open : () -> Bool, compact~ : Bool = false, hide_edge~ : () -> Bool = fn() { false }) -> AgentMorph {
   let surface = comma_ui::eased_by(slot, open, agent_fold_ms, comma_tokens::ease_drawer)
   let share = fn() { if ui::reduced_motion() { if open() { 1.0 } else { 0.0 } } else { surface.shown(slot) } }
   let wide = fn() { Some(if compact && open() { comma_tokens::width_xs } else { comma_tokens::width_md }) }
@@ -3694,7 +3716,7 @@ fn agent_morph(slot : view::View, open : () -> Bool, compact~ : Bool = false) ->
   let ground = fn() { let c = comma_ui::colors(); comma_ui::mix(c.bg_popup_secondary, share(), c.bg_secondary) }
   comma_ui::face(slot, fn() { comma_tokens::radius_xl + (comma_tokens::radius_2xl - comma_tokens::radius_xl) * share() },
     ground,
-    edge=fn() { let c = comma_ui::colors(); (comma_tokens::border_width_default, comma_ui::mix(c.border_primary, share(), c.border_secondary)) },
+    edge=fn() { let c = comma_ui::colors(); (if hide_edge() { 0.0 } else { comma_tokens::border_width_default }, comma_ui::mix(c.border_primary, share(), c.border_secondary)) },
     shadow=fn() {
       let layers : Array[comma_tokens::ShadowLayer] = []
       let p = share()

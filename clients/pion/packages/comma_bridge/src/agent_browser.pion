@@ -175,10 +175,12 @@ fn Bridge::agent_browser_from_core(self : Bridge) -> Unit {
       }
       // Fallback when backend enters `handoff_pending` before/without a `browser_control` request card:
       // auto-open Inline in the chat column once per browser session (never auto-pop Floating).
+      // On Home (which has no header trigger and no inline Hide button), re-open on return while still `handoff_pending`.
       if b.control == "handoff_pending" {
         let bkey = ws_now + ":" + b.agent_id + ":" + b.session_id
+        let on_home = signals::untracked(fn() { self.model.route.get() }) == comma_app_state::Route::Home
         let cur_after = signals::untracked(fn() { self.model.agent_browser.get() })
-        if cur_after.place == comma_app_state::AgentBrowserPlace::Closed && cur_after.active_inline is None && !self.auto_opened_browsers.contains(bkey) {
+        if cur_after.place == comma_app_state::AgentBrowserPlace::Closed && cur_after.active_inline is None && (on_home || !self.auto_opened_browsers.contains(bkey)) {
           self.auto_opened_browsers.set(bkey, true)
           self.model_do(comma_app_state::AppAction::AgentBrowser(comma_app_state::AgentBrowserAct::OpenFromHeader))
         }

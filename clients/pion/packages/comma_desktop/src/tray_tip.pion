@@ -1,0 +1,725 @@
+// macOS menu bar icon hover tooltip (`comma_desktop`):
+// - Pure dwell / dismissal / suppression state machine (`TrayTipState`): 500 ms dwell on fresh enter while idle,
+//   125 ms animated exit on pointer leave, instant hide + sticky suppression on dismiss (status item press or
+//   `display_changed` anchor invalidation) or busy until leave + re-enter; when `tip_on` becomes false, clears
+//   `hovered`/`suppressed` and hides immediately without backfilling when re-enabled;
+// - Pure screen-edge placement (`tray_tip_placement`): horizontally centered under the status item icon
+//   (`ev.y + ev.h + TRAY_EDGE_GAP`), clamped >= 8 pt from work-area left/right edges when work area is known, with
+//   unclamped window-local scale origin `origin_x = icon_cx - win_x` on the bubble top edge (`bubble_y`);
+// - Dedicated non-activating borderless clear status-level `MBPanel` (`TrayTipHost`) with `ignoresMouseEvents: true`
+//   and explicit `dismissOnOutsideClick: false` (so the host installs no outside-click monitor), not a root `Layer`:
+//   the menu bar icon lies outside every app window, where no root `Layer` can draw. It is lazily created on first
+//   show and repositioned on every warm show; between shows the window is only hidden: its ID and view tree are kept
+//   (whether GPU backing resources stay allocated while hidden is up to the host);
+// - Single-shot monotonic wake scheduling (`sync_wake`): during exit + re-enter, both the exit deadline and the new
+//   500 ms dwell deadline can coexist in state, and only the earlier one is armed on the WakeHub slot (`wake_at(due)`);
+//   cancels via `wake_cancel()` when disarmed before due;
+// - Permanent three-layer view tree (`anchor` centered on `origin_x` -> `grow` scaling about `(0.5, 0.0)` -> bubble `t`
+//   offset to `bubble_x` with `comma_ui::Fade` opacity): measures natural width inside `tooltip_max_width`, gates
+//   initial entrance on `placed_sig`, keeps exact scale origin even when edge-clamped or outside bubble edges, and
+//   under reduced motion fades opacity over 150 / 125 ms without scaling (`scale = 1.0`).
+
+import "comma_app"
+import "comma_host"
+import "comma_tokens"
+import "comma_ui"
+import "hostapi"
+import "signals"
+import "ui"
+import "view"
+
+///|
+/// Window kind identity for the macOS menu bar hover tooltip (`comma_host::window_kind("tray-tip", ...)`).
+pub let TRAY_TIP_WHAT : String = "tray-tip:bubble"
+
+///|
+/// Hover dwell before the menu bar tooltip appears (ms).
+pub let TRAY_TIP_DWELL_MS : Int64 = 500L
+
+///|
+/// Extra margin around the tooltip bubble inside its transparent window for `shadow_xs` + hairline border
+/// on the left, right, and bottom edges. `comma_tokens::shadow_xs` has `x: 0, y: 1, blur: 2, spread: 0`
+/// (reaches at most `y + blur = 3 pt` below and `2 pt` on the sides), well within `12.0 pt`; matches
+/// the tray menu's `comma_app::TRAY_SHADOW_PAD` (`12.0`).
+pub let TRAY_TIP_SHADOW_PAD : Double = 12.0
+
+///|
+/// Top shadow margin inside the tooltip window: capped at `TRAY_EDGE_GAP` (4 pt) so the window's top edge
+/// (`win_y >= ev.y + ev.h`) never overlaps the status bar icon rect.
+pub let TRAY_TIP_TOP_PAD : Double = TRAY_EDGE_GAP
+
+///|
+/// Two-row tooltip bubble height derived from tokens (`space_md * 2 + type_mini.line * 2 + space_xxs` = 54 pt).
+pub let TRAY_TIP_HEIGHT : Double = comma_tokens::space_md * 2.0 + comma_tokens::type_mini.line * 2.0 + comma_tokens::space_xxs
+
+// Exit hide grace after `ms_tooltip_exit` finishes: +10 ms (> 1 frame at 120 Hz = 8.3 ms) margin after the fade curve
+// completes; does not guarantee the final frame has already presented (a stalled main thread hides later, never earlier).
+fn tray_tip_exit_hide_ms() -> Int64 {
+  comma_tokens::ms_tooltip_exit.to_int().to_int64() + 10L
+}
+
+///|
+/// Current eligibility and busy flags fed into `TrayTipState`.
+#derive(Eq)
+pub struct TrayTipCond {
+  pub tip_on : Bool
+  pub busy : Bool
+}
+
+///|
+/// Effect returned by a pure `TrayTipState` transition.
+pub enum TrayTipAction {
+  Noop
+  Show(hostapi::TrayHover)
+  Move(hostapi::TrayHover)
+  HideAnimated
+  HideInstant
+}
+
+fn tray_hover_same_rect(a : hostapi::TrayHover, b : hostapi::TrayHover) -> Bool {
+  a.x == b.x && a.y == b.y && a.w == b.w && a.h == b.h &&
+  a.work_x == b.work_x && a.work_y == b.work_y && a.work_w == b.work_w && a.work_h == b.work_h &&
+  a.scale == b.scale
+}
+
+///|
+/// Pure state machine for the macOS menu bar hover tooltip (zero IO, deterministic under any clock).
+pub struct TrayTipState {
+  pub mut hovered : Bool
+  pub mut suppressed : Bool
+  pub mut pending_at_ms : Int64
+  pub mut visible : Bool
+  pub mut anchor : Option[hostapi::TrayHover]
+}
+
+pub fn TrayTipState::new() -> TrayTipState {
+  TrayTipState::{
+    hovered: false,
+    suppressed: false,
+    pending_at_ms: -1L,
+    visible: false,
+    anchor: None,
+  }
+}
+
+///|
+/// Handles a `hostapi::TrayHover` enter/exit event at `now_ms`.
+pub fn TrayTipState::on_hover(self : TrayTipState, ev : hostapi::TrayHover, cond : TrayTipCond, now_ms : Int64) -> TrayTipAction {
+  if !cond.tip_on {
+    self.hovered = false
+    self.suppressed = false
+    self.pending_at_ms = -1L
+    if self.visible {
+      self.visible = false
+      return TrayTipAction::HideInstant
+    }
+    return TrayTipAction::Noop
+  }
+  if ev.entered {
+    // Re-emitted `entered: true` while hovered: ignore identical geometry; when the icon moved,
+    // update `anchor` without touching `pending_at_ms` or `suppressed`, and move if already visible.
+    if self.hovered {
+      match self.anchor {
+        Some(prev) if tray_hover_same_rect(prev, ev) => return TrayTipAction::Noop
+        _ => ()
+      }
+      self.anchor = Some(ev)
+      if self.visible {
+        return TrayTipAction::Move(ev)
+      }
+      return TrayTipAction::Noop
+    }
+    self.hovered = true
+    self.anchor = Some(ev)
+    if cond.busy {
+      // Entered while busy: suppress until the pointer leaves and enters again.
+      self.suppressed = true
+      self.pending_at_ms = -1L
+      return TrayTipAction::Noop
+    }
+    self.suppressed = false
+    self.pending_at_ms = now_ms + TRAY_TIP_DWELL_MS
+    return TrayTipAction::Noop
+  }
+  // Pointer exit (`entered: false`).
+  if !self.hovered {
+    return TrayTipAction::Noop
+  }
+  self.hovered = false
+  self.suppressed = false
+  self.pending_at_ms = -1L
+  if self.visible {
+    self.visible = false
+    return TrayTipAction::HideAnimated
+  }
+  TrayTipAction::Noop
+}
+
+///|
+/// Invalidates the current hover cycle: cancels any pending dwell, hides immediately without exit animation
+/// if visible, and suppresses re-showing until the pointer leaves and re-enters.
+/// Two sources call this:
+/// 1. Primary or secondary press on the status item (`Shell::tray_activate`);
+/// 2. Display configuration change (`display_changed`) invalidating the cached icon anchor.
+pub fn TrayTipState::dismiss(self : TrayTipState) -> TrayTipAction {
+  self.pending_at_ms = -1L
+  if self.hovered {
+    self.suppressed = true
+  }
+  if self.visible {
+    self.visible = false
+    return TrayTipAction::HideInstant
+  }
+  TrayTipAction::Noop
+}
+
+///|
+/// Reconciles condition changes (panel/menu opened, call capsule appeared, logout, quitting):
+/// hides immediately when busy or disabled; becoming idle while still hovered never back-fills a show.
+pub fn TrayTipState::on_cond(self : TrayTipState, cond : TrayTipCond) -> TrayTipAction {
+  if !cond.tip_on {
+    self.pending_at_ms = -1L
+    self.hovered = false
+    self.suppressed = false
+    if self.visible {
+      self.visible = false
+      return TrayTipAction::HideInstant
+    }
+    return TrayTipAction::Noop
+  }
+  if cond.busy {
+    self.pending_at_ms = -1L
+    if self.hovered {
+      self.suppressed = true
+    }
+    if self.visible {
+      self.visible = false
+      return TrayTipAction::HideInstant
+    }
+  }
+  TrayTipAction::Noop
+}
+
+///|
+/// Advances a pending dwell timer at `now_ms`. Shows on the first tick at or after `enter_ms + 500`.
+pub fn TrayTipState::on_tick(self : TrayTipState, cond : TrayTipCond, now_ms : Int64) -> TrayTipAction {
+  if !cond.tip_on || cond.busy {
+    return self.on_cond(cond)
+  }
+  if self.pending_at_ms >= 0L && self.hovered && !self.suppressed && !self.visible {
+    if now_ms >= self.pending_at_ms {
+      self.pending_at_ms = -1L
+      match self.anchor {
+        Some(ev) => {
+          self.visible = true
+          return TrayTipAction::Show(ev)
+        }
+        None => return TrayTipAction::Noop
+      }
+    }
+  }
+  TrayTipAction::Noop
+}
+
+///|
+/// Window frame and window-local bubble placement for the menu bar hover tooltip.
+/// `origin_x` is the unclamped window-local x of the status icon center (`icon_cx - win_x`); it may lie outside
+/// `[bubble_x, bubble_x + bubble_w]` when a side Dock or edge clamp pushes the bubble past the icon center.
+#derive(Eq)
+pub struct TrayTipPlacement {
+  pub win_x : Double
+  pub win_y : Double
+  pub win_w : Double
+  pub win_h : Double
+  pub bubble_x : Double
+  pub bubble_y : Double
+  pub origin_x : Double
+}
+
+pub let tray_tip_placement_default : TrayTipPlacement = TrayTipPlacement::{
+  win_x: 0.0,
+  win_y: 0.0,
+  win_w: 0.0,
+  win_h: 0.0,
+  bubble_x: 0.0,
+  bubble_y: 0.0,
+  origin_x: 0.0,
+}
+
+///|
+/// Computes the tooltip window frame and bubble offset from `ev` (`TrayHover`) and bubble size `(bubble_w, bubble_h)`:
+/// - Horizontally centered under the icon, clamped >= `TRAY_SCREEN_MARGIN` (8 pt) from work-area left/right edges
+///   when work-area geometry is present (`work_w > 0 && work_h > 0`), or left unclamped otherwise (so negative
+///   secondary-monitor coordinates are preserved);
+/// - Top edge = `ev.y + ev.h + TRAY_EDGE_GAP` (4 pt below the status item button bottom);
+/// - Top window margin is capped at `TRAY_TIP_TOP_PAD` (4 pt) so `win_y >= ev.y + ev.h` (window never overlaps icon);
+/// - Scale origin `origin_x = icon_cx - win_x` (unclamped, matching `index.html` `--ox = cx - left`).
+pub fn tray_tip_placement(
+  ev : hostapi::TrayHover,
+  bubble_w : Double,
+  bubble_h : Double,
+  pad~ : Double = TRAY_TIP_SHADOW_PAD,
+) -> TrayTipPlacement {
+  let icon_cx = ev.x + ev.w * 0.5
+  let icon_bottom = ev.y + ev.h
+  let top_pad = if pad < TRAY_TIP_TOP_PAD { pad } else { TRAY_TIP_TOP_PAD }
+  let has_work = ev.work_w > 0.0 && ev.work_h > 0.0
+  let raw_x = icon_cx - bubble_w * 0.5
+  let raw_y = icon_bottom + TRAY_EDGE_GAP
+  let (bx_screen, by_screen) = if has_work {
+    let min_x = ev.work_x + TRAY_SCREEN_MARGIN
+    let max_x = ev.work_x + ev.work_w - bubble_w - TRAY_SCREEN_MARGIN
+    (clamp_d(raw_x, min_x, max_x), raw_y)
+  } else {
+    (raw_x, raw_y)
+  }
+  let win_x = (bx_screen - pad).floor()
+  let mut win_y = (by_screen - top_pad).floor()
+  if win_y < icon_bottom {
+    win_y = icon_bottom
+  }
+  let bubble_x = bx_screen - win_x
+  let bubble_y = by_screen - win_y
+  let win_w = (bubble_x + bubble_w + pad).ceil()
+  let win_h = (bubble_y + bubble_h + pad).ceil()
+  let origin_x = icon_cx - win_x
+  TrayTipPlacement::{ win_x, win_y, win_w, win_h, bubble_x, bubble_y, origin_x }
+}
+
+///|
+/// JSON spec passed to `ui::window_open_here` for the hover tooltip window:
+/// borderless clear non-activating status-level panel, click-through (`ignoresMouseEvents: true`),
+/// explicit `dismissOnOutsideClick: false` (disables global outside-click monitoring), distinct `what` / `role`.
+pub fn tray_tip_spec(x : Double, y : Double, w : Double, h : Double) -> String {
+  let n = fn(d : Double) { d.to_string() }
+  "{\"what\":\"" + TRAY_TIP_WHAT + "\",\"role\":\"tray_tip\",\"title\":\"Comma\",\"panel\":true,\"borderless\":true,\"clear\":true,\"noActivate\":true,\"dismissOnOutsideClick\":false,\"level\":\"status\",\"visible\":false,\"ignoresMouseEvents\":true,\"minW\":1,\"minH\":1,\"x\":" + n(x) + ",\"y\":" + n(y) + ",\"w\":" + n(w) + ",\"h\":" + n(h) + "}"
+}
+
+///|
+/// Whether a window showing `shows` (`ui::window_shows`) is the tray hover tooltip window.
+pub fn tray_tip_shown_as(shows : Option[String]) -> Bool {
+  match shows {
+    Some(spec) => comma_host::spec_what(spec) == TRAY_TIP_WHAT
+    None => false
+  }
+}
+
+///|
+/// Injectable window and monotonic wake operations for `TrayTipHost`:
+/// `wake_at(due_ms)` arms a single wake on the same monotonic ms clock as `now_ms` (later call overwrites earlier);
+/// `wake_cancel()` disarms any pending wake.
+pub struct TrayTipPorts {
+  pub open : (String) -> Int
+  pub set_frame : (Int, Double, Double, Double, Double) -> Unit
+  pub set_visible : (Int, Bool) -> Unit
+  pub close : (Int) -> Unit
+  pub is_open : (Int) -> Bool
+  pub wake_at : (Int64) -> Unit
+  pub wake_cancel : () -> Unit
+}
+
+///|
+/// Live Invar tooltip window ports with caller-supplied monotonic wake hooks.
+pub fn tray_tip_ports(
+  wake_at~ : (Int64) -> Unit,
+  wake_cancel~ : () -> Unit,
+) -> TrayTipPorts {
+  TrayTipPorts::{
+    open: fn(spec : String) { ui::window_open_here(spec) },
+    set_frame: fn(wid : Int, x : Double, y : Double, w : Double, h : Double) { hostapi::window_set_frame(wid, x, y, w, h) },
+    set_visible: fn(wid : Int, vis : Bool) { hostapi::window_set_visible(wid, vis) },
+    close: fn(wid : Int) { comma_host::close_aux_window(wid) },
+    is_open: fn(wid : Int) { tray_tip_shown_as(ui::window_shows(wid)) },
+    wake_at,
+    wake_cancel,
+  }
+}
+
+///|
+/// Tooltip ports for `os`: macOS only.
+pub fn tray_tip_ports_for(
+  os : DesktopOs,
+  wake_at~ : (Int64) -> Unit,
+  wake_cancel~ : () -> Unit,
+) -> Option[TrayTipPorts] {
+  if os == DesktopOs::MacOS { Some(tray_tip_ports(wake_at~, wake_cancel~)) } else { None }
+}
+
+///|
+/// Builds the two localized rows for the menu bar hover tooltip.
+pub fn tray_tip_rows() -> Array[comma_ui::TooltipRow] {
+  [
+    comma_ui::TooltipRow::{
+      label: comma_app::msg("electron_tray_tip_chat"),
+      keycap: Some(comma_ui::MouseKeycapSide::Left),
+    },
+    comma_ui::TooltipRow::{
+      label: comma_app::msg("electron_tray_tip_menu"),
+      keycap: Some(comma_ui::MouseKeycapSide::Right),
+    },
+  ]
+}
+
+///|
+/// Desktop host controller owning the menu bar hover tooltip state machine, warm window, wake arming, and signals.
+/// Signals (all `broadcast=true`):
+/// - `open_sig`: whether the tooltip bubble is currently open (`true`) or hidden/exiting (`false`);
+/// - `placed_sig`: flips `true` once the first `on_laid_size` has measured and placed the bubble (never resets);
+/// - `instant_hide_sig`: `true` when hidden by dismiss or busy/disabled (0 ms snap), `false` on pointer leave (125 ms fade);
+/// - `placement_sig`: window-local `(bubble_x, bubble_y, origin_x)` for the current anchor.
+pub struct TrayTipHost {
+  pub mut wid : Int
+  pub state : TrayTipState
+  pub mut exiting_until_ms : Int64
+  pub mut armed_due_ms : Int64
+  pub mut last_frame : (Double, Double, Double, Double)
+  pub mut measured_w : Double
+  pub mut measured_h : Double
+  pub open_sig : signals::Signal[Bool]
+  pub placed_sig : signals::Signal[Bool]
+  pub instant_hide_sig : signals::Signal[Bool]
+  pub placement_sig : signals::Signal[TrayTipPlacement]
+  ports : TrayTipPorts
+}
+
+pub fn TrayTipHost::new(ports : TrayTipPorts) -> TrayTipHost {
+  let open_sig = signals::signal(false)
+  open_sig.set_broadcast(true)
+  let placed_sig = signals::signal(false)
+  placed_sig.set_broadcast(true)
+  let instant_hide_sig = signals::signal(false)
+  instant_hide_sig.set_broadcast(true)
+  let placement_sig = signals::signal(tray_tip_placement_default)
+  placement_sig.set_broadcast(true)
+  TrayTipHost::{
+    wid: 0,
+    state: TrayTipState::new(),
+    exiting_until_ms: -1L,
+    armed_due_ms: -1L,
+    last_frame: (0.0, 0.0, 0.0, 0.0),
+    measured_w: 0.0,
+    measured_h: 0.0,
+    open_sig,
+    placed_sig,
+    instant_hide_sig,
+    placement_sig,
+    ports,
+  }
+}
+
+fn TrayTipHost::sync_wake(self : TrayTipHost, now_ms : Int64) -> Unit {
+  let mut due = -1L
+  if self.state.pending_at_ms >= 0L {
+    due = self.state.pending_at_ms
+  }
+  if self.exiting_until_ms >= 0L && (due < 0L || self.exiting_until_ms < due) {
+    due = self.exiting_until_ms
+  }
+  if due == self.armed_due_ms {
+    return
+  }
+  if due >= 0L {
+    (self.ports.wake_at)(due)
+  } else if self.armed_due_ms >= 0L && now_ms < self.armed_due_ms {
+    (self.ports.wake_cancel)()
+  }
+  self.armed_due_ms = due
+}
+
+fn TrayTipHost::apply(self : TrayTipHost, act : TrayTipAction, now_ms : Int64) -> Unit {
+  match act {
+    TrayTipAction::Noop => ()
+    TrayTipAction::Show(ev) => {
+      self.exiting_until_ms = -1L
+      let bw = if self.measured_w > 0.0 { self.measured_w } else { comma_ui::tooltip_max_width }
+      let bh = if self.measured_h > 0.0 { self.measured_h } else { TRAY_TIP_HEIGHT }
+      let p = tray_tip_placement(ev, bw, bh)
+      let frame = (p.win_x, p.win_y, p.win_w, p.win_h)
+      let mut just_opened = false
+      if self.wid <= 0 || !(self.ports.is_open)(self.wid) {
+        self.wid = (self.ports.open)(tray_tip_spec(p.win_x, p.win_y, p.win_w, p.win_h))
+        just_opened = true
+      }
+      if self.wid <= 0 {
+        self.state.visible = false
+        return
+      }
+      if !just_opened {
+        (self.ports.set_frame)(self.wid, p.win_x, p.win_y, p.win_w, p.win_h)
+      }
+      self.last_frame = frame
+      hostapi::log("tray_tip show cold=\{just_opened} mono_ms=\{now_ms} wid=\{self.wid}")
+      (self.ports.set_visible)(self.wid, true)
+      comma_ui::cause(fn() {
+        signals::batch(fn() {
+          if signals::untracked(fn() { self.placement_sig.get() }) != p {
+            self.placement_sig.set(p)
+          }
+          if signals::untracked(fn() { self.instant_hide_sig.get() }) {
+            self.instant_hide_sig.set(false)
+          }
+          if !signals::untracked(fn() { self.open_sig.get() }) {
+            self.open_sig.set(true)
+          }
+        })
+      })
+    }
+    TrayTipAction::Move(ev) => {
+      if self.wid <= 0 || !(self.ports.is_open)(self.wid) {
+        return
+      }
+      let bw = if self.measured_w > 0.0 { self.measured_w } else { comma_ui::tooltip_max_width }
+      let bh = if self.measured_h > 0.0 { self.measured_h } else { TRAY_TIP_HEIGHT }
+      let p = tray_tip_placement(ev, bw, bh)
+      let frame = (p.win_x, p.win_y, p.win_w, p.win_h)
+      if frame != self.last_frame {
+        self.last_frame = frame
+        (self.ports.set_frame)(self.wid, p.win_x, p.win_y, p.win_w, p.win_h)
+      }
+      if signals::untracked(fn() { self.placement_sig.get() }) != p {
+        comma_ui::cause(fn() { self.placement_sig.set(p) })
+      }
+      hostapi::log("tray_tip move mono_ms=\{now_ms} wid=\{self.wid}")
+    }
+    TrayTipAction::HideAnimated => {
+      self.exiting_until_ms = now_ms + tray_tip_exit_hide_ms()
+      comma_ui::cause(fn() {
+        signals::batch(fn() {
+          if signals::untracked(fn() { self.instant_hide_sig.get() }) {
+            self.instant_hide_sig.set(false)
+          }
+          if signals::untracked(fn() { self.open_sig.get() }) {
+            self.open_sig.set(false)
+          }
+        })
+      })
+    }
+    TrayTipAction::HideInstant => {
+      self.exiting_until_ms = -1L
+      comma_ui::cause(fn() {
+        signals::batch(fn() {
+          if !signals::untracked(fn() { self.instant_hide_sig.get() }) {
+            self.instant_hide_sig.set(true)
+          }
+          if signals::untracked(fn() { self.open_sig.get() }) {
+            self.open_sig.set(false)
+          }
+        })
+      })
+      if self.wid > 0 && (self.ports.is_open)(self.wid) {
+        hostapi::log("tray_tip hide kind=instant mono_ms=\{now_ms}")
+        (self.ports.set_visible)(self.wid, false)
+      }
+    }
+  }
+}
+
+///|
+/// Updates measured bubble dimensions once laid out, re-centers the window frame if the laid size differs,
+/// and marks `placed_sig` true so the initial entrance starts only after real dimensions are placed.
+pub fn TrayTipHost::on_laid_size(self : TrayTipHost, bw : Double, bh : Double) -> Unit {
+  if bw <= 1.0 || bh <= 1.0 {
+    return
+  }
+  let changed = (bw - self.measured_w).abs() > 0.5 || (bh - self.measured_h).abs() > 0.5
+  self.measured_w = bw
+  self.measured_h = bh
+  let mut next_p : Option[TrayTipPlacement] = None
+  if changed && self.state.visible && self.wid > 0 && (self.ports.is_open)(self.wid) {
+    match self.state.anchor {
+      Some(ev) => {
+        let p = tray_tip_placement(ev, bw, bh)
+        let frame = (p.win_x, p.win_y, p.win_w, p.win_h)
+        if frame != self.last_frame {
+          self.last_frame = frame
+          (self.ports.set_frame)(self.wid, p.win_x, p.win_y, p.win_w, p.win_h)
+        }
+        next_p = Some(p)
+      }
+      None => ()
+    }
+  }
+  let need_placed = !signals::untracked(fn() { self.placed_sig.get() })
+  if next_p is Some(_) || need_placed {
+    comma_ui::cause(fn() {
+      signals::batch(fn() {
+        match next_p {
+          Some(p) => if signals::untracked(fn() { self.placement_sig.get() }) != p {
+            self.placement_sig.set(p)
+          }
+          None => ()
+        }
+        if need_placed {
+          self.placed_sig.set(true)
+        }
+      })
+    })
+  }
+}
+
+///|
+/// Handles a `hostapi::TrayHover` event from `system_channel`.
+pub fn TrayTipHost::on_hover(self : TrayTipHost, ev : hostapi::TrayHover, cond : TrayTipCond, now_ms : Int64) -> Unit {
+  hostapi::log("tray_tip hover entered=\{ev.entered} mono_ms=\{now_ms}")
+  let act = self.state.on_hover(ev, cond, now_ms)
+  self.apply(act, now_ms)
+  self.sync_wake(now_ms)
+}
+
+///|
+/// Dismisses the current hover cycle immediately and suppresses re-show until leave + re-enter.
+/// Called on status item press (`Shell::tray_activate`) and on display configuration change (`display_changed`).
+pub fn TrayTipHost::dismiss(self : TrayTipHost, now_ms : Int64) -> Unit {
+  let act = self.state.dismiss()
+  if act is TrayTipAction::Noop && self.exiting_until_ms >= 0L {
+    self.apply(TrayTipAction::HideInstant, now_ms)
+  } else {
+    self.apply(act, now_ms)
+  }
+  self.sync_wake(now_ms)
+}
+
+///|
+/// Reconciles eligibility / busy state changes immediately.
+pub fn TrayTipHost::on_cond(self : TrayTipHost, cond : TrayTipCond, now_ms : Int64) -> Unit {
+  let act = self.state.on_cond(cond)
+  if act is TrayTipAction::Noop && (!cond.tip_on || cond.busy) && self.exiting_until_ms >= 0L {
+    self.apply(TrayTipAction::HideInstant, now_ms)
+  } else {
+    self.apply(act, now_ms)
+  }
+  self.sync_wake(now_ms)
+}
+
+///|
+/// Per-frame hook: cuts any in-flight exit immediately if busy or disabled, fires due dwell timers, and hides the
+/// warm window once an animated exit finishes.
+pub fn TrayTipHost::on_tick(self : TrayTipHost, cond : TrayTipCond, now_ms : Int64) -> Unit {
+  if !cond.tip_on || cond.busy {
+    self.on_cond(cond, now_ms)
+    return
+  }
+  let act = self.state.on_tick(cond, now_ms)
+  self.apply(act, now_ms)
+  if self.exiting_until_ms >= 0L && !self.state.visible {
+    if now_ms >= self.exiting_until_ms {
+      self.exiting_until_ms = -1L
+      if self.wid > 0 && (self.ports.is_open)(self.wid) {
+        hostapi::log("tray_tip hide kind=exit mono_ms=\{now_ms}")
+        (self.ports.set_visible)(self.wid, false)
+      }
+    }
+  }
+  self.sync_wake(now_ms)
+}
+
+///|
+/// Closes and discards the tooltip window on quit or when the Settings menu bar icon toggle turns off
+/// (`Effect::MenuBarIcon(false)`); direct prefs backfill (`DesktopLoaded`) only hides via `Shell::follow`.
+pub fn TrayTipHost::close_panel(self : TrayTipHost) -> Unit {
+  self.state.hovered = false
+  self.state.suppressed = false
+  self.state.pending_at_ms = -1L
+  self.state.visible = false
+  self.exiting_until_ms = -1L
+  if signals::untracked(fn() { self.open_sig.get() }) {
+    self.open_sig.set(false)
+  }
+  if self.wid > 0 {
+    if (self.ports.is_open)(self.wid) {
+      hostapi::log("tray_tip close wid=\{self.wid}")
+      (self.ports.set_visible)(self.wid, false)
+      (self.ports.close)(self.wid)
+    }
+    self.wid = 0
+  }
+  self.sync_wake(-1L)
+}
+
+///|
+/// Forgets `wid` when the system closed the tooltip window externally.
+pub fn TrayTipHost::host_closed(self : TrayTipHost, wid : Int) -> Unit {
+  if wid <= 0 || wid != self.wid {
+    return
+  }
+  hostapi::log("tray_tip host_closed wid=\{wid}")
+  self.wid = 0
+  self.state.visible = false
+  self.exiting_until_ms = -1L
+  if signals::untracked(fn() { self.open_sig.get() }) {
+    self.open_sig.set(false)
+  }
+  self.sync_wake(-1L)
+}
+
+///|
+/// Builds the permanent three-layer view tree mounted inside the `"tray-tip"` window
+/// (`comma_host::window_kind("tray-tip", ...)`):
+/// - `anchor`: fixed `tooltip_max_width` box offset to `(origin_x - tooltip_max_width / 2, bubble_y)` so its top-center
+///   is always at the exact unclamped icon center `(origin_x, bubble_y)`;
+/// - `grow`: scales about `Pivot::At(0.5, 0.0)` (= `origin_x, bubble_y`) via `opening`, pinned to `1.0` under reduced
+///   motion;
+/// - `t`: natural-width bubble offset inside `grow` to `bubble_x - (origin_x - tooltip_max_width / 2)`, with opacity
+///   driven by `comma_ui::Fade` (150 ms enter / 125 ms exit preserved under reduced motion, 0 on instant cut).
+pub fn tray_tip_window_tree(root : view::View, tip : TrayTipHost) -> Unit {
+  let _ = root.fill().lines_up(view::Live::Is(Some(view::Along::Start))).points(view::Live::Is(false))
+  let open = fn() { tip.open_sig.get() && tip.placed_sig.get() }
+  let cut = fn() { tip.instant_hide_sig.get() && !tip.open_sig.get() }
+  let half_w = comma_ui::tooltip_max_width * 0.5
+  let _ = root.box(fn(anchor : view::View) -> Unit {
+    let _ = anchor
+    .over(view::Live::Is(true))
+    .width(view::Live::Is(Some(comma_ui::tooltip_max_width)))
+    .lines_up(view::Live::Is(Some(view::Along::Start)))
+    .points(view::Live::Is(false))
+    .offset(view::Live::By(fn() {
+      let p = tip.placement_sig.get()
+      (p.origin_x - half_w, p.bubble_y)
+    }))
+    let _ = anchor.box(fn(grow : view::View) -> Unit {
+      let grows = comma_ui::opening(grow, open, comma_tokens::ms_tooltip_enter, comma_tokens::ms_tooltip_exit)
+      let from = comma_tokens::motion_scale_tooltip_enter
+      let _ = grow
+      .width(view::Live::Is(Some(comma_ui::tooltip_max_width)))
+      .lines_up(view::Live::Is(Some(view::Along::Start)))
+      .points(view::Live::Is(false))
+      .scale(view::Live::By(fn() {
+        if ui::reduced_motion() {
+          1.0
+        } else {
+          from + (1.0 - from) * grows.shown(grow)
+        }
+      }), about=view::Pivot::At(0.5, 0.0))
+      let _ = grow.box(fn(t : view::View) -> Unit {
+        // Under reduced motion `Fade` preserves the 150 / 125 ms duration via Invar's uniform ease-out
+        // (`motion::Way::go`'s `reduced_fade_ms`), so exit does not use `ease_sharp_in` there.
+        let fades = comma_ui::Fade::new(0.0)
+        let _ = t.offset(view::Live::By(fn() {
+          let p = tip.placement_sig.get()
+          (p.bubble_x - (p.origin_x - half_w), 0.0)
+        }))
+        t.reacts(open, fn(v : Bool) {
+          if v {
+            fades.go(t, 1.0, comma_tokens::ms_tooltip_enter, comma_tokens::ease_surface_smooth_out)
+          } else if signals::untracked(fn() { tip.instant_hide_sig.get() }) {
+            fades.put(0.0)
+          } else {
+            fades.go(t, 0.0, comma_tokens::ms_tooltip_exit, comma_tokens::ease_sharp_in)
+          }
+        })
+        comma_ui::tooltip_rows_bubble(
+          t,
+          fn() { if cut() { 0.0 } else { fades.shown(t) } },
+          fn() { tray_tip_rows() },
+          a11y_label=fn() { if tip.open_sig.get() { comma_app::msg("electron_tray_tip_a11y") } else { "" } },
+        )
+        t.reacts(fn() { t.laid_size_told() }, fn(sz : Option[(Double, Double)]) {
+          match sz {
+            Some((w, h)) => tip.on_laid_size(w, h)
+            None => ()
+          }
+        })
+      })
+    })
+  })
+}

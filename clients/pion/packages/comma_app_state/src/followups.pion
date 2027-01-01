@@ -896,7 +896,7 @@ fn AppModel::followups(self : AppModel, a : AppAction) -> Array[Effect] {
     AppAction::NewTaskComputerRunsLoaded(r) => {
       self.new_task_computer.set(r)
       self.maybe_fallback_auto_computer()
-      none
+      self.settle_awaited_new_task()
     }
     AppAction::NewTaskComputerRun(key, effort) => self.choose_computer_run(key, effort)
     AppAction::NewTaskStationRunsRestore(runs) => {
@@ -914,12 +914,12 @@ fn AppModel::followups(self : AppModel, a : AppAction) -> Array[Effect] {
     }
     AppAction::NewTaskComputerDevices(ds) => {
       self.new_task_computer_devices.set(ds)
-      none
+      self.settle_awaited_new_task()
     }
     AppAction::NewTaskDevicesLoaded(ds) => {
       self.new_task_devices.set(ds)
       self.settle_new_task_place()
-      none
+      self.settle_awaited_new_task()
     }
     AppAction::NewTaskPlacesKnown(roster, devices_known) => {
       if signals::untracked(fn() { self.new_task_roster.get() }) != roster {
@@ -930,7 +930,7 @@ fn AppModel::followups(self : AppModel, a : AppAction) -> Array[Effect] {
       }
       self.settle_new_task_place()
       self.maybe_promote_late_computer()
-      none
+      self.settle_awaited_new_task()
     }
     AppAction::OauthHandleCaptured(h) => {
       if !oauth_handle_shaped(h) {

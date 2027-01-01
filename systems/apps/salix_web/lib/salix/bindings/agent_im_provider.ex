@@ -20,6 +20,10 @@ defmodule Salix.Bindings.AgentIMProvider do
   def builtin_provider_manual(platform), do: SalixIM.Provider.builtin_provider_manual(platform)
 
   @impl true
+  def builtin_provider_manual(platform, scope_hint),
+    do: SalixIM.Provider.builtin_provider_manual(platform, scope_hint)
+
+  @impl true
   def provider_manual(platform, agent_id),
     do: SalixIM.Provider.provider_manual(platform, agent_id)
 

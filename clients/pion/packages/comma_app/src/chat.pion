@@ -2371,7 +2371,7 @@ pub fn message_node(parent : view::View, m : comma_app_state::Message, tasks : A
   let carries = fn(i : String) -> Bool {
     match (has_files, model) {
       (Some(f), _) => f(i)
-      (None, Some(mdl)) => signals::untracked(fn() { mdl.files_of(i).length() > 0 })
+      (None, Some(mdl)) => mdl.files_of(i).length() > 0
       _ => false
     }
   }
@@ -2985,7 +2985,7 @@ pub fn message_node(parent : view::View, m : comma_app_state::Message, tasks : A
     match model {
       Some(mdl) if agent =>
         if may_have_id {
-          let carries = match has_files { Some(f) => f; None => fn(i : String) { signals::untracked(fn() { mdl.files_of(i).length() > 0 }) } }
+          let carries = match has_files { Some(f) => f; None => fn(i : String) { mdl.files_of(i).length() > 0 } }
           // (`.comma-chat-attachments` after the reply's words: `gap-md`)
           outer.show(fn() { let id = read_id(); id != "" && carries(id) }, fn(slot : view::View) -> Unit {
             // (within its own height, which makes its way in: a margin would be there in one step)
@@ -3795,7 +3795,7 @@ pub fn followed_thread_node(parent : view::View, messages : () -> Array[comma_ap
     // (none while a reply thread is up over the conversation: what scrolls then is the thread gathered, which shows
     // its own by how far it is from its own foot (`reply_thread_layer`))
     b.show(fn() { !chat_in_motion.get(b) && !ts.gathered.get() && sc.reach() - sc.drawn(b.tree) > comma_tokens::space_3xl }, fn(p : view::View) -> Unit {
-      let _ = p.points(view::Live::Is(true))
+      let _ = p.points(view::Live::Is(true)).wheel_passes()
       let _ = back_to_bottom(p, fn() { follow_foot(ts) })
     }, at_once=true)
   })
@@ -4555,7 +4555,7 @@ fn reply_thread_layer(parent : view::View, area : view::View, m : comma_app_stat
         }
       }, at_start=false)
       slot.reacts(fn() { sc.reach() }, fn(r : Double) {
-        if opened.v || reach_was.v - sc.at(slot.tree) <= 1.0 {
+        if opened.v || (reach_was.v > 0.0 && reach_was.v - sc.drawn(slot.tree) <= 1.0) {
           sc.put(r)
           opened.v = false
         } else {
@@ -4750,7 +4750,7 @@ fn reply_thread_layer(parent : view::View, area : view::View, m : comma_app_stat
       let _ = slot.box(fn(b : view::View) -> Unit {
         let _ = b.over(view::Live::Is(true), edges=(Some(0.0), None, Some(0.0), Some(comma_tokens::space_xl))).lines_up(view::Live::Is(Some(view::Along::Middle))).points(view::Live::Is(false))
         b.show(fn() { !closing() && sc.reach() - sc.drawn(b.tree) > comma_tokens::space_3xl }, fn(p : view::View) -> Unit {
-          let _ = p.points(view::Live::Is(true))
+          let _ = p.points(view::Live::Is(true)).wheel_passes()
           let _ = back_to_bottom(p, fn() { sc.put(sc.most()) })
         }, at_once=true)
       })
@@ -8979,7 +8979,10 @@ fn selection_quote_bar(frame : view::View, lane : view::View, m : comma_app_stat
 /// words still read, dimmed, nothing typed, pasted, dropped, dictated or sent. The screens' selections staged with their pictures go
 /// folded after its words (`compose_with_screen_notes`). `turns`: it writes about a widget of Home in place of a message
 /// where the reader asks for it (`AppModel::writes_about`), its words then a draft of their own (home_widget_asked.pion).
-pub fn compact_composer(parent : view::View, field : ui::Field, send : (String) -> Unit, placeholder? : String, model? : comma_app_state::AppModel, thread~ : String = "home", keeps_draft~ : Bool = true, lead? : (view::View, () -> Option[comma_ui::Layer]) -> Unit, sends_empty~ : Bool = false, voice~ : Bool = true, dictates? : comma_app_state::AppModel, clears_on_send~ : Bool = true, attach~ : Bool = true, accepts? : (String) -> Bool, pending~ : () -> Bool = fn() { false }, on_shell? : (view::View) -> Unit, turns~ : Bool = false) -> view::View {
+// (`AI_INPUT_DROP_OVERLAY_MIN_HEIGHT_PX`)
+let composer_drop_min_height : Double = 138.0
+
+pub fn compact_composer(parent : view::View, field : ui::Field, send : (String) -> Unit, placeholder? : String, drops? : () -> Bool, model? : comma_app_state::AppModel, thread~ : String = "home", keeps_draft~ : Bool = true, lead? : (view::View, () -> Option[comma_ui::Layer]) -> Unit, sends_empty~ : Bool = false, voice~ : Bool = true, dictates? : comma_app_state::AppModel, clears_on_send~ : Bool = true, attach~ : Bool = true, accepts? : (String) -> Bool, pending~ : () -> Bool = fn() { false }, on_shell? : (view::View) -> Unit, turns~ : Bool = false) -> view::View {
   let tray = chat_tray.untracked(parent)
   let in_tray = tray is Some(_)
   // (its own words, followed as the language is switched: it is made once)
@@ -8989,6 +8992,7 @@ pub fn compact_composer(parent : view::View, field : ui::Field, send : (String) 
   let hears = model.is_some() || dictates is Some(_)
   let drafts = model.is_some() && keeps_draft
   let off = fn() { model.is_some() && m.task_archived(thread) }
+  let drop_active = fn() { match drops { Some(held) if !in_tray => held() && !off(); _ => false } }
   // (what it writes about in place of a message: a widget, or a new one (""))
   let turns = turns && drafts && !in_tray
   let about = fn() -> Option[String] { if turns { m.writes_about(thread) } else { None } }
@@ -9512,12 +9516,13 @@ pub fn compact_composer(parent : view::View, field : ui::Field, send : (String) 
   let staged = fn() { model.is_some() && (staged_files(m, thread).length() > 0 || m.board_selections_for(thread).length() > 0) }
   let _ = shell
   .max_width(view::Live::Is(Some(chat_column_max_width - chat_avatar_gutter)))
+  .min_height(view::Live::By(fn() { if drop_active() { Some(composer_drop_min_height) } else { None } }))
   // (`px-xs` inside its responsive border: 0.5px at >= 2x, 1.0px below 2x)
   .padding(view::Live::By(fn() {
     let bw = comma_ui::default_border_width(shell)
     (comma_tokens::space_xs + bw, bw, comma_tokens::space_xs + bw, bw)
   }))
-  composer_face(shell,fn() { tall() || staged() })
+  composer_face(shell, fn() { tall() || staged() || drop_active() })
   if in_tray { tray_composer_face(shell, fn() { tall() || staged() }) }
   // (AiInputShell.tsx `disabled && "opacity-60"`)
   let _ = shell.group_alpha(view::Live::By(fn() { if off() { composer_off_alpha } else { 1.0 } }))
@@ -9538,8 +9543,8 @@ pub fn compact_composer(parent : view::View, field : ui::Field, send : (String) 
           field.focus()
         }
       }
-    })
-    whiteboard_selection_pills_node(shell, m, thread)
+    }, hidden=drop_active)
+    whiteboard_selection_pills_node(shell, m, thread, hidden=drop_active)
   }
   // (dictating: asked, listening, or its words on their way (dictation_face); the strip in the toolbar's place, in the
   // composer that started it only: Home's, a Task's in the sidebar and Quick Chat's may stand at once)
@@ -9588,9 +9593,15 @@ pub fn compact_composer(parent : view::View, field : ui::Field, send : (String) 
     }
   }
   let inner : view::View = shell.box(fn(x : view::View) -> Unit {
-    let _ = x.padding(view::Live::By(pad))
+    // (AiInputShell.tsx `dropActive && "pointer-events-none opacity-0"`: transparent rather than unmounted so the
+    // prompt keeps its focus and caret through the drag, while nothing peeks out around the inset rounded overlay;
+    // `field_backdrop(..., enabled=...)` binds `presses(..., keeps=true)` so child controls are inert while focus stays)
+    let _ = x
+    .padding(view::Live::By(pad))
+    .alpha(view::Live::By(fn() { if drop_active() { 0.0 } else { 1.0 } }))
+    .points(view::Live::By(fn() { !drop_active() }))
   })
-  ui::field_backdrop(inner, field)
+  ui::field_backdrop(inner, field, enabled=fn() { !drop_active() })
   let toolbar_inset = (composer_toolbar_height - 30.0) / 2.0
   let lead_with = lead
   inner.show(fn() { attach && !voice_busy() }, fn(lead : view::View) -> Unit {
@@ -9990,6 +10001,19 @@ pub fn compact_composer(parent : view::View, field : ui::Field, send : (String) 
         }
       }, at_start=true)
     }
+  }
+  if drops is Some(_) && !in_tray {
+    // (AiInputShell.tsx `<AiInputDropOverlay>` mounted after the composer inside `shell`, `inset-md`, painted above all
+    // shell contents while active and unmounted at once when taken away so words never draw over words)
+    shell.show(drop_active, at_once=true, fn(ov : view::View) -> Unit {
+      let e = comma_ui::opening(ov, drop_active, comma_tokens::ms_feedback_out, comma_tokens::ms_feedback_out, in_ease=comma_tokens::ease_smooth_out, out_ease=comma_tokens::ease_smooth_out)
+      let _ = ov
+      .over(view::Live::Is(true), edges=(Some(0.0), Some(0.0), Some(0.0), Some(0.0)))
+      .points(view::Live::Is(false))
+      .alpha(view::Live::By(fn() { e.shown(ov) }))
+      .scale(view::Live::By(fn() { 0.97 + 0.03 * e.shown(ov) }))
+      let _ = comma_ui::drop_overlay_node(ov, drop_active, fn() { msg("ui_ai_drop_anything_here") }, fn() { msg("ui_ai_drop_types_hint") })
+    })
   }
   f
 }
@@ -10519,7 +10543,6 @@ pub fn composer_zone(parent : view::View, send : (String) -> Unit, above~ : (vie
             None => ()
           }
         })
-        match drops { Some(held) => composer_drop_room(frame, held); None => () }
         let on_shell : Option[(view::View) -> Unit] = match outgoing_composer_anchor.try_untracked(z) {
           Some(Some(slot)) => Some(fn(sh : view::View) -> Unit {
             slot.v = Some(sh)
@@ -10534,7 +10557,7 @@ pub fn composer_zone(parent : view::View, send : (String) -> Unit, above~ : (vie
         }
         let _ = frame.box(fn(composer_slot : view::View) -> Unit {
           let _ = composer_slot.shrink(view::Live::Is(0.0))
-          let composer = compact_composer(composer_slot, cur_field, send, model?=model, thread~, on_shell?=on_shell, turns=true)
+          let composer = compact_composer(composer_slot, cur_field, send, drops?=drops, model?=model, thread~, on_shell?=on_shell, turns=true)
           // (what is done in it is done in the reply thread open over the conversation)
           match model {
             Some(m) => attended_node(composer, fn() { match m.reply_thread_said(thread) { Some(rt) => !rt.touched; None => false } }, m, fn() { m.act(comma_app_state::AppAction::ReplyThreadTouched(thread)) })
@@ -11872,7 +11895,7 @@ fn staged_image(key : String) -> String {
 // The files waiting to go in `shell`, over the composer's words (AiInputAttachmentRow.tsx): one row of tiles 80 high,
 // `gap-md pt-xs pr-xs`, the first 5 in from the composer's edges, scrolling sideways past its width; nothing while there
 // are none. A picture that is here opens the preview over all of them; closed, the words have the keyboard again.
-fn staged_row(shell : view::View, field : ui::Field, m : comma_app_state::AppModel, thread : String, layer : () -> Option[comma_ui::Layer], expand : (Int) -> Unit) -> Unit {
+fn staged_row(shell : view::View, field : ui::Field, m : comma_app_state::AppModel, thread : String, layer : () -> Option[comma_ui::Layer], expand : (Int) -> Unit, hidden~ : () -> Bool = fn() { false }) -> Unit {
   let files = fn() { staged_files(m, thread) }
   // (While the Task is being made, its files are those it goes with: none is taken away)
   let sending = fn() { thread == comma_app_state::new_task_thread && m.new_task.get() is Some(d) && d.stage == comma_app_state::NewTaskStage::NewTaskStarting }
@@ -11948,7 +11971,13 @@ fn staged_row(shell : view::View, field : ui::Field, m : comma_app_state::AppMod
   shell.show(fn() { files().length() > 0 }, fn(row : view::View) -> Unit {
     // (the `md` under the tiles within its own height: what makes its way in is the row's height, a margin would be there in
     // one step)
-    let _ = row.height(view::Live::Is(Some(staged_tile_height + comma_tokens::space_xs + comma_tokens::space_md))).padding(view::Live::Is((0.0, 0.0, 0.0, comma_tokens::space_md))).says(view::Live::Is(Some(view::said(view::Role::Group, label=msg("chat_attachments_label")))))
+    let _ = row
+    .height(view::Live::Is(Some(staged_tile_height + comma_tokens::space_xs + comma_tokens::space_md)))
+    .padding(view::Live::Is((0.0, 0.0, 0.0, comma_tokens::space_md)))
+    .alpha(view::Live::By(fn() { if hidden() { 0.0 } else { 1.0 } }))
+    .points(view::Live::By(fn() { !hidden() }))
+    .presses(view::Live::By(fn() { !hidden() }))
+    .says(view::Live::Is(Some(view::said(view::Role::Group, label=msg("chat_attachments_label")))))
     let _ = comma_ui::scroll_area_x_node(row, fn(s : view::View) {
       let _ = s.row(view::Live::Is(true)).gap(view::Live::Is(comma_tokens::space_md)).padding(view::Live::Is((0.0, comma_tokens::space_xs, comma_tokens::space_xs, 0.0)))
       s.each(fn() { held.get() }, fn(f : StagedFile) { f.key }, fn(v : view::View, f : signals::Signal[StagedFile]) -> Unit {
@@ -12339,7 +12368,7 @@ pub fn back_to_bottom(parent : view::View, press : () -> Unit) -> view::View {
     // (`.comma-chat-new-pill`: `padding: 6px 12px` inside a 1px border-primary, radius 999px, bg-primary, shadow-md;
     // `0.8125rem` (text-sm) weight 500 in text-secondary: `<span aria-hidden>↓</span> Back to bottom`, one space apart)
     let border = comma_tokens::border_width_default
-    let _ = b.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_xs)).padding(view::Live::Is((comma_tokens::space_lg + border, comma_tokens::space_sm + border, comma_tokens::space_lg + border, comma_tokens::space_sm + border)))
+    let _ = b.wheel_passes().row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_xs)).padding(view::Live::Is((comma_tokens::space_lg + border, comma_tokens::space_sm + border, comma_tokens::space_lg + border, comma_tokens::space_sm + border)))
     // (under the pointer `bg-secondary` and text-primary, a secondary-gray Button's hover; held bg-tertiary, sunk as a
     // flat Button is and its shadow down to `shadow-sm`: never a scale)
     let hand = comma_ui::hand(b)
@@ -13899,34 +13928,7 @@ pub fn message_menu(anchor : view::View, m : comma_app_state::AppModel, thread :
   }
 }
 
-// Exact source display-name & subscription-source parity with `clients/packages/app/src/features/billing/fundingStops.ts`.
-fn funding_source_name(source : String) -> String {
-  match source {
-    "claude" => "Claude"
-    "codex" => "ChatGPT"
-    "google" => "Google Gemini"
-    "grok" => "SuperGrok"
-    "anthropic" => "Anthropic"
-    "openai" => "OpenAI"
-    "openrouter" => "OpenRouter"
-    "deepseek" => "DeepSeek"
-    "xai" => "xAI"
-    "mistral" => "Mistral"
-    "qwen" | "qwen-cn" => "Qwen"
-    "moonshotai" | "moonshotai-cn" => "Kimi"
-    "zai" | "zai-coding-cn" => "Z.ai"
-    "minimax" | "minimax-cn" => "MiniMax"
-    "groq" => "Groq"
-    "together" => "Together AI"
-    "fireworks" => "Fireworks"
-    "azure-openai" => "Azure OpenAI"
-    "vercel-ai-gateway" => "Vercel AI Gateway"
-    "kimi-code" => "Kimi Code"
-    "github-copilot" => "GitHub Copilot"
-    _ => ""
-  }
-}
-
+// Subscription-source parity with `clients/packages/app/src/features/billing/fundingStops.ts`.
 fn is_subscription_source(source : String) -> Bool {
   match source {
     "claude" | "codex" | "grok" | "kimi-code" | "github-copilot" => true
@@ -13937,8 +13939,10 @@ fn is_subscription_source(source : String) -> Bool {
 ///|
 /// Plain localized wording for a participant's canonical runtime issue code (`participantStatusLabel.ts` + `fundingStops.ts` parity).
 /// Runtime diagnosis text and unknown raw provider IDs are never shown directly; unknown codes map to `chat_issue_unknown`.
-pub fn chat_issue_label(issue : String, trigger~ : String = "", source~ : String = "", profile_name~ : String = "", reset_at_ms~ : Int64 = 0L, updated_ms~ : Int64 = 0L) -> String {
-  let provider = funding_source_name(source)
+/// `signs_in`: the reader can sign the workspace's plans in again (`AppModel::plan_sign_in`); anyone else is not sent to
+/// their own settings.
+pub fn chat_issue_label(issue : String, trigger~ : String = "", source~ : String = "", profile_name~ : String = "", reset_at_ms~ : Int64 = 0L, updated_ms~ : Int64 = 0L, signs_in~ : Bool = false) -> String {
+  let provider = comma_app_state::funding_source_name(source)
   let reset_label = if reset_at_ms > 0L { comma_app_state::stamp(reset_at_ms) } else { "" }
   match issue {
     "model_connection_failed" => {
@@ -13968,7 +13972,13 @@ pub fn chat_issue_label(issue : String, trigger~ : String = "", source~ : String
       }
     "rate_limited" => msg("chat_issue_rate_limited")
     "subscription_authentication_required" =>
-      if provider != "" {
+      if !signs_in {
+        if provider != "" {
+          msg("chat_issue_subscription_sign_in_managed_source", args=[("provider", provider)])
+        } else {
+          msg("chat_issue_subscription_sign_in_managed")
+        }
+      } else if provider != "" {
         msg("chat_issue_subscription_sign_in_source", args=[("provider", provider)])
       } else {
         msg("chat_issue_subscription_sign_in")
@@ -14171,7 +14181,7 @@ fn funding_billing_url(source : String) -> String {
 // (fundingStops.ts `stopNotice` + `fundingStopActions` + outOfCredits.ts `resolveCreditsStopCopy`; in a Task, a stop on
 // its model also offers to switch the run's model (ActivityLine.tsx `switchAction`), never in a Task together, which runs
 // on Comma's own model (ConversationView.tsx `canSwitchRun`))
-fn stop_notice(m : comma_app_state::AppModel, ps : comma_app_state::ParticipantStatusFeed, in_task : Bool, open_run~ : Option[() -> Unit] = None) -> Option[StopNotice] {
+fn stop_notice(m : comma_app_state::AppModel, ps : comma_app_state::ParticipantStatusFeed, in_task : Bool, signs_in~ : Bool, open_run~ : Option[() -> Unit] = None) -> Option[StopNotice] {
   if ps.state != "error" {
     return None
   }
@@ -14195,7 +14205,7 @@ fn stop_notice(m : comma_app_state::AppModel, ps : comma_app_state::ParticipantS
     }
     actions
   }
-  let provider = funding_source_name(ps.source)
+  let provider = comma_app_state::funding_source_name(ps.source)
   let reset = if ps.reset_at_ms > 0L { comma_app_state::stamp(ps.reset_at_ms) } else { "" }
   match ps.issue {
     "model_unavailable" =>
@@ -14210,6 +14220,13 @@ fn stop_notice(m : comma_app_state::AppModel, ps : comma_app_state::ParticipantS
       }
       Some(StopNotice::{ title, detail, actions: [StopAction::{ label: action, run: usage }] })
     }
+    // (a plan that was signed out: the card only where the person can sign it in again, `AppModel::plan_sign_in`)
+    "subscription_authentication_required" if signs_in =>
+      Some(StopNotice::{
+        title: if provider != "" { msg("provider_sign_in_expired_title", args=[("provider", provider)]) } else { msg("settings_providers_problem_expired") },
+        detail: msg("chat_subscription_sign_in_detail"),
+        actions: with_switch([StopAction::{ label: msg("settings_providers_reauth"), run: fn() { m.act(comma_app_state::AppAction::Rich(comma_app_state::RichCardAct::ReconnectProvider(ps.profile_id, ps.source, ""))) } }]),
+      })
     "provider_quota_exhausted" if !is_subscription_source(ps.source) => {
       let url = funding_billing_url(ps.source)
       let actions : Array[StopAction] = []
@@ -14376,7 +14393,7 @@ fn slot_line_scanned(m : comma_app_state::AppModel, thread : String, msg_state :
   }
   match ps {
     Some(p) if p.state == "error" => {
-      let label = chat_issue_label(p.issue, trigger=p.trigger, source=p.source, profile_name=p.profile_name, reset_at_ms=p.reset_at_ms, updated_ms=p.updated_ms)
+      let label = chat_issue_label(p.issue, trigger=p.trigger, source=p.source, profile_name=p.profile_name, reset_at_ms=p.reset_at_ms, updated_ms=p.updated_ms, signs_in=m.plan_sign_in())
       return SlotLine::SlotError(label, Some(p))
     }
     _ => ()
@@ -14950,8 +14967,7 @@ fn task_turn_failed_card(parent : view::View, message_id : String, failure : com
   let _ = parent.box(fn(c : view::View) -> Unit {
     let _ = c
     .row(view::Live::Is(true))
-    .lines_up(view::Live::Is(Some(view::Along::Start)))
-    .gap(view::Live::Is(comma_tokens::space_lg))
+    .lines_up(view::Live::Is(Some(view::Along::Middle)))
     .min_height(view::Live::Is(Some(44.0)))
     .min_width(view::Live::Is(Some(0.0)))
     .padding(view::Live::Is((comma_tokens::space_lg, comma_tokens::space_md, comma_tokens::space_md, comma_tokens::space_md)))
@@ -14963,9 +14979,7 @@ fn task_turn_failed_card(parent : view::View, message_id : String, failure : com
       }
     }))
     comma_ui::face(c, fn() { comma_tokens::radius_xl }, fn() { comma_ui::colors().bg_popup_secondary }, edge=fn() { (comma_tokens::border_width_default, comma_ui::colors().border_primary) })
-    let _ = comma_ui::icon_node(c, ic("CircleXIcon"), comma_tokens::space_xl, fn() { comma_ui::colors().fg_error_primary })
-    let _ = c.box(fn(body : view::View) -> Unit {
-      let _ = body.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0))).gap(view::Live::Is(comma_tokens::space_xxs))
+    notice_copy(c, ic("CircleXIcon"), fn(body : view::View) -> Unit {
       let _ = words_node(body, fn() { turn_failure_title(failure) }, comma_tokens::type_small, fn() { comma_ui::colors().text_primary }, weight=comma_tokens::weight_medium, wrap=true)
       body.show(fn() { turn_failure_detail(failure) != "" }, fn(ds : view::View) -> Unit {
         let _ = words_node(ds, fn() { turn_failure_detail(failure) }, comma_tokens::type_small, fn() { comma_ui::colors().text_secondary }, wrap=true)
@@ -15089,25 +15103,36 @@ fn task_turn_failed_card(parent : view::View, message_id : String, failure : com
   })
 }
 
+// (a notice card's mark and its copy, `lg` between, which takes what room is left: the 16 mark in fg-error-primary
+// centred on the copy's first line, whatever stands under that; the card centres the two as one)
+fn notice_copy(card : view::View, mark : comma_icons::Icon, copy : (view::View) -> Unit) -> Unit {
+  let _ = card.box(fn(row : view::View) -> Unit {
+    let _ = row.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Start))).gap(view::Live::Is(comma_tokens::space_lg)).grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
+    let over = (comma_tokens::type_small.line - comma_tokens::space_xl) / 2.0
+    let _ = comma_ui::icon_node(row, mark, comma_tokens::space_xl, fn() { comma_ui::colors().fg_error_primary }).margin(view::Live::Is((0.0, over, 0.0, 0.0)))
+    let _ = row.box(fn(body : view::View) -> Unit {
+      let _ = body.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0))).gap(view::Live::Is(comma_tokens::space_xxs))
+      copy(body)
+    })
+  })
+}
+
 // (a stop as the chat's notice card (chat-notice.css `.comma-chat-notice-card`: 44 high at least, 1px border-primary,
-// rounded-xl, bg-popup-secondary, `md md md lg` in, `lg` between; the 20 circle-x in fg-error-primary at its copy's
-// first line; text-sm): what stopped (medium), what to do (secondary) and the ways out `sm` under it, `md` apart; read
+// rounded-xl, bg-popup-secondary, `md md md lg` in, `lg` between; `notice_copy`;
+// text-sm): what stopped (medium), what to do (secondary) and the ways out `sm` under it, `md` apart; read
 // out as an alert)
 fn stop_card(parent : view::View, label : String, notice : Option[StopNotice]) -> Unit {
   let _ = parent.box(fn(c : view::View) -> Unit {
     let _ = c
     .row(view::Live::Is(true))
-    .lines_up(view::Live::Is(Some(if notice is Some(_) { view::Along::Start } else { view::Along::Middle })))
-    .gap(view::Live::Is(comma_tokens::space_lg))
+    .lines_up(view::Live::Is(Some(view::Along::Middle)))
     .min_height(view::Live::Is(Some(44.0)))
     .padding(view::Live::Is((comma_tokens::space_lg, comma_tokens::space_md, comma_tokens::space_md, comma_tokens::space_md)))
     .says(view::Live::Is(Some(view::said(view::Role::Alert, label=match notice { Some(n) => n.title; None => label }))))
     comma_ui::face(c, fn() { comma_tokens::radius_xl }, fn() { comma_ui::colors().bg_popup_secondary }, edge=fn() { (comma_tokens::border_width_default, comma_ui::colors().border_primary) })
-    let _ = comma_ui::icon_node(c, ic("CircleXIcon"), comma_tokens::space_xl, fn() { comma_ui::colors().fg_error_primary })
-    match notice {
-      Some(n) => {
-        let _ = c.box(fn(body : view::View) -> Unit {
-          let _ = body.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0))).gap(view::Live::Is(comma_tokens::space_xxs))
+    notice_copy(c, ic("CircleXIcon"), fn(body : view::View) -> Unit {
+      match notice {
+        Some(n) => {
           let _ = words_node(body, fn() { n.title }, comma_tokens::type_small, fn() { comma_ui::colors().text_primary }, weight=comma_tokens::weight_medium, wrap=true)
           let _ = words_node(body, fn() { n.detail }, comma_tokens::type_small, fn() { comma_ui::colors().text_secondary }, wrap=true)
           let _ = body.box(fn(acts : view::View) -> Unit {
@@ -15116,22 +15141,19 @@ fn stop_card(parent : view::View, label : String, notice : Option[StopNotice]) -
               notice_action(acts, a, i > 0)
             }
           })
-        })
-      }
-      None => {
-        let _ = c.box(fn(body : view::View) -> Unit {
-          let _ = body.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
+        }
+        None => {
           let _ = words_node(body, fn() { label }, comma_tokens::type_small, fn() { comma_ui::colors().text_primary }, wrap=true)
-        })
+        }
       }
-    }
+    })
   })
 }
 
 ///|
 /// A generated UI that failed as the chat's notice card (WidgetFailureNotice.tsx, chat-notice.css
-/// `.comma-chat-notice-card`, `.comma-chat-widget-failure`: `md` over it): its items centred, the 20 triangle in
-/// fg-error-primary, one sentence (medium) over what to do (secondary) `xxs` apart, Retry at its end; the frame,
+/// `.comma-chat-notice-card`, `.comma-chat-widget-failure`: `md` over it): its items centred, the triangle in
+/// fg-error-primary on the copy's first line (`notice_copy`), one sentence (medium) over what to do (secondary) `xxs` apart, Retry at its end; the frame,
 /// insets and action as `stop_card`'s; read out as an alert.
 pub fn ui_failed_card(parent : view::View, m : comma_app_state::AppModel, c : comma_app_state::Card, load : Bool) -> view::View {
   ui_failure_notice(parent, load, fn() { m.act(comma_app_state::AppAction::CardSubmit(c)) })
@@ -15152,9 +15174,7 @@ pub fn ui_failure_notice(parent : view::View, load : Bool, retry : () -> Unit) -
     .padding(view::Live::Is((comma_tokens::space_lg, comma_tokens::space_md, comma_tokens::space_md, comma_tokens::space_md)))
     .says(view::Live::Is(Some(view::said(view::Role::Alert, label=copy))))
     comma_ui::face(n, fn() { comma_tokens::radius_xl }, fn() { comma_ui::colors().bg_popup_secondary }, edge=fn() { (comma_tokens::border_width_default, comma_ui::colors().border_primary) })
-    let _ = comma_ui::icon_node(n, comma_icons::outlined_exclamation_triangle, comma_tokens::space_xl, fn() { comma_ui::colors().fg_error_primary })
-    let _ = n.box(fn(body : view::View) -> Unit {
-      let _ = body.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0))).gap(view::Live::Is(comma_tokens::space_xxs))
+    notice_copy(n, comma_icons::outlined_exclamation_triangle, fn(body : view::View) -> Unit {
       let _ = words_node(body, fn() { copy }, comma_tokens::type_small, fn() { comma_ui::colors().text_primary }, weight=comma_tokens::weight_medium, wrap=true)
       let _ = words_node(body, fn() { msg(if load { "chat_ui_load_failed_detail" } else { "chat_ui_display_failed_detail" }) }, comma_tokens::type_small, fn() { comma_ui::colors().text_secondary }, wrap=true)
     })
@@ -15184,6 +15204,7 @@ fn activity_slot_line(parent : view::View, m : comma_app_state::AppModel, thread
     tick_cancel.v = fn() { () }
   }
   parent.owns(stop_tick)
+  plan_sign_out_told(parent, m, thread)
   let active_wait_started = parent.memo(fn() -> Int64 {
     let step = if in_task { line_step_started(m, thread) } else { 0L }
     if step > 0L {
@@ -15270,16 +15291,17 @@ fn activity_slot_line(parent : view::View, m : comma_app_state::AppModel, thread
         return
       }
       if kind == 2 {
-        // The account and credit eligibility can change without changing the status label.
+        // The account and credit eligibility can change without changing the status label, as can whose plans these are.
         v.switch_by(fn() {
+          let signs_in = m.plan_sign_in()
           match shown.get() {
-            SlotLine::SlotError(label, status) => (label, status, "", in_task && task_run_switchable(Some(m), thread))
-            SlotLine::SlotTaskStop(label, status, whose, _) => (label, status, whose, task_run_switchable(Some(m), thread))
-            _ => ("", None, "", false)
+            SlotLine::SlotError(label, status) => (label, status, "", in_task && task_run_switchable(Some(m), thread), signs_in)
+            SlotLine::SlotTaskStop(label, status, whose, _) => (label, status, whose, task_run_switchable(Some(m), thread), signs_in)
+            _ => ("", None, "", false, signs_in)
           }
-        }, fn(e : view::View, k : (String, Option[comma_app_state::ParticipantStatusFeed], String, Bool)) -> Unit {
+        }, fn(e : view::View, k : (String, Option[comma_app_state::ParticipantStatusFeed], String, Bool, Bool)) -> Unit {
           let notice = match k.1 {
-            Some(p) => stop_notice(m, p, in_task, open_run=if k.3 { task_turn_switch.get(e) } else { None })
+            Some(p) => stop_notice(m, p, in_task, signs_in=k.4, open_run=if k.3 { task_turn_switch.get(e) } else { None })
             None => None
           }
           stop_card(e, k.0, match notice {

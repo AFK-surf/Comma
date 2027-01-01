@@ -234,7 +234,8 @@ defmodule SalixStore.Composio do
   def get_connected_account(settings, connected_account_id, opts \\ []) do
     request(settings, :get, "/api/v3/connected_accounts/#{connected_account_id}",
       label: "get connected account",
-      error_mode: opts[:error_mode] || :message
+      error_mode: opts[:error_mode] || :message,
+      include_retry_after: opts[:include_retry_after] == true
     )
   end
 
@@ -337,7 +338,8 @@ defmodule SalixStore.Composio do
     case request(settings, :post, "/api/v3.1/tool_router/session",
            json: body,
            label: "create proxy session",
-           error_mode: error_mode
+           error_mode: error_mode,
+           include_retry_after: opts[:include_retry_after] == true
          ) do
       {:ok, %{"session_id" => session_id}} when is_binary(session_id) and session_id != "" ->
         {:ok, session_id}
@@ -369,7 +371,8 @@ defmodule SalixStore.Composio do
       json: request_body,
       label: "execute proxy request",
       max_response_bytes: opts[:max_response_bytes],
-      error_mode: opts[:error_mode] || :message
+      error_mode: opts[:error_mode] || :message,
+      include_retry_after: opts[:include_retry_after] == true
     )
   end
 
@@ -467,10 +470,140 @@ defmodule SalixStore.Composio do
   # ---- HTTP plumbing ----
 
   @account_wait_ms 8_000
+  @max_retry_after_ms 60_000
+
+  @http_months %{
+    "jan" => 1,
+    "feb" => 2,
+    "mar" => 3,
+    "apr" => 4,
+    "may" => 5,
+    "jun" => 6,
+    "jul" => 7,
+    "aug" => 8,
+    "sep" => 9,
+    "oct" => 10,
+    "nov" => 11,
+    "dec" => 12
+  }
+
+  @doc """
+  Extracts a bounded retry delay in milliseconds (`1..60_000`) from an HTTP 429
+  response's `Retry-After` header (delta-seconds or RFC 7231 HTTP-date) or,
+  failing that, a Composio error body containing `Retry after <N>s`.
+  Returns `nil` when missing, non-positive, or unparseable.
+  """
+  def parse_retry_after_ms(headers, body \\ nil) do
+    parse_retry_after_header(headers) || parse_retry_after_body(body)
+  end
+
+  defp parse_retry_after_header(headers) do
+    case find_header(headers, "retry-after") do
+      nil -> nil
+      raw -> parse_retry_after_value(raw)
+    end
+  end
+
+  defp find_header(headers, target) when is_map(headers) do
+    Enum.find_value(headers, fn {key, value} ->
+      if String.downcase(to_string(key)) == target do
+        first_header_value(value)
+      end
+    end)
+  end
+
+  defp find_header(headers, target) when is_list(headers) do
+    Enum.find_value(headers, fn
+      {key, value} ->
+        if String.downcase(to_string(key)) == target, do: first_header_value(value)
+
+      %{"name" => key, "value" => value} ->
+        if String.downcase(to_string(key)) == target, do: first_header_value(value)
+
+      _ ->
+        nil
+    end)
+  end
+
+  defp find_header(_headers, _target), do: nil
+
+  defp first_header_value([first | _]) when is_binary(first), do: first
+  defp first_header_value(value) when is_binary(value), do: value
+  defp first_header_value(_), do: nil
+
+  defp parse_retry_after_value(raw) when is_binary(raw) do
+    trimmed = String.trim(raw)
+
+    case Integer.parse(trimmed) do
+      {seconds, ""} when seconds > 0 ->
+        min(seconds * 1_000, @max_retry_after_ms)
+
+      {_seconds, ""} ->
+        nil
+
+      _ ->
+        parse_http_date_delay_ms(trimmed)
+    end
+  end
+
+  defp parse_http_date_delay_ms(value) do
+    case Regex.run(
+           ~r/^(?:Mon|Tue|Wed|Thu|Fri|Sat|Sun),\s+(\d{2})\s+(Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)\s+(\d{4})\s+(\d{2}):(\d{2}):(\d{2})\s+GMT$/i,
+           value
+         ) do
+      [_, day_s, month_s, year_s, hour_s, min_s, sec_s] ->
+        with {day, ""} <- Integer.parse(day_s),
+             month when is_integer(month) <- @http_months[String.downcase(month_s)],
+             {year, ""} <- Integer.parse(year_s),
+             {hour, ""} <- Integer.parse(hour_s),
+             {minute, ""} <- Integer.parse(min_s),
+             {second, ""} <- Integer.parse(sec_s),
+             {:ok, date} <- Date.new(year, month, day),
+             {:ok, time} <- Time.new(hour, minute, second),
+             {:ok, target_dt} <- DateTime.new(date, time, "Etc/UTC"),
+             diff_ms when diff_ms > 0 <-
+               DateTime.diff(target_dt, SystemsClock.utc_now(), :millisecond) do
+          min(diff_ms, @max_retry_after_ms)
+        else
+          _ -> nil
+        end
+
+      _ ->
+        nil
+    end
+  end
+
+  defp parse_retry_after_body(nil), do: nil
+
+  defp parse_retry_after_body(body) do
+    decoded = decode_body(body)
+
+    candidates =
+      [
+        nested_error_message(decoded),
+        decoded["message"],
+        if(is_binary(body), do: body)
+      ]
+      |> Enum.filter(&is_binary/1)
+
+    Enum.find_value(candidates, fn text ->
+      case Regex.run(~r/retry\s+after\s+(\d+)\s*s/i, text) do
+        [_, secs_s] ->
+          case Integer.parse(secs_s) do
+            {seconds, ""} when seconds > 0 -> min(seconds * 1_000, @max_retry_after_ms)
+            _ -> nil
+          end
+
+        _ ->
+          nil
+      end
+    end)
+  end
 
   defp request(settings, method, path, opts) do
     label = Keyword.fetch!(opts, :label)
     error_mode = opts[:error_mode] || :message
+    include_retry_after? = opts[:include_retry_after] == true
 
     case api_key(settings) do
       "" ->
@@ -514,8 +647,14 @@ defmodule SalixStore.Composio do
         req_opts = bound_response(req_opts, opts[:max_response_bytes])
 
         if account_management?,
-          do: req_opts |> bounded_request() |> handle_response(label, error_mode),
-          else: req_opts |> Req.request() |> handle_response(label, error_mode)
+          do:
+            req_opts
+            |> bounded_request()
+            |> handle_response(label, error_mode, include_retry_after?),
+          else:
+            req_opts
+            |> Req.request()
+            |> handle_response(label, error_mode, include_retry_after?)
     end
   end
 
@@ -547,22 +686,45 @@ defmodule SalixStore.Composio do
 
   defp bound_response(options, _), do: options
 
-  defp handle_response({:ok, %Req.Response{body: :response_too_large}}, _label, _mode),
-    do: {:error, :response_too_large}
+  defp handle_response(
+         {:ok, %Req.Response{body: :response_too_large}},
+         _label,
+         _mode,
+         _include_retry_after?
+       ),
+       do: {:error, :response_too_large}
 
-  defp handle_response({:ok, %Req.Response{status: status, body: body}}, label, error_mode) do
+  defp handle_response(
+         {:ok, %Req.Response{status: status, body: body, headers: headers}},
+         label,
+         error_mode,
+         include_retry_after?
+       ) do
     cond do
-      status in 200..299 -> {:ok, decode_body(body)}
-      status == 404 -> {:error, :not_found}
-      error_mode == :structured -> {:error, {:http, status}}
-      true -> {:error, "composio #{label}: HTTP #{status}: #{error_message(body)}"}
+      status in 200..299 ->
+        {:ok, decode_body(body)}
+
+      status == 404 ->
+        {:error, :not_found}
+
+      error_mode == :structured and status == 429 and include_retry_after? ->
+        case parse_retry_after_ms(headers, body) do
+          ms when is_integer(ms) -> {:error, {:http, 429, ms}}
+          nil -> {:error, {:http, 429}}
+        end
+
+      error_mode == :structured ->
+        {:error, {:http, status}}
+
+      true ->
+        {:error, "composio #{label}: HTTP #{status}: #{error_message(body)}"}
     end
   end
 
-  defp handle_response({:error, err}, _label, :structured),
+  defp handle_response({:error, err}, _label, :structured, _include_retry_after?),
     do: {:error, {:transport, transport_reason(err)}}
 
-  defp handle_response({:error, err}, label, _error_mode),
+  defp handle_response({:error, err}, label, _error_mode, _include_retry_after?),
     do: {:error, "composio #{label} request: #{Exception.message(err)}"}
 
   defp composio_config_error(_label, :structured), do: {:error, :composio_not_configured}
@@ -588,9 +750,14 @@ defmodule SalixStore.Composio do
   defp error_message(body) do
     body = decode_body(body)
 
-    get_in(body, ["error", "message"]) || body["message"] ||
+    nested_error_message(body) || body["message"] ||
       (body == %{} && "no error detail") || Jason.encode!(body)
   end
+
+  defp nested_error_message(%{"error" => %{"message" => message}}) when is_binary(message),
+    do: message
+
+  defp nested_error_message(_body), do: nil
 
   defp base_url(settings) do
     override = SystemsRuntime.get_env(:salix_store, :composio_base_url_override)

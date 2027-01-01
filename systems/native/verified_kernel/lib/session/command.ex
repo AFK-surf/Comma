@@ -854,28 +854,31 @@ defmodule SalixVerifiedKernel.Session.Command do
   def conversation_frontier(source),
     do: %{"type" => "conversation_source_advance", "source" => source}
 
-  def with_conversation_frontier(
-        source,
+  def with_conversation_frontier(source, result),
+    do: with_conversation_trailing([conversation_frontier(source)], result)
+
+  def with_conversation_trailing(
+        trailing,
         {:perform, {:write, events, options}, {"durable_fence", continuation}}
       )
-      when is_list(events) do
-    batch = events ++ [conversation_frontier(source)]
+      when is_list(events) and is_list(trailing) do
+    batch = events ++ trailing
     cont = if continuation === "log_written", do: continuation, else: {"input_written", batch}
     perform({:write, batch, options}, cont)
   end
 
-  def with_conversation_frontier(
-        source,
+  def with_conversation_trailing(
+        trailing,
         {:perform, request, {"input_workspace", events, notify_input?}}
       )
-      when is_list(events) do
+      when is_list(events) and is_list(trailing) do
     perform(
       request,
-      {"input_workspace", events ++ [conversation_frontier(source)], notify_input?}
+      {"input_workspace", events ++ trailing, notify_input?}
     )
   end
 
-  def with_conversation_frontier(_source, result), do: result
+  def with_conversation_trailing(_trailing, result), do: result
 
   def duplicate_input?({:perform, :durable_fence, "input_duplicate_fenced"}), do: true
   def duplicate_input?(_), do: false
@@ -907,15 +910,32 @@ defmodule SalixVerifiedKernel.Session.Command do
           duplicate_input()
 
         true ->
+          scan_only? = value(entry, "conversation_scan_only") === true
+
           result =
-            if value(entry, "conversation_scan_only") === true do
+            if scan_only? do
               commit_input(state, entry, [], false)
             else
               res = input(state, args)
               if duplicate_input?(res), do: write_input([], false), else: res
             end
 
-          with_conversation_frontier(progress, result)
+          trailing =
+            if not scan_only? and value(entry, "clear_session_model") === true and
+                 not is_nil(Data.get_in_map(state, :model)) do
+              [
+                %{
+                  "type" => "session_update",
+                  "session_id" => Data.field(state, :session_id),
+                  "model" => nil
+                },
+                conversation_frontier(progress)
+              ]
+            else
+              [conversation_frontier(progress)]
+            end
+
+          with_conversation_trailing(trailing, result)
       end
     end
   end

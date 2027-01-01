@@ -142,9 +142,7 @@ pub struct ClipboardHost {
   bridge : comma_bridge::Bridge
   port : ClipPort
   mut waiting : Bool
-  mut paste_thread : String
-  mut paste_workspace : String
-  mut paste_account : String
+  mut paste_scope : IntakeScope
   // (how many reads ended with files attached, refused, or nothing: what the smoke test and the tests read)
   pub mut attached : Int
   pub mut refused : Int
@@ -153,24 +151,30 @@ pub struct ClipboardHost {
 ///|
 /// The host for `bridge` through `port` (the system's: `native_clip_port`). Its reads are followed before each frame.
 pub fn install_clipboard(bridge : comma_bridge::Bridge, port~ : ClipPort = native_clip_port()) -> ClipboardHost {
-  let h = ClipboardHost::{ bridge, port, waiting: false, paste_thread: "", paste_workspace: "", paste_account: "", attached: 0, refused: 0 }
+  let h = ClipboardHost::{ bridge, port, waiting: false, paste_scope: empty_intake_scope(), attached: 0, refused: 0 }
   let _ = ui::on_before_frame(fn() { h.pump() })
   h
 }
 
 ///|
-/// A paste in the window (⌘V, Ctrl+V): captures the active `(account, workspace, thread)` at paste start so the
-/// async clipboard read delivers strictly to that thread (or discards if the scope changed). Whether a read started.
+/// A paste in the window (⌘V, Ctrl+V): captures the active `(account, workspace, thread, draft)` at paste start so the
+/// async clipboard read delivers strictly to that thread/draft (or discards if the scope changed). Whether a read started.
 pub fn ClipboardHost::paste(self : ClipboardHost) -> Bool {
+  let thread = match comma_app::focused_composer_thread() {
+    Some(t) => t
+    None => self.bridge.model.thread_now()
+  }
+  self.paste_for(thread)
+}
+
+///|
+/// Starts an async clipboard read explicitly scoped to `thread` (and its active New Task draft key, if any).
+pub fn ClipboardHost::paste_for(self : ClipboardHost, thread : String) -> Bool {
   if self.waiting {
     return true
   }
   if signals::untracked(fn() { self.bridge.model.route.get() }) == comma_app_state::Route::Login {
     return false
-  }
-  let thread = match comma_app::focused_composer_thread() {
-    Some(t) => t
-    None => self.bridge.model.thread_now()
   }
   // (a message that takes no file: the key left to the composer's field, which pastes the words alone)
   if !signals::untracked(fn() { self.bridge.model.takes_files(thread) }) {
@@ -179,12 +183,21 @@ pub fn ClipboardHost::paste(self : ClipboardHost) -> Bool {
   if !(self.port.start)() {
     return false
   }
-  self.paste_thread = thread
-  self.paste_workspace = signals::untracked(fn() { self.bridge.model.ui.workspace_id.get() })
-  self.paste_account = signals::untracked(fn() { self.bridge.model.account.get().email })
+  self.paste_scope = capture_intake_scope(self.bridge, thread)
   self.waiting = true
+  if thread == comma_app_state::new_task_thread {
+    self.bridge.act(comma_app_state::AppAction::NewTaskClipWaiting(true))
+  }
   ui::wake_after(50.0)
   true
+}
+
+#derive(Eq)
+enum PasteOutcome {
+  Ignored
+  Empty
+  Refused
+  Accepted
 }
 
 ///|
@@ -197,13 +210,22 @@ pub fn ClipboardHost::pump(self : ClipboardHost) -> Unit {
     None => ui::wake_after(50.0)
     Some(said) => {
       self.waiting = false
-      let signed_out = signals::untracked(fn() { self.bridge.model.route.get() }) == comma_app_state::Route::Login
-      let cur_ws = signals::untracked(fn() { self.bridge.model.ui.workspace_id.get() })
-      let cur_acct = signals::untracked(fn() { self.bridge.model.account.get().email })
-      if signed_out || (self.paste_workspace != "" && self.paste_workspace != cur_ws) || (self.paste_account != "" && self.paste_account != cur_acct) {
+      let was_nt = self.paste_scope.thread == comma_app_state::new_task_thread
+      if !intake_scope_valid(self.bridge, self.paste_scope) {
+        if was_nt {
+          self.bridge.act(comma_app_state::AppAction::NewTaskClipWaiting(false))
+        }
         return
       }
-      self.take_for(self.paste_thread, said)
+      let outcome = self.take_for_outcome(self.paste_scope.thread, said)
+      if was_nt {
+        match outcome {
+          PasteOutcome::Refused | PasteOutcome::Empty =>
+            self.bridge.act(comma_app_state::AppAction::NewTaskCancelAwaited)
+          PasteOutcome::Accepted | PasteOutcome::Ignored => ()
+        }
+        self.bridge.act(comma_app_state::AppAction::NewTaskClipWaiting(false))
+      }
     }
   }
 }
@@ -211,37 +233,67 @@ pub fn ClipboardHost::pump(self : ClipboardHost) -> Unit {
 ///|
 /// What a read found, taken onto the active composer's message (attachments.pion), the rest said in a notice.
 pub fn ClipboardHost::take(self : ClipboardHost, said : ClipSaid) -> Unit {
-  self.take_for(self.bridge.model.thread_now(), said)
+  let _ = self.take_for_outcome(self.bridge.model.thread_now(), said)
 }
 
 ///|
 /// What a read found, taken explicitly onto `thread`'s composer.
 pub fn ClipboardHost::take_for(self : ClipboardHost, thread : String, said : ClipSaid) -> Unit {
+  let _ = self.take_for_outcome(thread, said)
+}
+
+fn ClipboardHost::take_for_outcome(self : ClipboardHost, thread : String, said : ClipSaid) -> PasteOutcome {
   // (it takes none by now)
   if !signals::untracked(fn() { self.bridge.model.takes_files(thread) }) {
-    return
+    return PasteOutcome::Ignored
   }
+  let mut wrote_folders = false
   if said.folders.length() > 0 && takes_folder_paths(thread) {
     write_folder_paths(self.bridge, thread, said.folders)
+    wrote_folders = true
   }
-  if said.picture_problem == "too_large" && said.files.length() == 0 && said.folders.length() == 0 {
-    self.refused = self.refused + 1
-    notify(self.bridge, comma_app::msg("clipboard_image_too_large"), comma_app_state::NoticeTone::NoticeFailed)
-    return
+  if said.picture_problem != "" && said.files.length() == 0 && said.folders.length() == 0 {
+    if said.picture_problem == "too_large" {
+      self.refused = self.refused + 1
+      notify(self.bridge, comma_app::msg("clipboard_image_too_large"), comma_app_state::NoticeTone::NoticeFailed)
+    }
+    return PasteOutcome::Refused
   }
   let files = clip_files(said)
   if files.length() == 0 {
-    return
+    if wrote_folders || said.text != "" {
+      return PasteOutcome::Accepted
+    }
+    return PasteOutcome::Empty
   }
+  let sync_called = signals::ref_new(false)
+  let sync_any = signals::ref_new(false)
+  let sync_refused = signals::ref_new(false)
   take_files_for(self.bridge, thread, files, fn(any : Bool, refused : Array[Refusal]) {
+    sync_called.v = true
     if any {
+      sync_any.v = true
       self.attached = self.attached + 1
     }
     if refused.length() > 0 {
+      sync_refused.v = true
       self.refused = self.refused + 1
       notify(self.bridge, refusal_words(refused), comma_app_state::NoticeTone::NoticeFailed)
+      if thread == comma_app_state::new_task_thread {
+        self.bridge.act(comma_app_state::AppAction::NewTaskCancelAwaited)
+      }
     }
   })
+  if sync_called.v {
+    if sync_refused.v {
+      return PasteOutcome::Refused
+    }
+    if sync_any.v || wrote_folders {
+      return PasteOutcome::Accepted
+    }
+    return PasteOutcome::Empty
+  }
+  PasteOutcome::Accepted
 }
 
 ///|

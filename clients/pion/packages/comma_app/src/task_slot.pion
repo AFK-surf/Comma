@@ -71,7 +71,7 @@ fn line_items(m : comma_app_state::AppModel, people : Array[comma_app_state::Tas
       key: s.participant_id,
       // (a participant keeps the name it joined with; the Router goes by its name now)
       name: if router { strip_router_name(m) } else { comma_app_state::worker_display_name(p.name, msg("chat_actor_worker")) },
-      label: if active { msg("chat_activity_working") } else { chat_issue_label(s.issue, trigger=s.trigger, source=s.source, profile_name=s.profile_name, reset_at_ms=s.reset_at_ms, updated_ms=s.updated_ms) },
+      label: if active { msg("chat_activity_working") } else { chat_issue_label(s.issue, trigger=s.trigger, source=s.source, profile_name=s.profile_name, reset_at_ms=s.reset_at_ms, updated_ms=s.updated_ms, signs_in=m.plan_sign_in()) },
       router,
       step: if !active {
         None

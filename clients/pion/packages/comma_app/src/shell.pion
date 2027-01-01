@@ -328,8 +328,9 @@ fn settings_keys(m : comma_app_state::AppModel) -> String {
 }
 
 // (SidebarChrome.tsx `SidebarAccountMenu`: the account's item at the rail's foot (`workspace_face`, its dot while
-// invitations wait), opening its one menu (`menuCompactClasses min-w-56`, `placement="right bottom"`): Settings with its
-// shortcut, Invite and manage members (a Team Workspace's owner or admin: Settings at its Members), a separator, Switch
+// invitations wait or a plan is signed out), opening its one menu (`menuCompactClasses min-w-56`, `placement="right
+// bottom"`): Settings with its shortcut, a signed-out plan's sign-in (with its dot), Invite and manage members (a Team
+// Workspace's owner or admin: Settings at its Members), a separator, Switch
 // workspace (its dot while invitations wait) opening beside it (`min-w-64 max-w-80`, `placement="right bottom"
 // offset={0}`): under the account's email each workspace with its face (the one worked in ticked), the invitations to
 // review, then under Account the other accounts kept on this device, Create team workspace… and Add an account…; then
@@ -356,7 +357,8 @@ fn workspace_switcher(r : view::View, f : Frame, unified~ : Bool = true) -> Unit
       invitation_dialog(f, reviewing, reviewing_open)
     }
   })
-  let inviting = fn() { !m.more.guest_session.get() && m.more.invitations.get().length() > 0 }
+  // (a plan that was signed out keeps the dot and its row, its notice closed or not)
+  let waiting = fn() { !m.more.guest_session.get() && (m.more.invitations.get().length() > 0 || m.provider_warning() is Some(_)) }
   // (LeftRail.tsx: in unified chrome, a box as tall as a page sidebar's footer row, the avatar in its middle)
   let _ = r.box(fn(sw : view::View) -> Unit {
     if unified {
@@ -390,7 +392,7 @@ fn workspace_switcher(r : view::View, f : Frame, unified~ : Bool = true) -> Unit
         })
       })
       // The overlay is attached to the button. Its right inset includes the 4px between the button and the slot.
-      b.show(inviting, at_once=true, fn(d : view::View) -> Unit {
+      b.show(waiting, at_once=true, fn(d : view::View) -> Unit {
         let _ = d
         .over(view::Live::Is(true), edges=(None, Some(comma_tokens::space_xxs), Some(comma_tokens::space_md), None))
         .width(view::Live::Is(Some(7.2)))
@@ -420,6 +422,11 @@ fn account_menu_rows(m : comma_app_state::AppModel, creating : signals::Signal[B
   let account = msg("nav_account_menu")
   let rows : Array[comma_ui::MenuRow] = []
   rows.push(comma_ui::menu_item(msg("nav_settings"), fn() { m.act(comma_app_state::AppAction::OpenSettings(comma_app_state::SettingsTab::General)) }, shortcut=settings_keys(m)))
+  if team_capable && m.provider_warning() is Some(w) {
+    let name = comma_app_state::funding_source_name(w.provider)
+    let label = if name != "" { msg("settings_providers_reauth_title", args=[("name", name)]) } else { msg("settings_providers_reauth") }
+    rows.push(comma_ui::menu_item(label, fn() { m.act(comma_app_state::AppAction::Rich(comma_app_state::RichCardAct::ReconnectProvider(w.profile_id, w.provider, w.epoch))) }, dot=true, key=w.profile_id + ":" + w.epoch))
+  }
   // (the modal opens on the team's Members over the page the person is on)
   if team_capable && m.ui.manage_members.get() {
     rows.push(comma_ui::menu_item(msg("nav_manage_members"), fn() { m.act(comma_app_state::AppAction::OpenSettings(comma_app_state::SettingsTab::TeamMembers)) }))
@@ -902,6 +909,7 @@ pub fn app_frame(
   lost_workspace_dialog(frame)
   onboarding_node(frame)
   window_install_dialogs(frame)
+  provider_warning_watch(root, m)
   let sheet = signals::computed(fn(_) { onboarding_sheet_active(m) })
   frame.layer.node().show(fn() { !sheet.get() }, at_once=true, fn(host : view::View) -> Unit {
     let _ = host.over(.Is(true)).points(.Is(false))
@@ -1081,6 +1089,7 @@ fn window_notices(host : view::View, m : comma_app_state::AppModel, layer : comm
           actions.push((msg(words), fn() { m.act(act) }))
         }
         let stays = if x.stays { Some(comma_ui::toast_stays_on) } else { None }
+        let closed : Option[() -> Unit] = match x.closed { Some(act) => Some(fn() { m.act(act) }); None => None }
         // (whose toast it is: their face leads it, `UserAvatar size="compact"`)
         let (who, picture) = x.person
         let leading : Option[(view::View) -> Unit] = if who != "" {
@@ -1088,7 +1097,7 @@ fn window_notices(host : view::View, m : comma_app_state::AppModel, layer : comm
         } else {
           None
         }
-        toaster.show(title, leading?=leading, description=if x.said_detail != "" { msg(x.said_detail) } else if x.detail_zh != "" && locale() == comma_i18n::Locale::ZhCn { x.detail_zh } else { x.detail }, intent=match x.tone { comma_app_state::NoticeTone::NoticeDone => comma_ui::Intent::Success; comma_app_state::NoticeTone::NoticeFailed => comma_ui::Intent::Error; comma_app_state::NoticeTone::NoticeWarning => comma_ui::Intent::Warning; _ => comma_ui::Intent::Info }, stays?=stays, actions~, tertiary=x.tertiary, key=x.key, file_name=x.file_name, progress?=x.progress)
+        toaster.show(title, leading?=leading, description=if x.said_detail != "" { msg(x.said_detail, args=x.said_detail_args) } else if x.detail_zh != "" && locale() == comma_i18n::Locale::ZhCn { x.detail_zh } else { x.detail }, intent=match x.tone { comma_app_state::NoticeTone::NoticeDone => comma_ui::Intent::Success; comma_app_state::NoticeTone::NoticeFailed => comma_ui::Intent::Error; comma_app_state::NoticeTone::NoticeWarning => comma_ui::Intent::Warning; _ => comma_ui::Intent::Info }, stays?=stays, actions~, tertiary=x.tertiary, key=x.key, file_name=x.file_name, progress?=x.progress, closed?=closed)
       }
     }
     if last != signals::untracked(fn() { seen.get() }) {

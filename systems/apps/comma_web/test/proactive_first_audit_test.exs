@@ -7,7 +7,7 @@ defmodule CommaWeb.ProactiveFirstAuditTest do
 
   alias Comma.{Accounts, Recommendations, Repo}
   alias Comma.Data.{MemberSourceItem, MemberSourceState}
-  alias CommaWeb.{HomeMail, ProactiveFirstAudit}
+  alias CommaWeb.{HomeMail, HomeWidgetRefresh, MemberSourceIngest, ProactiveFirstAudit}
   alias SalixIM.{Conversations, MailInteraction}
 
   setup_all do
@@ -26,6 +26,223 @@ defmodule CommaWeb.ProactiveFirstAuditTest do
     end)
 
     :ok
+  end
+
+  alias Comma.{HomeOnboarding, MemberSourceItems}
+  alias SalixStore.HomeWidgets
+
+  defp slack_collection do
+    lanes =
+      ~w(mentioned_you direct_message_to_you replied_in_your_thread posted_where_your_work_is)
+
+    items =
+      for {relation, n} <- Enum.with_index(lanes ++ [hd(lanes)], 1) do
+        %{
+          "item_key" => "thread#{n}",
+          "toolkit" => "slack",
+          "title" => "Post #{n}",
+          "relationship" => relation,
+          "url" => "https://acme.slack.com/archives/C1000000#{n}/p179500000#{n}000001",
+          "excerpt" =>
+            if(n == 1,
+              do:
+                String.duplicate("x", 100) <>
+                  "  \n <@U12345678> 72% " <> String.duplicate("z", 200)
+            ),
+          "facts" => %{
+            "channelName" => "eng-general",
+            "sender" => "U12345678",
+            "userNames" => %{"U12345678" => "Mira"}
+          }
+        }
+      end
+
+    %{
+      collected: %{"work" => %{"toolkit" => "slack", "items" => items, "subject" => %{}}},
+      failed: %{}
+    }
+  end
+
+  test "manual Slack baseline queues the first audit only with automatic messages enabled" do
+    for enabled <- [true, false] do
+      {_, _, p, _, _} = setup_owner_with_source("slack", "work")
+
+      opts = [first_audit_proactive: enabled, subject_valid_fn: fn _, _ -> true end]
+      generation = p.proactive_reset_generation
+      batch = slack_collection()
+      assert {:ok, _} = MemberSourceIngest.record_in_tx(p.id, batch, ["work"], generation, opts)
+
+      jobs =
+        from(j in Oban.Job,
+          where: j.worker == "CommaWeb.ProactiveFirstAudit",
+          where: fragment("?->>'profile_id' = ?", j.args, ^p.id)
+        )
+
+      assert Repo.aggregate(jobs, :count) == if(enabled, do: 1, else: 0)
+    end
+  end
+
+  test "Slack and direct Home share ordered current items and respect muted channels" do
+    [spec] = HomeOnboarding.plugin_specs("slack", nil, user: %{"locale" => "en"})
+    untouched_card = Map.merge(spec, %{"view_rev" => 1, "phase" => "hidden", "id" => "app:slack"})
+    assert HomeOnboarding.project_widget(untouched_card, nil, locale: "en") == untouched_card
+
+    {owner, ws, p, ctx, home} = setup_owner_with_source("slack", "work")
+    group = ctx.group_id
+    {:ok, [widget]} = HomeOnboarding.seed_for_plugin(ws, "slack", nil, locale: "en")
+
+    assert {:ok, :refreshed, %{"mode" => "onboarding", "widget" => updated}} =
+             HomeWidgetRefresh.refresh(ws, widget["id"], user: owner)
+
+    assert updated["ui_ref"] == nil
+    assert HomeOnboarding.ephemeral_unmodified?(updated)
+    now = SystemsClock.utc_now()
+    {:ok, _} = MemberSourceItems.record(p.id, slack_collection(), ["work"], now)
+
+    project = fn ->
+      HomeOnboarding.project_widget(widget, nil, user: owner, group_id: group, locale: "en")
+    end
+
+    titles = fn ->
+      [list | _] = project.()["ui_payload"]["view"]["children"]
+      Enum.map(list["items"], & &1["title"])
+    end
+
+    assert titles.() == ["Post 1", "Post 2", "Post 3", "Post 4"]
+    view = project.()["ui_payload"]["view"]
+    assert view["subtitle"] == "Mentions, messages and threads"
+
+    assert [
+             %{"items" => [%{"meta" => "#eng-general"} | _]},
+             %{"label" => "Refresh", "action" => %{"refresh" => true}}
+           ] = view["children"]
+
+    alias SalixIM.ConversationServer
+    key = "slack_channel:C10000002"
+    id = SalixStore.Ids.new_message_id()
+    uid = owner["id"]
+
+    {:ok, _} =
+      ConversationServer.configure_proactive_scope_rule(group, home, uid, key, "muted", nil, id,
+        ack: false
+      )
+
+    assert titles.() == ["Post 1", "Post 3", "Post 4", "Post 5"]
+
+    origin = %{
+      "provider" => "internal",
+      "source_actor_type" => "user",
+      "conversation_kind" => "user_chat",
+      "owner_comma_interaction_v1" => true,
+      "conversation_id" => home,
+      "principal_ref" => %{"kind" => "comma_user", "subject_id" => owner["id"]}
+    }
+
+    direct = Map.merge(ctx, %{trusted_origins: [origin], acting: {:person, origin, nil}})
+    refute Map.has_key?(direct, :conversation_id)
+    read = fn context -> Jason.decode!(SalixAgent.Tools.Proactive.state(%{}, context)) end
+
+    assert %{"focus" => focus, "recent_pool" => pool} = read.(direct)
+
+    assert is_list(focus)
+    assert [%{"title" => body, "author" => "Mira", "channel" => "#eng-general"} | rest] = pool
+    assert String.length(body) == 240
+    assert body =~ "x @Mira 72%"
+    assert Enum.map(rest, & &1["title"]) == tl(titles.())
+
+    task = Map.put(direct, :conversation_id, SalixStore.Ids.new_conversation_id())
+    other = %{origin | "conversation_id" => task.conversation_id}
+
+    for denied <- [
+          task,
+          %{direct | acting: {:person, other, nil}},
+          %{direct | trusted_origins: [origin, %{}]}
+        ] do
+      state = read.(denied)
+      refute state["recent_pool"] || state["focus"]
+    end
+
+    failure = %{failed: %{"work" => %{"class" => "timeout", "appId" => "slack"}}}
+    {:ok, _} = MemberSourceItems.record(p.id, failure, ["work"], DateTime.add(now, 61))
+    assert %{stale?: true, items: [_ | _]} = MemberSourceItems.current_for_toolkit(p.id, "slack")
+    assert titles.() == ["Post 1", "Post 3", "Post 4", "Post 5"]
+
+    {:ok, _} =
+      MemberSourceItems.record(
+        p.id,
+        put_in(slack_collection(), [:collected, "work", "items"], []),
+        ["work"],
+        DateTime.add(now, 122)
+      )
+
+    assert [%{"text" => "Up to date. No new messages."}, _] =
+             project.()["ui_payload"]["view"]["children"]
+
+    enabled_sources = p.sources
+    p = Repo.update!(Ecto.Changeset.change(p, sources: []))
+    assert %{items: []} = MemberSourceItems.current_for_toolkit(p.id, "slack")
+    assert project.()["ui_payload"] == widget["ui_payload"]
+
+    # When unmanaged or shared across multiple members, an MCP-refreshed card keeps its
+    # stored ui_ref and background Router refresh while untouched cards stay on the guide.
+    id = widget["id"]
+    payload = put_in(widget["ui_payload"], ["view", "subtitle"], "Old snapshot")
+
+    pin = %{
+      "widget_id" => id,
+      "title" => "Shared team Slack",
+      "source_message_id" => "widget_refresh:#{id}:rev3:100"
+    }
+
+    ref = "88888888-8888-4888-8888-888888888882"
+    {:ok, old, nil} = HomeWidgets.register_and_pin_view(group, ref, payload, pin)
+    project = fn -> HomeOnboarding.project_widget(old, nil, user: owner, group_id: group) end
+    assert project.()["ui_ref"] == old["ui_ref"]
+
+    opts = [user: owner, locale: "en", deliver_fn: fn _, _, _ -> {:ok, :created} end]
+    assert {:ok, :queued, %{"mode" => "background"}} = HomeWidgetRefresh.refresh(ws, id, opts)
+    HomeWidgetRefresh.clear(group, id)
+
+    p = Repo.update!(Ecto.Changeset.change(p, sources: enabled_sources))
+
+    {:ok, _} =
+      MemberSourceItems.record(p.id, slack_collection(), ["work"], DateTime.add(now, 183))
+
+    {:ok, other} = Accounts.create_user(%{"email" => "ada@example.com"})
+
+    Repo.insert!(%Comma.Data.WorkspaceMembership{
+      workspace_id: ws["id"],
+      user_id: other["id"],
+      role: "member",
+      status: "active"
+    })
+
+    {:ok, latest} = HomeWidgets.get(group, id)
+    assert latest["ui_ref"] == ref
+
+    for viewer <- [owner, other] do
+      projected =
+        HomeOnboarding.project_widget(latest, nil, user: viewer, group_id: group, locale: "en")
+
+      assert projected["ui_ref"] == ref
+
+      untouched =
+        HomeOnboarding.project_widget(widget, nil, user: viewer, group_id: group, locale: "en")
+
+      refute untouched["ui_ref"]
+      assert untouched["ui_payload"] == widget["ui_payload"]
+    end
+
+    assert {:ok, :queued, %{"mode" => "background"}} = HomeWidgetRefresh.refresh(ws, id, opts)
+    HomeWidgetRefresh.clear(group, id)
+
+    assert {:ok, :queued, %{"mode" => "background"}} =
+             HomeWidgetRefresh.refresh(ws, id, Keyword.put(opts, :user, other))
+
+    HomeWidgetRefresh.clear(group, id)
+
+    state = read.(direct)
+    refute state["recent_pool"] || state["focus"]
   end
 
   describe "ProactiveFirstAudit" do

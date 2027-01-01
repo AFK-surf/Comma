@@ -179,7 +179,7 @@ fn legacy_account_rows(db : sqlite::Db, name : String) -> Result[Option[json::Js
   let stations : Array[(String, json::Json)] = []
   let mut useful = false
   let names : Array[String] = []
-  legacy_each(db, "SELECT name FROM doc", None, fn(st) {
+  legacy_each(db, "SELECT name FROM doc ORDER BY name", None, fn(st) {
     let n = st.column_text(0)?
     let mut want = LEGACY_DOC_INDEXES.contains(n)
     for p in LEGACY_DOCS {

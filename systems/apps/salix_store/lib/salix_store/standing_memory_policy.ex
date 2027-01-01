@@ -9,6 +9,10 @@ defmodule SalixStore.StandingMemoryPolicy do
     * Reserved correction budget: 512 UTF-8 bytes (non-correction statements
       combined may not exceed 3,584 UTF-8 bytes so pinned preferences cannot
       starve new corrections)
+    * Reserved auto-eviction preference floor: 1,024 UTF-8 bytes (auto
+      non-preference statements are evicted first when remaining `preference`
+      bytes are at or below this floor so high-frequency work decisions do not
+      flush low-frequency personal preferences)
     * Default TTL for auto/non-pinned `decision` statements: 30 days
   """
 
@@ -16,6 +20,7 @@ defmodule SalixStore.StandingMemoryPolicy do
 
   @hard_limit_bytes 4 * 1024
   @correction_reserved_bytes 512
+  @preference_reserved_bytes 1024
   @non_correction_limit_bytes @hard_limit_bytes - @correction_reserved_bytes
   @max_statement_bytes 384
   @max_operations 32
@@ -26,6 +31,7 @@ defmodule SalixStore.StandingMemoryPolicy do
 
   def hard_limit_bytes, do: @hard_limit_bytes
   def correction_reserved_bytes, do: @correction_reserved_bytes
+  def preference_reserved_bytes, do: @preference_reserved_bytes
   def non_correction_limit_bytes, do: @non_correction_limit_bytes
   def max_statement_bytes, do: @max_statement_bytes
   def max_operations, do: @max_operations
@@ -536,11 +542,28 @@ defmodule SalixStore.StandingMemoryPolicy do
   end
 
   defp pick_eviction_candidate(statements, now, batch_new_ids) do
-    statements
-    |> Enum.filter(fn stmt ->
-      not protected?(stmt) and stmt["origin"] == "auto" and
-        not MapSet.member?(batch_new_ids, stmt["id"])
-    end)
+    eligible =
+      Enum.filter(statements, fn stmt ->
+        not protected?(stmt) and stmt["origin"] == "auto" and
+          not MapSet.member?(batch_new_ids, stmt["id"])
+      end)
+
+    pref_bytes =
+      statements
+      |> Enum.filter(&(&1["kind"] == "preference"))
+      |> rendered_bytes()
+
+    pool =
+      if pref_bytes <= @preference_reserved_bytes do
+        case Enum.reject(eligible, &(&1["kind"] == "preference")) do
+          [_ | _] = non_prefs -> non_prefs
+          [] -> eligible
+        end
+      else
+        eligible
+      end
+
+    pool
     |> Enum.sort_by(fn stmt ->
       expired_rank = if expired?(stmt, now), do: 0, else: 1
       ts_us = parse_unix_us(stmt["confirmed_at"] || stmt["created_at"])

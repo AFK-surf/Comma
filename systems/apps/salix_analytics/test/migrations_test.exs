@@ -252,7 +252,12 @@ defmodule SalixAnalytics.MigrationsTest do
     recorded = start_supervised!({Agent, fn -> [] end})
 
     adapter = fn req ->
-      query = Keyword.get(req.options[:params] || [], :query, "")
+      query =
+        case Keyword.get(req.options[:params] || [], :query) do
+          nil -> to_string(req.body)
+          value -> value
+        end
+
       Agent.update(recorded, &[{query, req.options[:receive_timeout]} | &1])
       {req, %Req.Response{status: 200, body: ""}}
     end
@@ -270,5 +275,31 @@ defmodule SalixAnalytics.MigrationsTest do
     assert Enum.any?(entries, fn {q, t} ->
              String.contains?(q, "analytics_schema_migrations") and t == 30_000
            end)
+  end
+
+  test "accepts the legacy #9877 checksum for 20261231000002 while rejecting unknown checksums" do
+    version = 20_261_231_000_002
+    name = "20261231000002_scrub_attachment_control_values.sql"
+    legacy_checksum = "e6850496b5176b5edfc3195d9ae4fa86b6db2e85c1b2262fde36922832d4170a"
+    current_checksum = "3eefbd16ad6632c9943afcf28be4004fafe47fc7af53751859fcddad2c26c45d"
+
+    assert {:ok, _} = Migrations.migrate()
+
+    SalixAnalytics.MockClickHouse.put_migration_checksum(version, name, legacy_checksum)
+
+    assert {:ok, %{manifest: manifest, pending: []}} = Migrations.plan()
+    assert manifest[version] == current_checksum
+    assert {:ok, []} = Migrations.migrate()
+    assert {:ok, []} = Migrations.migrate_versions([])
+
+    SalixAnalytics.MockClickHouse.put_migration_checksum(
+      version,
+      name,
+      String.duplicate("0", 64)
+    )
+
+    assert {:error, {:checksum_mismatch, ^version, ^name}} = Migrations.plan()
+    assert {:error, {:checksum_mismatch, ^version, ^name}} = Migrations.migrate()
+    assert {:error, {:checksum_mismatch, ^version, ^name}} = Migrations.migrate_versions([])
   end
 end

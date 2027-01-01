@@ -27,6 +27,18 @@ pub struct DriveView {
 }
 
 ///|
+/// Whether the host provides a desktop local Drive node (`Bridge::on_local_drive`).
+pub fn Core::set_has_local_drive(self : Core, on : Bool) -> Unit {
+  self.has_local_drive = on
+}
+
+///|
+/// Read-only check for whether the host registered a desktop local Drive node.
+pub fn Core::has_local_drive(self : Core) -> Bool {
+  self.has_local_drive
+}
+
+///|
 /// Whether the workspace's Drive is followed (opened by a page or the `@` menu): its read asked at least once.
 pub fn Core::drive_opened(self : Core) -> Bool {
   self.live.drive.open
@@ -154,12 +166,20 @@ fn Core::refresh_drive(self : Core) -> Unit {
   d.hosted_rows = []
   d.epoch = d.epoch + 1
   d.error = None
-  let key = snapshot_key(w.id, "drive", w.group_id)
-  // (kept names stand in only until the server has answered: an empty Drive it said takes files stays writable while it is
-  // read again)
-  if d.hosted.length() == 0 && !d.hosted_writable && self.snapshot(key) is Some(v) && comma_protocol::decode_drive_tree(v, "$") is Ok(tree) &&
-    tree.next_cursor.unwrap_or("") == "" {
-    self.on_drive_tree(d.epoch, "", Ok(v), cached=true)
+  let use_node = self.should_defer_hosted_drive_tree(w.id)
+  if use_node {
+    d.hosted = []
+    d.hosted_writable = false
+    d.truncated = false
+    d.loading_tree = false
+  } else {
+    let key = snapshot_key(w.id, "drive", w.group_id)
+    // (kept names stand in only until the server has answered: an empty Drive it said takes files stays writable while it is
+    // read again)
+    if d.hosted.length() == 0 && !d.hosted_writable && self.snapshot(key) is Some(v) && comma_protocol::decode_drive_tree(v, "$") is Ok(tree) &&
+      tree.next_cursor.unwrap_or("") == "" {
+      self.on_drive_tree(d.epoch, "", Ok(v), cached=true)
+    }
   }
   let tasks_key = snapshot_key(w.id, "drive_tasks", w.group_id)
   if d.tasks.length() == 0 && self.snapshot(tasks_key) is Some(v) {
@@ -171,8 +191,10 @@ fn Core::refresh_drive(self : Core) -> Unit {
       _ => self.save_snapshot(tasks_key, None)
     }
   }
-  d.loading_tree = self.promote_list("drive", Pending::Live(self.lease_gen(), LiveReq::DriveTree(d.epoch, ""))) ||
-    self.live_request("GET", comma_protocol::drive_tree_path(w.group_id), None, LiveReq::DriveTree(d.epoch, ""))
+  if !use_node {
+    d.loading_tree = self.promote_list("drive", Pending::Live(self.lease_gen(), LiveReq::DriveTree(d.epoch, ""))) ||
+      self.live_request("GET", comma_protocol::drive_tree_path(w.group_id), None, LiveReq::DriveTree(d.epoch, ""))
+  }
   d.task_rows = []
   d.loading_tasks = self.live_request("GET", comma_protocol::task_files_path(w.group_id, None), None, LiveReq::TaskFiles(d.epoch, 0))
   self.bump_drive()

@@ -3,16 +3,24 @@
 // key and label put as the device (`/me/synchronicity/devices/current`), which answers the zone that names it. The
 // zone is then the host's to set on the node (`take_drive_node_zone`).
 //
-// Bounds: the node looked at once for each sign-in (`forget_live` starts the next one afresh), the first time it is
-// ready (`#enrolled` set before anything else): a node named by a zone then, a network not ready, a refusal or a
-// failure is not tried again until the next sign-in.
+// Bounds: single in-flight enrollment per sign-in; transient failures (provisioning, 5xx, timeout, network) retry with
+// 6-step exponential backoff on Core's deterministic clock followed by low-frequency steady-state background retries
+// (11 min, clearing backend 600s self-heal cooldown); unrecoverable client errors (400/401/403) stop auto-retry until
+// sign-out/re-login, workspace switch, or manual RefreshDrive. Once the node has a non-empty zone domain, existing
+// domain != "" early-exit prevents overwriting it.
 
 import "comma_protocol"
 import "json"
 
-let DRIVE_NODE_STATUS_PATH : String = "/v1/comma/me/synchronicity/status"
-
 let DRIVE_NODE_DEVICE_PATH : String = "/v1/comma/me/synchronicity/devices/current"
+
+let DRIVE_NODE_RETRY_BACKOFF_MS : Array[Int64] = [5000L, 15000L, 45000L, 120000L, 120000L, 120000L]
+
+let DRIVE_NODE_STEADY_RETRY_MS : Int64 = 660000L
+
+let DRIVE_NODE_APPLY_TIMEOUT_MS : Int64 = 480000L
+
+let DRIVE_NODE_VERIFY_MAX_REQUESTS : Int = 14
 
 ///|
 /// The device's label in the zone (`enrollmentLabel` in `clients/packages/core/src/drive.ts`): a DNS label of at most
@@ -286,56 +294,973 @@ fn nfkd_words(s : String) -> String {
   sb.to_string()
 }
 
-///|
-/// This device's node, ready, as it is the first time this sign-in (`origin`, the zone `domain` that names it, on
-/// device `device_name`): enrolled in the Workspace's network when it is named by its key and by no zone; looked at
-/// once for each sign-in either way (`drive/index.ts` `#loadNode`: `#enrolled` set, then `#enroll`).
-pub fn Core::drive_node_ready(self : Core, origin : String, domain : String, device_name : String) -> Unit {
-  let d = self.live.drive
-  if d.node_enrolled {
+fn ascii_lower(s : String) -> String {
+  let sb = StringBuilder::new()
+  for i in 0..<s.length() {
+    let c = s.code_unit_at(i)
+    if c >= 65 && c <= 90 {
+      sb.write_byte((c + 32).to_byte())
+    } else {
+      sb.write_byte(c.to_byte())
+    }
+  }
+  sb.to_string()
+}
+
+let DRIVE_NODE_OWNERS_KEY : String = "drive_node_owners"
+
+fn domain_labels(domain : String) -> Array[String] {
+  let out : Array[String] = []
+  for part in ascii_lower(domain).split(".") {
+    if part != "" {
+      out.push(part)
+    }
+  }
+  out
+}
+
+fn labels_contain(labels : Array[String], want : String) -> Bool {
+  if want == "" {
+    return false
+  }
+  for l in labels {
+    if l == want {
+      return true
+    }
+  }
+  false
+}
+
+fn Core::parse_drive_node_owners(self : Core) -> Map[String, (String, String)] {
+  let out : Map[String, (String, String)] = Map::new()
+  match self.kept.get(DRIVE_NODE_OWNERS_KEY) {
+    Some(raw) => {
+      for line in raw.split("\n") {
+        let parts = line.split("\t")
+        if parts.length() >= 3 && parts[0] != "" && parts[1] != "" && parts[2] != "" {
+          out.set(parts[0], (parts[1], parts[2]))
+        }
+      }
+    }
+    None => ()
+  }
+  out
+}
+
+fn Core::lookup_drive_node_owner(self : Core, domain : String) -> Option[(String, String)] {
+  let low = ascii_lower(domain)
+  if low == "" {
+    return None
+  }
+  self.parse_drive_node_owners().get(low)
+}
+
+fn Core::record_drive_node_owner(self : Core, domain : String, ws_id : String) -> Unit {
+  let low = ascii_lower(domain)
+  let uid = self.account_key
+  if low == "" || uid == "" || ws_id == "" {
     return
   }
-  d.node_enrolled = true
-  if domain != "" || !origin.starts_with("key:") {
+  let owners = self.parse_drive_node_owners()
+  match owners.get(low) {
+    Some((u, w)) if u == uid && w == ws_id => return
+    _ => ()
+  }
+  owners.set(low, (uid, ws_id))
+  let lines : Array[String] = []
+  for k in owners.keys() {
+    match owners.get(k) {
+      Some((u, w)) => lines.push(k + "\t" + u + "\t" + w)
+      None => ()
+    }
+  }
+  let encoded = lines.join("\n")
+  self.kept.set(DRIVE_NODE_OWNERS_KEY, encoded)
+  self.emit(Effect::StorePut(DRIVE_NODE_OWNERS_KEY, encoded))
+}
+
+fn Core::match_drive_node_domain_ws(self : Core, domain : String) -> String {
+  let labels = domain_labels(domain)
+  if labels.length() == 0 {
+    return ""
+  }
+  let dn = self.live.drive_node
+  let mut matched = ""
+  for w in self.workspaces {
+    if !self.workspace_local_drive(w.id) || w.id == "" {
+      continue
+    }
+    let slug_hit = match dn.org_slugs.get(w.id) {
+      Some(slug) if slug != "" => labels_contain(labels, ascii_lower(slug))
+      _ => false
+    }
+    let wid_low = ascii_lower(w.id)
+    let id_hit = labels_contain(labels, "comma-" + wid_low) || labels[0] == wid_low
+    if slug_hit || id_hit {
+      if matched != "" && matched != w.id {
+        return ""
+      }
+      matched = w.id
+    }
+  }
+  matched
+}
+
+fn Core::drive_node_mismatch_key(self : Core, domain : String, ws_id : String) -> String {
+  self.account_key + "\t" + ascii_lower(domain) + "\t" + ws_id
+}
+
+fn Core::cancel_drive_node_verify_timer(self : Core) -> Unit {
+  let dn = self.live.drive_node
+  match dn.verify_timer {
+    Some(id) => {
+      self.cancel_timer(id)
+      dn.verify_timer = None
+    }
+    None => ()
+  }
+}
+
+fn Core::maybe_verify_drive_node_domain(self : Core) -> Unit {
+  let dn = self.live.drive_node
+  if dn.bound_domain == "" || dn.domain_ws != "" || dn.domain_other_account || dn.verify_inflight_ws != "" || dn.verify_timer.is_some() {
+    return
+  }
+  let low_domain = ascii_lower(dn.bound_domain)
+  if dn.verify_exhausted_domain == low_domain {
+    return
+  }
+  if self.workspaces.length() == 0 {
+    return
+  }
+  // Prefer active standard workspace first, then any remaining unverified standard workspace.
+  let candidates : Array[String] = []
+  let cur = self.current_workspace.unwrap_or("")
+  if cur != "" && self.workspace_local_drive(cur) {
+    candidates.push(cur)
+  }
+  for w in self.workspaces {
+    if w.id != "" && w.id != cur && self.workspace_local_drive(w.id) {
+      candidates.push(w.id)
+    }
+  }
+  for ws in candidates {
+    let mk = self.drive_node_mismatch_key(dn.bound_domain, ws)
+    if dn.verified_mismatch.contains(mk) || dn.verify_round_done.contains(ws) {
+      continue
+    }
+    if dn.verify_requests >= DRIVE_NODE_VERIFY_MAX_REQUESTS {
+      dn.verify_exhausted_domain = low_domain
+      return
+    }
+    let seq = dn.verify_seq + 1
+    let path = comma_protocol::synchronicity_status_path(ws)
+    if self.live_request("GET", path, None, LiveReq::DriveNodeVerify(seq, ws, dn.bound_domain)) {
+      dn.verify_seq = seq
+      dn.verify_inflight_ws = ws
+      dn.verify_requests = dn.verify_requests + 1
+    }
+    return
+  }
+  if dn.verify_round_had_transient {
+    if dn.verify_attempts >= DRIVE_NODE_RETRY_BACKOFF_MS.length() {
+      dn.verify_exhausted_domain = low_domain
+      return
+    }
+    dn.verify_round_done.clear()
+    dn.verify_round_had_transient = false
+    let delay = DRIVE_NODE_RETRY_BACKOFF_MS[dn.verify_attempts]
+    dn.verify_attempts = dn.verify_attempts + 1
+    let seq = dn.verify_seq + 1
+    dn.verify_seq = seq
+    let timer_id = self.set_timer(Timer::Live(LiveTimer::DriveNodeVerifyRetry(self.lease_gen(), seq, dn.bound_domain)), delay)
+    dn.verify_timer = Some(timer_id)
+  }
+}
+
+fn Core::on_drive_node_verify_retry_timer(self : Core, gen : Int, seq : Int, domain : String) -> Unit {
+  let dn = self.live.drive_node
+  if gen != self.lease_gen() || ascii_lower(dn.bound_domain) != ascii_lower(domain) || dn.domain_ws != "" || dn.domain_other_account {
+    return
+  }
+  if seq != dn.verify_seq {
+    return
+  }
+  dn.verify_timer = None
+  self.maybe_verify_drive_node_domain()
+}
+
+fn Core::maybe_refresh_drive_after_scope_change(self : Core, prev_use : Bool, changed : Bool) -> Unit {
+  let cur = self.current_workspace.unwrap_or("")
+  let next_use = if cur != "" { self.workspace_uses_local_drive(cur) } else { false }
+  let need_hosted_fallback =
+    cur != "" &&
+    !next_use &&
+    ((prev_use && !next_use) || (self.live.drive.open && self.live.drive.hosted.length() == 0 && !self.live.drive.loading_tree))
+  if need_hosted_fallback {
+    self.refresh_drive()
+    return
+  }
+  if changed || next_use != prev_use {
+    if self.live.drive.open {
+      self.refresh_drive()
+    } else {
+      self.bump_drive()
+    }
+  }
+}
+
+fn Core::reconcile_drive_node_domain(self : Core, prev_use_override~ : Option[Bool] = None) -> Unit {
+  let dn = self.live.drive_node
+  if dn.bound_domain == "" {
+    return
+  }
+  let cur = self.current_workspace.unwrap_or("")
+  let prev_use = match prev_use_override {
+    Some(v) => v
+    None => if cur != "" { self.workspace_uses_local_drive(cur) } else { false }
+  }
+  let prev_owner = dn.domain_ws
+  let prev_other = dn.domain_other_account
+  let low = ascii_lower(dn.bound_domain)
+
+  // Step B: Persistent owners ledger check (cross-account fail-closed).
+  match self.lookup_drive_node_owner(low) {
+    Some((owner_uid, owner_ws)) => {
+      if self.account_key != "" && owner_uid != self.account_key {
+        dn.domain_other_account = true
+        dn.domain_ws = ""
+      } else {
+        dn.domain_other_account = false
+        if self.workspaces.length() == 0 || self.workspace_local_drive(owner_ws) {
+          dn.domain_ws = owner_ws
+        } else {
+          dn.domain_ws = ""
+        }
+      }
+    }
+    None => ()
+  }
+
+  // Step C: Exact dot-separated DNS label match (never substring, never blind fallback).
+  if !dn.domain_other_account && dn.domain_ws == "" {
+    let matched = self.match_drive_node_domain_ws(dn.bound_domain)
+    if matched != "" {
+      dn.domain_ws = matched
+      self.record_drive_node_owner(dn.bound_domain, matched)
+    }
+  }
+
+  // Step D: Still unresolved -> fail-closed & background org_slug verify via GET /status?workspace_id=<ws>.
+  if !dn.domain_other_account && dn.domain_ws == "" {
+    self.maybe_verify_drive_node_domain()
+  }
+
+  self.maybe_refresh_drive_after_scope_change(prev_use, dn.domain_ws != prev_owner || dn.domain_other_account != prev_other)
+}
+
+///|
+/// The host-confirmed Synchronicity zone domain currently tracked for this device ("" if none).
+pub fn Core::drive_node_bound_domain(self : Core) -> String {
+  self.live.drive_node.bound_domain
+}
+
+///|
+/// The unbound node `origin` (`key:<nk>`) currently tracked for enrollment ("" if none).
+pub fn Core::drive_node_pending_origin(self : Core) -> String {
+  self.live.drive_node.pending_origin
+}
+
+///|
+/// Whether the host's local Synchronicity Drive node state (Bound or Unbound) has been observed.
+pub fn Core::drive_node_observed(self : Core) -> Bool {
+  self.live.drive_node.node_observed
+}
+
+///|
+/// Whether the host reported the local Synchronicity Drive node unavailable or in error before observation.
+pub fn Core::drive_node_unavailable(self : Core) -> Bool {
+  self.live.drive_node.node_unavailable
+}
+
+fn Core::cold_start_allows_local_node(self : Core, ws_id : String) -> Bool {
+  let owners = self.parse_drive_node_owners()
+  let mut any = false
+  for k in owners.keys() {
+    any = true
+    match owners.get(k) {
+      Some((owner_uid, owner_ws)) =>
+        if (self.account_key == "" || owner_uid == self.account_key) && owner_ws == ws_id {
+          return true
+        }
+      None => ()
+    }
+  }
+  !any
+}
+
+///|
+/// Whether the desktop Drive UI for `ws_id` should display the local Synchronicity Drive surface: true when
+/// `workspace_uses_local_drive(ws_id)` is true, OR before the local daemon's state is observed on an eligible
+/// Standard workspace with no conflicting bound domain (`!node_observed && !domain_other_account && bound_domain == ""`)
+/// and no persisted owner ledger entry claiming the local node for another account/workspace.
+/// Keeps `SynchLife` seen/error UI stable across cold start while Connector grants (`SYNCH_DATA_DIR` / `bin/synch`)
+/// strictly use fail-closed `workspace_uses_local_drive(ws_id)` and hosted `/drive/tree` fallback uses
+/// `should_defer_hosted_drive_tree(ws_id)`.
+pub fn Core::workspace_shows_local_drive(self : Core, ws_id : String) -> Bool {
+  if self.workspace_uses_local_drive(ws_id) {
+    return true
+  }
+  let dn = self.live.drive_node
+  self.has_local_drive &&
+  ws_id != "" &&
+  self.workspace_local_drive(ws_id) &&
+  !dn.node_observed &&
+  !dn.domain_other_account &&
+  dn.bound_domain == "" &&
+  self.cold_start_allows_local_node(ws_id)
+}
+
+///|
+/// Whether hosted `/drive/tree` should be deferred for `ws_id`: true when the workspace actively uses the local
+/// Drive node, OR during desktop cold start while the local daemon is still starting (`!node_observed && !node_unavailable`).
+fn Core::should_defer_hosted_drive_tree(self : Core, ws_id : String) -> Bool {
+  self.workspace_shows_local_drive(ws_id) && !self.live.drive_node.node_unavailable
+}
+
+fn Core::on_drive_node_unavailable(self : Core) -> Unit {
+  let dn = self.live.drive_node
+  if dn.node_unavailable || dn.bound_domain != "" {
+    return
+  }
+  dn.node_unavailable = true
+  self.maybe_refresh_drive_after_scope_change(false, true)
+}
+
+///|
+/// Whether `ws_id` should use this computer's local Drive node (rather than hosted `/drive/tree`).
+/// Fail-closed: returns false before node state is observed; once a bound domain is present, returns true only
+/// when ownership is verified for `(current_account, ws_id)`. When unbound, a single local daemon is at most
+/// assigned to one workspace (the in-flight pending/enrolling workspace or active workspace).
+pub fn Core::workspace_uses_local_drive(self : Core, ws_id : String) -> Bool {
+  if !self.has_local_drive || ws_id == "" || !self.workspace_local_drive(ws_id) {
+    return false
+  }
+  let dn = self.live.drive_node
+  if !dn.node_observed || dn.domain_other_account {
+    return false
+  }
+  if dn.bound_domain != "" {
+    return dn.domain_ws != "" && dn.domain_ws == ws_id
+  }
+  if dn.pending_ws != "" {
+    return dn.pending_ws == ws_id
+  }
+  match dn.phase {
+    DriveNodePhase::PendingZone(_, zone_ws, _, _)
+    | DriveNodePhase::ApplyingZone(_, zone_ws, _, _, _, _)
+    | DriveNodePhase::Requesting(_, zone_ws, _)
+    | DriveNodePhase::WaitingRetry(_, zone_ws, _, _) => zone_ws == ws_id
+    _ => self.current_workspace == Some(ws_id)
+  }
+}
+
+fn Core::cancel_drive_node_retry(self : Core) -> Unit {
+  let dn = self.live.drive_node
+  match dn.phase {
+    DriveNodePhase::WaitingRetry(_, _, timer_id, _) => {
+      self.cancel_timer(timer_id)
+      dn.phase = DriveNodePhase::Idle
+    }
+    DriveNodePhase::ApplyingZone(_, _, _, _, _, Some((timer_id, _))) => {
+      self.cancel_timer(timer_id)
+      dn.phase = DriveNodePhase::Idle
+    }
+    _ => ()
+  }
+}
+
+fn Core::drive_node_requesting_current(self : Core, seq : Int, ws : String) -> Bool {
+  let dn = self.live.drive_node
+  if dn.bound_domain != "" || ws == "" || self.current_workspace != Some(ws) || !self.workspace_local_drive(ws) {
+    return false
+  }
+  match dn.phase {
+    DriveNodePhase::Requesting(s, w, origin) => s == seq && w == ws && origin == dn.pending_origin
+    _ => false
+  }
+}
+
+fn Core::on_drive_node_workspace_switched(self : Core) -> Unit {
+  let dn = self.live.drive_node
+  dn.enroll_seq = dn.enroll_seq + 1
+  dn.verify_seq = dn.verify_seq + 1
+  dn.retry_count = 0
+  dn.verify_inflight_ws = ""
+  dn.verify_round_done.clear()
+  dn.verify_round_had_transient = false
+  self.cancel_drive_node_verify_timer()
+  match dn.phase {
+    DriveNodePhase::WaitingRetry(_, _, timer_id, _) => {
+      self.cancel_timer(timer_id)
+      dn.phase = DriveNodePhase::Idle
+    }
+    DriveNodePhase::PendingZone(_, _, _, _) | DriveNodePhase::ApplyingZone(_, _, _, _, _, _) => ()
+    _ => dn.phase = DriveNodePhase::Idle
+  }
+}
+
+fn Core::on_drive_node_lease_closed(self : Core, same_account~ : Bool = false) -> Unit {
+  let dn = self.live.drive_node
+  dn.verify_seq = dn.verify_seq + 1
+  dn.verify_inflight_ws = ""
+  dn.verified_mismatch.clear()
+  dn.verify_round_done.clear()
+  dn.verify_round_had_transient = false
+  dn.verify_attempts = 0
+  dn.verify_requests = 0
+  dn.verify_exhausted_domain = ""
+  dn.retry_count = 0
+  self.cancel_drive_node_verify_timer()
+  match dn.phase {
+    DriveNodePhase::Requesting(_, _, _) | DriveNodePhase::Stopped => {
+      dn.enroll_seq = dn.enroll_seq + 1
+      dn.phase = DriveNodePhase::Idle
+    }
+    DriveNodePhase::PendingZone(_, _, _, _) => {
+      dn.enroll_seq = dn.enroll_seq + 1
+      dn.phase = DriveNodePhase::Idle
+      if !dn.pending_persisted {
+        dn.pending_ws = ""
+        dn.pending_domain = ""
+      }
+    }
+    DriveNodePhase::ApplyingZone(apply_seq, apply_ws, zone, zone_origin, tracked, timer_opt) => {
+      if same_account {
+        // Local SetDomain does not depend on the HTTP lease; preserve in-flight ApplyingZone and
+        // re-arm its remaining timeout under the new lease generation so we never re-send SetDomain.
+        match timer_opt {
+          Some((old_tid, deadline)) => {
+            self.cancel_timer(old_tid)
+            let rem = if deadline > self.now { deadline - self.now } else { 1L }
+            let new_tid = self.set_timer(Timer::Live(LiveTimer::DriveNodeApplyTimeout(self.lease_gen(), apply_seq, apply_ws)), rem)
+            dn.phase = DriveNodePhase::ApplyingZone(apply_seq, apply_ws, zone, zone_origin, tracked, Some((new_tid, deadline)))
+          }
+          None => ()
+        }
+      } else {
+        match timer_opt {
+          Some((timer_id, _)) => self.cancel_timer(timer_id)
+          None => ()
+        }
+        dn.enroll_seq = dn.enroll_seq + 1
+        dn.phase = DriveNodePhase::Idle
+        if !dn.pending_persisted {
+          dn.pending_ws = ""
+          dn.pending_domain = ""
+        }
+      }
+    }
+    DriveNodePhase::WaitingRetry(_, _, timer_id, _) => {
+      self.cancel_timer(timer_id)
+      dn.enroll_seq = dn.enroll_seq + 1
+      dn.phase = DriveNodePhase::Idle
+    }
+    DriveNodePhase::Idle => ()
+  }
+}
+
+fn Core::reset_drive_node_retry(self : Core, retry_now~ : Bool = false) -> Unit {
+  let dn = self.live.drive_node
+  self.cancel_drive_node_verify_timer()
+  dn.verify_seq = dn.verify_seq + 1
+  dn.verify_inflight_ws = ""
+  dn.verified_mismatch.clear()
+  dn.verify_round_done.clear()
+  dn.verify_round_had_transient = false
+  dn.verify_attempts = 0
+  dn.verify_requests = 0
+  dn.verify_exhausted_domain = ""
+  if dn.bound_domain != "" {
+    self.reconcile_drive_node_domain()
+    return
+  }
+  match dn.phase {
+    DriveNodePhase::ApplyingZone(_, _, _, _, true, _) => return
+    _ => ()
+  }
+  self.cancel_drive_node_retry()
+  dn.enroll_seq = dn.enroll_seq + 1
+  dn.retry_count = 0
+  dn.phase = DriveNodePhase::Idle
+  if retry_now && dn.bound_domain == "" {
+    dn.unconfigured_ws.clear()
+    if dn.pending_origin != "" {
+      let ws = self.current_workspace.unwrap_or("")
+      if ws != "" && self.workspace_local_drive(ws) && (dn.pending_ws == "" || dn.pending_ws == ws) {
+        self.drive_node_ready(dn.pending_origin, "", dn.pending_device)
+      }
+    }
+  }
+}
+
+fn Core::reopen_drive_node(self : Core) -> Unit {
+  let dn = self.live.drive_node
+  if dn.bound_domain != "" {
+    self.reconcile_drive_node_domain()
+    return
+  }
+  if self.drive_node_looked_at() || dn.pending_origin == "" {
+    return
+  }
+  let ws = self.current_workspace.unwrap_or("")
+  if ws == "" || !self.workspace_local_drive(ws) {
+    return
+  }
+  self.drive_node_ready(dn.pending_origin, "", dn.pending_device)
+}
+
+fn Core::schedule_drive_node_retry(self : Core, seq : Int, ws : String) -> Unit {
+  let dn = self.live.drive_node
+  self.cancel_drive_node_retry()
+  let delay = if dn.retry_count < DRIVE_NODE_RETRY_BACKOFF_MS.length() {
+    let d = DRIVE_NODE_RETRY_BACKOFF_MS[dn.retry_count]
+    dn.retry_count = dn.retry_count + 1
+    d
+  } else {
+    DRIVE_NODE_STEADY_RETRY_MS
+  }
+  let timer_id = self.set_timer(Timer::Live(LiveTimer::DriveNodeRetry(self.lease_gen(), seq, ws)), delay)
+  dn.phase = DriveNodePhase::WaitingRetry(seq, ws, timer_id, self.now + delay)
+}
+
+fn Core::on_drive_node_applying(self : Core, seq : Int, ws : String) -> Unit {
+  let dn = self.live.drive_node
+  if dn.bound_domain != "" {
+    return
+  }
+  match dn.phase {
+    DriveNodePhase::ApplyingZone(apply_seq, apply_ws, zone, zone_origin, true, None) if apply_seq == seq && apply_ws == ws => {
+      let deadline = self.now + DRIVE_NODE_APPLY_TIMEOUT_MS
+      let timer_id = self.set_timer(Timer::Live(LiveTimer::DriveNodeApplyTimeout(self.lease_gen(), seq, ws)), DRIVE_NODE_APPLY_TIMEOUT_MS)
+      dn.phase = DriveNodePhase::ApplyingZone(apply_seq, apply_ws, zone, zone_origin, true, Some((timer_id, deadline)))
+    }
+    _ => ()
+  }
+}
+
+fn Core::on_drive_node_apply_timeout(self : Core, gen : Int, seq : Int, ws : String) -> Unit {
+  let dn = self.live.drive_node
+  if gen != self.lease_gen() || dn.bound_domain != "" {
+    return
+  }
+  match dn.phase {
+    DriveNodePhase::ApplyingZone(apply_seq, apply_ws, _, _, true, _) if apply_seq == seq && apply_ws == ws => ()
+    _ => return
+  }
+  dn.phase = DriveNodePhase::Idle
+  if !dn.pending_persisted {
+    dn.pending_ws = ""
+    dn.pending_domain = ""
+  }
+  let cur = self.current_workspace.unwrap_or("")
+  if cur != "" && cur == ws && self.workspace_local_drive(cur) {
+    dn.enroll_seq = dn.enroll_seq + 1
+    self.schedule_drive_node_retry(dn.enroll_seq, cur)
+  } else {
+    self.bump_drive()
+  }
+}
+
+fn Core::on_drive_node_retry_timer(self : Core, gen : Int, seq : Int, ws : String) -> Unit {
+  let dn = self.live.drive_node
+  if gen != self.lease_gen() || dn.bound_domain != "" || ws == "" || self.current_workspace != Some(ws) || !self.workspace_local_drive(ws) {
+    return
+  }
+  match dn.phase {
+    DriveNodePhase::WaitingRetry(s, w, _, _) if s == seq && w == ws => {
+      dn.phase = DriveNodePhase::Idle
+      if dn.pending_origin != "" {
+        self.drive_node_ready(dn.pending_origin, "", dn.pending_device)
+      }
+    }
+    _ => ()
+  }
+}
+
+///|
+/// Records a host-confirmed non-empty zone `domain` and reconciles its owning `(account, workspace)` via the
+/// 4-step verifiable ownership protocol (Step A PendingZone -> Step B owners ledger -> Step C exact DNS label ->
+/// Step D fail-closed + background `org_slug` verify).
+pub fn Core::note_drive_node_domain(self : Core, domain : String, _active_ws : String) -> Unit {
+  if domain == "" {
+    return
+  }
+  let cur = self.current_workspace.unwrap_or("")
+  let prev_use = if cur != "" { self.workspace_uses_local_drive(cur) } else { false }
+  let dn = self.live.drive_node
+  dn.node_observed = true
+  dn.node_unavailable = false
+  let low = ascii_lower(domain)
+  // Step A: Match in-flight pending_domain / PendingZone / ApplyingZone expected domain.
+  let owner_from_phase =
+    if dn.pending_ws != "" && ascii_lower(dn.pending_domain) == low {
+      dn.pending_ws
+    } else {
+      match dn.phase {
+        DriveNodePhase::PendingZone(_, zone_ws, expected, _) if ascii_lower(expected) == low => zone_ws
+        DriveNodePhase::ApplyingZone(_, zone_ws, expected, _, _, _) if ascii_lower(expected) == low => zone_ws
+        _ => ""
+      }
+    }
+  self.cancel_drive_node_retry()
+  self.cancel_drive_node_verify_timer()
+  let changed_domain = ascii_lower(dn.bound_domain) != low
+  if changed_domain {
+    dn.enroll_seq = dn.enroll_seq + 1
+    dn.verify_seq = dn.verify_seq + 1
+    dn.bound_domain = domain
+    dn.domain_ws = ""
+    dn.domain_other_account = false
+    dn.verify_inflight_ws = ""
+    dn.verify_round_done.clear()
+    dn.verify_round_had_transient = false
+    dn.verify_attempts = 0
+    dn.verify_requests = 0
+    dn.verify_exhausted_domain = ""
+    dn.retry_count = 0
+  }
+  dn.pending_ws = ""
+  dn.pending_domain = ""
+  dn.pending_persisted = false
+  dn.phase = DriveNodePhase::Idle
+  if owner_from_phase != "" {
+    dn.domain_ws = owner_from_phase
+    dn.domain_other_account = false
+    self.record_drive_node_owner(domain, owner_from_phase)
+  }
+  self.reconcile_drive_node_domain(prev_use_override=Some(prev_use))
+}
+
+///|
+/// Host already holds a non-empty zone domain: discard any pending zone and mark the node as named.
+pub fn Core::clear_drive_node_zone(self : Core, domain~ : String = "", ws~ : String = "") -> Unit {
+  let d = if domain != "" { domain } else { "__confirmed__" }
+  let active = if ws != "" { ws } else { self.current_workspace.unwrap_or("") }
+  self.note_drive_node_domain(d, active)
+}
+
+///|
+/// Host rejected or failed applying `LocalDriveSetDomain(zone)` for `(seq, ws)`: only matches an active
+/// `ApplyingZone(seq, ws, _, _, _, _)` phase. If still on `ws`, schedules bounded backoff retry; if on another
+/// workspace, returns to `Idle` and bumps Drive so the active standard workspace (or `ws` on return) enrolls cleanly.
+pub fn Core::on_drive_node_set_domain_failed(self : Core, seq : Int, ws : String, persisted~ : Bool = true) -> Unit {
+  let dn = self.live.drive_node
+  if dn.bound_domain != "" {
+    return
+  }
+  match dn.phase {
+    DriveNodePhase::ApplyingZone(apply_seq, apply_ws, _, _, _, timer_opt) if apply_seq == seq && apply_ws == ws => {
+      match timer_opt {
+        Some((timer_id, _)) => self.cancel_timer(timer_id)
+        None => ()
+      }
+    }
+    DriveNodePhase::PendingZone(_, _, _, _) | DriveNodePhase::ApplyingZone(_, _, _, _, _, _) => return
+    _ => {
+      if !persisted && !dn.pending_persisted && dn.pending_ws == ws {
+        dn.pending_ws = ""
+        dn.pending_domain = ""
+        self.bump_drive()
+      }
+      return
+    }
+  }
+  dn.phase = DriveNodePhase::Idle
+  if persisted {
+    dn.pending_persisted = true
+  }
+  if !persisted && !dn.pending_persisted && dn.pending_ws == ws {
+    dn.pending_ws = ""
+    dn.pending_domain = ""
+  }
+  let cur = self.current_workspace.unwrap_or("")
+  if cur != "" && cur == ws && self.workspace_local_drive(cur) {
+    dn.enroll_seq = dn.enroll_seq + 1
+    self.schedule_drive_node_retry(dn.enroll_seq, cur)
+  } else {
+    self.bump_drive()
+  }
+}
+
+///|
+/// This device's node, ready (`origin`, the zone `domain` that names it, on device `device_name`): enrolled in the
+/// active standard Workspace's network when it is named by its key and by no zone. Transient failures retry with
+/// bounded exponential backoff; once a zone domain is confirmed by the host (`domain != ""`), early-exit keeps it untouched.
+/// If an unbound node regenerates its identity (`origin != pending_origin`), in-flight enrollment for the old key
+/// is fenced and restarted for the new key.
+pub fn Core::drive_node_ready(self : Core, origin : String, domain : String, device_name : String) -> Unit {
+  let dn = self.live.drive_node
+  let ws = self.current_workspace.unwrap_or("")
+  if domain != "" {
+    self.note_drive_node_domain(domain, ws)
+    return
+  }
+  if origin == "" {
+    return
+  }
+  let prev_use = if ws != "" { self.workspace_uses_local_drive(ws) } else { false }
+  let was_observed = dn.node_observed
+  dn.node_observed = true
+  dn.node_unavailable = false
+  if !was_observed {
+    self.maybe_refresh_drive_after_scope_change(prev_use, true)
+  }
+  if !origin.starts_with("key:") {
+    return
+  }
+  if dn.bound_domain != "" {
+    dn.pending_origin = origin
+    dn.pending_device = device_name
+    return
+  }
+  let key_changed = dn.pending_origin != "" && dn.pending_origin != origin
+  if key_changed {
+    self.cancel_drive_node_retry()
+    dn.enroll_seq = dn.enroll_seq + 1
+    dn.retry_count = 0
+    dn.pending_ws = ""
+    dn.pending_domain = ""
+    dn.pending_persisted = false
+    dn.phase = DriveNodePhase::Idle
+  }
+  dn.pending_origin = origin
+  dn.pending_device = device_name
+  if self.drive_node_looked_at() {
+    return
+  }
+  if ws == "" || !self.workspace_local_drive(ws) {
+    return
+  }
+  if dn.pending_ws != "" && dn.pending_ws != ws {
     return
   }
   let nk = origin.slice(4, origin.length()).to_string()
-  let _ = self.live_request("GET", DRIVE_NODE_STATUS_PATH, None, LiveReq::DriveNodeStatus(nk, device_name))
+  let path = comma_protocol::synchronicity_status_path(ws)
+  let seq = dn.enroll_seq + 1
+  if self.live_request("GET", path, None, LiveReq::DriveNodeStatus(seq, nk, device_name, ws)) {
+    self.cancel_drive_node_retry()
+    dn.enroll_seq = seq
+    dn.phase = DriveNodePhase::Requesting(seq, ws, origin)
+  }
 }
 
 ///|
-/// Whether this sign-in has looked at this device's node yet (`drive_node_ready`).
+/// Whether this device's node is already settled, in flight, applying, stopped, or waiting for backoff retry.
 pub fn Core::drive_node_looked_at(self : Core) -> Bool {
-  self.live.drive.node_enrolled
+  let dn = self.live.drive_node
+  if dn.bound_domain != "" {
+    return true
+  }
+  let ws = self.current_workspace.unwrap_or("")
+  if ws != "" && dn.unconfigured_ws.contains(ws) {
+    return true
+  }
+  match dn.phase {
+    DriveNodePhase::Idle => false
+    DriveNodePhase::WaitingRetry(_, _, _, until_ms) => self.now < until_ms
+    DriveNodePhase::Requesting(_, _, _) | DriveNodePhase::PendingZone(_, _, _, _) | DriveNodePhase::ApplyingZone(_, _, _, _, _, _) | DriveNodePhase::Stopped => true
+  }
 }
 
 ///|
-/// The zone the Workspace's network named this node by, taken once (the host sets it on the node).
-pub fn Core::take_drive_node_zone(self : Core) -> Option[String] {
-  let d = self.live.drive
-  let z = d.node_zone
-  d.node_zone = None
-  z
+/// Whether Core currently holds an undrained `PendingZone` for `ws` matching `origin` (when non-empty).
+pub fn Core::has_pending_drive_node_zone(self : Core, ws~ : String = "", origin~ : String = "") -> Bool {
+  let dn = self.live.drive_node
+  if dn.bound_domain != "" {
+    return false
+  }
+  match dn.phase {
+    DriveNodePhase::PendingZone(_, zone_ws, _, zone_origin) => {
+      if origin != "" && zone_origin != "" && origin != zone_origin {
+        return false
+      }
+      let want = if ws != "" { ws } else { self.current_workspace.unwrap_or("") }
+      want != "" && zone_ws == want && self.workspace_local_drive(want)
+    }
+    _ => false
+  }
 }
 
-fn Core::on_drive_node_status(self : Core, nk : String, device_name : String, v : json::Json) -> Unit {
-  // (a network not ready yet: the node works on its own until the next run)
-  if v.get_str("status") != Some("ready") {
+///|
+/// The `(seq, zone, zone_origin)` the Workspace's network named this node by for `ws`, taken once
+/// (transitions `PendingZone` -> `ApplyingZone`). When `origin` is non-empty, requires exact match with the
+/// `origin` (`key:<nk>`) the zone was enrolled for.
+pub fn Core::take_drive_node_zone_with_origin(self : Core, ws~ : String = "", tracked~ : Bool = false, origin~ : String = "") -> Option[(Int, String, String)] {
+  let dn = self.live.drive_node
+  if dn.bound_domain != "" {
+    match dn.phase {
+      DriveNodePhase::PendingZone(_, _, _, _) => dn.phase = DriveNodePhase::Idle
+      _ => ()
+    }
+    return None
+  }
+  match dn.phase {
+    DriveNodePhase::PendingZone(seq, zone_ws, zone, zone_origin) => {
+      if origin != "" && zone_origin != "" && origin != zone_origin {
+        return None
+      }
+      let want = if ws != "" { ws } else { self.current_workspace.unwrap_or("") }
+      if want != "" && zone_ws == want && self.workspace_local_drive(want) {
+        dn.phase = DriveNodePhase::ApplyingZone(seq, zone_ws, zone, zone_origin, tracked, None)
+        Some((seq, zone, zone_origin))
+      } else {
+        None
+      }
+    }
+    _ => None
+  }
+}
+
+///|
+/// The `(seq, zone)` the Workspace's network named this node by for `ws`, taken once (transitions `PendingZone` -> `ApplyingZone`).
+/// When `origin` is non-empty, requires exact match with the `origin` (`key:<nk>`) the zone was enrolled for.
+pub fn Core::take_drive_node_zone(self : Core, ws~ : String = "", tracked~ : Bool = false, origin~ : String = "") -> Option[(Int, String)] {
+  match self.take_drive_node_zone_with_origin(ws~, tracked~, origin~) {
+    Some((seq, zone, _)) => Some((seq, zone))
+    None => None
+  }
+}
+
+fn Core::on_drive_node_status(self : Core, seq : Int, nk : String, device_name : String, ws : String, v : json::Json) -> Unit {
+  if !self.drive_node_requesting_current(seq, ws) {
     return
   }
-  let body = comma_protocol::jobj([
-    ("label", comma_protocol::jstr(drive_node_label(device_name, nk))),
-    ("nk", comma_protocol::jstr(nk)),
-  ])
-  let _ = self.live_request("PUT", DRIVE_NODE_DEVICE_PATH, Some(body), LiveReq::DriveNodeEnroll)
+  let dn = self.live.drive_node
+  if dn.pending_origin != "key:" + nk {
+    return
+  }
+  let st = comma_protocol::decode_synchronicity_status(v)
+  if st.org_slug != "" {
+    dn.org_slugs.set(ws, st.org_slug)
+  }
+  match st.status {
+    "ready" => {
+      let fields : Array[(String, json::Json)] = [
+        ("label", comma_protocol::jstr(drive_node_label(device_name, nk))),
+        ("nk", comma_protocol::jstr(nk)),
+        ("workspace_id", comma_protocol::jstr(ws)),
+      ]
+      let body = comma_protocol::jobj(fields)
+      if !self.live_request("PUT", DRIVE_NODE_DEVICE_PATH, Some(body), LiveReq::DriveNodeEnroll(seq, ws)) {
+        dn.phase = DriveNodePhase::Idle
+      }
+    }
+    "unconfigured" => {
+      dn.unconfigured_ws.set(ws, true)
+      dn.retry_count = 0
+      dn.phase = DriveNodePhase::Idle
+    }
+    _ => self.schedule_drive_node_retry(seq, ws)
+  }
 }
 
-fn Core::on_drive_node_enroll(self : Core, v : json::Json) -> Unit {
+fn Core::on_drive_node_enroll(self : Core, seq : Int, ws : String, v : json::Json) -> Unit {
+  if !self.drive_node_requesting_current(seq, ws) {
+    return
+  }
+  let dn = self.live.drive_node
+  let req_origin = match dn.phase {
+    DriveNodePhase::Requesting(_, _, origin) => origin
+    _ => return
+  }
   match v.get_str("domain") {
     Some(zone) if zone != "" => {
-      self.live.drive.node_zone = Some(zone)
+      self.record_drive_node_owner(zone, ws)
+      dn.pending_ws = ws
+      dn.pending_domain = zone
+      // Keep `dn.retry_count` intact until the host actually confirms `domain != ""` so repeated local SetDomain
+      // failures share the fast backoff and steady-state retry schedule instead of looping every 5s.
+      dn.phase = DriveNodePhase::PendingZone(seq, ws, zone, req_origin)
       self.bump_drive()
     }
-    _ => ()
+    _ => self.schedule_drive_node_retry(seq, ws)
+  }
+}
+
+fn Core::on_drive_node_enroll_failed(self : Core, seq : Int, ws : String, e : comma_protocol::ApiError) -> Unit {
+  if !self.drive_node_requesting_current(seq, ws) {
+    return
+  }
+  let dn = self.live.drive_node
+  match e.status {
+    Some(400) | Some(401) | Some(403) => dn.phase = DriveNodePhase::Stopped
+    Some(409) if e.code == "device_org_conflict" || e.code == "device_conflict" => dn.phase = DriveNodePhase::Stopped
+    _ => self.schedule_drive_node_retry(seq, ws)
+  }
+}
+
+fn Core::on_drive_node_verify(self : Core, seq : Int, ws : String, domain : String, v : json::Json) -> Unit {
+  let dn = self.live.drive_node
+  if seq != dn.verify_seq {
+    return
+  }
+  if dn.verify_inflight_ws == ws {
+    dn.verify_inflight_ws = ""
+  }
+  if ascii_lower(dn.bound_domain) != ascii_lower(domain) || dn.domain_ws != "" || dn.domain_other_account {
+    return
+  }
+  let cur = self.current_workspace.unwrap_or("")
+  let prev_use = if cur != "" { self.workspace_uses_local_drive(cur) } else { false }
+  let st = comma_protocol::decode_synchronicity_status(v)
+  if st.org_slug != "" {
+    dn.org_slugs.set(ws, st.org_slug)
+    let labels = domain_labels(domain)
+    if labels_contain(labels, ascii_lower(st.org_slug)) {
+      dn.domain_ws = ws
+      dn.verify_attempts = 0
+      dn.verify_requests = 0
+      dn.verify_exhausted_domain = ""
+      dn.verify_round_done.clear()
+      dn.verify_round_had_transient = false
+      self.cancel_drive_node_verify_timer()
+      self.record_drive_node_owner(domain, ws)
+      self.maybe_refresh_drive_after_scope_change(prev_use, true)
+      return
+    }
+    dn.verified_mismatch.set(self.drive_node_mismatch_key(domain, ws), true)
+    self.maybe_refresh_drive_after_scope_change(prev_use, false)
+    self.maybe_verify_drive_node_domain()
+    return
+  }
+  // Empty/null org_slug (e.g. provisioning or legacy backend transition): transient, do not blacklist.
+  dn.verify_round_done.set(ws, true)
+  dn.verify_round_had_transient = true
+  self.maybe_verify_drive_node_domain()
+}
+
+fn Core::on_drive_node_verify_failed(self : Core, seq : Int, ws : String, domain : String, e : comma_protocol::ApiError) -> Unit {
+  let dn = self.live.drive_node
+  if seq != dn.verify_seq {
+    return
+  }
+  if dn.verify_inflight_ws == ws {
+    dn.verify_inflight_ws = ""
+  }
+  if ascii_lower(dn.bound_domain) != ascii_lower(domain) || dn.domain_ws != "" || dn.domain_other_account {
+    return
+  }
+  match e.status {
+    Some(400) | Some(403) | Some(404) => {
+      dn.verified_mismatch.set(self.drive_node_mismatch_key(domain, ws), true)
+      self.maybe_verify_drive_node_domain()
+    }
+    Some(401) => ()
+    _ => {
+      dn.verify_round_done.set(ws, true)
+      dn.verify_round_had_transient = true
+      self.maybe_verify_drive_node_domain()
+    }
   }
 }

@@ -25,6 +25,7 @@ defmodule CommaWeb.ProactiveCheck do
     HomeMail,
     ProactiveAttentionSource,
     ProactiveDirectHome,
+    ProactiveModel,
     ProactiveMorningBrief,
     ProactiveOtpFastPath,
     ProactiveOwnerContext,
@@ -34,7 +35,6 @@ defmodule CommaWeb.ProactiveCheck do
   alias CommaWeb.ProactiveCheck.{Closure, Cooldowns, Delivery, QuietHours, Screening}
   alias CommaWeb.RecommendationRenderer
   alias CommaWeb.RecommendationRuntime
-  alias SalixAgent.AccountPool
   alias SalixIM.{ConversationServer, Conversations, MailInteraction}
 
   # One check reads at most this many pending items; later items wait for
@@ -151,28 +151,7 @@ defmodule CommaWeb.ProactiveCheck do
   @doc false
   def resolve_screening_model(workspace, primary_model, exclude_models \\ [])
       when is_map(workspace) and is_map(primary_model) and is_list(exclude_models) do
-    tenant_id = workspace["salix_tenant_id"]
-
-    if Cooldowns.fallback_eligible_choice?(primary_model) and is_binary(tenant_id) and
-         AccountPool.connection(tenant_id) == :ok do
-      primary_id = primary_model["model"]
-      allow_paid? = primary_model["allow_paid"] == true
-
-      if AccountPool.dispatchable_catalog?(tenant_id, primary_id, allow_paid?) do
-        {:primary, primary_model}
-      else
-        case AccountPool.fallback_subscription_model(tenant_id, [primary_id | exclude_models]) do
-          {:ok, fallback_id} ->
-            {:fallback, %{"kind" => "catalog", "model" => fallback_id, "allow_paid" => false},
-             primary_id}
-
-          :none ->
-            {:primary, primary_model}
-        end
-      end
-    else
-      {:primary, primary_model}
-    end
+    ProactiveModel.resolve_preflight(workspace, primary_model, exclude_models: exclude_models)
   end
 
   @doc false
@@ -446,7 +425,8 @@ defmodule CommaWeb.ProactiveCheck do
           mark_job_skipped(job, :provider_cooldown)
 
         explicit_otp_only? or (provider_cooling? and not provider_recovered?) ->
-          if provider_cooling? and not provider_recovered? do
+          if provider_cooling? and not provider_recovered? and
+               not subscription_auth_provider_stall?(provider_state) do
             notify.("provider", provider_state.since_at)
           end
 
@@ -609,6 +589,33 @@ defmodule CommaWeb.ProactiveCheck do
     end
   end
 
+  defp subscription_auth_provider_stall?(provider_state) do
+    cancel_reason =
+      is_map(provider_state) and get_in(provider_state, [:meta, "provider_cancel_reason"])
+
+    primary_reason =
+      is_map(provider_state) and get_in(provider_state, [:meta, "provider_primary_reason"])
+
+    error_match? =
+      is_map(provider_state) and
+        Enum.any?(List.wrap(provider_state[:errors]), fn
+          %{"error" => reason} -> subscription_auth_reason?(reason)
+          _ -> false
+        end)
+
+    subscription_auth_reason?(cancel_reason) or
+      subscription_auth_reason?(primary_reason) or
+      error_match?
+  end
+
+  defp subscription_auth_reason?(nil), do: false
+  defp subscription_auth_reason?(false), do: false
+
+  defp subscription_auth_reason?(reason) do
+    reason == "subscription_authentication_required" or
+      Cooldowns.reason_code(reason) == "subscription_authentication_required"
+  end
+
   defp maybe_notify_stall(ctx, home, profile, kind, since, now) do
     now_ms = DateTime.to_unix(now, :millisecond)
 
@@ -711,7 +718,9 @@ defmodule CommaWeb.ProactiveCheck do
               history
             )
 
-          notify.("provider", since)
+          unless subscription_auth_reason?(reason) or subscription_auth_reason?(primary) do
+            notify.("provider", since)
+          end
 
         snooze? ->
           Cooldowns.clear_provider_cancel_meta(job)
@@ -1477,22 +1486,18 @@ defmodule CommaWeb.ProactiveCheck do
         |> CommaWeb.ProactiveCheck.Pipeline.enrich_batch_context(matters)
 
       due? = match?([%{"due_thread" => _} | _], matters)
-      tenant_id = workspace["salix_tenant_id"]
 
-      {effective_model, attempted_ids, preflight_primary_reason} =
+      {effective_model, initial_attempted, preflight_primary_reason} =
         case resolve_screening_model(workspace, primary_model, exclude_fallback_models) do
           {:fallback, fallback_model, from_id} ->
             Logger.info(
-              "proactive_check subscription_fallback phase=preflight from=#{from_id} to=#{fallback_model["model"]}"
+              "proactive_model_fallback caller=proactive_check phase=preflight from=#{from_id} to=#{Cooldowns.model_choice_identifier(fallback_model) || "unknown"} reason=subscription_accounts_unavailable"
             )
 
-            {fallback_model,
-             Enum.uniq([from_id, fallback_model["model"] | exclude_fallback_models]),
-             "subscription_accounts_unavailable"}
+            {fallback_model, [primary_model, fallback_model], "subscription_accounts_unavailable"}
 
           {:primary, model} ->
-            base_ids = if(is_binary(model["model"]), do: [model["model"]], else: [])
-            {model, Enum.uniq(base_ids ++ exclude_fallback_models), nil}
+            {model, [model], nil}
         end
 
       ports_builder = fn active_model ->
@@ -1554,23 +1559,30 @@ defmodule CommaWeb.ProactiveCheck do
         }
       end
 
-      fallback_lookup = fn ->
-        if Cooldowns.fallback_eligible_choice?(primary_model) and
-             is_binary(tenant_id) and
-             AccountPool.connection(tenant_id) == :ok do
-          case AccountPool.fallback_subscription_model(tenant_id, attempted_ids) do
-            {:ok, fallback_id} ->
-              Logger.info(
-                "proactive_check subscription_fallback phase=reactive from=#{effective_model["model"]} to=#{fallback_id}"
-              )
+      fallback_lookup = fn attempted_models, p_reason ->
+        all_attempted = Enum.uniq(initial_attempted ++ attempted_models)
 
-              {:ok, %{"kind" => "catalog", "model" => fallback_id, "allow_paid" => false}}
+        case ProactiveModel.next_fallback(
+               workspace,
+               primary_model,
+               all_attempted,
+               p_reason,
+               exclude_models: exclude_fallback_models
+             ) do
+          {:ok, fallback_model} ->
+            from_id =
+              attempted_models
+              |> List.last()
+              |> Cooldowns.model_choice_identifier() || primary_model["model"]
 
-            :none ->
-              :none
-          end
-        else
-          :none
+            Logger.info(
+              "proactive_model_fallback caller=proactive_check phase=reactive from=#{from_id} to=#{Cooldowns.model_choice_identifier(fallback_model) || "unknown"} reason=#{Cooldowns.reason_code(p_reason)}"
+            )
+
+            {:ok, fallback_model}
+
+          :none ->
+            :none
         end
       end
 
@@ -1627,24 +1639,27 @@ defmodule CommaWeb.ProactiveCheck do
     end
   end
 
-  defp screen_batch(matters, context, ports) do
+  defp screen_batch_with_meta(matters, context, ports) do
     ports =
       if match?([%{"due_thread" => _} | _], matters), do: guard_due_reads(ports), else: ports
 
     {results, meta} = CommaWeb.ProactiveCheck.Pipeline.screen_batch(matters, context, ports)
 
-    case matters do
-      [%{"due_thread" => _} | _] ->
-        Enum.zip_with(results, meta, fn {matter, result}, trace ->
-          if match?({:ok, _}, result) and
-               Enum.any?(trace[:query_outcomes] || %{}, fn {_, status} -> status != :ok end),
-             do: {matter, {:ok, :unclear}},
-             else: {matter, result}
-        end)
+    final_results =
+      case matters do
+        [%{"due_thread" => _} | _] ->
+          Enum.zip_with(results, meta, fn {matter, result}, trace ->
+            if match?({:ok, _}, result) and
+                 Enum.any?(trace[:query_outcomes] || %{}, fn {_, status} -> status != :ok end),
+               do: {matter, {:ok, :unclear}},
+               else: {matter, result}
+          end)
 
-      _ ->
-        results
-    end
+        _ ->
+          results
+      end
+
+    {final_results, meta}
   end
 
   @doc false
@@ -1658,8 +1673,8 @@ defmodule CommaWeb.ProactiveCheck do
       ) do
     pipeline_ctx = CommaWeb.ProactiveCheck.Pipeline.enrich_batch_context(pipeline_ctx, matters)
 
-    screened =
-      screen_batch(
+    {screened, meta} =
+      screen_batch_with_meta(
         matters,
         pipeline_ctx,
         ports_builder.(effective_model)
@@ -1674,121 +1689,238 @@ defmodule CommaWeb.ProactiveCheck do
           else: {:ok, screened, effective_model}
 
       {:error, p1_reason} = p1_fatal ->
-        indexed = Enum.with_index(screened)
+        if ProactiveModel.free_router_fallback?(effective_model) and
+             ProactiveModel.free_router_refusal?(p1_reason) do
+          preserved =
+            {:error,
+             {:provider_unavailable,
+              preflight_primary_reason || "subscription_accounts_unavailable", nil}}
 
-        {retry_entries, kept_entries} =
-          Enum.split_with(indexed, fn {{_matter, res}, _idx} ->
-            Cooldowns.retryable_with_fallback?(res)
-          end)
-
-        if Cooldowns.subscription_fallback_reason?(p1_reason) and retry_entries != [] do
-          case fallback_lookup.() do
-            {:ok, fallback_model} ->
-              {aborted_entries, failed_entries} =
-                Enum.split_with(retry_entries, fn {{_matter, res}, _idx} ->
-                  res == {:error, :batch_aborted}
-                end)
-
-              fallback_ports = ports_builder.(fallback_model)
-
-              # Matters that already hit the provider in pass 1 already ran
-              # `with_evidence` and Decide pre-gate; skip repeating both on retry.
-              failed_retried =
-                if failed_entries == [] do
-                  []
-                else
-                  failed_matters = Enum.map(failed_entries, fn {{m, _res}, _idx} -> m end)
-
-                  failed_ports =
-                    fallback_ports
-                    |> Map.put(:decide, :skip)
-                    |> Map.update(:sources, %{with_evidence: & &1}, fn sources ->
-                      Map.put(sources, :with_evidence, & &1)
-                    end)
-
-                  res =
-                    screen_batch(
-                      failed_matters,
-                      pipeline_ctx,
-                      failed_ports
-                    )
-
-                  Enum.zip(res, Enum.map(failed_entries, &elem(&1, 1)))
-                end
-
-              # Only the fallback's own account or billing error keeps the
-              # matters that pass 1 did not start from it.
-              account_fatal? =
-                Enum.any?(failed_retried, fn
-                  {{_matter, {:error, reason}}, _idx} -> Cooldowns.account_error?(reason)
-                  _ -> false
-                end)
-
-              aborted_retried =
-                cond do
-                  aborted_entries == [] ->
-                    []
-
-                  account_fatal? ->
-                    aborted_entries
-
-                  true ->
-                    aborted_matters = Enum.map(aborted_entries, fn {{m, _res}, _idx} -> m end)
-
-                    res =
-                      screen_batch(
-                        aborted_matters,
-                        pipeline_ctx,
-                        ports_builder.(fallback_model)
-                      )
-
-                    Enum.zip(res, Enum.map(aborted_entries, &elem(&1, 1)))
-                end
-
-              # Evaluate pass 2 and pass-1 kept batch-fatal status independently so a
-              # pass-1 primary success never masks a fallback-wide failure and a
-              # non-retried primary fatal is never misattributed to the fallback model.
-              # Once the fallback answered a matter, only an account or billing error
-              # among the kept ones is batch-fatal, not their item-level failures.
-              p2_indexed = failed_retried ++ aborted_retried
-              p2_pairs = Enum.map(p2_indexed, &elem(&1, 0))
-              p2_fatal = Cooldowns.pass_batch_fatal(p2_pairs)
-              kept_pairs = Enum.map(kept_entries, &elem(&1, 0))
-
-              kept_fatal =
-                if Enum.any?(p2_pairs, &Cooldowns.provider_succeeded?/1),
-                  do: Cooldowns.select_batch_fatal(kept_pairs, true),
-                  else: Cooldowns.pass_batch_fatal(kept_pairs)
-
-              cond do
-                all_aborted?(p2_pairs) ->
-                  # No time was left to ask the fallback model.
-                  {:fatal, p1_fatal, effective_model, preflight_primary_reason}
-
-                p2_fatal != nil ->
-                  {:fatal, p2_fatal, fallback_model,
-                   preflight_primary_reason || Cooldowns.reason_code(p1_reason)}
-
-                kept_fatal != nil ->
-                  {:fatal, kept_fatal, effective_model, preflight_primary_reason}
-
-                true ->
-                  merged =
-                    (kept_entries ++ p2_indexed)
-                    |> Enum.sort_by(&elem(&1, 1))
-                    |> Enum.map(&elem(&1, 0))
-
-                  {:ok, merged, fallback_model}
-              end
-
-            :none ->
-              {:fatal, p1_fatal, effective_model, preflight_primary_reason}
-          end
+          {:fatal, preserved, nil, preflight_primary_reason}
         else
-          {:fatal, p1_fatal, effective_model, preflight_primary_reason}
+          indexed =
+            Enum.zip(screened, meta)
+            |> Enum.with_index()
+            |> Enum.map(fn {{pair, trace}, idx} -> {pair, idx, trace} end)
+
+          {retry_entries, kept_entries} =
+            Enum.split_with(indexed, fn {{_matter, res}, _idx, _trace} ->
+              Cooldowns.retryable_with_fallback?(res)
+            end)
+
+          started_indices =
+            retry_entries
+            |> Enum.reject(fn {{_m, res}, _idx, _trace} -> res == {:error, :batch_aborted} end)
+            |> MapSet.new(&elem(&1, 1))
+
+          retry_screen_batch(
+            pipeline_ctx,
+            ports_builder,
+            fallback_lookup,
+            retry_entries,
+            kept_entries,
+            started_indices,
+            [effective_model],
+            {p1_fatal, effective_model, preflight_primary_reason},
+            preflight_primary_reason
+          )
         end
     end
   end
+
+  defp retry_screen_batch(
+         pipeline_ctx,
+         ports_builder,
+         fallback_lookup,
+         retry_entries,
+         kept_entries,
+         started_indices,
+         attempted_models,
+         {{:error, prev_reason} = prev_fatal, prev_model, prev_primary_reason},
+         initial_primary_reason
+       ) do
+    if Cooldowns.subscription_fallback_reason?(prev_reason) and retry_entries != [] do
+      case next_batch_fallback(fallback_lookup, attempted_models, prev_reason) do
+        {:ok, fallback_model} ->
+          {aborted_entries, failed_entries} =
+            Enum.split_with(retry_entries, fn {{_matter, _res}, idx, _trace} ->
+              not MapSet.member?(started_indices, idx)
+            end)
+
+          fallback_ports = ports_builder.(fallback_model)
+
+          # Matters that already hit the provider in an earlier pass already ran
+          # `with_evidence`, Decide pre-gate, and any prior research rounds; resume
+          # at the failing round so completed Exa/research queries are never replayed.
+          failed_retried =
+            if failed_entries == [] do
+              []
+            else
+              failed_matters = Enum.map(failed_entries, fn {{m, _res}, _idx, _trace} -> m end)
+
+              resume_by_id =
+                for {{m, _res}, _idx, trace} <- failed_entries,
+                    is_map(trace) and is_map(trace[:resume]),
+                    into: %{},
+                    do: {m["id"], trace[:resume]}
+
+              failed_ports =
+                fallback_ports
+                |> Map.put(:decide, :skip)
+                |> Map.put(:resume_by_id, resume_by_id)
+                |> Map.update(:sources, %{with_evidence: & &1}, fn sources ->
+                  Map.put(sources, :with_evidence, & &1)
+                end)
+
+              {res, res_meta} = screen_batch_with_meta(failed_matters, pipeline_ctx, failed_ports)
+
+              Enum.zip_with([res, failed_entries, res_meta], fn [
+                                                                  pair,
+                                                                  {_old, idx, old_trace},
+                                                                  trace
+                                                                ] ->
+                {pair, idx, merge_resume_trace(old_trace, trace)}
+              end)
+            end
+
+          # Only the fallback's own account or billing error keeps the
+          # matters that earlier passes did not start from it.
+          account_fatal? =
+            Enum.any?(failed_retried, fn
+              {{_matter, {:error, reason}}, _idx, _trace} -> Cooldowns.account_error?(reason)
+              _ -> false
+            end)
+
+          aborted_retried =
+            cond do
+              aborted_entries == [] ->
+                []
+
+              account_fatal? ->
+                aborted_entries
+
+              true ->
+                aborted_matters =
+                  Enum.map(aborted_entries, fn {{m, _res}, _idx, _trace} -> m end)
+
+                {res, res_meta} =
+                  screen_batch_with_meta(
+                    aborted_matters,
+                    pipeline_ctx,
+                    ports_builder.(fallback_model)
+                  )
+
+                Enum.zip_with([res, aborted_entries, res_meta], fn [
+                                                                     pair,
+                                                                     {_old, idx, old_trace},
+                                                                     trace
+                                                                   ] ->
+                  {pair, idx, merge_resume_trace(old_trace, trace)}
+                end)
+            end
+
+          # Evaluate pass N and kept batch-fatal status independently so a
+          # prior primary success never masks a fallback-wide failure and a
+          # non-retried primary fatal is never misattributed to the fallback model.
+          # Once the fallback answered a matter, only an account or billing error
+          # among the kept ones is batch-fatal, not their item-level failures.
+          p2_indexed = failed_retried ++ aborted_retried
+          p2_pairs = Enum.map(p2_indexed, &elem(&1, 0))
+          p2_fatal = Cooldowns.pass_batch_fatal(p2_pairs)
+          kept_pairs = Enum.map(kept_entries, &elem(&1, 0))
+
+          kept_fatal =
+            if Enum.any?(p2_pairs, &Cooldowns.provider_succeeded?/1),
+              do: Cooldowns.select_batch_fatal(kept_pairs, true),
+              else: Cooldowns.pass_batch_fatal(kept_pairs)
+
+          next_primary_reason =
+            initial_primary_reason || prev_primary_reason || Cooldowns.reason_code(prev_reason)
+
+          cond do
+            all_aborted?(p2_pairs) ->
+              # No time was left to ask the fallback model.
+              {:fatal, prev_fatal, prev_model, prev_primary_reason}
+
+            p2_fatal != nil ->
+              {:error, p2_reason} = p2_fatal
+
+              cond do
+                ProactiveModel.free_router_fallback?(fallback_model) and
+                    ProactiveModel.free_router_refusal?(p2_reason) ->
+                  {:fatal, prev_fatal, prev_model, prev_primary_reason}
+
+                is_function(fallback_lookup, 2) and
+                    Cooldowns.subscription_fallback_reason?(p2_reason) ->
+                  {next_retry, new_kept} =
+                    Enum.split_with(p2_indexed, fn {{_matter, res}, _idx, _trace} ->
+                      Cooldowns.retryable_with_fallback?(res)
+                    end)
+
+                  next_started =
+                    p2_indexed
+                    |> Enum.reject(fn {{_m, res}, _idx, _trace} ->
+                      res == {:error, :batch_aborted}
+                    end)
+                    |> Enum.reduce(started_indices, fn {_pair, idx, _trace}, acc ->
+                      MapSet.put(acc, idx)
+                    end)
+
+                  retry_screen_batch(
+                    pipeline_ctx,
+                    ports_builder,
+                    fallback_lookup,
+                    next_retry,
+                    kept_entries ++ new_kept,
+                    next_started,
+                    attempted_models ++ [fallback_model],
+                    {p2_fatal, fallback_model, next_primary_reason},
+                    initial_primary_reason
+                  )
+
+                true ->
+                  {:fatal, p2_fatal, fallback_model, next_primary_reason}
+              end
+
+            kept_fatal != nil ->
+              {:fatal, kept_fatal, prev_model, prev_primary_reason}
+
+            true ->
+              merged =
+                (kept_entries ++ p2_indexed)
+                |> Enum.sort_by(&elem(&1, 1))
+                |> Enum.map(&elem(&1, 0))
+
+              {:ok, merged, fallback_model}
+          end
+
+        :none ->
+          {:fatal, prev_fatal, prev_model, prev_primary_reason}
+      end
+    else
+      {:fatal, prev_fatal, prev_model, prev_primary_reason}
+    end
+  end
+
+  defp merge_resume_trace(old_trace, trace) when is_map(trace) do
+    if is_map(trace[:resume]) or not (is_map(old_trace) and is_map(old_trace[:resume])),
+      do: trace,
+      else: Map.put(trace, :resume, old_trace[:resume])
+  end
+
+  defp merge_resume_trace(old_trace, trace) do
+    if is_map(old_trace) and is_map(old_trace[:resume]),
+      do: %{resume: old_trace[:resume]},
+      else: trace
+  end
+
+  defp next_batch_fallback(lookup, attempted_models, reason) when is_function(lookup, 2),
+    do: lookup.(attempted_models, reason)
+
+  defp next_batch_fallback(lookup, _attempted_models, _reason) when is_function(lookup, 0),
+    do: lookup.()
+
+  defp next_batch_fallback(_lookup, _attempted_models, _reason), do: :none
 
   defp all_aborted?(pairs), do: Enum.all?(pairs, &match?({_matter, {:error, :batch_aborted}}, &1))
 

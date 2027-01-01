@@ -40,7 +40,10 @@ defmodule CommaWeb.Proactive do
          true <- workspace["owner_user_id"] == user["id"],
          {:ok, saved} <-
            ConversationServer.configure_proactive(group, home, user["id"], enabled, request_id) do
-      if saved["enabled"], do: resume(saved, workspace, user, session, group)
+      if saved["enabled"],
+        do: resume(saved, workspace, user, session, group),
+        else: pause_discovery(workspace, user)
+
       {:ok, %{"enabled" => saved["enabled"]}}
     else
       false -> {:error, :forbidden}
@@ -62,6 +65,11 @@ defmodule CommaWeb.Proactive do
       :ok -> :ok
       {:error, _} -> Logger.warning("member source collection could not be queued")
     end
+  end
+
+  defp pause_discovery(workspace, user) do
+    with {:ok, profile} <- Comma.Recommendations.get_runtime_profile(workspace["id"], user["id"]),
+         do: Comma.MemberSourceItems.pause_discovery(profile.id)
   end
 
   @doc """
@@ -368,8 +376,23 @@ defmodule CommaWeb.Proactive do
   defp principal_owner(_, _), do: {:error, :comma_owner_authority_required}
 
   def state(_args, ctx) do
-    with {:ok, _, owner} <- scope(ctx),
-         do: HomeMail.status(%{"id" => owner}, %{}, ctx.group_id)
+    with {:ok, workspace, owner} <- scope(ctx) do
+      principal = SalixAgent.Principal.from_origin(SalixStore.ActingPerson.origin(ctx))
+
+      origins = SalixAgent.ToolCallProvenance.origins(ctx)
+
+      direct_home? = fn router, home ->
+        (is_nil(ctx[:conversation_id]) or ctx[:conversation_id] == home) and
+          SalixStore.ActingPerson.origin(ctx)["conversation_id"] == home and
+          ctx[:agent_id] == router.agent_id and
+          ctx[:session_id] == router.session_id and
+          SalixAgent.Principal.key(principal) == {:comma_user, owner} and
+          SalixAgent.OwnerOrigin.all_direct_owner_origins?(origins, owner, home) and
+          Comma.HomeOnboarding.sole_viewer?(workspace, owner)
+      end
+
+      HomeMail.status(%{"id" => owner}, %{}, ctx.group_id, direct_home?)
+    end
   end
 
   def watch(args, ctx), do: ProactiveWatch.install(args, ctx)
@@ -603,11 +626,27 @@ defmodule CommaWeb.Proactive do
              if(args["action"] in ~w(quiet notify),
                do: CommaWeb.ProactiveTarget.handoff(ctx, key, args["generation"]),
                else: :ok
-             ) do
+             ),
+           :ok <- require_verified_open_web_notify(args["action"], value, ctx) do
         HomeMail.action(%{"id" => owner}, %{}, ctx.group_id, args)
       end
     end
   end
+
+  defp require_verified_open_web_notify("notify", %{"account_id" => account} = value, ctx) do
+    if account == Comma.MemberSourceItems.discovery_source_id() do
+      urls = List.wrap(ctx[:activation_read_page_urls]) |> Enum.filter(&is_binary/1)
+      source_url = value["source_url"]
+
+      if SalixAgent.ProactiveHandoffGuard.open_web_url_verified?(urls, source_url),
+        do: :ok,
+        else: {:error, :unverified_open_web_discovery}
+    else
+      :ok
+    end
+  end
+
+  defp require_verified_open_web_notify(_action, _value, _ctx), do: :ok
 
   defp card_target(ctx, home, conversation, owner, args) do
     key = args["key"]

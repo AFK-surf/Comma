@@ -1,0 +1,84 @@
+// macOS menu bar hover tooltip (mouse keycap version) offscreen shots (2x):
+//   tray-tip-light-zh.png
+//   tray-tip-dark-zh.png
+//   tray-tip-light-en.png
+//   tray-tip-dark-en.png
+
+import "comma_app"
+import "comma_i18n"
+import "comma_tokens"
+import "comma_ui"
+import "film"
+import "ui"
+import "view"
+
+fn tray_tip_shot_tree(root : view::View) -> Unit {
+  let _ = root.fill().ground(view::Live::By(fn() { comma_ui::colors().bg_window })).center()
+  let _ = root.box(fn(t : view::View) -> Unit {
+    comma_ui::tooltip_rows_bubble(
+      t,
+      fn() { 1.0 },
+      fn() {
+        [
+          comma_ui::TooltipRow::{
+            label: comma_app::msg("electron_tray_tip_chat"),
+            keycap: Some(comma_ui::MouseKeycapSide::Left),
+          },
+          comma_ui::TooltipRow::{
+            label: comma_app::msg("electron_tray_tip_menu"),
+            keycap: Some(comma_ui::MouseKeycapSide::Right),
+          },
+        ]
+      },
+      a11y_label=fn() { comma_app::msg("electron_tray_tip_a11y") },
+    )
+  })
+}
+
+fn tray_tip_shots(dir : String, wanted : (String) -> Bool) -> Int {
+  let any = wanted("tray-tip-light-zh") || wanted("tray-tip-dark-zh") ||
+    wanted("tray-tip-light-en") || wanted("tray-tip-dark-en")
+  if !any {
+    return 0
+  }
+  let was_dark = comma_ui::dark_override()
+  let was_theme = comma_ui::theme_sample()
+  let was_locale = comma_app::locale()
+  let mut failed = 0
+  let locales : Array[(String, comma_i18n::Locale)] = [
+    ("zh", comma_i18n::Locale::ZhCn),
+    ("en", comma_i18n::Locale::En),
+  ]
+  for dark in [false, true] {
+    let mode = if dark { "dark" } else { "light" }
+    for loc in locales {
+      let (tag, l) = loc
+      let name = "tray-tip-\{mode}-\{tag}"
+      if !wanted(name) {
+        continue
+      }
+      comma_ui::set_dark(Some(dark))
+      comma_ui::set_theme(Some(comma_tokens::default_theme))
+      comma_app::set_locale(l)
+      let path = "\{dir}/\{name}.png"
+      let ok = film::picture(
+        fn(root : view::View) { tray_tip_shot_tree(root) },
+        path=path,
+        w=160.0,
+        h=100.0,
+        scale=2.0,
+        dark=dark,
+        at=1500.0,
+        theme=comma_ui::ui_theme,
+      )
+      film::say("shots: \{path} \{if ok { "ok" } else { "failed" }}")
+      if !ok {
+        failed += 1
+      }
+    }
+  }
+  comma_ui::set_dark(was_dark)
+  comma_ui::set_theme(was_theme)
+  comma_app::set_locale(was_locale)
+  failed
+}

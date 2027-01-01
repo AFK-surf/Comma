@@ -1874,6 +1874,8 @@ defmodule SalixAgent.Round do
             end,
           else: nil
         ),
+      activation_read_page_urls:
+        SalixAgent.ProactiveHandoffGuard.activation_read_page_urls(session),
       trace_ctx: host.trace_ctx,
       billing_context: session_billing_context(session),
       defer_tool_observations: true,

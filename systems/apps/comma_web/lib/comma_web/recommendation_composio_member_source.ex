@@ -196,7 +196,14 @@ defmodule CommaWeb.RecommendationComposioMemberSource do
              id,
              toolkit,
              deadline,
-             &provider_read(toolkit, &1, now, source["memberTargets"] || %{})
+             &provider_read(
+               toolkit,
+               &1,
+               now,
+               source["memberTargets"] || %{},
+               source["syncCursor"],
+               source["syncSignal"] == true
+             )
            ),
          ^consent <- Comma.MemberSourceConsents.binding(workspace["id"], user_id, toolkit, id) do
       subject =
@@ -385,14 +392,27 @@ defmodule CommaWeb.RecommendationComposioMemberSource do
 
   defp outlook_weblink_matches?(_, _, _), do: false
 
-  defp provider_read("slack", request, now, targets),
+  defp provider_read("slack", request, now, targets, _sync_cursor, _sync_signal?),
     do: CommaWeb.RecommendationSlackMemberSource.read(request, now, nil, targets: targets)
 
-  defp provider_read("outlook", request, now, _targets),
-    do: CommaWeb.RecommendationOutlookMemberSource.read(request, now)
+  defp provider_read("outlook", request, now, _targets, sync_cursor, sync_signal?),
+    do:
+      CommaWeb.RecommendationOutlookMemberSource.read(
+        request,
+        now,
+        sync_cursor: sync_cursor,
+        signal: sync_signal?
+      )
 
-  defp provider_read(toolkit, request, now, targets),
-    do: CommaWeb.RecommendationGoogleMemberSource.read(toolkit, request, now, targets: targets)
+  defp provider_read(toolkit, request, now, targets, sync_cursor, _sync_signal?),
+    do:
+      CommaWeb.RecommendationGoogleMemberSource.read(
+        toolkit,
+        request,
+        now,
+        targets: targets,
+        sync_cursor: sync_cursor
+      )
 
   # Display checks local consent, not the external provider. Provider-side
   # revocation is observed during collection; Comma disconnect removes consent.
@@ -445,10 +465,16 @@ defmodule CommaWeb.RecommendationComposioMemberSource do
     [account, session] =
       RecommendationMemberRead.map(
         [
-          fn -> client().get_connected_account(settings, id, error_mode: :structured) end,
+          fn ->
+            client().get_connected_account(settings, id,
+              error_mode: :structured,
+              include_retry_after: true
+            )
+          end,
           fn ->
             client().create_proxy_session(settings, workspace["default_group_id"], id, toolkit,
-              error_mode: :structured
+              error_mode: :structured,
+              include_retry_after: true
             )
           end
         ],
@@ -473,7 +499,10 @@ defmodule CommaWeb.RecommendationComposioMemberSource do
             if verify_after? do
               with {:ok, ^account} <-
                      call.(fn ->
-                       client().get_connected_account(settings, id, error_mode: :structured)
+                       client().get_connected_account(settings, id,
+                         error_mode: :structured,
+                         include_retry_after: true
+                       )
                      end) do
                 result
               else
@@ -516,10 +545,17 @@ defmodule CommaWeb.RecommendationComposioMemberSource do
            |> Map.new(fn {key, value} -> {Atom.to_string(key), value} end)
            |> Map.merge(%{"toolkit_slug" => toolkit, "endpoint" => endpoint, "method" => method}),
            error_mode: :structured,
+           include_retry_after: true,
            max_response_bytes: Keyword.get(opts, :max_bytes, 512_000)
          ) do
       {:ok, %{"status" => 200, "data" => data}} when is_map(data) ->
         {:ok, data}
+
+      {:ok, %{"status" => 429} = envelope} ->
+        case SalixStore.Composio.parse_retry_after_ms(envelope["headers"], envelope["data"]) do
+          ms when is_integer(ms) -> {:error, {:member_provider_http, 429, ms}}
+          nil -> {:error, {:member_provider_http, 429}}
+        end
 
       {:ok, %{"status" => status}} when is_integer(status) ->
         {:error, {:member_provider_http, status}}

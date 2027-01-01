@@ -94,6 +94,7 @@ import { TaskStepsProvider } from "./tasks/taskSteps";
 import { InboxFiltersProvider } from "./inbox/filters/InboxFiltersState";
 import { MessageNotificationSync } from "./notifications/MessageNotificationSync";
 import { AirDropToasts } from "./airdrop/AirDropToasts";
+import { ProviderWarningToast } from "./models/ProviderWarningToast";
 import { NearbyInvites } from "./nearby/NearbyInvites";
 import { CommaConnectorRuntimeOwner } from "./useCommaConnectorScope";
 import { OnboardingHost } from "./onboarding/OnboardingHost";
@@ -182,8 +183,9 @@ function CommaProductSessionOwners() {
     <>
       <PluginNotices />
       {/* A guest Session has only its Router chat: no Connector or Tasks
-          owners. */}
+          owners, and no plans of its own. */}
       {isGuest ? null : <CommaConnectorRuntimeOwner />}
+      {isGuest ? null : <ProviderWarningToast />}
       <ChatConsumerBoundary>
         {isGuest ? null : <NotchTaskSync />}
         <HomeConversationTargetBootstrap standDownOnHome />

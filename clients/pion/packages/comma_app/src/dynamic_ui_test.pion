@@ -1042,8 +1042,9 @@ test "widget micro-charts, gauges, full charts, and range bars resize live acros
   }
   let card_w = signals::broadcast_signal(140.0)
   let full_w = signals::broadcast_signal(280.0)
+  // Four 220px tiles and four 8px gaps put t-full at y=912px. Keep it in view under Invar #3280 culling.
   let t = ui::Tester::tree(fn(root : view::View) {
-    let _ = root.width(view::Live::Is(Some(600.0))).height(view::Live::Is(Some(900.0)))
+    let _ = root.width(view::Live::Is(Some(600.0))).height(view::Live::Is(Some(1200.0)))
     let _ = root.box(fn(col : view::View) {
       let _ = col.gap(view::Live::Is(8.0)).lays_anew(view::Live::By(fn() { card_w.get() }))
       let tile = fn(id : String, raw : String) {
@@ -1061,7 +1062,7 @@ test "widget micro-charts, gauges, full charts, and range bars resize live acros
         let _ = ui_widget_node(wide, m, make_w("t-full", full_chart), size=ViewSize::Expanded)
       })
     })
-  }, w=600.0, h=900.0, theme=comma_ui::ui_theme, platform=0)
+  }, w=600.0, h=1200.0, theme=comma_ui::ui_theme, platform=0)
 
   t.draw()
   // Baseline must have zero SVG images (100% GPU-native primitives) and non-empty GPU vector geometry.

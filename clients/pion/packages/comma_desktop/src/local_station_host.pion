@@ -44,6 +44,8 @@ pub enum StationCmd {
   Shutdown
   // This computer's `synch` found (a held Drive node let go within the launch): the Agents' `synch` written again
   SynchFound(String)
+  // Workspaces whose local Drive grant changed after domain ownership verification: rewrite shims & instance config.
+  ReconfigureDriveGrants(ImmArray[String])
 }
 
 ///|
@@ -582,6 +584,9 @@ pub fn station_step_at(
         emit(StationEv::ConnectorBlocked(f.0, f.1))
       }
     }
+    StationCmd::ReconfigureDriveGrants(workspaces) => {
+      let _ = state.connector.reconfigure_drive_grants(workspaces.to_array())
+    }
     StationCmd::SetScope(req, ws, access_scope) => {
       let res = if state.connector.root_dir == "" { Err("connector_home_unavailable") } else { state.connector.set_scope(ws, access_scope) }
       state.sync_connectors(emit)
@@ -993,8 +998,8 @@ pub fn LocalStationHost::sync_session(self : LocalStationHost) -> Unit {
 /// station worker's writes when the core's list changed them, then the bridge synced, which hands over what the step
 /// made (a credential: `on_rpc_result`), and any removed/suspended workspaces pruned from the connector runtime.
 pub fn LocalStationHost::core_stepped(self : LocalStationHost) -> Unit {
-  self.tell_drive()
   self.bridge.sync()
+  self.tell_drive()
   self.prune_workspaces()
 }
 
@@ -1027,15 +1032,31 @@ fn LocalStationHost::prune_workspaces(self : LocalStationHost) -> Unit {
 // (the workspaces the core's list grants this computer's Drive published for the station worker when they changed)
 fn LocalStationHost::tell_drive(self : LocalStationHost) -> Unit {
   let core = self.bridge.ports.core
+  let use_node_gate = core.has_local_drive()
   let now : Array[String] = []
   for w in core.workspaces() {
-    if core.workspace_local_drive(w.id) {
+    if (if use_node_gate { core.workspace_uses_local_drive(w.id) } else { core.workspace_local_drive(w.id) }) {
       now.push(w.id)
     }
   }
   if self.drive_told != Some(now) {
+    let prev = self.drive_told.unwrap_or([])
+    let affected : Array[String] = []
+    for ws in prev {
+      if !now.contains(ws) {
+        affected.push(ws)
+      }
+    }
+    for ws in now {
+      if !prev.contains(ws) {
+        affected.push(ws)
+      }
+    }
     publish_drive_grants(self.drive_grants, now)
     self.drive_told = Some(now)
+    if affected.length() > 0 {
+      let _ = self.to_worker(StationCmd::ReconfigureDriveGrants(affected.to_imm()))
+    }
   }
 }
 

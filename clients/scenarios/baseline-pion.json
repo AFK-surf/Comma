@@ -25,79 +25,79 @@
           },
           "l1": {
             "home.headline": {
-              "x": 0.0,
-              "y": 0.0,
-              "w": 0.0,
-              "h": 0.0,
+              "x": 0,
+              "y": 0,
+              "w": 0,
+              "h": 0,
               "visible": false
             },
             "composer.input": {
               "x": 610.5,
               "y": 851.5,
-              "w": 583.0,
-              "h": 20.0,
+              "w": 583,
+              "h": 20,
               "visible": true
             },
             "chat.draft": {
-              "x": 0.0,
-              "y": 0.0,
-              "w": 0.0,
-              "h": 0.0,
+              "x": 0,
+              "y": 0,
+              "w": 0,
+              "h": 0,
               "visible": false
             },
             "chat.reply": {
-              "x": 0.0,
-              "y": 0.0,
-              "w": 0.0,
-              "h": 0.0,
+              "x": 0,
+              "y": 0,
+              "w": 0,
+              "h": 0,
               "visible": false
             },
             "sidebar.panel": {
-              "x": 0.0,
-              "y": 0.0,
-              "w": 0.0,
-              "h": 0.0,
+              "x": 0,
+              "y": 0,
+              "w": 0,
+              "h": 0,
               "visible": false
             },
             "task.chip": {
-              "x": 0.0,
-              "y": 0.0,
-              "w": 0.0,
-              "h": 0.0,
+              "x": 0,
+              "y": 0,
+              "w": 0,
+              "h": 0,
               "visible": false
             },
             "hover.card": {
-              "x": 0.0,
-              "y": 0.0,
-              "w": 0.0,
-              "h": 0.0,
+              "x": 0,
+              "y": 0,
+              "w": 0,
+              "h": 0,
               "visible": false
             },
             "task.row": {
-              "x": 0.0,
-              "y": 0.0,
-              "w": 0.0,
-              "h": 0.0,
+              "x": 0,
+              "y": 0,
+              "w": 0,
+              "h": 0,
               "visible": false
             },
             "task.archive_menu": {
-              "x": 0.0,
-              "y": 0.0,
-              "w": 0.0,
-              "h": 0.0,
+              "x": 0,
+              "y": 0,
+              "w": 0,
+              "h": 0,
               "visible": false
             },
             "browser.panel": {
-              "x": 0.0,
-              "y": 0.0,
-              "w": 0.0,
-              "h": 0.0,
+              "x": 0,
+              "y": 0,
+              "w": 0,
+              "h": 0,
               "visible": false
             },
             "focused.active": {
               "focusRingVisible": false,
-              "ringWidth": 0.0,
-              "ringAlpha": 0.0
+              "ringWidth": 0,
+              "ringAlpha": 0
             }
           },
           "l2": {
@@ -127,79 +127,79 @@
           },
           "l1": {
             "home.headline": {
-              "x": 0.0,
-              "y": 0.0,
-              "w": 0.0,
-              "h": 0.0,
+              "x": 0,
+              "y": 0,
+              "w": 0,
+              "h": 0,
               "visible": false
             },
             "composer.input": {
               "x": 610.5,
               "y": 851.5,
-              "w": 583.0,
-              "h": 20.0,
+              "w": 583,
+              "h": 20,
               "visible": true
             },
             "chat.draft": {
-              "x": 568.0,
-              "y": 194.0,
+              "x": 568,
+              "y": 150,
               "w": 132.18,
-              "h": 40.0,
+              "h": 40,
               "visible": true
             },
             "chat.reply": {
-              "x": 0.0,
-              "y": 0.0,
-              "w": 0.0,
-              "h": 0.0,
+              "x": 0,
+              "y": 0,
+              "w": 0,
+              "h": 0,
               "visible": false
             },
             "sidebar.panel": {
-              "x": 0.0,
-              "y": 0.0,
-              "w": 0.0,
-              "h": 0.0,
+              "x": 0,
+              "y": 0,
+              "w": 0,
+              "h": 0,
               "visible": false
             },
             "task.chip": {
-              "x": 0.0,
-              "y": 0.0,
-              "w": 0.0,
-              "h": 0.0,
+              "x": 0,
+              "y": 0,
+              "w": 0,
+              "h": 0,
               "visible": false
             },
             "hover.card": {
-              "x": 0.0,
-              "y": 0.0,
-              "w": 0.0,
-              "h": 0.0,
+              "x": 0,
+              "y": 0,
+              "w": 0,
+              "h": 0,
               "visible": false
             },
             "task.row": {
-              "x": 0.0,
-              "y": 0.0,
-              "w": 0.0,
-              "h": 0.0,
+              "x": 0,
+              "y": 0,
+              "w": 0,
+              "h": 0,
               "visible": false
             },
             "task.archive_menu": {
-              "x": 0.0,
-              "y": 0.0,
-              "w": 0.0,
-              "h": 0.0,
+              "x": 0,
+              "y": 0,
+              "w": 0,
+              "h": 0,
               "visible": false
             },
             "browser.panel": {
-              "x": 0.0,
-              "y": 0.0,
-              "w": 0.0,
-              "h": 0.0,
+              "x": 0,
+              "y": 0,
+              "w": 0,
+              "h": 0,
               "visible": false
             },
             "focused.active": {
               "focusRingVisible": false,
-              "ringWidth": 0.0,
-              "ringAlpha": 0.0
+              "ringWidth": 0,
+              "ringAlpha": 0
             }
           },
           "l2": {
@@ -229,79 +229,79 @@
           },
           "l1": {
             "home.headline": {
-              "x": 0.0,
-              "y": 0.0,
-              "w": 0.0,
-              "h": 0.0,
+              "x": 0,
+              "y": 0,
+              "w": 0,
+              "h": 0,
               "visible": false
             },
             "composer.input": {
               "x": 610.5,
               "y": 851.5,
-              "w": 583.0,
-              "h": 20.0,
+              "w": 583,
+              "h": 20,
               "visible": true
             },
             "chat.draft": {
-              "x": 0.0,
-              "y": 0.0,
-              "w": 0.0,
-              "h": 0.0,
+              "x": 0,
+              "y": 0,
+              "w": 0,
+              "h": 0,
               "visible": false
             },
             "chat.reply": {
-              "x": 568.0,
-              "y": 194.0,
+              "x": 568,
+              "y": 150,
               "w": 200.14,
-              "h": 40.0,
+              "h": 40,
               "visible": true
             },
             "sidebar.panel": {
-              "x": 0.0,
-              "y": 0.0,
-              "w": 0.0,
-              "h": 0.0,
+              "x": 0,
+              "y": 0,
+              "w": 0,
+              "h": 0,
               "visible": false
             },
             "task.chip": {
-              "x": 0.0,
-              "y": 0.0,
-              "w": 0.0,
-              "h": 0.0,
+              "x": 0,
+              "y": 0,
+              "w": 0,
+              "h": 0,
               "visible": false
             },
             "hover.card": {
-              "x": 0.0,
-              "y": 0.0,
-              "w": 0.0,
-              "h": 0.0,
+              "x": 0,
+              "y": 0,
+              "w": 0,
+              "h": 0,
               "visible": false
             },
             "task.row": {
-              "x": 0.0,
-              "y": 0.0,
-              "w": 0.0,
-              "h": 0.0,
+              "x": 0,
+              "y": 0,
+              "w": 0,
+              "h": 0,
               "visible": false
             },
             "task.archive_menu": {
-              "x": 0.0,
-              "y": 0.0,
-              "w": 0.0,
-              "h": 0.0,
+              "x": 0,
+              "y": 0,
+              "w": 0,
+              "h": 0,
               "visible": false
             },
             "browser.panel": {
-              "x": 0.0,
-              "y": 0.0,
-              "w": 0.0,
-              "h": 0.0,
+              "x": 0,
+              "y": 0,
+              "w": 0,
+              "h": 0,
               "visible": false
             },
             "focused.active": {
               "focusRingVisible": false,
-              "ringWidth": 0.0,
-              "ringAlpha": 0.0
+              "ringWidth": 0,
+              "ringAlpha": 0
             }
           },
           "l2": {
@@ -338,78 +338,78 @@
           "l1": {
             "home.headline": {
               "x": 771.29,
-              "y": 483.5,
+              "y": 461.5,
               "w": 273.42,
-              "h": 28.0,
+              "h": 28,
               "visible": true
             },
             "composer.input": {
               "x": 610.5,
               "y": 851.5,
-              "w": 583.0,
-              "h": 20.0,
+              "w": 583,
+              "h": 20,
               "visible": true
             },
             "chat.draft": {
-              "x": 0.0,
-              "y": 0.0,
-              "w": 0.0,
-              "h": 0.0,
+              "x": 0,
+              "y": 0,
+              "w": 0,
+              "h": 0,
               "visible": false
             },
             "chat.reply": {
-              "x": 0.0,
-              "y": 0.0,
-              "w": 0.0,
-              "h": 0.0,
+              "x": 0,
+              "y": 0,
+              "w": 0,
+              "h": 0,
               "visible": false
             },
             "sidebar.panel": {
-              "x": 0.0,
-              "y": 0.0,
-              "w": 0.0,
-              "h": 0.0,
+              "x": 0,
+              "y": 0,
+              "w": 0,
+              "h": 0,
               "visible": false
             },
             "task.chip": {
-              "x": 0.0,
-              "y": 0.0,
-              "w": 0.0,
-              "h": 0.0,
+              "x": 0,
+              "y": 0,
+              "w": 0,
+              "h": 0,
               "visible": false
             },
             "hover.card": {
-              "x": 0.0,
-              "y": 0.0,
-              "w": 0.0,
-              "h": 0.0,
+              "x": 0,
+              "y": 0,
+              "w": 0,
+              "h": 0,
               "visible": false
             },
             "task.row": {
-              "x": 0.0,
-              "y": 0.0,
-              "w": 0.0,
-              "h": 0.0,
+              "x": 0,
+              "y": 0,
+              "w": 0,
+              "h": 0,
               "visible": false
             },
             "task.archive_menu": {
-              "x": 0.0,
-              "y": 0.0,
-              "w": 0.0,
-              "h": 0.0,
+              "x": 0,
+              "y": 0,
+              "w": 0,
+              "h": 0,
               "visible": false
             },
             "browser.panel": {
-              "x": 0.0,
-              "y": 0.0,
-              "w": 0.0,
-              "h": 0.0,
+              "x": 0,
+              "y": 0,
+              "w": 0,
+              "h": 0,
               "visible": false
             },
             "focused.active": {
               "focusRingVisible": false,
-              "ringWidth": 0.0,
-              "ringAlpha": 0.0
+              "ringWidth": 0,
+              "ringAlpha": 0
             }
           },
           "l2": {
@@ -435,83 +435,83 @@
             "browserInputs": 0,
             "browserControlling": false,
             "focusActive": false,
-            "revDelta": 8
+            "revDelta": 1
           },
           "l1": {
             "home.headline": {
               "x": 547.79,
-              "y": 483.5,
+              "y": 461.5,
               "w": 273.42,
-              "h": 28.0,
+              "h": 28,
               "visible": true
             },
             "composer.input": {
               "x": 495.23,
               "y": 851.5,
-              "w": 367.0,
-              "h": 20.0,
+              "w": 367,
+              "h": 20,
               "visible": true
             },
             "chat.draft": {
-              "x": 0.0,
-              "y": 0.0,
-              "w": 0.0,
-              "h": 0.0,
+              "x": 0,
+              "y": 0,
+              "w": 0,
+              "h": 0,
               "visible": false
             },
             "chat.reply": {
-              "x": 0.0,
-              "y": 0.0,
-              "w": 0.0,
-              "h": 0.0,
+              "x": 0,
+              "y": 0,
+              "w": 0,
+              "h": 0,
               "visible": false
             },
             "sidebar.panel": {
               "x": 997.46,
-              "y": 42.0,
-              "w": 440.0,
-              "h": 854.0,
+              "y": 42,
+              "w": 440,
+              "h": 854,
               "visible": true
             },
             "task.chip": {
-              "x": 0.0,
-              "y": 0.0,
-              "w": 0.0,
-              "h": 0.0,
+              "x": 0,
+              "y": 0,
+              "w": 0,
+              "h": 0,
               "visible": false
             },
             "hover.card": {
-              "x": 0.0,
-              "y": 0.0,
-              "w": 0.0,
-              "h": 0.0,
+              "x": 0,
+              "y": 0,
+              "w": 0,
+              "h": 0,
               "visible": false
             },
             "task.row": {
-              "x": 0.0,
-              "y": 0.0,
-              "w": 0.0,
-              "h": 0.0,
+              "x": 0,
+              "y": 0,
+              "w": 0,
+              "h": 0,
               "visible": false
             },
             "task.archive_menu": {
-              "x": 0.0,
-              "y": 0.0,
-              "w": 0.0,
-              "h": 0.0,
+              "x": 0,
+              "y": 0,
+              "w": 0,
+              "h": 0,
               "visible": false
             },
             "browser.panel": {
-              "x": 0.0,
-              "y": 0.0,
-              "w": 0.0,
-              "h": 0.0,
+              "x": 0,
+              "y": 0,
+              "w": 0,
+              "h": 0,
               "visible": false
             },
             "focused.active": {
               "focusRingVisible": false,
-              "ringWidth": 0.0,
-              "ringAlpha": 0.0
+              "ringWidth": 0,
+              "ringAlpha": 0
             }
           },
           "l2": {
@@ -537,83 +537,83 @@
             "browserInputs": 0,
             "browserControlling": false,
             "focusActive": false,
-            "revDelta": 9
+            "revDelta": 2
           },
           "l1": {
             "home.headline": {
               "x": 761.29,
-              "y": 483.5,
+              "y": 461.5,
               "w": 273.42,
-              "h": 28.0,
+              "h": 28,
               "visible": true
             },
             "composer.input": {
               "x": 600.71,
               "y": 851.5,
-              "w": 583.0,
-              "h": 20.0,
+              "w": 583,
+              "h": 20,
               "visible": true
             },
             "chat.draft": {
-              "x": 0.0,
-              "y": 0.0,
-              "w": 0.0,
-              "h": 0.0,
+              "x": 0,
+              "y": 0,
+              "w": 0,
+              "h": 0,
               "visible": false
             },
             "chat.reply": {
-              "x": 0.0,
-              "y": 0.0,
-              "w": 0.0,
-              "h": 0.0,
+              "x": 0,
+              "y": 0,
+              "w": 0,
+              "h": 0,
               "visible": false
             },
             "sidebar.panel": {
-              "x": 0.0,
-              "y": 0.0,
-              "w": 0.0,
-              "h": 0.0,
+              "x": 0,
+              "y": 0,
+              "w": 0,
+              "h": 0,
               "visible": false
             },
             "task.chip": {
-              "x": 0.0,
-              "y": 0.0,
-              "w": 0.0,
-              "h": 0.0,
+              "x": 0,
+              "y": 0,
+              "w": 0,
+              "h": 0,
               "visible": false
             },
             "hover.card": {
-              "x": 0.0,
-              "y": 0.0,
-              "w": 0.0,
-              "h": 0.0,
+              "x": 0,
+              "y": 0,
+              "w": 0,
+              "h": 0,
               "visible": false
             },
             "task.row": {
-              "x": 0.0,
-              "y": 0.0,
-              "w": 0.0,
-              "h": 0.0,
+              "x": 0,
+              "y": 0,
+              "w": 0,
+              "h": 0,
               "visible": false
             },
             "task.archive_menu": {
-              "x": 0.0,
-              "y": 0.0,
-              "w": 0.0,
-              "h": 0.0,
+              "x": 0,
+              "y": 0,
+              "w": 0,
+              "h": 0,
               "visible": false
             },
             "browser.panel": {
-              "x": 0.0,
-              "y": 0.0,
-              "w": 0.0,
-              "h": 0.0,
+              "x": 0,
+              "y": 0,
+              "w": 0,
+              "h": 0,
               "visible": false
             },
             "focused.active": {
               "focusRingVisible": false,
-              "ringWidth": 0.0,
-              "ringAlpha": 0.0
+              "ringWidth": 0,
+              "ringAlpha": 0
             }
           },
           "l2": {
@@ -639,83 +639,83 @@
             "browserInputs": 0,
             "browserControlling": false,
             "focusActive": false,
-            "revDelta": 11
+            "revDelta": 4
           },
           "l1": {
             "home.headline": {
               "x": 771.29,
-              "y": 483.5,
+              "y": 461.5,
               "w": 273.42,
-              "h": 28.0,
+              "h": 28,
               "visible": true
             },
             "composer.input": {
               "x": 610.5,
               "y": 851.5,
-              "w": 583.0,
-              "h": 20.0,
+              "w": 583,
+              "h": 20,
               "visible": true
             },
             "chat.draft": {
-              "x": 0.0,
-              "y": 0.0,
-              "w": 0.0,
-              "h": 0.0,
+              "x": 0,
+              "y": 0,
+              "w": 0,
+              "h": 0,
               "visible": false
             },
             "chat.reply": {
-              "x": 0.0,
-              "y": 0.0,
-              "w": 0.0,
-              "h": 0.0,
+              "x": 0,
+              "y": 0,
+              "w": 0,
+              "h": 0,
               "visible": false
             },
             "sidebar.panel": {
-              "x": 0.0,
-              "y": 0.0,
-              "w": 0.0,
-              "h": 0.0,
+              "x": 0,
+              "y": 0,
+              "w": 0,
+              "h": 0,
               "visible": false
             },
             "task.chip": {
-              "x": 0.0,
-              "y": 0.0,
-              "w": 0.0,
-              "h": 0.0,
+              "x": 0,
+              "y": 0,
+              "w": 0,
+              "h": 0,
               "visible": false
             },
             "hover.card": {
-              "x": 0.0,
-              "y": 0.0,
-              "w": 0.0,
-              "h": 0.0,
+              "x": 0,
+              "y": 0,
+              "w": 0,
+              "h": 0,
               "visible": false
             },
             "task.row": {
-              "x": 0.0,
-              "y": 0.0,
-              "w": 0.0,
-              "h": 0.0,
+              "x": 0,
+              "y": 0,
+              "w": 0,
+              "h": 0,
               "visible": false
             },
             "task.archive_menu": {
-              "x": 0.0,
-              "y": 0.0,
-              "w": 0.0,
-              "h": 0.0,
+              "x": 0,
+              "y": 0,
+              "w": 0,
+              "h": 0,
               "visible": false
             },
             "browser.panel": {
-              "x": 0.0,
-              "y": 0.0,
-              "w": 0.0,
-              "h": 0.0,
+              "x": 0,
+              "y": 0,
+              "w": 0,
+              "h": 0,
               "visible": false
             },
             "focused.active": {
               "focusRingVisible": false,
-              "ringWidth": 0.0,
-              "ringAlpha": 0.0
+              "ringWidth": 0,
+              "ringAlpha": 0
             }
           },
           "l2": {
@@ -751,79 +751,79 @@
           },
           "l1": {
             "home.headline": {
-              "x": 0.0,
-              "y": 0.0,
-              "w": 0.0,
-              "h": 0.0,
+              "x": 0,
+              "y": 0,
+              "w": 0,
+              "h": 0,
               "visible": false
             },
             "composer.input": {
-              "x": 0.0,
-              "y": 0.0,
-              "w": 0.0,
-              "h": 0.0,
+              "x": 0,
+              "y": 0,
+              "w": 0,
+              "h": 0,
               "visible": false
             },
             "chat.draft": {
-              "x": 0.0,
-              "y": 0.0,
-              "w": 0.0,
-              "h": 0.0,
+              "x": 0,
+              "y": 0,
+              "w": 0,
+              "h": 0,
               "visible": false
             },
             "chat.reply": {
-              "x": 0.0,
-              "y": 0.0,
-              "w": 0.0,
-              "h": 0.0,
+              "x": 0,
+              "y": 0,
+              "w": 0,
+              "h": 0,
               "visible": false
             },
             "sidebar.panel": {
-              "x": 0.0,
-              "y": 0.0,
-              "w": 0.0,
-              "h": 0.0,
+              "x": 0,
+              "y": 0,
+              "w": 0,
+              "h": 0,
               "visible": false
             },
             "task.chip": {
-              "x": 68.0,
-              "y": 189.0,
-              "w": 44.0,
-              "h": 16.0,
+              "x": 68,
+              "y": 189,
+              "w": 44,
+              "h": 16,
               "visible": true
             },
             "hover.card": {
-              "x": 68.0,
-              "y": 213.0,
-              "w": 320.0,
-              "h": 158.0,
+              "x": 68,
+              "y": 213,
+              "w": 320,
+              "h": 158,
               "visible": true
             },
             "task.row": {
-              "x": 0.0,
-              "y": 0.0,
-              "w": 0.0,
-              "h": 0.0,
+              "x": 0,
+              "y": 0,
+              "w": 0,
+              "h": 0,
               "visible": false
             },
             "task.archive_menu": {
-              "x": 0.0,
-              "y": 0.0,
-              "w": 0.0,
-              "h": 0.0,
+              "x": 0,
+              "y": 0,
+              "w": 0,
+              "h": 0,
               "visible": false
             },
             "browser.panel": {
-              "x": 0.0,
-              "y": 0.0,
-              "w": 0.0,
-              "h": 0.0,
+              "x": 0,
+              "y": 0,
+              "w": 0,
+              "h": 0,
               "visible": false
             },
             "focused.active": {
               "focusRingVisible": false,
-              "ringWidth": 0.0,
-              "ringAlpha": 0.0
+              "ringWidth": 0,
+              "ringAlpha": 0
             }
           },
           "l2": {
@@ -859,79 +859,79 @@
           },
           "l1": {
             "home.headline": {
-              "x": 0.0,
-              "y": 0.0,
-              "w": 0.0,
-              "h": 0.0,
+              "x": 0,
+              "y": 0,
+              "w": 0,
+              "h": 0,
               "visible": false
             },
             "composer.input": {
-              "x": 0.0,
-              "y": 0.0,
-              "w": 0.0,
-              "h": 0.0,
+              "x": 0,
+              "y": 0,
+              "w": 0,
+              "h": 0,
               "visible": false
             },
             "chat.draft": {
-              "x": 0.0,
-              "y": 0.0,
-              "w": 0.0,
-              "h": 0.0,
+              "x": 0,
+              "y": 0,
+              "w": 0,
+              "h": 0,
               "visible": false
             },
             "chat.reply": {
-              "x": 0.0,
-              "y": 0.0,
-              "w": 0.0,
-              "h": 0.0,
+              "x": 0,
+              "y": 0,
+              "w": 0,
+              "h": 0,
               "visible": false
             },
             "sidebar.panel": {
-              "x": 0.0,
-              "y": 0.0,
-              "w": 0.0,
-              "h": 0.0,
+              "x": 0,
+              "y": 0,
+              "w": 0,
+              "h": 0,
               "visible": false
             },
             "task.chip": {
-              "x": 0.0,
-              "y": 0.0,
-              "w": 0.0,
-              "h": 0.0,
+              "x": 0,
+              "y": 0,
+              "w": 0,
+              "h": 0,
               "visible": false
             },
             "hover.card": {
-              "x": 0.0,
-              "y": 0.0,
-              "w": 0.0,
-              "h": 0.0,
+              "x": 0,
+              "y": 0,
+              "w": 0,
+              "h": 0,
               "visible": false
             },
             "task.row": {
-              "x": 104.0,
-              "y": 132.0,
-              "w": 252.0,
-              "h": 20.0,
+              "x": 104,
+              "y": 132,
+              "w": 252,
+              "h": 20,
               "visible": true
             },
             "task.archive_menu": {
-              "x": 240.0,
+              "x": 240,
               "y": 220.5,
-              "w": 228.0,
-              "h": 32.0,
+              "w": 228,
+              "h": 32,
               "visible": true
             },
             "browser.panel": {
-              "x": 0.0,
-              "y": 0.0,
-              "w": 0.0,
-              "h": 0.0,
+              "x": 0,
+              "y": 0,
+              "w": 0,
+              "h": 0,
               "visible": false
             },
             "focused.active": {
               "focusRingVisible": false,
-              "ringWidth": 0.0,
-              "ringAlpha": 0.0
+              "ringWidth": 0,
+              "ringAlpha": 0
             }
           },
           "l2": {
@@ -963,83 +963,83 @@
             "browserInputs": 0,
             "browserControlling": false,
             "focusActive": false,
-            "revDelta": 5
+            "revDelta": 2
           },
           "l1": {
             "home.headline": {
-              "x": 0.0,
-              "y": 0.0,
-              "w": 0.0,
-              "h": 0.0,
+              "x": 0,
+              "y": 0,
+              "w": 0,
+              "h": 0,
               "visible": false
             },
             "composer.input": {
               "x": 442.5,
               "y": 851.5,
-              "w": 583.0,
-              "h": 20.0,
+              "w": 583,
+              "h": 20,
               "visible": true
             },
             "chat.draft": {
-              "x": 0.0,
-              "y": 0.0,
-              "w": 0.0,
-              "h": 0.0,
+              "x": 0,
+              "y": 0,
+              "w": 0,
+              "h": 0,
               "visible": false
             },
             "chat.reply": {
-              "x": 0.0,
-              "y": 0.0,
-              "w": 0.0,
-              "h": 0.0,
+              "x": 0,
+              "y": 0,
+              "w": 0,
+              "h": 0,
               "visible": false
             },
             "sidebar.panel": {
-              "x": 0.0,
-              "y": 0.0,
-              "w": 0.0,
-              "h": 0.0,
+              "x": 0,
+              "y": 0,
+              "w": 0,
+              "h": 0,
               "visible": false
             },
             "task.chip": {
-              "x": 0.0,
-              "y": 0.0,
-              "w": 0.0,
-              "h": 0.0,
+              "x": 0,
+              "y": 0,
+              "w": 0,
+              "h": 0,
               "visible": false
             },
             "hover.card": {
-              "x": 0.0,
-              "y": 0.0,
-              "w": 0.0,
-              "h": 0.0,
+              "x": 0,
+              "y": 0,
+              "w": 0,
+              "h": 0,
               "visible": false
             },
             "task.row": {
-              "x": 0.0,
-              "y": 0.0,
-              "w": 0.0,
-              "h": 0.0,
+              "x": 0,
+              "y": 0,
+              "w": 0,
+              "h": 0,
               "visible": false
             },
             "task.archive_menu": {
-              "x": 0.0,
-              "y": 0.0,
-              "w": 0.0,
-              "h": 0.0,
+              "x": 0,
+              "y": 0,
+              "w": 0,
+              "h": 0,
               "visible": false
             },
             "browser.panel": {
-              "x": 400.0,
+              "x": 400,
               "y": 417.37,
-              "w": 640.0,
-              "h": 364.0,
+              "w": 640,
+              "h": 364,
               "visible": true
             },
             "focused.active": {
               "focusRingVisible": false,
-              "ringWidth": 0.0,
-              "ringAlpha": 0.0
+              "ringWidth": 0,
+              "ringAlpha": 0
             }
           },
           "l2": {
@@ -1065,83 +1065,83 @@
             "browserInputs": 1,
             "browserControlling": true,
             "focusActive": true,
-            "revDelta": 10
+            "revDelta": 7
           },
           "l1": {
             "home.headline": {
-              "x": 0.0,
-              "y": 0.0,
-              "w": 0.0,
-              "h": 0.0,
+              "x": 0,
+              "y": 0,
+              "w": 0,
+              "h": 0,
               "visible": false
             },
             "composer.input": {
               "x": 442.5,
               "y": 851.5,
-              "w": 583.0,
-              "h": 20.0,
+              "w": 583,
+              "h": 20,
               "visible": true
             },
             "chat.draft": {
-              "x": 0.0,
-              "y": 0.0,
-              "w": 0.0,
-              "h": 0.0,
+              "x": 0,
+              "y": 0,
+              "w": 0,
+              "h": 0,
               "visible": false
             },
             "chat.reply": {
-              "x": 0.0,
-              "y": 0.0,
-              "w": 0.0,
-              "h": 0.0,
+              "x": 0,
+              "y": 0,
+              "w": 0,
+              "h": 0,
               "visible": false
             },
             "sidebar.panel": {
-              "x": 0.0,
-              "y": 0.0,
-              "w": 0.0,
-              "h": 0.0,
+              "x": 0,
+              "y": 0,
+              "w": 0,
+              "h": 0,
               "visible": false
             },
             "task.chip": {
-              "x": 0.0,
-              "y": 0.0,
-              "w": 0.0,
-              "h": 0.0,
+              "x": 0,
+              "y": 0,
+              "w": 0,
+              "h": 0,
               "visible": false
             },
             "hover.card": {
-              "x": 0.0,
-              "y": 0.0,
-              "w": 0.0,
-              "h": 0.0,
+              "x": 0,
+              "y": 0,
+              "w": 0,
+              "h": 0,
               "visible": false
             },
             "task.row": {
-              "x": 0.0,
-              "y": 0.0,
-              "w": 0.0,
-              "h": 0.0,
+              "x": 0,
+              "y": 0,
+              "w": 0,
+              "h": 0,
               "visible": false
             },
             "task.archive_menu": {
-              "x": 0.0,
-              "y": 0.0,
-              "w": 0.0,
-              "h": 0.0,
+              "x": 0,
+              "y": 0,
+              "w": 0,
+              "h": 0,
               "visible": false
             },
             "browser.panel": {
-              "x": 400.0,
+              "x": 400,
               "y": 373.5,
-              "w": 640.0,
+              "w": 640,
               "h": 407.56,
               "visible": true
             },
             "focused.active": {
               "focusRingVisible": false,
-              "ringWidth": 0.0,
-              "ringAlpha": 0.0
+              "ringWidth": 0,
+              "ringAlpha": 0
             }
           },
           "l2": {
@@ -1178,77 +1178,77 @@
           "l1": {
             "home.headline": {
               "x": 771.29,
-              "y": 483.5,
+              "y": 461.5,
               "w": 273.42,
-              "h": 28.0,
+              "h": 28,
               "visible": true
             },
             "composer.input": {
               "x": 610.5,
               "y": 851.5,
-              "w": 583.0,
-              "h": 20.0,
+              "w": 583,
+              "h": 20,
               "visible": true
             },
             "chat.draft": {
-              "x": 0.0,
-              "y": 0.0,
-              "w": 0.0,
-              "h": 0.0,
+              "x": 0,
+              "y": 0,
+              "w": 0,
+              "h": 0,
               "visible": false
             },
             "chat.reply": {
-              "x": 0.0,
-              "y": 0.0,
-              "w": 0.0,
-              "h": 0.0,
+              "x": 0,
+              "y": 0,
+              "w": 0,
+              "h": 0,
               "visible": false
             },
             "sidebar.panel": {
-              "x": 0.0,
-              "y": 0.0,
-              "w": 0.0,
-              "h": 0.0,
+              "x": 0,
+              "y": 0,
+              "w": 0,
+              "h": 0,
               "visible": false
             },
             "task.chip": {
-              "x": 0.0,
-              "y": 0.0,
-              "w": 0.0,
-              "h": 0.0,
+              "x": 0,
+              "y": 0,
+              "w": 0,
+              "h": 0,
               "visible": false
             },
             "hover.card": {
-              "x": 0.0,
-              "y": 0.0,
-              "w": 0.0,
-              "h": 0.0,
+              "x": 0,
+              "y": 0,
+              "w": 0,
+              "h": 0,
               "visible": false
             },
             "task.row": {
-              "x": 0.0,
-              "y": 0.0,
-              "w": 0.0,
-              "h": 0.0,
+              "x": 0,
+              "y": 0,
+              "w": 0,
+              "h": 0,
               "visible": false
             },
             "task.archive_menu": {
-              "x": 0.0,
-              "y": 0.0,
-              "w": 0.0,
-              "h": 0.0,
+              "x": 0,
+              "y": 0,
+              "w": 0,
+              "h": 0,
               "visible": false
             },
             "browser.panel": {
-              "x": 0.0,
-              "y": 0.0,
-              "w": 0.0,
-              "h": 0.0,
+              "x": 0,
+              "y": 0,
+              "w": 0,
+              "h": 0,
               "visible": false
             },
             "focused.active": {
               "focusRingVisible": true,
-              "ringWidth": 4.0,
+              "ringWidth": 4,
               "ringAlpha": 0.14
             }
           },

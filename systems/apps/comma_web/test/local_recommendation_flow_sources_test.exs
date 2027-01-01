@@ -2643,9 +2643,14 @@ defmodule CommaWeb.LocalRecommendationFlowSourcesTest do
       try do
         case fixture.mode do
           :rate_limited ->
-            if opts[:error_mode] == :structured,
-              do: {:error, {:http, 429}},
-              else: {:error, "Composio API 429"}
+            if opts[:error_mode] == :structured do
+              case fixture[:retry_after_ms] do
+                ms when is_integer(ms) and ms > 0 -> {:error, {:http, 429, ms}}
+                _ -> {:error, {:http, 429}}
+              end
+            else
+              {:error, "Composio API 429"}
+            end
 
           :reauth ->
             {:ok,
@@ -3476,5 +3481,492 @@ defmodule CommaWeb.LocalRecommendationFlowSourcesTest do
 
     assert reloaded.state == "scheduled"
     assert reloaded.meta["signal_retry_count"] == 1
+  end
+
+  test "signal ingest honors Retry-After hints on outer scheduling without leaking retryAfterMs or transient into DB failure" do
+    {user, workspace, profile, _token} = generation_fixture!()
+    source = Enum.find(profile.sources, &(&1["toolkit"] == "gmail"))
+    account = source["connectionId"]
+    group = workspace["default_group_id"]
+
+    previous =
+      for key <- [:composio_client_mod, :composio_settings_mod],
+          do: {key, SystemsRuntime.get_env(:salix_web, key)}
+
+    on_exit(fn ->
+      for {key, value} <- previous, do: restore_env(:salix_web, key, value)
+      SystemsRuntime.delete_env(:comma_web, :signal_retry_fixture)
+    end)
+
+    {:ok, _} = Recommendations.reconcile_discovered_sources(profile.id, [source])
+    {:ok, _} = Recommendations.set_relevance_mode(user, %{}, workspace["id"], "member")
+    {:ok, :ok} = Comma.MemberSourceConsents.record(user, %{}, workspace["id"], "gmail", account)
+
+    for {key, _} <- previous, do: SystemsRuntime.put_env(:salix_web, key, SignalRetryComposioStub)
+    signal_args = %{"profile_id" => profile.id, "source_id" => account}
+
+    # 1. Retry-After: 35s on 1st failure schedules in 36s (not 10s), and DB failure has no retryAfterMs/transient.
+    SystemsRuntime.put_env(:comma_web, :signal_retry_fixture, %{
+      mode: :rate_limited,
+      group: group,
+      retry_after_ms: 35_000
+    })
+
+    t1 = SystemsClock.utc_now()
+    assert :ok = CommaWeb.MemberSourceIngest.perform(%Oban.Job{args: signal_args, meta: %{}})
+    assert [job_35] = pending_signal_jobs(profile.id, account)
+    assert job_35.meta["signal_retry_count"] == 1
+    assert DateTime.diff(job_35.scheduled_at, t1, :second) in 36..37
+    Comma.Repo.delete!(job_35)
+
+    [state] = Comma.MemberSourceItems.states(profile.id)
+    assert is_map(state.failure)
+    refute Map.has_key?(state.failure, "retryAfterMs")
+    refute Map.has_key?(state.failure, "transient")
+
+    # 2. Retry-After: 2s on 1st failure schedules in 3s.
+    SystemsRuntime.put_env(:comma_web, :signal_retry_fixture, %{
+      mode: :rate_limited,
+      group: group,
+      retry_after_ms: 2_000
+    })
+
+    t2 = SystemsClock.utc_now()
+    assert :ok = CommaWeb.MemberSourceIngest.perform(%Oban.Job{args: signal_args, meta: %{}})
+    after_t2 = SystemsClock.utc_now()
+    assert [job_2] = pending_signal_jobs(profile.id, account)
+    assert job_2.meta["signal_retry_count"] == 1
+    assert DateTime.diff(after_t2, t2, :second) >= 2
+    assert DateTime.diff(job_2.scheduled_at, after_t2, :second) in 2..3
+    Comma.Repo.delete!(job_2)
+
+    # 3. Retry-After: 2s on 2nd failure still obeys 25s exponential backoff.
+    assert :ok =
+             CommaWeb.MemberSourceIngest.perform(%Oban.Job{
+               args: signal_args,
+               meta: %{"signal_retry_count" => 1}
+             })
+
+    after_t3 = SystemsClock.utc_now()
+    assert [job_r2] = pending_signal_jobs(profile.id, account)
+    assert job_r2.meta["signal_retry_count"] == 2
+    assert DateTime.diff(job_r2.scheduled_at, after_t3, :second) in 24..26
+    Comma.Repo.delete!(job_r2)
+  end
+
+  defmodule GmailHistoryComposioStub do
+    def get(_tenant), do: {:ok, %{}}
+
+    def get_connected_account(_settings, id, _opts) do
+      fixture = SystemsRuntime.fetch_env!(:comma_web, :gmail_history_fixture)
+
+      {:ok,
+       %{
+         "id" => id,
+         "user_id" => fixture.group,
+         "toolkit" => %{"slug" => "gmail"},
+         "status" => "ACTIVE"
+       }}
+    end
+
+    def create_proxy_session(_settings, _group, _id, "gmail", _opts), do: {:ok, "sess-hist"}
+    def delete_proxy_session(_settings, _session), do: :ok
+    def upsert_trigger(_settings, _group, _id, _slug, _cfg), do: {:ok, %{"trigger_id" => "ti_h"}}
+
+    def proxy_execute(_settings, "sess-hist", %{"endpoint" => endpoint}, _opts) do
+      fixture = SystemsRuntime.fetch_env!(:comma_web, :gmail_history_fixture)
+      Agent.update(fixture.calls_agent, &(&1 ++ [endpoint]))
+      step = Agent.get(fixture.step_agent, & &1)
+      now_ms = DateTime.to_unix(SystemsClock.utc_now(), :millisecond)
+
+      msg = fn tid, mid, subj, body ->
+        %{
+          "id" => tid,
+          "messages" => [
+            %{
+              "id" => mid,
+              "threadId" => tid,
+              "labelIds" => ["INBOX", "UNREAD"],
+              "internalDate" => Integer.to_string(now_ms - 5_000),
+              "payload" => %{
+                "headers" => [
+                  %{"name" => "From", "value" => "Sam <sam@example.com>"},
+                  %{"name" => "To", "value" => "alex@example.com"},
+                  %{"name" => "Subject", "value" => subj}
+                ],
+                "mimeType" => "text/plain",
+                "body" => %{"data" => Base.url_encode64(body, padding: false)}
+              }
+            }
+          ]
+        }
+      end
+
+      cond do
+        String.ends_with?(endpoint, "/profile") ->
+          hid =
+            case step do
+              :full -> "100"
+              :inc_new -> "110"
+              :inc_empty -> "120"
+              :inc_429 -> "130"
+              :inc_429_recover -> "130"
+            end
+
+          {:ok,
+           %{
+             "status" => 200,
+             "data" => %{"emailAddress" => "alex@example.com", "historyId" => hid}
+           }}
+
+        String.contains?(endpoint, "/history?") ->
+          case step do
+            :inc_new ->
+              {:ok,
+               %{
+                 "status" => 200,
+                 "data" => %{
+                   "historyId" => "110",
+                   "history" => [
+                     %{
+                       "messagesAdded" => [
+                         %{"message" => %{"id" => "m_new", "threadId" => "t_new"}}
+                       ]
+                     }
+                   ]
+                 }
+               }}
+
+            :inc_empty ->
+              {:ok, %{"status" => 200, "data" => %{"historyId" => "120"}}}
+
+            step when step in [:inc_429, :inc_429_recover] ->
+              {:ok,
+               %{
+                 "status" => 200,
+                 "data" => %{
+                   "historyId" => "130",
+                   "history" => [
+                     %{
+                       "messagesAdded" => [
+                         %{"message" => %{"id" => "m_retry", "threadId" => "t_retry"}}
+                       ]
+                     }
+                   ]
+                 }
+               }}
+          end
+
+        String.contains?(endpoint, "/threads?") ->
+          q = URI.decode_query(URI.parse(endpoint).query || "")["q"] || ""
+
+          threads =
+            if q =~ "in:inbox" and not String.contains?(q, " category:promotions "),
+              do: [%{"id" => "t_a"}, %{"id" => "t_b"}],
+              else: []
+
+          {:ok, %{"status" => 200, "data" => %{"threads" => threads}}}
+
+        String.contains?(endpoint, "/threads/t_a") ->
+          {:ok, %{"status" => 200, "data" => msg.("t_a", "m_a", "Mail A", "Body A")}}
+
+        String.contains?(endpoint, "/threads/t_b") ->
+          {:ok, %{"status" => 200, "data" => msg.("t_b", "m_b", "Mail B", "Body B")}}
+
+        String.contains?(endpoint, "/threads/t_new") ->
+          {:ok, %{"status" => 200, "data" => msg.("t_new", "m_new", "Mail New", "Body New")}}
+
+        String.contains?(endpoint, "/threads/t_retry") and step == :inc_429 ->
+          {:ok, %{"status" => 429, "headers" => %{"Retry-After" => "4"}}}
+
+        String.contains?(endpoint, "/threads/t_retry") and step == :inc_429_recover ->
+          {:ok,
+           %{"status" => 200, "data" => msg.("t_retry", "m_retry", "Mail Retry", "Code 123456")}}
+
+        true ->
+          {:ok, %{"status" => 200, "data" => %{}}}
+      end
+    end
+  end
+
+  test "Gmail historyId incremental ingest end-to-end preserves untouched items, bounds API calls, and freezes cursor on 429 until retry recovers" do
+    {user, workspace, profile, _token} = generation_fixture!()
+    source = Enum.find(profile.sources, &(&1["toolkit"] == "gmail"))
+    account = source["connectionId"]
+    group = workspace["default_group_id"]
+
+    {:ok, calls_agent} = Agent.start_link(fn -> [] end)
+    {:ok, step_agent} = Agent.start_link(fn -> :full end)
+
+    previous =
+      for key <- [:composio_client_mod, :composio_settings_mod],
+          do: {key, SystemsRuntime.get_env(:salix_web, key)}
+
+    on_exit(fn ->
+      for {key, value} <- previous, do: restore_env(:salix_web, key, value)
+      SystemsRuntime.delete_env(:comma_web, :gmail_history_fixture)
+    end)
+
+    {:ok, _} = Recommendations.reconcile_discovered_sources(profile.id, [source])
+    {:ok, _} = Recommendations.set_relevance_mode(user, %{}, workspace["id"], "member")
+    {:ok, :ok} = Comma.MemberSourceConsents.record(user, %{}, workspace["id"], "gmail", account)
+
+    for {key, _} <- previous,
+        do: SystemsRuntime.put_env(:salix_web, key, GmailHistoryComposioStub)
+
+    SystemsRuntime.put_env(:comma_web, :gmail_history_fixture, %{
+      group: group,
+      calls_agent: calls_agent,
+      step_agent: step_agent
+    })
+
+    # 1. Baseline full ingest stores syncCursor and 2 items.
+    assert {:ok, %{new: 0, changed: 0}} =
+             CommaWeb.MemberSourceIngest.ingest(workspace, user["id"], source_ids: [account])
+
+    [state1] = Comma.MemberSourceItems.states(profile.id)
+    assert length(state1.current_keys) == 2
+    assert state1.bound["syncCursor"]["gmailHistoryId"] == "100"
+
+    # Also verify collection/3 does not leak syncCursor into fact["bound"].
+    assert {:ok, %{facts: [fact]}} =
+             CommaWeb.MemberSourceIngest.collection(workspace, profile, max_age_s: 3_600)
+
+    refute Map.has_key?(fact["bound"], "syncCursor")
+
+    # 2. Incremental new mail: <= 3 Gmail API calls, new item enters pool, existing 2 remain intact.
+    Agent.update(calls_agent, fn _ -> [] end)
+    Agent.update(step_agent, fn _ -> :inc_new end)
+
+    assert {:ok, %{new: 1, changed: 0}} =
+             CommaWeb.MemberSourceIngest.ingest(workspace, user["id"], source_ids: [account])
+
+    assert length(Agent.get(calls_agent, & &1)) <= 3
+    [state2] = Comma.MemberSourceItems.states(profile.id)
+    assert length(state2.current_keys) == 3
+    assert state2.bound["syncCursor"]["gmailHistoryId"] == "110"
+
+    # 3. Incremental empty history: exactly 2 Gmail API calls, keys preserved, historyId advances.
+    Agent.update(calls_agent, fn _ -> [] end)
+    Agent.update(step_agent, fn _ -> :inc_empty end)
+
+    assert {:ok, %{new: 0, changed: 0}} =
+             CommaWeb.MemberSourceIngest.ingest(workspace, user["id"], source_ids: [account])
+
+    assert length(Agent.get(calls_agent, & &1)) == 2
+    [state3] = Comma.MemberSourceItems.states(profile.id)
+    assert state3.current_keys == state2.current_keys
+    assert state3.bound["syncCursor"]["gmailHistoryId"] == "120"
+
+    # 4. Incremental affected thread 429: historyId does NOT advance, signal retry scheduled with Retry-After,
+    #    and retry recovery ingests the item and advances historyId to "130".
+    Agent.update(calls_agent, fn _ -> [] end)
+    Agent.update(step_agent, fn _ -> :inc_429 end)
+    signal_args = %{"profile_id" => profile.id, "source_id" => account}
+    t_429 = SystemsClock.utc_now()
+
+    assert :ok = CommaWeb.MemberSourceIngest.perform(%Oban.Job{args: signal_args, meta: %{}})
+    after_429 = SystemsClock.utc_now()
+
+    [state4] = Comma.MemberSourceItems.states(profile.id)
+    assert state4.bound["syncCursor"]["gmailHistoryId"] == "120"
+    assert state4.current_keys == state3.current_keys
+
+    assert [retry_job] = pending_signal_jobs(profile.id, account)
+    assert retry_job.meta["signal_retry_count"] == 1
+    assert DateTime.diff(after_429, t_429, :second) >= 4
+    assert DateTime.diff(retry_job.scheduled_at, after_429, :second) in 4..5
+    Comma.Repo.delete!(retry_job)
+
+    Agent.update(step_agent, fn _ -> :inc_429_recover end)
+
+    assert :ok =
+             CommaWeb.MemberSourceIngest.perform(%Oban.Job{
+               args: signal_args,
+               meta: %{"signal_retry_count" => 1}
+             })
+
+    assert pending_signal_jobs(profile.id, account) == []
+    [state5] = Comma.MemberSourceItems.states(profile.id)
+    assert state5.bound["syncCursor"]["gmailHistoryId"] == "130"
+    assert length(state5.current_keys) == 4
+  end
+
+  defmodule OutlookDeltaComposioStub do
+    @delta_1 "https://graph.microsoft.com/v1.0/me/mailFolders/inbox/messages/delta?$deltatoken=od1"
+    @delta_2 "https://graph.microsoft.com/v1.0/me/mailFolders/inbox/messages/delta?$deltatoken=od2"
+
+    def delta_1, do: @delta_1
+    def delta_2, do: @delta_2
+
+    def get(_tenant), do: {:ok, %{}}
+
+    def get_connected_account(_settings, id, _opts) do
+      fixture = SystemsRuntime.fetch_env!(:comma_web, :outlook_delta_fixture)
+
+      {:ok,
+       %{
+         "id" => id,
+         "user_id" => fixture.group,
+         "toolkit" => %{"slug" => "outlook"},
+         "status" => "ACTIVE"
+       }}
+    end
+
+    def create_proxy_session(_settings, _group, _id, "outlook", _opts), do: {:ok, "sess-od"}
+    def delete_proxy_session(_settings, _session), do: :ok
+    def upsert_trigger(_settings, _group, _id, _slug, _cfg), do: {:ok, %{"trigger_id" => "ti_od"}}
+
+    def proxy_execute(_settings, "sess-od", %{"endpoint" => endpoint}, _opts) do
+      fixture = SystemsRuntime.fetch_env!(:comma_web, :outlook_delta_fixture)
+      Agent.update(fixture.calls_agent, &(&1 ++ [endpoint]))
+      step = Agent.get(fixture.step_agent, & &1)
+      now = SystemsClock.utc_now()
+      ts = DateTime.to_iso8601(DateTime.add(now, -60, :second))
+
+      mail = fn id, conv, subj ->
+        %{
+          "id" => id,
+          "conversationId" => conv,
+          "webLink" => "https://outlook.office.com/mail/id/" <> id,
+          "subject" => subj,
+          "from" => %{"emailAddress" => %{"address" => "person@example.com"}},
+          "receivedDateTime" => ts,
+          "bodyPreview" => subj
+        }
+      end
+
+      cond do
+        URI.parse(endpoint).path == "/v1.0/me" ->
+          {:ok, %{"status" => 200, "data" => %{"id" => "graph-u1", "mail" => "me@example.com"}}}
+
+        endpoint == @delta_1 and step == :signal_inc ->
+          {:ok,
+           %{
+             "status" => 200,
+             "data" => %{
+               "value" => [
+                 mail.("m3", "c3", "Urgent new arrival"),
+                 %{"id" => "m1", "@removed" => %{"reason" => "deleted"}}
+               ],
+               "@odata.deltaLink" => @delta_2
+             }
+           }}
+
+        URI.parse(endpoint).path == "/v1.0/me/mailFolders/inbox/messages/delta" and step == :full ->
+          {:ok,
+           %{
+             "status" => 200,
+             "data" => %{
+               "value" => [mail.("m1", "c1", "First mail"), mail.("m2", "c2", "Second mail")],
+               "@odata.deltaLink" => @delta_1
+             }
+           }}
+
+        URI.parse(endpoint).path == "/v1.0/me/calendarView" ->
+          {:ok,
+           %{
+             "status" => 200,
+             "data" => %{
+               "value" => [
+                 %{
+                   "id" => "ev1",
+                   "subject" => "Team Sync",
+                   "start" => %{
+                     "dateTime" => DateTime.to_iso8601(DateTime.add(now, 3_600, :second)),
+                     "timeZone" => "UTC"
+                   },
+                   "end" => %{
+                     "dateTime" => DateTime.to_iso8601(DateTime.add(now, 5_400, :second)),
+                     "timeZone" => "UTC"
+                   },
+                   "webLink" => "https://outlook.office.com/calendar/item/ev1",
+                   "organizer" => %{"emailAddress" => %{"address" => "me@example.com"}}
+                 }
+               ]
+             }
+           }}
+
+        true ->
+          {:ok, %{"status" => 200, "data" => %{"value" => []}}}
+      end
+    end
+  end
+
+  test "Outlook OUTLOOK_MESSAGE_TRIGGER signal runs 2-call deltaLink incremental ingest, preserves calendar items, and withdraws removed mail" do
+    {user, workspace, profile, _token} = generation_fixture!()
+    account = "ca-outlook-delta-e2e"
+    group = workspace["default_group_id"]
+
+    source = %{
+      "appId" => "outlook",
+      "appName" => "Outlook",
+      "label" => "Outlook",
+      "toolkit" => "outlook",
+      "kind" => "composio",
+      "enabled" => true,
+      "connectionId" => account
+    }
+
+    {:ok, calls_agent} = Agent.start_link(fn -> [] end)
+    {:ok, step_agent} = Agent.start_link(fn -> :full end)
+
+    previous =
+      for key <- [:composio_client_mod, :composio_settings_mod],
+          do: {key, SystemsRuntime.get_env(:salix_web, key)}
+
+    on_exit(fn ->
+      for {key, value} <- previous, do: restore_env(:salix_web, key, value)
+      SystemsRuntime.delete_env(:comma_web, :outlook_delta_fixture)
+    end)
+
+    {:ok, _} = Recommendations.reconcile_discovered_sources(profile.id, [source])
+    {:ok, _} = Recommendations.set_relevance_mode(user, %{}, workspace["id"], "member")
+    {:ok, :ok} = Comma.MemberSourceConsents.record(user, %{}, workspace["id"], "outlook", account)
+
+    for {key, _} <- previous,
+        do: SystemsRuntime.put_env(:salix_web, key, OutlookDeltaComposioStub)
+
+    SystemsRuntime.put_env(:comma_web, :outlook_delta_fixture, %{
+      group: group,
+      calls_agent: calls_agent,
+      step_agent: step_agent
+    })
+
+    # 1. Full ingest seeds mail (m1, m2) + calendar event (ev1) + outlookDeltaLink.
+    assert {:ok, %{new: 0, changed: 0}} =
+             CommaWeb.MemberSourceIngest.ingest(workspace, user["id"], source_ids: [account])
+
+    [state1] = Comma.MemberSourceItems.states(profile.id)
+    assert length(state1.current_keys) == 3
+    assert state1.bound["syncCursor"]["outlookDeltaLink"] == OutlookDeltaComposioStub.delta_1()
+    full_sync_at = state1.bound["syncCursor"]["fullSyncAt"]
+
+    # 2. Trigger OUTLOOK_MESSAGE_TRIGGER signal ingest: only 2 Graph calls, no calendarView,
+    #    m3 added, ev1 preserved, m1 withdrawn, outlookDeltaLink advances.
+    Agent.update(calls_agent, fn _ -> [] end)
+    Agent.update(step_agent, fn _ -> :signal_inc end)
+
+    signal_args = %{"profile_id" => profile.id, "source_id" => account}
+    assert :ok = CommaWeb.MemberSourceIngest.perform(%Oban.Job{args: signal_args, meta: %{}})
+
+    signal_calls = Agent.get(calls_agent, & &1)
+    assert length(signal_calls) == 2
+    refute Enum.any?(signal_calls, &String.contains?(&1, "calendarView"))
+    refute Enum.any?(signal_calls, &String.contains?(&1, "junkemail"))
+    refute Enum.any?(signal_calls, &String.contains?(&1, "SentItems"))
+
+    [state2] = Comma.MemberSourceItems.states(profile.id)
+    assert state2.bound["syncCursor"]["outlookDeltaLink"] == OutlookDeltaComposioStub.delta_2()
+    assert state2.bound["syncCursor"]["fullSyncAt"] == full_sync_at
+
+    [%{items: current_items}] = Comma.MemberSourceItems.current(profile.id)
+    current_urls = Enum.map(current_items, & &1.url) |> Enum.sort()
+
+    assert current_urls == [
+             "https://outlook.office.com/calendar/item/ev1",
+             "https://outlook.office.com/mail/id/m2",
+             "https://outlook.office.com/mail/id/m3"
+           ]
   end
 end

@@ -19,8 +19,8 @@ defmodule SalixStore.SlackMirrorBackfillLedger do
   a channel row exists to keep two bots that share a channel from spending
   two Slack budgets on the same pages, and for nothing else.
 
-  Model: `tla/salix/SlackMirrorBackfill.tla`, whose safety configuration runs
-  two walkers with no mutual exclusion.
+  This safety invariant holds even with two concurrent walkers and no mutual
+  exclusion.
 
   ## Installations are the unit of work
 
@@ -34,7 +34,7 @@ defmodule SalixStore.SlackMirrorBackfillLedger do
   another Pod has already taken. Duplicate passes are accepted. The
   channel watermark does not depend on exclusive ownership. A join kicks
   `kick_generation` and due now; a finish defers only if it claimed at that
-  generation. Model: `tla/salix/SlackMirrorConnectKick.tla`.
+  generation.
 
   Rows are keyed the way ClickHouse keys mirrored messages, not by group or
   installation: however many bots reach a channel, the messages are one set
@@ -193,10 +193,59 @@ defmodule SalixStore.SlackMirrorBackfillLedger do
   end
 
   @doc """
-  Watermark rows for one tenant+workspace, bounded by claimed channels.
+  Search coverage for one tenant+workspace, optionally one channel, from `after_us` onward.
 
-  Used by workspace-wide `im_api.slack.search` to mark `incomplete`. Empty
-  list means discovery has not claimed a channel yet.
+  `:not_synced` when no channel row exists yet. `:complete` when every matching row
+  satisfies `exhausted` or `indexed_from_ts_us <= after_us`. Otherwise
+  `{:incomplete, older_than_us}`, where `older_than_us` is `nil` whenever any hole
+  has not landed its first positive watermark (`indexed_from_ts_us IS NULL OR <= 0`),
+  and `max(indexed_from_ts_us)` across holes otherwise. One bounded aggregate query
+  over `(tenant_id, workspace_id)`.
+  """
+  @spec coverage(key(), String.t() | nil, non_neg_integer()) ::
+          {:ok, :not_synced | :complete | {:incomplete, non_neg_integer() | nil}}
+          | {:error, term()}
+  def coverage(key, channel_id, after_us)
+      when is_map(key) and
+             (is_nil(channel_id) or (is_binary(channel_id) and channel_id != "")) and
+             is_integer(after_us) and after_us >= 0 do
+    with {:ok, [tenant_id, workspace_id]} <- workspace_key(key) do
+      safe_query(fn ->
+        case Repo.query(
+               """
+               SELECT count(*),
+                      count(*) FILTER (WHERE hole),
+                      count(*) FILTER (WHERE hole AND (indexed_from_ts_us IS NULL OR indexed_from_ts_us <= 0)),
+                      max(indexed_from_ts_us) FILTER (WHERE hole AND indexed_from_ts_us > 0)
+               FROM (
+                 SELECT indexed_from_ts_us,
+                        (NOT exhausted)
+                          AND (indexed_from_ts_us IS NULL OR indexed_from_ts_us <= 0 OR indexed_from_ts_us > $4) AS hole
+                 FROM slack_mirror_channel_watermarks
+                 WHERE tenant_id = $1 AND workspace_id = $2 AND ($3::text IS NULL OR channel_id = $3)
+               ) w
+               """,
+               [tenant_id, workspace_id, channel_id, after_us]
+             ) do
+          {:ok, %{rows: [[total, holes, unstarted, older]]}} ->
+            cond do
+              total == 0 -> {:ok, :not_synced}
+              holes == 0 -> {:ok, :complete}
+              unstarted > 0 -> {:ok, {:incomplete, nil}}
+              true -> {:ok, {:incomplete, older}}
+            end
+
+          {:error, reason} ->
+            {:error, reason}
+        end
+      end)
+    end
+  end
+
+  @doc """
+  Watermark rows for one tenant+workspace, for tests and diagnostics.
+
+  Request-path search coverage uses `coverage/3` instead of fetching all rows.
   """
   @spec list_watermarks(map()) :: {:ok, [map()]} | {:error, term()}
   def list_watermarks(key) when is_map(key) do

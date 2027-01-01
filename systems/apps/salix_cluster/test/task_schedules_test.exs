@@ -860,7 +860,7 @@ defmodule SalixCluster.TaskSchedulesTest do
 
     worker_id = worker["agent_id"]
 
-    session_model = fn params ->
+    worker_payload = fn params ->
       created =
         create_task(router["agent_id"], Map.put(params, "agent_id", worker_id))
 
@@ -869,29 +869,38 @@ defmodule SalixCluster.TaskSchedulesTest do
 
       participants
       |> Enum.find(&(&1["agent_id"] == worker_id))
-      |> get_in(["payload", "session_model"])
+      |> Map.get("payload", %{})
     end
 
-    # A Group that has set none leaves the Worker's model.
-    assert session_model.(%{"content" => "First."}) == nil
+    # A Task without an explicit model never freezes `default_task_model` on
+    # the Worker participant; each round resolves `default_task_model` dynamically.
+    assert worker_payload.(%{"content" => "First."})["session_model"] == nil
 
     catalog = %{"kind" => "catalog", "model" => "gpt-5.5", "reasoning_effort" => "high"}
     assert {:ok, ^catalog} = SalixAgent.TaskModel.put_new(tenant_id, group_id, catalog)
-    assert session_model.(%{"content" => "Second."}) == catalog
+    second_payload = worker_payload.(%{"content" => "Second."})
+    assert second_payload["session_model"] == nil
+    refute Map.has_key?(second_payload, "session_model_explicit")
+    assert {:ok, ^catalog, _source} = SalixAgent.AgentModel.worker_session_choice(worker)
 
-    # The Router's choice for one Task wins.
+    # The Router's explicit choice for one Task is stored and marked explicit.
     platform = SalixAgent.TaskModel.platform()
-
-    assert session_model.(%{"content" => "Third.", "model" => platform}) ==
-             Map.put(platform, "checked", true)
+    third_payload = worker_payload.(%{"content" => "Third.", "model" => platform})
+    assert third_payload["session_model"] == Map.put(platform, "checked", true)
+    assert third_payload["session_model_explicit"] == true
 
     assert {:ok, ^platform} = SalixAgent.TaskModel.put(tenant_id, group_id, platform)
-    assert session_model.(%{"content" => "Fourth."}) == platform
+    fourth_payload = worker_payload.(%{"content" => "Fourth."})
+    assert fourth_payload["session_model"] == nil
+    assert {:ok, ^platform, _source} = SalixAgent.AgentModel.worker_session_choice(worker)
 
     # Cleared, the Group has set none again: the Worker's model applies.
     assert {:ok, nil} = SalixAgent.TaskModel.put(tenant_id, group_id, nil)
     assert {:ok, nil} = SalixAgent.TaskModel.get(group_id)
-    assert session_model.(%{"content" => "Fifth."}) == nil
+    assert worker_payload.(%{"content" => "Fifth."})["session_model"] == nil
+
+    assert {:ok, ^platform, :platform_default} =
+             SalixAgent.AgentModel.worker_session_choice(worker)
   end
 
   test "a scheduled Task targets every active Worker participant", %{

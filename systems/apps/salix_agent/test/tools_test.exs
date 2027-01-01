@@ -246,11 +246,33 @@ defmodule SalixAgent.ToolsTest do
     refute r.content =~ "/src/b.txt"
   end
 
-  test "glob matches VFS paths", %{ctx: ctx} do
+  test "glob matches VFS paths including leading globstar on top-level root files", %{
+    ctx: ctx,
+    agent: agent
+  } do
+    commit_workspace!(agent, "glob-root", [
+      write_event(agent, "/README.md", "# root readme"),
+      write_event(agent, "/sub/note.md", "# nested note")
+    ])
+
     [r] = Tools.execute([call("fs.glob", %{"pattern" => "/src/*.txt"})], ctx)
     paths = String.split(r.content, "\n")
     assert "/src/a.txt" in paths and "/src/b.txt" in paths
     refute "/memory/n1.md" in paths
+
+    [md] = Tools.execute([call("fs.glob", %{"pattern" => "**/*.md"})], ctx)
+    md_paths = String.split(md.content, "\n")
+    assert "/README.md" in md_paths
+    assert "/sub/note.md" in md_paths
+    assert "/memory/n1.md" in md_paths
+
+    [readme] = Tools.execute([call("fs.glob", %{"pattern" => "**/README.md"})], ctx)
+    assert String.split(readme.content, "\n") == ["/README.md"]
+
+    [all] = Tools.execute([call("fs.glob", %{"pattern" => "**/*"})], ctx)
+    all_paths = String.split(all.content, "\n")
+    assert "/README.md" in all_paths
+    assert "/src/a.txt" in all_paths
   end
 
   test "edit_file emits a vfs_write event with the replacement", %{ctx: ctx, agent: agent} do
@@ -266,7 +288,8 @@ defmodule SalixAgent.ToolsTest do
     assert {:ok, "goodbye world\nsecond line"} = AgentWorkspace.read(agent, "/src/a.txt")
   end
 
-  test "copy and move emit the right manifest events", %{ctx: ctx} do
+  test "copy and move emit the right manifest events and literal same-path VFS move is a no-op",
+       %{ctx: ctx, agent: agent} do
     [cp] =
       Tools.execute([call("fs.copy_file", %{"from" => "/src/a.txt", "to" => "/src/c.txt"})], ctx)
 
@@ -277,6 +300,28 @@ defmodule SalixAgent.ToolsTest do
 
     assert [%{"type" => "vfs_copy"}, %{"type" => "vfs_delete", "path" => "/src/a.txt"}] =
              mv.events
+
+    [same_mv] =
+      Tools.execute([call("fs.move_file", %{"from" => "/src/a.txt", "to" => "/src/a.txt"})], ctx)
+
+    assert same_mv.error == false
+    assert same_mv.events == []
+
+    # Non-canonical literal VFS keys remain distinct and can be migrated cleanly.
+    commit_workspace!(agent, "non-canonical-key", [
+      write_event(agent, "/src//legacy.txt", "legacy")
+    ])
+
+    [migrate_mv] =
+      Tools.execute(
+        [call("fs.move_file", %{"from" => "/src//legacy.txt", "to" => "/src/legacy.txt"})],
+        ctx
+      )
+
+    assert [
+             %{"type" => "vfs_copy", "from" => "/src//legacy.txt", "to" => "/src/legacy.txt"},
+             %{"type" => "vfs_delete", "path" => "/src//legacy.txt"}
+           ] = migrate_mv.events
   end
 
   test "Copy streams VFS source to a remote destination", %{ctx: ctx, agent: agent} do

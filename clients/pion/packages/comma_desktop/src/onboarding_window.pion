@@ -23,6 +23,7 @@ import "comma_app"
 import "comma_app_state"
 import "comma_bridge"
 import "comma_host"
+import "comma_tokens"
 import "hostapi"
 import "signals"
 import "ui"
@@ -160,7 +161,14 @@ pub struct OnboardingSheet {
   // (the main window stepped aside for it)
   mut held_main : Bool
   mut was_front : Bool
+  // (the visible sheet window's root view, while mounted: hosts the exit timer since Window 0 stops pumping while hidden)
+  mut sheet_root : Option[view::View]
+  // (exit phase state: mouse pass-through applied once, timer scheduled on the visible sheet when available)
+  mut v2 : Bool
   mut exiting : Bool
+  mut exit_scheduled : Bool
+  mut exit_on_sheet : Bool
+  mut cancel_exit : () -> Unit
   // (what asks each frame whether it is still open: there only while it is, `watches`)
   mut watch : Option[Int]
   // (each opened, closed: what the tests read)
@@ -178,7 +186,12 @@ pub fn install_onboarding_sheet(bridge : comma_bridge::Bridge, ports~ : SheetPor
     bounds: (0.0, 0.0, 0.0, 0.0),
     held_main: false,
     was_front: true,
+    sheet_root: None,
+    v2: false,
     exiting: false,
+    exit_scheduled: false,
+    exit_on_sheet: false,
+    cancel_exit: fn() { () },
     watch: None,
     opened: 0,
     closed: 0,
@@ -206,9 +219,49 @@ fn sheet_wanted(o : Option[comma_app_state::Onboarding]) -> Bool {
 fn OnboardingSheet::follow_leaving(self : OnboardingSheet, root : view::View, mounted~ : Int = 0) -> Unit {
   let more = self.bridge.model.more
   root.reacts(fn() { more.onboarding_v2_leaving.get() }, fn(leaving : Bool) {
-    if self.wid != 0 && (mounted == 0 || self.wid == mounted) && self.exiting != leaving && sheet_wanted(more.onboarding.untracked()) {
+    if self.v2 && self.wid != 0 && (mounted == 0 || self.wid == mounted) && self.exiting != leaving && sheet_wanted(more.onboarding.untracked()) {
       self.exiting = leaving
       (self.ports.ignores_mouse)(self.wid, leaving)
+    }
+  })
+}
+
+// (enter exit: stop intercepting pointer events immediately, and schedule close_now on the visible sheet window's
+// own View timeline so hidden Window 0 stopping its frame pump can never strand the transparent overlay)
+fn OnboardingSheet::begin_exit(self : OnboardingSheet, host_root : view::View, on_sheet~ : Bool = false) -> Unit {
+  if self.wid == 0 {
+    return
+  }
+  // v2 leaves while still wanted. Exit is the visible stage's ObLeft, already at the main window.
+  if self.v2 {
+    self.close_now()
+    return
+  }
+  if !self.exiting {
+    self.exiting = true
+    (self.ports.ignores_mouse)(self.wid, true)
+  }
+  if self.exit_on_sheet {
+    return
+  }
+  let (target, is_sheet) = if on_sheet {
+    (host_root, true)
+  } else {
+    match self.sheet_root {
+      Some(sr) if sr.alive() => (sr, true)
+      _ => (host_root, false)
+    }
+  }
+  if !is_sheet && self.exit_scheduled {
+    return
+  }
+  (self.cancel_exit)()
+  self.exit_scheduled = true
+  self.exit_on_sheet = is_sheet
+  let m = self.bridge.model
+  self.cancel_exit = ui::after(target, comma_tokens::ms_dialog_exit + comma_tokens::ms_onboarding_exit, fn() {
+    if !sheet_wanted(signals::untracked(fn() { m.more.onboarding.get() })) {
+      self.close_now()
     }
   })
 }
@@ -220,7 +273,12 @@ fn OnboardingSheet::handle_external_close(self : OnboardingSheet) -> Unit {
     return
   }
   let closed_wid = self.wid
+  (self.cancel_exit)()
+  self.cancel_exit = fn() { () }
   self.exiting = false
+  self.exit_scheduled = false
+  self.exit_on_sheet = false
+  self.sheet_root = None
   self.wid = 0
   self.watches(false)
   self.closed = self.closed + 1
@@ -246,7 +304,8 @@ pub fn OnboardingSheet::follow(self : OnboardingSheet, root : view::View) -> Uni
     } else if wanted {
       self.present()
     } else if self.wid != 0 {
-      self.close_now()
+      // (its words leave, then the light lifts: onboardingExit after dialog-exit; anchored to sheet_root when mounted)
+      self.begin_exit(root, on_sheet=false)
     }
   })
   self.follow_leaving(root)
@@ -283,7 +342,17 @@ fn OnboardingSheet::watches(self : OnboardingSheet, on : Bool) -> Unit {
 /// The sheet opened over the main window's display, or brought to the front where it is open; the main window steps
 /// aside.
 pub fn OnboardingSheet::present(self : OnboardingSheet) -> Unit {
+  let v2 = signals::untracked(fn() { comma_app::onboarding_v2_enabled(self.bridge.model) })
+  // Replay can arrive before the previous sheet's exit timer fires.
+  if self.wid != 0 && self.v2 != v2 {
+    self.close_now()
+  }
+  self.v2 = v2
+  (self.cancel_exit)()
+  self.cancel_exit = fn() { () }
   self.exiting = false
+  self.exit_scheduled = false
+  self.exit_on_sheet = false
   if self.wid != 0 {
     self.watches(true)
     (self.ports.ignores_mouse)(self.wid, false)
@@ -337,7 +406,12 @@ pub fn OnboardingSheet::fit(self : OnboardingSheet) -> Unit {
 ///|
 /// The sheet closed now, the main window back in front with the focus.
 pub fn OnboardingSheet::close_now(self : OnboardingSheet) -> Unit {
+  (self.cancel_exit)()
+  self.cancel_exit = fn() { () }
   self.exiting = false
+  self.exit_scheduled = false
+  self.exit_on_sheet = false
+  self.sheet_root = None
   self.watches(false)
   if self.wid != 0 {
     let wid = self.wid
@@ -366,11 +440,20 @@ fn OnboardingSheet::release_main(self : OnboardingSheet) -> Unit {
   }
 }
 
-// The visible sheet continues to follow Exit while the main window is hidden.
+// (the sheet's window: the onboarding over the desktop, the Dock's band read from its display; owns the exit close
+// timer on its own visible View timeline so it still fires after Window 0 stops pumping frames while hidden)
 fn OnboardingSheet::tree(self : OnboardingSheet, root : view::View) -> Unit {
   let m = self.bridge.model
   let mounted_wid = self.wid
-  self.follow_leaving(root, mounted=mounted_wid)
+  self.sheet_root = Some(root)
+  let _ = root.owns(fn() {
+    if self.wid == mounted_wid {
+      self.sheet_root = None
+    }
+  })
+  if self.v2 {
+    self.follow_leaving(root, mounted=mounted_wid)
+  }
   let dock = signals::signal((0, 0.0))
   let read_dock = fn() {
     let d = comma_app::dock_band((self.ports.full)(self.wid), (self.ports.work)(self.wid))
@@ -384,8 +467,10 @@ fn OnboardingSheet::tree(self : OnboardingSheet, root : view::View) -> Unit {
     if self.wid != mounted_wid {
       return
     }
-    if signed_out || !wanted {
+    if signed_out {
       self.close_now()
+    } else if !wanted && self.wid != 0 {
+      self.begin_exit(root, on_sheet=true)
     }
   })
   root.reacts(fn() { ui::app_focused() }, fn(front : Bool) {

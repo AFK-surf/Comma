@@ -23,7 +23,7 @@ defmodule SalixAgent.Tools.Proactive do
     [
       tool(
         "state",
-        "Read reminder states, bounded watches, Routine source readiness by provider (`routine_sources`: connected, alias_mismatch with found_aliases, missing, reconnect, or disabled), the automatic message switch, app_active (can the user see Home replies now?), personal_targets (exact reply tool and arguments for reminders when app_active is false) and the notebook Drive path if available. proactive_health reports ok, unknown or stalled with the billing or model issue and start time. Reuse exact keys/generations and linked Task creation receipts. Read source facts through existing Composio or conversation tools; no provider read or write occurs here.",
+        "Read reminders, watches, focus, and recent Slack/mail/GitHub updates from personal sources. In the owner's direct Home chat, see recent_pool and focus. Read reminder states, bounded watches, Routine source readiness by provider (`routine_sources`: connected, alias_mismatch with found_aliases, missing, reconnect, or disabled), the automatic message switch, app_active (can the user see Home replies now?), personal_targets (exact reply tool and arguments for reminders when app_active is false) and the notebook Drive path if available. proactive_health reports ok, unknown or stalled with the billing or model issue and start time. Reuse exact keys/generations and linked Task creation receipts. Read source facts through existing Composio or conversation tools; no provider read or write occurs here.",
         %{},
         [],
         :state,
@@ -127,7 +127,12 @@ defmodule SalixAgent.Tools.Proactive do
     ]
   end
 
-  def state(args, ctx), do: call(:state, args, ctx)
+  def state(args, ctx) do
+    # Router rounds carry the conversation on the bound origin.
+    conversation = SalixStore.ActingPerson.origin(ctx)["conversation_id"]
+    call(:state, args, Map.put_new(ctx, :conversation_id, conversation))
+  end
+
   def watch(args, ctx), do: call(:watch, args, ctx)
   def act(args, ctx), do: call(:act, bind_request_id(args, ctx), ctx)
   def thread(args, ctx), do: call(:thread, args, ctx)
@@ -209,6 +214,10 @@ defmodule SalixAgent.Tools.Proactive do
     do:
       ". Supply quiet_until_at as a future ISO-8601 timestamp or Unix ms (at most 7 days after quiet_from_at/now), or clear: true, with both or neither of quiet_from_at and quiet_until_at."
 
+  defp hint(:unverified_open_web_discovery),
+    do:
+      ". Call web.read_pages on the candidate URL first to verify live dates, venue, and booking details before notifying, or record action=\"quiet\"."
+
   defp hint(:proactive_quiet_window_capacity),
     do:
       ". The user already has 8 active or scheduled quiet windows. Set one that covers several of them, or clear them first."
@@ -223,6 +232,93 @@ defmodule SalixAgent.Tools.Proactive do
 
   defp hint(_reason), do: ""
 
+  @doc """
+  Whether `group` belongs to a CFT Swarm (`standard`, `cxo`, or `privacy`,
+  marked by `billing_owner.surface == "bridge"`) rather than a personal/team
+  Comma Workspace or Collaborative Task.
+  """
+  @spec cft_swarm_group?(term()) :: boolean()
+  def cft_swarm_group?(%{} = group) do
+    group["purpose"] != "collaboration" and
+      get_in(group, ["billing_owner", "surface"]) == "bridge"
+  end
+
+  def cft_swarm_group?(_group), do: false
+
+  @doc """
+  Whether `proactive.*` tools should be disclosed for the given agent context.
+
+  Disclosed only to a Comma Home Router (including personal/guest/team
+  Workspaces and bare test contexts without a Group record); suppressed for
+  Workers, CFT Swarms (`standard`/`cxo`/`privacy`), CMFT workspaces, and
+  restricted policies. Fail-open when Group lookup is unavailable.
+  """
+  @spec disclosed?(map()) :: boolean()
+  def disclosed?(ctx) when is_map(ctx) do
+    role = ctx[:role] || ctx["role"]
+    cft_swarm_flag = fetch_bool(ctx, :cft_swarm, "cft_swarm")
+    standard_cft_swarm_flag = fetch_bool(ctx, :standard_cft_swarm, "standard_cft_swarm")
+
+    cond do
+      not is_nil(role) and to_string(role) != "router" ->
+        false
+
+      cft_swarm_flag == {:ok, true} ->
+        false
+
+      standard_cft_swarm_flag == {:ok, true} ->
+        false
+
+      ctx[:cmft_workspace] == true or ctx["cmft_workspace"] == true ->
+        false
+
+      SalixAgent.PrivacyCftPolicy.restricted?(ctx) ->
+        false
+
+      SalixAgent.GroupTriagePolicy.restricted?(ctx) ->
+        false
+
+      SalixAgent.CollaborationPolicy.restricted?(ctx) ->
+        false
+
+      cft_swarm_flag == :absent ->
+        not group_is_cft_swarm?(ctx)
+
+      true ->
+        true
+    end
+  end
+
+  def disclosed?(_ctx), do: false
+
+  defp fetch_bool(ctx, atom_key, string_key) do
+    cond do
+      is_boolean(Map.get(ctx, atom_key)) -> {:ok, Map.get(ctx, atom_key)}
+      is_boolean(Map.get(ctx, string_key)) -> {:ok, Map.get(ctx, string_key)}
+      true -> :absent
+    end
+  end
+
+  defp group_is_cft_swarm?(ctx) do
+    tenant_id = ctx[:tenant_id] || ctx["tenant_id"]
+    group_id = ctx[:group_id] || ctx["group_id"]
+
+    if is_binary(tenant_id) and tenant_id != "" and is_binary(group_id) and group_id != "" do
+      try do
+        case SalixAgent.GroupContext.get(group_id, tenant_id) do
+          {:ok, %{} = group} -> cft_swarm_group?(group)
+          _ -> false
+        end
+      rescue
+        _ -> false
+      catch
+        :exit, _ -> false
+      end
+    else
+      false
+    end
+  end
+
   defp string, do: %{"type" => "string", "minLength" => 1, "maxLength" => 1000}
 
   defp tool(name, description, properties, required, function, safety),
@@ -233,5 +329,5 @@ defmodule SalixAgent.Tools.Proactive do
          "properties" => properties,
          "required" => required,
          "additionalProperties" => false
-       }, Function.capture(__MODULE__, function, 2), 30, [safety: safety]}
+       }, Function.capture(__MODULE__, function, 2), 30, [safety: safety, roles: ["router"]]}
 end

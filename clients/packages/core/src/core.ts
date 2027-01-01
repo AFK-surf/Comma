@@ -82,6 +82,7 @@ import { registerScreenViews } from "./screen-views.ts";
 import { registerFiles } from "./files.ts";
 import { LoopbackSignIns } from "./sign-in-loopback.ts";
 import { Models } from "./models.ts";
+import { ProviderWarnings } from "./provider-warning.ts";
 import { RouterKeys } from "./router-keys.ts";
 import { registerWorkspaceApiKeys } from "./workspace-api-keys.ts";
 import { RouterThreads } from "./router-threads.ts";
@@ -219,6 +220,7 @@ export class Core {
   readonly driveCatalog: DriveCatalog;
   readonly marks: Marks;
   readonly models: Models;
+  readonly providerWarnings: ProviderWarnings;
   readonly history: History;
   readonly chat: Chat;
   readonly routerThreads: RouterThreads;
@@ -489,6 +491,7 @@ export class Core {
       "app.reset": { doing: true, run: () => this.#reset() },
     });
     this.models = new Models(ctx, this.workspaces);
+    this.providerWarnings = new ProviderWarnings(ctx, this.models);
     this.history = new History(ctx);
     this.chat = new Chat(ctx, this.workspaces);
     this.homeLayout = new HomeLayout(ctx, this.workspaces, homeLocale);
@@ -533,6 +536,7 @@ export class Core {
     this.appUpdates = new AppUpdates(ctx);
     this.desktopPages = new DesktopPages(ctx);
     this.drive = new DriveFiles(ctx, this.workspaces, this.skills);
+    this.driveCatalog.bindLocalScope(this.drive);
     reportActivity(ctx);
     if (host.meeting) {
       this.meeting = new MeetingRecorder(

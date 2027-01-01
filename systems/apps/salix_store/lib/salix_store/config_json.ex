@@ -471,7 +471,8 @@ defmodule SalixStore.ConfigJson do
 
     case URI.new(value) do
       {:ok, uri} ->
-        loopback_http? = uri.scheme == "http" and uri.host in ["127.0.0.1", "::1"]
+        loopback_http? =
+          uri.scheme == "http" and uri.host in ["localhost", "127.0.0.1", "::1", "[::1]"]
 
         if (uri.scheme == "https" or loopback_http?) and is_binary(uri.host) and
              uri.host != "" and uri.userinfo == nil and uri.query == nil and

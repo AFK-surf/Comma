@@ -171,6 +171,7 @@ import { FocusComputerUseScreens } from "../../remote-screen/WorkerComputerUseSc
 import { CodingScreenInline } from "../tasks/CodingScreenInline";
 import { useChatCreatedTasks } from "../tasks/useChatCreatedTasks";
 import { useCodingScreenLive } from "../tasks/useCodingScreenLive";
+import { usePlanSignInWorkspace } from "../../models/planSignIn";
 import { ParticipantStatusSlot } from "../thread/activity/ActivityLine";
 import { ChatMediaGeneratingCard } from "../thread/activity/ChatMediaGeneratingCard";
 import {
@@ -645,6 +646,29 @@ export const ConversationView = memo(function ConversationView({
     state.participantStatuses,
     surfaceActive,
   ]);
+  // A plan signed out under this chat, or signed in again since: the window's own notice of it follows at once. Each
+  // stop is told once, by when its participant came to it.
+  const signedOut = (
+    state.participantStatuses ??
+    (state.participantStatus ? [state.participantStatus] : [])
+  )
+    .filter(
+      (status) =>
+        status.state === "error" &&
+        status.issue === "subscription_authentication_required"
+    )
+    .map((status) => `${status.participantId}:${status.updatedAt}`)
+    .join();
+  const planWorkspace = usePlanSignInWorkspace(surfaceActive)(workspaceId);
+  const knownSignedOut = useRef("");
+  useEffect(() => {
+    if (!surfaceActive || !planWorkspace || knownSignedOut.current === signedOut)
+      return;
+    knownSignedOut.current = signedOut;
+    void callCore("providerWarning.refresh", { workspace: planWorkspace }).catch(
+      () => undefined
+    );
+  }, [callCore, planWorkspace, signedOut, surfaceActive]);
   const browserPanelId = useId();
   const syncWarningToastId = `chat-sync-warning-${useId()}`;
   const heicToastId = `chat-heic-unsupported-${useId()}`;
@@ -3862,6 +3886,7 @@ export const ConversationView = memo(function ConversationView({
           onSwitchRun={openRunSwitch}
           workerStarting={taskStarting}
           liveMilestone={isTask ? state.taskActivity?.liveMilestone : undefined}
+          workspaceId={workspaceId}
         />
         {awaitedMedia.map((kind) => (
           <ChatMediaGeneratingCard
@@ -3908,6 +3933,7 @@ export const ConversationView = memo(function ConversationView({
       selectedConversationId,
       state.conversation?.id,
       surfaceActive,
+      workspaceId,
     ]
   );
   // The newest reply's identity: a Router reply may have filed label
@@ -4139,15 +4165,17 @@ export const ConversationView = memo(function ConversationView({
       !surfaceActive ||
       !live ||
       !browserKey ||
-      hasAgentBrowserAutoOpened(browserHandoffKey)
+      (variant !== "home" && hasAgentBrowserAutoOpened(browserHandoffKey))
     ) {
       return;
     }
     markAgentBrowserAutoOpened(browserHandoffKey);
     if (agentBrowserPlace(browserKey) === "closed") {
-      setInlineBrowserOpen({ key: browserKey, source: "auto" });
+      setInlineBrowserOpen((prev) =>
+        prev?.key === browserKey ? prev : { key: browserKey, source: "auto" }
+      );
     }
-  }, [browserHandoffKey, browserKey, live, surfaceActive]);
+  }, [browserHandoffKey, browserKey, live, surfaceActive, variant]);
   const anchoredTails = useMemo(
     () =>
       requestTails.length === 0
@@ -4174,7 +4202,7 @@ export const ConversationView = memo(function ConversationView({
             key={browserKey}
             binding={browser}
             canDock={Boolean(sidebar && taskConversationId)}
-            canHide
+            canHide={variant !== "home"}
             id={browserPanelId}
             onClosed={() => {
               markAgentBrowserClosed(browserKey, browser.updated_at);
@@ -4209,6 +4237,7 @@ export const ConversationView = memo(function ConversationView({
       refreshBrowser,
       sidebar,
       taskConversationId,
+      variant,
       workspaceId,
     ]
   );
@@ -4693,7 +4722,11 @@ export const ConversationView = memo(function ConversationView({
     ) : null;
   const browserPanel =
     browserPlace === "floating" && browser && browserKey && live && workspaceId ? (
-      <FloatingAgentBrowser area={routeRef} browserKey={browserKey}>
+      <FloatingAgentBrowser
+        area={routeRef}
+        browserKey={browserKey}
+        headerOffsetKey={Boolean(syncPausedStatus)}
+      >
         <AgentBrowserPanel
           key={browserKey}
           binding={browser}
@@ -4839,13 +4872,12 @@ export const ConversationView = memo(function ConversationView({
                 <HomeLayout>
                   {leadingPanel}
                   <div className="comma-home-chat">
-                    {browserTrigger || syncPausedStatus ? (
+                    {syncPausedStatus ? (
                       <div
                         data-agent-browser-header=""
                         className="flex h-11 shrink-0 items-center justify-end gap-sm px-xl"
                       >
                         {syncPausedStatus}
-                        {browserTrigger}
                       </div>
                     ) : null}
                     {conversationContent}

@@ -33,6 +33,28 @@ defmodule SalixAgent.DriveMount do
   # plane's own per-write cap.
   @max_stream_write_bytes 1024 * 1024 * 1024
   @spool_chunk_bytes 256 * 1024
+  @stale_spool_seconds 15 * 60
+  @stale_spool_sweep_limit 32
+  @stale_spool_scan_limit 256
+  @stale_spool_sweep_interval_ms 60_000
+  @spool_clock_table :salix_drive_spool_clock
+
+  @doc false
+  def create_spool_clock_table do
+    case :ets.whereis(@spool_clock_table) do
+      :undefined ->
+        :ets.new(@spool_clock_table, [
+          :named_table,
+          :public,
+          :set,
+          {:read_concurrency, true},
+          {:write_concurrency, true}
+        ])
+
+      tid ->
+        tid
+    end
+  end
 
   @doc "The mount prefix."
   @spec prefix() :: String.t()
@@ -57,6 +79,42 @@ defmodule SalixAgent.DriveMount do
       case Drive.read(ctx, rel, Blob.max_bytes()) do
         {:ok, body, truncated} -> {:ok, body, truncated}
         {:error, _} = error -> refusal(error)
+      end
+    end
+  end
+
+  @spec read_for_edit(map(), String.t()) :: {:ok, binary(), String.t()} | {:error, term()}
+  def read_for_edit(ctx, path) do
+    with {:ok, rel} <- file_path(path) do
+      case Drive.read_for_edit(ctx, rel, Blob.max_bytes()) do
+        {:ok, _body, true, _root} ->
+          {:error, "#{path} exceeds the 10 MB edit limit; use fs.write_file instead"}
+
+        {:ok, body, false, root} when is_binary(root) and root != "" ->
+          {:ok, body, root}
+
+        {:ok, _body, false, _missing_root} ->
+          {:error, "cannot safely edit #{path} without a strong version ETag"}
+
+        {:error, _} = error ->
+          refusal(error)
+      end
+    end
+  end
+
+  @spec check_movable(map(), String.t()) :: :ok | {:error, term()}
+  def check_movable(ctx, path) do
+    with {:ok, rel} <- file_path(path) do
+      case Drive.check_movable(ctx, rel) do
+        :ok ->
+          :ok
+
+        {:error, :device_published} ->
+          {:error,
+           "#{path} is published by a user device and cannot be moved from the cloud mount"}
+
+        {:error, _} = error ->
+          refusal(error)
       end
     end
   end
@@ -87,6 +145,123 @@ defmodule SalixAgent.DriveMount do
   end
 
   @doc """
+  Lists visible file paths under `prefix` inside the Drive mount, returning
+  `{:partial, paths, notice}` if a subdirectory hits `:walk_timeout` after the
+  root listing succeeds, or `{:error, message}` when the mount is unconfigured
+  or the upstream Drive refuses the listing instead of silently returning `[]`.
+  """
+  @spec list(map(), String.t()) ::
+          [String.t()] | {:partial, [String.t()], String.t()} | {:error, term()}
+  def list(ctx, prefix) do
+    cond do
+      not (is_binary(prefix) and matches?(prefix)) ->
+        []
+
+      not available?() ->
+        {:error, describe(:drive_not_configured)}
+
+      true ->
+        start = relative(prefix)
+        list_opts = Drive.list_opts(ctx)
+
+        case walk(
+               ctx,
+               [{start, 0}],
+               [],
+               %{entries: 0, requests: 0, skipped: [], truncated?: false},
+               list_opts,
+               start
+             ) do
+          {:ok, []} when start != "" ->
+            if Drive.walk_truncated?(list_opts) do
+              {:partial, [], walk_truncated_notice(clean(prefix))}
+            else
+              list_single_file_or_empty(ctx, start, list_opts)
+            end
+
+          {:ok, paths} ->
+            sorted = paths |> Enum.uniq() |> Enum.sort()
+
+            if Drive.walk_truncated?(list_opts) do
+              {:partial, sorted, walk_truncated_notice(clean(prefix))}
+            else
+              sorted
+            end
+
+          {:partial, paths, unscanned_dirs, :timeout} ->
+            {:partial, paths |> Enum.uniq() |> Enum.sort(),
+             walk_timeout_notice(clean(prefix), unscanned_dirs)}
+
+          {:partial, paths, skipped_dirs, :probe_budget} ->
+            {:partial, paths |> Enum.uniq() |> Enum.sort(),
+             walk_probe_budget_notice(clean(prefix), skipped_dirs)}
+
+          {:partial, paths, unscanned_dirs, :budget} ->
+            {:partial, paths |> Enum.uniq() |> Enum.sort(),
+             walk_budget_notice(clean(prefix), unscanned_dirs)}
+
+          {:error, :not_found} when start != "" ->
+            list_single_file_or_empty(ctx, start, list_opts)
+
+          {:error, _} = error ->
+            refusal(error)
+        end
+    end
+  end
+
+  defp walk_timeout_notice(scope, unscanned_dirs) do
+    count = length(unscanned_dirs)
+    sample = unscanned_dirs |> Enum.take(3) |> Enum.join(", ")
+    shown = String.slice(if(count > 3, do: sample <> ", ...", else: sample), 0, 512)
+    noun = if count == 1, do: "1 subdirectory", else: "#{count} subdirectories"
+    narrower = if scope == "/", do: "/drive/<folder>", else: "#{scope}/<folder>"
+
+    "listing #{scope} reached the walk time limit before scanning #{noun} (#{shown}); results are incomplete — retry with a narrower #{narrower} prefix"
+  end
+
+  defp walk_probe_budget_notice(scope, skipped_dirs) do
+    count = length(skipped_dirs)
+    sample = skipped_dirs |> Enum.take(3) |> Enum.join(", ")
+    shown = String.slice(if(count > 3, do: sample <> ", ...", else: sample), 0, 512)
+    noun = if count == 1, do: "1 subdirectory", else: "#{count} subdirectories"
+    narrower = if scope == "/", do: "/drive/<folder>", else: "#{scope}/<folder>"
+
+    "listing #{scope} reached the offline probe budget before scanning #{noun} (#{shown}); results are incomplete — retry with a narrower #{narrower} prefix"
+  end
+
+  defp walk_truncated_notice(scope) do
+    narrower = if scope == "/", do: "/drive/<folder>", else: "#{scope}/<folder>"
+
+    "listing #{scope} reached a directory page limit or partial view truncation; results are incomplete — retry with a narrower #{narrower} prefix"
+  end
+
+  defp walk_budget_notice(scope, unscanned_dirs) do
+    narrower = if scope == "/", do: "/drive/<folder>", else: "#{scope}/<folder>"
+
+    case unscanned_dirs do
+      [] ->
+        "listing #{scope} reached the Drive listing limit (#{@max_listed_entries} entries, #{@max_list_requests} directories, or #{@max_list_depth} levels); results are incomplete — retry with a narrower #{narrower} prefix"
+
+      dirs ->
+        count = length(dirs)
+        sample = dirs |> Enum.take(3) |> Enum.join(", ")
+        shown = String.slice(if(count > 3, do: sample <> ", ...", else: sample), 0, 512)
+        noun = if count == 1, do: "1 subdirectory", else: "#{count} subdirectories"
+
+        "listing #{scope} reached the Drive listing limit (#{@max_listed_entries} entries, #{@max_list_requests} directories, or #{@max_list_depth} levels) before scanning #{noun} (#{shown}); results are incomplete — retry with a narrower #{narrower} prefix"
+    end
+  end
+
+  defp list_single_file_or_empty(ctx, start, list_opts) do
+    case Drive.stat(ctx, start, Keyword.put(list_opts, :skip_dir_probe, true)) do
+      {:ok, %{kind: "file"}} -> [absolute(start)]
+      {:ok, %{kind: _other}} -> []
+      {:error, :not_found} -> []
+      {:error, _} = error -> refusal(error)
+    end
+  end
+
+  @doc """
   Every file path under `prefix`, walking directories breadth-first up to a
   bound (`#{@max_listed_entries}` entries, files and directories alike, and
   `#{@max_list_requests}` directory listings). Answers `[]` unless the prefix
@@ -96,19 +271,11 @@ defmodule SalixAgent.DriveMount do
   """
   @spec file_paths(map(), String.t()) :: [String.t()]
   def file_paths(ctx, prefix) do
-    if is_binary(prefix) and matches?(prefix) and available?() do
-      start = relative(prefix)
-
-      case walk(ctx, [{start, 0}], [], %{entries: 0, requests: 0}) do
-        [] when start != "" ->
-          # The prefix may itself name one file.
-          case Drive.stat(ctx, start) do
-            {:ok, %{kind: "file"}} -> [absolute(start)]
-            _ -> []
-          end
-
-        paths ->
-          paths
+    if is_binary(prefix) and matches?(prefix) do
+      case list(ctx, prefix) do
+        paths when is_list(paths) -> paths
+        {:partial, paths, _notice} -> paths
+        {:error, _} -> []
       end
     else
       []
@@ -145,11 +312,11 @@ defmodule SalixAgent.DriveMount do
   end
 
   @doc "Publishes `content` at `path`; no journal event comes back."
-  @spec prepare_write(map(), String.t(), binary()) :: {:ok, nil} | {:error, term()}
-  def prepare_write(ctx, path, content) when is_binary(content) do
+  @spec prepare_write(map(), String.t(), binary(), keyword()) :: {:ok, nil} | {:error, term()}
+  def prepare_write(ctx, path, content, opts \\ []) when is_binary(content) and is_list(opts) do
     with {:ok, rel} <- file_path(path),
          :ok <- authorize(ctx, path, "drive_write"),
-         {:ok, _result} <- refusal(Drive.write(ctx, rel, content, byte_size(content))) do
+         {:ok, _result} <- refusal(Drive.write(ctx, rel, content, byte_size(content), opts)) do
       {:ok, nil}
     end
   end
@@ -182,12 +349,22 @@ defmodule SalixAgent.DriveMount do
   end
 
   @doc "Withdraws the Drive's version of `path`; no journal event comes back."
-  @spec prepare_delete(map(), String.t()) :: {:ok, nil} | {:error, term()}
+  @spec prepare_delete(map(), String.t()) ::
+          {:ok, nil | {:still_published, boolean()}} | {:error, term()}
   def prepare_delete(ctx, path) do
     with {:ok, rel} <- file_path(path),
          :ok <- authorize(ctx, path, "drive_delete"),
-         {:ok, _result} <- refusal(Drive.delete(ctx, rel)) do
-      {:ok, nil}
+         {:ok, result} <- refusal(Drive.delete(ctx, rel)) do
+      case result do
+        %{withdrawn: false, still_published: false} ->
+          {:error, :not_found}
+
+        %{withdrawn: withdrawn, still_published: true} ->
+          {:ok, {:still_published, withdrawn == true}}
+
+        _ ->
+          {:ok, nil}
+      end
     end
   end
 
@@ -237,30 +414,50 @@ defmodule SalixAgent.DriveMount do
   # one of the request budget; a directory met after the entry budget is
   # exhausted is not queued, so a wide flat tree costs one listing, not one
   # per child.
-  defp walk(_ctx, [], acc, _budget), do: Enum.reverse(acc)
+  defp walk(_ctx, [], acc, %{skipped: skipped, truncated?: truncated?}, _list_opts, _start) do
+    cond do
+      skipped != [] ->
+        {:partial, Enum.reverse(acc), skipped |> Enum.reverse() |> Enum.uniq(), :probe_budget}
 
-  defp walk(ctx, [{dir, depth} | rest], acc, budget) do
+      truncated? ->
+        {:partial, Enum.reverse(acc), [], :budget}
+
+      true ->
+        {:ok, Enum.reverse(acc)}
+    end
+  end
+
+  defp walk(ctx, [{dir, depth} | rest], acc, budget, list_opts, start) do
     cond do
       budget.entries >= @max_listed_entries or budget.requests >= @max_list_requests ->
-        Enum.reverse(acc)
+        unscanned =
+          (Enum.reverse(budget.skipped) ++
+             Enum.map([{dir, depth} | rest], fn {d, _} -> absolute(d) end))
+          |> Enum.uniq()
+
+        {:partial, Enum.reverse(acc), unscanned, :budget}
 
       depth > @max_list_depth ->
-        walk(ctx, rest, acc, budget)
+        walk(ctx, rest, acc, %{budget | truncated?: true}, list_opts, start)
 
       true ->
         budget = %{budget | requests: budget.requests + 1}
 
-        case Drive.list(ctx, dir) do
+        case Drive.list(ctx, dir, list_opts) do
           {:ok, entries} ->
             room = max(@max_listed_entries - budget.entries, 0)
-            admitted = entries |> Enum.sort_by(& &1.path) |> Enum.take(room)
+
+            {admitted, overflow} =
+              entries
+              |> Enum.filter(&(&1.kind in ["file", "dir"]))
+              |> Enum.sort_by(& &1.path)
+              |> Enum.split(room)
 
             {files, dirs} =
               Enum.reduce(admitted, {[], []}, fn entry, {files, dirs} ->
                 case entry.kind do
                   "file" -> {[absolute(entry.path) | files], dirs}
                   "dir" -> {files, [{entry.path, depth + 1} | dirs]}
-                  _ -> {files, dirs}
                 end
               end)
 
@@ -268,11 +465,38 @@ defmodule SalixAgent.DriveMount do
               ctx,
               rest ++ Enum.reverse(dirs),
               Enum.reverse(Enum.sort(files)) ++ acc,
-              %{budget | entries: budget.entries + length(admitted)}
+              %{
+                budget
+                | entries: budget.entries + length(admitted),
+                  truncated?: budget.truncated? or overflow != []
+              },
+              list_opts,
+              start
             )
 
-          {:error, _reason} ->
-            walk(ctx, rest, acc, budget)
+          {:error, :not_found} when dir != start ->
+            walk(ctx, rest, acc, budget, list_opts, start)
+
+          {:error, {:retryable, :offline_probe_budget_exceeded}} when dir != start ->
+            walk(
+              ctx,
+              rest,
+              acc,
+              %{budget | skipped: [absolute(dir) | budget.skipped]},
+              list_opts,
+              start
+            )
+
+          {:error, {:retryable, :walk_timeout}} when dir != start ->
+            unscanned =
+              (Enum.reverse(budget.skipped) ++
+                 Enum.map([{dir, depth} | rest], fn {d, _} -> absolute(d) end))
+              |> Enum.uniq()
+
+            {:partial, Enum.reverse(acc), unscanned, :timeout}
+
+          {:error, _reason} = error ->
+            error
         end
     end
   end
@@ -290,14 +514,47 @@ defmodule SalixAgent.DriveMount do
   end
 
   defp spool(stream, fun) do
-    dir = Path.join(System.tmp_dir!(), "salix-drive-spool")
+    dir = SystemsRuntime.get_env(:salix_agent, :drive_spool_dir, default_spool_dir())
+
     File.mkdir_p!(dir)
+    sweep_stale_spools(dir)
+
+    caller = SystemsRuntime.Proc.self()
+
+    pid_tag =
+      caller
+      |> :erlang.pid_to_list()
+      |> to_string()
+      |> String.trim_leading("<")
+      |> String.trim_trailing(">")
 
     spooled =
       Path.join(
         dir,
-        "#{SystemsRuntime.Proc.unique_integer([:positive])}-#{:erlang.phash2(SystemsRuntime.Proc.self())}"
+        "p-#{pid_tag}-#{SystemsRuntime.Proc.unique_integer([:positive])}"
       )
+
+    done_ref = SystemsRuntime.Proc.make_ref()
+    watcher_notify = SystemsRuntime.get_env(:salix_agent, :drive_spool_watcher_pid)
+
+    watcher =
+      SystemsRuntime.Proc.spawn(fn ->
+        mon = SystemsRuntime.Proc.monitor(caller)
+
+        receive do
+          {:DOWN, ^mon, :process, ^caller, _reason} ->
+            _ = File.rm(spooled)
+
+            if is_pid(watcher_notify),
+              do: SystemsRuntime.Proc.send(watcher_notify, {:spool_cleaned, spooled})
+
+            :ok
+
+          {^done_ref, :done} ->
+            SystemsRuntime.Proc.demonitor(mon, [:flush])
+            :ok
+        end
+      end)
 
     try do
       size =
@@ -315,7 +572,112 @@ defmodule SalixAgent.DriveMount do
     catch
       :too_large -> {:error, :too_large}
     after
-      File.rm(spooled)
+      _ = File.rm(spooled)
+      SystemsRuntime.Proc.send(watcher, {done_ref, :done})
+    end
+  end
+
+  defp default_spool_dir do
+    Path.join(System.tmp_dir!(), "salix-drive-spool")
+  end
+
+  defp claim_default_spool_sweep?(dir, now_ms) do
+    case :ets.whereis(@spool_clock_table) do
+      :undefined ->
+        true
+
+      table ->
+        if :ets.insert_new(table, {dir, now_ms}) do
+          true
+        else
+          cutoff = now_ms - @stale_spool_sweep_interval_ms
+
+          :ets.select_replace(table, [
+            {{dir, :"$1"}, [{:"=<", :"$1", cutoff}], [{{dir, now_ms}}]}
+          ]) == 1
+        end
+    end
+  end
+
+  defp sweep_stale_spools(dir) do
+    should_sweep? =
+      if dir == default_spool_dir() do
+        claim_default_spool_sweep?(dir, SystemsClock.monotonic_time(:millisecond))
+      else
+        true
+      end
+
+    if should_sweep? do
+      now = SystemsClock.timestamp(:utc_datetime_usec) |> DateTime.to_unix(:second)
+
+      case File.ls(dir) do
+        {:ok, []} ->
+          :ok
+
+        {:ok, entries} ->
+          window =
+            if length(entries) > @stale_spool_scan_limit do
+              offset = rem(:erlang.phash2(now), length(entries))
+              {head, tail} = Enum.split(entries, offset)
+              Enum.take(tail ++ head, @stale_spool_scan_limit)
+            else
+              entries
+            end
+
+          Enum.reduce_while(window, 0, fn name, checked ->
+            cond do
+              checked >= @stale_spool_sweep_limit ->
+                {:halt, checked}
+
+              spool_owner_alive?(name) ->
+                {:cont, checked}
+
+              true ->
+                path = Path.join(dir, name)
+
+                case File.stat(path, time: :posix) do
+                  {:ok, %{type: :regular, mtime: mtime}}
+                  when now - mtime > @stale_spool_seconds ->
+                    _ = File.rm(path)
+
+                  _ ->
+                    :ok
+                end
+
+                {:cont, checked + 1}
+            end
+          end)
+
+          :ok
+
+        {:error, _} ->
+          :ok
+      end
+    else
+      :ok
+    end
+  rescue
+    _ -> :ok
+  end
+
+  defp spool_owner_alive?(name) do
+    case String.split(name, "-") do
+      ["p", pid_tag | _] ->
+        case String.split(pid_tag, ".") do
+          [a, b, c] ->
+            try do
+              pid = :erlang.list_to_pid(String.to_charlist("<#{a}.#{b}.#{c}>"))
+              Process.alive?(pid)
+            rescue
+              _ -> false
+            end
+
+          _ ->
+            false
+        end
+
+      _ ->
+        false
     end
   end
 
@@ -355,13 +717,21 @@ defmodule SalixAgent.DriveMount do
 
   def describe(:no_device_attached),
     do:
-      "no Drive replica is attached right now (the space may not exist yet: open Comma Drive on a device first)"
+      "no Drive replica is attached right now; sign in to Comma on a desktop device so it can publish and sync the Drive"
 
   def describe(:no_cloud_attached),
     do: "the Drive's hosted replica is not attached right now; try again in a minute"
 
   def describe(:precondition), do: "the Drive file changed since it was read"
   def describe(:over_budget), do: "the Workspace's Drive storage budget is exhausted"
+
+  def describe({:retryable, :probe_budget_exceeded}),
+    do:
+      "the Comma Drive has too many online devices attached simultaneously to read safely; try again shortly"
+
+  def describe({:retryable, :offline_probe_budget_exceeded}),
+    do:
+      "the Comma Drive has too many unsynced offline entries to verify deletions safely; try again shortly"
 
   def describe({:retryable, _reason}),
     do: "the Comma Drive is temporarily unavailable; try again in a minute"

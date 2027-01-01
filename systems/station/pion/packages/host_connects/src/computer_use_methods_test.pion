@@ -154,6 +154,21 @@ test "S7: mode_help, aliases, Comma self-target refusal, Windows key normalizati
     "{\"app\":\"C:\\\\Program Files\\\\Comma\\\\Comma.exe\"}",
     "{\"app\":\"surf.cue.comma.app\"}",
     "{\"apps\":[\"Notepad\",\"Comma Staging\"]}",
+    "{\"app\":\"win.comma\"}",
+    "{\"app\":\"win.comma-desktop\"}",
+    "{\"app\":\"win.comma_desktop\"}",
+    "{\"app\":\"win.comma-staging\"}",
+    "{\"app\":\"win.comma-beta\"}",
+    "{\"app\":\"win.comma-dev\"}",
+    "{\"app\":\"win.comma-canary\"}",
+    "{\"app\":\"WIN.Comma-Staging\"}",
+    "{\"app\":\"comma_desktop.exe\"}",
+    "{\"app\":\"comma-staging.exe\"}",
+    "{\"app\":\"comma-staging\"}",
+    "{\"app\":\"comma-dev.exe\"}",
+    "{\"app\":\"Comma - Staging.exe\"}",
+    "{\"app\":\"surf.comma.desktop.pion\"}",
+    "{\"app\":\"surf.comma.desktop.pion.staging\"}",
   ]
   for raw_arg in self_targets {
     match comma_self_target_error(cu_test_parse(raw_arg)) {
@@ -162,6 +177,36 @@ test "S7: mode_help, aliases, Comma self-target refusal, Windows key normalizati
     }
   }
   assert(comma_self_target_error(cu_test_parse("{\"app\":\"Notepad\"}")) is None, "Notepad must not be refused")
+  for win_self_app in [
+    "win.comma_desktop",
+    "comma_desktop.exe",
+    "comma-staging.exe",
+    "comma-staging",
+    "comma-dev.exe",
+    "Comma - Staging.exe",
+    "surf.comma.desktop.pion.staging",
+  ] {
+    let win_self_res = execute_computer_use(
+      w,
+      cfg,
+      h_win,
+      cu_test_parse("{\"action\":\"get_app_state\",\"args\":{\"app\":\"" + win_self_app + "\"}}"),
+    )
+    assert(!cu_test_bool(win_self_res, "ok"), win_self_app + " must be refused before driver spawn")
+    assert(cu_test_str(win_self_res, "error").contains("computer_use_self_target"), "expected computer_use_self_target for " + win_self_app)
+  }
+  // Post-list_apps self-target check catches real Comma Windows paths even when display name is aliased
+  for post_self_payload in [
+    "{\"app\":\"Editor\",\"apps\":[\"\",\"C:\\\\Program Files\\\\Comma\\\\comma_desktop.exe\"]}",
+    "{\"app\":\"Editor\",\"apps\":[\"\",\"C:\\\\Program Files\\\\Comma\\\\comma-staging.exe\"]}",
+    "{\"app\":\"Editor\",\"apps\":[\"\",\"C:\\\\Program Files\\\\Comma\\\\comma-dev.exe\"]}",
+    "{\"app\":\"Editor\",\"apps\":[\"surf.comma.desktop.pion.staging\",\"\"]}",
+  ] {
+    match comma_self_target_error(cu_test_parse(post_self_payload)) {
+      Some(msg) => assert(msg.contains("computer_use_self_target"), "post-list_apps self-target check: " + msg)
+      None => assert(false, "expected post-list_apps self-target refusal for: " + post_self_payload)
+    }
+  }
 
   // 5. Windows key normalization
   let k1 = windows_keys("cmd+a")
@@ -2659,4 +2704,228 @@ test "computer_use: cancel and outer timeout immediately force-kill in-flight dr
     tbl.shutdown(w)
   }
   let _ = fs::remove_all(w, tmp)
+}
+
+test "win_synthetic_bundle_id_matching" {
+  // 1:1 with clients/pion/packages/comma_desktop/native/point_win.cpp:pt_make_win_bundle_id
+  assert(cu_win_synthetic_bundle_id("HarborNotes.exe") == "win.harbornotes", "HarborNotes.exe synthetic id")
+  assert(
+    cu_win_synthetic_bundle_id("C:\\Program Files\\Code - Insiders\\Code - Insiders.exe") == "win.code-insiders",
+    "Code - Insiders full path synthetic id",
+  )
+  assert(cu_win_synthetic_bundle_id("") == "win.unknown", "empty string fallback")
+  assert(cu_win_synthetic_bundle_id("---") == "win.unknown", "symbol-only fallback")
+  assert(cu_win_synthetic_bundle_id("...") == "win.unknown", "dot-only fallback")
+  assert(cu_win_synthetic_bundle_id(".exe") == "win..exe", "4-char .exe is not stripped")
+  // Non-ASCII / Unicode folding vectors (must stay byte-level ASCII like point_win.cpp, never Unicode lowercase)
+  assert(cu_win_synthetic_bundle_id("İstanbul.exe") == "win.stanbul", "Istanbul.exe byte-level folding")
+  assert(cu_win_synthetic_bundle_id("AİB.exe") == "win.a-b", "AIB.exe byte-level folding")
+  assert(cu_win_synthetic_bundle_id("4KPlayer.exe") == "win.4-player", "4KPlayer Kelvin sign folding")
+  assert(cu_win_synthetic_bundle_id("微信WeChat.exe") == "win.wechat", "WeChat leading non-ASCII folding")
+  let prefix_122 = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+  assert(prefix_122.length() == 122, "prefix_122 length")
+  let trunc_non_ascii = cu_win_synthetic_bundle_id(prefix_122 + "中b.exe")
+  assert(trunc_non_ascii == "win." + prefix_122 && trunc_non_ascii.length() == 126, "122*a + non-ASCII trailing dash stripped")
+  let long_exe = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.exe"
+  let long_id = cu_win_synthetic_bundle_id(long_exe)
+  assert(long_id.length() == 127 && long_id.starts_with("win.aaaa"), "synthetic id capped at 127 bytes")
+
+  let harbor = cu_test_parse("{\"name\":\"HarborNotes.exe\",\"bundle_id\":null,\"launch_path\":null}")
+  let harbor_ws = cu_test_parse("{\"name\":\"  HarborNotes.exe  \",\"bundle_id\":null,\"launch_path\":null}")
+  let insiders_name = cu_test_parse("{\"name\":\"Code - Insiders.exe\",\"bundle_id\":null,\"launch_path\":null}")
+  let insiders_path = cu_test_parse(
+    "{\"name\":\"Editor\",\"bundle_id\":null,\"launch_path\":\"C:\\\\Program Files\\\\Code - Insiders\\\\Code - Insiders.exe\"}",
+  )
+  let istanbul = cu_test_parse("{\"name\":\"İstanbul.exe\",\"bundle_id\":null,\"launch_path\":null}")
+  let kelvin = cu_test_parse("{\"name\":\"4KPlayer.exe\",\"bundle_id\":null,\"launch_path\":null}")
+  let empty_app = cu_test_parse("{\"name\":\"\",\"bundle_id\":null,\"launch_path\":null}")
+  let symbol_app = cu_test_parse("{\"name\":\"---\",\"bundle_id\":null,\"launch_path\":null}")
+  let notepad = cu_test_parse("{\"name\":\"Notepad.exe\",\"bundle_id\":null,\"launch_path\":null}")
+
+  assert(cu_win_app_matches(harbor, "win.harbornotes"), "win.harbornotes matches HarborNotes.exe")
+  assert(cu_win_app_matches(harbor_ws, "win.harbornotes"), "trimmed HarborNotes.exe matches win.harbornotes")
+  assert(cu_win_app_matches(harbor_ws, "HarborNotes.exe"), "trimmed HarborNotes.exe matches exact")
+  assert(cu_win_app_matches(harbor, "WIN.HarborNotes"), "uppercase WIN.HarborNotes matches HarborNotes.exe")
+  assert(cu_win_app_matches(harbor, "HarborNotes.exe"), "exact HarborNotes.exe zero regression")
+  assert(cu_win_app_matches(harbor, "harbornotes"), "stripped harbornotes zero regression")
+  assert(cu_win_app_matches(insiders_name, "win.code-insiders"), "win.code-insiders matches Code - Insiders.exe")
+  assert(cu_win_app_matches(insiders_path, "win.code-insiders"), "win.code-insiders matches full Windows path")
+  assert(cu_win_app_matches(istanbul, "win.stanbul"), "win.stanbul matches Istanbul.exe")
+  assert(cu_win_app_matches(kelvin, "win.4-player"), "win.4-player matches 4KPlayer.exe")
+  assert(!cu_win_app_matches(empty_app, "win.unknown"), "win.unknown must not match empty process")
+  assert(!cu_win_app_matches(symbol_app, "win.unknown"), "win.unknown must not match symbol-only process")
+  assert(!cu_win_app_matches(harbor, "win.unknown"), "win.unknown must not match normal process")
+  assert(!cu_win_app_matches(notepad, "win.harbornotes"), "win.harbornotes must not match unrelated process")
+
+  // PENGX17 real scenario: HarborNotes.exe resolved via win.harbornotes
+  let harbor_apps : Array[json::JsonValue] = [
+    cu_test_parse("{\"name\":\"Notepad\",\"bundle_id\":null,\"launch_path\":\"C:\\\\Windows\\\\notepad.exe\",\"pid\":2001,\"running\":true}"),
+    cu_test_parse("{\"name\":\"HarborNotes\",\"bundle_id\":null,\"launch_path\":\"C:\\\\Program Files\\\\HarborNotes\\\\HarborNotes.exe\",\"pid\":2002,\"running\":true}"),
+  ]
+  match cu_win_resolve_app(harbor_apps, "win.harbornotes") {
+    Ok(app) => assert(cu_win_extract_i64(json_get_field(app, "pid")) == Some(2002L), "win.harbornotes must resolve HarborNotes.exe pid 2002")
+    Err(e) => assert(false, "expected HarborNotes pid 2002, got err: " + e)
+  }
+
+  // Multi-process Chrome (same launch_path, distinct running PIDs) resolves first entry instead of ambiguous app
+  let chrome_apps : Array[json::JsonValue] = [
+    cu_test_parse("{\"name\":\"Google Chrome\",\"bundle_id\":null,\"launch_path\":\"C:\\\\Program Files\\\\Google\\\\Chrome\\\\Application\\\\chrome.exe\",\"pid\":1100,\"running\":true}"),
+    cu_test_parse("{\"name\":\"Google Chrome\",\"bundle_id\":null,\"launch_path\":\"c:/program files/google/chrome/application/chrome.exe\",\"pid\":1200,\"running\":true}"),
+  ]
+  match cu_win_resolve_app(chrome_apps, "win.chrome") {
+    Ok(app) => assert(cu_win_extract_i64(json_get_field(app, "pid")) == Some(1100L), "multi-process chrome.exe must resolve first pid 1100")
+    Err(e) => assert(false, "expected multi-process chrome pid 1100, got err: " + e)
+  }
+
+  // Duplicate rows sharing the same PID (one with launch_path, one without) merge by PID
+  let same_pid_apps : Array[json::JsonValue] = [
+    cu_test_parse("{\"name\":\"Tool\",\"bundle_id\":null,\"launch_path\":\"C:\\\\T\\\\Tool.exe\",\"pid\":7101,\"running\":true}"),
+    cu_test_parse("{\"name\":\"tool.exe\",\"bundle_id\":null,\"launch_path\":null,\"pid\":7101,\"running\":true}"),
+  ]
+  match cu_win_resolve_app(same_pid_apps, "win.tool") {
+    Ok(app) => assert(cu_win_extract_i64(json_get_field(app, "pid")) == Some(7101L), "mixed launch_path/no-path rows sharing pid 7101 must resolve")
+    Err(e) => assert(false, "expected pid 7101, got err: " + e)
+  }
+
+  // 3-row reverse-order transitive merge (row 0 shares PID with row 2, row 2 shares path with row 1)
+  let transitive_merge_apps : Array[json::JsonValue] = [
+    cu_test_parse("{\"name\":\"tool.exe\",\"bundle_id\":null,\"launch_path\":null,\"pid\":7201,\"running\":true}"),
+    cu_test_parse("{\"name\":\"Tool Worker\",\"bundle_id\":null,\"launch_path\":\"C:\\\\T\\\\Tool.exe\",\"pid\":7202,\"running\":true}"),
+    cu_test_parse("{\"name\":\"Tool Main\",\"bundle_id\":null,\"launch_path\":\"C:\\\\T\\\\Tool.exe\",\"pid\":7201,\"running\":true}"),
+  ]
+  match cu_win_resolve_app(transitive_merge_apps, "win.tool") {
+    Ok(app) => assert(cu_win_extract_i64(json_get_field(app, "pid")) == Some(7201L), "3-row reverse-order transitive merge must resolve pid 7201")
+    Err(e) => assert(false, "expected transitive merge pid 7201, got err: " + e)
+  }
+
+  // Pass 1 exact match also filters non-running / invalid-PID entries (real Cua 0.37.0 ordering)
+  let stale_exact_pid0 : Array[json::JsonValue] = [
+    cu_test_parse("{\"name\":\"HarborNotes.exe\",\"pid\":5001,\"running\":true}"),
+    cu_test_parse("{\"name\":\"win.harbornotes\",\"pid\":0,\"running\":false,\"launch_path\":\"C:\\\\Other\\\\Other.exe\"}"),
+  ]
+  match cu_win_resolve_app(stale_exact_pid0, "win.harbornotes") {
+    Ok(app) => assert(cu_win_extract_i64(json_get_field(app, "pid")) == Some(5001L), "stale exact match (pid 0, running false) must not shadow live synthetic pid 5001")
+    Err(e) => assert(false, "expected HarborNotes pid 5001 over stale pid 0, got err: " + e)
+  }
+  let stale_exact_neg : Array[json::JsonValue] = [
+    cu_test_parse("{\"name\":\"HarborNotes.exe\",\"pid\":5001,\"running\":true}"),
+    cu_test_parse("{\"name\":\"win.harbornotes\",\"pid\":-1,\"running\":true,\"launch_path\":\"C:\\\\Other\\\\Other.exe\"}"),
+  ]
+  match cu_win_resolve_app(stale_exact_neg, "win.harbornotes") {
+    Ok(app) => assert(cu_win_extract_i64(json_get_field(app, "pid")) == Some(5001L), "stale exact match (pid -1) must not shadow live synthetic pid 5001")
+    Err(e) => assert(false, "expected HarborNotes pid 5001 over pid -1, got err: " + e)
+  }
+  let stale_exact_nopid : Array[json::JsonValue] = [
+    cu_test_parse("{\"name\":\"HarborNotes.exe\",\"pid\":5001,\"running\":true}"),
+    cu_test_parse("{\"name\":\"win.harbornotes\",\"running\":true,\"launch_path\":\"C:\\\\Other\\\\Other.exe\"}"),
+  ]
+  match cu_win_resolve_app(stale_exact_nopid, "win.harbornotes") {
+    Ok(app) => assert(cu_win_extract_i64(json_get_field(app, "pid")) == Some(5001L), "stale exact match (missing pid) must not shadow live synthetic pid 5001")
+    Err(e) => assert(false, "expected HarborNotes pid 5001 over missing pid, got err: " + e)
+  }
+  let live_exact_wins : Array[json::JsonValue] = [
+    cu_test_parse("{\"name\":\"HarborNotes.exe\",\"pid\":5001,\"running\":true}"),
+    cu_test_parse("{\"name\":\"win.harbornotes\",\"pid\":6002,\"running\":true}"),
+  ]
+  match cu_win_resolve_app(live_exact_wins, "win.harbornotes") {
+    Ok(app) => assert(cu_win_extract_i64(json_get_field(app, "pid")) == Some(6002L), "live exact match pid 6002 must take precedence over live synthetic pid 5001")
+    Err(e) => assert(false, "expected live exact match pid 6002, got err: " + e)
+  }
+  let omitted_running_live : Array[json::JsonValue] = [
+    cu_test_parse("{\"name\":\"win.harbornotes\",\"pid\":6003}"),
+  ]
+  match cu_win_resolve_app(omitted_running_live, "win.harbornotes") {
+    Ok(app) => assert(cu_win_extract_i64(json_get_field(app, "pid")) == Some(6003L), "omitted running with pid > 0 must resolve")
+    Err(e) => assert(false, "expected omitted running pid 6003, got err: " + e)
+  }
+
+  // Real filename starting with win. (e.g. C:\T\win.tool.exe) resolves both win.tool.exe and win.win.tool
+  let win_prefix_exe_apps : Array[json::JsonValue] = [
+    cu_test_parse("{\"name\":\"Win Tool\",\"bundle_id\":null,\"launch_path\":\"C:\\\\T\\\\win.tool.exe\",\"pid\":9002,\"running\":true}"),
+  ]
+  match cu_win_resolve_app(win_prefix_exe_apps, "win.tool.exe") {
+    Ok(app) => assert(cu_win_extract_i64(json_get_field(app, "pid")) == Some(9002L), "win.tool.exe must resolve launch_path basename pid 9002")
+    Err(e) => assert(false, "expected win.tool.exe pid 9002, got err: " + e)
+  }
+  match cu_win_resolve_app(win_prefix_exe_apps, "win.win.tool") {
+    Ok(app) => assert(cu_win_extract_i64(json_get_field(app, "pid")) == Some(9002L), "win.win.tool must resolve synthetic id pid 9002")
+    Err(e) => assert(false, "expected win.win.tool pid 9002, got err: " + e)
+  }
+  let win_prefix_exe_ambig : Array[json::JsonValue] = [
+    cu_test_parse("{\"name\":\"Win Tool A\",\"bundle_id\":null,\"launch_path\":\"C:\\\\A\\\\win.tool.exe\",\"pid\":9002,\"running\":true}"),
+    cu_test_parse("{\"name\":\"Win Tool B\",\"bundle_id\":null,\"launch_path\":\"C:\\\\B\\\\win.tool.exe\",\"pid\":9003,\"running\":true}"),
+  ]
+  match cu_win_resolve_app(win_prefix_exe_ambig, "win.tool.exe") {
+    Ok(_) => assert(false, "ambiguous win.tool.exe across distinct launch_paths must be rejected")
+    Err(e) => assert(e.contains("ambiguous app"), "expected ambiguous app for win.tool.exe, got: " + e)
+  }
+
+  // Upstream 256-byte UTF-8 basename truncation parity (point_win.cpp:3505-3507 + point_app_name_win.h:8-13)
+  let cjk85 = "中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中"
+  let long_utf8_name = "A" + cjk85 + "B.exe"
+  assert(long_utf8_name.length() == 261, "A + 85*中 + B.exe must be 261 UTF-8 bytes")
+  let long_utf8_apps : Array[json::JsonValue] = [
+    json::JsonValue::JObj([
+      json::field("name", json::JsonValue::JStr("Long UTF-8 App")),
+      json::field("launch_path", json::JsonValue::JStr("C:\\Apps\\" + long_utf8_name)),
+      json::field("pid", json::JsonValue::JInt(9105L)),
+      json::field("running", json::JsonValue::JBool(true)),
+    ]),
+  ]
+  match cu_win_resolve_app(long_utf8_apps, "win.a") {
+    Ok(app) => assert(cu_win_extract_i64(json_get_field(app, "pid")) == Some(9105L), "261-byte UTF-8 basename truncated to 256 bytes must resolve win.a")
+    Err(e) => assert(false, "expected 261-byte UTF-8 app pid 9105 for win.a, got err: " + e)
+  }
+
+  // Unrelated display name does not collide when launch_path is present (1:1 with point_win.cpp exe_path authority)
+  let helper_vs_code_apps : Array[json::JsonValue] = [
+    cu_test_parse("{\"name\":\"Code\",\"bundle_id\":null,\"launch_path\":\"C:\\\\Tools\\\\MyHelper\\\\helper.exe\",\"pid\":3001,\"running\":true}"),
+    cu_test_parse("{\"name\":\"Visual Studio Code\",\"bundle_id\":null,\"launch_path\":\"C:\\\\Users\\\\x\\\\Microsoft VS Code\\\\Code.exe\",\"pid\":3002,\"running\":true}"),
+  ]
+  match cu_win_resolve_app(helper_vs_code_apps, "win.code") {
+    Ok(app) => assert(cu_win_extract_i64(json_get_field(app, "pid")) == Some(3002L), "win.code must uniquely resolve Code.exe pid 3002")
+    Err(e) => assert(false, "expected Code.exe pid 3002, got err: " + e)
+  }
+
+  // Non-running or invalid/missing PID entries are ignored in Pass 2 and do not cause false ambiguity
+  let filtered_apps : Array[json::JsonValue] = [
+    cu_test_parse("{\"name\":\"QQ音乐.exe\",\"pid\":4007,\"running\":false}"),
+    cu_test_parse("{\"name\":\"QQ音乐.exe\",\"pid\":0,\"running\":true}"),
+    cu_test_parse("{\"name\":\"QQ音乐.exe\",\"running\":true}"),
+    cu_test_parse("{\"name\":\"QQ.exe\",\"pid\":4009,\"running\":true}"),
+  ]
+  match cu_win_resolve_app(filtered_apps, "win.qq") {
+    Ok(app) => assert(cu_win_extract_i64(json_get_field(app, "pid")) == Some(4009L), "non-running and invalid-pid entries must be skipped")
+    Err(e) => assert(false, "expected running QQ.exe pid 4009, got err: " + e)
+  }
+
+  // Pass 1 exact match takes precedence over an earlier entry's synthetic collision
+  let exact_prio_apps : Array[json::JsonValue] = [
+    cu_test_parse("{\"name\":\"My App!.exe\",\"pid\":4001}"),
+    cu_test_parse("{\"name\":\"win.my-app\",\"pid\":4002}"),
+  ]
+  match cu_win_resolve_app(exact_prio_apps, "win.my-app") {
+    Ok(app) => assert(cu_win_extract_i64(json_get_field(app, "pid")) == Some(4002L), "exact match must win over earlier synthetic match")
+    Err(e) => assert(false, "expected exact match pid 4002, got err: " + e)
+  }
+
+  // win..exe must not falsely match "win." or "C:\\Tools\\win..exe" via wantedStrip
+  let dot_exe_apps : Array[json::JsonValue] = [
+    cu_test_parse("{\"name\":\"win.\",\"pid\":4004}"),
+    cu_test_parse("{\"name\":\"C:\\\\Tools\\\\win..exe\",\"pid\":4005}"),
+  ]
+  match cu_win_resolve_app(dot_exe_apps, "win..exe") {
+    Ok(_) => assert(false, "win..exe must not falsely match win. or C:\\Tools\\win..exe")
+    Err(e) => assert(e.contains("not running"), "expected not running for win..exe, got: " + e)
+  }
+
+  // Ambiguous synthetic collision (QQ.exe + QQ音乐.exe -> both win.qq) must be rejected
+  let qq_apps : Array[json::JsonValue] = [
+    cu_test_parse("{\"name\":\"QQ.exe\",\"pid\":4010}"),
+    cu_test_parse("{\"name\":\"QQ音乐.exe\",\"pid\":4011}"),
+  ]
+  match cu_win_resolve_app(qq_apps, "win.qq") {
+    Ok(_) => assert(false, "ambiguous win.qq must be rejected")
+    Err(e) => assert(e.contains("ambiguous app"), "expected ambiguous app error, got: " + e)
+  }
 }

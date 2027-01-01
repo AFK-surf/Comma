@@ -871,6 +871,34 @@ pub fn WorkspaceConnectorRuntime::set_synch_bin(self : WorkspaceConnectorRuntime
   failed
 }
 
+///|
+/// Rewrites agent commands (`bin/synch` shim) and connector instance configs (`SYNCH_DATA_DIR`) for workspaces whose
+/// local Drive grant changed after domain ownership reconciliation. Returns the workspace IDs whose active slot was
+/// rewritten.
+pub fn WorkspaceConnectorRuntime::reconfigure_drive_grants(self : WorkspaceConnectorRuntime, workspaces : Array[String]) -> Array[String] {
+  let rewritten : Array[String] = []
+  for ws in workspaces {
+    match self.slots.get(ws) {
+      Some(slot) => {
+        let drive = self.drive_granted(ws)
+        match slot.token {
+          Some(tok) => {
+            if self.rewrite_instance(ws, slot, tok) {
+              rewritten.push(ws)
+            }
+          }
+          None => {
+            let _ = self.write_agent_commands(ws, drive~)
+            rewritten.push(ws)
+          }
+        }
+      }
+      None => ()
+    }
+  }
+  rewritten
+}
+
 // The connection file of `workspace_id` written again with the credential in use, its scope and proxy now.
 fn WorkspaceConnectorRuntime::rewrite_instance(self : WorkspaceConnectorRuntime, workspace_id : String, slot : WorkspaceSlot, tok : comma_protocol::ConnectorToken) -> Bool {
   // (this write's snapshot of the grant: the file and the commands both follow it)

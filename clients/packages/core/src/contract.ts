@@ -142,10 +142,18 @@ export const TOPICS = {
    * ready its listing every 20 s, after the node's files change (150 ms after the last change), and on `drive.refresh`.
    */
   drive: {},
+  /** Workspaces currently verified to mount this computer's local Synchronicity Drive node (desktop only). */
+  driveLocalScope: {},
   /** The Compute page's local node clock (desktop only): `tick` grows every 5 s while shown. */
   computeTick: {},
   /** Whether a workspace is low on credits and the person has not closed that warning: read once a minute while shown. */
   creditWarning: { workspace: ["string", "req"] },
+  /**
+   * A subscription a personal workspace depends on that was signed out, until it is signed in again, and whether the
+   * person closed its notice for this sign-out: read once when shown, again on `providerWarning.refresh` and after
+   * this device reads the workspace's profiles again. No timer.
+   */
+  providerWarning: { workspace: ["string", "req"] },
   /** Telegram for the account's one workspace (`workspace` in its value, which WeChat and Signal show too). */
   telegram: {},
   /** A workspace's WeChat connection and the attempt under way (checked every 3 s while it waits on the person). */
@@ -1873,6 +1881,23 @@ export interface BillingStore {
 export type StorePurchaseResult = {
   status: "recorded" | "pending" | "cancelled" | "unrecordable";
 };
+
+/**
+ * A subscription the workspace depends on whose provider signed it out (`GET …/provider-warning`): it serves nothing
+ * until the person signs in again.
+ */
+export interface ProviderWarning {
+  /** The profile to sign in again. */
+  profileId: string;
+  /** Its catalog source (`claude`, `codex`). */
+  provider: string;
+  /** The profile's name or account, when it has one. */
+  accountLabel: string | null;
+  /** One sign-out of the profile: a dismissal holds for it alone. */
+  epoch: string;
+  /** The person closed this sign-out's notice: the account menu still leads to the sign-in. */
+  dismissed: boolean;
+}
 
 export interface CreditWarning {
   percent: number;
@@ -5772,6 +5797,7 @@ export type MiniAppInvokeResult =
 export interface TopicValues {
   driveSearch: DriveSearchValue;
   drive: DriveValue;
+  driveLocalScope: { workspaceIds: string[] };
   computeTick: { tick: number };
   session: SessionValue;
   onboardingWorkspace: OnboardingWorkspace;
@@ -5794,6 +5820,7 @@ export interface TopicValues {
   stationTasks: StationTasksValue;
   billing: BillingValue;
   creditWarning: CreditWarning | null;
+  providerWarning: ProviderWarning | null;
   telegram: TelegramValue;
   wechat: WeChatValue;
   signal: SignalValue;
@@ -6987,6 +7014,19 @@ export interface Calls {
   "billing.redeem": { params: { workspace: string; code: string }; result: null };
   /** Closes the credit warning shown for a workspace until its grants change or it gets lower. */
   "billing.dismissWarning": { params: { workspace: string }; result: null };
+  /**
+   * Reads a workspace's provider warning again: the UI asks when its window is focused and when a chat stops on a
+   * sign-in. With `minIntervalMs`, not within that long of the workspace's last read.
+   */
+  "providerWarning.refresh": {
+    params: { workspace: string; minIntervalMs?: number };
+    result: null;
+  };
+  /** Closes the notice of the provider warning shown for a workspace, for this sign-out of its profile. */
+  "providerWarning.dismiss": {
+    params: { workspace: string; profileId: string; epoch: string };
+    result: null;
+  };
   /**
    * Buys a plan or credit pack through this app's store for `workspace`'s Billing Account. A paid purchase is reported
    * to the server, and finished once it is recorded; one the server could not record yet stays with the store
@@ -8823,6 +8863,18 @@ export interface Calls {
   "router.refresh": { params: { workspace: string }; result: SettingsAgent };
   /** Reads the next page of profiles. */
   "models.moreProfiles": { params: { workspace: string }; result: null };
+  /**
+   * Reads the profiles of a workspace whose page shows again, page by page (a bounded number), until `profile`, or
+   * with none the first plan of `source` whose sign-in lapsed: that profile as read now, else null.
+   */
+  "models.findProfile": {
+    params: {
+      workspace: string;
+      profile?: string | undefined;
+      source?: string | undefined;
+    };
+    result: ShownProfile | null;
+  };
   /**
    * Changes a profile. A profile's changes go out one at a time, each with the version the last one answered; one
    * refused as a conflict reads the profiles again.

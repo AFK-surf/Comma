@@ -382,7 +382,8 @@ defmodule SalixVoice.RouterPersona do
   # The Router's own instructions without the shared prompt they may start
   # with: editing them in Comma starts from the effective prompt
   # (`ToolPolicy.system_prompt/2`), and imports append to it.
-  defp own_instructions(agent) do
+  @doc false
+  def own_instructions(agent) do
     own = present(agent["router_system_prompt"])
     shared = present(agent["system_prompt"])
 

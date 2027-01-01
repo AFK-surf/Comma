@@ -44,6 +44,18 @@ defmodule CommaWeb.ProactiveCheck.Closure do
     }
   end
 
+  def reference(%{"sourceId" => "internal:open_web", "url" => url} = item)
+      when is_binary(url) and url != "" do
+    canonical = SalixAgent.ProactiveHandoffGuard.normalize_open_web_url(url) || String.trim(url)
+
+    %{
+      "source_ref" => Base.encode16(:crypto.hash(:sha256, canonical), case: :lower),
+      "observation_id" => item["sourceVersion"] || "open_web",
+      "live_read" => %{"tool" => "web.read_pages", "arguments" => %{"urls" => [canonical]}},
+      "read" => %{"tool" => "web.read_pages", "arguments" => %{"urls" => [canonical]}}
+    }
+  end
+
   def reference(item),
     do:
       ProactiveRoutine.reference(

@@ -376,4 +376,144 @@ defmodule Salix.Bindings.AgentAudioTranscriberTest do
                transcriber: RecordingTranscriber
              )
   end
+
+  defmodule UploadHoldBilling do
+    def acquire(request) do
+      owner = SystemsRuntime.fetch_env!(:salix_web, :upload_hold_observer)
+      SystemsRuntime.Proc.send(owner, {:upload_hold_acquire, request})
+
+      case SystemsRuntime.get_env(:salix_web, :upload_hold_mode, :ok) do
+        :ok -> {:ok, %{owner: owner, key: request.idempotency_key}}
+        {:error, reason} -> {:error, reason}
+      end
+    end
+
+    def settle(job, seconds) do
+      SystemsRuntime.Proc.send(job.owner, {:upload_hold_settle, job.key, seconds})
+      :ok
+    end
+
+    def fail(job) do
+      SystemsRuntime.Proc.send(job.owner, {:upload_hold_fail, job.key})
+      :ok
+    end
+  end
+
+  defmodule UploadHoldTranscriber do
+    def transcribe_audio_stream_with_metadata(_cfg, stream, size, filename, _prompt, opts) do
+      run = fn -> opts[:transcribe_fun].(stream, size, filename) end
+
+      case opts[:around_transcription] do
+        nil -> run.()
+        around -> around.(7, run)
+      end
+    end
+  end
+
+  test "transcribe_upload without admit_media performs atomic acquire -> transcribe -> settle/fail" do
+    SystemsRuntime.Test.put_env(:salix_web, :upload_hold_observer, SystemsRuntime.Proc.self())
+    SystemsRuntime.Test.put_env(:salix_web, :upload_hold_mode, :ok)
+    SystemsRuntime.Test.put_env(:salix_agent, :media_billing_mod, UploadHoldBilling)
+
+    billing_ctx = %{
+      agent_id: "agent-1",
+      session_id: "monoid_link_meeting:call-1",
+      tool_call_id: "seg:call-1:0",
+      billing_context: %{"billing_account_id" => "acct-1"}
+    }
+
+    wav = AgentAudioTranscriber.pcm_to_wav(:binary.copy(<<0>>, 16_000 * 2))
+
+    # Success settles exact duration
+    assert {:ok, %{transcript: "hi"}} =
+             AgentAudioTranscriber.transcribe_upload([wav], byte_size(wav), "seg.wav",
+               purpose: :recording,
+               media_billing_context: billing_ctx,
+               config_fun: fn -> {:ok, %{"provider" => "gemini", "model" => "m"}} end,
+               transcriber: UploadHoldTranscriber,
+               transcribe_fun: fn _s, _sz, _fn -> {:ok, %{transcript: "hi"}} end
+             )
+
+    assert_received {:upload_hold_acquire, %{billing_account_id: "acct-1", quantity: 7}}
+    assert_received {:upload_hold_settle, _k, 7}
+    refute_received {:upload_hold_fail, _}
+
+    # Failure releases hold without settling
+    assert {:error, :boom} =
+             AgentAudioTranscriber.transcribe_upload([wav], byte_size(wav), "seg.wav",
+               purpose: :recording,
+               media_billing_context: billing_ctx,
+               config_fun: fn -> {:ok, %{"provider" => "gemini", "model" => "m"}} end,
+               transcriber: UploadHoldTranscriber,
+               transcribe_fun: fn _s, _sz, _fn -> {:error, :boom} end
+             )
+
+    assert_received {:upload_hold_acquire, _}
+    assert_received {:upload_hold_fail, _}
+    refute_received {:upload_hold_settle, _, _}
+
+    # Insufficient credits fails closed before calling transcribe_fun
+    SystemsRuntime.Test.put_env(:salix_web, :upload_hold_mode, {:error, :insufficient_credits})
+
+    assert {:error, {:asr_billing, :insufficient_credits}} =
+             AgentAudioTranscriber.transcribe_upload([wav], byte_size(wav), "seg.wav",
+               purpose: :recording,
+               media_billing_context: billing_ctx,
+               config_fun: fn -> {:ok, %{"provider" => "gemini", "model" => "m"}} end,
+               transcriber: UploadHoldTranscriber,
+               transcribe_fun: fn _s, _sz, _fn -> flunk("must not transcribe") end
+             )
+
+    assert_received {:upload_hold_acquire, _}
+    refute_received {:upload_hold_settle, _, _}
+  end
+
+  test "purpose: :meeting_segment enforces billing, 0.4s voiced floor, 10s timeout, and plain-text prompt" do
+    test_pid = SystemsRuntime.Proc.self()
+    SystemsRuntime.Test.put_env(:salix_web, :upload_hold_observer, test_pid)
+    SystemsRuntime.Test.put_env(:salix_web, :upload_hold_mode, :ok)
+    SystemsRuntime.Test.put_env(:salix_agent, :media_billing_mod, UploadHoldBilling)
+
+    defmodule SegmentOptsTranscriber do
+      def transcribe_audio_stream_with_metadata(cfg, _stream, _size, _filename, prompt, opts) do
+        SystemsRuntime.Proc.send(
+          SystemsRuntime.fetch_env!(:salix_web, :upload_hold_observer),
+          {:segment_opts, cfg, prompt, opts}
+        )
+
+        run = fn -> {:ok, %{transcript: "纯正文结果"}} end
+        opts[:around_transcription].(2, run)
+      end
+    end
+
+    billing_ctx = %{
+      agent_id: "agent-1",
+      session_id: "monoid_link_meeting:call-seg",
+      tool_call_id: "seg:call-seg:inst1:0",
+      billing_context: %{"billing_account_id" => "acct-seg"}
+    }
+
+    wav = AgentAudioTranscriber.pcm_to_wav(:binary.copy(<<0>>, 16_000))
+
+    assert {:ok, %{transcript: "纯正文结果"}} =
+             AgentAudioTranscriber.transcribe_upload([wav], byte_size(wav), "seg.wav",
+               purpose: :meeting_segment,
+               media_billing_context: billing_ctx,
+               config_fun: fn -> {:ok, %{"provider" => "gemini", "model" => "m"}} end,
+               transcriber: SegmentOptsTranscriber
+             )
+
+    assert_received {:segment_opts, cfg, prompt, opts}
+    assert cfg["reasoning_effort"] == "low"
+    assert is_function(opts[:transcribe_fun], 4)
+    assert opts[:voice] == true
+    assert opts[:min_voiced_seconds] == 0.4
+    assert opts[:strict_word_budget] == false
+    assert opts[:batch_timeout_ms] == 40_000
+    assert prompt =~ "do NOT include [MM:SS] timestamps"
+    assert prompt =~ "Speaker: or Unknown:"
+    assert_received {:upload_hold_acquire, %{billing_account_id: "acct-seg", quantity: 2}}
+    assert_received {:upload_hold_settle, _key, 2}
+    refute_received {:upload_hold_fail, _}
+  end
 end

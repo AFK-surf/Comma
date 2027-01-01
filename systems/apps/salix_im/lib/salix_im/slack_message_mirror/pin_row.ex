@@ -5,8 +5,6 @@ defmodule SalixIM.SlackMessageMirror.PinRow do
   Pins mutate independently of `edited.ts`, so they cannot share the message
   version. A `pin_removed` tombstone is the current unpinned state.
   `pinned_ts` is the pin event's time, never the message timestamp.
-
-  Modeled in `tla/salix/SlackMirrorComponents.tla`.
   """
 
   alias SalixIM.SlackMessageMirror.Row

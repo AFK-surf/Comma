@@ -1,0 +1,156 @@
+// The plan the workspace depends on that its provider signed out (useProviderWarning.ts, ProviderWarningToast.tsx,
+// providerReconnect.ts): its notice, one over every page until it is closed or the plan signs in again; the account
+// menu's dot and row, there closed or not; and its sign-in asked for from any of them or from a stopped chat.
+
+import "comma_workspace"
+import "signals"
+
+///|
+/// A plan that was signed out: its profile, its catalog source, the account it signs in as ("" not known), which
+/// sign-out it is, and whether its notice was closed for it.
+#derive(Eq)
+pub struct ProviderWarningState {
+  pub profile_id : String
+  pub provider : String
+  pub account_label : String
+  pub epoch : String
+  pub dismissed : Bool
+}
+
+///|
+/// The toast key of a sign-out's notice: each its own, so withdrawing one never takes the next with it.
+pub fn provider_notice_key(w : ProviderWarningState) -> String {
+  "provider-sign-in:" + w.profile_id + ":" + w.epoch
+}
+
+///|
+/// What a catalog source is called (fundingStops.ts `sources`; "" one without a name of its own).
+pub fn funding_source_name(source : String) -> String {
+  match source {
+    "claude" => "Claude"
+    "codex" => "ChatGPT"
+    "google" => "Google Gemini"
+    "grok" => "SuperGrok"
+    "anthropic" => "Anthropic"
+    "openai" => "OpenAI"
+    "openrouter" => "OpenRouter"
+    "deepseek" => "DeepSeek"
+    "xai" => "xAI"
+    "mistral" => "Mistral"
+    "qwen" | "qwen-cn" => "Qwen"
+    "moonshotai" | "moonshotai-cn" => "Kimi"
+    "zai" | "zai-coding-cn" => "Z.ai"
+    "minimax" | "minimax-cn" => "MiniMax"
+    "groq" => "Groq"
+    "together" => "Together AI"
+    "fireworks" => "Fireworks"
+    "azure-openai" => "Azure OpenAI"
+    "vercel-ai-gateway" => "Vercel AI Gateway"
+    "kimi-code" => "Kimi Code"
+    "github-copilot" => "GitHub Copilot"
+    _ => ""
+  }
+}
+
+///|
+/// The plan that was signed out, closed or not (None: none).
+pub fn AppModel::provider_warning(self : AppModel) -> Option[ProviderWarningState] {
+  self.rich.provider_warning.get()
+}
+
+///|
+/// Whose sign-in Settings › Model & API was asked to renew, in which workspace: a profile by its id, else ("") the
+/// first of a catalog source that was signed out. `no` tells one ask from another (`SettingsFeed::profile_found`).
+#derive(Eq)
+pub struct ProviderReconnect {
+  pub no : Int
+  pub workspace : String
+  pub profile : String
+  pub source : String
+}
+
+///|
+/// Whether the person can sign the workspace's model plans in again themselves (planSignIn.ts): only in a workspace
+/// known to be their own. A team's runs on the organization's models, and a guest has no account to sign in with.
+pub fn AppModel::plan_sign_in(self : AppModel) -> Bool {
+  if self.more.guest_session.get() || self.workspace_team.get() || self.settings_feed.get().team {
+    return false
+  }
+  let at = self.ui.workspace_id.get()
+  for w in self.ui.workspaces.get() {
+    if w.id == at {
+      return comma_workspace::workspace_grants(w.kind).plan_sign_in
+    }
+  }
+  false
+}
+
+///|
+/// The sign-in Settings › Model & API was asked to renew and has not begun yet (None: none).
+pub fn AppModel::provider_reconnect(self : AppModel) -> Option[ProviderReconnect] {
+  self.rich.provider_reconnect.get()
+}
+
+fn AppModel::set_provider_warning(self : AppModel, next : Option[ProviderWarningState]) -> Unit {
+  self.rich.provider_warning.set(next)
+  match next {
+    Some(w) if !w.dismissed => {
+      let key = provider_notice_key(w)
+      if key == self.rich.provider_notice {
+        return
+      }
+      self.provider_notice_gone()
+      self.rich.provider_notice = key
+      let name = funding_source_name(w.provider)
+      self.say(
+        "",
+        said=if name != "" { "provider_sign_in_expired_title" } else { "settings_providers_problem_expired" },
+        said_args=[("provider", name)],
+        said_detail=if w.account_label != "" { "provider_sign_in_expired_detail" } else { "settings_providers_problem_expired_hint" },
+        said_detail_args=[("account", w.account_label)],
+        tone=NoticeTone::NoticeWarning,
+        actions=[("settings_providers_reauth", AppAction::Rich(RichCardAct::ReconnectProvider(w.profile_id, w.provider, w.epoch)))],
+        closed=AppAction::Rich(RichCardAct::DismissProviderWarning(w.profile_id, w.epoch)),
+        key~,
+        stays=true,
+      )
+    }
+    _ => self.provider_notice_gone()
+  }
+}
+
+// (its notice taken away, without counting as closed)
+fn AppModel::provider_notice_gone(self : AppModel) -> Unit {
+  if self.rich.provider_notice != "" {
+    self.unsay(self.rich.provider_notice)
+    self.rich.provider_notice = ""
+  }
+}
+
+// (its notice closed for that sign-out, if it is the one shown; the account menu keeps leading to the sign-in)
+fn AppModel::dismiss_provider_warning(self : AppModel, profile : String, epoch : String) -> Array[Effect] {
+  match signals::untracked(fn() { self.rich.provider_warning.get() }) {
+    Some(w) if !w.dismissed && w.profile_id == profile && w.epoch == epoch => {
+      self.set_provider_warning(Some(ProviderWarningState::{ ..w, dismissed: true }))
+      [Effect::DismissProviderWarning(profile, epoch)]
+    }
+    _ => []
+  }
+}
+
+// (Settings › Model & API opened, which begins the sign-in once the profile was read again; the notice of the sign-out
+// it answers is closed, never another plan's)
+fn AppModel::reconnect_provider(self : AppModel, profile : String, source : String, epoch : String) -> Array[Effect] {
+  let fx = self.dismiss_provider_warning(profile, epoch)
+  for e in self.apply(AppAction::OpenSettings(SettingsTab::Models)) {
+    fx.push(e)
+  }
+  if signals::untracked(fn() { self.settings.get() }) == Some(SettingsTab::Models) {
+    let no = self.rich.provider_reconnects + 1
+    let workspace = signals::untracked(fn() { self.ui.workspace_id.get() })
+    self.rich.provider_reconnects = no
+    self.rich.provider_reconnect.set(Some(ProviderReconnect::{ no, workspace, profile, source }))
+    fx.push(Effect::Settings(SettingsCmd::FindProfile(no, workspace, profile, source)))
+  }
+  fx
+}

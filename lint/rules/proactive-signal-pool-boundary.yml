@@ -1,0 +1,30 @@
+id: proactive-no-direct-source-collector
+language: elixir
+severity: error
+message: Read the shared signal pool through MemberSourceItems instead of collecting a source here.
+files:
+  - systems/apps/comma_web/lib/comma_web/proactive_dreamer.ex
+  - systems/apps/comma_web/lib/comma_web/proactive_notebook.ex
+  - systems/apps/comma_web/lib/comma_web/standing_memory_adapter.ex
+ignores: []
+rule:
+  any:
+    - pattern: RecommendationSourceCollector.$F($$$)
+    - pattern: CommaWeb.RecommendationSourceCollector.$F($$$)
+    - pattern: RecommendationSlackMemberSource.$F($$$)
+    - pattern: CommaWeb.RecommendationSlackMemberSource.$F($$$)
+    - pattern: RecommendationOAuthSource.$F($$$)
+    - pattern: CommaWeb.RecommendationOAuthSource.$F($$$)
+---
+id: proactive-closed-portrait-boundary
+language: elixir
+severity: error
+message: Use StandingMemoryAdapter to read only the closed portrait section.
+files:
+  - systems/apps/comma_web/lib/comma_web/proactive_dreamer.ex
+rule:
+  any:
+    - pattern: MemberPortrait.statements($$$)
+    - pattern: CommaWeb.MemberPortrait.statements($$$)
+    - pattern: MemberPortrait.view($$$)
+    - pattern: CommaWeb.MemberPortrait.view($$$)

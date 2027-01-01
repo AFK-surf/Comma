@@ -1553,3 +1553,486 @@ it("collapses per request id, defaults new request on same browser to expanded, 
   expect(screen.queryByTestId("agent-browser-inline-tail")).toBeNull();
   expect(document.querySelector("[data-agent-browser-floating]")).toBeNull();
 });
+
+it("omits the Cloud browser header trigger and dead-end inline Hide button on Home while keeping pop-out return and sync-paused status", async () => {
+  const binding = {
+    agent_id: "agent-home",
+    session_id: "session-home",
+    status: "ready",
+    control: "handoff_pending" as const,
+    busy: false,
+    updated_at: "2026-12-30T00:00:00.000000Z",
+  };
+  const core = createScriptedCore({
+    values: (topic) => {
+      if (topic.topic === "sessionBrowser") return { browser: binding };
+      if (topic.topic === "browserView") {
+        return {
+          tabs: [
+            {
+              tab_id: "tab-1",
+              title: "Dashboard",
+              url: "https://status.example.com",
+            },
+          ],
+          tab: "tab-1",
+          status: "agent",
+          controlling: false,
+          error: null,
+          pending: false,
+          frame: null,
+        };
+      }
+      return undefined;
+    },
+    calls: () => null,
+  });
+
+  const baseState = {
+    activity: undefined,
+    assistantDraft: undefined,
+    awaitingReply: false,
+    awaitingSince: undefined,
+    awaitingTimedOut: false,
+    connection: "live" as const,
+    conversation: {
+      id: "cnv_home",
+      group_id: "grp_home",
+      kind: "user_chat" as const,
+      status: "active" as const,
+      title: "Home",
+      updated_at: 1,
+    },
+    draftAttachments: [],
+    errorKind: undefined,
+    lastBackoffMs: 0,
+    messages: [],
+    serverMessages: [],
+    participantStatus: {
+      conversationId: "cnv_home",
+      participantId: "part_home",
+      state: "active" as const,
+      status: "working",
+      updatedAt: 1,
+    },
+    pending: [],
+    status: "ready" as const,
+    syncWarning: undefined as "stale" | undefined,
+  };
+  const actions = {
+    discard: () => {},
+    refresh: () => {},
+    removeAttachment: () => {},
+    retry: () => {},
+    retryAttachment: () => {},
+    send: () => {},
+    setDraft: () => {},
+  };
+
+  const { rerender } = render(
+    core.wrap(
+      <ConversationView
+        actions={actions}
+        conversationId="cnv_home"
+        draftSource={fixedDraftSource("")}
+        groupId="grp_home"
+        live={true}
+        state={baseState}
+        surfaceActive={true}
+        variant="home"
+        workspaceId="wsp_home"
+      />
+    )
+  );
+
+  // Real sessionBrowser binding auto-mounts inline at the Home chat tail.
+  const inlineTail = await screen.findByTestId("agent-browser-inline-tail");
+  expect(screen.queryByRole("button", { name: "Cloud browser" })).toBeNull();
+  expect(document.querySelector("[data-agent-browser-header]")).toBeNull();
+  expect(within(inlineTail).queryByRole("button", { name: "Hide browser" })).toBeNull();
+
+  // Pop out moves to floating (which offers Hide browser), and Hide returns to inline tail.
+  await userEvent.click(within(inlineTail).getByRole("button", { name: "Pop out" }));
+  await waitFor(() =>
+    expect(document.querySelector("[data-agent-browser-floating]")).not.toBeNull()
+  );
+  await userEvent.click(screen.getByRole("button", { name: "Hide browser" }));
+  const returnedTail = await screen.findByTestId("agent-browser-inline-tail");
+  expect(document.querySelector("[data-agent-browser-floating]")).toBeNull();
+  expect(
+    within(returnedTail).queryByRole("button", { name: "Hide browser" })
+  ).toBeNull();
+
+  // When sync pauses on Home, the top status row appears without adding a Cloud browser button.
+  rerender(
+    core.wrap(
+      <ConversationView
+        actions={actions}
+        conversationId="cnv_home"
+        draftSource={fixedDraftSource("")}
+        groupId="grp_home"
+        live={true}
+        state={{ ...baseState, syncWarning: "stale" }}
+        surfaceActive={true}
+        variant="home"
+        workspaceId="wsp_home"
+      />
+    )
+  );
+
+  const status = await screen.findByTestId("chat-sync-paused");
+  expect(status.closest("[data-agent-browser-header]")).not.toBeNull();
+  expect(screen.queryByRole("button", { name: "Cloud browser" })).toBeNull();
+});
+
+it("re-clamps Home floating browser top offset when sync-paused header mounts and unmounts", async () => {
+  const binding = {
+    agent_id: "agent-home-float",
+    session_id: "session-home-float",
+    status: "ready",
+    control: "handoff_pending" as const,
+    busy: false,
+    updated_at: "2026-12-30T00:00:00.000000Z",
+  };
+  const core = createScriptedCore({
+    values: (topic) => {
+      if (topic.topic === "sessionBrowser") return { browser: binding };
+      if (topic.topic === "browserView") {
+        return {
+          tabs: [
+            {
+              tab_id: "tab-1",
+              title: "Dashboard",
+              url: "https://status.example.com",
+            },
+          ],
+          tab: "tab-1",
+          status: "agent",
+          controlling: false,
+          error: null,
+          pending: false,
+          frame: null,
+        };
+      }
+      return undefined;
+    },
+    calls: () => null,
+  });
+
+  const rectSpy = vi
+    .spyOn(HTMLElement.prototype, "getBoundingClientRect")
+    .mockImplementation(function (this: HTMLElement) {
+      if (this.hasAttribute("data-agent-browser-header")) {
+        return {
+          x: 0,
+          y: 0,
+          top: 0,
+          left: 0,
+          bottom: 44,
+          right: 1000,
+          width: 1000,
+          height: 44,
+          toJSON: () => ({}),
+        } as DOMRect;
+      }
+      return {
+        x: 0,
+        y: 0,
+        top: 0,
+        left: 0,
+        bottom: 800,
+        right: 1000,
+        width: 1000,
+        height: 800,
+        toJSON: () => ({}),
+      } as DOMRect;
+    });
+
+  try {
+    const baseState = {
+      activity: undefined,
+      assistantDraft: undefined,
+      awaitingReply: false,
+      awaitingSince: undefined,
+      awaitingTimedOut: false,
+      connection: "live" as const,
+      conversation: {
+        id: "cnv_home_float",
+        group_id: "grp_home_float",
+        kind: "user_chat" as const,
+        status: "active" as const,
+        title: "Home",
+        updated_at: 1,
+      },
+      draftAttachments: [],
+      errorKind: undefined,
+      lastBackoffMs: 0,
+      messages: [],
+      serverMessages: [],
+      participantStatus: {
+        conversationId: "cnv_home_float",
+        participantId: "part_home_float",
+        state: "active" as const,
+        status: "working",
+        updatedAt: 1,
+      },
+      pending: [],
+      status: "ready" as const,
+      syncWarning: undefined as "stale" | undefined,
+    };
+    const actions = {
+      discard: () => {},
+      refresh: () => {},
+      removeAttachment: () => {},
+      retry: () => {},
+      retryAttachment: () => {},
+      send: () => {},
+      setDraft: () => {},
+    };
+
+    const { rerender } = render(
+      core.wrap(
+        <ConversationView
+          actions={actions}
+          conversationId="cnv_home_float"
+          draftSource={fixedDraftSource("")}
+          groupId="grp_home_float"
+          live={true}
+          state={baseState}
+          surfaceActive={true}
+          variant="home"
+          workspaceId="wsp_home_float"
+        />
+      )
+    );
+
+    const inlineTail = await screen.findByTestId("agent-browser-inline-tail");
+    await userEvent.click(within(inlineTail).getByRole("button", { name: "Pop out" }));
+    await waitFor(() =>
+      expect(
+        document.querySelector<HTMLElement>("[data-agent-browser-floating]")
+      ).not.toBeNull()
+    );
+    const floatingEl = document.querySelector<HTMLElement>(
+      "[data-agent-browser-floating]"
+    )!;
+    expect(floatingEl.style.top).toBe("16px");
+
+    rerender(
+      core.wrap(
+        <ConversationView
+          actions={actions}
+          conversationId="cnv_home_float"
+          draftSource={fixedDraftSource("")}
+          groupId="grp_home_float"
+          live={true}
+          state={{ ...baseState, syncWarning: "stale" }}
+          surfaceActive={true}
+          variant="home"
+          workspaceId="wsp_home_float"
+        />
+      )
+    );
+    await screen.findByTestId("chat-sync-paused");
+    await waitFor(() => expect(floatingEl.style.top).toBe("60px"));
+
+    rerender(
+      core.wrap(
+        <ConversationView
+          actions={actions}
+          conversationId="cnv_home_float"
+          draftSource={fixedDraftSource("")}
+          groupId="grp_home_float"
+          live={true}
+          state={baseState}
+          surfaceActive={true}
+          variant="home"
+          workspaceId="wsp_home_float"
+        />
+      )
+    );
+    await waitFor(() => expect(floatingEl.style.top).toBe("16px"));
+  } finally {
+    rectSpy.mockRestore();
+  }
+});
+
+it("re-opens cardless handoff_pending inline on Home across surfaceActive false -> true and stops after control returns to agent", async () => {
+  let control: "handoff_pending" | "agent" = "handoff_pending";
+  const core = createScriptedCore({
+    values: (topic) => {
+      if (topic.topic === "sessionBrowser") {
+        return {
+          browser: {
+            agent_id: "agent-home-rt",
+            session_id: "session-home-rt",
+            status: "ready",
+            control,
+            busy: false,
+            updated_at: "2026-12-30T10:00:00.000000Z",
+          },
+        };
+      }
+      if (topic.topic === "browserView") {
+        return {
+          tabs: [
+            {
+              tab_id: "tab-1",
+              title: "Dashboard",
+              url: "https://status.example.com",
+            },
+          ],
+          tab: "tab-1",
+          status: "waiting",
+          controlling: false,
+          error: null,
+          pending: false,
+          frame: null,
+        };
+      }
+      return undefined;
+    },
+    calls: () => null,
+  });
+
+  const baseState = {
+    activity: undefined,
+    assistantDraft: undefined,
+    awaitingReply: false,
+    awaitingSince: undefined,
+    awaitingTimedOut: false,
+    connection: "live" as const,
+    conversation: {
+      id: "cnv_home_rt",
+      group_id: "grp_home_rt",
+      kind: "user_chat" as const,
+      status: "active" as const,
+      title: "Home",
+      updated_at: 1,
+    },
+    draftAttachments: [],
+    errorKind: undefined,
+    lastBackoffMs: 0,
+    messages: [],
+    serverMessages: [],
+    participantStatus: {
+      conversationId: "cnv_home_rt",
+      participantId: "part_home_rt",
+      state: "active" as const,
+      status: "working",
+      updatedAt: 1,
+    },
+    pending: [],
+    status: "ready" as const,
+    syncWarning: undefined,
+  };
+  const actions = {
+    discard: () => {},
+    refresh: () => {},
+    removeAttachment: () => {},
+    retry: () => {},
+    retryAttachment: () => {},
+    send: () => {},
+    setDraft: () => {},
+  };
+
+  const { rerender } = render(
+    core.wrap(
+      <ConversationView
+        actions={actions}
+        conversationId="cnv_home_rt"
+        draftSource={fixedDraftSource("")}
+        groupId="grp_home_rt"
+        live={true}
+        state={baseState}
+        surfaceActive={true}
+        variant="home"
+        workspaceId="wsp_home_rt"
+      />
+    )
+  );
+
+  // First visit to Home auto-mounts exactly one inline browser tail.
+  await screen.findByTestId("agent-browser-inline-tail");
+  expect(screen.getAllByTestId("agent-browser-inline-tail")).toHaveLength(1);
+
+  // Leaving Home (surfaceActive=false) unmounts the inline tail.
+  rerender(
+    core.wrap(
+      <ConversationView
+        actions={actions}
+        conversationId="cnv_home_rt"
+        draftSource={fixedDraftSource("")}
+        groupId="grp_home_rt"
+        live={true}
+        state={baseState}
+        surfaceActive={false}
+        variant="home"
+        workspaceId="wsp_home_rt"
+      />
+    )
+  );
+  await waitFor(() =>
+    expect(screen.queryByTestId("agent-browser-inline-tail")).toBeNull()
+  );
+
+  // Returning to Home (surfaceActive=true) while still handoff_pending restores exactly one inline tail.
+  rerender(
+    core.wrap(
+      <ConversationView
+        actions={actions}
+        conversationId="cnv_home_rt"
+        draftSource={fixedDraftSource("")}
+        groupId="grp_home_rt"
+        live={true}
+        state={baseState}
+        surfaceActive={true}
+        variant="home"
+        workspaceId="wsp_home_rt"
+      />
+    )
+  );
+  await screen.findByTestId("agent-browser-inline-tail");
+  expect(screen.getAllByTestId("agent-browser-inline-tail")).toHaveLength(1);
+
+  // Once control returns to "agent", leaving and returning to Home must not re-open it.
+  control = "agent";
+  await act(async () => {
+    core.changed("sessionBrowser");
+    await Promise.resolve();
+  });
+  rerender(
+    core.wrap(
+      <ConversationView
+        actions={actions}
+        conversationId="cnv_home_rt"
+        draftSource={fixedDraftSource("")}
+        groupId="grp_home_rt"
+        live={true}
+        state={baseState}
+        surfaceActive={false}
+        variant="home"
+        workspaceId="wsp_home_rt"
+      />
+    )
+  );
+  await waitFor(() =>
+    expect(screen.queryByTestId("agent-browser-inline-tail")).toBeNull()
+  );
+  rerender(
+    core.wrap(
+      <ConversationView
+        actions={actions}
+        conversationId="cnv_home_rt"
+        draftSource={fixedDraftSource("")}
+        groupId="grp_home_rt"
+        live={true}
+        state={baseState}
+        surfaceActive={true}
+        variant="home"
+        workspaceId="wsp_home_rt"
+      />
+    )
+  );
+  expect(screen.queryByTestId("agent-browser-inline-tail")).toBeNull();
+});

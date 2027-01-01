@@ -22,9 +22,6 @@ defmodule SalixStore.SlackMirrorOutbox do
   carries no ownership: whoever holds an unexpired claim may still be beaten
   to the delete by a drainer whose claim expired mid-write, and nothing is
   lost when that happens. All clocks are the database's.
-
-  Models: `tla/salix/SlackMirrorOutbox.tla` (durability) and
-  `tla/salix/MessageSearchSourceLanes.tla` (history isolation with old drainers).
   """
 
   alias SalixStore.{Repo, SlackSearchSources}

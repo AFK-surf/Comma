@@ -20,7 +20,7 @@ let dd_cli : String = "#!/bin/sh\nset -eu\ncd \"$2\"\nN=$(pwd)\ntouch said\nshif
   "dir_of() { grep \"^$1  fs  \" sources | head -1 | sed 's/^.*  fs  //'; }\n" +
   "case \"$1\" in\n" +
   "daemon) echo 'daemon running (pid 999)' ;;\n" +
-  "id) printf 'origin: key:own\\nnamed by: own.comma\\n' ;;\n" +
+  "id) printf 'origin: key:own\\nnamed by: ws_demo.comma\\n' ;;\n" +
   "domain|pin) echo ok ;;\n" +
   "peer) if [ -f peers ]; then cat peers; else echo ok; fi ;;\n" +
   "status) cat versions ;;\n" +
@@ -157,8 +157,10 @@ fn dd_rig(w : World, node~ : Bool = true, synch~ : String = "") -> DdRig {
 fn dd_shows(w : World, r : DdRig, node : Bool) -> Unit {
   let all = r.st.spaces.copy()
   r.node.v = node
+  r.app.host.core.set_has_local_drive(node)
   if !node {
     r.st.spaces.clear()
+    (r.b.ports.dispatch)(comma_core::CoreCmd::RefreshDrive)
   }
   r.host.on_event(SynchEv::Snapshot(r.st.encode_snapshot(w)))
   if !node {

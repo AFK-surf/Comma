@@ -35,7 +35,7 @@ defmodule Comma.Synchronicity.AgentKeyTest do
 
     @impl true
     def mint_api_key(workspace_id, owner, name) do
-      SystemsRuntime.Proc.send(SystemsRuntime.Proc.self(), {:mint, workspace_id, owner, name})
+      notify_test({:mint, workspace_id, owner, name})
 
       case SystemsRuntime.get_env(:comma_core, :agent_key_test_mint, :ok) do
         :ok ->
@@ -59,8 +59,13 @@ defmodule Comma.Synchronicity.AgentKeyTest do
 
     @impl true
     def revoke_api_key(workspace_id, key_id) do
-      SystemsRuntime.Proc.send(SystemsRuntime.Proc.self(), {:revoke, workspace_id, key_id})
+      notify_test({:revoke, workspace_id, key_id})
       SystemsRuntime.get_env(:comma_core, :agent_key_test_revoke, :ok)
+    end
+
+    defp notify_test(msg) do
+      pid = SystemsRuntime.get_env(:comma_core, :agent_key_test_pid) || SystemsRuntime.Proc.self()
+      SystemsRuntime.Proc.send(pid, msg)
     end
   end
 
@@ -132,9 +137,72 @@ defmodule Comma.Synchronicity.AgentKeyTest do
     def put_drive_binding(%{"default_group_id" => group_id}, attrs) do
       case SystemsRuntime.get_env(:comma_core, :agent_key_test_binding_put, :ok) do
         :ok ->
+          current = bindings()[group_id] || %{"enabled" => true, "retired_key_ids" => []}
+
+          retired =
+            cond do
+              Map.has_key?(attrs, "retired_key_ids") ->
+                List.wrap(attrs["retired_key_ids"])
+
+              true ->
+                added = List.wrap(attrs["add_retired_key_ids"])
+                removed = MapSet.new(List.wrap(attrs["remove_retired_key_ids"]))
+                deferred = MapSet.new(List.wrap(attrs["defer_retired_key_ids"]))
+
+                base =
+                  (List.wrap(current["retired_key_ids"]) ++ added)
+                  |> Enum.uniq()
+                  |> Enum.reject(&MapSet.member?(removed, &1))
+
+                if MapSet.size(deferred) == 0 do
+                  base
+                else
+                  {to_back, keep_front} = Enum.split_with(base, &MapSet.member?(deferred, &1))
+                  keep_front ++ to_back
+                end
+            end
+
+          patch =
+            if attrs["fill_defaults"] == true do
+              base_url =
+                if is_binary(current["base_url"]) and current["base_url"] != "",
+                  do: current["base_url"],
+                  else: attrs["default_base_url"] || ""
+
+              network =
+                if is_binary(current["network"]) and current["network"] != "",
+                  do: current["network"],
+                  else: "default"
+
+              space =
+                if is_binary(current["space"]) and current["space"] != "",
+                  do: current["space"],
+                  else: "comma-drive"
+
+              attrs
+              |> Map.drop(["fill_defaults", "default_base_url"])
+              |> Map.merge(%{"base_url" => base_url, "network" => network, "space" => space})
+            else
+              attrs
+            end
+
           merged =
-            (bindings()[group_id] || %{"enabled" => true, "retired_key_ids" => []})
-            |> Map.merge(attrs)
+            current
+            |> Map.merge(
+              Map.drop(patch, [
+                "add_retired_key_ids",
+                "remove_retired_key_ids",
+                "defer_retired_key_ids",
+                "if_comma_enabled",
+                "if_comma_source",
+                "if_api_key",
+                "if_not_exists",
+                "if_prev_api_key_id",
+                "if_prev_sync_org_id",
+                "if_prev_org_slug"
+              ])
+            )
+            |> Map.put("retired_key_ids", retired)
             |> Map.put("group_id", group_id)
 
           SystemsRuntime.put_env(
@@ -174,10 +242,12 @@ defmodule Comma.Synchronicity.AgentKeyTest do
 
     SystemsRuntime.put_env(:comma_core, :synchronicity_client, Stub)
     SystemsRuntime.put_env(:comma_core, :salix_client, SalixStub)
+    SystemsRuntime.put_env(:comma_core, :agent_key_test_pid, SystemsRuntime.Proc.self())
 
     on_exit(fn ->
       SystemsRuntime.delete_env(:comma_core, :synchronicity)
       SystemsRuntime.delete_env(:comma_core, :synchronicity_client)
+      SystemsRuntime.delete_env(:comma_core, :agent_key_test_pid)
       SystemsRuntime.delete_env(:comma_core, :agent_key_test_mint)
       SystemsRuntime.delete_env(:comma_core, :agent_key_test_revoke)
       SystemsRuntime.delete_env(:comma_core, :agent_key_test_bindings)
@@ -407,5 +477,74 @@ defmodule Comma.Synchronicity.AgentKeyTest do
     assert_received {:mint, workspace_id, %{subject: ^user_id}, "comma-agent"}
     assert workspace_id == workspace.id
     assert binding_of(workspace)["source"] == "comma"
+  end
+
+  test "incomplete comma binding is repaired by ensure_agent_key, status, and ensure_enqueued_for_group" do
+    {workspace, user_id} = workspace()
+
+    Repo.update_all(
+      from(w in Workspace, where: w.id == ^workspace.id),
+      set: [status: "active"]
+    )
+
+    # A comma row missing base_url (incomplete) should not be treated as ready/skipped.
+    SalixStub.seed(workspace.salix_group_id, %{
+      "source" => "comma",
+      "enabled" => true,
+      "base_url" => "",
+      "org_slug" => "comma-" <> workspace.id,
+      "network" => "default",
+      "space" => "comma-drive",
+      "api_key" => "synch_existing",
+      "api_key_id" => "key-existing"
+    })
+
+    assert {:ok, %{agent_access: false}} = Synchronicity.status(user_id)
+    assert %{success: 1} = Oban.drain_queue(Comma.Oban, queue: :comma_drive)
+    assert binding_of(workspace)["base_url"] == "http://sync.test"
+    assert {:ok, %{agent_access: true}} = Synchronicity.status(user_id)
+
+    # A comma row missing api_key triggers ensure_enqueued_for_group and re-mints.
+    SalixStub.seed(workspace.salix_group_id, %{
+      "source" => "comma",
+      "enabled" => true,
+      "base_url" => "http://sync.test",
+      "org_slug" => "",
+      "network" => "default",
+      "space" => "comma-drive",
+      "api_key" => "",
+      "api_key_id" => ""
+    })
+
+    assert {:ok, %Oban.Job{}} = Synchronicity.ensure_enqueued_for_group(workspace.salix_group_id)
+    assert %{success: 1} = Oban.drain_queue(Comma.Oban, queue: :comma_drive)
+    assert_received {:mint, _, _, "comma-agent"}
+    assert binding_of(workspace)["org_slug"] == "comma-" <> workspace.id
+  end
+
+  test "ensure_enqueued does not cool down after a completed job if the binding later disappears" do
+    {workspace, user_id} = workspace()
+
+    Repo.update_all(
+      from(w in Workspace, where: w.id == ^workspace.id),
+      set: [status: "active"]
+    )
+
+    assert {:ok, %{agent_access: false}} = Synchronicity.status(user_id)
+    assert %{success: 1} = Oban.drain_queue(Comma.Oban, queue: :comma_drive)
+    assert_received {:mint, _, _, "comma-agent"}
+    assert {:ok, %{agent_access: true}} = Synchronicity.status(user_id)
+
+    # Binding disappears shortly after the completed job; self-heal must re-enqueue immediately.
+    SystemsRuntime.put_env(
+      :comma_core,
+      :agent_key_test_bindings,
+      Map.delete(SalixStub.bindings(), workspace.salix_group_id)
+    )
+
+    assert {:ok, %{agent_access: false}} = Synchronicity.status(user_id)
+    assert %{success: 1} = Oban.drain_queue(Comma.Oban, queue: :comma_drive)
+    assert_received {:mint, _, _, "comma-agent"}
+    assert {:ok, %{agent_access: true}} = Synchronicity.status(user_id)
   end
 end

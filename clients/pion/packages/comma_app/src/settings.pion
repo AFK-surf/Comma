@@ -1488,6 +1488,7 @@ fn models_page_error(m : comma_app_state::AppModel) -> String {
 // a local model server's form stays one page while its Agent changes (`runtime`), its address and key kept)
 fn models_category(c : view::View, f : Frame) -> Unit {
   let m = f.model
+  provider_reconnect_answers(c, m)
   let shown = fn() -> comma_app_state::ModelsPage {
     match m.models_page.get() {
       comma_app_state::ModelsPage::ModelsLocalConnect(_, editing) => comma_app_state::ModelsPage::ModelsLocalConnect("", editing)

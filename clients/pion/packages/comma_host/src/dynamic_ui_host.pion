@@ -142,21 +142,28 @@ pub struct DynamicUiPage {
 /// The pages that run, oldest first.
 pub struct DynamicUiPages {
   pages : Array[DynamicUiPage]
+  max : Int
   mut next : Int
 }
 
 ///|
-/// No page running.
+/// No page running, capped at `DYNAMIC_UI_PAGES_MAX`.
 pub fn DynamicUiPages::new() -> DynamicUiPages {
-  DynamicUiPages::{ pages: [], next: 1 }
+  DynamicUiPages::with_max(DYNAMIC_UI_PAGES_MAX)
 }
 
 ///|
-/// A page in (DynamicUiWidget.tsx `acquire`): with three running, the oldest whose widget is out of view closes and is
-/// told its place was taken; with all three in view, a newcomer out of view gets no place (None: it waits), one in view
+/// No page running, capped at `max` active pages (at least 1).
+pub fn DynamicUiPages::with_max(max : Int) -> DynamicUiPages {
+  DynamicUiPages::{ pages: [], max: if max > 0 { max } else { 1 }, next: 1 }
+}
+
+///|
+/// A page in (DynamicUiWidget.tsx `acquire`): at capacity, the oldest whose widget is out of view closes and is
+/// told its place was taken; with all in view, a newcomer out of view gets no place (None: it waits), one in view
 /// takes the oldest's. Its number.
 pub fn DynamicUiPages::admit(self : DynamicUiPages, close : () -> Unit, evicted : () -> Unit, in_view : () -> Bool) -> Option[Int] {
-  if self.pages.length() >= DYNAMIC_UI_PAGES_MAX {
+  if self.pages.length() >= self.max {
     let mut at = -1
     for i, p in self.pages { if at < 0 && !(p.in_view)() { at = i } }
     if at < 0 && !in_view() {
@@ -190,16 +197,25 @@ pub fn DynamicUiPages::running(self : DynamicUiPages) -> Int {
   self.pages.length()
 }
 
-let dynamic_ui_pages : DynamicUiPages = DynamicUiPages::new()
+// Separate active-page pools for chat messages and persistent Home tiles so tiles never starve the chat stream.
+let dynamic_ui_chat_pages : DynamicUiPages = DynamicUiPages::new()
+let dynamic_ui_tile_pages : DynamicUiPages = DynamicUiPages::with_max(6)
 
 ///|
 /// `slot`'s page into `pages` (closed by `close`), let go with the slot: false when it gets no place (told to wait). A
-/// page that loses its place in view shows Reload; out of view it waits, and runs again as it comes in.
+/// page that loses its place while confirmed in view (`slot_in_view_state == 1`) shows Reload; not laid out (`0`) or
+/// out of view (`-1`) waits, and runs again as it comes in.
 pub fn dynamic_ui_admit(pages : DynamicUiPages, slot : view::View, mount : comma_app::DynamicUiMount, close : () -> Unit) -> Bool {
   let tell_later = fn(t : comma_app::DynamicUiTold) { let _ = ui::after(slot, 0.0, fn() { (mount.told)(t) }) }
-  // (a slot just made is not laid out yet: its widget waited till it was in view to come here)
-  let in_view = fn() { comma_app::slot_in_view_state(slot) != -1 }
-  match pages.admit(close, fn() { tell_later(if in_view() { comma_app::DynamicUiTold::UiEvicted } else { comma_app::DynamicUiTold::UiWaiting }) }, in_view) {
+  let in_view = fn() {
+    let st = comma_app::slot_in_view_state(slot)
+    if st == 0 { (mount.in_view)() } else { st == 1 }
+  }
+  let evicted = fn() {
+    // Only a slot confirmed laid out and in view gets UiEvicted (Reload); unlaid-out (0) or offscreen (-1) gets UiWaiting.
+    tell_later(if comma_app::slot_in_view_state(slot) == 1 { comma_app::DynamicUiTold::UiEvicted } else { comma_app::DynamicUiTold::UiWaiting })
+  }
+  match pages.admit(close, evicted, in_view) {
     Some(id) => {
       let _ = slot.owns(fn() { pages.release(id) })
       true
@@ -352,10 +368,12 @@ pub fn mount_dynamic_ui(slot : view::View, mount : comma_app::DynamicUiMount) ->
     return false
   }
   let tell_later = fn(t : comma_app::DynamicUiTold) { let _ = ui::after(slot, 0.0, fn() { (mount.told)(t) }) }
-  if !dynamic_ui_admit(dynamic_ui_pages, slot, mount, fn() { gone[0] = true; view.close() }) {
+  let pool = if mount.is_tile { dynamic_ui_tile_pages } else { dynamic_ui_chat_pages }
+  if !dynamic_ui_admit(pool, slot, mount, fn() { gone[0] = true; view.close() }) {
     view.close()
     return true
   }
+  view.touch(ui::Touch::VerticalOut)
   let _ = ui::native(slot, view, kept=true).fill().fills_across(view::Live::Is(true))
   silent_once_closed(slot, view)
   let post = fn(message : json::Json) {

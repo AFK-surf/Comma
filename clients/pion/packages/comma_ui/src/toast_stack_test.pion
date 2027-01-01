@@ -176,3 +176,28 @@ test "notification and transfer controls follow language changes while mounted" 
   t.dispose()
   ui_locale.v = previous
 }
+
+test "toast: closed by the person, by its close button or one of its buttons, it tells its owner once; taken away, it does not" {
+  set_dark(Some(false))
+  let toaster = Toaster::new()
+  let t = layered(fn(_p : view::View, layer : Layer) { toaster_node(layer, toaster) })
+  let told = signals::ref_new(0)
+  let pressed = signals::ref_new(0)
+  let show = fn() {
+    cause(fn() { toaster.show("Signed out", key="sign-in", actions=[("Sign in again", fn() { pressed.v += 1 })], closed=fn() { told.v += 1 }) })
+    t.run_shown(600.0)
+  }
+  show()
+  t.click(view::Role::Button, label="Sign in again")
+  t.run_shown(600.0)
+  debug_assert(told.v == 1 && pressed.v == 1 && !tst_said(t, "Signed out"), "its button: \{told.v}")
+  show()
+  t.click(view::Role::Button, label=ui_message("ui_dismiss_notification"))
+  t.run_shown(600.0)
+  debug_assert(told.v == 2 && pressed.v == 1 && !tst_said(t, "Signed out"), "its close button: \{told.v}")
+  show()
+  cause(fn() { toaster.show("", key="sign-in") })
+  t.run_shown(600.0)
+  debug_assert(told.v == 2 && !tst_said(t, "Signed out"), "taken away by its owner: \{told.v}")
+  t.dispose()
+}

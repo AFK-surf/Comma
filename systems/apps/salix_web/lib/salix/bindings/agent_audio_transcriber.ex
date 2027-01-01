@@ -179,11 +179,14 @@ defmodule Salix.Bindings.AgentAudioTranscriber do
           :transcribe_fun,
           :max_audio_bytes,
           :max_duration_seconds,
+          :min_voiced_seconds,
+          :strict_word_budget,
           :batch_timeout_ms
         ])
       )
 
-    billing_ctx = if purpose == :recording, do: opts[:media_billing_context]
+    billing_ctx =
+      if purpose in [:recording, :meeting_segment], do: opts[:media_billing_context]
 
     with {:ok, cfg} <- config_fun.(),
          :ok <- validate_audio_stream_size(size) do
@@ -203,6 +206,19 @@ defmodule Salix.Bindings.AgentAudioTranscriber do
   defp attach_media_job(job, result, _duration), do: {:ok, Map.put(result, :media_job, job)}
 
   defp upload_admission(opts, nil, _cfg, _admit), do: opts
+
+  defp upload_admission(opts, ctx, cfg, nil) do
+    with_billing(opts, ctx, cfg, fn job, result, duration ->
+      case MediaBilling.settle(job, duration) do
+        :ok ->
+          {:ok, result}
+
+        {:error, reason} ->
+          MediaBilling.fail(job)
+          {:error, {:asr_billing, reason}}
+      end
+    end)
+  end
 
   defp upload_admission(opts, ctx, cfg, admit) do
     Keyword.put(opts, :around_transcription, fn duration, transcribe ->
@@ -228,6 +244,10 @@ defmodule Salix.Bindings.AgentAudioTranscriber do
       {:error, _reason} = error -> error
     end
   end
+
+  @doc false
+  @spec pcm_to_wav(binary()) :: binary()
+  def pcm_to_wav(pcm) when is_binary(pcm), do: wav(pcm)
 
   # The chunker checks that its MP3 keeps every sample; MP3 frames hold 1152,
   # so silence pads the audio to whole frames.
@@ -266,6 +286,21 @@ defmodule Salix.Bindings.AgentAudioTranscriber do
   # A recording is cut at pauses, and chunks without speech are not asked
   # (`SalixLlm.Transcribe`'s `voice: true`).
   defp asr_options(:recording), do: {%{}, [voice: true]}
+
+  # A live meeting segment is already VAD-cut (>= 0.4 s voiced) and billed per
+  # second under `purpose: :meeting_segment`. Keep low reasoning + 3.5 s hedging
+  # and a 40 s timeout so long segments are not dropped; keep adaptive word
+  # budgeting so quiet speech is not misclassified as hallucination.
+  defp asr_options(:meeting_segment) do
+    {%{"reasoning_effort" => "low"},
+     [
+       transcribe_fun: Transcribe.hedged(&Transcribe.transcribe/4, 3_500),
+       voice: true,
+       min_voiced_seconds: 0.4,
+       strict_word_budget: false,
+       batch_timeout_ms: 40_000
+     ]}
+  end
 
   defp validate_path(""), do: {:error, :audio_path_missing}
 
@@ -334,6 +369,14 @@ defmodule Salix.Bindings.AgentAudioTranscriber do
       "unchanged. One line per utterance, prefer the format [MM:SS] Speaker: " <>
       "text. If speaker identity is unclear, use \"Unknown\". If there is no " <>
       "speech, return an empty string. Do not add commentary or markdown fences."
+  end
+
+  defp asr_prompt(:meeting_segment) do
+    "Transcribe this meeting speech segment verbatim as plain text. " <>
+      "Keep the spoken language unchanged. Output ONLY the spoken words: " <>
+      "do NOT include [MM:SS] timestamps, Speaker: or Unknown: labels, " <>
+      "commentary, quotes, or markdown fences. If there is no speech, " <>
+      "return an empty string."
   end
 
   # The meeting's own names: its participants and the terms in its team's

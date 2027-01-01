@@ -1483,6 +1483,18 @@ fn Bridge::conv_of_message(self : Bridge, message : String) -> Option[(String, S
   for o in self.task_origins_shown() {
     for m in o.1.messages { if m.message_id == message { return Some((o.1.group_id, o.1.conversation_id)) } }
   }
+  if self.rt.open_root != "" && self.rt.group != "" && self.rt.conv != "" {
+    let rtv = self.ports.core.router_thread_messages(self.rt.target(self.rt.open_root))
+    match rtv.root {
+      Some(r) if r.message_id == message => return Some((self.rt.group, self.rt.conv))
+      _ => ()
+    }
+    for m in rtv.messages {
+      if m.message_id == message {
+        return Some((self.rt.group, self.rt.conv))
+      }
+    }
+  }
   None
 }
 
@@ -2229,7 +2241,14 @@ fn Bridge::media_source(self : Bridge, input : String) -> Option[comma_protocol:
     // (a path in the workspace's files a message names: read in the active conversation's Group, else the workspace's)
     let (g, task) = match self.active_chat_conv() {
       Some((grp, conv, _)) if grp != "" => (grp, conv)
-      _ => if self.open_conv == "" { (self.ws_group().1, "") } else { (self.group_of(self.open_conv), self.open_conv) }
+      _ =>
+        if self.open_conv != "" {
+          (self.group_of(self.open_conv), self.open_conv)
+        } else if self.rt.open_root != "" && self.rt.group != "" {
+          (self.rt.group, self.rt.conv)
+        } else {
+          (self.ws_group().1, "")
+        }
     }
     return Some(comma_protocol::FileSource::GroupFile(g, task, key.slice(5, key.length())))
   }
@@ -4094,8 +4113,10 @@ fn Bridge::chat_more_from_core(self : Bridge) -> Unit {
   // The files, reply links and senders of the threads shown: Home's Router chat and the open Task, each by its
   // messages, so neither takes the other's place.
   let shown = self.shown_chat_convs()
-  if shown.length() > 0 || x.origins.length() > 0 || x.files.length() > 0 || x.replies.length() > 0 || x.senders.length() > 0 || x.sources.length() > 0 {
+  let rt_open = self.rt.open_root != "" && self.rt.group != "" && self.rt.conv != ""
+  if shown.length() > 0 || rt_open || x.origins.length() > 0 || x.files.length() > 0 || x.replies.length() > 0 || x.senders.length() > 0 || x.sources.length() > 0 {
     let _ = self.ports.signals.chats_version.get()
+    let _ = self.ports.signals.router_threads_version.get()
     let me = match signals::untracked(fn() { self.ports.signals.session.get() }).phase {
       comma_protocol::SessionPhase::SignedIn(p, _) => p.user_id
       _ => ""
@@ -4173,6 +4194,39 @@ fn Bridge::chat_more_from_core(self : Bridge) -> Unit {
       let mut listed = false
       for h in fs { if h.message == f.message && h.index == f.index { listed = true; break } }
       if !listed { fs.push(f) }
+    }
+    // (and those of the open Router thread, whose folded replies may not be in Home's transcript)
+    if rt_open {
+      conv_key = conv_key + "\u{1}" + self.rt.open_root
+      let rtv = core.router_thread_messages(self.rt.target(self.rt.open_root))
+      let rt_rows : Array[comma_core::ChatRow] = []
+      let mut saw_root = false
+      match rtv.root {
+        Some(r) => {
+          rt_rows.push(comma_core::ChatRow::Message(r))
+          saw_root = true
+        }
+        None => ()
+      }
+      for m in rtv.messages {
+        if saw_root && m.message_id == self.rt.open_root {
+          continue
+        }
+        rt_rows.push(comma_core::ChatRow::Message(m))
+      }
+      for f in chat_files_of_rows(rt_rows, false) {
+        let mut listed = false
+        for h in fs { if h.message == f.message && h.index == f.index { listed = true; break } }
+        if !listed {
+          fs.push(f)
+          if comma_app_state::doc_named(f.name) { sources.push((f.message, self.rt.group, self.rt.conv)) }
+        }
+      }
+      for b in chat_file_blobs_of_rows(rt_rows) {
+        let mut listed = false
+        for h in blobs { if h.0 == b.0 { listed = true; break } }
+        if !listed { blobs.push(b) }
+      }
     }
     for o in origin_srcs {
       let mut listed = false

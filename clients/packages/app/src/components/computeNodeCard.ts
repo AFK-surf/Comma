@@ -21,9 +21,9 @@ export interface ComputeCard {
     process?: string | undefined;
     quota?: string | undefined;
     images?: string | undefined;
-    runtime: string;
-    state: string;
-    cache: string;
+    diskUsage?: string | undefined;
+    diskBreakdown?: string | undefined;
+    hasCache: boolean;
     errorReason?: string | undefined;
   };
   action?: ComputeCardAction | undefined;
@@ -87,9 +87,12 @@ export function computeNodeCard(
       status: "migrating",
     };
   }
-  const showBytes = (bytes: number | undefined) =>
-    bytes === undefined ? "—" : formatSandboxBytes(bytes);
   const count = state.runningSandboxes ?? 0;
+  const hasBreakdown =
+    state.usedBytes !== undefined &&
+    state.runtimeBytes !== undefined &&
+    state.stateBytes !== undefined &&
+    state.cacheBytes !== undefined;
   const details: NonNullable<ComputeCard["details"]> = {
     vm:
       count === 0
@@ -107,10 +110,24 @@ export function computeNodeCard(
             memory: String(state.memoryBytes / 1024 ** 3),
           })
         : undefined,
-    images: state.imageCount?.toString(),
-    runtime: showBytes(state.runtimeBytes),
-    state: showBytes(state.stateBytes),
-    cache: showBytes(state.cacheBytes),
+    images:
+      state.cpus && state.cpus > 0 && state.imageCount !== undefined
+        ? String(state.imageCount)
+        : undefined,
+    diskUsage:
+      state.usedBytes !== undefined
+        ? m.compute_sandbox_disk_usage({
+            used: formatSandboxBytes(state.usedBytes),
+          })
+        : undefined,
+    diskBreakdown: hasBreakdown
+      ? m.compute_sandbox_disk_breakdown({
+          runtime: formatSandboxBytes(state.runtimeBytes),
+          state: formatSandboxBytes(state.stateBytes),
+          cache: formatSandboxBytes(state.cacheBytes),
+        })
+      : undefined,
+    hasCache: (state.cacheBytes ?? 0) > 0,
     errorReason: state.status === "error" ? state.errorReason : undefined,
   };
   if (state.status === "ready") {
@@ -119,11 +136,6 @@ export function computeNodeCard(
       usedBytes: state.usedBytes ?? 0,
       details,
       action: {
-        id: "clear_cache",
-        label: m.compute_sandbox_clear_cache(),
-        hierarchy: "secondary-gray",
-      },
-      secondaryAction: {
         id: "disable",
         label: m.compute_sandbox_disable(),
         hierarchy: "secondary-gray",

@@ -1987,6 +1987,985 @@ defmodule SalixAnalytics.SlackMessageSearchTest do
              search(ctx, %{"query" => "beta_v2_doc", "mode" => "keyword"})
   end
 
+  test "migration 20261231000002 and reconciliation scrub leaked attachment control values from message_search excerpts",
+       ctx do
+    msg_ts = @ts + 820
+
+    payload =
+      Jason.encode!(%{
+        "type" => "message",
+        "text" => "",
+        "attachments" => [
+          %{
+            "text" => "release ok",
+            "fields" => [%{"title" => "env", "value" => "staging"}],
+            "actions" => [
+              %{"type" => "button", "text" => "view", "value" => "internal_route_42"}
+            ]
+          }
+        ]
+      })
+
+    main_row = %{
+      "event_date" => "2020-09-13",
+      "tenant_id" => ctx.tenant,
+      "workspace_id" => "T123",
+      "channel_id" => "C101",
+      "message_ts_us" => msg_ts,
+      "message_ts" => ts(msg_ts),
+      "thread_ts" => "",
+      "version" => 10,
+      "deleted" => false,
+      "actor_kind" => "user",
+      "actor_id" => "U123",
+      "actor_label" => "Alice",
+      "subtype" => "",
+      "text" => "",
+      "body_text" => "",
+      "blocks" => "",
+      "payload" => payload,
+      "observed_ts_us" => msg_ts,
+      "files" => "[]",
+      "file_count" => 0,
+      "reply_count" => 0,
+      "edited_ts" => "",
+      "ingest_source" => "history",
+      "source_write_id" => SystemsRuntime.Proc.uuid()
+    }
+
+    side_row = %{
+      "event_date" => "2020-09-13",
+      "tenant_id" => ctx.tenant,
+      "workspace_id" => "T123",
+      "channel_id" => "C101",
+      "message_ts_us" => msg_ts,
+      "version" => 10,
+      "text" => "",
+      "body_text" => "",
+      "payload" => payload,
+      "observed_ts_us" => msg_ts,
+      "source_write_id" => SystemsRuntime.Proc.uuid()
+    }
+
+    sql!(
+      "INSERT INTO #{ctx.database}.slack_messages FORMAT JSONEachRow\n" <>
+        Jason.encode!(main_row)
+    )
+
+    sql!(
+      "INSERT INTO #{ctx.database}.slack_message_payloads FORMAT JSONEachRow\n" <>
+        Jason.encode!(side_row)
+    )
+
+    run_ch_migration = fn file ->
+      :salix_analytics
+      |> Application.app_dir("priv/clickhouse/migrations")
+      |> Path.join(file)
+      |> File.read!()
+      |> String.replace("{{database}}", ctx.database)
+      |> String.replace(~r/^\s*--.*$/m, "")
+      |> String.split(";", trim: true)
+      |> Enum.map(&String.trim/1)
+      |> Enum.reject(&(&1 == ""))
+      |> Enum.each(&sql!/1)
+    end
+
+    # Reproduce legacy 20261231000001 leaking internal_route_42 into body_text.
+    run_ch_migration.("20261231000001_slack_search_indexes_and_backfill.sql")
+
+    %{"body_text" => leaked_body, "m_id" => m_id_01} =
+      sql!(
+        "SELECT body_text, toString(source_write_id) AS m_id FROM #{ctx.database}.slack_messages FINAL WHERE message_ts_us=#{msg_ts} FORMAT JSONEachRow"
+      )
+      |> String.trim()
+      |> Jason.decode!()
+
+    %{"p_id" => p_id_01} =
+      sql!(
+        "SELECT toString(source_write_id) AS p_id FROM #{ctx.database}.slack_message_payloads FINAL WHERE message_ts_us=#{msg_ts} FORMAT JSONEachRow"
+      )
+      |> String.trim()
+      |> Jason.decode!()
+
+    assert leaked_body =~ "internal_route_42"
+
+    # Seed stale published search document containing the leaked value.
+    seed_published_slice!(
+      ctx,
+      ctx.connect,
+      "C101",
+      msg_ts,
+      10,
+      10,
+      m_id_01,
+      p_id_01,
+      "\n" <> leaked_body
+    )
+
+    assert {:ok, %{"messages" => [_]}} =
+             search(ctx, %{"query" => "internal_route_42", "mode" => "keyword"})
+
+    # Apply 20261231000002 to scrub body_text and rotate source_write_id.
+    run_ch_migration.("20261231000002_scrub_attachment_control_values.sql")
+
+    Repo.query!("DELETE FROM slack_semantic.oban_jobs")
+
+    start_supervised!(
+      {Oban,
+       SalixAnalytics.SlackSemanticQueue.oban_options()
+       |> Keyword.merge(queues: [], plugins: [], testing: :manual)}
+    )
+
+    indexer_pid =
+      start_supervised!(
+        {SalixAnalytics.SlackSemanticIndexer,
+         name: :"scrub_att_indexer_#{SystemsRuntime.Proc.unique_integer([:positive])}",
+         start_delay_ms: 60_000,
+         reconcile_delay_ms: 60_000,
+         reconcile_step_ms: 10,
+         reconcile_rescan_ms: 60_000}
+      )
+
+    send(indexer_pid, :reconcile_sources)
+    _ = :sys.get_state(indexer_pid)
+
+    assert {:ok, :advanced} =
+             SlackSearchSources.dispatch_page(
+               &SalixAnalytics.SlackSemanticQueue.enqueue(&1, &2, "text", &3)
+             )
+
+    queue_pid = start_supervised!(SalixAnalytics.SlackSemanticQueue)
+    send(queue_pid, :refresh)
+    _ = :sys.get_state(queue_pid)
+
+    assert %{success: 1, failure: 0} =
+             Oban.drain_queue(SalixAnalytics.SlackSemanticQueue.Oban, queue: :semantic_text)
+
+    assert {:ok, %{"messages" => [hit]}} =
+             search(ctx, %{"query" => "release", "mode" => "keyword"})
+
+    assert hit["ts"] == ts(msg_ts)
+    assert hit["text"] =~ "release ok"
+    assert hit["text"] =~ "env"
+    assert hit["text"] =~ "staging"
+    assert hit["text"] =~ "view"
+    refute hit["text"] =~ "internal_route_42"
+
+    assert {:ok, %{"messages" => []}} =
+             search(ctx, %{"query" => "internal_route_42", "mode" => "keyword"})
+  end
+
+  test "multipart unmerged parts with wide vectors and 2-gram OCR chunks stay within rank budget, prune idx_chunks_lower on CH 26+, and exclude edited/deleted versions",
+       ctx do
+    # Insert multiple unmerged parts directly into ClickHouse components & documents
+    # to simulate multi-part production layouts without waiting on background merges.
+    sql!("SYSTEM STOP MERGES #{ctx.database}.slack_message_search_components")
+    sql!("SYSTEM STOP MERGES #{ctx.database}.slack_message_search_documents")
+
+    vec_target = [1.0 | List.duplicate(0.0, 255)]
+    vec_noise = [0.0, 1.0 | List.duplicate(0.0, 254)]
+
+    insert_doc = fn ts_us, text, opts ->
+      build_id = Keyword.get_lazy(opts, :build_id, &SystemsRuntime.Proc.uuid/0)
+      seq = Keyword.get(opts, :build_sequence, 1)
+      epoch = Keyword.get(opts, :change_epoch, 1)
+      mid = Keyword.get(opts, :message_identity, "mid_#{ts_us}_#{epoch}")
+      pid = Keyword.get(opts, :payload_identity, "pid_#{ts_us}_#{epoch}")
+      deleted = Keyword.get(opts, :deleted, false)
+
+      row = %{
+        "event_date" => "2026-12-31",
+        "tenant_id" => ctx.tenant,
+        "group_id" => ctx.group,
+        "connect_id" => ctx.connect["connect_id"],
+        "connect_generation" => ctx.connect["connect_generation"],
+        "workspace_id" => ctx.connect["workspace_id"],
+        "channel_id" => "C_MULTI",
+        "message_ts_us" => ts_us,
+        "message_ts" => ts(ts_us),
+        "thread_ts" => "",
+        "actor_id" => "U123",
+        "actor_kind" => "user",
+        "change_epoch" => epoch,
+        "message_identity" => mid,
+        "payload_identity" => pid,
+        "source_version" => epoch,
+        "payload_version" => epoch,
+        "build_id" => build_id,
+        "build_sequence" => seq,
+        "deleted" => deleted,
+        "search_text" => text
+      }
+
+      sql!(
+        "INSERT INTO #{ctx.database}.slack_message_search_documents SETTINGS async_insert=0 FORMAT JSONEachRow\n" <>
+          Jason.encode!(row) <> "\n"
+      )
+    end
+
+    insert_comp = fn ts_us, component, file_id, chunks, kinds, embeddings, opts ->
+      build_id = Keyword.get_lazy(opts, :build_id, &SystemsRuntime.Proc.uuid/0)
+      seq = Keyword.get(opts, :build_sequence, 1)
+      epoch = Keyword.get(opts, :change_epoch, 1)
+      mid = Keyword.get(opts, :message_identity, "mid_#{ts_us}_#{epoch}")
+      pid = Keyword.get(opts, :payload_identity, "pid_#{ts_us}_#{epoch}")
+
+      row = %{
+        "event_date" => "2026-12-31",
+        "tenant_id" => ctx.tenant,
+        "group_id" => ctx.group,
+        "connect_id" => ctx.connect["connect_id"],
+        "connect_generation" => ctx.connect["connect_generation"],
+        "workspace_id" => ctx.connect["workspace_id"],
+        "channel_id" => "C_MULTI",
+        "message_ts_us" => ts_us,
+        "message_ts" => ts(ts_us),
+        "thread_ts" => "",
+        "actor_id" => "U123",
+        "actor_kind" => "user",
+        "component" => component,
+        "change_epoch" => epoch,
+        "message_identity" => mid,
+        "payload_identity" => pid,
+        "source_version" => epoch,
+        "payload_version" => epoch,
+        "build_id" => build_id,
+        "build_sequence" => seq,
+        "file_id" => file_id,
+        "file_epoch" => if(file_id == "", do: 0, else: 1),
+        "chunks" => chunks,
+        "kinds" => kinds,
+        "pages" => List.duplicate(0, length(chunks)),
+        "starts" => List.duplicate(0, length(chunks)),
+        "ends" => List.duplicate(0, length(chunks)),
+        "embeddings" => embeddings
+      }
+
+      sql!(
+        "INSERT INTO #{ctx.database}.slack_message_search_components SETTINGS async_insert=0 FORMAT JSONEachRow\n" <>
+          Jason.encode!(row) <> "\n"
+      )
+    end
+
+    # Seed 4 separate unmerged background noise parts
+    for batch <- 1..4 do
+      base = @ts + batch * 100_000
+
+      doc_lines =
+        Enum.map_join(1..25, "\n", fn i ->
+          ts_us = base + i * 1_000
+
+          Jason.encode!(%{
+            "event_date" => "2026-12-31",
+            "tenant_id" => ctx.tenant,
+            "group_id" => ctx.group,
+            "connect_id" => ctx.connect["connect_id"],
+            "connect_generation" => ctx.connect["connect_generation"],
+            "workspace_id" => ctx.connect["workspace_id"],
+            "channel_id" => "C_MULTI",
+            "message_ts_us" => ts_us,
+            "message_ts" => ts(ts_us),
+            "thread_ts" => "",
+            "actor_id" => "U123",
+            "actor_kind" => "user",
+            "change_epoch" => 1,
+            "message_identity" => "mid_#{ts_us}_1",
+            "payload_identity" => "pid_#{ts_us}_1",
+            "source_version" => 1,
+            "payload_version" => 1,
+            "build_id" => SystemsRuntime.Proc.uuid(),
+            "build_sequence" => 1,
+            "deleted" => false,
+            "search_text" => "background noise batch #{batch} item #{i}"
+          })
+        end)
+
+      comp_lines =
+        Enum.map_join(1..25, "\n", fn i ->
+          ts_us = base + i * 1_000
+
+          Jason.encode!(%{
+            "event_date" => "2026-12-31",
+            "tenant_id" => ctx.tenant,
+            "group_id" => ctx.group,
+            "connect_id" => ctx.connect["connect_id"],
+            "connect_generation" => ctx.connect["connect_generation"],
+            "workspace_id" => ctx.connect["workspace_id"],
+            "channel_id" => "C_MULTI",
+            "message_ts_us" => ts_us,
+            "message_ts" => ts(ts_us),
+            "thread_ts" => "",
+            "actor_id" => "U123",
+            "actor_kind" => "user",
+            "component" => "file:F_NOISE_#{batch}_#{i}",
+            "change_epoch" => 1,
+            "message_identity" => "mid_#{ts_us}_1",
+            "payload_identity" => "pid_#{ts_us}_1",
+            "source_version" => 1,
+            "payload_version" => 1,
+            "build_id" => SystemsRuntime.Proc.uuid(),
+            "build_sequence" => 1,
+            "file_id" => "F_NOISE_#{batch}_#{i}",
+            "file_epoch" => 1,
+            "chunks" => ["无关截图日志内容 #{batch}-#{i}"],
+            "kinds" => ["ocr_text"],
+            "pages" => [0],
+            "starts" => [0],
+            "ends" => [0],
+            "embeddings" => [vec_noise]
+          })
+        end)
+
+      sql!(
+        "INSERT INTO #{ctx.database}.slack_message_search_documents SETTINGS async_insert=0 FORMAT JSONEachRow\n" <>
+          doc_lines <> "\n"
+      )
+
+      sql!(
+        "INSERT INTO #{ctx.database}.slack_message_search_components SETTINGS async_insert=0 FORMAT JSONEachRow\n" <>
+          comp_lines <> "\n"
+      )
+    end
+
+    # Target 1: VAMO migration meeting notes (message_text)
+    ts_vamo = @ts + 900_001
+    insert_doc.(ts_vamo, "VAMO 迁 monoid 会议纪要：本周完成切流", [])
+
+    insert_comp.(
+      ts_vamo,
+      "text:0",
+      "",
+      ["VAMO 迁 monoid 会议纪要"],
+      ["message_text"],
+      [vec_target],
+      []
+    )
+
+    # Target 2: 2-char Chinese screenshot OCR "阿木" + "按复杂度自动选模"
+    ts_ocr = @ts + 900_002
+    insert_doc.(ts_ocr, "附上产品评审截图", [])
+
+    insert_comp.(
+      ts_ocr,
+      "file:F_OCR_AMU",
+      "F_OCR_AMU",
+      ["阿木：建议按复杂度自动选模并标注托管位置"],
+      ["ocr_text"],
+      [vec_target],
+      []
+    )
+
+    # Target 3: Edited message (old epoch had "旧词幽灵", new epoch replaced it)
+    ts_edited = @ts + 900_003
+    insert_doc.(ts_edited, "旧词幽灵 old body", build_sequence: 1, change_epoch: 1)
+
+    insert_comp.(
+      ts_edited,
+      "file:F_EDIT",
+      "F_EDIT",
+      ["旧词幽灵 old ocr"],
+      ["ocr_text"],
+      [vec_target],
+      build_sequence: 1,
+      change_epoch: 1
+    )
+
+    insert_doc.(ts_edited, "新正文已替换", build_sequence: 2, change_epoch: 2)
+
+    insert_comp.(
+      ts_edited,
+      "file:F_EDIT",
+      "F_EDIT",
+      ["新附件已替换"],
+      ["ocr_text"],
+      [vec_noise],
+      build_sequence: 2,
+      change_epoch: 2
+    )
+
+    # Target 4: Deleted message (should never appear in keyword or semantic)
+    ts_deleted = @ts + 900_004
+    insert_doc.(ts_deleted, "已删幽灵文本", build_sequence: 1, change_epoch: 1, deleted: false)
+
+    insert_comp.(
+      ts_deleted,
+      "file:F_DEL",
+      "F_DEL",
+      ["已删幽灵截图"],
+      ["ocr_text"],
+      [vec_target],
+      build_sequence: 1,
+      change_epoch: 1
+    )
+
+    insert_doc.(ts_deleted, "", build_sequence: 2, change_epoch: 2, deleted: true)
+
+    # Target 5: Keyword-only positive (noise vector so semantic cannot rank it first)
+    ts_kw_only = @ts + 900_005
+    insert_doc.(ts_kw_only, "仅关键词命中正文 kw_only_token_9918", [])
+
+    insert_comp.(
+      ts_kw_only,
+      "file:F_KW_ONLY",
+      "F_KW_ONLY",
+      ["仅关键词命中附件 kw_att_token_9918"],
+      ["ocr_text"],
+      [vec_noise],
+      []
+    )
+
+    # Target 6: Greek sigma ΣΣ case-folding regression (both message_text and ocr_text)
+    ts_sigma_doc = @ts + 900_006
+    insert_doc.(ts_sigma_doc, "Greek ΣΣ document marker", [])
+
+    insert_comp.(
+      ts_sigma_doc,
+      "text:0",
+      "",
+      ["Greek ΣΣ document marker"],
+      ["message_text"],
+      [vec_noise],
+      []
+    )
+
+    ts_sigma_ocr = @ts + 900_007
+    insert_doc.(ts_sigma_ocr, "attachment wrapper", [])
+
+    insert_comp.(
+      ts_sigma_ocr,
+      "file:F_SIGMA",
+      "F_SIGMA",
+      ["Greek ΣΣ ocr marker"],
+      ["ocr_text"],
+      [vec_noise],
+      []
+    )
+
+    scope_id = %{tenant_id: ctx.tenant, group_id: ctx.group}
+    connects = [ctx.connect]
+
+    base_req = %{
+      "mode" => "hybrid",
+      "kind" => "",
+      "oldest" => 0,
+      "latest" => @ts + 2_000_000,
+      "workspace" => "",
+      "channel" => "",
+      "sender" => ""
+    }
+
+    # 1) All 3 production queries succeed in default hybrid mode without :read_over_budget
+    for {query, expected_ts} <- [
+          {"VAMO", ts_vamo},
+          {"阿木", ts_ocr},
+          {"按复杂度自动选模", ts_ocr}
+        ] do
+      assert {:ok, hits} =
+               SlackMessageSearch.candidates(
+                 scope_id,
+                 connects,
+                 Map.put(base_req, "query", query)
+               )
+
+      hit_ts = Enum.map(hits, & &1["message_ts_us"])
+
+      assert expected_ts in hit_ts,
+             "expected #{expected_ts} for query #{inspect(query)}, got #{inspect(hit_ts)}"
+
+      refute ts_deleted in hit_ts
+    end
+
+    # 2) Independent keyword positives (noise vector) for both document and attachment
+    assert {:ok, [kw_doc_hit]} =
+             SlackMessageSearch.candidates(
+               scope_id,
+               connects,
+               Map.merge(base_req, %{"query" => "kw_only_token_9918", "mode" => "keyword"})
+             )
+
+    assert kw_doc_hit["message_ts_us"] == ts_kw_only
+    assert kw_doc_hit["component"] == "lexical"
+
+    assert {:ok, [kw_att_hit]} =
+             SlackMessageSearch.candidates(
+               scope_id,
+               connects,
+               Map.merge(base_req, %{"query" => "kw_att_token_9918", "mode" => "keyword"})
+             )
+
+    assert kw_att_hit["message_ts_us"] == ts_kw_only
+    assert kw_att_hit["component"] == "file:F_KW_ONLY"
+
+    # 3) Independent semantic positive with kind="ocr_text" (hits ocr_text, excludes message_text)
+    assert {:ok, sem_ocr_hits} =
+             SlackMessageSearch.candidates(
+               scope_id,
+               connects,
+               Map.merge(base_req, %{
+                 "query" => "ocr semantic check",
+                 "mode" => "semantic",
+                 "kind" => "ocr_text"
+               })
+             )
+
+    sem_ocr_ts = Enum.map(sem_ocr_hits, & &1["message_ts_us"])
+    assert ts_ocr in sem_ocr_ts
+    refute ts_vamo in sem_ocr_ts
+    refute ts_deleted in sem_ocr_ts
+
+    # 4) Edited old term & deleted message return 0 false hits, while edited NEW versions are recalled
+    for stale_query <- ["旧词幽灵", "已删幽灵"] do
+      assert {:ok, kw_hits} =
+               SlackMessageSearch.candidates(
+                 scope_id,
+                 connects,
+                 Map.merge(base_req, %{"query" => stale_query, "mode" => "keyword"})
+               )
+
+      assert kw_hits == []
+    end
+
+    for fresh_query <- ["新正文已替换", "新附件已替换"] do
+      assert {:ok, [fresh_hit]} =
+               SlackMessageSearch.candidates(
+                 scope_id,
+                 connects,
+                 Map.merge(base_req, %{"query" => fresh_query, "mode" => "keyword"})
+               )
+
+      assert fresh_hit["message_ts_us"] == ts_edited
+    end
+
+    # 5) Greek ΣΣ and combining grapheme AΣ\u0301 exact match regression on both document and OCR attachment (CH 25.3 + 27.1)
+    assert {:ok, sigma_hits} =
+             SlackMessageSearch.candidates(
+               scope_id,
+               connects,
+               Map.merge(base_req, %{"query" => "ΣΣ", "mode" => "keyword"})
+             )
+
+    sigma_ts = Enum.map(sigma_hits, & &1["message_ts_us"])
+    assert ts_sigma_doc in sigma_ts
+    assert ts_sigma_ocr in sigma_ts
+
+    ts_comb_doc = @ts + 900_007
+    ts_comb_ocr = @ts + 900_008
+    comb_m_doc = SystemsRuntime.Proc.uuid()
+    comb_p_doc = SystemsRuntime.Proc.uuid()
+    comb_m_ocr = SystemsRuntime.Proc.uuid()
+    comb_p_ocr = SystemsRuntime.Proc.uuid()
+
+    comb_docs = [
+      %{
+        "event_date" => "2026-08-01",
+        "tenant_id" => ctx.tenant,
+        "group_id" => ctx.group,
+        "connect_id" => ctx.connect["connect_id"],
+        "connect_generation" => "generation-1",
+        "workspace_id" => "T123",
+        "channel_id" => "C101",
+        "message_ts_us" => ts_comb_doc,
+        "message_ts" => ts(ts_comb_doc),
+        "thread_ts" => "",
+        "actor_id" => "U123",
+        "actor_kind" => "user",
+        "change_epoch" => 1,
+        "message_identity" => comb_m_doc,
+        "payload_identity" => comb_p_doc,
+        "source_version" => ts_comb_doc,
+        "payload_version" => ts_comb_doc,
+        "build_id" => SystemsRuntime.Proc.uuid(),
+        "build_sequence" => 1,
+        "deleted" => false,
+        "search_text" => "combining grapheme doc AΣ\u0301 needle"
+      },
+      %{
+        "event_date" => "2026-08-01",
+        "tenant_id" => ctx.tenant,
+        "group_id" => ctx.group,
+        "connect_id" => ctx.connect["connect_id"],
+        "connect_generation" => "generation-1",
+        "workspace_id" => "T123",
+        "channel_id" => "C101",
+        "message_ts_us" => ts_comb_ocr,
+        "message_ts" => ts(ts_comb_ocr),
+        "thread_ts" => "",
+        "actor_id" => "U123",
+        "actor_kind" => "user",
+        "change_epoch" => 1,
+        "message_identity" => comb_m_ocr,
+        "payload_identity" => comb_p_ocr,
+        "source_version" => ts_comb_ocr,
+        "payload_version" => ts_comb_ocr,
+        "build_id" => SystemsRuntime.Proc.uuid(),
+        "build_sequence" => 1,
+        "deleted" => false,
+        "search_text" => "combining grapheme attachment host"
+      }
+    ]
+
+    comb_comp = %{
+      "event_date" => "2026-08-01",
+      "tenant_id" => ctx.tenant,
+      "group_id" => ctx.group,
+      "connect_id" => ctx.connect["connect_id"],
+      "connect_generation" => "generation-1",
+      "workspace_id" => "T123",
+      "channel_id" => "C101",
+      "message_ts_us" => ts_comb_ocr,
+      "message_ts" => ts(ts_comb_ocr),
+      "thread_ts" => "",
+      "actor_id" => "U123",
+      "actor_kind" => "user",
+      "component" => "file:FCOMB",
+      "change_epoch" => 1,
+      "message_identity" => comb_m_ocr,
+      "payload_identity" => comb_p_ocr,
+      "source_version" => ts_comb_ocr,
+      "payload_version" => ts_comb_ocr,
+      "build_id" => SystemsRuntime.Proc.uuid(),
+      "build_sequence" => 1,
+      "file_id" => "FCOMB",
+      "file_epoch" => 1,
+      "chunks" => ["ocr slide AΣ\u0301 chart"],
+      "kinds" => ["ocr_text"],
+      "pages" => [1],
+      "starts" => [0],
+      "ends" => [0],
+      "embeddings" => [[0.0 | List.duplicate(0.0, 255)]]
+    }
+
+    sql!(
+      "INSERT INTO #{ctx.database}.slack_message_search_documents FORMAT JSONEachRow\n" <>
+        Enum.map_join(comb_docs, "\n", &Jason.encode!/1)
+    )
+
+    sql!(
+      "INSERT INTO #{ctx.database}.slack_message_search_components FORMAT JSONEachRow\n" <>
+        Jason.encode!(comb_comp)
+    )
+
+    assert {:ok, comb_hits} =
+             SlackMessageSearch.candidates(
+               scope_id,
+               connects,
+               Map.merge(base_req, %{"query" => "AΣ\u0301", "mode" => "keyword"})
+             )
+
+    comb_ts = Enum.map(comb_hits, & &1["message_ts_us"])
+    assert ts_comb_doc in comb_ts
+    assert ts_comb_ocr in comb_ts
+
+    # 6) Semantic ranking & deterministic tie-break (distance ASC, message_ts_us DESC)
+    assert {:ok, sem_hits} =
+             SlackMessageSearch.candidates(
+               scope_id,
+               connects,
+               Map.merge(base_req, %{"query" => "semantic check", "mode" => "semantic"})
+             )
+
+    sem_ts = Enum.map(sem_hits, & &1["message_ts_us"])
+    assert ts_vamo in sem_ts
+    assert ts_ocr in sem_ts
+    refute ts_deleted in sem_ts
+
+    # ts_ocr (900_002) and ts_vamo (900_001) share identical vec_target distance 0.0 -> newer ts_ocr ranks first
+    assert Enum.find_index(sem_ts, &(&1 == ts_ocr)) < Enum.find_index(sem_ts, &(&1 == ts_vamo))
+
+    # 3) On ClickHouse 26+, verify EXPLAIN indexes = 1 prunes granules via idx_chunks_lower for 2-char "阿木"
+    ch_major =
+      sql!("SELECT version() FORMAT TabSeparated")
+      |> String.trim()
+      |> String.split(".")
+      |> hd()
+      |> String.to_integer()
+
+    if ch_major >= 26 do
+      explain =
+        sql!("""
+        EXPLAIN indexes = 1
+        SELECT connect_id, workspace_id, channel_id, message_ts_us, component
+        FROM #{ctx.database}.slack_message_search_components
+        PREWHERE tenant_id = '#{ctx.tenant}' AND group_id = '#{ctx.group}'
+          AND file_id != ''
+        WHERE lowerUTF8(arrayStringConcat(chunks, ' ')) LIKE '%阿木%'
+          AND arrayExists(c -> positionCaseInsensitiveUTF8(c, '阿木') > 0, chunks)
+        """)
+
+      assert explain =~ "idx_chunks_lower"
+      assert explain =~ ~r/Granules:\s*1\/\d+/
+    end
+  end
+
+  test "10+ unmerged wide-row parts trip 8 MiB byte budget on old unprefiltered FINAL query while production keyword prefilter and default hybrid message_search succeed",
+       ctx do
+    sql!("SYSTEM STOP MERGES #{ctx.database}.slack_message_search_components")
+
+    on_exit(fn ->
+      try do
+        sql!("SYSTEM START MERGES #{ctx.database}.slack_message_search_components")
+      rescue
+        _ -> :ok
+      end
+    end)
+
+    # 10 unmerged parts x 250 wide rows (~12 KB chunks + 256-dim vector each) ~= 35 MiB uncompressed
+    filler_chunk = String.duplicate("quarterly operational telemetry payload without match ", 220)
+    filler_vec = [0.0, 1.0 | List.duplicate(0.0, 254)]
+
+    for part_idx <- 1..10 do
+      rows =
+        for i <- 1..250 do
+          ts_us = @ts + 1_000_000 + part_idx * 1_000 + i
+          mid = SystemsRuntime.Proc.uuid()
+          pid = SystemsRuntime.Proc.uuid()
+
+          %{
+            "event_date" => "2026-06-01",
+            "tenant_id" => ctx.tenant,
+            "group_id" => ctx.group,
+            "connect_id" => ctx.connect["connect_id"],
+            "connect_generation" => ctx.connect["connect_generation"],
+            "workspace_id" => "T123",
+            "channel_id" => "C101",
+            "message_ts_us" => ts_us,
+            "message_ts" => ts(ts_us),
+            "thread_ts" => "",
+            "actor_id" => "U123",
+            "actor_kind" => "user",
+            "component" => "file:FWIDE_#{part_idx}_#{i}",
+            "change_epoch" => 1,
+            "message_identity" => mid,
+            "payload_identity" => pid,
+            "source_version" => ts_us,
+            "payload_version" => ts_us,
+            "build_id" => SystemsRuntime.Proc.uuid(),
+            "build_sequence" => 1,
+            "file_id" => "FWIDE_#{part_idx}_#{i}",
+            "file_epoch" => 1,
+            "chunks" => [filler_chunk],
+            "kinds" => ["ocr_text"],
+            "pages" => [1],
+            "starts" => [0],
+            "ends" => [0],
+            "embeddings" => [filler_vec]
+          }
+        end
+
+      sql!(
+        "INSERT INTO #{ctx.database}.slack_message_search_components SETTINGS async_insert=0 FORMAT JSONEachRow\n" <>
+          Enum.map_join(rows, "\n", &Jason.encode!/1)
+      )
+    end
+
+    # Seed 3 production-like messages via write! + SlackSearchSources.publish (Part 11)
+    ts_vamo = @ts + 2_000_001
+    ts_amu = @ts + 2_000_002
+    ts_model = @ts + 2_000_003
+    target_vec = [1.0 | List.duplicate(0.0, 255)]
+
+    :ok = SlackSearchCatalog.remember_channels(ctx.connect, ["C101"])
+
+    seed_wide_target = fn ts_us, body, file_id, ocr_text ->
+      files = if file_id, do: [%{"id" => file_id, "name" => "#{file_id}.png"}], else: []
+      row = write!(ctx, "C101", ts_us, body, files)
+      mid = row["source_write_id"]
+
+      pid =
+        case sql!(
+               "SELECT toString(source_write_id) AS source_write_id FROM #{ctx.database}.slack_message_payloads FINAL WHERE tenant_id='#{ctx.tenant}' AND channel_id='C101' AND message_ts_us=#{ts_us} FORMAT JSONEachRow"
+             )
+             |> String.trim() do
+          "" -> "absent"
+          line -> Jason.decode!(line)["source_write_id"]
+        end
+
+      doc_build = SystemsRuntime.Proc.uuid()
+
+      doc = %{
+        "event_date" => "2026-08-01",
+        "tenant_id" => ctx.tenant,
+        "group_id" => ctx.group,
+        "connect_id" => ctx.connect["connect_id"],
+        "connect_generation" => ctx.connect["connect_generation"],
+        "workspace_id" => "T123",
+        "channel_id" => "C101",
+        "message_ts_us" => ts_us,
+        "message_ts" => ts(ts_us),
+        "thread_ts" => "",
+        "actor_id" => "U123",
+        "actor_kind" => "user",
+        "change_epoch" => 1,
+        "message_identity" => mid,
+        "payload_identity" => pid,
+        "source_version" => 1,
+        "payload_version" => 1,
+        "build_id" => doc_build,
+        "build_sequence" => 1,
+        "deleted" => false,
+        "search_text" => body
+      }
+
+      sql!(
+        "INSERT INTO #{ctx.database}.slack_message_search_documents SETTINGS async_insert=0 FORMAT JSONEachRow\n" <>
+          Jason.encode!(doc)
+      )
+
+      comp_build = SystemsRuntime.Proc.uuid()
+
+      comp = %{
+        "event_date" => "2026-08-01",
+        "tenant_id" => ctx.tenant,
+        "group_id" => ctx.group,
+        "connect_id" => ctx.connect["connect_id"],
+        "connect_generation" => ctx.connect["connect_generation"],
+        "workspace_id" => "T123",
+        "channel_id" => "C101",
+        "message_ts_us" => ts_us,
+        "message_ts" => ts(ts_us),
+        "thread_ts" => "",
+        "actor_id" => "U123",
+        "actor_kind" => "user",
+        "component" => if(file_id, do: "file:#{file_id}", else: "text:0"),
+        "change_epoch" => 1,
+        "message_identity" => mid,
+        "payload_identity" => pid,
+        "source_version" => 1,
+        "payload_version" => 1,
+        "build_id" => comp_build,
+        "build_sequence" => 1,
+        "file_id" => file_id || "",
+        "file_epoch" => 0,
+        "chunks" => [ocr_text || body],
+        "kinds" => [if(file_id, do: "ocr_text", else: "message_text")],
+        "pages" => [1],
+        "starts" => [0],
+        "ends" => [0],
+        "embeddings" => [target_vec]
+      }
+
+      sql!(
+        "INSERT INTO #{ctx.database}.slack_message_search_components SETTINGS async_insert=0 FORMAT JSONEachRow\n" <>
+          Jason.encode!(comp)
+      )
+
+      :ok =
+        SlackSearchSources.publish(%{
+          "tenant_id" => ctx.tenant,
+          "group_id" => ctx.group,
+          "connect_id" => ctx.connect["connect_id"],
+          "connect_generation" => ctx.connect["connect_generation"],
+          "workspace_id" => "T123",
+          "channel_id" => "C101",
+          "message_ts_us" => ts_us,
+          "component" => "lexical",
+          "file_id" => "",
+          "change_epoch" => 1,
+          "build_sequence" => 1,
+          "build_id" => doc_build,
+          "message_identity" => mid,
+          "payload_identity" => pid,
+          "unit_count" => 1
+        })
+
+      :ok =
+        SlackSearchSources.publish(%{
+          "tenant_id" => ctx.tenant,
+          "group_id" => ctx.group,
+          "connect_id" => ctx.connect["connect_id"],
+          "connect_generation" => ctx.connect["connect_generation"],
+          "workspace_id" => "T123",
+          "channel_id" => "C101",
+          "message_ts_us" => ts_us,
+          "component" => if(file_id, do: "file:#{file_id}", else: "text:0"),
+          "file_id" => file_id || "",
+          "file_epoch" => 0,
+          "change_epoch" => 1,
+          "build_sequence" => 1,
+          "build_id" => comp_build,
+          "message_identity" => mid,
+          "payload_identity" => pid,
+          "unit_count" => 1
+        })
+    end
+
+    seed_wide_target.(ts_vamo, "VAMO 迁 monoid OR 会议 OR 纪要：今晚 18:00 切流", nil, nil)
+    seed_wide_target.(ts_amu, "白板讨论截图", "F_WIDE_AMU", "阿木：保留 256MiB 内存上限与 2-gram 索引")
+    seed_wide_target.(ts_model, "路由策略附图", "F_WIDE_MOD", "按复杂度自动选模 OR 托管位置：自动选模")
+
+    ch_major =
+      sql!("SELECT version() FORMAT TabSeparated")
+      |> String.trim()
+      |> String.split(".")
+      |> hd()
+      |> String.to_integer()
+
+    # 1) Old unprefiltered FINAL scan MUST fail with Code: 307 (:read_over_budget) under 8 MiB on both CH 25.3 and CH 27.1
+    old_sql = """
+    SELECT connect_id, workspace_id, channel_id, message_ts_us, component
+    FROM {{database}}.slack_message_search_components FINAL
+    PREWHERE tenant_id={tenant_id:String} AND group_id={group_id:String}
+      AND file_id != ''
+    WHERE arrayExists(c -> positionCaseInsensitiveUTF8(c, {query:String}) > 0, chunks)
+    LIMIT 100 FORMAT JSONEachRow
+    """
+
+    assert {:error, :read_over_budget} =
+             SalixAnalytics.SlackSemanticIndex.query(
+               old_sql,
+               [
+                 {"param_tenant_id", ctx.tenant},
+                 {"param_group_id", ctx.group},
+                 {"param_query", "阿木"}
+               ],
+               100,
+               max_bytes_to_read: 8_388_608,
+               max_rows_to_read: 8_388_608,
+               max_threads: 2,
+               max_memory_usage: 256 * 1024 * 1024
+             )
+
+    # 2) Production SlackMessageSearchIndex.candidates/6:
+    #    - On CH 26+, idx_chunks_lower prunes 10/11 filler parts so it succeeds under the same 8 MiB budget.
+    #    - On CH 25.3 (where ngrambf_v1 does not prune multi-byte CJK LIKE on arrayStringConcat), single-pass prefilter succeeds under 40 MiB.
+    prod_byte_budget = if ch_major >= 26, do: 8_388_608, else: 40_000_000
+    scope_id = %{tenant_id: ctx.tenant, group_id: ctx.group}
+    connects = [ctx.connect]
+
+    assert {:ok, [amu_hit]} =
+             SlackMessageSearchIndex.candidates(
+               scope_id,
+               connects,
+               "阿木",
+               nil,
+               %{
+                 mode: :keyword,
+                 kind: "",
+                 oldest: 0,
+                 latest: @ts + 3_000_000,
+                 workspace: "",
+                 channel: "",
+                 sender: ""
+               },
+               100,
+               max_bytes_to_read: prod_byte_budget
+             )
+
+    assert amu_hit["message_ts_us"] == ts_amu
+
+    # 3) Real Provider.call_api(..., "slack.message_search", ...) default hybrid on all 3 production queries ranks expected message first
+    for {q, expected_ts} <- [
+          {"VAMO 迁 monoid OR 会议 OR 纪要", ts_vamo},
+          {"阿木", ts_amu},
+          {"按复杂度自动选模 OR 托管位置", ts_model}
+        ] do
+      assert {:ok, %{"messages" => [first | _]}} =
+               search(ctx, %{"query" => q, "count" => 10})
+
+      assert first["ts"] == ts(expected_ts)
+    end
+  end
+
   defp search(ctx, params),
     do: Provider.call_api(ctx.a, "slack", "slack.message_search", %{"params" => params})
 

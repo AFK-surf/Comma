@@ -8,7 +8,7 @@ import "comma_core"
 fn dtn_notice(b : Bridge) -> comma_app_state::Notice {
   match b.model.ui.notice.get() {
     Some(n) => n
-    None => comma_app_state::Notice::{ serial: 0, title: "", title_zh: "", detail: "", detail_zh: "", tone: comma_app_state::NoticeTone::NoticeInfo, said: "", said_args: [], actions: [], tertiary: [], key: "", stays: false, said_detail: "", person: ("", ""), file_name: "", progress: None }
+    None => comma_app_state::Notice::{ serial: 0, title: "", title_zh: "", detail: "", detail_zh: "", tone: comma_app_state::NoticeTone::NoticeInfo, said: "", said_args: [], actions: [], tertiary: [], key: "", stays: false, said_detail: "", said_detail_args: [], closed: None, person: ("", ""), file_name: "", progress: None }
   }
 }
 
@@ -118,6 +118,8 @@ test "Drive shown in a Standard workspace tells the desktop's node host, and lea
   b.act(comma_app_state::AppAction::TypeEmail("lin@example.com"))
   b.act(comma_app_state::AppAction::SubmitEmail)
   b.act(comma_app_state::AppAction::TypeCode("424242"))
+  app.host.cmd(comma_core::CoreCmd::DriveNodeReady("key:dev-1", "", "Studio"))
+  b.sync()
   debug_assert(told.length() == 0, "not before Drive is shown")
   b.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Place(comma_app_state::Nav::Drive)))
   debug_assert(told == [true], "Drive shown")
@@ -130,6 +132,7 @@ test "Drive shown in a Standard workspace tells the desktop's node host, and lea
   debug_assert(told == [true, false, true], "shown again")
   // (the workspace worked in may not use this computer's Drive (what the core's grant says of it, set here directly))
   b.model.workspace_local_drive.set(false)
+  b.model.workspace_shows_local_node.set(false)
   b.local_drive_seen_from_model(comma_app_state::Route::Place(comma_app_state::Nav::Drive))
   debug_assert(told == [true, false, true, false], "a workspace without the grant never uses this device's node")
   b.assert_current()

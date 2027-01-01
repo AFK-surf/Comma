@@ -2223,4 +2223,388 @@ defmodule CommaWeb.RecommendationGoogleMemberSourceTest do
       {:DOWN, ^worker_ref, :process, ^worker_pid, _reason} -> :ok
     end
   end
+
+  test "Gmail historyId incremental sync, fallbacks, and partial 429 cursor freeze" do
+    now = SystemsClock.utc_now()
+    now_ms = DateTime.to_unix(now, :millisecond)
+    at = fn minutes -> now_ms - minutes * 60_000 end
+
+    # 1. Full read records :source_sync_cursor when clean, and omits it when a thread hits 429.
+    clean_full_routes = [
+      {@gmail <> "/profile",
+       {:ok, %{"emailAddress" => "member@example.com", "historyId" => "1000"}}},
+      {@gmail <> "/threads",
+       fn q ->
+         if q["q"] =~ "in:inbox" and not (q["q"] =~ "is:important"),
+           do: {:ok, %{"threads" => [%{"id" => "t1"}]}},
+           else: {:ok, %{}}
+       end},
+      {@gmail <> "/threads/t1",
+       thread("t1", [mail("m1", at.(10), ~w(INBOX UNREAD), "First mail")])},
+      {@gmail <> "/messages", {:ok, %{}}}
+    ]
+
+    assert {:ok, full_data, _} = Source.read("gmail", request(clean_full_routes), now)
+
+    assert full_data[:source_sync_cursor] == %{
+             "gmailHistoryId" => "1000",
+             "mailbox" => "member@example.com",
+             "fullSyncAt" => now_ms
+           }
+
+    partial_429_full_routes = [
+      {@gmail <> "/profile",
+       {:ok, %{"emailAddress" => "member@example.com", "historyId" => "1005"}}},
+      {@gmail <> "/threads",
+       fn q ->
+         if q["q"] =~ "in:inbox" and not (q["q"] =~ "is:important"),
+           do: {:ok, %{"threads" => [%{"id" => "t1"}, %{"id" => "t2"}]}},
+           else: {:ok, %{}}
+       end},
+      {@gmail <> "/threads/t1",
+       thread("t1", [mail("m1", at.(10), ~w(INBOX UNREAD), "First mail")])},
+      {@gmail <> "/threads/t2", {:error, {:member_provider_http, 429, 3_000}}},
+      {@gmail <> "/messages", {:ok, %{}}}
+    ]
+
+    assert {:ok, partial_full_data, _} =
+             Source.read("gmail", request(partial_429_full_routes), now)
+
+    refute Map.has_key?(partial_full_data, :source_sync_cursor)
+
+    cursor = %{
+      "gmailHistoryId" => "1000",
+      "mailbox" => "member@example.com",
+      "fullSyncAt" => now_ms - 5 * 60_000
+    }
+
+    # 2. Incremental empty history: exactly 2 Gmail API calls, advances historyId.
+    empty_calls = start_supervised!({Agent, fn -> 0 end}, id: :inc_empty_calls)
+
+    empty_req = fn method, url, opts ->
+      Agent.update(empty_calls, &(&1 + 1))
+
+      request([
+        {@gmail <> "/profile",
+         {:ok, %{"emailAddress" => "member@example.com", "historyId" => "1020"}}},
+        {@gmail <> "/history", {:ok, %{"historyId" => "1020"}}}
+      ]).(method, url, opts)
+    end
+
+    assert {:ok, empty_data, _} = Source.read("gmail", empty_req, now, sync_cursor: cursor)
+    assert Agent.get(empty_calls, & &1) == 2
+    assert empty_data["messages"] == []
+    assert empty_data[:source_incremental] == true
+    assert empty_data[:source_removed_thread_ids] == []
+    assert empty_data[:source_sync_cursor]["gmailHistoryId"] == "1020"
+
+    # 3. Incremental 1 new message: exactly 3 Gmail API calls.
+    new_calls = start_supervised!({Agent, fn -> 0 end}, id: :inc_new_calls)
+
+    new_req = fn method, url, opts ->
+      Agent.update(new_calls, &(&1 + 1))
+
+      request([
+        {@gmail <> "/profile",
+         {:ok, %{"emailAddress" => "member@example.com", "historyId" => "1030"}}},
+        {@gmail <> "/history",
+         {:ok,
+          %{
+            "historyId" => "1030",
+            "history" => [
+              %{"messagesAdded" => [%{"message" => %{"id" => "m2", "threadId" => "t_new"}}]}
+            ]
+          }}},
+        {@gmail <> "/threads/t_new",
+         thread("t_new", [mail("m2", at.(1), ~w(INBOX UNREAD), "New arrival")])}
+      ]).(method, url, opts)
+    end
+
+    assert {:ok, inc_new, _} = Source.read("gmail", new_req, now, sync_cursor: cursor)
+    assert Agent.get(new_calls, & &1) == 3
+    assert inc_new[:source_incremental] == true
+    assert Enum.map(inc_new["messages"], & &1["messageId"]) == ["m2"]
+    assert inc_new[:source_removed_thread_ids] == []
+    assert inc_new[:source_sync_cursor]["gmailHistoryId"] == "1030"
+
+    # 4. Incremental archived/replied thread and 404 deleted thread appear in :source_removed_thread_ids.
+    removed_req =
+      request([
+        {@gmail <> "/profile",
+         {:ok, %{"emailAddress" => "member@example.com", "historyId" => "1040"}}},
+        {@gmail <> "/history",
+         {:ok,
+          %{
+            "historyId" => "1040",
+            "history" => [
+              %{
+                "labelsRemoved" => [%{"message" => %{"id" => "m1", "threadId" => "t_archived"}}],
+                "messagesDeleted" => [%{"message" => %{"id" => "m9", "threadId" => "t_deleted"}}]
+              }
+            ]
+          }}},
+        {@gmail <> "/threads/t_archived",
+         thread("t_archived", [mail("m1", at.(10), ~w(SENT), "Replied and archived")])},
+        {@gmail <> "/threads/t_deleted", {:error, {:member_provider_http, 404}}}
+      ])
+
+    assert {:ok, inc_rem, _} = Source.read("gmail", removed_req, now, sync_cursor: cursor)
+    assert inc_rem["messages"] == []
+    assert Enum.sort(inc_rem[:source_removed_thread_ids]) == ["t_archived", "t_deleted"]
+    assert inc_rem[:source_sync_cursor]["gmailHistoryId"] == "1040"
+
+    # 5. Incremental affected thread 429: keeps readable sibling, warns, and DOES NOT advance historyId.
+    partial_inc_req =
+      request([
+        {@gmail <> "/profile",
+         {:ok, %{"emailAddress" => "member@example.com", "historyId" => "1050"}}},
+        {@gmail <> "/history",
+         {:ok,
+          %{
+            "historyId" => "1050",
+            "history" => [
+              %{
+                "messagesAdded" => [
+                  %{"message" => %{"id" => "m_ok", "threadId" => "t_ok"}},
+                  %{"message" => %{"id" => "m_429", "threadId" => "t_429"}}
+                ]
+              }
+            ]
+          }}},
+        {@gmail <> "/threads/t_ok",
+         thread("t_ok", [mail("m_ok", at.(1), ~w(INBOX UNREAD), "Readable")])},
+        {@gmail <> "/threads/t_429", {:error, {:member_provider_http, 429, 5_000}}}
+      ])
+
+    assert {:ok, inc_partial, _} = Source.read("gmail", partial_inc_req, now, sync_cursor: cursor)
+    assert Enum.map(inc_partial["messages"], & &1["messageId"]) == ["m_ok"]
+    assert inc_partial[:source_warnings] == [{:member_provider_http, 429, 5_000}]
+    assert inc_partial[:source_sync_cursor]["gmailHistoryId"] == "1000"
+
+    # 6. history.list 404 -> falls back to full sync.
+    fallback_404_req =
+      request([
+        {@gmail <> "/profile",
+         {:ok, %{"emailAddress" => "member@example.com", "historyId" => "2000"}}},
+        {@gmail <> "/history", {:error, {:member_provider_http, 404}}},
+        {@gmail <> "/threads",
+         fn q ->
+           if q["q"] =~ "in:inbox" and not (q["q"] =~ "is:important"),
+             do: {:ok, %{"threads" => [%{"id" => "t_full"}]}},
+             else: {:ok, %{}}
+         end},
+        {@gmail <> "/threads/t_full",
+         thread("t_full", [mail("m_full", at.(5), ~w(INBOX UNREAD), "Full fallback")])},
+        {@gmail <> "/messages", {:ok, %{}}}
+      ])
+
+    assert {:ok, fb_404, _} = Source.read("gmail", fallback_404_req, now, sync_cursor: cursor)
+    refute fb_404[:source_incremental] == true
+    assert Enum.map(fb_404["messages"], & &1["messageId"]) == ["m_full"]
+    assert fb_404[:source_sync_cursor]["gmailHistoryId"] == "2000"
+    assert fb_404[:source_sync_cursor]["fullSyncAt"] == now_ms
+
+    # 7. history.list 429 -> NEVER falls back to full sync; returns error directly.
+    threads_called = start_supervised!({Agent, fn -> false end}, id: :inc_429_no_fallback)
+
+    req_429 = fn method, url, opts ->
+      if String.contains?(url, "/threads"), do: Agent.update(threads_called, fn _ -> true end)
+
+      request([
+        {@gmail <> "/profile",
+         {:ok, %{"emailAddress" => "member@example.com", "historyId" => "1060"}}},
+        {@gmail <> "/history", {:error, {:member_provider_http, 429, 8_000}}}
+      ]).(method, url, opts)
+    end
+
+    assert {:error, {:member_provider_http, 429, 8_000}} =
+             Source.read("gmail", req_429, now, sync_cursor: cursor)
+
+    refute Agent.get(threads_called, & &1)
+
+    # 8. > 60 minutes since fullSyncAt -> automatically runs full sync.
+    stale_cursor = %{cursor | "fullSyncAt" => now_ms - 61 * 60_000}
+
+    assert {:ok, stale_res, _} =
+             Source.read("gmail", request(clean_full_routes), now, sync_cursor: stale_cursor)
+
+    refute stale_res[:source_incremental] == true
+
+    # 9. Mailbox changed -> automatically falls back to full sync.
+    changed_mb_cursor = %{cursor | "mailbox" => "other@example.com"}
+
+    assert {:ok, mb_res, _} =
+             Source.read("gmail", request(clean_full_routes), now, sync_cursor: changed_mb_cursor)
+
+    refute mb_res[:source_incremental] == true
+    assert mb_res[:source_sync_cursor]["mailbox"] == "member@example.com"
+
+    # 10. > 20 unique affected threads -> automatically falls back to full sync.
+    many_entries =
+      for i <- 1..21 do
+        %{"messagesAdded" => [%{"message" => %{"id" => "m_#{i}", "threadId" => "t_#{i}"}}]}
+      end
+
+    many_req =
+      request([
+        {@gmail <> "/profile",
+         {:ok, %{"emailAddress" => "member@example.com", "historyId" => "3000"}}},
+        {@gmail <> "/history", {:ok, %{"historyId" => "3000", "history" => many_entries}}},
+        {@gmail <> "/threads",
+         fn q ->
+           if q["q"] =~ "in:inbox" and not (q["q"] =~ "is:important"),
+             do: {:ok, %{"threads" => [%{"id" => "t_full"}]}},
+             else: {:ok, %{}}
+         end},
+        {@gmail <> "/threads/t_full",
+         thread("t_full", [mail("m_full", at.(5), ~w(INBOX UNREAD), "Full fallback")])},
+        {@gmail <> "/messages", {:ok, %{}}}
+      ])
+
+    assert {:ok, many_res, _} = Source.read("gmail", many_req, now, sync_cursor: cursor)
+    refute many_res[:source_incremental] == true
+    assert many_res[:source_sync_cursor]["gmailHistoryId"] == "3000"
+
+    # 11. 10-day-old relabeled INBOX email is excluded by 7-day window and placed in :source_removed_thread_ids.
+    old_10d_ms = now_ms - 10 * 86_400 * 1_000
+
+    old_label_req =
+      request([
+        {@gmail <> "/profile",
+         {:ok, %{"emailAddress" => "member@example.com", "historyId" => "1070"}}},
+        {@gmail <> "/history",
+         {:ok,
+          %{
+            "historyId" => "1070",
+            "history" => [
+              %{"labelsAdded" => [%{"message" => %{"id" => "m_old", "threadId" => "t_old_10d"}}]}
+            ]
+          }}},
+        {@gmail <> "/threads/t_old_10d",
+         thread("t_old_10d", [mail("m_old", old_10d_ms, ~w(INBOX UNREAD), "Ancient mail")])}
+      ])
+
+    assert {:ok, old_res, _} = Source.read("gmail", old_label_req, now, sync_cursor: cursor)
+    assert old_res["messages"] == []
+    assert old_res[:source_removed_thread_ids] == ["t_old_10d"]
+
+    # 12. Multi-page history.list preserves first page's historyId ("1100"), not page 2's ("1150").
+    multipage_req =
+      request([
+        {@gmail <> "/profile",
+         {:ok, %{"emailAddress" => "member@example.com", "historyId" => "1150"}}},
+        {@gmail <> "/history",
+         fn q ->
+           if q["pageToken"] == "p2" do
+             {:ok,
+              %{
+                "historyId" => "1150",
+                "history" => [
+                  %{"messagesAdded" => [%{"message" => %{"id" => "mp2", "threadId" => "t_p2"}}]}
+                ]
+              }}
+           else
+             {:ok,
+              %{
+                "historyId" => "1100",
+                "nextPageToken" => "p2",
+                "history" => [
+                  %{"messagesAdded" => [%{"message" => %{"id" => "mp1", "threadId" => "t_p1"}}]}
+                ]
+              }}
+           end
+         end},
+        {@gmail <> "/threads/t_p1",
+         thread("t_p1", [mail("mp1", at.(2), ~w(INBOX UNREAD), "Page 1")])},
+        {@gmail <> "/threads/t_p2",
+         thread("t_p2", [mail("mp2", at.(1), ~w(INBOX UNREAD), "Page 2")])}
+      ])
+
+    assert {:ok, mp_res, _} = Source.read("gmail", multipage_req, now, sync_cursor: cursor)
+    assert Enum.map(mp_res["messages"], & &1["messageId"]) == ["mp1", "mp2"]
+    assert mp_res[:source_sync_cursor]["gmailHistoryId"] == "1100"
+
+    # 13. Full read with non-transient missing > 0 (e.g. 404 on one thread) omits :source_sync_cursor.
+    missing_404_full_routes = [
+      {@gmail <> "/profile",
+       {:ok, %{"emailAddress" => "member@example.com", "historyId" => "1090"}}},
+      {@gmail <> "/threads",
+       fn q ->
+         if q["q"] =~ "in:inbox" and not (q["q"] =~ "is:important"),
+           do: {:ok, %{"threads" => [%{"id" => "t1"}, %{"id" => "t_404"}]}},
+           else: {:ok, %{}}
+       end},
+      {@gmail <> "/threads/t1",
+       thread("t1", [mail("m1", at.(10), ~w(INBOX UNREAD), "First mail")])},
+      {@gmail <> "/threads/t_404", {:error, {:member_provider_http, 404}}},
+      {@gmail <> "/messages", {:ok, %{}}}
+    ]
+
+    assert {:ok, missing_full_data, _} =
+             Source.read("gmail", request(missing_404_full_routes), now)
+
+    refute Map.has_key?(missing_full_data, :source_sync_cursor)
+
+    # 14. Composio :not_found on thread fetch is NOT treated as Gmail deletion: freezes cursor and warns.
+    composio_404_req =
+      request([
+        {@gmail <> "/profile",
+         {:ok, %{"emailAddress" => "member@example.com", "historyId" => "1095"}}},
+        {@gmail <> "/history",
+         {:ok,
+          %{
+            "historyId" => "1095",
+            "history" => [
+              %{"messagesAdded" => [%{"message" => %{"id" => "m_nf", "threadId" => "t_nf"}}]}
+            ]
+          }}},
+        {@gmail <> "/threads/t_nf", {:error, :not_found}}
+      ])
+
+    assert {:ok, nf_res, _} = Source.read("gmail", composio_404_req, now, sync_cursor: cursor)
+    assert nf_res[:source_removed_thread_ids] == []
+    assert nf_res[:source_sync_cursor]["gmailHistoryId"] == "1000"
+    assert nf_res[:source_warnings] == [:member_source_context_unavailable]
+
+    # 15. history.list non-transient non-auth error (e.g. 400) falls back to full sync.
+    bad_req_400 =
+      request([
+        {@gmail <> "/profile",
+         {:ok, %{"emailAddress" => "member@example.com", "historyId" => "1098"}}},
+        {@gmail <> "/history", {:error, {:member_provider_http, 400}}},
+        {@gmail <> "/threads",
+         fn q ->
+           if q["q"] =~ "in:inbox" and not (q["q"] =~ "is:important"),
+             do: {:ok, %{"threads" => [%{"id" => "t1"}]}},
+             else: {:ok, %{}}
+         end},
+        {@gmail <> "/threads/t1",
+         thread("t1", [mail("m1", at.(10), ~w(INBOX UNREAD), "First mail")])},
+        {@gmail <> "/messages", {:ok, %{}}}
+      ])
+
+    assert {:ok, fb_400, _} = Source.read("gmail", bad_req_400, now, sync_cursor: cursor)
+    refute fb_400[:source_incremental] == true
+    assert fb_400[:source_sync_cursor]["gmailHistoryId"] == "1098"
+
+    # 16. Trailing newline in gmailHistoryId is rejected and falls back to full sync cleanly.
+    newline_cursor = %{cursor | "gmailHistoryId" => "1000\n"}
+
+    assert {:ok, nl_res, _} =
+             Source.read("gmail", request(clean_full_routes), now, sync_cursor: newline_cursor)
+
+    refute nl_res[:source_incremental] == true
+    assert nl_res[:source_sync_cursor]["gmailHistoryId"] == "1000"
+
+    # 17. /profile error during incremental read propagates verbatim (never :fallback_full).
+    for profile_err <- [{:error, :not_found}, {:error, {:member_provider_http, 400}}] do
+      assert ^profile_err =
+               Source.read(
+                 "gmail",
+                 request([{@gmail <> "/profile", profile_err}]),
+                 now,
+                 sync_cursor: cursor
+               )
+    end
+  end
 end

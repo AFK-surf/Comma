@@ -1321,7 +1321,7 @@ defmodule SalixAnalytics.SlackMirrorReaderClickHouseTest do
 
     start_supervised!({Finch, name: SalixAnalytics.SlackSemanticIndex.HTTP})
 
-    # Pre-migration: source.sql already projects Case A's split-storage text.
+    # Pre-migration: search_source.sql already projects Case A's split-storage text.
     assert {:ok, [%{"source_text" => source_text_a}]} =
              SalixAnalytics.SlackMessageSearchIndex.source(
                channel_scope,
@@ -1526,6 +1526,843 @@ defmodule SalixAnalytics.SlackMirrorReaderClickHouseTest do
     assert [%{"name" => "eyes", "count" => 3, "users" => ["U1", "U3"]}] = search_msg["reactions"]
   end
 
+  test "migration 20261231000002 scrubs leaked attachment control values and reaches a strict fixed point",
+       %{database: database} do
+    # 1. Astra repro row: attachment button value leaked by 20261231000001.
+    leaked_payload =
+      Jason.encode!(%{
+        "type" => "message",
+        "text" => "",
+        "attachments" => [
+          %{
+            "text" => "release ok",
+            "fields" => [%{"title" => "env", "value" => "staging"}],
+            "actions" => [
+              %{"type" => "button", "text" => "view", "value" => "internal_route_42"}
+            ]
+          }
+        ]
+      })
+
+    leaked_m =
+      message_row(
+        text: "",
+        message_ts: "1700000000.000301",
+        message_ts_us: 1_700_000_000_000_301,
+        version: 10
+      )
+      |> Map.put("body_text", "")
+      |> Map.put("payload", leaked_payload)
+
+    leaked_p = payload_row(leaked_m)
+
+    # 2. Substring button value ("ok" inside "release ok") must still reach 0-growth fixed point.
+    substr_payload =
+      Jason.encode!(%{
+        "type" => "message",
+        "text" => "",
+        "attachments" => [
+          %{
+            "text" => "release ok",
+            "fields" => [%{"title" => "env", "value" => "canary"}],
+            "actions" => [%{"type" => "button", "text" => "confirm", "value" => "ok"}]
+          }
+        ]
+      })
+
+    substr_m =
+      message_row(
+        text: "",
+        message_ts: "1700000000.000302",
+        message_ts_us: 1_700_000_000_000_302,
+        version: 10
+      )
+      |> Map.put("body_text", "")
+      |> Map.put("payload", substr_payload)
+
+    substr_p = payload_row(substr_m)
+
+    # 3. Clean BlockText.flatten row with mention <@U123> must be untouched by 20261231000002.
+    clean_payload =
+      Jason.encode!(%{
+        "type" => "message",
+        "text" => "",
+        "attachments" => [
+          %{
+            "text" => "deploy notice",
+            "fields" => [%{"title" => "owner", "value" => "ops"}],
+            "actions" => [%{"type" => "button", "text" => "ack", "value" => "ack_action_77"}],
+            "blocks" => [
+              %{
+                "type" => "rich_text",
+                "elements" => [
+                  %{
+                    "type" => "rich_text_section",
+                    "elements" => [%{"type" => "user", "user_id" => "U123"}]
+                  }
+                ]
+              }
+            ]
+          }
+        ]
+      })
+
+    clean_body = "deploy notice\nowner\nops\nack\n<@U123>"
+
+    clean_m =
+      message_row(
+        text: "",
+        message_ts: "1700000000.000303",
+        message_ts_us: 1_700_000_000_000_303,
+        version: 10
+      )
+      |> Map.put("body_text", clean_body)
+      |> Map.put("payload", clean_payload)
+
+    clean_p = payload_row(clean_m)
+
+    # 4. Full-width space button value ("\u3000internal_route_42\u3000") already trimmed in body_text.
+    fw_payload =
+      Jason.encode!(%{
+        "type" => "message",
+        "text" => "",
+        "attachments" => [
+          %{
+            "text" => "release ok",
+            "fields" => [%{"title" => "env", "value" => "staging"}],
+            "actions" => [
+              %{"type" => "button", "text" => "view", "value" => "\u3000internal_route_42\u3000"}
+            ]
+          }
+        ]
+      })
+
+    fw_m =
+      message_row(
+        text: "",
+        message_ts: "1700000000.000304",
+        message_ts_us: 1_700_000_000_000_304,
+        version: 10
+      )
+      |> Map.put("body_text", "view\ninternal_route_42\nenv\nstaging\nrelease ok")
+      |> Map.put("payload", fw_payload)
+
+    fw_p = payload_row(fw_m)
+
+    # 5. Dirty BlockText.flatten rich-text row: must scrub internal_route_42 while keeping <@U123> and :tada:.
+    dirty_rt_payload =
+      Jason.encode!(%{
+        "type" => "message",
+        "text" => "",
+        "attachments" => [
+          %{
+            "text" => "release ok",
+            "fields" => [%{"title" => "env", "value" => "staging"}],
+            "actions" => [
+              %{"type" => "button", "text" => "view", "value" => "internal_route_42"}
+            ],
+            "blocks" => [
+              %{
+                "type" => "rich_text",
+                "elements" => [
+                  %{
+                    "type" => "rich_text_section",
+                    "elements" => [
+                      %{"type" => "user", "user_id" => "U123"},
+                      %{"type" => "emoji", "name" => "tada"}
+                    ]
+                  }
+                ]
+              }
+            ]
+          }
+        ]
+      })
+
+    dirty_rt_m =
+      message_row(
+        text: "",
+        message_ts: "1700000000.000305",
+        message_ts_us: 1_700_000_000_000_305,
+        version: 10
+      )
+      |> Map.put(
+        "body_text",
+        "view\ninternal_route_42\n<@U123>\n:tada:\nenv\nstaging\nrelease ok"
+      )
+      |> Map.put("payload", dirty_rt_payload)
+
+    dirty_rt_p = payload_row(dirty_rt_m)
+
+    # 6. Clean BlockText.flatten rich-text row with substring button value "ok": 0 changes in Pass 1 & Pass 2.
+    clean_rt_payload =
+      Jason.encode!(%{
+        "type" => "message",
+        "text" => "",
+        "attachments" => [
+          %{
+            "text" => "release ok",
+            "fields" => [%{"title" => "env", "value" => "canary"}],
+            "actions" => [%{"type" => "button", "text" => "confirm", "value" => "ok"}],
+            "blocks" => [
+              %{
+                "type" => "rich_text",
+                "elements" => [
+                  %{
+                    "type" => "rich_text_section",
+                    "elements" => [
+                      %{"type" => "user", "user_id" => "U123"},
+                      %{"type" => "emoji", "name" => "tada"}
+                    ]
+                  }
+                ]
+              }
+            ]
+          }
+        ]
+      })
+
+    clean_rt_body = "release ok\nenv\ncanary\nconfirm\n<@U123>\n:tada:"
+
+    clean_rt_m =
+      message_row(
+        text: "",
+        message_ts: "1700000000.000306",
+        message_ts_us: 1_700_000_000_000_306,
+        version: 10
+      )
+      |> Map.put("body_text", clean_rt_body)
+      |> Map.put("payload", clean_rt_payload)
+
+    clean_rt_p = payload_row(clean_rt_m)
+
+    insert_rows!(database, "slack_messages", [
+      leaked_m,
+      substr_m,
+      clean_m,
+      fw_m,
+      dirty_rt_m,
+      clean_rt_m
+    ])
+
+    insert_rows!(database, "slack_message_payloads", [
+      leaked_p,
+      substr_p,
+      clean_p,
+      fw_p,
+      dirty_rt_p,
+      clean_rt_p
+    ])
+
+    # Run legacy 20261231000001 to reproduce the leaked attachment button value.
+    run_migration!(database, "20261231000001_slack_search_indexes_and_backfill.sql")
+    wait_mutations!(database)
+
+    workspace_scope = %{
+      "tenant_id" => leaked_m["tenant_id"],
+      "workspace_id" => leaked_m["workspace_id"]
+    }
+
+    assert {:ok, %{messages: repro_hits}} =
+             Reader.search(workspace_scope, patterns: ["%internal_route_42%"], limit: 10)
+
+    assert Enum.any?(repro_hits, &(&1["ts"] == leaked_m["message_ts"]))
+    assert Enum.any?(repro_hits, &(&1["ts"] == fw_m["message_ts"]))
+    assert Enum.any?(repro_hits, &(&1["ts"] == dirty_rt_m["message_ts"]))
+
+    clean_ids_before =
+      query!("""
+      SELECT toString(source_write_id)
+      FROM #{database}.slack_messages FINAL
+      WHERE message_ts_us = #{clean_m["message_ts_us"]}
+      FORMAT TSV
+      """)
+      |> String.trim()
+
+    clean_rt_ids_before =
+      query!("""
+      SELECT toString(source_write_id)
+      FROM #{database}.slack_messages FINAL
+      WHERE message_ts_us = #{clean_rt_m["message_ts_us"]}
+      FORMAT TSV
+      """)
+      |> String.trim()
+
+    clean_rt_p_ids_before =
+      query!("""
+      SELECT toString(source_write_id)
+      FROM #{database}.slack_message_payloads FINAL
+      WHERE message_ts_us = #{clean_rt_m["message_ts_us"]}
+      FORMAT TSV
+      """)
+      |> String.trim()
+
+    # Pass 1 of 20261231000002 scrubs leaked control values and preserves clean mention row.
+    run_migration!(database, "20261231000002_scrub_attachment_control_values.sql")
+    wait_mutations!(database)
+
+    assert {:ok, %{messages: release_hits}} =
+             Reader.search(workspace_scope, patterns: ["%release%"], limit: 10)
+
+    assert Enum.any?(release_hits, &(&1["ts"] == leaked_m["message_ts"]))
+
+    assert {:ok, %{messages: staging_hits}} =
+             Reader.search(workspace_scope, patterns: ["%staging%"], limit: 10)
+
+    assert Enum.any?(staging_hits, &(&1["ts"] == leaked_m["message_ts"]))
+    assert Enum.any?(staging_hits, &(&1["ts"] == fw_m["message_ts"]))
+    assert Enum.any?(staging_hits, &(&1["ts"] == dirty_rt_m["message_ts"]))
+
+    assert {:ok, %{messages: []}} =
+             Reader.search(workspace_scope, patterns: ["%internal_route_42%"], limit: 10)
+
+    dirty_rt_after =
+      query!("""
+      SELECT body_text
+      FROM #{database}.slack_messages FINAL
+      WHERE message_ts_us = #{dirty_rt_m["message_ts_us"]}
+      FORMAT JSONEachRow
+      """)
+      |> String.trim()
+      |> Jason.decode!()
+
+    refute dirty_rt_after["body_text"] =~ "internal_route_42"
+    assert dirty_rt_after["body_text"] =~ "<@U123>"
+    assert dirty_rt_after["body_text"] =~ ":tada:"
+    assert dirty_rt_after["body_text"] =~ "release ok"
+    assert dirty_rt_after["body_text"] =~ "staging"
+
+    clean_after =
+      query!("""
+      SELECT body_text, toString(source_write_id) AS source_write_id
+      FROM #{database}.slack_messages FINAL
+      WHERE message_ts_us = #{clean_m["message_ts_us"]}
+      FORMAT JSONEachRow
+      """)
+      |> String.trim()
+      |> Jason.decode!()
+
+    assert clean_after["body_text"] == clean_body
+    assert clean_after["source_write_id"] == clean_ids_before
+
+    clean_rt_after =
+      query!("""
+      SELECT body_text, toString(source_write_id) AS source_write_id
+      FROM #{database}.slack_messages FINAL
+      WHERE message_ts_us = #{clean_rt_m["message_ts_us"]}
+      FORMAT JSONEachRow
+      """)
+      |> String.trim()
+      |> Jason.decode!()
+
+    assert clean_rt_after["body_text"] == clean_rt_body
+    assert clean_rt_after["source_write_id"] == clean_rt_ids_before
+
+    clean_rt_p_after =
+      query!("""
+      SELECT body_text, toString(source_write_id) AS source_write_id
+      FROM #{database}.slack_message_payloads FINAL
+      WHERE message_ts_us = #{clean_rt_m["message_ts_us"]}
+      FORMAT JSONEachRow
+      """)
+      |> String.trim()
+      |> Jason.decode!()
+
+    assert clean_rt_p_after["body_text"] == clean_rt_body
+    assert clean_rt_p_after["source_write_id"] == clean_rt_p_ids_before
+
+    raw_counts = fn ->
+      m_count =
+        query!("SELECT count() FROM #{database}.slack_messages")
+        |> String.trim()
+        |> String.to_integer()
+
+      p_count =
+        query!("SELECT count() FROM #{database}.slack_message_payloads")
+        |> String.trim()
+        |> String.to_integer()
+
+      {m_count, p_count}
+    end
+
+    write_ids = fn ->
+      m_ids =
+        query!("""
+        SELECT message_ts, toString(source_write_id) AS source_write_id
+        FROM #{database}.slack_messages FINAL
+        ORDER BY message_ts
+        FORMAT JSONEachRow
+        """)
+        |> String.split("\n", trim: true)
+        |> Enum.map(&Jason.decode!/1)
+
+      p_ids =
+        query!("""
+        SELECT message_ts_us, toString(source_write_id) AS source_write_id
+        FROM #{database}.slack_message_payloads FINAL
+        ORDER BY message_ts_us
+        FORMAT JSONEachRow
+        """)
+        |> String.split("\n", trim: true)
+        |> Enum.map(&Jason.decode!/1)
+
+      {m_ids, p_ids}
+    end
+
+    counts_after_pass_1 = raw_counts.()
+    ids_after_pass_1 = write_ids.()
+
+    # Pass 2: strict zero physical row growth and zero source_write_id rotation.
+    run_migration!(database, "20261231000002_scrub_attachment_control_values.sql")
+    wait_mutations!(database)
+
+    assert raw_counts.() == counts_after_pass_1
+    assert write_ids.() == ids_after_pass_1
+  end
+
+  test "migration 20261231000002 honors cross-table version precedence for attachment edits",
+       %{database: database} do
+    # Scenario A: slack_messages (v10) had legacy attachment control value, then
+    # slack_message_payloads (v20) edited it away into plain text/blocks without attachments.
+    # Migration must not resurrect v10 attachments or perform dirty writes.
+    v10_att_payload =
+      Jason.encode!(%{
+        "type" => "message",
+        "text" => "",
+        "attachments" => [
+          %{
+            "text" => "legacy alert",
+            "actions" => [
+              %{"type" => "button", "text" => "open", "value" => "obsolete_v10_route"}
+            ]
+          }
+        ]
+      })
+
+    v20_plain_payload =
+      Jason.encode!(%{
+        "type" => "message",
+        "text" => "edited plain text",
+        "blocks" => [
+          %{
+            "type" => "section",
+            "text" => %{"type" => "mrkdwn", "text" => "edited plain text"}
+          }
+        ]
+      })
+
+    scene_a_ts_us = 1_700_000_000_000_401
+
+    scene_a_m =
+      message_row(
+        text: "",
+        message_ts: "1700000000.000401",
+        message_ts_us: scene_a_ts_us,
+        version: 10
+      )
+      |> Map.put("body_text", "open\nobsolete_v10_route\nlegacy alert")
+      |> Map.put("payload", v10_att_payload)
+
+    scene_a_p =
+      scene_a_m
+      |> payload_row()
+      |> Map.put("version", 20)
+      |> Map.put("text", "edited plain text")
+      |> Map.put("body_text", "edited plain text")
+      |> Map.put("payload", v20_plain_payload)
+
+    # Scenario B: slack_messages (v10) was plain text without attachments, then
+    # slack_message_payloads (v20) added attachments with a leaked button value.
+    # UNION DISTINCT candidate set must pick this key up and scrub both tables.
+    v20_att_payload =
+      Jason.encode!(%{
+        "type" => "message",
+        "text" => "",
+        "attachments" => [
+          %{
+            "text" => "deploy approved",
+            "fields" => [%{"title" => "env", "value" => "prod"}],
+            "actions" => [
+              %{"type" => "button", "text" => "approve", "value" => "secret_v20_route"}
+            ]
+          }
+        ]
+      })
+
+    scene_b_ts_us = 1_700_000_000_000_402
+
+    scene_b_m =
+      message_row(
+        text: "initial plain text",
+        message_ts: "1700000000.000402",
+        message_ts_us: scene_b_ts_us,
+        version: 10
+      )
+
+    scene_b_p =
+      scene_b_m
+      |> payload_row()
+      |> Map.put("version", 20)
+      |> Map.put("text", "")
+      |> Map.put("body_text", "approve\nsecret_v20_route\nenv\nprod\ndeploy approved")
+      |> Map.put("payload", v20_att_payload)
+
+    insert_rows!(database, "slack_messages", [scene_a_m, scene_b_m])
+    insert_rows!(database, "slack_message_payloads", [scene_a_p, scene_b_p])
+
+    scene_a_m_id_before =
+      query!("""
+      SELECT toString(source_write_id)
+      FROM #{database}.slack_messages FINAL
+      WHERE message_ts_us = #{scene_a_ts_us}
+      FORMAT TSV
+      """)
+      |> String.trim()
+
+    scene_a_p_id_before =
+      query!("""
+      SELECT toString(source_write_id)
+      FROM #{database}.slack_message_payloads FINAL
+      WHERE message_ts_us = #{scene_a_ts_us}
+      FORMAT TSV
+      """)
+      |> String.trim()
+
+    run_migration!(database, "20261231000002_scrub_attachment_control_values.sql")
+    wait_mutations!(database)
+
+    # Scenario A: zero writes on either table, no v10 attachment resurrected.
+    assert query!("""
+           SELECT count()
+           FROM #{database}.slack_messages
+           WHERE message_ts_us = #{scene_a_ts_us}
+           FORMAT TSV
+           """)
+           |> String.trim() == "1"
+
+    assert query!("""
+           SELECT count()
+           FROM #{database}.slack_message_payloads
+           WHERE message_ts_us = #{scene_a_ts_us}
+           FORMAT TSV
+           """)
+           |> String.trim() == "1"
+
+    assert query!("""
+           SELECT toString(source_write_id)
+           FROM #{database}.slack_messages FINAL
+           WHERE message_ts_us = #{scene_a_ts_us}
+           FORMAT TSV
+           """)
+           |> String.trim() == scene_a_m_id_before
+
+    scene_a_p_after =
+      query!("""
+      SELECT body_text, toString(source_write_id) AS source_write_id
+      FROM #{database}.slack_message_payloads FINAL
+      WHERE message_ts_us = #{scene_a_ts_us}
+      FORMAT JSONEachRow
+      """)
+      |> String.trim()
+      |> Jason.decode!()
+
+    assert scene_a_p_after["body_text"] == "edited plain text"
+    assert scene_a_p_after["source_write_id"] == scene_a_p_id_before
+
+    # Scenario B: both tables scrubbed of secret_v20_route while preserving visible attachment text.
+    scene_b_m_after =
+      query!("""
+      SELECT version, body_text
+      FROM #{database}.slack_messages FINAL
+      WHERE message_ts_us = #{scene_b_ts_us}
+      FORMAT JSONEachRow
+      """)
+      |> String.trim()
+      |> Jason.decode!()
+
+    assert scene_b_m_after["version"] == 20
+    refute scene_b_m_after["body_text"] =~ "secret_v20_route"
+    assert scene_b_m_after["body_text"] =~ "deploy approved"
+    assert scene_b_m_after["body_text"] =~ "prod"
+    assert scene_b_m_after["body_text"] =~ "approve"
+
+    scene_b_p_after =
+      query!("""
+      SELECT version, body_text
+      FROM #{database}.slack_message_payloads FINAL
+      WHERE message_ts_us = #{scene_b_ts_us}
+      FORMAT JSONEachRow
+      """)
+      |> String.trim()
+      |> Jason.decode!()
+
+    assert scene_b_p_after["version"] == 20
+    refute scene_b_p_after["body_text"] =~ "secret_v20_route"
+    assert scene_b_p_after["body_text"] =~ "deploy approved"
+    assert scene_b_p_after["body_text"] =~ "prod"
+    assert scene_b_p_after["body_text"] =~ "approve"
+
+    raw_counts = fn ->
+      m_count =
+        query!("SELECT count() FROM #{database}.slack_messages")
+        |> String.trim()
+        |> String.to_integer()
+
+      p_count =
+        query!("SELECT count() FROM #{database}.slack_message_payloads")
+        |> String.trim()
+        |> String.to_integer()
+
+      {m_count, p_count}
+    end
+
+    counts_after_pass_1 = raw_counts.()
+
+    # Pass 2 reaches strict 0-row-growth fixed point.
+    run_migration!(database, "20261231000002_scrub_attachment_control_values.sql")
+    wait_mutations!(database)
+
+    assert raw_counts.() == counts_after_pass_1
+  end
+
+  test "migration 20261231000002 stays within 250 MB max_memory_usage across multiple partitions",
+       %{database: database} do
+    months = [
+      "2026-07-15",
+      "2026-08-15",
+      "2026-09-15",
+      "2026-10-15",
+      "2026-11-15",
+      "2026-12-15"
+    ]
+
+    rich_text_payload = fn idx ->
+      Jason.encode!(%{
+        "type" => "message",
+        "text" => "status update #{idx}",
+        "blocks" => [
+          %{
+            "type" => "rich_text",
+            "elements" => [
+              %{
+                "type" => "rich_text_section",
+                "elements" => [
+                  %{"type" => "text", "text" => "Deployment summary for batch #{idx} "},
+                  %{"type" => "user", "user_id" => "U_OPS_1"},
+                  %{"type" => "emoji", "name" => "rocket"}
+                ]
+              },
+              %{
+                "type" => "rich_text_list",
+                "style" => "bullet",
+                "elements" => [
+                  %{
+                    "type" => "rich_text_section",
+                    "elements" => [
+                      %{
+                        "type" => "text",
+                        "text" => "Check latency, saturation, and error budget #{idx}"
+                      }
+                    ]
+                  }
+                ]
+              }
+            ]
+          }
+        ]
+      })
+    end
+
+    # Insert 2,400 attachment-free rich_text background rows across 6 monthly partitions.
+    for {event_date, month_idx} <- Enum.with_index(months) do
+      bg_messages =
+        for offset <- 1..400 do
+          seq = month_idx * 400 + offset
+          ts_us = 1_710_000_000_000_000 + seq
+
+          message_row(
+            text: "status update #{seq}",
+            message_ts: "1710000000.#{String.pad_leading(Integer.to_string(seq), 6, "0")}",
+            message_ts_us: ts_us,
+            version: 10
+          )
+          |> Map.put("event_date", event_date)
+          |> Map.put("ingest_at", "#{event_date} 10:00:00.000")
+          |> Map.put("body_text", "Deployment summary for batch #{seq}\n<@U_OPS_1>\n:rocket:")
+          |> Map.put("payload", rich_text_payload.(seq))
+        end
+
+      insert_rows!(database, "slack_messages", bg_messages)
+      insert_rows!(database, "slack_message_payloads", Enum.map(bg_messages, &payload_row/1))
+    end
+
+    # Insert 6 leaked legacy attachment rows (1 per partition) + 2 clean attachment rows.
+    leaked_messages =
+      for {event_date, idx} <- Enum.with_index(months, 1) do
+        ts_us = 1_720_000_000_000_000 + idx
+
+        payload =
+          Jason.encode!(%{
+            "type" => "message",
+            "text" => "",
+            "attachments" => [
+              %{
+                "text" => "visible_att_notice_#{idx}",
+                "fields" => [%{"title" => "env", "value" => "prod"}],
+                "actions" => [
+                  %{"type" => "button", "text" => "ack", "value" => "leaked_btn_secret_#{idx}"}
+                ]
+              }
+            ]
+          })
+
+        message_row(
+          text: "",
+          message_ts: "1720000000.#{String.pad_leading(Integer.to_string(idx), 6, "0")}",
+          message_ts_us: ts_us,
+          version: 10
+        )
+        |> Map.put("event_date", event_date)
+        |> Map.put("ingest_at", "#{event_date} 11:00:00.000")
+        |> Map.put(
+          "body_text",
+          "ack\nleaked_btn_secret_#{idx}\nenv\nprod\nvisible_att_notice_#{idx}"
+        )
+        |> Map.put("payload", payload)
+      end
+
+    clean_messages =
+      for {event_date, idx} <- Enum.with_index(Enum.take(months, 2), 1) do
+        ts_us = 1_730_000_000_000_000 + idx
+
+        payload =
+          Jason.encode!(%{
+            "type" => "message",
+            "text" => "",
+            "attachments" => [
+              %{
+                "text" => "clean_att_notice_#{idx}",
+                "fields" => [%{"title" => "owner", "value" => "sre"}],
+                "actions" => [
+                  %{"type" => "button", "text" => "ack", "value" => "clean_btn_token_#{idx}"}
+                ]
+              }
+            ]
+          })
+
+        message_row(
+          text: "",
+          message_ts: "1730000000.#{String.pad_leading(Integer.to_string(idx), 6, "0")}",
+          message_ts_us: ts_us,
+          version: 10
+        )
+        |> Map.put("event_date", event_date)
+        |> Map.put("ingest_at", "#{event_date} 12:00:00.000")
+        |> Map.put("body_text", "clean_att_notice_#{idx}\nowner\nsre\nack")
+        |> Map.put("payload", payload)
+      end
+
+    insert_rows!(database, "slack_messages", leaked_messages ++ clean_messages)
+
+    insert_rows!(
+      database,
+      "slack_message_payloads",
+      Enum.map(leaked_messages ++ clean_messages, &payload_row/1)
+    )
+
+    untouched_digest = fn ->
+      m_digest =
+        query!("""
+        SELECT count(), groupBitXor(cityHash64(message_ts_us, toString(source_write_id)))
+        FROM #{database}.slack_messages FINAL
+        WHERE message_ts_us < 1720000000000000 OR message_ts_us >= 1730000000000000
+        FORMAT TSV
+        """)
+        |> String.trim()
+
+      p_digest =
+        query!("""
+        SELECT count(), groupBitXor(cityHash64(message_ts_us, toString(source_write_id)))
+        FROM #{database}.slack_message_payloads FINAL
+        WHERE message_ts_us < 1720000000000000 OR message_ts_us >= 1730000000000000
+        FORMAT TSV
+        """)
+        |> String.trim()
+
+      {m_digest, p_digest}
+    end
+
+    untouched_before = untouched_digest.()
+
+    # Pass 1 under strict 250 MB ClickHouse memory cap across 6 monthly partitions.
+    run_migration!(
+      database,
+      "20261231000002_scrub_attachment_control_values.sql",
+      max_memory_usage: 250_000_000
+    )
+
+    wait_mutations!(database)
+
+    assert query!("""
+           SELECT countIf(position(body_text, 'leaked_btn_secret_') > 0)
+           FROM #{database}.slack_messages FINAL
+           FORMAT TSV
+           """)
+           |> String.trim() == "0"
+
+    assert query!("""
+           SELECT countIf(position(body_text, 'leaked_btn_secret_') > 0)
+           FROM #{database}.slack_message_payloads FINAL
+           FORMAT TSV
+           """)
+           |> String.trim() == "0"
+
+    assert query!("""
+           SELECT countIf(position(body_text, 'visible_att_notice_') > 0)
+           FROM #{database}.slack_messages FINAL
+           FORMAT TSV
+           """)
+           |> String.trim() == "6"
+
+    assert query!("""
+           SELECT countIf(position(body_text, 'visible_att_notice_') > 0)
+           FROM #{database}.slack_message_payloads FINAL
+           FORMAT TSV
+           """)
+           |> String.trim() == "6"
+
+    # Attachment-free background rows and clean attachment rows keep identical source_write_id.
+    assert untouched_digest.() == untouched_before
+
+    raw_counts = fn ->
+      m_count =
+        query!("SELECT count() FROM #{database}.slack_messages")
+        |> String.trim()
+        |> String.to_integer()
+
+      p_count =
+        query!("SELECT count() FROM #{database}.slack_message_payloads")
+        |> String.trim()
+        |> String.to_integer()
+
+      {m_count, p_count}
+    end
+
+    counts_after_pass_1 = raw_counts.()
+
+    # Pass 2 under the same 250 MB hard cap produces strictly 0 physical row growth.
+    run_migration!(
+      database,
+      "20261231000002_scrub_attachment_control_values.sql",
+      max_memory_usage: 250_000_000
+    )
+
+    wait_mutations!(database)
+
+    assert raw_counts.() == counts_after_pass_1
+    assert untouched_digest.() == untouched_before
+  end
+
   defp migrate!(database) do
     for migration <- [
           "20260831000001_create_slack_messages.sql",
@@ -1539,13 +2376,14 @@ defmodule SalixAnalytics.SlackMirrorReaderClickHouseTest do
           "20260902000005_reproject_payload_search_text.sql",
           "20260903000001_create_slack_message_event_triggers.sql",
           "20260906000001_create_slack_message_search.sql",
-          "20261231000001_slack_search_indexes_and_backfill.sql"
+          "20261231000001_slack_search_indexes_and_backfill.sql",
+          "20261231000002_scrub_attachment_control_values.sql"
         ] do
       run_migration!(database, migration)
     end
   end
 
-  defp run_migration!(database, migration) do
+  defp run_migration!(database, migration, params \\ []) do
     :salix_analytics
     |> Application.app_dir("priv/clickhouse/migrations")
     |> Path.join(migration)
@@ -1557,7 +2395,7 @@ defmodule SalixAnalytics.SlackMirrorReaderClickHouseTest do
     |> String.split(";")
     |> Enum.map(&String.trim/1)
     |> Enum.reject(&(&1 == ""))
-    |> Enum.each(&query!/1)
+    |> Enum.each(&query!(&1, params))
   end
 
   defp wait_mutations!(database, attempts \\ 100) do
@@ -1691,12 +2529,12 @@ defmodule SalixAnalytics.SlackMirrorReaderClickHouseTest do
     }
   end
 
-  defp query!(sql) do
+  defp query!(sql, extra_params \\ []) do
     %{status: status, body: body} =
       Req.post!(@clickhouse_url,
-        params: [output_format_json_quote_64bit_integers: 0],
+        params: Keyword.merge([output_format_json_quote_64bit_integers: 0], extra_params),
         body: sql,
-        receive_timeout: 20_000
+        receive_timeout: 60_000
       )
 
     assert status in 200..299, "clickhouse rejected #{inspect(sql)}: #{body}"

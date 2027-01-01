@@ -660,6 +660,7 @@ describe("DriveTransfers retained retry byte budget", () => {
       writable: () => Effect.void,
       run: () => Effect.fail(new CoreError("unavailable", "unused")),
       node: undefined,
+      useNode: () => false,
       desktop: undefined,
       changed: () => {},
       uploadHosted: (_groupId, _space, path) => {

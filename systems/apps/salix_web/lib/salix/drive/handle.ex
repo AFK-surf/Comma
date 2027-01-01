@@ -10,7 +10,17 @@ defmodule Salix.Drive.Handle do
 
   @derive {Inspect, except: [:token]}
   @enforce_keys [:group_id, :base_url, :org_slug, :network, :space, :token]
-  defstruct [:group_id, :base_url, :org_slug, :network, :space, :token, req_options: []]
+  defstruct [
+    :group_id,
+    :base_url,
+    :org_slug,
+    :network,
+    :space,
+    :token,
+    source: nil,
+    sync_org_id: nil,
+    req_options: []
+  ]
 
   @type t :: %__MODULE__{
           group_id: String.t(),
@@ -19,6 +29,8 @@ defmodule Salix.Drive.Handle do
           network: String.t(),
           space: String.t(),
           token: String.t(),
+          source: String.t() | nil,
+          sync_org_id: String.t() | nil,
           req_options: keyword()
         }
 end

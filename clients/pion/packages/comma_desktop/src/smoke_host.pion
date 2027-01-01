@@ -2105,7 +2105,7 @@ fn smoke_synchronicity_local_drive(w : World, dir : String, mark : (String) -> U
     synch_worker_step(w, rst4, SynchCmd::Configure(d4, def4, real_bin), fn(_) { () })
     synch_worker_step(w, rst4, SynchCmd::Start, fn(_) { () })
     let keyed = rst4.node_status == "ready" && rst4.own_origin.starts_with("key:") && rst4.domain == ""
-    synch_worker_step(w, rst4, SynchCmd::SetDomain(zone4), fn(_) { () })
+    synch_worker_step(w, rst4, SynchCmd::SetDomain(0, "", zone4, ""), fn(_) { () })
     let id4 = synch_cli_exec(w, real_bin, d4, ["id"]).unwrap_or("")
     let waiting4 = rst4.node_status == "starting" && rst4.node_reason == "Waiting for " + zone4 + " to name this device." &&
       id4.contains("waiting on: " + zone4) && rst4.domain == ""

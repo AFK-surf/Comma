@@ -1,4 +1,11 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import {
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  useSyncExternalStore,
+} from "react";
 import { useCommaLocale, useCommaMessages } from "@comma/i18n/react";
 import { getNativeBridge } from "@comma/native-bridge";
 import { Button } from "@comma/ui/components/Button";
@@ -50,6 +57,11 @@ import { useWorkspacePreference } from "../activeWorkspace";
 import { CommaProductMark } from "../CommaProductMark";
 import { ProviderMark, QuotaMeters } from "./ProviderMarks";
 import { useRouterRenamed } from "../router-identity/RouterIdentityProvider";
+import {
+  requestedProviderReconnect,
+  subscribeProviderReconnect,
+  takeProviderReconnect,
+} from "./providerReconnect";
 import { useSubscriptionSignIn } from "./useSubscriptionSignIn";
 import { tokenDanceAvailable, useTokenDanceConnect } from "./useTokenDanceConnect";
 import {
@@ -376,8 +388,19 @@ export function useModelsCategory(enabled: boolean): {
 
   // Entering the page reads it again: the menu-bar item can hold this topic,
   // which then does not start (and read) as the page opens.
+  const [reread, setReread] = useState(false);
   useEffect(() => {
-    if (enabled) void call("models.refresh", {}).catch(() => null);
+    if (!enabled) return;
+    let here = true;
+    void call("models.refresh", {})
+      .catch(() => null)
+      .finally(() => {
+        if (here) setReread(true);
+      });
+    return () => {
+      here = false;
+      setReread(false);
+    };
   }, [call, enabled]);
 
   const workspace = shownPage?.workspace ?? undefined;
@@ -567,9 +590,9 @@ export function useModelsCategory(enabled: boolean): {
     }).finally(() => setRemoving(undefined));
   };
 
-  const reauthorize = (account: ShownProfile) => {
+  const reauthorize = (account: ShownProfile, begin = true): boolean => {
     const entry = presetById(account.preset);
-    if (!entry?.subscriptionSource) return;
+    if (!entry?.subscriptionSource) return false;
     signIn.reset();
     setView({
       kind: "connect",
@@ -581,7 +604,8 @@ export function useModelsCategory(enabled: boolean): {
       reconnect: { id: account.id, version: account.version },
     });
     // Renewing has nothing to fill in either: sign in at once.
-    beginSignIn(entry, { account_id: account.id, version: account.version });
+    if (begin) beginSignIn(entry, { account_id: account.id, version: account.version });
+    return true;
   };
 
   // A plan that names its kinds lists each, even one; reset credits alone pick nothing.
@@ -1611,6 +1635,51 @@ export function useModelsCategory(enabled: boolean): {
     setModelsOpen(false);
     setView({ kind: "profile", id });
   };
+  // A plan's sign-in asked for elsewhere (its toast, the account menu, a stopped chat): its workspace's profiles are
+  // read again for it, and begun where the plan reads as signed out now. One that by then is not shows its page.
+  const reconnect = useSyncExternalStore(
+    subscribeProviderReconnect,
+    requestedProviderReconnect
+  );
+  const answerReconnect = (account: ShownProfile) => {
+    // A browser opens the sign-in's window only for a recent press; without one the page waits for its own button.
+    const pressed = isElectron || (navigator.userActivation?.isActive ?? true);
+    if (!expiredSignIn(account) || !reauthorize(account, pressed))
+      openProfile(account.id);
+  };
+  const answer = useRef({ account: answerReconnect, failure: message });
+  answer.current = { account: answerReconnect, failure: message };
+  // Once what the page read as it opened is in, so that read does not end over this one.
+  const readable = reread && Boolean(catalog);
+  const unreadable = reread && !catalog && Boolean(shownPage?.error);
+  useEffect(() => {
+    if (!enabled || !reconnect) return;
+    const { profile, source } = reconnect;
+    const elsewhere = prefer !== undefined && prefer !== reconnect.workspace;
+    if (elsewhere || unreadable || !(profile || source)) {
+      takeProviderReconnect();
+      return;
+    }
+    // The page is still being read, or shows the workspace before.
+    if (workspace !== reconnect.workspace || !readable) return;
+    const controller = new AbortController();
+    const { signal } = controller;
+    call("models.findProfile", { workspace, profile, source }, signal).then(
+      (account) => {
+        if (signal.aborted) return;
+        takeProviderReconnect();
+        if (account) answer.current.account(account);
+      },
+      (reason: unknown) => {
+        if (signal.aborted) return;
+        takeProviderReconnect();
+        setActionError(answer.current.failure(reason));
+      }
+    );
+    return () => controller.abort();
+  }, [call, enabled, prefer, readable, reconnect, unreadable, workspace]);
+  // Left before it was answered, it is not kept for the next visit.
+  useEffect(() => (enabled ? takeProviderReconnect : undefined), [enabled]);
   // Adding a model, a Profile and a key's replacement are pages of their own:
   // a step back and forward go through them.
   useSettingsSubpage(

@@ -4,6 +4,7 @@
 
 import "comma_app_state"
 import "comma_bridge"
+import "comma_core"
 import "hostapi"
 import "pixels"
 import "signals"
@@ -79,11 +80,518 @@ test "attachments: a picture within 4096 px but over 10,000,000 bytes keeps its 
 
 test "attachments: a picture within the bounds, a GIF and any other file stay as they are" {
   let small = pixels::png(40, 30, picture(40, 30, false))
-  debug_assert(fit_image("small.png", small) == ("small.png", small), "within the bounds")
+  let (sn, sb) = fit_image("small.png", small)
+  debug_assert(sn == "small.png" && physical_equal(sb, small), "within compact threshold stays exact bytes")
   let gif = Bytes::new(ATTACH_FILE_MAX + 1)
   debug_assert(fit_image("anim.gif", gif).1.length() == ATTACH_FILE_MAX + 1, "a GIF is not redrawn")
   debug_assert(fit_image("broken.png", Bytes::new(ATTACH_FILE_MAX + 5)).1.length() == ATTACH_FILE_MAX + 5, "what does not decode stays")
   debug_assert(fit_image("data.bin", Bytes::new(12)).0 == "data.bin", "not a picture")
+}
+
+test "attachments: opaque PNG over 1.5 MB compacts to JPEG in fit_image and FitPath; transparent and <=1.5 MB PNG stay lossless" {
+  // 1) > 1.5 MB opaque PNG (<= 4096 px, <= 10 MB) -> compacted to .jpg <= 50% with identical dimensions
+  let w = 1200
+  let h = 800
+  let opaque_png = pixels::png(w, h, picture(w, h, false))
+  debug_assert(opaque_png.length() > PNG_COMPACT_MIN_BYTES && opaque_png.length() <= ATTACH_FILE_MAX, "opaque fixture in (1.5 MB, 10 MB]: " + opaque_png.length().to_string())
+  let (cn, cb) = fit_image("photo.png", opaque_png)
+  let (cw, ch) = size_of_jpeg(cb)
+  debug_assert(cn == "photo.jpg" && cb.length() * 2 <= opaque_png.length() && cw == w && ch == h, "fit_image compacted opaque PNG: " + cn + " " + cb.length().to_string() + "/" + opaque_png.length().to_string() + " " + cw.to_string() + "x" + ch.to_string())
+  let mut fit_path_ev : Option[(Bool, String, Int, (Int, Int))] = None
+  files_step_with(
+    fn(_p : String, _sz : Int64) { Ok(opaque_png) },
+    FilesCmd::FitPath(11, "photo.png", "/fixture/photo.png", opaque_png.length().to_int64(), AtomicInt::new(0)),
+    fn(ev : FilesEv) {
+      match ev {
+        FilesEv::Fitted(11, n, data) => {
+          let out = data.to_bytes()
+          fit_path_ev = Some((true, n, out.length(), size_of_jpeg(out)))
+        }
+        FilesEv::FittedUnchanged(11, n, data) => fit_path_ev = Some((false, n, data.to_bytes().length(), (0, 0)))
+        _ => ()
+      }
+    },
+  )
+  match fit_path_ev {
+    Some((is_fitted, n, len, dims)) =>
+      debug_assert(is_fitted && n == "photo.jpg" && len * 2 <= opaque_png.length() && dims == (w, h), "FitPath emits Fitted JPEG for >1.5 MB opaque PNG: " + n + " " + len.to_string())
+    None => debug_assert(false, "FitPath emitted no event for opaque PNG")
+  }
+
+  // 2) Same dimensions > 1.5 MB transparent PNG (alpha < 255) -> fit_image returns exact original Bytes; FitPath emits FittedUnchanged
+  let alpha_png = pixels::png(w, h, picture(w, h, true))
+  debug_assert(alpha_png.length() > PNG_COMPACT_MIN_BYTES && alpha_png.length() <= ATTACH_FILE_MAX, "alpha fixture in (1.5 MB, 10 MB]: " + alpha_png.length().to_string())
+  let (an, ab) = fit_image("overlay.png", alpha_png)
+  debug_assert(an == "overlay.png" && physical_equal(ab, alpha_png), "transparent PNG kept verbatim: " + an)
+  let mut alpha_unchanged = false
+  files_step_with(
+    fn(_p : String, _sz : Int64) { Ok(alpha_png) },
+    FilesCmd::FitPath(12, "overlay.png", "/fixture/overlay.png", alpha_png.length().to_int64(), AtomicInt::new(0)),
+    fn(ev : FilesEv) {
+      match ev {
+        FilesEv::FittedUnchanged(12, n, data) => alpha_unchanged = n == "overlay.png" && data.to_bytes().length() == alpha_png.length()
+        _ => ()
+      }
+    },
+  )
+  debug_assert(alpha_unchanged, "FitPath emits FittedUnchanged for >1.5 MB transparent PNG")
+
+  // 3) <= 1.5 MB valid PNG -> zero-decode original Bytes (physical_equal)
+  let small_png = pixels::png(320, 240, picture(320, 240, false))
+  debug_assert(small_png.length() <= PNG_COMPACT_MIN_BYTES, "small fixture <= 1.5 MB: " + small_png.length().to_string())
+  let (ln, lb) = fit_image("ui.png", small_png)
+  debug_assert(ln == "ui.png" && physical_equal(lb, small_png), "small PNG kept verbatim without decoding")
+}
+
+// Splices a valid `acTL` chunk (length 8, before IDAT) right after PNG signature + IHDR (offset 33).
+fn with_actl_chunk(png : Bytes) -> Bytes {
+  let cut = 33
+  let actl = [
+    0, 0, 0, 8, // length = 8
+    0x61, 0x63, 0x54, 0x4C, // "acTL"
+    0, 0, 0, 2, // num_frames = 2
+    0, 0, 0, 0, // num_plays = 0
+    0, 0, 0, 0, // crc placeholder (header scan reads type before IDAT)
+  ]
+  let out = Bytes::new(png.length() + actl.length())
+  png.blit_to(out, 0, 0, cut)
+  for i, v in actl {
+    out[cut + i] = v.to_byte()
+  }
+  png.blit_to(out, cut, cut + actl.length(), png.length() - cut)
+  out
+}
+
+test "attachments: animated PNG (acTL before IDAT) over 1.5 MB stays untouched" {
+  let base_png = pixels::png(1200, 800, picture(1200, 800, false))
+  debug_assert(!is_animated_png(base_png), "static PNG is not APNG")
+  let apng = with_actl_chunk(base_png)
+  debug_assert(apng.length() > PNG_COMPACT_MIN_BYTES && apng.length() <= ATTACH_FILE_MAX, "APNG fixture in (1.5 MB, 10 MB]")
+  debug_assert(is_animated_png(apng), "acTL before IDAT detected as APNG")
+  let (an, ab) = fit_image("anim.png", apng)
+  debug_assert(an == "anim.png" && physical_equal(ab, apng), "APNG kept verbatim without flattening to JPEG")
+  let mut unchanged = false
+  files_step_with(
+    fn(_p : String, _sz : Int64) { Ok(apng) },
+    FilesCmd::FitPath(19, "anim.png", "/fixture/anim.png", apng.length().to_int64(), AtomicInt::new(0)),
+    fn(ev : FilesEv) {
+      match ev {
+        FilesEv::FittedUnchanged(19, n, data) => unchanged = n == "anim.png" && data.to_bytes().length() == apng.length()
+        _ => ()
+      }
+    },
+  )
+  debug_assert(unchanged, "FitPath emits FittedUnchanged for >1.5 MB APNG")
+}
+
+test "attachments: closing New Task draft A discards FilesHost preparing image before draft B opens" {
+  let app = comma_bridge::DemoApp::new(test_info(), fn(_s : comma_core::Settings) { () })
+  let b = comma_bridge::Bridge::new(app.ports(fn(_u : String) { () }, comma_app_state::Platform::Linux, false))
+  app.on_step(fn() { b.sync() })
+  app.start()
+  b.act(comma_app_state::AppAction::TypeEmail("lin@example.com"))
+  b.act(comma_app_state::AppAction::SubmitEmail)
+  b.act(comma_app_state::AppAction::TypeCode("424242"))
+  let t = blank()
+  let w = held_worker()
+  let h = install_files(b, w.worker)
+  let opaque_png = pixels::png(1200, 800, picture(1200, 800, false))
+  debug_assert(opaque_png.length() > PNG_COMPACT_MIN_BYTES, "opaque PNG > 1.5 MB")
+
+  // Draft A starts preparing a >1.5 MB PNG on FilesHost
+  b.act(comma_app_state::AppAction::OpenNewTask)
+  take_files_for(b, comma_app_state::new_task_thread, [("draft_a.png", opaque_png)], fn(_a : Bool, _r : Array[Refusal]) { () })
+  debug_assert(w.held.length() == 1 && b.model.new_task_preparing.get(), "draft A image queued on FilesHost")
+
+  // User closes draft A and opens draft B before worker finishes
+  b.act(comma_app_state::AppAction::CloseNewTask)
+  b.act(comma_app_state::AppAction::OpenNewTask)
+  b.act(comma_app_state::AppAction::NewTaskType("Only draft B"))
+  w.answer()
+  frames(t, 6)
+
+  debug_assert(signals::untracked(fn() { b.model.pasted_for(comma_app_state::new_task_thread).items.length() }) == 0, "draft B has 0 pasted items from draft A")
+  debug_assert(signals::untracked(fn() { b.model.attachments_for(comma_app_state::new_task_thread).length() }) == 0, "draft B has 0 picked items from draft A")
+  debug_assert(!b.model.new_task_preparing.get(), "draft B is not stuck preparing")
+  b.act(comma_app_state::AppAction::NewTaskSubmit)
+  let mut task_bodies : Array[String] = []
+  for s in app.host.sent {
+    if s.req.method == "POST" && s.req.path == "/v1/comma/workspaces/ws_demo/tasks" {
+      task_bodies.push(s.req.body.unwrap_or(""))
+    }
+  }
+  debug_assert(task_bodies.length() == 1 && task_bodies[0].contains("Only draft B") && !task_bodies[0].contains("draft_a"), "draft B message contains no file from closed draft A")
+  h.close()
+  t.dispose()
+}
+
+test "attachments: real FilesHost + Bridge + New Task compacts >1.5 MB PNG, uploads JPEG, and auto-dispatches StartTask" {
+  let app = comma_bridge::DemoApp::new(test_info(), fn(_s : comma_core::Settings) { () })
+  let hold = signals::ref_new(false)
+  let ports = comma_bridge::BridgePorts::{
+    core: app.host.core,
+    signals: app.signals,
+    dispatch: fn(c : comma_core::CoreCmd) {
+      if hold.v {
+        app.host.cmd(c)
+      } else {
+        app.dispatch(c)
+      }
+    },
+    open_url: fn(_u : String) { () },
+    platform: comma_app_state::Platform::MacOS,
+    traffic_lights: false,
+  }
+  let b = comma_bridge::Bridge::new(ports)
+  app.on_step(fn() { b.sync() })
+  app.start()
+  b.act(comma_app_state::AppAction::TypeEmail("lin@example.com"))
+  b.act(comma_app_state::AppAction::SubmitEmail)
+  b.act(comma_app_state::AppAction::TypeCode("424242"))
+
+  let t = blank()
+  let w = held_worker()
+  let h = install_files(b, w.worker)
+  let opaque_png = pixels::png(1200, 800, picture(1200, 800, false))
+  debug_assert(opaque_png.length() > PNG_COMPACT_MIN_BYTES && opaque_png.length() <= ATTACH_FILE_MAX, "opaque fixture > 1.5 MB")
+
+  b.act(comma_app_state::AppAction::OpenNewTask)
+  hold.v = true
+  take_files_for(b, comma_app_state::new_task_thread, [("capture.png", opaque_png)], fn(_a : Bool, _r : Array[Refusal]) { () })
+  debug_assert(b.model.new_task_preparing.get(), "real FilesHost::say sets new_task_preparing")
+  // Submit while FilesHost is still preparing (no manual set_preparing_files stubbing!)
+  b.act(comma_app_state::AppAction::NewTaskSubmit)
+  debug_assert(b.model.new_task_awaiting_uploads.get(), "submit queued while FilesHost prepares")
+  debug_assert(b.model.new_task.get() is Some(d) && d.stage == comma_app_state::NewTaskStage::NewTaskStarting, "dialog enters NewTaskStarting immediately")
+
+  // Drive real worker (files_step -> fit_image) and host tick -> hands off compact JPEG to Core upload
+  w.answer()
+  frames(t, 6)
+  let mut upload_req_body = ""
+  let mut upload_count = 0
+  let mut tasks_before = 0
+  for s in app.host.sent {
+    if s.req.method == "POST" && s.req.path == "/v1/comma/groups/g_demo/files" {
+      upload_count = upload_count + 1
+      upload_req_body = s.req.body.unwrap_or("")
+    }
+    if s.req.method == "POST" && s.req.path == "/v1/comma/workspaces/ws_demo/tasks" {
+      tasks_before = tasks_before + 1
+    }
+  }
+  debug_assert(upload_count == 1, "Core sent 1 /files upload: " + upload_count.to_string())
+  debug_assert(upload_req_body.contains("filename=\"capture.jpg\""), "uploaded filename compacted to .jpg")
+  debug_assert(upload_req_body.length() * 2 <= opaque_png.length(), "uploaded multipart payload <= 50% of original PNG: " + upload_req_body.length().to_string() + "/" + opaque_png.length().to_string())
+  debug_assert(tasks_before == 0 && b.model.new_task_awaiting_uploads.get(), "no StartTask before upload 201")
+
+  // Complete /files upload -> StartTask auto-dispatches with compacted .jpg path
+  debug_assert(app.host.respond("POST", "/v1/comma/groups/g_demo/files", 201, "{\"path\":\"/uploads/capture.jpg\",\"name\":\"capture.jpg\",\"size\":123456}"), "upload 201 answered")
+  b.sync()
+  let mut task_body = ""
+  let mut tasks_after = 0
+  for s in app.host.sent {
+    if s.req.method == "POST" && s.req.path == "/v1/comma/workspaces/ws_demo/tasks" {
+      tasks_after = tasks_after + 1
+      task_body = s.req.body.unwrap_or("")
+    }
+  }
+  debug_assert(tasks_after == 1 && task_body.contains("capture.jpg (workspace file: /uploads/capture.jpg)"), "StartTask auto-dispatched with compacted .jpg path: " + task_body)
+  debug_assert(!b.model.new_task_awaiting_uploads.get(), "awaiting cleared after StartTask")
+  h.close()
+  t.dispose()
+}
+
+test "attachments: delayed ClipboardHost::paste and PickWait from New Task draft A are discarded with handles released after switching to draft B" {
+  let b = signed_in()
+  let m = b.model
+  let waits : Array[PickWait] = []
+  let clip_ready = signals::ref_new(false)
+  let clip_port = ClipPort::{
+    start: fn() { true },
+    poll: fn() {
+      if clip_ready.v {
+        Some(ClipSaid::{ text: "", png: png(), files: [], folders: [], picture_problem: "" })
+      } else {
+        None
+      }
+    },
+    put_picture: fn(_d : Bytes, _k : String) { () },
+  }
+  let mut clip_opt : Option[ClipboardHost] = None
+  let t = ui::Tester::tree(fn(root : view::View) {
+    let _ = root.fill()
+    clip_opt = Some(install_clipboard(b, port=clip_port))
+    follow_picks(b, waits)
+  })
+  let w = held_worker()
+  let h = install_files(b, w.worker)
+  t.frame(ms=16.0)
+  let clip = match clip_opt {
+    Some(c) => c
+    None => { debug_assert(false, "clip installed"); return }
+  }
+
+  // Open New Task draft A: start BOTH delayed clipboard paste and delayed held file picker.
+  b.act(comma_app_state::AppAction::OpenNewTask)
+  let key_a = match signals::untracked(fn() { m.new_task.get() }) { Some(d) => d.key; None => "" }
+  debug_assert(key_a != "", "draft A key non-empty")
+  // Capture paste scoped to new_task_thread on draft A.
+  debug_assert(clip.paste_for(comma_app_state::new_task_thread), "clipboard paste started on draft A")
+
+  t.picks_by_hand()
+  t.picks_held([("draft_a_held.txt", bytes_of(32), "")])
+  pick_effect(b, waits, comma_app_state::SurfaceFx::PickFilesFor(comma_app_state::new_task_thread, comma_app_state::PickFor::PickNewTask))
+  debug_assert(waits.length() == 1, "pick wait active for draft A")
+  let pick_id = waits[0].ask.id()
+  t.frame(ms=16.0)
+
+  // Close draft A and open draft B before either OS read finishes.
+  b.act(comma_app_state::AppAction::CloseNewTask)
+  b.act(comma_app_state::AppAction::OpenNewTask)
+  let key_b = match signals::untracked(fn() { m.new_task.get() }) { Some(d) => d.key; None => "" }
+  debug_assert(key_b != "" && key_b != key_a, "draft B has distinct key")
+
+  // Now resolve BOTH delayed clipboard and delayed picker reads.
+  clip_ready.v = true
+  t.pick_answer(pick_id)
+  for _i in 0..<6 { t.frame(ms=50.0) }
+
+  debug_assert(w.held.length() == 0, "neither stale clipboard nor stale picker sent work to FilesHost: " + w.held.length().to_string())
+  debug_assert(waits.length() == 0, "stale draft A pick wait drained")
+  debug_assert(t.picked_release_calls().contains(1), "stale draft A held handle released via picked_release")
+  debug_assert(signals::untracked(fn() { m.pasted_for(comma_app_state::new_task_thread).items.length() }) == 0, "draft B pasted_for has 0 files from A")
+  debug_assert(signals::untracked(fn() { m.attachments_for(comma_app_state::new_task_thread).length() }) == 0, "draft B attachments_for has 0 files from A")
+  debug_assert(!signals::untracked(fn() { m.new_task_preparing.get() }), "draft B not stuck preparing")
+  h.close()
+  t.dispose()
+}
+
+test "attachments: New Task immediate submit during pending async clipboard paste waits for image upload, and fails open on Nothing or refusal" {
+  // 1) Existing prompt text + delayed async clipboard PNG -> immediate NewTaskSubmit waits seamlessly through fit + upload 201 -> single StartTask with text + .jpg
+  let app = comma_bridge::DemoApp::new(test_info(), fn(_s : comma_core::Settings) { () })
+  let hold = signals::ref_new(false)
+  let ports = comma_bridge::BridgePorts::{
+    core: app.host.core,
+    signals: app.signals,
+    dispatch: fn(c : comma_core::CoreCmd) {
+      if hold.v { app.host.cmd(c) } else { app.dispatch(c) }
+    },
+    open_url: fn(_u : String) { () },
+    platform: comma_app_state::Platform::MacOS,
+    traffic_lights: false,
+  }
+  let b = comma_bridge::Bridge::new(ports)
+  app.on_step(fn() { b.sync() })
+  app.start()
+  b.act(comma_app_state::AppAction::TypeEmail("lin@example.com"))
+  b.act(comma_app_state::AppAction::SubmitEmail)
+  b.act(comma_app_state::AppAction::TypeCode("424242"))
+
+  let opaque_png = pixels::png(1200, 800, picture(1200, 800, false))
+  debug_assert(opaque_png.length() > PNG_COMPACT_MIN_BYTES && opaque_png.length() <= ATTACH_FILE_MAX, "opaque fixture > 1.0 MB")
+  let clip_answer : signals::Ref[Option[ClipSaid]] = signals::ref_new(None)
+  let clip_port = ClipPort::{
+    start: fn() { true },
+    poll: fn() {
+      let out = clip_answer.v
+      if out is Some(_) { clip_answer.v = None }
+      out
+    },
+    put_picture: fn(_d : Bytes, _k : String) { () },
+  }
+  let mut clip_opt : Option[ClipboardHost] = None
+  let t = ui::Tester::tree(fn(root : view::View) {
+    let _ = root.fill()
+    clip_opt = Some(install_clipboard(b, port=clip_port))
+  })
+  let w = held_worker()
+  let h = install_files(b, w.worker)
+  t.frame(ms=16.0)
+  let clip = match clip_opt {
+    Some(c) => c
+    None => { debug_assert(false, "clip installed"); return }
+  }
+
+  b.act(comma_app_state::AppAction::OpenNewTask)
+  b.act(comma_app_state::AppAction::NewTaskType("Check this screenshot"))
+  hold.v = true
+  debug_assert(clip.paste_for(comma_app_state::new_task_thread), "async clipboard read started")
+  debug_assert(signals::untracked(fn() { b.model.new_task_clip_waiting.get() }), "new_task_clip_waiting set while clipboard pending")
+  // Immediate Cmd+Enter before clipboard returns -> must queue, 0 StartTask sent.
+  b.act(comma_app_state::AppAction::NewTaskSubmit)
+  let count_tasks = fn() -> Int {
+    let mut n = 0
+    for s in app.host.sent {
+      if s.req.method == "POST" && s.req.path == "/v1/comma/workspaces/ws_demo/tasks" { n = n + 1 }
+    }
+    n
+  }
+  debug_assert(count_tasks() == 0, "0 StartTask while clipboard read is pending")
+  debug_assert(signals::untracked(fn() { b.model.new_task_awaiting_uploads.get() }), "submit queued behind pending clipboard")
+
+  // Clipboard returns large opaque PNG -> FilesHost takes over seamlessly (still 0 StartTask).
+  clip_answer.v = Some(ClipSaid::{ text: "", png: opaque_png, files: [], folders: [], picture_problem: "" })
+  for _i in 0..<4 { t.frame(ms=50.0) }
+  debug_assert(!signals::untracked(fn() { b.model.new_task_clip_waiting.get() }), "clip_waiting cleared after handoff")
+  debug_assert(count_tasks() == 0, "0 StartTask while FilesHost compresses PNG")
+
+  // Worker completes fit_image -> Core posts compact JPEG; still 0 StartTask before 201.
+  w.answer()
+  for _i in 0..<6 { t.frame(ms=40.0) }
+  debug_assert(count_tasks() == 0, "0 StartTask while /files upload is in flight")
+  debug_assert(app.host.respond("POST", "/v1/comma/groups/g_demo/files", 201, "{\"path\":\"/uploads/Pasted image.jpg\",\"name\":\"Pasted image.jpg\",\"size\":200000}"), "upload 201")
+  b.sync()
+  debug_assert(count_tasks() == 1, "exactly 1 StartTask emitted after upload 201")
+  let mut task_body = ""
+  for s in app.host.sent {
+    if s.req.method == "POST" && s.req.path == "/v1/comma/workspaces/ws_demo/tasks" {
+      task_body = s.req.body.unwrap_or("")
+    }
+  }
+  debug_assert(task_body.contains("Check this screenshot") && task_body.contains("Pasted image.jpg (workspace file: /uploads/Pasted image.jpg)"), "StartTask carries both prompt text and compacted .jpg: " + task_body)
+  h.close()
+  t.dispose()
+
+  // 2) Paste-then-submit where clipboard returns Nothing or refused too_large image -> 0 StartTask and fail-open back to NewTaskEditing
+  for case_kind in ["nothing", "too_large"] {
+    let app2 = comma_bridge::DemoApp::new(test_info(), fn(_s : comma_core::Settings) { () })
+    let hold2 = signals::ref_new(false)
+    let ports2 = comma_bridge::BridgePorts::{
+      core: app2.host.core,
+      signals: app2.signals,
+      dispatch: fn(c : comma_core::CoreCmd) { if hold2.v { app2.host.cmd(c) } else { app2.dispatch(c) } },
+      open_url: fn(_u : String) { () },
+      platform: comma_app_state::Platform::MacOS,
+      traffic_lights: false,
+    }
+    let b2 = comma_bridge::Bridge::new(ports2)
+    app2.on_step(fn() { b2.sync() })
+    app2.start()
+    b2.act(comma_app_state::AppAction::TypeEmail("lin@example.com"))
+    b2.act(comma_app_state::AppAction::SubmitEmail)
+    b2.act(comma_app_state::AppAction::TypeCode("424242"))
+
+    let ans2 : signals::Ref[Option[ClipSaid]] = signals::ref_new(None)
+    let cp2 = ClipPort::{
+      start: fn() { true },
+      poll: fn() {
+        let out = ans2.v
+        if out is Some(_) { ans2.v = None }
+        out
+      },
+      put_picture: fn(_d : Bytes, _k : String) { () },
+    }
+    let mut co2 : Option[ClipboardHost] = None
+    let t2 = ui::Tester::tree(fn(root : view::View) {
+      let _ = root.fill()
+      co2 = Some(install_clipboard(b2, port=cp2))
+    })
+    let w2 = held_worker()
+    let h2 = install_files(b2, w2.worker)
+    t2.frame(ms=16.0)
+    let c2 = match co2 { Some(c) => c; None => return }
+    b2.act(comma_app_state::AppAction::OpenNewTask)
+    b2.act(comma_app_state::AppAction::NewTaskType("Do not send without image"))
+    hold2.v = true
+    debug_assert(c2.paste_for(comma_app_state::new_task_thread), case_kind + ": paste started")
+    b2.act(comma_app_state::AppAction::NewTaskSubmit)
+    ans2.v = Some(ClipSaid::{
+      text: "",
+      png: Bytes::new(0),
+      files: [],
+      folders: [],
+      picture_problem: if case_kind == "too_large" { "too_large" } else { "" },
+    })
+    for _i in 0..<4 { t2.frame(ms=50.0) }
+    let mut sent_tasks = 0
+    for s in app2.host.sent {
+      if s.req.method == "POST" && s.req.path == "/v1/comma/workspaces/ws_demo/tasks" { sent_tasks = sent_tasks + 1 }
+    }
+    debug_assert(sent_tasks == 0, case_kind + ": 0 StartTask emitted when clipboard yielded nothing/refusal")
+    debug_assert(!signals::untracked(fn() { b2.model.new_task_awaiting_uploads.get() }), case_kind + ": awaiting cleared")
+    debug_assert(signals::untracked(fn() { b2.model.new_task.get() }) is Some(d) && d.stage == comma_app_state::NewTaskStage::NewTaskEditing, case_kind + ": fail-open back to NewTaskEditing")
+    h2.close()
+    t2.dispose()
+  }
+}
+
+test "attachments: New Task multi-image interleave cancels queued submit when image B paste is refused while image A is still preparing" {
+  let app = comma_bridge::DemoApp::new(test_info(), fn(_s : comma_core::Settings) { () })
+  let hold = signals::ref_new(false)
+  let ports = comma_bridge::BridgePorts::{
+    core: app.host.core,
+    signals: app.signals,
+    dispatch: fn(c : comma_core::CoreCmd) {
+      if hold.v { app.host.cmd(c) } else { app.dispatch(c) }
+    },
+    open_url: fn(_u : String) { () },
+    platform: comma_app_state::Platform::MacOS,
+    traffic_lights: false,
+  }
+  let b = comma_bridge::Bridge::new(ports)
+  app.on_step(fn() { b.sync() })
+  app.start()
+  b.act(comma_app_state::AppAction::TypeEmail("lin@example.com"))
+  b.act(comma_app_state::AppAction::SubmitEmail)
+  b.act(comma_app_state::AppAction::TypeCode("424242"))
+
+  let img_a = pixels::png(1200, 800, picture(1200, 800, false))
+  let clip_answer : signals::Ref[Option[ClipSaid]] = signals::ref_new(None)
+  let clip_port = ClipPort::{
+    start: fn() { true },
+    poll: fn() {
+      let out = clip_answer.v
+      if out is Some(_) { clip_answer.v = None }
+      out
+    },
+    put_picture: fn(_d : Bytes, _k : String) { () },
+  }
+  let mut clip_opt : Option[ClipboardHost] = None
+  let t = ui::Tester::tree(fn(root : view::View) {
+    let _ = root.fill()
+    clip_opt = Some(install_clipboard(b, port=clip_port))
+  })
+  let w = held_worker()
+  let h = install_files(b, w.worker)
+  t.frame(ms=16.0)
+  let clip = match clip_opt {
+    Some(c) => c
+    None => { debug_assert(false, "clip installed"); return }
+  }
+
+  // 1) Open New Task with prompt text and enqueue image A into FilesHost (keep worker paused so A stays Preparing).
+  b.act(comma_app_state::AppAction::OpenNewTask)
+  b.act(comma_app_state::AppAction::NewTaskType("Compare image A and image B"))
+  hold.v = true
+  take_files_for(b, comma_app_state::new_task_thread, [("img_a.png", img_a)], fn(_a : Bool, _r : Array[Refusal]) { () })
+  debug_assert(signals::untracked(fn() { b.model.new_task_preparing.get() }), "image A is actively preparing")
+
+  // 2) While A is still preparing, paste image B via async clipboard and immediately press Cmd+Enter (NewTaskSubmit).
+  debug_assert(clip.paste_for(comma_app_state::new_task_thread), "async paste B started")
+  b.act(comma_app_state::AppAction::NewTaskSubmit)
+  debug_assert(signals::untracked(fn() { b.model.new_task_awaiting_uploads.get() }), "submit queued awaiting A + B")
+
+  // 3) Clipboard returns image B refused (too_large) while image A is STILL preparing -> MUST cancel awaiting & unlock to NewTaskEditing!
+  clip_answer.v = Some(ClipSaid::{ text: "", png: Bytes::new(0), files: [], folders: [], picture_problem: "too_large" })
+  for _i in 0..<4 { t.frame(ms=50.0) }
+  debug_assert(!signals::untracked(fn() { b.model.new_task_awaiting_uploads.get() }), "image B refusal cancels awaiting even while image A is still preparing")
+  debug_assert(signals::untracked(fn() { b.model.new_task.get() }) is Some(d) && d.stage == comma_app_state::NewTaskStage::NewTaskEditing, "draft unlocked back to NewTaskEditing")
+
+  // 4) Now let worker finish image A and return HTTP 201 for A's upload -> MUST emit 0 StartTask, preserve A in draft, stay in NewTaskEditing!
+  w.answer()
+  for _i in 0..<6 { t.frame(ms=40.0) }
+  debug_assert(app.host.respond("POST", "/v1/comma/groups/g_demo/files", 201, "{\"path\":\"/uploads/img_a.jpg\",\"name\":\"img_a.jpg\",\"size\":200000}"), "image A upload 201")
+  b.sync()
+  let mut sent_tasks = 0
+  for s in app.host.sent {
+    if s.req.method == "POST" && s.req.path == "/v1/comma/workspaces/ws_demo/tasks" { sent_tasks = sent_tasks + 1 }
+  }
+  debug_assert(sent_tasks == 0, "0 StartTask emitted after image A uploads because image B was refused")
+  let items = signals::untracked(fn() { b.model.pasted_for(comma_app_state::new_task_thread).items })
+  debug_assert(items.length() == 1 && items[0].name == "img_a.jpg" && items[0].status == comma_app_state::AttachmentStatus::Uploaded("/uploads/img_a.jpg"), "image A remains intact and uploaded in draft")
+  debug_assert(signals::untracked(fn() { b.model.new_task.get() }) is Some(d) && d.stage == comma_app_state::NewTaskStage::NewTaskEditing, "draft remains editable in NewTaskEditing")
+  h.close()
+  t.dispose()
 }
 
 test "attachments: what a pick names by its path, as Electron's picker routes it" {

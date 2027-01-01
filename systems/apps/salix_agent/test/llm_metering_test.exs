@@ -67,7 +67,10 @@ defmodule SalixAgent.LLMMeteringTest do
         {:meter_before, fact}
       )
 
-      :ok
+      case SystemsRuntime.get_env(:salix_agent, :metering_test_before_fun) do
+        fun when is_function(fun, 1) -> fun.(fact)
+        _ -> :ok
+      end
     end
 
     @impl true
@@ -469,6 +472,211 @@ defmodule SalixAgent.LLMMeteringTest do
     settle_receive({:meter_before, %{settlement: "record"}})
     settle_receive({:meter_before, %{settlement: "deduct"}})
     settle_receive({:meter_after, %{status: "ok", settlement: "deduct"}})
+  end
+
+  test "require_free_router_exemption enforces free_router_model on direct routes and rejects placeholder :ok, non-exempt allow, explicit settlement, and metering_disabled" do
+    prev_before = SystemsRuntime.get_env(:salix_agent, :metering_test_before_fun)
+    on_exit(fn -> restore(:metering_test_before_fun, prev_before) end)
+
+    direct = %{"model" => "deepseek-flash", "require_free_router_exemption" => true}
+
+    # Bare :ok (missing billing owner / noop) MUST fail closed with 0 provider calls.
+    SystemsRuntime.put_env(:salix_agent, :metering_test_before_fun, fn _fact -> :ok end)
+
+    assert {:error,
+            {:billing_unavailable, %{allowed?: false, reason: "free_router_exemption_required"}}} =
+             SalixAgent.LLM.complete([], [], direct)
+
+    settle_receive({:meter_before, %{model: "deepseek-flash"}})
+    refute_received {:meter_after, _}
+
+    # Allowed without billing_exemption: "free_router_model" (paid credits available) MUST fail closed.
+    SystemsRuntime.put_env(:salix_agent, :metering_test_before_fun, fn _fact ->
+      {:ok, %{allowed?: true}}
+    end)
+
+    assert {:error,
+            {:billing_unavailable, %{allowed?: false, reason: "free_router_exemption_required"}}} =
+             SalixAgent.LLM.complete([], [], direct)
+
+    settle_receive({:meter_before, %{model: "deepseek-flash"}})
+    refute_received {:meter_after, _}
+
+    # Explicit settlement ("deduct" or "record"), platform_record_only, or metering_disabled MUST fail closed before before_llm_call.
+    for extra <- [
+          %{"settlement" => "deduct"},
+          %{"settlement" => "record"},
+          %{"platform_record_only" => true},
+          %{"metering_disabled" => true}
+        ] do
+      assert {:error,
+              {:billing_unavailable, %{allowed?: false, reason: "free_router_exemption_required"}}} =
+               SalixAgent.LLM.complete([], [], Map.merge(direct, extra))
+
+      refute_received {:meter_before, _}
+      refute_received {:meter_after, _}
+    end
+
+    # Only {:ok, %{allowed?: true, billing_exemption: "free_router_model"}} succeeds.
+    SystemsRuntime.put_env(:salix_agent, :metering_test_before_fun, fn _fact ->
+      {:ok, %{allowed?: true, billing_exemption: "free_router_model"}}
+    end)
+
+    assert {:final, "ok", _} = SalixAgent.LLM.complete([], [], direct)
+    settle_receive({:meter_before, %{model: "deepseek-flash"}})
+    settle_receive({:meter_after, %{status: "ok", billing_exemption: "free_router_model"}})
+  end
+
+  test "require_free_router_exemption enforces free_router_model in platform_only admit gate without premature rejection before the gate" do
+    alias SalixAgent.{AccountPool, ModelChoice, PlatformRouter}
+    alias SalixAgent.SubscriptionStore, as: Store
+
+    platform = AccountPool.platform_tenant()
+    tenant = SalixStore.Ids.new_tenant_id()
+    prev_before = SystemsRuntime.get_env(:salix_agent, :metering_test_before_fun)
+
+    on_exit(fn ->
+      Store.query("DELETE FROM subscription_accounts WHERE tenant_id=$1", [platform])
+      PlatformRouter.delete(tenant)
+      restore(:metering_test_before_fun, prev_before)
+    end)
+
+    {:ok, _} =
+      AccountPool.create(platform, %{
+        "credential_kind" => "provider_api_key",
+        "source" => "openrouter",
+        "api_key" => "sk-or-v1-platform-free-gate-0000"
+      })
+
+    {:ok, record} =
+      ModelChoice.record(
+        %{"kind" => "platform", "tier" => "router", "model" => "deepseek-v4.1-flash"},
+        tenant
+      )
+
+    {:ok, base_route} = ModelChoice.llm_config(record)
+    assert AccountPool.platform_only_route?(base_route)
+
+    locked = Map.put(base_route, "require_free_router_exemption", true)
+
+    # Outer returns placeholder :ok, gate returns free_router_model -> NOT rejected before gate, succeeds!
+    SystemsRuntime.put_env(:salix_agent, :metering_test_before_fun, fn fact ->
+      if is_binary(fact[:source_key]) and String.ends_with?(fact[:source_key], ":platform") do
+        {:ok, %{allowed?: true, billing_exemption: "free_router_model"}}
+      else
+        :ok
+      end
+    end)
+
+    assert {:final, "ok", _} = SalixAgent.LLM.complete([], [], locked)
+    settle_receive({:meter_before, %{platform_route: true}})
+    settle_receive({:meter_before, %{source_key: _}})
+    settle_receive({:meter_after, %{status: "ok", billing_exemption: "free_router_model"}})
+
+    # Gate returns bare :ok or non-exempt {:ok, %{allowed?: true}} -> fails closed with 0 provider calls!
+    for gate_res <- [:ok, {:ok, %{allowed?: true}}] do
+      SystemsRuntime.put_env(:salix_agent, :metering_test_before_fun, fn fact ->
+        if is_binary(fact[:source_key]) and String.ends_with?(fact[:source_key], ":platform") do
+          gate_res
+        else
+          {:ok, %{allowed?: true, billing_exemption: "free_router_model"}}
+        end
+      end)
+
+      assert {:error,
+              %{
+                "error_class" => "billing_unavailable",
+                "reason" => "free_router_exemption_required"
+              }} = SalixAgent.LLM.complete([], [], locked)
+
+      settle_receive({:meter_before, %{platform_route: true}})
+      settle_receive({:meter_before, %{source_key: _}})
+      settle_receive({:meter_after, %{status: "error"}})
+    end
+
+    # Direct callback check: rejects "record" and "deduct" even when passed explicitly.
+    admit =
+      SalixAgent.LLM.free_router_only_admit_fun(%{
+        model: "deepseek-v4.1-flash",
+        billing_context: %{}
+      })
+
+    assert {:error, %{allowed?: false, reason: "free_router_exemption_required"}} =
+             admit.("record")
+
+    assert {:error, %{allowed?: false, reason: "free_router_exemption_required"}} =
+             admit.("deduct")
+
+    # Non-platform_only PlatformRouter route rejects require_free_router_exemption immediately.
+    {:ok, _} =
+      PlatformRouter.put(tenant, %{"model" => "deepseek-v4.1-flash", "billing" => "record"})
+
+    {:ok, pr_record} =
+      ModelChoice.record(
+        %{"kind" => "catalog", "model" => "deepseek-v4.1-flash", "platform" => true},
+        tenant
+      )
+
+    {:ok, pr_route} = ModelChoice.llm_config(pr_record)
+
+    assert {:error,
+            {:billing_unavailable, %{allowed?: false, reason: "free_router_exemption_required"}}} =
+             SalixAgent.LLM.complete(
+               [],
+               [],
+               Map.put(pr_route, "require_free_router_exemption", true)
+             )
+  end
+
+  test "LLM.Error.account_provider_error distinguishes subscription rate limits, cooling, and refresh failures from tenant API key and platform errors" do
+    {:ok, "subscription_rate_limited", 120_000} =
+      SalixAgent.LLM.Error.account_provider_error(%{
+        "status" => 429,
+        "retry_after_ms" => 120_000,
+        "funding" => %{"source" => "claude"}
+      })
+
+    {:ok, "rate_limited", 120_000} =
+      SalixAgent.LLM.Error.account_provider_error(%{
+        "status" => 429,
+        "retry_after_ms" => 120_000,
+        "funding" => %{"source" => "anthropic", "profile_id" => "key_1"}
+      })
+
+    # Identical 503 bodies across subscription pool, tenant API key, and platform funding paths:
+    # ONLY subscription pool funding classifies as subscription cooling / refresh failure.
+    for {body, retry_after_ms, expected_sub_reason} <- [
+          {"subscription accounts unavailable", 120_000, "subscription_accounts_cooling"},
+          {"subscription accounts unavailable", nil, "subscription_accounts_unavailable"},
+          {"subscription refresh temporarily unavailable", 5_000,
+           "subscription_refresh_unavailable"}
+        ] do
+      base =
+        %{"status" => 503, "body" => body}
+        |> then(
+          &if(is_nil(retry_after_ms), do: &1, else: Map.put(&1, "retry_after_ms", retry_after_ms))
+        )
+
+      assert {:ok, ^expected_sub_reason, ^retry_after_ms} =
+               SalixAgent.LLM.Error.account_provider_error(
+                 Map.put(base, "funding", %{"source" => "claude"})
+               )
+
+      for non_subscription_funding <- [
+            %{"source" => "anthropic", "profile_id" => "key_1"},
+            %{"source" => "claude", "profile_id" => "key_pinned"},
+            %{"source" => "openai", "profile_id" => "key_2"},
+            %{"source" => "platform"},
+            %{"scope" => "platform"},
+            :api_key,
+            :platform
+          ] do
+        assert :none ==
+                 SalixAgent.LLM.Error.account_provider_error(
+                   Map.put(base, "funding", non_subscription_funding)
+                 )
+      end
+    end
   end
 
   defp restore(key, nil), do: SystemsRuntime.delete_env(:salix_agent, key)

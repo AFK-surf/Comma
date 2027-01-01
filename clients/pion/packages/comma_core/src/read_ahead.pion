@@ -199,7 +199,7 @@ fn Core::ahead_lists(self : Core) -> Unit {
   // One initial pair plus at most two interrupted retries per workspace visit.
   p.idled = true
   for kind in ["apps", "drive"] {
-    if kind == "drive" && (self.live.drive.open || self.live.drive.loading_tree) { continue }
+    if kind == "drive" && (self.live.drive.open || self.live.drive.loading_tree || self.should_defer_hosted_drive_tree(w.id)) { continue }
     if kind == "apps" && (self.mini.open || self.mini.loading) { continue }
     let key = snapshot_key(w.id, kind, if kind == "drive" { w.group_id } else { "" })
     if self.snapshot(key, touch=false).is_some() { continue }

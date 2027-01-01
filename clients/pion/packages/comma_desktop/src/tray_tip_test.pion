@@ -1,0 +1,1557 @@
+// Tests for the macOS menu bar icon hover tooltip (`tray_tip.pion`, `shell.pion`, `main.pion`):
+// - State machine rules (T1-T6) and single-shot wake arming / cancellation (`sync_wake`);
+// - Placement & spec: centered under icon, top=ev.y+ev.h+4, clamped >=8pt (including negative secondary monitor
+//   coordinates), unclamped when work area is absent, pivot aligned to icon center, explicit
+//   `dismissOnOutsideClick: false` and `ignoresMouseEvents: true`;
+// - Natural measurement in a 40pt narrow root (zh/en) matching standalone wide bubble width;
+// - First-frame `placed_sig` gating (opacity 0 before measured, frame updated to measured size, second show warm);
+// - Tray head & menus_json: tip_on=true omits "tooltip" and adds "hover":"event" + "accessibility_help" (zh/en),
+//   tip_on=false / Windows / Linux / quitting keep "tooltip" without "hover" or "accessibility_help";
+// - Real system_channel + real frame hook (`ui::hand_on_message` + `t.frame(ms=...)`) covering hover, left/right
+//   press (OS-independent `mac=true` routing), leave animated exit, `display_changed` during dwell & while visible
+//   plus order independence with `entered:false`, and quitting;
+// - Production entry (`main.pion::install_desktop_shell`) verifying tray head + real `tip_wake_at` wiring.
+
+import "comma_app"
+import "comma_app_state"
+import "comma_bridge"
+import "comma_host"
+import "comma_i18n"
+import "comma_protocol"
+import "comma_tokens"
+import "comma_ui"
+import "hostapi"
+import "signals"
+import "ui"
+import "view"
+
+fn tip_test_ev(entered : Bool, x~ : Double = 1200.0, y~ : Double = 0.0, w~ : Double = 24.0, h~ : Double = 24.0) -> hostapi::TrayHover {
+  hostapi::TrayHover::{
+    entered,
+    x,
+    y,
+    w,
+    h,
+    work_x: 0.0,
+    work_y: 25.0,
+    work_w: 1440.0,
+    work_h: 875.0,
+    scale: 2.0,
+  }
+}
+
+struct TipFakePorts {
+  opens : Array[String]
+  frames : Array[(Int, Double, Double, Double, Double)]
+  vis : Array[(Int, Bool)]
+  closes : Array[Int]
+  wakes : Array[Int64]
+  cancels : signals::Ref[Int]
+  alive_wid : signals::Ref[Int]
+  next_wid : signals::Ref[Int]
+  open_ok : signals::Ref[Bool]
+}
+
+fn TipFakePorts::new() -> TipFakePorts {
+  TipFakePorts::{
+    opens: [],
+    frames: [],
+    vis: [],
+    closes: [],
+    wakes: [],
+    cancels: signals::ref_new(0),
+    alive_wid: signals::ref_new(0),
+    next_wid: signals::ref_new(400),
+    open_ok: signals::ref_new(true),
+  }
+}
+
+fn TipFakePorts::ports(self : TipFakePorts) -> TrayTipPorts {
+  TrayTipPorts::{
+    open: fn(spec : String) {
+      self.opens.push(spec)
+      if !self.open_ok.v {
+        return 0
+      }
+      self.next_wid.v += 1
+      self.alive_wid.v = self.next_wid.v
+      self.alive_wid.v
+    },
+    set_frame: fn(wid : Int, x : Double, y : Double, w : Double, h : Double) {
+      self.frames.push((wid, x, y, w, h))
+    },
+    set_visible: fn(wid : Int, on : Bool) {
+      self.vis.push((wid, on))
+    },
+    close: fn(wid : Int) {
+      self.closes.push(wid)
+      if self.alive_wid.v == wid {
+        self.alive_wid.v = 0
+      }
+    },
+    is_open: fn(wid : Int) { wid > 0 && self.alive_wid.v == wid },
+    wake_at: fn(at : Int64) { self.wakes.push(at) },
+    wake_cancel: fn() { self.cancels.v += 1 },
+  }
+}
+
+test "tray_tip T1 rule: fresh enter while idle waits full 500ms (499ms no, 500ms yes)" {
+  let st = TrayTipState::new()
+  let cond = TrayTipCond::{ tip_on: true, busy: false }
+  let ev = tip_test_ev(true)
+  let a0 = st.on_hover(ev, cond, 1000L)
+  debug_assert(a0 is TrayTipAction::Noop && st.pending_at_ms == 1500L, "enter records pending_at_ms = enter + 500")
+  debug_assert(!st.visible, "must not show on enter")
+  let a499 = st.on_tick(cond, 1499L)
+  debug_assert(a499 is TrayTipAction::Noop && !st.visible, "499ms must not show")
+  let a500 = st.on_tick(cond, 1500L)
+  debug_assert(match a500 { TrayTipAction::Show(e) => e.x == ev.x && e.y == ev.y; _ => false }, "500ms first tick must show")
+  debug_assert(st.visible && st.pending_at_ms == -1L, "visible after 500ms")
+  let a600 = st.on_tick(cond, 1600L)
+  debug_assert(a600 is TrayTipAction::Noop, "already visible tick is noop")
+}
+
+test "tray_tip T2 rule: leave cancels pending dwell before 500ms and triggers animated exit when visible" {
+  let st = TrayTipState::new()
+  let cond = TrayTipCond::{ tip_on: true, busy: false }
+  let _ = st.on_hover(tip_test_ev(true), cond, 1000L)
+  let cancel = st.on_hover(tip_test_ev(false), cond, 1300L)
+  debug_assert(cancel is TrayTipAction::Noop, "early leave returns Noop")
+  debug_assert(st.on_tick(cond, 1500L) is TrayTipAction::Noop, "cancelled dwell must not fire at 500ms")
+  let _ = st.on_hover(tip_test_ev(true), cond, 2000L)
+  debug_assert(st.on_tick(cond, 2500L) is TrayTipAction::Show(_), "second dwell shows")
+  let exit = st.on_hover(tip_test_ev(false), cond, 2800L)
+  debug_assert(exit is TrayTipAction::HideAnimated, "leave while visible must animate out")
+  debug_assert(!st.visible, "visible cleared on leave")
+}
+
+test "tray_tip T3 rule: dismiss hides instantly and suppresses re-show until pointer leaves and re-enters" {
+  let st = TrayTipState::new()
+  let cond = TrayTipCond::{ tip_on: true, busy: false }
+  let _ = st.on_hover(tip_test_ev(true), cond, 1000L)
+  let _ = st.on_tick(cond, 1500L)
+  debug_assert(st.visible, "visible before dismiss")
+  debug_assert(st.dismiss() is TrayTipAction::HideInstant, "dismiss while visible must HideInstant")
+  debug_assert(!st.visible && st.suppressed, "dismiss sets suppressed while still hovered")
+  debug_assert(st.on_hover(tip_test_ev(true), cond, 1600L) is TrayTipAction::Noop, "dup enter while suppressed is Noop")
+  debug_assert(st.on_tick(cond, 2500L) is TrayTipAction::Noop, "tick while suppressed must not re-show")
+  debug_assert(st.on_hover(tip_test_ev(false), cond, 2600L) is TrayTipAction::Noop, "leave after dismiss clears suppression")
+  debug_assert(!st.suppressed, "suppression cleared on leave")
+  debug_assert(st.on_hover(tip_test_ev(true), cond, 2700L) is TrayTipAction::Noop && st.pending_at_ms == 3200L, "re-enter schedules dwell")
+  debug_assert(st.on_tick(cond, 3200L) is TrayTipAction::Show(_), "re-enter shows after 500ms")
+  let _ = st.on_hover(tip_test_ev(false), cond, 3300L)
+  let _ = st.on_hover(tip_test_ev(true), cond, 4000L)
+  debug_assert(st.dismiss() is TrayTipAction::Noop, "dismiss during dwell returns Noop")
+  debug_assert(st.on_tick(cond, 4600L) is TrayTipAction::Noop, "dismissed dwell must not show")
+}
+
+test "tray_tip T4 rule: enter while busy suppresses with no backfill when busy clears until leave + re-enter" {
+  let st = TrayTipState::new()
+  let busy = TrayTipCond::{ tip_on: true, busy: true }
+  let idle = TrayTipCond::{ tip_on: true, busy: false }
+  debug_assert(st.on_hover(tip_test_ev(true), busy, 1000L) is TrayTipAction::Noop, "enter while busy must not schedule")
+  debug_assert(st.on_cond(idle) is TrayTipAction::Noop, "clearing busy while hovered must not backfill")
+  debug_assert(st.on_tick(idle, 2000L) is TrayTipAction::Noop, "tick after busy clears must not backfill")
+  let _ = st.on_hover(tip_test_ev(false), idle, 2100L)
+  debug_assert(st.on_hover(tip_test_ev(true), idle, 2200L) is TrayTipAction::Noop && st.pending_at_ms == 2700L, "fresh enter after leave schedules")
+  debug_assert(st.on_tick(idle, 2700L) is TrayTipAction::Show(_), "shows after 500ms")
+}
+
+test "tray_tip T5 rule: becoming busy or disabled while visible hides instantly" {
+  let st = TrayTipState::new()
+  let idle = TrayTipCond::{ tip_on: true, busy: false }
+  let busy = TrayTipCond::{ tip_on: true, busy: true }
+  let off = TrayTipCond::{ tip_on: false, busy: false }
+  let _ = st.on_hover(tip_test_ev(true), idle, 1000L)
+  let _ = st.on_tick(idle, 1500L)
+  debug_assert(st.on_cond(busy) is TrayTipAction::HideInstant, "becoming busy while visible hides instantly")
+  debug_assert(!st.visible && st.suppressed, "hidden and suppressed")
+  let _ = st.on_hover(tip_test_ev(false), idle, 1600L)
+  let _ = st.on_hover(tip_test_ev(true), idle, 1700L)
+  let _ = st.on_tick(idle, 2200L)
+  debug_assert(st.on_cond(off) is TrayTipAction::HideInstant, "tip_on=false while visible hides instantly")
+  debug_assert(!st.visible && !st.hovered, "disabled clears visible and hovered")
+}
+
+test "tray_tip T6 rule: duplicate entered:true does not reset dwell, stray entered:false is noop, tip_on=false ignores events" {
+  let st = TrayTipState::new()
+  let idle = TrayTipCond::{ tip_on: true, busy: false }
+  let off = TrayTipCond::{ tip_on: false, busy: false }
+  debug_assert(st.on_hover(tip_test_ev(false), idle, 100L) is TrayTipAction::Noop, "stray leave is noop")
+  debug_assert(st.on_hover(tip_test_ev(true), off, 200L) is TrayTipAction::Noop, "tip_on=false ignores enter")
+  debug_assert(st.on_tick(off, 800L) is TrayTipAction::Noop, "tip_on=false never shows")
+  debug_assert(st.on_hover(tip_test_ev(true), idle, 1000L) is TrayTipAction::Noop && st.pending_at_ms == 1500L, "initial enter schedules")
+  debug_assert(st.on_hover(tip_test_ev(true), idle, 1400L) is TrayTipAction::Noop, "duplicate enter is noop")
+  debug_assert(st.on_tick(idle, 1500L) is TrayTipAction::Show(_), "fires at original 1500ms, not 1900ms")
+}
+
+test "tray_tip wake scheduling: single wake_at per due time, cancel on early abort, exit wake + re-enter during exit" {
+  let fp = TipFakePorts::new()
+  let host = TrayTipHost::new(fp.ports())
+  let idle = TrayTipCond::{ tip_on: true, busy: false }
+  let busy = TrayTipCond::{ tip_on: true, busy: true }
+  let off = TrayTipCond::{ tip_on: false, busy: false }
+
+  // 1) Fresh enter + N ticks before due -> wake_at called ONCE with enter + 500
+  host.on_hover(tip_test_ev(true), idle, 1000L)
+  for t in [1016L, 1100L, 1250L, 1400L, 1499L] {
+    host.on_tick(idle, t)
+  }
+  debug_assert(fp.wakes.length() == 1 && fp.wakes[0] == 1500L, "expected exactly 1 wake_at(1500), got \{fp.wakes.length()}")
+  debug_assert(fp.cancels.v == 0, "no cancel while still pending")
+
+  // 2) Early leave cancels once (monotonic timestamp 1499 -> 1499); due tick does not show
+  host.on_hover(tip_test_ev(false), idle, 1499L)
+  debug_assert(fp.cancels.v == 1, "early leave must call wake_cancel once, got \{fp.cancels.v}")
+  host.on_tick(idle, 1500L)
+  debug_assert(!host.state.visible && fp.wakes.length() == 1, "due tick after cancel does not show or re-arm")
+
+  // 3) Early dismiss / busy / tip_on=false each cancel once
+  host.on_hover(tip_test_ev(true), idle, 2000L)
+  debug_assert(fp.wakes.length() == 2 && fp.wakes[1] == 2500L, "second dwell armed")
+  host.dismiss(2100L)
+  debug_assert(fp.cancels.v == 2, "early dismiss cancels once")
+  host.on_hover(tip_test_ev(false), idle, 2150L)
+  host.on_hover(tip_test_ev(true), idle, 2200L)
+  host.on_cond(busy, 2300L)
+  debug_assert(fp.cancels.v == 3, "early busy cancels once")
+  host.on_hover(tip_test_ev(false), idle, 2350L)
+  host.on_hover(tip_test_ev(true), idle, 2400L)
+  host.on_cond(off, 2500L)
+  debug_assert(fp.cancels.v == 4, "early tip_on=false cancels once")
+
+  // 4) Show -> leave -> animated exit arms ONCE (+ms_tooltip_exit + 10), ticks before due do not re-arm, due tick hides without cancel
+  let exit_grace = comma_tokens::ms_tooltip_exit.to_int().to_int64() + 10L
+  host.on_hover(tip_test_ev(true), idle, 3000L)
+  let wakes_before_show = fp.wakes.length()
+  let cancels_before_show = fp.cancels.v
+  host.on_tick(idle, 3500L)
+  debug_assert(host.state.visible && fp.wakes.length() == wakes_before_show && fp.cancels.v == cancels_before_show, "due dwell does not call wake_cancel")
+  host.on_hover(tip_test_ev(false), idle, 3600L)
+  let exit_due_1 = 3600L + exit_grace
+  for t in [3616L, 3650L, 3700L, exit_due_1 - 1L] {
+    host.on_tick(idle, t)
+  }
+  debug_assert(fp.wakes.length() == wakes_before_show + 1 && fp.wakes[wakes_before_show] == exit_due_1, "animated exit must arm wake_at(\{exit_due_1}) exactly once")
+  let vis_before_hide = fp.vis.length()
+  host.on_tick(idle, exit_due_1)
+  debug_assert(fp.vis.length() == vis_before_hide + 1 && !fp.vis[vis_before_hide].1, "due exit tick hides window")
+  debug_assert(fp.cancels.v == cancels_before_show, "due exit tick does not call wake_cancel")
+
+  // 5) Re-enter during animated exit: re-counts 500ms from re-enter, hides old window at exit_until, shows at re-enter+500 without premature hide
+  host.on_hover(tip_test_ev(true), idle, 4000L)
+  host.on_tick(idle, 4500L)
+  debug_assert(host.state.visible, "visible before re-enter-during-exit test")
+  host.on_hover(tip_test_ev(false), idle, 4600L)
+  let exit_due_2 = 4600L + exit_grace
+  host.on_hover(tip_test_ev(true), idle, 4650L) // pending_at = 5150
+  host.on_tick(idle, exit_due_2) // old exit hides; sync_wake arms 5150
+  debug_assert(!host.state.visible && host.exiting_until_ms == -1L && host.armed_due_ms == 5150L, "exit completes and arms new dwell 5150")
+  host.on_tick(idle, 5149L)
+  debug_assert(!host.state.visible, "not shown at 5149ms")
+  host.on_tick(idle, 5150L)
+  debug_assert(host.state.visible && host.exiting_until_ms == -1L, "re-entered tooltip shows at 5150ms")
+  let vis_after_reenter = fp.vis.length()
+  host.on_tick(idle, 5300L)
+  debug_assert(host.state.visible && fp.vis.length() == vis_after_reenter, "does not prematurely hide after re-enter show")
+}
+
+test "tray_tip placement and spec: centered below icon, clamped >= 8pt, negative secondary monitor, no-work unclamped, explicit dismissOnOutsideClick:false" {
+  // Centered case: icon [1200..1224], cx=1212, bubble 92x54 -> bx=1166, by=24+4=28
+  let ev_c = tip_test_ev(true, x=1200.0, y=0.0, w=24.0, h=24.0)
+  let p = tray_tip_placement(ev_c, 92.0, 54.0)
+  debug_assert(((p.win_x + p.bubble_x) - 1166.0).abs() < 0.01, "bubble centered horizontally")
+  debug_assert(((p.win_y + p.bubble_y) - 28.0).abs() < 0.01, "bubble top = ev.y + ev.h + 4")
+  debug_assert(p.win_y >= ev_c.y + ev_c.h, "window top must not overlap icon rect")
+  debug_assert((p.origin_x - (p.bubble_x + 46.0)).abs() < 0.01, "centered origin_x = bubble_x + 46")
+
+  // Right-edge clamp: icon [1414..1438], cx=1426, max_x = 1440 - 92 - 8 = 1340, origin_x = 1426 - win_x = bubble_x + 86
+  let ev_r = tip_test_ev(true, x=1414.0, y=0.0, w=24.0, h=24.0)
+  let pr = tray_tip_placement(ev_r, 92.0, 54.0)
+  debug_assert(((pr.win_x + pr.bubble_x) - 1340.0).abs() < 0.01, "bubble clamped >= 8pt from right work edge")
+  debug_assert((pr.origin_x - (1426.0 - pr.win_x)).abs() < 0.001, "right-clamped origin_x stays aligned to icon center")
+  debug_assert(pr.win_y >= ev_r.y + ev_r.h, "right-clamped window must not overlap icon rect")
+
+  // Left-edge clamp: icon [2..26], cx=14, min_x=8, origin_x = 14 - win_x = bubble_x + 6
+  let ev_l = tip_test_ev(true, x=2.0, y=0.0, w=24.0, h=24.0)
+  let pl = tray_tip_placement(ev_l, 92.0, 54.0)
+  debug_assert(((pl.win_x + pl.bubble_x) - 8.0).abs() < 0.01, "bubble clamped >= 8pt from left work edge")
+  debug_assert((pl.origin_x - (14.0 - pl.win_x)).abs() < 0.001, "left-clamped origin_x stays aligned to icon center")
+
+  // Outside-bubble right Dock: work_w=1360, icon cx=1426 -> bubble clamped to [1260..1352], origin_x = 1426 - win_x > bubble_x + 92 (UNCLAMPED)
+  let ev_dock = hostapi::TrayHover::{ entered: true, x: 1414.0, y: 0.0, w: 24.0, h: 24.0, work_x: 0.0, work_y: 25.0, work_w: 1360.0, work_h: 875.0, scale: 2.0 }
+  let pd = tray_tip_placement(ev_dock, 92.0, 54.0)
+  debug_assert(((pd.win_x + pd.bubble_x) - 1260.0).abs() < 0.01, "right-dock bubble clamped to 1260")
+  debug_assert((pd.origin_x - (1426.0 - pd.win_x)).abs() < 0.001 && pd.origin_x > pd.bubble_x + 92.0, "origin_x must NOT be clamped to bubble edges: got \{pd.origin_x} vs right=\{pd.bubble_x + 92.0}")
+
+  // Secondary monitor left of primary (negative x & work_x): clamped >= 8pt from work_x (-1440 + 8 = -1432)
+  let ev_neg_left = hostapi::TrayHover::{ entered: true, x: -1438.0, y: 0.0, w: 24.0, h: 24.0, work_x: -1440.0, work_y: 25.0, work_w: 1440.0, work_h: 875.0, scale: 2.0 }
+  let pnl = tray_tip_placement(ev_neg_left, 92.0, 54.0)
+  debug_assert(((pnl.win_x + pnl.bubble_x) - (-1432.0)).abs() < 0.01, "secondary monitor left edge clamps to work_x + 8 (-1432), got \{pnl.win_x + pnl.bubble_x}")
+  let ev_neg_mid = hostapi::TrayHover::{ entered: true, x: -300.0, y: 0.0, w: 22.0, h: 24.0, work_x: -1440.0, work_y: 25.0, work_w: 1440.0, work_h: 875.0, scale: 2.0 }
+  let pnm = tray_tip_placement(ev_neg_mid, 92.0, 54.0)
+  debug_assert(((pnm.win_x + pnm.bubble_x) - (-335.0)).abs() < 0.01, "secondary monitor centered preserves negative x (-335), got \{pnm.win_x + pnm.bubble_x}")
+
+  // No work area (work_w=0, work_h=0): returns (raw_x, raw_y) unclamped even when negative
+  let ev_nowork = hostapi::TrayHover::{ entered: true, x: -200.0, y: 0.0, w: 24.0, h: 24.0, work_x: 0.0, work_y: 0.0, work_w: 0.0, work_h: 0.0, scale: 2.0 }
+  let pnw = tray_tip_placement(ev_nowork, 92.0, 54.0)
+  debug_assert(((pnw.win_x + pnw.bubble_x) - (-234.0)).abs() < 0.01, "no work area leaves negative raw_x unclamped (-234), got \{pnw.win_x + pnw.bubble_x}")
+  debug_assert(((pnw.win_y + pnw.bubble_y) - 28.0).abs() < 0.01, "no work area keeps raw_y = ev.y + ev.h + 4")
+
+  // Non-intersection across diverse icon rects
+  for ev in [ev_c, ev_r, ev_l, ev_neg_left, ev_neg_mid, ev_nowork] {
+    let q = tray_tip_placement(ev, 92.0, 54.0)
+    let overlaps = q.win_x < ev.x + ev.w && q.win_x + q.win_w > ev.x && q.win_y < ev.y + ev.h && q.win_y + q.win_h > ev.y
+    debug_assert(!overlaps && q.win_y >= ev.y + ev.h, "window rect must never intersect icon rect")
+  }
+
+  // Spec verification: explicit dismissOnOutsideClick:false
+  let spec = tray_tip_spec(p.win_x, p.win_y, p.win_w, p.win_h)
+  debug_assert(spec.contains("\"panel\":true"), "spec is panel")
+  debug_assert(spec.contains("\"borderless\":true"), "spec is borderless")
+  debug_assert(spec.contains("\"clear\":true"), "spec is clear")
+  debug_assert(spec.contains("\"noActivate\":true"), "spec is noActivate")
+  debug_assert(spec.contains("\"dismissOnOutsideClick\":false"), "spec must explicitly disable dismissOnOutsideClick")
+  debug_assert(spec.contains("\"level\":\"status\""), "spec has status level")
+  debug_assert(spec.contains("\"ignoresMouseEvents\":true"), "spec ignores mouse events")
+  debug_assert(spec.contains("\"visible\":false"), "spec starts hidden")
+  debug_assert(tray_tip_shown_as(Some(spec)), "tray_tip_shown_as matches own spec")
+  debug_assert(!tray_menu_shown_as(Some(spec)), "tray_menu_shown_as must not confuse tray-tip")
+  debug_assert(!tray_chat_shown_as(Some(spec)), "tray_chat_shown_as must not confuse tray-tip")
+}
+
+test "tray_tip natural width: 40pt narrow root still measures exact standalone bubble width (zh and en)" {
+  let saved = stc_save_look()
+  for loc in [comma_i18n::Locale::ZhCn, comma_i18n::Locale::En] {
+    comma_app::set_locale(loc)
+    // Standalone wide container reference measurement
+    let t_ref = ui::Tester::tree(fn(root : view::View) -> Unit {
+      let _ = root.width(view::Live::Is(Some(360.0))).height(view::Live::Is(Some(120.0))).lines_up(view::Live::Is(Some(view::Along::Start)))
+      let _ = root.box(fn(tip : view::View) -> Unit {
+        comma_ui::tooltip_rows_bubble(tip, fn() { 1.0 }, fn() { tray_tip_rows() }, a11y_label=fn() { comma_app::msg("electron_tray_tip_a11y") })
+      })
+    }, w=360.0, h=120.0, theme=comma_ui::ui_theme)
+    t_ref.run_shown(250.0)
+    let (_, _, ref_w, ref_h) = t_ref.get(view::Role::Tooltip, label=comma_app::msg("electron_tray_tip_a11y")).rect
+    t_ref.dispose()
+
+    // Narrow 40pt root with tray_tip_window_tree: fixed tooltip_max_width holder must yield identical natural width
+    let fp = TipFakePorts::new()
+    let host = TrayTipHost::new(fp.ports())
+    let cond = TrayTipCond::{ tip_on: true, busy: false }
+    host.on_hover(tip_test_ev(true), cond, 1000L)
+    host.on_tick(cond, 1500L)
+    let t_narrow = ui::Tester::tree(fn(root : view::View) { tray_tip_window_tree(root, host) }, w=40.0, h=100.0, theme=comma_ui::ui_theme)
+    t_narrow.frame()
+    t_narrow.frame()
+    debug_assert((host.measured_w - ref_w).abs() <= 0.5 && (host.measured_h - ref_h).abs() <= 0.5, "narrow 40pt root must measure standalone width: got (\{host.measured_w},\{host.measured_h}) vs ref (\{ref_w},\{ref_h})")
+    t_narrow.dispose()
+  }
+  stc_restore_look(saved)
+}
+
+test "tray_tip first-frame placed_sig gating: opacity 0 before layout, set_frame to measured size, second show enters without extra wait" {
+  let saved = stc_save_look()
+  let was_rm = ui::reduced_motion_override()
+  ui::set_reduced_motion(Some(false))
+  comma_app::set_locale(comma_i18n::Locale::ZhCn)
+  let fp = TipFakePorts::new()
+  let host = TrayTipHost::new(fp.ports())
+  let cond = TrayTipCond::{ tip_on: true, busy: false }
+  let ev = tip_test_ev(true, x=1200.0, y=0.0, w=24.0, h=24.0)
+
+  host.on_hover(ev, cond, 1000L)
+  host.on_tick(cond, 1500L)
+  debug_assert(!signals::untracked(fn() { host.placed_sig.get() }), "placed_sig starts false before tree mounts and lays out")
+
+  // Mounting the permanent tree runs the initial layout pass: laid_size measures bubble, flips placed_sig=true,
+  // and calls set_frame with measured dimensions; entrance opacity starts from 0 before advancing time.
+  let t = ui::Tester::tree(fn(root : view::View) { tray_tip_window_tree(root, host) }, w=360.0, h=100.0, theme=comma_ui::ui_theme)
+  let mut saw_bg_f0 = false
+  let mut max_alpha_f0 = 0.0
+  for d in t.drawn() {
+    if d.ground == comma_ui::colors().tooltip_bg {
+      saw_bg_f0 = true
+      let a = tip_effective_alpha(d)
+      if a > max_alpha_f0 {
+        max_alpha_f0 = a
+      }
+    }
+  }
+  debug_assert(saw_bg_f0, "tooltip bg rect must be found on initial mount frame")
+  debug_assert(max_alpha_f0 <= 0.001, "initial mount frame must stay alpha=0 before entrance advances, got \{max_alpha_f0}")
+  debug_assert(signals::untracked(fn() { host.placed_sig.get() }), "placed_sig flips true after first layout")
+  let expected = tray_tip_placement(ev, host.measured_w, host.measured_h)
+  debug_assert(fp.frames.length() == 1, "set_frame called with measured dimensions")
+  let (_, fx, fy, fw, fh) = fp.frames[0]
+  debug_assert((fx - expected.win_x).abs() < 0.01 && (fy - expected.win_y).abs() < 0.01 && (fw - expected.win_w).abs() < 0.01 && (fh - expected.win_h).abs() < 0.01, "set_frame matches tray_tip_placement(ev, measured_w, measured_h)")
+
+  // Subsequent frames animate entrance from 0 -> 1
+  t.frame(ms=40.0)
+  let mut saw_bg_mid = false
+  let mut mid_alpha = 0.0
+  for d in t.drawn() {
+    if d.ground == comma_ui::colors().tooltip_bg {
+      saw_bg_mid = true
+      let a = tip_effective_alpha(d)
+      if a > mid_alpha {
+        mid_alpha = a
+      }
+    }
+  }
+  debug_assert(saw_bg_mid && mid_alpha > 0.01 && mid_alpha < 0.99, "mid-entrance frame has intermediate opacity, got \{mid_alpha}")
+  t.run_shown(250.0)
+  let mut saw_bg_settled = false
+  let mut settled_alpha = 0.0
+  for d in t.drawn() {
+    if d.ground == comma_ui::colors().tooltip_bg {
+      saw_bg_settled = true
+      let a = tip_effective_alpha(d)
+      if a > settled_alpha {
+        settled_alpha = a
+      }
+    }
+  }
+  debug_assert(saw_bg_settled && settled_alpha >= 0.999, "settled opacity reaches 1.0, got \{settled_alpha}")
+
+  // Second show (warm: placed_sig already true) calls set_frame even for same anchor and enters smoothly
+  host.dismiss(2000L)
+  t.frame(ms=16.0)
+  let frames_before_warm = fp.frames.length()
+  host.on_hover(tip_test_ev(false), cond, 2100L)
+  host.on_hover(ev, cond, 2200L)
+  host.on_tick(cond, 2700L)
+  debug_assert(fp.frames.length() == frames_before_warm + 1, "warm show must always call set_frame even when anchor is unchanged")
+  t.frame(ms=40.0)
+  let mut saw_bg_warm = false
+  let mut warm_alpha = 0.0
+  for d in t.drawn() {
+    if d.ground == comma_ui::colors().tooltip_bg {
+      saw_bg_warm = true
+      let a = tip_effective_alpha(d)
+      if a > warm_alpha {
+        warm_alpha = a
+      }
+    }
+  }
+  debug_assert(saw_bg_warm && warm_alpha > 0.01 && warm_alpha < 0.95, "second show enters smoothly without jumping to full opacity, got alpha=\{warm_alpha}")
+  t.dispose()
+  ui::set_reduced_motion(was_rm)
+  stc_restore_look(saved)
+}
+
+test "tray_tip menus_json: tip_on omits tooltip and adds hover:event + accessibility_help; tip_on=false and quitting keep tooltip key without hover" {
+  let saved = stc_save_look()
+  comma_app::set_locale(comma_i18n::Locale::En)
+  let on_en = menus_json(true, true, product="Comma", tip_on=true)
+  debug_assert(on_en.contains("\"hover\":\"event\""), "tip_on=true mac en has hover:event")
+  debug_assert(on_en.contains("\"accessibility_help\":\"Click to chat. Right-click for the menu.\""), "tip_on=true mac en has a11y help")
+  debug_assert(!on_en.contains("\"tooltip\":"), "tip_on=true must omit tooltip key completely")
+  comma_app::set_locale(comma_i18n::Locale::ZhCn)
+  let on_zh = menus_json(true, true, product="Comma", tip_on=true)
+  debug_assert(on_zh.contains("\"hover\":\"event\""), "tip_on=true mac zh has hover:event")
+  debug_assert(on_zh.contains("\"accessibility_help\":\"左键快速聊天，右键操作菜单\""), "tip_on=true mac zh has a11y help")
+  debug_assert(!on_zh.contains("\"tooltip\":"), "tip_on=true zh must omit tooltip")
+  let off_mac = menus_json(true, true, product="Comma", tip_on=false)
+  debug_assert(off_mac.contains("\"tooltip\":\"Comma\""), "tip_on=false keeps tooltip")
+  debug_assert(!off_mac.contains("\"hover\":\"event\""), "tip_on=false has no hover:event")
+  debug_assert(!off_mac.contains("\"accessibility_help\""), "tip_on=false has no accessibility_help")
+  let win_on = menus_json(false, true, windows=true, product="Comma", tip_on=true)
+  debug_assert(win_on.contains("\"tooltip\":\"Comma\"") && !win_on.contains("\"hover\":\"event\""), "Windows ignores tip_on")
+  let quit_mac = quitting_menus_json(true, mac=true, product="Comma")
+  debug_assert(quit_mac.contains("\"tooltip\":") && !quit_mac.contains("\"hover\":\"event\""), "quitting restores tooltip and drops hover")
+  stc_restore_look(saved)
+}
+
+test "tray_tip signals & reactions: single trigger on dismiss, reactive updates, and absent window / host_closed recovery" {
+  let saved = stc_save_look()
+  comma_app::set_locale(comma_i18n::Locale::ZhCn)
+  let fp = TipFakePorts::new()
+  let host = TrayTipHost::new(fp.ports())
+  let cond = TrayTipCond::{ tip_on: true, busy: false }
+  // 1) Target absent: open returns 0 -> stays cleanly hidden, no panic
+  fp.open_ok.v = false
+  host.on_hover(tip_test_ev(true), cond, 1000L)
+  host.on_tick(cond, 1500L)
+  debug_assert(host.wid == 0 && !host.state.visible && !signals::untracked(fn() { host.open_sig.get() }), "open failure stays hidden")
+  // 2) Normal open + reactive tree mount + laid_size re-centering
+  fp.open_ok.v = true
+  host.on_hover(tip_test_ev(false), cond, 1600L)
+  host.on_hover(tip_test_ev(true), cond, 2000L)
+  host.on_tick(cond, 2500L)
+  debug_assert(host.wid > 0 && host.state.visible && signals::untracked(fn() { host.open_sig.get() }), "opened and open_sig=true")
+  let t = ui::Tester::tree(fn(root : view::View) { tray_tip_window_tree(root, host) }, w=320.0, h=100.0, theme=comma_ui::ui_theme)
+  t.frame()
+  t.frame()
+  debug_assert(host.measured_w > 40.0 && host.measured_w < 140.0 && (host.measured_h - 54.0).abs() <= 1.0, "laid_size reaction must shrink-wrap (<140pt) and measure 54pt height, got w=\{host.measured_w} h=\{host.measured_h}")
+  // 3) Dismiss hides once and does not re-trigger on repeat dismiss
+  let vis_before = fp.vis.length()
+  host.dismiss(2600L)
+  debug_assert(!signals::untracked(fn() { host.open_sig.get() }) && signals::untracked(fn() { host.instant_hide_sig.get() }), "dismiss sets open_sig=false instant_hide_sig=true")
+  debug_assert(fp.vis.length() == vis_before + 1, "dismiss emitted one set_visible(false)")
+  host.dismiss(2650L)
+  debug_assert(fp.vis.length() == vis_before + 1, "repeat dismiss does not re-trigger")
+  // 4) External host_closed forgets wid cleanly and allows fresh reopen
+  host.on_hover(tip_test_ev(false), cond, 2700L)
+  host.on_hover(tip_test_ev(true), cond, 2800L)
+  host.on_tick(cond, 3300L)
+  let old_wid = host.wid
+  host.host_closed(old_wid)
+  debug_assert(host.wid == 0 && !host.state.visible && !signals::untracked(fn() { host.open_sig.get() }), "host_closed resets wid and open_sig")
+  host.on_hover(tip_test_ev(false), cond, 3400L)
+  host.on_hover(tip_test_ev(true), cond, 3500L)
+  host.on_tick(cond, 4000L)
+  debug_assert(host.wid > old_wid && host.state.visible, "reopens cleanly after host_closed")
+  t.dispose()
+  stc_restore_look(saved)
+}
+
+fn tip_signed_in_bridge() -> comma_bridge::Bridge {
+  let channel = comma_protocol::CommaChannel::Staging
+  let host = comma_core::FakeHost::new(host_info(channel, 11L))
+  let sigs = comma_core::CoreSignals::new(host.core)
+  let b = comma_bridge::Bridge::new(comma_bridge::BridgePorts::{
+    core: host.core,
+    signals: sigs,
+    dispatch: fn(c : comma_core::CoreCmd) {
+      host.cmd(c)
+      let _ = sigs.apply(host.core)
+    },
+    open_url: fn(_u : String) { () },
+    platform: comma_app_state::Platform::MacOS,
+    traffic_lights: false,
+  })
+  host.start()
+  host.cmd(comma_core::CoreCmd::RequestEmailCode("lin@example.com"))
+  let _ = host.respond("POST", "/v1/comma/auth/email/login", 200, "{\"challenge_id\":\"ch_1\",\"expires_in\":600}")
+  host.cmd(comma_core::CoreCmd::VerifyEmailCode("123456"))
+  let _ = host.respond("POST", "/v1/comma/auth/email/verify", 200, "{\"expires_at\":2000000000,\"session_id\":\"s_u_1\",\"token\":\"tok_u_1\",\"user\":{\"id\":\"u_1\",\"email\":\"lin@example.com\",\"name\":\"Lin\"}}")
+  let _ = host.respond("GET", "/v1/comma/me/profile", 200, "{\"id\":\"u_1\",\"email\":\"lin@example.com\",\"name\":\"Lin\"}")
+  let _ = host.respond("GET", "/v1/comma/workspaces", 200, "{\"data\":[{\"id\":\"ws_1\",\"group_id\":\"g_1\",\"name\":\"Alpha\",\"status\":\"ready\"}]}")
+  let _ = host.respond("POST", "/v1/comma/me/bootstrap", 200, "{\"status\":\"ready\",\"workspace\":{\"id\":\"ws_1\",\"group_id\":\"g_1\",\"name\":\"Alpha\"}}")
+  let _ = sigs.apply(host.core)
+  b.sync()
+  b
+}
+
+test "tray_tip real entry (system_channel + frame hook): hover dwell, left/right press routing on any OS, leave exit, follow, quitting" {
+  let saved = stc_save_look()
+  comma_app::set_locale(comma_i18n::Locale::En)
+  let now = signals::ref_new(1000L)
+  let chat_fp = StcFakePorts::new()
+  let tip_fp = TipFakePorts::new()
+  let bridge = tip_signed_in_bridge()
+  let (updates, _uctx) : (ui::Worker[UpdateCmd, UpdateEv], ui::WorkerCtx[UpdateCmd, UpdateEv]) = ui::Worker::pair()
+  let mini = comma_host::install_mini_app_host(bridge, windows=false)
+  let t = ui::Tester::tree(fn(_root : view::View) { () }, w=320.0, h=200.0, theme=comma_ui::ui_theme, windows_beside=true)
+  let sh = install_shell(bridge, comma_protocol::CommaChannel::Staging, "", updates, mini, mono_ms=fn() { now.v }, tray_chat=chat_fp.ports(), tray_tip=tip_fp.ports(), mac=true)
+  let tt = match sh.tray_tip {
+    Some(x) => x
+    None => { debug_assert(false, "tray_tip installed"); t.dispose(); stc_restore_look(saved); return }
+  }
+  let tc = match sh.tray_chat {
+    Some(x) => x
+    None => { debug_assert(false, "tray_chat installed"); t.dispose(); stc_restore_look(saved); return }
+  }
+  let hover_in = "{\"tray_hover\":{\"entered\":true,\"x\":1200,\"y\":0,\"w\":24,\"h\":24,\"work_x\":0,\"work_y\":25,\"work_w\":1440,\"work_h\":875,\"scale\":2}}"
+  let hover_out = "{\"tray_hover\":{\"entered\":false,\"x\":1200,\"y\":0,\"w\":24,\"h\":24,\"work_x\":0,\"work_y\":25,\"work_w\":1440,\"work_h\":875,\"scale\":2}}"
+  let left_click = "{\"tray_activate\":{\"kind\":\"primary\",\"x\":1200,\"y\":0,\"w\":24,\"h\":24,\"work_x\":0,\"work_y\":25,\"work_w\":1440,\"work_h\":875,\"scale\":2}}"
+  let right_click = "{\"tray_activate\":{\"kind\":\"secondary\",\"x\":1200,\"y\":0,\"w\":24,\"h\":24,\"work_x\":0,\"work_y\":25,\"work_w\":1440,\"work_h\":875,\"scale\":2}}"
+
+  // 1) Real system_channel hover enter -> real before_frame hook shows at 500ms (not 499ms)
+  ui::hand_on_message(hostapi::system_channel, hover_in)
+  now.v = 1499L
+  t.frame(ms=16.0)
+  debug_assert(!tt.state.visible, "real frame hook must not show at 499ms")
+  now.v = 1500L
+  t.frame(ms=16.0)
+  debug_assert(tt.state.visible, "real frame hook must show at 500ms")
+
+  // 2) Real system_channel left click routes to chat panel on any OS (uses sh.is_mac) and hides + suppresses tooltip on same call
+  let vis_before_left = tip_fp.vis.length()
+  ui::hand_on_message(hostapi::system_channel, left_click)
+  debug_assert(!tt.state.visible && tt.state.suppressed, "real left click hides and suppresses tooltip")
+  debug_assert(tip_fp.vis.length() == vis_before_left + 1 && !tip_fp.vis[vis_before_left].1, "left click hides window on same call")
+  debug_assert(tc.open && !sh.tray.open, "mac=true shell routes real left click to tray_chat panel on any OS")
+
+  // Close panel, leave, re-enter -> show -> real right click hides + suppresses on same call
+  tc.close_panel()
+  sh.tray_tip_sync()
+  now.v = 2000L
+  ui::hand_on_message(hostapi::system_channel, hover_out)
+  now.v = 2100L
+  ui::hand_on_message(hostapi::system_channel, hover_in)
+  now.v = 2600L
+  t.frame(ms=16.0)
+  debug_assert(tt.state.visible, "visible before right click")
+  let vis_before_right = tip_fp.vis.length()
+  ui::hand_on_message(hostapi::system_channel, right_click)
+  debug_assert(!tt.state.visible && tt.state.suppressed && tip_fp.vis.length() == vis_before_right + 1 && !tip_fp.vis[vis_before_right].1, "real right click hides on same call and suppresses")
+  debug_assert(sh.tray.open, "real right click opens tray menu (sh.tray.open)")
+  sh.tray.close_panel(2650L)
+  sh.tray_tip_sync()
+
+  // 3) Real leave -> animated exit -> real frame hook hides window at +(ms_tooltip_exit + 10)
+  let exit_grace = comma_tokens::ms_tooltip_exit.to_int().to_int64() + 10L
+  now.v = 3000L
+  ui::hand_on_message(hostapi::system_channel, hover_out)
+  now.v = 3100L
+  ui::hand_on_message(hostapi::system_channel, hover_in)
+  now.v = 3600L
+  t.frame(ms=16.0)
+  debug_assert(tt.state.visible, "visible before leave exit")
+  now.v = 3700L
+  ui::hand_on_message(hostapi::system_channel, hover_out)
+  let exit_due = 3700L + exit_grace
+  debug_assert(!tt.state.visible && tt.exiting_until_ms == exit_due, "leave starts animated exit")
+  let vis_before_exit = tip_fp.vis.length()
+  now.v = exit_due - 1L
+  t.frame(ms=16.0)
+  debug_assert(tip_fp.vis.length() == vis_before_exit, "window still visible during exit fade")
+  now.v = exit_due
+  t.frame(ms=16.0)
+  debug_assert(tip_fp.vis.length() == vis_before_exit + 1 && !tip_fp.vis[vis_before_exit].1, "real frame hook hides window after exit fade")
+
+  // 4) follow() updates menus_said on logout -> login -> guest -> member
+  t.dispose()
+  let t2 = ui::Tester::tree(fn(root : view::View) { sh.follow(root) }, w=320.0, h=200.0, theme=comma_ui::ui_theme)
+  t2.frame()
+  debug_assert(sh.menus_said.contains("\"hover\":\"event\"") && !sh.menus_said.contains("\"tooltip\":"), "signed-in menus_said has hover:event, no tooltip")
+  let _ = bridge.model.dispatch(comma_app_state::AppAction::SignedOut)
+  t2.frame()
+  debug_assert(!sh.menus_said.contains("\"hover\":\"event\"") && sh.menus_said.contains("\"tooltip\":"), "logged-out menus_said restores tooltip and drops hover:event")
+  let _ = bridge.model.dispatch(comma_app_state::AppAction::SignedIn)
+  t2.frame()
+  debug_assert(sh.menus_said.contains("\"hover\":\"event\"") && !sh.menus_said.contains("\"tooltip\":"), "signed-in again restores hover:event")
+  bridge.model.more.guest_session.set(true)
+  t2.frame()
+  debug_assert(!sh.menus_said.contains("\"hover\":\"event\"") && sh.menus_said.contains("\"tooltip\":"), "guest session drops hover:event and restores tooltip")
+  bridge.model.more.guest_session.set(false)
+  t2.frame()
+  debug_assert(sh.menus_said.contains("\"hover\":\"event\"") && !sh.menus_said.contains("\"tooltip\":"), "leaving guest restores hover:event")
+
+  // 5) Quitting: closes tooltip, restores tooltip key, and ignores further system_channel hover messages
+  sh.enter_quitting(windows=false)
+  debug_assert(tt.wid == 0 && !sh.menus_said.contains("\"hover\":\"event\"") && sh.menus_said.contains("\"tooltip\":"), "quitting closes tooltip and restores tooltip key")
+  now.v = 5000L
+  ui::hand_on_message(hostapi::system_channel, hover_in)
+  now.v = 5600L
+  t2.frame(ms=16.0)
+  debug_assert(!tt.state.hovered && !tt.state.visible, "quitting ignores system_channel hover messages")
+
+  t2.dispose()
+  stc_restore_look(saved)
+}
+
+test "tray_tip real entry display_changed: cancels dwell, hides instantly while visible, re-shows at new anchor after leave+reenter, order-independent with leave" {
+  let saved = stc_save_look()
+  comma_app::set_locale(comma_i18n::Locale::En)
+  let now = signals::ref_new(1000L)
+  let chat_fp = StcFakePorts::new()
+  let tip_fp = TipFakePorts::new()
+  let bridge = tip_signed_in_bridge()
+  let (updates, _uctx) : (ui::Worker[UpdateCmd, UpdateEv], ui::WorkerCtx[UpdateCmd, UpdateEv]) = ui::Worker::pair()
+  let mini = comma_host::install_mini_app_host(bridge, windows=false)
+  let t = ui::Tester::tree(fn(_root : view::View) { () }, w=320.0, h=200.0, theme=comma_ui::ui_theme)
+  let sh = install_shell(bridge, comma_protocol::CommaChannel::Staging, "", updates, mini, mono_ms=fn() { now.v }, tray_chat=chat_fp.ports(), tray_tip=tip_fp.ports(), mac=true)
+  let tt = match sh.tray_tip {
+    Some(x) => x
+    None => { debug_assert(false, "tray_tip installed"); t.dispose(); stc_restore_look(saved); return }
+  }
+  let hover_a = "{\"tray_hover\":{\"entered\":true,\"x\":1200,\"y\":0,\"w\":24,\"h\":24,\"work_x\":0,\"work_y\":25,\"work_w\":1440,\"work_h\":875,\"scale\":2}}"
+  let hover_out = "{\"tray_hover\":{\"entered\":false,\"x\":1200,\"y\":0,\"w\":24,\"h\":24,\"work_x\":0,\"work_y\":25,\"work_w\":1440,\"work_h\":875,\"scale\":2}}"
+  let hover_b = "{\"tray_hover\":{\"entered\":true,\"x\":900,\"y\":0,\"w\":24,\"h\":24,\"work_x\":0,\"work_y\":25,\"work_w\":1440,\"work_h\":875,\"scale\":2}}"
+  let disp = "{\"display_changed\":true}"
+
+  // Case 1: display_changed during dwell -> cancels wake, due tick does not show
+  ui::hand_on_message(hostapi::system_channel, hover_a)
+  debug_assert(tip_fp.wakes.length() == 1 && tip_fp.wakes[0] == 1500L, "dwell armed")
+  now.v = 1200L
+  ui::hand_on_message(hostapi::system_channel, disp)
+  debug_assert(tip_fp.cancels.v == 1, "display_changed during dwell calls wake_cancel")
+  now.v = 1600L
+  t.frame(ms=16.0)
+  debug_assert(!tt.state.visible, "cancelled dwell does not show after display_changed")
+
+  // Case 2: display_changed while visible -> hides on same call (no exit animation), stays hidden until leave + re-enter at new anchor
+  now.v = 2000L
+  ui::hand_on_message(hostapi::system_channel, hover_out)
+  now.v = 2100L
+  ui::hand_on_message(hostapi::system_channel, hover_a)
+  now.v = 2600L
+  t.frame(ms=16.0)
+  debug_assert(tt.state.visible, "visible at anchor A")
+  let vis_before = tip_fp.vis.length()
+  now.v = 2700L
+  ui::hand_on_message(hostapi::system_channel, disp)
+  debug_assert(!tt.state.visible && tt.exiting_until_ms == -1L, "display_changed hides instantly without exit animation")
+  debug_assert(tip_fp.vis.length() == vis_before + 1 && !tip_fp.vis[vis_before].1, "set_visible(false) called on same call")
+  // Pointer stays still -> stays hidden
+  now.v = 3500L
+  t.frame(ms=16.0)
+  debug_assert(!tt.state.visible, "remains hidden while pointer has not left")
+  // Leave + re-enter at new coordinates B -> 500ms later shows at tray_tip_placement(B)
+  now.v = 3600L
+  ui::hand_on_message(hostapi::system_channel, hover_out)
+  now.v = 3700L
+  ui::hand_on_message(hostapi::system_channel, hover_b)
+  now.v = 4200L
+  t.frame(ms=16.0)
+  debug_assert(tt.state.visible, "shows at new anchor B after leave + re-enter")
+  let ev_b = tip_test_ev(true, x=900.0, y=0.0, w=24.0, h=24.0)
+  let exp_b = tray_tip_placement(ev_b, comma_ui::tooltip_max_width, TRAY_TIP_HEIGHT)
+  let (lx, ly, lw, lh) = tt.last_frame
+  debug_assert((lx - exp_b.win_x).abs() < 0.01 && (ly - exp_b.win_y).abs() < 0.01 && (lw - exp_b.win_w).abs() < 0.01 && (lh - exp_b.win_h).abs() < 0.01, "new anchor B frame matches tray_tip_placement(ev_b)")
+
+  // Case 3: Order independence between display_changed and entered:false
+  // Order A: display_changed then entered:false
+  now.v = 4300L
+  ui::hand_on_message(hostapi::system_channel, disp)
+  ui::hand_on_message(hostapi::system_channel, hover_out)
+  debug_assert(!tt.state.visible && !tt.state.hovered && !tt.state.suppressed, "order (display_changed -> leave) ends hidden & unhovered")
+  // Order B: entered:false then display_changed
+  now.v = 4400L
+  ui::hand_on_message(hostapi::system_channel, hover_b)
+  now.v = 4900L
+  t.frame(ms=16.0)
+  debug_assert(tt.state.visible, "visible before order B")
+  now.v = 5000L
+  ui::hand_on_message(hostapi::system_channel, hover_out)
+  ui::hand_on_message(hostapi::system_channel, disp)
+  debug_assert(!tt.state.visible && !tt.state.hovered && !tt.state.suppressed && tt.exiting_until_ms == -1L, "order (leave -> display_changed) ends hidden & unhovered")
+
+  t.dispose()
+  stc_restore_look(saved)
+}
+
+test "tray_tip production entry negative control: main.pion::install_desktop_shell emits hover:event, omits tooltip, and wires tip_wake_at" {
+  let saved = stc_save_look()
+  comma_app::set_locale(comma_i18n::Locale::En)
+  let now = signals::ref_new(5000L)
+  let wakes : Array[Int64] = []
+  let cancels = signals::ref_new(0)
+  let bridge = tip_signed_in_bridge()
+  let (updates, _uctx) : (ui::Worker[UpdateCmd, UpdateEv], ui::WorkerCtx[UpdateCmd, UpdateEv]) = ui::Worker::pair()
+  let mini = comma_host::install_mini_app_host(bridge, windows=false)
+  let t = ui::Tester::tree(fn(_root : view::View) { () }, w=320.0, h=200.0, theme=comma_ui::ui_theme)
+  let sh_mac = install_desktop_shell(
+    bridge,
+    comma_protocol::CommaChannel::Staging,
+    "",
+    updates,
+    mini,
+    mono_ms=fn() { now.v },
+    tip_wake_at=fn(at : Int64) { wakes.push(at) },
+    tip_wake_cancel=fn() { cancels.v += 1 },
+    os=DesktopOs::MacOS,
+  )
+  debug_assert(sh_mac.tray_tip is Some(_), "production install_desktop_shell on macOS must install tray_tip")
+  debug_assert(sh_mac.menus_said.contains("\"hover\":\"event\""), "production macOS tray head must include hover:event when tip_on")
+  debug_assert(sh_mac.menus_said.contains("\"accessibility_help\":"), "production macOS tray head must include accessibility_help when tip_on")
+  debug_assert(!sh_mac.menus_said.contains("\"tooltip\":"), "production macOS tray head must omit tooltip when tip_on")
+  // Real system_channel hover enter must arm tip_wake_at once at now + 500, and early leave must call tip_wake_cancel once
+  ui::hand_on_message(hostapi::system_channel, "{\"tray_hover\":{\"entered\":true,\"x\":1200,\"y\":0,\"w\":24,\"h\":24,\"work_x\":0,\"work_y\":25,\"work_w\":1440,\"work_h\":875,\"scale\":2}}")
+  debug_assert(wakes.length() == 1 && wakes[0] == 5500L, "production install_desktop_shell must wire tip_wake_at (expected [5500], got len=\{wakes.length()})")
+  now.v = 5100L
+  ui::hand_on_message(hostapi::system_channel, "{\"tray_hover\":{\"entered\":false,\"x\":1200,\"y\":0,\"w\":24,\"h\":24,\"work_x\":0,\"work_y\":25,\"work_w\":1440,\"work_h\":875,\"scale\":2}}")
+  debug_assert(cancels.v == 1, "production install_desktop_shell must wire tip_wake_cancel (expected 1, got \{cancels.v})")
+  // Non-macOS production assembly must NOT install tray_tip or emit hover:event
+  let sh_linux = install_desktop_shell(
+    bridge,
+    comma_protocol::CommaChannel::Staging,
+    "",
+    updates,
+    mini,
+    tip_wake_at=fn(_at : Int64) { () },
+    tip_wake_cancel=fn() { () },
+    os=DesktopOs::Linux,
+  )
+  debug_assert(sh_linux.tray_tip is None, "production install_desktop_shell on Linux must not install tray_tip")
+  debug_assert(!sh_linux.menus_said.contains("\"hover\":\"event\"") && sh_linux.menus_said.contains("\"tooltip\":"), "production Linux tray head keeps tooltip")
+  t.dispose()
+  stc_restore_look(saved)
+}
+
+
+fn tip_effective_alpha(d : view::Drawn) -> Double {
+  let mut opacity = d.alpha
+  if ui::view_tree() is Some(tree) {
+    tree.group_alpha_bound_each(fn(id, ga) {
+      if id == d.id || tree.holds(id, d.id) {
+        opacity = opacity * ga
+      }
+    })
+  }
+  opacity
+}
+
+fn tip_find_bg_drawn(t : ui::Tester) -> Option[view::Drawn] {
+  let bg = comma_ui::colors().tooltip_bg
+  let mut found : Option[view::Drawn] = None
+  for d in t.drawn() {
+    if d.ground == bg && d.w > 1.0 && d.h > 1.0 {
+      found = Some(d)
+      break
+    }
+  }
+  found
+}
+
+test "tray_tip on_tick during exit: busy or tip_on=false hides immediately, clears deadline, cancels wake, and handles re-enter-during-exit + busy" {
+  let idle = TrayTipCond::{ tip_on: true, busy: false }
+  let busy = TrayTipCond::{ tip_on: true, busy: true }
+  let off = TrayTipCond::{ tip_on: false, busy: false }
+  let exit_grace = comma_tokens::ms_tooltip_exit.to_int().to_int64() + 10L
+
+  // 1a) Visible -> leave (exiting) -> next tick busy: hides on that exact frame, clears deadline, cancels wake; later idle ticks do not backfill or re-hide
+  let fp1 = TipFakePorts::new()
+  let h1 = TrayTipHost::new(fp1.ports())
+  h1.on_hover(tip_test_ev(true), idle, 1000L)
+  h1.on_tick(idle, 1500L)
+  debug_assert(h1.state.visible, "1a visible")
+  h1.on_hover(tip_test_ev(false), idle, 1800L)
+  debug_assert(h1.exiting_until_ms == 1800L + exit_grace, "1a exiting")
+  let vis_before_1a = fp1.vis.length()
+  let canc_before_1a = fp1.cancels.v
+  h1.on_tick(busy, 1816L)
+  debug_assert(fp1.vis.length() == vis_before_1a + 1 && !fp1.vis[vis_before_1a].1, "1a busy tick hides window immediately")
+  debug_assert(h1.exiting_until_ms == -1L, "1a busy tick clears exiting_until_ms")
+  debug_assert(fp1.cancels.v == canc_before_1a + 1, "1a busy tick cancels armed exit wake once")
+  // 10 consecutive busy ticks never re-emit set_visible(false) (and thus never re-log hide)
+  for i in 0..<10 {
+    h1.on_tick(busy, 1832L + i.to_int64() * 8L)
+  }
+  debug_assert(fp1.vis.length() == vis_before_1a + 1, "1a 10 consecutive busy ticks do not repeat set_visible(false)")
+  for t in [1920L, 1800L + exit_grace, 2500L] {
+    h1.on_tick(idle, t)
+  }
+  debug_assert(!h1.state.visible && fp1.vis.length() == vis_before_1a + 1, "1a subsequent idle ticks do not backfill or re-hide")
+
+  // 1b) Same with tip_on=false during exit
+  let fp1b = TipFakePorts::new()
+  let h1b = TrayTipHost::new(fp1b.ports())
+  h1b.on_hover(tip_test_ev(true), idle, 1000L)
+  h1b.on_tick(idle, 1500L)
+  h1b.on_hover(tip_test_ev(false), idle, 1800L)
+  let vis_before_1b = fp1b.vis.length()
+  let canc_before_1b = fp1b.cancels.v
+  h1b.on_tick(off, 1816L)
+  debug_assert(fp1b.vis.length() == vis_before_1b + 1 && !fp1b.vis[vis_before_1b].1, "1b tip_on=false tick hides immediately")
+  debug_assert(h1b.exiting_until_ms == -1L && fp1b.cancels.v == canc_before_1b + 1, "1b clears deadline and cancels wake once")
+  for t in [1832L, 1800L + exit_grace, 2500L] {
+    h1b.on_tick(idle, t)
+  }
+  debug_assert(!h1b.state.visible && fp1b.vis.length() == vis_before_1b + 1, "1b no backfill or double hide")
+
+  // 2) Visible -> leave -> re-enter during exit (new 500ms armed) -> on_tick(busy): hides, clears pending & wake; idle does not show until leave + re-enter
+  let fp2 = TipFakePorts::new()
+  let h2 = TrayTipHost::new(fp2.ports())
+  h2.on_hover(tip_test_ev(true), idle, 1000L)
+  h2.on_tick(idle, 1500L)
+  h2.on_hover(tip_test_ev(false), idle, 1800L)
+  h2.on_hover(tip_test_ev(true), idle, 1850L)
+  debug_assert(h2.state.pending_at_ms == 2350L && h2.exiting_until_ms == 1800L + exit_grace, "2 both exit and new dwell pending")
+  let vis_before_2 = fp2.vis.length()
+  let canc_before_2 = fp2.cancels.v
+  h2.on_tick(busy, 1866L)
+  debug_assert(fp2.vis.length() == vis_before_2 + 1 && !fp2.vis[vis_before_2].1, "2 busy tick hides immediately")
+  debug_assert(h2.exiting_until_ms == -1L && h2.state.pending_at_ms == -1L && h2.state.suppressed, "2 clears exit, pending, and sets suppressed")
+  debug_assert(fp2.cancels.v == canc_before_2 + 1, "2 cancels armed wake once")
+  h2.on_tick(idle, 2500L)
+  debug_assert(!h2.state.visible, "2 clearing busy does not backfill while hovered")
+  h2.on_hover(tip_test_ev(false), idle, 2600L)
+  h2.on_hover(tip_test_ev(true), idle, 2700L)
+  h2.on_tick(idle, 3199L)
+  debug_assert(!h2.state.visible, "2 not before 500ms after re-enter")
+  h2.on_tick(idle, 3200L)
+  debug_assert(h2.state.visible, "2 shows 500ms after leave + re-enter")
+}
+
+test "tray_tip real frame hook during exit: call_shown turning busy hides exiting tooltip on that exact frame" {
+  let saved = stc_save_look()
+  comma_app::set_locale(comma_i18n::Locale::En)
+  let now = signals::ref_new(1000L)
+  let chat_fp = StcFakePorts::new()
+  let tip_fp = TipFakePorts::new()
+  let bridge = tip_signed_in_bridge()
+  let (updates, _uctx) : (ui::Worker[UpdateCmd, UpdateEv], ui::WorkerCtx[UpdateCmd, UpdateEv]) = ui::Worker::pair()
+  let mini = comma_host::install_mini_app_host(bridge, windows=false)
+  let t = ui::Tester::tree(fn(_root : view::View) { () }, w=320.0, h=200.0, theme=comma_ui::ui_theme)
+  let sh = install_shell(bridge, comma_protocol::CommaChannel::Staging, "", updates, mini, mono_ms=fn() { now.v }, tray_chat=chat_fp.ports(), tray_tip=tip_fp.ports(), mac=true)
+  let tt = match sh.tray_tip {
+    Some(x) => x
+    None => { debug_assert(false, "tray_tip installed"); t.dispose(); stc_restore_look(saved); return }
+  }
+  let tc = match sh.tray_chat {
+    Some(x) => x
+    None => { debug_assert(false, "tray_chat installed"); t.dispose(); stc_restore_look(saved); return }
+  }
+  let hover_in = "{\"tray_hover\":{\"entered\":true,\"x\":1200,\"y\":0,\"w\":24,\"h\":24,\"work_x\":0,\"work_y\":25,\"work_w\":1440,\"work_h\":875,\"scale\":2}}"
+  let hover_out = "{\"tray_hover\":{\"entered\":false,\"x\":1200,\"y\":0,\"w\":24,\"h\":24,\"work_x\":0,\"work_y\":25,\"work_w\":1440,\"work_h\":875,\"scale\":2}}"
+
+  ui::hand_on_message(hostapi::system_channel, hover_in)
+  now.v = 1500L
+  t.frame(ms=16.0)
+  debug_assert(tt.state.visible, "tooltip visible before leave")
+  now.v = 1800L
+  ui::hand_on_message(hostapi::system_channel, hover_out)
+  debug_assert(!tt.state.visible && tt.exiting_until_ms > 1800L, "tooltip exiting after leave")
+
+  // Connected call causes tc.call_shown -> Some(_) (is_busy() == true) on next frame hook
+  stc_feed_call(bridge.model, comma_app_state::DesktopCallPhase::CallConnected, 500L)
+  let vis_before = tip_fp.vis.length()
+  let canc_before = tip_fp.cancels.v
+  now.v = 1816L
+  t.frame(ms=16.0)
+  debug_assert(tc.call_shown is Some(_) && tc.is_busy(), "call_shown makes tc.is_busy() true")
+  debug_assert(tip_fp.vis.length() == vis_before + 1 && !tip_fp.vis[vis_before].1, "that exact t.frame hides exiting tooltip when call_shown turns busy")
+  debug_assert(tt.exiting_until_ms == -1L && tip_fp.cancels.v == canc_before + 1, "exit deadline cleared and wake cancelled on that frame")
+
+  t.dispose()
+  stc_restore_look(saved)
+}
+
+test "tray_tip scale origin (default motion): drawn rect tracks unclamped origin_x on enter and exit across centered, first-show 1380, clamped 1420, and outside-bubble 1426" {
+  let saved = stc_save_look()
+  let was_rm = ui::reduced_motion_override()
+  ui::set_reduced_motion(Some(false))
+  comma_app::set_locale(comma_i18n::Locale::ZhCn)
+  let cond = TrayTipCond::{ tip_on: true, busy: false }
+
+  let check_case = fn(label : String, ev : hostapi::TrayHover, mount_first : Bool) {
+    let fp = TipFakePorts::new()
+    let host = TrayTipHost::new(fp.ports())
+    let t = if mount_first {
+      let tr = ui::Tester::tree(fn(root : view::View) { tray_tip_window_tree(root, host) }, w=400.0, h=120.0, theme=comma_ui::ui_theme)
+      host.on_hover(ev, cond, 1000L)
+      host.on_tick(cond, 1500L)
+      tr
+    } else {
+      host.on_hover(ev, cond, 1000L)
+      host.on_tick(cond, 1500L)
+      debug_assert(host.measured_w == 0.0, "\{label}: cold first show starts unmeasured (320 initial width) before tree mount")
+      ui::Tester::tree(fn(root : view::View) { tray_tip_window_tree(root, host) }, w=400.0, h=120.0, theme=comma_ui::ui_theme)
+    }
+    // Frame 1 lays out & measures bubble, sets placed_sig=true + placement_sig=tray_tip_placement(ev, measured_w, measured_h)
+    t.frame(ms=16.0)
+    debug_assert(signals::untracked(fn() { host.placed_sig.get() }) && host.measured_w > 40.0, "\{label}: laid out and measured")
+    let p = signals::untracked(fn() { host.placement_sig.get() })
+    let laid_w = host.measured_w
+    let exp_origin_x = (ev.x + ev.w * 0.5) - p.win_x
+
+    // Enter early frame (~16ms after placed_sig flipped true)
+    t.frame(ms=16.0)
+    let d_in = match tip_find_bg_drawn(t) {
+      Some(d) => d
+      None => { debug_assert(false, "\{label} enter: tooltip bg rect not found"); t.dispose(); return }
+    }
+    let s_in = d_in.w / laid_w
+    debug_assert(s_in >= 0.969 && s_in < 0.9999, "\{label} enter: expected mid-animation scale in [0.97, 1.0), got s=\{s_in} (drawn_w=\{d_in.w}, laid_w=\{laid_w})")
+    let exp_x_in = exp_origin_x + s_in * (p.bubble_x - exp_origin_x)
+    debug_assert((d_in.x - exp_x_in).abs() <= 0.05 && (d_in.y - p.bubble_y).abs() <= 0.05, "\{label} enter: drawn=(\{d_in.x},\{d_in.y}) expected=(\{exp_x_in},\{p.bubble_y}) s=\{s_in} exp_origin_x=\{exp_origin_x} bubble_x=\{p.bubble_x}")
+
+    // Settle, then leave -> exit mid frame
+    t.run_shown(250.0)
+    host.on_hover(tip_test_ev(false), cond, 2000L)
+    t.frame(ms=16.0)
+    t.frame(ms=30.0)
+    let d_out = match tip_find_bg_drawn(t) {
+      Some(d) => d
+      None => { debug_assert(false, "\{label} exit: tooltip bg rect not found"); t.dispose(); return }
+    }
+    let s_out = d_out.w / laid_w
+    debug_assert(s_out >= 0.969 && s_out < 0.9999, "\{label} exit: expected mid-exit scale in [0.97, 1.0), got s=\{s_out} (drawn_w=\{d_out.w}, laid_w=\{laid_w})")
+    let exp_x_out = exp_origin_x + s_out * (p.bubble_x - exp_origin_x)
+    debug_assert((d_out.x - exp_x_out).abs() <= 0.05 && (d_out.y - p.bubble_y).abs() <= 0.05, "\{label} exit: drawn=(\{d_out.x},\{d_out.y}) expected=(\{exp_x_out},\{p.bubble_y}) s=\{s_out} exp_origin_x=\{exp_origin_x} bubble_x=\{p.bubble_x}")
+    t.dispose()
+  }
+
+  // (a) Centered, icon center 1212
+  check_case("a-centered-1212", tip_test_ev(true, x=1200.0, y=0.0, w=24.0, h=24.0), true)
+  // (b) First show at icon center 1380 (clamped at 320 initial width, unclamped at real ~84pt width)
+  check_case("b-first-show-1380", tip_test_ev(true, x=1368.0, y=0.0, w=24.0, h=24.0), true)
+  // (b2) True cold first show at icon center 1380 (measured_w == 0.0 before tree mount: 320 -> real width)
+  check_case("b2-cold-1380", tip_test_ev(true, x=1368.0, y=0.0, w=24.0, h=24.0), false)
+  // (c) Clamped even at real width, icon center 1420
+  check_case("c-clamped-1420", tip_test_ev(true, x=1408.0, y=0.0, w=24.0, h=24.0), true)
+  // (d) Right Dock work_w=1360, icon center 1426 (origin_x outside bubble right edge)
+  check_case("d-outside-bubble-1426", hostapi::TrayHover::{ entered: true, x: 1414.0, y: 0.0, w: 24.0, h: 24.0, work_x: 0.0, work_y: 25.0, work_w: 1360.0, work_h: 875.0, scale: 2.0 }, true)
+
+  ui::set_reduced_motion(was_rm)
+  stc_restore_look(saved)
+}
+
+test "tray_tip reduced motion: fades opacity over 150/125ms without scaling on enter and leave, and dismiss snaps to 0 instantly" {
+  let saved = stc_save_look()
+  let was_rm = ui::reduced_motion_override()
+  ui::set_reduced_motion(Some(true))
+  comma_app::set_locale(comma_i18n::Locale::ZhCn)
+  let fp = TipFakePorts::new()
+  let host = TrayTipHost::new(fp.ports())
+  let cond = TrayTipCond::{ tip_on: true, busy: false }
+  let ev = tip_test_ev(true, x=1200.0, y=0.0, w=24.0, h=24.0)
+  let exit_grace = comma_tokens::ms_tooltip_exit.to_int().to_int64() + 10L
+
+  let t = ui::Tester::tree(fn(root : view::View) { tray_tip_window_tree(root, host) }, w=360.0, h=100.0, theme=comma_ui::ui_theme)
+  host.on_hover(ev, cond, 1000L)
+  host.on_tick(cond, 1500L)
+  // First frame lays out and triggers placed_sig=true; capture resting geometry
+  t.frame(ms=16.0)
+  let p = signals::untracked(fn() { host.placement_sig.get() })
+  let rest_w = host.measured_w
+  let rest_h = host.measured_h
+
+  // Enter ~30ms: effective opacity in (0.05, 0.95), rect equals resting rect (no scale)
+  t.frame(ms=30.0)
+  let d_in = match tip_find_bg_drawn(t) {
+    Some(d) => d
+    None => { debug_assert(false, "reduced enter: tooltip bg rect not found"); t.dispose(); ui::set_reduced_motion(was_rm); stc_restore_look(saved); return }
+  }
+  let a_in = tip_effective_alpha(d_in)
+  debug_assert(a_in > 0.05 && a_in < 0.95, "reduced motion enter at ~30ms must fade (0.05..0.95), got \{a_in}")
+  debug_assert((d_in.w - rest_w).abs() <= 0.05 && (d_in.h - rest_h).abs() <= 0.05 && (d_in.x - p.bubble_x).abs() <= 0.05 && (d_in.y - p.bubble_y).abs() <= 0.05, "reduced motion enter must not scale: drawn=(\{d_in.x},\{d_in.y},\{d_in.w},\{d_in.h}) rest=(\{p.bubble_x},\{p.bubble_y},\{rest_w},\{rest_h})")
+
+  // At 200ms: opacity reaches 1.0
+  t.run_shown(200.0)
+  let d_full = match tip_find_bg_drawn(t) {
+    Some(d) => d
+    None => { debug_assert(false, "reduced settled: tooltip bg rect not found"); t.dispose(); ui::set_reduced_motion(was_rm); stc_restore_look(saved); return }
+  }
+  debug_assert(tip_effective_alpha(d_full) >= 0.999, "reduced motion settled alpha must be 1.0, got \{tip_effective_alpha(d_full)}")
+
+  // Leave ~30ms: opacity in (0.05, 0.95), rect unchanged; exiting_until_ms hides window
+  host.on_hover(tip_test_ev(false), cond, 2000L)
+  let vis_before_exit = fp.vis.length()
+  t.frame(ms=16.0)
+  t.frame(ms=30.0)
+  let d_out = match tip_find_bg_drawn(t) {
+    Some(d) => d
+    None => { debug_assert(false, "reduced exit: tooltip bg rect not found"); t.dispose(); ui::set_reduced_motion(was_rm); stc_restore_look(saved); return }
+  }
+  let a_out = tip_effective_alpha(d_out)
+  debug_assert(a_out > 0.05 && a_out < 0.95, "reduced motion leave at ~30ms must fade (0.05..0.95), got \{a_out}")
+  debug_assert((d_out.w - rest_w).abs() <= 0.05 && (d_out.h - rest_h).abs() <= 0.05 && (d_out.x - p.bubble_x).abs() <= 0.05 && (d_out.y - p.bubble_y).abs() <= 0.05, "reduced motion leave must not scale")
+  host.on_tick(cond, 2000L + exit_grace)
+  debug_assert(fp.vis.length() == vis_before_exit + 1 && !fp.vis[vis_before_exit].1, "reduced motion exit hides window at exiting_until_ms")
+
+  // Re-show then dismiss: same-call set_visible(false) and next frame opacity == 0
+  host.on_hover(ev, cond, 2200L)
+  host.on_tick(cond, 2700L)
+  t.run_shown(200.0)
+  let vis_before_dis = fp.vis.length()
+  host.dismiss(2900L)
+  debug_assert(fp.vis.length() == vis_before_dis + 1 && !fp.vis[vis_before_dis].1, "reduced motion dismiss hides window on same call")
+  t.frame(ms=16.0)
+  let d_dis = match tip_find_bg_drawn(t) {
+    Some(d) => d
+    None => { debug_assert(false, "reduced dismiss: tooltip bg rect not found"); t.dispose(); ui::set_reduced_motion(was_rm); stc_restore_look(saved); return }
+  }
+  debug_assert(tip_effective_alpha(d_dis) <= 0.001, "reduced motion dismiss snaps opacity to 0 on next frame, got \{tip_effective_alpha(d_dis)}")
+
+  t.dispose()
+  ui::set_reduced_motion(was_rm)
+  stc_restore_look(saved)
+}
+
+test "tray_tip rows and TrayChatHost::is_busy: row 0 chat+Left, row 1 menu+Right; each of open/closing/call_shown/fly alone makes is_busy true" {
+  let saved = stc_save_look()
+  comma_app::set_locale(comma_i18n::Locale::En)
+  let rows = tray_tip_rows()
+  debug_assert(rows.length() == 2, "tray_tip_rows returns 2 rows")
+  debug_assert(rows[0].label == comma_app::msg("electron_tray_tip_chat") && rows[0].keycap == Some(comma_ui::MouseKeycapSide::Left), "row 0 must be chat + Left keycap")
+  debug_assert(rows[1].label == comma_app::msg("electron_tray_tip_menu") && rows[1].keycap == Some(comma_ui::MouseKeycapSide::Right), "row 1 must be menu + Right keycap")
+
+  // TrayChatHost::is_busy: verify each of the 4 sources alone makes is_busy() true
+  let fp = StcFakePorts::new()
+  let tc = TrayChatHost::new(ports=fp.ports())
+  debug_assert(!tc.is_busy(), "fresh TrayChatHost is not busy")
+  tc.open = true
+  debug_assert(tc.is_busy(), "open alone makes is_busy true")
+  tc.open = false
+  tc.closing = true
+  debug_assert(tc.is_busy(), "closing alone makes is_busy true")
+  tc.closing = false
+  tc.call_shown = Some("0:01")
+  debug_assert(tc.is_busy(), "call_shown alone makes is_busy true")
+  tc.call_shown = None
+  tc.fly = Some(TrayCallFly::{ label: "0:01", png: "MINI_PNG", w: 52.0, right_edge: 1224.0 })
+  debug_assert(tc.is_busy(), "fly alone makes is_busy true")
+  tc.fly = None
+  debug_assert(!tc.is_busy(), "clearing all 4 sources makes is_busy false")
+  stc_restore_look(saved)
+}
+
+test "tray_tip queue boundary (Tester::post at 499ms, frame at 501ms): paired show/hide and final state for leave, activate, display_changed" {
+  let saved = stc_save_look()
+  comma_app::set_locale(comma_i18n::Locale::En)
+  let hover_in = "{\"tray_hover\":{\"entered\":true,\"x\":1200,\"y\":0,\"w\":24,\"h\":24,\"work_x\":0,\"work_y\":25,\"work_w\":1440,\"work_h\":875,\"scale\":2}}"
+  let hover_out = "{\"tray_hover\":{\"entered\":false,\"x\":1200,\"y\":0,\"w\":24,\"h\":24,\"work_x\":0,\"work_y\":25,\"work_w\":1440,\"work_h\":875,\"scale\":2}}"
+  let left_click = "{\"tray_activate\":{\"kind\":\"primary\",\"x\":1200,\"y\":0,\"w\":24,\"h\":24,\"work_x\":0,\"work_y\":25,\"work_w\":1440,\"work_h\":875,\"scale\":2}}"
+  let disp = "{\"display_changed\":true}"
+
+  // Whether the frame hook or queued system_channel message runs first is host-defined; one show+hide pair equals
+  // leaving one frame later, while more than one pair or unmatched calls is an error.
+  let run_boundary = fn(tag : String, msg : String, expect_suppressed : Bool) {
+    let now = signals::ref_new(1000L)
+    let chat_fp = StcFakePorts::new()
+    let tip_fp = TipFakePorts::new()
+    let bridge = tip_signed_in_bridge()
+    let (updates, _uctx) : (ui::Worker[UpdateCmd, UpdateEv], ui::WorkerCtx[UpdateCmd, UpdateEv]) = ui::Worker::pair()
+    let mini = comma_host::install_mini_app_host(bridge, windows=false)
+    let t = ui::Tester::tree(fn(_root : view::View) { () }, w=320.0, h=200.0, theme=comma_ui::ui_theme)
+    let sh = install_shell(bridge, comma_protocol::CommaChannel::Staging, "", updates, mini, mono_ms=fn() { now.v }, tray_chat=chat_fp.ports(), tray_tip=tip_fp.ports(), mac=true)
+    let tt = match sh.tray_tip {
+      Some(x) => x
+      None => { debug_assert(false, "tray_tip installed"); t.dispose(); return }
+    }
+    t.post(hostapi::system_channel, hover_in)
+    t.frame(ms=16.0)
+    debug_assert(tt.state.pending_at_ms == 1500L, "\{tag}: enter armed 1500ms")
+
+    // Queue event at 499ms (now=1499), then advance frame at 501ms (now=1501)
+    now.v = 1499L
+    t.post(hostapi::system_channel, msg)
+    now.v = 1501L
+    t.frame(ms=16.0)
+
+    // If an animated exit started (in case frame hook ran before leave), advance past exit deadline so hide pairs up
+    if tt.exiting_until_ms >= 0L {
+      now.v = tt.exiting_until_ms
+      t.frame(ms=16.0)
+    }
+    debug_assert(!tt.state.visible, "\{tag}: final state must be invisible")
+    debug_assert(tt.state.suppressed == expect_suppressed, "\{tag}: suppressed must be \{expect_suppressed}, got \{tt.state.suppressed}")
+    let mut show_n = 0
+    let mut hide_n = 0
+    for v in tip_fp.vis {
+      if v.1 { show_n = show_n + 1 } else { hide_n = hide_n + 1 }
+    }
+    debug_assert(show_n == hide_n && show_n <= 1 && tip_fp.opens.length() <= 1, "\{tag}: show/hide must be paired and at most once (opens=\{tip_fp.opens.length()}, show=\{show_n}, hide=\{hide_n})")
+    t.dispose()
+  }
+
+  run_boundary("leave", hover_out, false)
+  run_boundary("activate", left_click, true)
+  run_boundary("display_changed", disp, true)
+  stc_restore_look(saved)
+}
+
+test "tray_tip press then re-show: first frame after dismiss starts dim (pins fades.put(0.0))" {
+  let saved = stc_save_look()
+  let was_rm = ui::reduced_motion_override()
+  ui::set_reduced_motion(Some(false))
+  comma_app::set_locale(comma_i18n::Locale::ZhCn)
+  let fp = TipFakePorts::new()
+  let host = TrayTipHost::new(fp.ports())
+  let cond = TrayTipCond::{ tip_on: true, busy: false }
+  let ev = tip_test_ev(true, x=1200.0, y=0.0, w=24.0, h=24.0)
+
+  let t = ui::Tester::tree(fn(root : view::View) { tray_tip_window_tree(root, host) }, w=360.0, h=100.0, theme=comma_ui::ui_theme)
+  host.on_hover(ev, cond, 1000L)
+  host.on_tick(cond, 1500L)
+  t.run_shown(250.0)
+  let a_settled = match tip_find_bg_drawn(t) { Some(d) => tip_effective_alpha(d); None => -1.0 }
+  debug_assert(a_settled >= 0.999, "settled before dismiss must be >= 0.999, got \{a_settled}")
+
+  // Dismiss hides instantly on the same call; next frame opacity snaps to 0
+  host.dismiss(2000L)
+  t.frame(ms=16.0)
+  let a_after_dismiss = match tip_find_bg_drawn(t) { Some(d) => tip_effective_alpha(d); None => -1.0 }
+  debug_assert(a_after_dismiss <= 0.001, "opacity after dismiss must be <= 0.001, got \{a_after_dismiss}")
+
+  // Advance Tester clock by 600ms (matching fake host clock) before warm re-show
+  t.run_shown(600.0)
+  host.on_hover(tip_test_ev(false), cond, 2100L)
+  host.on_hover(ev, cond, 2200L)
+  host.on_tick(cond, 2700L)
+  t.frame(ms=16.0)
+  let a_first = match tip_find_bg_drawn(t) { Some(d) => tip_effective_alpha(d); None => -1.0 }
+  debug_assert(a_first > 0.01 && a_first < 0.8, "first frame after dismiss re-show must be dim (0.01..0.8), got \{a_first}")
+
+  t.run_shown(250.0)
+  let a_resettled = match tip_find_bg_drawn(t) { Some(d) => tip_effective_alpha(d); None => -1.0 }
+  debug_assert(a_resettled >= 0.999, "re-settled opacity must reach >= 0.999, got \{a_resettled}")
+
+  t.dispose()
+  ui::set_reduced_motion(was_rm)
+  stc_restore_look(saved)
+}
+
+test "tray_tip busy tick during exit: tree snaps opacity to 0 on that frame (pins cut())" {
+  let saved = stc_save_look()
+  let was_rm = ui::reduced_motion_override()
+  ui::set_reduced_motion(Some(false))
+  comma_app::set_locale(comma_i18n::Locale::ZhCn)
+  let fp = TipFakePorts::new()
+  let host = TrayTipHost::new(fp.ports())
+  let idle = TrayTipCond::{ tip_on: true, busy: false }
+  let busy = TrayTipCond::{ tip_on: true, busy: true }
+  let ev = tip_test_ev(true, x=1200.0, y=0.0, w=24.0, h=24.0)
+
+  let t = ui::Tester::tree(fn(root : view::View) { tray_tip_window_tree(root, host) }, w=360.0, h=100.0, theme=comma_ui::ui_theme)
+  host.on_hover(ev, idle, 1000L)
+  host.on_tick(idle, 1500L)
+  t.run_shown(250.0)
+  let a_settled = match tip_find_bg_drawn(t) { Some(d) => tip_effective_alpha(d); None => -1.0 }
+  debug_assert(a_settled >= 0.999, "settled before leave must be >= 0.999, got \{a_settled}")
+
+  // Start 125ms animated exit and advance 2 frames (32ms) so opacity is still mid-exit (> 0.3)
+  host.on_hover(tip_test_ev(false), idle, 2000L)
+  t.frame(ms=16.0)
+  t.frame(ms=16.0)
+  let a_mid = match tip_find_bg_drawn(t) { Some(d) => tip_effective_alpha(d); None => -1.0 }
+  debug_assert(a_mid > 0.3, "mid-exit opacity after 32ms must still be > 0.3, got \{a_mid}")
+
+  // Busy tick cuts exit immediately: next frame opacity snaps to <= 0.001
+  host.on_tick(busy, 2032L)
+  t.frame(ms=16.0)
+  let a_cut = match tip_find_bg_drawn(t) { Some(d) => tip_effective_alpha(d); None => -1.0 }
+  debug_assert(a_cut <= 0.001, "busy tick during exit must cut tree opacity to <= 0.001 on next frame, got \{a_cut}")
+
+  t.dispose()
+  ui::set_reduced_motion(was_rm)
+  stc_restore_look(saved)
+}
+
+test "tray_tip follow reactions: DesktopLoaded in_menu_bar=false and SignedOut hide tooltip before next frame" {
+  let saved = stc_save_look()
+  comma_app::set_locale(comma_i18n::Locale::En)
+  let now = signals::ref_new(1000L)
+  let chat_fp = StcFakePorts::new()
+  let tip_fp = TipFakePorts::new()
+  let bridge = tip_signed_in_bridge()
+  let (updates, _uctx) : (ui::Worker[UpdateCmd, UpdateEv], ui::WorkerCtx[UpdateCmd, UpdateEv]) = ui::Worker::pair()
+  let mini = comma_host::install_mini_app_host(bridge, windows=false)
+  let sh_slot : signals::Ref[Option[Shell]] = signals::ref_new(None)
+  let t = ui::Tester::tree(fn(root : view::View) {
+    let sh = install_shell(bridge, comma_protocol::CommaChannel::Staging, "", updates, mini, mono_ms=fn() { now.v }, tray_chat=chat_fp.ports(), tray_tip=tip_fp.ports(), mac=true)
+    sh.follow(root)
+    sh_slot.v = Some(sh)
+  }, w=320.0, h=200.0, theme=comma_ui::ui_theme, windows_beside=true)
+  let sh = match sh_slot.v {
+    Some(x) => x
+    None => { debug_assert(false, "shell installed"); t.dispose(); stc_restore_look(saved); return }
+  }
+  let tt = match sh.tray_tip {
+    Some(x) => x
+    None => { debug_assert(false, "tray_tip installed"); t.dispose(); stc_restore_look(saved); return }
+  }
+  let hover_in = "{\"tray_hover\":{\"entered\":true,\"x\":1200,\"y\":0,\"w\":24,\"h\":24,\"work_x\":0,\"work_y\":25,\"work_w\":1440,\"work_h\":875,\"scale\":2}}"
+  let hover_out = "{\"tray_hover\":{\"entered\":false,\"x\":1200,\"y\":0,\"w\":24,\"h\":24,\"work_x\":0,\"work_y\":25,\"work_w\":1440,\"work_h\":875,\"scale\":2}}"
+
+  // A (pins Shell::follow first reaction's tray_tip_sync()): DesktopLoaded(in_menu_bar=false) hides tooltip synchronously before the next frame()
+  ui::hand_on_message(hostapi::system_channel, hover_in)
+  now.v = 1500L
+  t.frame(ms=16.0)
+  debug_assert(tt.state.visible, "A: tooltip must be visible after 500ms dwell")
+  debug_assert(tip_fp.vis.length() > 0 && tip_fp.vis[tip_fp.vis.length() - 1].1, "A: last vis entry must be true")
+
+  let vis_before_a = tip_fp.vis.length()
+  let prefs_cur = signals::untracked(fn() { bridge.model.desktop.get() })
+  let _ = bridge.model.dispatch(comma_app_state::AppAction::DesktopLoaded(comma_app_state::DesktopPrefs::{ ..prefs_cur, in_menu_bar: false }))
+  // Assert BEFORE the next frame()
+  debug_assert(!tt.state.visible, "A: DesktopLoaded(in_menu_bar=false) must hide tooltip before next frame")
+  debug_assert(!tt.state.hovered, "A: DesktopLoaded(in_menu_bar=false) must clear hovered before next frame")
+  debug_assert(tip_fp.vis.length() == vis_before_a + 1 && !tip_fp.vis[vis_before_a].1, "A: tip_fp.vis must gain exactly one false entry before next frame")
+  debug_assert(!sh.menus_said.contains("\"hover\":\"event\""), "A: menus_said must drop hover:event before next frame")
+  // Next frame must not hide a second time
+  now.v = 1516L
+  t.frame(ms=16.0)
+  debug_assert(tip_fp.vis.length() == vis_before_a + 1, "A: next frame must not emit a duplicate hide")
+
+  // B (pins Shell::follow third reaction's tray_tip_sync()): restore in_menu_bar=true, re-show tooltip, then SignedOut hides tooltip synchronously before next frame()
+  let prefs_cur2 = signals::untracked(fn() { bridge.model.desktop.get() })
+  let _ = bridge.model.dispatch(comma_app_state::AppAction::DesktopLoaded(comma_app_state::DesktopPrefs::{ ..prefs_cur2, in_menu_bar: true }))
+  now.v = 2000L
+  ui::hand_on_message(hostapi::system_channel, hover_out)
+  now.v = 2100L
+  ui::hand_on_message(hostapi::system_channel, hover_in)
+  now.v = 2600L
+  t.frame(ms=16.0)
+  debug_assert(tt.state.visible, "B: tooltip must be visible again after restoring in_menu_bar and 500ms dwell")
+  debug_assert(tip_fp.vis.length() > 0 && tip_fp.vis[tip_fp.vis.length() - 1].1, "B: last vis entry must be true")
+
+  let vis_before_b = tip_fp.vis.length()
+  let _ = bridge.model.dispatch(comma_app_state::AppAction::SignedOut)
+  // Assert BEFORE the next frame()
+  debug_assert(!tt.state.visible, "B: SignedOut must hide tooltip before next frame")
+  debug_assert(!tt.state.hovered, "B: SignedOut must clear hovered before next frame")
+  debug_assert(tip_fp.vis.length() == vis_before_b + 1 && !tip_fp.vis[vis_before_b].1, "B: tip_fp.vis must gain exactly one false entry before next frame")
+  debug_assert(!sh.menus_said.contains("\"hover\":\"event\""), "B: menus_said must drop hover:event before next frame")
+  // Next frame must not hide a second time
+  now.v = 2616L
+  t.frame(ms=16.0)
+  debug_assert(tip_fp.vis.length() == vis_before_b + 1, "B: next frame must not emit a duplicate hide")
+
+  t.dispose()
+  stc_restore_look(saved)
+}
+
+test "tray_tip icon move while hovering: dwell keeps deadline and shows at new position, visible moves without replay, same/suppressed/busy noop, edge clamp updates origin_x" {
+  let saved = stc_save_look()
+  let was_rm = ui::reduced_motion_override()
+  ui::set_reduced_motion(Some(false))
+  comma_app::set_locale(comma_i18n::Locale::En)
+  let idle = TrayTipCond::{ tip_on: true, busy: false }
+  let busy = TrayTipCond::{ tip_on: true, busy: true }
+
+  // 1) t=0 enter (x=1200), t=400 re-emit x=1208 -> Noop, pending_at_ms stays 500, wake not re-armed; t=500 Show uses 1208
+  let fp1 = TipFakePorts::new()
+  let h1 = TrayTipHost::new(fp1.ports())
+  let ev1200 = tip_test_ev(true, x=1200.0, y=0.0, w=24.0, h=24.0)
+  let ev1208 = tip_test_ev(true, x=1208.0, y=0.0, w=24.0, h=24.0)
+  h1.on_hover(ev1200, idle, 0L)
+  debug_assert(h1.state.pending_at_ms == 500L, "1: initial dwell pending_at_ms must be 500")
+  let wakes_after_enter = fp1.wakes.length()
+  h1.on_hover(ev1208, idle, 400L)
+  debug_assert(!h1.state.visible, "1: re-emit during dwell must not show early")
+  debug_assert(h1.state.pending_at_ms == 500L, "1: re-emit during dwell must keep pending_at_ms=500, got \{h1.state.pending_at_ms}")
+  debug_assert(fp1.wakes.length() == wakes_after_enter, "1: re-emit during dwell must not re-arm wake")
+  debug_assert(fp1.opens.length() == 0 && fp1.frames.length() == 0 && fp1.vis.length() == 0, "1: re-emit during dwell must not call window ports")
+  h1.on_tick(idle, 500L)
+  debug_assert(h1.state.visible && fp1.opens.length() == 1, "1: tick at 500ms must show")
+  let exp1208 = tray_tip_placement(ev1208, comma_ui::tooltip_max_width, TRAY_TIP_HEIGHT)
+  debug_assert(h1.last_frame == (exp1208.win_x, exp1208.win_y, exp1208.win_w, exp1208.win_h), "1: first show must use moved x=1208 frame")
+  debug_assert(fp1.opens[0].contains("\"x\":" + exp1208.win_x.to_string()), "1: open spec must be centered on x=1208")
+
+  // 2) Visible + settled, t=700 re-emit x=1208 -> exactly 1 set_frame (centered on 1208), set_visible count unchanged, open_sig unchanged, next frame opacity stays full
+  let fp2 = TipFakePorts::new()
+  let h2 = TrayTipHost::new(fp2.ports())
+  let t2 = ui::Tester::tree(fn(root : view::View) { tray_tip_window_tree(root, h2) }, w=360.0, h=100.0, theme=comma_ui::ui_theme)
+  h2.on_hover(ev1200, idle, 0L)
+  h2.on_tick(idle, 500L)
+  t2.run_shown(250.0)
+  let a_before = match tip_find_bg_drawn(t2) { Some(d) => tip_effective_alpha(d); None => -1.0 }
+  debug_assert(a_before >= 0.999, "2: settled opacity before move must be >= 0.999, got \{a_before}")
+  let open_changes = signals::ref_new(0)
+  let stop_open_watch = signals::effect(fn() {
+    let _ = h2.open_sig.get()
+    open_changes.v += 1
+  })
+  let open_changes_before = open_changes.v
+  let frames_before_move = fp2.frames.length()
+  let vis_before_move = fp2.vis.length()
+  h2.on_hover(ev1208, idle, 700L)
+  debug_assert(fp2.frames.length() == frames_before_move + 1, "2: move while visible must call set_frame exactly once")
+  let exp1208_m = tray_tip_placement(ev1208, h2.measured_w, h2.measured_h)
+  let moved_f = fp2.frames[frames_before_move]
+  debug_assert((moved_f.1, moved_f.2, moved_f.3, moved_f.4) == (exp1208_m.win_x, exp1208_m.win_y, exp1208_m.win_w, exp1208_m.win_h), "2: set_frame must center on x=1208")
+  debug_assert(fp2.vis.length() == vis_before_move, "2: move while visible must not call set_visible")
+  debug_assert(open_changes.v == open_changes_before && signals::untracked(fn() { h2.open_sig.get() }), "2: move while visible must not touch open_sig")
+  t2.frame(ms=16.0)
+  let a_after = match tip_find_bg_drawn(t2) { Some(d) => tip_effective_alpha(d); None => -1.0 }
+  debug_assert(a_after >= 0.999, "2: next frame opacity after move must stay >= 0.999 (no entrance replay), got \{a_after}")
+  stop_open_watch()
+
+  // 3) Re-emit identical coordinates while visible -> zero port calls
+  let f3 = fp2.frames.length()
+  let v3 = fp2.vis.length()
+  let w3 = fp2.wakes.length()
+  h2.on_hover(ev1208, idle, 750L)
+  debug_assert(fp2.frames.length() == f3 && fp2.vis.length() == v3 && fp2.wakes.length() == w3, "3: identical-coords re-emit must make zero port calls")
+
+  // 4) After press (suppressed), re-emit new position -> zero action, stays hidden past +500ms; leave + re-enter shows at new position
+  let ev1224 = tip_test_ev(true, x=1224.0, y=0.0, w=24.0, h=24.0)
+  h2.dismiss(800L)
+  debug_assert(!h2.state.visible && h2.state.suppressed, "4: dismiss must hide and suppress")
+  let f4 = fp2.frames.length()
+  let v4 = fp2.vis.length()
+  let w4 = fp2.wakes.length()
+  h2.on_hover(ev1224, idle, 900L)
+  debug_assert(h2.state.suppressed && h2.state.pending_at_ms == -1L, "4: re-emit while suppressed must keep suppressed and pending_at_ms=-1")
+  debug_assert(fp2.frames.length() == f4 && fp2.vis.length() == v4 && fp2.wakes.length() == w4, "4: re-emit while suppressed must make zero port calls")
+  h2.on_tick(idle, 1500L)
+  debug_assert(!h2.state.visible && fp2.vis.length() == v4, "4: waiting past +500ms while suppressed must not show")
+  h2.on_hover(tip_test_ev(false), idle, 1600L)
+  h2.on_hover(ev1224, idle, 1700L)
+  h2.on_tick(idle, 2200L)
+  debug_assert(h2.state.visible, "4: leave + re-enter must show")
+  let exp1224_m = tray_tip_placement(ev1224, h2.measured_w, h2.measured_h)
+  debug_assert(h2.last_frame == (exp1224_m.win_x, exp1224_m.win_y, exp1224_m.win_w, exp1224_m.win_h), "4: re-enter must show at new x=1224 position")
+
+  // 5) Busy (panel open) while hovered, re-emit new position -> zero action / port calls
+  let fp5 = TipFakePorts::new()
+  let h5 = TrayTipHost::new(fp5.ports())
+  h5.on_hover(ev1200, busy, 100L)
+  let f5 = fp5.frames.length()
+  let v5 = fp5.vis.length()
+  let o5 = fp5.opens.length()
+  h5.on_hover(ev1208, busy, 200L)
+  debug_assert(!h5.state.visible && h5.state.suppressed && h5.state.pending_at_ms == -1L, "5: re-emit while busy must stay suppressed with no pending dwell")
+  debug_assert(fp5.frames.length() == f5 && fp5.vis.length() == v5 && fp5.opens.length() == o5, "5: re-emit while busy must make zero port calls")
+
+  // 6) Edge-clamped at right edge (8pt margin), move 8pt -> no set_frame, placement_sig.origin_x changes by +8
+  let ev_edge1 = tip_test_ev(true, x=1400.0, y=0.0, w=24.0, h=24.0)
+  let ev_edge2 = tip_test_ev(true, x=1408.0, y=0.0, w=24.0, h=24.0)
+  h2.on_hover(ev_edge1, idle, 2300L)
+  let p_edge1 = signals::untracked(fn() { h2.placement_sig.get() })
+  let f6 = fp2.frames.length()
+  h2.on_hover(ev_edge2, idle, 2400L)
+  let p_edge2 = signals::untracked(fn() { h2.placement_sig.get() })
+  debug_assert(fp2.frames.length() == f6, "6: edge-clamped 8pt shift with unchanged window frame must not call set_frame")
+  debug_assert((p_edge2.origin_x - p_edge1.origin_x - 8.0).abs() < 0.01, "6: edge-clamped 8pt shift must update placement_sig.origin_x by +8, got \{p_edge1.origin_x} -> \{p_edge2.origin_x}")
+
+  t2.dispose()
+  ui::set_reduced_motion(was_rm)
+  stc_restore_look(saved)
+}
+
+test "tray_tip real entry icon move: two system_channel tray_hover entered=true messages move tooltip to second position" {
+  let saved = stc_save_look()
+  comma_app::set_locale(comma_i18n::Locale::En)
+  let now = signals::ref_new(1000L)
+  let chat_fp = StcFakePorts::new()
+  let tip_fp = TipFakePorts::new()
+  let bridge = tip_signed_in_bridge()
+  let (updates, _uctx) : (ui::Worker[UpdateCmd, UpdateEv], ui::WorkerCtx[UpdateCmd, UpdateEv]) = ui::Worker::pair()
+  let mini = comma_host::install_mini_app_host(bridge, windows=false)
+  let sh_slot : signals::Ref[Option[Shell]] = signals::ref_new(None)
+  let t = ui::Tester::tree(fn(root : view::View) {
+    let sh = install_shell(bridge, comma_protocol::CommaChannel::Staging, "", updates, mini, mono_ms=fn() { now.v }, tray_chat=chat_fp.ports(), tray_tip=tip_fp.ports(), mac=true)
+    sh.follow(root)
+    sh_slot.v = Some(sh)
+  }, w=320.0, h=200.0, theme=comma_ui::ui_theme, windows_beside=true)
+  let sh = match sh_slot.v {
+    Some(x) => x
+    None => { debug_assert(false, "shell installed"); t.dispose(); stc_restore_look(saved); return }
+  }
+  let tt = match sh.tray_tip {
+    Some(x) => x
+    None => { debug_assert(false, "tray_tip installed"); t.dispose(); stc_restore_look(saved); return }
+  }
+  let hover_1 = "{\"tray_hover\":{\"entered\":true,\"x\":1200,\"y\":0,\"w\":24,\"h\":24,\"work_x\":0,\"work_y\":25,\"work_w\":1440,\"work_h\":875,\"scale\":2}}"
+  let hover_2 = "{\"tray_hover\":{\"entered\":true,\"x\":1240,\"y\":0,\"w\":24,\"h\":24,\"work_x\":0,\"work_y\":25,\"work_w\":1440,\"work_h\":875,\"scale\":2}}"
+
+  ui::hand_on_message(hostapi::system_channel, hover_1)
+  now.v = 1500L
+  t.frame(ms=16.0)
+  debug_assert(tt.state.visible, "7: tooltip must be visible at first position")
+  let frames_before = tip_fp.frames.length()
+  let vis_before = tip_fp.vis.length()
+
+  now.v = 1700L
+  ui::hand_on_message(hostapi::system_channel, hover_2)
+  debug_assert(tt.state.visible, "7: tooltip must stay visible after second entered=true")
+  debug_assert(tip_fp.frames.length() == frames_before + 1, "7: second entered=true must move window via set_frame")
+  debug_assert(tip_fp.vis.length() == vis_before, "7: second entered=true must not call set_visible")
+  let bw = if tt.measured_w > 0.0 { tt.measured_w } else { comma_ui::tooltip_max_width }
+  let bh = if tt.measured_h > 0.0 { tt.measured_h } else { TRAY_TIP_HEIGHT }
+  let exp2 = tray_tip_placement(tip_test_ev(true, x=1240.0, y=0.0, w=24.0, h=24.0), bw, bh)
+  let mf = tip_fp.frames[frames_before]
+  debug_assert((mf.1, mf.2, mf.3, mf.4) == (exp2.win_x, exp2.win_y, exp2.win_w, exp2.win_h), "7: tooltip frame must match second x=1240 position")
+
+  t.dispose()
+  stc_restore_look(saved)
+}
+
+test "tray_tip active call with call_shown=None: suppresses tooltip for 500ms, shows only after call ends + leave + re-enter" {
+  let saved = stc_save_look()
+  comma_app::set_locale(comma_i18n::Locale::En)
+  let now = signals::ref_new(1000L)
+  let chat_fp = StcFakePorts::new()
+  let tip_fp = TipFakePorts::new()
+  let bridge = tip_signed_in_bridge()
+  let (updates, _uctx) : (ui::Worker[UpdateCmd, UpdateEv], ui::WorkerCtx[UpdateCmd, UpdateEv]) = ui::Worker::pair()
+  let mini = comma_host::install_mini_app_host(bridge, windows=false)
+  let sh_slot : signals::Ref[Option[Shell]] = signals::ref_new(None)
+  let t = ui::Tester::tree(fn(root : view::View) {
+    let sh = install_shell(bridge, comma_protocol::CommaChannel::Staging, "", updates, mini, mono_ms=fn() { now.v }, tray_chat=chat_fp.ports(), tray_tip=tip_fp.ports(), mac=true)
+    sh.follow(root)
+    sh_slot.v = Some(sh)
+  }, w=320.0, h=200.0, theme=comma_ui::ui_theme, windows_beside=true)
+  let sh = match sh_slot.v {
+    Some(x) => x
+    None => { debug_assert(false, "shell installed"); t.dispose(); stc_restore_look(saved); return }
+  }
+  let tc = match sh.tray_chat {
+    Some(x) => x
+    None => { debug_assert(false, "tray_chat installed"); t.dispose(); stc_restore_look(saved); return }
+  }
+  let tt = match sh.tray_tip {
+    Some(x) => x
+    None => { debug_assert(false, "tray_tip installed"); t.dispose(); stc_restore_look(saved); return }
+  }
+  // Call starts dialing, before `tray_call_sync` has shown the mini capsule (`call_shown == None`).
+  bridge.model.more.desktop_call.set({
+    ..comma_app_state::desktop_call_idle,
+    phase: comma_app_state::DesktopCallPhase::CallCalling,
+  })
+  debug_assert(tc.call_shown is None, "precondition: call_shown must be None")
+  debug_assert(signals::untracked(fn() { bridge.model.more.desktop_call.get().active() }), "precondition: desktop_call must be active")
+
+  // Hover for full 500ms while call is active and call_shown is None -> must not show tooltip.
+  sh.tray_hover(tip_test_ev(true))
+  now.v = 1500L
+  sh.tray_tip_tick()
+  debug_assert(!tt.state.visible && tip_fp.opens.length() == 0, "active call with call_shown=None must suppress tooltip even after 500ms dwell")
+
+  // Call ends while still hovered -> Shell::follow reaction + next frame must not backfill tooltip until leave + re-enter.
+  bridge.model.more.desktop_call.set(comma_app_state::desktop_call_idle)
+  now.v = 2100L
+  t.frame(ms=16.0)
+  debug_assert(!tt.state.visible && tip_fp.opens.length() == 0, "ending call while still hovered must not backfill tooltip")
+
+  // Leave + re-enter after call ends -> tooltip shows after 500ms.
+  sh.tray_hover(tip_test_ev(false))
+  now.v = 2200L
+  sh.tray_hover(tip_test_ev(true))
+  now.v = 2700L
+  t.frame(ms=16.0)
+  debug_assert(tt.state.visible && tip_fp.opens.length() == 1, "leave + re-enter after call ends must show tooltip after 500ms")
+
+  t.dispose()
+  stc_restore_look(saved)
+}
+
+test "tray_tip follow reaction: desktop_call becoming CallCalling with call_shown=None hides visible tooltip before next frame" {
+  let saved = stc_save_look()
+  comma_app::set_locale(comma_i18n::Locale::En)
+  let now = signals::ref_new(1000L)
+  let chat_fp = StcFakePorts::new()
+  let tip_fp = TipFakePorts::new()
+  let bridge = tip_signed_in_bridge()
+  let (updates, _uctx) : (ui::Worker[UpdateCmd, UpdateEv], ui::WorkerCtx[UpdateCmd, UpdateEv]) = ui::Worker::pair()
+  let mini = comma_host::install_mini_app_host(bridge, windows=false)
+  let sh_slot : signals::Ref[Option[Shell]] = signals::ref_new(None)
+  let t = ui::Tester::tree(fn(root : view::View) {
+    let sh = install_shell(bridge, comma_protocol::CommaChannel::Staging, "", updates, mini, mono_ms=fn() { now.v }, tray_chat=chat_fp.ports(), tray_tip=tip_fp.ports(), mac=true)
+    sh.follow(root)
+    sh_slot.v = Some(sh)
+  }, w=320.0, h=200.0, theme=comma_ui::ui_theme, windows_beside=true)
+  let sh = match sh_slot.v {
+    Some(x) => x
+    None => { debug_assert(false, "shell installed"); t.dispose(); stc_restore_look(saved); return }
+  }
+  let tc = match sh.tray_chat {
+    Some(x) => x
+    None => { debug_assert(false, "tray_chat installed"); t.dispose(); stc_restore_look(saved); return }
+  }
+  let tt = match sh.tray_tip {
+    Some(x) => x
+    None => { debug_assert(false, "tray_tip installed"); t.dispose(); stc_restore_look(saved); return }
+  }
+  let hover_in = "{\"tray_hover\":{\"entered\":true,\"x\":1200,\"y\":0,\"w\":24,\"h\":24,\"work_x\":0,\"work_y\":25,\"work_w\":1440,\"work_h\":875,\"scale\":2}}"
+  ui::hand_on_message(hostapi::system_channel, hover_in)
+  now.v = 1500L
+  t.frame(ms=16.0)
+  debug_assert(tt.state.visible && tip_fp.opens.length() == 1, "tooltip must be visible after 500ms dwell")
+  debug_assert(tip_fp.vis.length() > 0 && tip_fp.vis[tip_fp.vis.length() - 1].1, "last vis entry must be true")
+
+  let vis_before = tip_fp.vis.length()
+  bridge.model.more.desktop_call.set({
+    ..comma_app_state::desktop_call_idle,
+    phase: comma_app_state::DesktopCallPhase::CallCalling,
+  })
+  debug_assert(tc.call_shown is None, "precondition: call_shown must still be None before next frame")
+  // Assert BEFORE next frame(): pins Shell::follow's desktop_call.active() reaction calling tray_tip_sync().
+  debug_assert(!tt.state.visible, "desktop_call CallCalling must hide visible tooltip before next frame")
+  debug_assert(tip_fp.vis.length() == vis_before + 1 && !tip_fp.vis[vis_before].1, "tip_fp.vis must record one false entry before next frame")
+
+  // Next frame runs tray_call_sync + tray_tip_tick and must not emit a duplicate hide.
+  now.v = 1516L
+  t.frame(ms=16.0)
+  debug_assert(!tt.state.visible && tip_fp.vis.length() == vis_before + 1, "next frame must stay hidden without duplicate hide")
+
+  t.dispose()
+  stc_restore_look(saved)
+}

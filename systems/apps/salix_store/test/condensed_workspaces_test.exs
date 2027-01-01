@@ -208,6 +208,72 @@ defmodule SalixStore.CondensedWorkspacesTest do
                StandingMemoryPolicy.hard_limit_bytes()
     end
 
+    test "auto decision eviction preserves personal preferences within the 1 KiB preference floor",
+         %{group_id: group_id, agent_id: agent_id} do
+      seed_live_session!(agent_id, "ses1_pref_floor")
+
+      assert {:ok, _sm, []} =
+               CondensedWorkspaces.consolidate_standing_memory(
+                 group_id,
+                 agent_id,
+                 "ses1_pref_floor",
+                 %{
+                   operations: [
+                     %{
+                       "op" => "add",
+                       "kind" => "preference",
+                       "text" =>
+                         "User follows FGO and prefers Shanghai weekend exhibition alerts."
+                     }
+                   ],
+                   expected_revision: 0,
+                   expected_scanned_seq: 0,
+                   expected_policy_epoch: 0,
+                   scanned_through_seq: 1
+                 },
+                 @consolidator
+               )
+
+      # Flood 20 auto work decisions across 4 consolidation waves (~320 B each > 3,584 B cap);
+      # auto preference stays protected inside the 1 KiB preference floor while older decisions evict.
+      {sm_after, all_evicted} =
+        Enum.reduce(1..4, {nil, []}, fn wave, {_sm, acc_evicted} ->
+          ops =
+            for i <- 1..5 do
+              prefix = "work-decision-#{wave}-#{i}-"
+
+              %{
+                "op" => "add",
+                "kind" => "decision",
+                "text" => prefix <> String.duplicate("w", 300 - byte_size(prefix))
+              }
+            end
+
+          assert {:ok, sm, evicted} =
+                   CondensedWorkspaces.consolidate_standing_memory(
+                     group_id,
+                     agent_id,
+                     "ses1_pref_floor",
+                     %{
+                       operations: ops,
+                       expected_revision: wave,
+                       expected_scanned_seq: wave,
+                       expected_policy_epoch: 0,
+                       scanned_through_seq: wave + 1
+                     },
+                     @consolidator
+                   )
+
+          {sm, acc_evicted ++ evicted}
+        end)
+
+      assert all_evicted != []
+
+      assert Enum.any?(sm_after.statements, fn stmt ->
+               stmt["kind"] == "preference" and stmt["text"] =~ "FGO"
+             end)
+    end
+
     defp seed_live_session!(agent_id, session_id) do
       group_id = SalixStore.Ids.group_id_from_agent!(agent_id)
       tenant_id = SalixStore.Ids.tenant_id_from_group!(group_id)

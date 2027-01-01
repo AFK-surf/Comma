@@ -71,10 +71,12 @@ defmodule SalixAgent.Tools.ImRouter do
               {:ok, %{connects: [map()], manuals: map()}} | {:error, term()}
   # Trusted producer contract: no connection, tenant, role or runtime data.
   @callback builtin_provider_manual(String.t()) :: {:ok, map()} | {:error, term()}
+  @callback builtin_provider_manual(String.t(), map()) :: {:ok, map()} | {:error, term()}
   @callback mark_task_image_generation(String.t(), String.t()) ::
               :ok | {:ok, term()} | {:error, term()}
 
   @optional_callbacks builtin_provider_manual: 1,
+                      builtin_provider_manual: 2,
                       provider_manual: 2,
                       provider_manual: 3,
                       group_providers: 1,
@@ -446,54 +448,207 @@ defmodule SalixAgent.Tools.ImRouter do
   def builtin_help?(name), do: not is_nil(builtin_help_entry(name))
 
   @doc false
-  def builtin_help_entry("im_api." <> rest) do
-    case String.split(rest, ".", parts: 2) do
-      [provider, api] ->
-        case builtin_manual(provider) do
-          {:ok, %{"apis" => apis}} ->
-            case Enum.find(
-                   apis,
-                   &(String.replace_prefix(operation_name(&1), provider <> ".", "") == api)
-                 ) do
-              nil -> nil
-              contract -> dynamic_operation_entry(provider, contract)
-            end
+  def builtin_help_entry(name), do: builtin_help_entry(name, %{})
+
+  @doc false
+  def builtin_help_entry("im_api." <> rest, ctx) when is_map(ctx) do
+    mod = SystemsRuntime.get_env(:salix_agent, :im_provider_mod)
+
+    with true <- builtin_manual_supported?(mod),
+         [provider, api] <- String.split(rest, ".", parts: 2),
+         true <-
+           provider != "" and provider == String.trim(provider) and api != "" and
+             api == String.trim(api),
+         {:ok, %{"apis" => apis}, role_filter} when is_list(apis) <-
+           builtin_manual_for_provider(mod, provider, ctx),
+         %{} = contract <-
+           Enum.find(
+             apis,
+             &(String.replace_prefix(operation_name(&1), provider <> ".", "") == api)
+           ) do
+      if internal_entry_allowed?(contract, ctx, role_filter) do
+        dynamic_operation_entry(provider, contract)
+      else
+        nil
+      end
+    else
+      _ -> nil
+    end
+  end
+
+  def builtin_help_entry(_name, _ctx), do: nil
+
+  defp builtin_manual_supported?(mod) do
+    is_atom(mod) and not is_nil(mod) and SystemsRuntime.Proc.ensure_loaded?(mod) and
+      (function_exported?(mod, :builtin_provider_manual, 1) or
+         function_exported?(mod, :builtin_provider_manual, 2))
+  end
+
+  defp builtin_manual_for_provider(mod, "internal", ctx),
+    do: trusted_internal_builtin_manual(mod, ctx)
+
+  defp builtin_manual_for_provider(_mod, provider, _ctx) do
+    with {:ok, manual} <- builtin_manual(provider), do: {:ok, manual, nil}
+  end
+
+  defp trusted_internal_builtin_manual(mod, ctx) do
+    with agent_id when agent_id != "" <- ctx_agent_id(ctx),
+         {:ok, %{"apis" => apis} = manual} when is_list(apis) <-
+           discovery_manual(mod, "internal", ctx) do
+      agent_scoped? =
+        (SystemsRuntime.Proc.ensure_loaded?(mod) and function_exported?(mod, :provider_manual, 3)) or
+          function_exported?(mod, :provider_manual, 2)
+
+      role_filter = explicit_ctx_role(ctx) || if(agent_scoped?, do: :already_scoped, else: nil)
+      {:ok, manual, role_filter}
+    else
+      _ ->
+        case explicit_ctx_role(ctx) do
+          role when role in ["router", "worker"] ->
+            manual_res =
+              if function_exported?(mod, :builtin_provider_manual, 2) do
+                mod.builtin_provider_manual("internal", %{
+                  role: role,
+                  purpose: explicit_ctx_purpose(ctx)
+                })
+              else
+                builtin_manual("internal")
+              end
+
+            with {:ok, manual} <- manual_res, do: {:ok, manual, role}
+
+          _ ->
+            with {:ok, manual} <- builtin_manual("internal"), do: {:ok, manual, nil}
+        end
+    end
+  end
+
+  defp internal_entry_allowed?(contract, ctx, :already_scoped) when is_map(contract),
+    do: runtime_allowed?(contract, ctx_runtime_kind(ctx))
+
+  defp internal_entry_allowed?(contract, ctx, role_filter)
+       when is_map(contract) and is_binary(role_filter),
+       do:
+         role_allowed?(contract, role_filter) and
+           runtime_allowed?(contract, ctx_runtime_kind(ctx))
+
+  defp internal_entry_allowed?(contract, _ctx, nil) when is_map(contract), do: true
+  defp internal_entry_allowed?(_contract, _ctx, _role_filter), do: false
+
+  defp internal_summary_role(apis, :already_scoped) do
+    has_router_only? =
+      Enum.any?(apis, fn api ->
+        roles = contract_list(api, "roles")
+        roles != [] and "router" in roles and "worker" not in roles
+      end)
+
+    has_worker_only? =
+      Enum.any?(apis, fn api ->
+        roles = contract_list(api, "roles")
+        roles != [] and "worker" in roles and "router" not in roles
+      end)
+
+    if has_router_only? and not has_worker_only?, do: "router", else: ""
+  end
+
+  defp internal_summary_role(_apis, role_filter) when is_binary(role_filter), do: role_filter
+  defp internal_summary_role(_apis, _role_filter), do: ""
+
+  defp explicit_ctx_role(ctx) when is_map(ctx) do
+    case Map.get(ctx, :role) || Map.get(ctx, "role") do
+      role when role in [nil, ""] -> nil
+      role -> to_string(role)
+    end
+  end
+
+  defp explicit_ctx_role(_ctx), do: nil
+
+  defp explicit_ctx_purpose(ctx) when is_map(ctx) do
+    case Map.get(ctx, :purpose) || Map.get(ctx, "purpose") do
+      purpose when is_binary(purpose) and purpose != "" ->
+        purpose
+
+      purpose when is_atom(purpose) and not is_nil(purpose) ->
+        Atom.to_string(purpose)
+
+      _ ->
+        case Map.get(ctx, :collaboration_policy) || Map.get(ctx, "collaboration_policy") do
+          policy when policy in [:restricted, "restricted"] ->
+            "collaboration_worker"
+
+          policy when policy in [:team_restricted, "team_restricted"] ->
+            "team_collaboration_worker"
 
           _ ->
             nil
         end
-
-      _ ->
-        nil
     end
   end
-
-  def builtin_help_entry(_), do: nil
 
   defp builtin_manual(provider) do
     mod = SystemsRuntime.get_env(:salix_agent, :im_provider_mod)
 
-    if is_atom(mod) and not is_nil(mod) and
-         SystemsRuntime.Proc.ensure_loaded?(mod) and
-         function_exported?(mod, :builtin_provider_manual, 1),
-       do: mod.builtin_provider_manual(provider),
-       else: {:error, :unsupported}
+    cond do
+      not (is_atom(mod) and not is_nil(mod) and SystemsRuntime.Proc.ensure_loaded?(mod)) ->
+        {:error, :unsupported}
+
+      function_exported?(mod, :builtin_provider_manual, 1) ->
+        mod.builtin_provider_manual(provider)
+
+      function_exported?(mod, :builtin_provider_manual, 2) ->
+        mod.builtin_provider_manual(provider, %{})
+
+      true ->
+        {:error, :unsupported}
+    end
   end
 
   @doc false
-  def provider_apis_list(%{"provider" => provider} = args, ctx) when map_size(args) == 1 do
-    case builtin_manual(provider) do
-      {:ok, %{"apis" => apis}} when is_list(apis) ->
-        # This path never resolves connections, permissions or tenant plugins.
-        entries =
-          Enum.map(apis, fn api ->
-            provider_api_summary(provider, api, nil, "") |> Map.delete("callable")
-          end)
-
-        Jason.encode!(%{"provider" => provider, "apis" => entries})
-
-      _ ->
+  def provider_apis_list(%{"provider" => raw_provider} = args, ctx)
+      when is_binary(raw_provider) and map_size(args) == 1 do
+    case String.trim(raw_provider) do
+      "" ->
         connected_provider_apis_list(args, ctx)
+
+      "internal" ->
+        mod = SystemsRuntime.get_env(:salix_agent, :im_provider_mod)
+
+        if builtin_manual_supported?(mod) do
+          case trusted_internal_builtin_manual(mod, ctx) do
+            {:ok, %{"apis" => apis}, role_filter} when is_list(apis) ->
+              summary_role = internal_summary_role(apis, role_filter)
+
+              entries =
+                apis
+                |> Enum.filter(&internal_entry_allowed?(&1, ctx, role_filter))
+                |> Enum.map(fn api ->
+                  provider_api_summary("internal", api, nil, summary_role)
+                  |> Map.delete("callable")
+                end)
+
+              Jason.encode!(%{"provider" => "internal", "apis" => entries})
+
+            _ ->
+              connected_provider_apis_list(args, ctx)
+          end
+        else
+          connected_provider_apis_list(args, ctx)
+        end
+
+      provider ->
+        case builtin_manual(provider) do
+          {:ok, %{"apis" => apis}} when is_list(apis) ->
+            # This path never resolves connections, permissions or tenant plugins.
+            entries =
+              Enum.map(apis, fn api ->
+                provider_api_summary(provider, api, nil, "") |> Map.delete("callable")
+              end)
+
+            Jason.encode!(%{"provider" => provider, "apis" => entries})
+
+          _ ->
+            connected_provider_apis_list(args, ctx)
+        end
     end
   end
 

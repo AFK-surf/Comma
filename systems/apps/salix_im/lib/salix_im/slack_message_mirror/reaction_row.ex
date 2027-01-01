@@ -6,8 +6,6 @@ defmodule SalixIM.SlackMessageMirror.ReactionRow do
   user, emoji, and event version so an add and a later remove both survive.
   `reaction_removed` tombstones that event. The reader applies events after
   the payload observation cut, in version order.
-
-  Modeled in `tla/salix/SlackMirrorComponents.tla`.
   """
 
   alias SalixIM.SlackMessageMirror.Row

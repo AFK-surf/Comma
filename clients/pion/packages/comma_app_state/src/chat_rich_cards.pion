@@ -123,6 +123,15 @@ pub enum RichCardAct {
   WatchCreditWarning(Bool)
   // Refresh billing summary on window focus.
   RefreshCreditWarning
+  // The plan the workspace depends on that was signed out (provider_warning.pion): told by the host; its notice
+  // closed for one sign-out (profile, epoch); a plan's sign-in asked for (profile, "" by its source; source; the
+  // sign-out it answers, "" a stopped chat's); that ask taken; and the warning read again, unless it was within so
+  // many ms.
+  SetProviderWarning(Option[ProviderWarningState])
+  DismissProviderWarning(String, String)
+  ReconnectProvider(String, String, String)
+  TakeProviderReconnect
+  ReadProviderWarning(Int64)
 }
 
 ///|
@@ -137,6 +146,11 @@ pub struct RichCardState {
   publishing_apps : Array[String]
   credit_warning : signals::Signal[Option[CreditWarningState]]
   mut credit_toast_key : String
+  // (provider_warning.pion: the key of the notice showing, "" none)
+  provider_warning : signals::Signal[Option[ProviderWarningState]]
+  provider_reconnect : signals::Signal[Option[ProviderReconnect]]
+  mut provider_reconnects : Int
+  mut provider_notice : String
   // The workspace whose briefing was last said to want credits ("" none).
 }
 
@@ -151,6 +165,10 @@ pub fn RichCardState::new() -> RichCardState {
     publishing_apps: [],
     credit_warning: signals::signal(None),
     credit_toast_key: "",
+    provider_warning: signals::signal(None),
+    provider_reconnect: signals::signal(None),
+    provider_reconnects: 0,
+    provider_notice: "",
   }
 }
 
@@ -165,6 +183,9 @@ pub fn RichCardState::forget(self : RichCardState) -> Unit {
   self.publishing_apps.clear()
   self.credit_warning.set(None)
   self.credit_toast_key = ""
+  self.provider_warning.set(None)
+  self.provider_reconnect.set(None)
+  self.provider_notice = ""
 }
 
 ///|
@@ -520,5 +541,16 @@ fn AppModel::apply_rich(self : AppModel, act : RichCardAct) -> Array[Effect] {
     }
     RichCardAct::WatchCreditWarning(active) => [Effect::WatchCreditWarning(active)]
     RichCardAct::RefreshCreditWarning => [Effect::Settings(SettingsCmd::RefreshBilling)]
+    RichCardAct::SetProviderWarning(next) => {
+      self.set_provider_warning(next)
+      none
+    }
+    RichCardAct::DismissProviderWarning(profile, epoch) => self.dismiss_provider_warning(profile, epoch)
+    RichCardAct::ReconnectProvider(profile, source, epoch) => self.reconnect_provider(profile, source, epoch)
+    RichCardAct::TakeProviderReconnect => {
+      self.rich.provider_reconnect.set(None)
+      none
+    }
+    RichCardAct::ReadProviderWarning(min_interval_ms) => [Effect::ReadProviderWarning(min_interval_ms)]
   }
 }

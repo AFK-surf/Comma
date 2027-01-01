@@ -18,6 +18,7 @@ const standardCapabilities = [
   "localDrive",
   "preferredRecoveryWorkspace",
   "personalMeetingBot",
+  "planSignIn",
 ] as const;
 
 const legacyStandardGrants = new Set(

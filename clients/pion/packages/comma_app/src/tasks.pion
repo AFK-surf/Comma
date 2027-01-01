@@ -2744,12 +2744,7 @@ fn task_conversation(slot : view::View, f : Frame, id : String, chat : Option[Ar
       chat_dock_node(v, m, id, thread, f.layer)
       coding_pull_prompt(v, f, id)
       doc_import_prompt(v, f, id)
-    }, model=m, thread=id)
-    // (the drop's overlay over the whole Task while files are held over it)
-    let _ = page.box(fn(ov : view::View) -> Unit {
-      let _ = ov.over(view::Live::Is(true), edges=(Some(0.0), Some(0.0), Some(0.0), Some(0.0))).points(view::Live::Is(false))
-      let _ = comma_ui::drop_overlay_node(ov, fn() { held.get() }, fn() { msg("ui_ai_drop_anything_here") }, fn() { msg("chat_attachments_go_with_next") })
-    })
+    }, drops=fn() { held.get() }, model=m, thread=id)
   })
 }
 

@@ -165,7 +165,7 @@ defmodule CommaWeb.ProactiveImplicitWatchTest do
     row
   end
 
-  test "watch previews, loop checks and research keep Exa when the Agent uses Google", f do
+  test "watch previews, loop checks and research use Exa", f do
     owner = self()
 
     base =
@@ -178,7 +178,6 @@ defmodule CommaWeb.ProactiveImplicitWatchTest do
       end)
 
     SystemsRuntime.Test.shared()
-    SystemsRuntime.Test.put_env(:salix_agent, :web_search_provider, :vertex_grounding)
     SystemsRuntime.Test.put_env(:salix_agent, :exa_base_url, base)
     SystemsRuntime.Test.put_env(:salix_agent, :exa_api_key, "test-exa-key")
     row = insert_watch!(f, "search", [])

@@ -367,6 +367,153 @@ describe("Settings › Model & API", () => {
     expect(reads()).toEqual([2, 2, 2]);
   });
 
+  /** `count` working plans and, last, one that was signed out, in the server's pages of 25. */
+  function paged(count: number) {
+    const t = setup({ profiles: [] });
+    const all = [
+      ...Array.from({ length: count }, (_, i) => ({ ...codex, id: `profile-${i}` })),
+      { ...codex, id: "profile-lapsed", status: "expired" },
+    ];
+    t.api.on("GET", profilesPath, (request) => {
+      const from = Number(new URLSearchParams(request.path.split("?")[1]).get("after"));
+      const next = from + 25;
+      return json(200, {
+        accounts: all.slice(from, next),
+        next: next < all.length ? `${next}` : "",
+      });
+    });
+    return { ...t, all, shown: t.watch<ModelsValue>({ topic: "models", prefer: WS }) };
+  }
+
+  it.each([{ profile: "profile-lapsed", source: "codex" }, { source: "codex" }])(
+    "finds a profile past the first page, as read now: %j",
+    async (wanted) => {
+      const t = paged(25);
+      await t.time.pass(100);
+      expect(t.shown().profiles).toHaveLength(25);
+      const found = await t.client.call("models.findProfile", {
+        workspace: WS,
+        ...wanted,
+      });
+      await t.time.pass(100);
+      expect(found).toMatchObject({
+        id: "profile-lapsed",
+        status: "expired",
+        subscription: true,
+      });
+      // Its page can open: it shows among the others.
+      expect(profileOf(t.shown(), "profile-lapsed")).toBeDefined();
+
+      t.all.at(-1)!.status = "active";
+      const again = await t.client.call("models.findProfile", {
+        workspace: WS,
+        ...wanted,
+      });
+      if (wanted.profile) expect(again).toMatchObject({ status: "active" });
+      else expect(again).toBeNull();
+    }
+  );
+
+  it("stops looking for a profile after a bounded number of pages, and says when one cannot be read", async () => {
+    const t = paged(25 * 30);
+    await t.time.pass(100);
+    const find = () =>
+      t.client.call("models.findProfile", {
+        workspace: WS,
+        profile: "profile-lapsed",
+      });
+    const before = t.api.seen("GET", profilesPath).length;
+    expect(await find()).toBeNull();
+    expect(t.api.seen("GET", profilesPath)).toHaveLength(before + 20);
+    t.api.on("GET", profilesPath, () => offline());
+    await expect(find()).rejects.toBeDefined();
+  });
+
+  it.each(
+    [
+      { was: "active", now: "expired" },
+      { was: "expired", now: "active" },
+    ].flatMap((plan) => [
+      { ...plan, late: "first" },
+      { ...plan, late: "last" },
+    ])
+  )(
+    "a next page asked for before the profiles were read again is not taken: $was, now $now, it came $late",
+    async ({ was, now, late }) => {
+      const t = setup({ profiles: [] });
+      let second = { ...codex, id: "profile-second", status: was, version: "v1" };
+      t.api.on("GET", profilesPath, (request) =>
+        json(
+          200,
+          request.path.endsWith("after=25")
+            ? { accounts: [second], next: "" }
+            : {
+                accounts: Array.from({ length: 25 }, (_, i) => ({
+                  ...codex,
+                  id: `profile-${i}`,
+                })),
+                next: "25",
+              }
+        )
+      );
+      const shown = t.watch<ModelsValue>({ topic: "models", prefer: WS });
+      await t.time.pass(100);
+      const oldPage = t.api.holdBody("GET", profilesPath);
+      const more = t.client.call("models.moreProfiles", { workspace: WS });
+      await t.time.pass(100);
+      second = { ...second, status: now, version: "v2" };
+
+      const firstPage = t.api.holdBody("GET", profilesPath);
+      const finding = t.client.call("models.findProfile", {
+        workspace: WS,
+        source: "codex",
+      });
+      await t.time.pass(100);
+      const newPage = t.api.holdBody("GET", profilesPath);
+      firstPage();
+      await t.time.pass(100);
+      for (const answer of late === "first" ? [oldPage, newPage] : [newPage, oldPage]) {
+        answer();
+        await t.time.pass(100);
+      }
+      await more;
+      const found = await finding;
+      if (now === "expired")
+        expect(found).toMatchObject({
+          id: "profile-second",
+          status: now,
+          version: "v2",
+        });
+      else expect(found).toBeNull();
+      expect(shown().profiles).toHaveLength(26);
+      expect(profileOf(shown(), "profile-second")).toMatchObject({
+        status: now,
+        version: "v2",
+      });
+      expect(shown().moreProfiles).toBe(false);
+    }
+  );
+
+  it("profiles read again twice show the later read's, whichever comes first", async () => {
+    const t = setup({ profiles: [{ ...codex }] });
+    const shown = t.watch<ModelsValue>({ topic: "models", prefer: WS });
+    await t.time.pass(100);
+    const again = () => t.client.call("models.refresh", { only: "profiles" });
+    const earlier = t.api.holdBody("GET", profilesPath);
+    const first = again();
+    await t.time.pass(100);
+    t.state.profiles = [{ ...codex, status: "expired", version: "v2" }];
+    const second = again();
+    await t.time.pass(100);
+    earlier();
+    await t.time.pass(100);
+    await Promise.all([first, second]);
+    expect(profileOf(shown(), "profile-codex")).toMatchObject({
+      status: "expired",
+      version: "v2",
+    });
+  });
+
   it("saves a profile's model choices in order, each with the version the last answered, showing the latest at once", async () => {
     const t = setup({ profiles: [structuredClone(codex)] });
     const shown = t.watch<ModelsValue>({ topic: "models", prefer: WS });

@@ -726,7 +726,8 @@ defmodule CommaWeb.LocalRecommendationFlowSupport do
           %URI{path: path} when path in [nil, ""] ->
             %{"id" => "graph-owner", "mail" => "member@example.com"}
 
-          %URI{path: "/mailFolders/inbox/messages"} ->
+          %URI{path: path}
+          when path in ["/mailFolders/inbox/messages", "/mailFolders/inbox/messages/delta"] ->
             %{"value" => if(arrived, do: [report], else: [])}
 
           %URI{path: "/mailFolders/junkemail/messages"} ->

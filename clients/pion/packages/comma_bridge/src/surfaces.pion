@@ -96,6 +96,7 @@ pub struct SurfaceLink {
   mut local_drive_read : Option[(Int, String, String, String) -> Bool]
   mut local_drive_reads_dropped : Option[(Int) -> Unit]
   mut local_drive_delete : Option[(Int, Array[String]) -> Bool]
+  mut local_drive_set_domain : Option[(Int, String, String, String) -> Bool]
   // The confirmed deletions under way (drive_delete.pion).
   drive_deletes : Array[DriveDeleting]
   mut drive_delete_serial : Int
@@ -141,6 +142,7 @@ pub fn SurfaceLink::new() -> SurfaceLink {
     local_drive_read: None,
     local_drive_reads_dropped: None,
     local_drive_delete: None,
+    local_drive_set_domain: None,
     drive_deletes: [],
     drive_delete_serial: 0,
     local_drive_seen: None,
@@ -210,6 +212,21 @@ pub fn Bridge::on_stream_downloads(self : Bridge, on : Bool) -> Unit {
 /// Desktop local Drive (Synchronicity) command handler.
 pub fn Bridge::on_local_drive(self : Bridge, f : (comma_app_state::SurfaceFx) -> Bool) -> Unit {
   self.surf.local_drive = Some(f)
+  self.ports.core.set_has_local_drive(true)
+}
+
+///|
+/// Desktop local Drive async SetDomain handler: `(seq, workspace_id, zone, expected_origin) -> handled`.
+/// Async failures are reported back via `Bridge::deliver_local_drive_set_domain_failed`.
+pub fn Bridge::on_local_drive_set_domain(self : Bridge, f : (Int, String, String, String) -> Bool) -> Unit {
+  self.surf.local_drive_set_domain = Some(f)
+  self.ports.core.set_has_local_drive(true)
+}
+
+///|
+/// Reports an async desktop local Drive `SetDomain` failure for `(seq, ws)` back to Core for bounded backoff retry.
+pub fn Bridge::deliver_local_drive_set_domain_failed(self : Bridge, seq : Int, ws : String, persisted~ : Bool = true) -> Unit {
+  (self.ports.dispatch)(comma_core::CoreCmd::DriveNodeSetDomainFailed(seq, ws, persisted))
 }
 
 ///|
@@ -227,7 +244,7 @@ pub fn Bridge::on_local_drive_seen(self : Bridge, f : (Bool) -> Unit) -> Unit {
 // does): told to the host when that changes)
 fn Bridge::local_drive_seen_from_model(self : Bridge, route : comma_app_state::Route) -> Unit {
   let on = self.signed_in && self.workspace_seen != "" && place_of(route) == "drive" &&
-    signals::untracked(fn() { self.model.workspace_local_drive.get() })
+    signals::untracked(fn() { self.model.workspace_shows_local_node.get() })
   if on == self.surf.local_drive_seen_last {
     return
   }
@@ -467,9 +484,10 @@ pub fn Bridge::rebind_send_attachment_bytes(self : Bridge, conv : String, crid :
 }
 
 fn to_imm(b : Bytes) -> ImmArray[Byte] {
-  let out : Array[Byte] = []
-  for i in 0..<b.length() {
-    out.push(b[i])
+  let n = b.length()
+  let out = FixedArray::make(n, (0).to_byte())
+  for i in 0..<n {
+    out[i] = b[i]
   }
   out.to_imm()
 }
@@ -1114,12 +1132,17 @@ pub fn Bridge::surfaces_from_core(self : Bridge) -> Unit {
   if signals::untracked(fn() { (self.model.ui.manage_members.get(), self.model.ui.can_create_team.get()) }) != (manage, create) {
     self.model_do(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::WorkspaceRights(manage, create)))
   }
+  // Advance local Drive node observation & enrollment before projecting data/control-plane gates so a newly arrived
+  // `local_drive_said.v` (`NodeReady` / `domain` / `NodeUnavailable`) takes effect within the same `sync` pass.
+  self.drive_node_enroll(now)
   // (whether the workspace worked in is a Team Workspace, and whether it may use this computer's Drive (the one reader,
   // `Core::workspace_local_drive`), from the account's workspaces: known at start and on every switch, before a page
   // reads its settings, so a Task's share dialog never offers a team's Task a public link and a guest's Drive never
   // shows this computer's)
   let team = now != "" && comma_workspace::is_team(core.workspace_kind(now))
-  let local_drive = core.workspace_local_drive(now)
+  let has_local_host = self.surf.local_drive is Some(_) || self.surf.local_drive_set_domain is Some(_)
+  let local_drive = if has_local_host { core.workspace_uses_local_drive(now) } else { core.workspace_local_drive(now) }
+  let shows_local_node = if has_local_host { core.workspace_shows_local_drive(now) } else { local_drive }
   let (prev_team, prev_local_drive) = signals::untracked(fn() { (self.model.workspace_team.get(), self.model.workspace_local_drive.get()) })
   let mut ask_dropped = false
   if prev_local_drive != local_drive {
@@ -1135,11 +1158,13 @@ pub fn Bridge::surfaces_from_core(self : Bridge) -> Unit {
   if (prev_team, prev_local_drive) != (team, local_drive) {
     self.model_do(comma_app_state::AppAction::WorkspaceKind(team, local_drive))
   }
+  if signals::untracked(fn() { self.model.workspace_shows_local_node.get() }) != shows_local_node {
+    self.model_do(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::DriveLocalShown(shows_local_node)))
+  }
   // (an Ask Comma Agent waiting on a dropped read: that file left out, so the asks behind it go on)
   if ask_dropped {
     self.drive_ask_read(None)
   }
-  self.drive_node_enroll(now)
 }
 
 ///|
@@ -1203,28 +1228,87 @@ pub fn Bridge::confirmed_local_computer_workspaces(self : Bridge) -> Option[(Str
   Some((user_id, ids))
 }
 
-// (`drive/index.ts` `#loadNode`, `#enroll`: Drive shown in a workspace that uses this device's node and the node ready:
-// told to the core, which looks at it once for each sign-in; the zone its enrollment gets set on the node)
+// (`drive/index.ts` `#loadNode`, `#enroll`: signed in on desktop in a workspace that uses this device's node and the
+// node ready on any route: told to the core, which enrolls with bounded backoff retry; the zone its enrollment gets
+// set on the node only when still signed in, on the same standard workspace, and the host holds no domain yet)
 fn Bridge::drive_node_enroll(self : Bridge, ws : String) -> Unit {
   let core = self.ports.core
-  match core.take_drive_node_zone() {
-    Some(zone) =>
-      match self.surf.local_drive {
-        Some(f) => {
-          let _ = f(comma_app_state::SurfaceFx::LocalDriveSetDomain(zone))
-        }
-        None => ()
+  if !self.signed_in {
+    return
+  }
+  let has_host = self.surf.local_drive is Some(_) || self.surf.local_drive_set_domain is Some(_)
+  if !has_host {
+    return
+  }
+  // Always read the unmasked host snapshot (`local_drive_said.v`), never the UI-masked `ui.drive_local`
+  // which `desk.pion` blanks out on non-local workspaces (Team or secondary Standard workspaces).
+  let loc = match self.model.local_drive_said.v {
+    Some((st, _, _)) => st
+    None => return
+  }
+  let own_id = if loc.own_device_id() != "" { loc.own_device_id() } else { loc.origin_device_id }
+  if loc.domain != "" {
+    if !core.drive_node_observed() || core.drive_node_bound_domain() != loc.domain {
+      (self.ports.dispatch)(comma_core::CoreCmd::DriveNodeReady(own_id, loc.domain, loc.device_name))
+    }
+    return
+  }
+  match loc.node {
+    comma_app_state::DriveNodeStatus::NodeStarting =>
+      if !core.has_pending_drive_node_zone(ws~, origin=own_id) {
+        return
       }
+    comma_app_state::DriveNodeStatus::NodeUnavailable(_) => {
+      if !core.drive_node_observed() && !core.drive_node_unavailable() {
+        (self.ports.dispatch)(comma_core::CoreCmd::DriveNodeUnavailable)
+      }
+      return
+    }
+    comma_app_state::DriveNodeStatus::NodeError(_) => {
+      if !core.drive_node_observed() {
+        if !core.drive_node_unavailable() {
+          (self.ports.dispatch)(comma_core::CoreCmd::DriveNodeUnavailable)
+        }
+        return
+      }
+    }
+    _ => ()
+  }
+  let key_changed =
+    loc.node == comma_app_state::DriveNodeStatus::NodeReady &&
+    own_id.starts_with("key:") &&
+    core.drive_node_bound_domain() == "" &&
+    core.drive_node_pending_origin() != "" &&
+    own_id != core.drive_node_pending_origin()
+  if loc.node == comma_app_state::DriveNodeStatus::NodeReady && own_id != "" && (!core.drive_node_observed() || key_changed) {
+    (self.ports.dispatch)(comma_core::CoreCmd::DriveNodeReady(own_id, "", loc.device_name))
+  }
+  if ws == "" || !core.workspace_uses_local_drive(ws) {
+    return
+  }
+  let tracked = self.surf.local_drive_set_domain is Some(_)
+  match core.take_drive_node_zone_with_origin(ws~, tracked~, origin=own_id) {
+    Some((seq, zone, zone_origin)) => {
+      let ok = match self.surf.local_drive_set_domain {
+        Some(f) => f(seq, ws, zone, zone_origin)
+        None =>
+          match self.surf.local_drive {
+            Some(f) => f(comma_app_state::SurfaceFx::LocalDriveSetDomain(zone))
+            None => false
+          }
+      }
+      if !ok {
+        (self.ports.dispatch)(comma_core::CoreCmd::DriveNodeSetDomainFailed(seq, ws, false))
+      } else if tracked {
+        (self.ports.dispatch)(comma_core::CoreCmd::DriveNodeApplying(seq, ws))
+      }
+    }
     None => ()
   }
-  if !self.surf.local_drive_seen_last || ws == "" || !core.workspace_local_drive(ws) {
+  if loc.node != comma_app_state::DriveNodeStatus::NodeReady || core.drive_node_looked_at() || !own_id.starts_with("key:") {
     return
   }
-  let loc = signals::untracked(fn() { self.model.ui.drive_local.get() })
-  if loc.node != comma_app_state::DriveNodeStatus::NodeReady || core.drive_node_looked_at() {
-    return
-  }
-  (self.ports.dispatch)(comma_core::CoreCmd::DriveNodeReady(loc.own_device_id(), loc.domain, loc.device_name))
+  (self.ports.dispatch)(comma_core::CoreCmd::DriveNodeReady(own_id, loc.domain, loc.device_name))
 }
 
 ///|

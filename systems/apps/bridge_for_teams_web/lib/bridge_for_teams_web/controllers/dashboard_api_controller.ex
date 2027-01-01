@@ -113,9 +113,15 @@ defmodule BridgeForTeamsWeb.DashboardAPIController do
   end
 
   def org_billing_auto_topup(conn, %{"org" => slug} = params) do
-    org_billing_action(conn, slug, fn org, user ->
-      BridgeForTeams.OrgTopup.update_auto_topup(org, params, user)
-    end)
+    with %{halted: false} = conn <-
+           if(params["enabled"] == false,
+             do: conn,
+             else: BridgeForTeamsWeb.OfacGeo.enforce(conn, :json)
+           ) do
+      org_billing_action(conn, slug, fn org, user ->
+        BridgeForTeams.OrgTopup.update_auto_topup(org, params, user)
+      end)
+    end
   end
 
   def org_seat_checkout(conn, %{"org" => slug} = params) do

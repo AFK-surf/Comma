@@ -1715,6 +1715,37 @@ fn home_chat_column(col : view::View, f : Frame, chat : Array[comma_app_state::M
   provide_outgoing_composer(col)
   let messages = if live { fn() { m.chat.get() } } else { fn() { chat } }
   let ts = thread_scroll()
+  if live {
+    let msgs_head_tail = fn() -> (String, String) {
+      let xs = messages()
+      if xs.length() == 0 { ("", "") } else { (xs[0].id, xs[xs.length() - 1].id) }
+    }
+    let init_conv = signals::untracked(fn() { m.more.home_conversation.get() })
+    let init_sig = signals::untracked(msgs_head_tail)
+    let shown_conv = signals::ref_new(if init_conv != "" && init_sig.0 != "" { init_conv } else { "" })
+    let shown_sig = signals::ref_new(init_sig)
+    col.reacts(fn() { (m.more.home_conversation.get(), msgs_head_tail()) }, fn(cur : (String, (String, String))) -> Unit {
+      let (conv, sig) = cur
+      if conv == "" || sig.0 == "" {
+        return
+      }
+      if shown_conv.v == "" {
+        shown_conv.v = conv
+        shown_sig.v = sig
+        return
+      }
+      if conv == shown_conv.v {
+        shown_sig.v = sig
+        return
+      }
+      if sig != shown_sig.v {
+        shown_conv.v = conv
+        shown_sig.v = sig
+        ts.place.to_end(glide=false)
+        ts.place.follow_from(None)
+      }
+    }, at_start=false)
+  }
   // (files the host says are held over the window, over this column: the window's drop takes them onto Home's
   // message as they are let go (comma_host drops.pion))
   let held = fn() {
@@ -1738,16 +1769,9 @@ fn home_chat_column(col : view::View, f : Frame, chat : Array[comma_app_state::M
   })
   // (out of date and retrying: its quiet status in the top-right row over the conversation, `flex h-11 justify-end gap-sm px-xl`;
   // clear of the top-left decisions pill, matching Electron)
-  let browser_here = fn() {
-    match m.agent_browser.get().header_binding {
-      Some(b) => b.conversation_id != "" && b.conversation_id == m.more.home_conversation.get()
-      None => false
-    }
-  }
-  col.show(fn() { browser_here() || m.chat_sync_paused.get().contains("home") }, fn(row : view::View) -> Unit {
+  col.show(fn() { m.chat_sync_paused.get().contains("home") }, fn(row : view::View) -> Unit {
     let _ = row.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).lies_along(view::Live::Is(view::Lies::End)).height(view::Live::Is(Some(comma_ui::tw(11.0)))).padding(view::Live::Is((comma_tokens::space_xl, 0.0, comma_tokens::space_xl, 0.0))).shrink(view::Live::Is(0.0))
     chat_sync_paused_node(row, m, "home")
-    row.show(browser_here, fn(slot : view::View) { agent_browser_trigger_node(slot, m) })
   })
   let _ = col.box(fn(t : view::View) -> Unit {
     let _ = t.fill()
@@ -1848,38 +1872,6 @@ fn attended_node(col : view::View, due : () -> Bool, m : comma_app_state::AppMod
     mods.v = now
     if more { key() }
   }, at_start=false)
-}
-
-// (the composer's room in its frame `a` while files are held over Router Chat (AiInputShell.tsx `data-drop-active`):
-// at least `AI_INPUT_DROP_OVERLAY_MIN_HEIGHT_PX` (138) tall, the lines over it moved up by what it grows (a room before
-// it), its words hidden under the shell's own ground, edge and corner, at once; and the drop overlay in it `inset-md`,
-// fading out as they are taken away)
-fn composer_drop_room(a : view::View, held : () -> Bool) -> Unit {
-  let tall = 138.0
-  // (the composer: the frame's last part)
-  let composer_h = fn() {
-    let ks = a.kids()
-    if ks.length() == 0 {
-      return 0.0
-    }
-    let (_x, _y, _w, h) = ks[ks.length() - 1].rect()
-    h
-  }
-  let room_h = fn() { let h = composer_h(); if h > tall { h } else { tall } }
-  a.show(held, fn(room : view::View) -> Unit {
-    let _ = room.shrink(view::Live::Is(0.0)).points(view::Live::Is(false)).height(view::Live::By(fn() {
-      let h = composer_h()
-      Some(if h < tall { tall - h } else { 0.0 })
-    }))
-  }, at_once=true)
-  a.show(held, fn(shell : view::View) -> Unit {
-    let _ = shell.over(view::Live::Is(true), edges=(Some(signals::untracked(fn() { chat_gutter(a) })), None, Some(0.0), Some(0.0))).points(view::Live::Is(false)).height(view::Live::By(fn() { Some(room_h()) }))
-    comma_ui::face(shell, fn() { comma_tokens::radius_3xl }, fn() { comma_ui::colors().ai_input_panel_bg_input }, edge=fn() { (comma_tokens::border_width_default, comma_ui::colors().border_primary) })
-  }, at_once=true)
-  a.show(held, fn(ov : view::View) -> Unit {
-    let _ = ov.over(view::Live::Is(true), edges=(Some(signals::untracked(fn() { chat_gutter(a) })), None, Some(0.0), Some(0.0))).points(view::Live::Is(false)).height(view::Live::By(fn() { Some(room_h()) }))
-    let _ = comma_ui::drop_overlay_node(ov, held, fn() { msg("ui_ai_drop_anything_here") }, fn() { msg("ui_ai_drop_types_hint") })
-  }, leave=comma_tokens::ms_feedback_out)
 }
 
 ///|
@@ -2066,10 +2058,12 @@ fn unified_home_page(parent : view::View, f : Frame, chat : Array[comma_app_stat
         .over(view::Live::Is(true), edges=(Some(comma_tokens::space_lg), Some(comma_tokens::space_lg), None, None))
         .alpha(view::Live::By(pill_reveal))
         .presses(view::Live::By(fn() { pill_reveal() > 0.5 }))
+        .wheel_passes()
         let _ = plain_button(pill_slot, fn() { msg("home_deck_title") }, open_decide, fn(b : view::View) {
           let hand = comma_ui::eased_by(b, fn() { comma_ui::lit(b, fn() { true }) }, comma_tokens::ms_state_change, comma_tokens::ease_smooth_out)
           comma_ui::press_scale(b, 0.97)
           let _ = b
+          .wheel_passes()
           .row(view::Live::Is(true))
           .lines_up(view::Live::Is(Some(view::Along::Middle)))
           .gap(view::Live::Is(comma_tokens::space_sm))

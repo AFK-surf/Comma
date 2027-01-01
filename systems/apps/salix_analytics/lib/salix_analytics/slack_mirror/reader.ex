@@ -4,8 +4,6 @@ defmodule SalixAnalytics.SlackMirror.Reader do
 
   The adapter owns ClickHouse SQL and decoding only. Authority, scheduling,
   admission, receipt creation, and cursor settlement stay in `salix_im`.
-
-  Reaction and pin overlay: `tla/salix/SlackMirrorComponents.tla`.
   """
 
   alias SalixAnalytics.ClickHouseRead
@@ -28,7 +26,8 @@ defmodule SalixAnalytics.SlackMirror.Reader do
     :has_file,
     :cursor_ts_us,
     :cursor_channel_id,
-    :sort_dir
+    :sort_dir,
+    :exclude_dm
   ]
   @default_search_limit 30
   @max_search_limit 200
@@ -1799,6 +1798,7 @@ defmodule SalixAnalytics.SlackMirror.Reader do
     before_us = Keyword.get(opts, :before_us)
     before_date = Keyword.get(opts, :before_date)
     has_file? = Keyword.get(opts, :has_file, false) == true
+    exclude_dm = Keyword.get(opts, :exclude_dm, false)
     cursor_ts_us = Keyword.get(opts, :cursor_ts_us)
     cursor_channel_id = Keyword.get(opts, :cursor_channel_id)
 
@@ -1814,6 +1814,7 @@ defmodule SalixAnalytics.SlackMirror.Reader do
          true <- is_integer(limit) and limit in 1..@max_search_limit,
          true <- term_count <= @max_search_terms,
          true <- sort_dir in [:desc, :asc],
+         true <- is_boolean(exclude_dm),
          true <- is_nil(actor_id) or canonical_nonblank?(actor_id),
          true <- is_nil(channel_id) or canonical_nonblank?(channel_id),
          true <- is_nil(after_us) or valid_uint?(after_us),
@@ -1835,6 +1836,7 @@ defmodule SalixAnalytics.SlackMirror.Reader do
          before_us: before_us,
          before_date: before_date,
          has_file?: has_file?,
+         exclude_dm?: exclude_dm,
          cursor_ts_us: cursor_ts_us,
          cursor_channel_id: cursor_channel_id,
          desc?: sort_dir == :desc
@@ -1858,6 +1860,7 @@ defmodule SalixAnalytics.SlackMirror.Reader do
     PREWHERE m.tenant_id = {tenant_id:String}
       AND m.workspace_id = {workspace_id:String}
       AND ({has_channel:UInt8} = 0 OR m.channel_id = {channel_id:String})
+      AND ({exclude_dm:UInt8} = 0 OR (not startsWith(m.channel_id, 'D') AND not startsWith(m.channel_id, 'd')))
       AND ({has_after:UInt8} = 0 OR (
             m.event_date >= {after_date:Date} AND m.message_ts_us >= {after_us:UInt64}))
       AND ({has_before:UInt8} = 0 OR (
@@ -1967,6 +1970,7 @@ defmodule SalixAnalytics.SlackMirror.Reader do
       limit: parsed.limit + 1,
       has_channel: flag(parsed.channel_id),
       channel_id: parsed.channel_id || "",
+      exclude_dm: if(parsed.exclude_dm?, do: 1, else: 0),
       has_actor: flag(parsed.actor_id),
       actor_id: parsed.actor_id || "",
       has_file: if(parsed.has_file?, do: 1, else: 0),

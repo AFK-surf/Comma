@@ -24,6 +24,8 @@ defmodule Comma.MemberSourceItems do
   }
 
   @retention_days 5
+  @discovery_source_id "internal:open_web"
+  @discovery_max_current_keys 20
   # An unusable judgment keeps an item waiting for at most this many attempts.
   @judge_attempts 3
   # A retryable item from a rolling-window or truncated source keeps a bounded
@@ -173,6 +175,122 @@ defmodule Comma.MemberSourceItems do
 
   def retention_days, do: @retention_days
   def judge_attempts, do: @judge_attempts
+  def discovery_source_id, do: @discovery_source_id
+
+  @doc "Reads the current `MemberSourceState` for the virtual open-web discovery source."
+  def discovery_state(profile_id) when is_binary(profile_id) do
+    Repo.get_by(MemberSourceState, profile_id: profile_id, source_id: @discovery_source_id)
+  end
+
+  @doc """
+  Records Stage 1 open-web discovery candidates into the single normalized
+  signal pool under `source_id: "internal:open_web"` (`toolkit: "open_web"`)
+  with `baseline: false` and lowercase SHA-256 URL `item_key`. Passing `[]`
+  updates only the Dreamer's bounded `MemberSourceState.bound` metadata
+  (cooldown, interest rotation cursor, seen URL ring buffer).
+
+  Pass `expected_reset_generation: gen` to guard against stale runs racing
+  across `proactive.reset`; mismatches abort inside the `FOR UPDATE` lock
+  without writing items or state.
+  """
+  def record_discovery(
+        profile_id,
+        items,
+        bound \\ %{},
+        now \\ SystemsClock.utc_now(),
+        opts \\ []
+      )
+      when is_binary(profile_id) and is_list(items) and is_map(bound) and is_list(opts) do
+    {us, _prec} = now.microsecond
+    now = %{now | microsecond: {us, 6}}
+    expected_gen = Keyword.get(opts, :expected_reset_generation)
+
+    Repo.transaction(fn ->
+      profile =
+        Repo.one!(
+          from(p in RecommendationProfile, where: p.id == ^profile_id, lock: "FOR UPDATE")
+        )
+
+      if is_integer(expected_gen) and profile.proactive_reset_generation != expected_gen do
+        %{new: 0, changed: 0, stale_generation: true}
+      else
+        state =
+          Repo.get_by(MemberSourceState, profile_id: profile_id, source_id: @discovery_source_id)
+
+        normalized =
+          items
+          |> Enum.filter(&is_map/1)
+          |> Enum.map(fn raw ->
+            url = canonical_discovery_url(raw["url"])
+            item_key = Base.encode16(:crypto.hash(:sha256, url), case: :lower)
+
+            raw
+            |> Map.put("toolkit", "open_web")
+            |> Map.put("app", "Open Web")
+            |> Map.put("url", url)
+            |> Map.put("item_key", item_key)
+            |> bounded()
+          end)
+          |> Enum.reject(&(&1.url == ""))
+          |> Enum.uniq_by(& &1.item_key)
+
+        new_keys = Enum.map(normalized, & &1.item_key)
+
+        existing =
+          if new_keys == [] do
+            %{}
+          else
+            from(i in MemberSourceItem,
+              where:
+                i.profile_id == ^profile_id and i.source_id == ^@discovery_source_id and
+                  i.item_key in ^new_keys,
+              select: {i.item_key, i}
+            )
+            |> Repo.all()
+            |> Map.new()
+          end
+
+        fresh_rows =
+          for item <- normalized, not Map.has_key?(existing, item.item_key) do
+            Map.merge(item, %{
+              id: SystemsRuntime.Proc.uuid(),
+              profile_id: profile_id,
+              source_id: @discovery_source_id,
+              baseline: false,
+              attention: nil,
+              first_seen_at: now,
+              last_seen_at: now,
+              changed_at: now
+            })
+          end
+
+        if fresh_rows != [], do: Repo.insert_all(MemberSourceItem, fresh_rows)
+
+        prev_keys = (state && state.current_keys) || []
+
+        merged_keys =
+          (new_keys ++ prev_keys)
+          |> Enum.uniq()
+          |> Enum.take(@discovery_max_current_keys)
+
+        merged_bound = Map.merge((state && state.bound) || %{}, bound)
+
+        put_state(state, profile_id, @discovery_source_id, now, %{
+          toolkit: "open_web",
+          app: "Open Web",
+          subject: nil,
+          bound: merged_bound,
+          failure: nil,
+          current_keys: merged_keys,
+          lane_baselines: %{},
+          collected_at: now,
+          baseline_at: (state && state.baseline_at) || now
+        })
+
+        %{new: length(fresh_rows), changed: 0}
+      end
+    end)
+  end
 
   @doc """
   Records one collection and deletes the items and states of sources the
@@ -223,6 +341,7 @@ defmodule Comma.MemberSourceItems do
           if stale_read?(state, read_at_ms) do
             counts
           else
+            incremental? = source["incremental"] == true and not baseline and not is_nil(state)
             truncated? = get_in(source, ["bound", "truncated"]) == true
             items = source["items"] || []
             reported_lanes = normalize_reported_lanes(source["lanes"])
@@ -267,7 +386,19 @@ defmodule Comma.MemberSourceItems do
                 prev_lane_baselines,
                 merged_answered,
                 truncated?,
-                now
+                now,
+                incremental?: incremental?,
+                prev_keys: if(incremental?, do: state.current_keys || [], else: []),
+                removed_thread_ids:
+                  if(incremental?,
+                    do: normalize_thread_ids(source["removed_thread_ids"]),
+                    else: []
+                  ),
+                removed_message_ids:
+                  if(incremental?,
+                    do: normalize_thread_ids(source["removed_message_ids"]),
+                    else: []
+                  )
               )
 
             keys = recorded.keys
@@ -277,7 +408,9 @@ defmodule Comma.MemberSourceItems do
                 source["bound"],
                 state && state.bound,
                 read_at_ms,
-                merged_answered
+                merged_answered,
+                source["sync_cursor"],
+                incremental?
               )
 
             put_state(state, profile_id, source_id, now, %{
@@ -324,8 +457,11 @@ defmodule Comma.MemberSourceItems do
   end
 
   @doc "The IDs of the sources that the profile enables for collection."
-  def enabled_source_ids(%RecommendationProfile{sources: sources}),
-    do: for(%{"enabled" => true, "connectionId" => id} <- sources || [], is_binary(id), do: id)
+  def enabled_source_ids(%RecommendationProfile{sources: sources}, toolkit \\ nil) do
+    for %{"enabled" => true, "connectionId" => id} = s <- sources || [],
+        is_binary(id) and (is_nil(toolkit) or toolkit in [s["appId"], s["toolkit"]]),
+        do: id
+  end
 
   @doc "Latest read-start watermark (Unix ms) recorded per source for `profile_id`."
   def read_watermarks(profile_id) when is_binary(profile_id) do
@@ -338,6 +474,24 @@ defmodule Comma.MemberSourceItems do
       case bound_watermark_ms(bound) do
         ms when is_integer(ms) -> Map.put(acc, source_id, ms)
         nil -> acc
+      end
+    end)
+  end
+
+  @doc "Latest provider sync cursor recorded per source for `profile_id`."
+  def sync_cursors(profile_id, now \\ SystemsClock.utc_now()) when is_binary(profile_id) do
+    from(s in MemberSourceState,
+      where: s.profile_id == ^profile_id
+    )
+    |> Repo.all()
+    |> Enum.reduce(%{}, fn state, acc ->
+      if baseline?(state, now) do
+        acc
+      else
+        case valid_sync_cursor(is_map(state.bound) && state.bound["syncCursor"]) do
+          %{} = cursor -> Map.put(acc, state.source_id, cursor)
+          nil -> acc
+        end
       end
     end)
   end
@@ -357,8 +511,10 @@ defmodule Comma.MemberSourceItems do
   """
   def retain_sources(profile_id, source_ids, _opts \\ [])
       when is_binary(profile_id) and is_list(source_ids) do
+    kept = [@discovery_source_id | source_ids]
+
     Enum.each(@source_schemas, fn schema ->
-      from(r in schema, where: r.profile_id == ^profile_id and r.source_id not in ^source_ids)
+      from(r in schema, where: r.profile_id == ^profile_id and r.source_id not in ^kept)
       |> Repo.delete_all()
     end)
 
@@ -392,8 +548,39 @@ defmodule Comma.MemberSourceItems do
   successful collection, in the order the source returned them. A source
   whose latest attempt failed reports its failure and no items.
   """
-  def current(profile_id) do
-    states = Repo.all(from(s in MemberSourceState, where: s.profile_id == ^profile_id))
+  def current(profile_id), do: current_rows(profile_id, nil)
+
+  def current_for_toolkit(id, toolkit) when is_binary(id),
+    do: current_for_toolkit(Repo.get!(RecommendationProfile, id), toolkit)
+
+  def current_for_toolkit(%RecommendationProfile{id: profile_id} = profile, toolkit) do
+    rows = current_rows(profile_id, enabled_source_ids(profile, toolkit))
+
+    items =
+      for %{items: items} <- rows,
+          {i, rank} <- Enum.with_index(items),
+          is_binary(i.url),
+          is_nil(toolkit) or i.toolkit == toolkit,
+          i.attention["outcome"] not in (@terminal_outcomes ++ ~w(ignored closed)),
+          do: {rank, i}
+
+    ordered = items |> Enum.sort_by(&elem(&1, 0)) |> Enum.map(&elem(&1, 1))
+
+    %{
+      items: Enum.uniq_by(ordered, & &1.url),
+      collected?: Enum.any?(rows, & &1.state.collected_at),
+      stale?: Enum.any?(rows, &failed_latest?(&1.state))
+    }
+  end
+
+  defp current_rows(profile_id, ids) do
+    query =
+      from(s in MemberSourceState,
+        where: s.profile_id == ^profile_id and s.source_id != ^@discovery_source_id,
+        order_by: s.source_id
+      )
+
+    states = Repo.all(if is_nil(ids), do: query, else: where(query, [s], s.source_id in ^ids))
     keys = Enum.flat_map(states, & &1.current_keys)
 
     items =
@@ -406,7 +593,7 @@ defmodule Comma.MemberSourceItems do
 
       # Items keep the order in which the source returned them.
       items =
-        if collected,
+        if collected or not is_nil(ids),
           do: Enum.flat_map(state.current_keys, &List.wrap(items[{state.source_id, &1}])),
           else: []
 
@@ -450,6 +637,7 @@ defmodule Comma.MemberSourceItems do
       on: s.profile_id == i.profile_id and s.source_id == i.source_id,
       where:
         i.profile_id == ^profile_id and
+          i.source_id != ^@discovery_source_id and
           not is_nil(s.collected_at) and
           (is_nil(s.failure) or s.attempted_at <= s.collected_at) and
           fragment("? = ANY(?)", i.item_key, s.current_keys),
@@ -639,6 +827,22 @@ defmodule Comma.MemberSourceItems do
     |> Repo.all()
   end
 
+  defp canonical_discovery_url(url) when is_binary(url) do
+    trimmed = String.trim(url)
+
+    case URI.parse(trimmed) do
+      %URI{scheme: scheme, host: host} = uri
+      when is_binary(scheme) and is_binary(host) and host != "" ->
+        %{uri | scheme: String.downcase(scheme), host: String.downcase(host), fragment: nil}
+        |> URI.to_string()
+
+      _ ->
+        trimmed
+    end
+  end
+
+  defp canonical_discovery_url(_), do: ""
+
   @doc "The profile's source states, in a stable display order."
   def states(profile_id) do
     from(s in MemberSourceState,
@@ -651,16 +855,36 @@ defmodule Comma.MemberSourceItems do
   @doc """
   Up to `limit` items that a consumer judged, latest judgment first. The pool
   holds at most #{@per_source_limit} items per source for #{@retention_days}
-  days, so the read is bounded by the owner's enabled sources.
+  days, so the read is bounded by the owner's enabled sources. Unnotified
+  `internal:open_web` discovery rows are excluded before applying `limit`.
   """
   def judged(profile_id, limit) when is_integer(limit) and limit > 0 do
     from(i in MemberSourceItem,
-      where: i.profile_id == ^profile_id and not is_nil(i.attention),
+      where:
+        i.profile_id == ^profile_id and
+          not is_nil(i.attention) and
+          i.source_id != ^@discovery_source_id,
       order_by: [desc: json_int(i.attention, "at"), desc: i.id],
       limit: ^limit
     )
     |> Repo.all()
   end
+
+  @doc "True when any non-virtual external source has rows or state for `profile_id`."
+  def has_external_pooled_data?(profile_id) when is_binary(profile_id) do
+    Repo.exists?(
+      from(s in MemberSourceState,
+        where: s.profile_id == ^profile_id and s.source_id != ^@discovery_source_id
+      )
+    ) or
+      Repo.exists?(
+        from(i in MemberSourceItem,
+          where: i.profile_id == ^profile_id and i.source_id != ^@discovery_source_id
+        )
+      )
+  end
+
+  def has_external_pooled_data?(_), do: false
 
   @doc """
   Active actionable obligations (`role == "act"` with `outcome` in `quiet` /
@@ -881,6 +1105,7 @@ defmodule Comma.MemberSourceItems do
       on: s.profile_id == i.profile_id and s.source_id == i.source_id,
       where:
         i.profile_id == ^profile_id and
+          i.source_id != ^@discovery_source_id and
           not is_nil(s.collected_at) and
           (is_nil(s.failure) or s.attempted_at <= s.collected_at) and
           fragment("? = ANY(?)", i.item_key, s.current_keys) and
@@ -909,6 +1134,7 @@ defmodule Comma.MemberSourceItems do
       on: s.profile_id == i.profile_id and s.source_id == i.source_id,
       where:
         i.profile_id == ^profile_id and
+          i.source_id != ^@discovery_source_id and
           not is_nil(s.collected_at) and
           (is_nil(s.failure) or s.attempted_at <= s.collected_at) and
           fragment("? = ANY(?)", i.item_key, s.current_keys) and
@@ -1153,8 +1379,13 @@ defmodule Comma.MemberSourceItems do
          prev_lane_baselines,
          merged_answered,
          truncated?,
-         now
+         now,
+         opts
        ) do
+    incremental? = Keyword.get(opts, :incremental?, false) == true
+    prev_keys = Keyword.get(opts, :prev_keys, [])
+    removed_thread_ids = Keyword.get(opts, :removed_thread_ids, [])
+    removed_message_ids = Keyword.get(opts, :removed_message_ids, [])
     items = items |> Enum.map(&bounded/1) |> Enum.uniq_by(& &1.item_key)
     keys = Enum.map(items, & &1.item_key)
     keys_set = MapSet.new(keys)
@@ -1324,6 +1555,23 @@ defmodule Comma.MemberSourceItems do
 
     visible_keys = for item <- items, not item_answered?(item, merged_answered), do: item.item_key
 
+    {final_keys, removed_keys} =
+      if incremental? do
+        merge_incremental_keys(
+          profile_id,
+          source_id,
+          prev_keys,
+          items,
+          visible_keys,
+          removed_thread_ids,
+          removed_message_ids
+        )
+      else
+        {visible_keys, []}
+      end
+
+    effective_keys = if incremental?, do: final_keys, else: keys
+
     close_answered_threads(profile_id, source_id, merged_answered, now_ms)
 
     stale = DateTime.add(now, -@touch_after_s, :second)
@@ -1339,52 +1587,16 @@ defmodule Comma.MemberSourceItems do
     # `waiting_withdrawn: true` so a late transition to `waiting` cannot
     # schedule a silence `next_at` or revive on later truncated reads.
     if not truncated? do
-      from(i in MemberSourceItem,
-        where:
-          i.profile_id == ^profile_id and i.source_id == ^source_id and
-            i.toolkit in ["gmail", "outlook"] and i.item_key not in ^keys and
-            (is_nil(i.attention) or
-               fragment("?->>'outcome' IS NULL", i.attention) or
-               fragment("coalesce(?, 0) > 0", quiet_hold(i.attention)) or
-               (fragment(
-                  "? @> ?",
-                  i.attention,
-                  ^%{"outcome" => "quiet", "decision" => "briefing", "role" => "act"}
-                ) and
-                  not quiet_withdrawn?(i.attention)) or
-               (fragment("?->>'outcome'", i.attention) == "waiting" and
-                  not is_nil(json_int(i.attention, "next_at"))) or
-               (fragment("?->>'outcome'", i.attention) == "retry" and
-                  not is_nil(json_int(i.attention, "waiting_anchor")))),
-        update: [
-          set: [
-            attention:
-              fragment(
-                "coalesce(?, '{}'::jsonb) || '{\"quiet_hold_until\":0}'::jsonb",
-                i.attention
-              )
-          ]
-        ]
-      )
-      |> Repo.update_all([])
+      cond do
+        incremental? and removed_keys != [] ->
+          withdraw_mailbox_items(profile_id, source_id, {:in, removed_keys})
 
-      from(i in MemberSourceItem,
-        where:
-          i.profile_id == ^profile_id and i.source_id == ^source_id and
-            i.toolkit in ["gmail", "outlook"] and i.item_key not in ^keys and
-            fragment("?->>'outcome'", i.attention) == "retry" and
-            is_nil(json_int(i.attention, "waiting_anchor")),
-        update: [
-          set: [
-            attention:
-              fragment(
-                "coalesce(?, '{}'::jsonb) || '{\"waiting_withdrawn\":true}'::jsonb",
-                i.attention
-              )
-          ]
-        ]
-      )
-      |> Repo.update_all([])
+        not incremental? ->
+          withdraw_mailbox_items(profile_id, source_id, {:not_in, keys})
+
+        true ->
+          :ok
+      end
     end
 
     from(i in MemberSourceItem,
@@ -1441,7 +1653,7 @@ defmodule Comma.MemberSourceItems do
               json_int(i.attention, "attempts"),
               ^@judge_attempts,
               i.item_key,
-              type(^keys, {:array, :string}),
+              type(^effective_keys, {:array, :string}),
               json_int(i.attention, "failures"),
               ^@off_window_retry_failures,
               i.changed_at,
@@ -1472,7 +1684,7 @@ defmodule Comma.MemberSourceItems do
               i.attention,
               i.attention
             ),
-          desc: fragment("? = ANY(?)", i.item_key, type(^keys, {:array, :string})),
+          desc: fragment("? = ANY(?)", i.item_key, type(^effective_keys, {:array, :string})),
           desc: i.last_seen_at,
           desc: i.id
         ],
@@ -1488,8 +1700,141 @@ defmodule Comma.MemberSourceItems do
     |> Repo.delete_all()
 
     changed_count = Enum.count(changed, &(not item_answered?(&1, merged_answered)))
-    %{new: new_count, changed: changed_count, keys: visible_keys}
+    %{new: new_count, changed: changed_count, keys: final_keys}
   end
+
+  defp merge_incremental_keys(
+         profile_id,
+         source_id,
+         prev_keys,
+         items,
+         visible_keys,
+         removed_thread_ids,
+         removed_message_ids
+       ) do
+    visible_set = MapSet.new(visible_keys)
+    removed_thread_set = MapSet.new(removed_thread_ids)
+    removed_message_set = MapSet.new(removed_message_ids)
+
+    updated_thread_set =
+      items
+      |> Enum.flat_map(fn item ->
+        case get_in(item.provider_ids || %{}, ["threadId"]) do
+          tid when is_binary(tid) and tid != "" -> [tid]
+          _ -> []
+        end
+      end)
+      |> MapSet.new()
+
+    prev_ids =
+      if prev_keys == [] or
+           (MapSet.size(removed_thread_set) == 0 and
+              MapSet.size(removed_message_set) == 0 and
+              MapSet.size(updated_thread_set) == 0) do
+        %{}
+      else
+        from(i in MemberSourceItem,
+          where:
+            i.profile_id == ^profile_id and i.source_id == ^source_id and
+              i.item_key in ^prev_keys,
+          select:
+            {i.item_key, fragment("?->>'threadId'", i.provider_ids),
+             fragment("?->>'messageId'", i.provider_ids)}
+        )
+        |> Repo.all()
+        |> Map.new(fn {k, tid, mid} -> {k, {tid, mid}} end)
+      end
+
+    removed_keys =
+      Enum.filter(prev_keys, fn key ->
+        if MapSet.member?(visible_set, key) do
+          false
+        else
+          case Map.get(prev_ids, key) do
+            {tid, mid} ->
+              (is_binary(tid) and
+                 (MapSet.member?(removed_thread_set, tid) or
+                    MapSet.member?(updated_thread_set, tid))) or
+                (is_binary(mid) and MapSet.member?(removed_message_set, mid))
+
+            nil ->
+              false
+          end
+        end
+      end)
+
+    removed_set = MapSet.new(removed_keys)
+    surviving_prev = Enum.reject(prev_keys, &MapSet.member?(removed_set, &1))
+    {Enum.uniq(visible_keys ++ surviving_prev), removed_keys}
+  end
+
+  defp withdraw_mailbox_items(profile_id, source_id, key_filter) do
+    base =
+      from(i in MemberSourceItem,
+        where:
+          i.profile_id == ^profile_id and i.source_id == ^source_id and
+            i.toolkit in ["gmail", "outlook"]
+      )
+
+    scoped =
+      case key_filter do
+        {:in, target_keys} -> from(i in base, where: i.item_key in ^target_keys)
+        {:not_in, kept_keys} -> from(i in base, where: i.item_key not in ^kept_keys)
+      end
+
+    from(i in scoped,
+      where:
+        is_nil(i.attention) or
+          fragment("?->>'outcome' IS NULL", i.attention) or
+          fragment("coalesce(?, 0) > 0", quiet_hold(i.attention)) or
+          (fragment(
+             "? @> ?",
+             i.attention,
+             ^%{"outcome" => "quiet", "decision" => "briefing", "role" => "act"}
+           ) and
+             not quiet_withdrawn?(i.attention)) or
+          (fragment("?->>'outcome'", i.attention) == "waiting" and
+             not is_nil(json_int(i.attention, "next_at"))) or
+          (fragment("?->>'outcome'", i.attention) == "retry" and
+             not is_nil(json_int(i.attention, "waiting_anchor"))),
+      update: [
+        set: [
+          attention:
+            fragment(
+              "coalesce(?, '{}'::jsonb) || '{\"quiet_hold_until\":0}'::jsonb",
+              i.attention
+            )
+        ]
+      ]
+    )
+    |> Repo.update_all([])
+
+    from(i in scoped,
+      where:
+        fragment("?->>'outcome'", i.attention) == "retry" and
+          is_nil(json_int(i.attention, "waiting_anchor")),
+      update: [
+        set: [
+          attention:
+            fragment(
+              "coalesce(?, '{}'::jsonb) || '{\"waiting_withdrawn\":true}'::jsonb",
+              i.attention
+            )
+        ]
+      ]
+    )
+    |> Repo.update_all([])
+
+    :ok
+  end
+
+  defp normalize_thread_ids(ids) when is_list(ids) do
+    ids
+    |> Enum.filter(&(is_binary(&1) and &1 != ""))
+    |> Enum.uniq()
+  end
+
+  defp normalize_thread_ids(_ids), do: []
 
   defp item_lane("outlook", "in_your_mail_folder"), do: "outlook_folders"
   defp item_lane("outlook", "replied_in_your_thread"), do: "outlook_sent_replies"
@@ -1553,14 +1898,29 @@ defmodule Comma.MemberSourceItems do
 
   defp bound_watermark_ms(_other), do: nil
 
-  defp build_next_bound(incoming_bound, prev_bound, read_at_ms, merged_answered) do
+  defp build_next_bound(
+         incoming_bound,
+         prev_bound,
+         read_at_ms,
+         merged_answered,
+         incoming_sync_cursor,
+         incremental?
+       ) do
     prev = if is_map(prev_bound), do: prev_bound, else: %{}
     prev_collected = if is_integer(prev["collectedAt"]), do: prev["collectedAt"]
     prev_attempted = if is_integer(prev["attemptedReadAt"]), do: prev["attemptedReadAt"]
     collected = read_at_ms || prev_collected
 
+    next_cursor =
+      merge_sync_cursor(
+        valid_sync_cursor(prev["syncCursor"]),
+        valid_sync_cursor(incoming_sync_cursor),
+        incremental?
+      )
+
     has_meta? =
-      is_integer(collected) or is_integer(prev_attempted) or map_size(merged_answered) > 0
+      is_integer(collected) or is_integer(prev_attempted) or map_size(merged_answered) > 0 or
+        not is_nil(next_cursor)
 
     if is_nil(incoming_bound) and not has_meta? do
       nil
@@ -1568,6 +1928,12 @@ defmodule Comma.MemberSourceItems do
       base = if is_map(incoming_bound), do: incoming_bound, else: %{}
 
       base
+      |> then(
+        &if(incremental? and prev["truncated"] == true and &1["truncated"] != true,
+          do: Map.put(&1, "truncated", true),
+          else: &1
+        )
+      )
       |> then(&if(is_integer(collected), do: Map.put(&1, "collectedAt", collected), else: &1))
       |> then(
         &if(is_integer(prev_attempted),
@@ -1581,8 +1947,111 @@ defmodule Comma.MemberSourceItems do
           else: Map.delete(&1, "answeredThreads")
         )
       )
+      |> then(
+        &if(not is_nil(next_cursor),
+          do: Map.put(&1, "syncCursor", next_cursor),
+          else: Map.delete(&1, "syncCursor")
+        )
+      )
     end
   end
+
+  defp valid_sync_cursor(%{
+         "gmailHistoryId" => hid,
+         "mailbox" => mailbox,
+         "fullSyncAt" => full_sync_at
+       })
+       when is_binary(hid) and is_binary(mailbox) and mailbox != "" and
+              is_integer(full_sync_at) and full_sync_at > 0 do
+    if Regex.match?(~r/\A\d+\z/, hid) do
+      %{
+        "gmailHistoryId" => hid,
+        "mailbox" => mailbox,
+        "fullSyncAt" => full_sync_at
+      }
+    else
+      nil
+    end
+  end
+
+  defp valid_sync_cursor(%{
+         "outlookDeltaLink" => link,
+         "userId" => user_id,
+         "fullSyncAt" => full_sync_at
+       })
+       when is_binary(link) and is_binary(user_id) and user_id != "" and
+              is_integer(full_sync_at) and full_sync_at > 0 do
+    if valid_outlook_delta_url?(link) do
+      %{
+        "outlookDeltaLink" => link,
+        "userId" => user_id,
+        "fullSyncAt" => full_sync_at
+      }
+    else
+      nil
+    end
+  end
+
+  defp valid_sync_cursor(_other), do: nil
+
+  defp valid_outlook_delta_url?(url) when is_binary(url) do
+    byte_size(url) > 0 and byte_size(url) <= 4_096 and
+      not Regex.match?(~r/[\s\x00-\x1F\x7F]/u, url) and
+      not String.contains?(url, "\\") and
+      case URI.parse(url) do
+        %URI{
+          scheme: "https",
+          host: "graph.microsoft.com",
+          userinfo: nil,
+          port: port,
+          path: path,
+          fragment: nil
+        }
+        when port in [nil, 443] and is_binary(path) ->
+          String.starts_with?(path, "/v1.0/") and
+            String.ends_with?(path, "/messages/delta") and
+            not String.contains?(path, "..") and
+            not String.contains?(String.downcase(path), "%2e") and
+            not String.contains?(String.downcase(path), "%5c")
+
+        _ ->
+          false
+      end
+  end
+
+  defp merge_sync_cursor(prev_cursor, nil, true), do: prev_cursor
+  defp merge_sync_cursor(_prev_cursor, nil, false), do: nil
+
+  defp merge_sync_cursor(
+         %{"gmailHistoryId" => prev_hid, "mailbox" => prev_mailbox},
+         %{"gmailHistoryId" => new_hid, "mailbox" => new_mailbox} = new_cursor,
+         true
+       ) do
+    if String.downcase(prev_mailbox) == String.downcase(new_mailbox) do
+      hid =
+        if String.to_integer(new_hid) >= String.to_integer(prev_hid),
+          do: new_hid,
+          else: prev_hid
+
+      %{new_cursor | "gmailHistoryId" => hid}
+    else
+      new_cursor
+    end
+  end
+
+  defp merge_sync_cursor(
+         %{"outlookDeltaLink" => _, "userId" => prev_uid, "fullSyncAt" => prev_full_sync_at},
+         %{"outlookDeltaLink" => _, "userId" => new_uid} = new_cursor,
+         true
+       ) do
+    if prev_uid == new_uid do
+      %{new_cursor | "fullSyncAt" => prev_full_sync_at}
+    else
+      new_cursor
+    end
+  end
+
+  defp merge_sync_cursor(_prev_cursor, new_cursor, _incremental?), do: new_cursor
 
   defp put_attempted_watermark(prev_bound, read_at_ms) when is_integer(read_at_ms) do
     prev = if is_map(prev_bound), do: prev_bound, else: %{}
@@ -2289,9 +2758,9 @@ defmodule Comma.MemberSourceItems do
     kind trust sender occurredAt messageTimestamp ts updated_at updatedAt
     modifiedTime start end channelName status isCancelled responseStatus
     identifier number dueDate priority groupDm attendeeCount allDay isAllDay
-    eventType birthdayProperties
+    eventType birthdayProperties eventDate eventEndDate momentKey interestTerm location
   )
-  @droppable_fact_keys ~w(userNames channelNames botUserIds attendees attendeesSummary)
+  @droppable_fact_keys ~w(userNames channelNames botUserIds attendees attendeesSummary whyNow)
 
   # Truncate context per-field so structured metadata (`scope`, `attachments`,
   # `status`, `truncated`) never collapses into a sliced JSON blob.
@@ -3087,6 +3556,34 @@ defmodule Comma.MemberSourceItems do
 
         # A draft judged before this reset can no longer be written
         # (`Comma.ProactiveDrafts.put/3` compares it under this lock).
+        from(p in RecommendationProfile, where: p.id == ^profile_id)
+        |> Repo.update_all(inc: [proactive_reset_generation: 1])
+      end)
+
+    :ok
+  end
+
+  @doc """
+  Atomically clears virtual open-web discovery items/state and advances
+  `proactive_reset_generation` under the profile lock when automatic messages
+  are turned off, closing concurrent late-write windows.
+  """
+  def pause_discovery(profile_id) when is_binary(profile_id) do
+    {:ok, _} =
+      Repo.transaction(fn ->
+        from(p in RecommendationProfile, where: p.id == ^profile_id, lock: "FOR UPDATE")
+        |> Repo.all()
+
+        from(i in MemberSourceItem,
+          where: i.profile_id == ^profile_id and i.source_id == ^@discovery_source_id
+        )
+        |> Repo.delete_all()
+
+        from(s in MemberSourceState,
+          where: s.profile_id == ^profile_id and s.source_id == ^@discovery_source_id
+        )
+        |> Repo.delete_all()
+
         from(p in RecommendationProfile, where: p.id == ^profile_id)
         |> Repo.update_all(inc: [proactive_reset_generation: 1])
       end)

@@ -515,6 +515,16 @@ defmodule SalixLlm.TranscribeTest do
                  part_chunker: UncutChunker,
                  min_voiced_seconds: 0.04
                )
+
+      # Live meeting segments pass strict_word_budget: false to keep adaptive budget
+      # while lowering min_voiced_seconds to 0.4.
+      assert {:ok, "[00:00:00] Speaker: " <> _} =
+               Transcribe.transcribe_chunks(%{}, [quiet_chunk], "prompt",
+                 transcribe_fun: transcribe,
+                 part_chunker: UncutChunker,
+                 min_voiced_seconds: 0.4,
+                 strict_word_budget: false
+               )
     end
 
     test "a part that fails too fails the complete batch" do

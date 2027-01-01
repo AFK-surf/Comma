@@ -1,5 +1,7 @@
 import { initializeCommaI18n } from "@comma/i18n";
-import { act, render, screen, within } from "@comma/test-utils/render";
+import type { ProviderWarning } from "@comma/core/contract";
+import { act, render, screen, waitFor, within } from "@comma/test-utils/render";
+import { createScriptedCore } from "@comma/test-utils/scripted-core";
 import userEvent from "@testing-library/user-event";
 import { setInteractionModality } from "react-aria/private/interactions/useFocusVisible";
 import { useSyncExternalStore, type ReactNode } from "react";
@@ -16,6 +18,10 @@ import { createTestCommaAuthValue } from "../../../test/productInboxProjectionHa
 import { CommaAuthContext, type CommaAuthContextValue } from "../../auth-context";
 import { CommaWebClientSettingsProvider } from "../../commaClientSettings";
 import { CommaAppShortcutsProvider } from "../../shortcuts/commaAppShortcuts";
+import {
+  requestedProviderReconnect,
+  takeProviderReconnect,
+} from "../../models/providerReconnect";
 import { SidebarChrome } from "../SidebarChrome";
 import {
   CommaCenterStatusProvider,
@@ -47,8 +53,10 @@ function renderRail({
   children,
   initialEntry = "/",
   otherAccounts,
+  wrap = (page) => page,
 }: {
   children?: ReactNode;
+  wrap?: (page: ReactNode) => ReactNode;
   initialEntry?: string;
   otherAccounts?: CommaAuthContextValue["otherAccounts"];
 } = {}) {
@@ -87,7 +95,7 @@ function renderRail({
     routeTree: rootRoute.addChildren(pages),
     history: createMemoryHistory({ initialEntries: [initialEntry] }),
   });
-  render(<RouterProvider router={router} />);
+  render(wrap(<RouterProvider router={router} />));
   return router;
 }
 
@@ -132,6 +140,51 @@ describe("SidebarChrome", () => {
       within(switcher).getByRole("group", { name: "test@example.com" })
     ).toBeVisible();
     expect(screen.queryByRole("menuitem", { name: "Add an account…" })).toBeNull();
+  });
+
+  it("keeps a signed-out plan on the rail and in the menu after its notice is closed", async () => {
+    const warning: ProviderWarning = {
+      profileId: "pf_claude",
+      provider: "claude",
+      accountLabel: null,
+      epoch: "a".repeat(64),
+      dismissed: true,
+    };
+    const core = createScriptedCore({
+      values: ({ topic }) =>
+        topic === "workspace"
+          ? {
+              status: "ready",
+              workspace: { id: "ws-1", name: "Mine", kind: "standard" },
+            }
+          : topic === "providerWarning"
+            ? warning
+            : undefined,
+    });
+    renderRail({ wrap: core.wrap });
+    const account = await screen.findByRole("button", { name: "Account" });
+    const badge = () => account.querySelector('[data-slot="left-rail-item-badge"]');
+    expect(badge()).not.toBeNull();
+    await userEvent.click(account);
+    await userEvent.click(
+      screen.getByRole("menuitem", { name: "Sign in to Claude again" })
+    );
+    expect(window.location.hash).toBe("#/settings?category=models");
+    expect(requestedProviderReconnect()).toMatchObject({
+      workspace: "ws-1",
+      profile: "pf_claude",
+    });
+    expect(core.sentTo("providerWarning.dismiss")).toEqual([
+      { workspace: "ws-1", profileId: "pf_claude", epoch: "a".repeat(64) },
+    ]);
+    takeProviderReconnect();
+    window.location.hash = "";
+
+    act(() => core.emit("providerWarning", null));
+    await waitFor(() => expect(badge()).toBeNull());
+    await userEvent.click(account);
+    expect(screen.getByRole("menuitem", { name: "Settings" })).toBeVisible();
+    expect(screen.queryByRole("menuitem", { name: /again/ })).toBeNull();
   });
 
   beforeAll(() => {

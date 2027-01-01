@@ -55,7 +55,7 @@ defmodule SalixAgent.Tools.Web do
 
   alias SalixAgent.Egress.Destination
   alias SalixAgent.FileBackend
-  alias SalixAgent.Tools.{HttpRequest, WebPage, WebSearchGrounding}
+  alias SalixAgent.Tools.{HttpRequest, WebPage}
 
   @exa_search_timeout 30_000
   @exa_default_base_url "https://api.exa.ai"
@@ -84,7 +84,6 @@ defmodule SalixAgent.Tools.Web do
          %URI{scheme: scheme, host: host, userinfo: nil} <- URI.parse(url),
          true <- scheme in ~w(http https),
          true <- is_binary(host) and host != "",
-         false <- WebSearchGrounding.citation_host?(host),
          false <- Destination.blocked_name?(host),
          false <- private_ip_literal?(host) do
       true
@@ -214,8 +213,7 @@ defmodule SalixAgent.Tools.Web do
       with true <- trimmed != "" and byte_size(trimmed) <= 2_048,
            {:ok, %URI{scheme: scheme, host: host, userinfo: nil}} <- URI.new(trimmed),
            true <- scheme in ~w(http https),
-           true <- is_binary(host) and host != "",
-           false <- WebSearchGrounding.citation_host?(host) do
+           true <- is_binary(host) and host != "" do
         true
       else
         _ -> false
@@ -375,7 +373,7 @@ defmodule SalixAgent.Tools.Web do
     end
   end
 
-  @doc "Search with one provider. An explicit provider overrides the deployment default."
+  @doc "Search the web with Exa."
   def search(query, opts \\ [])
 
   def search(query, opts) when is_binary(query) and is_list(opts) do
@@ -403,32 +401,15 @@ defmodule SalixAgent.Tools.Web do
         {:error, :invalid_start_published_date}
 
       true ->
-        case search_provider(opts) do
-          {:ok, :vertex_grounding} -> WebSearchGrounding.search(query, limit, opts)
-          {:ok, :exa} -> exa_search(query, limit, opts)
-          error -> error
-        end
+        with :ok <- validate_search_options(opts), do: exa_search(query, limit, opts)
     end
   end
 
   def search(_query, _opts), do: {:error, :invalid}
 
   @doc false
-  def search_provider(opts) do
-    provider =
-      Keyword.get_lazy(opts, :provider, fn ->
-        SystemsRuntime.get_env(:salix_agent, :web_search_provider, :exa)
-      end)
-
+  def validate_search_options(opts) do
     cond do
-      provider in [:vertex_grounding, "google"] ->
-        if Enum.any?([:type, :include_text, :max_age_hours], &Keyword.has_key?(opts, &1)),
-          do: {:error, :exa_only_options},
-          else: {:ok, :vertex_grounding}
-
-      provider not in [:exa, "exa"] ->
-        {:error, :invalid_provider}
-
       Keyword.has_key?(opts, :type) and opts[:type] not in ~w(auto deep deep-lite fast) ->
         {:error, :invalid_search_type}
 
@@ -439,7 +420,7 @@ defmodule SalixAgent.Tools.Web do
         {:error, :invalid_max_age_hours}
 
       true ->
-        {:ok, :exa}
+        :ok
     end
   end
 
@@ -597,9 +578,8 @@ defmodule SalixAgent.Tools.Web do
           ]
   def defs do
     [
-      {"web.read_pages",
-       "Read public pages from original URLs. Google Search citation links are display-only.",
-       &__MODULE__.exa_contents/2, @normal_auto_wait_seconds},
+      {"web.read_pages", "Read public pages from original URLs.", &__MODULE__.exa_contents/2,
+       @normal_auto_wait_seconds},
       {"script.run_file",
        "Run a C source file from the VFS once through spinfoam, exactly like script.run (read its description and script.sdk for the API). " <>
          "env entries [{name, value}] are readable by the program as config.env strings.",
@@ -626,13 +606,7 @@ defmodule SalixAgent.Tools.Web do
     urls = parse_urls(args)
     if urls == [], do: raise("web.read_pages: urls array cannot be empty")
 
-    urls =
-      urls
-      |> Enum.take(@exa_max_urls_per_request)
-      |> Enum.reject(&WebSearchGrounding.citation_host?(URI.parse(&1).host))
-
-    if urls == [], do: raise("web.read_pages: Google Search citation links are display-only")
-
+    urls = Enum.take(urls, @exa_max_urls_per_request)
     opts = [deadline_ms: ctx[:tool_deadline_ms]]
 
     case SystemsRuntime.get_env(:salix_agent, :exa_api_key) do

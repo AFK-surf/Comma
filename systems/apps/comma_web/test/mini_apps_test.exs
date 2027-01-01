@@ -1221,33 +1221,8 @@ defmodule CommaWeb.MiniAppsTest do
     refute_received {:search, _, _}
   end
 
-  test "Mini Apps keep Exa and reject Google before either provider gets the query", ctx do
-    tenant = SalixAgent.AccountPool.platform_tenant()
-
-    {:ok, profile} =
-      SalixAgent.AccountPool.create(tenant, %{
-        "credential_kind" => "provider_api_key",
-        "source" => "cloudflare-ai-gateway",
-        "api_key" => "cf-grounding-test-000000",
-        "base_url" =>
-          "https://gateway.ai.cloudflare.com/v1/acct/gw/google-vertex-ai/v1/projects/example/locations/global",
-        "protocol" => "anthropic"
-      })
-
-    on_exit(fn -> SalixAgent.AccountPool.delete(tenant, profile["id"], profile["version"]) end)
-
+  test "Mini Apps reject unsupported search providers before sending the query", ctx do
     search_provider!()
-    owner = self()
-
-    put_envs!([
-      {:salix_agent, :web_search_provider, :vertex_grounding},
-      {:salix_agent, :web_grounding_plug,
-       fn conn ->
-         send(owner, :vertex)
-         Plug.Conn.send_resp(conn, 500, "")
-       end}
-    ])
-
     app = create_app!(ctx)
     assert {:ok, _} = CommaWeb.MiniAppPort.deploy(deploy_ctx(ctx, app, "key-v1"), files!(ctx.tmp))
     grants = "/v1/comma/workspaces/#{ctx.workspace.id}/apps/#{app["id"]}/grants"
@@ -1263,15 +1238,9 @@ defmodule CommaWeb.MiniAppsTest do
     assert_received {:search, _, _}
 
     assert %{status: 403, body: %{"error" => "unsupported"}} =
-             req(ctx, :post, path, ctx.ann, %{"query" => "Comma", "provider" => "google"}, via)
-
-    put_envs!([{:comma_core, :mini_app_web_search_provider, :vertex_grounding}])
-
-    assert %{status: 403, body: %{"error" => "unsupported"}} =
-             req(ctx, :post, path, ctx.ann, %{"query" => "Comma"}, via)
+             req(ctx, :post, path, ctx.ann, %{"query" => "Comma", "provider" => "other"}, via)
 
     refute_received {:search, _, _}
-    refute_received :vertex
   end
 
   test "web search returns a bounded error when the provider fails or is not configured", ctx do

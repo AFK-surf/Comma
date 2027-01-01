@@ -2820,7 +2820,6 @@ test("the send failure and the model failure print the same notice card", async 
                 firstActionInset:
                   (actions.querySelector("button")?.getBoundingClientRect().left ??
                     Number.NaN) - copyRect.left,
-                iconToCopy: iconRect.top - copyRect.top,
                 labels: Array.from(actions.querySelectorAll("button"), (button) =>
                   button.textContent?.trim()
                 ),
@@ -2847,6 +2846,10 @@ test("the send failure and the model failure print the same notice card", async 
           width: cardRect.width,
         },
         height: cardRect.height,
+        iconToFirstLine: copyRect
+          ? (iconRect.top + iconRect.bottom) / 2 -
+            (copyRect.top + Number.parseFloat(style.lineHeight) / 2)
+          : null,
         // How far the copy sits inside the card's padding box: never negative
         // when the card grows with its copy instead of clipping it.
         copyInset: copyRect
@@ -2882,9 +2885,10 @@ test("the send failure and the model failure print the same notice card", async 
   expect(sendFailure.actions).toMatchObject({ labels: ["Retry", "Discard"] });
   expect(sendFailure.actions?.copyGap).toBeCloseTo(2, 1);
   expect(sendFailure.actions?.bottomInset).toBeCloseTo(9, 1);
-  // The icon pins to the copy's line instead of centring on the two rows, and
+  // The icon centres on the copy's line instead of centring on the two rows, and
   // the leading Retry button starts where the copy does.
-  expect(sendFailure.actions?.iconToCopy).toBeCloseTo(0, 1);
+  expect(sendFailure.iconToFirstLine).toBeCloseTo(0, 1);
+  expect(modelFailure.iconToFirstLine).toBeCloseTo(0, 1);
   expect(sendFailure.actions?.firstActionInset).toBeCloseTo(0, 1);
 
   // Avatars communicate active participants. Once the row becomes a failure
@@ -2928,6 +2932,11 @@ test("the send failure and the model failure print the same notice card", async 
     };
   });
   expect(wrappedGeometry.cardHeight).toBeGreaterThan(modelFailure.height);
+  // Plain copy of several lines leaves the icon on the first one.
+  const wrappedFailure = await readNoticeCard(
+    '.comma-ai-activity[data-status="failed"] .comma-ai-activity-summary-shell'
+  );
+  expect(wrappedFailure.iconToFirstLine).toBeCloseTo(0, 1);
   expect(wrappedGeometry.slotHeight).toBeCloseTo(wrappedGeometry.cardHeight, 1);
   expect(wrappedGeometry.slotBottom).toBeGreaterThanOrEqual(wrappedGeometry.cardBottom);
 });

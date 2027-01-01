@@ -29,39 +29,110 @@ WITH
     '',
     m.body_text
   ) AS existing_body,
-  if(
-    existing_body != '',
-    existing_body,
-    if(
-      source_payload != '' AND (JSONLength(source_payload, 'blocks') > 0 OR JSONLength(source_payload, 'attachments') > 0),
-      trimBoth(
-        arrayStringConcat(
-          arrayDistinct(
-            arrayFilter(
-              x -> x != '' AND (final_text = '' OR position(final_text, x) = 0),
-              arrayConcat(
-                arrayMap(
-                  x -> JSONExtractString(concat('{"v":"', x, '"}'), 'v'),
-                  extractAll(
-                    ifNull(JSONExtractRaw(source_payload, 'blocks'), ''),
-                    '"(?:text|alt_text|title|subtitle|body|subtext|description|label|hint|placeholder|fallback|pretext|status)":"((?:[^"\\\\]|\\\\.)*)"'
-                  )
-                ),
-                arrayMap(
-                  x -> JSONExtractString(concat('{"v":"', x, '"}'), 'v'),
-                  extractAll(
-                    ifNull(JSONExtractRaw(source_payload, 'attachments'), ''),
-                    '"(?:text|alt_text|title|subtitle|body|subtext|description|label|hint|placeholder|fallback|pretext|status|value|author_name|footer)":"((?:[^"\\\\]|\\\\.)*)"'
-                  )
-                )
-              )
+  '^(?:[\\s\\p{Z}]|\\x{0085}|\\x{FEFF})+|(?:[\\s\\p{Z}]|\\x{0085}|\\x{FEFF})+$' AS ws_re,
+  ifNull(JSONExtractRaw(source_payload, 'blocks'), '') AS blocks_raw,
+  ifNull(JSONExtractRaw(source_payload, 'attachments'), '') AS att_raw,
+  JSONExtractArrayRaw(source_payload, 'attachments') AS att_arr,
+  arrayFlatten(arrayMap(att -> JSONExtractArrayRaw(att, 'fields'), att_arr)) AS att_fields,
+  arrayDistinct(
+    arrayFilter(
+      x -> x != '' AND (final_text = '' OR position(final_text, x) = 0),
+      arrayMap(
+        x -> replaceRegexpAll(x, ws_re, ''),
+        arrayConcat(
+          arrayMap(
+            x -> JSONExtractString(concat('{"v":"', x, '"}'), 'v'),
+            extractAll(
+              blocks_raw,
+              '(?:^|[{,])\\s*"(?:text|alt_text|title|subtitle|body|subtext|description|label|hint|placeholder|fallback|pretext|status)"\\s*:\\s*"((?:[^"\\\\]|\\\\.)*)"'
             )
           ),
-          ' '
+          arrayFlatten(
+            arrayMap(
+              att -> [
+                if(JSONType(att, 'pretext') = 'String', JSONExtractString(att, 'pretext'), ''),
+                if(JSONType(att, 'author_name') = 'String', JSONExtractString(att, 'author_name'), ''),
+                if(JSONType(att, 'title') = 'String', JSONExtractString(att, 'title'), ''),
+                if(JSONType(att, 'subtitle') = 'String', JSONExtractString(att, 'subtitle'), ''),
+                if(JSONType(att, 'text') = 'String', JSONExtractString(att, 'text'), ''),
+                if(JSONType(att, 'body') = 'String', JSONExtractString(att, 'body'), ''),
+                if(JSONType(att, 'subtext') = 'String', JSONExtractString(att, 'subtext'), ''),
+                if(JSONType(att, 'description') = 'String', JSONExtractString(att, 'description'), ''),
+                if(JSONType(att, 'label') = 'String', JSONExtractString(att, 'label'), ''),
+                if(JSONType(att, 'hint') = 'String', JSONExtractString(att, 'hint'), ''),
+                if(JSONType(att, 'placeholder') = 'String', JSONExtractString(att, 'placeholder'), ''),
+                if(JSONType(att, 'status') = 'String', JSONExtractString(att, 'status'), ''),
+                if(JSONType(att, 'fallback') = 'String', JSONExtractString(att, 'fallback'), ''),
+                if(JSONType(att, 'footer') = 'String', JSONExtractString(att, 'footer'), '')
+              ],
+              att_arr
+            )
+          ),
+          arrayFlatten(
+            arrayMap(
+              f -> [
+                if(JSONType(f, 'title') = 'String', JSONExtractString(f, 'title'), ''),
+                if(JSONType(f, 'value') = 'String', JSONExtractString(f, 'value'), '')
+              ],
+              att_fields
+            )
+          ),
+          arrayMap(
+            x -> JSONExtractString(concat('{"v":"', x, '"}'), 'v'),
+            extractAll(
+              att_raw,
+              '(?:^|[{,])\\s*"(?:text|alt_text|title|subtitle|body|subtext|description|label|hint|placeholder|fallback|pretext|status|author_name|footer)"\\s*:\\s*"((?:[^"\\\\]|\\\\.)*)"'
+            )
+          ),
+          arrayMap(
+            obj -> multiIf(
+              JSONType(obj, 'type') = 'String' AND JSONExtractString(obj, 'type') = 'user' AND JSONType(obj, 'user_id') = 'String' AND replaceRegexpAll(JSONExtractString(obj, 'user_id'), ws_re, '') != '',
+                concat('<@', replaceRegexpAll(JSONExtractString(obj, 'user_id'), ws_re, ''), '>'),
+              JSONType(obj, 'type') = 'String' AND JSONExtractString(obj, 'type') = 'channel' AND JSONType(obj, 'channel_id') = 'String' AND replaceRegexpAll(JSONExtractString(obj, 'channel_id'), ws_re, '') != '',
+                concat('<#', replaceRegexpAll(JSONExtractString(obj, 'channel_id'), ws_re, ''), '>'),
+              JSONType(obj, 'type') = 'String' AND JSONExtractString(obj, 'type') = 'usergroup' AND JSONType(obj, 'usergroup_id') = 'String' AND replaceRegexpAll(JSONExtractString(obj, 'usergroup_id'), ws_re, '') != '',
+                concat('<!subteam^', replaceRegexpAll(JSONExtractString(obj, 'usergroup_id'), ws_re, ''), '>'),
+              JSONType(obj, 'type') = 'String' AND JSONExtractString(obj, 'type') = 'broadcast' AND JSONType(obj, 'range') = 'String' AND replaceRegexpAll(JSONExtractString(obj, 'range'), ws_re, '') != '',
+                concat('<!', replaceRegexpAll(JSONExtractString(obj, 'range'), ws_re, ''), '>'),
+              JSONType(obj, 'type') = 'String' AND JSONExtractString(obj, 'type') = 'emoji' AND JSONType(obj, 'name') = 'String' AND replaceRegexpAll(JSONExtractString(obj, 'name'), ws_re, '') != '',
+                concat(':', replaceRegexpAll(JSONExtractString(obj, 'name'), ws_re, ''), ':'),
+              JSONType(obj, 'type') = 'String' AND JSONExtractString(obj, 'type') = 'link' AND (JSONType(obj, 'text') != 'String' OR replaceRegexpAll(JSONExtractString(obj, 'text'), ws_re, '') = '') AND JSONType(obj, 'url') = 'String',
+                replaceRegexpAll(JSONExtractString(obj, 'url'), ws_re, ''),
+              ''
+            ),
+            extractAll(
+              concat(blocks_raw, ' ', att_raw),
+              '\\{(?:[^{}"]|"(?:[^"\\\\]|\\\\.)*"|"style"\\s*:\\s*\\{[^{}]*\\})*\\}'
+            )
+          )
         )
-      ),
-      ''
+      )
     )
+  ) AS projected_fragments,
+  if(
+    source_payload != '' AND (JSONLength(source_payload, 'blocks') > 0 OR JSONLength(source_payload, 'attachments') > 0),
+    substringUTF8(arrayStringConcat(projected_fragments, ' '), 1, 64000),
+    ''
+  ) AS projected_body_text,
+  arrayFilter(l -> l != '', splitByChar('\n', arrayStringConcat(projected_fragments, '\n'))) AS legit_lines,
+  splitByChar('\n', existing_body) AS existing_lines,
+  if(
+    existing_body != '' AND (
+      JSONLength(source_payload, 'attachments') = 0
+      OR existing_body = projected_body_text
+      OR (
+        lengthUTF8(existing_body) < 64000
+        AND arrayAll(l -> l = '' OR has(legit_lines, l), existing_lines)
+      )
+      OR (
+        lengthUTF8(existing_body) >= 64000
+        AND length(existing_lines) > 0
+        AND arrayAll(l -> l = '' OR has(legit_lines, l), arraySlice(existing_lines, 1, greatest(length(existing_lines) - 1, 0)))
+        AND (existing_lines[length(existing_lines)] = '' OR arrayExists(legit -> startsWith(legit, existing_lines[length(existing_lines)]), legit_lines))
+      )
+    ),
+    existing_body,
+    projected_body_text
   ) AS final_body_text
 SELECT m.tenant_id, m.workspace_id, m.channel_id, m.message_ts_us,
        m.message_ts, m.thread_ts, m.actor_id, m.actor_kind,

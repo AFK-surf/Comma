@@ -1920,13 +1920,16 @@ fn wb_parse_hex(typed : String) -> Option[String] {
 
 ///|
 /// Renders `[24x24 thumb] title ×` pills in the chat composer for staged `DraftBoardSelection` items.
-pub fn whiteboard_selection_pills_node(shell : view::View, m : comma_app_state::AppModel, thread : String) -> Unit {
+pub fn whiteboard_selection_pills_node(shell : view::View, m : comma_app_state::AppModel, thread : String, hidden~ : () -> Bool = fn() { false }) -> Unit {
   shell.show(fn() { m.board_selections_for(thread).length() > 0 }, at_once=true, fn(strip : view::View) -> Unit {
     let _ = strip
     .row(view::Live::Is(true))
     .wraps(view::Live::Is(Some(comma_tokens::space_xs)))
     .gap(view::Live::Is(comma_tokens::space_sm))
     .padding(view::Live::Is((comma_tokens::space_xs, comma_tokens::space_md, comma_tokens::space_xs, comma_tokens::space_xs)))
+    .alpha(view::Live::By(fn() { if hidden() { 0.0 } else { 1.0 } }))
+    .points(view::Live::By(fn() { !hidden() }))
+    .presses(view::Live::By(fn() { !hidden() }))
     .says(view::Live::Is(Some(view::said(view::Role::Group, label="whiteboard-selection-pills"))))
     strip.each(
       fn() { m.board_selections_for(thread) },

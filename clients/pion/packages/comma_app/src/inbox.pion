@@ -1733,16 +1733,11 @@ pub fn conversation_pane(parent : view::View, f : Frame, id : String, stepper~ :
     let box = composer_zone(page, fn(s : String) {
       follow_send(ts)
       m.act(comma_app_state::AppAction::SendTo(id, s))
-    }, above=fn(v : view::View) { chat_dock_node(v, m, id, fn() { m.thread_messages(id) }, f.layer) }, model=m, thread=id)
+    }, above=fn(v : view::View) { chat_dock_node(v, m, id, fn() { m.thread_messages(id) }, f.layer) }, drops=fn() { held.get() }, model=m, thread=id)
     goes_with_middle(box)
     if arrives {
       request_arrival(box)
     }
-    // (the drop's overlay over the whole conversation while files are held over it)
-    let _ = page.box(fn(ov : view::View) -> Unit {
-      let _ = ov.over(view::Live::Is(true), edges=(Some(0.0), Some(0.0), Some(0.0), Some(0.0))).points(view::Live::Is(false))
-      let _ = comma_ui::drop_overlay_node(ov, fn() { held.get() }, fn() { msg("ui_ai_drop_anything_here") }, fn() { msg("chat_attachments_go_with_next") })
-    })
   })
 }
 

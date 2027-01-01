@@ -428,7 +428,7 @@ fn cc_client_body(b : comma_bridge::Bridge) -> json::Json {
       ("localePreference", json::Json::str(cc_locale(b))),
       ("defaultHomeView", json::Json::str(m.pref("defaultHomeView", "home"))),
     ]
-    for k in ["sessionHistoryEnabled", "computerUseScreenEnabled", "condensedWorkspaceSettingsVisible", "voiceLabsEnabled", "peopleEnabled", "personalMeetingBotEnabled", "quickControlComputerEnabled", "quickControlComputerDryRun", comma_app_state::quick_cua_unrestricted_pref, "meetingHideRecorder", "slashNewTaskRemember", "spaceIconsFilled", "routerProfileNoticeSeen"] {
+    for k in ["sessionHistoryEnabled", "computerUseScreenEnabled", "condensedWorkspaceSettingsVisible", "voiceLabsEnabled", "peopleEnabled", comma_app_state::onboarding_v2_pref, "personalMeetingBotEnabled", "quickControlComputerEnabled", "quickControlComputerDryRun", comma_app_state::quick_cua_unrestricted_pref, "meetingHideRecorder", "slashNewTaskRemember", "spaceIconsFilled", "routerProfileNoticeSeen"] {
       pairs.push((k, flag(k, false)))
     }
     for k in ["meetingSmartSummary", "requestSound", comma_app_state::usage_analytics_pref] {
@@ -497,7 +497,7 @@ fn cc_accel(v : json::Json, quick~ : Bool = false) -> String {
 pub fn cc_apply_client(b : comma_bridge::Bridge, p : json::Json) -> Unit {
   let m = b.model
   let flags : Array[(String, String)] = []
-  for k in ["sessionHistoryEnabled", "computerUseScreenEnabled", "condensedWorkspaceSettingsVisible", "voiceLabsEnabled", "peopleEnabled", "personalMeetingBotEnabled", "quickControlComputerEnabled", "quickControlComputerDryRun", "meetingHideRecorder", "meetingSmartSummary", "requestSound", "slashNewTaskRemember", "spaceIconsFilled"] {
+  for k in ["sessionHistoryEnabled", "computerUseScreenEnabled", "condensedWorkspaceSettingsVisible", "voiceLabsEnabled", "peopleEnabled", comma_app_state::onboarding_v2_pref, "personalMeetingBotEnabled", "quickControlComputerEnabled", "quickControlComputerDryRun", "meetingHideRecorder", "meetingSmartSummary", "requestSound", "slashNewTaskRemember", "spaceIconsFilled"] {
     flags.push((k, k))
   }
   cc_set_flags(b, p, flags)

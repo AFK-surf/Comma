@@ -37,7 +37,7 @@ defmodule SalixStore.HomeWidgets do
   @full_width_sizes ~w(medium large)
   @phases ~w(working pinned done archived)
   @placement_owners ~w(user agent)
-  @ephemeral_seed_keys ["default:weather", "default:next_holiday", "app:monoid"]
+  @ephemeral_seed_keys ["default:weather", "default:next_holiday", "app:monoid", "app:slack"]
 
   @doc "Single source of truth for system-managed live-projected onboarding seed keys."
   @spec ephemeral_seed_keys() :: [String.t()]
@@ -1298,9 +1298,11 @@ defmodule SalixStore.HomeWidgets do
                   else: existing_row.col || 0
 
               ephemeral_unedited? =
-                existing_row.seed_key in @ephemeral_seed_keys and
-                  (existing_row.view_rev || 1) <= 1 and
-                  is_nil(existing_row.ui_ref)
+                system_refreshed_slack?(existing_row) or
+                  (existing_row.seed_key in @ephemeral_seed_keys and
+                     ((existing_row.view_rev || 1) <= 1 or
+                        existing_row.state_json["_ephemeral_view_rev"] == existing_row.view_rev) and
+                     is_nil(existing_row.ui_ref))
 
               # Put back, it has what was done in it, and what is said of it now.
               # For untouched ephemeral preset cards, never persist client-echoed
@@ -1339,7 +1341,9 @@ defmodule SalixStore.HomeWidgets do
                 end
 
               restored_ui_ref =
-                if ephemeral_unedited?, do: nil, else: ui_ref || existing_row.ui_ref
+                if ephemeral_unedited?,
+                  do: existing_row.ui_ref,
+                  else: ui_ref || existing_row.ui_ref
 
               restored_loop_id = loop_id || existing_row.loop_id
               restored_schedule_id = schedule_id || existing_row.schedule_id
@@ -1938,7 +1942,10 @@ defmodule SalixStore.HomeWidgets do
                   incoming_state = Keyword.get(updates, :state_json) || %{}
 
                   allowed_patch =
-                    Map.take(incoming_state, ~w(kept removed_at _refreshed_at _ephemeral_view_rev))
+                    Map.take(
+                      incoming_state,
+                      ~w(kept removed_at _refreshed_at _ephemeral_view_rev)
+                    )
 
                   Keyword.put(
                     updates,
@@ -6376,4 +6383,12 @@ defmodule SalixStore.HomeWidgets do
   defp maybe_put(map, key, val), do: Map.put(map, key, val)
 
   defp now_ms, do: SystemsClock.system_time(:millisecond)
+  def system_refreshed_slack?(%Row{} = row), do: system_refreshed_slack?(to_map(row))
+
+  def system_refreshed_slack?(%{"seed_key" => "app:slack"} = w) do
+    is_nil(w["loop_id"]) and is_nil(w["schedule_id"]) and is_nil(w["source_conversation_id"]) and
+      String.starts_with?(w["source_message_id"] || "", "widget_refresh:#{w["id"]}:")
+  end
+
+  def system_refreshed_slack?(_), do: false
 end

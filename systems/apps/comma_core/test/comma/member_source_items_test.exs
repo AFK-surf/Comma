@@ -4726,4 +4726,471 @@ defmodule Comma.MemberSourceItemsTest do
     assert changed_def.changed_at == t2
     assert is_nil(changed_def.attention)
   end
+
+  test "incremental record merges current_keys, removes deleted threads, replaces updated threads, and preserves monotonic syncCursor" do
+    {profile, _workspace} = profile_fixture!()
+
+    Repo.get!(RecommendationProfile, profile.id)
+    |> Ecto.Changeset.change(sources: [%{"connectionId" => "src_gmail", "enabled" => true}])
+    |> Repo.update!()
+
+    t0 = SystemsClock.utc_now()
+    t0_ms = DateTime.to_unix(t0, :millisecond)
+
+    gmail_item = fn key, tid, mid, subject ->
+      %{
+        "item_key" => key,
+        "toolkit" => "gmail",
+        "app" => "Gmail",
+        "url" => "https://mail.google.com/mail/?authuser=alex%40example.com#inbox/" <> mid,
+        "title" => subject,
+        "excerpt" => subject,
+        "context" => %{"text" => subject},
+        "prompt_context" => subject,
+        "relationship" => "awaiting_your_reply",
+        "facts" => %{"messageTimestamp" => DateTime.to_iso8601(t0)},
+        "provider_ids" => %{"threadId" => tid, "messageId" => mid}
+      }
+    end
+
+    # 1. Baseline full sync with 2 threads and syncCursor
+    assert {:ok, %{new: 0, changed: 0}} =
+             MemberSourceItems.record(
+               profile.id,
+               %{
+                 collected: %{
+                   "src_gmail" => %{
+                     "toolkit" => "gmail",
+                     "app" => "Gmail",
+                     "bound" => %{"truncated" => false},
+                     "sync_cursor" => %{
+                       "gmailHistoryId" => "500",
+                       "mailbox" => "alex@example.com",
+                       "fullSyncAt" => t0_ms
+                     },
+                     "items" => [
+                       gmail_item.("k1", "t1", "m1", "Thread 1"),
+                       gmail_item.("k2", "t2", "m2", "Thread 2")
+                     ]
+                   }
+                 }
+               },
+               ["src_gmail"],
+               t0
+             )
+
+    assert MemberSourceItems.sync_cursors(profile.id) == %{
+             "src_gmail" => %{
+               "gmailHistoryId" => "500",
+               "mailbox" => "alex@example.com",
+               "fullSyncAt" => t0_ms
+             }
+           }
+
+    # 2. Incremental sync adds k3 without losing k1/k2, and refuses to regress historyId
+    t1 = DateTime.add(t0, 60, :second)
+
+    assert {:ok, %{new: 1, changed: 0}} =
+             MemberSourceItems.record(
+               profile.id,
+               %{
+                 collected: %{
+                   "src_gmail" => %{
+                     "toolkit" => "gmail",
+                     "app" => "Gmail",
+                     "bound" => %{"truncated" => false},
+                     "incremental" => true,
+                     "removed_thread_ids" => [],
+                     "sync_cursor" => %{
+                       "gmailHistoryId" => "450",
+                       "mailbox" => "alex@example.com",
+                       "fullSyncAt" => t0_ms
+                     },
+                     "items" => [gmail_item.("k3", "t3", "m3", "Thread 3")]
+                   }
+                 }
+               },
+               ["src_gmail"],
+               t1
+             )
+
+    [state_after_add] = MemberSourceItems.states(profile.id)
+    assert state_after_add.current_keys == ["k3", "k1", "k2"]
+    assert state_after_add.bound["syncCursor"]["gmailHistoryId"] == "500"
+
+    # Give k2 an active waiting attention so we can verify replacement withdraws it.
+    from(i in MemberSourceItem,
+      where: i.profile_id == ^profile.id and i.source_id == "src_gmail" and i.item_key == "k2"
+    )
+    |> Repo.update_all(
+      set: [
+        baseline: false,
+        attention: %{"outcome" => "waiting", "next_at" => t0_ms + 3_600_000}
+      ]
+    )
+
+    # 3. Incremental sync removes t1 and updates t2 with a new message key k2_v2
+    t2 = DateTime.add(t0, 120, :second)
+
+    assert {:ok, %{new: 1, changed: 0}} =
+             MemberSourceItems.record(
+               profile.id,
+               %{
+                 collected: %{
+                   "src_gmail" => %{
+                     "toolkit" => "gmail",
+                     "app" => "Gmail",
+                     "bound" => %{"truncated" => false},
+                     "incremental" => true,
+                     "removed_thread_ids" => ["t1"],
+                     "sync_cursor" => %{
+                       "gmailHistoryId" => "520",
+                       "mailbox" => "alex@example.com",
+                       "fullSyncAt" => t0_ms
+                     },
+                     "items" => [gmail_item.("k2_v2", "t2", "m2_v2", "Thread 2 reply")]
+                   }
+                 }
+               },
+               ["src_gmail"],
+               t2
+             )
+
+    [state_after_rem] = MemberSourceItems.states(profile.id)
+    assert state_after_rem.current_keys == ["k2_v2", "k3"]
+    assert state_after_rem.bound["syncCursor"]["gmailHistoryId"] == "520"
+
+    replaced_k2 =
+      Repo.one!(
+        from(i in MemberSourceItem,
+          where: i.profile_id == ^profile.id and i.source_id == "src_gmail" and i.item_key == "k2"
+        )
+      )
+
+    assert replaced_k2.attention["quiet_hold_until"] == 0
+
+    # 4. sync_cursors/2 omits states past the retention period (about to be treated as baseline).
+    past_retention = DateTime.add(t2, (MemberSourceItems.retention_days() + 1) * 86_400, :second)
+    assert MemberSourceItems.sync_cursors(profile.id, past_retention) == %{}
+  end
+
+  test "Outlook syncCursor validation, removed_message_ids precision, calendar preservation, and conversation replacement" do
+    {profile, _workspace} = profile_fixture!()
+
+    Repo.get!(RecommendationProfile, profile.id)
+    |> Ecto.Changeset.change(sources: [%{"connectionId" => "src_outlook", "enabled" => true}])
+    |> Repo.update!()
+
+    t0 = SystemsClock.utc_now()
+    t0_ms = DateTime.to_unix(t0, :millisecond)
+
+    valid_delta_1 =
+      "https://graph.microsoft.com/v1.0/me/mailFolders/inbox/messages/delta?$deltatoken=tok1"
+
+    valid_delta_2 =
+      "https://graph.microsoft.com/v1.0/me/mailFolders/inbox/messages/delta?$deltatoken=tok2"
+
+    valid_delta_3 =
+      "https://graph.microsoft.com/v1.0/me/mailFolders/inbox/messages/delta?$deltatoken=tok3"
+
+    outlook_mail = fn key, tid, mid, subject ->
+      %{
+        "item_key" => key,
+        "toolkit" => "outlook",
+        "app" => "Outlook",
+        "url" => "https://outlook.office.com/mail/id/" <> mid,
+        "title" => subject,
+        "excerpt" => subject,
+        "context" => %{"text" => subject},
+        "prompt_context" => subject,
+        "relationship" => "your_recent_inbox_and_upcoming_events",
+        "facts" => %{"messageTimestamp" => DateTime.to_iso8601(t0)},
+        "provider_ids" => %{"threadId" => tid, "messageId" => mid}
+      }
+    end
+
+    outlook_event = fn key, eid, subject ->
+      %{
+        "item_key" => key,
+        "toolkit" => "outlook",
+        "app" => "Outlook",
+        "url" => "https://outlook.office.com/calendar/item/" <> eid,
+        "title" => subject,
+        "excerpt" => subject,
+        "context" => %{"text" => subject},
+        "prompt_context" => subject,
+        "relationship" => "your_recent_inbox_and_upcoming_events",
+        "facts" => %{
+          "kind" => "event",
+          "start" => %{"dateTime" => DateTime.to_iso8601(DateTime.add(t0, 3_600, :second))},
+          "end" => %{"dateTime" => DateTime.to_iso8601(DateTime.add(t0, 5_400, :second))}
+        },
+        "provider_ids" => %{"eventId" => eid}
+      }
+    end
+
+    # 1. Baseline full sync with 2 messages on same conversation (different messageIds), 1 other thread, and 1 calendar event.
+    assert {:ok, %{new: 0, changed: 0}} =
+             MemberSourceItems.record(
+               profile.id,
+               %{
+                 collected: %{
+                   "src_outlook" => %{
+                     "toolkit" => "outlook",
+                     "app" => "Outlook",
+                     "bound" => %{"truncated" => false},
+                     "sync_cursor" => %{
+                       "outlookDeltaLink" => valid_delta_1,
+                       "userId" => "graph-user-1",
+                       "fullSyncAt" => t0_ms
+                     },
+                     "items" => [
+                       outlook_mail.("k_m1", "conv-1", "m1", "Conv 1 Old"),
+                       outlook_mail.("k_m2", "conv-1", "m2", "Conv 1 Keep"),
+                       outlook_mail.("k_m3", "conv-2", "m3", "Conv 2"),
+                       outlook_event.("k_ev1", "ev-1", "Design Review")
+                     ]
+                   }
+                 }
+               },
+               ["src_outlook"],
+               t0
+             )
+
+    assert MemberSourceItems.sync_cursors(profile.id) == %{
+             "src_outlook" => %{
+               "outlookDeltaLink" => valid_delta_1,
+               "userId" => "graph-user-1",
+               "fullSyncAt" => t0_ms
+             }
+           }
+
+    # Give k_m1 and k_m3 active waiting attention to verify withdrawal on removal/replacement.
+    from(i in MemberSourceItem,
+      where:
+        i.profile_id == ^profile.id and i.source_id == "src_outlook" and
+          i.item_key in ["k_m1", "k_m3", "k_ev1"]
+    )
+    |> Repo.update_all(
+      set: [
+        baseline: false,
+        attention: %{"outcome" => "waiting", "next_at" => t0_ms + 3_600_000}
+      ]
+    )
+
+    # 2. Invalid Outlook delta URLs are rejected and preserve prior valid cursor on incremental sync.
+    invalid_urls = [
+      "http://graph.microsoft.com/v1.0/me/mailFolders/inbox/messages/delta?$deltatoken=x",
+      "https://evil.example.com/v1.0/me/mailFolders/inbox/messages/delta?$deltatoken=x",
+      "https://user:pass@graph.microsoft.com/v1.0/me/mailFolders/inbox/messages/delta?$deltatoken=x",
+      "https://graph.microsoft.com/v1.0/me/../admin/messages/delta?$deltatoken=x",
+      "https://graph.microsoft.com/v1.0/me/sendMail",
+      "https://graph.microsoft.com/v1.0/me/mailFolders/inbox/messages/delta?$deltatoken=x#frag",
+      "https://graph.microsoft.com/v1.0/me\\mailFolders/inbox/messages/delta?$deltatoken=x",
+      "https://graph.microsoft.com/v1.0/me/mailFolders/inbox/messages/delta?$deltatoken=bad token",
+      "https://graph.microsoft.com/v1.0/me/mailFolders/inbox/messages/delta?$deltatoken=" <>
+        String.duplicate("a", 4_100)
+    ]
+
+    Enum.with_index(invalid_urls, 1)
+    |> Enum.each(fn {bad_url, idx} ->
+      t_bad = DateTime.add(t0, idx * 10, :second)
+
+      assert {:ok, %{new: 0, changed: 0}} =
+               MemberSourceItems.record(
+                 profile.id,
+                 %{
+                   collected: %{
+                     "src_outlook" => %{
+                       "toolkit" => "outlook",
+                       "app" => "Outlook",
+                       "bound" => %{"truncated" => false},
+                       "incremental" => true,
+                       "sync_cursor" => %{
+                         "outlookDeltaLink" => bad_url,
+                         "userId" => "graph-user-1",
+                         "fullSyncAt" => t0_ms
+                       },
+                       "items" => []
+                     }
+                   }
+                 },
+                 ["src_outlook"],
+                 t_bad
+               )
+
+      assert MemberSourceItems.sync_cursors(profile.id, t_bad)["src_outlook"]["outlookDeltaLink"] ==
+               valid_delta_1
+    end)
+
+    # 3. Incremental sync with removed_message_ids: withdraws ONLY m1, keeps sibling m2 in conv-1, keeps conv-2 and calendar event k_ev1.
+    t1 = DateTime.add(t0, 120, :second)
+    t1_ms = DateTime.to_unix(t1, :millisecond)
+
+    assert {:ok, %{new: 0, changed: 0}} =
+             MemberSourceItems.record(
+               profile.id,
+               %{
+                 collected: %{
+                   "src_outlook" => %{
+                     "toolkit" => "outlook",
+                     "app" => "Outlook",
+                     "bound" => %{"truncated" => false},
+                     "incremental" => true,
+                     "removed_message_ids" => ["m1"],
+                     "sync_cursor" => %{
+                       "outlookDeltaLink" => valid_delta_2,
+                       "userId" => "graph-user-1",
+                       "fullSyncAt" => t1_ms
+                     },
+                     "items" => []
+                   }
+                 }
+               },
+               ["src_outlook"],
+               t1
+             )
+
+    [state_after_rm] = MemberSourceItems.states(profile.id)
+    assert state_after_rm.current_keys == ["k_m2", "k_m3", "k_ev1"]
+    assert state_after_rm.bound["syncCursor"]["outlookDeltaLink"] == valid_delta_2
+    # Incremental merge preserves original fullSyncAt for the same userId.
+    assert state_after_rm.bound["syncCursor"]["fullSyncAt"] == t0_ms
+
+    m1_row =
+      Repo.one!(
+        from(i in MemberSourceItem,
+          where: i.profile_id == ^profile.id and i.item_key == "k_m1"
+        )
+      )
+
+    ev1_row =
+      Repo.one!(
+        from(i in MemberSourceItem,
+          where: i.profile_id == ^profile.id and i.item_key == "k_ev1"
+        )
+      )
+
+    assert m1_row.attention["quiet_hold_until"] == 0
+    assert ev1_row.attention["outcome"] == "waiting"
+    refute ev1_row.attention["quiet_hold_until"] == 0
+
+    # 4. Incremental new message on existing conversation conv-2 replaces k_m3, withdraws k_m3 attention, keeps k_ev1 intact.
+    t2 = DateTime.add(t0, 180, :second)
+
+    assert {:ok, %{new: 1, changed: 0}} =
+             MemberSourceItems.record(
+               profile.id,
+               %{
+                 collected: %{
+                   "src_outlook" => %{
+                     "toolkit" => "outlook",
+                     "app" => "Outlook",
+                     "bound" => %{"truncated" => false},
+                     "incremental" => true,
+                     "sync_cursor" => %{
+                       "outlookDeltaLink" => valid_delta_3,
+                       "userId" => "graph-user-1",
+                       "fullSyncAt" => t0_ms
+                     },
+                     "items" => [outlook_mail.("k_m3_v2", "conv-2", "m3_v2", "Conv 2 Reply")]
+                   }
+                 }
+               },
+               ["src_outlook"],
+               t2
+             )
+
+    [state_after_reply] = MemberSourceItems.states(profile.id)
+    assert state_after_reply.current_keys == ["k_m3_v2", "k_m2", "k_ev1"]
+    assert state_after_reply.bound["syncCursor"]["outlookDeltaLink"] == valid_delta_3
+    assert state_after_reply.bound["syncCursor"]["fullSyncAt"] == t0_ms
+
+    m3_row =
+      Repo.one!(
+        from(i in MemberSourceItem,
+          where: i.profile_id == ^profile.id and i.item_key == "k_m3"
+        )
+      )
+
+    assert m3_row.attention["quiet_hold_until"] == 0
+
+    # 5. Full sync without a valid sync_cursor (e.g. Outlook mail failed, only calendar succeeded) clears stale outlookDeltaLink.
+    t3 = DateTime.add(t0, 240, :second)
+
+    assert {:ok, _} =
+             MemberSourceItems.record(
+               profile.id,
+               %{
+                 collected: %{
+                   "src_outlook" => %{
+                     "toolkit" => "outlook",
+                     "app" => "Outlook",
+                     "bound" => %{"truncated" => false},
+                     "incremental" => false,
+                     "items" => [outlook_event.("k_ev1", "ev-1", "Design Review")]
+                   }
+                 }
+               },
+               ["src_outlook"],
+               t3
+             )
+
+    [state_after_degraded_full] = MemberSourceItems.states(profile.id)
+    refute Map.has_key?(state_after_degraded_full.bound, "syncCursor")
+    assert MemberSourceItems.sync_cursors(profile.id, t3) == %{}
+
+    # 6. Cross-type cursor transition (e.g. Outlook -> Gmail shape) safely replaces without crashing.
+    t4 = DateTime.add(t0, 300, :second)
+
+    assert {:ok, _} =
+             MemberSourceItems.record(
+               profile.id,
+               %{
+                 collected: %{
+                   "src_outlook" => %{
+                     "toolkit" => "outlook",
+                     "app" => "Outlook",
+                     "bound" => %{"truncated" => false},
+                     "sync_cursor" => %{
+                       "outlookDeltaLink" => valid_delta_3,
+                       "userId" => "graph-user-1",
+                       "fullSyncAt" => DateTime.to_unix(t4, :millisecond)
+                     },
+                     "items" => []
+                   }
+                 }
+               },
+               ["src_outlook"],
+               t4
+             )
+
+    t5 = DateTime.add(t0, 360, :second)
+
+    assert {:ok, _} =
+             MemberSourceItems.record(
+               profile.id,
+               %{
+                 collected: %{
+                   "src_outlook" => %{
+                     "toolkit" => "gmail",
+                     "app" => "Gmail",
+                     "bound" => %{"truncated" => false},
+                     "incremental" => true,
+                     "sync_cursor" => %{
+                       "gmailHistoryId" => "900",
+                       "mailbox" => "me@example.com",
+                       "fullSyncAt" => t0_ms
+                     },
+                     "items" => []
+                   }
+                 }
+               },
+               ["src_outlook"],
+               t5
+             )
+
+    [state_cross] = MemberSourceItems.states(profile.id)
+    assert state_cross.bound["syncCursor"]["gmailHistoryId"] == "900"
+  end
 end

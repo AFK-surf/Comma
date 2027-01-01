@@ -127,6 +127,7 @@ fn main(world : World) -> Int {
   failed += passage_shots(dir, wanted)
   failed += point_ask_morph_shots(dir, wanted)
   failed += tray_chat_shots(dir, wanted)
+  failed += tray_tip_shots(dir, wanted)
   failed += home_card_shots(dir, wanted)
   failed += chat_file_shots(dir, wanted)
   failed += notebook_shots(dir, wanted)
@@ -172,8 +173,9 @@ fn main(world : World) -> Int {
       let path = "\{dir}/\{name}-\{mode}.png"
       speak_for(name)
       let script = shot_script(name, which)
+      // (the onboarding's light dims in over onboarding-dim and its intro parts settle after 880+700 ms: taken once settled)
       // (51-drive-node-*: the Comma mark's hold, its zoom done, `sharedCycle`)
-      let at = if which >= 330 && which <= 337 { 2600.0 } else if which == 228 { 3800.0 } else if which == 230 { 5000.0 } else if which == 229 { 1150.0 } else if which == 10156 { 0.0 } else { 1500.0 }
+      let at = if which >= 330 && which <= 337 { 2600.0 } else if which == 228 { 3800.0 } else if which == 230 { 5000.0 } else if which == 229 { 1150.0 } else if which == 201 || which == 10156 { 0.0 } else if which == 143 || (which >= 180 && which <= 184) || (which >= 195 && which <= 200) { comma_tokens::ms_onboarding_dim + 2000.0 } else { 1500.0 }
       let ok = film::picture(fn(root : view::View) { app_page(root, which, w, h) }, path=path, w=w, h=h, scale=2.0, dark=dark, script=script, at~, theme=comma_ui::ui_theme)
       film::say("shots: \{path} \{if ok { "ok" } else { "failed" }}")
       if !ok {
@@ -205,6 +207,7 @@ fn shot_script(name : String, which : Int) -> String {
 fn shot_scripts(name : String, which : Int) -> Array[(String, String)] {
   [
     ("generated_ui_script", generated_ui_script(name)),
+    ("onboarding_script", onboarding_script(name)),
     ("screens_script", screens_script(name, which)),
     ("settings_script", settings_script(name, which)),
     ("wave45a_script", wave45a_script(name)),
@@ -265,6 +268,7 @@ fn shot_pages() -> Array[(String, Double, Double, Int)] {
     settings_pages(),
     chat_rich_card_pages(),
     plugins_mac_pages(),
+    onboarding_sheet_pages(),
     settings_devices_pages(),
     local_hold_pages(),
     onboarding_pages(),

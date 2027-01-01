@@ -271,20 +271,45 @@ defmodule SalixIM.TaskConversationInput do
         group,
         attrs,
         delegator_id,
-        default_session_model(attrs, group, worker)
+        fn -> effective_routing_model(attrs["session_model"], group, worker) end
       )
 
   defp configure_model(spec, _published, _group, _attrs, _delegator_id, _worker),
     do: {:ok, spec}
 
-  defp default_session_model(attrs, group, worker) do
-    attrs["session_model"] || default_task_model(group) || worker_model(worker)
-  end
+  # Effective Task model for platform-routing applicability, mirroring runtime
+  # execution priority (`SalixAgent.AgentModel.worker_session_choice/2`):
+  # explicit model -> Group `default_task_model` -> non-default custom Worker
+  # `model` -> product/org default (fail-closed on read error) -> TaskAgent
+  # `model` -> platform worker default.
+  defp effective_routing_model(%{"kind" => _} = explicit, _group, _worker), do: {:ok, explicit}
 
-  # The model a Worker runs a Task with when neither the Task nor its Group
-  # names one: its own choice, else the platform model it follows.
-  defp worker_model(%{"model" => %{"kind" => _} = model}), do: model
-  defp worker_model(_worker), do: SalixIM.TaskModelSelection.builtin()
+  defp effective_routing_model(_explicit, group, worker) do
+    group_default = SalixAgent.TaskModel.of_group(group)
+
+    task_agent? =
+      is_map(group) and is_binary(group["task_agent_id"]) and
+        is_map(worker) and group["task_agent_id"] == worker["agent_id"]
+
+    worker_choice =
+      if is_map(worker) and SalixAgent.ModelChoice.value?(worker["model"]),
+        do: worker["model"]
+
+    cond do
+      not is_nil(group_default) ->
+        {:ok, group_default}
+
+      not task_agent? and not is_nil(worker_choice) ->
+        {:ok, worker_choice}
+
+      true ->
+        case fetch_product_task_model(group) do
+          {:ok, %{} = choice} -> {:ok, choice}
+          {:ok, nil} -> {:ok, worker_choice || SalixIM.TaskModelSelection.builtin()}
+          {:error, _reason} = error -> error
+        end
+    end
+  end
 
   defp creation_snapshot(group_id, conversation_id) do
     case Conversations.get_group_conversation_record(group_id, conversation_id) do
@@ -369,7 +394,7 @@ defmodule SalixIM.TaskConversationInput do
 
           [
             notification_filter: filter,
-            session_model: session["model"] || default_task_model(group)
+            session_model: session["model"]
           ]
         end
 
@@ -555,33 +580,31 @@ defmodule SalixIM.TaskConversationInput do
   defp worker_participant_opts(%{"runs_on" => %{"device_id" => _}}, _group),
     do: [notification_filter: @station_worker_filter]
 
-  defp worker_participant_opts(attrs, group) do
-    [session_model: attrs["session_model"] || default_task_model(group)]
+  defp worker_participant_opts(attrs, _group) do
+    [session_model: attrs["session_model"]]
   end
 
   @doc """
-  The model a Task inside Salix runs when it names none: the Group's default
-  Task model (`SalixAgent.TaskModel`, the Group record's
-  `default_task_model`): a catalog choice or the platform model. A Group that
-  has set none takes its product's default (a BridgeForTeams org's default
-  Task model, `SalixIM.Ports.TaskCreate.default_task_model/1`); without one
-  (nil) the Task runs its Worker's model. A Task created through any path (a
-  Router, a product, a Schedule, a Slack thread) takes it, and it is not part
-  of the create command, so a create asked again after the default changed is
-  the same Task. A Task switched into Salix without a model takes it too
-  (`SalixIM.TaskRun`).
+  The effective default Task model for a Task inside Salix when it names none:
+  the Group's default Task model (`SalixAgent.TaskModel`, the Group record's
+  `default_task_model`), else the product's default (a BridgeForTeams or Team
+  Workspace org's default Task model, `SalixIM.Ports.TaskCreate.default_task_model/1`),
+  else nil (leaving the Task to its Worker's own model or the platform model).
+  Tasks inside Salix resolve this dynamically on each Worker round rather than
+  freezing a snapshot on the Worker participant at creation time; this helper
+  is used for routing applicability and display fallback.
   """
   def default_task_model(group) do
-    case task_model(group["default_task_model"]) do
+    case SalixAgent.TaskModel.of_group(group) do
       nil -> product_task_model(group)
       choice -> choice
     end
   end
 
-  defp product_task_model(%{"tenant_id" => tenant_id, "group_id" => group_id}) do
-    case SalixIM.Ports.TaskCreate.default_task_model(%{tenant_id: tenant_id, group_id: group_id}) do
+  defp product_task_model(group) do
+    case fetch_product_task_model(group) do
       {:ok, choice} ->
-        task_model(choice)
+        choice
 
       {:error, reason} ->
         Logger.warning("product default Task model unavailable: #{inspect(reason)}")
@@ -589,18 +612,17 @@ defmodule SalixIM.TaskConversationInput do
     end
   end
 
-  defp product_task_model(_group), do: nil
+  defp fetch_product_task_model(%{"tenant_id" => tenant_id, "group_id" => group_id}) do
+    case SalixIM.Ports.TaskCreate.default_task_model(%{tenant_id: tenant_id, group_id: group_id}) do
+      {:ok, choice} ->
+        if SalixAgent.TaskModel.valid_default?(choice), do: {:ok, choice}, else: {:ok, nil}
 
-  defp task_model(%{"kind" => "platform"} = choice) do
-    if choice == %{"kind" => "platform", "tier" => "worker"} or
-         SalixAgent.PlatformModels.routed_model?(choice),
-       do: choice
+      {:error, _reason} = error ->
+        error
+    end
   end
 
-  defp task_model(%{"kind" => "catalog", "model" => model} = choice) when is_binary(model),
-    do: choice
-
-  defp task_model(_value), do: nil
+  defp fetch_product_task_model(_group), do: {:ok, nil}
 
   @doc "The notification filter of the Worker of a Task that runs on a station: delivered nothing."
   def station_worker_filter, do: @station_worker_filter
@@ -1497,7 +1519,7 @@ defmodule SalixIM.TaskConversationInput do
              created_at,
              %{"task_materialization" => materialization}
            ),
-         session_model = opts[:session_model] || default_task_model(group),
+         explicit_session_model = opts[:session_model],
          {:ok, worker_participant} <-
            task_agent_participant(
              group,
@@ -1506,7 +1528,7 @@ defmodule SalixIM.TaskConversationInput do
              "worker",
              created_at,
              notification_filter: %{"messages" => "all", "statuses" => "none"},
-             session_model: session_model
+             session_model: explicit_session_model
            ),
          {:ok, spec} <-
            ingress_model(
@@ -1519,7 +1541,7 @@ defmodule SalixIM.TaskConversationInput do
                "materialization" => materialization
              },
              group,
-             session_model || worker_model(worker),
+             fn -> effective_routing_model(explicit_session_model, group, worker) end,
              materialization
            ),
          {:ok, result} <- ConversationServer.create_task(group_id, conversation_id, spec) do

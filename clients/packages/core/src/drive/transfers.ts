@@ -45,6 +45,8 @@ export interface TransferDeps {
     input: LocalDriveOps[O]["input"]
   ): Effect.Effect<LocalDriveOps[O]["result"], CoreError>;
   node: LocalDrivePorts | undefined;
+  /** Whether the active workspace is currently allowed to use the local Drive node. */
+  useNode(): boolean;
   desktop: DesktopPorts | undefined;
   /** The list changed. */
   changed(): void;
@@ -509,7 +511,7 @@ export class DriveTransfers {
         return;
       }
       const node = deps.node;
-      if (!node)
+      if (!node || !deps.useNode())
         return yield* Effect.fail(
           new CoreError("unavailable", "This Drive is read-only here.")
         );

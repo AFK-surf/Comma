@@ -447,6 +447,7 @@ export class SynchronicityNodeService implements SynchronicityProvider {
   #settings: DriveSettingsFile = { spaces: {} };
   #syncTail: Promise<unknown> = Promise.resolve();
   readonly #streams = new DriveStreamRegistry();
+  #streamAbortEpoch = 0;
   readonly #staged = new StagedImports();
   readonly #streamSource: DriveStreamSource = {
     resolve: (reference) => this.#control.resolve(reference),
@@ -513,6 +514,7 @@ export class SynchronicityNodeService implements SynchronicityProvider {
       this.#starting = undefined;
       this.#status = "error";
       this.#reason = error instanceof Error ? error.message : String(error);
+      this.#changed();
       this.#options.log?.warn(`synchronicity node failed to start: ${this.#reason}`);
     });
   }
@@ -644,8 +646,9 @@ export class SynchronicityNodeService implements SynchronicityProvider {
   ): Promise<FilesSaveDownloadResult> {
     const save = this.#options.saveDownload;
     if (!save) return { status: "unavailable" };
+    const abortEpoch = this.#streamAbortEpoch;
     return save({
-      chunks: this.#readChunks(input),
+      chunks: this.#readChunks(input, abortEpoch),
       fileName: input.fileName,
       ...(input.relativeDir ? { relativeDir: input.relativeDir } : {}),
     });
@@ -654,12 +657,16 @@ export class SynchronicityNodeService implements SynchronicityProvider {
   async openStream(
     input: SynchronicityOpenStreamInput
   ): Promise<SynchronicityOpenStreamResult> {
+    const abortEpoch = this.#streamAbortEpoch;
     const reference = {
       path: input.path,
       ...(input.policy ? { policy: input.policy } : {}),
       space: input.space,
     };
     const selected = await this.#control.resolve(reference);
+    if (this.#streamAbortEpoch !== abortEpoch) {
+      throw new SynchControlError("Local Drive stream was aborted.", "unavailable");
+    }
     assertReadableFile(selected);
     return {
       status: "opened",
@@ -677,6 +684,7 @@ export class SynchronicityNodeService implements SynchronicityProvider {
   }
 
   abortStreams(): void {
+    this.#streamAbortEpoch += 1;
     this.#streams.abortAll();
   }
 
@@ -793,16 +801,79 @@ export class SynchronicityNodeService implements SynchronicityProvider {
     if (this.#closed) return this.state();
     try {
       return await this.#enqueueLifecycle(async (signal) => {
+        if (this.#domain && this.#status === "ready") return this.state();
+        if (this.#status !== "ready") {
+          const binary = this.#options.binaryPath;
+          if (!binary || !existsSync(binary)) {
+            this.#status = "unavailable";
+            this.#reason = binary
+              ? `synch binary was not found at ${binary}. Run pnpm --filter @comma/electron build:native:synch.`
+              : "synch binary path is not configured.";
+            this.#changed();
+            return this.state();
+          }
+          try {
+            await mkdir(this.#options.dataDir, { recursive: true });
+            this.#assertLifecycleOpen(signal);
+            if (!existsSync(join(this.#options.dataDir, "synchronicity.db"))) {
+              const initialized = await this.#run(
+                this.#binary(),
+                ["init", ...this.#dataDirArgs()],
+                { signal }
+              );
+              this.#assertLifecycleOpen(signal);
+              if (initialized.code !== 0) {
+                throw new Error(
+                  `synch init exited with ${initialized.code}: ${initialized.stderr.trim() || initialized.stdout.trim()}`
+                );
+              }
+            }
+            await this.#startDaemon(false, signal);
+            this.#assertLifecycleOpen(signal);
+            await this.#refreshIdentity(true).catch(() => undefined);
+            this.#assertLifecycleOpen(signal);
+            if (this.#domain || this.#waitingOn === input.domain) {
+              await this.#finishStart(signal);
+              if (this.#status === "starting") this.#changed();
+              return this.state();
+            }
+          } catch (error) {
+            if (this.#closed || error instanceof SynchronicityLifecycleClosedError) {
+              throw error;
+            }
+            const msg = error instanceof Error ? error.message : String(error);
+            this.#starting = undefined;
+            this.#stopWaitingForName();
+            this.#status = "error";
+            this.#reason = msg;
+            this.#changed();
+            throw error;
+          }
+        }
         await this.#control.run({
           domainSet: { delegate: false, domain: input.domain },
         });
         this.#assertLifecycleOpen(signal);
-        await this.#stopDaemon(signal);
-        this.#assertLifecycleOpen(signal);
-        await this.#startDaemon(true, signal);
-        this.#assertLifecycleOpen(signal);
-        await this.#settleIdentity(signal);
-        this.#changed();
+        this.#stopWaitingForName();
+        try {
+          await this.#stopDaemon(signal);
+          this.#assertLifecycleOpen(signal);
+          await this.#startDaemon(true, signal);
+          this.#assertLifecycleOpen(signal);
+          await this.#finishStart(signal);
+        } catch (error) {
+          if (this.#closed || error instanceof SynchronicityLifecycleClosedError) {
+            throw error;
+          }
+          const msg = error instanceof Error ? error.message : String(error);
+          this.#starting = undefined;
+          this.#stopWaitingForName();
+          this.#status = "error";
+          this.#reason = msg;
+          this.#changed();
+          throw new SynchControlError(`domain_persisted: ${msg}`, "unavailable");
+        }
+        if (this.#status === "starting") this.#changed();
         return this.state();
       });
     } catch (error) {
@@ -1078,17 +1149,26 @@ export class SynchronicityNodeService implements SynchronicityProvider {
   }
 
   async *#readChunks(
-    input: Pick<SynchronicitySaveDownloadInput, "path" | "policy" | "space">
+    input: Pick<SynchronicitySaveDownloadInput, "path" | "policy" | "space">,
+    abortEpoch: number
   ): AsyncGenerator<Uint8Array> {
+    const assertNotAborted = () => {
+      if (this.#streamAbortEpoch !== abortEpoch) {
+        throw new SynchControlError("Local Drive download was aborted.", "unavailable");
+      }
+    };
+    assertNotAborted();
     const reference = {
       path: input.path,
       ...(input.policy ? { policy: input.policy } : {}),
       space: input.space,
     };
     const before = await this.#control.resolve(reference);
+    assertNotAborted();
     assertReadableFile(before);
     let received = 0;
     for await (const chunk of this.#control.read({ ...reference, start: 0 })) {
+      assertNotAborted();
       received += chunk.byteLength;
       if (received > before.size) {
         throw new SynchControlError(
@@ -1098,6 +1178,7 @@ export class SynchronicityNodeService implements SynchronicityProvider {
       }
       if (chunk.byteLength > 0) yield chunk;
     }
+    assertNotAborted();
     if (received !== before.size) {
       throw new SynchControlError(
         "control Read ended before the streamed file was complete",
@@ -1105,6 +1186,7 @@ export class SynchronicityNodeService implements SynchronicityProvider {
       );
     }
     await this.#assertUnchanged(reference, before.contentRoot, before.size);
+    assertNotAborted();
   }
 
   async #refreshIdentity(force = false) {
@@ -1187,6 +1269,7 @@ export class SynchronicityNodeService implements SynchronicityProvider {
       this.#reason = binary
         ? `synch binary was not found at ${binary}. Run pnpm --filter @comma/electron build:native:synch.`
         : "synch binary path is not configured.";
+      this.#changed();
       return;
     }
     this.#status = "starting";
@@ -1219,6 +1302,7 @@ export class SynchronicityNodeService implements SynchronicityProvider {
     this.#assertLifecycleOpen(signal);
     this.#status = "ready";
     this.#reason = undefined;
+    this.#changed();
     this.#options.log?.info(`synchronicity node ready as ${this.#origin}`);
   }
 

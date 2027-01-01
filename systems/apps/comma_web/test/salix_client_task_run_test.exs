@@ -379,6 +379,103 @@ defmodule CommaWeb.SalixClientTaskRunTest do
     assert is_binary(secondary_pid) and secondary_pid != primary_pid
   end
 
+  test "SalixClient task_run, task_models, and task_worker_sessions dynamically follow Group default_task_model when session_model is nil",
+       f do
+    router_id = Ids.new_agent_id(f.group)
+    worker_id = SalixAgent.TaskAgent.id(f.group)
+
+    SalixAgent.TestSupport.create_control_agent!(router_id, %{
+      "tenant_id" => f.tenant,
+      "group_id" => f.group,
+      "name" => "Router",
+      "role" => "router"
+    })
+
+    SalixAgent.TestSupport.create_control_agent!(worker_id, %{
+      "tenant_id" => f.tenant,
+      "group_id" => f.group,
+      "name" => "Task Worker",
+      "role" => "worker"
+    })
+
+    {:ok, _} =
+      SalixStore.CasRecord.update(SalixStore.Keys.ctl_group(f.group), fn g ->
+        g
+        |> Map.put("router_agent_id", router_id)
+        |> Map.put("task_agent_id", worker_id)
+      end)
+
+    claude = %{"kind" => "catalog", "model" => "claude-opus-5", "allow_paid" => true}
+    codex = %{"kind" => "catalog", "model" => "gpt-5.5", "allow_paid" => true}
+    platform = SalixAgent.TaskModel.platform()
+
+    assert {:ok, _} = SalixAgent.TaskModel.put(f.tenant, f.group, claude)
+
+    conversation = Ids.new_conversation_id()
+
+    assert {:ok, %{"conversation_id" => ^conversation}} =
+             SalixIM.TaskConversationInput.create_with_id(
+               f.group,
+               conversation,
+               router_id,
+               worker_id,
+               %{
+                 "title" => "Dynamic display task",
+                 "content" => "Check dynamic model display",
+                 "schedule" => %{"schedule_id" => nil, "command" => "Check dynamic model display"},
+                 "initial_message_attrs" => %{
+                   "actor_type" => "agent",
+                   "agent_id" => router_id,
+                   "role_label" => "delegator",
+                   "content" => "Check dynamic model display",
+                   "metadata" => %{"message_type" => "task_command"}
+                 }
+               }
+             )
+
+    assert {:ok,
+            %{
+              "place" => %{"kind" => "salix"},
+              "model" => %{"kind" => "catalog", "vendor" => "anthropic"} = model1
+            }} =
+             SalixClient.task_run(f.workspace, conversation)
+
+    assert {:ok, %{^conversation => ^model1}} =
+             SalixClient.task_models(f.workspace, [conversation])
+
+    assert {:ok, [%{"runtime" => "salix", "model" => worker_model1}]} =
+             SalixClient.task_worker_sessions(f.workspace, conversation)
+
+    assert worker_model1 == model1["name"]
+
+    # Update Group default_task_model -> task_run, task_models, and task_worker_sessions update immediately.
+    assert {:ok, _} = SalixAgent.TaskModel.put(f.tenant, f.group, codex)
+
+    assert {:ok,
+            %{
+              "place" => %{"kind" => "salix"},
+              "model" => %{"kind" => "catalog", "vendor" => "openai"} = model2
+            }} =
+             SalixClient.task_run(f.workspace, conversation)
+
+    assert {:ok, %{^conversation => ^model2}} =
+             SalixClient.task_models(f.workspace, [conversation])
+
+    assert {:ok, [%{"runtime" => "salix", "model" => worker_model2}]} =
+             SalixClient.task_worker_sessions(f.workspace, conversation)
+
+    assert worker_model2 == model2["name"]
+
+    # Switch to @platform -> displays platform model.
+    assert {:ok, _} = SalixAgent.TaskModel.put(f.tenant, f.group, platform)
+
+    assert {:ok, %{"place" => %{"kind" => "salix"}, "model" => %{"kind" => "platform"}}} =
+             SalixClient.task_run(f.workspace, conversation)
+
+    assert {:ok, [%{"runtime" => "salix", "model" => "platform"}]} =
+             SalixClient.task_worker_sessions(f.workspace, conversation)
+  end
+
   test "Coding.Usage.public_usage strips internal session IDs and preserves models map, partial, and unreadable slots" do
     raw = %{
       "modelCalls" => 15,

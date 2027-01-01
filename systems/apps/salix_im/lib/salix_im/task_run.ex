@@ -517,23 +517,32 @@ defmodule SalixIM.TaskRun do
     do: TaskStations.moved(%{group_id: group_id, conversation_id: conversation_id, to: to})
 
   # The Worker participant as it is from now on: inside Salix delivered the
-  # Task's Messages in a new Session made with its model (the Group's default
-  # Task model when none is named); on a station delivered nothing, its
-  # Session id kept.
-  defp desired_worker(worker, placement, group) do
+  # Task's Messages in a new Session made with its explicit model (or with no
+  # `session_model` when none is named, so it follows the Group's live default
+  # Task model dynamically); on a station delivered nothing, its Session id
+  # kept.
+  defp desired_worker(worker, placement, _group) do
     base = %{"session_id" => get_in(worker, ["payload", "session_id"])}
 
     {filter, payload} =
       case placement.runs_on do
         nil ->
-          model = placement.session_model || TaskConversationInput.default_task_model(group)
-          # A Session takes its model when it is made, so the Worker gets a new
-          # one: it reads the Task from its source start, the old one is
-          # delivered nothing more.
+          model = placement.session_model
+          # A Session takes its explicit model when it is made, so the Worker
+          # gets a new one: it reads the Task from its source start, the old
+          # one is delivered nothing more.
           new = %{"session_id" => SalixStore.Ids.new_session_id()}
 
-          {%{"messages" => "all", "statuses" => "none"},
-           if(is_map(model), do: Map.put(new, "session_model", model), else: new)}
+          payload =
+            if is_map(model) and map_size(model) > 0 do
+              new
+              |> Map.put("session_model", model)
+              |> Map.put("session_model_explicit", true)
+            else
+              new
+            end
+
+          {%{"messages" => "all", "statuses" => "none"}, payload}
 
         %{} ->
           {TaskConversationInput.station_worker_filter(), base}

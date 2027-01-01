@@ -71,11 +71,17 @@ const timedOut = () =>
 /** What wakes the index's worker: the period (and the first show), the node's settled changes, a person's retry. */
 type Wake = "tick" | "change" | "retry";
 
+export interface DriveCatalogLocalScope {
+  workspaceUsesLocalDrive(workspaceId: string): boolean;
+  onLocalScopeChange(listener: () => void): () => void;
+}
+
 /** Answers `driveSearch` and `driveSearch.retry`. */
 export class DriveCatalog {
   readonly #ctx: Ctx;
   readonly #drive: LocalDrivePorts | undefined;
   readonly #workspaces: Workspaces | undefined;
+  #localScope: DriveCatalogLocalScope | undefined;
   // What topics show. Only the worker (one fiber) writes these, between builds: no build sees them change.
   #index = emptyIndex();
   #status: DriveSearchValue["status"];
@@ -97,10 +103,11 @@ export class DriveCatalog {
   } | null = null;
   readonly #shown = new Set<string>();
 
-  constructor(ctx: Ctx, workspaces?: Workspaces) {
+  constructor(ctx: Ctx, workspaces?: Workspaces, localScope?: DriveCatalogLocalScope) {
     this.#ctx = ctx;
     this.#drive = ctx.host.localDrive;
     this.#workspaces = workspaces;
+    this.#localScope = localScope;
     this.#status = this.#drive ? "loading" : "unavailable";
     this.#accountKey = ctx.session.accountKey();
     if (this.#accountKey !== null) this.#hadSignedInAccount = true;
@@ -116,12 +123,10 @@ export class DriveCatalog {
       this.#setStatus(this.#drive ? (key ? "loading" : "ready") : "unavailable");
     });
     workspaces?.onChange(() => {
-      for (const topic of this.#ctx.kernel.store.liveTopics()) {
-        if (topic.topic === "driveSearch") this.#ctx.kernel.store.invalidate(topic);
-      }
-      if (this.#workspaceSearchGate() === "allow" && this.#dirty && this.#worker) {
-        Queue.offerUnsafe(this.#worker.changes, undefined);
-      }
+      this.#syncLocalScope();
+    });
+    localScope?.onLocalScopeChange(() => {
+      this.#syncLocalScope();
     });
     ctx.kernel.source("driveSearch", {
       start: (topic) => this.#show(topic),
@@ -340,6 +345,32 @@ export class DriveCatalog {
     return { ok: value };
   }
 
+  bindLocalScope(localScope: DriveCatalogLocalScope): void {
+    this.#localScope = localScope;
+    localScope.onLocalScopeChange(() => {
+      this.#syncLocalScope();
+    });
+    this.#syncLocalScope();
+  }
+
+  #syncLocalScope(): void {
+    const gate = this.#workspaceSearchGate();
+    if (gate !== "allow") {
+      this.#accountEpoch += 1;
+      if (this.#index.rows.length > 0) {
+        this.#index = emptyIndex();
+        this.#revision += 1;
+        this.#dirty = true;
+      }
+    }
+    for (const topic of this.#ctx.kernel.store.liveTopics()) {
+      if (topic.topic === "driveSearch") this.#ctx.kernel.store.invalidate(topic);
+    }
+    if (gate === "allow" && this.#dirty && this.#worker) {
+      Queue.offerUnsafe(this.#worker.changes, undefined);
+    }
+  }
+
   #workspaceSearchGate(): "allow" | "loading" | "ready" {
     if (!this.#workspaces) return "allow";
     if (!this.#ctx.session.current()) {
@@ -348,6 +379,11 @@ export class DriveCatalog {
     const resolved = this.#workspaces.resolve("");
     if (resolved.status === "loading") return "loading";
     if (!resolved.workspace) return "ready";
+    if (this.#localScope) {
+      return this.#localScope.workspaceUsesLocalDrive(resolved.workspace.id)
+        ? "allow"
+        : "ready";
+    }
     return (resolved.workspace.kind ?? "standard") === "standard" ? "allow" : "ready";
   }
 }

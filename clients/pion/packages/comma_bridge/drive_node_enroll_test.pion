@@ -7,7 +7,7 @@
 import "comma_app_state"
 import "comma_core"
 
-let DNE_STATUS : String = "/v1/comma/me/synchronicity/status"
+let DNE_STATUS : String = "/v1/comma/me/synchronicity/status?workspace_id=ws_demo"
 
 let DNE_DEVICE : String = "/v1/comma/me/synchronicity/devices/current"
 
@@ -26,6 +26,12 @@ fn dne_count(h : comma_core::FakeHost, method : String, path : String) -> Int {
   n
 }
 
+fn dne_answer(app : DemoApp, s : DneServer) -> Unit {
+  let _ = app.host.respond("GET", DNE_STATUS, 200, "{\"status\":\"" + s.status + "\"}")
+  let _ = app.host.respond("PUT", DNE_DEVICE, 200, "{\"domain\":\"" + s.zone + "\"}")
+  app.settle()
+}
+
 fn dne_signed_in(s : DneServer, fx : Array[comma_app_state::SurfaceFx]) -> (DemoApp, Bridge) {
   let app = DemoApp::new(test_info(), fn(_s : comma_core::Settings) { () })
   let ports = BridgePorts::{
@@ -33,9 +39,7 @@ fn dne_signed_in(s : DneServer, fx : Array[comma_app_state::SurfaceFx]) -> (Demo
     signals: app.signals,
     dispatch: fn(c : comma_core::CoreCmd) {
       app.host.cmd(c)
-      let _ = app.host.respond("GET", DNE_STATUS, 200, "{\"status\":\"" + s.status + "\"}")
-      let _ = app.host.respond("PUT", DNE_DEVICE, 200, "{\"domain\":\"" + s.zone + "\"}")
-      app.settle()
+      dne_answer(app, s)
     },
     open_url: fn(_u : String) { () },
     platform: comma_app_state::Platform::Linux,
@@ -81,21 +85,31 @@ fn dne_set(fx : Array[comma_app_state::SurfaceFx]) -> Array[String] {
   out
 }
 
-test "drive node enroll: shown and ready under its key, the node is enrolled once and its zone set on it" {
+test "drive node enroll: ready under its key on Home auto-enrolls without opening Drive page and skips /drive/tree on Drive" {
   let s = DneServer::{ status: "ready", zone: "w1.sync.test" }
   let fx : Array[comma_app_state::SurfaceFx] = []
   let (app, b) = dne_signed_in(s, fx)
   let h = app.host
+  // Stay on Home route: local_drive_seen_now stays false, yet NodeStarting -> NodeReady auto-enrolls immediately.
+  dne_said(b, app, dne_node(comma_app_state::DriveNodeStatus::NodeStarting, "", ""))
+  debug_assert(dne_count(h, "GET", DNE_STATUS) == 0, "not while starting")
   dne_said(b, app, dne_node(comma_app_state::DriveNodeStatus::NodeReady, "", "key:abc123"))
-  debug_assert(dne_count(h, "GET", DNE_STATUS) == 0, "nothing asked before Drive is shown")
-  b.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Place(comma_app_state::Nav::Drive)))
-  app.settle()
-  debug_assert(dne_count(h, "GET", DNE_STATUS) == 1 && dne_count(h, "PUT", DNE_DEVICE) == 1, "read and put once")
+  debug_assert(!b.local_drive_seen_now(), "Drive page still not shown")
+  debug_assert(dne_count(h, "GET", DNE_STATUS) == 1 && dne_count(h, "PUT", DNE_DEVICE) == 1, "auto-enrolled on Home route")
   b.sync()
   debug_assert(dne_set(fx) == ["w1.sync.test"], "the zone set on the node: " + dne_set(fx).join(","))
-  // (the node restarts under its zone, waits, and is still said to be named by its key for a while)
+  // Navigating to Drive on desktop Standard workspace skips /drive/tree while still opening Drive.
+  b.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Place(comma_app_state::Nav::Drive)))
+  app.settle()
+  debug_assert(b.local_drive_seen_now(), "Drive page now shown")
+  debug_assert(dne_count(h, "GET", "/v1/comma/groups/g_demo/drive/tree") == 0, "desktop local drive skips remote /drive/tree")
+  // (the node restarts under its zone, waits, and is still said to be named by its key for a while: no auto-retry)
   dne_said(b, app, dne_node(comma_app_state::DriveNodeStatus::NodeStarting, "", ""))
   dne_said(b, app, dne_node(comma_app_state::DriveNodeStatus::NodeReady, "", "key:abc123"))
+  b.sync()
+  debug_assert(dne_count(h, "GET", DNE_STATUS) == 1 && dne_count(h, "PUT", DNE_DEVICE) == 1 && dne_set(fx).length() == 1, "no auto-retry during restart transition")
+  // Once the host confirms domain != "", navigating Home -> Drive (which dispatches RefreshDrive) never re-enrolls.
+  dne_said(b, app, dne_node(comma_app_state::DriveNodeStatus::NodeReady, "ws_demo.sync.test", "studio@ws_demo.sync.test"))
   b.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Home))
   b.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Place(comma_app_state::Nav::Drive)))
   app.settle()
@@ -104,13 +118,233 @@ test "drive node enroll: shown and ready under its key, the node is enrolled onc
   b.assert_current()
 }
 
+test "drive node enroll: host rejecting LocalDriveSetDomain retries after backoff; RefreshDrive recovers async failure; Home idle skips /drive/tree" {
+  let s = DneServer::{ status: "ready", zone: "w1.sync.test" }
+  let fx : Array[comma_app_state::SurfaceFx] = []
+  let accept = [false]
+  let app = DemoApp::new(test_info(), fn(_s : comma_core::Settings) { () })
+  let ports = BridgePorts::{
+    core: app.host.core,
+    signals: app.signals,
+    dispatch: fn(c : comma_core::CoreCmd) {
+      app.host.cmd(c)
+      dne_answer(app, s)
+    },
+    open_url: fn(_u : String) { () },
+    platform: comma_app_state::Platform::Linux,
+    traffic_lights: false,
+  }
+  let b = Bridge::new(ports)
+  b.on_local_drive(fn(f : comma_app_state::SurfaceFx) -> Bool {
+    fx.push(f)
+    accept[0]
+  })
+  app.on_step(fn() { b.sync() })
+  app.start()
+  b.act(comma_app_state::AppAction::TypeEmail("lin@example.com"))
+  b.act(comma_app_state::AppAction::SubmitEmail)
+  b.act(comma_app_state::AppAction::TypeCode("424242"))
+  let h = app.host
+
+  // First SetDomain is rejected by host (returns false) -> schedules 5s backoff retry;
+  // once node is observed, Home idle > 2s does not prefetch /drive/tree.
+  dne_said(b, app, dne_node(comma_app_state::DriveNodeStatus::NodeReady, "", "key:abc123"))
+  b.sync()
+  h.advance(2000L)
+  app.settle()
+  debug_assert(dne_count(h, "GET", "/v1/comma/groups/g_demo/drive/tree") == 0, "Home idle skips /drive/tree")
+  debug_assert(dne_count(h, "PUT", DNE_DEVICE) == 1 && dne_set(fx).length() == 1, "first SetDomain attempted")
+  accept[0] = true
+  h.advance(3000L)
+  dne_answer(app, s)
+  b.sync()
+  debug_assert(dne_count(h, "PUT", DNE_DEVICE) == 2 && dne_set(fx).length() == 2, "retried and delivered after host rejection")
+
+  // If async SetDomain silently failed (host still reports domain == ""), opening Drive + RefreshDrive recovers immediately.
+  b.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Place(comma_app_state::Nav::Drive)))
+  b.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::RefreshDrive))
+  app.settle()
+  b.sync()
+  debug_assert(dne_count(h, "PUT", DNE_DEVICE) == 3 && dne_set(fx).length() == 3, "RefreshDrive recovers when host still has no domain")
+  b.assert_current()
+}
+
+test "drive node enroll: async SetDomain failure delivered via deliver_local_drive_set_domain_failed auto-retries after 5s without RefreshDrive" {
+  let s = DneServer::{ status: "ready", zone: "w1.sync.test" }
+  let reqs : Array[(Int, String, String)] = []
+  let app = DemoApp::new(test_info(), fn(_s : comma_core::Settings) { () })
+  let ports = BridgePorts::{
+    core: app.host.core,
+    signals: app.signals,
+    dispatch: fn(c : comma_core::CoreCmd) {
+      app.host.cmd(c)
+      dne_answer(app, s)
+    },
+    open_url: fn(_u : String) { () },
+    platform: comma_app_state::Platform::Linux,
+    traffic_lights: false,
+  }
+  let b = Bridge::new(ports)
+  b.on_local_drive_set_domain(fn(seq : Int, ws : String, zone : String, _origin : String) -> Bool {
+    reqs.push((seq, ws, zone))
+    true
+  })
+  app.on_step(fn() { b.sync() })
+  app.start()
+  b.act(comma_app_state::AppAction::TypeEmail("lin@example.com"))
+  b.act(comma_app_state::AppAction::SubmitEmail)
+  b.act(comma_app_state::AppAction::TypeCode("424242"))
+  let h = app.host
+
+  // Enqueued synchronously (returns true), then worker reports async failure (e.g. synch domain set timed out).
+  dne_said(b, app, dne_node(comma_app_state::DriveNodeStatus::NodeReady, "", "key:abc123"))
+  b.sync()
+  debug_assert(reqs.length() == 1 && reqs[0].1 == "ws_demo" && reqs[0].2 == "w1.sync.test", "first async SetDomain queued")
+  b.deliver_local_drive_set_domain_failed(reqs[0].0, reqs[0].1)
+  // No manual RefreshDrive needed: after 5s backoff timer fires, Core automatically re-enrolls and re-queues SetDomain.
+  h.advance(5000L)
+  dne_answer(app, s)
+  b.sync()
+  debug_assert(dne_count(h, "PUT", DNE_DEVICE) == 2 && reqs.length() == 2, "auto-retried after async SetDomain failure")
+  b.assert_current()
+}
+
+test "drive node enroll: A -> Team -> A with async SetDomain failure (both orders) auto-recovers on Home and fences stale seq" {
+  let s = DneServer::{ status: "ready", zone: "w1.sync.test" }
+  let reqs : Array[(Int, String, String)] = []
+  let app = DemoApp::new(test_info(), fn(_s : comma_core::Settings) { () })
+  let answer = fn() {
+    let _ = app.host.respond(
+      "GET",
+      "/v1/comma/workspaces",
+      200,
+      "{\"data\":[{\"group_id\":\"g_demo\",\"id\":\"ws_demo\",\"name\":\"Personal\",\"kind\":\"standard\",\"status\":\"ready\"},{\"group_id\":\"g_team\",\"id\":\"ws_team\",\"name\":\"Team\",\"kind\":\"team\",\"status\":\"ready\"}]}",
+    )
+    dne_answer(app, s)
+  }
+  let ports = BridgePorts::{
+    core: app.host.core,
+    signals: app.signals,
+    dispatch: fn(c : comma_core::CoreCmd) {
+      app.host.cmd(c)
+      answer()
+    },
+    open_url: fn(_u : String) { () },
+    platform: comma_app_state::Platform::Linux,
+    traffic_lights: false,
+  }
+  let b = Bridge::new(ports)
+  b.on_local_drive_set_domain(fn(seq : Int, ws : String, zone : String, _origin : String) -> Bool {
+    reqs.push((seq, ws, zone))
+    true
+  })
+  app.on_step(fn() { b.sync() })
+  app.start()
+  b.act(comma_app_state::AppAction::TypeEmail("lin@example.com"))
+  b.act(comma_app_state::AppAction::SubmitEmail)
+  b.act(comma_app_state::AppAction::TypeCode("424242"))
+  let h = app.host
+
+  // Order 1: On Home (never opening Drive), ws_demo queues SetDomain(seq_1), switches to ws_team,
+  // seq_1 fails while on ws_team, then switches back to ws_demo -> immediately auto-enrolls seq_2 on Home.
+  dne_said(b, app, dne_node(comma_app_state::DriveNodeStatus::NodeReady, "", "key:abc123"))
+  b.sync()
+  debug_assert(!b.local_drive_seen_now() && reqs.length() == 1, "seq_1 queued on Home")
+  let seq_1 = reqs[0].0
+  b.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::SelectWorkspace("ws_team")))
+  b.deliver_local_drive_set_domain_failed(seq_1, "ws_demo")
+  b.sync()
+  debug_assert(reqs.length() == 1, "no re-enroll while on Team workspace")
+  b.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::SelectWorkspace("ws_demo")))
+  app.settle()
+  b.sync()
+  debug_assert(!b.local_drive_seen_now() && reqs.length() == 2 && dne_count(h, "PUT", DNE_DEVICE) == 2, "returned to ws_demo on Home -> auto-enrolled seq_2")
+  let seq_2 = reqs[1].0
+  // Stale seq_1 failure delivered after seq_2 started must NOT disturb seq_2.
+  b.deliver_local_drive_set_domain_failed(seq_1, "ws_demo")
+  h.advance(5000L)
+  answer()
+  b.sync()
+  debug_assert(reqs.length() == 2 && dne_count(h, "PUT", DNE_DEVICE) == 2, "stale seq_1 failure fenced, did not disturb seq_2")
+
+  // Order 2: Reverse order — seq_2 in flight -> switch to ws_team -> switch back to ws_demo (still ApplyingZone(seq_2), no duplicate)
+  // -> seq_2 fails on ws_demo -> 5s backoff timer auto-enrolls seq_3 on Home!
+  b.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::SelectWorkspace("ws_team")))
+  b.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::SelectWorkspace("ws_demo")))
+  app.settle()
+  b.sync()
+  debug_assert(reqs.length() == 2 && dne_count(h, "PUT", DNE_DEVICE) == 2, "in-flight ApplyingZone(seq_2) prevents duplicate SetDomain")
+  b.deliver_local_drive_set_domain_failed(seq_2, "ws_demo")
+  h.advance(5000L)
+  answer()
+  b.sync()
+  debug_assert(!b.local_drive_seen_now() && reqs.length() == 3 && dne_count(h, "PUT", DNE_DEVICE) == 3, "5s timer auto-enrolled seq_3 on Home")
+  b.assert_current()
+}
+
+test "drive node enroll: tracked ApplyingZone ignores RefreshDrive on Drive->Home->Drive; SignOut keeps enroll_seq monotone" {
+  let s = DneServer::{ status: "ready", zone: "w1.sync.test" }
+  let reqs : Array[(Int, String, String)] = []
+  let app = DemoApp::new(test_info(), fn(_s : comma_core::Settings) { () })
+  let ports = BridgePorts::{
+    core: app.host.core,
+    signals: app.signals,
+    dispatch: fn(c : comma_core::CoreCmd) {
+      app.host.cmd(c)
+      dne_answer(app, s)
+    },
+    open_url: fn(_u : String) { () },
+    platform: comma_app_state::Platform::Linux,
+    traffic_lights: false,
+  }
+  let b = Bridge::new(ports)
+  b.on_local_drive_set_domain(fn(seq : Int, ws : String, zone : String, _origin : String) -> Bool {
+    reqs.push((seq, ws, zone))
+    true
+  })
+  app.on_step(fn() { b.sync() })
+  app.start()
+  b.act(comma_app_state::AppAction::TypeEmail("lin@example.com"))
+  b.act(comma_app_state::AppAction::SubmitEmail)
+  b.act(comma_app_state::AppAction::TypeCode("424242"))
+  let h = app.host
+
+  // 1) Tracked SetDomain(seq_1) is in flight -> Drive -> Home -> Drive (dispatches RefreshDrive) does NOT duplicate PUT/SetDomain.
+  dne_said(b, app, dne_node(comma_app_state::DriveNodeStatus::NodeReady, "", "key:abc123"))
+  b.sync()
+  debug_assert(reqs.length() == 1 && dne_count(h, "PUT", DNE_DEVICE) == 1, "first tracked SetDomain queued")
+  let old_seq = reqs[0].0
+  b.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Place(comma_app_state::Nav::Drive)))
+  b.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Home))
+  b.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Place(comma_app_state::Nav::Drive)))
+  app.settle()
+  b.sync()
+  debug_assert(reqs.length() == 1 && dne_count(h, "PUT", DNE_DEVICE) == 1, "Drive->Home->Drive RefreshDrive does not duplicate tracked ApplyingZone")
+
+  // 2) SignOut + re-login keeps enroll_seq monotone: stale old_seq failure from before SignOut cannot clear new_seq.
+  b.act(comma_app_state::AppAction::SignOut)
+  b.act(comma_app_state::AppAction::TypeEmail("lin@example.com"))
+  b.act(comma_app_state::AppAction::SubmitEmail)
+  b.act(comma_app_state::AppAction::TypeCode("424242"))
+  dne_said(b, app, dne_node(comma_app_state::DriveNodeStatus::NodeReady, "", "key:abc123"))
+  b.sync()
+  debug_assert(reqs.length() == 2 && dne_count(h, "PUT", DNE_DEVICE) == 2, "re-enrolled after SignOut")
+  let new_seq = reqs[1].0
+  debug_assert(new_seq > old_seq, "enroll_seq stayed strictly monotone across SignOut")
+  b.deliver_local_drive_set_domain_failed(old_seq, "ws_demo")
+  h.advance(5000L)
+  dne_answer(app, s)
+  b.sync()
+  debug_assert(reqs.length() == 2 && dne_count(h, "PUT", DNE_DEVICE) == 2, "pre-SignOut old_seq failure fenced and did not disturb new_seq")
+  b.assert_current()
+}
+
 test "drive node enroll: a node named by a zone already (taken over from the Electron app) asks nothing and is never restarted" {
   let s = DneServer::{ status: "ready", zone: "w1.sync.test" }
   let fx : Array[comma_app_state::SurfaceFx] = []
   let (app, b) = dne_signed_in(s, fx)
   let h = app.host
-  b.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Place(comma_app_state::Nav::Drive)))
-  dne_said(b, app, dne_node(comma_app_state::DriveNodeStatus::NodeReady, "w1.sync.test", "studio@w1.sync.test"))
+  dne_said(b, app, dne_node(comma_app_state::DriveNodeStatus::NodeReady, "ws_demo.sync.test", "studio@ws_demo.sync.test"))
   b.sync()
   debug_assert(dne_count(h, "GET", DNE_STATUS) == 0 && dne_count(h, "PUT", DNE_DEVICE) == 0, "nothing asked")
   debug_assert(dne_set(fx).length() == 0, "no zone set: the daemon is not restarted")
@@ -122,44 +356,445 @@ test "drive node enroll: a node named by a zone already (taken over from the Ele
   b.assert_current()
 }
 
-test "drive node enroll: a network not ready puts nothing and sets no zone on the node" {
+test "drive node enroll: provisioning retries after backoff and sets zone once network becomes ready" {
   let s = DneServer::{ status: "provisioning", zone: "w1.sync.test" }
   let fx : Array[comma_app_state::SurfaceFx] = []
   let (app, b) = dne_signed_in(s, fx)
   let h = app.host
-  b.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Place(comma_app_state::Nav::Drive)))
   dne_said(b, app, dne_node(comma_app_state::DriveNodeStatus::NodeReady, "", "key:abc123"))
   b.sync()
-  debug_assert(dne_count(h, "GET", DNE_STATUS) == 1 && dne_count(h, "PUT", DNE_DEVICE) == 0, "read, nothing put")
-  debug_assert(dne_set(fx).length() == 0, "no domain set")
+  debug_assert(dne_count(h, "GET", DNE_STATUS) == 1 && dne_count(h, "PUT", DNE_DEVICE) == 0, "read, nothing put while provisioning")
+  debug_assert(dne_set(fx).length() == 0, "no domain set yet")
+  // Network finishes provisioning: after 5s backoff timer fires, node enrolls and receives zone.
+  s.status = "ready"
+  h.advance(5000L)
+  dne_answer(app, s)
+  b.sync()
+  debug_assert(dne_count(h, "GET", DNE_STATUS) == 2 && dne_count(h, "PUT", DNE_DEVICE) == 1, "retried and enrolled")
+  debug_assert(dne_set(fx) == ["w1.sync.test"], "zone delivered after retry")
   b.assert_current()
 }
-
-
 
 test "review enroll: first ready node already named consumes the attempt" {
   let fx : Array[comma_app_state::SurfaceFx] = []
-  let (app,b) = dne_signed_in(DneServer::{status:"ready",zone:"w1.sync.test"},fx)
-  b.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Place(comma_app_state::Nav::Drive)))
-  dne_said(b,app,dne_node(comma_app_state::DriveNodeStatus::NodeReady,"w1.sync.test","studio@w1.sync.test"))
-  dne_said(b,app,dne_node(comma_app_state::DriveNodeStatus::NodeReady,"","key:abc123"))
-  debug_assert(dne_count(app.host,"PUT",DNE_DEVICE)==0,"registered after first ready node already had a domain")
+  let (app, b) = dne_signed_in(DneServer::{ status: "ready", zone: "w1.sync.test" }, fx)
+  dne_said(b, app, dne_node(comma_app_state::DriveNodeStatus::NodeReady, "ws_demo.sync.test", "studio@ws_demo.sync.test"))
+  dne_said(b, app, dne_node(comma_app_state::DriveNodeStatus::NodeReady, "", "key:abc123"))
+  debug_assert(dne_count(app.host, "PUT", DNE_DEVICE) == 0, "registered after first ready node already had a domain")
   b.assert_current()
 }
+
 test "review enroll: same account signs out and back in after network becomes ready" {
   let fx : Array[comma_app_state::SurfaceFx] = []
-  let s = DneServer::{status:"provisioning",zone:"w1.sync.test"}
-  let (app,b) = dne_signed_in(s,fx)
-  b.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Place(comma_app_state::Nav::Drive)))
-  dne_said(b,app,dne_node(comma_app_state::DriveNodeStatus::NodeReady,"","key:abc123"))
-  debug_assert(dne_count(app.host,"GET",DNE_STATUS)==1,"first attempt")
+  let s = DneServer::{ status: "provisioning", zone: "w1.sync.test" }
+  let (app, b) = dne_signed_in(s, fx)
+  dne_said(b, app, dne_node(comma_app_state::DriveNodeStatus::NodeReady, "", "key:abc123"))
+  debug_assert(dne_count(app.host, "GET", DNE_STATUS) == 1, "first attempt")
   b.act(comma_app_state::AppAction::SignOut)
-  s.status="ready"
+  s.status = "ready"
   b.act(comma_app_state::AppAction::TypeEmail("lin@example.com"))
   b.act(comma_app_state::AppAction::SubmitEmail)
   b.act(comma_app_state::AppAction::TypeCode("424242"))
+  dne_said(b, app, dne_node(comma_app_state::DriveNodeStatus::NodeReady, "", "key:abc123"))
+  debug_assert(dne_count(app.host, "PUT", DNE_DEVICE) == 1, "registered after login again")
+  b.assert_current()
+}
+
+test "drive node enroll: NodeStarting waiting for DNS does not duplicate PUT; timeout failure + recovery retries via backoff and RefreshDrive until confirmed" {
+  let s = DneServer::{ status: "ready", zone: "w1.sync.test" }
+  let reqs : Array[(Int, String, String)] = []
+  let app = DemoApp::new(test_info(), fn(_s : comma_core::Settings) { () })
+  let ports = BridgePorts::{
+    core: app.host.core,
+    signals: app.signals,
+    dispatch: fn(c : comma_core::CoreCmd) {
+      app.host.cmd(c)
+      dne_answer(app, s)
+    },
+    open_url: fn(_u : String) { () },
+    platform: comma_app_state::Platform::Linux,
+    traffic_lights: false,
+  }
+  let b = Bridge::new(ports)
+  b.on_local_drive_set_domain(fn(seq : Int, ws : String, zone : String, _origin : String) -> Bool {
+    reqs.push((seq, ws, zone))
+    true
+  })
+  app.on_step(fn() { b.sync() })
+  app.start()
+  b.act(comma_app_state::AppAction::TypeEmail("lin@example.com"))
+  b.act(comma_app_state::AppAction::SubmitEmail)
+  b.act(comma_app_state::AppAction::TypeCode("424242"))
+  let h = app.host
+
+  // 1) Enrolls and enters NodeStarting (waiting for DNS naming): no duplicate PUT while starting.
+  dne_said(b, app, dne_node(comma_app_state::DriveNodeStatus::NodeReady, "", "key:abc123"))
+  b.sync()
+  debug_assert(reqs.length() == 1 && dne_count(h, "PUT", DNE_DEVICE) == 1, "seq_1 queued")
+  dne_said(b, app, dne_node(comma_app_state::DriveNodeStatus::NodeStarting, "", ""))
+  h.advance(5000L)
+  dne_answer(app, s)
+  b.sync()
+  debug_assert(reqs.length() == 1 && dne_count(h, "PUT", DNE_DEVICE) == 1, "no duplicate PUT during NodeStarting")
+
+  // 2) 5-min timeout emits SetDomainFailed(seq_1) -> NodeError -> recovers to NodeReady(key:...) -> 5s backoff re-enrolls seq_2.
+  b.deliver_local_drive_set_domain_failed(reqs[0].0, reqs[0].1)
+  dne_said(b, app, dne_node(comma_app_state::DriveNodeStatus::NodeError("name wait timed out"), "", ""))
+  dne_said(b, app, dne_node(comma_app_state::DriveNodeStatus::NodeReady, "", "key:abc123"))
+  h.advance(5000L)
+  dne_answer(app, s)
+  b.sync()
+  debug_assert(reqs.length() == 2 && dne_count(h, "PUT", DNE_DEVICE) == 2, "auto-retried seq_2 after backoff")
+
+  // 3) Second failure -> RefreshDrive immediately re-enrolls seq_3 -> host confirms domain w1.sync.test.
+  b.deliver_local_drive_set_domain_failed(reqs[1].0, reqs[1].1)
+  h.cmd(comma_core::CoreCmd::RefreshDrive)
+  dne_answer(app, s)
+  b.sync()
+  debug_assert(reqs.length() == 3 && dne_count(h, "PUT", DNE_DEVICE) == 3, "RefreshDrive immediately recovered seq_3")
+  dne_said(b, app, dne_node(comma_app_state::DriveNodeStatus::NodeReady, "ws_demo.sync.test", "studio@ws_demo.sync.test"))
+  h.cmd(comma_core::CoreCmd::RefreshDrive)
+  dne_answer(app, s)
+  b.sync()
+  debug_assert(reqs.length() == 3 && dne_count(h, "PUT", DNE_DEVICE) == 3, "confirmed domain stops further re-enrolls")
+  b.assert_current()
+}
+
+test "drive node enroll: confirmed domain on ws_demo routes second Standard workspace ws_other to hosted /drive/tree and WorkspaceKind(false, false)" {
+  let s = DneServer::{ status: "ready", zone: "w1.sync.test" }
+  let fx : Array[comma_app_state::SurfaceFx] = []
+  let app = DemoApp::new(test_info(), fn(_s : comma_core::Settings) { () })
+  let answer = fn() {
+    let _ = app.host.respond(
+      "POST",
+      "/v1/comma/auth/email/verify",
+      200,
+      "{\"session_id\":\"s_1\",\"token\":\"tok_1\",\"expires_at\":9999999999,\"user\":{\"id\":\"u_demo\",\"email\":\"lin@example.com\"}}",
+    )
+    let _ = app.host.respond(
+      "GET",
+      "/v1/comma/workspaces",
+      200,
+      "{\"data\":[{\"group_id\":\"g_demo\",\"id\":\"ws_demo\",\"name\":\"Personal A\",\"kind\":\"standard\",\"status\":\"ready\"},{\"group_id\":\"g_other\",\"id\":\"ws_other\",\"name\":\"Personal B\",\"kind\":\"standard\",\"status\":\"ready\"}]}",
+    )
+    let _ = app.host.respond("GET", "/v1/comma/groups/g_other/conversations?archive=include", 200, "{\"data\":[]}")
+    let _ = app.host.stream_accept("/v1/comma/groups/g_other/conversations/events", 200, "")
+    dne_answer(app, s)
+  }
+  let ports = BridgePorts::{
+    core: app.host.core,
+    signals: app.signals,
+    dispatch: fn(c : comma_core::CoreCmd) {
+      app.host.cmd(c)
+      answer()
+    },
+    open_url: fn(_u : String) { () },
+    platform: comma_app_state::Platform::Linux,
+    traffic_lights: false,
+  }
+  let b = Bridge::new(ports)
+  b.on_local_drive(fn(f : comma_app_state::SurfaceFx) -> Bool {
+    fx.push(f)
+    true
+  })
+  app.on_step(fn() { b.sync() })
+  app.start()
+  b.act(comma_app_state::AppAction::TypeEmail("lin@example.com"))
+  b.act(comma_app_state::AppAction::SubmitEmail)
+  b.act(comma_app_state::AppAction::TypeCode("424242"))
+  let h = app.host
+  debug_assert(h.core.workspace_local_drive("ws_other"), "ws_other loaded as Standard workspace")
+
+  // Confirm domain w1.sync.test on ws_demo.
+  dne_said(b, app, dne_node(comma_app_state::DriveNodeStatus::NodeReady, "", "key:abc123"))
+  b.sync()
+  dne_said(b, app, dne_node(comma_app_state::DriveNodeStatus::NodeReady, "ws_demo.sync.test", "studio@ws_demo.sync.test"))
+  b.sync()
+  debug_assert(h.core.workspace_uses_local_drive("ws_demo"), "ws_demo owns local drive")
+  debug_assert(!h.core.workspace_uses_local_drive("ws_other"), "ws_other does not own local drive")
+
+  // Switch to ws_other and navigate to Drive:
+  b.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::SelectWorkspace("ws_other")))
   b.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Place(comma_app_state::Nav::Drive)))
-  dne_said(b,app,dne_node(comma_app_state::DriveNodeStatus::NodeReady,"","key:abc123"))
-  debug_assert(dne_count(app.host,"PUT",DNE_DEVICE)==1,"no registration after login again")
+  app.settle()
+  b.sync()
+  debug_assert(dne_count(h, "GET", "/v1/comma/me/synchronicity/status?workspace_id=ws_other") == 0, "ws_other never queries synch status")
+  debug_assert(dne_count(h, "PUT", DNE_DEVICE) == 1, "ws_other never overwrites ws_demo domain")
+  debug_assert(!b.model.workspace_local_drive.get(), "Bridge hid local drive spaces via WorkspaceKind(false, false) on ws_other")
+  debug_assert(dne_count(h, "GET", "/v1/comma/groups/g_other/drive/tree") >= 1, "ws_other fetched hosted /drive/tree, got " + dne_count(h, "GET", "/v1/comma/groups/g_other/drive/tree").to_string())
+
+  // Switch back to ws_demo: restores local drive and skips g_demo/drive/tree.
+  b.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::SelectWorkspace("ws_demo")))
+  app.settle()
+  b.sync()
+  debug_assert(h.core.workspace_uses_local_drive("ws_demo") && b.model.workspace_local_drive.get(), "ws_demo restored local drive")
+  debug_assert(dne_count(h, "GET", "/v1/comma/groups/g_demo/drive/tree") == 0, "ws_demo still skips remote /drive/tree")
+  b.assert_current()
+}
+
+test "drive node enroll: Bridge reads unmasked local_drive_said.v when domain confirms while on Team/other workspace" {
+  let s = DneServer::{ status: "ready", zone: "default.comma-8f3a1c9b2e.sync.test" }
+  let fx : Array[comma_app_state::SurfaceFx] = []
+  let app = DemoApp::new(test_info(), fn(_s : comma_core::Settings) { () })
+  let answer = fn() {
+    let _ = app.host.respond(
+      "POST",
+      "/v1/comma/auth/email/verify",
+      200,
+      "{\"session_id\":\"s_1\",\"token\":\"tok_1\",\"expires_at\":9999999999,\"user\":{\"id\":\"u_demo\",\"email\":\"lin@example.com\"}}",
+    )
+    let _ = app.host.respond(
+      "GET",
+      "/v1/comma/workspaces",
+      200,
+      "{\"data\":[{\"group_id\":\"g_demo\",\"id\":\"ws_demo\",\"name\":\"Personal A\",\"kind\":\"standard\",\"status\":\"ready\"},{\"group_id\":\"g_other\",\"id\":\"ws_other\",\"name\":\"Personal B\",\"kind\":\"standard\",\"status\":\"ready\"},{\"group_id\":\"g_team\",\"id\":\"ws_team\",\"name\":\"Team\",\"kind\":\"team\",\"status\":\"ready\"}]}",
+    )
+    let _ = app.host.respond("GET", "/v1/comma/groups/g_team/conversations?archive=include", 200, "{\"data\":[]}")
+    let _ = app.host.stream_accept("/v1/comma/groups/g_team/conversations/events", 200, "")
+    let _ = app.host.respond("GET", "/v1/comma/groups/g_other/conversations?archive=include", 200, "{\"data\":[]}")
+    let _ = app.host.stream_accept("/v1/comma/groups/g_other/conversations/events", 200, "")
+    dne_answer(app, s)
+  }
+  let ports = BridgePorts::{
+    core: app.host.core,
+    signals: app.signals,
+    dispatch: fn(c : comma_core::CoreCmd) {
+      app.host.cmd(c)
+      answer()
+    },
+    open_url: fn(_u : String) { () },
+    platform: comma_app_state::Platform::Linux,
+    traffic_lights: false,
+  }
+  let b = Bridge::new(ports)
+  b.on_local_drive(fn(f : comma_app_state::SurfaceFx) -> Bool {
+    fx.push(f)
+    true
+  })
+  app.on_step(fn() { b.sync() })
+  app.start()
+  b.act(comma_app_state::AppAction::TypeEmail("lin@example.com"))
+  b.act(comma_app_state::AppAction::SubmitEmail)
+  b.act(comma_app_state::AppAction::TypeCode("424242"))
+  let h = app.host
+
+  // 1) ws_demo enrolls and queues SetDomain(default.comma-8f3a1c9b2e.sync.test).
+  dne_said(b, app, dne_node(comma_app_state::DriveNodeStatus::NodeReady, "", "key:abc123"))
+  b.sync()
+  debug_assert(dne_count(h, "PUT", DNE_DEVICE) == 1, "ws_demo enrolled once")
+
+  // 2) Switch to Team workspace (ui.drive_local is masked empty by desk.pion) before daemon confirms domain.
+  b.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::SelectWorkspace("ws_team")))
+  app.settle()
+  b.sync()
+  dne_said(b, app, dne_node(comma_app_state::DriveNodeStatus::NodeReady, "default.comma-8f3a1c9b2e.sync.test", "studio@default.comma-8f3a1c9b2e.sync.test"))
+  b.sync()
+  // Bridge read unmasked local_drive_said.v and dispatched CoreCmd::DriveNodeReady -> bound to ws_demo!
+  debug_assert(h.core.drive_node_bound_domain() == "default.comma-8f3a1c9b2e.sync.test", "Core learned domain while on Team")
+  debug_assert(h.core.workspace_uses_local_drive("ws_demo"), "domain bound to ws_demo")
+  debug_assert(!h.core.workspace_uses_local_drive("ws_other"), "ws_other stays hosted")
+
+  // 3) Return to ws_demo: immediately uses local drive with 0 duplicate PUTs.
+  b.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::SelectWorkspace("ws_demo")))
+  app.settle()
+  b.sync()
+  debug_assert(b.model.workspace_local_drive.get(), "ws_demo local drive active")
+  debug_assert(dne_count(h, "PUT", DNE_DEVICE) == 1, "zero duplicate PUTs on return")
+  b.assert_current()
+}
+
+test "drive node enroll: cold-start NodeUnavailable and NodeError converge in one step without recursion and fall back to hosted /drive/tree" {
+  let s = DneServer::{ status: "ready", zone: "w1.sync.test" }
+  let app = DemoApp::new(test_info(), fn(_s : comma_core::Settings) { () })
+  let mut dispatch_unavailable = 0
+  let ports = BridgePorts::{
+    core: app.host.core,
+    signals: app.signals,
+    dispatch: fn(c : comma_core::CoreCmd) {
+      match c {
+        comma_core::CoreCmd::DriveNodeUnavailable => dispatch_unavailable = dispatch_unavailable + 1
+        _ => ()
+      }
+      app.host.cmd(c)
+      dne_answer(app, s)
+    },
+    open_url: fn(_u : String) { () },
+    platform: comma_app_state::Platform::Linux,
+    traffic_lights: false,
+  }
+  let b = Bridge::new(ports)
+  b.on_local_drive(fn(_f : comma_app_state::SurfaceFx) -> Bool { true })
+  app.on_step(fn() { b.sync() })
+  app.start()
+  b.act(comma_app_state::AppAction::TypeEmail("lin@example.com"))
+  b.act(comma_app_state::AppAction::SubmitEmail)
+  b.act(comma_app_state::AppAction::TypeCode("424242"))
+  let h = app.host
+
+  // Open Drive page while node is still unobserved -> hosted /drive/tree deferred during cold start.
+  b.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Place(comma_app_state::Nav::Drive)))
+  app.settle()
+  debug_assert(dne_count(h, "GET", "/v1/comma/groups/g_demo/drive/tree") == 0, "deferred before node unavailable")
+
+  // Host reports NodeUnavailable("missing"): dispatches DriveNodeUnavailable ONCE (no recursion!) and fetches /drive/tree.
+  dne_said(b, app, dne_node(comma_app_state::DriveNodeStatus::NodeUnavailable("missing"), "", ""))
+  b.sync()
+  debug_assert(dispatch_unavailable == 1, "DriveNodeUnavailable dispatched once, no recursion: \{dispatch_unavailable}")
+  debug_assert(h.core.drive_node_unavailable(), "Core marked node_unavailable")
+  debug_assert(dne_count(h, "GET", "/v1/comma/groups/g_demo/drive/tree") == 1, "hosted /drive/tree fetched on unavailable")
+
+  // Subsequent NodeError("boom") also does NOT recurse or re-dispatch DriveNodeUnavailable.
+  dne_said(b, app, dne_node(comma_app_state::DriveNodeStatus::NodeError("boom"), "", ""))
+  b.sync()
+  debug_assert(dispatch_unavailable == 1, "no re-dispatch on NodeError: \{dispatch_unavailable}")
+  b.assert_current()
+}
+
+test "drive node enroll: observed NodeError still drains PendingZone across 6 fast retries and 660s steady retry until domain confirms" {
+  let s = DneServer::{ status: "ready", zone: "w1.sync.test" }
+  let reqs : Array[(Int, String, String)] = []
+  let app = DemoApp::new(test_info(), fn(_s : comma_core::Settings) { () })
+  let ports = BridgePorts::{
+    core: app.host.core,
+    signals: app.signals,
+    dispatch: fn(c : comma_core::CoreCmd) {
+      app.host.cmd(c)
+      dne_answer(app, s)
+    },
+    open_url: fn(_u : String) { () },
+    platform: comma_app_state::Platform::Linux,
+    traffic_lights: false,
+  }
+  let b = Bridge::new(ports)
+  b.on_local_drive_set_domain(fn(seq : Int, ws : String, zone : String, _origin : String) -> Bool {
+    reqs.push((seq, ws, zone))
+    true
+  })
+  app.on_step(fn() { b.sync() })
+  app.start()
+  b.act(comma_app_state::AppAction::TypeEmail("lin@example.com"))
+  b.act(comma_app_state::AppAction::SubmitEmail)
+  b.act(comma_app_state::AppAction::TypeCode("424242"))
+  let h = app.host
+
+  // Initial NodeReady observes key:abc123 and dispatches first SetDomain.
+  dne_said(b, app, dne_node(comma_app_state::DriveNodeStatus::NodeReady, "", "key:abc123"))
+  b.sync()
+  debug_assert(reqs.length() == 1 && dne_count(h, "PUT", DNE_DEVICE) == 1, "initial SetDomain queued")
+
+  // Host fails SetDomain and stays stuck in NodeError("name wait timed out") without ever returning to NodeReady.
+  b.deliver_local_drive_set_domain_failed(reqs[0].0, reqs[0].1)
+  dne_said(b, app, dne_node(comma_app_state::DriveNodeStatus::NodeError("name wait timed out"), "", ""))
+  b.sync()
+
+  let delays : Array[Int64] = [5000L, 15000L, 45000L, 120000L, 120000L, 120000L]
+  for i, d in delays {
+    h.advance(d - 1L)
+    dne_answer(app, s)
+    b.sync()
+    debug_assert(reqs.length() == i + 1, "no early SetDomain before " + d.to_string())
+    h.advance(1L)
+    dne_answer(app, s)
+    b.sync()
+    debug_assert(reqs.length() == i + 2, "Bridge drained PendingZone under NodeError on retry " + (i + 1).to_string())
+    b.deliver_local_drive_set_domain_failed(reqs[reqs.length() - 1].0, reqs[reqs.length() - 1].1)
+    b.sync()
+  }
+
+  // After 7th failure (1 initial + 6 fast), steady-state 660s retry must still drain PendingZone under NodeError.
+  h.advance(659999L)
+  dne_answer(app, s)
+  b.sync()
+  debug_assert(reqs.length() == 7, "no 8th SetDomain at 659999ms")
+  h.advance(1L)
+  dne_answer(app, s)
+  b.sync()
+  debug_assert(reqs.length() == 8 && dne_count(h, "PUT", DNE_DEVICE) == 8, "8th SetDomain drained under NodeError at 660000ms")
+
+  // Host finally recovers with confirmed domain -> converges and stays silent for 1 hour.
+  dne_said(b, app, dne_node(comma_app_state::DriveNodeStatus::NodeReady, "w1.sync.test", "studio@w1.sync.test"))
+  b.sync()
+  debug_assert(h.core.drive_node_bound_domain() == "w1.sync.test", "confirmed domain recorded as w1.sync.test")
+  debug_assert(h.core.workspace_uses_local_drive("ws_demo"), "confirmed domain bound to ws_demo")
+  h.advance(3600000L)
+  dne_answer(app, s)
+  b.sync()
+  debug_assert(reqs.length() == 8 && dne_count(h, "PUT", DNE_DEVICE) == 8, "converged and silent after confirmed domain")
+  b.assert_current()
+}
+
+test "drive node enroll B10: Bridge skips NodeStarting, dispatches key rotation with expected_origin, and recovers tracked ApplyingZone after 480_000ms" {
+  let reqs : Array[(Int, String, String, String)] = []
+  let app = DemoApp::new(test_info(), fn(_s : comma_core::Settings) { () })
+  let ports = BridgePorts::{
+    core: app.host.core,
+    signals: app.signals,
+    dispatch: fn(c : comma_core::CoreCmd) {
+      app.host.cmd(c)
+      app.settle()
+    },
+    open_url: fn(_u : String) { () },
+    platform: comma_app_state::Platform::Linux,
+    traffic_lights: false,
+  }
+  let b = Bridge::new(ports)
+  b.on_local_drive_set_domain(fn(seq : Int, ws : String, zone : String, origin : String) -> Bool {
+    reqs.push((seq, ws, zone, origin))
+    true
+  })
+  app.on_step(fn() { b.sync() })
+  app.start()
+  b.act(comma_app_state::AppAction::TypeEmail("lin@example.com"))
+  b.act(comma_app_state::AppAction::SubmitEmail)
+  b.act(comma_app_state::AppAction::TypeCode("424242"))
+  let h = app.host
+
+  // 0) NodeStarting with empty domain must early-return without DriveNodeReady or SetDomain.
+  dne_said(b, app, dne_node(comma_app_state::DriveNodeStatus::NodeStarting, "", "key:keyA"))
+  b.sync()
+  debug_assert(dne_count(h, "GET", DNE_STATUS) == 0 && reqs.length() == 0, "NodeStarting skipped cleanly")
+
+  // 1) Node enters Requesting for key:keyA (GET /status held pending).
+  dne_said(b, app, dne_node(comma_app_state::DriveNodeStatus::NodeReady, "", "key:keyA"))
+  b.sync()
+  debug_assert(dne_count(h, "GET", DNE_STATUS) == 1, "GET status sent for keyA")
+  debug_assert(h.core.drive_node_observed() && h.core.drive_node_looked_at(), "observed and in flight")
+  let req_a_id = h.inbox[h.inbox.length() - 1].id
+
+  // Host rotates key to key:keyB while keyA is still Requesting -> Bridge MUST dispatch DriveNodeReady(keyB).
+  dne_said(b, app, dne_node(comma_app_state::DriveNodeStatus::NodeReady, "", "key:keyB"))
+  b.sync()
+  debug_assert(dne_count(h, "GET", DNE_STATUS) == 2, "Bridge dispatched keyB rotation even though observed && looked_at")
+  let req_b_id = h.inbox[h.inbox.length() - 1].id
+
+  // Stale keyA GET /status arrives -> dropped without PUT or SetDomain.
+  h.answer_id(req_a_id, 200, [], "{\"status\":\"ready\"}".to_bytes())
+  b.sync()
+  debug_assert(dne_count(h, "PUT", DNE_DEVICE) == 0 && reqs.length() == 0, "stale keyA response dropped")
+
+  // Answer keyB GET /status -> PUT carries keyB -> host receives zone-b.sync.test with expected_origin key:keyB.
+  h.answer_id(req_b_id, 200, [], "{\"status\":\"ready\"}".to_bytes())
+  b.sync()
+  debug_assert(dne_count(h, "PUT", DNE_DEVICE) == 1, "PUT sent for keyB")
+  let put_body = h.sent[h.sent.length() - 1].req.body.unwrap_or("")
+  debug_assert(put_body.contains("\"nk\":\"keyB\""), "PUT body uses keyB: " + put_body)
+  debug_assert(h.respond("PUT", DNE_DEVICE, 200, "{\"domain\":\"zone-b.sync.test\"}"), "keyB PUT answered")
+  b.sync()
+  debug_assert(reqs.length() == 1 && reqs[0].2 == "zone-b.sync.test" && reqs[0].3 == "key:keyB", "SetDomain received zone-b.sync.test with expected_origin key:keyB")
+
+  // 2) Host stuck in NodeStarting drops receipt for tracked ApplyingZone -> after 480_000ms + 5_000ms backoff,
+  //    Core auto-retries and Bridge drains the fresh PendingZone even while host still reports NodeStarting.
+  dne_said(b, app, dne_node(comma_app_state::DriveNodeStatus::NodeStarting, "", ""))
+  h.advance(479999L)
+  b.sync()
+  debug_assert(dne_count(h, "GET", DNE_STATUS) == 2, "no retry before 480_000ms apply timeout")
+  h.advance(1L)
+  h.advance(5000L)
+  b.sync()
+  debug_assert(dne_count(h, "GET", DNE_STATUS) == 3, "auto-retried after 480_000ms timeout + 5s backoff")
+  debug_assert(h.respond("GET", DNE_STATUS, 200, "{\"status\":\"ready\"}"), "retry status ready")
+  debug_assert(h.respond("PUT", DNE_DEVICE, 200, "{\"domain\":\"zone-b.sync.test\"}"), "retry PUT answered")
+  b.sync()
+  debug_assert(reqs.length() == 2 && reqs[1].2 == "zone-b.sync.test" && reqs[1].3 == "key:keyB", "SetDomain re-issued after timeout even while host reports NodeStarting")
   b.assert_current()
 }

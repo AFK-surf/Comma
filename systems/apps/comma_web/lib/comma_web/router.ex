@@ -78,6 +78,7 @@ defmodule CommaWeb.Router do
   plug(:oauth_idp_telemetry)
   plug(SystemsObservability.HTTPPlug, endpoint: :comma_product_api)
   plug(CommaWeb.CORS)
+  plug(CommaWeb.OfacGeo)
   plug(SystemsObservability.PodDrainGate)
   plug(CommaWeb.SessionLifecycleProtocol)
   plug(CommaWeb.Auth)
@@ -229,11 +230,12 @@ defmodule CommaWeb.Router do
     CommaWeb.CollaborationGuestEndpoints.invite_preview(conn, token)
   end
 
-  post "/v1/comma/public/collaborations/invites/:token/otp/request" do
+  post "/v1/comma/public/collaborations/invites/:token/otp/request",
+    private: %{ofac_geo: :json} do
     CommaWeb.CollaborationGuestEndpoints.request_otp(conn, token)
   end
 
-  post "/v1/comma/public/collaborations/invites/:token/otp/verify" do
+  post "/v1/comma/public/collaborations/invites/:token/otp/verify", private: %{ofac_geo: :json} do
     CommaWeb.CollaborationGuestEndpoints.verify_otp(conn, token)
   end
 
@@ -324,7 +326,7 @@ defmodule CommaWeb.Router do
     end
   end
 
-  get "/oauth2/authorize" do
+  get "/oauth2/authorize", private: %{ofac_geo: :html} do
     if CommaWeb.OauthIdpEndpoints.enabled?() do
       with {:allow, conn} <- CommaWeb.OauthIdpEndpoints.rate_limit(conn, :authorize) do
         CommaWeb.OauthIdpConsent.authorize(fetch_query_params(conn))
@@ -334,7 +336,7 @@ defmodule CommaWeb.Router do
     end
   end
 
-  post "/oauth2/authorize" do
+  post "/oauth2/authorize", private: %{ofac_geo: :html} do
     if CommaWeb.OauthIdpEndpoints.enabled?() do
       with {:allow, conn} <- CommaWeb.OauthIdpEndpoints.rate_limit(conn, :authorize) do
         CommaWeb.OauthIdpConsent.decide(conn)
@@ -346,27 +348,27 @@ defmodule CommaWeb.Router do
 
   # Hosted IdP login (CommaWeb.OauthIdpLogin): 404 unless the IdP is on and
   # the request's issuer hosts its login page (`OauthIdpIssuer.hosted_login?/1`).
-  get "/oauth2/login" do
+  get "/oauth2/login", private: %{ofac_geo: :html} do
     oauth_idp_login(conn, &CommaWeb.OauthIdpLogin.show(fetch_query_params(&1)))
   end
 
-  post "/oauth2/login" do
+  post "/oauth2/login", private: %{ofac_geo: :html} do
     oauth_idp_login(conn, &CommaWeb.OauthIdpLogin.submit/1)
   end
 
-  get "/oauth2/login/google/callback" do
+  get "/oauth2/login/google/callback", private: %{ofac_geo: :html} do
     oauth_idp_login(conn, &CommaWeb.OauthIdpLogin.google_callback(fetch_query_params(&1)))
   end
 
-  post "/oauth2/login/apple/callback" do
+  post "/oauth2/login/apple/callback", private: %{ofac_geo: :html} do
     oauth_idp_login(conn, &CommaWeb.OauthIdpLogin.apple_form_post/1)
   end
 
-  get "/oauth2/login/apple/callback" do
+  get "/oauth2/login/apple/callback", private: %{ofac_geo: :html} do
     oauth_idp_login(conn, &CommaWeb.OauthIdpLogin.apple_callback(fetch_query_params(&1)))
   end
 
-  post "/oauth2/token" do
+  post "/oauth2/token", private: %{ofac_geo: :json} do
     if CommaWeb.OauthIdpEndpoints.enabled?() do
       with {:allow, conn} <- CommaWeb.OauthIdpEndpoints.rate_limit(conn, :token) do
         CommaWeb.OauthIdpEndpoints.token(conn)
@@ -388,35 +390,35 @@ defmodule CommaWeb.Router do
     CommaWeb.AuthCaptcha.serve(conn)
   end
 
-  post "/v1/comma/auth/registration/complete" do
+  post "/v1/comma/auth/registration/complete", private: %{ofac_geo: :json} do
     case Comma.Auth.Registration.complete(auth_request_attrs(conn)) do
       {:ok, result} -> send_auth_result(conn, 200, result)
       error -> auth_abuse_error(conn, error)
     end
   end
 
-  post "/v1/comma/auth/apple/attempt" do
+  post "/v1/comma/auth/apple/attempt", private: %{ofac_geo: :json} do
     case Comma.AppleAuth.start_attempt(auth_request_attrs(conn)) do
       {:ok, attempt} -> send_json(conn, 200, attempt)
       error -> apple_auth_error(conn, error)
     end
   end
 
-  post "/v1/comma/auth/apple" do
+  post "/v1/comma/auth/apple", private: %{ofac_geo: :json} do
     case Comma.AppleAuth.complete(auth_request_attrs(conn)) do
       {:ok, result} -> send_auth_result(conn, 200, result)
       error -> apple_auth_error(conn, error)
     end
   end
 
-  post "/v1/comma/auth/apple/link/verify" do
+  post "/v1/comma/auth/apple/link/verify", private: %{ofac_geo: :json} do
     case Comma.AppleAuth.verify_link(conn.body_params || %{}) do
       {:ok, session} -> send_auth_result(conn, 200, session)
       error -> apple_auth_error(conn, error)
     end
   end
 
-  post "/v1/comma/auth/watch/pairing" do
+  post "/v1/comma/auth/watch/pairing", private: %{ofac_geo: :json} do
     with_session_management(conn, fn user, session ->
       case Comma.WatchPairing.create(user, session) do
         {:ok, grant} -> send_json(conn, 201, grant)
@@ -427,7 +429,7 @@ defmodule CommaWeb.Router do
     end)
   end
 
-  post "/v1/comma/auth/watch/exchange" do
+  post "/v1/comma/auth/watch/exchange", private: %{ofac_geo: :json} do
     case Comma.WatchPairing.exchange(conn.body_params || %{}) do
       {:ok, session} -> send_auth_result(conn, 200, session)
       {:error, :invalid_watch_pairing} -> send_error(conn, 401, :invalid_watch_pairing)
@@ -435,7 +437,7 @@ defmodule CommaWeb.Router do
     end
   end
 
-  post "/v1/comma/auth/email/login" do
+  post "/v1/comma/auth/email/login", private: %{ofac_geo: :json} do
     case Comma.AuthChallenges.request_email_login(auth_request_attrs(conn)) do
       {:ok, challenge} ->
         send_json(conn, 200, challenge)
@@ -461,7 +463,7 @@ defmodule CommaWeb.Router do
     end
   end
 
-  post "/v1/comma/auth/email/verify" do
+  post "/v1/comma/auth/email/verify", private: %{ofac_geo: :json} do
     case Comma.AuthChallenges.verify_email_login(conn.body_params || %{}) do
       {:ok, session} -> send_auth_result(conn, 200, session)
       {:error, :invalid_verification_code} -> send_error(conn, 401, :invalid_verification_code)
@@ -479,7 +481,7 @@ defmodule CommaWeb.Router do
 
   # Guest mode is a web-only product surface: native and bearer clients still
   # require sign-in.
-  post "/v1/comma/auth/guest" do
+  post "/v1/comma/auth/guest", private: %{ofac_geo: :json} do
     case guest_web_only(conn, &Comma.GuestMode.create_guest(&1.body_params || %{})) do
       {:ok, session} ->
         send_auth_result(conn, 200, session)
@@ -501,7 +503,7 @@ defmodule CommaWeb.Router do
     end
   end
 
-  post "/v1/comma/auth/guest/handoff" do
+  post "/v1/comma/auth/guest/handoff", private: %{ofac_geo: :json} do
     with_user(conn, fn user, _session ->
       case guest_web_only(conn, fn _conn -> Comma.GuestMode.handoff(user) end) do
         {:ok, claim} ->
@@ -640,14 +642,14 @@ defmodule CommaWeb.Router do
     end)
   end
 
-  post "/v1/comma/auth/afk-id" do
+  post "/v1/comma/auth/afk-id", private: %{ofac_geo: :json} do
     case Comma.AfkIdAuth.complete(auth_request_attrs(conn)) do
       {:ok, result} -> send_auth_result(conn, 200, result)
       error -> afk_id_auth_error(conn, error)
     end
   end
 
-  post "/v1/comma/auth/google/attempt" do
+  post "/v1/comma/auth/google/attempt", private: %{ofac_geo: :json} do
     case Comma.GoogleAuth.start_attempt(auth_request_attrs(conn)) do
       {:ok, attempt} -> send_json(conn, 200, attempt)
       {:error, :google_not_configured} -> send_error(conn, 503, :google_not_configured)
@@ -656,7 +658,7 @@ defmodule CommaWeb.Router do
     end
   end
 
-  post "/v1/comma/auth/google" do
+  post "/v1/comma/auth/google", private: %{ofac_geo: :json} do
     case Comma.GoogleAuth.complete(auth_request_attrs(conn)) do
       {:ok, result} ->
         send_auth_result(conn, 200, result)
@@ -709,7 +711,7 @@ defmodule CommaWeb.Router do
     end
   end
 
-  post "/v1/comma/auth/google/link/verify" do
+  post "/v1/comma/auth/google/link/verify", private: %{ofac_geo: :json} do
     case Comma.GoogleAuth.verify_link(conn.body_params || %{}) do
       {:ok, session} ->
         send_auth_result(conn, 200, session)
@@ -737,7 +739,7 @@ defmodule CommaWeb.Router do
     end
   end
 
-  post "/v1/comma/auth/telegram-miniapp" do
+  post "/v1/comma/auth/telegram-miniapp", private: %{ofac_geo: :json} do
     if CommaWeb.ClientSurface.web_cookie?(conn) do
       {conn, cookie_token} = CommaWeb.SessionCookie.fetch_browser(conn)
 
@@ -912,9 +914,15 @@ defmodule CommaWeb.Router do
 
   get "/v1/comma/me/synchronicity/status" do
     with_profile_management(conn, fn user, _session ->
-      case Comma.Synchronicity.status(user["id"]) do
-        {:ok, status} -> send_json(conn, 200, status)
-        {:error, reason} -> synchronicity_error(conn, reason)
+      workspace_id = fetch_query_params(conn).query_params["workspace_id"]
+
+      if is_nil(workspace_id) or is_binary(workspace_id) do
+        case Comma.Synchronicity.status(user["id"], workspace_id: workspace_id) do
+          {:ok, status} -> send_json(conn, 200, status)
+          {:error, reason} -> synchronicity_error(conn, reason)
+        end
+      else
+        synchronicity_error(conn, {:invalid, :workspace_id})
       end
     end)
   end
@@ -995,11 +1003,14 @@ defmodule CommaWeb.Router do
 
   # Team Workspace member writes: one CFT call authorizes and writes.
   post "/v1/comma/workspaces/:workspace_id/team-admin/seats/checkout",
-    workspace_policy: :operation do
+    workspace_policy: :operation,
+    private: %{ofac_geo: :json} do
     CommaWeb.TeamWorkspaceSeatEndpoints.checkout(conn, workspace_id)
   end
 
-  patch "/v1/comma/workspaces/:workspace_id/team-admin/seats", workspace_policy: :operation do
+  patch "/v1/comma/workspaces/:workspace_id/team-admin/seats",
+    workspace_policy: :operation,
+    private: %{ofac_geo: :json} do
     CommaWeb.TeamWorkspaceSeatEndpoints.change(conn, workspace_id)
   end
 
@@ -4007,6 +4018,20 @@ defmodule CommaWeb.Router do
     end)
   end
 
+  get "/v1/comma/workspaces/:workspace_id/provider-warning",
+    private: %{workspace_capability: :workspace} do
+    with_subscription_accounts(conn, workspace_id, fn workspace ->
+      CommaWeb.ProviderAuthWarning.get(workspace)
+    end)
+  end
+
+  post "/v1/comma/workspaces/:workspace_id/provider-warning/dismiss",
+    private: %{workspace_capability: :personal_llm_accounts} do
+    with_subscription_accounts(conn, workspace_id, fn workspace ->
+      CommaWeb.ProviderAuthWarning.dismiss(workspace, conn.body_params || %{})
+    end)
+  end
+
   get "/v1/comma/workspaces/:workspace_id/subscription-accounts",
     private: %{workspace_capability: :workspace} do
     with_subscription_accounts(conn, workspace_id, fn workspace ->
@@ -6704,7 +6729,7 @@ defmodule CommaWeb.Router do
   end
 
   post "/v1/comma/workspaces/:workspace_id/billing/checkout",
-    private: %{workspace_capability: :personal_billing} do
+    private: %{workspace_capability: :personal_billing, ofac_geo: :json} do
     with_user(conn, fn user, session ->
       attrs = conn.body_params || %{}
 
@@ -6733,30 +6758,33 @@ defmodule CommaWeb.Router do
 
   put "/v1/comma/workspaces/:workspace_id/billing/auto-topup",
     private: %{workspace_capability: :personal_billing} do
-    with_user(conn, fn user, session ->
-      body = conn.body_params || %{}
+    body = conn.body_params || %{}
 
-      attrs = %{
-        enabled: body["enabled"],
-        threshold_credits: body["threshold_credits"],
-        pack_version: body["pack_version"],
-        monthly_cap_credits: body["monthly_cap_credits"]
-      }
+    with %{halted: false} = conn <-
+           if(body["enabled"] == false, do: conn, else: CommaWeb.OfacGeo.enforce(conn, :json)) do
+      with_user(conn, fn user, session ->
+        attrs = %{
+          enabled: body["enabled"],
+          threshold_credits: body["threshold_credits"],
+          pack_version: body["pack_version"],
+          monthly_cap_credits: body["monthly_cap_credits"]
+        }
 
-      with :ok <- full_workspace_session(session),
-           {:ok, workspace} <- authorize_workspace_route(conn, user, session, workspace_id),
-           {:ok, worker} <- auto_topup_worker(),
-           {:ok, settings} <-
-             worker.update_personal_settings(workspace["billing_account_id"], attrs) do
-        send_json(conn, 200, settings)
-      else
-        {:error, reason} -> comma_error(conn, reason)
-      end
-    end)
+        with :ok <- full_workspace_session(session),
+             {:ok, workspace} <- authorize_workspace_route(conn, user, session, workspace_id),
+             {:ok, worker} <- auto_topup_worker(),
+             {:ok, settings} <-
+               worker.update_personal_settings(workspace["billing_account_id"], attrs) do
+          send_json(conn, 200, settings)
+        else
+          {:error, reason} -> comma_error(conn, reason)
+        end
+      end)
+    end
   end
 
   post "/v1/comma/workspaces/:workspace_id/billing/subscription/change",
-    private: %{workspace_capability: :personal_billing} do
+    private: %{workspace_capability: :personal_billing, ofac_geo: :json} do
     with_user(conn, fn user, session ->
       with :ok <- full_workspace_session(session),
            {:ok, workspace} <- authorize_workspace_route(conn, user, session, workspace_id),
@@ -6770,7 +6798,7 @@ defmodule CommaWeb.Router do
   end
 
   post "/v1/comma/workspaces/:workspace_id/billing/subscription/preview",
-    private: %{workspace_capability: :personal_billing} do
+    private: %{workspace_capability: :personal_billing, ofac_geo: :json} do
     with_user(conn, fn user, session ->
       with :ok <- full_workspace_session(session),
            {:ok, workspace} <- authorize_workspace_route(conn, user, session, workspace_id),
@@ -6798,7 +6826,7 @@ defmodule CommaWeb.Router do
   end
 
   post "/v1/comma/workspaces/:workspace_id/billing/redeem",
-    private: %{workspace_capability: :personal_billing} do
+    private: %{workspace_capability: :personal_billing, ofac_geo: :json} do
     with_user(conn, fn user, session ->
       attrs = conn.body_params || %{}
 
@@ -6831,7 +6859,7 @@ defmodule CommaWeb.Router do
   # Starts an App Store purchase: the client passes `account_token` to StoreKit
   # as `appAccountToken`, so the purchase is recorded for this Billing Account.
   post "/v1/comma/workspaces/:workspace_id/billing/store/intent",
-    private: %{workspace_capability: :personal_billing} do
+    private: %{workspace_capability: :personal_billing, ofac_geo: :json} do
     with_user(conn, fn user, session ->
       attrs = conn.body_params || %{}
 
@@ -8958,6 +8986,9 @@ defmodule CommaWeb.Router do
 
   defp synchronicity_error(conn, :auth),
     do: send_error(conn, 502, :synchronicity_auth)
+
+  defp synchronicity_error(conn, {:invalid, {:conflict, "device_org_conflict"}}),
+    do: send_error(conn, 409, :device_org_conflict)
 
   defp synchronicity_error(conn, {:invalid, {:conflict, _reason}}),
     do: send_error(conn, 409, :device_conflict)

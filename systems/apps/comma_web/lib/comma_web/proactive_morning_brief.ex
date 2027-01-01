@@ -59,8 +59,7 @@ defmodule CommaWeb.ProactiveMorningBrief do
     ProactiveNotebook,
     ProactiveOtpFastPath,
     ProactiveTrust,
-    RecommendationRenderer,
-    RecommendationRuntime
+    RecommendationRenderer
   }
 
   alias SalixAgent.ModelChoice
@@ -1705,18 +1704,28 @@ defmodule CommaWeb.ProactiveMorningBrief do
             fun.(messages, max_tokens: max_tokens, timeout_ms: timeout_ms)
 
           _ ->
-            with {:ok, model} <- RecommendationRuntime.model(workspace["router_agent_id"]),
-                 true <- ModelChoice.value?(model) do
-              RecommendationRenderer.run_json_judgment(
-                workspace,
-                model,
-                messages,
-                max_tokens,
-                timeout_ms,
-                "morning_brief"
-              )
-            else
-              _ -> {:error, :model_unavailable}
+            CommaWeb.ProactiveModel.run_with_fallback(
+              workspace,
+              timeout_ms,
+              fn model, remaining_ms ->
+                if ModelChoice.value?(model) do
+                  RecommendationRenderer.run_json_judgment(
+                    workspace,
+                    model,
+                    messages,
+                    max_tokens,
+                    remaining_ms,
+                    "morning_brief"
+                  )
+                else
+                  {:error, :model_unavailable}
+                end
+              end,
+              caller: "proactive_morning_brief"
+            )
+            |> case do
+              {:error, :recommendation_model_unavailable} -> {:error, :model_unavailable}
+              other -> other
             end
         end
       else

@@ -134,6 +134,86 @@ defmodule SalixIM.SlackMessageMirrorBlockTextTest do
     end
   end
 
+  describe "legacy attachments" do
+    test "keeps attachment field values while excluding interactive control values" do
+      msg =
+        message(%{
+          "text" => "",
+          "attachments" => [
+            %{
+              "text" => "release ok",
+              "fields" => [%{"title" => "env", "value" => "staging"}],
+              "actions" => [
+                %{"type" => "button", "text" => "view", "value" => "internal_route_42"},
+                %{
+                  "type" => "select",
+                  "text" => "Pick",
+                  "options" => [%{"text" => "Prod", "value" => "opt_route_prod"}]
+                }
+              ],
+              "blocks" => [
+                %{
+                  "type" => "actions",
+                  "elements" => [
+                    %{
+                      "type" => "button",
+                      "text" => %{"type" => "plain_text", "text" => "Inspect"},
+                      "value" => "block_btn_route_99"
+                    }
+                  ]
+                },
+                %{
+                  "type" => "rich_text",
+                  "elements" => [
+                    %{
+                      "type" => "rich_text_section",
+                      "elements" => [%{"type" => "user", "user_id" => "U123"}]
+                    }
+                  ]
+                }
+              ]
+            }
+          ]
+        })
+
+      flattened = BlockText.flatten(msg)
+      assert {:ok, row} = Row.from_event(connect(), envelope(msg))
+
+      for target <- [flattened, row["body_text"]] do
+        for expected <- ["release ok", "env", "staging", "view", "Pick", "Prod", "<@U123>"] do
+          assert target =~ expected
+        end
+
+        for secret <- ["internal_route_42", "opt_route_prod", "block_btn_route_99"] do
+          refute target =~ secret
+        end
+      end
+
+      assert row["payload"] =~ "internal_route_42"
+      assert row["payload"] =~ "opt_route_prod"
+      assert row["payload"] =~ "block_btn_route_99"
+    end
+
+    test "malformed attachments and non-string field values do not crash or leak scalars" do
+      assert BlockText.flatten(%{"attachments" => nil}) == ""
+      assert BlockText.flatten(%{"attachments" => 123}) == ""
+
+      flattened =
+        BlockText.flatten(%{
+          "attachments" => [
+            nil,
+            42,
+            %{"fields" => nil, "text" => "safe attachment"},
+            %{"fields" => [%{"title" => "count", "value" => 999}, "bad-field"]}
+          ]
+        })
+
+      assert flattened =~ "safe attachment"
+      assert flattened =~ "count"
+      refute flattened =~ "999"
+    end
+  end
+
   defp card do
     message(%{
       "text" => "",

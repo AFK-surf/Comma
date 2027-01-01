@@ -9559,6 +9559,24 @@
       "repair": "rerun_step"
     },
     {
+      "id": "salix-20261231020000",
+      "owner": "salix_store",
+      "store": "postgres",
+      "version": 20261231020000,
+      "phase": "expand",
+      "source": "systems/apps/salix_store/priv/repo/migrations/20261231020000_add_sync_org_id_to_drive_bindings.exs",
+      "checksum": "sha256:249ab69d42ca69c6cecc3d21a4402c2cd81c4a16872f95c26e5ca5851f8fca88",
+      "execution": {
+        "transactional": true,
+        "idempotent": true,
+        "timeoutSeconds": 60
+      },
+      "postconditions": [
+        "postgres.column/drive_bindings.sync_org_id=present-nullable"
+      ],
+      "repair": "rerun_step"
+    },
+    {
       "id": "comma-20261231090000",
       "owner": "comma_core",
       "store": "postgres",
@@ -9594,6 +9612,42 @@
       "postconditions": [
         "clickhouse.index/slack_messages.idx_text_body_lower=present",
         "clickhouse.index/slack_message_search_documents.idx_search_text_lower=present"
+      ],
+      "repair": "inspect_statement_postconditions_then_rerun_exact_version"
+    },
+    {
+      "id": "analytics-20261231000002",
+      "owner": "analytics",
+      "store": "clickhouse",
+      "version": 20261231000002,
+      "source": "systems/apps/salix_analytics/priv/clickhouse/migrations/20261231000002_scrub_attachment_control_values.sql",
+      "checksum": "sha256:3eefbd16ad6632c9943afcf28be4004fafe47fc7af53751859fcddad2c26c45d",
+      "execution": {
+        "transactional": false,
+        "idempotent": true,
+        "timeoutSeconds": 600
+      },
+      "postconditions": [
+        "clickhouse.column/slack_messages.body_text=attachment-control-values-scrubbed",
+        "clickhouse.column/slack_message_payloads.body_text=attachment-control-values-scrubbed",
+        "clickhouse.index/slack_messages.idx_text_body_lower=present"
+      ],
+      "repair": "inspect_statement_postconditions_then_rerun_exact_version"
+    },
+    {
+      "id": "analytics-20270101000001",
+      "owner": "analytics",
+      "store": "clickhouse",
+      "version": 20270101000001,
+      "source": "systems/apps/salix_analytics/priv/clickhouse/migrations/20270101000001_slack_search_component_chunks_index.sql",
+      "checksum": "sha256:9ce55e4349bd2c8dae09e53bfa2ed50985abe56ea3ca425f0f01441f536ab24a",
+      "execution": {
+        "transactional": false,
+        "idempotent": true,
+        "timeoutSeconds": 600
+      },
+      "postconditions": [
+        "clickhouse.index/slack_message_search_components.idx_chunks_lower=present"
       ],
       "repair": "inspect_statement_postconditions_then_rerun_exact_version"
     }

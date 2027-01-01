@@ -6,6 +6,7 @@ import "view"
 
 fn v2_sheet(scr : FakeScreens) -> OnboardingSheet {
   let b = signed_in_bridge(platform=comma_app_state::Platform::MacOS)
+  b.model.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::SetPref("onboardingV2", "true"))))
   b.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::OnboardingBeginDesktop(true, true)))
   let s = install_onboarding_sheet(b, ports=scr.ports())
   s.present()

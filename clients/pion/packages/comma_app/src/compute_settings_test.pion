@@ -93,34 +93,127 @@ fn tap_sandbox_button(t : ui::Tester, label : String) -> Unit {
   }
 }
 
+fn assert_sandbox_disclosure_expanded(t : ui::Tester, expected : Bool) -> Unit {
+  let label = msg(if expected { "compute_sandbox_hide_details" } else { "compute_sandbox_details" })
+  match t.query(view::Role::Button, label~) {
+    Some(node) => debug_assert(node.expanded == Some(expected), "disclosure expanded should be " + expected.to_string())
+    None => debug_assert(false, "Sandbox disclosure button missing: " + label)
+  }
+}
+
 test "sandbox details render and act only when open" {
   let ref = signals::ref_new(0)
   let logs = signals::ref_new(0)
+  let cleared = signals::ref_new(0)
   let port = ComputePort::{
     ..sandbox_test_port(),
+    clear_cache: fn() { cleared.v = cleared.v + 1 },
     refresh: fn() { ref.v = ref.v + 1 },
     open_logs: fn() { logs.v = logs.v + 1 },
   }
   port.state.set(LocalSandboxState::{
     ..local_sandbox_disabled(),
     status: LocalSandboxStatus::Error,
+    used_bytes: 1800000000L,
+    runtime_bytes: 1250000000L,
+    state_bytes: 450000000L,
+    cache_bytes: 100000000L,
     running_sandboxes: 2,
     carrier_pid: 42,
     cpus: 4,
     memory_bytes: 4294967296L,
+    image_count: 3,
     error_reason: "Guest fixture stopped",
   })
   let t = ui::Tester::tree(fn(root : view::View) { compute_device_section(root, port) }, w=900.0, h=550.0, theme=comma_ui::ui_theme)
   let disk = msg("compute_sandbox_disk")
   debug_assert(!shows(t, disk) && ref.v == 0, "collapsed by default")
+  assert_sandbox_disclosure_expanded(t, false)
+  debug_assert(t.query(view::Role::Button, label=msg("compute_sandbox_clear_cache")) is None, "clear cache hidden when collapsed")
   tap_sandbox_button(t, msg("compute_sandbox_details"))
+  assert_sandbox_disclosure_expanded(t, true)
   debug_assert(ref.v == 1 && shows(t, disk), "details refresh on opening")
   debug_assert(shows(t, msg("compute_sandbox_vm_running", args=[("count", "2")])), "running sandbox count")
+  debug_assert(shows(t, msg("compute_sandbox_quota_value", args=[("cpus", "4"), ("memory", "4")])), "resource quota")
+  debug_assert(shows(t, msg("compute_sandbox_images")) && shows(t, "3"), "local images")
+  debug_assert(shows(t, msg("compute_sandbox_carrier_pid", args=[("pid", "42")])), "process pid")
+  debug_assert(shows(t, msg("compute_sandbox_disk_usage", args=[("used", "1.8 GB")])), "disk usage primary")
+  debug_assert(shows(t, msg("compute_sandbox_disk_breakdown", args=[("runtime", "1.3 GB"), ("state", "450 MB"), ("cache", "100 MB")])), "disk usage breakdown")
   debug_assert(shows(t, "Guest fixture stopped"), "expanded diagnostic")
   tap_sandbox_button(t, msg("compute_sandbox_refresh"))
   tap_sandbox_button(t, msg("compute_sandbox_open_logs"))
-  debug_assert(ref.v == 2 && logs.v == 1, "refresh and log actions")
+  tap_sandbox_button(t, msg("compute_sandbox_clear_cache"))
+  debug_assert(ref.v == 2 && logs.v == 1 && cleared.v == 1, "refresh, log, and clear cache actions")
   tap_sandbox_button(t, msg("compute_sandbox_hide_details"))
+  assert_sandbox_disclosure_expanded(t, false)
   debug_assert(!shows(t, disk) && ref.v == 2, "hide without another refresh")
+  t.dispose()
+}
+
+test "sandbox hides process without pid, disables empty clear cache, and collapses on disable/retry/status change" {
+  let disabled_clicks = signals::ref_new(0)
+  let retry_clicks = signals::ref_new(0)
+  let cleared = signals::ref_new(0)
+  let port = ComputePort::{
+    ..sandbox_test_port(),
+    disable: fn() { disabled_clicks.v = disabled_clicks.v + 1 },
+    retry: fn() { retry_clicks.v = retry_clicks.v + 1 },
+    clear_cache: fn() { cleared.v = cleared.v + 1 },
+  }
+  port.state.set(LocalSandboxState::{
+    ..local_sandbox_disabled(),
+    status: LocalSandboxStatus::Ready,
+    used_bytes: 106200000L,
+    runtime_bytes: 106200000L,
+    state_bytes: 0L,
+    cache_bytes: 0L,
+    carrier_pid: 0,
+    cpus: 4,
+    memory_bytes: 4294967296L,
+    image_count: 0,
+  })
+  let t = ui::Tester::tree(fn(root : view::View) { compute_device_section(root, port) }, w=900.0, h=550.0, theme=comma_ui::ui_theme)
+  let disk = msg("compute_sandbox_disk")
+  tap_sandbox_button(t, msg("compute_sandbox_details"))
+  assert_sandbox_disclosure_expanded(t, true)
+  debug_assert(!shows(t, msg("compute_sandbox_process")), "process row hidden when carrier_pid == 0")
+  match t.query(view::Role::Button, label=msg("compute_sandbox_clear_cache")) {
+    Some(node) => {
+      debug_assert(node.disabled, "clear cache disabled when cache_bytes <= 0")
+      let (x, y, w, h) = node.rect
+      t.tap(x + w / 2.0, y + h / 2.0)
+      t.run_for(100.0)
+    }
+    None => debug_assert(false, "clear cache button missing")
+  }
+  debug_assert(cleared.v == 0, "disabled clear cache does not invoke port.clear_cache")
+
+  // Disable while expanded collapses details
+  tap_sandbox_button(t, msg("compute_sandbox_disable"))
+  debug_assert(disabled_clicks.v == 1 && !shows(t, disk), "disable collapses details")
+  assert_sandbox_disclosure_expanded(t, false)
+
+  // Re-open, transition to Migrating and back to Ready -> stays collapsed
+  tap_sandbox_button(t, msg("compute_sandbox_details"))
+  debug_assert(shows(t, disk), "re-opened in ready")
+  port.state.set(LocalSandboxState::{ ..local_sandbox_disabled(), status: LocalSandboxStatus::Migrating })
+  t.run_for(100.0)
+  port.state.set(LocalSandboxState::{ ..local_sandbox_disabled(), status: LocalSandboxStatus::Ready, cpus: 4, memory_bytes: 4294967296L })
+  t.run_for(100.0)
+  debug_assert(!shows(t, disk), "status leaving ready/error resets expanded")
+  assert_sandbox_disclosure_expanded(t, false)
+
+  // Error state: expand then Retry collapses details
+  port.state.set(LocalSandboxState::{
+    ..local_sandbox_disabled(),
+    status: LocalSandboxStatus::Error,
+    error_reason: "Guest boot failed",
+  })
+  t.run_for(100.0)
+  tap_sandbox_button(t, msg("compute_sandbox_details"))
+  debug_assert(shows(t, "Guest boot failed"), "error diagnostic shown when expanded")
+  tap_sandbox_button(t, msg("compute_sandbox_retry"))
+  debug_assert(retry_clicks.v == 1 && !shows(t, "Guest boot failed"), "retry collapses details")
+  assert_sandbox_disclosure_expanded(t, false)
   t.dispose()
 }

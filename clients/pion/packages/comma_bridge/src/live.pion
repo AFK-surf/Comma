@@ -2011,7 +2011,7 @@ fn Bridge::new_task_from_core(self : Bridge) -> Unit {
   }
   match draft {
     Some(d) =>
-      if d.stage == comma_app_state::NewTaskStage::NewTaskStarting {
+      if d.stage == comma_app_state::NewTaskStage::NewTaskStarting && !signals::untracked(fn() { self.model.new_task_awaiting_uploads.get() }) {
         self.start_told(d.key, d.asking, swarm=d.asking && d.recipient.starts_with("swarm:"))
       }
     None => ()

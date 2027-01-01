@@ -29,9 +29,10 @@ enum LiveReq {
   DrivePut(String, String)
   // (operation key, file id)
   DriveDelete(String, String, String)
-  // This device's Drive node enrolled (drive_node.pion): the network read (its key, the device's name), then the put
-  DriveNodeStatus(String, String)
-  DriveNodeEnroll
+  // This device's Drive node enrolled (drive_node.pion): (enroll_seq, nk, device_name, workspace_id), then (enroll_seq, workspace_id), or (enroll_seq, workspace_id, domain) for org_slug verification.
+  DriveNodeStatus(Int, String, String, String)
+  DriveNodeEnroll(Int, String)
+  DriveNodeVerify(Int, String, String)
   // Remote Agent Browser (agent_browser.pion)
   SessionBrowsers(Int)
   BrowserTabs(Int, Bool, String)
@@ -165,6 +166,12 @@ enum LiveTimer {
   // Remote Agent Browser timers (agent_browser.pion)
   SessionBrowserPoll(Int)
   BrowserViewReconnect(Int)
+  // Desktop Drive node enrollment backoff retry (drive_node.pion): (lease generation, enroll_seq, workspace_id)
+  DriveNodeRetry(Int, Int, String)
+  // Desktop Drive tracked ApplyingZone timeout guard (drive_node.pion): (lease generation, enroll_seq, workspace_id)
+  DriveNodeApplyTimeout(Int, Int, String)
+  // Desktop Drive domain org_slug verification backoff retry (drive_node.pion): (lease generation, enroll_seq, domain)
+  DriveNodeVerifyRetry(Int, Int, String)
 }
 
 pub enum HomeStatus {
@@ -310,12 +317,46 @@ struct DriveState {
   upload_jobs : Map[String, GroupUploadJob]
   failed_sources : Map[String, GroupUploadJob]
   upload_queue : Array[String]
+  // Bounded session-scoped CAS receipt cache for simple group file uploads: (group_id, clean_name, byte_len, h1, h2, path).
+  upload_cas : Array[(String, String, Int, Int64, Int64, String)]
   mut upload_active : Int
   mut upload_seq : Int
-  // This device's Drive node (drive_node.pion): looked at this sign-in, and the zone its enrollment got, not yet taken
-  // by the host.
-  mut node_enrolled : Bool
-  mut node_zone : Option[String]
+}
+
+enum DriveNodePhase {
+  Idle
+  Requesting(Int, String, String)
+  PendingZone(Int, String, String, String)
+  ApplyingZone(Int, String, String, String, Bool, Option[(Int, Int64)])
+  WaitingRetry(Int, String, Int, Int64)
+  Stopped
+}
+
+struct DriveNodeEnrollState {
+  mut enroll_seq : Int
+  mut bound_domain : String
+  mut domain_ws : String
+  mut domain_other_account : Bool
+  mut node_observed : Bool
+  mut node_unavailable : Bool
+  org_slugs : Map[String, String]
+  verified_mismatch : Map[String, Bool]
+  verify_round_done : Map[String, Bool]
+  mut verify_round_had_transient : Bool
+  mut verify_attempts : Int
+  mut verify_requests : Int
+  mut verify_seq : Int
+  mut verify_exhausted_domain : String
+  mut verify_timer : Option[Int]
+  mut verify_inflight_ws : String
+  unconfigured_ws : Map[String, Bool]
+  mut retry_count : Int
+  mut pending_origin : String
+  mut pending_device : String
+  mut pending_ws : String
+  mut pending_domain : String
+  mut pending_persisted : Bool
+  mut phase : DriveNodePhase
 }
 
 struct PluginsState {
@@ -421,6 +462,7 @@ struct LiveState {
   // Ready widgets, least recently shown first.
   mut ui_order : Array[String]
   mut drive : DriveState
+  mut drive_node : DriveNodeEnrollState
   mut agent_browser : AgentBrowserState
   mut asc : AscState
   mut plugins : PluginsState
@@ -566,10 +608,38 @@ fn new_drive() -> DriveState {
     upload_jobs: Map::new(),
     failed_sources: Map::new(),
     upload_queue: [],
+    upload_cas: [],
     upload_active: 0,
     upload_seq: 0,
-    node_enrolled: false,
-    node_zone: None,
+  }
+}
+
+fn new_drive_node(enroll_seq~ : Int = 0, bound_domain~ : String = "", node_observed~ : Bool = false) -> DriveNodeEnrollState {
+  DriveNodeEnrollState::{
+    enroll_seq,
+    bound_domain,
+    domain_ws: "",
+    domain_other_account: false,
+    node_observed,
+    node_unavailable: false,
+    org_slugs: Map::new(),
+    verified_mismatch: Map::new(),
+    verify_round_done: Map::new(),
+    verify_round_had_transient: false,
+    verify_attempts: 0,
+    verify_requests: 0,
+    verify_seq: 0,
+    verify_exhausted_domain: "",
+    verify_timer: None,
+    verify_inflight_ws: "",
+    unconfigured_ws: Map::new(),
+    retry_count: 0,
+    pending_origin: "",
+    pending_device: "",
+    pending_ws: "",
+    pending_domain: "",
+    pending_persisted: false,
+    phase: DriveNodePhase::Idle,
   }
 }
 
@@ -629,6 +699,7 @@ fn new_live_state() -> LiveState {
     uis: Map::new(),
     ui_order: [],
     drive: new_drive(),
+    drive_node: new_drive_node(),
     agent_browser: new_agent_browser(),
     asc: new_asc(""),
     plugins: new_plugins(),
@@ -727,7 +798,15 @@ fn Core::forget_live(self : Core) -> Unit {
   l.held_files.clear()
   l.inflight_sends.clear()
   l.migrated_home_sends.clear()
+  let next_dn_seq = l.drive_node.enroll_seq + 1
+  let prev_bound_domain = l.drive_node.bound_domain
+  // Only carry `node_observed` across sign-out/account switch when a confirmed domain is already bound;
+  // when `prev_bound_domain == ""`, reset to Unknown so an in-flight setDomain from the prior account cannot leak.
+  let prev_node_observed = prev_bound_domain != "" && l.drive_node.node_observed
+  self.cancel_drive_node_retry()
+  self.cancel_drive_node_verify_timer()
   l.drive = new_drive()
+  l.drive_node = new_drive_node(enroll_seq=next_dn_seq, bound_domain=prev_bound_domain, node_observed=prev_node_observed)
   self.reset_asc("")
   self.sign_out_plugins()
   // The server delivers only to open sessions: a registration ends with its session (notifications.ts:5).
@@ -800,6 +879,7 @@ fn Core::close_live_streams(self : Core, same_account~ : Bool = false) -> Unit {
   l.inbox_more = false
   l.drive.loading_tree = false
   l.drive.loading_tasks = false
+  self.on_drive_node_lease_closed(same_account~)
   self.close_agent_browser_stream()
   self.abort_all_group_uploads(clear=false, release=false)
   self.settle_sends_on_lease_close(same_account)
@@ -922,6 +1002,7 @@ fn Core::reopen_live(self : Core) -> Unit {
   if l.drive.open {
     self.refresh_drive()
   }
+  self.reopen_drive_node()
   if l.plugins.open {
     self.open_plugins()
   }
@@ -981,12 +1062,18 @@ fn Core::on_live_cmd(self : Core, cmd : CoreCmd) -> Unit {
       self.live.drive.open = true
       self.refresh_drive()
     }
-    CoreCmd::RefreshDrive => self.refresh_drive()
+    CoreCmd::RefreshDrive => {
+      self.reset_drive_node_retry(retry_now=true)
+      self.refresh_drive()
+    }
     CoreCmd::ReadDriveFile(id) => self.read_drive_file(id)
     CoreCmd::ForgetDriveFile(id) => self.forget_drive_file(id)
     CoreCmd::UploadDriveFile(key, path, data, expected_etag) => self.upload_drive_file(key, path, data, expected_etag)
     CoreCmd::DeleteDriveFile(key, id, expected_etag) => self.delete_drive_file(key, id, expected_etag)
     CoreCmd::DriveNodeReady(origin, domain, device_name) => self.drive_node_ready(origin, domain, device_name)
+    CoreCmd::DriveNodeUnavailable => self.on_drive_node_unavailable()
+    CoreCmd::DriveNodeApplying(seq, ws) => self.on_drive_node_applying(seq, ws)
+    CoreCmd::DriveNodeSetDomainFailed(seq, ws, persisted) => self.on_drive_node_set_domain_failed(seq, ws, persisted~)
     CoreCmd::WatchSessionBrowser(ws, conv, part) => self.watch_session_browser(ws, conv, part)
     CoreCmd::UnwatchSessionBrowser => self.unwatch_session_browser()
     CoreCmd::RefreshSessionBrowser => self.refresh_session_browser()
@@ -1170,6 +1257,9 @@ fn Core::on_live_timer(self : Core, t : LiveTimer) -> Unit {
     }
     LiveTimer::SessionBrowserPoll(epoch) => self.on_session_browser_poll(epoch)
     LiveTimer::BrowserViewReconnect(target) => self.on_browser_view_reconnect_timer(target)
+    LiveTimer::DriveNodeRetry(gen, seq, ws) => self.on_drive_node_retry_timer(gen, seq, ws)
+    LiveTimer::DriveNodeApplyTimeout(gen, seq, ws) => self.on_drive_node_apply_timeout(gen, seq, ws)
+    LiveTimer::DriveNodeVerifyRetry(gen, seq, domain) => self.on_drive_node_verify_retry_timer(gen, seq, domain)
   }
 }
 
@@ -1196,9 +1286,9 @@ fn Core::on_live_http(self : Core, gen : Int, req : LiveReq, r : HttpResult, tim
     LiveReq::DriveSystemRead(id, seq, path) => self.on_product(gen, r, timed_out, fn(v : json::Json) { self.on_drive_system_read(id, seq, path, Ok(v)) }, fn(e : comma_protocol::ApiError) { self.on_drive_system_read(id, seq, path, Err(e.code)) })
     LiveReq::DrivePut(key, path) => self.on_raw(gen, r, timed_out, fn(_b : Bytes) { self.on_drive_put(key, path, Ok(())) }, fn(e : comma_protocol::ApiError) { self.on_drive_put(key, path, Err(e.code)) })
     LiveReq::DriveDelete(key, id, owner) => self.on_raw(gen, r, timed_out, fn(_b : Bytes) { self.on_drive_delete(key, id, owner, Ok(())) }, fn(e : comma_protocol::ApiError) { self.on_drive_delete(key, id, owner, Err(e)) })
-    // (a failure is not tried again while this account is signed in: `drive/index.ts` `#enroll`'s `Effect.option`)
-    LiveReq::DriveNodeStatus(nk, device_name) => self.on_product(gen, r, timed_out, fn(v : json::Json) { self.on_drive_node_status(nk, device_name, v) }, fn(_e : comma_protocol::ApiError) { () })
-    LiveReq::DriveNodeEnroll => self.on_product(gen, r, timed_out, fn(v : json::Json) { self.on_drive_node_enroll(v) }, fn(_e : comma_protocol::ApiError) { () })
+    LiveReq::DriveNodeStatus(seq, nk, device_name, ws) => self.on_product(gen, r, timed_out, fn(v : json::Json) { self.on_drive_node_status(seq, nk, device_name, ws, v) }, fn(e : comma_protocol::ApiError) { self.on_drive_node_enroll_failed(seq, ws, e) })
+    LiveReq::DriveNodeEnroll(seq, ws) => self.on_product(gen, r, timed_out, fn(v : json::Json) { self.on_drive_node_enroll(seq, ws, v) }, fn(e : comma_protocol::ApiError) { self.on_drive_node_enroll_failed(seq, ws, e) })
+    LiveReq::DriveNodeVerify(seq, ws, domain) => self.on_product(gen, r, timed_out, fn(v : json::Json) { self.on_drive_node_verify(seq, ws, domain, v) }, fn(e : comma_protocol::ApiError) { self.on_drive_node_verify_failed(seq, ws, domain, e) })
     LiveReq::SessionBrowsers(epoch) => self.on_product(gen, r, timed_out, fn(v : json::Json) { self.on_session_browsers(epoch, Ok(v)) }, fn(e : comma_protocol::ApiError) { self.on_session_browsers(epoch, Err(e.code)) })
     LiveReq::BrowserTabs(target, after_nav, req_key) => self.on_product(gen, r, timed_out, fn(v : json::Json) { self.on_browser_tabs(target, after_nav, req_key, Ok(v)) }, fn(e : comma_protocol::ApiError) { self.on_browser_tabs(target, after_nav, req_key, Err(e.code)) })
     LiveReq::BrowserCommand(target, op, req_key) => self.on_product(gen, r, timed_out, fn(v : json::Json) { self.on_browser_command(target, op, req_key, Ok(v)) }, fn(e : comma_protocol::ApiError) { self.on_browser_command(target, op, req_key, Err(e.code)) })

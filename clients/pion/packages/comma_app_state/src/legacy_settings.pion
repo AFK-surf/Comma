@@ -400,7 +400,7 @@ fn ls_quick_chat(v : Option[json::Json]) -> Bool {
 
 // Ignore newer top-level and client fields. Only these switches are copied
 // verbatim. Consent has its own default and is validated separately.
-let ls_client_switches : Array[String] = ["sessionHistoryEnabled", "computerUseScreenEnabled", "condensedWorkspaceSettingsVisible", "voiceLabsEnabled", "peopleEnabled", "whiteboardEnabled", "personalMeetingBotEnabled", "quickControlComputerEnabled", "quickControlComputerDryRun", quick_cua_unrestricted_pref, "meetingHideRecorder", "meetingSmartSummary", "requestSound", "slashNewTaskRemember", "spaceIconsFilled", "routerProfileNoticeSeen", router_threads_pref, thread_replies_in_main_pref]
+let ls_client_switches : Array[String] = ["sessionHistoryEnabled", "computerUseScreenEnabled", "condensedWorkspaceSettingsVisible", "voiceLabsEnabled", "peopleEnabled", onboarding_v2_pref, "whiteboardEnabled", "personalMeetingBotEnabled", "quickControlComputerEnabled", "quickControlComputerDryRun", quick_cua_unrestricted_pref, "meetingHideRecorder", "meetingSmartSummary", "requestSound", "slashNewTaskRemember", "spaceIconsFilled", "routerProfileNoticeSeen", router_threads_pref, thread_replies_in_main_pref]
 
 fn ls_client_settings(c : json::Json) -> Bool {
   match c {
@@ -945,7 +945,7 @@ pub fn global_settings_patch_ok(v : json::Json) -> Bool {
 /// consent (`usageAnalyticsEnabled`) are not among them, nor is `quickControlComputerUnrestricted`, which only the
 /// person turns on past its warning). `appearance` and `proactivity` name only what they change.
 pub fn client_settings_patch_ok(v : json::Json) -> Bool {
-  let bools = ["sessionHistoryEnabled", "computerUseScreenEnabled", "condensedWorkspaceSettingsVisible", "voiceLabsEnabled", "peopleEnabled", "personalMeetingBotEnabled", "quickControlComputerEnabled", "quickControlComputerDryRun", "meetingHideRecorder", "meetingSmartSummary", "requestSound", "slashNewTaskRemember", "spaceIconsFilled"]
+  let bools = ["sessionHistoryEnabled", "computerUseScreenEnabled", "condensedWorkspaceSettingsVisible", "voiceLabsEnabled", "peopleEnabled", onboarding_v2_pref, "personalMeetingBotEnabled", "quickControlComputerEnabled", "quickControlComputerDryRun", "meetingHideRecorder", "meetingSmartSummary", "requestSound", "slashNewTaskRemember", "spaceIconsFilled"]
   let allowed = ["appShortcutOverrides", "appearance", "localePreference", "defaultHomeView", "quickControlComputerEngine", "quickControlComputerReasoning", "computerMesh", "meetingStartRecording", "openCommaShortcut", "pointToAskShortcut", "quickControlComputerShortcut", "quickChatShortcut", "sidebarNavOrder", "proactivity"]
   for k in bools {
     allowed.push(k)

@@ -405,15 +405,35 @@ defmodule SalixIM.AgentDeliveryPayload do
     end
   end
 
-  # A new Worker Session takes its own model choice at birth: the first
-  # delivery to it carries `session_model` (`SalixAgent.ModelChoice`).
+  # A new Worker Session takes its own explicit model choice at birth: the first
+  # delivery to it carries `session_model` (`SalixAgent.ModelChoice`), and the
+  # participant payload records `"session_model_explicit" => true` alongside it
+  # without altering the `ModelChoice` map. When switched back to `model: nil`,
+  # both keys are removed so the Session dynamically follows `default_task_model`.
   defp put_session_model(payload, opts, existing_payload) do
-    case Keyword.get(opts, :session_model) || existing_payload["session_model"] do
-      model when is_map(model) and map_size(model) > 0 ->
-        Map.put(payload, "session_model", model)
-
-      _none ->
+    case Keyword.fetch(opts, :session_model) do
+      {:ok, model} when is_map(model) and map_size(model) > 0 ->
         payload
+        |> Map.put("session_model", model)
+        |> Map.put("session_model_explicit", true)
+
+      {:ok, nil} ->
+        payload
+        |> Map.delete("session_model")
+        |> Map.delete("session_model_explicit")
+
+      _not_provided ->
+        case existing_payload["session_model"] do
+          model when is_map(model) and map_size(model) > 0 ->
+            payload = Map.put(payload, "session_model", model)
+
+            if existing_payload["session_model_explicit"] == true,
+              do: Map.put(payload, "session_model_explicit", true),
+              else: payload
+
+          _none ->
+            payload
+        end
     end
   end
 

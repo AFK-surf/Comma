@@ -4,7 +4,7 @@ defmodule CommaWeb.HomeMail do
   alias CommaWeb.ProactiveMail
 
   # The Router's view of the owner's reminders, watches and proactive state.
-  def status(user, session, group) do
+  def status(user, session, group, direct_home? \\ fn _, _ -> false end) do
     with {:ok, workspace, ctx, home} <- authorize(user, session, group),
          {:ok, conversation} <- Conversations.get_group_conversation_record(group, home),
          {:ok, monitors} <- CommaWeb.ProactiveWatch.status(ctx) do
@@ -52,7 +52,11 @@ defmodule CommaWeb.HomeMail do
            else: map
        end)
        |> Map.merge(
-         CommaWeb.ProactiveNotebook.pool_lists(workspace, user["id"], profile: profile)
+         CommaWeb.ProactiveNotebook.pool_lists(workspace, user["id"],
+           profile: profile,
+           direct_home: direct_home?.(ctx, home),
+           rules: scope_rules
+         )
        )}
     end
   end

@@ -17,8 +17,7 @@ defmodule SalixIM.Provider.Slack.QuestionCardTest do
         ]
       })
 
-    blocks = SlackQuestionCard.blocks(question)
-    actions = Enum.find(blocks, &(&1["block_id"] == "bft_question_actions"))
+    [_waiting, actions] = SlackQuestionCard.blocks(question)
     elements = actions["elements"]
 
     assert length(elements) == 3
@@ -46,10 +45,12 @@ defmodule SalixIM.Provider.Slack.QuestionCardTest do
     {:ok, short_question} =
       QuestionCard.normalize(%{
         "type" => "options",
-        "options" => [%{"label" => exact_24}]
+        "options" => [%{"label" => exact_24, "detail" => "Now"}]
       })
 
-    [short_actions] = SlackQuestionCard.blocks(short_question)
+    [%{"text" => details}, short_actions] = SlackQuestionCard.blocks(short_question)
+
+    assert details == "- **#{exact_24}**: Now"
 
     assert [%{"type" => "button", "action_id" => "bft_question_pick_0"}] =
              short_actions["elements"]
@@ -57,7 +58,7 @@ defmodule SalixIM.Provider.Slack.QuestionCardTest do
     {:ok, long_question} =
       QuestionCard.normalize(%{
         "type" => "options",
-        "options" => [%{"label" => over_24}, %{"label" => "Short"}]
+        "options" => [%{"label" => over_24, "detail" => "Now"}, %{"label" => "Short"}]
       })
 
     [long_actions] = SlackQuestionCard.blocks(long_question)
@@ -69,7 +70,53 @@ defmodule SalixIM.Provider.Slack.QuestionCardTest do
              long_actions["elements"]
   end
 
-  test "keeps radio buttons and confirm button for 4+ options, options with detail, or multiple selection" do
+  test "one-click details follow button order and disappear after the answer" do
+    label = "Ship <A>\n& B"
+
+    for {locale, separator} <- [{"en", ": "}, {"zh-CN", "："}] do
+      {:ok, question} =
+        QuestionCard.normalize(%{
+          "type" => "options",
+          "locale" => locale,
+          "assignee" => "U9",
+          "options" => [
+            %{"label" => label, "detail" => "  Now\r\n& <later>  ", "recommended" => true},
+            %{"label" => "Wait", "detail" => "Keep testing"},
+            %{"label" => "Cancel", "detail" => "  "}
+          ]
+        })
+
+      assert [
+               %{"type" => "markdown", "block_id" => "bft_question_details", "text" => details},
+               %{"block_id" => "bft_question_waiting"},
+               %{"block_id" => "bft_question_actions", "elements" => buttons}
+             ] = blocks = SlackQuestionCard.blocks(question)
+
+      assert details ==
+               "- **Wait**#{separator}Keep testing\n" <>
+                 "- **Ship &lt;A&gt; &amp; B**#{separator}Now &amp; &lt;later&gt;"
+
+      assert Enum.map(buttons, & &1["style"]) == [nil, nil, "primary"]
+
+      for {expected, index} <- Enum.with_index(["Wait", "Cancel", label]) do
+        button = Enum.at(buttons, index)
+        assert button["type"] == "button"
+        assert button["action_id"] == "bft_question_pick_#{index}"
+        assert button["text"]["text"] == expected
+        assert SlackQuestionCard.answer(%{"actions" => [button]}) == {:ok, expected, locale}
+      end
+
+      body = %{"type" => "markdown", "text" => "Release?"}
+
+      assert [^body, %{"type" => "context", "elements" => [%{"text" => answer}]}] =
+               SlackQuestionCard.answered_blocks([body | blocks], "U9", "Wait", locale)
+
+      assert answer =~ "✓ <@U9>"
+      assert answer =~ "Wait"
+    end
+  end
+
+  test "keeps radio buttons and confirm button for 4+ options or multiple selection" do
     {:ok, four_options} =
       QuestionCard.normalize(%{
         "type" => "options",
@@ -88,23 +135,6 @@ defmodule SalixIM.Provider.Slack.QuestionCardTest do
              %{"type" => "button", "action_id" => "bft_question_send"}
            ] =
              four_actions["elements"]
-
-    {:ok, detailed} =
-      QuestionCard.normalize(%{
-        "type" => "options",
-        "options" => [
-          %{"label" => "Yes", "detail" => "Runs right away"},
-          %{"label" => "No"}
-        ]
-      })
-
-    [detailed_actions] = SlackQuestionCard.blocks(detailed)
-
-    assert [
-             %{"type" => "radio_buttons"},
-             %{"type" => "button", "action_id" => "bft_question_send"}
-           ] =
-             detailed_actions["elements"]
 
     multi_question = %{
       "type" => "options",
@@ -155,7 +185,7 @@ defmodule SalixIM.Provider.Slack.QuestionCardTest do
     {:ok, zwj_question} =
       QuestionCard.normalize(%{
         "type" => "options",
-        "options" => [%{"label" => zwj_over_budget}, %{"label" => "Short"}]
+        "options" => [%{"label" => zwj_over_budget, "detail" => "Now"}, %{"label" => "Short"}]
       })
 
     zwj_blocks = SlackQuestionCard.blocks(zwj_question)

@@ -42,6 +42,7 @@ defmodule CommaWeb.ProactiveMoment do
   @transition_grace_ms 30 * 60_000
   @transition_dedup_window_ms 6 * 3_600_000
   @loved_one_lead_days 2
+  @open_web_delight_lead_days 3
   @distinct_date_gap_days 7
 
   @default_links ~w(named assigned authored review_requested account portrait conversation)
@@ -72,7 +73,7 @@ defmodule CommaWeb.ProactiveMoment do
       allow_promotion_rescue: false
     },
     "delight" => %{
-      toolkits: ~w(gmail outlook slack feishu lark),
+      toolkits: ~w(gmail outlook slack feishu lark open_web),
       links: ~w(portrait),
       cooldown_ms: 7 * 86_400_000,
       allow_promotion_rescue: true
@@ -158,6 +159,14 @@ defmodule CommaWeb.ProactiveMoment do
   end
 
   def event_date(_other), do: nil
+
+  @doc "Extracts the optional stored ISO `event_end_date` (`Date.t()`) for multi-day events."
+  def event_end_date(item_or_assessment) when is_map(item_or_assessment) do
+    assessment = extract_assessment(item_or_assessment)
+    parse_iso_date(assessment["event_end_date"])
+  end
+
+  def event_end_date(_other), do: nil
 
   @doc "Extracts the stored timed `event_at_ms` (Unix ms) from an item or assessment."
   def event_at_ms(item_or_assessment) when is_map(item_or_assessment) do
@@ -255,7 +264,7 @@ defmodule CommaWeb.ProactiveMoment do
       "transition" ->
         classify_transition_timing(matter, answer, now, now_ms, today, timezone)
 
-      kind when kind in ~w(celebration delight) ->
+      "celebration" ->
         case resolve_event_date(matter, answer, timezone) do
           %Date{} = date ->
             case Date.compare(date, today) do
@@ -267,6 +276,42 @@ defmodule CommaWeb.ProactiveMoment do
           nil ->
             if fresh_arrival?(matter, now), do: {:now, today, nil}, else: :stale
         end
+
+      "delight" ->
+        classify_delight_timing(matter, answer, now, today, timezone)
+    end
+  end
+
+  defp classify_delight_timing(matter, answer, now, today, timezone) do
+    start_date = resolve_event_date(matter, answer, timezone)
+    end_date = resolve_event_end_date(matter, answer)
+    lead_days = if matter["toolkit"] == "open_web", do: @open_web_delight_lead_days, else: 0
+
+    cond do
+      is_struct(start_date, Date) and is_struct(end_date, Date) and
+          Date.compare(end_date, start_date) == :lt ->
+        :stale
+
+      is_struct(end_date, Date) and Date.compare(today, end_date) == :gt ->
+        :stale
+
+      is_struct(start_date, Date) ->
+        cond do
+          Date.compare(today, Date.add(start_date, -lead_days)) == :lt ->
+            {:future, start_date, nil}
+
+          Date.compare(today, end_date || start_date) != :gt ->
+            {:now, start_date, nil}
+
+          true ->
+            :stale
+        end
+
+      is_struct(end_date, Date) ->
+        {:now, today, nil}
+
+      true ->
+        if fresh_arrival?(matter, now), do: {:now, today, nil}, else: :stale
     end
   end
 
@@ -318,6 +363,14 @@ defmodule CommaWeb.ProactiveMoment do
     |> then(fn map ->
       if is_integer(event_at_ms), do: Map.put(map, "event_at_ms", event_at_ms), else: map
     end)
+    |> then(fn map ->
+      with %Date{} = end_date <- parse_iso_date(answer["eventEndDate"]),
+           true <- Date.compare(end_date, date) != :lt do
+        Map.put(map, "event_end_date", Date.to_iso8601(end_date))
+      else
+        _ -> map
+      end
+    end)
   end
 
   def apply_assessment(assessment, _kind, _timing, _answer), do: assessment
@@ -356,8 +409,17 @@ defmodule CommaWeb.ProactiveMoment do
             nil
         end
 
-      k when k in ~w(celebration delight) ->
+      "celebration" ->
         morning_wake_ms(event_date(assessment), now_ms, timezone)
+
+      "delight" ->
+        with %Date{} = date <- event_date(assessment) do
+          if assessment["open_web"] == true,
+            do:
+              morning_wake_ms(Date.add(date, -@open_web_delight_lead_days), now_ms, timezone) ||
+                morning_wake_ms(date, now_ms, timezone),
+            else: morning_wake_ms(date, now_ms, timezone)
+        end
 
       _ ->
         nil
@@ -391,6 +453,18 @@ defmodule CommaWeb.ProactiveMoment do
             date_before_today?(event_date(item_or_assessment), now_ms, timezone)
         end
 
+      "delight" ->
+        start_d = event_date(item_or_assessment)
+        end_d = event_end_date(item_or_assessment)
+
+        effective_end =
+          if is_struct(start_d, Date) and is_struct(end_d, Date) and
+               Date.compare(end_d, start_d) != :lt,
+             do: end_d,
+             else: start_d
+
+        date_before_today?(effective_end, now_ms, timezone)
+
       _other ->
         date_before_today?(event_date(item_or_assessment), now_ms, timezone)
     end
@@ -404,7 +478,7 @@ defmodule CommaWeb.ProactiveMoment do
   remains eligible for regular briefing/daily review instead of vanishing).
   """
   def strip_moment(assessment) when is_map(assessment) do
-    Map.drop(assessment, ~w(moment moment_key event_date event_at_ms))
+    Map.drop(assessment, ~w(moment moment_key event_date event_end_date event_at_ms))
   end
 
   def strip_moment(other), do: other
@@ -514,8 +588,12 @@ defmodule CommaWeb.ProactiveMoment do
   defp resolve_event_date(matter, answer, timezone) do
     case ProactiveAttentionSource.calendar_event_date(matter, timezone) do
       {:ok, %Date{} = date} -> date
-      :error -> parse_iso_date(answer["eventDate"])
+      :error -> parse_iso_date(answer["eventDate"] || get_in(matter, ["facts", "eventDate"]))
     end
+  end
+
+  defp resolve_event_end_date(matter, answer) do
+    parse_iso_date(answer["eventEndDate"] || get_in(matter, ["facts", "eventEndDate"]))
   end
 
   defp resolve_transition_start_ms(matter, answer, timezone) do

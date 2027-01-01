@@ -179,7 +179,8 @@ defmodule BridgeForTeams.ProactiveReflection do
             merge_digest_follow_ups(due_follow_ups, project.id, now, context_store)
 
           start = iso_second(DateTime.from_unix!(since, :millisecond))
-          bound = has_monoid_workspace?(project)
+          bound_workspace? = has_monoid_workspace?(project)
+          cmft_runtime? = cmft_execution?(project)
 
           digest =
             render_wake_digest(conversations, follow_ups, wake_ctx, %{
@@ -188,7 +189,8 @@ defmodule BridgeForTeams.ProactiveReflection do
               since_ms: since
             })
 
-          {:deliver, build_unified_prompt(start, digest, first_of_day?, bound)}
+          {:deliver,
+           build_unified_prompt(start, digest, first_of_day?, bound_workspace?, cmft_runtime?)}
       end
     else
       nil -> {:skip, :inactive}
@@ -701,18 +703,35 @@ defmodule BridgeForTeams.ProactiveReflection do
 
   defp has_monoid_workspace?(_project), do: false
 
+  defp cmft_execution?(%Project{execution_mode: "cmft"}), do: true
+  defp cmft_execution?(_project), do: false
+
   defp quiet_exit_sentence(true) do
-    "If nothing genuinely needs attention, call `loop.quiet` (or finish silently without calling `im_api.internal.send_message`) so the Router stays undisturbed."
+    "If nothing genuinely needs attention, call `loop.quiet` as the final step without calling `im_api.internal.send_message` so the Router stays undisturbed."
   end
 
   defp quiet_exit_sentence(false) do
     "If nothing genuinely needs attention, call `end_turn(outcome: \"done\", no_reply: true)` without posting a Task message so the Router stays undisturbed."
   end
 
-  defp build_unified_prompt(slot_start_iso, digest, first_of_day?, has_monoid?) do
+  defp build_unified_prompt(
+         slot_start_iso,
+         digest,
+         first_of_day?,
+         bound_workspace?,
+         cmft_runtime?
+       ) do
+    workspace_critique =
+      if bound_workspace? do
+        " When evaluating high-leverage changes, goal drift, or blind spots on this bound Monoid workspace, consider using workspace-native `chat_create(for: \"me\")` to pull 1-2 different enabled models for independent critique (follow learned model and review rules in unified memory, and `chat_archive` temporary sub-chats when done)."
+      else
+        ""
+      end
+
     daily_block =
       if first_of_day? do
-        "\n\nFirst reflection of the day: step back across the past week for places where the team went in circles or where outcomes overturned earlier assumptions. For a proven, repeatable procedure, check `/.runtime/skills/index.md` for a matching Swarm skill. Read it with `fs.read_file`. If editable, use `fs.edit_file` at the same path to keep one concise procedure. Re-read and merge after a conflict. Use `skill.create` only if no skill matches. Never duplicate a read-only skill. Keep changing owners, rules, and follow-ups in unified memory (`knowledge.*`)."
+        "\n\nFirst reflection of the day: step back across the past week to review short- and long-term goals, places where the team went in circles, or where outcomes overturned earlier assumptions." <>
+          workspace_critique
       else
         ""
       end
@@ -727,10 +746,11 @@ defmodule BridgeForTeams.ProactiveReflection do
 
     Act proportionally to what you verify:
     - When you can resolve or advance something real right now, push unclaimed gaps to a 90%-ready verified deliverable—an applicable patch or finished file when code or an artifact can be prepared in an authorized environment, never stopping at diagnosis or asking permission to start (delegating execution when no external approval is required) and send the Router one concise handoff (`im_api.internal.send_message`) with the smallest decision needed; skip duplicate work if a teammate already claimed or answered in the same thread unless new risk or contradictory evidence needs a brief update. Preserve who actually said or relayed each fact rather than flattening a teammate's relay into a direct customer quote. For verified multi-item alert/status briefings, comparisons, or long deliverables, hand off structured verified facts (rather than a pre-formatted plain-text wall) so the Router can deliver via a channel-native `view` or connected publishing tool; use a native interactive decision card (combinable with a native view) for blocking human choices instead of passive text questions, and keep routine notices in plain text.
-    - For new open items, ask the Router to record a `follow_up` with a concrete check time. Page through `knowledge.search(due_only: true)` using `next_cursor` and check each original source. Ask the Router to use `knowledge.resolve` for completed or cancelled items (omit reply drafts when no message is needed). For new external evidence, use `knowledge.record(supersedes_entry_id: ...)` to update the facts and next check time. If a due item still needs review later and the source shows no progress, ask the Router to use `knowledge.defer` with the new `next_check_at`.
+    - For a proven, repeatable procedure, check `/.runtime/skills/index.md` for a matching Swarm skill. Read it with `fs.read_file`. If editable, use `fs.edit_file` at the same path to keep one concise procedure in the skill body (keep YAML frontmatter `description` as a brief topic trigger without inlining specific rule values into the index). Re-read and merge after a conflict. Use `skill.create` only if no skill matches. Never duplicate a read-only skill. Keep repeatable procedures once in the Swarm skill rather than asking the Router to duplicate them into `knowledge.*`, and keep changing owners, non-procedural facts or decisions, and time-bound `follow_up`s in unified memory (`knowledge.*`, written via the Router).
+    - For new open items, ask the Router to record a `follow_up` with a concrete check time. Page through `knowledge.search(due_only: true)` using `next_cursor` and check each original source. Ask the Router to use `knowledge.resolve` for completed or cancelled items (omit reply drafts when no message is needed). For new external evidence, ask the Router to use `knowledge.record(supersedes_entry_id: ...)` to update the facts and next check time. If a due item still needs review later and the source shows no progress, ask the Router to use `knowledge.defer` with the new `next_check_at`.
     - When an active `decision` in unified memory is actually a one-off status update, temporary note, or superseded rule rather than a lasting team norm, ask the Router to demote it to `project_fact` via `knowledge.record` (with `supersedes_entry_id`) or resolve it so lasting decisions stay visible.
     - When something needs an exact-time reminder or a dedicated high-frequency external watch, ask the Router to create a Schedule or a focused Loop Task (and retire it once done).
-    - #{quiet_exit_sentence(has_monoid?)}
+    - #{quiet_exit_sentence(cmft_runtime?)}
     """
     |> String.trim()
   end

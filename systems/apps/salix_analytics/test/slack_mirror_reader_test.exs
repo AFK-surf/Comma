@@ -1340,6 +1340,31 @@ defmodule SalixAnalytics.SlackMirror.ReaderTest do
     assert [%{"name" => "eyes", "count" => 3, "users" => ["U1", "U3"]}] = search_msg["reactions"]
   end
 
+  test "search supports optional exclude_dm boolean prefilter and defaults to 0" do
+    Mock.respond_with("")
+    assert {:ok, %{messages: []}} = Reader.search(workspace_scope(), patterns: ["%deploy%"])
+
+    default_req = Mock.last_request()
+    assert default_req["param_exclude_dm"] == "0"
+
+    assert default_req["__body"] =~
+             "({exclude_dm:UInt8} = 0 OR (not startsWith(m.channel_id, 'D') AND not startsWith(m.channel_id, 'd')))"
+
+    Mock.respond_with("")
+
+    assert {:ok, %{messages: []}} =
+             Reader.search(workspace_scope(), patterns: ["%deploy%"], exclude_dm: true)
+
+    dm_filtered_req = Mock.last_request()
+    assert dm_filtered_req["param_exclude_dm"] == "1"
+
+    assert dm_filtered_req["__body"] =~
+             "({exclude_dm:UInt8} = 0 OR (not startsWith(m.channel_id, 'D') AND not startsWith(m.channel_id, 'd')))"
+
+    assert {:error, :invalid_slack_mirror_read} =
+             Reader.search(workspace_scope(), patterns: ["%deploy%"], exclude_dm: "yes")
+  end
+
   defp workspace_scope do
     %{"tenant_id" => "tenant-atlas", "workspace_id" => "T_ATLAS"}
   end

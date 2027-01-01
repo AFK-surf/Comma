@@ -81,6 +81,7 @@ defmodule CommaWeb.ProactiveOwnerContext do
             active_home_keys: MapSet.new(),
             card_feedback: %{},
             statements: [],
+            closed_statements: [],
             standing_memory: [],
             desktop_focus: [],
             notebook: nil,
@@ -104,6 +105,7 @@ defmodule CommaWeb.ProactiveOwnerContext do
           active_home_keys: MapSet.t(),
           card_feedback: map(),
           statements: [map()],
+          closed_statements: [map()],
           standing_memory: [map()],
           desktop_focus: [map()],
           notebook: String.t() | nil,
@@ -129,6 +131,7 @@ defmodule CommaWeb.ProactiveOwnerContext do
     known = ProactiveCheck.matters(conversation, profile.user_id, at)
     active_home_keys = active_home_notify_keys(conversation, profile.user_id)
     statements = MemberPortrait.statements(workspace)
+    closed_statements = CommaWeb.StandingMemoryAdapter.closed_portrait_statements(workspace)
 
     card_feedback =
       if personal? do
@@ -201,6 +204,7 @@ defmodule CommaWeb.ProactiveOwnerContext do
       active_home_keys: active_home_keys,
       card_feedback: card_feedback,
       statements: statements,
+      closed_statements: closed_statements,
       standing_memory: standing_memory,
       desktop_focus: desktop_focus,
       notebook: notebook,
@@ -222,6 +226,7 @@ defmodule CommaWeb.ProactiveOwnerContext do
       timezone: owner_ctx.timezone,
       locale: resolve_home_locale(owner_ctx.group_id, owner_ctx.home, history, owner_ctx.locale),
       statements: owner_ctx.statements,
+      closed_statements: owner_ctx.closed_statements,
       standing_memory: owner_ctx.standing_memory,
       desktop_focus: owner_ctx.desktop_focus,
       known: owner_ctx.known,

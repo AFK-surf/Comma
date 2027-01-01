@@ -359,9 +359,15 @@ defmodule SalixIM.Provider.Slack do
 
     blocks = blocks ++ question_blocks
 
-    case SlackMessageRenderer.validate_block_limit(blocks) do
-      :ok -> {:ok, %{rendered | blocks: blocks}}
-      {:error, _reason} -> {:error, "Slack messages cannot contain more than 50 blocks"}
+    with :ok <- SlackMessageRenderer.validate_block_limit(blocks),
+         :ok <- SlackMessageRenderer.validate_markdown_limit(blocks) do
+      {:ok, %{rendered | blocks: blocks}}
+    else
+      {:error, :markdown_too_long} ->
+        {:error, "Message and question exceed Slack's 12,000-character Markdown limit"}
+
+      {:error, :too_many_blocks} ->
+        {:error, "Slack messages cannot contain more than 50 blocks"}
     end
   end
 

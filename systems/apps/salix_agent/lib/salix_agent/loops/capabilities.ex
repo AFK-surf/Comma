@@ -687,10 +687,9 @@ defmodule SalixAgent.Loops.Capabilities do
 
   defp execute(loop, tool_name, arguments, max_result_bytes) do
     with :ok <- check_tool_destination(tool_name, arguments),
-         {:ok, row} <- loops_store().get(loop.loop_id),
-         :ok <- authorize_row(row, tool_name, arguments),
+         :ok <- authorize_source(loop.loop_id, tool_name, arguments),
          :ok <- admit_im_read(loop, tool_name) do
-      execute_tool(loop, row, tool_name, arguments, max_result_bytes)
+      execute_tool(loop, tool_name, arguments, max_result_bytes)
     end
   end
 
@@ -792,20 +791,14 @@ defmodule SalixAgent.Loops.Capabilities do
 
   defp check_tool_destination(_tool_name, _arguments), do: :ok
 
-  defp execute_tool(loop, row, tool_name, arguments, max_result_bytes) do
-    # Watch checkpoints compare bytes. Keep the original arguments for both consent checks.
-    args =
-      if tool_name == "web.search" and product_loop?(row),
-        do: Map.put(arguments, "provider", "exa"),
-        else: arguments
-
+  defp execute_tool(loop, tool_name, arguments, max_result_bytes) do
     call = %{
       id:
         "loop:" <>
           loop.loop_id <>
           ":" <> Integer.to_string(SystemsRuntime.Proc.unique_integer([:positive])),
       name: tool_name,
-      args: args
+      args: arguments
     }
 
     # `Loops.Host` runs this call inside the Loop's own `:tool` dependency
@@ -1141,18 +1134,16 @@ defmodule SalixAgent.Loops.Capabilities do
   end
 
   defp authorize_source(loop_id, capability \\ "agent.notify", args \\ %{}) do
-    with {:ok, row} <- loops_store().get(loop_id), do: authorize_row(row, capability, args)
-  end
+    with {:ok, row} <- loops_store().get(loop_id) do
+      case SystemsRuntime.get_env(:salix_agent, :loop_authorization_adapter) do
+        nil ->
+          if product_loop?(row),
+            do: {:error, :proactive_authorization_unavailable},
+            else: :ok
 
-  defp authorize_row(row, capability, args) do
-    case SystemsRuntime.get_env(:salix_agent, :loop_authorization_adapter) do
-      nil ->
-        if product_loop?(row),
-          do: {:error, :proactive_authorization_unavailable},
-          else: :ok
-
-      module ->
-        module.authorize(row, capability, args)
+        module ->
+          module.authorize(row, capability, args)
+      end
     end
   end
 

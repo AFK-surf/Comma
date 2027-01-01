@@ -313,3 +313,57 @@ test "pooled exchange: with a limit a connection is kept and used again past it,
   })
   tcp_close(w, lfd)
 }
+
+test "pooled exchange: prewarm wait shares connect_timeout_ms budget and coalesces onto parked socket with 1 accept" (w : World) {
+  // 1) Stalled prewarm exceeding connect_timeout_ms=250 shares the exact budget (finishes before a 420ms peer dial,
+  //    never adding a second 250ms fallback dial on top of the prewarm wait)
+  comma_tls::test_stalled_port(fn(port : Int) -> Unit {
+    let o = local("http", port)
+    let key = pool_key(o, [ProxyChoice::Direct])
+    prewarming_keys.with_lock(fn(keys : Array[String]) -> Unit { keys.push(key) })
+    let said = cut_before(w, -1, fn(intr) { pooled(w, o, 250, intr) }, ("127.0.0.1", port, 420))
+    prewarming_keys.with_lock(fn(keys : Array[String]) -> Unit {
+      let mut i = 0
+      while i < keys.length() {
+        if keys[i] == key { let _ = keys.remove(i) } else { i = i + 1 }
+      }
+    })
+    debug_assert(said == "connect timed out", "prewarm wait exhausting budget returns within single 250ms limit: \{said}")
+  })
+
+  // 2) Prewarm parks a real socket within budget -> exchange_pooled coalesces onto it (server accepts exactly 1 TCP connection)
+  let lfd = tcp_listen(w, "127.0.0.1", 0)
+  let port = tcp_local_port(w, lfd)
+  let o = local("http", port)
+  let key = pool_key(o, [ProxyChoice::Direct])
+  let accepts : AtomicInt = AtomicInt::new(0)
+  prewarming_keys.with_lock(fn(keys : Array[String]) -> Unit { keys.push(key) })
+  scope(w, fn(s : Scope) -> Unit {
+    spawn(s, fn() -> Unit {
+      let c = tcp_accept(w, lfd)
+      let _ = accepts.fetch_add(1)
+      if read_head(w, c) != "" {
+        let _ = tcp_write(w, c, "HTTP/1.1 200 OK\r\ncontent-length: 6\r\nconnection: close\r\n\r\nwarmed")
+      }
+      tcp_close(w, c)
+    })
+    // Simulate in-flight prewarm finishing after 40ms and parking its socket under the exact production key
+    spawn(s, fn() -> Unit {
+      sleep_ms(w, 40)
+      match conn_open(w, o, [ProxyChoice::Direct], comma_tls::Interrupt::new(), connect_timeout_ms=1000) {
+        Ok((conn, _)) => pool_park(w, key, conn)
+        Err(_) => ()
+      }
+      prewarming_keys.with_lock(fn(keys : Array[String]) -> Unit {
+        let mut i = 0
+        while i < keys.length() {
+          if keys[i] == key { let _ = keys.remove(i) } else { i = i + 1 }
+        }
+      })
+    })
+    let body = pooled(w, o, 500, comma_tls::Interrupt::new())
+    debug_assert(body == "warmed", "coalesced onto prewarmed socket: \{body}")
+  })
+  debug_assert(accepts.load() == 1, "server accepted exactly 1 connection (zero duplicate dial): \{accepts.load()}")
+  tcp_close(w, lfd)
+}

@@ -570,6 +570,98 @@ defmodule SalixAgent.ToolsWebTest do
       {:ok, port: port}
     end
 
+    test "an expired search does not send a request" do
+      now = SystemsClock.monotonic_time(:millisecond)
+      assert {:error, {:transport, :timeout}} = Web.search("q", deadline_ms: now)
+
+      assert_raise RuntimeError, ~r/timeout/, fn ->
+        SalixAgent.Tools.web_search(%{"query" => "q"}, %{tool_deadline_ms: now})
+      end
+
+      assert MockExa.requests() == []
+    end
+
+    for {opts, budget_ms} <- [
+          {[], 30_000},
+          {[deadline_ms: nil], 30_000},
+          {[receive_timeout: 60_000], 30_000},
+          {[receive_timeout: 8_000, retry: false], 8_000},
+          {[deadline_ms: 500], 500},
+          {[deadline_ms: 60_000], 30_000},
+          {[deadline_ms: 60_000, receive_timeout: 8_000], 8_000}
+        ] do
+      test "Exa stops at #{budget_ms} ms with #{inspect(opts)}" do
+        SystemsClock.manual()
+        on_exit(fn -> SystemsClock.reset() end)
+        now = SystemsClock.monotonic_time(:millisecond)
+        owner = self()
+
+        slow = fn conn ->
+          send(owner, :exa_started)
+          SystemsClock.sleep(40_000)
+          Req.Test.json(conn, %{results: []})
+        end
+
+        opts = unquote(opts)
+
+        opts =
+          if opts[:deadline_ms], do: Keyword.update!(opts, :deadline_ms, &(&1 + now)), else: opts
+
+        task = Task.async(fn -> Web.search("q", [plug: slow] ++ opts) end)
+
+        SystemsClock.run_for(unquote(budget_ms) - 1, io: [])
+        assert_received :exa_started
+        refute Task.yield(task, 0)
+        SystemsClock.run_for(1, io: [])
+        assert {:ok, {:error, {:transport, :timeout}}} = Task.yield(task, 0)
+      end
+    end
+
+    test "an Exa retry shares the original 30 second budget" do
+      SystemsClock.manual()
+      on_exit(fn -> SystemsClock.reset() end)
+      owner = self()
+
+      Req.Test.expect(__MODULE__, fn conn ->
+        SystemsClock.sleep(18_000)
+        conn |> Plug.Conn.put_resp_header("retry-after", "0") |> Plug.Conn.send_resp(503, "")
+      end)
+
+      Req.Test.expect(__MODULE__, fn conn ->
+        send(owner, :retry_started)
+        SystemsClock.sleep(18_000)
+        Req.Test.json(conn, %{results: []})
+      end)
+
+      task = Task.async(fn -> Web.search("q", plug: {Req.Test, __MODULE__}) end)
+      SystemsClock.run_for(29_999, io: [])
+      assert_received :retry_started
+      refute Task.yield(task, 0)
+      SystemsClock.run_for(1, io: [])
+      assert {:ok, {:error, {:transport, :timeout}}} = Task.yield(task, 0)
+    end
+
+    test "without an Exa key, read_pages reports failed GETs and returns successful pages", %{
+      port: port
+    } do
+      allow_local_pages(true)
+      SystemsRuntime.delete_env(:salix_agent, :exa_api_key)
+      base = "http://127.0.0.1:#{port}/partial/"
+      missing = base <> "down"
+      page = base <> "page"
+      assert {:error, :not_configured} = Web.contents(missing)
+      assert MockExa.requests() == []
+
+      assert_raise RuntimeError, ~r/direct_fetch_failed/, fn ->
+        Web.exa_contents(%{"url" => missing}, %{})
+      end
+
+      assert [%{direct_get: "/partial/down"}] = MockExa.requests()
+
+      assert %{"count" => 1, "results" => [%{"url" => ^page, "text" => "direct page"}]} =
+               Web.exa_contents(%{"urls" => [missing, page]}, %{}) |> Jason.decode!()
+    end
+
     test "query-only searches include available dates and default to five results", %{ctx: ctx} do
       output = SalixAgent.Tools.web_search(%{"query" => "news"}, ctx)
       assert [first, second | _] = String.split(output, "\n\n")
@@ -1427,12 +1519,14 @@ defmodule SalixAgent.ToolsWebTest do
       assert {:error, {:http, 429}} = Web.contents([url_429])
       assert {:error, {:http, 500}} = Web.contents([url_500])
 
+      read_once_ctx = Map.put(ctx, :triage_read_once, true)
+
       assert_raise RuntimeError, ~r/http 429/, fn ->
-        Web.exa_contents(%{"urls" => [url_429]}, ctx)
+        Web.exa_contents(%{"urls" => [url_429]}, read_once_ctx)
       end
 
       assert_raise RuntimeError, ~r/http 500/, fn ->
-        Web.exa_contents(%{"urls" => [url_500]}, ctx)
+        Web.exa_contents(%{"urls" => [url_500]}, read_once_ctx)
       end
 
       refute Enum.any?(MockExa.requests(), &Map.has_key?(&1, :direct_get))

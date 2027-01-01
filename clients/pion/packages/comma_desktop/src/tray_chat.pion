@@ -728,6 +728,13 @@ pub fn TrayChatHost::focused(self : TrayChatHost) -> Bool {
 }
 
 ///|
+/// Whether the chat panel or its status-bar call capsule is currently active (open, closing,
+/// showing a call mini capsule, or flying into the status bar).
+pub fn TrayChatHost::is_busy(self : TrayChatHost) -> Bool {
+  self.open || self.closing || self.call_shown is Some(_) || self.fly is Some(_)
+}
+
+///|
 /// Triggered when an action inside the open tray chat panel changes main-window route or settings:
 /// closes the tray chat panel and brings the main window to the front.
 pub fn TrayChatHost::on_main_window_handoff(self : TrayChatHost) -> Unit {

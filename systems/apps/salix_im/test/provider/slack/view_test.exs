@@ -935,10 +935,14 @@ defmodule SalixIM.Provider.Slack.ViewTest do
       QuestionCard.normalize(%{
         "type" => "options",
         "assignee" => "U123",
-        "options" => [%{"label" => "Proceed", "recommended" => true}, %{"label" => "Hold"}]
+        "options" => [
+          %{"label" => "Proceed", "recommended" => true},
+          %{"label" => "Hold", "detail" => "Wait for review"}
+        ]
       })
 
     q_blocks = SlackQuestionCard.blocks(question)
+    assert [%{"block_id" => "bft_question_details"}, _, _] = q_blocks
     combined = SlackView.cap_blocks(blocks, 50 - length(q_blocks)) ++ q_blocks
     assert length(combined) == 50
     assert :ok = SlackMessageRenderer.validate_block_limit(combined)

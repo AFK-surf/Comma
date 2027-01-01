@@ -1,4 +1,11 @@
-import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync } from "node:fs";
+import {
+  existsSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
 import { mkdir, mkdtemp, readdir, rm, utimes, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -1371,6 +1378,8 @@ describe("Electron main composition root", () => {
                       },
                     ],
                   });
+                } else if (topic.topic === "driveLocalScope") {
+                  onValue({ workspaceIds: ["wsp_legacy_personal"] });
                 }
                 return () => {};
               },
@@ -1433,6 +1442,321 @@ describe("Electron main composition root", () => {
     } finally {
       await app.close();
     }
+  });
+
+  it("gates guardedSynchronicity to verified driveLocalScope workspaces and aborts streams on scope revocation", async () => {
+    const topicListeners = new Map<string, Set<(value: unknown) => void>>();
+    const emitTopic = (topic: string, value: unknown) => {
+      for (const listener of topicListeners.get(topic) ?? []) listener(value);
+    };
+    const abortStreams = vi.fn();
+    const list = vi.fn(async () => ({ entries: [], nextCursor: "" }));
+    const streamGate = Promise.withResolvers<{ status: "opened"; url: string }>();
+    const openStream = vi.fn(() => streamGate.promise);
+    let sessionRef:
+      | Parameters<NonNullable<ElectronMainRuntimeDeps["createCoreHost"]>>[0]["session"]
+      | undefined;
+    const app = await createTestElectronMainContext({
+      createCoreHost: ({ session }) =>
+        ({
+          start() {
+            sessionRef = session;
+            const base = session.state();
+            const generation = base.generation + 1;
+            const snapshot: SessionLifecycleSnapshot = {
+              authority: base.authority,
+              cleanup: { revocation: "idle" },
+              contractVersion: 1,
+              generation,
+              phase: "signed_in",
+              principal: { email: "lin@example.com", userId: "user-1" },
+              revision: base.revision + 1,
+              session: {
+                audience: "https://salix.test",
+                expiresAtEpochSeconds: 4_102_444_800,
+                sessionId: "sess-1",
+              },
+            };
+            session.gate(snapshot, {
+              audience: "https://salix.test",
+              authorityInstanceId: base.authority.authorityInstanceId,
+              generation,
+              sessionId: "sess-1",
+            });
+          },
+          close() {},
+          driveChanged() {},
+          setVoiceCall() {},
+          setMeeting() {},
+          voiceCallEvent() {},
+          meetingEvent() {},
+          onExit: () => () => {},
+          attach: () => () => {},
+          client: () => ({
+            subscribe: (
+              topic: { topic: string },
+              onValue: (value: unknown) => void
+            ) => {
+              let set = topicListeners.get(topic.topic);
+              if (!set) {
+                set = new Set();
+                topicListeners.set(topic.topic, set);
+              }
+              set.add(onValue);
+              return () => {
+                set?.delete(onValue);
+              };
+            },
+            call: async () => null,
+            onRejoin: () => () => {},
+          }),
+        }) as unknown as ReturnType<
+          NonNullable<ElectronMainRuntimeDeps["createCoreHost"]>
+        >,
+      station: {
+        carried: false,
+        commandPath: "",
+        instancesDir: "",
+        start() {},
+      },
+      startupSession: {
+        audience: "https://salix.test",
+        email: "lin@example.com",
+        expiresAtEpochSeconds: 4_102_444_800,
+        sessionId: "sess-1",
+        token: "tok-1",
+        userId: "user-1",
+      },
+      synchronicityProvider: {
+        start: async () => {},
+        close: async () => {},
+        subscribeChanges: () => () => {},
+        abortStreams,
+        list,
+        openStream,
+        state: async () => ({
+          status: "ready" as const,
+          domain: "w1.sync.test",
+          origin: "studio@w1.sync.test",
+          origins: ["studio@w1.sync.test"],
+          defaultSpace: "comma-drive",
+          deviceName: "Studio",
+          localRoot: "/tmp/drive",
+          pins: [],
+          spaces: [],
+        }),
+      } as unknown as ElectronMainRuntimeDeps["synchronicityProvider"],
+    });
+
+    try {
+      // Standard workspace w1 active, but driveLocalScope not verified yet -> fail-closed!
+      emitTopic("workspace", {
+        status: "ready",
+        workspace: { id: "w1", kind: "standard", name: "Personal A" },
+      });
+      await expect(app.synchronicity.list({ space: "comma-drive" })).rejects.toThrow(
+        "Local Drive is unavailable in this workspace."
+      );
+
+      // Verify w1 in driveLocalScope -> allowed.
+      emitTopic("driveLocalScope", { workspaceIds: ["w1"] });
+      await expect(app.synchronicity.list({ space: "comma-drive" })).resolves.toEqual({
+        entries: [],
+        nextCursor: "",
+      });
+      expect(list).toHaveBeenCalledTimes(1);
+
+      // Same-account session token/generation rotation must NOT lock out guardedSynchronicity.
+      const curState = sessionRef!.state();
+      if (curState.phase === "signed_in") {
+        const nextGen = curState.generation + 1;
+        sessionRef!.gate(
+          {
+            ...curState,
+            generation: nextGen,
+            revision: curState.revision + 1,
+            session: { ...curState.session, sessionId: "sess-2" },
+          },
+          {
+            audience: curState.session.audience,
+            authorityInstanceId: curState.authority.authorityInstanceId,
+            generation: nextGen,
+            sessionId: "sess-2",
+          }
+        );
+      }
+      await expect(app.synchronicity.list({ space: "comma-drive" })).resolves.toEqual({
+        entries: [],
+        nextCursor: "",
+      });
+      expect(list).toHaveBeenCalledTimes(2);
+
+      // ABA workspace switch (w1 -> w2 -> w1) while a list call is in flight must reject on epoch mismatch.
+      const abaGate = Promise.withResolvers<{ entries: never[]; nextCursor: string }>();
+      list.mockImplementationOnce(() => abaGate.promise);
+      const abaCall = app.synchronicity.list({ space: "comma-drive" });
+      emitTopic("workspace", {
+        status: "ready",
+        workspace: { id: "w2", kind: "standard", name: "Personal B" },
+      });
+      emitTopic("workspace", {
+        status: "ready",
+        workspace: { id: "w1", kind: "standard", name: "Personal A" },
+      });
+      abaGate.resolve({ entries: [], nextCursor: "" });
+      await expect(abaCall).rejects.toThrow(
+        "Local Drive is unavailable in this workspace."
+      );
+
+      // Pending openStream that resolves after switching to w2 must abort & reject.
+      const pendingStream = app.synchronicity.openStream({
+        contentType: "text/plain",
+        path: "secret.txt",
+        space: "comma-drive",
+      });
+      emitTopic("workspace", {
+        status: "ready",
+        workspace: { id: "w2", kind: "standard", name: "Personal B" },
+      });
+      expect(abortStreams).toHaveBeenCalled();
+      streamGate.resolve({ status: "opened", url: "comma-drive://stream-1" });
+      await expect(pendingStream).rejects.toThrow(
+        "Local Drive is unavailable in this workspace."
+      );
+      await expect(app.synchronicity.list({ space: "comma-drive" })).rejects.toThrow(
+        "Local Drive is unavailable in this workspace."
+      );
+
+      // Cross-account switch (User 1 -> User 2) clears verifiedLocalDriveWorkspaces fail-closed.
+      const curState2 = sessionRef!.state();
+      const nextGen2 = curState2.generation + 1;
+      sessionRef!.gate(
+        {
+          authority: curState2.authority,
+          cleanup: { revocation: "idle" },
+          contractVersion: 1,
+          generation: nextGen2,
+          phase: "signed_in",
+          principal: { email: "alex@example.com", userId: "user-2" },
+          revision: curState2.revision + 1,
+          session: {
+            audience: "https://salix.test",
+            expiresAtEpochSeconds: 4_102_444_900,
+            sessionId: "sess-u2",
+          },
+        },
+        {
+          audience: "https://salix.test",
+          authorityInstanceId: curState2.authority.authorityInstanceId,
+          generation: nextGen2,
+          sessionId: "sess-u2",
+        }
+      );
+      emitTopic("workspace", {
+        status: "ready",
+        workspace: { id: "w1", kind: "standard", name: "User 2 Personal" },
+      });
+      await expect(app.synchronicity.list({ space: "comma-drive" })).rejects.toThrow(
+        "Local Drive is unavailable in this workspace."
+      );
+    } finally {
+      await app.close();
+    }
+  });
+
+  it("aborts AirDrop /drive send if workspace grant is revoked between resolveVfs and spawn", async () => {
+    const { EventEmitter } = await import("node:events");
+    const { AirDropSender } = await import("../modules/airdrop/sender.ts");
+    const root = mkdtempSync(join(tmpdir(), "comma-airdrop-vfs-"));
+    tempDirs.push(root);
+    const targetFile = join(root, "secret.txt");
+    writeFileSync(targetFile, "secret");
+    let allowed = true;
+    const resolveGate = Promise.withResolvers<string>();
+    const findDone = Promise.withResolvers<void>();
+    const sendDone = Promise.withResolvers<void>();
+    let lastSendOp: { status: string; error?: string } | undefined;
+    const spawn = vi.fn(() => {
+      const c = new EventEmitter() as unknown as {
+        stdin: InstanceType<typeof EventEmitter> & { end: () => void };
+        stdout: InstanceType<typeof EventEmitter>;
+        stderr: InstanceType<typeof EventEmitter>;
+        kill: () => boolean;
+      };
+      const stdin = new EventEmitter() as InstanceType<typeof EventEmitter> & {
+        end: () => void;
+      };
+      stdin.end = () => undefined;
+      c.stdin = stdin;
+      c.stdout = new EventEmitter();
+      c.stderr = new EventEmitter();
+      c.kill = () => true;
+      queueMicrotask(() => {
+        c.stdout.emit(
+          "data",
+          Buffer.from(
+            `${JSON.stringify({
+              version: 1,
+              type: "peer",
+              id: "peer-1",
+              name: "Mac",
+            })}\n${JSON.stringify({
+              version: 1,
+              type: "scan_completed",
+              truncated: false,
+              count: 1,
+            })}\n`
+          )
+        );
+        (c as unknown as InstanceType<typeof EventEmitter>).emit("close", 0, null);
+      });
+      return c;
+    });
+    const sender = new AirDropSender({
+      binaryPath: "/usr/bin/true",
+      bindSession: () => ({
+        assertCurrent() {},
+        signal: new AbortController().signal,
+      }),
+      bindVfsAccess: () => ({
+        assertAllowed() {
+          if (!allowed) {
+            throw new Error("Local Drive is unavailable in this workspace.");
+          }
+        },
+      }),
+      onChange: (op) => {
+        if (op.kind === "find" && op.status !== "running") findDone.resolve();
+        if (op.kind === "send" && op.status !== "running") {
+          lastSendOp = op;
+          sendDone.resolve();
+        }
+      },
+      platform: "darwin",
+      resolveVfs: () => resolveGate.promise,
+      spawn: spawn as unknown as NonNullable<
+        ConstructorParameters<typeof AirDropSender>[0]["spawn"]
+      >,
+    });
+    sender.find();
+    await findDone.promise;
+    expect(spawn).toHaveBeenCalledTimes(1);
+
+    sender.send({
+      paths: ["/drive/secret.txt"],
+      peerId: "peer-1",
+      requestId: "00000000-0000-4000-8000-000000000003",
+    });
+    // Revoke workspace grant while resolveVfs is in flight!
+    allowed = false;
+    resolveGate.resolve(targetFile);
+    await sendDone.promise;
+    expect(lastSendOp?.status).toBe("failed");
+    expect(lastSendOp?.error).toContain(
+      "Local Drive is unavailable in this workspace."
+    );
+    // Helper MUST NOT have been spawned for the send!
+    expect(spawn).toHaveBeenCalledTimes(1);
   });
 });
 

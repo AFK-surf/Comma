@@ -218,7 +218,7 @@ defmodule CommaWeb.MonoidLink.Agent do
 
                       {:error, reason} ->
                         if definite_unsent_error?(reason), do: :atomics.put(sent_flag, 1, 0)
-                        false
+                        :atomics.get(sent_flag, 1) > 0
                     end
 
                   _already ->
@@ -428,9 +428,33 @@ defmodule CommaWeb.MonoidLink.Agent do
 
   defp minutes_mode?(mode), do: mode in [:interim_minutes, :final_minutes]
 
-  defp definite_unsent_error?({:cli_error, "outcome_unknown", _status}), do: false
-  defp definite_unsent_error?({:cli_error, "outcome_unknown", _status, _req_id}), do: false
-  defp definite_unsent_error?(_reason), do: true
+  @definite_unsent_atoms [
+    :invalid_message,
+    :invalid_server_url,
+    :invalid_room_number,
+    :missing_binary,
+    :shell_unavailable,
+    :stdin_write_failed
+  ]
+
+  @definite_unsent_cli_codes [
+    "invalid_args",
+    "not_found",
+    "unauthorized",
+    "forbidden"
+  ]
+
+  defp definite_unsent_error?(reason) when reason in @definite_unsent_atoms, do: true
+
+  defp definite_unsent_error?({:cli_error, code, _status})
+       when code in @definite_unsent_cli_codes,
+       do: true
+
+  defp definite_unsent_error?({:cli_error, code, _status, _req_id})
+       when code in @definite_unsent_cli_codes,
+       do: true
+
+  defp definite_unsent_error?(_reason), do: false
 
   defp dispatch_tool(name, args, ctx) do
     cond do

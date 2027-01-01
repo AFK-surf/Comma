@@ -37,12 +37,20 @@ defmodule SalixAnalytics.MockClickHouse do
     Agent.update(__MODULE__, &%{&1 | reported_engine_full: engine_full})
   end
 
+  def put_migration_checksum(version, name, checksum) do
+    row = %{"version" => version, "name" => name, "checksum" => checksum}
+
+    Agent.update(__MODULE__, fn state ->
+      put_in(state, [:migrations, version], row)
+    end)
+  end
+
   def init(opts), do: opts
 
   def call(conn, _opts) do
     conn = fetch_query_params(conn)
     {:ok, raw, conn} = read_body(conn)
-    query = conn.params["query"] || ""
+    query = conn.params["query"] || raw
 
     Agent.update(__MODULE__, fn state ->
       %{state | queries: [query | state.queries]}
@@ -68,6 +76,11 @@ defmodule SalixAnalytics.MockClickHouse do
             send_resp(conn, 200, "0\n")
           end
         end
+
+      String.contains?(query, "system.databases") ->
+        if Agent.get(__MODULE__, &(map_size(&1.migrations) > 0)),
+          do: send_resp(conn, 200, "1\n"),
+          else: send_resp(conn, 200, "0\n")
 
       # Other layout probes stand in for a correctly migrated server. Drift
       # rejection is covered against a real ClickHouse.
@@ -97,7 +110,7 @@ defmodule SalixAnalytics.MockClickHouse do
 
         send_resp(conn, 200, "")
 
-      String.starts_with?(query, "INSERT INTO") ->
+      String.starts_with?(query, "INSERT INTO") and String.contains?(query, "FORMAT JSONEachRow") ->
         raw
         |> String.split("\n", trim: true)
         |> Enum.each(fn line ->

@@ -327,9 +327,13 @@ test("failed activity card wears the chat notice frame at every copy length", as
           columnWidth: column.getBoundingClientRect().width,
           copyLines: Math.round(copyRect.height / Number.parseFloat(style.lineHeight)),
           height: shellRect.height,
-          // Positive when the icon sits below the card's own centre line.
-          iconCentreOffset:
+          // Positive when the icon sits below the centre of the copy's first line.
+          iconToFirstLine:
             (iconRect.top + iconRect.bottom) / 2 -
+            (copyRect.top + Number.parseFloat(style.lineHeight) / 2),
+          // Positive when the copy sits below the card's own centre line.
+          copyCentreOffset:
+            (copyRect.top + copyRect.bottom) / 2 -
             (shellRect.top + shellRect.bottom) / 2,
           iconCopyInlineGap: copyRect.left - iconRect.right,
           iconSize: iconRect.height,
@@ -346,6 +350,8 @@ test("failed activity card wears the chat notice frame at every copy length", as
   expect(short.width).toBeCloseTo(short.columnWidth, 1);
   expect(short.borderRadius).toBe("12px");
   expect(short.iconSize).toBeCloseTo(16, 1);
+  expect(short.iconToFirstLine).toBeCloseTo(0, 1);
+  expect(short.copyCentreOffset).toBeCloseTo(0, 1);
   expect(short.itemGap).toBeCloseTo(12, 1);
 
   // Copy that still fits the 744px chat column keeps the card identical: the
@@ -362,9 +368,10 @@ test("failed activity card wears the chat notice frame at every copy length", as
   expect(oversized.copyLines).toBeGreaterThan(1);
   expect(oversized.width).toBeCloseTo(oversized.columnWidth, 1);
   expect(oversized.height).toBeGreaterThan(short.height);
-  // The icon keeps its gap and stays centred on the card, as it does in the
+  // The icon keeps its gap and stays on the copy's first line, as it does in the
   // send-failure row. If the shell itself wrapped, the copy would drop below
   // the icon and both invariants would fail.
   expect(oversized.iconCopyInlineGap).toBeCloseTo(oversized.itemGap, 1);
-  expect(Math.abs(oversized.iconCentreOffset)).toBeLessThanOrEqual(0.5);
+  expect(oversized.iconToFirstLine).toBeCloseTo(0, 1);
+  expect(oversized.copyCentreOffset).toBeCloseTo(0, 1);
 });

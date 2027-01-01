@@ -25,8 +25,9 @@ defmodule SalixIM.SlackMessageMirror.BlockText do
 
   What is NOT collected is decided the same way: `value`, `url`, `image_url`,
   `action_id` and every other key are skipped whatever they hold. `value` is
-  app-defined control state on a block and human content on a legacy
-  attachment field, so the two payloads are walked with two key sets.
+  app-defined control state on Block Kit elements and attachment interactive
+  controls (`actions`/`blocks`), and is human-readable content only on legacy
+  attachment `fields` entries (`attachments[*].fields[*]`).
 
   ## Mentions are rendered the way `text` renders them
 
@@ -56,9 +57,12 @@ defmodule SalixIM.SlackMessageMirror.BlockText do
     placeholder fallback pretext status
   )
 
-  # Legacy attachments say `value` for a field's content and add a few names
-  # of their own.
-  @attachment_text_keys @block_text_keys ++ ~w(value author_name footer)
+  # Legacy attachments add a few top-level display names of their own.
+  # Interactive controls inside attachments (`actions`, `blocks`) still carry
+  # app-defined `value` state, so `value` is only read from
+  # `attachments[*].fields[*]`.
+  @attachment_text_keys @block_text_keys ++ ~w(author_name footer)
+  @attachment_field_keys ~w(title value)
 
   @doc """
   Returns the flattened searchable text of one Slack message.
@@ -74,7 +78,7 @@ defmodule SalixIM.SlackMessageMirror.BlockText do
     text = opts |> Keyword.get(:dedupe_against, "") |> to_string()
 
     (walk(message["blocks"], @block_text_keys) ++
-       walk(message["attachments"], @attachment_text_keys))
+       walk_attachments(message["attachments"]))
     |> Enum.reject(&(&1 == ""))
     |> Enum.reject(&already_indexed?(&1, text))
     # `fallback` usually repeats `text`, and a card often repeats its header in
@@ -91,6 +95,36 @@ defmodule SalixIM.SlackMessageMirror.BlockText do
 
   defp already_indexed?(_fragment, ""), do: false
   defp already_indexed?(fragment, text), do: String.contains?(text, fragment)
+
+  defp walk_attachments(list) when is_list(list), do: Enum.flat_map(list, &walk_attachment/1)
+  defp walk_attachments(_other), do: []
+
+  defp walk_attachment(%{} = attachment) do
+    Enum.flat_map(attachment, fn
+      {"fields", fields} when is_list(fields) ->
+        Enum.flat_map(fields, &walk_attachment_field/1)
+
+      {key, value} when is_binary(value) ->
+        if key in @attachment_text_keys, do: [trim(value)], else: []
+
+      {_key, value} when is_map(value) or is_list(value) ->
+        walk(value, @attachment_text_keys)
+
+      {_key, _scalar} ->
+        []
+    end)
+  end
+
+  defp walk_attachment(_other), do: []
+
+  defp walk_attachment_field(%{} = field) do
+    Enum.flat_map(field, fn
+      {key, value} when is_binary(value) and key in @attachment_field_keys -> [trim(value)]
+      _other -> []
+    end)
+  end
+
+  defp walk_attachment_field(_other), do: []
 
   defp walk(list, keys) when is_list(list), do: Enum.flat_map(list, &walk(&1, keys))
 

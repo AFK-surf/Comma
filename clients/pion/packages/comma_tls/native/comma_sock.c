@@ -363,6 +363,7 @@ int32_t comma_sock_connect_timeout(const char *host, int32_t port, int32_t timeo
             /* (a socket tied to an event cannot be made blocking) */
             WSAEventSelect(s, NULL, 0);
             comma_set_nonblock(s, 0);
+            comma_set_nodelay(s);
             out = (int32_t)s;
             break;
         }
@@ -1466,6 +1467,7 @@ int32_t comma_sock_connect_timeout(const char *host, int32_t port, int32_t timeo
         }
         if (took) {
             comma_set_nonblock_fd(fd, 0);
+            comma_set_nodelay_fd(fd);
             out = fd;
             break;
         }
@@ -2103,6 +2105,13 @@ int32_t comma_sock_loop_pair(int32_t *out) {
     int one = 1;
     setsockopt(c, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof one);
     setsockopt(a, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof one);
+#endif
+#ifdef _WIN32
+    comma_set_nodelay(c);
+    comma_set_nodelay(a);
+#else
+    comma_set_nodelay_fd(c);
+    comma_set_nodelay_fd(a);
 #endif
     out[0] = (int32_t)c;
     out[1] = (int32_t)a;

@@ -127,6 +127,7 @@ pub fn selection_reply_bar(frame : view::View, lane : view::View, m : comma_app_
     let bar = slot.box(fn(b : view::View) -> Unit {
       let _ = b
         .over(view::Live::Is(true))
+        .wheel_passes()
         .beside(p.ends_in, side=view::Side::Top, along=view::Along::Middle, offset=comma_tokens::space_md, piece=ui::picked_box_piece(p))
         .width(view::Live::By(fn() {
           let ww = ui::window_size_now().0

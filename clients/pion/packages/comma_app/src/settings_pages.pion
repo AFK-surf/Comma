@@ -4235,6 +4235,7 @@ fn debug_switches() -> Array[(String, String, String, String, Bool)] {
     ("settings_debug_router_threads_title", "settings_debug_router_threads", "settings_debug_router_threads_description", comma_app_state::router_threads_pref, false),
     ("settings_debug_people_title", "settings_debug_people", "settings_debug_people_description", "peopleEnabled", false),
     ("settings_debug_whiteboard_title", "settings_debug_whiteboard", "settings_debug_whiteboard_description", "whiteboardEnabled", false),
+    ("settings_debug_onboarding_v2_title", "settings_debug_onboarding_v2", "settings_debug_onboarding_v2_description", comma_app_state::onboarding_v2_pref, false),
   ]
 }
 

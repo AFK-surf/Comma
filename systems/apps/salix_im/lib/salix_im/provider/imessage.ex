@@ -5,7 +5,14 @@ defmodule SalixIM.Provider.IMessage do
   (`product_relay`) or Photon lines (`photon`).
   """
 
-  alias SalixIM.{IMessageRelay, PhotonIMessage, ProviderConnects, ProviderRecipientIdentity}
+  alias SalixIM.{
+    IMessageRelay,
+    PhotonDeliveryGuard,
+    PhotonIMessage,
+    ProviderConnects,
+    ProviderRecipientIdentity
+  }
+
   alias SalixIM.Provider.Util
 
   @doc "Whether the connect belongs to the currently configured transport identity."
@@ -295,8 +302,18 @@ defmodule SalixIM.Provider.IMessage do
          true <- current_transport?(current),
          true <- transport(current) == transport(event),
          true <- Map.get(message, "is_group", false) == false,
+         true <- message["is_from_me"] != true,
          true <- message["sender_handle"] == current["managed_peer_id"],
          true <- message["chat_guid"] == current["managed_chat_id"] do
+      if transport(current) == "photon" and
+           Keyword.get(opts, :skip_delivery_guard_reset, false) != true do
+        PhotonDeliveryGuard.record_inbound(
+          message["chat_guid"],
+          inbound_ids: inbound_guard_ids(event, message),
+          created_at_ms: parse_created_at_ms(message)
+        )
+      end
+
       metadata =
         ProviderRecipientIdentity.put(
           %{
@@ -348,6 +365,35 @@ defmodule SalixIM.Provider.IMessage do
     do: Map.put(metadata, "guest_signup_url", url)
 
   defp put_guest_signup_url(metadata, _url), do: metadata
+
+  defp parse_created_at_ms(message) do
+    case message["latest_created_at"] || message["created_at"] do
+      value when is_binary(value) ->
+        case DateTime.from_iso8601(value) do
+          {:ok, dt, _offset} -> DateTime.to_unix(dt, :millisecond)
+          _ -> nil
+        end
+
+      _ ->
+        nil
+    end
+  end
+
+  defp inbound_guard_ids(event, message) do
+    case message["latest_source_message_ids"] do
+      ids when is_list(ids) and ids != [] ->
+        ids
+
+      _ ->
+        case message["source_message_ids"] do
+          ids when is_list(ids) and ids != [] ->
+            ids
+
+          _ ->
+            [message["message_id"] || message["receipt_id"] || event["event_id"]]
+        end
+    end
+  end
 
   @quote_chars 500
 

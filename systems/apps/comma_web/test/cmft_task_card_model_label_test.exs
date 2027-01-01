@@ -1520,6 +1520,108 @@ defmodule CommaWeb.CmftTaskCardModelLabelTest do
         assert Elixir.Agent.get(platform_state, &Map.get(&1, key)) =~ "Model: codex · model-b"
       end
     end
+
+    test "ordinary CMFT card delivery never overwrites reported label B with config A on {:error, :cft_unavailable} or {:ok, nil}, and updates to C on new reported usage",
+         %{org: org, project: project, router: router, worker_id: worker_id} do
+      device_id = "dvc_ws_ord_cmft_1"
+      project = enable_workspace_cmft!(project, device_id)
+      group_id = project.salix_group_id
+      router_id = router.salix_agent_id
+
+      # Configure explicit CMFT workspace config model A (`claude · config-a`).
+      project =
+        project
+        |> Ecto.Changeset.change(cmft_config: %{"runtime" => "claude", "model" => "config-a"})
+        |> BridgeForTeams.Repo.update!()
+
+      Cache.reset_all()
+
+      {:ok, task} =
+        SalixCluster.TaskSchedules.create_task_conversation(
+          group_id,
+          router_id,
+          worker_id,
+          %{"title" => "CMFT Ordinary Delivery Preservation", "content" => "Investigate"}
+        )
+
+      conversation_id = task["conversation_id"]
+      {:ok, conv_record} = Conversations.get_group_conversation_record(group_id, conversation_id)
+      {:ok, initial} = TaskCardProjection.initial_payload(conv_record)
+      assert initial["model_label"] == "claude · config-a"
+
+      # Card already shows previously reported label B (`agy · reported-b`).
+      card_b =
+        Map.merge(initial, %{
+          "projection" => "slack_task_card",
+          "task_id" => "comma_cmft_ord_1",
+          "connect_id" => "con_cmft_ord",
+          "channel_id" => "C_CMFT_ORD",
+          "thread_ts" => "1700000000.000100",
+          "message_ts" => "1700000001.000200",
+          "model_label" => "agy · reported-b",
+          "render_repair_required" => false
+        })
+
+      ordinary_rec = fn seq, content ->
+        %{
+          "agent_group_id" => group_id,
+          "conversation_id" => conversation_id,
+          "conversation_title" => initial["title"],
+          "conversation_status" => "active",
+          "message_seq" => seq,
+          "source_actor_type" => "agent",
+          "source_agent_id" => worker_id,
+          "message_content" => content,
+          "message_metadata" => %{},
+          "participant_payload" => card_b
+        }
+      end
+
+      # 1. Usage lookup returns {:ok, nil} (no usage rows yet) -> MUST preserve B (not config A).
+      assert {:ok, {:cmft, _}} = CmftControl.resolve_cmft_project(group_id)
+
+      assert {:ok, _action, desired_nil, _rendered} =
+               SlackTaskCard.project(ordinary_rec.(1, "Progress 1"))
+
+      assert desired_nil["model_label"] == "agy · reported-b"
+
+      # 2. Usage / CMFT lookup returns {:error, :cft_unavailable} -> MUST preserve B (not config A).
+      assert Cache.last_known_member?(group_id)
+      SystemsRuntime.put_env(:comma_core, :cmft_control_rpc_timeout_ms, 0)
+      Cache.invalidate()
+
+      assert {:ok, _action, desired_err, _rendered} =
+               SlackTaskCard.project(ordinary_rec.(1, "Progress 2"))
+
+      assert desired_err["model_label"] == "agy · reported-b"
+
+      SystemsRuntime.delete_env(:comma_core, :cmft_control_rpc_timeout_ms)
+      Cache.reset_all()
+
+      # 3. New reported usage C arrives -> ordinary delivery updates card B -> C.
+      primary_session_id = primary_worker_session_id!(group_id, conversation_id, worker_id)
+      source = workspace_source(org, group_id, device_id)
+
+      assert :ok =
+               CmftRuntimeEvents.usage(source, %{
+                 "id" => "turn_ord_c_1",
+                 "project_id" => project.id,
+                 "agent_id" => worker_id,
+                 "cft_session_id" => primary_session_id,
+                 "thread_key" => "cmft:worker:" <> primary_session_id,
+                 "runtime" => "codex",
+                 "model" => "reported-c",
+                 "at_ms" => SystemsClock.system_time(:millisecond),
+                 "input_tokens" => 10,
+                 "output_tokens" => 5
+               })
+
+      assert {:ok, :update, desired_c, rendered_c} =
+               SlackTaskCard.project(ordinary_rec.(1, "Progress 3"))
+
+      assert desired_c["model_label"] == "codex · reported-c"
+      assert Jason.encode!(rendered_c) =~ "Model: codex · reported-c"
+    end
   end
 
   defmodule ParticipantReaderProxy do

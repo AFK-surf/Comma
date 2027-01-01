@@ -1,5 +1,8 @@
 """Local checks for candidate_drill.py. No installed application or live service is used."""
+import contextlib
 import http.client
+import importlib.util
+import io
 import json
 import os
 from pathlib import Path
@@ -14,6 +17,19 @@ from zipfile import ZipFile
 
 import candidate_drill as drill
 import winvm_stub as fixtures
+
+
+def _load_check_batch_receipt():
+    path = drill.HERE / "check-batch-receipt.py"
+    spec = importlib.util.spec_from_file_location("check_batch_receipt", path)
+    if spec is None or spec.loader is None:
+        raise RuntimeError(f"cannot load {path}")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+CHECK_BATCH_RECEIPT = _load_check_batch_receipt()
 
 
 class CandidateTest(unittest.TestCase):
@@ -402,33 +418,70 @@ class CandidateTest(unittest.TestCase):
                       phase2_paths=None, require_pion_smoke=False, mode=None):
         path = self.work / "receipt.json"
         drill.write_json(path, receipt)
-        cmd = [sys.executable, drill.HERE / "check-batch-receipt.py", path]
+        args = [str(path)]
         if mode is not None:
-            cmd.extend(["--mode", mode])
+            args.extend(["--mode", mode])
         for key, value in expected.items():
-            cmd.extend(["--" + key.replace("_", "-"), value])
+            args.extend(["--" + key.replace("_", "-"), value])
         if cloud:
-            cmd.append("--cloud-rehearsal")
+            args.append("--cloud-rehearsal")
         if require_pion_smoke:
-            cmd.append("--require-pion-smoke")
+            args.append("--require-pion-smoke")
         if phase2_paths is not None:
             for item in phase2_paths:
-                cmd.extend(["--phase2-receipt", item])
+                args.extend(["--phase2-receipt", str(item)])
         elif phase2_path is not None:
-            cmd.extend(["--phase2-receipt", phase2_path])
+            args.extend(["--phase2-receipt", str(phase2_path)])
         elif phase2 is not None:
             p2 = self.work / "phase2-receipt.json"
             if isinstance(phase2, str):
                 p2.write_text(phase2, encoding="utf-8")
             else:
                 drill.write_json(p2, phase2)
-            cmd.extend(["--phase2-receipt", p2])
+            args.extend(["--phase2-receipt", str(p2)])
         for key in waived:
-            cmd.extend(["--allow-human-waived", key])
-        output = self.cli(cmd, status)
+            args.extend(["--allow-human-waived", key])
+        stdout = io.StringIO()
+        stderr = io.StringIO()
+        rc = 0
+        try:
+            with contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
+                CHECK_BATCH_RECEIPT.main(args)
+        except SystemExit as exc:
+            if exc.code is None:
+                rc = 0
+            elif isinstance(exc.code, int):
+                rc = int(exc.code)
+            else:
+                stderr.write(f"{exc.code}\n")
+                rc = 1
+        output = stdout.getvalue() + stderr.getvalue()
+        self.assertEqual(rc, status, output)
         if status == 1:
             self.assertIn("BATCH_RECEIPT_BLOCKED", output)
         return output
+
+    def test_check_batch_receipt_cli_subprocess(self):
+        cloud = self.cloud_receipt()
+        real = dict(cloud, machine="desktop", hand_verify_receipt='REAL_WINDOWS_RECEIPT="passed(restarts=2/2)"')
+        del real["env"]
+        keys = ("candidate_version", "candidate_sha", "candidate_sha256", "main_sha", "main_zip_sha256")
+        expected = {key: cloud[key] for key in keys}
+        path = self.work / "receipt.json"
+        base_cmd = [sys.executable, drill.HERE / "check-batch-receipt.py", path]
+        for key, value in expected.items():
+            base_cmd.extend(["--" + key.replace("_", "-"), value])
+
+        drill.write_json(path, real)
+        ok_out = self.cli(base_cmd, 0)
+        self.assertIn("BATCH_RECEIPT_OK:", ok_out)
+
+        drill.write_json(path, dict(real, blocked=["M2"]))
+        blocked_out = self.cli(base_cmd, 1)
+        self.assertIn("BATCH_RECEIPT_BLOCKED", blocked_out)
+
+        bad_arg_out = self.cli([*base_cmd, "--allow-human-waived", "unknown_check"], 2)
+        self.assertIn("invalid choice", bad_arg_out)
 
     def test_both_receipt_modes_require_unique_steps_with_real_automatic_evidence(self):
         cloud = self.cloud_receipt()

@@ -229,7 +229,7 @@ defmodule SalixIM.LarkSocket do
         | phase: :connecting,
           conn: conn,
           ref: ref,
-          upgrade: %{status: nil, headers: []},
+          upgrade: %{status: nil, headers: [], data: []},
           service: service_id(uri),
           ping_ms: ping_ms,
           generation: generation
@@ -309,8 +309,19 @@ defmodule SalixIM.LarkSocket do
   defp handle_response({:headers, ref, headers}, %{phase: :connecting, ref: ref} = state),
     do: put_in(state.upgrade.headers, state.upgrade.headers ++ headers)
 
+  # Mint.HTTP1 treats 101 Switching Protocols as a `:single` body response and
+  # emits any WebSocket bytes arriving in the same TCP/TLS chunk as
+  # `{:data, ref, data}` before `{:done, ref}`. Buffer them until
+  # `Mint.WebSocket.new/4` completes so an immediate server frame is not dropped.
+  defp handle_response(
+         {:data, ref, data},
+         %{phase: :connecting, ref: ref, upgrade: %{status: 101}} = state
+       )
+       when byte_size(data) > 0,
+       do: update_in(state.upgrade.data, &[&1, data])
+
   defp handle_response({:done, ref}, %{phase: :connecting, ref: ref} = state) do
-    %{status: status, headers: headers} = state.upgrade
+    %{status: status, headers: headers, data: early_data} = state.upgrade
 
     case Mint.WebSocket.new(state.conn, ref, status, headers) do
       {:ok, conn, ws} ->
@@ -319,7 +330,11 @@ defmodule SalixIM.LarkSocket do
         state = catch_up(state)
         state = send_frame(state, Frame.ping(state.service))
         schedule({:ping, state.generation}, state.ping_ms)
-        state
+
+        case IO.iodata_to_binary(early_data) do
+          "" -> state
+          data -> handle_response({:data, ref, data}, state)
+        end
 
       {:error, conn, reason} ->
         lost(%{state | conn: conn}, {:upgrade_failed, reason})

@@ -19,6 +19,11 @@
   display: flex;
   width: 100%;
   min-height: 44px;
+  /* One row (the copy takes what room is left, so nothing wraps under it), which
+     centres as a whole in a card taller than it: its icon is placed by the
+     copy's first line alone, whatever the copy's height. */
+  flex-wrap: wrap;
+  align-content: center;
   align-items: center;
   gap: var(--spacing-lg);
   overflow: clip;
@@ -44,15 +49,10 @@
   height: var(--spacing-xl);
   flex: none;
   color: var(--color-fg-error-primary);
-}
-
-/* A notice that stacks actions under its copy is taller than its icon, so the
-   icon pins to the copy's first line (icon and line are both 20px, and both
-   start at the frame's top padding) instead of floating between the copy and
-   the actions. Only the icon moves; the frame's own alignment stays shared. */
-.comma-chat-notice-card:has(.comma-chat-notice-card-actions)
-  > .comma-chat-notice-card-icon {
+  /* Centred on the copy's first line: copy that wraps, a detail or actions under
+     it leave the icon there. */
   align-self: flex-start;
+  margin-block-start: calc((var(--text-sm--line-height) - var(--spacing-xl)) / 2);
 }
 
 /* The copy owns the row and wraps inside it, so trailing controls — the

@@ -77,13 +77,19 @@ defmodule SalixStore.ComposioTest do
 
     def stub(method, path, body, status \\ 200) do
       Agent.update(__MODULE__, fn st ->
-        put_in(st, [:responses, {method, path}], {status, body})
+        put_in(st, [:responses, {method, path}], {status, body, []})
+      end)
+    end
+
+    def stub_with_headers(method, path, body, status, headers) when is_list(headers) do
+      Agent.update(__MODULE__, fn st ->
+        put_in(st, [:responses, {method, path}], {status, body, headers})
       end)
     end
 
     def stub_query(method, path, query, body, status \\ 200) do
       Agent.update(__MODULE__, fn st ->
-        put_in(st, [:responses, {method, path, query}], {status, body})
+        put_in(st, [:responses, {method, path, query}], {status, body, []})
       end)
     end
 
@@ -114,12 +120,13 @@ defmodule SalixStore.ComposioTest do
         %{st | requests: st.requests ++ [req]}
       end)
 
-      {status, body} =
+      {status, body, resp_headers} =
         Agent.get(__MODULE__, fn st ->
           st.responses[{conn.method, conn.request_path, conn.query_params}] ||
             st.responses[{conn.method, conn.request_path}]
         end) ||
-          {404, %{"error" => %{"message" => "no stub for #{conn.method} #{conn.request_path}"}}}
+          {404, %{"error" => %{"message" => "no stub for #{conn.method} #{conn.request_path}"}},
+           []}
 
       body =
         case body do
@@ -133,6 +140,9 @@ defmodule SalixStore.ComposioTest do
 
       conn
       |> put_resp_content_type("application/json")
+      |> then(fn c ->
+        Enum.reduce(resp_headers, c, fn {k, v}, acc -> put_resp_header(acc, k, v) end)
+      end)
       |> send_resp(status, Jason.encode!(body))
     end
   end
@@ -292,4 +302,145 @@ defmodule SalixStore.ComposioTest do
   end
 
   # ---- error mapping ----
+
+  test "structured 429 parses Retry-After only when include_retry_after: true" do
+    # 1. Delta-seconds header
+    MockComposio.stub_with_headers(
+      "GET",
+      "/api/v3/connected_accounts/ca_delta",
+      %{"error" => %{"message" => "Rate limited"}},
+      429,
+      [{"retry-after", "3"}]
+    )
+
+    assert {:error, {:http, 429, 3_000}} =
+             Composio.get_connected_account(@settings, "ca_delta",
+               error_mode: :structured,
+               include_retry_after: true
+             )
+
+    # Without include_retry_after: true, keeps 2-tuple unchanged
+    assert {:error, {:http, 429}} =
+             Composio.get_connected_account(@settings, "ca_delta", error_mode: :structured)
+
+    # 2. RFC 7231 HTTP-date header
+    future_dt = DateTime.add(SystemsClock.utc_now(), 12, :second)
+    http_date = format_http_date(future_dt)
+
+    MockComposio.stub_with_headers(
+      "GET",
+      "/api/v3/connected_accounts/ca_date",
+      %{"error" => %{"message" => "Rate limited"}},
+      429,
+      [{"retry-after", http_date}]
+    )
+
+    assert {:error, {:http, 429, date_ms}} =
+             Composio.get_connected_account(@settings, "ca_date",
+               error_mode: :structured,
+               include_retry_after: true
+             )
+
+    assert date_ms in 10_000..13_000
+
+    # 3. Body fallback "Retry after <N>s" when header is missing
+    MockComposio.stub(
+      "GET",
+      "/api/v3/connected_accounts/ca_body",
+      %{"error" => %{"message" => "Rate limit exceeded. Retry after 5s"}},
+      429
+    )
+
+    assert {:error, {:http, 429, 5_000}} =
+             Composio.get_connected_account(@settings, "ca_body",
+               error_mode: :structured,
+               include_retry_after: true
+             )
+
+    # 4. Clamping > 60s to 60_000 ms
+    MockComposio.stub_with_headers(
+      "POST",
+      "/api/v3.1/tool_router/session",
+      %{"error" => %{"message" => "Too many requests"}},
+      429,
+      [{"retry-after", "120"}]
+    )
+
+    assert {:error, {:http, 429, 60_000}} =
+             Composio.create_proxy_session(@settings, "grp_1", "ca_1", "gmail",
+               error_mode: :structured,
+               include_retry_after: true
+             )
+
+    # 5. Zero, negative, or unparseable Retry-After without body fallback stays 2-tuple
+    for bad <- ["0", "-5", "not-a-date"] do
+      MockComposio.stub_with_headers(
+        "GET",
+        "/api/v3/connected_accounts/ca_bad",
+        %{"error" => %{"message" => "Too many requests"}},
+        429,
+        [{"retry-after", bad}]
+      )
+
+      assert {:error, {:http, 429}} =
+               Composio.get_connected_account(@settings, "ca_bad",
+                 error_mode: :structured,
+                 include_retry_after: true
+               )
+    end
+
+    # 6. String "error" field (e.g. Slack {"ok": false, "error": "ratelimited"}) never crashes.
+    MockComposio.stub(
+      "GET",
+      "/api/v3/connected_accounts/ca_str_err",
+      %{"ok" => false, "error" => "ratelimited"},
+      429
+    )
+
+    assert {:error, {:http, 429}} =
+             Composio.get_connected_account(@settings, "ca_str_err",
+               error_mode: :structured,
+               include_retry_after: true
+             )
+
+    MockComposio.stub_with_headers(
+      "GET",
+      "/api/v3/connected_accounts/ca_str_err_hdr",
+      %{"ok" => false, "error" => "ratelimited"},
+      429,
+      [{"retry-after", "4"}]
+    )
+
+    assert {:error, {:http, 429, 4_000}} =
+             Composio.get_connected_account(@settings, "ca_str_err_hdr",
+               error_mode: :structured,
+               include_retry_after: true
+             )
+  end
+
+  defp format_http_date(%DateTime{} = dt) do
+    days = %{1 => "Mon", 2 => "Tue", 3 => "Wed", 4 => "Thu", 5 => "Fri", 6 => "Sat", 7 => "Sun"}
+
+    months = %{
+      1 => "Jan",
+      2 => "Feb",
+      3 => "Mar",
+      4 => "Apr",
+      5 => "May",
+      6 => "Jun",
+      7 => "Jul",
+      8 => "Aug",
+      9 => "Sep",
+      10 => "Oct",
+      11 => "Nov",
+      12 => "Dec"
+    }
+
+    dow = days[Date.day_of_week(DateTime.to_date(dt))]
+    mon = months[dt.month]
+
+    "#{dow}, #{pad2(dt.day)} #{mon} #{dt.year} #{pad2(dt.hour)}:#{pad2(dt.minute)}:#{pad2(dt.second)} GMT"
+  end
+
+  defp pad2(n), do: n |> Integer.to_string() |> String.pad_leading(2, "0")
 end

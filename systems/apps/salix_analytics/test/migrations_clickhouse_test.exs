@@ -8,7 +8,7 @@ defmodule SalixAnalytics.MigrationsClickHouseTest do
 
   @moduletag :clickhouse
 
-  @clickhouse_url "http://127.0.0.1:8123/"
+  @clickhouse_url System.get_env("SALIX_TEST_CLICKHOUSE_URL", "http://127.0.0.1:8123/")
 
   setup do
     Application.ensure_all_started(:req)
@@ -82,7 +82,11 @@ defmodule SalixAnalytics.MigrationsClickHouseTest do
     clickhouse_query!("INSERT INTO #{database}.slack_messages FORMAT JSONEachRow\n#{row}")
 
     adapter = fn request ->
-      query = Keyword.fetch!(request.options[:params], :query)
+      query =
+        case Keyword.get(request.options[:params] || [], :query) do
+          nil -> to_string(request.body)
+          value -> value
+        end
 
       if String.starts_with?(query, "INSERT INTO #{database}.slack_message_payloads (") do
         # The first INSERT advances the main row to the payload version. Seed
@@ -103,6 +107,8 @@ defmodule SalixAnalytics.MigrationsClickHouseTest do
     assert {:ok, [^version]} =
              Migrations.migrate_versions([version], req_options: [adapter: adapter])
 
+    assert {:ok, remaining} = Migrations.migrate()
+    refute version in remaining
     assert {:ok, []} = Migrations.migrate()
 
     result =

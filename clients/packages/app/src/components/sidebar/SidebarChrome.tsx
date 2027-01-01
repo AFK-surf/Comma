@@ -41,6 +41,8 @@ import {
 } from "react";
 import { AppIcon, type AppIconName } from "../icons";
 import { useProductInboxSnapshot } from "../../product-inbox";
+import { fundingSourceName } from "../billing/fundingStops";
+import { useProviderWarning } from "../models/useProviderWarning";
 import {
   inboxHasUnread,
   useInboxDeletedMarks,
@@ -281,12 +283,21 @@ function dropWorkspaceSearch(router: ReturnType<typeof useRouter>): void {
     void router.navigate({ to: location.pathname, search: {}, replace: true });
 }
 
+/** The rail's dot, again on the menu row that answers it. */
+const menuAttentionDot = (
+  <span
+    aria-hidden="true"
+    className="inline-block size-[7.2px] rounded-full bg-brand-solid"
+  />
+);
+
 const menuSectionHeaderClassName =
   "mx-sm truncate px-md pt-sm pb-xs text-xs font-medium text-quaternary";
 
 /**
  * The account's item at the foot of the rail opens its one menu: Settings (a modal over the current surface, so the
- * route the user is working on stays) and, in a team's workspace, its members; then `Switch workspace` — each
+ * route the user is working on stays), a plan that was signed out while one is (`providerWarning`) and, in a team's
+ * workspace, its members; then `Switch workspace` — each
  * workspace of this account under its email, invitations to join others, and under Account the other accounts signed
  * in on this device, creating a workspace and adding an account; then signing out. Its face is the workspace the app
  * works in: the person's avatar in their own, the organization's tile in a team's.
@@ -314,6 +325,9 @@ function SidebarAccountMenu({ onCreateTeam }: { onCreateTeam?: () => void }) {
   ).value;
   const workspaces = teamCapable ? (workspacesValue?.workspaces ?? []) : [];
   const invitations = teamCapable ? (invitationsValue?.invitations ?? []) : [];
+  // Its toast closed or not, a plan that was signed out keeps the dot and its row until it signs in again.
+  const { warning: signedOut, reconnect } = useProviderWarning(teamCapable);
+  const signedOutName = fundingSourceName(signedOut?.provider);
   // The Team Workspace feature flag: the server says whether this account may create one (and lists only the team
   // workspaces and invitations it may see).
   const canCreateTeam = teamCapable && workspacesValue?.canCreateTeamWorkspace === true;
@@ -404,7 +418,7 @@ function SidebarAccountMenu({ onCreateTeam }: { onCreateTeam?: () => void }) {
       <MenuTrigger isOpen={menuOpen} onOpenChange={setMenuOpen}>
         <LeftRailItemControl
           item={{
-            badge: invitations.length > 0,
+            badge: invitations.length > 0 || signedOut !== null,
             className: cx(
               "comma-sidebar-link",
               (open || menuOpen) && "comma-sidebar-link-active"
@@ -430,6 +444,17 @@ function SidebarAccountMenu({ onCreateTeam }: { onCreateTeam?: () => void }) {
             >
               {messages.nav_settings()}
             </MenuItem>
+            {signedOut ? (
+              <MenuItem
+                id="provider-sign-in"
+                note={menuAttentionDot}
+                onAction={() => reconnect(signedOut)}
+              >
+                {signedOutName
+                  ? messages.settings_providers_reauth_title({ name: signedOutName })
+                  : messages.settings_providers_reauth()}
+              </MenuItem>
+            ) : null}
             {manageMembers ? (
               <MenuItem
                 id="manage-members"
@@ -449,10 +474,7 @@ function SidebarAccountMenu({ onCreateTeam }: { onCreateTeam?: () => void }) {
                     ? {
                         note: (
                           <span data-testid="switch-workspace-invitations">
-                            <span
-                              aria-hidden="true"
-                              className="inline-block size-[7.2px] rounded-full bg-brand-solid"
-                            />
+                            {menuAttentionDot}
                             <span className="sr-only">
                               {messages.workspace_invitation_section()}
                             </span>

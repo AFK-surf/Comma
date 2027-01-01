@@ -644,10 +644,12 @@ test "Wave 8A: chat_issue_label parity, Session History sidebar entry, Public Ta
   debug_assert(chat_issue_label("runtime_observation_lost") == msg("chat_issue_connection_lost"), "connection_lost")
   debug_assert(chat_issue_label("quota_exhausted", reset_at_ms=comma_app_state::fixture_now_ms) == msg("chat_issue_usage_limit_reset", args=[("time", comma_app_state::stamp(comma_app_state::fixture_now_ms))]), "quota reset")
   debug_assert(chat_issue_label("rate_limited") == msg("chat_issue_rate_limited"), "rate_limited")
-  debug_assert(chat_issue_label("subscription_authentication_required", source="claude") == msg("chat_issue_subscription_sign_in_source", args=[("provider", "Claude")]), "claude sub sign in")
-  debug_assert(chat_issue_label("subscription_authentication_required", source="codex") == msg("chat_issue_subscription_sign_in_source", args=[("provider", "ChatGPT")]), "codex sub sign in")
-  debug_assert(chat_issue_label("subscription_authentication_required", source="google") == msg("chat_issue_subscription_sign_in_source", args=[("provider", "Google Gemini")]), "google sub sign in")
-  debug_assert(chat_issue_label("subscription_authentication_required", source="custom") == msg("chat_issue_subscription_sign_in"), "custom never leaks raw source")
+  debug_assert(chat_issue_label("subscription_authentication_required", source="claude", signs_in=true) == msg("chat_issue_subscription_sign_in_source", args=[("provider", "Claude")]), "claude sub sign in")
+  debug_assert(chat_issue_label("subscription_authentication_required", source="codex", signs_in=true) == msg("chat_issue_subscription_sign_in_source", args=[("provider", "ChatGPT")]), "codex sub sign in")
+  debug_assert(chat_issue_label("subscription_authentication_required", source="google", signs_in=true) == msg("chat_issue_subscription_sign_in_source", args=[("provider", "Google Gemini")]), "google sub sign in")
+  debug_assert(chat_issue_label("subscription_authentication_required", source="custom", signs_in=true) == msg("chat_issue_subscription_sign_in"), "custom never leaks raw source")
+  debug_assert(chat_issue_label("subscription_authentication_required", source="claude") == msg("chat_issue_subscription_sign_in_managed_source", args=[("provider", "Claude")]), "not the reader's plan: whoever manages it")
+  debug_assert(chat_issue_label("subscription_authentication_required", source="custom") == msg("chat_issue_subscription_sign_in_managed"), "nor by its raw source")
   debug_assert(chat_issue_label("authentication_required") == msg("chat_issue_sign_in"), "auth_required")
   debug_assert(chat_issue_label("model_unavailable") == msg("chat_issue_model_unavailable"), "model_unavailable")
   debug_assert(chat_issue_label("insufficient_credits") == msg("chat_insufficient_credits"), "insufficient_credits")
@@ -1251,7 +1253,7 @@ test "P-345 web notifications lead to the desktop download" {
 test "P-338 only an eligible subscription offers both actions for the same profile" {
   let m = comma_app_state::AppModel::new(tasks=[])
   let ps = comma_app_state::ParticipantStatusFeed::{ ..cas_status("home", "error", issue="quota_exhausted"), credits: true, profile_id: "plan-1" }
-  match stop_notice(m, ps, false) {
+  match stop_notice(m, ps, false, signs_in=true) {
     Some(n) => {
       debug_assert(n.actions.length() == 2 && n.actions[0].label == msg("billing_use_credits") && n.actions[1].label == msg("billing_switch_model"), "credits first")
       for action in n.actions {
@@ -1263,7 +1265,7 @@ test "P-338 only an eligible subscription offers both actions for the same profi
     None => debug_assert(false, "missing stop")
   }
   for other in [comma_app_state::ParticipantStatusFeed::{ ..ps, credits: false }, comma_app_state::ParticipantStatusFeed::{ ..ps, profile_id: "" }] {
-    match stop_notice(m, other, false) {
+    match stop_notice(m, other, false, signs_in=true) {
       Some(n) => debug_assert(n.actions.length() == 1 && n.actions[0].label == msg("billing_switch_model"), "switch only")
       None => debug_assert(false, "missing stop")
     }

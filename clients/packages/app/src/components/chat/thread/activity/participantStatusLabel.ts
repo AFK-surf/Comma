@@ -20,7 +20,8 @@ function issueLabel(
   messages: CommaMessages,
   issue: string | undefined,
   detail: ChatParticipantIssueDetail | undefined,
-  locale: CommaLocale | undefined
+  locale: CommaLocale | undefined,
+  signsInPlans: boolean
 ): string {
   const provider = fundingSourceName(detail?.source);
   switch (issue) {
@@ -58,6 +59,10 @@ function issueLabel(
     case "rate_limited":
       return messages.chat_issue_rate_limited();
     case "subscription_authentication_required":
+      if (!signsInPlans)
+        return provider
+          ? messages.chat_issue_subscription_sign_in_managed_source({ provider })
+          : messages.chat_issue_subscription_sign_in_managed();
       return provider
         ? messages.chat_issue_subscription_sign_in_source({ provider })
         : messages.chat_issue_subscription_sign_in();
@@ -102,11 +107,14 @@ function issueLabel(
  * Plain wording, in the reader's language, for a Participant's canonical
  * status. It comes from the state and the stable issue code: the runtime's
  * `status` text is English diagnosis, and waiting reasons in it are private.
+ * `signsInPlans`: the reader can sign the workspace's model plans in again
+ * (`usePlanSignInWorkspace`); anyone else is not sent to their own settings.
  */
 export function participantStatusLabel(
   messages: CommaMessages,
   participantStatus: ChatParticipantStatus,
-  locale?: CommaLocale
+  locale?: CommaLocale,
+  signsInPlans = false
 ): string | undefined {
   switch (participantStatus.state) {
     case "active":
@@ -116,7 +124,8 @@ export function participantStatusLabel(
         messages,
         participantStatus.issue,
         participantStatus.issueDetail,
-        locale
+        locale,
+        signsInPlans
       );
       // The line stays under the newest message until new input arrives, so a
       // failed model request says when it failed rather than reading as the

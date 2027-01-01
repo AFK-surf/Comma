@@ -4,48 +4,40 @@ defmodule CommaWeb.ProactiveOwnerTest do
   alias CommaWeb.{ProactiveCheck, ProactiveOwner}
 
   describe "ProactiveOwner fail-closed station row ownership" do
-    test "matches owner Comma email or personal-workspace bound device email and rejects nil or other users" do
-      device_emails = %{"dev_mac" => "peng@stillfail.example"}
-
-      own_comma = %{created_by: "Kai@Example.com", device_id: "dev_other"}
-      own_bound = %{created_by: "peng@stillfail.example", device_id: "dev_mac"}
-      nil_creator = %{created_by: nil, device_id: "dev_mac"}
-
-      other_user = %{
-        created_by: "teammate@example.com",
-        device_id: "dev_mac",
-        waits_for: ["kai@example.com"]
-      }
-
-      assert ProactiveOwner.station_row_owned_by?(own_comma, "kai@example.com", device_emails)
-      assert ProactiveOwner.station_row_owned_by?(own_bound, "kai@example.com", device_emails)
-
-      # Fail closed: unknown creator, unknown owner email (even with non-empty device_emails!),
-      # or teammate-created row must not pass.
-      refute ProactiveOwner.station_row_owned_by?(nil_creator, "kai@example.com", device_emails)
-      refute ProactiveOwner.station_row_owned_by?(other_user, "kai@example.com", device_emails)
-      refute ProactiveOwner.station_row_owned_by?(own_bound, nil, device_emails)
-      refute ProactiveOwner.station_row_owned_by?(own_comma, nil, %{})
-      refute ProactiveOwner.station_row_owned_by?(other_user, nil, %{})
-      assert ProactiveOwner.matching_emails(own_bound, nil, device_emails) == []
-    end
-
     test "device_owner_emails fails closed in shared workspaces (Alice vs Bob two-user isolation)" do
+      :ok = Ecto.Adapters.SQL.Sandbox.checkout(Comma.Repo)
+
       shared_ws = %{
         "owner_user_id" => "usr_alice",
-        "members" => [%{"user_id" => "usr_alice"}, %{"user_id" => "usr_bob"}]
+        "status" => "active",
+        "default_group_id" => "grp_test",
+        "members" => [%{"user_id" => "usr_alice", "role" => "owner"}, %{"user_id" => "usr_bob"}]
       }
 
       personal_ws = %{
         "owner_user_id" => "usr_alice",
-        "members" => [%{"user_id" => "usr_alice"}]
+        "status" => "active",
+        "default_group_id" => "grp_test",
+        "members" => [%{"user_id" => "usr_alice", "role" => "owner"}]
       }
 
       team_ws = %{
         "kind" => "team",
         "owner_user_id" => "usr_alice",
-        "members" => [%{"user_id" => "usr_alice"}]
+        "status" => "active",
+        "default_group_id" => "grp_test",
+        "members" => [%{"user_id" => "usr_alice", "role" => "owner"}]
       }
+
+      refute ProactiveOwner.single_owner_workspace?(
+               Comma.Workspaces.public(shared_ws),
+               "usr_alice"
+             )
+
+      refute ProactiveOwner.single_owner_workspace?(
+               Map.put(personal_ws, "home_group_id", "home"),
+               "usr_alice"
+             )
 
       refute ProactiveOwner.personal_workspace_owner?(shared_ws, "usr_alice")
       refute ProactiveOwner.personal_workspace_owner?(shared_ws, "usr_bob")
@@ -67,12 +59,86 @@ defmodule CommaWeb.ProactiveOwnerTest do
 
       assert alice_device_emails == %{}
 
-      bob_row = %{created_by: "bob@example.com", device_id: "dev_bob"}
+      refute ProactiveOwner.single_owner_workspace?(%{personal_ws | "members" => []}, "usr_alice")
 
-      refute ProactiveOwner.station_row_owned_by?(
-               bob_row,
-               "alice@example.com",
-               alice_device_emails
+      in_memory_ws = %{
+        "id" => "ws_in_memory",
+        "owner_user_id" => "usr_alice",
+        "kind" => "standard",
+        "members" => [%{"user_id" => "usr_alice"}]
+      }
+
+      assert ProactiveOwner.single_owner_workspace?(in_memory_ws, "usr_alice")
+      assert ProactiveOwner.personal_workspace_owner?(in_memory_ws, "usr_alice")
+
+      refute ProactiveOwner.single_owner_workspace?(
+               %{in_memory_ws | "members" => [%{"user_id" => "usr_alice", "role" => "member"}]},
+               "usr_alice"
+             )
+
+      {:ok, db_owner} =
+        Comma.Accounts.create_user(%{
+          "email" => "prov-owner-#{SystemsRuntime.Proc.unique_integer([:positive])}@example.com"
+        })
+
+      tenant_id = SalixStore.Ids.new_tenant_id()
+      prov_group = SalixStore.Ids.new_group_id(tenant_id)
+
+      prov_row =
+        Comma.Repo.insert!(%Comma.Data.Workspace{
+          id: "wsp_prov_team_#{SystemsRuntime.Proc.unique_integer([:positive])}",
+          owner_user_id: db_owner["id"],
+          salix_tenant_id: tenant_id,
+          salix_group_id: prov_group,
+          group_generation: "prov-team-1",
+          salix_router_agent_id: SalixStore.Ids.new_agent_id(prov_group),
+          salix_worker_agent_id: SalixStore.Ids.new_agent_id(prov_group),
+          billing_owner_id: "prov-team-1",
+          name: "Provisioning Team",
+          kind: "team",
+          org_id: "org_prov_#{SystemsRuntime.Proc.unique_integer([:positive])}",
+          status: "provisioning"
+        })
+
+      Comma.Repo.insert!(%Comma.Data.WorkspaceMembership{
+        workspace_id: prov_row.id,
+        user_id: db_owner["id"],
+        role: "owner",
+        status: "active"
+      })
+
+      assert Comma.Workspaces.sole_owner_user_id(prov_group) == {:ok, db_owner["id"]}
+      assert {:ok, prov_ws} = Comma.Workspaces.get_by_group(prov_group)
+      prov_public = Comma.Workspaces.public(prov_ws)
+
+      refute ProactiveOwner.single_owner_workspace?(prov_public, db_owner["id"])
+
+      refute ProactiveOwner.single_owner_workspace?(
+               Map.delete(prov_public, "status"),
+               db_owner["id"]
+             )
+
+      refute ProactiveOwner.single_owner_workspace?(
+               Map.put(prov_public, "status", "ready"),
+               db_owner["id"]
+             )
+
+      Comma.Repo.update!(Ecto.Changeset.change(prov_row, status: "suspended"))
+      assert {:ok, suspended_ws} = Comma.Workspaces.get_by_group(prov_group)
+      suspended_public = Comma.Workspaces.public(suspended_ws)
+      refute ProactiveOwner.single_owner_workspace?(suspended_public, db_owner["id"])
+
+      refute ProactiveOwner.single_owner_workspace?(
+               Map.delete(suspended_public, "status"),
+               db_owner["id"]
+             )
+
+      Comma.Repo.update!(Ecto.Changeset.change(prov_row, status: "active"))
+      assert {:ok, active_ws} = Comma.Workspaces.get_by_group(prov_group)
+
+      assert ProactiveOwner.single_owner_workspace?(
+               Comma.Workspaces.public(active_ws),
+               db_owner["id"]
              )
     end
   end

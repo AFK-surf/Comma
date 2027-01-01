@@ -141,53 +141,997 @@ test "drive node: full Unicode NFKD blocks, non-BMP emoji separator, and malform
   debug_assert(drive_node_label("x", dn_raw_str([0x61, 0xFF, 0x62])) == "x-ab", "malformed UTF-8 in nk")
 }
 
-test "drive node: a node named by its key is enrolled once; the zone the server answers is handed on once" {
+let DN_STATUS_WS1 : String = "/v1/comma/me/synchronicity/status?workspace_id=ws_1"
+
+test "drive node: a node named by its key is enrolled once with active workspace_id; the zone the server answers is handed on once" {
   let h = signed_in_host()
   h.cmd(CoreCmd::DriveNodeReady("key:" + DN_NK, "", "Lin's Mac"))
-  debug_assert(h.respond("GET", DN_STATUS, 200, "{\"status\":\"ready\",\"configured\":true,\"provisioned\":true}"), "the network read")
+  debug_assert(h.respond("GET", DN_STATUS_WS1, 200, "{\"status\":\"ready\",\"configured\":true,\"provisioned\":true}"), "the network read carries workspace_id")
   let puts = dn_sent(h, "PUT", DN_DEVICE)
-  debug_assert(puts.length() == 1 && puts[0].contains("\"label\":\"lin-s-mac-ybndrfg8ejkm\"") && puts[0].contains("\"nk\":\"" + DN_NK + "\""), "the device put: " + puts.join(" | "))
+  debug_assert(
+    puts.length() == 1 &&
+      puts[0].contains("\"label\":\"lin-s-mac-ybndrfg8ejkm\"") &&
+      puts[0].contains("\"nk\":\"" + DN_NK + "\"") &&
+      puts[0].contains("\"workspace_id\":\"ws_1\""),
+    "the device put carries label, nk, and workspace_id: " + puts.join(" | "),
+  )
   debug_assert(h.core.take_drive_node_zone() is None, "no zone before the answer")
   debug_assert(h.respond("PUT", DN_DEVICE, 200, "{\"domain\":\"w1.sync.test\"}"), "the put answered")
-  debug_assert(h.core.take_drive_node_zone() == Some("w1.sync.test"), "the zone handed on")
+  debug_assert(match h.core.take_drive_node_zone() { Some((_, z)) => z == "w1.sync.test"; None => false }, "the zone handed on")
   debug_assert(h.core.take_drive_node_zone() is None, "once")
   h.cmd(CoreCmd::DriveNodeReady("key:" + DN_NK, "", "Lin's Mac"))
-  debug_assert(dn_sent(h, "GET", DN_STATUS).length() == 1, "not tried again for this account")
+  debug_assert(dn_sent(h, "GET", DN_STATUS_WS1).length() == 1, "not tried again for this account")
 }
 
-test "drive node: a network not ready puts nothing and hands on no zone; a failed read is not tried again" {
+test "drive node: provisioning and 503 retry with bounded backoff on Core clock and succeed once ready" {
   let h = signed_in_host()
   h.cmd(CoreCmd::DriveNodeReady("key:" + DN_NK, "", "Lin's Mac"))
-  debug_assert(h.respond("GET", DN_STATUS, 200, "{\"status\":\"provisioning\",\"configured\":true,\"provisioned\":false}"), "the network read")
-  debug_assert(dn_sent(h, "PUT", DN_DEVICE).length() == 0, "nothing put while the network is not ready")
-  debug_assert(h.core.take_drive_node_zone() is None, "no zone")
+  debug_assert(h.respond("GET", DN_STATUS_WS1, 200, "{\"status\":\"provisioning\",\"configured\":true,\"provisioned\":false}"), "first read returns provisioning")
+  debug_assert(dn_sent(h, "PUT", DN_DEVICE).length() == 0, "nothing put while provisioning")
+  debug_assert(h.core.take_drive_node_zone() is None, "no zone yet")
+  debug_assert(h.core.drive_node_looked_at(), "waiting inside backoff window")
+  // Before 5s backoff elapses, repeated DriveNodeReady does not spam requests.
+  h.advance(4999L)
   h.cmd(CoreCmd::DriveNodeReady("key:" + DN_NK, "", "Lin's Mac"))
-  debug_assert(dn_sent(h, "GET", DN_STATUS).length() == 1, "not tried again while this account is signed in")
+  debug_assert(dn_sent(h, "GET", DN_STATUS_WS1).length() == 1, "no early retry before 5s")
+  // At 5s, LiveTimer::DriveNodeRetry fires automatically.
+  h.advance(1L)
+  debug_assert(dn_sent(h, "GET", DN_STATUS_WS1).length() == 2, "retried at 5s")
+  debug_assert(h.respond("GET", DN_STATUS_WS1, 503, "{\"error\":\"unavailable\"}"), "second read returns 503")
+  // Next backoff is 15s.
+  h.advance(14999L)
+  debug_assert(dn_sent(h, "GET", DN_STATUS_WS1).length() == 2, "no early retry before 15s")
+  h.advance(1L)
+  debug_assert(dn_sent(h, "GET", DN_STATUS_WS1).length() == 3, "retried at 15s")
+  debug_assert(h.respond("GET", DN_STATUS_WS1, 200, "{\"status\":\"ready\"}"), "third read ready")
+  debug_assert(h.respond("PUT", DN_DEVICE, 200, "{\"domain\":\"w1.sync.test\"}"), "device enrolled")
+  debug_assert(match h.core.take_drive_node_zone() { Some((_, z)) => z == "w1.sync.test"; None => false }, "zone handed on after retry")
+  // No further retries after success.
+  h.advance(300000L)
+  debug_assert(dn_sent(h, "GET", DN_STATUS_WS1).length() == 3, "settled after enrollment")
+}
 
-  let h2 = signed_in_host()
-  h2.cmd(CoreCmd::DriveNodeReady("key:" + DN_NK, "", "Lin's Mac"))
-  debug_assert(h2.respond("GET", DN_STATUS, 500, "{\"error\":\"internal\"}"), "the network read fails")
-  h2.cmd(CoreCmd::DriveNodeReady("key:" + DN_NK, "", "Lin's Mac"))
-  debug_assert(dn_sent(h2, "GET", DN_STATUS).length() == 1 && h2.core.take_drive_node_zone() is None, "a failure is not tried again")
+test "drive node: 403 stops auto-retry until RefreshDrive; unconfigured stops for that workspace only" {
+  let h = signed_in_host()
+  h.cmd(CoreCmd::DriveNodeReady("key:" + DN_NK, "", "Lin's Mac"))
+  debug_assert(h.respond("GET", DN_STATUS_WS1, 403, "{\"error\":\"forbidden\"}"), "403 refused")
+  debug_assert(h.core.drive_node_looked_at(), "stopped on 403")
+  h.advance(300000L)
+  debug_assert(dn_sent(h, "GET", DN_STATUS_WS1).length() == 1, "no auto-retry after 403")
+  // Manual RefreshDrive resets retry state and tries immediately.
+  h.cmd(CoreCmd::RefreshDrive)
+  debug_assert(dn_sent(h, "GET", DN_STATUS_WS1).length() == 2, "RefreshDrive retries after 403")
+  debug_assert(h.respond("GET", DN_STATUS_WS1, 200, "{\"status\":\"unconfigured\"}"), "unconfigured")
+  h.advance(300000L)
+  debug_assert(dn_sent(h, "GET", DN_STATUS_WS1).length() == 2, "no auto-retry after unconfigured")
+}
+
+test "drive node: lease not ready does not lock enrollment; switching workspace uses new workspace_id" {
+  let h = FakeHost::new(test_host_info())
+  h.start()
+  // Signed out (no lease): DriveNodeReady must not consume retry or mark looked_at.
+  h.cmd(CoreCmd::DriveNodeReady("key:" + DN_NK, "", "Lin's Mac"))
+  debug_assert(!h.core.drive_node_looked_at(), "no lease does not lock enrollment")
+  debug_assert(dn_sent(h, "GET", DN_STATUS).length() == 0, "no request without lease")
+
+  // Sign in with two standard workspaces.
+  h.cmd(CoreCmd::RequestEmailCode("lin@example.com"))
+  debug_assert(h.respond("POST", "/v1/comma/auth/email/login", 200, "{\"challenge_id\":\"ch_1\",\"expires_in\":600}"), "login")
+  h.cmd(CoreCmd::VerifyEmailCode("123456"))
+  debug_assert(h.respond("POST", "/v1/comma/auth/email/verify", 200, session_json("s_1", "bearer-1")), "verify")
+  debug_assert(h.respond("GET", "/v1/comma/me/profile", 200, PROFILE), "profile")
+  debug_assert(
+    h.respond(
+      "GET",
+      "/v1/comma/workspaces",
+      200,
+      "{\"data\":[{\"group_id\":\"g_1\",\"id\":\"ws_1\",\"name\":\"One\",\"status\":\"ready\"},{\"group_id\":\"g_2\",\"id\":\"ws_2\",\"name\":\"Two\",\"status\":\"ready\"}]}",
+    ),
+    "two workspaces",
+  )
+  // First workspace unconfigured; switch to ws_2 and enroll there.
+  h.cmd(CoreCmd::DriveNodeReady("key:" + DN_NK, "", "Lin's Mac"))
+  debug_assert(h.respond("GET", DN_STATUS_WS1, 200, "{\"status\":\"unconfigured\"}"), "ws_1 unconfigured")
+  h.cmd(CoreCmd::SelectWorkspace("ws_2"))
+  h.cmd(CoreCmd::DriveNodeReady("key:" + DN_NK, "", "Lin's Mac"))
+  let ws2_status = "/v1/comma/me/synchronicity/status?workspace_id=ws_2"
+  debug_assert(h.respond("GET", ws2_status, 200, "{\"status\":\"ready\"}"), "ws_2 status requested")
+  let puts = dn_sent(h, "PUT", DN_DEVICE)
+  debug_assert(puts.length() == 1 && puts[0].contains("\"workspace_id\":\"ws_2\""), "ws_2 put body: " + puts.join(" | "))
+  debug_assert(h.respond("PUT", DN_DEVICE, 200, "{\"domain\":\"w2.sync.test\"}"), "ws_2 enrolled")
+  debug_assert(match h.core.take_drive_node_zone() { Some((_, z)) => z == "w2.sync.test"; None => false }, "ws_2 zone returned")
 }
 
 test "drive node: signed out and in again, the account's node is tried afresh" {
   let h = signed_in_host()
   h.cmd(CoreCmd::DriveNodeReady("key:" + DN_NK, "", "Lin's Mac"))
-  debug_assert(h.respond("GET", DN_STATUS, 200, "{\"status\":\"provisioning\"}"), "the network read")
+  debug_assert(h.respond("GET", DN_STATUS_WS1, 200, "{\"status\":\"provisioning\"}"), "the network read")
   h.cmd(CoreCmd::SignOut)
   h.cmd(CoreCmd::RequestEmailCode("lin@example.com"))
   debug_assert(h.respond("POST", "/v1/comma/auth/email/login", 200, "{\"challenge_id\":\"ch_2\",\"expires_in\":600}"), "login asked")
   h.cmd(CoreCmd::VerifyEmailCode("123456"))
   debug_assert(h.respond("POST", "/v1/comma/auth/email/verify", 200, session_json("s_2", "bearer-2")), "verify asked")
+  answer_account(h)
   h.cmd(CoreCmd::DriveNodeReady("key:" + DN_NK, "", "Lin's Mac"))
-  debug_assert(dn_sent(h, "GET", DN_STATUS).length() == 2, "tried again for the account signed in anew")
+  debug_assert(dn_sent(h, "GET", DN_STATUS_WS1).length() == 2, "tried again for the account signed in anew")
 }
 
 test "drive node: a node named by a zone the first time it is ready uses up this sign-in's look (drive/index.ts:969-971, 1013)" {
   let h = signed_in_host()
-  h.cmd(CoreCmd::DriveNodeReady("studio@w1.sync.test", "w1.sync.test", "Lin's Mac"))
+  h.cmd(CoreCmd::DriveNodeReady("studio@ws_1.sync.test", "ws_1.sync.test", "Lin's Mac"))
   debug_assert(h.core.drive_node_looked_at(), "looked at")
   h.cmd(CoreCmd::DriveNodeReady("key:" + DN_NK, "", "Lin's Mac"))
-  debug_assert(dn_sent(h, "GET", DN_STATUS).length() == 0, "nothing asked this sign-in")
+  debug_assert(dn_sent(h, "GET", DN_STATUS_WS1).length() == 0, "nothing asked this sign-in")
+}
+
+test "drive: desktop local drive skips remote /drive/tree on Standard workspace while still loading task-files, and keeps /drive/tree on Team workspace" {
+  let h = FakeHost::new(test_host_info())
+  h.start()
+  h.cmd(CoreCmd::RequestEmailCode("lin@example.com"))
+  debug_assert(h.respond("POST", "/v1/comma/auth/email/login", 200, "{\"challenge_id\":\"ch_1\",\"expires_in\":600}"), "login")
+  h.cmd(CoreCmd::VerifyEmailCode("123456"))
+  debug_assert(h.respond("POST", "/v1/comma/auth/email/verify", 200, session_json("s_1", "bearer-1")), "verify")
+  debug_assert(h.respond("GET", "/v1/comma/me/profile", 200, PROFILE), "profile")
+  debug_assert(
+    h.respond(
+      "GET",
+      "/v1/comma/workspaces",
+      200,
+      "{\"data\":[{\"group_id\":\"g_1\",\"id\":\"ws_1\",\"name\":\"Personal\",\"kind\":\"standard\",\"status\":\"ready\"},{\"group_id\":\"g_team\",\"id\":\"ws_team\",\"name\":\"Team\",\"kind\":\"team\",\"status\":\"ready\"}]}",
+    ),
+    "workspaces",
+  )
+  h.core.set_has_local_drive(true)
+  // Cold start before node state is observed must stay fail-closed.
+  debug_assert(!h.core.workspace_uses_local_drive("ws_1"), "fail-closed before node_observed")
+  h.cmd(CoreCmd::DriveNodeReady("key:dev-1", "", "Studio"))
+  debug_assert(h.core.workspace_uses_local_drive("ws_1"), "allowed once unbound node observed")
+  h.cmd(CoreCmd::OpenDrive)
+  debug_assert(dn_sent(h, "GET", "/v1/comma/groups/g_1/drive/tree").length() == 0, "standard workspace with local drive skips /drive/tree")
+  debug_assert(
+    h.respond(
+      "GET",
+      "/v1/comma/groups/g_1/task-files?limit=200",
+      200,
+      "{\"data\":[{\"conversation_id\":\"t1\",\"task_title\":\"Report\",\"message_id\":\"m1\",\"seq\":1,\"index\":0,\"type\":\"file\",\"file_name\":\"report.pdf\",\"mime_type\":\"application/pdf\",\"size\":10,\"created_at\":100}],\"next_cursor\":null}",
+    ),
+    "task-files still loaded",
+  )
+  let view = h.core.drive()
+  debug_assert(!view.loading && view.error is None && view.files.length() == 1, "task file available without /drive/tree")
+
+  // Switch to Team workspace: local drive does not apply -> /drive/tree MUST be requested.
+  h.cmd(CoreCmd::SelectWorkspace("ws_team"))
+  h.cmd(CoreCmd::OpenDrive)
+  debug_assert(dn_sent(h, "GET", "/v1/comma/groups/g_team/drive/tree").length() == 1, "team workspace requests /drive/tree")
+  debug_assert(h.respond("GET", "/v1/comma/groups/g_team/drive/tree", 200, "{\"entries\":[],\"truncated\":false}"), "team tree answered")
+  debug_assert(h.respond("GET", "/v1/comma/groups/g_team/task-files?limit=200", 200, "{\"data\":[],\"next_cursor\":null}"), "team task-files answered")
+}
+
+test "drive node: workspace switches (A->B, A->Team, A->B->A) fence late responses and preserve confirmed domain" {
+  let h = FakeHost::new(test_host_info())
+  h.start()
+  h.cmd(CoreCmd::RequestEmailCode("lin@example.com"))
+  debug_assert(h.respond("POST", "/v1/comma/auth/email/login", 200, "{\"challenge_id\":\"ch_1\",\"expires_in\":600}"), "login")
+  h.cmd(CoreCmd::VerifyEmailCode("123456"))
+  debug_assert(h.respond("POST", "/v1/comma/auth/email/verify", 200, session_json("s_1", "bearer-1")), "verify")
+  debug_assert(h.respond("GET", "/v1/comma/me/profile", 200, PROFILE), "profile")
+  debug_assert(
+    h.respond(
+      "GET",
+      "/v1/comma/workspaces",
+      200,
+      "{\"data\":[{\"group_id\":\"g_1\",\"id\":\"ws_1\",\"name\":\"One\",\"kind\":\"standard\",\"status\":\"ready\"},{\"group_id\":\"g_2\",\"id\":\"ws_2\",\"name\":\"Two\",\"kind\":\"standard\",\"status\":\"ready\"},{\"group_id\":\"g_team\",\"id\":\"ws_team\",\"name\":\"Team\",\"kind\":\"team\",\"status\":\"ready\"}]}",
+    ),
+    "three workspaces",
+  )
+
+  // 1) A -> B: late GET/PUT/error for ws_1 does not clobber ws_2 inflight or write ws_1 zone.
+  h.cmd(CoreCmd::DriveNodeReady("key:" + DN_NK, "", "Lin's Mac"))
+  let ws1_status = "/v1/comma/me/synchronicity/status?workspace_id=ws_1"
+  let ws2_status = "/v1/comma/me/synchronicity/status?workspace_id=ws_2"
+  debug_assert(dn_sent(h, "GET", ws1_status).length() == 1, "ws_1 status sent")
+  h.cmd(CoreCmd::SelectWorkspace("ws_2"))
+  h.cmd(CoreCmd::DriveNodeReady("key:" + DN_NK, "", "Lin's Mac"))
+  debug_assert(dn_sent(h, "GET", ws2_status).length() == 1, "ws_2 status sent")
+  // Late 503 for ws_1 arrives while ws_2 is in flight -> must NOT clear ws_2 inflight.
+  debug_assert(h.respond("GET", ws1_status, 503, "{\"error\":\"unavailable\"}"), "late ws_1 503")
+  debug_assert(h.core.drive_node_looked_at(), "ws_2 still inflight after late ws_1 error")
+  // ws_2 responds ready and starts PUT.
+  debug_assert(h.respond("GET", ws2_status, 200, "{\"status\":\"ready\"}"), "ws_2 ready")
+  debug_assert(dn_sent(h, "PUT", DN_DEVICE).length() == 1, "ws_2 PUT sent")
+
+  // 2) B -> Team: late PUT 200 for ws_2 arrives while on Team workspace -> ignored, no zone taken.
+  h.cmd(CoreCmd::SelectWorkspace("ws_team"))
+  debug_assert(h.respond("PUT", DN_DEVICE, 200, "{\"domain\":\"w2.sync.test\"}"), "late ws_2 PUT answered on Team")
+  debug_assert(h.core.take_drive_node_zone() is None, "late ws_2 zone dropped on Team")
+
+  // 3) A -> B -> A: late response from first ws_1 attempt (old seq) is fenced even after returning to ws_1.
+  h.cmd(CoreCmd::SelectWorkspace("ws_1"))
+  h.cmd(CoreCmd::DriveNodeReady("key:" + DN_NK, "", "Lin's Mac"))
+  debug_assert(dn_sent(h, "GET", ws1_status).length() == 2, "ws_1 attempt 1")
+  let mut old_req_id = 0
+  for r in h.inbox {
+    if r.req.method == "GET" && r.req.path == ws1_status {
+      old_req_id = r.id
+    }
+  }
+  h.cmd(CoreCmd::SelectWorkspace("ws_2"))
+  h.cmd(CoreCmd::SelectWorkspace("ws_1"))
+  h.cmd(CoreCmd::DriveNodeReady("key:" + DN_NK, "", "Lin's Mac"))
+  debug_assert(dn_sent(h, "GET", ws1_status).length() == 3, "ws_1 attempt 2")
+  // Deliver late ready response for the OLD ws_1 request id -> fenced by seq, must NOT send PUT.
+  h.answer_id(old_req_id, 200, [], "{\"status\":\"ready\"}".to_bytes())
+  debug_assert(dn_sent(h, "PUT", DN_DEVICE).length() == 1, "fenced old ws_1 seq did not trigger PUT")
+  // Answer current ws_1 request -> succeeds.
+  let mut cur_req_id = 0
+  for r in h.inbox {
+    if r.req.method == "GET" && r.req.path == ws1_status {
+      cur_req_id = r.id
+    }
+  }
+  h.answer_id(cur_req_id, 200, [], "{\"status\":\"ready\"}".to_bytes())
+  debug_assert(dn_sent(h, "PUT", DN_DEVICE).length() == 2, "current ws_1 PUT sent")
+  debug_assert(h.respond("PUT", DN_DEVICE, 200, "{\"domain\":\"ws_1.sync.test\"}"), "current ws_1 enrolled")
+  debug_assert(match h.core.take_drive_node_zone(ws="ws_1") { Some((_, z)) => z == "ws_1.sync.test"; None => false }, "ws_1 zone delivered")
+
+  // 4) Once host confirms domain != "", switching workspace preserves bound_domain (not wiped by reset_navigation_reads).
+  h.cmd(CoreCmd::DriveNodeReady("studio@ws_1.sync.test", "ws_1.sync.test", "Lin's Mac"))
+  let ws2_before = dn_sent(h, "GET", ws2_status).length()
+  h.cmd(CoreCmd::SelectWorkspace("ws_2"))
+  h.cmd(CoreCmd::DriveNodeReady("key:" + DN_NK, "", "Lin's Mac"))
+  debug_assert(dn_sent(h, "GET", ws2_status).length() == ws2_before, "confirmed domain preserved across workspace switch")
+}
+
+test "drive node: host set_domain failure and 503 escalate 6 fast retries then steady 660s retry; RefreshDrive resets and confirmed domain stops" {
+  // Repeated GET 200 + PUT 200 + host SetDomainFailed on the SAME host must escalate [5s, 15s, 45s, 120s, 120s, 120s]
+  // and then transition to steady-state 660s retries, never looping every 5s.
+  let h = signed_in_host()
+  h.cmd(CoreCmd::DriveNodeReady("key:" + DN_NK, "", "Lin's Mac"))
+  let delays : Array[Int64] = [5000L, 15000L, 45000L, 120000L, 120000L, 120000L]
+  for i, d in delays {
+    debug_assert(h.respond("GET", DN_STATUS_WS1, 200, "{\"status\":\"ready\"}"), "ready " + i.to_string())
+    debug_assert(h.respond("PUT", DN_DEVICE, 200, "{\"domain\":\"w1.sync.test\"}"), "put ok " + i.to_string())
+    let seq = match h.core.take_drive_node_zone(ws="ws_1") {
+      Some((s, z)) if z == "w1.sync.test" => s
+      _ => {
+        debug_assert(false, "expected zone on attempt " + i.to_string())
+        0
+      }
+    }
+    // Stale seq is ignored.
+    h.cmd(CoreCmd::DriveNodeSetDomainFailed(seq - 1, "ws_1", true))
+    h.cmd(CoreCmd::DriveNodeSetDomainFailed(seq, "ws_1", true))
+    debug_assert(h.core.drive_node_looked_at(), "waiting in backoff " + i.to_string())
+    // Advancing d - 1 ms must NOT retry early (proves escalation, not fixed 5s loop).
+    h.advance(d - 1L)
+    debug_assert(dn_sent(h, "GET", DN_STATUS_WS1).length() == i + 1, "no early retry before " + d.to_string())
+    h.advance(1L)
+    debug_assert(dn_sent(h, "GET", DN_STATUS_WS1).length() == i + 2, "retried at " + d.to_string())
+  }
+  // 7th attempt: PUT 200 -> host SetDomainFailed -> enters steady-state 660s retry (not triggered at 600s or 659999ms).
+  debug_assert(h.respond("GET", DN_STATUS_WS1, 200, "{\"status\":\"ready\"}"), "7th ready")
+  debug_assert(h.respond("PUT", DN_DEVICE, 200, "{\"domain\":\"w1.sync.test\"}"), "7th put ok")
+  let seq7 = match h.core.take_drive_node_zone(ws="ws_1") {
+    Some((s, z)) if z == "w1.sync.test" => s
+    _ => {
+      debug_assert(false, "expected 7th zone")
+      0
+    }
+  }
+  h.cmd(CoreCmd::DriveNodeSetDomainFailed(seq7, "ws_1", true))
+  debug_assert(h.core.drive_node_looked_at(), "waiting steady retry after 7th SetDomain failure")
+  h.advance(600000L)
+  debug_assert(dn_sent(h, "GET", DN_STATUS_WS1).length() == 7, "no 8th attempt at 600s")
+  h.advance(59999L)
+  debug_assert(dn_sent(h, "GET", DN_STATUS_WS1).length() == 7, "no 8th attempt at 659999ms")
+  h.advance(1L)
+  debug_assert(dn_sent(h, "GET", DN_STATUS_WS1).length() == 8, "8th attempt fires at 660000ms")
+
+  // 8th attempt also fails SetDomain -> another 660s steady wait triggers 9th attempt.
+  debug_assert(h.respond("GET", DN_STATUS_WS1, 200, "{\"status\":\"ready\"}"), "8th ready")
+  debug_assert(h.respond("PUT", DN_DEVICE, 200, "{\"domain\":\"w1.sync.test\"}"), "8th put ok")
+  let seq8 = match h.core.take_drive_node_zone(ws="ws_1") {
+    Some((s, z)) if z == "w1.sync.test" => s
+    _ => {
+      debug_assert(false, "expected 8th zone")
+      0
+    }
+  }
+  h.cmd(CoreCmd::DriveNodeSetDomainFailed(seq8, "ws_1", true))
+  h.advance(659999L)
+  debug_assert(dn_sent(h, "GET", DN_STATUS_WS1).length() == 8, "no 9th attempt before 660000ms")
+  h.advance(1L)
+  debug_assert(dn_sent(h, "GET", DN_STATUS_WS1).length() == 9, "9th attempt fires at 660000ms")
+
+  // 9th fails SetDomain -> mid-way RefreshDrive fires 10th immediately and resets backoff; confirming domain stops retries.
+  debug_assert(h.respond("GET", DN_STATUS_WS1, 200, "{\"status\":\"ready\"}"), "9th ready")
+  debug_assert(h.respond("PUT", DN_DEVICE, 200, "{\"domain\":\"w1.sync.test\"}"), "9th put ok")
+  let seq9 = match h.core.take_drive_node_zone(ws="ws_1") {
+    Some((s, z)) if z == "w1.sync.test" => s
+    _ => {
+      debug_assert(false, "expected 9th zone")
+      0
+    }
+  }
+  h.cmd(CoreCmd::DriveNodeSetDomainFailed(seq9, "ws_1", true))
+  h.advance(60000L)
+  debug_assert(dn_sent(h, "GET", DN_STATUS_WS1).length() == 9, "still waiting before RefreshDrive")
+  h.cmd(CoreCmd::RefreshDrive)
+  debug_assert(dn_sent(h, "GET", DN_STATUS_WS1).length() == 10, "RefreshDrive interrupts steady wait immediately")
+  debug_assert(h.respond("GET", DN_STATUS_WS1, 200, "{\"status\":\"ready\"}"), "10th ready")
+  debug_assert(h.respond("PUT", DN_DEVICE, 200, "{\"domain\":\"w1.sync.test\"}"), "10th put ok")
+  debug_assert(h.core.take_drive_node_zone(ws="ws_1").is_some(), "10th zone taken")
+  h.cmd(CoreCmd::DriveNodeReady("studio@w1.sync.test", "w1.sync.test", "Lin's Mac"))
+  h.advance(3600000L)
+  debug_assert(dn_sent(h, "GET", DN_STATUS_WS1).length() == 10, "no retries for 1h after confirmed domain")
+
+  // Same 6-fast + 660s-steady behavior on GET /status 503.
+  let h2 = signed_in_host()
+  h2.cmd(CoreCmd::DriveNodeReady("key:" + DN_NK, "", "Lin's Mac"))
+  for i, d in delays {
+    debug_assert(h2.respond("GET", DN_STATUS_WS1, 503, "{\"error\":\"unavailable\"}"), "fail attempt " + i.to_string())
+    h2.advance(d)
+    debug_assert(dn_sent(h2, "GET", DN_STATUS_WS1).length() == i + 2, "retry " + (i + 1).to_string() + " fired")
+  }
+  // 7th attempt fails -> waits 660s (silent at 600s and 659999ms), fires 8th at 660000ms.
+  debug_assert(h2.respond("GET", DN_STATUS_WS1, 503, "{\"error\":\"unavailable\"}"), "7th attempt failed")
+  debug_assert(h2.core.drive_node_looked_at(), "waiting steady retry after 6 fast retries")
+  h2.advance(600000L)
+  debug_assert(dn_sent(h2, "GET", DN_STATUS_WS1).length() == 7, "no 8th 503 retry at 600s")
+  h2.advance(59999L)
+  debug_assert(dn_sent(h2, "GET", DN_STATUS_WS1).length() == 7, "no 8th 503 retry at 659999ms")
+  h2.advance(1L)
+  debug_assert(dn_sent(h2, "GET", DN_STATUS_WS1).length() == 8, "8th 503 retry fired at 660000ms")
+
+  // 8th fails -> waits 660s -> fires 9th.
+  debug_assert(h2.respond("GET", DN_STATUS_WS1, 503, "{\"error\":\"unavailable\"}"), "8th attempt failed")
+  h2.advance(659999L)
+  debug_assert(dn_sent(h2, "GET", DN_STATUS_WS1).length() == 8, "no 9th 503 retry before 660000ms")
+  h2.advance(1L)
+  debug_assert(dn_sent(h2, "GET", DN_STATUS_WS1).length() == 9, "9th 503 retry fired at 660000ms")
+
+  // 9th fails -> mid-way RefreshDrive fires 10th immediately and resets backoff to 5s.
+  debug_assert(h2.respond("GET", DN_STATUS_WS1, 503, "{\"error\":\"unavailable\"}"), "9th attempt failed")
+  h2.advance(60000L)
+  h2.cmd(CoreCmd::RefreshDrive)
+  debug_assert(dn_sent(h2, "GET", DN_STATUS_WS1).length() == 10, "RefreshDrive fires 10th immediately")
+  debug_assert(h2.respond("GET", DN_STATUS_WS1, 503, "{\"error\":\"unavailable\"}"), "10th attempt failed")
+  h2.advance(4999L)
+  debug_assert(dn_sent(h2, "GET", DN_STATUS_WS1).length() == 10, "backoff reset: no retry before 5000ms")
+  h2.advance(1L)
+  debug_assert(dn_sent(h2, "GET", DN_STATUS_WS1).length() == 11, "backoff reset: 11th retry at 5000ms")
+  debug_assert(h2.respond("GET", DN_STATUS_WS1, 200, "{\"status\":\"ready\"}"), "11th ready")
+  debug_assert(h2.respond("PUT", DN_DEVICE, 200, "{\"domain\":\"w1.sync.test\"}"), "11th put ok")
+  debug_assert(h2.core.take_drive_node_zone(ws="ws_1").is_some(), "11th zone taken")
+  h2.cmd(CoreCmd::DriveNodeReady("studio@w1.sync.test", "w1.sync.test", "Lin's Mac"))
+  h2.advance(3600000L)
+  debug_assert(dn_sent(h2, "GET", DN_STATUS_WS1).length() == 11, "no 503 retries for 1h after confirmed domain")
+}
+
+test "drive: read_ahead skips /drive/tree on desktop Standard workspace idle and keeps it on Team workspace" {
+  let h = FakeHost::new(test_host_info())
+  h.start()
+  h.cmd(CoreCmd::RequestEmailCode("lin@example.com"))
+  debug_assert(h.respond("POST", "/v1/comma/auth/email/login", 200, "{\"challenge_id\":\"ch_1\",\"expires_in\":600}"), "login")
+  h.cmd(CoreCmd::VerifyEmailCode("123456"))
+  debug_assert(h.respond("POST", "/v1/comma/auth/email/verify", 200, session_json("s_1", "bearer-1")), "verify")
+  debug_assert(h.respond("GET", "/v1/comma/me/profile", 200, PROFILE), "profile")
+  debug_assert(
+    h.respond(
+      "GET",
+      "/v1/comma/workspaces",
+      200,
+      "{\"data\":[{\"group_id\":\"g_1\",\"id\":\"ws_1\",\"name\":\"Personal\",\"kind\":\"standard\",\"status\":\"ready\"},{\"group_id\":\"g_team\",\"id\":\"ws_team\",\"name\":\"Team\",\"kind\":\"team\",\"status\":\"ready\"}]}",
+    ),
+    "workspaces",
+  )
+  debug_assert(h.respond("POST", "/v1/comma/me/bootstrap", 200, BOOTSTRAP), "bootstrap")
+  debug_assert(h.respond("GET", "/v1/comma/groups/g_1/conversations?archive=include", 200, TASKS), "tasks")
+  debug_assert(h.stream_accept("/v1/comma/groups/g_1/conversations/events", 200, ""), "stream")
+  h.core.set_has_local_drive(true)
+  h.cmd(CoreCmd::DriveNodeReady("key:dev-1", "", "Studio"))
+  h.cmd(CoreCmd::AheadLists)
+  h.advance(2000L)
+  debug_assert(dn_sent(h, "GET", "/v1/comma/groups/g_1/drive/tree").length() == 0, "ahead_lists skips /drive/tree on desktop Standard workspace")
+  // Switch to Team workspace: ahead_lists requests /drive/tree normally.
+  h.cmd(CoreCmd::SelectWorkspace("ws_team"))
+  debug_assert(h.respond("GET", "/v1/comma/groups/g_team/conversations?archive=include", 200, "{\"data\":[]}"), "team tasks")
+  debug_assert(h.stream_accept("/v1/comma/groups/g_team/conversations/events", 200, ""), "team stream")
+  h.cmd(CoreCmd::AheadLists)
+  h.advance(2000L)
+  debug_assert(dn_sent(h, "GET", "/v1/comma/groups/g_team/drive/tree").length() == 1, "ahead_lists keeps /drive/tree on Team workspace")
+}
+
+test "drive node: same-account 409 session_changed releases in-flight GET/PUT and re-enrolls on new lease s_2" {
+  // 1) In-flight GET /status when 409 session_changed rotates s_1 -> s_2.
+  let h = signed_in_host()
+  h.cmd(CoreCmd::DriveNodeReady("key:" + DN_NK, "", "Lin's Mac"))
+  debug_assert(dn_sent(h, "GET", DN_STATUS_WS1).length() == 1, "s_1 GET sent")
+  let old_get_id = h.inbox[h.inbox.length() - 1].id
+  c409_change(h, "u_1", "s_2")
+  // reopen_live -> reopen_drive_node automatically re-issues GET on s_2.
+  debug_assert(dn_sent(h, "GET", DN_STATUS_WS1).length() == 2, "s_2 re-issued GET after 409")
+  // Late s_1 GET response is ignored by lease_gen + seq.
+  h.answer_id(old_get_id, 200, [], "{\"status\":\"ready\"}".to_bytes())
+  debug_assert(dn_sent(h, "PUT", DN_DEVICE).length() == 0, "stale s_1 GET ignored")
+  // Answer s_2 GET -> PUT -> enrolled.
+  debug_assert(h.respond("GET", DN_STATUS_WS1, 200, "{\"status\":\"ready\"}"), "s_2 GET ready")
+  debug_assert(dn_sent(h, "PUT", DN_DEVICE).length() == 1, "s_2 PUT sent")
+
+  // 2) In-flight PUT /devices/current when 409 session_changed rotates s_2 -> s_3.
+  let old_put_id = h.inbox[h.inbox.length() - 1].id
+  c409_change(h, "u_1", "s_3")
+  debug_assert(dn_sent(h, "GET", DN_STATUS_WS1).length() == 3, "s_3 re-issued GET after PUT 409")
+  // Late s_2 PUT response is ignored.
+  h.answer_id(old_put_id, 200, [], "{\"domain\":\"stale.sync.test\"}".to_bytes())
+  debug_assert(h.core.take_drive_node_zone(ws="ws_1") is None, "stale s_2 PUT ignored")
+  debug_assert(h.respond("GET", DN_STATUS_WS1, 200, "{\"status\":\"ready\"}"), "s_3 GET ready")
+  debug_assert(h.respond("PUT", DN_DEVICE, 200, "{\"domain\":\"w1.sync.test\"}"), "s_3 PUT ok")
+  debug_assert(match h.core.take_drive_node_zone(ws="ws_1") { Some((_, z)) => z == "w1.sync.test"; None => false }, "s_3 zone delivered")
+}
+
+test "drive node: confirmed domain stays bound to ws_1 while second Standard workspace ws_2 uses hosted /drive/tree" {
+  let h = FakeHost::new(test_host_info())
+  h.start()
+  h.cmd(CoreCmd::RequestEmailCode("lin@example.com"))
+  debug_assert(h.respond("POST", "/v1/comma/auth/email/login", 200, "{\"challenge_id\":\"ch_1\",\"expires_in\":600}"), "login")
+  h.cmd(CoreCmd::VerifyEmailCode("123456"))
+  debug_assert(h.respond("POST", "/v1/comma/auth/email/verify", 200, session_json("s_1", "bearer-1")), "verify")
+  debug_assert(h.respond("GET", "/v1/comma/me/profile", 200, PROFILE), "profile")
+  debug_assert(
+    h.respond(
+      "GET",
+      "/v1/comma/workspaces",
+      200,
+      "{\"data\":[{\"group_id\":\"g_1\",\"id\":\"ws_1\",\"name\":\"Personal A\",\"kind\":\"standard\",\"status\":\"ready\"},{\"group_id\":\"g_2\",\"id\":\"ws_2\",\"name\":\"Personal B\",\"kind\":\"standard\",\"status\":\"ready\"}]}",
+    ),
+    "workspaces",
+  )
+  debug_assert(h.respond("POST", "/v1/comma/me/bootstrap", 200, BOOTSTRAP), "bootstrap")
+  debug_assert(h.respond("GET", "/v1/comma/groups/g_1/conversations?archive=include", 200, TASKS), "tasks")
+  debug_assert(h.stream_accept("/v1/comma/groups/g_1/conversations/events", 200, ""), "stream")
+  h.core.set_has_local_drive(true)
+
+  // Enroll ws_1 and confirm domain w1.sync.test from host.
+  h.cmd(CoreCmd::DriveNodeReady("key:" + DN_NK, "", "Lin's Mac"))
+  debug_assert(h.respond("GET", DN_STATUS_WS1, 200, "{\"status\":\"ready\"}"), "ws_1 status")
+  debug_assert(h.respond("PUT", DN_DEVICE, 200, "{\"domain\":\"w1.sync.test\"}"), "ws_1 put")
+  debug_assert(h.core.take_drive_node_zone(ws="ws_1", tracked=true) is Some(_), "ws_1 zone taken")
+  h.cmd(CoreCmd::DriveNodeReady("studio@w1.sync.test", "w1.sync.test", "Lin's Mac"))
+  debug_assert(h.core.workspace_uses_local_drive("ws_1"), "ws_1 owns local drive")
+  debug_assert(!h.core.workspace_uses_local_drive("ws_2"), "ws_2 does not own ws_1's local drive")
+
+  // Switch to ws_2 and open Drive: never enrolls ws_2 and fetches hosted /drive/tree for g_2.
+  h.cmd(CoreCmd::SelectWorkspace("ws_2"))
+  debug_assert(h.respond("GET", "/v1/comma/groups/g_2/conversations?archive=include", 200, "{\"data\":[]}"), "ws_2 tasks")
+  debug_assert(h.stream_accept("/v1/comma/groups/g_2/conversations/events", 200, ""), "ws_2 stream")
+  h.cmd(CoreCmd::OpenDrive)
+  debug_assert(dn_sent(h, "GET", "/v1/comma/me/synchronicity/status?workspace_id=ws_2").length() == 0, "ws_2 never queries synch status")
+  debug_assert(dn_sent(h, "PUT", DN_DEVICE).length() == 1, "ws_2 never overwrites ws_1's domain")
+  debug_assert(dn_sent(h, "GET", "/v1/comma/groups/g_2/drive/tree").length() == 1, "ws_2 falls back to hosted /drive/tree")
+
+  // Switch back to ws_1: restores local drive and skips g_1/drive/tree.
+  h.cmd(CoreCmd::SelectWorkspace("ws_1"))
+  h.cmd(CoreCmd::OpenDrive)
+  debug_assert(h.core.workspace_uses_local_drive("ws_1"), "ws_1 local drive restored")
+  debug_assert(dn_sent(h, "GET", "/v1/comma/groups/g_1/drive/tree").length() == 0, "ws_1 skips remote /drive/tree")
+}
+
+test "drive node: opaque org_slug cold-start verification, anti-substring comma-ws_10/ws_1, and cross-account User 1 -> User 2 fail-closed" {
+  // 1) Opaque domain `default.comma-8f3a1c9b2e.sync.test`: cold-start with only ws_b fails closed,
+  //    then once ws_a arrives Step D verifies org_slug and binds to ws_a.
+  let h = FakeHost::new(test_host_info())
+  h.start()
+  h.cmd(CoreCmd::RequestEmailCode("lin@example.com"))
+  debug_assert(h.respond("POST", "/v1/comma/auth/email/login", 200, "{\"challenge_id\":\"ch_1\",\"expires_in\":600}"), "login")
+  h.cmd(CoreCmd::VerifyEmailCode("123456"))
+  debug_assert(h.respond("POST", "/v1/comma/auth/email/verify", 200, session_json("s_1", "bearer-1")), "verify")
+  debug_assert(h.respond("GET", "/v1/comma/me/profile", 200, PROFILE), "profile")
+  debug_assert(
+    h.respond(
+      "GET",
+      "/v1/comma/workspaces",
+      200,
+      "{\"data\":[{\"group_id\":\"g_b\",\"id\":\"ws_b\",\"name\":\"Personal B\",\"kind\":\"standard\",\"status\":\"ready\"}]}",
+    ),
+    "workspaces b only",
+  )
+  debug_assert(h.respond("POST", "/v1/comma/me/bootstrap", 200, BOOTSTRAP), "bootstrap")
+  h.core.set_has_local_drive(true)
+  h.cmd(CoreCmd::DriveNodeReady("studio@default.comma-8f3a1c9b2e.sync.test", "default.comma-8f3a1c9b2e.sync.test", "Lin's Mac"))
+  // Fail-closed before verification; Step D queries ws_b status.
+  debug_assert(!h.core.workspace_uses_local_drive("ws_b"), "fail-closed on unverified opaque domain")
+  debug_assert(
+    h.respond("GET", "/v1/comma/me/synchronicity/status?workspace_id=ws_b", 200, "{\"status\":\"ready\",\"org_slug\":\"comma-other999\"}"),
+    "ws_b org_slug mismatch",
+  )
+  debug_assert(!h.core.workspace_uses_local_drive("ws_b"), "ws_b remains fail-closed after org_slug mismatch")
+
+  // Now ws_a arrives via workspaces refresh: Step D verifies ws_a org_slug and binds domain to ws_a.
+  h.cmd(CoreCmd::ReconcileSession)
+  let _ = h.respond(
+    "GET",
+    "/v1/comma/workspaces",
+    200,
+    "{\"data\":[{\"group_id\":\"g_b\",\"id\":\"ws_b\",\"name\":\"Personal B\",\"kind\":\"standard\",\"status\":\"ready\"},{\"group_id\":\"g_a\",\"id\":\"ws_a\",\"name\":\"Personal A\",\"kind\":\"standard\",\"status\":\"ready\"}]}",
+  )
+  debug_assert(
+    h.respond("GET", "/v1/comma/me/synchronicity/status?workspace_id=ws_a", 200, "{\"status\":\"ready\",\"org_slug\":\"comma-8f3a1c9b2e\"}"),
+    "ws_a org_slug match",
+  )
+  debug_assert(h.core.workspace_uses_local_drive("ws_a"), "ws_a verified via org_slug")
+  debug_assert(!h.core.workspace_uses_local_drive("ws_b"), "ws_b stays hosted")
+
+  // 2) Cross-account isolation: User 1 signs out, User 2 signs in on the same Core (persisted drive_node_owners kept).
+  h.cmd(CoreCmd::SignOut)
+  h.cmd(CoreCmd::RequestEmailCode("kai@example.com"))
+  debug_assert(h.respond("POST", "/v1/comma/auth/email/login", 200, "{\"challenge_id\":\"ch_2\",\"expires_in\":600}"), "login u2")
+  h.cmd(CoreCmd::VerifyEmailCode("654321"))
+  debug_assert(
+    h.respond(
+      "POST",
+      "/v1/comma/auth/email/verify",
+      200,
+      "{\"session_id\":\"s_u2\",\"token\":\"bearer-u2\",\"expires_at\":4000000000,\"user\":{\"id\":\"u_2\",\"email\":\"kai@example.com\"}}",
+    ),
+    "verify u2",
+  )
+  debug_assert(h.respond("GET", "/v1/comma/me/profile", 200, "{\"id\":\"u_2\",\"email\":\"kai@example.com\",\"name\":\"Kai\"}"), "profile u2")
+  debug_assert(
+    h.respond(
+      "GET",
+      "/v1/comma/workspaces",
+      200,
+      "{\"data\":[{\"group_id\":\"g_u2\",\"id\":\"ws_u2\",\"name\":\"Kai Personal\",\"kind\":\"standard\",\"status\":\"ready\"}]}",
+    ),
+    "workspaces u2",
+  )
+  h.cmd(CoreCmd::DriveNodeReady("studio@default.comma-8f3a1c9b2e.sync.test", "default.comma-8f3a1c9b2e.sync.test", "Lin's Mac"))
+  debug_assert(!h.core.workspace_uses_local_drive("ws_u2"), "User 2 is fail-closed for User 1's local daemon domain")
+
+  // 3) Anti-substring collision: `default.comma-ws_10.sync.test` must NEVER match `ws_1`.
+  let hSub = signed_in_host()
+  hSub.core.set_has_local_drive(true)
+  hSub.cmd(CoreCmd::DriveNodeReady("studio@default.comma-ws_10.sync.test", "default.comma-ws_10.sync.test", "Lin's Mac"))
+  debug_assert(!hSub.core.workspace_uses_local_drive("ws_1"), "comma-ws_10 must not substring-match ws_1")
+}
+
+test "drive node: late opaque domain on open workspace B fetches hosted /drive/tree, transient 503/null org_slug retries boundedly without starving ws_a, and RefreshDrive clears mismatch" {
+  let h = FakeHost::new(test_host_info())
+  h.start()
+  h.cmd(CoreCmd::RequestEmailCode("lin@example.com"))
+  debug_assert(h.respond("POST", "/v1/comma/auth/email/login", 200, "{\"challenge_id\":\"ch_1\",\"expires_in\":600}"), "login")
+  h.cmd(CoreCmd::VerifyEmailCode("123456"))
+  debug_assert(h.respond("POST", "/v1/comma/auth/email/verify", 200, session_json("s_1", "bearer-1")), "verify")
+  debug_assert(h.respond("GET", "/v1/comma/me/profile", 200, PROFILE), "profile")
+  debug_assert(
+    h.respond(
+      "GET",
+      "/v1/comma/workspaces",
+      200,
+      "{\"data\":[{\"group_id\":\"g_b\",\"id\":\"ws_b\",\"name\":\"Personal B\",\"kind\":\"standard\",\"status\":\"ready\"},{\"group_id\":\"g_a\",\"id\":\"ws_a\",\"name\":\"Personal A\",\"kind\":\"standard\",\"status\":\"ready\"}]}",
+    ),
+    "workspaces",
+  )
+  h.core.set_has_local_drive(true)
+  // First observed unbound on ws_b, open Drive -> skips /drive/tree.
+  h.cmd(CoreCmd::DriveNodeReady("key:" + DN_NK, "", "Lin's Mac"))
+  // Answer the initial unbound enrollment status GET with provisioning so inbox has no stale ws_b GET.
+  debug_assert(h.respond("GET", "/v1/comma/me/synchronicity/status?workspace_id=ws_b", 200, "{\"status\":\"provisioning\"}"), "initial unbound status")
+  h.cmd(CoreCmd::OpenDrive)
+  debug_assert(dn_sent(h, "GET", "/v1/comma/groups/g_b/drive/tree").length() == 0, "unbound ws_b skips /drive/tree")
+  // Late opaque domain arrives (belongs to ws_a): ws_b loses local drive immediately and fetches hosted /drive/tree!
+  h.cmd(CoreCmd::DriveNodeReady("studio@default.comma-8f3a1c9b2e.sync.test", "default.comma-8f3a1c9b2e.sync.test", "Lin's Mac"))
+  debug_assert(!h.core.workspace_uses_local_drive("ws_b"), "ws_b fail-closed on opaque domain")
+  debug_assert(dn_sent(h, "GET", "/v1/comma/groups/g_b/drive/tree").length() == 1, "ws_b immediately fetches hosted /drive/tree")
+  debug_assert(
+    h.respond("GET", "/v1/comma/groups/g_b/drive/tree", 200, "{\"entries\":[{\"path\":\"cloud-b.md\",\"size\":5,\"modified_at\":100}],\"truncated\":false}"),
+    "ws_b hosted tree answered",
+  )
+  // ws_b returns transient 503 -> must NOT blacklist ws_b and MUST proceed immediately to verify ws_a in the same round!
+  debug_assert(h.respond("GET", "/v1/comma/me/synchronicity/status?workspace_id=ws_b", 503, "{\"error\":\"busy\"}"), "ws_b 503")
+  debug_assert(dn_sent(h, "GET", "/v1/comma/me/synchronicity/status?workspace_id=ws_a").length() == 1, "ws_a verified without being starved by ws_b 503")
+  // ws_a returns empty/null org_slug (transient) -> schedules 5s backoff retry (not blacklisted).
+  debug_assert(h.respond("GET", "/v1/comma/me/synchronicity/status?workspace_id=ws_a", 200, "{\"status\":\"provisioning\",\"org_slug\":null}"), "ws_a null org_slug")
+  debug_assert(!h.core.workspace_uses_local_drive("ws_a"), "ws_a still unverified")
+  h.advance(5000L)
+  debug_assert(dn_sent(h, "GET", "/v1/comma/me/synchronicity/status?workspace_id=ws_b").length() == 3, "round 2 retries ws_b after 5s")
+  debug_assert(h.respond("GET", "/v1/comma/me/synchronicity/status?workspace_id=ws_b", 200, "{\"status\":\"ready\",\"org_slug\":\"comma-other\"}"), "ws_b mismatch")
+  debug_assert(dn_sent(h, "GET", "/v1/comma/me/synchronicity/status?workspace_id=ws_a").length() == 2, "round 2 verifies ws_a")
+  debug_assert(h.respond("GET", "/v1/comma/me/synchronicity/status?workspace_id=ws_a", 200, "{\"status\":\"ready\",\"org_slug\":\"comma-wrong\"}"), "ws_a mismatch")
+  // Both mismatched -> RefreshDrive clears verified_mismatch and allows re-verification!
+  h.cmd(CoreCmd::RefreshDrive)
+  debug_assert(dn_sent(h, "GET", "/v1/comma/me/synchronicity/status?workspace_id=ws_b").length() == 4, "RefreshDrive re-verifies ws_b")
+  debug_assert(h.respond("GET", "/v1/comma/me/synchronicity/status?workspace_id=ws_b", 200, "{\"status\":\"ready\",\"org_slug\":\"comma-other\"}"), "ws_b mismatch again")
+  debug_assert(dn_sent(h, "GET", "/v1/comma/me/synchronicity/status?workspace_id=ws_a").length() == 3, "RefreshDrive re-verifies ws_a")
+  debug_assert(h.respond("GET", "/v1/comma/me/synchronicity/status?workspace_id=ws_a", 200, "{\"status\":\"ready\",\"org_slug\":\"comma-8f3a1c9b2e\"}"), "ws_a now matches")
+  debug_assert(h.core.workspace_uses_local_drive("ws_a"), "ws_a verified after RefreshDrive")
+  debug_assert(!h.core.workspace_uses_local_drive("ws_b"), "ws_b remains hosted")
+}
+
+test "drive node: sign-out during empty-domain wait resets node_observed, pre-persist SetDomainFailed rolls back pending_ws, and verify_seq fences stale responses" {
+  // 1) Sign-out while unbound (empty domain) resets node_observed to false so User 2 is fail-closed.
+  let h = signed_in_host()
+  h.core.set_has_local_drive(true)
+  h.cmd(CoreCmd::DriveNodeReady("key:" + DN_NK, "", "Lin's Mac"))
+  debug_assert(h.core.workspace_uses_local_drive("ws_1"), "User 1 observed unbound")
+  debug_assert(h.respond("GET", DN_STATUS_WS1, 200, "{\"status\":\"ready\"}"), "status ready")
+  debug_assert(h.respond("PUT", DN_DEVICE, 200, "{\"domain\":\"default.comma-ws1.sync.test\"}"), "PUT 200")
+  let taken = h.core.take_drive_node_zone(ws="ws_1", tracked=true)
+  debug_assert(taken is Some(_), "zone taken for ws_1")
+  // User 1 signs out while daemon is still in starting (empty domain) -> User 2 signs in.
+  h.cmd(CoreCmd::SignOut)
+  h.cmd(CoreCmd::RequestEmailCode("kai@example.com"))
+  debug_assert(h.respond("POST", "/v1/comma/auth/email/login", 200, "{\"challenge_id\":\"ch_2\",\"expires_in\":600}"), "login u2")
+  h.cmd(CoreCmd::VerifyEmailCode("654321"))
+  debug_assert(
+    h.respond(
+      "POST",
+      "/v1/comma/auth/email/verify",
+      200,
+      "{\"session_id\":\"s_u2\",\"token\":\"bearer-u2\",\"expires_at\":4000000000,\"user\":{\"id\":\"u_2\",\"email\":\"kai@example.com\"}}",
+    ),
+    "verify u2",
+  )
+  debug_assert(h.respond("GET", "/v1/comma/me/profile", 200, "{\"id\":\"u_2\",\"email\":\"kai@example.com\",\"name\":\"Kai\"}"), "profile u2")
+  debug_assert(
+    h.respond(
+      "GET",
+      "/v1/comma/workspaces",
+      200,
+      "{\"data\":[{\"group_id\":\"g_u2\",\"id\":\"ws_u2\",\"name\":\"Kai Personal\",\"kind\":\"standard\",\"status\":\"ready\"}]}",
+    ),
+    "workspaces u2",
+  )
+  debug_assert(!h.core.drive_node_observed(), "node_observed reset to false on empty-domain SignOut")
+  debug_assert(!h.core.workspace_uses_local_drive("ws_u2"), "User 2 fail-closed while daemon still starting")
+  // Late User 1 domain arrives under User 2 -> hits persisted cross-account owner ledger and stays blocked!
+  h.cmd(CoreCmd::DriveNodeReady("studio@default.comma-ws1.sync.test", "default.comma-ws1.sync.test", "Lin's Mac"))
+  debug_assert(!h.core.workspace_uses_local_drive("ws_u2"), "User 2 stays blocked after late User 1 domain arrives")
+
+  // 2) Pre-persistence SetDomainFailed(persisted=false) rolls back pending_ws so ws_2 can enroll,
+  //    whereas persisted=true (e.g. daemon stop failed after domain set succeeded) preserves pending_ws and blocks ws_2!
+  let h2 = FakeHost::new(test_host_info())
+  h2.start()
+  h2.cmd(CoreCmd::RequestEmailCode("lin@example.com"))
+  debug_assert(h2.respond("POST", "/v1/comma/auth/email/login", 200, "{\"challenge_id\":\"ch_1\",\"expires_in\":600}"), "login")
+  h2.cmd(CoreCmd::VerifyEmailCode("123456"))
+  debug_assert(h2.respond("POST", "/v1/comma/auth/email/verify", 200, session_json("s_1", "bearer-1")), "verify")
+  debug_assert(h2.respond("GET", "/v1/comma/me/profile", 200, PROFILE), "profile")
+  debug_assert(
+    h2.respond(
+      "GET",
+      "/v1/comma/workspaces",
+      200,
+      "{\"data\":[{\"group_id\":\"g_1\",\"id\":\"ws_1\",\"name\":\"Personal 1\",\"kind\":\"standard\",\"status\":\"ready\"},{\"group_id\":\"g_2\",\"id\":\"ws_2\",\"name\":\"Personal 2\",\"kind\":\"standard\",\"status\":\"ready\"}]}",
+    ),
+    "workspaces",
+  )
+  h2.core.set_has_local_drive(true)
+  h2.cmd(CoreCmd::DriveNodeReady("key:" + DN_NK, "", "Lin's Mac"))
+  debug_assert(h2.respond("GET", "/v1/comma/me/synchronicity/status?workspace_id=ws_1", 200, "{\"status\":\"ready\"}"), "ws_1 status")
+  debug_assert(h2.respond("PUT", DN_DEVICE, 200, "{\"domain\":\"w1.sync.test\"}"), "ws_1 PUT")
+  let seq1 = match h2.core.take_drive_node_zone(ws="ws_1", tracked=true) {
+    Some((s, _)) => s
+    None => -1
+  }
+  debug_assert(seq1 > 0, "seq1 taken")
+  // 2a) Fresh instance: first SetDomainFailed(persisted=false) (never persisted) rolls back pending_ws so ws_2 can enroll.
+  let h2a = FakeHost::new(test_host_info())
+  h2a.start()
+  h2a.cmd(CoreCmd::RequestEmailCode("lin@example.com"))
+  debug_assert(h2a.respond("POST", "/v1/comma/auth/email/login", 200, "{\"challenge_id\":\"ch_1\",\"expires_in\":600}"), "login 2a")
+  h2a.cmd(CoreCmd::VerifyEmailCode("123456"))
+  debug_assert(h2a.respond("POST", "/v1/comma/auth/email/verify", 200, session_json("s_1", "bearer-1")), "verify 2a")
+  debug_assert(h2a.respond("GET", "/v1/comma/me/profile", 200, PROFILE), "profile 2a")
+  debug_assert(
+    h2a.respond(
+      "GET",
+      "/v1/comma/workspaces",
+      200,
+      "{\"data\":[{\"group_id\":\"g_1\",\"id\":\"ws_1\",\"name\":\"Personal 1\",\"kind\":\"standard\",\"status\":\"ready\"},{\"group_id\":\"g_2\",\"id\":\"ws_2\",\"name\":\"Personal 2\",\"kind\":\"standard\",\"status\":\"ready\"}]}",
+    ),
+    "workspaces 2a",
+  )
+  h2a.core.set_has_local_drive(true)
+  h2a.cmd(CoreCmd::DriveNodeReady("key:" + DN_NK, "", "Lin's Mac"))
+  debug_assert(h2a.respond("GET", "/v1/comma/me/synchronicity/status?workspace_id=ws_1", 200, "{\"status\":\"ready\"}"), "ws_1 status 2a")
+  debug_assert(h2a.respond("PUT", DN_DEVICE, 200, "{\"domain\":\"w1.sync.test\"}"), "ws_1 PUT 2a")
+  let seq2a = match h2a.core.take_drive_node_zone(ws="ws_1", tracked=true) {
+    Some((s, _)) => s
+    None => -1
+  }
+  debug_assert(seq2a > 0, "seq2a taken")
+  h2a.cmd(CoreCmd::DriveNodeSetDomainFailed(seq2a, "ws_1", false))
+  h2a.cmd(CoreCmd::SelectWorkspace("ws_2"))
+  debug_assert(h2a.core.workspace_uses_local_drive("ws_2"), "ws_2 allowed after never-persisted rollback")
+  h2a.cmd(CoreCmd::DriveNodeReady("key:" + DN_NK, "", "Lin's Mac"))
+  debug_assert(dn_sent(h2a, "GET", "/v1/comma/me/synchronicity/status?workspace_id=ws_2").length() == 1, "ws_2 can enroll after never-persisted rollback")
+
+  // 2b) Monotonic pending_persisted latch: once persisted=true has been observed, a subsequent persisted=false
+  //     retry failure MUST NOT clear pending_ws, so ws_2 stays blocked and cannot enroll!
+  h2.cmd(CoreCmd::DriveNodeSetDomainFailed(seq1, "ws_1", true))
+  h2.cmd(CoreCmd::SelectWorkspace("ws_2"))
+  debug_assert(!h2.core.workspace_uses_local_drive("ws_2"), "ws_2 blocked after persisted SetDomainFailed")
+  h2.cmd(CoreCmd::DriveNodeReady("key:" + DN_NK, "", "Lin's Mac"))
+  debug_assert(dn_sent(h2, "GET", "/v1/comma/me/synchronicity/status?workspace_id=ws_2").length() == 0, "ws_2 cannot enroll while ws_1 persisted pending_ws")
+  h2.cmd(CoreCmd::SelectWorkspace("ws_1"))
+  debug_assert(h2.respond("GET", "/v1/comma/me/synchronicity/status?workspace_id=ws_1", 200, "{\"status\":\"ready\"}"), "ws_1 status 2")
+  debug_assert(h2.respond("PUT", DN_DEVICE, 200, "{\"domain\":\"w1.sync.test\"}"), "ws_1 PUT 2")
+  let seq2 = match h2.core.take_drive_node_zone(ws="ws_1", tracked=true) {
+    Some((s, _)) => s
+    None => -1
+  }
+  debug_assert(seq2 > 0, "seq2 taken")
+  h2.cmd(CoreCmd::DriveNodeSetDomainFailed(seq2, "ws_1", false))
+  h2.cmd(CoreCmd::SelectWorkspace("ws_2"))
+  debug_assert(!h2.core.workspace_uses_local_drive("ws_2"), "ws_2 STILL blocked after subsequent persisted=false retry failure")
+  h2.cmd(CoreCmd::DriveNodeReady("key:" + DN_NK, "", "Lin's Mac"))
+  debug_assert(dn_sent(h2, "GET", "/v1/comma/me/synchronicity/status?workspace_id=ws_2").length() == 0, "ws_2 STILL cannot enroll once persisted latch is set")
+
+  // 3) Stale verify_seq response after RefreshDrive is strictly dropped EVEN when returning a matching org_slug!
+  let h3 = signed_in_host()
+  h3.core.set_has_local_drive(true)
+  h3.cmd(CoreCmd::DriveNodeReady("studio@default.comma-8f3a1c9b2e.sync.test", "default.comma-8f3a1c9b2e.sync.test", "Lin's Mac"))
+  debug_assert(dn_sent(h3, "GET", DN_STATUS_WS1).length() == 1, "verify 1 sent")
+  let mut stale_verify_id = -1
+  for r in h3.inbox {
+    if r.req.method == "GET" && r.req.path == DN_STATUS_WS1 {
+      stale_verify_id = r.id
+    }
+  }
+  debug_assert(stale_verify_id > 0, "stale verify id found")
+  h3.cmd(CoreCmd::RefreshDrive)
+  debug_assert(dn_sent(h3, "GET", DN_STATUS_WS1).length() == 2, "verify 2 sent after RefreshDrive")
+  let mut fresh_verify_id = -1
+  for r in h3.inbox {
+    if r.req.method == "GET" && r.req.path == DN_STATUS_WS1 && r.id != stale_verify_id {
+      fresh_verify_id = r.id
+    }
+  }
+  debug_assert(fresh_verify_id > 0, "fresh verify id found")
+  // Answer stale verify 1 with MATCHING org_slug -> must STILL be ignored by verify_seq!
+  h3.answer_id(stale_verify_id, 200, [], "{\"status\":\"ready\",\"org_slug\":\"comma-8f3a1c9b2e\"}".to_bytes())
+  debug_assert(!h3.core.workspace_uses_local_drive("ws_1"), "stale verify_seq match must be strictly dropped")
+  // Answer fresh verify 2 with match -> succeeds!
+  h3.answer_id(fresh_verify_id, 200, [], "{\"status\":\"ready\",\"org_slug\":\"comma-8f3a1c9b2e\"}".to_bytes())
+  debug_assert(h3.core.workspace_uses_local_drive("ws_1"), "fresh verify_seq match succeeded")
+}
+
+test "drive node: opaque org_slug 503 across 3 standard workspaces is strictly capped at 14 total requests" {
+  let h = FakeHost::new(test_host_info())
+  h.start()
+  h.cmd(CoreCmd::RequestEmailCode("lin@example.com"))
+  debug_assert(h.respond("POST", "/v1/comma/auth/email/login", 200, "{\"challenge_id\":\"ch_1\",\"expires_in\":600}"), "login")
+  h.cmd(CoreCmd::VerifyEmailCode("123456"))
+  debug_assert(h.respond("POST", "/v1/comma/auth/email/verify", 200, session_json("s_1", "bearer-1")), "verify")
+  debug_assert(h.respond("GET", "/v1/comma/me/profile", 200, PROFILE), "profile")
+  let ws_json = "{\"data\":[{\"group_id\":\"g_a\",\"id\":\"wsp_a\",\"name\":\"Personal A\",\"kind\":\"standard\",\"status\":\"ready\"},{\"group_id\":\"g_b\",\"id\":\"wsp_b\",\"name\":\"Personal B\",\"kind\":\"standard\",\"status\":\"ready\"},{\"group_id\":\"g_c\",\"id\":\"wsp_c\",\"name\":\"Personal C\",\"kind\":\"standard\",\"status\":\"ready\"}]}"
+  debug_assert(h.respond("GET", "/v1/comma/workspaces", 200, ws_json), "workspaces 3 standard")
+  h.core.set_has_local_drive(true)
+  h.cmd(CoreCmd::DriveNodeReady("studio@default.comma-opaque99.sync.test", "default.comma-opaque99.sync.test", "Lin's Mac"))
+
+  let paths : Array[String] = [
+    "/v1/comma/me/synchronicity/status?workspace_id=wsp_a",
+    "/v1/comma/me/synchronicity/status?workspace_id=wsp_b",
+    "/v1/comma/me/synchronicity/status?workspace_id=wsp_c",
+  ]
+  let delays : Array[Int64] = [5000L, 15000L, 45000L, 120000L, 120000L, 120000L]
+  let mut answered = 0
+  for round in 0..<(delays.length() + 1) {
+    for p in paths {
+      if h.respond("GET", p, 503, "{\"error\":\"busy\"}") {
+        answered = answered + 1
+      }
+    }
+    if round < delays.length() {
+      h.advance(delays[round])
+    }
+  }
+  let total_sent =
+    dn_sent(h, "GET", paths[0]).length() +
+    dn_sent(h, "GET", paths[1]).length() +
+    dn_sent(h, "GET", paths[2]).length()
+  debug_assert(answered == 14 && total_sent == 14, "expected 14 capped verify requests, got answered=" + answered.to_string() + " total=" + total_sent.to_string())
+
+  // Trigger a real GET /v1/comma/workspaces refresh on the same lease via an uncached workspace watch,
+  // assert it was actually sent and answered, then advance clock: must remain strictly capped at 14.
+  h.cmd(CoreCmd::Extra(ExtraCmd::RequestsWatch("w2")))
+  debug_assert(h.respond("GET", "/v1/comma/workspaces", 200, ws_json), "workspaces refresh requested and answered")
+  h.advance(600000L)
+  let total_after =
+    dn_sent(h, "GET", paths[0]).length() +
+    dn_sent(h, "GET", paths[1]).length() +
+    dn_sent(h, "GET", paths[2]).length()
+  debug_assert(total_after == 14, "expected 14 after workspace refresh and clock advance, got " + total_after.to_string())
+}
+
+test "drive node B10: key rotation during Requesting and PendingZone fences old key and never writes old zone to new key" {
+  // 1) Key rotates key:A -> key:B while GET /status for key:A is in flight.
+  let h = signed_in_host()
+  h.core.set_has_local_drive(true)
+  let nk_a = "keyaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+  let nk_b = "keybbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+  h.cmd(CoreCmd::DriveNodeReady("key:" + nk_a, "", "Lin's Mac"))
+  debug_assert(dn_sent(h, "GET", DN_STATUS_WS1).length() == 1, "GET status sent for key:A")
+  let req_a_id = h.inbox[h.inbox.length() - 1].id
+
+  // Host regenerates key to key:B while key:A's GET /status is still in flight.
+  h.cmd(CoreCmd::DriveNodeReady("key:" + nk_b, "", "Lin's Mac"))
+  debug_assert(h.core.drive_node_pending_origin() == "key:" + nk_b, "pending_origin updated to key:B")
+  debug_assert(dn_sent(h, "GET", DN_STATUS_WS1).length() == 2, "GET status immediately re-issued for key:B")
+  let req_b_id = h.inbox[h.inbox.length() - 1].id
+
+  // Late GET /status 200 for key:A arrives -> fenced, must NOT send PUT for key:A.
+  h.answer_id(req_a_id, 200, [], "{\"status\":\"ready\"}".to_bytes())
+  debug_assert(dn_sent(h, "PUT", DN_DEVICE).length() == 0, "stale key:A GET dropped without PUT")
+
+  // Answer key:B's GET /status -> PUT carries nk_b -> PendingZone bound to key:B.
+  h.answer_id(req_b_id, 200, [], "{\"status\":\"ready\"}".to_bytes())
+  let puts = dn_sent(h, "PUT", DN_DEVICE)
+  debug_assert(puts.length() == 1 && puts[0].contains("\"nk\":\"" + nk_b + "\""), "PUT carries nk_b: " + puts.join(" | "))
+  debug_assert(h.respond("PUT", DN_DEVICE, 200, "{\"domain\":\"zone-b.sync.test\"}"), "PUT answered for key:B")
+  // Mismatched origin rejected by take_drive_node_zone; matching key:B succeeds.
+  debug_assert(h.core.take_drive_node_zone(ws="ws_1", tracked=true, origin="key:" + nk_a) is None, "old key:A cannot take key:B zone")
+  debug_assert(
+    match h.core.take_drive_node_zone(ws="ws_1", tracked=true, origin="key:" + nk_b) {
+      Some((_, z)) => z == "zone-b.sync.test"
+      None => false
+    },
+    "matching key:B takes zone-b.sync.test",
+  )
+
+  // 2) Key rotates while in PendingZone (before host drains zone): old zone discarded, key:B enrolled cleanly.
+  let h2 = signed_in_host()
+  h2.core.set_has_local_drive(true)
+  h2.cmd(CoreCmd::DriveNodeReady("key:" + nk_a, "", "Lin's Mac"))
+  debug_assert(h2.respond("GET", DN_STATUS_WS1, 200, "{\"status\":\"ready\"}"), "key:A ready")
+  debug_assert(h2.respond("PUT", DN_DEVICE, 200, "{\"domain\":\"zone-a.sync.test\"}"), "key:A zone pending")
+  // Before host calls take_drive_node_zone, host reports key:B.
+  debug_assert(h2.core.take_drive_node_zone(ws="ws_1", tracked=true, origin="key:" + nk_b) is None, "key:B refuses key:A PendingZone")
+  h2.cmd(CoreCmd::DriveNodeReady("key:" + nk_b, "", "Lin's Mac"))
+  debug_assert(h2.respond("GET", DN_STATUS_WS1, 200, "{\"status\":\"ready\"}"), "key:B ready")
+  debug_assert(h2.respond("PUT", DN_DEVICE, 200, "{\"domain\":\"zone-b2.sync.test\"}"), "key:B enrolled")
+  debug_assert(
+    match h2.core.take_drive_node_zone(ws="ws_1", tracked=true, origin="key:" + nk_b) {
+      Some((_, z)) => z == "zone-b2.sync.test"
+      None => false
+    },
+    "key:B received zone-b2.sync.test",
+  )
+}
+
+test "drive node B10: tracked ApplyingZone times out at 480_000ms into backoff retry, preserves same-account lease rotation with remaining deadline, and clears unpersisted pending_ws" {
+  let h = signed_in_host()
+  h.core.set_has_local_drive(true)
+  h.cmd(CoreCmd::DriveNodeReady("key:" + DN_NK, "", "Lin's Mac"))
+  debug_assert(h.respond("GET", DN_STATUS_WS1, 200, "{\"status\":\"ready\"}"), "1st status")
+  debug_assert(h.respond("PUT", DN_DEVICE, 200, "{\"domain\":\"w1.sync.test\"}"), "1st put")
+  let seq1 = match h.core.take_drive_node_zone(ws="ws_1", tracked=true, origin="key:" + DN_NK) {
+    Some((s, _)) => s
+    None => -1
+  }
+  debug_assert(seq1 > 0, "1st zone entered tracked ApplyingZone")
+  h.cmd(CoreCmd::DriveNodeApplying(seq1, "ws_1"))
+
+  // Host drops receipt: before 480_000ms (covers 455s desktop start + DNS wait), RefreshDrive stays guarded (no duplicate).
+  h.advance(479999L)
+  h.cmd(CoreCmd::RefreshDrive)
+  debug_assert(dn_sent(h, "GET", DN_STATUS_WS1).length() == 1, "still guarded at 479_999ms")
+
+  // At exact 480_000ms, DriveNodeApplyTimeout exits ApplyingZone into 5s backoff retry and clears unpersisted pending_ws.
+  h.advance(1L)
+  debug_assert(dn_sent(h, "GET", DN_STATUS_WS1).length() == 1, "entered 5s backoff at 480_000ms")
+  h.advance(4999L)
+  debug_assert(dn_sent(h, "GET", DN_STATUS_WS1).length() == 1, "no retry before 5s backoff")
+  h.advance(1L)
+  debug_assert(dn_sent(h, "GET", DN_STATUS_WS1).length() == 2, "auto-retried after apply timeout + 5s backoff")
+
+  // 2nd attempt also drops receipt -> after 480_000ms, manual RefreshDrive recovers immediately without waiting 5s.
+  debug_assert(h.respond("GET", DN_STATUS_WS1, 200, "{\"status\":\"ready\"}"), "2nd status")
+  debug_assert(h.respond("PUT", DN_DEVICE, 200, "{\"domain\":\"w1.sync.test\"}"), "2nd put")
+  let seq2 = match h.core.take_drive_node_zone(ws="ws_1", tracked=true, origin="key:" + DN_NK) {
+    Some((s, _)) => s
+    None => -1
+  }
+  debug_assert(seq2 > 0, "2nd ApplyingZone")
+  h.cmd(CoreCmd::DriveNodeApplying(seq2, "ws_1"))
+  h.advance(480000L)
+  h.cmd(CoreCmd::RefreshDrive)
+  debug_assert(dn_sent(h, "GET", DN_STATUS_WS1).length() == 3, "RefreshDrive recovered immediately after 480_000ms apply timeout")
+
+  // 3rd attempt in tracked ApplyingZone when 409 session_changed rotates same-account lease at +100_000ms:
+  // ApplyingZone MUST stay intact (no duplicate GET/PUT) and re-arm its remaining 380_000ms timeout under s_2.
+  debug_assert(h.respond("GET", DN_STATUS_WS1, 200, "{\"status\":\"ready\"}"), "3rd status")
+  debug_assert(h.respond("PUT", DN_DEVICE, 200, "{\"domain\":\"w1.sync.test\"}"), "3rd put")
+  let seq3 = match h.core.take_drive_node_zone(ws="ws_1", tracked=true, origin="key:" + DN_NK) {
+    Some((s, _)) => s
+    None => -1
+  }
+  debug_assert(seq3 > 0, "3rd ApplyingZone")
+  h.cmd(CoreCmd::DriveNodeApplying(seq3, "ws_1"))
+  h.advance(100000L)
+  c409_change(h, "u_1", "s_2")
+  debug_assert(dn_sent(h, "GET", DN_STATUS_WS1).length() == 3, "same-account lease rotation preserved in-flight ApplyingZone without duplicate enroll")
+  h.advance(379999L)
+  debug_assert(dn_sent(h, "GET", DN_STATUS_WS1).length() == 3, "re-armed timer has not fired at 379_999ms remaining")
+  h.advance(1L)
+  h.advance(5000L)
+  debug_assert(dn_sent(h, "GET", DN_STATUS_WS1).length() == 4, "re-armed remaining timeout fired at exact 480_000ms total and retried after 5s")
+
+  // 4th: unpersisted ApplyingZone timeout on ws_1 while user switched to ws_2 clears pending_ws so ws_2 is not locked out.
+  let h_two = FakeHost::new(test_host_info())
+  h_two.start()
+  h_two.cmd(CoreCmd::RequestEmailCode("lin@example.com"))
+  debug_assert(h_two.respond("POST", "/v1/comma/auth/email/login", 200, "{\"challenge_id\":\"ch_1\",\"expires_in\":600}"), "login")
+  h_two.cmd(CoreCmd::VerifyEmailCode("123456"))
+  debug_assert(h_two.respond("POST", "/v1/comma/auth/email/verify", 200, session_json("s_1", "bearer-1")), "verify")
+  debug_assert(h_two.respond("GET", "/v1/comma/me/profile", 200, PROFILE), "profile")
+  debug_assert(
+    h_two.respond(
+      "GET",
+      "/v1/comma/workspaces",
+      200,
+      "{\"data\":[{\"group_id\":\"g_1\",\"id\":\"ws_1\",\"name\":\"Personal A\",\"kind\":\"standard\",\"status\":\"ready\"},{\"group_id\":\"g_2\",\"id\":\"ws_2\",\"name\":\"Personal B\",\"kind\":\"standard\",\"status\":\"ready\"}]}",
+    ),
+    "workspaces",
+  )
+  debug_assert(h_two.respond("POST", "/v1/comma/me/bootstrap", 200, BOOTSTRAP), "bootstrap")
+  debug_assert(h_two.respond("GET", "/v1/comma/groups/g_1/conversations?archive=include", 200, TASKS), "tasks")
+  debug_assert(h_two.stream_accept("/v1/comma/groups/g_1/conversations/events", 200, ""), "stream")
+  h_two.core.set_has_local_drive(true)
+  h_two.cmd(CoreCmd::DriveNodeReady("key:" + DN_NK, "", "Lin's Mac"))
+  debug_assert(h_two.respond("GET", DN_STATUS_WS1, 200, "{\"status\":\"ready\"}"), "ws_1 status")
+  debug_assert(h_two.respond("PUT", DN_DEVICE, 200, "{\"domain\":\"w1.sync.test\"}"), "ws_1 put")
+  let seq_w1 = match h_two.core.take_drive_node_zone(ws="ws_1", tracked=true, origin="key:" + DN_NK) {
+    Some((s, _)) => s
+    None => -1
+  }
+  debug_assert(seq_w1 > 0, "ws_1 ApplyingZone")
+  h_two.cmd(CoreCmd::DriveNodeApplying(seq_w1, "ws_1"))
+  h_two.cmd(CoreCmd::SelectWorkspace("ws_2"))
+  debug_assert(!h_two.core.workspace_uses_local_drive("ws_2"), "ws_2 blocked while ws_1 ApplyingZone is active")
+  h_two.advance(480000L)
+  // Late unpersisted failure after timeout also stays safe; ws_2 is unlocked and can enroll.
+  h_two.cmd(CoreCmd::DriveNodeSetDomainFailed(seq_w1, "ws_1", false))
+  debug_assert(h_two.core.workspace_uses_local_drive("ws_2"), "ws_2 unlocked after unpersisted ws_1 ApplyingZone timeout")
+  h_two.cmd(CoreCmd::DriveNodeReady("key:" + DN_NK, "", "Lin's Mac"))
+  let ws2_status = "/v1/comma/me/synchronicity/status?workspace_id=ws_2"
+  debug_assert(dn_sent(h_two, "GET", ws2_status).length() == 1, "ws_2 enrolled cleanly after ws_1 timeout cleared pending_ws")
+}
+
+test "drive node B11: 409 device_org_conflict and device_conflict stop auto-retry while 409 workspace_not_provisioned retries" {
+  let h = signed_in_host()
+  h.cmd(CoreCmd::DriveNodeReady("key:" + DN_NK, "", "Lin's Mac"))
+  debug_assert(h.respond("GET", DN_STATUS_WS1, 200, "{\"status\":\"ready\"}"), "status ready")
+  debug_assert(h.respond("PUT", DN_DEVICE, 409, "{\"error\":\"device_org_conflict\"}"), "409 device_org_conflict")
+  debug_assert(h.core.drive_node_looked_at(), "stopped on device_org_conflict")
+  h.advance(1000000L)
+  debug_assert(dn_sent(h, "PUT", DN_DEVICE).length() == 1, "no auto-retry after device_org_conflict")
+  // Manual RefreshDrive recovers immediately.
+  h.cmd(CoreCmd::RefreshDrive)
+  debug_assert(h.respond("GET", DN_STATUS_WS1, 200, "{\"status\":\"ready\"}"), "status ready after refresh")
+  debug_assert(dn_sent(h, "PUT", DN_DEVICE).length() == 2, "PUT retried after RefreshDrive")
+  // Legacy backend code 409 device_conflict also stops auto-retry -> key rotation clears Stopped and enrolls new key.
+  debug_assert(h.respond("PUT", DN_DEVICE, 409, "{\"error\":\"device_conflict\"}"), "409 device_conflict")
+  h.advance(60000L)
+  debug_assert(dn_sent(h, "PUT", DN_DEVICE).length() == 2, "still stopped on legacy device_conflict before key rotation")
+  h.cmd(CoreCmd::DriveNodeReady("key:rotatedkey123456", "", "Lin's Mac"))
+  debug_assert(h.respond("GET", DN_STATUS_WS1, 200, "{\"status\":\"ready\"}"), "status ready for rotated key")
+  let puts = dn_sent(h, "PUT", DN_DEVICE)
+  debug_assert(puts.length() == 3 && puts[2].contains("\"nk\":\"rotatedkey123456\""), "rotated key enrolled")
+
+  // Other 409 (workspace_not_provisioned) keeps automatic 5s backoff retry.
+  let h2 = signed_in_host()
+  h2.cmd(CoreCmd::DriveNodeReady("key:" + DN_NK, "", "Lin's Mac"))
+  debug_assert(h2.respond("GET", DN_STATUS_WS1, 200, "{\"status\":\"ready\"}"), "h2 status 1")
+  debug_assert(h2.respond("PUT", DN_DEVICE, 409, "{\"error\":\"workspace_not_provisioned\"}"), "409 workspace_not_provisioned")
+  h2.advance(4999L)
+  debug_assert(dn_sent(h2, "GET", DN_STATUS_WS1).length() == 1, "no early retry before 5s")
+  h2.advance(1L)
+  debug_assert(dn_sent(h2, "GET", DN_STATUS_WS1).length() == 2, "retried workspace_not_provisioned at 5s")
+  debug_assert(h2.respond("GET", DN_STATUS_WS1, 200, "{\"status\":\"ready\"}"), "h2 status 2")
+  debug_assert(h2.respond("PUT", DN_DEVICE, 200, "{\"domain\":\"w1.sync.test\"}"), "h2 put ok")
+  debug_assert(h2.core.take_drive_node_zone(ws="ws_1", origin="key:" + DN_NK) is Some(_), "h2 enrolled after 409 retry")
 }

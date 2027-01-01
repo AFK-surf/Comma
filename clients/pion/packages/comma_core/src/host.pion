@@ -243,6 +243,8 @@ pub enum Effect {
   ProviderFetch(Int, String, Array[(String, String)], String, Int)
   // A call to the host's Bluetooth setup (device_setup.pion): id, op, its JSON input; answered by `DeviceSetupDone`.
   DeviceSetup(Int, String, String)
+  // Speculatively warm an HTTPS Keep-Alive connection to the API origin before an upload starts (best-effort, no reply).
+  PrewarmHttp
 }
 
 pub enum Input {
@@ -453,6 +455,9 @@ pub enum CoreCmd {
   // This device's Drive node ready, as it is (drive_node.pion): (its origin, the zone that names it, the device's name).
   // Looked at once for each sign-in; enrolled in the Workspace's network when named by its key alone.
   DriveNodeReady(String, String, String)
+  DriveNodeUnavailable
+  DriveNodeApplying(Int, String)
+  DriveNodeSetDomainFailed(Int, String, Bool)
   // --- Remote Agent Browser (agent_browser.pion) ---
   WatchSessionBrowser(String, String, String)
   UnwatchSessionBrowser
@@ -727,6 +732,8 @@ pub enum CoreCmd {
   // Latest device coordinates read by the host off the render thread, bound to `(account_key, workspace_id)`, or None
   // to clear immediately when OS location permission is revoked/denied/unavailable.
   ReportClientLocation(String, String, Option[comma_protocol::ClientLocation])
+  // Best-effort HTTPS Keep-Alive connection prewarm to the API origin (e.g. when opening New Task / preparing uploads).
+  PrewarmHttp
 }
 
 // What the host tells the core about itself at construction.

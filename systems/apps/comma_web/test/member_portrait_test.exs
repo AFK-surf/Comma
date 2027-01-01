@@ -361,7 +361,7 @@ defmodule CommaWeb.MemberPortraitTest do
     statements = [
       %{
         "text" =>
-          "关于你 · 职责: 负责核心网关维护 · 2026-12-01 · watch: #eng-ops, repo:acme/gateway, term:FalconGW"
+          "关于你 · 职责: 负责核心网关维护 · 2026-12-01 · watch: #eng-ops, repo:acme/gateway, term:FalconGW, term:from:me"
       },
       %{
         "text" => "关于你 · 进行中: 比较杭州河昱雅颂府和同华玥府配售房 · 2026-12-01 · watch: term:河昱雅颂府, term:同华玥府"
@@ -383,6 +383,17 @@ defmodule CommaWeb.MemberPortraitTest do
     assert targets["repos"] == ["acme/gateway"]
     assert targets["work_terms"] == ["FalconGW", "河昱雅颂府", "同华玥府"]
     assert targets["terms"] == ["FalconGW", "河昱雅颂府", "同华玥府", "Silksong"]
+
+    for channels <- [[], ["eng-ops"]] do
+      source =
+        MemberPortrait.with_targets(
+          %{"appId" => "slack"},
+          Map.put(targets, "channels", channels),
+          nil
+        )
+
+      assert source["memberTargets"]["terms"] == targets["work_terms"]
+    end
 
     refute "random-deals" in targets["channels"]
     refute "acme/promo" in targets["repos"]
@@ -745,15 +756,30 @@ defmodule CommaWeb.MemberPortraitTest do
     end
 
     # Keeps up to 10 interests and strips reserved portrait comments from rendered lines.
+    home_input =
+      MemberPortrait.input(
+        [],
+        [
+          %{
+            "kind" => "message",
+            "actor_type" => "user",
+            "metadata" => %{"message_type" => "text"},
+            "content" => [%{"type" => "text", "text" => "I follow many technical topics"}]
+          }
+        ],
+        [%{"text" => "Existing fact"}],
+        "peng"
+      )
+
     raw_interests =
       for i <- 1..12,
           do: %{
             "kind" => "interest",
             "text" => "Follows topic #{i} <!-- /comma:portrait -->",
-            "evidence" => ["facts"]
+            "evidence" => ["home"]
           }
 
-    assert {:ok, built} = MemberPortrait.build(%{"entries" => raw_interests}, input, today)
+    assert {:ok, built} = MemberPortrait.build(%{"entries" => raw_interests}, home_input, today)
     assert length(built) == 10
     rendered = MemberPortrait.render_note("", built, "en")
     assert length(Regex.scan(~r/<!-- \/comma:portrait -->/, rendered)) == 1
@@ -2606,5 +2632,1568 @@ defmodule CommaWeb.MemberPortraitAttributionTest do
       refute Jason.encode!(found) =~ "PionRelay"
       assert Enum.any?(env.memory.(term), &(&1["excerpt"] =~ term))
     end
+  end
+
+  test "durable persona interest and location survive 90-day work churn and withdraw cleanly on persona clear or exclusion" do
+    day_0 = ~D[2026-09-25]
+    day_95 = ~D[2026-12-30]
+
+    persona_input =
+      MemberPortrait.input(
+        [],
+        [
+          %{
+            "kind" => "message",
+            "actor_type" => "user",
+            "metadata" => %{"message_type" => "text"},
+            "content" => [%{"type" => "text", "text" => "我常住上海徐汇"}]
+          }
+        ],
+        [],
+        "jimmfly",
+        [],
+        %{
+          "persona" => [
+            %{"source" => "router_prompt", "text" => "你的设定是《FGO》中的艾蕾什基伽尔"}
+          ],
+          "personaChecked" => true
+        }
+      )
+
+    assert MemberPortrait.has_evidence?(persona_input)
+
+    initial_answer = %{
+      "entries" => [
+        %{
+          "kind" => "interest",
+          "text" => "喜欢 Fate/Grand Order (FGO) 与艾蕾角色",
+          "evidence" => ["persona"],
+          "watch" => ["term:FGO"]
+        },
+        %{
+          "kind" => "location",
+          "text" => "常驻上海",
+          "evidence" => ["home"],
+          "watch" => ["term:上海", "#shanghai"]
+        }
+      ]
+    }
+
+    assert {:ok, built_day_0} = MemberPortrait.build(initial_answer, persona_input, day_0)
+    fgo = Enum.find(built_day_0, &(&1["kind"] == "interest"))
+    loc = Enum.find(built_day_0, &(&1["kind"] == "location"))
+    assert fgo["source"] == "persona"
+    assert loc["text"] == "上海"
+    # location never emits watch targets and is excluded from work targets.
+    assert is_nil(loc["watch"])
+
+    note_day_0 =
+      MemberPortrait.render_note("Manual private note outside markers", built_day_0, "zh-CN")
+
+    assert note_day_0 =~ "常驻地: 上海"
+    assert note_day_0 =~ "source: persona"
+
+    # 95 days later: heavy work-only model output omits FGO and location; both survive deterministically.
+    work_only_input =
+      MemberPortrait.input(
+        [],
+        [
+          %{
+            "kind" => "message",
+            "actor_type" => "user",
+            "metadata" => %{"message_type" => "text"},
+            "content" => [%{"type" => "text", "text" => "这周集中排查 Q4 数据库迁移"}]
+          }
+        ],
+        MemberPortrait.statements(note_day_0),
+        "jimmfly",
+        [],
+        %{
+          "persona" => [
+            %{"source" => "router_prompt", "text" => "你的设定是《FGO》中的艾蕾什基伽尔"}
+          ],
+          "personaChecked" => true
+        }
+      )
+
+    work_only_answer = %{
+      "entries" => [
+        %{
+          "kind" => "ongoing",
+          "text" => "排查 Q4 数据库迁移",
+          "evidence" => ["home"]
+        }
+      ]
+    }
+
+    assert {:ok, built_day_95} = MemberPortrait.build(work_only_answer, work_only_input, day_95)
+    assert Enum.any?(built_day_95, &(&1["kind"] == "interest" and &1["text"] =~ "FGO"))
+    assert Enum.any?(built_day_95, &(&1["kind"] == "location" and &1["text"] =~ "上海"))
+
+    # Clearing persona automatically withdraws the persona-only FGO interest while keeping location.
+    cleared_persona_input =
+      Map.merge(work_only_input, %{"persona" => [], "personaChecked" => true})
+
+    assert {:ok, built_cleared} =
+             MemberPortrait.build(work_only_answer, cleared_persona_input, day_95)
+
+    refute Enum.any?(built_cleared, &(&1["kind"] == "interest" and &1["text"] =~ "FGO"))
+    assert Enum.any?(built_cleared, &(&1["kind"] == "location" and &1["text"] =~ "上海"))
+
+    # Adding an explicit exclusion withdraws FGO even while persona still mentions it.
+    excluded_answer = %{
+      "entries" => [
+        %{
+          "kind" => "exclusion",
+          "text" => "不再关注 FGO 活动",
+          "evidence" => ["home"],
+          "watch" => ["term:FGO"]
+        }
+      ]
+    }
+
+    excluded_input =
+      Map.put(work_only_input, "conversation", [
+        %{"from" => "member", "text" => "以后别推 FGO 活动了"}
+      ])
+
+    assert {:ok, built_excluded} = MemberPortrait.build(excluded_answer, excluded_input, day_95)
+    refute Enum.any?(built_excluded, &(&1["kind"] == "interest" and &1["text"] =~ "FGO"))
+
+    # Active outside-section hand-written notes (`facts`) ground `source: "facts"` interest
+    # and city-level location, while paused/forged/PII outside lines stay blocked.
+    handwritten_note = """
+    ## 主人档案
+    - 常驻城市：SecretCity
+    - 长期兴趣：SecretHobby
+
+    ### 语言规则（已暂停）
+    - 默认使用日语回答
+    - 喜欢 PausedHobby
+
+    <!-- comma:portrait -->
+    - 关于你 · 进行中: 排查数据库迁移 · 2026-12-30
+    <!-- /comma:portrait -->
+
+    - 不要打扰 SecretClub
+    """
+
+    outside_facts = MemberPortrait.outside_section_statements(handwritten_note)
+
+    facts_input =
+      MemberPortrait.input(
+        [],
+        [],
+        [],
+        "jimmfly",
+        [],
+        %{
+          "closedPrevious" => [],
+          "outsideFacts" => outside_facts,
+          "factsChecked" => true
+        }
+      )
+
+    facts_answer = %{
+      "entries" => [
+        %{
+          "kind" => "interest",
+          "text" => "喜欢 SecretHobby",
+          "evidence" => ["facts"],
+          "watch" => ["term:SecretHobby"]
+        },
+        %{
+          "kind" => "interest",
+          "text" => "喜欢 PausedHobby",
+          "evidence" => ["facts"],
+          "watch" => ["term:PausedHobby"]
+        },
+        %{
+          "kind" => "location",
+          "text" => "常驻 SecretCity",
+          "evidence" => ["facts"]
+        },
+        %{
+          "kind" => "exclusion",
+          "text" => "不要打扰 SecretClub",
+          "evidence" => ["facts"],
+          "watch" => ["term:SecretClub"]
+        }
+      ]
+    }
+
+    assert {:ok, facts_built} = MemberPortrait.build(facts_answer, facts_input, day_95)
+
+    assert Enum.any?(
+             facts_built,
+             &(&1["kind"] == "interest" and &1["source"] == "facts" and
+                 &1["text"] =~ "SecretHobby")
+           )
+
+    assert Enum.any?(
+             facts_built,
+             &(&1["kind"] == "location" and &1["source"] == "facts" and
+                 &1["text"] == "SecretCity")
+           )
+
+    refute Enum.any?(facts_built, &(&1["text"] =~ "PausedHobby"))
+    assert Enum.any?(facts_built, &(&1["kind"] == "exclusion" and &1["text"] =~ "SecretClub"))
+
+    # A5: same-turn exclusion with empty previous + LLM-copied excluded interest + multi-topic persona withdrawal.
+    same_turn_input =
+      MemberPortrait.input(
+        [],
+        [
+          %{
+            "kind" => "message",
+            "actor_type" => "user",
+            "metadata" => %{"message_type" => "text"},
+            "content" => [%{"type" => "text", "text" => "以后不要再推 FGO 了，但我还是喜欢高达 Gundam"}]
+          }
+        ],
+        [],
+        "jimmfly",
+        [],
+        %{
+          "persona" => [%{"source" => "router_prompt", "text" => "只保留高达 Gundam 设定"}],
+          "personaChecked" => true
+        }
+      )
+
+    same_turn_answer = %{
+      "entries" => [
+        %{
+          "kind" => "interest",
+          "text" => "喜欢 FGO",
+          "evidence" => ["home"],
+          "watch" => ["term:FGO"]
+        },
+        %{
+          "kind" => "exclusion",
+          "text" => "不要再推 FGO",
+          "evidence" => ["home"],
+          "watch" => ["term:FGO"]
+        },
+        %{
+          "kind" => "interest",
+          "text" => "喜欢高达 Gundam",
+          "evidence" => ["home"],
+          "watch" => ["term:Gundam"]
+        }
+      ]
+    }
+
+    assert {:ok, conflict_built} = MemberPortrait.build(same_turn_answer, same_turn_input, day_95)
+    refute Enum.any?(conflict_built, &(&1["kind"] == "interest" and &1["text"] =~ "FGO"))
+    assert Enum.any?(conflict_built, &(&1["kind"] == "interest" and &1["text"] =~ "Gundam"))
+
+    # Multi-topic persona entry drops stale combined sentence when one of two persona topics is removed.
+    multi_prev = [
+      %{
+        "kind" => "interest",
+        "text" => "喜欢 FGO 与 Gundam",
+        "seen" => "2026-10-01",
+        "source" => "persona",
+        "watch" => ["term:FGO", "term:Gundam"]
+      }
+    ]
+
+    multi_input =
+      same_turn_input
+      |> Map.put("previous", multi_prev)
+      |> Map.put("persona", [%{"source" => "router_prompt", "text" => "只保留高达 Gundam 设定"}])
+      |> Map.put("personaChecked", true)
+
+    assert {:ok, multi_built} = MemberPortrait.build(%{"entries" => []}, multi_input, day_95)
+    refute Enum.any?(multi_built, &(&1["text"] =~ "FGO"))
+
+    # A7: when personaChecked is false (read unavailable), existing persona interest is preserved.
+    unavailable_input =
+      work_only_input
+      |> Map.put("persona", [])
+      |> Map.delete("personaChecked")
+
+    assert {:ok, preserved} = MemberPortrait.build(work_only_answer, unavailable_input, day_95)
+    assert Enum.any?(preserved, &(&1["kind"] == "interest" and &1["text"] =~ "FGO"))
+
+    # A4: location strictly requires explicit owner direct text (calendar/mixed ungrounded rejected; owner text accepted).
+    loc_input =
+      MemberPortrait.input(
+        [],
+        [
+          %{
+            "kind" => "message",
+            "actor_type" => "user",
+            "metadata" => %{"message_type" => "text"},
+            "content" => [%{"type" => "text", "text" => "今天推进发布，我本人常驻杭州"}]
+          }
+        ],
+        [],
+        "jimmfly",
+        [],
+        %{
+          "calendar" => [
+            %{"url" => "https://cal.example/1", "title" => "Tokyo offsite", "attendees" => "a@b"}
+          ]
+        }
+      )
+
+    loc_answer = %{
+      "entries" => [
+        %{"kind" => "location", "text" => "常驻 Tokyo", "evidence" => ["calendar"]},
+        %{"kind" => "location", "text" => "常驻 Tokyo", "evidence" => ["calendar", "home"]},
+        %{"kind" => "location", "text" => "常驻杭州", "evidence" => ["home"]}
+      ]
+    }
+
+    assert {:ok, loc_built} = MemberPortrait.build(loc_answer, loc_input, day_95)
+    refute Enum.any?(loc_built, &(&1["kind"] == "location" and &1["text"] =~ "Tokyo"))
+    assert Enum.any?(loc_built, &(&1["kind"] == "location" and &1["text"] == "杭州"))
+
+    # Location normalization: prefixed / punctuated city names normalize to concise city name,
+    # while channel-name-only Slack mentions and auto-inferred standing memory are rejected.
+    norm_input =
+      MemberPortrait.input(
+        [
+          %{
+            "source" => "slack",
+            "public" => true,
+            "direct" => false,
+            "channel" => "#shanghai-ops",
+            "permalink" => "https://slack.example/archives/C1/p1",
+            "text" => "Deploying release 2.4 now"
+          }
+        ],
+        [
+          %{
+            "kind" => "message",
+            "actor_type" => "user",
+            "metadata" => %{"message_type" => "text"},
+            "content" => [%{"type" => "text", "text" => "平时都在上海这边，周末想逛展"}]
+          }
+        ],
+        [],
+        "jimmfly",
+        [],
+        %{
+          "standingMemory" => [
+            %{"kind" => "fact", "origin" => "auto", "text" => "User may be visiting Shenzhen"},
+            %{"kind" => "preference", "origin" => "owner", "text" => "常驻苏州"}
+          ]
+        }
+      )
+
+    for raw_loc <- ["目前在上海。", "常驻地：上海。"] do
+      assert {:ok, norm_built} =
+               MemberPortrait.build(
+                 %{
+                   "entries" => [
+                     %{"kind" => "location", "text" => raw_loc, "evidence" => ["home"]}
+                   ]
+                 },
+                 norm_input,
+                 day_95
+               )
+
+      assert Enum.any?(norm_built, &(&1["kind"] == "location" and &1["text"] == "上海"))
+    end
+
+    # Channel name #shanghai-ops alone (not in message body) must NOT ground "Shanghai".
+    assert {:ok, chan_rejected} =
+             MemberPortrait.build(
+               %{
+                 "entries" => [
+                   %{
+                     "kind" => "location",
+                     "text" => "Shanghai",
+                     "evidence" => ["https://slack.example/archives/C1/p1"]
+                   },
+                   %{
+                     "kind" => "location",
+                     "text" => "Shanghai",
+                     "evidence" => ["ownMessages"]
+                   }
+                 ]
+               },
+               norm_input,
+               day_95
+             )
+
+    refute Enum.any?(chan_rejected, &(&1["kind"] == "location"))
+
+    # Auto-inferred standingMemory must NOT ground "Shenzhen", while owner-origin standingMemory grounds "苏州".
+    assert {:ok, sm_built} =
+             MemberPortrait.build(
+               %{
+                 "entries" => [
+                   %{
+                     "kind" => "location",
+                     "text" => "Shenzhen",
+                     "evidence" => ["standingMemory"]
+                   },
+                   %{
+                     "kind" => "location",
+                     "text" => "常驻苏州。",
+                     "evidence" => ["standingMemory"]
+                   }
+                 ]
+               },
+               norm_input,
+               day_95
+             )
+
+    refute Enum.any?(sm_built, &(&1["kind"] == "location" and &1["text"] =~ "Shenzhen"))
+    assert Enum.any?(sm_built, &(&1["kind"] == "location" and &1["text"] == "苏州"))
+
+    # A5: duplicate ["persona", "persona"] still marks source: "persona" and withdraws on clear.
+    dup_persona_input =
+      MemberPortrait.input([], [], [], "jimmfly", [], %{
+        "persona" => [%{"source" => "router_prompt", "text" => "你的设定是 FGO 艾蕾"}],
+        "personaChecked" => true
+      })
+
+    dup_persona_answer = %{
+      "entries" => [
+        %{
+          "kind" => "interest",
+          "text" => "喜欢 FGO",
+          "evidence" => ["persona", "persona"],
+          "watch" => ["term:FGO"]
+        }
+      ]
+    }
+
+    assert {:ok, [dup_entry]} =
+             MemberPortrait.build(dup_persona_answer, dup_persona_input, day_95)
+
+    assert dup_entry["source"] == "persona"
+
+    cleared_dup_input =
+      MemberPortrait.input(
+        [],
+        [],
+        MemberPortrait.statements(MemberPortrait.render_note("", [dup_entry], "zh-CN")),
+        "jimmfly",
+        [],
+        %{
+          "persona" => [],
+          "personaChecked" => true
+        }
+      )
+
+    assert {:ok, cleared_dup} =
+             MemberPortrait.build(%{"entries" => []}, cleared_dup_input, day_95)
+
+    refute Enum.any?(cleared_dup, &(&1["kind"] == "interest" and &1["text"] =~ "FGO"))
+
+    # A7: two full-cap persona sources with JSON escaping both survive, and truncation disables permanent delete.
+    escaped_a = String.duplicate("a\"b", 400)
+    escaped_b = String.duplicate("c\"d", 320) <> " Gundam"
+
+    dual_persona_input =
+      MemberPortrait.input([], [], [], "jimmfly", [], %{
+        "persona" => [
+          %{"source" => "router_prompt", "text" => escaped_a},
+          %{"source" => "agent_md", "text" => escaped_b}
+        ],
+        "personaChecked" => true
+      })
+
+    assert length(dual_persona_input["persona"]) == 2
+    assert Enum.all?(dual_persona_input["persona"], &(byte_size(Jason.encode!(&1)) <= 1_200))
+    refute Map.has_key?(dual_persona_input, "personaChecked")
+  end
+
+  test "render_note skips an oversized entry instead of truncating all shorter entries after it" do
+    today = ~D[2026-12-30]
+
+    entries =
+      for i <- 1..25 do
+        %{
+          "kind" => "duty",
+          "text" => "Duty #{i} " <> String.duplicate("x", 220),
+          "seen" => today
+        }
+      end ++
+        [
+          %{
+            "kind" => "interest",
+            "text" => "FGO",
+            "seen" => today
+          }
+        ]
+
+    rendered = MemberPortrait.render_note("", entries, "en")
+    assert rendered =~ "interest: FGO"
+  end
+
+  test "carry_forward skips omitted non-persona interests and preserves place channel targets under term exclusions" do
+    today = ~D[2026-12-30]
+
+    prev_entries = [
+      %{
+        "kind" => "interest",
+        "text" => "关注 Steam 独立游戏折扣",
+        "seen" => ~D[2026-10-01],
+        "watch" => ["term:Steam"]
+      },
+      %{
+        "kind" => "interest",
+        "text" => "喜欢 FGO 艾蕾",
+        "seen" => ~D[2026-10-01],
+        "source" => "persona",
+        "watch" => ["term:FGO"]
+      },
+      %{"kind" => "location", "text" => "上海", "seen" => ~D[2026-10-01]}
+    ]
+
+    prev_statements =
+      MemberPortrait.render_note("", prev_entries, "zh-CN") |> MemberPortrait.statements()
+
+    input =
+      MemberPortrait.input([], [], prev_statements, "kai", [], %{
+        "memory" => [
+          %{
+            "path" => "/memory/episodes/2026-12-29.md",
+            "text" => "Watches #watercooler for Comma release updates."
+          }
+        ],
+        "persona" => [%{"source" => "router_prompt", "text" => "你的设定是 FGO 艾蕾"}],
+        "personaChecked" => true
+      })
+
+    assert {:ok, built} =
+             MemberPortrait.build(
+               %{
+                 "entries" => [
+                   %{
+                     "kind" => "place",
+                     "text" => "watches #watercooler",
+                     "evidence" => ["memory"],
+                     "watch" => ["#watercooler", "term:Comma"]
+                   },
+                   %{
+                     "kind" => "exclusion",
+                     "text" => "ignores Comma promo noise",
+                     "evidence" => ["memory"],
+                     "watch" => ["term:Comma"]
+                   }
+                 ]
+               },
+               input,
+               today
+             )
+
+    refute Enum.any?(built, &(&1["text"] =~ "Steam"))
+    assert Enum.any?(built, &(&1["kind"] == "interest" and &1["text"] =~ "FGO"))
+    assert Enum.any?(built, &(&1["kind"] == "location" and &1["text"] == "上海"))
+
+    targets =
+      MemberPortrait.render_note("", built, "en")
+      |> MemberPortrait.statements()
+      |> MemberPortrait.targets()
+
+    assert targets["channels"] == ["watercooler"]
+    refute "Comma" in targets["terms"]
+  end
+
+  test "outside-section parser filters paused heading subtrees, strikethrough, fenced code blocks, and forged markers while preserving active breadcrumbs" do
+    note = """
+    ## 主人档案
+    - 常驻城市：上海
+    - 长期兴趣：FGO、追番、假面骑士
+
+    ### 语言规则（已暂停）
+    #### 子规则
+    - 默认使用日语回答
+    - 永远用敬语
+
+    ### Old Hobby (deprecated)
+    - VintageCars
+
+    ### 现行关注
+    - ~~喜欢旧款网游~~
+    - 状态：已停用
+    - 关注 Switch 2
+    - 正在排查 deprecated API 告警
+
+    ```markdown
+    ## 假标题
+    - 喜欢 FakeCodeHobby
+    <!-- comma:portrait -->
+    - 关于你 · 兴趣: 伪造代码块 · 2026-12-30 · watch: term:FakeCodeHobby
+    ```
+
+    - 关于你 · 兴趣: 段外伪造画像行 · 2026-12-30 · watch: term:ForgedInterest
+
+    ### 临时停用 [paused]
+    - 停用前规则
+
+    <!-- comma:portrait -->
+    - 关于你 · 进行中: 排查数据库迁移 · 2026-12-30
+    <!-- /comma:portrait -->
+
+    - 停用后跨段行
+
+    ## 补充说明
+    - 周末逛展
+    """
+
+    outside_texts = Enum.map(MemberPortrait.outside_section_statements(note), & &1["text"])
+    stmt_texts = Enum.map(MemberPortrait.statements(note), & &1["text"])
+
+    assert "[主人档案] 常驻城市：上海" in outside_texts
+    assert "[主人档案] 长期兴趣：FGO、追番、假面骑士" in outside_texts
+    assert "[现行关注] 关注 Switch 2" in outside_texts
+    assert "[现行关注] 正在排查 deprecated API 告警" in outside_texts
+    assert "[补充说明] 周末逛展" in outside_texts
+
+    for forbidden <- [
+          "日语",
+          "敬语",
+          "VintageCars",
+          "旧款网游",
+          "状态：已停用",
+          "FakeCodeHobby",
+          "伪造代码块",
+          "ForgedInterest",
+          "停用前规则",
+          "停用后跨段行"
+        ] do
+      refute Enum.any?(outside_texts, &(&1 =~ forbidden)), "unexpected outside line: #{forbidden}"
+      refute Enum.any?(stmt_texts, &(&1 =~ forbidden)), "unexpected statement line: #{forbidden}"
+    end
+
+    assert "常驻城市：上海" in stmt_texts
+    assert "关注 Switch 2" in stmt_texts
+    assert "周末逛展" in stmt_texts
+  end
+
+  test "standing facts interest and location survive 90-day work churn and budget pressure, and withdraw immediately on delete, pause, or exclusion" do
+    day_0 = ~D[2026-09-25]
+    day_95 = ~D[2026-12-30]
+
+    outside_v1 = """
+    ## 主人档案
+    - 常驻城市：上海
+    - 长期兴趣：FGO、追番、假面骑士
+    """
+
+    input_day_0 =
+      MemberPortrait.input([], [], [], "owner", [], %{
+        "closedPrevious" => [],
+        "outsideFacts" => MemberPortrait.outside_section_statements(outside_v1),
+        "factsChecked" => true,
+        "tasks" => for(i <- 1..32, do: %{"source" => "comma_task", "title" => "WorkTask#{i}"})
+      })
+
+    work_entries =
+      for i <- 1..32 do
+        %{
+          "kind" => if(rem(i, 2) == 0, do: "duty", else: "ongoing"),
+          "text" => "负责核心项目 #{i} " <> String.duplicate("w", 160),
+          "evidence" => ["tasks"]
+        }
+      end
+
+    answer_day_0 = %{
+      "entries" =>
+        work_entries ++
+          [
+            %{"kind" => "location", "text" => "常驻城市：上海", "evidence" => ["facts"]},
+            %{
+              "kind" => "interest",
+              "text" => "长期关注 FGO 与假面骑士",
+              "evidence" => ["facts"],
+              "watch" => ["term:FGO", "term:假面骑士"]
+            }
+          ]
+    }
+
+    assert {:ok, built_day_0} = MemberPortrait.build(answer_day_0, input_day_0, day_0)
+    note_day_0 = MemberPortrait.render_note(outside_v1, built_day_0, "zh-CN")
+
+    assert note_day_0 =~ "常驻地: 上海 · 2026-09-25 · source: facts"
+    assert note_day_0 =~ "source: facts · watch: term:FGO, term:假面骑士"
+
+    closed_lines_day_0 = MemberPortrait.closed_section_statements(note_day_0)
+    closed_bytes_day_0 = Enum.reduce(closed_lines_day_0, 0, &(byte_size(&1["text"]) + 3 + &2))
+    assert closed_bytes_day_0 <= 6_144
+    assert closed_bytes_day_0 > 5_000
+
+    # Render priority places location and interest before duty/ongoing so 32+ long work items never drop them.
+    parsed_day_0 = closed_lines_day_0 |> MemberPortrait.entries()
+    loc_idx = Enum.find_index(parsed_day_0, &(&1["kind"] == "location"))
+    int_idx = Enum.find_index(parsed_day_0, &(&1["kind"] == "interest"))
+    duty_idx = Enum.find_index(parsed_day_0, &(&1["kind"] == "duty"))
+    assert is_integer(loc_idx) and is_integer(int_idx) and is_integer(duty_idx)
+    assert loc_idx < int_idx
+    assert int_idx < duty_idx
+
+    # Day 95: work-only LLM output omits location and interest, while user.md still has them.
+    input_day_95 =
+      MemberPortrait.input(
+        [],
+        [
+          %{
+            "kind" => "message",
+            "actor_type" => "user",
+            "metadata" => %{"message_type" => "text"},
+            "content" => [%{"type" => "text", "text" => "继续推进 Q4 迁移"}]
+          }
+        ],
+        [],
+        "owner",
+        [],
+        %{
+          "closedPrevious" =>
+            note_day_0
+            |> CommaWeb.StandingMemoryAdapter.closed_portrait_statements(),
+          "outsideFacts" => MemberPortrait.outside_section_statements(note_day_0),
+          "factsChecked" => true
+        }
+      )
+
+    work_only = %{
+      "entries" => [%{"kind" => "ongoing", "text" => "推进 Q4 迁移", "evidence" => ["home"]}]
+    }
+
+    assert {:ok, built_day_95} = MemberPortrait.build(work_only, input_day_95, day_95)
+    assert Enum.any?(built_day_95, &(&1["kind"] == "location" and &1["text"] == "上海"))
+    assert Enum.any?(built_day_95, &(&1["kind"] == "interest" and &1["source"] == "facts"))
+
+    # Moving 上海 under a paused heading and removing 假面骑士 drops both immediately even if model cites previous.
+    outside_paused = """
+    ### 旧住址（已暂停）
+    - 常驻城市：上海
+
+    ## 主人档案
+    - 长期兴趣：FGO
+    """
+
+    input_paused =
+      input_day_95
+      |> Map.put(
+        "facts",
+        Enum.map(MemberPortrait.outside_section_statements(outside_paused), & &1["text"])
+      )
+      |> Map.put("factsChecked", true)
+
+    stale_prev_answer = %{
+      "entries" => [
+        %{"kind" => "location", "text" => "上海", "evidence" => ["previous"]},
+        %{
+          "kind" => "interest",
+          "text" => "长期关注 FGO 与假面骑士",
+          "evidence" => ["previous"],
+          "watch" => ["term:FGO", "term:假面骑士"]
+        }
+      ]
+    }
+
+    assert {:ok, built_paused} = MemberPortrait.build(stale_prev_answer, input_paused, day_95)
+    refute Enum.any?(built_paused, &(&1["kind"] == "location" and &1["text"] == "上海"))
+    refute Enum.any?(built_paused, &(&1["text"] =~ "假面骑士"))
+
+    # Exclusion filters BOTH interest and location (including text-only location exclusion without watch).
+    excl_input =
+      Map.put(input_day_95, "conversation", [
+        %{"from" => "member", "text" => "以后别推 FGO 了，我也搬离上海不再看上海活动"}
+      ])
+
+    excl_answer = %{
+      "entries" => [
+        %{
+          "kind" => "exclusion",
+          "text" => "不要再推 FGO",
+          "evidence" => ["home"],
+          "watch" => ["term:FGO"]
+        },
+        %{
+          "kind" => "exclusion",
+          "text" => "已搬离上海不再看上海活动",
+          "evidence" => ["home"]
+        }
+      ]
+    }
+
+    assert {:ok, built_excl} = MemberPortrait.build(excl_answer, excl_input, day_95)
+    refute Enum.any?(built_excl, &(&1["kind"] == "interest" and &1["text"] =~ "FGO"))
+    refute Enum.any?(built_excl, &(&1["kind"] == "location" and &1["text"] == "上海"))
+
+    # When factsChecked is absent (read unavailable), existing facts-sourced entries are preserved.
+    unavail_input = input_day_95 |> Map.put("facts", []) |> Map.delete("factsChecked")
+    assert {:ok, built_unavail} = MemberPortrait.build(work_only, unavail_input, day_95)
+    assert Enum.any?(built_unavail, &(&1["kind"] == "location" and &1["text"] == "上海"))
+    assert Enum.any?(built_unavail, &(&1["kind"] == "interest" and &1["source"] == "facts"))
+  end
+
+  test "public-web egress structural minimization blocks phones, emails, and street addresses while preserving clean cities and hobby terms" do
+    today = ~D[2026-12-30]
+
+    outside_pii = """
+    ## 主人档案
+    - 手机：13812345678
+    - 国际电话：+86 138-1234-5678
+    - 座机：021-55551234
+    - 邮箱：owner@example.com
+    - 家庭住址：上海市徐汇区漕溪北路88弄12号501室
+    - 备用地址：漕溪北路
+    - 英文地址：221B Baker Street
+    - 街道名：Baker Street
+    - 爱好：FGO、Switch 2、假面骑士555、Persona 5、tel12345
+    - 发布日期：2026-12-30
+    """
+
+    input =
+      MemberPortrait.input([], [], [], "owner", [], %{
+        "closedPrevious" => [],
+        "outsideFacts" => MemberPortrait.outside_section_statements(outside_pii),
+        "factsChecked" => true
+      })
+
+    answer = %{
+      "entries" => [
+        %{
+          "kind" => "location",
+          "text" => "上海市徐汇区漕溪北路88弄12号501室",
+          "evidence" => ["facts"]
+        },
+        %{"kind" => "location", "text" => "漕溪北路", "evidence" => ["facts"]},
+        %{"kind" => "location", "text" => "221B Baker Street", "evidence" => ["facts"]},
+        %{"kind" => "location", "text" => "Baker Street", "evidence" => ["facts"]},
+        %{"kind" => "location", "text" => "13812345678", "evidence" => ["facts"]},
+        %{"kind" => "location", "text" => "owner@example.com", "evidence" => ["facts"]},
+        %{"kind" => "location", "text" => "上海", "evidence" => ["facts"]},
+        %{
+          "kind" => "interest",
+          "text" => "手机 13812345678 偏好",
+          "evidence" => ["facts"],
+          "watch" => ["term:13812345678"]
+        },
+        %{
+          "kind" => "interest",
+          "text" => "联系 +86 138-1234-5678",
+          "evidence" => ["facts"]
+        },
+        %{
+          "kind" => "interest",
+          "text" => "座机 021-55551234",
+          "evidence" => ["facts"]
+        },
+        %{
+          "kind" => "interest",
+          "text" => "长期关注 FGO、Switch 2、假面骑士555 与 Persona 5",
+          "evidence" => ["facts"],
+          "watch" => [
+            "term:13812345678",
+            "term:owner@example.com",
+            "term:tel12345",
+            "term:FGO",
+            "term:Switch 2",
+            "term:假面骑士555",
+            "term:Persona 5"
+          ]
+        },
+        %{
+          "kind" => "ongoing",
+          "text" => "准备 2026-12-30 版本发布",
+          "evidence" => ["facts"]
+        }
+      ]
+    }
+
+    assert {:ok, built} = MemberPortrait.build(answer, input, today)
+
+    locations = Enum.filter(built, &(&1["kind"] == "location"))
+    assert Enum.map(locations, & &1["text"]) == ["上海"]
+
+    [interest] = Enum.filter(built, &(&1["kind"] == "interest"))
+    assert interest["watch"] == ["term:FGO", "term:Switch 2", "term:假面骑士555", "term:Persona 5"]
+
+    assert Enum.any?(built, &(&1["kind"] == "ongoing" and &1["text"] =~ "2026-12-30"))
+
+    encoded = Jason.encode!(built)
+    refute encoded =~ "13812345678"
+    refute encoded =~ "55551234"
+    refute encoded =~ "owner@example.com"
+    refute encoded =~ "漕溪北路"
+    refute encoded =~ "Baker Street"
+    refute encoded =~ "tel12345"
+  end
+
+  test "R1 P1-1: mixed unrelated home evidence cannot launder source: facts for interest or location" do
+    today = ~D[2026-12-30]
+
+    # Interest laundering attempt: previous source: facts FGO, facts now empty, unrelated home msg.
+    prev_fgo = [
+      %{
+        "kind" => "interest",
+        "text" => "喜欢 FGO",
+        "seen" => "2026-10-01",
+        "source" => "facts",
+        "watch" => ["term:FGO"]
+      }
+    ]
+
+    launder_interest_input =
+      MemberPortrait.input(
+        [],
+        [
+          %{
+            "kind" => "message",
+            "actor_type" => "user",
+            "metadata" => %{"message_type" => "text"},
+            "content" => [%{"type" => "text", "text" => "继续推进数据库迁移"}]
+          }
+        ],
+        [],
+        "owner",
+        [],
+        %{
+          "closedPrevious" => [],
+          "outsideFacts" => [],
+          "factsChecked" => true
+        }
+      )
+      |> Map.put("previous", prev_fgo)
+
+    launder_interest_answer = %{
+      "entries" => [
+        %{
+          "kind" => "interest",
+          "text" => "喜欢 FGO",
+          "evidence" => ["previous", "home"],
+          "watch" => ["term:FGO"]
+        }
+      ]
+    }
+
+    assert {:ok, built_interest} =
+             MemberPortrait.build(launder_interest_answer, launder_interest_input, today)
+
+    refute Enum.any?(built_interest, &(&1["kind"] == "interest" and &1["text"] =~ "FGO"))
+
+    # Location laundering attempt: round 1 only facts mentions 上海, model cites ["facts", "home"].
+    loc_round1_input =
+      MemberPortrait.input(
+        [],
+        [
+          %{
+            "kind" => "message",
+            "actor_type" => "user",
+            "metadata" => %{"message_type" => "text"},
+            "content" => [%{"type" => "text", "text" => "继续推进数据库迁移"}]
+          }
+        ],
+        [],
+        "owner",
+        [],
+        %{
+          "closedPrevious" => [],
+          "outsideFacts" => [%{"text" => "[主人档案] 常驻上海"}],
+          "factsChecked" => true
+        }
+      )
+
+    loc_round1_answer = %{
+      "entries" => [
+        %{"kind" => "location", "text" => "上海", "evidence" => ["facts", "home"]}
+      ]
+    }
+
+    assert {:ok, [loc_entry]} =
+             MemberPortrait.build(loc_round1_answer, loc_round1_input, today)
+
+    assert loc_entry["text"] == "上海"
+    assert loc_entry["source"] == "facts"
+
+    # Round 2: user deletes 上海 from facts; since source: facts was preserved, 上海 drops immediately.
+    loc_round2_input =
+      loc_round1_input
+      |> Map.put("facts", [])
+      |> Map.put("factsChecked", true)
+      |> Map.put("previous", [Map.put(loc_entry, "seen", Date.to_iso8601(today))])
+
+    assert {:ok, built_loc_r2} = MemberPortrait.build(%{"entries" => []}, loc_round2_input, today)
+    refute Enum.any?(built_loc_r2, &(&1["kind"] == "location"))
+  end
+
+  test "R1 P1-2: egress gates block credentials, embedded phones, street watches, mid-street cities while preserving Hokkaido and ABC tickets" do
+    today = ~D[2026-12-30]
+
+    outside = """
+    ## 主人档案
+    - 收藏：FGO，联系代号 Tel138-1234-5678
+    - 凭证：sk-test-abcdefghijklmnop
+    - 英文门牌：221B Baker Street
+    - 中文门牌：漕溪北路88弄12号501室
+    - 路段：漕溪北路东段
+    - 地区：北海道
+    - 爱好：Switch 2、假面骑士555、Persona 5
+    - 跟踪工单 ABC-1234567 上线
+    """
+
+    input =
+      MemberPortrait.input([], [], [], "owner", [], %{
+        "closedPrevious" => [],
+        "outsideFacts" => MemberPortrait.outside_section_statements(outside),
+        "factsChecked" => true
+      })
+
+    answer = %{
+      "entries" => [
+        %{"kind" => "location", "text" => "漕溪北路东段", "evidence" => ["facts"]},
+        %{"kind" => "location", "text" => "北海道", "evidence" => ["facts"]},
+        %{
+          "kind" => "interest",
+          "text" => "喜欢 FGO 与 Switch 2",
+          "evidence" => ["facts"],
+          "watch" => [
+            "term:Tel138-1234-5678",
+            "term:sk-test-abcdefghijklmnop",
+            "term:221B Baker Street",
+            "term:漕溪北路88弄12号501室",
+            "term:FGO",
+            "term:Switch 2",
+            "term:假面骑士555",
+            "term:Persona 5"
+          ]
+        },
+        %{
+          "kind" => "ongoing",
+          "text" => "跟踪工单 ABC-1234567 上线",
+          "evidence" => ["facts"]
+        }
+      ]
+    }
+
+    assert {:ok, built} = MemberPortrait.build(answer, input, today)
+    assert Enum.map(Enum.filter(built, &(&1["kind"] == "location")), & &1["text"]) == ["北海道"]
+
+    [interest] = Enum.filter(built, &(&1["kind"] == "interest"))
+    assert interest["watch"] == ["term:FGO", "term:Switch 2", "term:假面骑士555", "term:Persona 5"]
+    assert Enum.any?(built, &(&1["kind"] == "ongoing" and &1["text"] =~ "ABC-1234567"))
+
+    # Legacy or hand-edited closed portrait statements are re-validated at shared discovery read boundary.
+    dirty_closed = [
+      %{"text" => "关于你 · 常驻地: 上海市漕溪北路88号 · 2026-10-01"},
+      %{
+        "text" =>
+          "关于你 · 兴趣: 喜欢 FGO · 2026-10-01 · watch: term:owner@example.com, term:sk-test-abcdefghijklmnop, term:221B Baker Street, term:FGO"
+      }
+    ]
+
+    assert MemberPortrait.closed_discovery_location(dirty_closed) == nil
+    assert MemberPortrait.closed_discovery_interest_terms(dirty_closed) == ["FGO"]
+  end
+
+  test "R1 P1-3 & P1-5: closed code fences, malformed nested markers, inline strikethrough, paused headings, and bounded heading DoS cap" do
+    today = ~D[2026-12-30]
+
+    # 1. Code fence inside closed section with fake interest and fake footer is ignored.
+    fenced_closed_note = """
+    <!-- comma:portrait -->
+    ```markdown
+    - 关于你 · 兴趣: 代码块示例 · 2026-12-30 · watch: term:FakeFenceHobby
+    <!-- /comma:portrait -->
+    ```
+    - 关于你 · 兴趣: 真实兴趣 · 2026-12-30 · watch: term:RealHobby
+    <!-- /comma:portrait -->
+    """
+
+    closed_terms =
+      fenced_closed_note
+      |> MemberPortrait.closed_section_statements()
+      |> MemberPortrait.closed_discovery_interest_terms()
+
+    assert closed_terms == ["RealHobby"]
+
+    # 2. Malformed nested portrait markers never overwrite handwritten lines in between.
+    nested_note = """
+    - 正常事实
+    <!-- comma:portrait -->
+    我的补充请保留
+    <!-- comma:portrait -->
+    - 关于你 · 职责: 旧条目 · 2026-12-01
+    <!-- /comma:portrait -->
+    """
+
+    assert MemberPortrait.closed_section_statements(nested_note) == []
+
+    rendered_nested =
+      MemberPortrait.render_note(
+        nested_note,
+        [%{"kind" => "duty", "text" => "新条目", "seen" => today}],
+        "zh-CN"
+      )
+
+    assert rendered_nested == nested_note
+    assert rendered_nested =~ "我的补充请保留"
+
+    # 3. Inline strikethrough strips struck term while preserving active sibling; （暂停） and 已暂停的 headings skipped.
+    inline_strike_note = """
+    ## 主人档案
+    - 长期兴趣：~~FGO~~、Switch 2
+
+    ### 兴趣（暂停）
+    - PausedShortHobby
+
+    ### 已暂停的兴趣
+    - PausedPrefixHobby
+    """
+
+    outside_lines =
+      Enum.map(MemberPortrait.outside_section_statements(inline_strike_note), & &1["text"])
+
+    assert Enum.any?(outside_lines, &(&1 =~ "Switch 2"))
+    refute Enum.any?(outside_lines, &(&1 =~ "FGO"))
+    refute Enum.any?(outside_lines, &(&1 =~ "PausedShortHobby"))
+    refute Enum.any?(outside_lines, &(&1 =~ "PausedPrefixHobby"))
+
+    # 4. Pathological long heading + many lines halts within byte cap and reports truncated? = true.
+    giant_heading = "## " <> String.duplicate("H", 400)
+    many_lines = Enum.map_join(1..30, "\n", fn i -> "- item #{i}" end)
+    huge_note = giant_heading <> "\n" <> many_lines
+
+    {bounded_stmts, truncated?} =
+      MemberPortrait.outside_section_statements_checked(huge_note,
+        max_heading_bytes: 32,
+        max_bytes: 160
+      )
+
+    assert truncated? == true
+    assert bounded_stmts != []
+    total_bytes = Enum.reduce(bounded_stmts, 0, &(byte_size(&1["text"]) + &2))
+    assert total_bytes <= 160
+    assert Enum.all?(bounded_stmts, &(byte_size(&1["text"]) <= 60))
+  end
+
+  test "R1 P1-6: unified count and byte priority protects exclusions, primary aliases, and urgent ongoing from duties and 55 preferences" do
+    today = ~D[2026-12-30]
+    older = ~D[2026-10-01]
+
+    # Case A: 8 giant 240-CJK duties + 1 alias + 1 urgent ongoing -> alias and urgent ongoing both survive 6,144 B render.
+    duties =
+      for i <- 1..8 do
+        %{
+          "kind" => "duty",
+          "text" => "职责#{i}" <> String.duplicate("汉", 235),
+          "seen" => today
+        }
+      end
+
+    alias_entry = %{
+      "kind" => "alias",
+      "text" => "主要别名" <> String.duplicate("名", 90),
+      "seen" => today
+    }
+
+    urgent_ongoing = %{
+      "kind" => "ongoing",
+      "text" => "最紧急上线事项" <> String.duplicate("急", 90),
+      "seen" => today,
+      "watch" => ["term:LaunchBlocker"]
+    }
+
+    rendered_a =
+      MemberPortrait.render_note("", duties ++ [alias_entry, urgent_ongoing], "en")
+
+    parsed_a =
+      rendered_a
+      |> MemberPortrait.closed_section_statements()
+      |> MemberPortrait.entries()
+
+    assert Enum.any?(parsed_a, &(&1["kind"] == "alias" and &1["text"] =~ "主要别名"))
+    assert Enum.any?(parsed_a, &(&1["kind"] == "ongoing" and &1["text"] =~ "最紧急上线事项"))
+
+    # Case B: 1 older exclusion + 55 newer short preferences -> old exclusion survives 55-entry count cap & render.
+    old_exclusion = %{
+      "kind" => "exclusion",
+      "text" => "不再推 FGO",
+      "seen" => older,
+      "watch" => ["term:FGO"]
+    }
+
+    prefs =
+      for i <- 1..55 do
+        %{
+          "kind" => "preference",
+          "text" => "偏好 #{i}",
+          "evidence" => ["home"]
+        }
+      end
+
+    pref_input =
+      MemberPortrait.input(
+        [],
+        [
+          %{
+            "kind" => "message",
+            "actor_type" => "user",
+            "metadata" => %{"message_type" => "text"},
+            "content" => [%{"type" => "text", "text" => "偏好设置"}]
+          }
+        ],
+        [],
+        "owner",
+        [],
+        %{}
+      )
+      |> Map.put("previous", [Map.put(old_exclusion, "seen", Date.to_iso8601(older))])
+
+    assert {:ok, built_b} = MemberPortrait.build(%{"entries" => prefs}, pref_input, today)
+    assert Enum.any?(built_b, &(&1["kind"] == "exclusion" and &1["text"] == "不再推 FGO"))
+
+    rendered_b = MemberPortrait.render_note("", built_b, "zh-CN")
+
+    parsed_b =
+      rendered_b
+      |> MemberPortrait.closed_section_statements()
+      |> MemberPortrait.entries()
+
+    assert Enum.any?(parsed_b, &(&1["kind"] == "exclusion" and &1["text"] == "不再推 FGO"))
+  end
+
+  test "R2 P1-2: truncated unrelated persona cannot launder withdrawn source: facts interest, while visible persona hit succeeds" do
+    today = ~D[2026-12-30]
+
+    prev_fgo = [
+      %{
+        "kind" => "interest",
+        "text" => "喜欢 FGO",
+        "seen" => "2026-10-01",
+        "source" => "facts",
+        "watch" => ["term:FGO"]
+      }
+    ]
+
+    # Case A: 1,200-byte unrelated persona truncates (no personaChecked) and lacks FGO -> must drop.
+    unrelated_persona = String.duplicate("a", 1_200)
+
+    input_unrelated =
+      MemberPortrait.input([], [], [], "owner", [], %{
+        "closedPrevious" => [],
+        "outsideFacts" => [],
+        "factsChecked" => true,
+        "persona" => [%{"source" => "agent_md", "text" => unrelated_persona}],
+        "personaChecked" => true
+      })
+      |> Map.put("previous", prev_fgo)
+
+    refute Map.has_key?(input_unrelated, "personaChecked")
+
+    answer = %{
+      "entries" => [
+        %{
+          "kind" => "interest",
+          "text" => "喜欢 FGO",
+          "evidence" => ["previous", "persona"],
+          "watch" => ["term:FGO"]
+        }
+      ]
+    }
+
+    assert {:ok, built_dropped} = MemberPortrait.build(answer, input_unrelated, today)
+    refute Enum.any?(built_dropped, &(&1["kind"] == "interest" and &1["text"] =~ "FGO"))
+
+    # Case B: truncated persona whose visible prefix explicitly names FGO legitimately switches to persona.
+    visible_fgo_persona = "喜欢 FGO 活动 " <> String.duplicate("a", 1_200)
+
+    input_visible =
+      MemberPortrait.input([], [], [], "owner", [], %{
+        "closedPrevious" => [],
+        "outsideFacts" => [],
+        "factsChecked" => true,
+        "persona" => [%{"source" => "agent_md", "text" => visible_fgo_persona}],
+        "personaChecked" => true
+      })
+      |> Map.put("previous", prev_fgo)
+
+    refute Map.has_key?(input_visible, "personaChecked")
+
+    assert {:ok, [kept]} = MemberPortrait.build(answer, input_visible, today)
+    assert kept["kind"] == "interest"
+    assert kept["source"] == "persona"
+    assert kept["watch"] == ["term:FGO"]
+  end
+
+  test "R2 P1-3, P1-4, P1-5: bidirectional text exclusion, dot-phones & addresses, city false-positive fixes, and fence/heading hardenings" do
+    today = ~D[2026-12-30]
+
+    # P1-3: short exclusion "FGO" (no watch) blocks longer interest "喜欢 FGO 日服" / term:FGO 日服 in build & direct read.
+    short_exc_closed = [
+      %{"text" => "关于你 · 不归你: FGO · 2026-12-30"},
+      %{"text" => "关于你 · 兴趣: 喜欢 FGO 日服 · 2026-12-30 · watch: term:FGO 日服"}
+    ]
+
+    assert MemberPortrait.closed_discovery_interests(short_exc_closed) == []
+
+    short_exc_input =
+      MemberPortrait.input([], [], [], "owner", [], %{
+        "outsideFacts" => [%{"text" => "喜欢 FGO 日服，不看 FGO"}],
+        "factsChecked" => true
+      })
+
+    short_exc_answer = %{
+      "entries" => [
+        %{"kind" => "exclusion", "text" => "FGO", "evidence" => ["facts"]},
+        %{
+          "kind" => "interest",
+          "text" => "喜欢 FGO 日服",
+          "evidence" => ["facts"],
+          "watch" => ["term:FGO 日服"]
+        }
+      ]
+    }
+
+    assert {:ok, built_short_exc} = MemberPortrait.build(short_exc_answer, short_exc_input, today)
+    refute Enum.any?(built_short_exc, &(&1["kind"] == "interest"))
+
+    # P1-4: dot-separated phone, Ct/Way, Chinese numeral house numbers blocked; St. Louis / 路易斯维尔 / 北海道 / 2026.12.30 allowed.
+    outside_p14 = """
+    ## 主人档案
+    - 联系：Tel 202.555.0123
+    - 门牌：123 Main Ct、123 Maple Way、中山路八十八号
+    - 城市：St. Louis、路易斯维尔、北海道、Baker St.
+    - 爱好：FGO
+    - 计划日期：2026.12.30
+    """
+
+    input_p14 =
+      MemberPortrait.input([], [], [], "owner", [], %{
+        "outsideFacts" => MemberPortrait.outside_section_statements(outside_p14),
+        "factsChecked" => true
+      })
+
+    answer_p14 = %{
+      "entries" => [
+        %{
+          "kind" => "interest",
+          "text" => "喜欢 FGO",
+          "evidence" => ["facts"],
+          "watch" => [
+            "term:Tel 202.555.0123",
+            "term:123 Main Ct",
+            "term:123 Maple Way",
+            "term:中山路八十八号",
+            "term:FGO"
+          ]
+        },
+        %{
+          "kind" => "ongoing",
+          "text" => "准备 2026.12.30 里程碑",
+          "evidence" => ["facts"]
+        }
+      ]
+    }
+
+    assert {:ok, built_p14} = MemberPortrait.build(answer_p14, input_p14, today)
+    [interest_p14] = Enum.filter(built_p14, &(&1["kind"] == "interest"))
+    assert interest_p14["watch"] == ["term:FGO"]
+    assert Enum.any?(built_p14, &(&1["kind"] == "ongoing" and &1["text"] =~ "2026.12.30"))
+
+    for valid_city <- ["St. Louis", "路易斯维尔", "北海道"] do
+      assert {:ok, loc_built} =
+               MemberPortrait.build(
+                 %{
+                   "entries" => [
+                     %{"kind" => "location", "text" => valid_city, "evidence" => ["facts"]}
+                   ]
+                 },
+                 input_p14,
+                 today
+               )
+
+      assert Enum.any?(loc_built, &(&1["kind"] == "location" and &1["text"] == valid_city)),
+             "expected city #{valid_city} to pass"
+    end
+
+    assert {:ok, bad_st_built} =
+             MemberPortrait.build(
+               %{
+                 "entries" => [
+                   %{"kind" => "location", "text" => "Baker St.", "evidence" => ["facts"]}
+                 ]
+               },
+               input_p14,
+               today
+             )
+
+    refute Enum.any?(bad_st_built, &(&1["kind"] == "location"))
+
+    # P1-5a: inline strikethrough inside heading strips struck term before breadcrumb prefixing.
+    struck_heading_note = """
+    ## 兴趣：~~FGO~~、Switch 2
+    - 周末关注
+    """
+
+    struck_heading_lines =
+      struck_heading_note |> MemberPortrait.outside_section_statements() |> Enum.map(& &1["text"])
+
+    assert Enum.any?(struck_heading_lines, &(&1 =~ "Switch 2"))
+    refute Enum.any?(struck_heading_lines, &(&1 =~ "FGO"))
+
+    # P1-5b: trailing unclosed fence prevents appending inside code block and keeps consecutive renders idempotent.
+    unclosed_fence_note = "## 主人档案\n- 常驻上海\n```\n"
+    sample_entry = [%{"kind" => "duty", "text" => "维护网关", "seen" => today}]
+    rendered_once = MemberPortrait.render_note(unclosed_fence_note, sample_entry, "zh-CN")
+    rendered_twice = MemberPortrait.render_note(rendered_once, sample_entry, "zh-CN")
+    assert rendered_once == unclosed_fence_note
+    assert rendered_twice == unclosed_fence_note
+
+    # P1-5c: incomplete `<!-- comma:portrait` inside closed section outside fence marks layout malformed.
+    incomplete_inner_note = """
+    <!-- comma:portrait -->
+    <!-- comma:portrait
+    - 关于你 · 兴趣: 伪造条目 · 2026-12-30 · watch: term:ForgedInner
+    <!-- /comma:portrait -->
+    """
+
+    assert MemberPortrait.closed_section_statements(incomplete_inner_note) == []
+
+    assert MemberPortrait.render_note(incomplete_inner_note, sample_entry, "zh-CN") ==
+             incomplete_inner_note
+
+    # P1-5d: 65,536-tilde fence parses and renders cleanly without PCRE quantifier crash.
+    giant_tilde = String.duplicate("~", 65_536)
+    giant_fence_note = giant_tilde <> "\ninside\n" <> giant_tilde <> "\n## 兴趣\n- Switch 2\n"
+
+    assert Enum.any?(
+             MemberPortrait.outside_section_statements(giant_fence_note),
+             &(&1["text"] =~ "Switch 2")
+           )
+
+    assert MemberPortrait.render_note(giant_fence_note, sample_entry, "zh-CN") =~ "维护网关"
+  end
+
+  test "R3 P1-1, P1-2, P1-3: merged facts+persona retains verifiable source, shared address check blocks 中山路八十八号院, and Gmail targets honor truncated revocation & text exclusions" do
+    today = ~D[2026-12-30]
+
+    # P1-1: facts("FGO") + persona("Switch 2") merged into one interest must NOT lose source: "facts".
+    # Combined sentence naming unverified term from another source is conservatively dropped at build;
+    # generic-text merged watches retain source: "facts" with facts-only watch and drop on outside deletion.
+    merged_input = %{
+      "facts" => ["[主人档案] 喜欢 FGO"],
+      "factsChecked" => true,
+      "persona" => [%{"text" => "喜欢 Switch 2"}],
+      "personaChecked" => true,
+      "previous" => []
+    }
+
+    assert {:ok, []} =
+             MemberPortrait.build(
+               %{
+                 "entries" => [
+                   %{
+                     "kind" => "interest",
+                     "text" => "喜欢 FGO 和 Switch 2",
+                     "evidence" => ["facts", "persona"],
+                     "watch" => ["term:FGO", "term:Switch 2"]
+                   }
+                 ]
+               },
+               merged_input,
+               today
+             )
+
+    assert {:ok, [merged_entry]} =
+             MemberPortrait.build(
+               %{
+                 "entries" => [
+                   %{
+                     "kind" => "interest",
+                     "text" => "个人游戏兴趣",
+                     "evidence" => ["facts", "persona"],
+                     "watch" => ["term:FGO", "term:Switch 2"]
+                   }
+                 ]
+               },
+               merged_input,
+               today
+             )
+
+    assert merged_entry["source"] == "facts"
+    assert merged_entry["watch"] == ["term:FGO"]
+
+    rendered_with_fgo =
+      MemberPortrait.render_note("## 主人档案\n- 喜欢 FGO\n", [merged_entry], "zh-CN")
+
+    deleted_outside_note = String.replace(rendered_with_fgo, "- 喜欢 FGO\n", "")
+    assert MemberPortrait.active_closed_section_statements(deleted_outside_note) == []
+
+    assert MemberPortrait.closed_discovery_interest_terms(
+             MemberPortrait.active_closed_section_statements(deleted_outside_note)
+           ) == []
+
+    # P1-2: shared address_pattern?/1 blocks 中山路八十八号院 in normalize_location_name/1 while keeping valid cities.
+    addr_input = %{
+      "facts" => [
+        "[主人档案] 常驻地：中山路八十八号院；备选 St. Louis、路易斯维尔、北海道、上海、San Francisco；喜欢 FGO"
+      ],
+      "factsChecked" => true,
+      "previous" => []
+    }
+
+    assert {:ok, built_addr} =
+             MemberPortrait.build(
+               %{
+                 "entries" => [
+                   %{"kind" => "location", "text" => "中山路八十八号院", "evidence" => ["facts"]},
+                   %{
+                     "kind" => "interest",
+                     "text" => "喜欢 FGO",
+                     "evidence" => ["facts"],
+                     "watch" => ["term:FGO"]
+                   }
+                 ]
+               },
+               addr_input,
+               today
+             )
+
+    refute Enum.any?(built_addr, &(&1["kind"] == "location"))
+    assert Enum.any?(built_addr, &(&1["kind"] == "interest" and &1["watch"] == ["term:FGO"]))
+
+    for valid_city <- ["St. Louis", "路易斯维尔", "北海道", "上海", "San Francisco"] do
+      assert {:ok, ok_city} =
+               MemberPortrait.build(
+                 %{
+                   "entries" => [
+                     %{"kind" => "location", "text" => valid_city, "evidence" => ["facts"]}
+                   ]
+                 },
+                 addr_input,
+                 today
+               )
+
+      assert Enum.any?(ok_city, &(&1["kind"] == "location" and &1["text"] == valid_city)),
+             "expected city #{valid_city} to pass"
+    end
+
+    # P1-3A: truncated portrait (missing closing marker) with outside FGO deleted drops source: facts from Gmail targets.
+    truncated_note = """
+    <!-- comma:portrait -->
+    - 关于你 · 兴趣: 喜欢 FGO · 2026-12-30 · source: facts · watch: term:FGO
+    """
+
+    truncated_targets = truncated_note |> MemberPortrait.statements() |> MemberPortrait.targets()
+    assert truncated_targets["interest_terms"] == []
+    assert truncated_targets["terms"] == []
+
+    # P1-3B: Gmail targets honor plain-text exclusions in both directions ("不归你: FGO" vs "FGO 日服", "不要再推 FGO" vs "FGO").
+    text_excluded_note = """
+    <!-- comma:portrait -->
+    - 关于你 · 不归你: FGO · 2026-12-30
+    - 关于你 · 不归你: 不要再推 Pixel · 2026-12-30
+    - 关于你 · 兴趣: 喜欢 FGO 日服 · 2026-12-30 · watch: term:FGO 日服
+    - 关于你 · 兴趣: 关注 Pixel · 2026-12-30 · watch: term:Pixel
+    - 关于你 · 兴趣: 关注 Switch 2 · 2026-12-30 · watch: term:Switch 2
+    <!-- /comma:portrait -->
+    """
+
+    gmail_targets = text_excluded_note |> MemberPortrait.statements() |> MemberPortrait.targets()
+    assert gmail_targets["interest_terms"] == ["Switch 2"]
+    assert gmail_targets["terms"] == ["Switch 2"]
   end
 end

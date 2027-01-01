@@ -964,7 +964,7 @@ test "onboarding v2: whatever stands under the channels, on any screen it is cle
   for zh in [false, true] {
     for h in [692.0, 760.0, 819.0, 820.0, 900.0, 1080.0] {
       let screen = (1180.0, h)
-      let p = ob_perf_start(at=Some(comma_app_state::ObStep::ObRouter), screen~, zh~)
+      let p = ob_perf_start(reduced=true, at=Some(comma_app_state::ObStep::ObRouter), screen~, zh~)
       p.t.use_inter_advances()
       let f = ob_frame(screen.0, screen.1)
       let looks = fn(what : String) {

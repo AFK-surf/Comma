@@ -307,7 +307,7 @@ test "camera photos: with no maker, a card's, a composer's and New task's are le
   debug_assert(names(r.b, "t-paste") == "shot.png" && said(r.b) == 4, "pasted")
   r.b.attach("t-paste", [("p3", "IMG_2.HEIC", "PHOTO".to_bytes())], true)
   debug_assert(names(r.b, "t-paste") == "shot.png" && said(r.b) == 5, "alone")
-  // (a maker takes a conversation's and a card's, never New task's; a card's stand on it at once, in their places)
+  // (a maker takes a conversation's, a card's, and New task's; a card's stand on it at once, in their places)
   let made : Array[String] = []
   r.b.on_held_photos(Some(fn(p : HeldPhoto) { made.push(p.thread + " " + p.name) }))
   r.b.on_camera_photos(Some(fn(thread : String, given : Array[(String, Bytes)]) { for g in given { made.push(thread + " " + g.0) } }))
@@ -316,7 +316,7 @@ test "camera photos: with no maker, a card's, a composer's and New task's are le
   debug_assert(made == ["t-made IMG_1.HEIC", "t-made two.heif", comma_app_state::card_thread("q2") + " IMG_1.HEIC", comma_app_state::card_thread("q2") + " two.heif"] && said(r.b) == 5, "handed to it: " + made.join(","))
   debug_assert(names(r.b, comma_app_state::card_thread("q2")) == "IMG_1.HEIC,shot.png,two.heif", "on the card: " + names(r.b, comma_app_state::card_thread("q2")))
   r.b.attach(comma_app_state::new_task_thread, [("p4", "IMG_3.HEIC", "PHOTO".to_bytes())], true)
-  debug_assert(made.length() == 4 && said(r.b) == 6, "New task's never")
+  debug_assert(made.length() == 5 && made[4] == comma_app_state::new_task_thread + " IMG_3.HEIC" && said(r.b) == 5, "New task's handed to photo_maker without unsupported toast: " + made.join(","))
   r.b.assert_current()
   // (a phone's go as they are)
   let info = test_info()

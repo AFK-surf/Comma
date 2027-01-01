@@ -1,6 +1,7 @@
 defmodule CommaWeb.MonoidLink.CLITest do
   use SystemsClock.Case, async: false
 
+  require SystemsRuntime.Proc
   alias CommaWeb.MonoidLink.CLI
 
   @valid_ref "1.AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE"
@@ -669,7 +670,7 @@ defmodule CommaWeb.MonoidLink.CLITest do
     assert {:error, :leave_failed} = CLI.leave("https://link.monoid.build", tmp, "dfrtz8")
   end
 
-  test "pinned real monoid-link v0.1.41 binary parses --name, --wait-admit, room_number bounds, and desktop actions" do
+  test "pinned real monoid-link v0.1.43 binary parses --name, --wait-admit, room_number bounds, meeting-ticket, and desktop actions" do
     bin =
       System.get_env("MONOID_LINK_BIN") ||
         case :code.priv_dir(:comma_web) do
@@ -695,7 +696,12 @@ defmodule CommaWeb.MonoidLink.CLITest do
                  wait_admit_sec: 5
                )
 
-      # Valid 6-char and 16-char room numbers and v0.1.41 desktop actions reach unknown_room (NOT invalid_args).
+      # Valid 6-char and 16-char room numbers and v0.1.43 desktop actions + meeting-ticket reach unknown_room (NOT invalid_args).
+      assert {:error, {:cli_error, "unknown_room", _, nil}} =
+               CLI.meeting_ticket("https://link.monoid.build", tmp, "1234567890abcdef",
+                 name: "Comma"
+               )
+
       for spec <- [
             %{"action" => "screen"},
             %{"action" => "list"},
@@ -724,7 +730,7 @@ defmodule CommaWeb.MonoidLink.CLITest do
     version_path = Path.join(repo_root, "systems/native/monoid-link/MONOID_LINK_VERSION")
 
     assert File.regular?(fetch_sh)
-    assert String.trim(File.read!(version_path)) == "monoid-link-cli-v0.1.41"
+    assert String.trim(File.read!(version_path)) == "monoid-link-cli-v0.1.43"
 
     {_, 0} = System.cmd("bash", ["-n", fetch_sh])
 
@@ -884,6 +890,171 @@ defmodule CommaWeb.MonoidLink.CLITest do
 
     refute Map.has_key?(hist_bad, "meeting")
     assert hist_bad["text"] == "hi"
+  end
+
+  test "meeting_ticket parses ticket, no_active_meeting, errors, and optional --name" do
+    tmp =
+      Path.join(
+        System.tmp_dir!(),
+        "mlk-cli-ticket-#{SystemsRuntime.Proc.unique_integer([:positive])}"
+      )
+
+    File.mkdir_p!(tmp)
+    File.chmod!(tmp, 0o700)
+    on_exit(fn -> File.rm_rf!(tmp) end)
+
+    args_log = Path.join(tmp, "args.log")
+    stub = Path.join(tmp, "monoid-link-ticket-stub")
+
+    File.write!(stub, """
+    #!/bin/sh
+    printf '%s\\n' "$@" > #{args_log}
+    printf '%s\\n' '{"ok":true,"call_id":"call-42","stream_room_id":"sr-9","ticket":"tkt_abc","exp_utc_s":1798800000,"participant_id":"p-bot","candidate_pops":[{"pop_id":"pop-1","public_signaling_url":"wss://pop1.example.com/ws/meeting"}]}'
+    """)
+
+    File.chmod!(stub, 0o755)
+    SystemsRuntime.Test.put_env(:comma_web, :monoid_link_bin, stub)
+
+    assert {:ok, ticket} =
+             CLI.meeting_ticket("https://link.monoid.build", tmp, "dfrtz8", name: "Comma Bot")
+
+    assert ticket == %{
+             "call_id" => "call-42",
+             "stream_room_id" => "sr-9",
+             "ticket" => "tkt_abc",
+             "exp_utc_s" => 1_798_800_000,
+             "participant_id" => "p-bot",
+             "candidate_pops" => [
+               %{
+                 "pop_id" => "pop-1",
+                 "public_signaling_url" => "wss://pop1.example.com/ws/meeting"
+               }
+             ]
+           }
+
+    recorded_args = File.read!(args_log) |> String.split("\n", trim: true)
+
+    assert Enum.take(recorded_args, -5) == [
+             "room",
+             "meeting-ticket",
+             "dfrtz8",
+             "--name",
+             "Comma Bot"
+           ]
+
+    # JSON ok:false no_active_meeting
+    File.write!(
+      stub,
+      "#!/bin/sh\nprintf '%s\\n' '{\"ok\":false,\"error\":\"no_active_meeting\"}'\n"
+    )
+
+    assert {:error, :no_active_meeting} =
+             CLI.meeting_ticket("https://link.monoid.build", tmp, "dfrtz8")
+
+    # Non-zero exit with code:no_active_meeting
+    File.write!(stub, "#!/bin/sh\nprintf '%s\\n' '{\"code\":\"no_active_meeting\"}'\nexit 2\n")
+
+    assert {:error, :no_active_meeting} =
+             CLI.meeting_ticket("https://link.monoid.build", tmp, "dfrtz8")
+
+    # Other JSON error
+    File.write!(stub, "#!/bin/sh\nprintf '%s\\n' '{\"ok\":false,\"error\":\"rate_limited\"}'\n")
+
+    assert {:error, {:meeting_ticket_failed, "rate_limited"}} =
+             CLI.meeting_ticket("https://link.monoid.build", tmp, "dfrtz8")
+
+    # Missing ticket on ok:true fails closed
+    File.write!(stub, "#!/bin/sh\nprintf '%s\\n' '{\"ok\":true,\"call_id\":\"c1\"}'\n")
+
+    assert {:error, :invalid_cli_output} =
+             CLI.meeting_ticket("https://link.monoid.build", tmp, "dfrtz8")
+
+    # Input validation
+    assert {:error, :invalid_room_number} =
+             CLI.meeting_ticket("https://link.monoid.build", tmp, "bad")
+
+    assert {:error, :invalid_bot_name} =
+             CLI.meeting_ticket("https://link.monoid.build", tmp, "dfrtz8", name: "-flag")
+  end
+
+  test "cli_env strips STILLFAIL_* and MONOID_* (except MONOID_LINK_STORAGE=file) for direct, stdin-sh, and wait ports" do
+    tmp =
+      Path.join(
+        System.tmp_dir!(),
+        "mlk-cli-env-#{SystemsRuntime.Proc.unique_integer([:positive])}"
+      )
+
+    File.mkdir_p!(tmp)
+    File.chmod!(tmp, 0o700)
+    on_exit(fn -> File.rm_rf!(tmp) end)
+
+    prev = %{
+      "STILLFAIL_TEST_JOB_MARKER" => System.get_env("STILLFAIL_TEST_JOB_MARKER"),
+      "MONOID_TEST_MARKER" => System.get_env("MONOID_TEST_MARKER"),
+      "MONOID_LINK_STORAGE" => System.get_env("MONOID_LINK_STORAGE")
+    }
+
+    System.put_env("STILLFAIL_TEST_JOB_MARKER", "1")
+    System.put_env("MONOID_TEST_MARKER", "1")
+    System.put_env("MONOID_LINK_STORAGE", "keychain")
+
+    on_exit(fn ->
+      for {k, v} <- prev do
+        if is_nil(v), do: System.delete_env(k), else: System.put_env(k, v)
+      end
+    end)
+
+    env = CLI.cli_env()
+    assert {~c"STILLFAIL_TEST_JOB_MARKER", false} in env
+    assert {~c"MONOID_TEST_MARKER", false} in env
+    assert List.keyfind(env, ~c"MONOID_LINK_STORAGE", 0) == {~c"MONOID_LINK_STORAGE", ~c"file"}
+
+    env_log = Path.join(tmp, "env.log")
+    stub = Path.join(tmp, "monoid-link-env-stub")
+
+    File.write!(stub, """
+    #!/bin/sh
+    env > #{env_log}
+    printf '%s\\n' '{"ok":true,"messages":[]}'
+    """)
+
+    File.chmod!(stub, 0o755)
+    SystemsRuntime.Test.put_env(:comma_web, :monoid_link_bin, stub)
+
+    # Direct run_port (history)
+    assert {:ok, %{"ok" => true, "messages" => []}} =
+             CLI.history("https://link.monoid.build", tmp, "dfrtz8", 10)
+
+    direct_env = File.read!(env_log)
+    refute direct_env =~ "STILLFAIL_TEST_JOB_MARKER="
+    refute direct_env =~ "MONOID_TEST_MARKER="
+    assert direct_env =~ "MONOID_LINK_STORAGE=file"
+
+    # Stdin-sh run_port (send_message)
+    File.rm!(env_log)
+    assert {:ok, _} = CLI.send_message("https://link.monoid.build", tmp, "dfrtz8", "hi")
+    sh_env = File.read!(env_log)
+    refute sh_env =~ "STILLFAIL_TEST_JOB_MARKER="
+    refute sh_env =~ "MONOID_TEST_MARKER="
+    assert sh_env =~ "MONOID_LINK_STORAGE=file"
+
+    # open_wait port
+    File.rm!(env_log)
+    assert {:ok, port} = CLI.open_wait("https://link.monoid.build", tmp, "dfrtz8", timeout_sec: 5)
+
+    wait_exit = fn recur ->
+      SystemsRuntime.Proc.receive do
+        {^port, {:exit_status, 0}} -> :ok
+        {^port, {:data, _}} -> recur.(recur)
+      end
+    end
+
+    assert :ok = wait_exit.(wait_exit)
+    CLI.close_wait(port)
+    wait_env = File.read!(env_log)
+    refute wait_env =~ "STILLFAIL_TEST_JOB_MARKER="
+    refute wait_env =~ "MONOID_TEST_MARKER="
+    assert wait_env =~ "MONOID_LINK_STORAGE=file"
   end
 
   defp status_with_stub(tmp, script) do

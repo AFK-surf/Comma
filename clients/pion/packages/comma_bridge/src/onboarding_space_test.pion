@@ -36,6 +36,7 @@ fn ob_launch(gmail~ : String = "") -> (comma_core::FakeHost, comma_core::CoreSig
   let step = comma_app_state::ObStep::ObSpace
   let resume = comma_app_state::ObResume::{ steps: [step], step, draft, channel: "", space_id: "hsp_launch" }
   let pref = fn(k : String, v : String) { m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::SetPref(k, v)))) }
+  pref("onboardingV2", "1")
   pref("onboardingResume:u_1", resume.to_json())
   let t = ui::Tester::tree(fn(root : view::View) { comma_app::onboarding_sheet_tree(root, m) }, w=1440.0, h=900.0, theme=comma_ui::ui_theme)
   t.frame(ms=16.0)

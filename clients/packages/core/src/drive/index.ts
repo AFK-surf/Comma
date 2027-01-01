@@ -39,7 +39,7 @@ import type {
   DriveVersionPolicy,
 } from "../contract.ts";
 import type { Ctx } from "../ctx.ts";
-import { enrollNode } from "../drive.ts";
+import { enrollNode, fetchSynchronicityStatus } from "../drive.ts";
 import type { LocalDrivePorts, LocalDriveState } from "../host.ts";
 import type { Skills } from "../skills.ts";
 import type { Workspaces } from "../workspaces.ts";
@@ -76,6 +76,14 @@ export const DRIVE_SETTLE_MS = 150;
 export const DRIVE_NODE_RESTARTS = 5;
 /** The wait before the first restart again; it doubles for each one after. */
 export const DRIVE_NODE_RESTART_BACKOFF_MS = 5_000;
+/** Bounded exponential backoff schedule for desktop Drive node enrollment retries (6 fast retries). */
+export const DRIVE_ENROLL_RETRY_MS = [
+  5_000, 15_000, 45_000, 120_000, 120_000, 120_000,
+] as const;
+/** Low-frequency steady-state background retry interval (11 min, clearing backend 600s self-heal cooldown) after initial fast backoff. */
+export const DRIVE_ENROLL_STEADY_RETRY_MS = 660_000;
+/** Hard upper bound on total GET /synchronicity/status verification requests per opaque domain across all workspaces. */
+export const DRIVE_VERIFY_MAX_REQUESTS = 14;
 /** The space Comma binds as the Workspace's Drive, as the web reads it. */
 export const HOSTED_SPACE = "comma-drive";
 const PAGE = 500;
@@ -109,8 +117,8 @@ const hostedTreeSchema = lazySchema(() =>
     .strip()
 );
 
-/** `refresh`: read the server's sources too; `change`: the node changed, read it again. */
-type Wake = "refresh" | "change";
+/** `refresh`: read the server's sources too; `node`: node state changed now; `change`: debounced node change. */
+type Wake = "refresh" | "change" | "node";
 
 /** A space whose cluster files should be adopted to this device in the background. */
 interface AutoAdoptPlan {
@@ -162,6 +170,16 @@ const text = (p: unknown, name: string, max = 1024): string => {
 const refused = (message = "The local Drive node refused it.") =>
   new CoreError("refused", message);
 
+const DRIVE_NODE_OWNERS_STORAGE_KEY = "comma.drive.nodeOwners";
+
+function domainLabels(domain: string): string[] {
+  return domain
+    .trim()
+    .toLowerCase()
+    .split(".")
+    .filter((part) => part.length > 0);
+}
+
 export class DriveFiles {
   readonly #ctx: Ctx;
   readonly #node: LocalDrivePorts | undefined;
@@ -189,11 +207,36 @@ export class DriveFiles {
   >();
   #history: DriveSyncHistoryEntry[] = [];
   #historySeq = 0;
-  #enrolled = false;
-  /** Restarts of a node that could not start since Drive was shown or came back to the front. */
-  #restarts = 0;
-  /** A node that could not start is restarted at the next read. */
-  #restartDue = false;
+  #confirmedDomain = "";
+  #domainWorkspaceId: string | null = null;
+  #domainOtherAccount = false;
+  readonly #domainOwners = new Map<string, { userId: string; workspaceId: string }>();
+  #domainOwnersLoaded = false;
+  #nodeStateObserved = false;
+  readonly #orgSlugs = new Map<string, string>();
+  readonly #verifiedMismatch = new Set<string>();
+  #verifyAttempts = 0;
+  #verifyRequests = 0;
+  #verifyExhaustedDomain: string | null = null;
+  #verifyScope: Scoped | null = null;
+  #knownKey: { nk: string; deviceName: string } | null = null;
+  #lastLease: unknown = null;
+  readonly #localScopeListeners = new Set<() => void>();
+  readonly #unconfiguredWorkspaceIds = new Set<string>();
+  #pendingZone: { workspaceId: string; domain: string } | null = null;
+  #pendingWaitingDns = false;
+  #pendingPersisted = false;
+  /** Single-owner local node lifecycle controller state (one fiber & timer per load epoch). */
+  #nodeCtrl: { scope: Scoped; wakes: Queue.Queue<"wake" | "change"> } | null = null;
+  #nodeRestarting = false;
+  #nodeProbeError: string | null = null;
+  #pageProbeFailed = false;
+  #pageRestarts = 0;
+  #enrollAttempts = 0;
+  #enrollBackoffPending = false;
+  #enrollStopped = false;
+  #nextRetryAt: number | null = null;
+  #nextRetryIsPage = false;
   #accountKey: string | null = null;
   /**
    * The Workspace the server's sources (the hosted tree, System Files, Task files) were last read for, as
@@ -201,10 +244,13 @@ export class DriveFiles {
    * or when `#serverDue` says so (a refresh, the 20 s timer, a System File changed): the node changing changes none.
    */
   #serverFor: string | null = null;
+  #hostedDeferredFor: string | null = null;
   #lastSeenWorkspaceKey: string | null = null;
   #serverDue = true;
   /** Monotonic counter incremented on workspace/account switches to drop stale in-flight loads. */
   #loadEpoch = 0;
+  /** Monotonic counter incremented on manual retry/refresh, lease rotation, and workspace/account switch. */
+  #refreshSeq = 0;
   /** A read is under way that has not yet seen which Workspace it reads for: a change of the list now is its. */
   #resolving = false;
   #worker: { scope: Scoped; wakes: Queue.Queue<Wake> } | null = null;
@@ -218,7 +264,7 @@ export class DriveFiles {
     this.#workspaces = workspaces;
     this.#skills = skills;
     this.#status = { status: this.#node ? "starting" : "off" };
-    this.#useNode = Boolean(this.#node);
+    this.#useNode = false;
     this.#transfers = new DriveTransfers({
       nodeFile: (id) =>
         this.#useNode ? this.#nodeFiles.find((entry) => entry.id === id) : undefined,
@@ -228,6 +274,7 @@ export class DriveFiles {
       writable: (space) => this.#writable(space),
       run: (node, op, input) => this.#run(node, op, input),
       node: this.#node,
+      useNode: () => this.#useNode,
       desktop: ctx.host.desktop,
       uploadHosted: (groupId, space, path, bytes) =>
         this.#uploadHosted(groupId, space, path, bytes),
@@ -245,24 +292,76 @@ export class DriveFiles {
         this.#stopAutoAdopt();
         if (this.#worker) ctx.runner.close(this.#worker.scope);
         this.#worker = null;
+        if (
+          !this.#nodeStateObserved &&
+          this.#pageRestarts > 0 &&
+          this.#enrollAttempts === 0
+        ) {
+          this.#advanceEnrollAttempt();
+          this.#enrollBackoffPending = true;
+          this.#nextRetryAt = null;
+          this.#nextRetryIsPage = false;
+          this.#signalNodeController("wake");
+        }
       },
       compute: (): Value => ({ ok: this.#value() }),
     });
+    ctx.kernel.source("driveLocalScope", {
+      coalesce: false,
+      start: () => undefined,
+      stop: () => undefined,
+      compute: (): Value => ({
+        ok: { workspaceIds: this.#allowedLocalDriveWorkspaceIds() },
+      }),
+    });
+    this.#accountKey = ctx.session.accountKey();
+    this.#lastLease = ctx.session.lease();
+    if (!this.#node) {
+      this.#domainOwnersLoaded = true;
+      this.#nodeStateObserved = true;
+    }
     this.#node?.onChange(() => {
       if (this.#autoAdopt) {
         // Bulk auto-adopt emits one node change per adopted file; fold them into one refresh when it finishes.
         this.#autoAdopt.dirty = true;
         return;
       }
+      this.#signalNodeController("change");
       this.#wake("change");
     });
     ctx.session.onChange(() => {
       const key = ctx.session.accountKey();
-      if (key === this.#accountKey) return;
+      const lease = ctx.session.lease();
+      if (key === this.#accountKey) {
+        if (lease !== this.#lastLease) {
+          this.#lastLease = lease;
+          this.#refreshSeq += 1;
+          if (lease && key !== null) {
+            this.#resetDomainVerify();
+            this.#enrollStopped = false;
+            this.#enrollAttempts = 0;
+            this.#enrollBackoffPending = false;
+            this.#clearBackoff();
+            this.#reconcileDomainOwner();
+            this.#signalNodeController("wake");
+          }
+        }
+        return;
+      }
       // Another account (or none): nothing of the one before is shown.
+      // Note: `#domainOwners` is intentionally preserved across account switches for cross-account isolation.
+      // When no confirmed domain is bound yet, reset observation back to Unknown so an in-flight setDomain
+      // from the previous account cannot leak local drive authority to the next account.
       this.#accountKey = key;
+      this.#lastLease = lease;
       this.#loadEpoch += 1;
+      this.#refreshSeq += 1;
+      if (this.#confirmedDomain === "") {
+        this.#nodeStateObserved = false;
+      }
       this.#stopAutoAdopt();
+      this.#stopNodeController();
+      this.#resetDomainVerify();
       this.#hosted = empty;
       this.#hostedWritable = false;
       this.#hostedWorkspaceId = null;
@@ -270,19 +369,41 @@ export class DriveFiles {
       this.#taskFiles = null;
       this.#history = [];
       this.#versions.clear();
-      this.#enrolled = false;
+      this.#domainWorkspaceId = null;
+      this.#domainOtherAccount = false;
+      this.#orgSlugs.clear();
+      this.#knownKey = null;
+      this.#unconfiguredWorkspaceIds.clear();
+      this.#pendingZone = null;
+      this.#pendingWaitingDns = false;
+      this.#pendingPersisted = false;
+      this.#nodeProbeError = null;
+      this.#pageProbeFailed = false;
+      this.#pageRestarts = 0;
+      this.#enrollAttempts = 0;
+      this.#enrollBackoffPending = false;
+      this.#enrollStopped = false;
+      this.#clearBackoff();
       this.#serverFor = null;
+      this.#hostedDeferredFor = null;
       const resolved = workspaces.resolve("");
       this.#lastSeenWorkspaceKey = this.#workspaceKey(resolved);
+      if (key !== null && this.#confirmedDomain !== "") {
+        this.#reconcileDomainOwner(resolved);
+      }
       const workspace = resolved.status === "ready" ? resolved.workspace : null;
-      const isStandard = !workspace || (workspace.kind ?? "standard") === "standard";
-      this.#useNode = Boolean(this.#node && isStandard);
+      const useNode = this.#workspaceUsesNode(workspace);
+      this.#useNode = useNode;
       if (this.#node) {
-        this.#status = isStandard ? { status: "starting" } : { status: "off" };
+        this.#status = useNode ? { status: "starting" } : { status: "off" };
       }
       this.#transfers.clearSync();
+      this.#notifyLocalScopeChanged();
       this.#changed();
       this.#wake("refresh");
+      if (key !== null) {
+        this.#startNodeController();
+      }
     });
     // Another Workspace, or one first known: synchronously clear previous workspace's projections and transfers,
     // advance the epoch so in-flight loads cannot write back stale data, then refresh for the new workspace.
@@ -293,10 +414,30 @@ export class DriveFiles {
       if (nextKey !== this.#lastSeenWorkspaceKey) {
         this.#lastSeenWorkspaceKey = nextKey;
         this.#resetForWorkspaceSwitch(resolved);
+        this.#reconcileDomainOwner(resolved);
+        this.#notifyLocalScopeChanged();
         this.#wake("refresh");
+        this.#startNodeController();
+      } else {
+        this.#reconcileDomainOwner(resolved);
+        this.#notifyLocalScopeChanged();
+        const workspace = resolved.status === "ready" ? resolved.workspace : null;
+        const useNode = this.#workspaceUsesNode(workspace);
+        if (useNode !== this.#useNode) {
+          this.#resetForWorkspaceSwitch(resolved);
+          this.#reconcileDomainOwner(resolved);
+          this.#notifyLocalScopeChanged();
+          this.#wake("refresh");
+          this.#startNodeController();
+        } else {
+          this.#signalNodeController("wake");
+        }
       }
     });
     this.#registerCalls();
+    if (this.#node && ctx.session.current()) {
+      this.#startNodeController();
+    }
   }
 
   #registerCalls(): void {
@@ -323,7 +464,10 @@ export class DriveFiles {
       "drive.refresh": {
         run: () =>
           Effect.sync(() => {
-            this.#restartAgain();
+            this.#pageRestarts = 0;
+            this.#serverDue = true;
+            this.#resetEnrollForRetry();
+            this.#signalNodeController("wake");
             this.#wake("refresh");
             return null;
           }),
@@ -344,7 +488,12 @@ export class DriveFiles {
               "originDeviceId is a device, versionPolicy newest or strict"
             );
           return changing(
-            Effect.sync(() => {
+            Effect.gen({ self: this }, function* () {
+              if (this.#node && !this.#useNode) {
+                return yield* Effect.fail(
+                  new CoreError("unavailable", "This Drive is read-only here.")
+                );
+              }
               if (typeof originDeviceId === "string")
                 this.#origin =
                   originDeviceId && originDeviceId !== this.#state?.origin
@@ -520,6 +669,7 @@ export class DriveFiles {
         run: () =>
           changing(
             Effect.gen({ self: this }, function* () {
+              yield* this.#requireNode();
               const open = this.#history.filter(
                 (entry) =>
                   entry.status === "failed" && entry.resolved !== true && entry.fileId
@@ -550,9 +700,26 @@ export class DriveFiles {
         run: () =>
           changing(
             Effect.gen({ self: this }, function* () {
-              const node = yield* this.#requireNode();
+              const canColdRestart =
+                Boolean(this.#node) &&
+                !this.#nodeStateObserved &&
+                !this.#domainOtherAccount &&
+                this.#isActiveStandardWorkspace(this.#activeWorkspaceId());
+              const node = canColdRestart ? this.#node! : yield* this.#requireNode();
+              const epoch = this.#loadEpoch;
+              this.#pageRestarts = 0;
+              this.#resetEnrollForRetry();
               this.#setStatus({ status: "starting" });
-              yield* this.#run(node, "restart", {}).pipe(Effect.ignore);
+              if (!this.#nodeRestarting) {
+                const restarted = yield* this.#runControllerRestart(node);
+                if (epoch === this.#loadEpoch && Result.isSuccess(restarted)) {
+                  this.#applyObservedNodeState(
+                    restarted.success,
+                    this.#workspaces.resolve("")
+                  );
+                }
+              }
+              this.#signalNodeController("wake");
               return null;
             })
           ),
@@ -740,19 +907,26 @@ export class DriveFiles {
     const scope = runner.child();
     const wakes = Effect.runSync(Queue.unbounded<Wake>());
     this.#worker = { scope, wakes };
-    this.#restartAgain();
+    this.#pageRestarts = 0;
+    this.#serverDue = true;
+    if (
+      !this.#nodeStateObserved &&
+      this.#nextRetryAt !== null &&
+      !this.#nextRetryIsPage
+    ) {
+      this.#enrollAttempts = 0;
+      this.#enrollBackoffPending = false;
+      this.#nextRetryAt = null;
+    } else if (this.#nextRetryAt !== null && this.#nextRetryIsPage) {
+      this.#nextRetryAt = null;
+    }
+    this.#signalNodeController("wake");
     runner.fork(this.#keep(wakes), scope);
   }
 
-  #restartAgain(): void {
-    this.#restarts = 0;
-    this.#restartDue = true;
-    this.#serverDue = true;
-  }
-
   /**
-   * Loads, then waits: 1.5 s while the node starts, the 20 s refresh while it is ready, the backoff before restarting
-   * a node that could not start, else a wake.
+   * Loads view data, then waits: 1.5 s while the node starts, the 20 s refresh while it is ready, else a wake.
+   * All node restarts and enrollment retries are owned exclusively by `#runNodeController`.
    */
   #keep(wakes: Queue.Queue<Wake>): Effect.Effect<void> {
     const wake = Queue.take(wakes).pipe(
@@ -777,17 +951,6 @@ export class DriveFiles {
             ),
             wake
           );
-        else if (
-          this.#node &&
-          this.#state?.status === "error" &&
-          this.#restarts < DRIVE_NODE_RESTARTS
-        )
-          yield* Effect.raceFirst(
-            Effect.sleep(
-              Duration.millis(DRIVE_NODE_RESTART_BACKOFF_MS * 2 ** (this.#restarts - 1))
-            ).pipe(Effect.andThen(Effect.sync(() => (this.#restartDue = true)))),
-            wake
-          );
         else yield* wake;
       })
     );
@@ -795,7 +958,18 @@ export class DriveFiles {
 
   #resetForWorkspaceSwitch(resolved: ReturnType<Workspaces["resolve"]>): void {
     this.#loadEpoch += 1;
+    this.#refreshSeq += 1;
     this.#stopAutoAdopt();
+    this.#stopNodeController();
+    this.#stopDomainVerify();
+    this.#nodeProbeError = null;
+    this.#pageProbeFailed = false;
+    this.#pageRestarts = 0;
+    this.#enrollAttempts = 0;
+    this.#enrollBackoffPending = false;
+    this.#enrollStopped = false;
+    this.#nextRetryAt = null;
+    this.#nextRetryIsPage = false;
     this.#hosted = empty;
     this.#hostedWritable = false;
     this.#hostedWorkspaceId = null;
@@ -808,16 +982,16 @@ export class DriveFiles {
     this.#history = [];
     this.#state = null;
     this.#versions.clear();
-    this.#restartDue = false;
     this.#serverFor = null;
     this.#serverDue = true;
     const workspace = resolved.status === "ready" ? resolved.workspace : null;
-    const isStandard = !workspace || (workspace.kind ?? "standard") === "standard";
-    this.#useNode = Boolean(this.#node && isStandard);
+    const useNode = this.#workspaceUsesNode(workspace);
+    this.#useNode = useNode;
     if (this.#node) {
-      this.#status = isStandard ? { status: "starting" } : { status: "off" };
+      this.#status = useNode ? { status: "starting" } : { status: "off" };
     }
     this.#transfers.clearSync();
+    this.#notifyLocalScopeChanged();
     this.#changed();
   }
 
@@ -905,37 +1079,77 @@ export class DriveFiles {
           );
         if (epoch !== this.#loadEpoch) return;
         resolved = this.#workspaces.resolve("");
+        this.#notifyLocalScopeChanged();
+        this.#signalNodeController("wake");
       }
       const workspace = resolved.status === "ready" ? resolved.workspace : null;
       const key = this.#workspaceKey(resolved);
-      const isStandard = !workspace || (workspace.kind ?? "standard") === "standard";
-      const useNode = Boolean(this.#node && isStandard);
+      const isStandard =
+        Boolean(workspace) && (workspace!.kind ?? "standard") === "standard";
+      let deferHosted = false;
+      let preserveColdStatus = false;
+      if (
+        this.#node &&
+        !this.#nodeStateObserved &&
+        !this.#domainOtherAccount &&
+        isStandard
+      ) {
+        if (this.#nodeRestarting) {
+          this.#setStatus({ status: "starting" });
+          deferHosted = true;
+          preserveColdStatus = true;
+        } else if (this.#state === null) {
+          if (this.#nodeProbeError !== null) {
+            this.#setStatus({ status: "error", reason: this.#nodeProbeError });
+            preserveColdStatus = true;
+          } else {
+            this.#setStatus({ status: "starting" });
+            deferHosted = true;
+            preserveColdStatus = true;
+          }
+        } else if (this.#state.status === "starting") {
+          this.#setStatus({ status: "starting" });
+          deferHosted = true;
+          preserveColdStatus = true;
+        } else if (
+          this.#state.status === "unavailable" ||
+          this.#state.status === "error"
+        ) {
+          this.#setStatus({ status: "error", reason: this.#state.reason ?? "" });
+          preserveColdStatus = true;
+        }
+      }
+      this.#reconcileDomainOwner(resolved);
+      let useNode = this.#workspaceUsesNode(workspace);
       this.#useNode = useNode;
       if (useNode && this.#node) {
-        yield* this.#loadNode(this.#node, epoch);
+        yield* this.#loadNode(this.#node, epoch, workspace?.id ?? "");
         if (epoch !== this.#loadEpoch) return;
-      } else if (this.#node && !isStandard) {
-        this.#stopAutoAdopt();
-        this.#nodeFiles = [];
-        this.#nodeSpaces = [];
-        this.#devices = [];
-        this.#origin = null;
-        this.#history = [];
-        this.#state = null;
-        this.#restartDue = false;
-        this.#setStatus({ status: "off" });
+        useNode = this.#workspaceUsesNode(workspace);
+        this.#useNode = useNode;
       }
-      if (!this.#serverDue && key === this.#serverFor) {
+      if (this.#node && !useNode && !preserveColdStatus) {
+        this.#clearLocalViewState();
+      }
+      const needDeferredHosted =
+        !deferHosted && !useNode && this.#hostedDeferredFor === key;
+      if (!this.#serverDue && key === this.#serverFor && !needDeferredHosted) {
         this.#changed();
         return;
       }
       this.#serverDue = false;
       this.#serverFor = key;
       this.#lastSeenWorkspaceKey = key;
+      if (deferHosted) {
+        this.#hostedDeferredFor = key;
+      } else {
+        this.#hostedDeferredFor = null;
+      }
       if (workspace) {
         this.#hydrateFromDoc(account.value, workspace);
         const reads: Effect.Effect<void>[] = [];
-        if (!useNode) reads.push(this.#loadHosted(account.value, workspace, epoch));
+        if (!useNode && !deferHosted)
+          reads.push(this.#loadHosted(account.value, workspace, epoch));
         reads.push(
           this.#loadSystem(account.value, workspace.id, workspace.groupId, epoch)
         );
@@ -962,51 +1176,1203 @@ export class DriveFiles {
       : "";
   }
 
-  #loadNode(node: LocalDrivePorts, epoch: number): Effect.Effect<void> {
+  /** Whether `workspaceId` is currently verified to use this device's local Synchronicity Drive node. */
+  workspaceUsesLocalDrive(workspaceId: string): boolean {
+    if (
+      !this.#node ||
+      !workspaceId ||
+      !this.#domainOwnersLoaded ||
+      !this.#nodeStateObserved ||
+      this.#domainOtherAccount
+    ) {
+      return false;
+    }
+    const account = this.#ctx.session.current();
+    if (!account) return false;
+    const list = this.#workspaces.list(account);
+    const ws = list?.find((w) => w.id === workspaceId);
+    if (!ws || (ws.kind ?? "standard") !== "standard") return false;
+    if (this.#confirmedDomain !== "") {
+      return (
+        this.#domainWorkspaceId !== null && this.#domainWorkspaceId === workspaceId
+      );
+    }
+    if (this.#pendingZone !== null) {
+      return this.#pendingZone.workspaceId === workspaceId;
+    }
+    const resolved = this.#workspaces.resolve("");
+    return resolved.status === "ready" && resolved.workspace?.id === workspaceId;
+  }
+
+  /** Subscribes to changes in which workspaces may use the local Synchronicity Drive node. */
+  onLocalScopeChange(listener: () => void): () => void {
+    this.#localScopeListeners.add(listener);
+    return () => {
+      this.#localScopeListeners.delete(listener);
+    };
+  }
+
+  #allowedLocalDriveWorkspaceIds(): string[] {
+    if (
+      !this.#node ||
+      !this.#domainOwnersLoaded ||
+      !this.#nodeStateObserved ||
+      this.#domainOtherAccount
+    ) {
+      return [];
+    }
+    const account = this.#ctx.session.current();
+    if (!account) return [];
+    const list = this.#workspaces.list(account);
+    if (!list) return [];
+    return list.filter((w) => this.workspaceUsesLocalDrive(w.id)).map((w) => w.id);
+  }
+
+  #notifyLocalScopeChanged(): void {
+    for (const listener of this.#localScopeListeners) listener();
+    const { store } = this.#ctx.kernel;
+    for (const topic of store.liveTopics()) {
+      if (topic.topic === "driveLocalScope") store.invalidate(topic);
+    }
+  }
+
+  #clearLocalViewState(): void {
+    this.#stopAutoAdopt();
+    this.#nodeFiles = [];
+    this.#nodeSpaces = [];
+    this.#devices = [];
+    this.#origin = null;
+    this.#history = [];
+    this.#state = null;
+    this.#setStatus({ status: "off" });
+  }
+
+  #ensureDomainOwnersLoaded(): Effect.Effect<void> {
+    if (this.#domainOwnersLoaded) return Effect.void;
+    return this.#ctx.host.storageGet(DRIVE_NODE_OWNERS_STORAGE_KEY).pipe(
+      Effect.result,
+      Effect.map((res) => {
+        if (this.#domainOwnersLoaded || Result.isFailure(res)) return;
+        const raw = res.success;
+        if (raw === null || raw === undefined) {
+          this.#domainOwnersLoaded = true;
+          return;
+        }
+        if (raw.byteLength === 0) {
+          // 0-byte file indicates corruption/truncation: stay fail-closed and retry later.
+          return;
+        }
+        try {
+          const parsed = JSON.parse(new TextDecoder().decode(raw)) as unknown;
+          if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+            return;
+          }
+          const entries: Array<[string, { userId: string; workspaceId: string }]> = [];
+          for (const [k, v] of Object.entries(parsed as Record<string, unknown>)) {
+            if (
+              !k ||
+              !v ||
+              typeof v !== "object" ||
+              Array.isArray(v) ||
+              typeof (v as { userId?: unknown }).userId !== "string" ||
+              !(v as { userId: string }).userId ||
+              typeof (v as { workspaceId?: unknown }).workspaceId !== "string" ||
+              !(v as { workspaceId: string }).workspaceId
+            ) {
+              return;
+            }
+            entries.push([
+              k.toLowerCase(),
+              {
+                userId: (v as { userId: string }).userId,
+                workspaceId: (v as { workspaceId: string }).workspaceId,
+              },
+            ]);
+          }
+          const currentUserId = this.#ctx.session.accountKey();
+          for (const [low, owner] of entries) {
+            const existing = this.#domainOwners.get(low);
+            if (!existing || (currentUserId && owner.userId !== currentUserId)) {
+              this.#domainOwners.set(low, owner);
+            }
+          }
+          this.#domainOwnersLoaded = true;
+        } catch {
+          // Malformed persisted owner ledger: remain fail-closed (`#domainOwnersLoaded = false`).
+        }
+      })
+    );
+  }
+
+  #isStateObservable(state: LocalDriveState): boolean {
+    return state.domain !== "" || (state.status === "ready" && state.origin !== "");
+  }
+
+  #recordDomainOwnerEffect(
+    domain: string,
+    workspaceId: string,
+    guard?: () => boolean
+  ): Effect.Effect<void, CoreError> {
+    if (guard && !guard()) return Effect.void;
+    if (!this.#domainOwnersLoaded) {
+      return Effect.fail(
+        new CoreError("unavailable", "Local Drive owner ledger is not loaded.")
+      );
+    }
+    const low = domain.trim().toLowerCase();
+    const userId = this.#ctx.session.accountKey();
+    if (!low || !userId || !workspaceId) return Effect.void;
+    const prev = this.#domainOwners.get(low);
+    if (prev && prev.userId === userId && prev.workspaceId === workspaceId)
+      return Effect.void;
+    const nextMap = new Map(this.#domainOwners);
+    nextMap.set(low, { userId, workspaceId });
+    const payload = new TextEncoder().encode(
+      JSON.stringify(Object.fromEntries(nextMap))
+    );
+    return this.#ctx.host.storageSet(DRIVE_NODE_OWNERS_STORAGE_KEY, payload).pipe(
+      Effect.mapError(
+        (err) =>
+          new CoreError(
+            "unavailable",
+            err instanceof Error ? err.message : "Failed to persist Drive owner ledger."
+          )
+      ),
+      Effect.flatMap(() => {
+        if (guard && !guard()) {
+          const rollbackPayload = new TextEncoder().encode(
+            JSON.stringify(Object.fromEntries(this.#domainOwners))
+          );
+          return this.#ctx.host
+            .storageSet(DRIVE_NODE_OWNERS_STORAGE_KEY, rollbackPayload)
+            .pipe(Effect.ignore);
+        }
+        this.#domainOwners.set(low, { userId, workspaceId });
+        return Effect.void;
+      })
+    );
+  }
+
+  #recordDomainOwner(domain: string, workspaceId: string): void {
+    if (!this.#domainOwnersLoaded) return;
+    void this.#ctx.runner.fork(
+      this.#recordDomainOwnerEffect(domain, workspaceId).pipe(Effect.ignore)
+    );
+  }
+
+  #stopDomainVerify(): void {
+    if (this.#verifyScope) {
+      const scope = this.#verifyScope;
+      this.#verifyScope = null;
+      this.#ctx.runner.close(scope);
+    }
+  }
+
+  #workspaceUsesNode(
+    workspace: { id: string; kind?: string | undefined } | null
+  ): boolean {
+    if (
+      !this.#node ||
+      !this.#domainOwnersLoaded ||
+      !this.#nodeStateObserved ||
+      this.#domainOtherAccount
+    ) {
+      return false;
+    }
+    if (!workspace) return false;
+    if ((workspace.kind ?? "standard") !== "standard") return false;
+    if (this.#confirmedDomain !== "") {
+      return (
+        this.#domainWorkspaceId !== null && this.#domainWorkspaceId === workspace.id
+      );
+    }
+    if (this.#pendingZone !== null) {
+      return this.#pendingZone.workspaceId === workspace.id;
+    }
+    const resolved = this.#workspaces.resolve("");
+    return resolved.status === "ready" && resolved.workspace?.id === workspace.id;
+  }
+
+  #matchDomainLabelsToWorkspace(domain: string): string | null {
+    const labels = domainLabels(domain);
+    if (labels.length === 0) return null;
+    const account = this.#ctx.session.current();
+    const list = account ? this.#workspaces.list(account) : null;
+    if (!list) return null;
+    const standard = list.filter((w) => (w.kind ?? "standard") === "standard" && w.id);
+    let matched: string | null = null;
+    for (const w of standard) {
+      const widLow = w.id.toLowerCase();
+      const orgSlug = this.#orgSlugs.get(w.id)?.toLowerCase() ?? "";
+      const hit =
+        (orgSlug !== "" && labels.includes(orgSlug)) ||
+        labels.includes(`comma-${widLow}`) ||
+        labels[0] === widLow;
+      if (hit) {
+        if (matched !== null && matched !== w.id) return null;
+        matched = w.id;
+      }
+    }
+    return matched;
+  }
+
+  #maybeVerifyDomainOwner(): void {
+    if (
+      !this.#node ||
+      !this.#domainOwnersLoaded ||
+      this.#confirmedDomain === "" ||
+      this.#domainWorkspaceId !== null ||
+      this.#domainOtherAccount ||
+      this.#verifyScope !== null
+    ) {
+      return;
+    }
+    const account = this.#ctx.session.current();
+    const userId = this.#ctx.session.accountKey();
+    if (!account || !userId) return;
+    const list = this.#workspaces.list(account);
+    if (!list || list.length === 0) return;
+    const domain = this.#confirmedDomain;
+    const low = domain.trim().toLowerCase();
+    if (this.#verifyExhaustedDomain === low) return;
+    const scope = this.#ctx.runner.child();
+    this.#verifyScope = scope;
+    this.#ctx.runner.fork(
+      Effect.gen({ self: this }, function* () {
+        while (this.#verifyAttempts <= DRIVE_ENROLL_RETRY_MS.length) {
+          if (this.#verifyAttempts > 0) {
+            const waitMs = DRIVE_ENROLL_RETRY_MS[this.#verifyAttempts - 1];
+            if (waitMs === undefined) return;
+            yield* Effect.sleep(Duration.millis(waitMs));
+          }
+          if (
+            this.#verifyScope !== scope ||
+            this.#confirmedDomain.trim().toLowerCase() !== low ||
+            this.#domainWorkspaceId !== null ||
+            this.#domainOtherAccount
+          ) {
+            return;
+          }
+          const curAccount = this.#ctx.session.current();
+          const curUserId = this.#ctx.session.accountKey();
+          if (!curAccount || curUserId !== userId) return;
+          const curList = this.#workspaces.list(curAccount);
+          if (!curList || curList.length === 0) return;
+          const resolved = this.#workspaces.resolve("");
+          const activeId =
+            resolved.status === "ready" && resolved.workspace
+              ? resolved.workspace.id
+              : "";
+          const candidates: string[] = [];
+          if (activeId) {
+            const activeWs = curList.find(
+              (w) => w.id === activeId && (w.kind ?? "standard") === "standard"
+            );
+            if (activeWs) candidates.push(activeWs.id);
+          }
+          for (const w of curList) {
+            if (w.id && w.id !== activeId && (w.kind ?? "standard") === "standard") {
+              candidates.push(w.id);
+            }
+          }
+          const unverified = candidates.filter(
+            (wsId) => !this.#verifiedMismatch.has(`${userId}\t${low}\t${wsId}`)
+          );
+          if (unverified.length === 0) return;
+          let hadTransient = false;
+          for (const wsId of unverified) {
+            if (
+              this.#verifyScope !== scope ||
+              this.#confirmedDomain.trim().toLowerCase() !== low ||
+              this.#domainWorkspaceId !== null ||
+              this.#domainOtherAccount
+            ) {
+              return;
+            }
+            if (this.#verifyRequests >= DRIVE_VERIFY_MAX_REQUESTS) {
+              this.#verifyExhaustedDomain = low;
+              return;
+            }
+            this.#verifyRequests += 1;
+            const res = yield* fetchSynchronicityStatus(this.#ctx, wsId).pipe(
+              Effect.result
+            );
+            if (
+              this.#verifyScope !== scope ||
+              this.#confirmedDomain.trim().toLowerCase() !== low ||
+              this.#domainWorkspaceId !== null ||
+              this.#domainOtherAccount
+            ) {
+              return;
+            }
+            if (Result.isSuccess(res)) {
+              const { orgSlug } = res.success;
+              if (orgSlug) {
+                this.#orgSlugs.set(wsId, orgSlug);
+                if (domainLabels(domain).includes(orgSlug.toLowerCase())) {
+                  this.#domainWorkspaceId = wsId;
+                  this.#verifyAttempts = 0;
+                  this.#verifyRequests = 0;
+                  this.#recordDomainOwner(domain, wsId);
+                  this.#applyLocalScopeTransition();
+                  return;
+                }
+                this.#verifiedMismatch.add(`${userId}\t${low}\t${wsId}`);
+              } else {
+                hadTransient = true;
+              }
+              continue;
+            }
+            const st = res.failure.status;
+            if (st === 400 || st === 403 || st === 404) {
+              this.#verifiedMismatch.add(`${userId}\t${low}\t${wsId}`);
+            } else if (st === 401) {
+              return;
+            } else {
+              hadTransient = true;
+            }
+          }
+          if (!hadTransient) return;
+          if (this.#verifyAttempts >= DRIVE_ENROLL_RETRY_MS.length) {
+            this.#verifyExhaustedDomain = low;
+            return;
+          }
+          this.#verifyAttempts += 1;
+        }
+      }).pipe(
+        Effect.ensuring(
+          Effect.sync(() => {
+            if (this.#verifyScope === scope) {
+              this.#verifyScope = null;
+              this.#ctx.runner.close(scope);
+            }
+          })
+        )
+      ),
+      scope
+    );
+  }
+
+  #resetDomainVerify(): void {
+    this.#stopDomainVerify();
+    this.#verifiedMismatch.clear();
+    this.#verifyAttempts = 0;
+    this.#verifyRequests = 0;
+    this.#verifyExhaustedDomain = null;
+  }
+
+  #applyLocalScopeTransition(): void {
+    const resolved = this.#workspaces.resolve("");
+    const workspace = resolved.status === "ready" ? resolved.workspace : null;
+    const nextUseNode = this.#workspaceUsesNode(workspace);
+    const changed = nextUseNode !== this.#useNode;
+    this.#useNode = nextUseNode;
+    this.#notifyLocalScopeChanged();
+    if (!changed) return;
+    if (nextUseNode && this.#node) {
+      this.#setStatus({ status: "starting" });
+      this.#hostedDeferredFor = null;
+      this.#changed();
+      this.#wake("node");
+      return;
+    }
+    if (!nextUseNode && this.#node) this.#clearLocalViewState();
+    this.#serverFor = null;
+    this.#serverDue = true;
+    this.#changed();
+    this.#wake("refresh");
+  }
+
+  #reconcileDomainOwner(resolvedArg?: ReturnType<Workspaces["resolve"]>): void {
+    if (this.#confirmedDomain === "" || !this.#domainOwnersLoaded) return;
+    const resolved = resolvedArg ?? this.#workspaces.resolve("");
+    const workspace = resolved.status === "ready" ? resolved.workspace : null;
+    const prevUseNode = this.#useNode;
+    const prevOwner = this.#domainWorkspaceId;
+    const prevOther = this.#domainOtherAccount;
+    const low = this.#confirmedDomain.trim().toLowerCase();
+    const userId = this.#ctx.session.accountKey();
+    const account = this.#ctx.session.current();
+    const list = account ? this.#workspaces.list(account) : null;
+
+    // Step B: Persistent owners ledger (cross-account fail-closed).
+    const recorded = this.#domainOwners.get(low);
+    if (recorded) {
+      if (userId && recorded.userId !== userId) {
+        this.#domainOtherAccount = true;
+        this.#domainWorkspaceId = null;
+      } else {
+        this.#domainOtherAccount = false;
+        if (
+          !list ||
+          list.some(
+            (w) =>
+              w.id === recorded.workspaceId && (w.kind ?? "standard") === "standard"
+          )
+        ) {
+          this.#domainWorkspaceId = recorded.workspaceId;
+        } else {
+          this.#domainWorkspaceId = null;
+        }
+      }
+    }
+
+    // Step C: Exact dot-separated DNS label match (never substring, never blind fallback).
+    if (!this.#domainOtherAccount && this.#domainWorkspaceId === null) {
+      const matched = this.#matchDomainLabelsToWorkspace(this.#confirmedDomain);
+      if (matched !== null) {
+        this.#domainWorkspaceId = matched;
+        this.#recordDomainOwner(this.#confirmedDomain, matched);
+      }
+    }
+
+    // Step D: Still unresolved -> fail-closed & background GET /status?workspace_id=<ws> org_slug verify.
+    if (!this.#domainOtherAccount && this.#domainWorkspaceId === null) {
+      this.#maybeVerifyDomainOwner();
+    }
+
+    const nextUseNode = this.#workspaceUsesNode(workspace);
+    if (
+      this.#domainWorkspaceId !== prevOwner ||
+      this.#domainOtherAccount !== prevOther ||
+      nextUseNode !== prevUseNode ||
+      (!nextUseNode && this.#hostedDeferredFor !== null)
+    ) {
+      this.#applyLocalScopeTransition();
+      if (!nextUseNode && this.#hostedDeferredFor !== null) {
+        this.#serverDue = true;
+        if (this.#worker) this.#wake("refresh");
+      }
+    }
+  }
+
+  #noteConfirmedDomain(domain: string, _activeWorkspaceId: string): void {
+    if (!domain) return;
+    const low = domain.trim().toLowerCase();
+    const sameDomain = this.#confirmedDomain.trim().toLowerCase() === low;
+    // Step A: In-flight pendingZone exact domain match.
+    const ownerFromPending =
+      this.#pendingZone && this.#pendingZone.domain.trim().toLowerCase() === low
+        ? this.#pendingZone.workspaceId
+        : null;
+    if (!sameDomain) {
+      this.#confirmedDomain = domain;
+      this.#domainWorkspaceId = null;
+      this.#domainOtherAccount = false;
+      this.#verifyAttempts = 0;
+      this.#verifyRequests = 0;
+      this.#verifyExhaustedDomain = null;
+      this.#stopDomainVerify();
+      this.#clearBackoff();
+    }
+    this.#pendingZone = null;
+    this.#pendingPersisted = false;
+    this.#enrollAttempts = 0;
+    this.#enrollBackoffPending = false;
+    this.#enrollStopped = false;
+    if (ownerFromPending) {
+      this.#domainWorkspaceId = ownerFromPending;
+      this.#domainOtherAccount = false;
+      this.#recordDomainOwner(domain, ownerFromPending);
+    }
+    this.#reconcileDomainOwner();
+    if (!sameDomain && this.#useNode && this.#worker) this.#wake("node");
+  }
+
+  #advanceEnrollAttempt(): void {
+    this.#enrollAttempts = Math.min(
+      this.#enrollAttempts + 1,
+      DRIVE_ENROLL_RETRY_MS.length + 1
+    );
+  }
+
+  #enrollRetryDelayMs(): number {
+    return (
+      DRIVE_ENROLL_RETRY_MS[this.#enrollAttempts - 1] ?? DRIVE_ENROLL_STEADY_RETRY_MS
+    );
+  }
+
+  #scheduleBackoff(waitMs: number, isPage: boolean): void {
+    this.#nextRetryAt = this.#ctx.now() + waitMs;
+    this.#nextRetryIsPage = isPage;
+  }
+
+  #clearBackoff(): void {
+    this.#nextRetryAt = null;
+    this.#nextRetryIsPage = false;
+  }
+
+  #scheduleEnrollRetry(): "wait" {
+    this.#advanceEnrollAttempt();
+    this.#enrollBackoffPending = false;
+    this.#scheduleBackoff(this.#enrollRetryDelayMs(), false);
+    return "wait";
+  }
+
+  #keyFromState(state: LocalDriveState): { nk: string; deviceName: string } | null {
+    if (!state.origin.startsWith("key:")) return null;
+    const nk = state.origin.slice(4).trim();
+    return nk ? { nk, deviceName: state.deviceName } : null;
+  }
+
+  #canEnrollWorkspace(wsId: string): boolean {
+    return (
+      this.#confirmedDomain === "" &&
+      !this.#domainOtherAccount &&
+      !this.#enrollStopped &&
+      wsId !== "" &&
+      !this.#unconfiguredWorkspaceIds.has(wsId) &&
+      (this.#pendingZone === null || this.#pendingZone.workspaceId === wsId)
+    );
+  }
+
+  #observeNodeState(state: LocalDriveState, activeWorkspaceId: string): void {
+    const keyInfo = this.#keyFromState(state);
+    if (keyInfo) {
+      const keyAcquiredOrChanged =
+        this.#knownKey === null || this.#knownKey.nk !== keyInfo.nk;
+      this.#knownKey = keyInfo;
+      if (keyAcquiredOrChanged && this.#confirmedDomain === "") {
+        this.#enrollStopped = false;
+        this.#enrollAttempts = 0;
+        this.#enrollBackoffPending = false;
+        this.#clearBackoff();
+      }
+    }
+    if (this.#domainOwnersLoaded && this.#isStateObservable(state)) {
+      this.#nodeStateObserved = true;
+    }
+    if (state.domain) {
+      this.#pendingWaitingDns = false;
+      this.#noteConfirmedDomain(state.domain, activeWorkspaceId);
+      return;
+    }
+    if (
+      this.#pendingZone !== null &&
+      this.#pendingWaitingDns &&
+      state.status !== "starting"
+    ) {
+      const pending = this.#pendingZone;
+      this.#pendingWaitingDns = false;
+      if (pending.workspaceId === activeWorkspaceId) {
+        this.#advanceEnrollAttempt();
+        this.#enrollBackoffPending = true;
+      }
+      this.#notifyLocalScopeChanged();
+    }
+  }
+
+  #applyObservedNodeState(
+    state: LocalDriveState,
+    resolved: ReturnType<Workspaces["resolve"]>
+  ): void {
+    const workspace = resolved.status === "ready" ? resolved.workspace : null;
+    const activeWsId = workspace ? workspace.id : "";
+    const isStandard =
+      Boolean(workspace) && (workspace!.kind ?? "standard") === "standard";
+    const wasObserved = this.#nodeStateObserved;
+    const prevUseNode = this.#useNode;
+    const wasWaitingDns = this.#pendingWaitingDns;
+    const prevStatus = this.#state?.status;
+
+    this.#observeNodeState(state, activeWsId);
+    this.#state = state;
+    this.#reconcileDomainOwner(resolved);
+    const nextUseNode = this.#workspaceUsesNode(workspace);
+    this.#useNode = nextUseNode;
+
+    if (this.#nodeStateObserved && !wasObserved) {
+      this.#notifyLocalScopeChanged();
+      if (nextUseNode !== prevUseNode) {
+        if (!nextUseNode) {
+          this.#clearLocalViewState();
+          this.#serverFor = null;
+          this.#serverDue = true;
+        } else {
+          this.#setStatus({ status: "starting" });
+        }
+        this.#hostedDeferredFor = null;
+        this.#changed();
+      }
+      if (this.#worker) this.#wake(nextUseNode ? "node" : "refresh");
+    } else if (!this.#nodeStateObserved) {
+      if (this.#hostedDeferredFor !== null && state.status !== "starting") {
+        this.#serverDue = true;
+        if (this.#worker) this.#wake("refresh");
+      }
+      if (!this.#domainOtherAccount && isStandard) {
+        this.#setStatus(
+          state.status === "starting"
+            ? { status: "starting" }
+            : state.status === "unavailable" || state.status === "error"
+              ? { status: "error", reason: state.reason ?? "" }
+              : this.#status
+        );
+      }
+    } else if (wasWaitingDns && !this.#pendingWaitingDns && this.#worker) {
+      this.#wake("refresh");
+    } else if (state.status === "ready" && prevStatus !== "ready" && this.#worker) {
+      this.#wake("node");
+    }
+  }
+
+  #stopNodeController(): void {
+    if (!this.#nodeCtrl) return;
+    const active = this.#nodeCtrl;
+    this.#nodeCtrl = null;
+    this.#ctx.runner.close(active.scope);
+  }
+
+  #startNodeController(): void {
+    if (!this.#node || !this.#ctx.session.current()) return;
+    this.#stopNodeController();
+    const { runner } = this.#ctx;
+    const scope = runner.child();
+    const wakes = Effect.runSync(Queue.unbounded<"wake" | "change">());
+    const ctrl = { scope, wakes };
+    this.#nodeCtrl = ctrl;
+    const epoch = this.#loadEpoch;
+    const node = this.#node;
+    runner.fork(
+      this.#runNodeController(node, epoch, wakes).pipe(
+        Effect.ensuring(
+          Effect.sync(() => {
+            if (this.#nodeCtrl === ctrl) {
+              this.#nodeCtrl = null;
+              runner.close(scope);
+            }
+          })
+        )
+      ),
+      scope
+    );
+  }
+
+  #signalNodeController(signal: "wake" | "change"): void {
+    if (!this.#node || !this.#ctx.session.current()) return;
+    if (!this.#nodeCtrl) {
+      this.#startNodeController();
+      return;
+    }
+    Queue.offerUnsafe(this.#nodeCtrl.wakes, signal);
+  }
+
+  #resetEnrollForRetry(): void {
+    this.#refreshSeq += 1;
+    this.#pageProbeFailed = false;
+    this.#resetDomainVerify();
+    this.#enrollAttempts = 0;
+    this.#enrollBackoffPending = false;
+    this.#enrollStopped = false;
+    this.#clearBackoff();
+    if (this.#confirmedDomain === "") {
+      this.#pendingWaitingDns = false;
+      this.#unconfiguredWorkspaceIds.clear();
+    }
+    this.#reconcileDomainOwner();
+  }
+
+  #isActiveStandardWorkspace(workspaceId: string): boolean {
+    if (!workspaceId || !this.#ctx.session.current()) return false;
+    const resolved = this.#workspaces.resolve("");
+    return (
+      resolved.status === "ready" &&
+      Boolean(resolved.workspace) &&
+      resolved.workspace!.id === workspaceId &&
+      (resolved.workspace!.kind ?? "standard") === "standard"
+    );
+  }
+
+  #waitNodeController(
+    node: LocalDrivePorts,
+    wakes: Queue.Queue<"wake" | "change">,
+    epoch: number
+  ): Effect.Effect<void> {
     return Effect.gen({ self: this }, function* () {
-      const read = yield* node.state.pipe(Effect.result);
-      if (epoch !== this.#loadEpoch) return;
-      if (Result.isFailure(read)) {
-        this.#setStatus({ status: "error", reason: read.failure.message });
+      if (this.#nextRetryAt === null) {
+        yield* Queue.take(wakes);
+        yield* Queue.clear(wakes);
         return;
       }
+      const observeChange = (): Effect.Effect<boolean> =>
+        node.state.pipe(
+          Effect.result,
+          Effect.map((read) => {
+            if (epoch !== this.#loadEpoch) return true;
+            if (Result.isSuccess(read)) {
+              this.#applyObservedNodeState(read.success, this.#workspaces.resolve(""));
+              if (
+                (!this.#nextRetryIsPage && this.#confirmedDomain !== "") ||
+                this.#nextRetryAt === null ||
+                (this.#nextRetryIsPage && read.success.status !== "error")
+              ) {
+                this.#clearBackoff();
+                return true;
+              }
+            }
+            return this.#nextRetryAt === null;
+          })
+        );
+      if (this.#nextRetryIsPage) {
+        const waitMs = Math.max(0, this.#nextRetryAt - this.#ctx.now());
+        const queued = yield* Queue.clear(wakes);
+        if (queued.includes("wake") && this.#nextRetryAt === null) return;
+        if (queued.includes("change")) {
+          yield* Effect.sleep(Duration.millis(DRIVE_SETTLE_MS));
+          if (epoch !== this.#loadEpoch) return;
+          if (
+            (yield* Queue.clear(wakes)).includes("wake") &&
+            this.#nextRetryAt === null
+          )
+            return;
+          if (yield* observeChange()) return;
+          this.#nextRetryAt = this.#ctx.now() + waitMs;
+        }
+      }
+      while (this.#nextRetryAt !== null && epoch === this.#loadEpoch) {
+        const remaining = this.#nextRetryAt - this.#ctx.now();
+        if (remaining <= 0) {
+          this.#clearBackoff();
+          return;
+        }
+        const sig = yield* Effect.raceFirst(
+          Effect.sleep(Duration.millis(remaining)).pipe(Effect.as("timer" as const)),
+          Queue.take(wakes)
+        );
+        if (epoch !== this.#loadEpoch) return;
+        if (sig === "timer") {
+          this.#clearBackoff();
+          return;
+        }
+        const more = yield* Queue.clear(wakes);
+        if ((sig === "wake" || more.includes("wake")) && this.#nextRetryAt === null)
+          return;
+        if ((sig === "change" || more.includes("change")) && (yield* observeChange()))
+          return;
+      }
+    });
+  }
+
+  #runControllerRestart(
+    node: LocalDrivePorts
+  ): Effect.Effect<Result.Result<LocalDriveState, CoreError>> {
+    return Effect.callback<Result.Result<LocalDriveState, CoreError>>((resume) => {
+      let waiterActive = true;
+      let settled = false;
+      this.#nodeRestarting = true;
+      void this.#ctx.runner.fork(
+        this.#run(node, "restart", {}).pipe(
+          Effect.result,
+          Effect.tap((res) =>
+            Effect.sync(() => {
+              settled = true;
+              this.#nodeRestarting = false;
+              if (waiterActive) resume(Effect.succeed(res));
+              else this.#signalNodeController("wake");
+            })
+          ),
+          Effect.ensuring(
+            Effect.sync(() => {
+              if (!settled) {
+                this.#nodeRestarting = false;
+                if (!waiterActive) this.#signalNodeController("wake");
+              }
+            })
+          )
+        )
+      );
+      return Effect.sync(() => {
+        waiterActive = false;
+      });
+    });
+  }
+
+  #runNodeController(
+    node: LocalDrivePorts,
+    epoch: number,
+    wakes: Queue.Queue<"wake" | "change">
+  ): Effect.Effect<void> {
+    return Effect.gen({ self: this }, function* () {
+      yield* this.#ctx.host.yieldTurn;
+      while (epoch === this.#loadEpoch && this.#ctx.session.current()) {
+        const next = yield* this.#stepNodeController(node, epoch);
+        if (epoch !== this.#loadEpoch || next === "stop") return;
+        if (next === "again") continue;
+        yield* this.#waitNodeController(node, wakes, epoch);
+      }
+    });
+  }
+
+  #stepNodeController(
+    node: LocalDrivePorts,
+    epoch: number
+  ): Effect.Effect<"wait" | "idle" | "again" | "stop"> {
+    return Effect.gen({ self: this }, function* () {
+      if (this.#nodeRestarting) return "idle";
+      yield* this.#ensureDomainOwnersLoaded();
+      if (epoch !== this.#loadEpoch) return "stop";
+      if (this.#nodeRestarting) return "idle";
+      if (!this.#domainOwnersLoaded) {
+        const ws = this.#workspaces.resolve("");
+        const wsId =
+          ws.status === "ready" && (ws.workspace?.kind ?? "standard") === "standard"
+            ? (ws.workspace?.id ?? "")
+            : "";
+        return this.#canEnrollWorkspace(wsId) ? this.#scheduleEnrollRetry() : "idle";
+      }
+
+      const read = yield* node.state.pipe(Effect.result);
+      if (epoch !== this.#loadEpoch) return "stop";
+      if (this.#nodeRestarting) return "idle";
+      const resolved = this.#workspaces.resolve("");
+      const workspace = resolved.status === "ready" ? resolved.workspace : null;
+      const wsId =
+        workspace && (workspace.kind ?? "standard") === "standard" ? workspace.id : "";
+      if (Result.isFailure(read)) {
+        this.#nodeProbeError = read.failure.message;
+        if (this.#pendingZone !== null && this.#pendingWaitingDns) {
+          this.#pendingWaitingDns = false;
+          if (this.#pendingZone.workspaceId === wsId) {
+            this.#advanceEnrollAttempt();
+            this.#enrollBackoffPending = true;
+          }
+          this.#notifyLocalScopeChanged();
+        }
+        if (!this.#domainOtherAccount && wsId !== "") {
+          this.#setStatus({ status: "error", reason: read.failure.message });
+          if (this.#hostedDeferredFor !== null && this.#worker) this.#wake("refresh");
+        }
+        if (
+          this.#confirmedDomain !== "" &&
+          this.#worker !== null &&
+          this.#useNode &&
+          this.#pageRestarts < DRIVE_NODE_RESTARTS
+        ) {
+          this.#pageProbeFailed = false;
+          if (this.#nodeRestarting) return "idle";
+          this.#pageRestarts += 1;
+          yield* this.#runControllerRestart(node);
+          if (epoch !== this.#loadEpoch) return "stop";
+          this.#scheduleBackoff(
+            DRIVE_NODE_RESTART_BACKOFF_MS * 2 ** (this.#pageRestarts - 1),
+            true
+          );
+          return "wait";
+        }
+        return this.#canEnrollWorkspace(wsId) ? this.#scheduleEnrollRetry() : "idle";
+      }
+
+      this.#nodeProbeError = null;
       let state = read.success;
+      this.#applyObservedNodeState(state, resolved);
+
+      // Branch 1: Already bound to a confirmed domain — only restart on Drive page errors (up to 5 times).
+      if (this.#confirmedDomain !== "") {
+        const probeFailed = this.#pageProbeFailed;
+        this.#pageProbeFailed = false;
+        if (
+          probeFailed &&
+          this.#worker !== null &&
+          this.#useNode &&
+          this.#pageRestarts < DRIVE_NODE_RESTARTS
+        ) {
+          if (this.#nodeRestarting) return "idle";
+          this.#pageRestarts += 1;
+          yield* this.#runControllerRestart(node);
+          if (epoch !== this.#loadEpoch) return "stop";
+          this.#scheduleBackoff(
+            DRIVE_NODE_RESTART_BACKOFF_MS * 2 ** (this.#pageRestarts - 1),
+            true
+          );
+          return "wait";
+        }
+        if (state.status === "ready") {
+          if (this.#status.status !== "ready" && this.#worker) this.#wake("node");
+          return "idle";
+        }
+        if (
+          state.status === "error" &&
+          this.#worker !== null &&
+          this.#useNode &&
+          this.#pageRestarts < DRIVE_NODE_RESTARTS
+        ) {
+          if (this.#nodeRestarting) return "idle";
+          this.#pageRestarts += 1;
+          this.#setStatus({ status: "starting" });
+          const restarted = yield* this.#runControllerRestart(node);
+          if (epoch !== this.#loadEpoch) return "stop";
+          let errReason = state.reason ?? "";
+          if (Result.isSuccess(restarted)) {
+            this.#applyObservedNodeState(
+              restarted.success,
+              this.#workspaces.resolve("")
+            );
+            if (
+              restarted.success.status === "ready" ||
+              restarted.success.status === "starting"
+            ) {
+              if (restarted.success.status === "ready") this.#pageRestarts = 0;
+              else this.#setStatus({ status: "starting" });
+              if (this.#worker) this.#wake("node");
+              return "idle";
+            }
+            errReason = restarted.success.reason ?? errReason;
+          }
+          this.#setStatus({ status: "error", reason: errReason });
+          if (this.#pageRestarts < DRIVE_NODE_RESTARTS) {
+            this.#scheduleBackoff(
+              DRIVE_NODE_RESTART_BACKOFF_MS * 2 ** (this.#pageRestarts - 1),
+              true
+            );
+            return "wait";
+          }
+        }
+        return "idle";
+      }
+
+      // Branch 2: Unbound node — cold-start recovery & enrollment.
+      if (
+        (this.#pendingZone !== null && this.#pendingWaitingDns) ||
+        !this.#canEnrollWorkspace(wsId) ||
+        state.status === "starting" ||
+        state.status === "unavailable"
+      ) {
+        return "idle";
+      }
+
+      let keyInfo = this.#keyFromState(state);
+      const pageColdRestart =
+        !keyInfo &&
+        !this.#knownKey &&
+        state.status === "error" &&
+        this.#worker !== null &&
+        !this.#nodeStateObserved &&
+        this.#pageRestarts < DRIVE_NODE_RESTARTS;
+
+      if (this.#enrollBackoffPending && !pageColdRestart) {
+        this.#enrollBackoffPending = false;
+        this.#scheduleBackoff(this.#enrollRetryDelayMs(), false);
+        return "wait";
+      }
+
+      if (!keyInfo && state.status === "error") {
+        if (this.#knownKey) {
+          keyInfo = this.#knownKey;
+        } else {
+          if (this.#nodeRestarting) return "idle";
+          if (pageColdRestart) {
+            this.#pageRestarts += 1;
+            this.#setStatus({ status: "starting" });
+          }
+          const restarted = yield* this.#runControllerRestart(node);
+          if (epoch !== this.#loadEpoch || !this.#isActiveStandardWorkspace(wsId))
+            return "stop";
+          const activePageCold = pageColdRestart && this.#worker !== null;
+          let errReason = state.reason ?? "";
+          if (Result.isSuccess(restarted)) {
+            state = restarted.success;
+            this.#applyObservedNodeState(state, this.#workspaces.resolve(""));
+            if (this.#confirmedDomain !== "") {
+              this.#pageRestarts = 0;
+              return "idle";
+            }
+            if (state.status === "starting") {
+              if (this.#pendingZone?.workspaceId === wsId)
+                this.#pendingWaitingDns = true;
+              if (activePageCold) {
+                this.#enrollBackoffPending = false;
+              } else {
+                if (!pageColdRestart || this.#enrollAttempts === 0) {
+                  this.#advanceEnrollAttempt();
+                }
+                this.#enrollBackoffPending = true;
+              }
+              this.#notifyLocalScopeChanged();
+              if (this.#worker) this.#wake("node");
+              return "idle";
+            }
+            keyInfo = this.#keyFromState(state);
+            if (keyInfo) {
+              this.#enrollBackoffPending = false;
+            }
+            errReason = state.reason ?? errReason;
+          }
+          if (!keyInfo) {
+            if (this.#worker) this.#setStatus({ status: "error", reason: errReason });
+            if (activePageCold && this.#pageRestarts < DRIVE_NODE_RESTARTS) {
+              this.#scheduleBackoff(
+                DRIVE_NODE_RESTART_BACKOFF_MS * 2 ** (this.#pageRestarts - 1),
+                true
+              );
+              return "wait";
+            }
+            if (pageColdRestart) {
+              if (this.#enrollAttempts === 0) this.#advanceEnrollAttempt();
+              this.#enrollBackoffPending = false;
+              this.#scheduleBackoff(this.#enrollRetryDelayMs(), false);
+              return "wait";
+            }
+            return state.status === "error" ? this.#scheduleEnrollRetry() : "idle";
+          }
+        }
+      }
+
+      if (!keyInfo) return "idle";
+      const account = this.#ctx.session.current();
+      const lease = this.#ctx.session.lease();
+      if (!account || !lease) return "idle";
+      const startRefreshSeq = this.#refreshSeq;
+      const startNk = keyInfo.nk;
+
+      const outcome = yield* this.#enrollOnce(
+        node,
+        state,
+        keyInfo,
+        wsId,
+        epoch,
+        account,
+        lease,
+        startRefreshSeq
+      );
+      if (epoch !== this.#loadEpoch || !this.#isActiveStandardWorkspace(wsId))
+        return "stop";
+      const stale =
+        this.#refreshSeq !== startRefreshSeq ||
+        (this.#knownKey !== null && this.#knownKey.nk !== startNk);
+      if (outcome.kind === "done") {
+        if (!outcome.confirmed && stale) {
+          return this.#ctx.session.current() ? "again" : "idle";
+        }
+        if (outcome.state) {
+          this.#state = outcome.state;
+          if (this.#worker) this.#wake("node");
+        }
+        if (outcome.confirmed) this.#noteConfirmedDomain(outcome.domain, wsId);
+        else this.#unconfiguredWorkspaceIds.add(wsId);
+        return "idle";
+      }
+      if (outcome.kind === "waiting") {
+        this.#state = outcome.state;
+        if (this.#worker) this.#wake("node");
+        this.#pendingZone = { workspaceId: wsId, domain: outcome.domain };
+        this.#pendingWaitingDns = true;
+        this.#pendingPersisted = true;
+        this.#notifyLocalScopeChanged();
+        return "idle";
+      }
+      if (outcome.kind === "cancelled" || stale) {
+        return this.#ctx.session.current() ? "again" : "idle";
+      }
+      if (outcome.kind === "stop") {
+        this.#enrollStopped = true;
+        return "idle";
+      }
+      if (
+        !outcome.setDomainAttempted &&
+        state.status === "error" &&
+        this.#pendingPersisted &&
+        this.#pendingZone?.workspaceId === wsId
+      ) {
+        if (this.#nodeRestarting) return "idle";
+        const restarted = yield* this.#runControllerRestart(node);
+        if (epoch !== this.#loadEpoch || !this.#isActiveStandardWorkspace(wsId))
+          return "stop";
+        if (Result.isSuccess(restarted)) {
+          this.#applyObservedNodeState(restarted.success, this.#workspaces.resolve(""));
+          if (this.#confirmedDomain !== "") {
+            if (this.#worker) this.#wake("node");
+            return "idle";
+          }
+          if (restarted.success.status === "starting") {
+            this.#pendingWaitingDns = true;
+            this.#notifyLocalScopeChanged();
+            if (this.#worker) this.#wake("node");
+            return "idle";
+          }
+        }
+      }
+      return this.#scheduleEnrollRetry();
+    });
+  }
+
+  #loadNode(
+    node: LocalDrivePorts,
+    epoch: number,
+    workspaceId: string
+  ): Effect.Effect<void> {
+    return Effect.gen({ self: this }, function* () {
+      if (this.#nodeRestarting) {
+        this.#setStatus({ status: "starting" });
+        return;
+      }
+      yield* this.#ensureDomainOwnersLoaded();
+      if (epoch !== this.#loadEpoch) return;
+      const read = yield* node.state.pipe(Effect.result);
+      if (epoch !== this.#loadEpoch || this.#nodeRestarting) return;
+      if (Result.isFailure(read)) {
+        this.#setStatus({ status: "error", reason: read.failure.message });
+        if (
+          this.#nextRetryAt === null &&
+          !this.#nodeRestarting &&
+          (this.#confirmedDomain === "" || this.#pageRestarts < DRIVE_NODE_RESTARTS)
+        ) {
+          if (this.#confirmedDomain !== "") {
+            this.#pageProbeFailed = true;
+          }
+          this.#signalNodeController("wake");
+        }
+        return;
+      }
+      const state = read.success;
+      const domainChanged =
+        state.domain !== "" &&
+        state.domain.trim().toLowerCase() !==
+          this.#confirmedDomain.trim().toLowerCase();
+      const keyChanged =
+        state.domain === "" &&
+        state.origin.startsWith("key:") &&
+        (this.#knownKey === null || `key:${this.#knownKey.nk}` !== state.origin);
+      if (domainChanged || keyChanged) {
+        this.#signalNodeController("change");
+      }
+      if (domainChanged) {
+        return;
+      }
+      if (
+        this.#domainOtherAccount ||
+        (this.#confirmedDomain !== "" &&
+          (this.#domainWorkspaceId === null ||
+            (workspaceId !== "" && this.#domainWorkspaceId !== workspaceId)))
+      ) {
+        return;
+      }
       const prevRoot = this.#state?.localRoot ?? "";
       this.#state = state;
       if (state.localRoot !== prevRoot) this.#changed();
-      if (
-        state.status === "error" &&
-        this.#restartDue &&
-        this.#restarts < DRIVE_NODE_RESTARTS
-      ) {
-        // A node that could not start is restarted, and read again while it starts.
-        this.#restartDue = false;
-        this.#restarts += 1;
-        this.#setStatus({ status: "starting" });
-        yield* this.#run(node, "restart", {}).pipe(Effect.ignore);
-        return;
-      }
       if (state.status !== "ready") {
         this.#setStatus(
           state.status === "starting"
             ? { status: "starting" }
             : { status: "error", reason: state.reason ?? "" }
         );
+        if (
+          state.status === "error" &&
+          this.#nextRetryAt === null &&
+          workspaceId &&
+          this.#isActiveStandardWorkspace(workspaceId)
+        ) {
+          this.#signalNodeController("wake");
+        }
         return;
       }
-      if (!this.#enrolled) {
-        this.#enrolled = true;
-        const named = yield* this.#enroll(node, state).pipe(Effect.option);
-        if (epoch !== this.#loadEpoch) return;
-        if (Option.isSome(named) && named.value) {
-          state = named.value;
-          this.#state = state;
-          // The node restarts under its zone: it is read again once it is ready.
-          if (state.status !== "ready") {
-            this.#setStatus({ status: "starting" });
-            return;
-          }
-        }
+      if (
+        !state.domain &&
+        this.#nextRetryAt === null &&
+        workspaceId &&
+        this.#isActiveStandardWorkspace(workspaceId) &&
+        state.origin.startsWith("key:")
+      ) {
+        this.#signalNodeController("wake");
       }
       const listed = yield* this.#listNode(node, state).pipe(Effect.result);
       if (epoch !== this.#loadEpoch) return;
@@ -1020,6 +2386,8 @@ export class DriveFiles {
       this.#devices = share(this.#devices, devicesOf(state, listed.success.files));
       if (this.#origin && !this.#devices.some((device) => device.id === this.#origin))
         this.#origin = null;
+      this.#pageRestarts = 0;
+      this.#pageProbeFailed = false;
       const prevStatus = this.#status.status;
       this.#setStatus({ status: "ready" });
       if (prevStatus === "ready") this.#changed();
@@ -1033,18 +2401,234 @@ export class DriveFiles {
     });
   }
 
-  /** A node named by its key joins the Workspace's network once; the zone it gets names it from then on. */
-  #enroll(
+  /**
+   * Single enrollment attempt for a node named by its key (or recovering from a 5-min DNS name-wait error
+   * using cached `#knownKey`): binds strictly to the starting `account` lease instance so a same-account
+   * lease rotation after `PUT /devices/current` cancels before persisting ownership or calling `setDomain`.
+   */
+  #enrollOnce(
     node: LocalDrivePorts,
-    state: LocalDriveState
-  ): Effect.Effect<LocalDriveState | null, CoreError> {
-    if (state.domain || !state.origin.startsWith("key:")) return Effect.succeed(null);
-    return enrollNode(this.#ctx, state.origin.slice(4), state.deviceName).pipe(
-      Effect.flatMap((device) =>
-        device
-          ? this.#run(node, "setDomain", { domain: device.domain })
-          : Effect.succeed(null)
-      )
+    state: LocalDriveState,
+    keyInfo: { nk: string; deviceName: string },
+    workspaceId: string,
+    epoch: number,
+    account: Account,
+    lease: unknown,
+    startRefreshSeq: number
+  ): Effect.Effect<
+    | { kind: "done"; confirmed: true; domain: string; state: LocalDriveState | null }
+    | { kind: "done"; confirmed: false; state: LocalDriveState | null }
+    | { kind: "waiting"; domain: string; state: LocalDriveState }
+    | { kind: "retry"; setDomainAttempted?: boolean }
+    | { kind: "stop" }
+    | { kind: "cancelled" }
+  > {
+    type Outcome =
+      | {
+          kind: "done";
+          confirmed: true;
+          domain: string;
+          state: LocalDriveState | null;
+        }
+      | { kind: "done"; confirmed: false; state: LocalDriveState | null }
+      | { kind: "waiting"; domain: string; state: LocalDriveState }
+      | { kind: "retry"; setDomainAttempted?: boolean }
+      | { kind: "stop" }
+      | { kind: "cancelled" };
+    let setDomainAttempted = false;
+    if (state.domain) {
+      return Effect.succeed<Outcome>({
+        kind: "done",
+        confirmed: true,
+        domain: state.domain,
+        state: null,
+      });
+    }
+    const startNk = keyInfo.nk;
+    const stillCurrent = (): boolean =>
+      epoch === this.#loadEpoch &&
+      this.#ctx.session.current() === account &&
+      this.#ctx.session.lease() === lease &&
+      this.#isActiveStandardWorkspace(workspaceId);
+    const staleAttempt = (): boolean =>
+      !stillCurrent() ||
+      this.#refreshSeq !== startRefreshSeq ||
+      (this.#knownKey !== null && this.#knownKey.nk !== startNk);
+    const expectedOrigin = `key:${startNk}`;
+    const stateCompatible = (latest: LocalDriveState): boolean => {
+      if (latest.status === "ready") return latest.origin === expectedOrigin;
+      if (latest.status === "error") {
+        return latest.origin === "" || latest.origin === expectedOrigin;
+      }
+      return false;
+    };
+    return enrollNode(
+      this.#ctx,
+      startNk,
+      keyInfo.deviceName,
+      workspaceId,
+      () => {
+        if (staleAttempt()) {
+          return Effect.succeed({ kind: "cancelled" as const });
+        }
+        return node.state.pipe(
+          Effect.result,
+          Effect.map((latest) => {
+            if (staleAttempt()) {
+              return { kind: "cancelled" as const };
+            }
+            if (Result.isFailure(latest)) {
+              return { kind: "retry" as const };
+            }
+            if (latest.success.domain) {
+              return { kind: "already_enrolled" as const, state: latest.success };
+            }
+            if (!stateCompatible(latest.success)) {
+              return { kind: "retry" as const };
+            }
+            return { kind: "proceed" as const };
+          })
+        );
+      },
+      (orgSlug) => {
+        this.#orgSlugs.set(workspaceId, orgSlug);
+      }
+    ).pipe(
+      Effect.flatMap((result): Effect.Effect<Outcome, CoreError> => {
+        if (result.status === "already_enrolled") {
+          return Effect.succeed<Outcome>({
+            kind: "done",
+            confirmed: true,
+            domain: result.state.domain,
+            state: result.state,
+          });
+        }
+        if (result.status === "cancelled") {
+          return Effect.succeed<Outcome>({ kind: "cancelled" });
+        }
+        if (result.status === "unconfigured") {
+          if (staleAttempt()) {
+            return Effect.succeed<Outcome>({ kind: "cancelled" });
+          }
+          return Effect.succeed<Outcome>({
+            kind: "done",
+            confirmed: false,
+            state: null,
+          });
+        }
+        if (result.status !== "enrolled") {
+          return Effect.succeed<Outcome>({ kind: "retry" });
+        }
+        if (staleAttempt()) {
+          return Effect.succeed<Outcome>({ kind: "cancelled" });
+        }
+        return this.#recordDomainOwnerEffect(
+          result.domain,
+          workspaceId,
+          () => !staleAttempt()
+        ).pipe(
+          Effect.andThen(node.state.pipe(Effect.result)),
+          Effect.flatMap((latest): Effect.Effect<Outcome, CoreError> => {
+            if (staleAttempt()) {
+              return Effect.succeed<Outcome>({ kind: "cancelled" });
+            }
+            if (Result.isFailure(latest)) {
+              return Effect.succeed<Outcome>({ kind: "retry" });
+            }
+            if (latest.success.domain) {
+              return Effect.succeed<Outcome>({
+                kind: "done",
+                confirmed: true,
+                domain: latest.success.domain,
+                state: latest.success,
+              });
+            }
+            if (!stateCompatible(latest.success)) {
+              return Effect.succeed<Outcome>({ kind: "retry" });
+            }
+            this.#pendingZone = { workspaceId, domain: result.domain };
+            this.#notifyLocalScopeChanged();
+            setDomainAttempted = true;
+            return this.#run(node, "setDomain", { domain: result.domain }).pipe(
+              Effect.catch((err: CoreError) => {
+                if (err.message.includes("domain_persisted:")) {
+                  this.#pendingPersisted = true;
+                } else if (
+                  !this.#pendingPersisted &&
+                  !this.#pendingWaitingDns &&
+                  this.#pendingZone?.workspaceId === workspaceId
+                ) {
+                  this.#pendingZone = null;
+                  this.#notifyLocalScopeChanged();
+                }
+                return Effect.fail(err);
+              }),
+              Effect.map((nextState): Outcome => {
+                // Local setDomain already persisted to synchronicity.db: only drop on epoch/workspace change,
+                // never discard a confirmed/waiting local transition because of a same-account HTTP lease rotation.
+                if (
+                  epoch !== this.#loadEpoch ||
+                  !this.#isActiveStandardWorkspace(workspaceId)
+                ) {
+                  return { kind: "cancelled" };
+                }
+                if (nextState.domain) {
+                  return {
+                    kind: "done",
+                    confirmed: true,
+                    domain: nextState.domain,
+                    state: nextState,
+                  };
+                }
+                if (nextState.status === "starting") {
+                  this.#pendingPersisted = true;
+                  return {
+                    kind: "waiting",
+                    domain: result.domain,
+                    state: nextState,
+                  };
+                }
+                return { kind: "retry", setDomainAttempted: true };
+              })
+            );
+          })
+        );
+      }),
+      Effect.catch((err: CoreError): Effect.Effect<Outcome> => {
+        if (staleAttempt()) {
+          return Effect.succeed<Outcome>({ kind: "cancelled" });
+        }
+        const isStop =
+          err.status === 400 ||
+          err.status === 401 ||
+          err.status === 403 ||
+          (err.status === 409 &&
+            (err.code === "device_org_conflict" || err.code === "device_conflict"));
+        if (isStop) {
+          return node.state.pipe(
+            Effect.result,
+            Effect.map((latest): Outcome => {
+              if (staleAttempt()) return { kind: "cancelled" };
+              if (Result.isSuccess(latest)) {
+                if (latest.success.domain) {
+                  return {
+                    kind: "done",
+                    confirmed: true,
+                    domain: latest.success.domain,
+                    state: latest.success,
+                  };
+                }
+                const latestKey = this.#keyFromState(latest.success);
+                if (latestKey && latestKey.nk !== startNk) {
+                  return { kind: "cancelled" };
+                }
+              }
+              return { kind: "stop" };
+            })
+          );
+        }
+        return Effect.succeed<Outcome>({ kind: "retry", setDomainAttempted });
+      })
     );
   }
 
@@ -1620,7 +3204,7 @@ export class DriveFiles {
 
   /** A node's file by its id (`synch:<space>:<path>`) while Drive has not listed it (a search found it). */
   #unlisted(id: string): DriveFile | undefined {
-    if (!this.#node || !id.startsWith("synch:")) return undefined;
+    if (!this.#node || !this.#useNode || !id.startsWith("synch:")) return undefined;
     const rest = id.slice("synch:".length);
     const colon = rest.indexOf(":");
     if (colon <= 0) return undefined;
@@ -1698,12 +3282,26 @@ export class DriveFiles {
         return { bytes, mediaType: driveMediaType(file.name) };
       }
       const node = yield* this.#requireNode();
+      const readEpoch = this.#loadEpoch;
+      const readWsId = this.#activeWorkspaceId();
       // Every range comes from the object the first one selected: a file replaced mid-read fails instead of
       // splicing two versions together.
       const parts: Uint8Array[] = [];
       let first: { root: string; size: number } | undefined;
       let offset = 0;
       for (;;) {
+        if (
+          this.#loadEpoch !== readEpoch ||
+          this.#activeWorkspaceId() !== readWsId ||
+          !this.#useNode
+        ) {
+          return yield* Effect.fail(
+            new CoreError(
+              "unavailable",
+              "Local Drive is unavailable in this workspace."
+            )
+          );
+        }
         // An unlisted file's size is learned from its first range.
         const size = first?.size ?? (file.sizeBytes || RANGE);
         if (size > READ_MAX)
@@ -1717,6 +3315,18 @@ export class DriveFiles {
           offset,
           length: Math.max(1, Math.min(RANGE, size - offset)),
         });
+        if (
+          this.#loadEpoch !== readEpoch ||
+          this.#activeWorkspaceId() !== readWsId ||
+          !this.#useNode
+        ) {
+          return yield* Effect.fail(
+            new CoreError(
+              "unavailable",
+              "Local Drive is unavailable in this workspace."
+            )
+          );
+        }
         first ??= { root: range.contentRoot, size: range.size };
         if (
           range.offset !== offset ||

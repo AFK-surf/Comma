@@ -73,27 +73,71 @@ defmodule SalixIM.AgentModelLabel do
   defp label(agent, binding, session_model, opts) do
     case maybe_cmft_label(agent, opts) do
       {:ok, label} -> label
-      :passthrough -> non_station_label(agent, binding, session_model)
+      :passthrough -> non_station_label(agent, binding, session_model, opts)
     end
   end
 
-  # A Task Session inside Salix runs its own choice: the Router's, or the
-  # Group's default Task model (`SalixAgent.TaskModel`).
-  defp non_station_label(_agent, _binding, %{"kind" => "catalog", "model" => model})
+  # A Task Session inside Salix runs its explicit choice when it has one;
+  # otherwise it dynamically resolves the Group's/product's `default_task_model`
+  # (`SalixAgent.TaskModel`), custom Worker `model`, or platform default.
+  defp non_station_label(_agent, _binding, %{"kind" => "catalog", "model" => model}, _opts)
        when is_binary(model),
        do: trim(model)
 
-  defp non_station_label(_agent, _binding, %{"kind" => "platform"}), do: platform_name()
+  defp non_station_label(_agent, _binding, %{"kind" => "platform"}, _opts), do: platform_name()
 
-  defp non_station_label(
-         %{"model" => %{"kind" => kind, "model" => model}},
-         _binding,
-         _session_model
-       )
-       when kind in ["catalog", "runtime"],
-       do: trim(model)
+  defp non_station_label(agent, _binding, _session_model, opts) do
+    case effective_worker_default_model(agent, opts) do
+      %{"kind" => kind, "model" => model}
+      when kind in ["catalog", "runtime"] and is_binary(model) ->
+        trim(model)
 
-  defp non_station_label(_agent, _binding, _session_model), do: platform_name()
+      %{"kind" => "platform"} ->
+        platform_name()
+
+      _ ->
+        platform_name()
+    end
+  end
+
+  defp effective_worker_default_model(agent, opts) do
+    result =
+      case group_for_label(agent, opts) do
+        %{} = group when map_size(group) > 0 ->
+          SalixAgent.AgentModel.worker_session_choice_for_group(agent, group, :selection)
+
+        _ ->
+          SalixAgent.AgentModel.worker_session_choice(agent, :selection)
+      end
+
+    case result do
+      {:ok, choice, _source} -> choice
+      _ -> nil
+    end
+  end
+
+  defp group_for_label(agent, opts) do
+    group_id =
+      trim(agent["group_id"])
+      |> case do
+        "" ->
+          opts
+          |> Keyword.get(:conversation)
+          |> then(fn conv -> if is_map(conv), do: trim(conv["agent_group_id"]), else: "" end)
+
+        id ->
+          id
+      end
+
+    if group_id != "" do
+      case GroupDirectory.get_group(group_id) do
+        {:ok, group} when is_map(group) -> group
+        _ -> %{}
+      end
+    else
+      %{}
+    end
+  end
 
   defp maybe_cmft_label(agent, opts) when is_list(opts) do
     conversation = Keyword.get(opts, :conversation)

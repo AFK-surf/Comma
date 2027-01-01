@@ -488,35 +488,60 @@ defmodule SalixIM.TaskCardProjection do
     else
       mod = SystemsRuntime.get_env(:salix_im, :cmft_model_label_mod)
 
-      if is_atom(mod) and not is_nil(mod) and Code.ensure_loaded?(mod) and
-           function_exported?(mod, :resolve_reported_worker_model_label, 3) do
-        try do
-          case mod.resolve_reported_worker_model_label(group_id, conversation_id, primary_pid) do
-            {:ok, label} when is_binary(label) ->
-              case label |> String.trim() |> String.slice(0, 80) do
-                "" -> {:ok, payload}
-                trimmed -> {:ok, Map.put(payload, "model_label", trimmed)}
-              end
+      cmft_result =
+        if is_atom(mod) and not is_nil(mod) and Code.ensure_loaded?(mod) and
+             function_exported?(mod, :resolve_reported_worker_model_label, 3) do
+          try do
+            case mod.resolve_reported_worker_model_label(group_id, conversation_id, primary_pid) do
+              {:ok, label} when is_binary(label) ->
+                case label |> String.trim() |> String.slice(0, 80) do
+                  "" -> :keep
+                  trimmed -> {:ok, Map.put(payload, "model_label", trimmed)}
+                end
 
-            {:error, reason} when model_refresh_only? ->
-              {:error, {:cmft_model_label_unavailable, reason}}
+              {:error, reason} when model_refresh_only? ->
+                {:error, {:cmft_model_label_unavailable, reason}}
 
-            _ ->
-              {:ok, payload}
+              {:error, _reason} ->
+                :keep
+
+              :passthrough ->
+                :passthrough
+
+              _ ->
+                :keep
+            end
+          rescue
+            error ->
+              if model_refresh_only?,
+                do: {:error, {:cmft_model_label_unavailable, Exception.message(error)}},
+                else: :keep
+          catch
+            :exit, reason ->
+              if model_refresh_only?,
+                do: {:error, {:cmft_model_label_unavailable, reason}},
+                else: :keep
           end
-        rescue
-          error ->
-            if model_refresh_only?,
-              do: {:error, {:cmft_model_label_unavailable, Exception.message(error)}},
-              else: {:ok, payload}
-        catch
-          :exit, reason ->
-            if model_refresh_only?,
-              do: {:error, {:cmft_model_label_unavailable, reason}},
-              else: {:ok, payload}
+        else
+          :passthrough
         end
-      else
-        {:ok, payload}
+
+      case cmft_result do
+        {:ok, _updated} = ok ->
+          ok
+
+        {:error, _reason} = error ->
+          error
+
+        :keep ->
+          {:ok, payload}
+
+        :passthrough when model_refresh_only? ->
+          {:ok, payload}
+
+        :passthrough ->
+          {:ok,
+           refresh_salix_worker_model_label(payload, group_id, conversation_id, primary_pid, mod)}
       end
     end
   end
@@ -529,6 +554,68 @@ defmodule SalixIM.TaskCardProjection do
          _model_refresh_only?
        ),
        do: {:ok, payload}
+
+  # On ordinary non-CMFT Salix Task deliveries, re-resolve the primary Worker's
+  # effective model label so already-posted Task cards reflect live
+  # `default_task_model` changes. CMFT-managed Tasks (including when usage reads
+  # return `{:ok, nil}` or `{:error, :cft_unavailable}`), Station, and sandbox
+  # cards preserve their existing label.
+  defp refresh_salix_worker_model_label(payload, group_id, conversation_id, primary_pid, mod) do
+    with {:ok, conversation} <-
+           Conversations.get_group_conversation_record(group_id, conversation_id),
+         true <- is_nil(conversation["runs_on"]),
+         {:ok, participant} <-
+           Conversations.get_group_conversation_participant(
+             group_id,
+             conversation_id,
+             primary_pid
+           ),
+         true <-
+           participant["actor_type"] == "agent" and participant["role_label"] == "worker" and
+             not SalixIM.TaskConversationInput.station_worker?(participant),
+         agent_id when is_binary(agent_id) and agent_id != "" <-
+           participant["agent_id"] || conversation["task_worker_agent_id"],
+         {:ok, agent} <- SalixIM.GroupDirectory.get_agent(agent_id),
+         true <- is_nil(agent["station_binding"]),
+         false <- cmft_managed_task?(mod, conversation, agent),
+         label when is_binary(label) and label != "" <-
+           AgentModelLabel.resolve(
+             agent_id,
+             get_in(participant, ["payload", "session_model"]),
+             conversation: conversation
+           ) do
+      Map.put(payload, "model_label", label)
+    else
+      _ -> payload
+    end
+  end
+
+  defp cmft_managed_task?(mod, conversation, agent) do
+    if is_atom(mod) and not is_nil(mod) and Code.ensure_loaded?(mod) and
+         not triage_investigation?(conversation) do
+      cond do
+        function_exported?(mod, :cmft_managed_group?, 1) ->
+          mod.cmft_managed_group?(conversation["agent_group_id"]) == true
+
+        function_exported?(mod, :resolve_worker_model_label, 2) ->
+          mod.resolve_worker_model_label(conversation, agent) != :passthrough
+
+        true ->
+          false
+      end
+    else
+      false
+    end
+  rescue
+    _ -> true
+  catch
+    _, _ -> true
+  end
+
+  defp triage_investigation?(conversation) do
+    get_in(conversation, ["metadata", "triage_investigation"]) == true or
+      is_map(get_in(conversation, ["source_refs", "triage_investigation"]))
+  end
 
   @loop_fields ~w(trigger status paused_by ended_reason next_run_at last_run_at run_count updated_at)
 

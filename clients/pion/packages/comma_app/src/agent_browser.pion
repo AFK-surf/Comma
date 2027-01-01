@@ -305,7 +305,7 @@ pub fn agent_browser_panel_in(
   drag_cancel~ : () -> Unit = fn() { () },
   dragging_window~ : () -> Bool = fn() { false },
   allow_pop_out~ : Bool = true,
-  can_hide~ : Bool = false,
+  can_hide~ : () -> Bool = fn() { false },
 ) -> Unit {
   let floating = place == comma_app_state::AgentBrowserPlace::Floating
   let inline_ = place == comma_app_state::AgentBrowserPlace::Inline
@@ -334,8 +334,6 @@ pub fn agent_browser_panel_in(
     let ab_ratio = sec.memo_by(fn() { let st = m.agent_browser.get(); if st.frame_width > 0.0 && st.frame_height > 0.0 { st.frame_width / st.frame_height } else { 16.0 / 9.0 } }, fn(a, b) { a == b })
     let ab_shared = sec.memo_by(fn() { match m.agent_browser.get().binding { Some(b) => b.shared_storage; None => false } }, fn(a, b) { a == b })
     let ab_multi_tabs = sec.memo_by(fn() { m.agent_browser.get().tabs.length() >= 2 }, fn(a, b) { a == b })
-    let ab_has_frame = sec.memo_by(fn() { m.agent_browser.get().has_frame }, fn(a, b) { a == b })
-    let ab_agent_live = sec.memo_by(fn() { let st = m.agent_browser.get(); st.status == comma_app_state::AgentBrowserStatus::Agent && st.has_frame && !st.controlling }, fn(a, b) { a == b })
 
     let _ = sec
     .fills_across(view::Live::Is(true))
@@ -347,11 +345,10 @@ pub fn agent_browser_panel_in(
         sec,
         fn() { comma_tokens::radius_xl },
         fn() { comma_ui::colors().bg_primary },
-        edge=fn() { (comma_tokens::border_width_default, comma_ui::colors().border_secondary) },
         shadow=fn() { comma_ui::elevation(comma_tokens::shadow_xl, comma_tokens::shadow_dark_xl) },
       )
     } else if inline_ {
-      let _ = sec.radius(view::Live::Is(comma_tokens::radius_2xl - comma_tokens::border_width_default)).clips(view::Live::Is(true)).ground(view::Live::By(fn() { comma_ui::colors().bg_primary }))
+      let _ = sec.radius(view::Live::Is(comma_tokens::radius_2xl)).clips(view::Live::Is(true)).ground(view::Live::By(fn() { comma_ui::colors().bg_primary }))
     } else {
       let _ = sec.fill().ground(view::Live::By(fn() { comma_ui::colors().bg_primary }))
     }
@@ -634,16 +631,16 @@ pub fn agent_browser_panel_in(
           rows
         }, label=msg("chat_browser_more"), side=view::Side::Bottom, along=view::Along::End)
 
-        if floating || (inline_ && can_hide) {
+        acts.show(fn() { floating || (inline_ && can_hide()) }, fn(hide_slot : view::View) -> Unit {
           let hide_btn = comma_ui::icon_button_node(
-            acts,
+            hide_slot,
             ic("CrossLargeIcon"),
             fn() { msg("chat_browser_hide") },
             fn() { m.act(comma_app_state::AppAction::AgentBrowser(comma_app_state::AgentBrowserAct::SetPlace(comma_app_state::AgentBrowserPlace::Closed))) },
             size=comma_ui::Size::Medium,
           )
           comma_ui::tooltip_node(layer, hide_btn, fn() { msg("chat_browser_hide") }, side=view::Side::Bottom)
-        }
+        })
       })
 
       let _ = bar.box(fn(rule : view::View) -> Unit {
@@ -925,17 +922,6 @@ pub fn agent_browser_panel_in(
         },
       )
 
-      // Brand ring while the agent is actively driving a live screen.
-      screen.show(
-        ab_agent_live,
-        fn(ring : view::View) -> Unit {
-          let _ = ring
-          .over(view::Live::Is(true))
-          .points(view::Live::Is(false))
-          .edge(view::Live::By(fn() { (2.0, comma_ui::colors().border_brand) }))
-        },
-      )
-
       // Overlay state: screenError (Disconnected + error) | !frame_ready (blank if settled with no URL, else loading).
       // Never cover a real decoded live frame (`frame_ready()`) with an opaque blank-page placeholder.
       screen.switch_by(
@@ -1157,6 +1143,19 @@ pub fn agent_browser_panel_in(
       })
     })
 
+    if floating || inline_ {
+      let _ = sec.box(fn(ring : view::View) -> Unit {
+        let _ = ring
+        .over(view::Live::Is(true))
+        .points(view::Live::Is(false))
+        .radius(view::Live::Is(if floating { comma_tokens::radius_xl } else { comma_tokens::radius_2xl }))
+        .edge(view::Live::By(fn() {
+          let c = comma_ui::colors()
+          (comma_ui::default_border_width(ring), if floating { c.border_secondary } else { c.border_primary })
+        }))
+      })
+    }
+
     // --- #6944 Confirmation dialog for closing a busy browser ---
     comma_ui::dialog_node(
       layer,
@@ -1301,14 +1300,13 @@ pub fn inline_agent_browser_dock_node(
       .max_width(view::Live::Is(Some(comma_tokens::width_lg)), within=true)
       .shrink(view::Live::Is(0.0))
       .radius(view::Live::Is(comma_tokens::radius_2xl))
-      .clips(view::Live::Is(true))
       comma_ui::face(
         card,
         fn() { comma_tokens::radius_2xl },
         fn() { comma_ui::colors().bg_primary },
-        edge=fn() { (comma_tokens::border_width_default, comma_ui::colors().border_secondary) },
+        shadow=fn() { comma_ui::elevation(comma_tokens::shadow_sm, comma_tokens::shadow_dark_sm) },
       )
-      agent_browser_panel_in(card, layer, m, comma_app_state::AgentBrowserPlace::Inline, can_hide=true)
+      agent_browser_panel_in(card, layer, m, comma_app_state::AgentBrowserPlace::Inline, can_hide=fn() { m.route.get() != comma_app_state::Route::Home })
     })
   })
 }
@@ -1341,7 +1339,12 @@ pub fn floating_agent_browser_overlay(f : Frame) -> Unit {
         let (left, top, right, bottom) = outlet_inset()
         let ow = w - left - right
         let oh = h - top - bottom
-        comma_app_state::FloatingArea::{ width: if ow > 0.0 { ow } else { w }, height: if oh > 0.0 { oh } else { h }, top: comma_ui::tw(11.0) }
+        let header_top = if m.route.get() == comma_app_state::Route::Home && !m.chat_sync_paused.get().contains("home") {
+          0.0
+        } else {
+          comma_ui::tw(11.0)
+        }
+        comma_app_state::FloatingArea::{ width: if ow > 0.0 { ow } else { w }, height: if oh > 0.0 { oh } else { h }, top: header_top }
       }
       let placed = holder.memo_by(fn() -> comma_app_state::PlacedWindow {
         let st = m.agent_browser.get()

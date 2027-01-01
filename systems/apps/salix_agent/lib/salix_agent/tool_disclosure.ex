@@ -848,6 +848,9 @@ defmodule SalixAgent.ToolDisclosure do
     |> maybe_reject_family("personal_im.", fn ->
       SalixAgent.Tools.PersonalIMSend.disclosed?(ctx)
     end)
+    |> maybe_reject_family("proactive.", fn ->
+      SalixAgent.Tools.Proactive.disclosed?(role_ctx)
+    end)
     |> reject_unconfigured_media(ctx)
     |> reject_unconfigured_colab(ctx)
     |> reject_unconfigured_asc(ctx)

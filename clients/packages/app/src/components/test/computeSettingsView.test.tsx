@@ -156,23 +156,26 @@ it("renders migrating state with calm copy and no button or dialog", async () =>
   expect(screen.queryByRole("dialog")).toBeNull();
 });
 
-it("renders ready state with running indicator, used size, Clear cache, and Disable buttons", async () => {
+it("renders ready state with running indicator, used size, Disable button, and Clear cache in expanded toolbar", async () => {
   mock.state = {
     status: "ready",
     desiredEnabled: true,
     eligible: true,
     usedBytes: 2_300_000_000,
+    cacheBytes: 50_000_000,
     revision: 4,
   };
   const card = await show();
   expect(card.getByText("Running")).toBeTruthy();
   expect(card.getByText("2.3 GB used")).toBeTruthy();
-  const clear = card.getByRole("button", { name: "Clear cache" });
-  await userEvent.click(clear);
-  expect(mock.clearCache).toHaveBeenCalledTimes(1);
+  expect(card.queryByRole("button", { name: "Clear cache" })).toBeNull();
   const disable = card.getByRole("button", { name: "Disable" });
   await userEvent.click(disable);
   expect(mock.configure).toHaveBeenCalledWith({ desiredEnabled: false });
+  await userEvent.click(card.getByRole("button", { name: "Details" }));
+  const clear = card.getByRole("button", { name: "Clear cache" });
+  await userEvent.click(clear);
+  expect(mock.clearCache).toHaveBeenCalledTimes(1);
 });
 
 it("renders error state with human-readable reason, Retry, and Disable buttons", async () => {
@@ -274,22 +277,89 @@ it("shows sandbox observations inside the card and refreshes on expansion", asyn
     imageCount: 3,
   };
   const card = await show();
-  expect(card.queryByText("Physical disk usage")).toBeNull();
+  expect(card.queryByText("Disk usage")).toBeNull();
   expect(mock.refresh).not.toHaveBeenCalled();
   const user = userEvent.setup();
-  await user.click(card.getByRole("button", { name: "Details" }));
+  const openBtn = card.getByRole("button", { name: "Details" });
+  expect(openBtn).toHaveAttribute("aria-expanded", "false");
+  await user.click(openBtn);
   expect(mock.refresh).toHaveBeenCalledTimes(1);
-  expect(card.getByText("Running (2 sandboxes)")).toBeVisible();
-  expect(card.getByText("Carrier PID 42")).toBeVisible();
+  const closeBtn = card.getByRole("button", { name: "Hide details" });
+  expect(closeBtn).toHaveAttribute("aria-expanded", "true");
+  expect(card.getByText("Running (2)")).toBeVisible();
+  expect(card.getByText("PID 42")).toBeVisible();
   expect(card.getByText("4 vCPU, 4 GB")).toBeVisible();
-  expect(card.getByText("500 MB")).toBeVisible();
+  expect(card.getByText("1.6 GB / 128 GB")).toBeVisible();
+  expect(card.getByText("Runtime 1 GB, data 500 MB, cache 50 MB")).toBeVisible();
   await user.click(card.getByRole("button", { name: "Refresh" }));
   expect(mock.refresh).toHaveBeenCalledTimes(2);
   await user.click(card.getByRole("button", { name: "Open logs" }));
   expect(mock.openLogs).toHaveBeenCalledOnce();
-  await user.click(card.getByRole("button", { name: "Hide details" }));
-  expect(card.queryByText("Physical disk usage")).toBeNull();
+  await user.click(card.getByRole("button", { name: "Clear cache" }));
+  expect(mock.clearCache).toHaveBeenCalledOnce();
+  await user.click(closeBtn);
+  expect(card.queryByText("Disk usage")).toBeNull();
+  expect(card.getByRole("button", { name: "Details" })).toHaveAttribute(
+    "aria-expanded",
+    "false"
+  );
   expect(mock.refresh).toHaveBeenCalledTimes(2);
+});
+
+it("collapses expanded details when Disable is clicked in ready state", async () => {
+  mock.state = {
+    ...mock.state,
+    status: "ready",
+    usedBytes: 1_550_000_000,
+    runtimeBytes: 1_000_000_000,
+    stateBytes: 500_000_000,
+    cacheBytes: 50_000_000,
+  };
+  const user = userEvent.setup();
+  const card = await show();
+  await user.click(card.getByRole("button", { name: "Details" }));
+  expect(card.getByText("Disk usage")).toBeVisible();
+  await user.click(card.getByRole("button", { name: "Disable" }));
+  expect(mock.configure).toHaveBeenCalledWith({ desiredEnabled: false });
+  expect(card.queryByText("Disk usage")).toBeNull();
+  expect(card.getByRole("button", { name: "Details" })).toHaveAttribute(
+    "aria-expanded",
+    "false"
+  );
+});
+
+it("collapses expanded details when Retry is clicked in error state", async () => {
+  mock.state = {
+    ...mock.state,
+    status: "error",
+    errorReason: "Guest boot failed",
+  };
+  const user = userEvent.setup();
+  const card = await show();
+  await user.click(card.getByRole("button", { name: "Details" }));
+  expect(card.getByText("Guest boot failed")).toBeVisible();
+  await user.click(card.getByRole("button", { name: "Retry" }));
+  expect(mock.retry).toHaveBeenCalledTimes(1);
+  expect(card.queryByText("Guest boot failed")).toBeNull();
+  expect(card.getByRole("button", { name: "Details" })).toHaveAttribute(
+    "aria-expanded",
+    "false"
+  );
+});
+
+it("omits disk breakdown when any disk metric is missing", async () => {
+  mock.state = {
+    ...mock.state,
+    status: "ready",
+    usedBytes: undefined,
+    runtimeBytes: 1_000_000_000,
+    stateBytes: undefined,
+    cacheBytes: undefined,
+  };
+  const card = await show();
+  await userEvent.setup().click(card.getByRole("button", { name: "Details" }));
+  expect(card.getByText("Disk usage")).toBeVisible();
+  expect(card.queryByText(/Runtime /)).toBeNull();
 });
 
 it("only shows raw error diagnostics when details are expanded", async () => {
@@ -302,7 +372,8 @@ it("only shows raw error diagnostics when details are expanded", async () => {
   const card = await show();
   expect(card.queryByText(mock.state.errorReason!)).toBeNull();
   await userEvent.setup().click(card.getByRole("button", { name: "Details" }));
-  expect(card.getByText("Standing by (0 sandboxes)")).toBeVisible();
+  expect(card.getByText("Standing by (0)")).toBeVisible();
   expect(card.getByText(mock.state.errorReason!)).toBeVisible();
-  expect(card.queryByText("Host process")).toBeNull();
+  expect(card.queryByText("Process")).toBeNull();
+  expect(card.getByRole("button", { name: "Clear cache" })).toBeDisabled();
 });

@@ -174,60 +174,72 @@ defmodule SalixStore.StationTaskIndex do
     |> Enum.map(&%{&1 | url: nil})
   end
 
-  @doc """
-  Lists up to `limit` active station-hosted rows (both Comma stations and
-  connected `still.fail` stations) in `group_id` owned by `owner_email` or an
-  explicitly bound `%{device_id => email}` alias, pushing the ownership filter
-  into SQL before `LIMIT` so high-volume teammate rows never evict the owner's
-  rows. Fails closed (`[]`) when `owner_email` is blank.
-  """
-  def list_for_owner(group_id, owner_email, device_emails \\ %{}, limit \\ 50)
+  @doc "Recent tasks the viewer created, joined or is asked to respond to."
+  def list_for_owner(group_id, email, limit \\ 50, aliases \\ %{}, opts \\ [])
 
-  def list_for_owner(group_id, owner_email, device_emails, limit)
-      when is_binary(group_id) and is_binary(owner_email) and is_map(device_emails) and
-             is_integer(limit) and limit > 0 do
-    norm_owner = owner_email |> String.trim() |> String.downcase()
+  def list_for_owner(group_id, email, limit, aliases, opts)
+      when is_binary(group_id) and is_binary(email) and is_map(aliases) and is_integer(limit) and
+             limit > 0 do
+    owner = email |> String.trim() |> String.downcase()
 
-    if norm_owner == "" do
+    if owner == "" do
       []
     else
-      base = dynamic([r], fragment("lower(btrim(?))", r.created_by) == ^norm_owner)
+      # A shared station points to the source group's rows. Its device owner
+      # is not an alias for the borrower.
+      linked =
+        from(f in StillfailStations.Station,
+          where: f.group_id == ^group_id,
+          select: %{
+            id: fragment("'stillfail-' || ?", f.device_id),
+            tenant: f.tenant_id,
+            group: coalesce(f.source_group_id, f.group_id),
+            shared: not is_nil(f.source_group_id)
+          }
+        )
 
-      owner_cond =
-        Enum.reduce(device_emails, base, fn
-          {dev_id, dev_email}, acc
-          when is_binary(dev_id) and dev_id != "" and is_binary(dev_email) ->
-            norm_dev = dev_email |> String.trim() |> String.downcase()
+      stations =
+        from(s in Station,
+          where: s.group_id == ^group_id and is_nil(s.removed_at),
+          select: %{id: s.id, tenant: s.tenant_id, group: s.group_id, shared: fragment("FALSE")},
+          union: ^linked
+        )
 
-            if norm_dev == "" do
-              acc
-            else
-              dynamic(
-                [r],
-                ^acc or
-                  (r.device_id == ^dev_id and
-                     fragment("lower(btrim(?))", r.created_by) == ^norm_dev)
-              )
-            end
+      viewer = build_viewer_cond(owner, aliases)
+      direct = build_viewer_cond(owner, %{})
+      visible = dynamic([r, s], ^direct or (not s.shared and ^viewer))
+      waits = build_wait_cond(owner, aliases)
 
-          _other, acc ->
-            acc
-        end)
+      waiting =
+        dynamic([r, s], coalesce(^owner in r.waits_for or (not s.shared and ^waits), false))
 
-      capped = min(max(limit, 1), @max_list)
+      since =
+        case opts[:since] do
+          %DateTime{} = date -> DateTime.to_unix(date, :millisecond)
+          value -> value
+        end
 
-      from([r, s, f] in active([]),
-        where: r.group_id == ^group_id,
-        where: ^owner_cond,
-        order_by: [desc: r.last_activity_at, asc: r.station_id, asc: r.thread],
-        limit: ^capped,
+      from(r in Row,
+        join: s in subquery(stations),
+        on: r.station_id == s.id and r.group_id == s.group and r.tenant_id == s.tenant,
+        where: r.status not in ["archived", "cancelled"],
+        where: ^visible,
+        order_by: ^[desc: waiting],
+        order_by: [
+          desc: r.status in ["needs_review", "in_progress"],
+          desc: r.last_activity_at,
+          asc: r.station_id,
+          asc: r.thread
+        ],
+        limit: ^min(limit, @max_list),
         select: map(r, ^@list_fields)
       )
+      |> page_filter(since: since)
       |> Repo.all()
     end
   end
 
-  def list_for_owner(_group_id, _owner_email, _device_emails, _limit), do: []
+  def list_for_owner(_, _, _, _, _), do: []
 
   @doc """
   Lists up to `limit` non-archived/non-cancelled `still.fail` session rows in
@@ -356,8 +368,13 @@ defmodule SalixStore.StationTaskIndex do
     end
   end
 
-  def summary_and_recent_stillfail_for_viewer(_group_id, _viewer_email, _device_owner_emails, _limit),
-    do: %{needs_you: 0, failed: 0, running: 0, total: 0, items: []}
+  def summary_and_recent_stillfail_for_viewer(
+        _group_id,
+        _viewer_email,
+        _device_owner_emails,
+        _limit
+      ),
+      do: %{needs_you: 0, failed: 0, running: 0, total: 0, items: []}
 
   defp build_viewer_cond(norm_viewer, device_owner_emails) do
     Enum.reduce(device_owner_emails, participant_match_dynamic(norm_viewer), fn

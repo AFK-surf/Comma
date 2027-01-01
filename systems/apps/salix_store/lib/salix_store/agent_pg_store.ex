@@ -250,6 +250,46 @@ defmodule SalixStore.AgentPGStore do
     end
   end
 
+  @doc "Batch-read configurations for bounded `agent_ids` within `tenant_id` and `group_id`."
+  def read_configs_by_ids(tenant_id, group_id, agent_ids, limit \\ 500)
+
+  def read_configs_by_ids(tenant_id, group_id, agent_ids, limit)
+      when is_binary(tenant_id) and tenant_id != "" and is_binary(group_id) and group_id != "" and
+             is_list(agent_ids) and is_integer(limit) and limit in 1..500 do
+    ids =
+      agent_ids
+      |> Enum.filter(&(is_binary(&1) and &1 != ""))
+      |> Enum.uniq()
+      |> Enum.take(limit)
+
+    if ids == [] do
+      {:ok, %{}}
+    else
+      case query(
+             """
+             SELECT agent_id, config_payload
+             FROM salix_agents
+             WHERE agent_id = ANY($1::text[])
+               AND tenant_id = $2
+               AND group_id = $3
+               AND config_revision > 0
+             """,
+             [ids, tenant_id, group_id]
+           ) do
+        {:ok, %{rows: rows}} ->
+          {:ok,
+           Map.new(rows, fn [agent_id, payload] ->
+             {agent_id, Codec.decode_snapshot(payload)}
+           end)}
+
+        error ->
+          error
+      end
+    end
+  end
+
+  def read_configs_by_ids(_tenant_id, _group_id, _agent_ids, _limit), do: {:ok, %{}}
+
   @doc "Update configuration at its own revision without changing the root."
   def put_config(agent_id, record, expected_revision) do
     agent_id |> prepare_config(record, expected_revision) |> execute()

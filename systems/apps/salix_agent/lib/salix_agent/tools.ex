@@ -2104,7 +2104,7 @@ defmodule SalixAgent.Tools do
     # A built-in tool's help comes from its trusted static producer, never
     # from a same-name tenant disclosure entry.
     entry =
-      SalixAgent.Tools.ImRouter.builtin_help_entry(tool) ||
+      SalixAgent.Tools.ImRouter.builtin_help_entry(tool, ctx) ||
         SalixAgent.ToolDisclosure.find_disclosure_entry(ctx, tool)
 
     case entry do
@@ -2232,8 +2232,8 @@ defmodule SalixAgent.Tools do
     do: {:error, "params must be an object"}
 
   defp validate_target_params("web.search", args) do
-    case SalixAgent.Tools.Web.search_provider(web_search_options(args)) do
-      {:ok, _} -> :ok
+    case SalixAgent.Tools.Web.validate_search_options(web_search_options(args)) do
+      :ok -> :ok
       {:error, reason} -> {:error, web_search_error(reason)}
     end
   end
@@ -3682,13 +3682,21 @@ defmodule SalixAgent.Tools do
   @doc false
   def list_files(args, ctx) do
     prefix = arg(args, "prefix")
-    ctx |> list_file_paths!(prefix) |> Enum.join("\n")
+
+    case list_file_paths_with_notice!(ctx, prefix) do
+      {paths, notice} when is_binary(notice) ->
+        Enum.join(paths ++ ["[fs.list_files truncated: #{notice}]"], "\n")
+
+      {paths, nil} ->
+        Enum.join(paths, "\n")
+    end
   end
 
-  defp list_file_paths!(ctx, prefix) do
+  defp list_file_paths_with_notice!(ctx, prefix) do
     case FileBackend.list(ctx, prefix) do
       {:error, reason} -> raise "list failed: #{inspect(reason)}"
-      paths -> paths
+      {:partial, paths, notice} when is_list(paths) and is_binary(notice) -> {paths, notice}
+      paths when is_list(paths) -> {paths, nil}
     end
   end
 
@@ -3697,8 +3705,22 @@ defmodule SalixAgent.Tools do
     path = required_arg(args, "path")
 
     case FileBackend.prepare_delete(ctx, path) do
-      {:ok, event} -> {"deleted #{path}", journal(event)}
-      {:error, reason} -> raise "delete failed: #{inspect(reason)}"
+      {:ok, {:still_published, true}} ->
+        {"withdrew hosted copy of #{path}; a user device still publishes this file, so only that device can remove it",
+         []}
+
+      {:ok, {:still_published, false}} ->
+        {"#{path} is published by a user device (no hosted copy to withdraw); only that device can remove it",
+         []}
+
+      {:ok, event} ->
+        {"deleted #{path}", journal(event)}
+
+      {:error, :not_found} ->
+        raise "no such file: #{path}"
+
+      {:error, reason} ->
+        raise "delete failed: #{inspect(reason)}"
     end
   end
 
@@ -3786,6 +3808,14 @@ defmodule SalixAgent.Tools do
       {:ok, events, _size} ->
         {"moved #{from} → #{to}", events}
 
+      {:ok, events, _size, {:still_published, ^from, true}} ->
+        {"copied #{from} to #{to} and withdrew the hosted copy of #{from}; a user device still publishes #{from}, so only that device can remove the original",
+         events}
+
+      {:ok, events, _size, {:still_published, ^from, false}} ->
+        {"copied #{from} to #{to}; #{from} is published by a user device (no hosted copy to withdraw), so only that device can remove the original",
+         events}
+
       {:error, :not_found} ->
         raise "move: no such file: #{from}"
 
@@ -3798,11 +3828,13 @@ defmodule SalixAgent.Tools do
   def grep(args, ctx) do
     {:ok, re} = Regex.compile(required_arg(args, "pattern"))
     prefix = arg(args, "prefix")
-    paths = list_file_paths!(ctx, prefix)
+    {paths, list_notice} = list_file_paths_with_notice!(ctx, prefix)
 
     if length(paths) > @grep_max_files do
       raise "fs.grep: file budget exceeded (maximum #{@grep_max_files} files per request)"
     end
+
+    list_marker = if is_binary(list_notice), do: "[fs.grep truncated: #{list_notice}]", else: nil
 
     initial = %{
       input_bytes_remaining: @grep_max_input_bytes,
@@ -3810,7 +3842,8 @@ defmodule SalixAgent.Tools do
       matches_rev: [],
       match_count: 0,
       output_bytes: 0,
-      truncated?: false
+      truncated?: false,
+      list_marker: list_marker
     }
 
     case Enum.reduce_while(paths, {:ok, initial}, fn path, {:ok, state} ->
@@ -3860,10 +3893,38 @@ defmodule SalixAgent.Tools do
           end
         end
 
+      {:ok, _body, true} ->
+        {:cont, {:ok, state}}
+
+      {:error, reason} ->
+        if (SalixAgent.DriveMount.matches?(path) or
+              SalixAgent.OrganizationDriveMount.matches?(path)) and
+             not grep_skippable_error?(reason) do
+          {:halt, {:error, format_grep_read_error(reason)}}
+        else
+          {:cont, {:ok, state}}
+        end
+
       _ ->
         {:cont, {:ok, state}}
     end
   end
+
+  defp grep_skippable_error?(:not_found), do: true
+  defp grep_skippable_error?(:eisdir), do: true
+
+  defp grep_skippable_error?(reason) when is_binary(reason) do
+    down = String.downcase(String.trim(reason))
+
+    down in ["enoent", "eisdir"] or
+      String.ends_with?(down, ": no such file") or
+      String.ends_with?(down, ": is a directory")
+  end
+
+  defp grep_skippable_error?(_reason), do: false
+
+  defp format_grep_read_error(reason) when is_binary(reason), do: reason
+  defp format_grep_read_error(reason), do: inspect(reason)
 
   defp grep_text_lines(path, body, re, state, line_number) do
     case :binary.match(body, "\n") do
@@ -3900,7 +3961,8 @@ defmodule SalixAgent.Tools do
     line_number_text = Integer.to_string(line_number)
     separator_bytes = if state.match_count == 0, do: 0, else: 1
     match_bytes = byte_size(path) + byte_size(line_number_text) + byte_size(line) + 2
-    marker_bytes = byte_size(@grep_truncated_marker) + 1
+    list_marker_bytes = if state.list_marker, do: byte_size(state.list_marker) + 1, else: 0
+    marker_bytes = byte_size(@grep_truncated_marker) + 1 + list_marker_bytes
 
     if state.output_bytes + separator_bytes + match_bytes + marker_bytes >
          @grep_max_output_bytes do
@@ -3919,24 +3981,71 @@ defmodule SalixAgent.Tools do
   end
 
   defp format_grep_result(state) do
-    matches = state.matches_rev |> Enum.reverse() |> Enum.join("\n")
+    parts =
+      state.matches_rev
+      |> Enum.reverse()
+      |> then(fn list ->
+        if state.truncated?, do: list ++ [@grep_truncated_marker], else: list
+      end)
+      |> then(fn list ->
+        if state.list_marker, do: list ++ [state.list_marker], else: list
+      end)
 
-    if state.truncated? do
-      if matches == "",
-        do: @grep_truncated_marker,
-        else: matches <> "\n" <> @grep_truncated_marker
-    else
-      matches
-    end
+    Enum.join(parts, "\n")
   end
 
   @doc false
   def glob(args, ctx) do
     pattern = required_arg(args, "pattern")
     re = glob_to_regex(pattern)
+    list_prefix = glob_list_prefix(arg(args, "prefix"), pattern)
 
-    matched = Enum.filter(FileBackend.list(ctx, ""), &Regex.match?(re, &1))
-    Enum.join(matched, "\n")
+    {paths, notice} = list_file_paths_with_notice!(ctx, list_prefix)
+    matched = Enum.filter(paths, &Regex.match?(re, &1))
+
+    if is_binary(notice) do
+      Enum.join(matched ++ ["[fs.glob truncated: #{notice}]"], "\n")
+    else
+      Enum.join(matched, "\n")
+    end
+  end
+
+  defp glob_list_prefix(prefix, _pattern) when is_binary(prefix) and prefix != "", do: prefix
+
+  defp glob_list_prefix(_prefix, pattern) when is_binary(pattern) do
+    cond do
+      pattern == "/drive" or String.starts_with?(pattern, "/drive/") ->
+        static_mount_prefix(pattern, "/drive")
+
+      pattern == "/org" or String.starts_with?(pattern, "/org/") ->
+        static_mount_prefix(pattern, "/org")
+
+      true ->
+        ""
+    end
+  end
+
+  defp static_mount_prefix(pattern, mount) do
+    rest =
+      pattern
+      |> String.replace_prefix(mount, "")
+      |> String.trim_leading("/")
+
+    if rest == "" do
+      mount
+    else
+      static_segments =
+        rest
+        |> String.split("/", trim: true)
+        |> Enum.take_while(fn seg ->
+          not String.contains?(seg, ["*", "?", "[", "{"])
+        end)
+
+      case static_segments do
+        [] -> mount
+        segs -> mount <> "/" <> Enum.join(segs, "/")
+      end
+    end
   end
 
   @doc false
@@ -3953,7 +4062,6 @@ defmodule SalixAgent.Tools do
 
   defp web_search_options(args) do
     for key <- [
-          :provider,
           :limit,
           :include_domains,
           :exclude_domains,
@@ -3968,9 +4076,6 @@ defmodule SalixAgent.Tools do
     end
   end
 
-  defp web_search_error(:exa_only_options),
-    do: ~s(web.search: type, include_text, and max_age_hours require provider "exa")
-
   defp web_search_error(reason), do: "web.search: #{reason}"
 
   @doc false
@@ -3981,12 +4086,6 @@ defmodule SalixAgent.Tools do
     opts = Keyword.put(web_search_options(args), :deadline_ms, ctx[:tool_deadline_ms])
 
     case SalixAgent.Tools.Web.search(query, opts) do
-      {:ok, [%{"groundingMetadata" => _} = answer]} ->
-        Jason.encode!(answer)
-
-      {:error, {:grounding, reason}} ->
-        raise "web.search: Google Search Grounding failed (#{inspect(reason)})"
-
       {:ok, results} ->
         results
         |> Enum.map(fn r ->
@@ -4012,19 +4111,55 @@ defmodule SalixAgent.Tools do
     end
   end
 
-  # Minimal glob → regex (`*` = any non-slash run, `**` = anything, `?` = one char).
+  # Minimal glob → regex (`*` = any non-slash run, `**` = anything including zero
+  # directory levels for `/**/`, trailing `/**`, and leading `**/`, `?` = one char).
   defp glob_to_regex(pattern) do
     escaped =
       pattern
+      |> collapse_globstars()
+      |> String.replace("/**/", "\0DSLASH\0")
+      |> replace_trailing_globstar()
+      |> replace_leading_globstar()
       |> String.replace("**", "\0DS\0")
       |> String.replace("*", "\0S\0")
       |> String.replace("?", "\0Q\0")
       |> Regex.escape()
+      |> String.replace("\0DSLASH\0", "(?:/|/.+/)")
+      |> String.replace("\0DTRAIL\0", "(?:/.*)?")
+      |> String.replace("\0DLEAD\0", "(?:.*/)?")
       |> String.replace("\0DS\0", ".*")
       |> String.replace("\0S\0", "[^/]*")
       |> String.replace("\0Q\0", ".")
 
     Regex.compile!("^" <> escaped <> "$")
+  end
+
+  defp collapse_globstars(pattern) do
+    collapsed =
+      pattern
+      |> String.replace("/**/**", "/**")
+      |> replace_leading_double_globstar()
+
+    if collapsed == pattern, do: collapsed, else: collapse_globstars(collapsed)
+  end
+
+  defp replace_leading_double_globstar("**/**/" <> rest), do: "**/" <> rest
+  defp replace_leading_double_globstar(pattern), do: pattern
+
+  defp replace_trailing_globstar(pattern) do
+    if String.ends_with?(pattern, "/**") do
+      binary_part(pattern, 0, byte_size(pattern) - 3) <> "\0DTRAIL\0"
+    else
+      pattern
+    end
+  end
+
+  defp replace_leading_globstar(pattern) do
+    if String.starts_with?(pattern, "**/") do
+      "\0DLEAD\0" <> binary_part(pattern, 3, byte_size(pattern) - 3)
+    else
+      pattern
+    end
   end
 
   defp arg(args, key), do: to_string(raw_arg(args, key) || "")

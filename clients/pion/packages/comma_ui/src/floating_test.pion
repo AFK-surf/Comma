@@ -1394,3 +1394,47 @@ test "pointer_tip_node: tracks pointer along a drawn_off seam, holds exit point 
   debug_assert(t.query(view::Role::Tooltip, label="Click to collapse") is None, "disabled=true hides tooltip immediately on drag start")
   t.dispose()
 }
+
+test "tooltip_rows_bubble: two rows with mouse keycaps measure 54pt tall, align trailing keycaps, and respect left/right lit colors" {
+  let t = ui::Tester::tree(fn(root : view::View) -> Unit {
+    let _ = root.width(view::Live::Is(Some(360.0))).height(view::Live::Is(Some(200.0))).lines_up(view::Live::Is(Some(view::Along::Start)))
+    let _ = root.box(fn(tip : view::View) -> Unit {
+      tooltip_rows_bubble(
+        tip,
+        fn() { 1.0 },
+        fn() {
+          [
+            TooltipRow::{ label: "Chat", keycap: Some(MouseKeycapSide::Left) },
+            TooltipRow::{ label: "Menu", keycap: Some(MouseKeycapSide::Right) },
+          ]
+        },
+        a11y_label=fn() { "Click to chat. Right-click for the menu." },
+      )
+    })
+  }, w=360.0, h=200.0, theme=ui_theme)
+  t.run_shown(300.0)
+  let tip_box = t.get(view::Role::Tooltip, label="Click to chat. Right-click for the menu.")
+  let (_, _, bw, bh) = tip_box.rect
+  debug_assert((bh - 54.0).abs() <= 0.5, "two-row tooltip height must be 54pt, got \{bh}")
+  debug_assert(bw > 50.0 && bw <= tooltip_max_width, "tooltip width within bounds, got \{bw}")
+  // Verify two mouse keycaps (12.15 x 16.2, clipped) and their lit button colors
+  let mut lit_count = 0
+  let mut dim_count = 0
+  let mut lit_xs : Array[Double] = []
+  let lit_col = colors().tooltip_shortcut_text
+  let dim_col = colors().tooltip_shortcut_bg
+  for d in t.drawn() {
+    if d.ground == lit_col && d.w > 4.0 && d.w < 7.0 && d.h > 5.0 && d.h < 8.0 {
+      lit_count = lit_count + 1
+      lit_xs.push(d.x)
+    }
+    if d.ground == dim_col && d.w > 4.0 && d.w < 13.0 && d.h > 5.0 && d.h < 10.0 {
+      dim_count = dim_count + 1
+    }
+  }
+  debug_assert(lit_count == 2, "expected 2 lit mouse button halves (left + right), got \{lit_count}")
+  debug_assert(dim_count == 4, "expected 4 unlit mouse button/palm boxes (2 unlit halves + 2 palms), got \{dim_count}")
+  // Row 1 lit left half must sit to the left of Row 2 lit right half by ~6.58pt
+  debug_assert(lit_xs[1] > lit_xs[0] + 5.0, "right button lit x (\{lit_xs[1]}) must be right of left button lit x (\{lit_xs[0]})")
+  t.dispose()
+}

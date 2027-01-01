@@ -96,12 +96,13 @@ defmodule SalixAgent.SubscriptionStore do
       "credential_revision",
       "refresh_deadline",
       "models_checked_at",
-      "models_revision"
+      "models_revision",
+      "outage_dismissed_epoch"
     ])
     |> Map.merge(%{
       "credential_kind" => "subscription_oauth",
       "provider" => record["source"],
-      "status" => public_status(record["status"])
+      "status" => public_status(record)
     })
     |> Map.put_new("name", record["email"])
     |> Map.put_new("disabled_models", [])
@@ -165,9 +166,20 @@ defmodule SalixAgent.SubscriptionStore do
 
   defp public_model_listing(view), do: view
 
-  defp public_status("ok"), do: "active"
-  defp public_status("login"), do: "reauthorization_required"
-  defp public_status(other), do: other
+  defp public_status(%{"status" => "ok"}), do: "active"
+
+  defp public_status(%{"status" => "login"} = record) do
+    if refresh_claim_active?(record), do: "active", else: "reauthorization_required"
+  end
+
+  defp public_status(%{"status" => other}), do: other
+  defp public_status(_), do: nil
+
+  defp refresh_claim_active?(%{"status" => "login", "refresh_deadline" => deadline})
+       when is_integer(deadline),
+       do: deadline > SystemsClock.system_time(:second)
+
+  defp refresh_claim_active?(_record), do: false
 
   defp public_quota(quota) do
     quota
@@ -281,7 +293,8 @@ defmodule SalixAgent.SubscriptionStore do
                  "expires_at",
                  "cooldown_until",
                  "refresh_deadline",
-                 "reset_attempt"
+                 "reset_attempt",
+                 "outage_dismissed_epoch"
                ])
                |> Map.merge(%{
                  "credential" => "subscription",
@@ -439,6 +452,7 @@ defmodule SalixAgent.SubscriptionStore do
         case update_background(tenant, next, current["version"]) do
           {:ok, _} = ok ->
             if station_effective_status(current) != station_effective_status(next) or
+                 confirmed_signed_out_state?(current) != confirmed_signed_out_state?(next) or
                  current["disabled"] != next["disabled"] or current["models"] != next["models"] do
               notify_profiles_changed(tenant)
             end
@@ -545,12 +559,17 @@ defmodule SalixAgent.SubscriptionStore do
   # A token refresh temporarily claims the row with `status: "login"` and an
   # integer `refresh_deadline`. Treat an active claim as effectively `"ok"` so
   # routine refreshes do not broadcast churn while an actual sign-out
-  # (`status: "login"` with `refresh_deadline: nil`) does.
-  defp station_effective_status(%{"status" => "login", "refresh_deadline" => deadline})
-       when is_integer(deadline),
-       do: "ok"
+  # (`status: "login"` with `refresh_deadline: nil`) or expired claim recovery does.
+  defp station_effective_status(%{"status" => "login"} = record) do
+    if refresh_claim_active?(record), do: "ok", else: "login"
+  end
 
   defp station_effective_status(record), do: record["status"]
+
+  defp confirmed_signed_out_state?(%{"status" => "login"} = record),
+    do: is_nil(record["refresh_deadline"])
+
+  defp confirmed_signed_out_state?(_record), do: false
 
   defp notify_profiles_changed(tenant) do
     if Process.get(@defer_profiles_notify_key) == tenant do
@@ -571,6 +590,51 @@ defmodule SalixAgent.SubscriptionStore do
       {:error, reason} -> Repo.rollback(reason)
     end
   end
+
+  @candidate_scan 200
+
+  @doc """
+  Enabled device runtime subscription bindings for `tenant` and `group_id`
+  matching `account_ids`. Returns `{:ok, [{account_id, device_id}, ...]}` as a
+  bounded read-only lookup safe outside transactions.
+  """
+  def bound_device_accounts(tenant, group_id, account_ids)
+      when is_binary(tenant) and tenant != "" and is_binary(group_id) and group_id != "" and
+             is_list(account_ids) do
+    ids =
+      account_ids
+      |> Enum.filter(&(is_binary(&1) and &1 != ""))
+      |> Enum.uniq()
+      |> Enum.take(@candidate_scan)
+
+    if ids == [] do
+      {:ok, []}
+    else
+      case query(
+             """
+             SELECT DISTINCT account_id, device_id
+             FROM runtime_subscription_bindings
+             WHERE tenant_id=$1
+               AND group_id=$2
+               AND workload_id IS NULL
+               AND account_id = ANY($3::text[])
+               AND enabled=true
+               AND device_id IS NOT NULL
+             ORDER BY account_id, device_id
+             LIMIT #{@candidate_scan}
+             """,
+             [tenant, group_id, ids]
+           ) do
+        {:ok, %{rows: rows}} ->
+          {:ok, Enum.map(rows, fn [account_id, device_id] -> {account_id, device_id} end)}
+
+        error ->
+          error
+      end
+    end
+  end
+
+  def bound_device_accounts(_tenant, _group_id, _account_ids), do: {:ok, []}
 
   def list_bindings(tenant, account_id, after_id \\ 0) do
     with true <- is_integer(after_id) and after_id >= 0,
@@ -984,30 +1048,235 @@ defmodule SalixAgent.SubscriptionStore do
   # `catalog_model`: the catalog id served; an account that turned it off is skipped.
   # A tenant's accounts of one provider are few: all are read, and the
   # Profiles' pool (SalixAgent.Profiles, the one a station runs) orders them.
-  @candidate_scan 200
 
   @doc "Whether a subscription account is enabled and effectively signed in (including an active refresh claim)."
-  def effective_ok?(%{"credential" => "subscription", "disabled" => false, "status" => "ok"}),
-    do: true
-
-  def effective_ok?(%{
-        "credential" => "subscription",
-        "disabled" => false,
-        "status" => "login",
-        "refresh_deadline" => deadline
-      })
-      when is_integer(deadline),
-      do: deadline > SystemsClock.system_time(:second)
+  def effective_ok?(%{"credential" => "subscription", "disabled" => false} = record),
+    do: record["status"] == "ok" or refresh_claim_active?(record)
 
   def effective_ok?(_record), do: false
 
   @doc """
-  Whether any enabled, effectively signed-in subscription account of `provider`
-  (optionally restricted to `only`) serves `model` / `catalog_model`.
+  Unprojected enabled cloud subscriptions of `tenant` that are confirmed signed
+  out (`status == "login"` and `refresh_deadline IS NULL`, excluding CMFT
+  station-managed accounts). Bounded to #{@candidate_scan} rows ordered by id.
   """
-  def effective_candidates?(tenant, provider, model \\ nil, only \\ nil, catalog_model \\ nil)
+  def confirmed_signed_out_subscriptions(tenant) when is_binary(tenant) and tenant != "" do
+    sql = """
+    SELECT value,version FROM subscription_accounts
+    WHERE tenant_id=$1
+      AND value->>'credential'='subscription'
+      AND value->>'disabled'='false'
+      AND COALESCE(value->>'managed_by', '') != 'cmft_station'
+      AND value->>'status'='login'
+      AND value->>'refresh_deadline' IS NULL
+    ORDER BY id LIMIT #{@candidate_scan}
+    """
 
-  def effective_candidates?(tenant, provider, model, only, catalog_model)
+    with {:ok, %{rows: rows}} <- query(sql, [tenant]) do
+      {:ok, Enum.map(rows, fn [value, version] -> Map.put(value, "version", version) end)}
+    end
+  end
+
+  def confirmed_signed_out_subscriptions(_tenant), do: {:ok, []}
+
+  @doc """
+  Scans at most `page_size` rows in primary-key `(tenant_id, id)` order after
+  `cursor` (or from the start when `cursor` is `nil`) and recovers up to `limit`
+  enabled cloud subscription rows stuck in an expired refresh claim
+  (`status == "login"` with integer `refresh_deadline <= now`).
+
+  Never scans past `page_size` rows, never touches confirmed sign-outs
+  (`refresh_deadline IS NULL`) or active in-flight claims (`refresh_deadline > now`),
+  and advances `next_cursor` even when 0 rows match (wrapping to `nil` at end of table).
+  """
+  def recover_expired_refresh_claims(cursor \\ nil, page_size \\ 200, limit \\ 20)
+      when (is_nil(cursor) or
+              (is_tuple(cursor) and tuple_size(cursor) == 2 and is_binary(elem(cursor, 0)) and
+                 is_binary(elem(cursor, 1)))) and
+             is_integer(page_size) and page_size > 0 and is_integer(limit) and limit > 0 do
+    now = SystemsClock.system_time(:second)
+    suffix = id()
+    {sql, params} = recover_expired_refresh_claims_query(cursor, page_size, now, limit, suffix)
+
+    case query(sql, params) do
+      {:ok, %{rows: rows}} ->
+        {scanned, last_tenant, last_id} =
+          case rows do
+            [[count, lt, lid | _] | _] -> {count || 0, lt, lid}
+            _ -> {0, nil, nil}
+          end
+
+        recovered =
+          rows
+          |> Enum.flat_map(fn
+            [_, _, _, tenant, account_id] when is_binary(tenant) and is_binary(account_id) ->
+              [{tenant, account_id}]
+
+            _ ->
+              []
+          end)
+          |> Enum.sort()
+
+        recovered
+        |> Enum.map(&elem(&1, 0))
+        |> Enum.uniq()
+        |> Enum.each(&notify_profiles_changed/1)
+
+        next_cursor =
+          cond do
+            length(recovered) >= limit ->
+              List.last(recovered)
+
+            scanned >= page_size and is_binary(last_tenant) and is_binary(last_id) ->
+              {last_tenant, last_id}
+
+            true ->
+              nil
+          end
+
+        {:ok, %{recovered: recovered, next_cursor: next_cursor, scanned: scanned}}
+
+      error ->
+        error
+    end
+  end
+
+  @doc false
+  def recover_expired_refresh_claims_query(nil, page_size, now, limit, suffix) do
+    sql = """
+    WITH page AS MATERIALIZED (
+      SELECT tenant_id, id, value
+      FROM subscription_accounts
+      ORDER BY tenant_id, id
+      LIMIT $1
+    ),
+    page_meta AS (
+      SELECT count(*)::bigint AS scanned,
+             (SELECT tenant_id FROM page ORDER BY tenant_id DESC, id DESC LIMIT 1) AS last_tenant_id,
+             (SELECT id FROM page ORDER BY tenant_id DESC, id DESC LIMIT 1) AS last_id
+      FROM page
+    ),
+    stale_candidates AS (
+      SELECT tenant_id, id
+      FROM page
+      WHERE value->>'credential'='subscription'
+        AND value->>'disabled'='false'
+        AND value->>'status'='login'
+        AND COALESCE(value->>'managed_by', '') != 'cmft_station'
+        AND NULLIF(value->>'refresh_deadline', '') IS NOT NULL
+        AND (value->>'refresh_deadline') ~ '^[0-9]+$'
+        AND (value->>'refresh_deadline')::bigint <= $2
+      ORDER BY tenant_id, id
+      LIMIT $3
+    ),
+    stale AS (
+      SELECT a.tenant_id, a.id, a.version
+      FROM stale_candidates c
+      JOIN subscription_accounts a
+        ON a.tenant_id = c.tenant_id AND a.id = c.id
+      FOR UPDATE OF a SKIP LOCKED
+    ),
+    updated AS (
+      UPDATE subscription_accounts a
+      SET value = (a.value - 'refresh_deadline') || '{"status":"ok"}'::jsonb,
+          version = split_part(a.version, '.', 1) || '.' || $4,
+          next_poll_at = now()
+      FROM stale
+      WHERE a.tenant_id = stale.tenant_id
+        AND a.id = stale.id
+        AND a.version = stale.version
+        AND a.value->>'credential'='subscription'
+        AND a.value->>'disabled'='false'
+        AND a.value->>'status'='login'
+        AND COALESCE(a.value->>'managed_by', '') != 'cmft_station'
+        AND NULLIF(a.value->>'refresh_deadline', '') IS NOT NULL
+        AND (a.value->>'refresh_deadline') ~ '^[0-9]+$'
+        AND (a.value->>'refresh_deadline')::bigint <= $2
+      RETURNING a.tenant_id, a.id
+    )
+    SELECT m.scanned, m.last_tenant_id, m.last_id, u.tenant_id, u.id
+    FROM page_meta m
+    LEFT JOIN updated u ON true
+    """
+
+    {sql, [page_size, now, limit, suffix]}
+  end
+
+  def recover_expired_refresh_claims_query(
+        {cursor_tenant, cursor_id},
+        page_size,
+        now,
+        limit,
+        suffix
+      ) do
+    sql = """
+    WITH page AS MATERIALIZED (
+      SELECT tenant_id, id, value
+      FROM subscription_accounts
+      WHERE (tenant_id, id) > ($1::text, $2::text)
+      ORDER BY tenant_id, id
+      LIMIT $3
+    ),
+    page_meta AS (
+      SELECT count(*)::bigint AS scanned,
+             (SELECT tenant_id FROM page ORDER BY tenant_id DESC, id DESC LIMIT 1) AS last_tenant_id,
+             (SELECT id FROM page ORDER BY tenant_id DESC, id DESC LIMIT 1) AS last_id
+      FROM page
+    ),
+    stale_candidates AS (
+      SELECT tenant_id, id
+      FROM page
+      WHERE value->>'credential'='subscription'
+        AND value->>'disabled'='false'
+        AND value->>'status'='login'
+        AND COALESCE(value->>'managed_by', '') != 'cmft_station'
+        AND NULLIF(value->>'refresh_deadline', '') IS NOT NULL
+        AND (value->>'refresh_deadline') ~ '^[0-9]+$'
+        AND (value->>'refresh_deadline')::bigint <= $4
+      ORDER BY tenant_id, id
+      LIMIT $5
+    ),
+    stale AS (
+      SELECT a.tenant_id, a.id, a.version
+      FROM stale_candidates c
+      JOIN subscription_accounts a
+        ON a.tenant_id = c.tenant_id AND a.id = c.id
+      FOR UPDATE OF a SKIP LOCKED
+    ),
+    updated AS (
+      UPDATE subscription_accounts a
+      SET value = (a.value - 'refresh_deadline') || '{"status":"ok"}'::jsonb,
+          version = split_part(a.version, '.', 1) || '.' || $6,
+          next_poll_at = now()
+      FROM stale
+      WHERE a.tenant_id = stale.tenant_id
+        AND a.id = stale.id
+        AND a.version = stale.version
+        AND a.value->>'credential'='subscription'
+        AND a.value->>'disabled'='false'
+        AND a.value->>'status'='login'
+        AND COALESCE(a.value->>'managed_by', '') != 'cmft_station'
+        AND NULLIF(a.value->>'refresh_deadline', '') IS NOT NULL
+        AND (a.value->>'refresh_deadline') ~ '^[0-9]+$'
+        AND (a.value->>'refresh_deadline')::bigint <= $4
+      RETURNING a.tenant_id, a.id
+    )
+    SELECT m.scanned, m.last_tenant_id, m.last_id, u.tenant_id, u.id
+    FROM page_meta m
+    LEFT JOIN updated u ON true
+    """
+
+    {sql, [cursor_tenant, cursor_id, page_size, now, limit, suffix]}
+  end
+
+  @doc """
+  Enabled, non-CMFT cloud subscription records of `tenant` for `provider` that
+  are effectively signed in (`status == "ok"` or active `refresh_deadline > now`).
+  Bounded to #{@candidate_scan} rows ordered by id.
+  """
+  def effective_subscriptions(tenant, provider, only \\ nil)
+
+  def effective_subscriptions(tenant, provider, only)
       when is_binary(tenant) and tenant != "" and is_binary(provider) and provider != "" do
     now = SystemsClock.system_time(:second)
 
@@ -1015,6 +1284,7 @@ defmodule SalixAgent.SubscriptionStore do
     SELECT value,version FROM subscription_accounts a
     WHERE tenant_id=$1 AND value->>'source'=$2
       AND value->>'credential'='subscription' AND value->>'disabled'='false'
+      AND COALESCE(value->>'managed_by', '') != 'cmft_station'
       AND (value->>'status'='ok'
         OR (value->>'status'='login'
           AND NULLIF(value->>'refresh_deadline', '') IS NOT NULL
@@ -1023,13 +1293,26 @@ defmodule SalixAgent.SubscriptionStore do
     ORDER BY a.id LIMIT #{@candidate_scan}
     """
 
-    case query(sql, [tenant, provider, only, now]) do
-      {:ok, %{rows: rows}} ->
-        records =
-          Enum.map(rows, fn [v, version] ->
-            v |> Map.put("version", version) |> Map.put("status", "ok")
-          end)
+    with {:ok, %{rows: rows}} <- query(sql, [tenant, provider, only, now]) do
+      {:ok,
+       Enum.map(rows, fn [v, version] ->
+         v |> Map.put("version", version) |> Map.put("status", "ok")
+       end)}
+    end
+  end
 
+  def effective_subscriptions(_tenant, _provider, _only), do: {:ok, []}
+
+  @doc """
+  Whether any enabled, effectively signed-in cloud subscription account of `provider`
+  (optionally restricted to `only`) serves `model` / `catalog_model`.
+  """
+  def effective_candidates?(tenant, provider, model \\ nil, only \\ nil, catalog_model \\ nil)
+
+  def effective_candidates?(tenant, provider, model, only, catalog_model)
+      when is_binary(tenant) and tenant != "" and is_binary(provider) and provider != "" do
+    case effective_subscriptions(tenant, provider, only) do
+      {:ok, records} ->
         if is_nil(model) and is_nil(catalog_model) do
           records != []
         else

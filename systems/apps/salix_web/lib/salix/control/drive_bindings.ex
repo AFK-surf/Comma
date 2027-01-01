@@ -77,9 +77,24 @@ defmodule Salix.Control.DriveBindings do
          network: rec["network"],
          space: rec["space"],
          token: rec["api_key"],
+         source: rec["source"],
+         sync_org_id: rec["sync_org_id"],
          req_options: SystemsRuntime.get_env(:salix_web, :drive_req_options, [])
        }}
     end
+  end
+
+  @doc """
+  Resolves the effective control-plane `base_url` for `rec` (its own `base_url`,
+  else the tenant's or deployment's `DriveSettings`), distinguishing
+  `:not_configured` from a transient `:unavailable` store read.
+  """
+  @spec effective_base_url(String.t(), map()) ::
+          {:ok, String.t()} | {:error, :not_configured | :unavailable}
+  def effective_base_url(group_id, rec) when is_binary(group_id) and is_map(rec) do
+    base_url(group_id, rec)
+  rescue
+    _exception -> {:error, :unavailable}
   end
 
   @doc """
@@ -93,15 +108,76 @@ defmodule Salix.Control.DriveBindings do
   """
   def put(group_id, attrs) when is_binary(group_id) do
     attrs = if is_map(attrs), do: attrs, else: %{}
-    current = read_record(group_id) || %{}
 
-    api_key = text(attrs, current, "api_key")
+    cond do
+      attrs["if_comma_enabled"] == true ->
+        transact_comma_put(group_id, :comma_enabled, attrs)
+
+      attrs["if_comma_source"] == true ->
+        transact_comma_put(group_id, :comma_source, attrs)
+
+      true ->
+        current = read_record(group_id) || %{}
+
+        with {:ok, rec} <- build_record(group_id, attrs, current) do
+          {:ok, _stored} = Data.put(group_id, rec)
+          {:ok, binding_json(rec)}
+        end
+    end
+  rescue
+    _exception -> {:error, :unavailable}
+  end
+
+  defp transact_comma_put(group_id, mode, attrs) do
+    case Data.transact_comma_put(group_id, mode, &build_record(group_id, attrs, &1)) do
+      {:ok, stored} -> {:ok, binding_json(stored)}
+      {:error, {:validation, err}} -> {:error, err}
+      {:error, :unavailable} -> {:error, :unavailable}
+      {:error, :operator_owned} -> {:error, :operator_owned}
+    end
+  end
+
+  defp build_record(group_id, attrs, current) do
+    cond do
+      Map.has_key?(attrs, "if_api_key") and
+          (not Store.present?(attrs["if_api_key"]) or current["api_key"] != attrs["if_api_key"]) ->
+        {:error, :stale_api_key}
+
+      attrs["if_not_exists"] == true and current != %{} ->
+        {:error, :concurrent_binding_update}
+
+      Map.has_key?(attrs, "if_prev_api_key_id") and
+          (current == %{} or
+             String.trim(to_string(current["api_key_id"] || "")) !=
+               String.trim(to_string(attrs["if_prev_api_key_id"] || ""))) ->
+        {:error, :concurrent_binding_update}
+
+      Map.has_key?(attrs, "if_prev_sync_org_id") and
+          (current == %{} or
+             String.trim(to_string(current["sync_org_id"] || "")) !=
+               String.trim(to_string(attrs["if_prev_sync_org_id"] || ""))) ->
+        {:error, :concurrent_binding_update}
+
+      Map.has_key?(attrs, "if_prev_org_slug") and
+          (current == %{} or
+             String.trim(to_string(current["org_slug"] || "")) !=
+               String.trim(to_string(attrs["if_prev_org_slug"] || ""))) ->
+        {:error, :concurrent_binding_update}
+
+      true ->
+        do_build_record(group_id, attrs, current)
+    end
+  end
+
+  defp do_build_record(group_id, attrs, current) do
+    invalidate_comma_key? =
+      attrs["invalidate_comma_key"] == true and attrs["if_comma_enabled"] == true and
+        text(attrs, current, "source", "manual") == "comma"
+
+    api_key = if invalidate_comma_key?, do: "", else: text(attrs, current, "api_key")
     org_slug = text(attrs, current, "org_slug")
-    network = text(attrs, current, "network", @default_network)
-    space = text(attrs, current, "space", @default_space)
-    base_url_input = text(attrs, current, "base_url")
-    api_key_id = text(attrs, current, "api_key_id")
-    retired_key_ids = retired_key_ids(attrs, current)
+    sync_org_id = text(attrs, current, "sync_org_id")
+    api_key_id = if invalidate_comma_key?, do: "", else: text(attrs, current, "api_key_id")
     source = text(attrs, current, "source", "manual")
 
     enabled =
@@ -109,31 +185,84 @@ defmodule Salix.Control.DriveBindings do
         do: attrs["enabled"] != false,
         else: current["enabled"] != false
 
-    with :ok <- required(api_key, "api_key"),
+    {network, space} =
+      if attrs["fill_defaults"] == true do
+        {
+          if(Store.present?(current["network"]), do: current["network"], else: @default_network),
+          if(Store.present?(current["space"]), do: current["space"], else: @default_space)
+        }
+      else
+        {
+          text(attrs, current, "network", @default_network),
+          text(attrs, current, "space", @default_space)
+        }
+      end
+
+    retired_key_ids =
+      if invalidate_comma_key? do
+        current_key_id = String.trim(to_string(current["api_key_id"] || ""))
+
+        attrs_with_retired =
+          if current_key_id != "" do
+            Map.update(
+              attrs,
+              "add_retired_key_ids",
+              [current_key_id],
+              &[current_key_id | List.wrap(&1)]
+            )
+          else
+            attrs
+          end
+
+        retired_key_ids(attrs_with_retired, current, "")
+      else
+        retired_key_ids(attrs, current, api_key_id)
+      end
+
+    with {:ok, base_url_input} <- resolve_base_url_input(group_id, attrs, current),
+         :ok <- if(invalidate_comma_key?, do: :ok, else: required(api_key, "api_key")),
          :ok <- required(org_slug, "org_slug"),
          :ok <- label(org_slug, "org_slug"),
          :ok <- label(network, "network"),
          :ok <- required(space, "space"),
          :ok <- source_known(source),
          {:ok, base_url} <- optional_base_url(base_url_input) do
-      rec = %{
-        "base_url" => base_url,
-        "org_slug" => org_slug,
-        "network" => network,
-        "space" => space,
-        "api_key" => api_key,
-        "api_key_id" => api_key_id,
-        "retired_key_ids" => retired_key_ids,
-        "source" => source,
-        "enabled" => enabled,
-        "updated_at" => Store.now()
-      }
-
-      {:ok, _stored} = Data.put(group_id, rec)
-      {:ok, binding_json(rec)}
+      {:ok,
+       %{
+         "base_url" => base_url,
+         "org_slug" => org_slug,
+         "sync_org_id" => sync_org_id,
+         "network" => network,
+         "space" => space,
+         "api_key" => api_key,
+         "api_key_id" => api_key_id,
+         "retired_key_ids" => retired_key_ids,
+         "source" => source,
+         "enabled" => enabled,
+         "updated_at" => Store.now()
+       }}
     end
-  rescue
-    _exception -> {:error, :unavailable}
+  end
+
+  defp resolve_base_url_input(group_id, %{"fill_defaults" => true} = attrs, current) do
+    if Store.present?(current["base_url"]) do
+      {:ok, String.trim(current["base_url"])}
+    else
+      case effective_base_url(group_id, current) do
+        {:ok, _resolved} ->
+          {:ok, ""}
+
+        {:error, :not_configured} ->
+          {:ok, String.trim(to_string(attrs["default_base_url"] || ""))}
+
+        {:error, :unavailable} ->
+          {:error, :unavailable}
+      end
+    end
+  end
+
+  defp resolve_base_url_input(_group_id, attrs, current) do
+    {:ok, text(attrs, current, "base_url")}
   end
 
   def delete(group_id) when is_binary(group_id) do
@@ -146,16 +275,20 @@ defmodule Salix.Control.DriveBindings do
     if Store.present?(rec["base_url"]) do
       {:ok, rec["base_url"]}
     else
-      tenant_id =
-        case Groups.get(group_id) do
-          {:ok, group} -> group["tenant_id"]
-          _ -> nil
+      with {:ok, tenant_id} <- resolve_group_tenant_id(group_id) do
+        case DriveSettings.get(tenant_id) do
+          {:ok, %{"base_url" => base_url}} -> {:ok, base_url}
+          {:error, _} = error -> error
         end
-
-      case DriveSettings.get(tenant_id) do
-        {:ok, %{"base_url" => base_url}} -> {:ok, base_url}
-        {:error, _} = error -> error
       end
+    end
+  end
+
+  defp resolve_group_tenant_id(group_id) do
+    case Groups.get(group_id) do
+      {:ok, group} -> {:ok, group["tenant_id"]}
+      {:error, :not_found} -> {:ok, nil}
+      {:error, _reason} -> {:error, :unavailable}
     end
   end
 
@@ -188,14 +321,41 @@ defmodule Salix.Control.DriveBindings do
     end
   end
 
-  # Non-blank strings, in order, without repeats; the stored list unless the
-  # caller names one.
-  defp retired_key_ids(attrs, current) do
-    value =
-      if Map.has_key?(attrs, "retired_key_ids"),
-        do: attrs["retired_key_ids"],
-        else: current["retired_key_ids"]
+  # Non-blank strings, in order, without repeats; explicit `retired_key_ids`
+  # replaces the stored list, while `add_retired_key_ids` /
+  # `remove_retired_key_ids` and key rotation operate on the locked row's list.
+  defp retired_key_ids(attrs, current, new_api_key_id) do
+    if Map.has_key?(attrs, "retired_key_ids") do
+      normalize_retired_list(attrs["retired_key_ids"])
+    else
+      current_retired = normalize_retired_list(current["retired_key_ids"])
+      current_key_id = String.trim(to_string(current["api_key_id"] || ""))
 
+      rotated =
+        if Store.present?(current_key_id) and Store.present?(new_api_key_id) and
+             current_key_id != new_api_key_id,
+           do: [current_key_id],
+           else: []
+
+      added = normalize_retired_list(attrs["add_retired_key_ids"])
+      removed = MapSet.new(normalize_retired_list(attrs["remove_retired_key_ids"]))
+      deferred_set = MapSet.new(normalize_retired_list(attrs["defer_retired_key_ids"]))
+
+      base =
+        (current_retired ++ rotated ++ added)
+        |> Enum.uniq()
+        |> Enum.reject(&(&1 == new_api_key_id or MapSet.member?(removed, &1)))
+
+      if MapSet.size(deferred_set) == 0 do
+        base
+      else
+        {to_back, keep_front} = Enum.split_with(base, &MapSet.member?(deferred_set, &1))
+        keep_front ++ to_back
+      end
+    end
+  end
+
+  defp normalize_retired_list(value) do
     value
     |> List.wrap()
     |> Enum.map(&String.trim(to_string(&1 || "")))
@@ -240,6 +400,7 @@ defmodule Salix.Control.DriveBindings do
       "retired_key_ids" => List.wrap(rec["retired_key_ids"]),
       "base_url" => rec["base_url"] || "",
       "org_slug" => rec["org_slug"] || "",
+      "sync_org_id" => rec["sync_org_id"] || "",
       "network" => rec["network"] || "",
       "space" => rec["space"] || "",
       "source" => rec["source"] || "",

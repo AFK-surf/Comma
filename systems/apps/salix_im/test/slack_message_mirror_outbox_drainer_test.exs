@@ -4,7 +4,7 @@ defmodule SalixIM.SlackMessageMirrorOutboxDrainerTest do
   @moduledoc """
   The outbox drainer against the real outbox table and a scripted writer.
 
-  The property from `tla/salix/SlackMirrorOutbox.tla` that code has to keep:
+  The durability invariant the code has to keep:
   a row is deleted only after the write was acknowledged, and a failed write
   leaves every row of the batch in place.
   """

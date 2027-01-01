@@ -33,6 +33,7 @@ defmodule SalixStore.DriveBindings do
     schema "drive_bindings" do
       field(:base_url, :string)
       field(:org_slug, :string)
+      field(:sync_org_id, :string)
       field(:network, :string)
       field(:space, :string)
       field(:api_key, :string, redact: true)
@@ -64,6 +65,7 @@ defmodule SalixStore.DriveBindings do
            [
              :base_url,
              :org_slug,
+             :sync_org_id,
              :network,
              :space,
              :api_key,
@@ -82,6 +84,132 @@ defmodule SalixStore.DriveBindings do
     {:ok, to_record(row)}
   end
 
+  @doc """
+  Atomically creates or updates the binding of `group_id` under a row lock
+  without overwriting operator-owned or disabled rows.
+
+    * `:comma_enabled` requires any existing row to have `source == "comma"`
+      and `enabled != false`.
+    * `:comma_source` requires any existing row to have `source == "comma"`
+      (preserving `enabled` as stored).
+
+  When no row exists yet, inserts with `on_conflict: :nothing` and re-checks
+  under `FOR UPDATE` if a concurrent writer inserted first.
+  """
+  @spec transact_comma_put(
+          String.t(),
+          :comma_enabled | :comma_source,
+          (map() -> {:ok, map()} | {:error, term()})
+        ) :: {:ok, map()} | {:error, :operator_owned | :unavailable | {:validation, term()}}
+  def transact_comma_put(group_id, mode, build_fn)
+      when is_binary(group_id) and mode in [:comma_enabled, :comma_source] and
+             is_function(build_fn, 1) do
+    Repo.transaction(fn ->
+      case Repo.one(from(r in Row, where: r.group_id == ^group_id, lock: "FOR UPDATE")) do
+        %Row{} = current_row ->
+          update_existing_comma_row(group_id, current_row, mode, build_fn)
+
+        nil ->
+          insert_new_comma_row(group_id, mode, build_fn, 0)
+      end
+    end)
+  end
+
+  defp allowed_comma_row?(%Row{source: "comma", enabled: enabled}, :comma_enabled),
+    do: enabled != false
+
+  defp allowed_comma_row?(%Row{source: "comma"}, :comma_source), do: true
+  defp allowed_comma_row?(_row, _mode), do: false
+
+  defp update_existing_comma_row(group_id, current_row, mode, build_fn) do
+    unless allowed_comma_row?(current_row, mode) do
+      Repo.rollback(:operator_owned)
+    end
+
+    case build_fn.(to_record(current_row)) do
+      {:ok, rec} ->
+        row = from_record(group_id, rec)
+
+        {1, _} =
+          Repo.update_all(
+            from(r in Row, where: r.group_id == ^group_id),
+            [
+              set: [
+                base_url: row.base_url,
+                org_slug: row.org_slug,
+                sync_org_id: row.sync_org_id,
+                network: row.network,
+                space: row.space,
+                api_key: row.api_key,
+                api_key_id: row.api_key_id,
+                retired_key_ids: row.retired_key_ids,
+                source: row.source,
+                enabled: row.enabled,
+                updated_at: row.updated_at
+              ]
+            ],
+            log: false
+          )
+
+        to_record(row)
+
+      {:error, :unavailable} ->
+        Repo.rollback(:unavailable)
+
+      {:error, err} ->
+        Repo.rollback({:validation, err})
+    end
+  end
+
+  defp insert_new_comma_row(group_id, mode, build_fn, attempt) when attempt < 2 do
+    case build_fn.(%{}) do
+      {:ok, rec} ->
+        row = from_record(group_id, rec)
+
+        entry = %{
+          group_id: row.group_id,
+          base_url: row.base_url,
+          org_slug: row.org_slug,
+          sync_org_id: row.sync_org_id,
+          network: row.network,
+          space: row.space,
+          api_key: row.api_key,
+          api_key_id: row.api_key_id,
+          retired_key_ids: row.retired_key_ids,
+          source: row.source,
+          enabled: row.enabled,
+          updated_at: row.updated_at
+        }
+
+        case Repo.insert_all(Row, [entry],
+               on_conflict: :nothing,
+               conflict_target: [:group_id],
+               log: false
+             ) do
+          {1, _} ->
+            to_record(row)
+
+          {0, _} ->
+            case Repo.one(from(r in Row, where: r.group_id == ^group_id, lock: "FOR UPDATE")) do
+              %Row{} = winner ->
+                update_existing_comma_row(group_id, winner, mode, build_fn)
+
+              nil ->
+                insert_new_comma_row(group_id, mode, build_fn, attempt + 1)
+            end
+        end
+
+      {:error, :unavailable} ->
+        Repo.rollback(:unavailable)
+
+      {:error, err} ->
+        Repo.rollback({:validation, err})
+    end
+  end
+
+  defp insert_new_comma_row(_group_id, _mode, _build_fn, _attempt),
+    do: Repo.rollback(:operator_owned)
+
   @spec delete(String.t()) :: :ok
   def delete(group_id) when is_binary(group_id) do
     Row |> where([r], r.group_id == ^group_id) |> Repo.delete_all()
@@ -94,6 +222,7 @@ defmodule SalixStore.DriveBindings do
       "group_id" => row.group_id,
       "base_url" => row.base_url || "",
       "org_slug" => row.org_slug,
+      "sync_org_id" => row.sync_org_id || "",
       "network" => row.network,
       "space" => row.space,
       "api_key" => row.api_key,
@@ -111,6 +240,7 @@ defmodule SalixStore.DriveBindings do
       group_id: group_id,
       base_url: record["base_url"] || "",
       org_slug: record["org_slug"],
+      sync_org_id: record["sync_org_id"] || "",
       network: record["network"],
       space: record["space"],
       api_key: record["api_key"],

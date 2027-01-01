@@ -8,9 +8,13 @@ defmodule SalixAgent.TaskModel do
     * The value is a catalog choice, or the platform model of the `worker`
       tier (`%{"kind" => "platform", "tier" => "worker"}`, Comma's built-in
       model).
-    * A Group that has set none, or cleared it, leaves a Task's model to its
-      Worker: the platform model, unless the Worker has its own (a
-      BridgeForTeams Worker configured in the dashboard).
+    * Tasks without an explicit model resolve this value dynamically on each
+      Worker round (`SalixAgent.AgentModel.worker_session_choice/2`), so
+      changing `default_task_model` applies immediately on the next round.
+    * A Group that has set none, or cleared it, leaves a non-default custom
+      Worker its own `model`, else uses the product/organization default,
+      else falls back to the TaskAgent's own `model` or the platform `worker`
+      default.
 
   The choice is checked when it is set, as an Agent's `model` is; a catalog
   model that later leaves the catalog fails the Task's rounds, not its
@@ -39,13 +43,15 @@ defmodule SalixAgent.TaskModel do
   end
 
   @doc "The default Task model a Group record holds, or nil."
-  @spec of_group(map()) :: map() | nil
+  @spec of_group(map() | term()) :: map() | nil
   def of_group(group) when is_map(group) do
     value = group[@field]
-    if valid?(value), do: value
+    if valid_default?(value), do: value
   end
 
-  @doc "Whether `value` is a stored default Task model."
+  def of_group(_group), do: nil
+
+  @doc "Whether `value` is a stored Group default Task model."
   def valid?(@platform), do: true
 
   # The platform Router mark belongs to Routers only (`SalixAgent.PlatformRouter`).
@@ -53,6 +59,15 @@ defmodule SalixAgent.TaskModel do
     do: ModelChoice.value?(value) and not ModelChoice.platform?(value)
 
   def valid?(_value), do: false
+
+  @doc """
+  Whether `value` is a valid effective default Task model: any stored Group
+  default (`valid?/1`) or a routed platform `worker` choice returned by a
+  product/organization default.
+  """
+  @spec valid_default?(term()) :: boolean()
+  def valid_default?(value),
+    do: valid?(value) or SalixAgent.PlatformModels.routed_model?(value)
 
   @doc """
   Check a requested default Task model and answer the value to store: a

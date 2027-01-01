@@ -194,10 +194,9 @@ pub fn choice_list_node(
 /// 20%), then `title` (`text-sm font-medium text-primary`) and `subtitle` (`text-sm text-tertiary`), `gap-lg`. Always
 /// there and taking no press; seen while `active` (opacity 0 → 1, scale 0.97 → 1 over feedback-out on smooth-out).
 /// Read out a status named `title` while active. The node.
-pub fn drop_overlay_node(parent : view::View, active : () -> Bool, title : () -> String, subtitle : () -> String) -> view::View {
+pub fn drop_overlay_node(parent : view::View, active : () -> Bool, title : () -> String, subtitle : () -> String, corner~ : Double = comma_tokens::radius_3xl - comma_tokens::space_md) -> view::View {
   parent.box(fn(o : view::View) -> Unit {
     let e = eased_by(o, active, comma_tokens::ms_feedback_out, comma_tokens::ease_smooth_out)
-    let corner = comma_tokens::radius_3xl - comma_tokens::space_md
     let _ = o
     .over(view::Live::Is(true), edges=(Some(comma_tokens::space_md), Some(comma_tokens::space_md), Some(comma_tokens::space_md), Some(comma_tokens::space_md)))
     .points(view::Live::Is(false))

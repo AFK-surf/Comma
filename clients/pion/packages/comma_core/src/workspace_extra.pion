@@ -86,6 +86,10 @@ pub enum ExtraCmd {
   DismissCreditWarning
   // Watches (true) or stops watching (false) credit warnings for the active workspace (`useCreditWarning.ts`).
   WatchCreditWarning(Bool)
+  // The current workspace's provider warning read, unless it was within so many ms (provider_warning.pion); its notice
+  // closed for one sign-out (the profile, its epoch), if that is the one it has.
+  ReadProviderWarning(Int64)
+  DismissProviderWarning(String, String)
   // (name, colour, description)
   CreateLabel(String, String, String)
   // (label, name, colour, description)
@@ -118,6 +122,9 @@ pub enum ExtraCmd {
   MoreShared
   // The next page of profiles (models.ts `models.moreProfiles`): read only while a page said there is one.
   MoreProfiles
+  // A profile to sign in again looked for (profile_find.pion): the ask's number, the workspace it was asked in, the
+  // profile's id ("" any), and the source whose first plan that was signed out is wanted without one.
+  FindProfile(Int, String, String, String)
   // A briefing setting: member, schedule, auto_sources, time (`HH:MM`), source:<connection> ("true" or "false").
   SetBriefing(String, String)
   // The owner's automatic proactive messages turned on or off (recommendations.ts `proactive.set`).
@@ -249,6 +256,10 @@ enum ExtraReq {
   OfferProfile
   Summary(String, Int)
   Plans(Int)
+  // (workspace, ws_epoch, the changes of the warning it was asked after); (workspace, ws_epoch)
+  ProviderWarning(String, Int, Int)
+  // (the sign-out closed, and the warning's changes as that was asked)
+  ProviderWarningDismissed(String, Int, String, Int)
   BillingPage(String)
   BillingTopup(String, Int)
   Redeem(String, Int)
@@ -460,6 +471,10 @@ pub struct ExtraView {
   pub billing_loading : Bool
   pub profiles_loading : Bool
   pub credit_warning : Option[comma_protocol::CreditWarning]
+  // The plan the current workspace depends on that its provider signed out (None: none, or not read).
+  pub provider_warning : Option[comma_protocol::ProviderWarning]
+  // What came of the last profile looked for (`ExtraCmd::FindProfile`; None: none, or still looking).
+  pub profile_found : Option[ProfileFound]
   // A code redeemed ("" none yet).
   pub redeemed : String
   // A plan change quoted, waiting to be confirmed: (plan, quote).
@@ -623,6 +638,15 @@ struct ExtraState {
   mut credit_watch_ws : String
   mut credit_watchers : Int
   mut credit_poll_timer : Option[Int]
+  // The workspace's provider warning (provider_warning.pion): whether an app that shows it asked, when its last read
+  // went out (None none yet), how often it changed or a close was answered, the sign-outs closed here whose close is
+  // not answered yet, and whether it is read once more when the read out ends.
+  mut provider_warning : Option[comma_protocol::ProviderWarning]
+  mut provider_warning_shown : Bool
+  mut provider_warning_read_ms : Option[Int64]
+  mut provider_warning_changes : Int
+  provider_warning_closing : Map[String, Bool]
+  mut provider_warning_reread : Bool
   mut redeemed : String
   // Each checkout's own answer (its `ExtraReq::BillingPage("checkout:" + plan)`): how many opened a session, and the
   // last refused with its plan, counted (`billing_checkouts`).
@@ -649,6 +673,9 @@ struct ExtraState {
   mut profiles_stale_retries : Int
   // The last page's `next` cursor ("" none): `ExtraCmd::MoreProfiles` reads after it.
   mut profiles_next : String
+  // (profile_find.pion)
+  mut profile_find : Option[ProfileFind]
+  mut profile_found : Option[ProfileFound]
   mut catalog : Option[comma_protocol::ModelCatalog]
   mut profiles_read : Bool
   mut models_read_error : Option[String]
@@ -805,6 +832,12 @@ fn new_extra_state() -> ExtraState {
     credit_watch_ws: "",
     credit_watchers: 0,
     credit_poll_timer: None,
+    provider_warning: None,
+    provider_warning_shown: false,
+    provider_warning_read_ms: None,
+    provider_warning_changes: 0,
+    provider_warning_closing: Map::new(),
+    provider_warning_reread: false,
     redeemed: "",
     checkouts_opened: 0,
     checkouts_refused: (0, ""),
@@ -823,6 +856,8 @@ fn new_extra_state() -> ExtraState {
     profiles_reread: false,
     profiles_stale_retries: 0,
     profiles_next: "",
+    profile_find: None,
+    profile_found: None,
     catalog: None,
     profiles_read: false,
     models_read_error: None,
@@ -1146,6 +1181,8 @@ pub fn Core::extra(self : Core) -> ExtraView {
     billing_loading: x.reading.get("summary").unwrap_or(false),
     profiles_loading: x.reading.get("profiles").unwrap_or(false),
     credit_warning: self.credit_warning(),
+    provider_warning: x.provider_warning,
+    profile_found: x.profile_found,
     redeemed: x.redeemed,
     preview: match x.preview { Some((plan, p, _)) => Some((plan, p)); None => None },
     channel: channel_name(self.info.channel),
@@ -1388,6 +1425,8 @@ fn copy_device_prefs(previous : ExtraState, fresh : ExtraState) -> Unit {
     if previous.credit_dismissed.get(k) is Some(v) { fresh.credit_dismissed.set(k, v) }
   }
   fresh.mesh_at_launch = previous.mesh_at_launch
+  // (the app that shows the warning shows each workspace's and account's)
+  fresh.provider_warning_shown = previous.provider_warning_shown
 }
 
 // Another account (or none): nothing of the one before is kept; this device's preferences stay.
@@ -1882,6 +1921,7 @@ fn Core::reset_extra_for_workspace(self : Core, ws_id : String, group_id : Strin
     }
     self.schedule_credit_poll(ws_id)
   }
+  self.read_provider_warning()
 }
 
 // The workspace the areas are for: the current one (the areas of another start from nothing).
@@ -1929,6 +1969,7 @@ fn Core::sync_extra_workspace(self : Core) -> Unit {
         self.reset_extra_for_workspace("", "")
       }
   }
+  self.start_provider_warning()
 }
 
 // Personal invite links are personal-only (`AcceptInviteDialog.tsx:28-55`): prefer the current workspace when it is a
@@ -1957,6 +1998,8 @@ fn Core::on_extra_cmd(self : Core, cmd : ExtraCmd) -> Unit {
   match cmd {
     // (there is no preference without a name: refused, nothing kept changed)
     ExtraCmd::SetPref(k, _) if k == "" => return
+    ExtraCmd::ReadProviderWarning(min_interval_ms) => return self.ask_provider_warning(min_interval_ms)
+    ExtraCmd::DismissProviderWarning(profile, epoch) => return self.dismiss_provider_warning(profile, epoch)
     ExtraCmd::SetPref(k, v) => {
       if k == quick_engine && self.quick_engine_needs_update() {
         self.extra.prefs.set(quick_engine_revision, "3")
@@ -2028,6 +2071,7 @@ fn Core::on_extra_cmd(self : Core, cmd : ExtraCmd) -> Unit {
         self.bump_extra()
       } else if area == self.extra.models_shown {
         self.extra.models_shown = ""
+        self.extra.profile_find = None
         self.stop_models_wait()
       }
     ExtraCmd::RevokeSession(id) => {
@@ -2467,10 +2511,8 @@ fn Core::on_ws_extra_cmd(self : Core, cmd : ExtraCmd) -> Unit {
         Some(c) => self.read_shared(group, Some(c))
         None => ()
       }
-    ExtraCmd::MoreProfiles =>
-      if self.extra.profiles_next != "" {
-        self.extra_read("profiles_more", comma_protocol::model_profiles_after_path(ws, self.extra.profiles_next), ExtraReq::MoreProfiles(ws, self.extra.workspace_epoch, self.extra.profiles_gen))
-      }
+    ExtraCmd::MoreProfiles => self.read_more_profiles(ws)
+    ExtraCmd::FindProfile(no, asked_ws, profile, source) => self.find_profile(ws, no, asked_ws, profile, source)
     ExtraCmd::SetBriefing(what, value) => {
       // (the server takes the whole settings each time: no control changes before they were read)
       let before = match self.extra.briefing {
@@ -3279,6 +3321,7 @@ fn Core::open_extra(self : Core, area : String) -> Unit {
     self.sync_models_error()
     self.read_agent_models(ws)
     self.read_profiles(ws)
+    self.profile_find_asked()
     self.extra_read("catalog", comma_protocol::MODEL_CATALOG_PATH, ExtraReq::Catalog(ws, self.extra.workspace_epoch))
   } else if area == "router" {
     // (the Router's name, read once per workspace the window shows (RouterIdentityProvider.tsx `topic: "router"`):
@@ -3746,6 +3789,18 @@ fn Core::on_extra_answer(self : Core, req : ExtraReq, r : Result[json::Json, Str
           x.billing_warning_failed = true
         }
       }
+    }
+    ExtraReq::ProviderWarning(ws, epoch, changes) => {
+      if ws != x.workspace || epoch != x.workspace_epoch {
+        return
+      }
+      self.provider_warning_answered(changes, r)
+    }
+    ExtraReq::ProviderWarningDismissed(ws, epoch, sign_out, changes) => {
+      if ws != x.workspace || epoch != x.workspace_epoch {
+        return
+      }
+      self.provider_warning_dismissed(sign_out, changes, r)
     }
     ExtraReq::Plans(epoch) => {
       if epoch != x.workspace_epoch {
@@ -4295,15 +4350,15 @@ fn Core::on_extra_answer(self : Core, req : ExtraReq, r : Result[json::Json, Str
         return
       }
       self.extra_done("profiles")
+      // (no way out of here but the end: the pages are told of every answer)
       if self.models_provisioning("profiles", r) {
-        return
-      }
-      if gen != x.profiles_gen {
+        ()
+      } else if gen != x.profiles_gen {
         // Stale snapshot: a save/delete/add/quota/sign-in mutation settled after this GET was issued.
         // Never overwrite newer profile state; if initial load never landed (`!profiles_read`) or a refresh was
         // requested while this GET was in flight (`profiles_reread`), trigger one bounded fresh GET (even if the
         // stale first GET failed), and surface a retryable error if bounded retries are exhausted.
-        if x.profiles_reread {
+        if x.profiles_reread || (x.profiles_read && x.profile_find is Some(_)) {
           self.read_profiles(ws)
         } else if !x.profiles_read {
           if x.profiles_stale_retries < MAX_MODEL_STALE_REREADS {
@@ -4316,26 +4371,33 @@ fn Core::on_extra_answer(self : Core, req : ExtraReq, r : Result[json::Json, Str
               Err(e) => Some(e)
             }
             self.sync_models_error()
+            self.profile_find_read(false)
           }
         }
-        return
-      }
-      match then(r, comma_protocol::decode_profile_page) {
-        Ok(pg) => {
-          x.profiles = pg.0
-          x.profiles_next = pg.1
-          x.profiles_read = true
-          x.profiles_stale_retries = 0
-          x.profiles_read_error = None
-          self.sync_models_error()
+      } else {
+        match then(r, comma_protocol::decode_profile_page) {
+          Ok(pg) => {
+            // (another list: a next page asked for the one before it is not this one's)
+            x.profiles_gen = x.profiles_gen + 1
+            x.profiles = pg.0
+            x.profiles_next = pg.1
+            x.profiles_read = true
+            x.profiles_stale_retries = 0
+            x.profiles_read_error = None
+            self.sync_models_error()
+            // (a sign-in finished, here or elsewhere: what the workspace depends on may serve again)
+            self.read_provider_warning()
+          }
+          Err(e) => {
+            x.profiles_read_error = Some(e)
+            self.sync_models_error()
+          }
         }
-        Err(e) => {
-          x.profiles_read_error = Some(e)
-          self.sync_models_error()
+        if x.profiles_reread {
+          self.read_profiles(ws)
+        } else {
+          self.profile_find_read(x.profiles_read_error is None)
         }
-      }
-      if x.profiles_reread {
-        self.read_profiles(ws)
       }
     }
     ExtraReq::MoreProfiles(ws, ws_epoch, gen) => {
@@ -4343,28 +4405,33 @@ fn Core::on_extra_answer(self : Core, req : ExtraReq, r : Result[json::Json, Str
         return
       }
       self.extra_done("profiles_more")
-      // (a profile changed since it was asked: its page could bring one removed back; asked again from the cursor kept)
-      if gen != x.profiles_gen {
-        return
-      }
-      // (models.ts `models.moreProfiles`: the page's profiles not already shown added after them, its cursor kept; a
-      // refused read changes nothing it shows, and is said: useModelsCategory.tsx `loadMoreProfiles`'s `write`)
-      match then(r, comma_protocol::decode_profile_page) {
-        Ok(pg) => {
-          let rows = x.profiles.copy()
-          for p in pg.0 {
-            if self.extra_profile(p.id) is None {
-              rows.push(p)
+      // (a profile changed, or the first page was read again, since it was asked: its page could bring back what was
+      // removed or stand in for what was read since; asked again from the cursor kept)
+      let mut read = true
+      if gen == x.profiles_gen {
+        // (models.ts `models.moreProfiles`: the page's profiles not already shown added after them, its cursor kept; a
+        // refused read changes nothing it shows, and is said: useModelsCategory.tsx `loadMoreProfiles`'s `write`)
+        match then(r, comma_protocol::decode_profile_page) {
+          Ok(pg) => {
+            let rows = x.profiles.copy()
+            for p in pg.0 {
+              if self.extra_profile(p.id) is None {
+                rows.push(p)
+              }
+            }
+            x.profiles = rows
+            x.profiles_next = pg.1
+            if x.failed is Some(("profiles_more", _)) {
+              x.failed = None
             }
           }
-          x.profiles = rows
-          x.profiles_next = pg.1
-          if x.failed is Some(("profiles_more", _)) {
-            x.failed = None
+          Err(e) => {
+            x.failed = Some(("profiles_more", e))
+            read = false
           }
         }
-        Err(e) => x.failed = Some(("profiles_more", e))
       }
+      self.profile_find_read(read)
     }
     ExtraReq::Catalog(ws, ws_epoch) => {
       if ws != x.workspace || ws_epoch != x.workspace_epoch {
@@ -4422,6 +4489,7 @@ fn Core::on_extra_answer(self : Core, req : ExtraReq, r : Result[json::Json, Str
           }
           x.profiles = kept
           x.profiles_gen = x.profiles_gen + 1
+          self.read_provider_warning()
         }
         // (changed elsewhere: what holds is read again; a refused save of models too, so the page shows what holds)
         Err(e) => if e == "conflict" || x.waiting.contains("account:" + id) { self.read_profiles(ws) }

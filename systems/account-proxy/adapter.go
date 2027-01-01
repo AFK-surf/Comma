@@ -3,6 +3,7 @@ package accountproxy
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -25,6 +26,9 @@ type Credential struct {
 	// limit resets only to Claude Code of a version that has them.
 	ClientVersion string `json:"client_version,omitempty"`
 }
+
+var errQuotaUnauthorized = errors.New("quota unauthorized")
+
 type operationError struct {
 	status int
 	code   string
@@ -177,6 +181,9 @@ func execute(ctx context.Context, op string, body json.RawMessage, credential Cr
 		case "/quota":
 			b, err := queryQuota(ctx, c, e, a)
 			if err != nil {
+				if errors.Is(err, errQuotaUnauthorized) {
+					return &operationError{401, "authorization_unavailable"}
+				}
 				return &operationError{502, "quota_unavailable"}
 			}
 			return emitJSON(emit, map[string]json.RawMessage{"body": b})
@@ -249,6 +256,9 @@ func queryQuota(ctx context.Context, c Credential, e auth.ProviderExecutor, a *a
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != 200 {
+		if resp.StatusCode == http.StatusUnauthorized && (provider == "claude" || provider == "codex") {
+			return nil, errQuotaUnauthorized
+		}
 		return nil, fmt.Errorf("quota HTTP %d", resp.StatusCode)
 	}
 	b, err := readQuotaBody(resp.Body)

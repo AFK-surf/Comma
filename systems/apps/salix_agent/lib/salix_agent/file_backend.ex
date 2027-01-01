@@ -70,6 +70,10 @@ defmodule SalixAgent.FileBackend do
           {:ok, body, [if_match: entry["hash"]]}
         end
 
+      DriveMount.matches?(path) ->
+        with {:ok, body, root} <- DriveMount.read_for_edit(ctx, path),
+             do: {:ok, body, [if_match: root]}
+
       true ->
         with {:ok, body, _truncated} <- read(ctx, path), do: {:ok, body, []}
     end
@@ -127,20 +131,25 @@ defmodule SalixAgent.FileBackend do
   List visible file paths. An explicit `/org` prefix uses the Organization
   Drive. The Comma Drive contributes only for an explicit `/drive` prefix.
   """
-  @spec list(ctx(), String.t()) :: [String.t()] | {:error, term()}
+  @spec list(ctx(), String.t()) ::
+          [String.t()] | {:partial, [String.t()], String.t()} | {:error, term()}
   def list(ctx, prefix \\ "") do
     ctx = normalize_ctx(ctx)
 
-    if OrganizationDriveMount.matches?(prefix) do
-      OrganizationDriveMount.list(ctx, prefix)
-    else
-      (RuntimeFiles.file_paths(ctx, prefix) ++
-         SkillProjection.file_paths(ctx, prefix) ++
-         DriveMount.file_paths(ctx, prefix) ++
-         AgentWorkspace.list(ctx_agent_id(ctx), prefix))
-      |> Enum.reject(&OrganizationDriveMount.matches?/1)
-      |> Enum.uniq()
-      |> Enum.sort()
+    cond do
+      OrganizationDriveMount.matches?(prefix) ->
+        OrganizationDriveMount.list(ctx, prefix)
+
+      DriveMount.matches?(prefix) ->
+        DriveMount.list(ctx, prefix)
+
+      true ->
+        (RuntimeFiles.file_paths(ctx, prefix) ++
+           SkillProjection.file_paths(ctx, prefix) ++
+           AgentWorkspace.list(ctx_agent_id(ctx), prefix))
+        |> Enum.reject(&OrganizationDriveMount.matches?/1)
+        |> Enum.uniq()
+        |> Enum.sort()
     end
   end
 
@@ -183,14 +192,14 @@ defmodule SalixAgent.FileBackend do
           SkillStore.prepare_file_write(ctx, skill, rel_path, content, opts)
         end
 
+      DriveMount.matches?(path) ->
+        DriveMount.prepare_write(ctx, path, content, opts)
+
       opts != [] ->
         {:error, :unsupported_write_precondition}
 
       RuntimeFiles.matches?(path) ->
         {:error, "#{RuntimeFiles.prefix()} is read-only"}
-
-      DriveMount.matches?(path) ->
-        DriveMount.prepare_write(ctx, path, content)
 
       true ->
         StorageAuthorization.prepare_write(ctx_agent_id(ctx), path, content, ctx)
@@ -276,18 +285,57 @@ defmodule SalixAgent.FileBackend do
   source in place.
   """
   @spec prepare_move(ctx(), String.t(), String.t()) ::
-          {:ok, [map()], non_neg_integer() | nil} | {:error, term()}
+          {:ok, [map()], non_neg_integer() | nil}
+          | {:ok, [map()], non_neg_integer() | nil, {:still_published, String.t(), boolean()}}
+          | {:error, term()}
   def prepare_move(ctx, from, to) do
     ctx = normalize_ctx(ctx)
 
-    if OrganizationDriveMount.matches?(from) or OrganizationDriveMount.matches?(to) do
-      {:error, :organization_drive_move_unsupported}
-    else
-      with {:ok, copy_events, size} <- prepare_copy(ctx, from, to),
-           {:ok, delete_event} <- prepare_delete(ctx, from) do
-        {:ok, copy_events ++ journal(delete_event), size}
-      end
+    cond do
+      OrganizationDriveMount.matches?(from) or OrganizationDriveMount.matches?(to) ->
+        {:error, :organization_drive_move_unsupported}
+
+      same_move_path?(from, to) ->
+        with {:ok, meta} <- stat(ctx, from) do
+          if (meta[:kind] || meta["kind"]) == "dir" do
+            {:error, "#{from} is a directory"}
+          else
+            {:ok, [], meta[:size] || meta["size"] || 0}
+          end
+        end
+
+      true ->
+        with :ok <- maybe_check_drive_movable(ctx, from),
+             {:ok, copy_events, size} <- prepare_copy(ctx, from, to),
+             {:ok, delete_event} <- prepare_delete(ctx, from) do
+          case delete_event do
+            {:still_published, withdrawn} ->
+              {:ok, copy_events, size, {:still_published, from, withdrawn}}
+
+            event ->
+              {:ok, copy_events ++ journal(event), size}
+          end
+        end
     end
+  end
+
+  defp same_move_path?(from, to) when is_binary(from) and is_binary(to) do
+    cond do
+      DriveMount.matches?(from) and DriveMount.matches?(to) ->
+        DriveMount.relative(from) == DriveMount.relative(to)
+
+      normal_path?(from) and normal_path?(to) ->
+        from == to
+
+      true ->
+        false
+    end
+  end
+
+  defp same_move_path?(_from, _to), do: false
+
+  defp maybe_check_drive_movable(ctx, from) do
+    if DriveMount.matches?(from), do: DriveMount.check_movable(ctx, from), else: :ok
   end
 
   @doc "True for ordinary workspace paths."

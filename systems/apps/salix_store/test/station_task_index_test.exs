@@ -813,6 +813,35 @@ defmodule SalixStore.StationTaskIndexTest do
     assert [] == StationTaskIndex.list_for_members(@group)
   end
 
+  test "borrowers see their participation, not the lending device owner's alias" do
+    {:ok, source} = SalixStore.StillfailStations.ensure(@tenant, @other_group, "loan")
+    {:ok, _} = SalixStore.StillfailStations.link_shared(@tenant, @group, @other_group, "loan")
+    email = "lin@example.com"
+
+    rows =
+      for {status, i} <- Enum.with_index(~w(done archived cancelled), 1) do
+        row(status, i, %{"status" => status, "participants" => [email]})
+      end
+
+    rows =
+      rows ++
+        [
+          row("alias", 4, %{"created_by" => "other@example.com"}),
+          row("expired", 5, %{"waits_for" => [email], "last_activity_at" => 1_999}),
+          row("waiting", 6, %{"waits_for" => [email]})
+        ]
+
+    assert {:ok, _} =
+             StationTaskIndex.apply_page(source, "loan", page("loan1", rows, reset: true))
+
+    result =
+      StationTaskIndex.list_for_owner(@group, email, 2, %{"loan" => "other@example.com"},
+        since: DateTime.from_unix!(2)
+      )
+
+    assert Enum.map(result, & &1.thread) == ["waiting", "done"]
+  end
+
   test "list_for_owner/4 pushes ownership filter into SQL across active Comma and still.fail stations" do
     {:ok, comma_st, _} = Stations.admit(@tenant, @group, id(10))
     {:ok, sf_a} = SalixStore.StillfailStations.ensure(@tenant, @group, "dev_sf_owner")
@@ -911,16 +940,16 @@ defmodule SalixStore.StationTaskIndexTest do
              )
 
     device_emails = %{"dev_sf_owner" => "personal@stillfail.test"}
-    rows = StationTaskIndex.list_for_owner(@group, "Owner@Comma.Test", device_emails, 5)
+    rows = StationTaskIndex.list_for_owner(@group, "Owner@Comma.Test", 5, device_emails)
     assert Enum.map(rows, & &1.thread) == ["sf-own-alias", "sf-own-comma-email", "comma-own"]
 
     # Without device alias, only direct owner_email rows match.
-    strict = StationTaskIndex.list_for_owner(@group, "owner@comma.test", %{}, 5)
+    strict = StationTaskIndex.list_for_owner(@group, "owner@comma.test", 5)
     assert Enum.map(strict, & &1.thread) == ["sf-own-comma-email", "comma-own"]
 
     # Fail-closed on blank/nil owner email.
-    assert [] == StationTaskIndex.list_for_owner(@group, nil, device_emails, 5)
-    assert [] == StationTaskIndex.list_for_owner(@group, "   ", device_emails, 5)
+    assert [] == StationTaskIndex.list_for_owner(@group, nil, 5, device_emails)
+    assert [] == StationTaskIndex.list_for_owner(@group, "   ", 5, device_emails)
 
     # Client Comma Tasks list still excludes still.fail rows.
     member_threads = StationTaskIndex.list_for_members(@group) |> Enum.map(& &1.thread)

@@ -29,6 +29,8 @@ defmodule SalixAgent.Application do
     _ = SalixAgent.Colab.Pool.create_table()
     # Active direct-screen (physical-screen) Computer Use sessions per actor.
     _ = SalixAgent.DirectScreenComputerUse.create_table()
+    # Node-local sweep throttle for Drive streaming write spool files.
+    _ = SalixAgent.DriveMount.create_spool_clock_table()
     # miIO and other LAN codec sessions outlive the tool calls that open them.
 
     fleet_max_restarts =

@@ -1,0 +1,1585 @@
+// Regression tests for Comma desktop chat scroll hardening:
+// - Back to bottom capsule, selection_reply_bar, and collapsed home_deck_title pill pass wheel events through
+// - router_thread_ui: no spurious LoadOlder on long thread open, auto LoadOlder on short thread, exact anchor on simultaneous prepend + bottom streaming + has_older=false
+// - Home switches non-empty home_conversation (async cross-frame reset + cancel-back-to-A no-reset)
+// - Multiline composer growth keeps an at-foot thread pinned to the foot without obscuring the latest message
+// - QuestionCard (genuinely mounted in ListWindow) does not steal focus/scroll when capped at sent message top
+// - reply_thread_layer Back to bottom passes wheel through and clicking it resumes follow
+// - Declarative v5 wrapping table card via real ui_widget_card settles height in 1 pass across wide/narrow/remount
+// - Full-topology 1152x858 @2x app_root with v5 table cards, 2 spaces, 3 Home tiles, dock bar, frame budget, and Space chevron focus scrolls monotonically to foot
+
+import "comma_app_state"
+import "comma_i18n"
+import "comma_ui"
+import "signals"
+import "ui"
+import "view"
+
+fn csh_save_globals() -> (comma_i18n::Locale, Option[Bool], Option[ui::Pointing], Option[Bool]) {
+  let prev = (locale(), comma_ui::dark_override(), ui::pointing_override(), ui::reduced_motion_override())
+  set_locale(comma_i18n::Locale::En)
+  comma_ui::set_dark(Some(false))
+  ui::set_pointing(None)
+  ui::set_reduced_motion(None)
+  prev
+}
+
+fn csh_restore_globals(prev : (comma_i18n::Locale, Option[Bool], Option[ui::Pointing], Option[Bool])) -> Unit {
+  thread_scroll_probe[0] = None
+  set_web_views(None)
+  ui::set_reduced_motion(prev.3)
+  ui::set_pointing(prev.2)
+  comma_ui::set_dark(prev.1)
+  set_locale(prev.0)
+}
+
+fn csh_msgs(prefix : String, n : Int) -> Array[comma_app_state::Message] {
+  let out : Array[comma_app_state::Message] = []
+  for i in 0..<n {
+    let at = comma_app_state::fixture_now_ms + i.to_int64() * 60000L
+    if i % 2 == 0 {
+      out.push(comma_app_state::Message::{
+        id: "\{prefix}-u-\{i}",
+        from: "",
+        at_ms: at,
+        parts: [comma_app_state::Part::Said("User \{prefix} \{i}: status check")],
+      })
+    } else {
+      out.push(comma_app_state::Message::{
+        id: "\{prefix}-a-\{i}",
+        from: "Assistant",
+        at_ms: at,
+        parts: [comma_app_state::Part::Markdown("Assistant \{prefix} \{i}: line one.\n\nLine two with details.")],
+      })
+    }
+  }
+  out
+}
+
+fn csh_count_load_older(fx : Array[comma_app_state::Effect]) -> Int {
+  let mut count = 0
+  for e in fx {
+    match e {
+      comma_app_state::Effect::RouterThreads(comma_app_state::RtFx::RtLoadOlder(_)) => count += 1
+      _ => ()
+    }
+  }
+  count
+}
+
+test "Chat scroll hardening: Back to bottom pill passes wheel through to thread scroll" {
+  // Verify save/restore preserves prior global overrides (e.g. dark=Some(true)) instead of resetting to None
+  let orig_dark = comma_ui::dark_override()
+  comma_ui::set_dark(Some(true))
+  let probe_saved = csh_save_globals()
+  csh_restore_globals(probe_saved)
+  let dark_preserved = comma_ui::dark_override() == Some(true)
+  comma_ui::set_dark(orig_dark)
+  debug_assert(dark_preserved, "csh_save_globals/csh_restore_globals must preserve prior dark_override")
+
+  let prev = csh_save_globals()
+  let m = comma_app_state::AppModel::new(tasks=[], chat=csh_msgs("pill", 40))
+  let ts = thread_scroll()
+  let sc = ts.scroll
+  let t = ui::Tester::tree(fn(root : view::View) {
+    followed_thread_node(root, fn() { m.chat.get() }, m, "home", ts)
+  }, w=700.0, h=500.0, theme=comma_ui::ui_theme, platform=0)
+  t.run_shown(500.0)
+  let area = t.get(view::Role::ScrollArea, label=msg("chat_region")).rect
+  t.wheel(area.0 + area.2 * 0.5, area.1 + area.3 * 0.5, -400.0)
+  t.run_shown(400.0)
+  let pill = t.get(view::Role::Button, label=msg("chat_back_to_bottom")).rect
+  let before = sc.drawn_now()
+  // Wheel directly on top of the Back to bottom capsule
+  t.wheel(pill.0 + pill.2 * 0.5, pill.1 + pill.3 * 0.5, -120.0)
+  t.run_shown(300.0)
+  let after = sc.drawn_now()
+  t.dispose()
+  csh_restore_globals(prev)
+  debug_assert(after < before - 40.0, "wheel over Back to bottom pill must scroll thread: before=\{before} after=\{after}")
+}
+
+test "Chat scroll hardening: router_thread_ui tracks scroll (no spurious LoadOlder, exact prepend+stream anchor, short-thread auto LoadOlder)" {
+  let prev = csh_save_globals()
+  let m = rtu_model()
+  let fx : Array[comma_app_state::Effect] = []
+  let _ = m.on_effect(fn(e : comma_app_state::Effect) { fx.push(e) })
+  let root_msg = comma_app_state::Message::{
+    id: "u-q4",
+    from: "Assistant",
+    at_ms: comma_app_state::fixture_now_ms,
+    parts: [comma_app_state::Part::Markdown("Thread root message")],
+  }
+  let replies = csh_msgs("rt", 30)
+  m.act(comma_app_state::AppAction::RouterThreads(comma_app_state::RtAct::Open("u-q4", comma_app_state::ThreadIntent::ThreadBrowse, "")))
+  m.act(comma_app_state::AppAction::RouterThreads(comma_app_state::RtAct::Pane(Some(comma_app_state::ThreadPane::{
+    root_id: "u-q4",
+    status: "ready",
+    root: Some(root_msg),
+    replies,
+    sending: [],
+    streaming: None,
+    has_older: true,
+    loading_older: false,
+    draft: "",
+    bar: Some(rtu_bar()),
+  }))))
+  let t = ui::Tester::tree(fn(root : view::View) {
+    let layer = comma_ui::Layer::new()
+    comma_ui::layer_node(root, layer)
+    let f = Frame::{ model: m, layer }
+    router_thread_pane(root, f, fn() { true })
+  }, w=420.0, h=460.0, theme=comma_ui::ui_theme, platform=0)
+  t.run_shown(500.0)
+  // 1. Long thread opens at foot: must NOT spuriously emit RtLoadOlder before user scrolls up
+  let initial_loads = csh_count_load_older(fx)
+  debug_assert(initial_loads == 0, "long thread opening at foot must not spuriously trigger RtLoadOlder: count=\{initial_loads}")
+
+  let area = t.get(view::Role::ScrollArea, label=msg("router_thread_region")).rect
+  let cx = area.0 + area.2 * 0.5
+  let cy = area.1 + area.3 * 0.5
+  // 2. Scroll UP to near top (< 240pt) -> must trigger RtLoadOlder
+  for _ in 0..<18 {
+    t.wheel(cx, cy, -300.0)
+    t.run_shown(60.0)
+  }
+  t.run_shown(200.0)
+  let loads_after_up = csh_count_load_older(fx)
+  debug_assert(loads_after_up >= 1, "scrolling near top must trigger RtLoadOlder: count=\{loads_after_up}")
+
+  // Pick a visible reply inside viewport as visual anchor
+  let mut anchor_words = ""
+  let mut y_before = -1.0
+  for d in t.drawn() {
+    if d.words.starts_with("Assistant rt ") && d.y >= area.1 + 10.0 && d.y < area.1 + area.3 - 20.0 {
+      anchor_words = d.words
+      y_before = d.y
+      break
+    }
+  }
+  debug_assert(anchor_words != "" && y_before >= area.1, "found visible reply anchor before prepend")
+
+  // 3a. Simultaneously prepend 8 older replies at top AND grow bottom streaming reply by 6 paragraphs
+  let older1 = csh_msgs("old1", 8)
+  let merged1 = older1.copy()
+  for r in replies { merged1.push(r) }
+  let mut stream1 = "Streaming reply"
+  for k in 0..<6 {
+    stream1 = stream1 + "\n\nStreaming paragraph \{k} with extra lines."
+  }
+  m.act(comma_app_state::AppAction::RouterThreads(comma_app_state::RtAct::Pane(Some(comma_app_state::ThreadPane::{
+    root_id: "u-q4",
+    status: "ready",
+    root: Some(root_msg),
+    replies: merged1,
+    sending: [],
+    streaming: Some(comma_app_state::Message::{
+      id: "rt-stream",
+      from: "Assistant",
+      at_ms: comma_app_state::fixture_now_ms + 999000L,
+      parts: [comma_app_state::Part::Markdown(stream1)],
+    }),
+    has_older: true,
+    loading_older: false,
+    draft: "",
+    bar: Some(rtu_bar()),
+  }))))
+  t.run_shown(300.0)
+  let mut y_after1 = -1.0
+  for d in t.drawn() {
+    if d.words == anchor_words {
+      y_after1 = d.y
+      break
+    }
+  }
+  debug_assert(y_after1 >= 0.0 && (y_after1 - y_before).abs() <= 1.0, "simultaneous prepend + bottom streaming must keep anchor motionless: before=\{y_before} after=\{y_after1}")
+
+  // 3b. Second prepend that also sets has_older: false (hides top Loading row), followed by more bottom streaming
+  let older2 = csh_msgs("old2", 2)
+  let merged2 = older2.copy()
+  for r in merged1 { merged2.push(r) }
+  m.act(comma_app_state::AppAction::RouterThreads(comma_app_state::RtAct::Pane(Some(comma_app_state::ThreadPane::{
+    root_id: "u-q4",
+    status: "ready",
+    root: Some(root_msg),
+    replies: merged2,
+    sending: [],
+    streaming: Some(comma_app_state::Message::{
+      id: "rt-stream",
+      from: "Assistant",
+      at_ms: comma_app_state::fixture_now_ms + 999000L,
+      parts: [comma_app_state::Part::Markdown(stream1)],
+    }),
+    has_older: false,
+    loading_older: false,
+    draft: "",
+    bar: Some(rtu_bar()),
+  }))))
+  t.run_shown(300.0)
+  let mut y_after2 = -1.0
+  for d in t.drawn() {
+    if d.words == anchor_words {
+      y_after2 = d.y
+      break
+    }
+  }
+  debug_assert(y_after2 >= 0.0 && (y_after2 - y_before).abs() <= 1.0, "prepend with has_older=false must keep anchor motionless: before=\{y_before} after2=\{y_after2}")
+
+  // Pure bottom streaming afterwards must have 0pt drift (no stale prepend flag)
+  let mut stream2 = stream1
+  for k in 6..<12 {
+    stream2 = stream2 + "\n\nMore streaming paragraph \{k} after has_older became false."
+  }
+  m.act(comma_app_state::AppAction::RouterThreads(comma_app_state::RtAct::Pane(Some(comma_app_state::ThreadPane::{
+    root_id: "u-q4",
+    status: "ready",
+    root: Some(root_msg),
+    replies: merged2,
+    sending: [],
+    streaming: Some(comma_app_state::Message::{
+      id: "rt-stream",
+      from: "Assistant",
+      at_ms: comma_app_state::fixture_now_ms + 999000L,
+      parts: [comma_app_state::Part::Markdown(stream2)],
+    }),
+    has_older: false,
+    loading_older: false,
+    draft: "",
+    bar: Some(rtu_bar()),
+  }))))
+  t.run_shown(300.0)
+  let mut y_after3 = -1.0
+  for d in t.drawn() {
+    if d.words == anchor_words {
+      y_after3 = d.y
+      break
+    }
+  }
+  t.dispose()
+  debug_assert(y_after3 >= 0.0 && (y_after3 - y_after2).abs() <= 1.0, "bottom streaming after prepend must stay motionless: after2=\{y_after2} after3=\{y_after3}")
+
+  // 4. Short thread (2 replies, fits in 1 screen) with has_older: true MUST auto-trigger RtLoadOlder after initial layout
+  let m_short = rtu_model()
+  let fx_short : Array[comma_app_state::Effect] = []
+  let _ = m_short.on_effect(fn(e : comma_app_state::Effect) { fx_short.push(e) })
+  m_short.act(comma_app_state::AppAction::RouterThreads(comma_app_state::RtAct::Open("u-short", comma_app_state::ThreadIntent::ThreadBrowse, "")))
+  m_short.act(comma_app_state::AppAction::RouterThreads(comma_app_state::RtAct::Pane(Some(comma_app_state::ThreadPane::{
+    root_id: "u-short",
+    status: "ready",
+    root: Some(root_msg),
+    replies: csh_msgs("short", 2),
+    sending: [],
+    streaming: None,
+    has_older: true,
+    loading_older: false,
+    draft: "",
+    bar: Some(rtu_bar()),
+  }))))
+  let t_short = ui::Tester::tree(fn(root : view::View) {
+    let layer = comma_ui::Layer::new()
+    comma_ui::layer_node(root, layer)
+    let f = Frame::{ model: m_short, layer }
+    router_thread_pane(root, f, fn() { true })
+  }, w=420.0, h=460.0, theme=comma_ui::ui_theme, platform=0)
+  t_short.run_shown(400.0)
+  let short_loads = csh_count_load_older(fx_short)
+  t_short.dispose()
+  debug_assert(short_loads >= 1, "short thread fitting in 1 screen with has_older=true must auto-trigger RtLoadOlder: count=\{short_loads}")
+
+  // 5. Async loading -> ready transition: must NOT spuriously emit RtLoadOlder before ready layout settles at foot
+  let m_async = rtu_model()
+  let fx_async : Array[comma_app_state::Effect] = []
+  let _ = m_async.on_effect(fn(e : comma_app_state::Effect) { fx_async.push(e) })
+  m_async.act(comma_app_state::AppAction::RouterThreads(comma_app_state::RtAct::Open("u-async", comma_app_state::ThreadIntent::ThreadBrowse, "")))
+  m_async.act(comma_app_state::AppAction::RouterThreads(comma_app_state::RtAct::Pane(Some(comma_app_state::ThreadPane::{
+    root_id: "u-async",
+    status: "loading",
+    root: None,
+    replies: [],
+    sending: [],
+    streaming: None,
+    has_older: false,
+    loading_older: false,
+    draft: "",
+    bar: Some(rtu_bar()),
+  }))))
+  let async_tree_ref : Array[Option[view::Tree]] = [None]
+  let t_async = ui::Tester::tree(fn(root : view::View) {
+    async_tree_ref[0] = Some(root.tree)
+    let layer = comma_ui::Layer::new()
+    comma_ui::layer_node(root, layer)
+    let f = Frame::{ model: m_async, layer }
+    router_thread_pane(root, f, fn() { true })
+  }, w=420.0, h=460.0, theme=comma_ui::ui_theme, platform=0)
+  t_async.run_shown(120.0)
+  m_async.act(comma_app_state::AppAction::RouterThreads(comma_app_state::RtAct::Pane(Some(comma_app_state::ThreadPane::{
+    root_id: "u-async",
+    status: "ready",
+    root: Some(root_msg),
+    replies: csh_msgs("async", 30),
+    sending: [],
+    streaming: None,
+    has_older: true,
+    loading_older: false,
+    draft: "",
+    bar: Some(rtu_bar()),
+  }))))
+  t_async.run_shown(300.0)
+  let async_loads = csh_count_load_older(fx_async)
+  // 6. Slow small-step upward scroll (-6.0pt x 10 frames via wheel_fingers) must NOT snap back to bottom
+  let async_area = t_async.get(view::Role::ScrollArea, label=msg("router_thread_region")).rect
+  let acx = async_area.0 + async_area.2 * 0.5
+  let acy = async_area.1 + async_area.3 * 0.5
+  let mut slow_anchor = ""
+  let mut slow_y_before = -1.0
+  for d in t_async.drawn() {
+    if d.words.starts_with("Assistant async ") && d.y >= async_area.1 && d.y < async_area.1 + async_area.3 - 80.0 {
+      slow_anchor = d.words
+      slow_y_before = d.y
+    }
+  }
+  let async_tree = match async_tree_ref[0] { Some(tr) => tr; None => { t_async.dispose(); csh_restore_globals(prev); debug_assert(false, "async tree"); return } }
+  for _ in 0..<10 {
+    async_tree.wheel_at(acx, acy, 0.0, -6.0, view::wheel_fingers, t_async.time())
+    t_async.frame(ms=16.0)
+  }
+  let mut slow_y_after = -1.0
+  for d in t_async.drawn() {
+    if d.words == slow_anchor {
+      slow_y_after = d.y
+      break
+    }
+  }
+  t_async.dispose()
+  debug_assert(async_loads == 0, "async loading->ready thread must not spuriously trigger RtLoadOlder: count=\{async_loads}")
+  debug_assert(slow_y_before >= async_area.1 && slow_y_after - slow_y_before >= 45.0, "slow -6pt x 10 upward scroll must move >= 45pt without snapping back: before=\{slow_y_before} after=\{slow_y_after}")
+
+  // 7. Tall root message (>1 viewport) read at top: prepending older replies below it must NOT jump root upward
+  let m_tall = rtu_model()
+  let mut tall_root_body = "Tall root paragraph 0"
+  for k in 1..<35 {
+    tall_root_body = tall_root_body + "\n\nTall root paragraph \{k} with detailed synthetic text."
+  }
+  let tall_root_msg = comma_app_state::Message::{
+    id: "u-tall",
+    from: "Assistant",
+    at_ms: comma_app_state::fixture_now_ms,
+    parts: [comma_app_state::Part::Markdown(tall_root_body)],
+  }
+  let tall_replies = csh_msgs("tr", 10)
+  m_tall.act(comma_app_state::AppAction::RouterThreads(comma_app_state::RtAct::Open("u-tall", comma_app_state::ThreadIntent::ThreadBrowse, "")))
+  m_tall.act(comma_app_state::AppAction::RouterThreads(comma_app_state::RtAct::Pane(Some(comma_app_state::ThreadPane::{
+    root_id: "u-tall",
+    status: "ready",
+    root: Some(tall_root_msg),
+    replies: tall_replies,
+    sending: [],
+    streaming: None,
+    has_older: true,
+    loading_older: false,
+    draft: "",
+    bar: Some(rtu_bar()),
+  }))))
+  let t_tall = ui::Tester::tree(fn(root : view::View) {
+    let layer = comma_ui::Layer::new()
+    comma_ui::layer_node(root, layer)
+    let f = Frame::{ model: m_tall, layer }
+    router_thread_pane(root, f, fn() { true })
+  }, w=420.0, h=460.0, theme=comma_ui::ui_theme, platform=0)
+  t_tall.run_shown(400.0)
+  let tall_area = t_tall.get(view::Role::ScrollArea, label=msg("router_thread_region")).rect
+  for _ in 0..<25 {
+    t_tall.wheel(tall_area.0 + tall_area.2 * 0.5, tall_area.1 + tall_area.3 * 0.5, -300.0)
+    t_tall.run_shown(50.0)
+  }
+  t_tall.run_shown(200.0)
+  let mut y_root_before = -1.0
+  for d in t_tall.drawn() {
+    if d.words.contains("Tall root paragraph 0") && d.y >= tall_area.1 && d.y < tall_area.1 + tall_area.3 {
+      y_root_before = d.y
+      break
+    }
+  }
+  let tall_older = csh_msgs("tr-old", 6)
+  let tall_merged = tall_older.copy()
+  for r in tall_replies { tall_merged.push(r) }
+  m_tall.act(comma_app_state::AppAction::RouterThreads(comma_app_state::RtAct::Pane(Some(comma_app_state::ThreadPane::{
+    root_id: "u-tall",
+    status: "ready",
+    root: Some(tall_root_msg),
+    replies: tall_merged,
+    sending: [],
+    streaming: None,
+    has_older: false,
+    loading_older: false,
+    draft: "",
+    bar: Some(rtu_bar()),
+  }))))
+  t_tall.run_shown(200.0)
+  let mut y_root_after = -1.0
+  for d in t_tall.drawn() {
+    if d.words.contains("Tall root paragraph 0") {
+      y_root_after = d.y
+      break
+    }
+  }
+  t_tall.dispose()
+  debug_assert(y_root_before >= tall_area.1 && (y_root_after - y_root_before).abs() <= 1.0, "prepending below a tall root read at top must keep root motionless: before=\{y_root_before} after=\{y_root_after}")
+
+  // 8. Opening and becoming ready while outer host is laid_nowhere(true), then unhiding: must settle at foot with
+  // 0 spurious LoadOlder and trigger LoadOlder on subsequent upward scroll.
+  let m_hid = rtu_model()
+  let fx_hid : Array[comma_app_state::Effect] = []
+  let _ = m_hid.on_effect(fn(e : comma_app_state::Effect) { fx_hid.push(e) })
+  let hidden = signals::signal(true)
+  m_hid.act(comma_app_state::AppAction::RouterThreads(comma_app_state::RtAct::Open("u-hid", comma_app_state::ThreadIntent::ThreadBrowse, "")))
+  m_hid.act(comma_app_state::AppAction::RouterThreads(comma_app_state::RtAct::Pane(Some(comma_app_state::ThreadPane::{
+    root_id: "u-hid",
+    status: "ready",
+    root: Some(root_msg),
+    replies: csh_msgs("hid", 30),
+    sending: [],
+    streaming: None,
+    has_older: true,
+    loading_older: false,
+    draft: "",
+    bar: Some(rtu_bar()),
+  }))))
+  let t_hid = ui::Tester::tree(fn(root : view::View) {
+    let _ = root.box(fn(wrap : view::View) {
+      let _ = wrap.fill().laid_nowhere(view::Live::By(fn() { hidden.get() }))
+      let layer = comma_ui::Layer::new()
+      comma_ui::layer_node(wrap, layer)
+      let f = Frame::{ model: m_hid, layer }
+      router_thread_pane(wrap, f, fn() { true })
+    })
+  }, w=420.0, h=460.0, theme=comma_ui::ui_theme, platform=0)
+  t_hid.run_shown(120.0)
+  hidden.set(false)
+  t_hid.run_shown(300.0)
+  let hid_area = t_hid.get(view::Role::ScrollArea, label=msg("router_thread_region")).rect
+  let mut saw_hid_29 = false
+  for d in t_hid.drawn() {
+    if d.words.contains("Assistant hid 29") && d.y >= hid_area.1 && d.y < hid_area.1 + hid_area.3 {
+      saw_hid_29 = true
+      break
+    }
+  }
+  let hid_loads_before = csh_count_load_older(fx_hid)
+  for _ in 0..<18 {
+    t_hid.wheel(hid_area.0 + hid_area.2 * 0.5, hid_area.1 + hid_area.3 * 0.5, -300.0)
+    t_hid.run_shown(60.0)
+  }
+  t_hid.run_shown(200.0)
+  let hid_loads_after = csh_count_load_older(fx_hid)
+  t_hid.dispose()
+  debug_assert(saw_hid_29, "unhiding laid_nowhere router_thread_pane must settle at foot showing latest reply")
+  debug_assert(hid_loads_before == 0, "unhiding laid_nowhere long thread must not spuriously trigger RtLoadOlder: count=\{hid_loads_before}")
+  debug_assert(hid_loads_after >= 1, "scrolling up after unhiding must trigger RtLoadOlder: count=\{hid_loads_after}")
+
+  // 9. Micro-step upward scroll (-0.5pt x 60 frames = 30pt off foot) followed by bottom streaming: must stay unfollowed
+  let m_micro = rtu_model()
+  let micro_replies = csh_msgs("mic", 30)
+  m_micro.act(comma_app_state::AppAction::RouterThreads(comma_app_state::RtAct::Open("u-mic", comma_app_state::ThreadIntent::ThreadBrowse, "")))
+  m_micro.act(comma_app_state::AppAction::RouterThreads(comma_app_state::RtAct::Pane(Some(comma_app_state::ThreadPane::{
+    root_id: "u-mic",
+    status: "ready",
+    root: Some(root_msg),
+    replies: micro_replies,
+    sending: [],
+    streaming: None,
+    has_older: false,
+    loading_older: false,
+    draft: "",
+    bar: Some(rtu_bar()),
+  }))))
+  let micro_tree_ref : Array[Option[view::Tree]] = [None]
+  let t_micro = ui::Tester::tree(fn(root : view::View) {
+    micro_tree_ref[0] = Some(root.tree)
+    let layer = comma_ui::Layer::new()
+    comma_ui::layer_node(root, layer)
+    let f = Frame::{ model: m_micro, layer }
+    router_thread_pane(root, f, fn() { true })
+  }, w=420.0, h=460.0, theme=comma_ui::ui_theme, platform=0)
+  t_micro.run_shown(300.0)
+  let mic_area = t_micro.get(view::Role::ScrollArea, label=msg("router_thread_region")).rect
+  let mic_tree = match micro_tree_ref[0] { Some(tr) => tr; None => { t_micro.dispose(); csh_restore_globals(prev); debug_assert(false, "micro tree"); return } }
+  for _ in 0..<60 {
+    mic_tree.wheel_at(mic_area.0 + mic_area.2 * 0.5, mic_area.1 + mic_area.3 * 0.5, 0.0, -0.5, view::wheel_fingers, t_micro.time())
+    t_micro.frame(ms=16.0)
+  }
+  let mut mic_anchor = ""
+  let mut mic_y_before = -1.0
+  for d in t_micro.drawn() {
+    if d.words.starts_with("Assistant mic ") && d.y >= mic_area.1 + 10.0 && d.y < mic_area.1 + mic_area.3 - 20.0 {
+      mic_anchor = d.words
+      mic_y_before = d.y
+      break
+    }
+  }
+  let mut mic_stream = "Micro streaming reply"
+  for k in 0..<6 {
+    mic_stream = mic_stream + "\n\nMicro streaming paragraph \{k} with extra lines."
+  }
+  m_micro.act(comma_app_state::AppAction::RouterThreads(comma_app_state::RtAct::Pane(Some(comma_app_state::ThreadPane::{
+    root_id: "u-mic",
+    status: "ready",
+    root: Some(root_msg),
+    replies: micro_replies,
+    sending: [],
+    streaming: Some(comma_app_state::Message::{
+      id: "mic-stream",
+      from: "Assistant",
+      at_ms: comma_app_state::fixture_now_ms + 999000L,
+      parts: [comma_app_state::Part::Markdown(mic_stream)],
+    }),
+    has_older: false,
+    loading_older: false,
+    draft: "",
+    bar: Some(rtu_bar()),
+  }))))
+  t_micro.run_shown(200.0)
+  let mut mic_y_after = -1.0
+  for d in t_micro.drawn() {
+    if d.words == mic_anchor {
+      mic_y_after = d.y
+      break
+    }
+  }
+  t_micro.dispose()
+  debug_assert(mic_y_before >= mic_area.1 && (mic_y_after - mic_y_before).abs() <= 1.0, "micro-step -0.5pt x 60 upward scroll must stay unfollowed when bottom streams: before=\{mic_y_before} after=\{mic_y_after}")
+
+  // 10. Repeated open/close cycles (including laid_nowhere(true) ready -> Close without ever showing, and visible ->
+  // Close -> reopen same/new thread) must leave no stale listeners and still settle at foot + trigger LoadOlder.
+  let m_cyc = rtu_model()
+  let fx_cyc : Array[comma_app_state::Effect] = []
+  let _ = m_cyc.on_effect(fn(e : comma_app_state::Effect) { fx_cyc.push(e) })
+  let cyc_hidden = signals::signal(true)
+  let t_cyc = ui::Tester::tree(fn(root : view::View) {
+    let _ = root.box(fn(wrap : view::View) {
+      let _ = wrap.fill().laid_nowhere(view::Live::By(fn() { cyc_hidden.get() }))
+      let layer = comma_ui::Layer::new()
+      comma_ui::layer_node(wrap, layer)
+      let f = Frame::{ model: m_cyc, layer }
+      router_thread_pane(wrap, f, fn() { true })
+    })
+  }, w=420.0, h=460.0, theme=comma_ui::ui_theme, platform=0)
+  // Cycle A: open & become ready while hidden, then Close without ever unhiding
+  m_cyc.act(comma_app_state::AppAction::RouterThreads(comma_app_state::RtAct::Open("u-cyc-1", comma_app_state::ThreadIntent::ThreadBrowse, "")))
+  m_cyc.act(comma_app_state::AppAction::RouterThreads(comma_app_state::RtAct::Pane(Some(comma_app_state::ThreadPane::{
+    root_id: "u-cyc-1",
+    status: "ready",
+    root: Some(root_msg),
+    replies: csh_msgs("c1", 30),
+    sending: [],
+    streaming: None,
+    has_older: true,
+    loading_older: false,
+    draft: "",
+    bar: Some(rtu_bar()),
+  }))))
+  t_cyc.run_shown(120.0)
+  m_cyc.act(comma_app_state::AppAction::RouterThreads(comma_app_state::RtAct::Close))
+  t_cyc.run_shown(120.0)
+  // Cycle B: unhide, open visible, close, then reopen a new thread
+  cyc_hidden.set(false)
+  t_cyc.run_shown(80.0)
+  m_cyc.act(comma_app_state::AppAction::RouterThreads(comma_app_state::RtAct::Open("u-cyc-1", comma_app_state::ThreadIntent::ThreadBrowse, "")))
+  m_cyc.act(comma_app_state::AppAction::RouterThreads(comma_app_state::RtAct::Pane(Some(comma_app_state::ThreadPane::{
+    root_id: "u-cyc-1",
+    status: "ready",
+    root: Some(root_msg),
+    replies: csh_msgs("c1", 30),
+    sending: [],
+    streaming: None,
+    has_older: true,
+    loading_older: false,
+    draft: "",
+    bar: Some(rtu_bar()),
+  }))))
+  t_cyc.run_shown(250.0)
+  m_cyc.act(comma_app_state::AppAction::RouterThreads(comma_app_state::RtAct::Close))
+  t_cyc.run_shown(120.0)
+  fx_cyc.clear()
+  m_cyc.act(comma_app_state::AppAction::RouterThreads(comma_app_state::RtAct::Open("u-cyc-2", comma_app_state::ThreadIntent::ThreadBrowse, "")))
+  m_cyc.act(comma_app_state::AppAction::RouterThreads(comma_app_state::RtAct::Pane(Some(comma_app_state::ThreadPane::{
+    root_id: "u-cyc-2",
+    status: "ready",
+    root: Some(root_msg),
+    replies: csh_msgs("c2", 30),
+    sending: [],
+    streaming: None,
+    has_older: true,
+    loading_older: false,
+    draft: "",
+    bar: Some(rtu_bar()),
+  }))))
+  t_cyc.run_shown(300.0)
+  let cyc_area = t_cyc.get(view::Role::ScrollArea, label=msg("router_thread_region")).rect
+  let mut saw_c2_29 = false
+  for d in t_cyc.drawn() {
+    if d.words.contains("Assistant c2 29") && d.y >= cyc_area.1 && d.y < cyc_area.1 + cyc_area.3 {
+      saw_c2_29 = true
+      break
+    }
+  }
+  let cyc_loads_before = csh_count_load_older(fx_cyc)
+  for _ in 0..<18 {
+    t_cyc.wheel(cyc_area.0 + cyc_area.2 * 0.5, cyc_area.1 + cyc_area.3 * 0.5, -300.0)
+    t_cyc.run_shown(60.0)
+  }
+  t_cyc.run_shown(200.0)
+  let cyc_loads_after = csh_count_load_older(fx_cyc)
+  t_cyc.dispose()
+  csh_restore_globals(prev)
+  debug_assert(saw_c2_29, "reopened router_thread_pane after hidden/visible close cycles must settle at foot")
+  debug_assert(cyc_loads_before == 0, "reopened long thread must not spuriously trigger RtLoadOlder: count=\{cyc_loads_before}")
+  debug_assert(cyc_loads_after >= 1, "reopened thread must trigger RtLoadOlder on upward scroll: count=\{cyc_loads_after}")
+}
+
+test "Chat scroll hardening: Home switching non-empty home_conversation resets on async load and ignores cancelled switch back" {
+  let prev = csh_save_globals()
+  let m = comma_app_state::AppModel::new(tasks=[])
+  let msgs_a = csh_msgs("a", 40)
+  m.more.home_conversation.set("conv-a")
+  m.act(comma_app_state::AppAction::ChatLoaded("home", msgs_a))
+  let (t, made) = csg_tester(m)
+  t.run_shown(600.0)
+  let sc = made[made.length() - 1]
+  debug_assert(sc.at_foot_now(), "conv-a starts at foot")
+  let area = t.get(view::Role::ScrollArea, label=msg("chat_region")).rect
+  t.wheel(area.0 + area.2 * 0.5, area.1 + area.3 * 0.5, -600.0)
+  t.run_shown(400.0)
+  debug_assert(!sc.at_foot_now(), "conv-a scrolled up")
+
+  // Case 1: Cancelled switch (A -> B before B loads -> back to A -> A prepends older history) must NOT snap to foot
+  m.more.home_conversation.set("conv-b")
+  t.frame()
+  m.more.home_conversation.set("conv-a")
+  t.frame()
+  let older_a = csh_msgs("a-old", 6)
+  let merged_a = older_a.copy()
+  for x in msgs_a { merged_a.push(x) }
+  m.act(comma_app_state::AppAction::ChatLoaded("home", merged_a))
+  t.run_shown(400.0)
+  let stayed_off_foot = !sc.at_foot_now()
+
+  // Case 2: Cross-frame async switch (A -> B -> frame with A's messages still shown -> B's messages arrive) MUST reset to foot
+  m.more.home_conversation.set("conv-b")
+  t.frame()
+  m.act(comma_app_state::AppAction::ChatLoaded("home", csh_msgs("b", 40)))
+  t.run_shown(600.0)
+  let at_foot = sc.at_foot_now()
+  let at_pos = sc.drawn_now()
+  let most_pos = sc.most()
+  t.dispose()
+  csh_restore_globals(prev)
+  debug_assert(stayed_off_foot, "cancelled switch A->B->A + LoadOlder must not snap to foot")
+  debug_assert(at_foot && (at_pos - most_pos).abs() <= 1.0, "async switching non-empty home_conversation must reset to foot: at=\{at_pos} most=\{most_pos}")
+}
+
+test "Chat scroll hardening: multiline composer growth keeps at-foot thread pinned to foot" {
+  let prev = csh_save_globals()
+  let m = comma_app_state::AppModel::new(tasks=[])
+  m.act(comma_app_state::AppAction::ChatLoaded("home", csh_msgs("comp", 30)))
+  let (t, made) = csg_tester(m)
+  t.run_shown(600.0)
+  let sc = made[made.length() - 1]
+  debug_assert(sc.at_foot_now(), "starts at foot")
+  let fields = t.all(view::Role::TextField, label=msg("chat_composer_placeholder"))
+  let field = fields[fields.length() - 1].rect
+  t.tap(field.0 + field.2 * 0.5, field.1 + field.3 * 0.5)
+  t.type_text("Line 1\nLine 2\nLine 3\nLine 4\nLine 5")
+  t.run_shown(400.0)
+  let area = t.get(view::Role::ScrollArea, label=msg("chat_region")).rect
+  let at_foot = sc.at_foot_now()
+  let at_pos = sc.drawn_now()
+  let most_pos = sc.most()
+  let mut last_y = -1.0
+  for d in t.drawn() {
+    if d.words.contains("Assistant comp 29") {
+      last_y = d.y + d.h
+    }
+  }
+  t.dispose()
+  csh_restore_globals(prev)
+  debug_assert(at_foot && (at_pos - most_pos).abs() <= 1.0, "multiline composer growth must keep at-foot: at=\{at_pos} most=\{most_pos}")
+  debug_assert(last_y > area.1 && last_y <= area.1 + area.3 + 2.0, "latest message must stay visible above composer: last_y=\{last_y} area_bottom=\{area.1 + area.3}")
+}
+
+test "Chat scroll hardening: QuestionCard does not steal focus when capped at sent message top" {
+  let prev = csh_save_globals()
+  let base = csh_msgs("qc", 30)
+  let m = comma_app_state::AppModel::new(tasks=[], chat=base)
+  let made : Array[view::Scroll] = []
+  thread_scroll_probe[0] = Some(fn(sc : view::Scroll) { made.push(sc) })
+  let tree_ref : Array[Option[view::Tree]] = [None]
+  let t = ui::Tester::tree(fn(root : view::View) {
+    tree_ref[0] = Some(root.tree)
+    app_root(root, m)
+  }, w=1152.0, h=858.0, scale=2.0, theme=comma_ui::ui_theme, platform=1)
+  t.run_shown(500.0)
+  let sc = made[made.length() - 1]
+  let tree = match tree_ref[0] { Some(tr) => tr; None => { t.dispose(); csh_restore_globals(prev); debug_assert(false, "tree ref"); return } }
+  // Focus composer and send a ~1.3-screen turn so the thread caps at sent-1's top while keeping q-cap-1 inside ListWindow's mounted window
+  let fields = t.all(view::Role::TextField, label=msg("chat_composer_placeholder"))
+  let field = fields[fields.length() - 1].rect
+  t.tap(field.0 + field.2 * 0.5, field.1 + field.3 * 0.5)
+  t.run_shown(50.0)
+  let composer_fid = tree.focused_now().0
+  debug_assert(composer_fid is Some(_), "composer must be focused before sending")
+  let sent_row = comma_app_state::Message::{
+    id: "sent-1",
+    from: "",
+    at_ms: comma_app_state::fixture_now_ms + 50L * 60000L,
+    parts: [comma_app_state::Part::Said("Run full check")],
+  }
+  let mut tall_body = "Long output:"
+  for k in 0..<16 {
+    tall_body = tall_body + "\n\nParagraph \{k}: detailed output line."
+  }
+  let reply_row = comma_app_state::Message::{
+    id: "reply-1",
+    from: "Assistant",
+    at_ms: comma_app_state::fixture_now_ms + 51L * 60000L,
+    parts: [comma_app_state::Part::Markdown(tall_body)],
+  }
+  let rows1 = base.copy()
+  rows1.push(sent_row)
+  rows1.push(reply_row)
+  m.act(comma_app_state::AppAction::SentRows("home", [("sent-1", "sent-1", 1)]))
+  m.act(comma_app_state::AppAction::ChatLoaded("home", rows1))
+  t.run_shown(600.0)
+  debug_assert(sc.follows_now() && !sc.at_foot_now(), "must be capped at sent turn top: follows=\{sc.follows_now()} at_foot=\{sc.at_foot_now()}")
+  let at_before = sc.drawn_now()
+  // Now mount an open QuestionCard right after reply-1 (within ListWindow's live window) while capped at sent-1's top
+  let q_row = comma_app_state::Message::{
+    id: "reply-q",
+    from: "Assistant",
+    at_ms: comma_app_state::fixture_now_ms + 52L * 60000L,
+    parts: [comma_app_state::Part::Card(comma_app_state::Card::Question(
+      "q-cap-1",
+      "Pick an option",
+      [
+        comma_app_state::Choice::{ id: "a", label: "Option A", detail: "", recommended: false },
+        comma_app_state::Choice::{ id: "b", label: "Option B", detail: "", recommended: false },
+      ],
+      comma_app_state::question_plain,
+    ))],
+  }
+  let rows2 = rows1.copy()
+  rows2.push(q_row)
+  m.act(comma_app_state::AppAction::ChatLoaded("home", rows2))
+  t.run_shown(400.0)
+  let q_mounted = t.query(view::Role::Button, label="Option A") is Some(_)
+  let at_after = sc.drawn_now()
+  let still_capped = sc.follows_now() && !sc.at_foot_now()
+  let focus_after = tree.focused_now().0
+  t.dispose()
+  csh_restore_globals(prev)
+  debug_assert(q_mounted, "QuestionCard must actually be mounted inside ListWindow's active window")
+  debug_assert(still_capped, "thread must remain capped at sent message top")
+  debug_assert((at_after - at_before).abs() <= 2.0, "QuestionCard must not hijack scroll when capped at sent message top: before=\{at_before} after=\{at_after}")
+  debug_assert(focus_after == composer_fid, "QuestionCard must not steal composer focus")
+}
+
+test "Chat scroll hardening: reply_thread_layer Back to bottom passes wheel through and clicking it resumes follow" {
+  let prev = csh_save_globals()
+  let msgs : Array[comma_app_state::Message] = [rtg_agent("m2", "Root question", 1)]
+  let links = [rtg_link("draft:rt", "m2", "m2")]
+  for i in 0..<24 {
+    let id = "r-\{i}"
+    let body = "Reply \{i}: paragraph one.\n\nParagraph two with enough content to overflow."
+    msgs.push(if i % 2 == 0 { rtg_said(id, body, i + 2) } else { rtg_agent(id, body, i + 2) })
+    links.push(rtg_link(id, "m2", "m2"))
+  }
+  let m = rtg_model(msgs, links)
+  let (t, _) = rtg_page(m)
+  rtg_open(m, "m2")
+  t.run_for(800.0)
+  let area = t.get(view::Role::ScrollArea, label=msg("chat_reply_thread")).rect
+  let cx = area.0 + area.2 * 0.5
+  let cy = area.1 + area.3 * 0.5
+  t.wheel(cx, cy, -500.0)
+  t.run_for(400.0)
+  let pill = t.get(view::Role::Button, label=msg("chat_back_to_bottom")).rect
+  // Pick a reply drawn in the lower half of the visible viewport so scrolling down +120 keeps it in view
+  let mut anchor = ""
+  let mut y_pill_before = -1.0
+  for d in t.drawn() {
+    if d.words.starts_with("Reply ") && d.y >= area.1 + 160.0 && d.y < area.1 + area.3 - 20.0 {
+      anchor = d.words
+      y_pill_before = d.y
+    }
+  }
+  debug_assert(anchor != "" && y_pill_before >= area.1, "found a visible reply in reply_thread_layer")
+  // Wheel directly over Back to bottom pill in reply_thread_layer (scroll down +120)
+  t.wheel(pill.0 + pill.2 * 0.5, pill.1 + pill.3 * 0.5, 120.0)
+  t.run_for(300.0)
+  let mut y_pill_after = -1.0
+  for d in t.drawn() {
+    if d.words == anchor {
+      y_pill_after = d.y
+    }
+  }
+  debug_assert(y_pill_before >= area.1 && y_pill_after >= area.1, "anchor must remain drawn in viewport (no -1.0 sentinel): before=\{y_pill_before} after=\{y_pill_after}")
+  debug_assert(y_pill_after < y_pill_before - 30.0, "wheel over reply_thread_layer Back to bottom must pass through: before=\{y_pill_before} after=\{y_pill_after}")
+  // Click Back to bottom -> returns to foot and follows subsequent streaming
+  t.click(view::Role::Button, label=msg("chat_back_to_bottom"))
+  t.run_for(400.0)
+  debug_assert(rtg_back(t) == 0, "Back to bottom returns to foot")
+  let mut stream = "Streaming reply:"
+  for k in 0..<12 {
+    stream = stream + "\n\nStream chunk \{k} after back to bottom."
+  }
+  m.act(comma_app_state::AppAction::ChatLoaded("t-smoke", cas_join(msgs, [rtg_agent("draft:rt", stream, 40)])))
+  t.run_for(400.0)
+  let y_latest = rtg_y(t, "Stream chunk 11 after back to bottom.")
+  rtg_done(t)
+  csh_restore_globals(prev)
+  debug_assert(y_latest >= area.1 && y_latest < area.1 + area.3, "after Back to bottom, reply_thread_layer must follow new streaming: y=\{y_latest} area=\{area.1}..\{area.1 + area.3}")
+}
+
+fn csh_v5_table_widget(id : String, title : String) -> comma_app_state::UiWidget {
+  let payload =
+    "{\"version\":5,\"summary\":\"" + title + "\",\"view\":{\"type\":\"card\",\"title\":\"" + title + "\",\"children\":[{\"type\":\"table\",\"columns\":[\"Node\",\"Address\",\"Service Description\",\"Status\"],\"rows\":[" +
+    "[\"Host Alpha\",\"10.0.0.1\",\"Primary gateway node handling synthetic ingress routing and health checks\",\"Online\"]," +
+    "[\"Host Beta\",\"10.0.0.2\",\"Secondary replica node synchronizing replicated snapshots and telemetry queues\",\"Online\"]," +
+    "[\"Gateway Node\",\"10.0.0.3\",\"Edge proxy forwarding internal requests across isolated synthetic subnets\",\"Degraded\"]," +
+    "[\"Worker Delta\",\"10.0.0.4\",\"Batch processor compiling scheduled synthetic reports and archival logs\",\"Online\"]," +
+    "[\"Storage Epsilon\",\"10.0.0.5\",\"Object store node serving immutable synthetic blobs with checksum verification\",\"Online\"]," +
+    "[\"Monitor Zeta\",\"10.0.0.6\",\"Metrics collector aggregating synthetic latency histograms and alert thresholds\",\"Online\"]" +
+    "]}]}}"
+  comma_app_state::UiWidget::{
+    id: "ui:" + id,
+    message_id: id,
+    thread: "home",
+    title,
+    summary: title + " summary",
+    content_id: "cid-" + id,
+    state_key: "sk-" + id,
+    payload_json: payload,
+    origin_task_id: "",
+  }
+}
+
+fn csh_v5_list_widget(id : String, title : String) -> comma_app_state::UiWidget {
+  let payload =
+    "{\"version\":5,\"summary\":\"" + title + "\",\"view\":{\"type\":\"card\",\"title\":\"" + title + "\",\"children\":[{\"type\":\"list\",\"items\":[" +
+    "{\"title\":\"Step 1: Verify Gateway Node\",\"subtitle\":\"Confirm 10.0.0.3 responds within threshold\"}," +
+    "{\"title\":\"Step 2: Drain Worker Delta\",\"subtitle\":\"Wait for in-flight synthetic jobs to finish\"}," +
+    "{\"title\":\"Step 3: Rotate Storage Epsilon\",\"subtitle\":\"Apply updated configuration bundle safely\"}," +
+    "{\"title\":\"Step 4: Confirm Monitor Zeta\",\"subtitle\":\"Check synthetic alert counters stay at zero\"}" +
+    "]}]}}"
+  comma_app_state::UiWidget::{
+    id: "ui:" + id,
+    message_id: id,
+    thread: "home",
+    title,
+    summary: title + " summary",
+    content_id: "cid-" + id,
+    state_key: "sk-" + id,
+    payload_json: payload,
+    origin_task_id: "",
+  }
+}
+
+test "Chat scroll hardening: declarative v5 wrapping table card settles height in 1 laid_size_told notification via ui_widget_card (wide, narrow, remount)" {
+  let prev = csh_save_globals()
+  for win_w in [1152.0, 420.0] {
+    let m = comma_app_state::AppModel::new(tasks=[])
+    let show_card = signals::signal(false)
+    let card_box : Array[Option[view::View]] = [None]
+    let heights : Array[Double] = []
+    let w = csh_v5_table_widget("tbl-\{win_w}", "Synthetic Cluster Status")
+    // Production entry point: ui_widget_card (no manual host_room override)
+    let col_w = if win_w > 600.0 { 440.0 } else { win_w - 32.0 }
+    let t = ui::Tester::tree(fn(root : view::View) {
+      let _ = root.width(view::Live::Is(Some(col_w))).padding(view::Live::Is((16.0, 16.0, 16.0, 16.0)))
+      root.show(fn() { show_card.get() }, at_once=true, fn(host : view::View) {
+        let c = ui_widget_card(host, m, w)
+        c.reacts(fn() { c.laid_size_told() }, fn(sz : Option[(Double, Double)]) -> Unit {
+          match sz {
+            Some((_, h)) if h > 0.0 => heights.push(h)
+            _ => ()
+          }
+        })
+        card_box[0] = Some(c)
+      })
+    }, w=win_w, h=900.0, scale=2.0, theme=comma_ui::ui_theme, platform=1)
+    // First mount
+    show_card.set(true)
+    t.frame()
+    t.run_shown(200.0)
+    let h_settled1 = match card_box[0] { Some(v) => v.rect().3; None => 0.0 }
+    let h_first1 = if heights.length() > 0 { heights[0] } else { 0.0 }
+    let told1 = heights.length()
+    debug_assert(h_settled1 > 200.0, "w=\{win_w}: wrapping 6-row table card must have substantial settled height: \{h_settled1}")
+    debug_assert(told1 == 1 && (h_first1 - h_settled1).abs() <= 1.0, "w=\{win_w}: first mount must settle in 1 laid_size_told notification (0pt post-mount height jump): h_first=\{h_first1} h_settled=\{h_settled1} told=\{told1}")
+
+    // Unmount and remount (simulating ListWindow virtualization recycle)
+    heights.clear()
+    show_card.set(false)
+    t.frame()
+    show_card.set(true)
+    t.frame()
+    t.run_shown(200.0)
+    let h_settled2 = match card_box[0] { Some(v) => v.rect().3; None => 0.0 }
+    let h_first2 = if heights.length() > 0 { heights[0] } else { 0.0 }
+    let told2 = heights.length()
+    t.dispose()
+    debug_assert(told2 == 1 && (h_first2 - h_settled2).abs() <= 1.0, "w=\{win_w}: remount must settle in 1 laid_size_told notification (0pt post-mount height jump): h_first=\{h_first2} h_settled=\{h_settled2} told=\{told2}")
+  }
+  csh_restore_globals(prev)
+}
+
+test "Chat scroll hardening: full-topology 1152x858 @2x app_root with v5 table cards scrolls monotonically to bottom" {
+  let prev = csh_save_globals()
+  let msgs : Array[comma_app_state::Message] = []
+  let links : Array[comma_app_state::ReplyLink] = []
+  for i in 0..<48 {
+    let at = comma_app_state::fixture_now_ms + i.to_int64() * 60000L
+    if i == 34 || i == 35 || i == 39 || i == 41 {
+      let id = "h-\{i}"
+      msgs.push(comma_app_state::Message::{
+        id,
+        from: "Assistant",
+        at_ms: at,
+        parts: [
+          comma_app_state::Part::Markdown("Cluster report \{i} for synthetic topology."),
+          comma_app_state::Part::Card(comma_app_state::Card::UiWidget(csh_v5_table_widget(id, "Cluster Table \{i}"))),
+        ],
+      })
+    } else if i == 46 {
+      let id = "h-46"
+      msgs.push(comma_app_state::Message::{
+        id,
+        from: "Assistant",
+        at_ms: at,
+        parts: [
+          comma_app_state::Part::Markdown("Rollout status table for synthetic hosts."),
+          comma_app_state::Part::Card(comma_app_state::Card::UiWidget(csh_v5_table_widget(id, "Rollout Table 46"))),
+        ],
+      })
+    } else if i == 47 {
+      msgs.push(comma_app_state::Message::{
+        id: "h-47",
+        from: "Assistant",
+        at_ms: at,
+        parts: [comma_app_state::Part::Markdown("Final summary: all synthetic nodes verified at [docs](https://example.com/docs).")],
+      })
+    } else if i == 37 || i == 40 || i == 42 || i == 45 || (i < 34 && i % 2 == 0) {
+      msgs.push(comma_app_state::Message::{
+        id: "h-\{i}",
+        from: "",
+        at_ms: at,
+        parts: [comma_app_state::Part::Said("Check Host Alpha 10.0.0.1 step \{i}")],
+      })
+    } else if i == 44 {
+      msgs.push(comma_app_state::Message::{
+        id: "h-44",
+        from: "Assistant",
+        at_ms: at,
+        parts: [comma_app_state::Part::Markdown("- Check 1: Host Alpha\n- Check 2: Host Beta\n- Check 3: Gateway Node\n- Check 4: Monitor Zeta")],
+      })
+    } else {
+      msgs.push(comma_app_state::Message::{
+        id: "h-\{i}",
+        from: "Assistant",
+        at_ms: at,
+        parts: [comma_app_state::Part::Markdown("Synthetic reply \{i}: status nominal.")],
+      })
+    }
+  }
+  links.push(comma_app_state::ReplyLink::{ message: "h-40", reply_to: "h-39", thread_root: "h-39" })
+  links.push(comma_app_state::ReplyLink::{ message: "h-42", reply_to: "h-41", thread_root: "h-41" })
+
+  let m = comma_app_state::AppModel::new(
+    tasks=[
+      comma_app_state::TaskItem::{
+        id: "t-dock",
+        title: "Synthetic Monitor",
+        state: comma_app_state::TaskState::Loops,
+        assignee: "Lin",
+        priority: 1,
+        updated_ms: comma_app_state::fixture_now_ms,
+        report: "Active",
+      },
+    ],
+    chat=msgs,
+  )
+  let first = comma_app_state::HomeLayout::first()
+  let sp0 = first.home()
+  let sp1 = comma_app_state::HomeSpace::new("space-ops", "Ops")
+  let tiles = [
+    hsp_page("tile-a", false, false, "Tile Alpha"),
+    hsp_page("tile-b", false, false, "Tile Beta"),
+    hsp_page("tile-c", false, false, "Tile Gamma"),
+  ]
+  let _ = m.dispatch(comma_app_state::AppAction::Spaces(comma_app_state::SpacesAct::SpacesRows(
+    comma_app_state::HomeLayout::{ ..first, spaces: [sp0, sp1], widgets: tiles },
+    true,
+    0,
+    "dev",
+  )))
+  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::ChatReplyJoins(links))))
+
+  let made : Array[view::Scroll] = []
+  thread_scroll_probe[0] = Some(fn(sc : view::Scroll) { made.push(sc) })
+  let tree_ref : Array[Option[view::Tree]] = [None]
+  let t = ui::Tester::tree(fn(root : view::View) {
+    tree_ref[0] = Some(root.tree)
+    app_root(root, m)
+  }, w=1152.0, h=858.0, scale=2.0, theme=comma_ui::ui_theme, platform=1)
+  let tree = match tree_ref[0] { Some(tr) => tr; None => { t.dispose(); csh_restore_globals(prev); return } }
+  let step_budgeted = fn(ms : Double) {
+    let mut ticks = 0
+    tree.begin_frame_budget(40.0, fn() { ticks += 1; ticks.to_double() })
+    t.run_shown(ms)
+    tree.end_frame_budget()
+  }
+  step_budgeted(800.0)
+  debug_assert(made.length() >= 1, "Home chat scroll created")
+  let sc = made[made.length() - 1]
+  let area = t.get(view::Role::ScrollArea, label=msg("chat_region")).rect
+  let margin_x = area.0 + area.2 - 24.0
+  let center_x = area.0 + area.2 * 0.5
+  let center_y = area.1 + area.3 * 0.5
+
+  let frame_budgeted = fn() {
+    let mut ticks = 0
+    tree.begin_frame_budget(40.0, fn() { ticks += 1; ticks.to_double() })
+    t.frame(ms=16.67)
+    tree.end_frame_budget()
+  }
+  let y_of = fn(needle : String) -> Option[Double] {
+    for d in t.drawn() {
+      if d.words.contains(needle) && d.alpha > 0.5 && d.y + d.h >= area.1 && d.y <= area.1 + area.3 {
+        return Some(d.y)
+      }
+    }
+    None
+  }
+
+  // Phase A: from foot, scroll UP frame-by-frame with pointer fixed at right margin across h-40 into unmounted h-39
+  let mut seen39 = false
+  let mut y39 = -1.0
+  let drawn_start = sc.drawn_now()
+  let mut up_idle_max_jump = 0.0
+  let mut up_y40_excess = 0.0
+  for _ in 0..<90 {
+    for d in t.drawn() {
+      if (d.words.contains("Cluster Table 39") || d.words.contains("Cluster report 39")) && d.y >= area.1 && d.y < area.1 + 360.0 {
+        seen39 = true
+        y39 = d.y
+        break
+      }
+    }
+    if seen39 { break }
+    let prev_40 = y_of("Check Host Alpha 10.0.0.1 step 40")
+    tree.wheel_at(margin_x, center_y, 0.0, -32.0, view::wheel_fingers, t.time())
+    frame_budgeted()
+    let next_40 = y_of("Check Host Alpha 10.0.0.1 step 40")
+    match (prev_40, next_40) {
+      (Some(a), Some(b)) => {
+        let excess = (b - a) - 32.0
+        if excess > up_y40_excess { up_y40_excess = excess }
+      }
+      _ => ()
+    }
+    // Right when h-39 first enters/mounts above h-40, run 2 zero-input static frames to catch 2-frame table growth jump
+    if prev_40 is Some(_) && (y_of("Cluster Table 39") is Some(_) || y_of("Cluster report 39") is Some(_)) {
+      let y0 = y_of("Check Host Alpha 10.0.0.1 step 40")
+      frame_budgeted()
+      let y1 = y_of("Check Host Alpha 10.0.0.1 step 40")
+      frame_budgeted()
+      let y2 = y_of("Check Host Alpha 10.0.0.1 step 40")
+      match (y0, y1) {
+        (Some(a), Some(b)) => { let j = (b - a).abs(); if j > up_idle_max_jump { up_idle_max_jump = j } }
+        _ => ()
+      }
+      match (y0, y2) {
+        (Some(a), Some(b)) => { let j = (b - a).abs(); if j > up_idle_max_jump { up_idle_max_jump = j } }
+        _ => ()
+      }
+    }
+  }
+  for _ in 0..<6 { frame_budgeted() }
+  debug_assert(seen39, "must have scrolled up until [39] top is visible: start=\{drawn_start} now=\{sc.drawn_now()} most=\{sc.most()}")
+  debug_assert(up_idle_max_jump <= 1.0, "h-40 screen y must not jump on zero-input frames when h-39 mounts above it: jump=\{up_idle_max_jump}")
+  debug_assert(up_y40_excess <= 2.0, "h-40 screen y must not lurch downward during upward scroll into unmounted h-39: excess=\{up_y40_excess}")
+
+  // Phase B: open & close Space dropdown chevron closest below [39] (leaves focus inside row [39])
+  let chev_label = msg("home_widget_in_space", args=[("space", msg("nav_home"))])
+  let menu_btns = t.all(view::Role::Button, label=chev_label)
+  debug_assert(menu_btns.length() > 0, "Add to Home space dropdown chevron must be rendered with 2 spaces")
+  let mut pick = menu_btns[0].rect
+  let mut best_dist = 1.0e9
+  for btn in menu_btns {
+    let br = btn.rect
+    if br.1 >= y39 && br.1 < area.1 + area.3 {
+      let dist = (br.1 - y39).abs()
+      if dist < best_dist {
+        best_dist = dist
+        pick = br
+      }
+    }
+  }
+  t.tap(pick.0 + pick.2 * 0.5, pick.1 + pick.3 * 0.5)
+  for _ in 0..<8 { frame_budgeted() }
+  let menu_opened = shows(t, "Ops")
+  t.key(ui::key_escape)
+  for _ in 0..<8 { frame_budgeted() }
+  let menu_closed = !shows(t, "Ops")
+
+  // Phase C: scroll DOWN frame-by-frame with pointer fixed at margin_x (+18pt/frame) until h-39 bottom leaves viewport
+  // top (h-40 near area.1), simulate trackpad lift micro-rebound (-3pt) + 2 zero-input static frames, then continue
+  // monotonically to foot (also checking center_x wheel passthrough over the table card).
+  let mut max_drop = 0.0
+  let mut max_y40_bounce = 0.0
+  let mut bounce_step = -1
+  let mut lift_idle_drift = 0.0
+  let mut did_lift = false
+  let mut step_idx = 0
+  while !sc.at_foot_now() && step_idx < 180 {
+    let before = sc.drawn_now()
+    let y40_before = y_of("Check Host Alpha 10.0.0.1 step 40")
+    let dy = if !did_lift {
+      match y40_before {
+        Some(yb) if yb <= area.1 + 100.0 => 6.0
+        _ => 18.0
+      }
+    } else {
+      24.0
+    }
+    let wx = if !did_lift || step_idx % 4 != 2 { margin_x } else { center_x }
+    tree.wheel_at(wx, center_y, 0.0, dy, view::wheel_fingers, t.time())
+    frame_budgeted()
+    let after = sc.drawn_now()
+    let y40_after = y_of("Check Host Alpha 10.0.0.1 step 40")
+    if after < before - 0.5 {
+      let drop = before - after
+      if drop > max_drop {
+        max_drop = drop
+        bounce_step = step_idx
+      }
+    }
+    match (y40_before, y40_after) {
+      (Some(yb), Some(ya)) => {
+        if ya > yb + 1.0 {
+          let b = ya - yb
+          if b > max_y40_bounce {
+            max_y40_bounce = b
+            bounce_step = step_idx
+          }
+        }
+      }
+      _ => ()
+    }
+    if !did_lift {
+      // Wait until h-39 has actually unmounted (no longer in drawn tree) with h-40 near viewport top
+      let h39_mounted = shows(t, "Cluster Table 39")
+      match y40_after {
+        Some(ya) if ya <= area.1 + 80.0 && !h39_mounted => {
+          did_lift = true
+          // Trackpad lift micro-rebound (-3pt x 3 = -9pt) re-touches h-39 bottom edge and remounts it,
+          // followed by 2 zero-input static single frames. Total downward shift must stay within ~9pt (+1pt tol),
+          // NEVER bouncing h-40 downward by >100pt!
+          let mut y_base = ya
+          for _ in 0..<3 {
+            tree.wheel_at(margin_x, center_y, 0.0, -3.0, view::wheel_fingers, t.time())
+            frame_budgeted()
+            y_base += 3.0
+            match y_of("Check Host Alpha 10.0.0.1 step 40") {
+              Some(b) => { let d = b - y_base; if d > lift_idle_drift { lift_idle_drift = d } }
+              None => ()
+            }
+          }
+          let y_still0 = y_of("Check Host Alpha 10.0.0.1 step 40")
+          frame_budgeted()
+          let y_still1 = y_of("Check Host Alpha 10.0.0.1 step 40")
+          frame_budgeted()
+          let y_still2 = y_of("Check Host Alpha 10.0.0.1 step 40")
+          match y_still1 {
+            Some(b) => { let d = b - y_base; if d > lift_idle_drift { lift_idle_drift = d } }
+            None => ()
+          }
+          match y_still2 {
+            Some(b) => { let d = b - y_base; if d > lift_idle_drift { lift_idle_drift = d } }
+            None => ()
+          }
+          match (y_still0, y_still1) {
+            (Some(a), Some(b)) => { let d = (b - a).abs(); if d > lift_idle_drift { lift_idle_drift = d } }
+            _ => ()
+          }
+          match (y_still0, y_still2) {
+            (Some(a), Some(b)) => { let d = (b - a).abs(); if d > lift_idle_drift { lift_idle_drift = d } }
+            _ => ()
+          }
+        }
+        _ => ()
+      }
+    }
+    step_idx += 1
+  }
+  for _ in 0..<6 { frame_budgeted() }
+  let at_foot = sc.at_foot_now()
+  // Phase D: from foot (where h-41 and h-39 are unmounted), scroll back UP at margin_x (-80pt/frame) so unmounted
+  // v5 table cards h-41 and h-39 remount directly into top-visible anchor position; assert zero -220pt remount lurch
+  // in sc.drawn_now() and zero +220pt downward bounce on h-40 screen y, then scroll cleanly back to foot.
+  let mut remount_max_excess_drop = 0.0
+  let mut remount_max_y40_excess = 0.0
+  let mut remount_idle_drift = 0.0
+  let mut remount_step = -1
+  let mut remount_y40_step = -1
+  for ri in 0..<24 {
+    let d_before = sc.drawn_now()
+    let y40_before = y_of("Check Host Alpha 10.0.0.1 step 40")
+    tree.wheel_at(margin_x, center_y, 0.0, -80.0, view::wheel_fingers, t.time())
+    frame_budgeted()
+    let d_after = sc.drawn_now()
+    let y40_after = y_of("Check Host Alpha 10.0.0.1 step 40")
+    let drop_excess = (d_before - d_after) - 80.0
+    if drop_excess > remount_max_excess_drop {
+      remount_max_excess_drop = drop_excess
+      remount_step = ri
+    }
+    match (y40_before, y40_after) {
+      (Some(yb), Some(ya)) => {
+        let y_excess = (ya - yb) - 80.0
+        if y_excess > remount_max_y40_excess {
+          remount_max_y40_excess = y_excess
+          remount_y40_step = ri
+        }
+      }
+      (None, Some(ya)) => {
+        // Entering from above area.1 on a single -80pt wheel step cannot legitimately land > area.1 + 100pt
+        let y_excess = (ya - area.1) - 100.0
+        if y_excess > remount_max_y40_excess {
+          remount_max_y40_excess = y_excess
+          remount_y40_step = ri
+        }
+      }
+      _ => ()
+    }
+    if y40_after is Some(y0) {
+      frame_budgeted()
+      let y1 = y_of("Check Host Alpha 10.0.0.1 step 40")
+      frame_budgeted()
+      let y2 = y_of("Check Host Alpha 10.0.0.1 step 40")
+      match y1 {
+        Some(v) => { let d = (v - y0).abs(); if d > remount_idle_drift { remount_idle_drift = d } }
+        None => ()
+      }
+      match y2 {
+        Some(v) => { let d = (v - y0).abs(); if d > remount_idle_drift { remount_idle_drift = d } }
+        None => ()
+      }
+      if y0 > area.1 + 360.0 { break }
+    }
+  }
+  for _ in 0..<80 {
+    if sc.at_foot_now() { break }
+    tree.wheel_at(margin_x, center_y, 0.0, 32.0, view::wheel_fingers, t.time())
+    frame_budgeted()
+  }
+  for _ in 0..<6 { frame_budgeted() }
+  let at_foot_final = sc.at_foot_now()
+  let mut saw_47 = false
+  for d in t.drawn() {
+    if d.words.contains("Final summary: all synthetic nodes verified") && d.y >= area.1 && d.y < area.1 + area.3 {
+      saw_47 = true
+      break
+    }
+  }
+  t.dispose()
+  csh_restore_globals(prev)
+  debug_assert(menu_opened && menu_closed, "Space dropdown menu beside [39] must open and close cleanly: opened=\{menu_opened} closed=\{menu_closed}")
+  debug_assert(did_lift, "must have scrolled h-40 to viewport top and exercised trackpad lift micro-rebound")
+  debug_assert(lift_idle_drift <= 1.0, "h-40 screen y must not bounce during zero-input static frames after lift micro-rebound: drift=\{lift_idle_drift}")
+  debug_assert(step_idx >= 5, "downward scroll must span at least 5 wheel steps: step_idx=\{step_idx}")
+  debug_assert(max_y40_bounce <= 1.0, "h-40 screen y must move monotonically upward during downward scroll without downward bounce: max_y40_bounce=\{max_y40_bounce} at step=\{bounce_step}")
+  debug_assert(max_drop <= 0.5, "full-topology downward scroll must be strictly monotonic without bounce: max_drop=\{max_drop} at step=\{bounce_step}")
+  debug_assert(remount_max_y40_excess <= 2.0 && remount_max_excess_drop <= 2.0, "remounting unmounted v5 table card must not bounce h-40 screen y downward or lurch sc.drawn backward (>100pt bounce on pre-fix 52735e5181): y40_excess=\{remount_max_y40_excess} at y40_step=\{remount_y40_step}, drawn_excess_drop=\{remount_max_excess_drop} at step=\{remount_step}")
+  debug_assert(remount_idle_drift <= 1.0, "h-40 screen y must stay stationary on zero-input frames after h-39 remount: idle_drift=\{remount_idle_drift}")
+  debug_assert(at_foot && at_foot_final, "full-topology downward scroll must reach foot: at_foot=\{at_foot} at_foot_final=\{at_foot_final} drawn=\{sc.drawn_now()} most=\{sc.most()}")
+  debug_assert(saw_47, "trailing message [47] must be visible in viewport at foot")
+}
+
+test "Chat scroll hardening: selection_reply_bar passes wheel through to thread scroll" {
+  let prev = csh_save_globals()
+  let msgs = csh_msgs("sel", 36)
+  msgs.push(comma_app_state::Message::{
+    id: "sel-target",
+    from: "Assistant",
+    at_ms: comma_app_state::fixture_now_ms + 50L * 60000L,
+    parts: [comma_app_state::Part::Markdown("Selectable synthetic reply for wheel passthrough test.")],
+  })
+  let m = comma_app_state::AppModel::new(tasks=[], chat=msgs)
+  let (t, made) = csg_tester(m)
+  // Set Mouse pointing AFTER csg_tester(m) (which clears pointing override internally)
+  ui::set_pointing(Some(ui::Pointing::Mouse))
+  t.run_shown(600.0)
+  let sc = made[made.length() - 1]
+  let mut found : Option[view::Drawn] = None
+  for d in t.drawn() {
+    if d.words.contains("Selectable synthetic reply") && d.alpha > 0.5 && d.w > 0.0 {
+      found = Some(d)
+    }
+  }
+  let d = match found { Some(x) => x; None => { t.dispose(); csh_restore_globals(prev); debug_assert(false, "target reply drawn"); return } }
+  t.drag(d.x + 2.0, d.y + d.h * 0.5, d.x + d.w - 2.0, d.y + d.h * 0.5)
+  t.run_shown(300.0)
+  let bar = t.get(view::Role::Toolbar, label=msg("chat_selection_menu")).rect
+  let before = sc.drawn_now()
+  t.wheel(bar.0 + bar.2 * 0.5, bar.1 + bar.3 * 0.5, -180.0)
+  t.run_shown(300.0)
+  let after = sc.drawn_now()
+  t.dispose()
+  csh_restore_globals(prev)
+  debug_assert(after < before - 40.0, "wheel over selection_reply_bar must pass through to thread scroll: before=\{before} after=\{after}")
+}
+
+test "Chat scroll hardening: collapsed home_deck_title floating pill passes wheel through to chat scroll" {
+  let prev = csh_save_globals()
+  let m = comma_app_state::AppModel::new(tasks=[], chat=csh_msgs("deck", 40))
+  let (t, made) = csg_tester(m)
+  t.run_shown(600.0)
+  ui::set_reduced_motion(Some(true))
+  seam_press(t, msg("home_greet_panel"))
+  t.run_shown(200.0)
+  ui::set_reduced_motion(None)
+  let sc = made[made.length() - 1]
+  let pill = t.get(view::Role::Button, label=msg("home_deck_title")).rect
+  let before = sc.drawn_now()
+  t.wheel(pill.0 + pill.2 * 0.5, pill.1 + pill.3 * 0.5, -180.0)
+  t.run_shown(300.0)
+  let after = sc.drawn_now()
+  t.dispose()
+  csh_restore_globals(prev)
+  debug_assert(after < before - 40.0, "wheel over home_deck_title floating pill must pass through to chat scroll: before=\{before} after=\{after}")
+}
+
+test "Chat scroll hardening: inter-VSYNC pure positive downward scroll across unmeasured v5 table cards has zero VSYNC height jump or bounce" {
+  let prev = csh_save_globals()
+  let msgs : Array[comma_app_state::Message] = []
+  let links : Array[comma_app_state::ReplyLink] = []
+  for i in 0..<48 {
+    let at = comma_app_state::fixture_now_ms + i.to_int64() * 60000L
+    if i == 34 || i == 35 || i == 39 || i == 41 || i == 46 {
+      let id = "h-\{i}"
+      msgs.push(comma_app_state::Message::{
+        id,
+        from: "Assistant",
+        at_ms: at,
+        parts: [
+          comma_app_state::Part::Markdown("Cluster report \{i} generated from synthetic nodes."),
+          comma_app_state::Part::Card(comma_app_state::Card::UiWidget(csh_v5_table_widget(id, "Cluster Table \{i}"))),
+        ],
+      })
+    } else if i == 47 {
+      msgs.push(comma_app_state::Message::{
+        id: "h-47",
+        from: "Assistant",
+        at_ms: at,
+        parts: [comma_app_state::Part::Markdown("Final summary: all synthetic nodes verified. [Details](https://example.com/status)")],
+      })
+    } else if i == 37 || i == 40 || i == 42 || i == 45 || (i < 34 && i % 2 == 0) {
+      msgs.push(comma_app_state::Message::{
+        id: "h-\{i}",
+        from: "",
+        at_ms: at,
+        parts: [comma_app_state::Part::Said("Check Host Alpha 10.0.0.1 step \{i}")],
+      })
+    } else if i == 44 {
+      msgs.push(comma_app_state::Message::{
+        id: "h-44",
+        from: "Assistant",
+        at_ms: at,
+        parts: [comma_app_state::Part::Markdown("- Check 1: Host Alpha\n- Check 2: Host Beta\n- Check 3: Gateway Node\n- Check 4: Monitor Zeta")],
+      })
+    } else {
+      msgs.push(comma_app_state::Message::{
+        id: "h-\{i}",
+        from: "Assistant",
+        at_ms: at,
+        parts: [comma_app_state::Part::Markdown("Synthetic reply \{i}: status nominal.")],
+      })
+    }
+  }
+  links.push(comma_app_state::ReplyLink::{ message: "h-40", reply_to: "h-39", thread_root: "h-39" })
+  links.push(comma_app_state::ReplyLink::{ message: "h-42", reply_to: "h-41", thread_root: "h-41" })
+
+  let m = comma_app_state::AppModel::new(
+    tasks=[
+      comma_app_state::TaskItem::{
+        id: "t-dock",
+        title: "Synthetic Monitor",
+        state: comma_app_state::TaskState::Loops,
+        assignee: "Lin",
+        priority: 1,
+        updated_ms: comma_app_state::fixture_now_ms,
+        report: "Active",
+      },
+    ],
+    chat=msgs,
+  )
+  let first = comma_app_state::HomeLayout::first()
+  let sp0 = first.home()
+  let sp1 = comma_app_state::HomeSpace::new("space-ops", "Ops")
+  let tiles = [
+    hsp_page("tile-a", false, false, "Tile Alpha"),
+    hsp_page("tile-b", false, false, "Tile Beta"),
+    hsp_page("tile-c", false, false, "Tile Gamma"),
+  ]
+  let _ = m.dispatch(comma_app_state::AppAction::Spaces(comma_app_state::SpacesAct::SpacesRows(
+    comma_app_state::HomeLayout::{ ..first, spaces: [sp0, sp1], widgets: tiles },
+    true,
+    0,
+    "dev",
+  )))
+  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::ChatReplyJoins(links))))
+
+  let made : Array[view::Scroll] = []
+  thread_scroll_probe[0] = Some(fn(sc : view::Scroll) { made.push(sc) })
+  let tree_ref : Array[Option[view::Tree]] = [None]
+  let t = ui::Tester::tree(fn(root : view::View) {
+    tree_ref[0] = Some(root.tree)
+    app_root(root, m)
+  }, w=1152.0, h=858.0, scale=2.0, theme=comma_ui::ui_theme, platform=1)
+  let tree = match tree_ref[0] { Some(tr) => tr; None => { t.dispose(); csh_restore_globals(prev); return } }
+  t.frame(ms=16.67)
+  debug_assert(made.length() >= 1, "Home chat scroll created")
+  let sc = made[made.length() - 1]
+  // Jump to top immediately so h-34, h-35, h-39, h-41 have never been mounted or measured
+  sc.put(0.0)
+  t.run_shown(300.0)
+  let area = t.get(view::Role::ScrollArea, label=msg("chat_region")).rect
+  let margin_x = area.0 + area.2 - 24.0
+  let center_y = area.1 + area.3 * 0.5
+
+  let y_of = fn(needle : String) -> Option[Double] {
+    for d in t.drawn() {
+      if d.words.contains(needle) && d.alpha > 0.5 && d.y + d.h >= area.1 && d.y <= area.1 + area.3 {
+        return Some(d.y)
+      }
+    }
+    None
+  }
+
+  // Pass 1: pure positive downward scroll (+18pt/frame, ZERO negative wheel!) under frame budget.
+  // On pre-fix 52735e5181, wheel_at mounts v5 table cards unwrapped (~219pt, m_after_wheel 220pt short)
+  // and the following VSYNC t.frame() fires laid_size_told() (+220pt jump in sc.most()).
+  let dy = 18.0
+  let total_dy = dy
+  let mut saw_40 = false
+  let mut saw_42 = false
+  let mut max_vsync_most_jump = 0.0
+  let mut vsync_jump_step = -1
+  let mut max_down_bounce = 0.0
+  let mut max_up_teleport = 0.0
+  let mut bounce_step = -1
+  let mut teleport_step = -1
+  let mut step_idx = 0
+  while !sc.at_foot_now() && step_idx < 480 {
+    let y40_before = y_of("Check Host Alpha 10.0.0.1 step 40")
+    let y42_before = y_of("Check Host Alpha 10.0.0.1 step 42")
+    let mut clk = 0.0
+    tree.begin_frame_budget(1.0, fn() { let c = clk; clk += 2.0; c })
+    tree.wheel_at(margin_x, center_y, 0.0, dy, view::wheel_fingers, t.time())
+    let m_after_wheel = sc.most()
+    t.frame(ms=16.67)
+    let m_after_vsync = sc.most()
+    tree.end_frame_budget()
+    let vsync_jump = (m_after_vsync - m_after_wheel).abs()
+    if vsync_jump > max_vsync_most_jump {
+      max_vsync_most_jump = vsync_jump
+      vsync_jump_step = step_idx
+    }
+    let y40_after = y_of("Check Host Alpha 10.0.0.1 step 40")
+    let y42_after = y_of("Check Host Alpha 10.0.0.1 step 42")
+    if y40_after is Some(_) { saw_40 = true }
+    if y42_after is Some(_) { saw_42 = true }
+    match (y40_before, y40_after) {
+      (Some(yb), Some(ya)) => {
+        if ya > yb + 1.0 && ya - yb > max_down_bounce {
+          max_down_bounce = ya - yb
+          bounce_step = step_idx
+        }
+        let up_shift = yb - ya
+        if up_shift > total_dy + 12.0 && up_shift > max_up_teleport {
+          max_up_teleport = up_shift
+          teleport_step = step_idx
+        }
+      }
+      _ => ()
+    }
+    match (y42_before, y42_after) {
+      (Some(yb), Some(ya)) => {
+        if ya > yb + 1.0 && ya - yb > max_down_bounce {
+          max_down_bounce = ya - yb
+          bounce_step = step_idx
+        }
+        let up_shift = yb - ya
+        if up_shift > total_dy + 12.0 && up_shift > max_up_teleport {
+          max_up_teleport = up_shift
+          teleport_step = step_idx
+        }
+      }
+      _ => ()
+    }
+    step_idx += 1
+  }
+  for _ in 0..<6 { t.frame(ms=16.67) }
+  let at_foot = sc.at_foot_now()
+
+  // Pass 2: reset to top (h-34..h-41 have cached wrapped heights but are now unmounted) and run
+  // 100% pure positive inter-VSYNC high-frequency bursts (16 x +40pt = +640pt per VSYNC, ZERO negative wheel).
+  // On pre-fix 52735e5181, crossing an unmounted v5 table mid-burst remounts it unwrapped (-220pt) and
+  // t.frame() expands it back (+220pt), overshooting sc.drawn_now() by +220pt (+860pt instead of +640pt).
+  sc.put(0.0)
+  t.run_shown(300.0)
+  let burst_sub = 40.0
+  let burst_n = 16
+  let burst_dy = burst_sub * burst_n.to_double()
+  let mut max_drawn_burst_err = 0.0
+  let mut burst_err_step = -1
+  let mut burst_steps = 0
+  while !sc.at_foot_now() && burst_steps < 40 {
+    let d_before = sc.drawn_now()
+    let m_before = sc.most()
+    let mut clk = 0.0
+    tree.begin_frame_budget(1.0, fn() { let c = clk; clk += 2.0; c })
+    for _ in 0..<burst_n {
+      tree.wheel_at(margin_x, center_y, 0.0, burst_sub, view::wheel_fingers, t.time())
+    }
+    t.frame(ms=16.67)
+    tree.end_frame_budget()
+    let d_after = sc.drawn_now()
+    if d_before + burst_dy <= m_before - 10.0 {
+      let err = ((d_after - d_before) - burst_dy).abs()
+      if err > max_drawn_burst_err {
+        max_drawn_burst_err = err
+        burst_err_step = burst_steps
+      }
+    }
+    burst_steps += 1
+  }
+  for _ in 0..<6 { t.frame(ms=16.67) }
+  let at_foot_pass2 = sc.at_foot_now()
+  let mut saw_47 = false
+  for d in t.drawn() {
+    if d.words.contains("Final summary: all synthetic nodes verified") && d.y >= area.1 && d.y < area.1 + area.3 {
+      saw_47 = true
+      break
+    }
+  }
+  t.dispose()
+  csh_restore_globals(prev)
+  debug_assert(saw_40 && saw_42, "pure positive downward scroll must traverse h-40 and h-42: saw_40=\{saw_40} saw_42=\{saw_42}")
+  debug_assert(max_vsync_most_jump <= 2.0 && max_drawn_burst_err <= 2.0, "pure positive inter-VSYNC downward scroll must not explode v5 table height or overshoot sc.drawn on VSYNC t.frame() (>100pt on pre-fix 52735e5181): max_vsync_most_jump=\{max_vsync_most_jump} at step=\{vsync_jump_step}, max_drawn_burst_err=\{max_drawn_burst_err} at burst_step=\{burst_err_step}")
+  debug_assert(max_down_bounce <= 1.0, "pure positive downward scroll must never bounce h-40/h-42 downward: max_down_bounce=\{max_down_bounce} at step=\{bounce_step}")
+  debug_assert(max_up_teleport <= total_dy + 12.0, "pure positive downward scroll must not teleport h-40/h-42 upward: max_up_teleport=\{max_up_teleport} at step=\{teleport_step}")
+  debug_assert(at_foot && at_foot_pass2, "pure positive downward scroll must reach foot in both passes: at_foot=\{at_foot} at_foot_pass2=\{at_foot_pass2} steps=\{step_idx} burst_steps=\{burst_steps}")
+  debug_assert(saw_47, "trailing message [47] must be visible in viewport at foot")
+}

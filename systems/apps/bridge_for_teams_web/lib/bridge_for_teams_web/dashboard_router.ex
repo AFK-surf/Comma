@@ -35,6 +35,7 @@ defmodule BridgeForTeamsWeb.DashboardRouter do
   import BridgeForTeamsWeb.Dashboard.Auth, only: [fetch_current_user: 2, require_authenticated: 2]
 
   pipeline :dashboard_api do
+    plug(BridgeForTeamsWeb.OfacGeo)
     plug(:put_runtime_auth_no_store)
     plug(:accepts, ["json"])
   end
@@ -76,10 +77,12 @@ defmodule BridgeForTeamsWeb.DashboardRouter do
   end
 
   pipeline :cli_auth_api do
+    plug(BridgeForTeamsWeb.OfacGeo)
     plug(:accepts, ["json"])
   end
 
   pipeline :browser do
+    plug(BridgeForTeamsWeb.OfacGeo)
     plug(:accepts, ["html"])
     plug(:fetch_session)
     plug(:fetch_flash)
@@ -117,20 +120,20 @@ defmodule BridgeForTeamsWeb.DashboardRouter do
     # Locale switcher (writes the session cookie, then redirects back).
     get("/locale/:locale", LocaleController, :update)
 
-    get("/login", AuthController, :login)
-    get("/signup", AuthController, :signup)
-    post("/signup", AuthController, :create_from_invite)
-    get("/signup/teams", AuthController, :teams_signup)
-    post("/signup/teams", AuthController, :buy_teams)
+    get("/login", AuthController, :login, private: %{ofac_geo: :html})
+    get("/signup", AuthController, :signup, private: %{ofac_geo: :html})
+    post("/signup", AuthController, :create_from_invite, private: %{ofac_geo: :html})
+    get("/signup/teams", AuthController, :teams_signup, private: %{ofac_geo: :html})
+    post("/signup/teams", AuthController, :buy_teams, private: %{ofac_geo: :html})
     get("/signup/payment", AuthController, :teams_payment)
-    post("/auth/start", AuthController, :start)
-    get("/auth/callback", AuthController, :callback)
-    get("/auth/recovery", AuthController, :recover)
+    post("/auth/start", AuthController, :start, private: %{ofac_geo: :html})
+    get("/auth/callback", AuthController, :callback, private: %{ofac_geo: :html})
+    get("/auth/recovery", AuthController, :recover, private: %{ofac_geo: :html})
 
     # Email magic-link fallback for orgs without an SSO connection.
-    get("/auth/email", AuthController, :email_login)
-    post("/auth/email/send", AuthController, :send_login_link)
-    get("/auth/email/verify", AuthController, :verify_login_link)
+    get("/auth/email", AuthController, :email_login, private: %{ofac_geo: :html})
+    post("/auth/email/send", AuthController, :send_login_link, private: %{ofac_geo: :html})
+    get("/auth/email/verify", AuthController, :verify_login_link, private: %{ofac_geo: :html})
 
     delete("/logout", AuthController, :logout)
 
@@ -194,7 +197,11 @@ defmodule BridgeForTeamsWeb.DashboardRouter do
     )
 
     get("/cli/device-login/:user_code", DashboardAPIController, :cli_login)
-    post("/cli/device-login/:user_code/approve", DashboardAPIController, :approve_cli_login)
+
+    post("/cli/device-login/:user_code/approve", DashboardAPIController, :approve_cli_login,
+      private: %{ofac_geo: :json}
+    )
+
     post("/cli/device-login/:user_code/deny", DashboardAPIController, :deny_cli_login)
 
     # The first-run onboarding wizard; it belongs to the user, not to an org.
@@ -793,11 +800,27 @@ defmodule BridgeForTeamsWeb.DashboardRouter do
     get("/orgs/:org/settings/general", DashboardAPIController, :settings_general)
     patch("/orgs/:org/settings/general", DashboardAPIController, :update_settings_general)
     get("/orgs/:org/billing/overview", DashboardAPIController, :org_billing_overview)
-    post("/orgs/:org/billing/seats/checkout", DashboardAPIController, :org_seat_checkout)
-    patch("/orgs/:org/billing/seats", DashboardAPIController, :org_seat_change)
-    post("/orgs/:org/billing/topup-checkout", DashboardAPIController, :org_topup_checkout)
-    post("/orgs/:org/billing/setup-checkout", DashboardAPIController, :org_billing_setup_checkout)
-    post("/orgs/:org/billing/setup-intent", DashboardAPIController, :org_billing_setup_intent)
+
+    post("/orgs/:org/billing/seats/checkout", DashboardAPIController, :org_seat_checkout,
+      private: %{ofac_geo: :json}
+    )
+
+    patch("/orgs/:org/billing/seats", DashboardAPIController, :org_seat_change,
+      private: %{ofac_geo: :json}
+    )
+
+    post("/orgs/:org/billing/topup-checkout", DashboardAPIController, :org_topup_checkout,
+      private: %{ofac_geo: :json}
+    )
+
+    post("/orgs/:org/billing/setup-checkout", DashboardAPIController, :org_billing_setup_checkout,
+      private: %{ofac_geo: :json}
+    )
+
+    post("/orgs/:org/billing/setup-intent", DashboardAPIController, :org_billing_setup_intent,
+      private: %{ofac_geo: :json}
+    )
+
     patch("/orgs/:org/billing/auto-topup", DashboardAPIController, :org_billing_auto_topup)
 
     post("/orgs/:org/settings/billing/portal", DashboardAPIController, :teams_billing_portal)
@@ -811,7 +834,9 @@ defmodule BridgeForTeamsWeb.DashboardRouter do
       :index
     )
 
-    post("/orgs/:org/settings/billing/renew", DashboardAPIController, :teams_billing_renew)
+    post("/orgs/:org/settings/billing/renew", DashboardAPIController, :teams_billing_renew,
+      private: %{ofac_geo: :json}
+    )
 
     get("/orgs/:org/settings/models", DashboardAPIController, :settings_models)
     put("/orgs/:org/settings/models", DashboardAPIController, :update_settings_models)
@@ -1148,8 +1173,13 @@ defmodule BridgeForTeamsWeb.DashboardRouter do
   scope "/v1/cli", BridgeForTeamsWeb do
     pipe_through(:cli_auth_api)
 
-    post("/auth/device", CLIAuthController, :start_device_authorization)
-    post("/auth/device/poll", CLIAuthController, :poll_device_authorization)
+    post("/auth/device", CLIAuthController, :start_device_authorization,
+      private: %{ofac_geo: :json}
+    )
+
+    post("/auth/device/poll", CLIAuthController, :poll_device_authorization,
+      private: %{ofac_geo: :json}
+    )
   end
 
   scope "/v1/cli", BridgeForTeamsWeb do

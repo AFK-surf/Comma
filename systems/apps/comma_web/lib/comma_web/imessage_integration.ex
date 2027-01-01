@@ -11,7 +11,7 @@ defmodule CommaWeb.IMessageIntegration do
 
   alias Comma.{IMessageLinks, IMGuest, Workspaces}
   alias CommaWeb.IMGuestIntegration
-  alias SalixIM.{IMessageRelay, PhotonIMessage, ProviderConnects}
+  alias SalixIM.{IMessageRelay, PhotonDeliveryGuard, PhotonIMessage, ProviderConnects}
   alias SalixIM.Provider.IMessage
 
   @unbound_page_size 20
@@ -166,6 +166,7 @@ defmodule CommaWeb.IMessageIntegration do
 
         {:failed, info} ->
           log_photon_message_failed(info)
+          PhotonDeliveryGuard.record_failure(info)
           :ok
 
         :ignore ->
@@ -233,12 +234,19 @@ defmodule CommaWeb.IMessageIntegration do
 
     if transport == "photon" and Map.get(message, "is_group", false) == true do
       if PhotonIMessage.configured?() do
+        if message["is_from_me"] != true and is_binary(message["chat_guid"]) and
+             String.trim(message["chat_guid"]) != "" do
+          record_photon_inbound(event, message)
+        end
+
         CommaWeb.IMessageGroupReply.handle_inbound(event, message)
       end
 
       :ok
     else
       with :ok <- require_configured(transport), :ok <- private_message(message) do
+        if transport == "photon", do: record_photon_inbound(event, message)
+
         case command(message) do
           {:connect, code} ->
             connect_message(message, code)
@@ -387,7 +395,7 @@ defmodule CommaWeb.IMessageIntegration do
       events ->
         merged = CommaWeb.IMessagePhotonRuntime.merge(events)
 
-        case deliver(merged, merged["message"]) do
+        case deliver(merged, merged["message"], skip_delivery_guard_reset: true) do
           {:error, reason} ->
             Logger.warning("imessage_unbound_delivery_failed reason=#{failure_reason(reason)}")
 
@@ -573,16 +581,53 @@ defmodule CommaWeb.IMessageIntegration do
     end
   end
 
-  defp deliver(event, message) do
+  defp deliver(event, message, inbound_opts \\ []) do
     case IMessageLinks.resolve_sender(message["sender_handle"]) do
       {:ok, %{user: %{"kind" => "guest"}, workspace: workspace, link: link}} ->
         deliver_guest(event, message, workspace, link)
 
       {:ok, %{workspace: workspace, link: link}} ->
-        deliver_bound(event, message, workspace, link, [])
+        deliver_bound(event, message, workspace, link, inbound_opts)
 
       {:error, :imessage_not_linked} ->
         admit_or_guide_unbound(event, message)
+    end
+  end
+
+  defp record_photon_inbound(event, message) do
+    PhotonDeliveryGuard.record_inbound(
+      message["chat_guid"],
+      inbound_ids: photon_inbound_guard_ids(event, message),
+      created_at_ms: parse_inbound_created_at_ms(message)
+    )
+  end
+
+  defp photon_inbound_guard_ids(event, message) do
+    case message["latest_source_message_ids"] do
+      ids when is_list(ids) and ids != [] ->
+        ids
+
+      _ ->
+        case message["source_message_ids"] do
+          ids when is_list(ids) and ids != [] ->
+            ids
+
+          _ ->
+            [message["message_id"] || message["receipt_id"] || event["event_id"]]
+        end
+    end
+  end
+
+  defp parse_inbound_created_at_ms(message) do
+    case message["latest_created_at"] || message["created_at"] do
+      value when is_binary(value) ->
+        case DateTime.from_iso8601(value) do
+          {:ok, dt, _offset} -> DateTime.to_unix(dt, :millisecond)
+          _ -> nil
+        end
+
+      _ ->
+        nil
     end
   end
 

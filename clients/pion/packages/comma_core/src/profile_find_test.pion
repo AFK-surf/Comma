@@ -1,0 +1,175 @@
+// A profile to sign in again, looked for among the workspace's (models.ts `models.findProfile`): read again first, page
+// after page until it shows, and no further than the bound.
+
+import "comma_protocol"
+
+fn pf_plan(id : String, status : String, v~ : String = "v1") -> String {
+  "{\"id\":\"" + id + "\",\"name\":\"" + id + "\",\"credential_kind\":\"subscription_oauth\",\"source\":\"claude\",\"disabled\":false,\"status\":\"" + status + "\",\"version\":\"" + v + "\"}"
+}
+
+// (25 profiles, as the server pages them, each signed in)
+fn pf_page(from : Int) -> Array[String] {
+  let out : Array[String] = []
+  for i in 0..25 {
+    out.push(pf_plan("p_\{from + i}", "active"))
+  }
+  out
+}
+
+fn pf_find(h : FakeHost, no : Int, profile : String, ws~ : String = "ws_1") -> Unit {
+  h.cmd(CoreCmd::Extra(ExtraCmd::FindProfile(no, ws, profile, "claude")))
+}
+
+fn pf_found(h : FakeHost) -> String {
+  match h.core.extra().profile_found {
+    Some(f) => "\{f.no}:" + f.id + (if f.failed { "!" } else { "" })
+    None => "-"
+  }
+}
+
+fn pf_after(cursor : String) -> String {
+  comma_protocol::model_profiles_after_path("ws_1", cursor)
+}
+
+// (Model & API open and read, the plan p_0 signed in as far as it knows)
+fn pf_open() -> FakeHost {
+  let h = mp_host()
+  h.cmd(CoreCmd::Extra(ExtraCmd::Open("models")))
+  debug_assert(h.respond("GET", mp_profiles_path("ws_1"), 200, more_page_json(pf_page(0), "c1")), "the first page")
+  h
+}
+
+test "find a profile: Model & API open already, its rows are read again before they are gone by" {
+  let h = pf_open()
+  pf_find(h, 1, "p_0")
+  debug_assert(pf_found(h) == "-", "not by the rows it had")
+  debug_assert(h.respond("GET", mp_profiles_path("ws_1"), 200, more_page_json([pf_plan("p_0", "expired")], "c1")), "read again")
+  debug_assert(pf_found(h) == "1:p_0", "found: " + pf_found(h))
+  match mp_find_profile(h, "p_0") {
+    Some(p) => debug_assert(p.status == "expired", "as it stands now")
+    None => debug_assert(false, "p_0 shown")
+  }
+  debug_assert(!h.has_request("GET", pf_after("c1")), "no page past it")
+}
+
+test "find a profile: asked before Model & API opens, its own read is the one gone by" {
+  let h = mp_host()
+  pf_find(h, 1, "p_0")
+  debug_assert(pf_found(h) == "-" && !h.has_request("GET", mp_profiles_path("ws_1")), "waits for the page")
+  h.cmd(CoreCmd::Extra(ExtraCmd::Open("models")))
+  let _ = h.respond("GET", mp_profiles_path("ws_1"), 200, mp_page_json([pf_plan("p_0", "expired")]))
+  debug_assert(pf_found(h) == "1:p_0" && !h.has_request("GET", mp_profiles_path("ws_1")), "one read: " + pf_found(h))
+}
+
+test "find a profile: the 26th, on the second page, by its id or as the first of its source signed out" {
+  for id in ["p_25", ""] {
+    let h = pf_open()
+    pf_find(h, 1, id)
+    let _ = h.respond("GET", mp_profiles_path("ws_1"), 200, more_page_json(pf_page(0), "c1"))
+    debug_assert(pf_found(h) == "-", "not on the first page")
+    debug_assert(h.respond("GET", pf_after("c1"), 200, more_page_json([pf_plan("p_25", "expired")], "c2")), "the next page read by itself")
+    debug_assert(pf_found(h) == "1:p_25" && mp_find_profile(h, "p_25") is Some(_), "found: " + pf_found(h))
+    debug_assert(!h.has_request("GET", pf_after("c2")), "and no further")
+  }
+}
+
+test "find a profile: none on the last page, a page not read, or the bound reached ends it" {
+  let h = pf_open()
+  pf_find(h, 1, "p_gone")
+  let _ = h.respond("GET", mp_profiles_path("ws_1"), 200, more_page_json(pf_page(0), "c1"))
+  let _ = h.respond("GET", pf_after("c1"), 200, more_page_json(pf_page(25), ""))
+  debug_assert(pf_found(h) == "1:", "no such profile: " + pf_found(h))
+  // (a page refused: said, and looked for again when asked again)
+  pf_find(h, 2, "p_gone")
+  let _ = h.respond("GET", mp_profiles_path("ws_1"), 200, more_page_json(pf_page(0), "c1"))
+  let _ = h.respond("GET", pf_after("c1"), 500, "{\"error\":\"internal\"}")
+  debug_assert(pf_found(h) == "2:!" && h.core.extra().failed is Some(("profiles_more", _)), "a page not read: " + pf_found(h))
+  pf_find(h, 3, "p_gone")
+  let _ = h.respond("GET", mp_profiles_path("ws_1"), 500, "{\"error\":\"internal\"}")
+  debug_assert(pf_found(h) == "3:!" && h.core.extra().models_error is Some(_), "the first not read: " + pf_found(h))
+  // (a cursor after every page: the bound)
+  pf_find(h, 4, "p_gone")
+  let _ = h.respond("GET", mp_profiles_path("ws_1"), 200, more_page_json(pf_page(0), "c1"))
+  let mut pages = 1
+  while pages < 40 && h.respond("GET", pf_after("c\{pages}"), 200, more_page_json([pf_plan("q_\{pages}", "active")], "c\{pages + 1}")) {
+    pages = pages + 1
+  }
+  debug_assert(pages == 20 && pf_found(h) == "4:", "20 pages, then none: \{pages} " + pf_found(h))
+}
+
+test "find a profile: one asked for in another workspace is not looked for here, nor one Model & API was left for" {
+  let h = pf_open()
+  pf_find(h, 1, "p_0", ws="ws_2")
+  debug_assert(pf_found(h) == "1:" && !h.has_request("GET", mp_profiles_path("ws_1")), "nothing read for it")
+  pf_find(h, 2, "p_25")
+  h.cmd(CoreCmd::SelectWorkspace("ws_2"))
+  let _ = h.respond("GET", mp_profiles_path("ws_1"), 200, more_page_json(pf_page(0), "c1"))
+  debug_assert(pf_found(h) == "-" && !h.has_request("GET", pf_after("c1")), "another workspace: ended")
+  let g = pf_open()
+  pf_find(g, 1, "p_25")
+  g.cmd(CoreCmd::Extra(ExtraCmd::Close("models")))
+  let _ = g.respond("GET", mp_profiles_path("ws_1"), 200, more_page_json(pf_page(0), "c1"))
+  debug_assert(pf_found(g) == "-" && !g.has_request("GET", pf_after("c1")), "left: no page more")
+}
+
+// (the plan p_25, alone on the second page, as the server had it at version `v`)
+fn pf_second(status : String, v : String) -> String {
+  more_page_json([pf_plan("p_25", status, v~)], "")
+}
+
+fn pf_at(h : FakeHost, id : String) -> String {
+  match mp_find_profile(h, id) {
+    Some(p) => p.status + "/" + p.version
+    None => "-"
+  }
+}
+
+// (the first page alone answered: `respond` goes by what a path starts with, and a next page's starts as the first's)
+fn pf_first(h : FakeHost) -> Bool {
+  for r in h.waiting() {
+    if r.req.path == mp_profiles_path("ws_1") {
+      h.answer_id(r.id, 200, [], more_page_json(pf_page(0), "c1").to_bytes())
+      return true
+    }
+  }
+  false
+}
+
+test "find a profile: a next page asked for before the first was read again is dropped, and its own read after it" {
+  for plan in [("active", "expired", "1:p_25"), ("expired", "active", "1:")] {
+    // (the old page comes after the first was read again: what it says is not gone by, the page is read anew)
+    let h = pf_open()
+    h.cmd(CoreCmd::Extra(ExtraCmd::MoreProfiles))
+    pf_find(h, 1, "")
+    debug_assert(pf_first(h), "read again")
+    debug_assert(pf_found(h) == "-", "waits for the page still out")
+    debug_assert(h.respond("GET", pf_after("c1"), 200, pf_second(plan.0, "v1")), "the old page")
+    debug_assert(pf_found(h) == "-" && pf_at(h, "p_25") == "-", "not by the old page: " + pf_found(h) + " " + pf_at(h, "p_25"))
+    debug_assert(h.respond("GET", pf_after("c1"), 200, pf_second(plan.1, "v2")), "its own page asked for by itself")
+    debug_assert(pf_found(h) == plan.2 && pf_at(h, "p_25") == plan.1 + "/v2", "as it stands now: " + pf_found(h) + " " + pf_at(h, "p_25"))
+    debug_assert(!h.has_request("GET", pf_after("c1")), "one page, once")
+    // (the old page comes before the first is read again: the list it joined is gone with it)
+    let g = pf_open()
+    g.cmd(CoreCmd::Extra(ExtraCmd::MoreProfiles))
+    pf_find(g, 1, "")
+    debug_assert(g.respond("GET", pf_after("c1"), 200, pf_second(plan.0, "v1")), "the old page")
+    debug_assert(pf_found(g) == "-", "not by it: " + pf_found(g))
+    debug_assert(pf_first(g), "read again")
+    debug_assert(g.respond("GET", pf_after("c1"), 200, pf_second(plan.1, "v2")), "its own page")
+    debug_assert(pf_found(g) == plan.2 && pf_at(g, "p_25") == plan.1 + "/v2", "as it stands now: " + pf_found(g) + " " + pf_at(g, "p_25"))
+  }
+}
+
+test "find a profile: an old page refused says nothing of the list read since, and the wait is no page read" {
+  let h = pf_open()
+  h.cmd(CoreCmd::Extra(ExtraCmd::MoreProfiles))
+  pf_find(h, 1, "p_gone")
+  debug_assert(pf_first(h), "read again")
+  debug_assert(h.respond("GET", pf_after("c1"), 500, "{\"error\":\"internal\"}"), "the old page refused")
+  debug_assert(pf_found(h) == "-" && h.core.extra().failed is None, "goes on: " + pf_found(h))
+  let mut pages = 1
+  while pages < 40 && h.respond("GET", pf_after("c\{pages}"), 200, more_page_json([pf_plan("q_\{pages}", "active")], "c\{pages + 1}")) {
+    pages = pages + 1
+  }
+  debug_assert(pages == 20 && pf_found(h) == "1:", "the same bound: \{pages} " + pf_found(h))
+}

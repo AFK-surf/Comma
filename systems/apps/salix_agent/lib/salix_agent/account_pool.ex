@@ -127,7 +127,7 @@ defmodule SalixAgent.AccountPool do
         {:ok, data} ->
           Jason.decode(data)
 
-        {:error, 401, _, _, _} when path == "/prepare" ->
+        {:error, 401, _, _, _} when path in ["/prepare", "/quota"] ->
           {:error, :authorization_unavailable}
 
         {:error, status, _, _, _} when status in [400, 422] ->
@@ -612,6 +612,7 @@ defmodule SalixAgent.AccountPool do
            "cooldown_until",
            "refresh_deadline",
            "reset_attempt",
+           "outage_dismissed_epoch",
            "models",
            "model_info",
            "models_checked_at",
@@ -907,7 +908,7 @@ defmodule SalixAgent.AccountPool do
   # the account remains unavailable until reauthorization replaces its material.
   # A late result cannot overwrite a replacement or resurrect a deleted record.
   defp prepare(tenant, record) do
-    if subscription?(record) and record["prepared"] == true and
+    if subscription?(record) and record["status"] == "ok" and record["prepared"] == true and
          not expiring?(record["expires_at"], @refresh_lead) do
       with {:ok, credentials} <- Store.open(tenant, record["id"], record["credentials"]),
            do: {:ok, record, credentials}
@@ -925,6 +926,14 @@ defmodule SalixAgent.AccountPool do
     end
   end
 
+  defp refreshable_status?(%{"status" => "ok"}), do: true
+
+  defp refreshable_status?(%{"status" => "login", "refresh_deadline" => deadline})
+       when is_integer(deadline),
+       do: deadline <= SystemsClock.system_time(:second)
+
+  defp refreshable_status?(_record), do: false
+
   defp refresh(tenant, record, force \\ false)
 
   # CMFT station-managed profiles hand over OAuth refresh tokens to the
@@ -935,7 +944,7 @@ defmodule SalixAgent.AccountPool do
   defp refresh(tenant, record, force) do
     Log.context([tenant_id: tenant, account_id: record["id"], provider: record["source"]], fn ->
       Log.span("subscription_account_refresh", [], fn ->
-        with true <- record["status"] == "ok",
+        with true <- refreshable_status?(record),
              true <- subscription?(record),
              {:ok, claimed} <-
                Store.update_background(
@@ -957,15 +966,19 @@ defmodule SalixAgent.AccountPool do
                  tenant,
                  record["id"],
                  &still_claimed?(&1, claimed),
-                 &Map.merge(&1, %{
-                   "status" => "ok",
-                   "refresh_deadline" => nil,
-                   "credentials" => ciphertext,
-                   "credential_revision" => Store.id(),
-                   "email" => data["email"],
-                   "prepared" => true,
-                   "expires_at" => data["credentials"]["expired"]
-                 })
+                 fn current ->
+                   current
+                   |> Map.delete("outage_dismissed_epoch")
+                   |> Map.merge(%{
+                     "status" => "ok",
+                     "refresh_deadline" => nil,
+                     "credentials" => ciphertext,
+                     "credential_revision" => Store.id(),
+                     "email" => data["email"],
+                     "prepared" => true,
+                     "expires_at" => data["credentials"]["expired"]
+                   })
+                 end
                ) do
           {:ok, saved, data["credentials"]}
         else
@@ -984,9 +997,10 @@ defmodule SalixAgent.AccountPool do
          }) do
       {:error, _} = error ->
         # Only an explicit authentication rejection requires sign-in. Transient
-        # failures release this claim without changing replacement credentials.
+        # failures release this claim back to `"ok"` without changing replacement
+        # credentials (even when recovering an expired refresh claim).
         status =
-          if error == {:error, :authorization_unavailable}, do: "login", else: record["status"]
+          if error == {:error, :authorization_unavailable}, do: "login", else: "ok"
 
         with {:ok, _} <-
                Store.apply_background(
@@ -1039,30 +1053,65 @@ defmodule SalixAgent.AccountPool do
   end
 
   defp fetch_quota(tenant, record, credentials, opts \\ []) do
-    with {:ok, %{"body" => answer}} <-
-           adapter(
-             tenant,
-             "/quota",
-             %{
-               "provider" => record["source"],
-               "credentials" => credentials,
-               "client_version" => @claude_code_version
-             },
-             opts
-           ),
-         {:ok, saved} <-
-           Store.apply_background(
-             tenant,
-             record["id"],
-             &quota_still_current?(&1, record),
-             &Map.put(&1, "quota", SalixAgent.Profiles.quota(record["source"], answer))
-           ) do
-      {:ok, Store.public(saved)}
-    else
-      {:ok, _not_an_answer} -> {:error, :quota_unavailable}
-      other -> other
+    retried? = Keyword.get(opts, :retried_after_refresh, false)
+    request_opts = Keyword.delete(opts, :retried_after_refresh)
+
+    case adapter(
+           tenant,
+           "/quota",
+           %{
+             "provider" => record["source"],
+             "credentials" => credentials,
+             "client_version" => @claude_code_version
+           },
+           request_opts
+         ) do
+      {:ok, %{"body" => answer}} ->
+        with {:ok, saved} <-
+               Store.apply_background(
+                 tenant,
+                 record["id"],
+                 &quota_still_current?(&1, record),
+                 &Map.put(&1, "quota", SalixAgent.Profiles.quota(record["source"], answer))
+               ) do
+          {:ok, Store.public(saved)}
+        end
+
+      {:ok, _not_an_answer} ->
+        {:error, :quota_unavailable}
+
+      {:error, :authorization_unavailable} ->
+        confirm_quota_auth_failure(tenant, record, request_opts, retried?)
+
+      other ->
+        other
     end
   end
+
+  defp confirm_quota_auth_failure(tenant, record, request_opts, false) do
+    if record["source"] in ["codex", "claude"] and
+         record["managed_by"] != "cmft_station" and
+         subscription?(record) do
+      with {:ok, current} <- Store.get(tenant, record["id"]),
+           true <- same_credentials?(current, record),
+           {:ok, refreshed, new_credentials} <- refresh(tenant, current, true) do
+        fetch_quota(
+          tenant,
+          refreshed,
+          new_credentials,
+          Keyword.put(request_opts, :retried_after_refresh, true)
+        )
+      else
+        false -> {:error, :conflict}
+        {:error, _} = error -> error
+      end
+    else
+      {:error, :authorization_unavailable}
+    end
+  end
+
+  defp confirm_quota_auth_failure(_tenant, _record, _request_opts, true),
+    do: {:error, :authorization_unavailable}
 
   # Persist the logical attempt before the external side effect. An uncertain
   # response leaves its key available for retry, including after a UI reconnect.
@@ -1693,7 +1742,7 @@ defmodule SalixAgent.AccountPool do
     base =
       config
       |> Map.drop(
-        ~w(catalog_tenant catalog_model allow_paid profile_id protocol base_url platform platform_only platform_admit platform_override_from platform_record_only platform_pricing_exempt)
+        ~w(catalog_tenant catalog_model allow_paid profile_id protocol base_url platform platform_only platform_admit platform_override_from platform_record_only platform_pricing_exempt require_free_router_exemption)
       )
       |> Map.put("model", model)
       |> put_route_session(identity)
@@ -3030,6 +3079,50 @@ defmodule SalixAgent.AccountPool do
       end
     end)
   end
+
+  @doc "Whether a subscription Profile record would serve catalog `model` if signed in."
+  @spec subscription_record_serves?(map(), String.t()) :: boolean()
+  def subscription_record_serves?(
+        %{"credential" => "subscription", "source" => source} = record,
+        model
+      )
+      when source in @pool_sources and is_binary(model) and model != "" do
+    case plan_route(model, source) do
+      {:ok, %{"model" => provider_model}} ->
+        plan_serves?(record, model) and
+          SalixAgent.Profiles.rank([Map.put(record, "status", "ok")],
+            model: model,
+            provider_model: provider_model,
+            keep_unusable: true
+          ) != []
+
+      _ ->
+        false
+    end
+  end
+
+  def subscription_record_serves?(_record, _model), do: false
+
+  @doc """
+  Whether `tenant` has any enabled, effectively signed-in cloud subscription Profile
+  (including rate-limited/cooling or actively refreshing, excluding `cmft_station`)
+  that serves catalog `model` under the same `plan_serves?/2` + `Profiles.rank/2`
+  rules as `subscription_record_serves?/2`.
+  """
+  @spec effective_subscription_for_model?(String.t(), String.t()) :: boolean()
+  def effective_subscription_for_model?(tenant, model)
+      when is_binary(tenant) and tenant != "" and is_binary(model) and model != "" do
+    Enum.any?(@pool_sources, fn source ->
+      with {:ok, _route} <- plan_route(model, source),
+           {:ok, records} <- Store.effective_subscriptions(tenant, source) do
+        Enum.any?(records, &subscription_record_serves?(&1, model))
+      else
+        _ -> false
+      end
+    end)
+  end
+
+  def effective_subscription_for_model?(_tenant, _model), do: false
 
   @doc "Whether `tenant` currently has a ready (non-cooling) subscription for `model`."
   @spec subscription_dispatchable?(String.t(), String.t()) :: boolean()

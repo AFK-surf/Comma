@@ -1254,45 +1254,12 @@ defmodule SalixIM.ConversationActor do
              payload,
              source_id,
              loop["wake_deadline_ms"]
-           ) do
-      loop_id = loop["id"] || loop["loop_id"]
-
-      metadata =
-        %{"message_type" => "task_loop_wake"}
-        |> then(fn meta ->
-          if is_binary(loop_id) and loop_id != "",
-            do: Map.put(meta, "loop_id", loop_id),
-            else: meta
-        end)
-
-      attrs = %{
-        "actor_type" => "system",
-        "content" => payload[:content],
-        "source_message_id" => source_id,
-        "idempotency_key" => "task-loop-wake:" <> source_id,
-        "delivery_filter" => %{"participant_ids" => [participant_id]},
-        "metadata" => metadata,
-        :agent_input => task_loop_input(state, loop, participant_id, source_id, payload)
-      }
-
-      reply =
-        ConversationStore.with_request(state.store_pid, fn ->
-          do_append_group_conversation_message(state, attrs, :system, [participant_id])
-        end)
-
-      state = notify_message_created(state, reply, "")
-      {reply, state} = finish_owned_append(reply, state)
-
-      result =
-        case reply do
-          {:ok, %{"inserted" => inserted}} -> {:ok, if(inserted, do: :created, else: :duplicate)}
-          other -> other
-        end
-
-      {:reply, result, state}
+           ),
+         {:ok, next_state} <- maybe_unfreeze_legacy_worker_session_model(state, [participant_id]) do
+      append_task_loop_wake(next_state, loop, participant_id, payload, source_id)
     else
       :skip -> {:reply, {:ok, :skipped}, state}
-      {:error, reason, state} -> {:reply, {:error, reason}, state}
+      {:error, reason, next_state} -> {:reply, {:error, reason}, next_state}
       {:error, _reason} = error -> {:reply, error, state}
     end
   end
@@ -2643,7 +2610,7 @@ defmodule SalixIM.ConversationActor do
             |> Enum.map(&elem(&1, 0))
             |> Enum.sort()
 
-          reply =
+          {reply, state} =
             if worker_ids != [] do
               do_notify_task_schedule(
                 state,
@@ -2653,7 +2620,7 @@ defmodule SalixIM.ConversationActor do
                 worker_ids
               )
             else
-              {:error, {:bad_request, "task worker participant is missing"}}
+              {{:error, {:bad_request, "task worker participant is missing"}}, state}
             end
 
           {reply, state}
@@ -12704,6 +12671,44 @@ defmodule SalixIM.ConversationActor do
 
   # ---- task conversations ----
 
+  defp append_task_loop_wake(state, loop, participant_id, payload, source_id) do
+    loop_id = loop["id"] || loop["loop_id"]
+
+    metadata =
+      %{"message_type" => "task_loop_wake"}
+      |> then(fn meta ->
+        if is_binary(loop_id) and loop_id != "",
+          do: Map.put(meta, "loop_id", loop_id),
+          else: meta
+      end)
+
+    attrs = %{
+      "actor_type" => "system",
+      "content" => payload[:content],
+      "source_message_id" => source_id,
+      "idempotency_key" => "task-loop-wake:" <> source_id,
+      "delivery_filter" => %{"participant_ids" => [participant_id]},
+      "metadata" => metadata,
+      :agent_input => task_loop_input(state, loop, participant_id, source_id, payload)
+    }
+
+    reply =
+      ConversationStore.with_request(state.store_pid, fn ->
+        do_append_group_conversation_message(state, attrs, :system, [participant_id])
+      end)
+
+    state = notify_message_created(state, reply, "")
+    {reply, state} = finish_owned_append(reply, state)
+
+    result =
+      case reply do
+        {:ok, %{"inserted" => inserted}} -> {:ok, if(inserted, do: :created, else: :duplicate)}
+        other -> other
+      end
+
+    {:reply, result, state}
+  end
+
   @doc false
   defp do_notify_task_schedule(
          state,
@@ -12719,48 +12724,162 @@ defmodule SalixIM.ConversationActor do
            get_task_conversation_record(state.group_id, state.conversation_id),
          {:ok, schedule} when is_map(schedule) <- due_task_schedule(conversation, schedule_id),
          {:ok, command} <- require_task_command(schedule),
-         {:append, {:ok, append_result}} <-
-           {:append,
-            do_append_group_conversation_message(
-              state,
-              scheduled_task_command(
-                command,
-                schedule,
-                scheduled_for_ms,
-                now,
-                target_ids
-              ),
-              :system,
-              target_ids
-            )} do
-      {:ok,
-       append_result
-       |> Map.put("task_schedule_status", "fired")
-       |> Map.put("scheduled_for", scheduled_for_ms)}
+         {:ok, next_state} <- maybe_unfreeze_legacy_worker_session_model(state, target_ids) do
+      append_scheduled_task_command(
+        next_state,
+        command,
+        schedule,
+        scheduled_for_ms,
+        now,
+        target_ids
+      )
     else
       {:ok, :settled} ->
-        {:ok, %{"task_schedule_status" => "settled"}}
+        {{:ok, %{"task_schedule_status" => "settled"}}, state}
 
       {:ok, :inactive} ->
-        {:ok, %{"task_schedule_status" => "inactive"}}
+        {{:ok, %{"task_schedule_status" => "inactive"}}, state}
 
       {:ok, {:paused, status}} ->
-        {:ok, %{"task_schedule_status" => "paused", "task_status" => status}}
+        {{:ok, %{"task_schedule_status" => "paused", "task_status" => status}}, state}
+
+      {:error, reason, next_state} ->
+        {{:error, reason}, next_state}
+
+      other ->
+        {other, state}
+    end
+  end
+
+  # Runs strictly on `next_state` after any legacy participant unfreeze so an
+  # append failure never rolls back in-memory `memberships` to the stale model.
+  defp append_scheduled_task_command(
+         state,
+         command,
+         schedule,
+         scheduled_for_ms,
+         now,
+         target_ids
+       ) do
+    case do_append_group_conversation_message(
+           state,
+           scheduled_task_command(command, schedule, scheduled_for_ms, now, target_ids),
+           :system,
+           target_ids
+         ) do
+      {:ok, append_result} ->
+        {{:ok,
+          append_result
+          |> Map.put("task_schedule_status", "fired")
+          |> Map.put("scheduled_for", scheduled_for_ms)}, state}
 
       # By elimination: the Task was read above, and for a scheduled command
       # the only step of the append that answers a bare `:not_found` is the
       # Group read of `admit_teams_input/3`. A step added to the append that
       # can answer `:not_found` too must be told apart here.
-      {:append, {:error, :not_found}} ->
-        {:error, :group_not_found}
-
-      {:append, other} ->
-        other
+      {:error, :not_found} ->
+        {{:error, :group_not_found}, state}
 
       other ->
-        other
+        {other, state}
     end
   end
+
+  # Zero-migration in-place unfreeze for legacy Loops/scheduled Tasks whose
+  # primary Worker participant carries an unmarked static `default_task_model`
+  # snapshot. Runs locally inside the owner on wake with zero cross-actor RPC
+  # and preserves the existing Session and context.
+  defp maybe_unfreeze_legacy_worker_session_model(state, target_ids) when is_list(target_ids) do
+    candidates =
+      Enum.filter(target_ids, fn participant_id ->
+        participant = state.memberships[participant_id]
+
+        is_map(participant) and
+          TaskSessionSlots.primary_worker?(participant) and
+          legacy_frozen_payload_candidate?(participant["payload"])
+      end)
+
+    if candidates == [] do
+      {:ok, state}
+    else
+      case ConversationStore.load_raw(state.store_pid) do
+        {:ok, conversation} when is_map(conversation) ->
+          Enum.reduce_while(candidates, {:ok, state}, fn participant_id, {:ok, acc} ->
+            participant = acc.memberships[participant_id]
+
+            if legacy_frozen_worker_participant?(conversation, participant) do
+              with {:ok, pid} <- ensure_participant_started(acc, participant_id),
+                   {:ok, updated} <- ConversationParticipantActor.clear_legacy_session_model(pid) do
+                {:cont, {:ok, put_membership(acc, updated)}}
+              else
+                {:error, reason} -> {:halt, {:error, reason, acc}}
+              end
+            else
+              {:cont, {:ok, acc}}
+            end
+          end)
+
+        {:error, reason} ->
+          {:error, reason, state}
+      end
+    end
+  end
+
+  defp legacy_frozen_payload_candidate?(%{"session_model" => model} = payload)
+       when is_map(model) and map_size(model) > 0 do
+    payload["session_model_explicit"] != true and
+      model["kind"] != "runtime" and
+      model["profile_id"] in [nil, ""] and
+      is_nil(payload["runs_on"]) and
+      payload["device_id"] in [nil, ""]
+  end
+
+  defp legacy_frozen_payload_candidate?(_payload), do: false
+
+  defp legacy_frozen_worker_participant?(conversation, participant)
+       when is_map(conversation) and is_map(participant) do
+    metadata = conversation["metadata"] || %{}
+
+    legacy_frozen_payload_candidate?(participant["payload"]) and
+      is_nil(conversation["runs_on"]) and
+      is_nil(get_in(conversation, ["runs_on", "device_id"])) and
+      is_nil(metadata["runs_on"]) and
+      metadata["device_id"] in [nil, ""] and
+      not SalixIM.TaskConversationInput.station_worker?(participant) and
+      not legacy_truthy_map?(metadata["collaboration"]) and
+      metadata["voice_cua_mode"] != true and
+      metadata["computer_use"] != true and
+      metadata["quick_cua_direct"] != true and
+      not active_route_selection_for_participant?(metadata["task_model_selection"], participant)
+  end
+
+  defp legacy_frozen_worker_participant?(_conversation, _participant), do: false
+
+  # Historical route-table evidence (`task_model_selection`) stays on the
+  # conversation for routing metrics even after `TaskRun.switch` moves the Task
+  # to a fresh Session (`S2`). Only lift unfreeze protection when the evidence
+  # explicitly names older Session(s) different from the current Worker Session;
+  # missing evidence conservatively keeps protection.
+  defp active_route_selection_for_participant?(nil, _participant), do: false
+
+  defp active_route_selection_for_participant?(%{} = selection, participant) do
+    current_session_id = trim(get_in(participant, ["payload", "session_id"]))
+
+    routed_ids =
+      [selection["session_id"], selection["learning_session_id"]]
+      |> Enum.map(&trim/1)
+      |> Enum.reject(&(&1 == ""))
+
+    if routed_ids == [] or current_session_id == "",
+      do: true,
+      else: current_session_id in routed_ids
+  end
+
+  defp active_route_selection_for_participant?(_other, _participant), do: true
+
+  defp legacy_truthy_map?(%{} = map), do: map_size(map) > 0
+  defp legacy_truthy_map?(true), do: true
+  defp legacy_truthy_map?(_value), do: false
 
   # ---- participant delivery ----
 

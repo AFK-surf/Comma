@@ -217,35 +217,47 @@ pub fn SynchLife::restart(self : SynchLife, p : SynchPorts) -> Unit {
   self.start(p, true)
 }
 
+#derive(Eq)
+pub enum SynchSetDomain {
+  SetDomainRestarting
+  // `persisted`: true once `synch domain set` succeeded (written to synchronicity.db) even if `daemon stop` failed.
+  SetDomainFailed(Bool)
+  SetDomainAborted
+}
+
 ///|
 /// The node named by `zone` (`setDomain`: its enrollment's answer): the zone set (`synch domain set`, read by the
 /// daemon only as it starts), then the daemon stopped and, once it is (or none was running), started again, the node
-/// waiting for its name as any start does (`#stopDaemon`). A zone that could not be set, or a daemon that would not
-/// stop, leaves the node as it runs, the reason logged.
-pub fn SynchLife::set_domain(self : SynchLife, p : SynchPorts, zone : String) -> Unit {
-  if self.closed || !self.started || zone == "" || (p.missing)() != "" {
-    return
+/// waiting for its name as any start does (`#stopDaemon`). A zone that could not be set returns `SetDomainFailed(false)`;
+/// a daemon stop failure after `domain set` succeeded returns `SetDomainFailed(true)`.
+pub fn SynchLife::set_domain(self : SynchLife, p : SynchPorts, zone : String) -> SynchSetDomain {
+  if self.closed || (p.aborted)() {
+    return SynchSetDomain::SetDomainAborted
+  }
+  if !self.started || zone == "" || (p.missing)() != "" {
+    return SynchSetDomain::SetDomainFailed(false)
   }
   let r = (p.run)(["domain", "set", zone], SYNCH_STATUS_TIMEOUT_MS, true)
-  if r.aborted {
-    return
+  if self.closed || r.aborted || (p.aborted)() {
+    return SynchSetDomain::SetDomainAborted
   }
   if r.code != 0 || r.timed_out {
     (p.log)("synchronicity domain set failed: " + (if r.timed_out { "timed out" } else { r.detail() }))
-    return
+    return SynchSetDomain::SetDomainFailed(false)
   }
   let s = (p.run)(["daemon", "stop"], SYNCH_STOP_TIMEOUT_MS, true)
-  if s.aborted || (p.aborted)() {
-    return
+  if self.closed || s.aborted || (p.aborted)() {
+    return SynchSetDomain::SetDomainAborted
   }
   if s.timed_out || (s.code != 0 && !s.detail().contains("no daemon is running for")) {
     (p.log)("synchronicity domain set: " + (if s.timed_out { "synch daemon stop timed out" } else { "synch daemon stop exited with \{s.code}: " + s.detail() }))
-    return
+    return SynchSetDomain::SetDomainFailed(true)
   }
   self.stop_waiting()
   self.status = "unavailable"
   self.reason = ""
   self.start(p, true)
+  SynchSetDomain::SetDomainRestarting
 }
 
 ///|
@@ -304,8 +316,8 @@ pub fn SynchLife::front(self : SynchLife, p : SynchPorts) -> Unit {
 }
 
 ///|
-/// The worker woke at `next_due`: the name asked again, Drive's read, or both.
-pub fn SynchLife::tick(self : SynchLife, p : SynchPorts) -> Unit {
+/// The name-wait portion of a worker tick: re-checks DNS naming, emitting immediately on confirmation or 5-min timeout.
+pub fn SynchLife::tick_name(self : SynchLife, p : SynchPorts) -> Unit {
   if self.closed {
     return
   }
@@ -315,20 +327,42 @@ pub fn SynchLife::tick(self : SynchLife, p : SynchPorts) -> Unit {
     // (a restart since this was armed owns the node now)
     if self.waiting_since != 0L && self.status == "starting" {
       match self.finish_start(p) {
-        Ok(_) => ()
-        Err(e) => self.fail(p, e)
+        Ok(_) =>
+          if self.status == "ready" {
+            (p.emit)()
+          }
+        Err(e) => {
+          self.fail(p, e)
+          (p.emit)()
+        }
       }
       if !self.shown {
         self.refresh(p)
       }
     }
   }
+}
+
+///|
+/// The Drive keep/poll portion of a worker tick.
+pub fn SynchLife::tick_keep(self : SynchLife, p : SynchPorts) -> Unit {
+  if self.closed {
+    return
+  }
+  let now = (p.now)()
   if self.keep_due != 0L && now >= self.keep_due {
     if self.keep_backoff {
       self.restart_due = true
     }
     self.load(p)
   }
+}
+
+///|
+/// The worker woke at `next_due`: the name asked again, Drive's read, or both.
+pub fn SynchLife::tick(self : SynchLife, p : SynchPorts) -> Unit {
+  self.tick_name(p)
+  self.tick_keep(p)
 }
 
 // ---- Main's start

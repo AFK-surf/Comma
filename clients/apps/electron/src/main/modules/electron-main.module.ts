@@ -1136,12 +1136,26 @@ export async function createElectronMainContext(
     publish: (state) => nativeEventBus.emit(airDropStateChangedEvent, state),
   });
   let publishedSessionGeneration = 0;
+  let publishedUserId: string | null = null;
 
   let localDrive: LocalDriveSource | undefined;
   let activeWorkspaceGrants = getWorkspaceCapabilities(undefined);
   let activeBrowserPartition = browserSidebarPartition();
   let stopActiveWorkspaceWatch: (() => void) | undefined;
   let stopWorkspacesPartitionWatch: (() => void) | undefined;
+  let stopDriveLocalScopeWatch: (() => void) | undefined;
+  let verifiedLocalDriveWorkspaces: Set<string> | null = null;
+  let localDriveGrantEpoch = 0;
+  const isWorkspaceLocalDriveAllowed = (workspaceId: string | undefined): boolean => {
+    if (!activeWorkspaceGrants.has("localDrive")) return false;
+    if (!coreHost) return true;
+    if (session.state().phase !== "signed_in") return false;
+    return (
+      verifiedLocalDriveWorkspaces !== null &&
+      workspaceId !== undefined &&
+      verifiedLocalDriveWorkspaces.has(workspaceId)
+    );
+  };
   /** The account's workspaces as the core last said them: AirDrop names and checks the one it receives for. */
   let latestWorkspaces: WorkspacesValue | undefined;
   function syncPointToAsk(value?: WorkspacesValue) {
@@ -1173,13 +1187,37 @@ export async function createElectronMainContext(
         state.phase === "signed_in" ? state.session.sessionId : undefined
       );
       quickChat?.sessionChanged(state);
-      if (
-        state.generation !== publishedSessionGeneration ||
-        state.phase !== "signed_in"
-      ) {
+      if (state.phase !== "signed_in") {
+        const prevVerified = verifiedLocalDriveWorkspaces;
         latestWorkspaces = undefined;
         syncPointToAsk();
+        publishedUserId = null;
         activeWorkspaceId = undefined;
+        verifiedLocalDriveWorkspaces = new Set();
+        localDriveGrantEpoch += 1;
+        (localDrive as SynchronicityProvider | undefined)?.abortStreams?.();
+        if (connectorRuntimeRef && prevVerified) {
+          for (const id of prevVerified) connectorRuntimeRef.recycle(id);
+        }
+      } else {
+        const nextUserId = state.principal.userId;
+        if (publishedUserId !== null && nextUserId === publishedUserId) {
+          // Same-account token/session rotation: keep activeWorkspaceId, verifiedLocalDriveWorkspaces, and grant epoch intact.
+        } else {
+          const prevVerified = verifiedLocalDriveWorkspaces;
+          if (publishedUserId !== null) {
+            latestWorkspaces = undefined;
+            syncPointToAsk();
+            activeWorkspaceId = undefined;
+          }
+          publishedUserId = nextUserId;
+          verifiedLocalDriveWorkspaces = new Set();
+          localDriveGrantEpoch += 1;
+          (localDrive as SynchronicityProvider | undefined)?.abortStreams?.();
+          if (connectorRuntimeRef && prevVerified) {
+            for (const id of prevVerified) connectorRuntimeRef.recycle(id);
+          }
+        }
       }
       if (state.generation !== publishedSessionGeneration) {
         publishedSessionGeneration = state.generation;
@@ -1300,10 +1338,59 @@ export async function createElectronMainContext(
           // Asked by the client core, outside any native call: never cut short by one.
           renderImagePreview: (input) =>
             localFilePicker.renderImagePreview(input, new AbortController().signal),
-          // Default personal local Drive auto-mount is strictly fail-closed to `kind === "standard"` workspaces
-          // so personal directories are never exposed to organization-managed team workspaces even during cold boot.
-          localDrive: () =>
-            activeWorkspaceGrants.has("localDrive") ? localDrive : undefined,
+          // Allow read-only `state` probes on any workspace and data-free daemon `restart` on signed-in standard
+          // workspaces (so cold-start error states can recover without data exposure), while gating `list` and all
+          // other operations to verified workspaces both before and after await using monotonic `localDriveGrantEpoch`.
+          localDrive: (op, name) => {
+            if (op === "state") return localDrive;
+            if (
+              op === "run" &&
+              name === "restart" &&
+              session.state().phase === "signed_in" &&
+              activeWorkspaceGrants.has("localDrive")
+            ) {
+              return localDrive;
+            }
+            const reqWsId = activeWorkspaceId;
+            const reqEpoch = localDriveGrantEpoch;
+            if (!localDrive || !isWorkspaceLocalDriveAllowed(reqWsId)) {
+              return undefined;
+            }
+            const targetDrive = localDrive;
+            return new Proxy(targetDrive, {
+              get(target, prop, receiver) {
+                const value = Reflect.get(target, prop, receiver);
+                if (typeof value !== "function") return value;
+                return (...args: unknown[]) => {
+                  if (
+                    localDriveGrantEpoch !== reqEpoch ||
+                    activeWorkspaceId !== reqWsId ||
+                    !isWorkspaceLocalDriveAllowed(reqWsId)
+                  ) {
+                    return Promise.reject(
+                      new Error("Local Drive is unavailable in this workspace.")
+                    );
+                  }
+                  const out = value.apply(target, args);
+                  if (out && typeof (out as PromiseLike<unknown>).then === "function") {
+                    return (out as Promise<unknown>).then((resolved) => {
+                      if (
+                        localDriveGrantEpoch !== reqEpoch ||
+                        activeWorkspaceId !== reqWsId ||
+                        !isWorkspaceLocalDriveAllowed(reqWsId)
+                      ) {
+                        throw new Error(
+                          "Local Drive is unavailable in this workspace."
+                        );
+                      }
+                      return resolved;
+                    });
+                  }
+                  return out;
+                };
+              },
+            });
+          },
           // Set once the snapshot store below is open; a pick needs it first anyway.
           localFileUpload: (localFileRef) => {
             if (!localFileStore)
@@ -1337,7 +1424,10 @@ export async function createElectronMainContext(
           parsed?.status === "ready" && typeof parsed.workspace?.id === "string"
             ? parsed.workspace.id
             : undefined;
-        if (nextWorkspaceId !== activeWorkspaceId) pointToAsk?.cancel();
+        if (nextWorkspaceId !== activeWorkspaceId) {
+          pointToAsk?.cancel();
+          localDriveGrantEpoch += 1;
+        }
         activeWorkspaceId = nextWorkspaceId;
         // Quick Control Computer listens only in the workspace it began in.
         quickChat?.workspaceChanged();
@@ -1371,6 +1461,46 @@ export async function createElectronMainContext(
             (localDrive as SynchronicityProvider | undefined)?.abortStreams?.();
           }
           coreHost.driveChanged();
+        } else if (
+          verifiedLocalDriveWorkspaces !== null &&
+          (!nextWorkspaceId || !verifiedLocalDriveWorkspaces.has(nextWorkspaceId))
+        ) {
+          (localDrive as SynchronicityProvider | undefined)?.abortStreams?.();
+        }
+      },
+      () => undefined
+    );
+    stopDriveLocalScopeWatch = coreHost.client().subscribe(
+      { topic: "driveLocalScope" },
+      (value) => {
+        const parsed = value as { workspaceIds?: unknown } | null;
+        if (!Array.isArray(parsed?.workspaceIds)) return;
+        const next = new Set(
+          parsed.workspaceIds.filter(
+            (id): id is string => typeof id === "string" && id.length > 0
+          )
+        );
+        const prev = verifiedLocalDriveWorkspaces;
+        verifiedLocalDriveWorkspaces = next;
+        if (prev && [...prev].some((id) => !next.has(id))) {
+          localDriveGrantEpoch += 1;
+        }
+        if (activeWorkspaceId && !next.has(activeWorkspaceId)) {
+          (localDrive as SynchronicityProvider | undefined)?.abortStreams?.();
+        }
+        if (connectorRuntimeRef) {
+          const affected = new Set<string>();
+          if (prev) {
+            for (const id of prev) if (!next.has(id)) affected.add(id);
+            for (const id of next) if (!prev.has(id)) affected.add(id);
+          } else {
+            for (const id of workspaceKinds.keys()) {
+              if (!next.has(id)) affected.add(id);
+            }
+          }
+          for (const id of affected) {
+            connectorRuntimeRef.recycle(id);
+          }
         }
       },
       () => undefined
@@ -1486,10 +1616,16 @@ export async function createElectronMainContext(
       systemProxy: deps.connectorSystemProxy,
       synchBinaryPath: deps.synchronicity?.binaryPath,
       synchDataDir: synchronicityDataDir,
-      // Fail-closed for unknown workspaces, while honoring Core's legacy
-      // personal default (confirmed workspace with omitted `kind`) and denying
-      // Team / Guest workspaces via shared `getWorkspaceCapabilities`.
+      // Fail-closed: when `coreHost` is present, never fall back to `workspaceKinds`
+      // (which cannot distinguish multiple personal workspaces or cross-account domains).
       localDrive: (workspaceId) => {
+        if (coreHost) {
+          return (
+            session.state().phase === "signed_in" &&
+            verifiedLocalDriveWorkspaces !== null &&
+            verifiedLocalDriveWorkspaces.has(workspaceId)
+          );
+        }
         if (!workspaceKinds.has(workspaceId)) {
           return false;
         }
@@ -1550,12 +1686,55 @@ export async function createElectronMainContext(
         }
       : {}),
   });
-  if (deps.synchronicity?.enabled !== false) {
-    void synchronicity.start();
-  }
   const driveNode = deps.synchronicityProvider ?? synchronicity;
   localDrive = driveNode;
   const stopDriveChanges = driveNode.subscribeChanges?.(() => coreHost?.driveChanged());
+  const guardedSynchronicity = new Proxy(driveNode, {
+    get(target, prop, receiver) {
+      const value = Reflect.get(target, prop, receiver);
+      if (typeof value !== "function") return value;
+      // Allow lifecycle/subscription hooks, gate all renderer-facing Drive operations to verified standard workspaces.
+      if (
+        prop === "start" ||
+        prop === "stop" ||
+        prop === "subscribeChanges" ||
+        prop === "abortStreams"
+      ) {
+        return value.bind(target);
+      }
+      return (...args: unknown[]) => {
+        const callWsId = activeWorkspaceId;
+        const callEpoch = localDriveGrantEpoch;
+        if (!isWorkspaceLocalDriveAllowed(callWsId)) {
+          return Promise.reject(
+            new Error("Local Drive is unavailable in this workspace.")
+          );
+        }
+        const out = value.apply(target, args);
+        if (out && typeof (out as PromiseLike<unknown>).then === "function") {
+          return (out as Promise<unknown>).then((resolved) => {
+            if (
+              coreHost &&
+              (localDriveGrantEpoch !== callEpoch ||
+                activeWorkspaceId !== callWsId ||
+                !isWorkspaceLocalDriveAllowed(callWsId))
+            ) {
+              if (prop === "openStream") {
+                (target as SynchronicityProvider).abortStreams?.();
+              }
+              throw new Error("Local Drive is unavailable in this workspace.");
+            }
+            return resolved;
+          });
+        }
+        return out;
+      };
+    },
+  });
+  if (deps.synchronicity?.enabled !== false) {
+    void synchronicity.start();
+  }
+  coreHost?.driveChanged();
   const localFileRegistrar = new LocalFileRouteRegistrationService({
     call: (name, params) =>
       coreHost
@@ -2460,8 +2639,23 @@ export async function createElectronMainContext(
     binaryPath: deps.airDropSenderBinaryPath,
     onChange: (operation) => nearby?.onOperation(operation),
     ...(deps.spawnAirDropHelper ? { spawn: deps.spawnAirDropHelper } : {}),
-    resolveVfs: (path) =>
-      resolveAirDropVfsPath(path, deps.synchronicityProvider ?? synchronicity),
+    resolveVfs: (path) => resolveAirDropVfsPath(path, guardedSynchronicity),
+    bindVfsAccess: () => {
+      const callWsId = activeWorkspaceId;
+      const callEpoch = localDriveGrantEpoch;
+      return {
+        assertAllowed: () => {
+          if (
+            coreHost &&
+            (localDriveGrantEpoch !== callEpoch ||
+              activeWorkspaceId !== callWsId ||
+              !isWorkspaceLocalDriveAllowed(callWsId))
+          ) {
+            throw new Error("Local Drive is unavailable in this workspace.");
+          }
+        },
+      };
+    },
     bindSession: () => {
       const { credential } = getCurrentNativeSessionAdmission();
       return {
@@ -2723,30 +2917,6 @@ export async function createElectronMainContext(
     }
   );
 
-  const rawSynchronicity = deps.synchronicityProvider ?? synchronicity;
-  const guardedSynchronicity = new Proxy(rawSynchronicity, {
-    get(target, prop, receiver) {
-      const value = Reflect.get(target, prop, receiver);
-      if (typeof value !== "function") return value;
-      // Allow lifecycle/subscription hooks, gate all renderer-facing Drive operations to standard workspaces.
-      if (
-        prop === "start" ||
-        prop === "stop" ||
-        prop === "subscribeChanges" ||
-        prop === "abortStreams"
-      ) {
-        return value.bind(target);
-      }
-      return (...args: unknown[]) => {
-        if (!activeWorkspaceGrants.has("localDrive")) {
-          return Promise.reject(
-            new Error("Local Drive is unavailable in this workspace.")
-          );
-        }
-        return value.apply(target, args);
-      };
-    },
-  });
   // Register the shortcut and start the prewarm timer only once startup has finished awaiting services.
   startPointToAskService();
   return {
@@ -2838,6 +3008,7 @@ export async function createElectronMainContext(
     windowAppearance: deps.windowAppearance,
     windows,
     async close() {
+      stopDriveLocalScopeWatch?.();
       stopWorkspacesPartitionWatch?.();
       pointToAsk?.setEnabled(false);
       await pointToAskBridge?.dispose();

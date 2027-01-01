@@ -1,0 +1,56 @@
+// A workspace's provider warning (`schemas.ts` `providerWarningAnswerSchema`): the subscription it depends on that its
+// provider signed out, until the person signs in again.
+
+import "json"
+
+///|
+/// The plan that was signed out: its profile, its catalog source (`claude`, `codex`), the account it signs in as ("" not
+/// known), which sign-out it is (`epoch`: another one is another), and whether its notice was closed for it.
+#derive(Eq)
+pub struct ProviderWarning {
+  pub profile_id : String
+  pub provider : String
+  pub account_label : String
+  pub epoch : String
+  pub dismissed : Bool
+}
+
+///|
+pub fn provider_warning_path(workspace : String) -> String {
+  "/v1/comma/workspaces/" + enc(workspace) + "/provider-warning"
+}
+
+///|
+pub fn provider_warning_dismiss_path(workspace : String) -> String {
+  provider_warning_path(workspace) + "/dismiss"
+}
+
+///|
+/// What closes the notice of `w`, for this sign-out only.
+pub fn provider_warning_dismiss_body(w : ProviderWarning) -> json::Json {
+  jobj([("profile_id", jstr(w.profile_id)), ("epoch", jstr(w.epoch))])
+}
+
+///|
+/// The answer `{"warning": …}`: None where nothing was signed out.
+pub fn decode_provider_warning(v : json::Json, path : String) -> Result[Option[ProviderWarning], DecodeError] {
+  let _ = obj_of(v, path)?
+  let p = path + ".warning"
+  match v.get("warning") {
+    None => Err(DecodeError::new(p, "expected warning"))
+    Some(json::Json::Null) => Ok(None)
+    Some(w) => {
+      let _ = obj_of(w, p)?
+      let label = opt_str(w, "account_label", p)?
+      Ok(
+        Some(ProviderWarning::{
+          profile_id: req_str(w, "profile_id", p)?,
+          provider: req_str(w, "provider", p)?,
+          account_label: label.unwrap_or("").trim(" \t\r\n").to_string(),
+          epoch: req_str(w, "epoch", p)?,
+          dismissed: req_bool(w, "dismissed", p)?,
+        }),
+      )
+    }
+  }
+}

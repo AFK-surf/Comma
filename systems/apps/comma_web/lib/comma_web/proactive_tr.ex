@@ -148,19 +148,25 @@ defmodule CommaWeb.ProactiveTr do
   end
 
   defp router_call(c, fun, input, opts) do
-    with {:ok, model} <- CommaWeb.RecommendationRuntime.model(c.workspace["router_agent_id"]) do
-      args = [
-        c.workspace,
-        model,
-        input,
-        Keyword.fetch!(opts, :max_tokens),
-        60_000,
-        c.owner_id,
-        Keyword.get(opts, :on_dispatch)
-      ]
+    CommaWeb.ProactiveModel.run_with_fallback(
+      c.workspace,
+      60_000,
+      fn model, remaining_ms ->
+        args = [
+          c.workspace,
+          model,
+          input,
+          Keyword.fetch!(opts, :max_tokens),
+          remaining_ms,
+          c.owner_id,
+          Keyword.get(opts, :on_dispatch)
+        ]
 
-      apply(CommaWeb.RecommendationRenderer, fun, args)
-    end
+        apply(CommaWeb.RecommendationRenderer, fun, args)
+      end,
+      caller: "proactive_tr",
+      allow_platform_fallback: false
+    )
   end
 
   # Always read the commit-time clock, including after slow provider probes.

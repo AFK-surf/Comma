@@ -5395,7 +5395,7 @@ const zhHans: Messages = {
     emailRequired: "输入邮箱地址。",
     subscriptionRequiredAction: "前往设置续费订阅",
     columnTeamWorkspace: "团队工作区",
-    columnWorkspaceCredits: "空间额度",
+    columnWorkspaceCredits: "工作区额度",
     poolTitle: "团队工作区共享额度池",
     poolFormula: (perSeat: string, seats: number, total: string) =>
       `${total}（${perSeat} × ${seats} 席位）`,
@@ -6091,7 +6091,7 @@ const zhHans: Messages = {
         feishuAuthorizationNote:
           "保存后，每个人在 Agent Swarm 的“连接”页面（账号）用自己的飞书账号登录一次。机器人就能读到这个人能看到的会议、会议纪要、妙记和文档。",
         memberSignInTitle: () =>
-          "Team 空间成员也统一用这个应用登录，不再各自扫码建机器人。发布版本前，确认应用已：",
+          "团队工作区成员也统一用这个应用登录，不再各自扫码建机器人。发布版本前，确认应用已：",
         memberSignInDevice: () =>
           "开启设备码登录（Device Authorization）：成员在客户端里确认链接即可登录，不经过重定向 URL。",
         memberSignInContact:

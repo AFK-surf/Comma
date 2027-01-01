@@ -66,6 +66,8 @@ pub struct Toaster {
   // What leads a toast in place of its intent's glyph, made by its owner (toastApi.tsx `leading`).
   leads : Map[Int, (view::View) -> Unit]
   keys : Map[String, Int]
+  // What the person closing it tells its owner (toastApi.tsx `onClose`).
+  closes : Map[Int, () -> Unit]
   // A file transfer's buttons, close and hold, its owner's (`Toaster::transfer`).
   transfers : Map[Int, (Array[TransferAction], () -> Unit, (Bool) -> Unit)]
 }
@@ -73,7 +75,7 @@ pub struct Toaster {
 ///|
 /// A toaster, none showing.
 pub fn Toaster::new() -> Toaster {
-  Toaster::{ shown: signals::signal([]), next: signals::ref_new(0), stays: Map::new(), acts: Map::new(), leads: Map::new(), keys: Map::new(), transfers: Map::new() }
+  Toaster::{ shown: signals::signal([]), next: signals::ref_new(0), stays: Map::new(), acts: Map::new(), leads: Map::new(), keys: Map::new(), closes: Map::new(), transfers: Map::new() }
 }
 
 ///|
@@ -89,7 +91,8 @@ pub let toast_stays_on : Double = 1.0e12
 /// indefinite when it carries `actions` or `progress`); its buttons `actions` (each pressed, the toast goes and it
 /// runs), those at the indexes in `tertiary` drawn tertiary (ToastAction `hierarchy: "tertiary-gray"`); `avatar` draws a 20px person avatar in place of the intent glyph, and `leading` makes what stands there itself; `file_name` and `progress` (`0.0..1.0`)
 /// render the file-transfer preview row and progress bar; shown under `key` ("" none), it takes the place of the one
-/// showing under it, and with no words only takes that one away (`toast.dismiss(id)`).
+/// showing under it, and with no words only takes that one away (`toast.dismiss(id)`); `closed` told when the person
+/// closes it, by its close button or one of its buttons, and not when it is taken away.
 pub fn Toaster::show(
   self : Toaster,
   title : String,
@@ -103,6 +106,7 @@ pub fn Toaster::show(
   leading? : (view::View) -> Unit,
   file_name~ : String = "",
   progress? : Double,
+  closed? : () -> Unit,
 ) -> Unit {
   let stay_ms = match stays {
     Some(s) => s
@@ -132,6 +136,10 @@ pub fn Toaster::show(
   }
   match leading {
     Some(l) => self.leads.set(id, l)
+    None => ()
+  }
+  match closed {
+    Some(f) => self.closes.set(id, f)
     None => ()
   }
   if key != "" {
@@ -206,6 +214,7 @@ pub fn Toaster::dismiss(self : Toaster, id : Int) -> Unit {
   let _ = self.stays.remove(id)
   let _ = self.acts.remove(id)
   let _ = self.leads.remove(id)
+  let _ = self.closes.remove(id)
   let _ = self.transfers.remove(id)
   let gone : Array[String] = []
   for k in self.keys.keys() {
@@ -232,6 +241,7 @@ pub fn Toaster::dismiss_all(self : Toaster) -> Unit {
     let _ = self.stays.remove(t.id)
     let _ = self.acts.remove(t.id)
     let _ = self.leads.remove(t.id)
+    let _ = self.closes.remove(t.id)
     let _ = self.transfers.remove(t.id)
   }
   self.keys.clear()
@@ -573,7 +583,14 @@ fn toast_card(card : view::View, s : headless::ToastItem[ToastSaid], toaster : T
     None => ()
   }
   let acts = toaster.acts.get(id).unwrap_or([])
-  toast_look(card, fn() { s.toast() }, fn() { s.close() }, fn(x : view::View) { s.holds_focus(x) }, actions=acts, leading?=toaster.leads.get(id))
+  let close = fn() {
+    match toaster.closes.get(id) {
+      Some(told) => told()
+      None => ()
+    }
+    s.close()
+  }
+  toast_look(card, fn() { s.toast() }, close, fn(x : view::View) { s.holds_focus(x) }, actions=acts, leading?=toaster.leads.get(id))
 }
 
 ///|

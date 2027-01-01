@@ -84,7 +84,7 @@ test "dynamic UI host: a page's words are checked: links, proposals by character
 test "dynamic UI host: a page starts with what it saved, `{}` none, localized copy and timeZone; invalid saved JSON fails" {
   let w = comma_app_state::UiWidget::{ id: "ui:m:0", message_id: "m", thread: "home", title: "", summary: "s", content_id: "c1", state_key: "k", payload_json: "{\"kind\":\"chart\"}", origin_task_id: "" }
   let mount = fn(state : String, cards : String, locale : String, time_zone : String) {
-    comma_app::DynamicUiMount::{ widget: w, saved: fn() { (state, cards) }, scheme: fn() { "dark" }, locale: fn() { locale }, time_zone, told: fn(_t : comma_app::DynamicUiTold) { () } }
+    comma_app::DynamicUiMount::{ widget: w, saved: fn() { (state, cards) }, scheme: fn() { "dark" }, locale: fn() { locale }, time_zone, is_tile: false, in_view: fn() { true }, told: fn(_t : comma_app::DynamicUiTold) { () } }
   }
   match dynamic_ui_init(mount("", "", "en", ""), "dark") {
     Ok(init) => {

@@ -283,10 +283,11 @@ pub fn cu_is_valid_image_name(name : String) -> Bool {
 // Self-target guard (1:1 with `computer-use.ts:commaSelfTargetError`).
 
 fn cu_is_comma_self_target_name(raw : String) -> Bool {
-  let trimmed = ascii_lower(raw.trim())
-  if trimmed == "" {
+  let trimmed_raw = raw.trim()
+  if trimmed_raw == "" {
     return false
   }
+  let trimmed = ascii_lower(trimmed_raw)
   let base = lc_path_base_lower(trimmed)
   let norm = if base.ends_with(".app") {
     base.slice(0, base.length() - 4)
@@ -295,19 +296,33 @@ fn cu_is_comma_self_target_name(raw : String) -> Bool {
   } else {
     base
   }
-  cu_in_self_targets(trimmed) || cu_in_self_targets(norm)
+  if cu_in_self_targets(trimmed) || cu_in_self_targets(norm) {
+    return true
+  }
+  let synth = cu_win_synthetic_bundle_id(trimmed_raw)
+  synth != "win.unknown" && cu_in_self_targets(synth)
 }
 
 fn cu_in_self_targets(v : String) -> Bool {
   v == "comma" ||
   v == "comma desktop" ||
+  v == "comma_desktop" ||
   v == "comma staging" ||
   v == "comma beta" ||
   v == "comma dev" ||
   v == "comma canary" ||
+  v == "win.comma" ||
+  v == "win.comma-desktop" ||
+  v == "win.comma_desktop" ||
+  v == "win.comma-staging" ||
+  v == "win.comma-beta" ||
+  v == "win.comma-dev" ||
+  v == "win.comma-canary" ||
   v == "surf.comma.desktop" ||
   v == "surf.comma.desktop.staging" ||
   v == "surf.comma.desktop.dev" ||
+  v == "surf.comma.desktop.pion" ||
+  v == "surf.comma.desktop.pion.staging" ||
   v == "surf.cue.desktop" ||
   v == "surf.cue.desktop.staging" ||
   v == "surf.cue.desktop.dev" ||
@@ -2976,27 +2991,288 @@ fn cu_win_click_needs_expand(elem : WinElement) -> Bool {
   !cu_win_elem_has_action(elem, "invoke") && cu_win_elem_has_action(elem, "expand")
 }
 
-fn cu_win_app_matches(entry : json::JsonValue, wanted : String) -> Bool {
-  let wanted_strip = if wanted.ends_with(".exe") { wanted.slice(0, wanted.length() - 4) } else { wanted }
-  let candidates : Array[String] = [
-    ascii_lower(cu_win_text(json_get_field(entry, "name"))),
-    ascii_lower(cu_win_text(json_get_field(entry, "bundle_id"))),
-    ascii_lower(cu_win_text(json_get_field(entry, "launch_path"))),
+fn cu_is_ascii_alnum(c : Int) -> Bool {
+  (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122)
+}
+
+/// 1:1 with `clients/pion/packages/comma_desktop/native/point_win.cpp:pt_make_win_bundle_id`.
+fn cu_win_synthetic_bundle_id(raw : String) -> String {
+  if raw == "" {
+    return "win.unknown"
+  }
+  let n = raw.length()
+  let mut base_start = 0
+  let mut i = 0
+  while i < n {
+    let c = raw.code_unit_at(i)
+    if c == 92 || c == 47 {
+      base_start = i + 1
+    }
+    i = i + 1
+  }
+  let base = if base_start > 0 { raw.slice(base_start, n) } else { raw }
+  let mut len = base.length()
+  if len > 4 && ascii_lower(base.slice(len - 4, len)) == ".exe" {
+    len = len - 4
+  }
+  let out : Array[Int] = [119, 105, 110, 46]
+  let stem_start = 4
+  let mut j = 0
+  while j < len && out.length() < 127 {
+    let c = base.code_unit_at(j) & 0xFF
+    if cu_is_ascii_alnum(c) || c == 46 || c == 95 {
+      let lower = if c >= 65 && c <= 90 { c + 32 } else { c }
+      out.push(lower)
+    } else if out.length() > stem_start && out[out.length() - 1] != 45 {
+      out.push(45)
+    }
+    j = j + 1
+  }
+  let mut end = out.length()
+  while end > stem_start && (out[end - 1] == 45 || out[end - 1] == 46) {
+    end = end - 1
+  }
+  if end == stem_start {
+    return "win.unknown"
+  }
+  let sb = StringBuilder::new()
+  let mut k = 0
+  while k < end {
+    sb.write_byte(out[k].to_byte())
+    k = k + 1
+  }
+  sb.to_string()
+}
+
+fn cu_win_is_synthetic_query(wanted_norm : String) -> Bool {
+  wanted_norm.starts_with("win.") && wanted_norm != "win.unknown"
+}
+
+fn cu_win_app_candidates(entry : json::JsonValue) -> Array[String] {
+  [
+    cu_win_text(json_get_field(entry, "name")).trim(),
+    cu_win_text(json_get_field(entry, "bundle_id")).trim(),
+    cu_win_text(json_get_field(entry, "launch_path")).trim(),
   ]
-  for name in candidates {
-    if name == "" {
+}
+
+fn cu_win_app_matches_exact(entry : json::JsonValue, wanted_norm : String) -> Bool {
+  if wanted_norm == "" {
+    return false
+  }
+  let synthetic_query = cu_win_is_synthetic_query(wanted_norm)
+  let wanted_strip = if wanted_norm.ends_with(".exe") {
+    wanted_norm.slice(0, wanted_norm.length() - 4)
+  } else {
+    wanted_norm
+  }
+  for raw in cu_win_app_candidates(entry) {
+    if raw == "" {
       continue
     }
-    if name == wanted {
+    let lower = ascii_lower(raw)
+    if lower == wanted_norm {
       return true
     }
-    let base = lc_path_base_lower(name)
-    let base_strip = if base.ends_with(".exe") { base.slice(0, base.length() - 4) } else { base }
-    if base_strip == wanted_strip {
-      return true
+    if !synthetic_query {
+      let base = lc_path_base_lower(lower)
+      let base_strip = if base.ends_with(".exe") { base.slice(0, base.length() - 4) } else { base }
+      if base_strip == wanted_strip {
+        return true
+      }
     }
   }
   false
+}
+
+fn cu_win_utf8_truncate_bytes(s : String, cap : Int) -> String {
+  let len = s.length()
+  if len == 0 || cap <= 0 {
+    return ""
+  }
+  if len <= cap {
+    return s
+  }
+  let mut k = cap
+  while k > 0 && (s.code_unit_at(k) & 0xC0) == 0x80 {
+    k = k - 1
+  }
+  s.slice(0, k)
+}
+
+fn cu_win_basename_utf8_cap256(raw : String) -> String {
+  let n = raw.length()
+  let mut base_start = 0
+  let mut i = 0
+  while i < n {
+    let c = raw.code_unit_at(i)
+    if c == 92 || c == 47 {
+      base_start = i + 1
+    }
+    i = i + 1
+  }
+  let base = if base_start > 0 { raw.slice(base_start, n) } else { raw }
+  cu_win_utf8_truncate_bytes(base, 256)
+}
+
+fn cu_win_app_matches_synthetic(entry : json::JsonValue, wanted_norm : String) -> Bool {
+  if !cu_win_is_synthetic_query(wanted_norm) {
+    return false
+  }
+  let bundle_id = cu_win_text(json_get_field(entry, "bundle_id")).trim()
+  if bundle_id != "" && ascii_lower(bundle_id) == wanted_norm {
+    return true
+  }
+  let launch_path = cu_win_text(json_get_field(entry, "launch_path")).trim()
+  if launch_path != "" {
+    let synth = cu_win_synthetic_bundle_id(cu_win_basename_utf8_cap256(launch_path))
+    return synth != "win.unknown" && synth == wanted_norm
+  }
+  let name = cu_win_text(json_get_field(entry, "name")).trim()
+  if name != "" {
+    let synth = cu_win_synthetic_bundle_id(cu_win_basename_utf8_cap256(name))
+    return synth != "win.unknown" && synth == wanted_norm
+  }
+  false
+}
+
+fn cu_win_app_matches(entry : json::JsonValue, wanted : String) -> Bool {
+  let wanted_norm = ascii_lower(wanted.trim())
+  cu_win_app_matches_exact(entry, wanted_norm) || cu_win_app_matches_synthetic(entry, wanted_norm)
+}
+
+fn cu_win_app_is_live(entry : json::JsonValue) -> Bool {
+  match json_get_bool(entry, "running") {
+    Some(false) => return false
+    _ => ()
+  }
+  match cu_win_extract_i64(json_get_field(entry, "pid")) {
+    Some(p) => p > 0L
+    None => false
+  }
+}
+
+fn cu_win_app_matches_launch_path_basename(entry : json::JsonValue, wanted_norm : String) -> Bool {
+  let lp = cu_win_text(json_get_field(entry, "launch_path")).trim()
+  if lp == "" {
+    return false
+  }
+  lc_path_base_lower(lp) == wanted_norm
+}
+
+fn cu_win_pick_unique_match(matched : Array[json::JsonValue], raw_app : String) -> Result[json::JsonValue, String] {
+  if matched.length() == 1 {
+    return Ok(matched[0])
+  }
+  if cu_win_synthetic_matches_single_app(matched) {
+    return Ok(matched[0])
+  }
+  Err(
+    "ambiguous app " +
+    host_runtime::stringify_ecma_json(json::JsonValue::JStr(raw_app)) +
+    " matched multiple running apps; pass the exact app name",
+  )
+}
+
+fn cu_win_norm_launch_path(entry : json::JsonValue) -> String {
+  let lp = cu_win_text(json_get_field(entry, "launch_path")).trim()
+  if lp == "" {
+    return ""
+  }
+  cu_replace_all(ascii_lower(lp), "\\", "/")
+}
+
+fn cu_win_synthetic_matches_single_app(matched : Array[json::JsonValue]) -> Bool {
+  let count = matched.length()
+  if count <= 1 {
+    return true
+  }
+  let pids : Array[String] = []
+  let paths : Array[String] = []
+  let visited : Array[Bool] = []
+  for entry in matched {
+    let pid_key = match cu_win_extract_i64(json_get_field(entry, "pid")) {
+      Some(p) if p > 0L => p.to_string()
+      _ => ""
+    }
+    pids.push(pid_key)
+    paths.push(cu_win_norm_launch_path(entry))
+    visited.push(false)
+  }
+  let group_pids : Map[String, Bool] = Map::new()
+  let group_paths : Map[String, Bool] = Map::new()
+  visited[0] = true
+  if pids[0] != "" {
+    group_pids.set(pids[0], true)
+  }
+  if paths[0] != "" {
+    group_paths.set(paths[0], true)
+  }
+  let mut changed = true
+  while changed {
+    changed = false
+    let mut i = 1
+    while i < count {
+      if !visited[i] {
+        let same_pid = pids[i] != "" && (group_pids.get(pids[i]) is Some(true))
+        let same_path = paths[i] != "" && (group_paths.get(paths[i]) is Some(true))
+        if same_pid || same_path {
+          visited[i] = true
+          if pids[i] != "" {
+            group_pids.set(pids[i], true)
+          }
+          if paths[i] != "" {
+            group_paths.set(paths[i], true)
+          }
+          changed = true
+        }
+      }
+      i = i + 1
+    }
+  }
+  let mut j = 0
+  while j < count {
+    if !visited[j] {
+      return false
+    }
+    j = j + 1
+  }
+  true
+}
+
+fn cu_win_resolve_app(apps : Array[json::JsonValue], raw_app : String) -> Result[json::JsonValue, String] {
+  let wanted_norm = ascii_lower(raw_app.trim())
+  if wanted_norm == "" {
+    return Err("'app' is required")
+  }
+  for entry in apps {
+    if cu_win_app_is_live(entry) && cu_win_app_matches_exact(entry, wanted_norm) {
+      return Ok(entry)
+    }
+  }
+  if cu_win_is_synthetic_query(wanted_norm) {
+    let matched : Array[json::JsonValue] = []
+    for entry in apps {
+      if cu_win_app_is_live(entry) && cu_win_app_matches_synthetic(entry, wanted_norm) {
+        matched.push(entry)
+      }
+    }
+    if matched.length() > 0 {
+      return cu_win_pick_unique_match(matched, raw_app)
+    }
+    if wanted_norm != "win..exe" {
+      let base_matched : Array[json::JsonValue] = []
+      for entry in apps {
+        if cu_win_app_is_live(entry) && cu_win_app_matches_launch_path_basename(entry, wanted_norm) {
+          base_matched.push(entry)
+        }
+      }
+      if base_matched.length() > 0 {
+        return cu_win_pick_unique_match(base_matched, raw_app)
+      }
+    }
+  }
+  Err("app " + host_runtime::stringify_ecma_json(json::JsonValue::JStr(raw_app)) + " is not running; list_apps names the running apps")
 }
 
 fn cu_win_extract_f64(v : Option[json::JsonValue]) -> Option[Double] {
@@ -5182,6 +5458,10 @@ fn ComputerUseHandle::win_call_inner(
     if wanted == "" {
       return Err("'app' is required")
     }
+    match comma_self_target_error(args) {
+      Some(err_msg) => return Err(err_msg)
+      None => ()
+    }
     let listed = self.win_call_tool_checked(
       w,
       resolved,
@@ -5195,22 +5475,11 @@ fn ComputerUseHandle::win_call_inner(
       owner_gen,
       outer_deadline_opt,
     )?
-    let mut matched_app : Option[json::JsonValue] = None
-    match json_get_field(listed.structured, "apps") {
-      Some(json::JsonValue::JArr(apps)) => {
-        for entry in apps {
-          if cu_win_app_matches(entry, wanted) {
-            matched_app = Some(entry)
-            break
-          }
-        }
-      }
-      _ => ()
+    let apps_list : Array[json::JsonValue] = match json_get_field(listed.structured, "apps") {
+      Some(json::JsonValue::JArr(apps)) => apps
+      _ => []
     }
-    let app = match matched_app {
-      Some(a) => a
-      None => return Err("app " + host_runtime::stringify_ecma_json(json::JsonValue::JStr(raw_app)) + " is not running; list_apps names the running apps")
-    }
+    let app = cu_win_resolve_app(apps_list, raw_app)?
     let app_pid = match cu_win_extract_i64(json_get_field(app, "pid")) {
       Some(p) => p
       None => return Err("app " + host_runtime::stringify_ecma_json(json::JsonValue::JStr(raw_app)) + " is not running; list_apps names the running apps")

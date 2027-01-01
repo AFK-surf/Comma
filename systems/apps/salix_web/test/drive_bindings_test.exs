@@ -166,4 +166,144 @@ defmodule Salix.Control.DriveBindingsTest do
     assert {:ok, _} = DriveBindings.put(group_id, %{"retired_key_ids" => []})
     assert {:ok, %{"retired_key_ids" => []}} = DriveBindings.stored(group_id)
   end
+
+  test "row-locked if_api_key and exact snapshot CAS guards reject stale mutations and handle carries source/sync_org_id",
+       %{
+         group_id: group_id
+       } do
+    assert {:ok, _} =
+             DriveBindings.put(group_id, %{
+               "base_url" => "https://sync.test",
+               "org_slug" => "comma-cas",
+               "sync_org_id" => "org-new",
+               "api_key" => "synch_token_b",
+               "api_key_id" => "key-b",
+               "source" => "comma",
+               "enabled" => true
+             })
+
+    assert {:ok, %Salix.Drive.Handle{source: "comma", sync_org_id: "org-new"}} =
+             DriveBindings.handle(group_id)
+
+    # Stale if_api_key (old token-a) must fail without modifying token-b or retired_key_ids.
+    assert {:error, :stale_api_key} =
+             DriveBindings.put(group_id, %{
+               "invalidate_comma_key" => true,
+               "if_api_key" => "synch_token_a",
+               "api_key" => "",
+               "api_key_id" => "",
+               "source" => "comma",
+               "if_comma_enabled" => true
+             })
+
+    assert {:ok,
+            %{"api_key" => "synch_token_b", "api_key_id" => "key-b", "retired_key_ids" => []}} =
+             DriveBindings.stored(group_id)
+
+    # if_not_exists rejects overwrite when a row already exists.
+    assert {:error, :concurrent_binding_update} =
+             DriveBindings.put(group_id, %{
+               "org_slug" => "comma-cas",
+               "sync_org_id" => "org-other",
+               "api_key" => "synch_token_c",
+               "api_key_id" => "key-c",
+               "source" => "comma",
+               "if_comma_enabled" => true,
+               "if_not_exists" => true
+             })
+
+    # Stale if_prev_api_key_id / if_prev_sync_org_id / if_prev_org_slug reject without modifying row.
+    for stale_guard <- [
+          %{"if_prev_api_key_id" => "key-a"},
+          %{"if_prev_sync_org_id" => "org-old"},
+          %{"if_prev_org_slug" => "comma-old"}
+        ] do
+      assert {:error, :concurrent_binding_update} =
+               DriveBindings.put(
+                 group_id,
+                 Map.merge(
+                   %{
+                     "org_slug" => "comma-cas",
+                     "sync_org_id" => "org-stale",
+                     "api_key" => "synch_token_stale",
+                     "api_key_id" => "key-stale",
+                     "add_retired_key_ids" => ["key-a"],
+                     "source" => "comma",
+                     "if_comma_enabled" => true
+                   },
+                   stale_guard
+                 )
+               )
+    end
+
+    assert {:ok,
+            %{
+              "api_key" => "synch_token_b",
+              "api_key_id" => "key-b",
+              "sync_org_id" => "org-new",
+              "retired_key_ids" => []
+            }} = DriveBindings.stored(group_id)
+
+    # Exact snapshot match succeeds and rotates cleanly.
+    assert {:ok, _} =
+             DriveBindings.put(group_id, %{
+               "org_slug" => "comma-cas",
+               "sync_org_id" => "org-new",
+               "api_key" => "synch_token_b2",
+               "api_key_id" => "key-b2",
+               "source" => "comma",
+               "if_comma_enabled" => true,
+               "if_prev_api_key_id" => "key-b",
+               "if_prev_sync_org_id" => "org-new",
+               "if_prev_org_slug" => "comma-cas"
+             })
+
+    assert {:ok,
+            %{
+              "api_key" => "synch_token_b2",
+              "api_key_id" => "key-b2",
+              "retired_key_ids" => ["key-b"]
+            }} = DriveBindings.stored(group_id)
+
+    # Matching if_api_key atomically clears the key and retires key-b2.
+    assert {:ok, _} =
+             DriveBindings.put(group_id, %{
+               "invalidate_comma_key" => true,
+               "if_api_key" => "synch_token_b2",
+               "api_key" => "",
+               "api_key_id" => "",
+               "source" => "comma",
+               "if_comma_enabled" => true
+             })
+
+    assert {:ok, %{"api_key" => "", "api_key_id" => "", "retired_key_ids" => ["key-b", "key-b2"]}} =
+             DriveBindings.stored(group_id)
+
+    assert {:error, :not_configured} = DriveBindings.get(group_id)
+
+    # defer_retired_key_ids rotates tried-failed keys to the back while preserving
+    # untried and concurrently added keys at the front.
+    assert {:ok, _} =
+             DriveBindings.put(group_id, %{
+               "org_slug" => "comma-cas",
+               "sync_org_id" => "org-new",
+               "api_key" => "synch_token_b3",
+               "api_key_id" => "key-b3",
+               "add_retired_key_ids" => ["key-c", "key-d"],
+               "source" => "comma",
+               "if_comma_enabled" => true
+             })
+
+    assert {:ok, _} =
+             DriveBindings.put(group_id, %{
+               "remove_retired_key_ids" => ["key-b"],
+               "defer_retired_key_ids" => ["key-b2"],
+               "add_retired_key_ids" => ["key-e"],
+               "source" => "comma",
+               "if_comma_source" => true
+             })
+
+    assert {:ok, %{"retired_key_ids" => ["key-c", "key-d", "key-e", "key-b2"]}} =
+             DriveBindings.stored(group_id)
+  end
 end

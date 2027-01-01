@@ -18,8 +18,7 @@ defmodule SalixIM.SlackMessageMirror.Backfill do
   first walk's start, and every reply to one, is in ClickHouse. A walk resumes
   from it with `latest = indexed_from, inclusive: false`. The number only
   moves down. Channel order is scheduling, not coverage: the watermark
-  argument is the one `tla/salix/SlackMirrorBackfill.tla` checks, and it does
-  not depend on which member channel is next.
+  invariant does not depend on which member channel is next.
 
   ## Write, then commit — and nothing else needs to be in order
 
@@ -51,8 +50,6 @@ defmodule SalixIM.SlackMessageMirror.Backfill do
   the unit of parallelism: two bots in one workspace walk concurrently on two
   budgets, and one pass paces itself at `pace_ms` between requests so it can
   never delay a live tool call by more than one request.
-
-  Modeled in `tla/salix/SlackMirrorBackfill.tla`.
   """
 
   require Logger

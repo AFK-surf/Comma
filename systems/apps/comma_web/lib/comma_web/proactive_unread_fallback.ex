@@ -35,7 +35,7 @@ defmodule CommaWeb.ProactiveUnreadFallback do
   @doc "Whether a committed `MailInteraction` entry qualifies for unread personal IM fallback."
   def eligible?(%{} = entry) do
     entry["automatic"] == true and
-      entry["account_id"] not in ~w(station_task task) and
+      entry["account_id"] not in ~w(station_task task internal:open_web) and
       entry["pool"] not in ~w(code agent_code prep signal) and
       get_in(entry, ["assessment", "code"]) != true and
       get_in(entry, ["assessment", "prep"]) != true and

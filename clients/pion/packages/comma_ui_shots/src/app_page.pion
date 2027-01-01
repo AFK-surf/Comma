@@ -12,7 +12,7 @@ fn app_page(root : view::View, which : Int, w : Double, h : Double) -> Unit {
   // (no host web views unless a page mounts its own stand-in)
   comma_app::set_web_views(None)
   // (this Mac's managed local sandbox on its own pictures (1340-1344))
-  comma_app::set_compute_port(if (which >= 1340 && which <= 1344) || which == 1351 { Some(shot_compute_port(which)) } else { None })
+  comma_app::set_compute_port(if (which >= 1340 && which <= 1344) || which == 1351 || which == 1352 { Some(shot_compute_port(which)) } else { None })
   // (a workspace's workloads only on their own pictures (1345-1347), given there)
   comma_app::compute_workloads_reset("")
   // (only the sheet's pictures have the host's sheet; every other page shows the onboarding over the product)

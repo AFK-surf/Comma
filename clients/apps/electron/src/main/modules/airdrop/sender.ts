@@ -88,6 +88,8 @@ interface ActiveOperation {
 interface AirDropSenderOptions {
   binaryPath?: string | undefined;
   bindSession: () => SessionBoundary;
+  /** Optional guard verifying local Drive workspace/grant authority across async VFS resolution and lstat. */
+  bindVfsAccess?: () => { assertAllowed(): void };
   /** Main's clock: operation and stop deadlines, and when a scan's peers expire. */
   clock?: MainClock;
   platform?: string;
@@ -183,6 +185,9 @@ export class AirDropSender {
     active.preparing = true;
     void (async () => {
       try {
+        const hasVfs = paths.some((p) => p === "/drive" || p.startsWith("/drive/"));
+        const vfsGuard = hasVfs ? this.#options.bindVfsAccess?.() : undefined;
+        vfsGuard?.assertAllowed();
         const files: string[] = [];
         let totalSize = 0;
         for (const requested of paths) {
@@ -192,10 +197,12 @@ export class AirDropSender {
               throw new Error("VFS path resolution is unavailable in this client.");
             active.value.progress = "Resolving the local Drive path...";
             path = await this.#options.resolveVfs(requested);
+            vfsGuard?.assertAllowed();
           }
           if (!path) throw new Error("AirDrop has no file source.");
           const stat = await lstat(path);
           active.boundary.assertCurrent();
+          vfsGuard?.assertAllowed();
           if (active.value.status !== "running") {
             active.finish();
             return;
@@ -209,6 +216,8 @@ export class AirDropSender {
         }
         if (totalSize > 1024 * 1024 * 1024)
           throw new Error("AirDrop files must not exceed 1 GiB in total.");
+        active.boundary.assertCurrent();
+        vfsGuard?.assertAllowed();
         // The helper checks the batch again, including distinct files.
         this.#spawn(active, [
           "send",

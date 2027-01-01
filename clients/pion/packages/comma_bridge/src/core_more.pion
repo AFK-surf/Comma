@@ -253,9 +253,45 @@ fn choice_of_lost(l : comma_core::LostWorkspaceInfo) -> comma_app_state::Workspa
 }
 
 // Whether an attachment in `thread` should hold off starting its upload while New Task is probing an auto-picked
-// computer whose runnable profiles have not answered yet.
+// computer whose runnable profiles have not answered yet, or while a manually chosen personal computer is not ready
+// (offline/unavailable/waiting) so attachments are never silently rerouted to cloud GroupFiles.
 fn Bridge::holding_new_task_upload(self : Bridge, thread : String) -> Bool {
-  thread == comma_app_state::new_task_thread && self.model.is_probing_new_task_auto_computer()
+  if thread != comma_app_state::new_task_thread {
+    return false
+  }
+  if self.model.is_probing_new_task_auto_computer() {
+    return true
+  }
+  if !signals::untracked(fn() { self.model.workspace_team.get() }) {
+    match signals::untracked(fn() { self.model.new_task.get() }) {
+      Some(d) if !d.asking && d.collaborators.length() == 0 =>
+        match d.target {
+          comma_app_state::NewTaskTarget::TargetComputer(sid) => {
+            let place_ok = signals::untracked(fn() { self.model.new_task_place_now() }) is comma_app_state::NewTaskPlaceNow::PlaceReady(comma_app_state::NewTaskTarget::TargetComputer(_))
+            if !place_ok {
+              return true
+            }
+            match signals::untracked(fn() { self.model.new_task_roster.get() }) {
+              Some(r) => {
+                let mut online = false
+                for x in r {
+                  if x.0 == sid && x.1 {
+                    online = true
+                  }
+                }
+                if !online {
+                  return true
+                }
+              }
+              None => ()
+            }
+          }
+          _ => ()
+        }
+      _ => ()
+    }
+  }
+  false
 }
 
 // Each attachment as its upload stands, plus live byte progress for every in-flight attachment.
@@ -295,7 +331,7 @@ fn Bridge::attachments_from_core(self : Bridge) -> Unit {
         (target_changed || held_ready) {
         // The first message can already own the receipt while the task awaits its send acknowledgement.
         if signals::untracked(fn() { self.model.new_task.get() }) is Some(d) {
-          if d.stage == comma_app_state::NewTaskStage::NewTaskStarting { continue }
+          if d.stage == comma_app_state::NewTaskStage::NewTaskStarting && !signals::untracked(fn() { self.model.new_task_awaiting_uploads.get() }) { continue }
         }
         // A receipt belongs to one computer. Reuse the retained draft on the newly selected computer or cloud.
         if core_st is Some(_) && !(core_st is Some(comma_core::GroupUpload::UploadFailed(_))) {
@@ -500,14 +536,15 @@ pub enum PhotoWay {
 }
 
 ///|
-/// The way `thread`'s message takes a camera photo: New task turns every one away (useTaskAttachments.ts `attach`); a
-/// conversation has it made a JPEG where the host can (ConversationView.tsx `transcodesImages`, macOS alone).
+/// The way `thread`'s message takes a camera photo: phones send them as-is; desktop hosts with a native transcoder
+/// (`photo_maker`) convert them to JPEG (including New task so it works across cloud and stations); hosts without a
+/// transcoder turn them away and say so.
 pub fn Bridge::photo_way(self : Bridge, thread : String) -> PhotoWay {
   if self.ports.core.is_phone() {
     PhotoWay::PhotoAsIs
-  } else if thread == comma_app_state::new_task_thread || self.wire.photo_maker is None {
+  } else if self.wire.photo_maker is None {
     PhotoWay::PhotoTurnedAway
-  } else if self.attachment_station(thread) != "" {
+  } else if thread != comma_app_state::new_task_thread && self.attachment_station(thread) != "" {
     PhotoWay::PhotoAsIs
   } else {
     PhotoWay::PhotoMadeJpeg

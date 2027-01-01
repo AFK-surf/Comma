@@ -7,6 +7,7 @@ import {
   FakeLocalDrive,
   flush,
   inProcessOpener,
+  signedIn,
   startTestCore,
 } from "../src/testing/index.ts";
 
@@ -243,5 +244,31 @@ describe("Drive search", () => {
       items: [],
       more: false,
     });
+  });
+
+  it("clears indexed local files when switching to a second Standard workspace that does not own the bound domain", async () => {
+    const t = setup();
+    t.drive.domain = "w1.sync.test";
+    t.drive.origin = "studio@w1.sync.test";
+    t.drive.put("drive", [file("secret-a.md", 1)]);
+    t.host.api.on("GET", "/v1/comma/workspaces", {
+      data: [
+        { id: "w1", group_id: "grp_w1", name: "Personal A", kind: "standard" },
+        { id: "w2", group_id: "grp_w2", name: "Personal B", kind: "standard" },
+      ],
+    });
+    t.core.observeSession(signedIn());
+    t.client.subscribe(
+      { topic: "drive" },
+      () => undefined,
+      () => undefined
+    );
+    const all = t.search("", 10);
+    await t.settle();
+    expect(all.paths()).toEqual(["Drive:secret-a.md"]);
+
+    await t.client.call("workspace.select", { workspace: "w2" });
+    await t.settle(2_000);
+    expect(all.paths()).toEqual([]);
   });
 });

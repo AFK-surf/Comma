@@ -3164,15 +3164,24 @@ defmodule SalixIM.Provider.Internal do
              conversation_id,
              worker_id
            ),
-         {:ok, %{"payload" => %{"session_model" => session_model}}} when is_map(session_model) <-
+         {:ok, participant} <-
            Conversations.get_group_conversation_participant(
              group_id,
              conversation_id,
              participant_id
            ) do
-      session_model
+      case get_in(participant, ["payload", "session_model"]) do
+        %{} = session_model ->
+          session_model
+
+        nil ->
+          effective_worker_selection_model(group_id, worker_id, fallback)
+
+        _ ->
+          fallback
+      end
     else
-      _ -> fallback
+      _read_error -> fallback
     end
   end
 
@@ -3187,6 +3196,26 @@ defmodule SalixIM.Provider.Internal do
   end
 
   defp effective_switched_model(_group_id, _conversation_id, _updated, fallback), do: fallback
+
+  defp effective_worker_selection_model(group_id, worker_id, fallback) do
+    with {:ok, agent} <- GroupDirectory.get_agent(worker_id) do
+      result =
+        case GroupDirectory.get_group(group_id) do
+          {:ok, group} when is_map(group) ->
+            SalixAgent.AgentModel.worker_session_choice_for_group(agent, group, :selection)
+
+          _ ->
+            SalixAgent.AgentModel.worker_session_choice(agent, :selection)
+        end
+
+      case result do
+        {:ok, choice, _source} -> choice
+        _ -> fallback
+      end
+    else
+      _ -> fallback
+    end
+  end
 
   defp authorize_task_run_switch(scope, id, task) do
     if task["kind"] != "agent_task" do

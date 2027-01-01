@@ -26,6 +26,7 @@ import {
   type TaskLink,
 } from "./ActivityFocusCard";
 import { stopNotice } from "../../../billing/fundingStops";
+import { usePlanSignInWorkspace } from "../../../models/planSignIn";
 import { StopNoticeContent } from "../../../billing/StopNoticeContent";
 import { participantStatusLabel } from "./participantStatusLabel";
 import { clippedTaskTitle } from "./clippedTaskTitle";
@@ -63,6 +64,7 @@ export const ParticipantStatusSlot = memo(function ParticipantStatusSlot({
   onSwitchRun,
   workerStarting = false,
   liveMilestone,
+  workspaceId,
 }: {
   activity?: ChatActivity | undefined;
   participantStatus: ChatParticipantStatus | undefined;
@@ -89,14 +91,30 @@ export const ParticipantStatusSlot = memo(function ParticipantStatusSlot({
   workerStarting?: boolean | undefined;
   /** In a Task: latest unsettled milestone title for the current round. */
   liveMilestone?: string | undefined;
+  /** The chat's workspace, for a stop that does not name its own; the active one without it. */
+  workspaceId?: string | undefined;
 }) {
   const messages = useCommaMessages();
   const locale = useCommaLocale();
   const routerName = useRouterDisplayName();
   const generationFailed = messages.chat_generation_failed();
-  const participant = participantPresentation(participantStatus, messages, locale);
+  const planSignIn = usePlanSignInWorkspace(
+    (participantStatuses ?? [participantStatus]).some(
+      (status) => status?.issue === "subscription_authentication_required"
+    )
+  );
+  const signInWorkspaceOf = (status: ChatParticipantStatus | undefined) =>
+    planSignIn(status?.issueDetail?.workspaceId ?? workspaceId);
+  const presentationOf = (status: ChatParticipantStatus | undefined) =>
+    participantPresentation(
+      status,
+      messages,
+      locale,
+      signInWorkspaceOf(status) !== undefined
+    );
+  const participant = presentationOf(participantStatus);
   const taskPresentations = participantStatuses?.flatMap((taskParticipant) => {
-    const presentation = participantPresentation(taskParticipant, messages, locale);
+    const presentation = presentationOf(taskParticipant);
     const executionSummary =
       taskParticipant.state === "active"
         ? taskParticipant.toolGoal?.trim() ||
@@ -336,7 +354,8 @@ export const ParticipantStatusSlot = memo(function ParticipantStatusSlot({
               ? { exhaustionScope: stopped.issueDetail.exhaustionScope }
               : {}),
           }
-        : undefined
+        : undefined,
+      signInWorkspaceOf(stopped)
     );
   // A Task's Worker stopped on its model: switching this run's model is the
   // way out, in place of a same-named one that opens settings.
@@ -798,10 +817,12 @@ function failedTurnPresentation(
 function participantPresentation(
   participantStatus: ChatParticipantStatus | undefined,
   messages: ReturnType<typeof useCommaMessages>,
-  locale: CommaLocale
+  locale: CommaLocale,
+  signsInPlans: boolean
 ): SlotPresentation | undefined {
   const label =
-    participantStatus && participantStatusLabel(messages, participantStatus, locale);
+    participantStatus &&
+    participantStatusLabel(messages, participantStatus, locale, signsInPlans);
   if (!participantStatus || label === undefined) {
     return undefined;
   }

@@ -209,6 +209,14 @@ pub let WORKSPACES_PATH : String = "/v1/comma/workspaces"
 pub let BOOTSTRAP_PATH : String = "/v1/comma/me/bootstrap"
 pub let PROFILE_PATH : String = "/v1/comma/me/profile"
 
+pub fn synchronicity_status_path(workspace_id : String) -> String {
+  if workspace_id == "" {
+    "/v1/comma/me/synchronicity/status"
+  } else {
+    "/v1/comma/me/synchronicity/status?workspace_id=" + enc(workspace_id)
+  }
+}
+
 // `STREAM_MESSAGE_LIMIT` (chat/http.ts:54) and `mutationQuery`.
 pub let STREAM_MESSAGE_LIMIT : Int = 24
 

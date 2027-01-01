@@ -158,6 +158,8 @@ test "P-455: install_synch_host runs real Configure and uploads exact local Driv
   let r = la_rig(w)
   let worker = SynchLink::new()
   let host = install_synch_host(r.b, worker, r.dir, r.root, "")
+  (r.b.ports.dispatch)(comma_core::CoreCmd::DriveNodeReady("key:peer-a", "", "Test-Mac"))
+  r.b.sync()
   let target_id = "synch:" + SYNCH_DEFAULT_SPACE + ":docs/hello.md"
   r.b.model.local_drive_said.v = Some((comma_app_state::drive_local_off(), [], [
     comma_app_state::DriveFile::{ id: target_id, space: SYNCH_DEFAULT_SPACE, path: ["docs"], name: "hello.md", folder: false, size: 16L, modified_ms: 100L, versions: 1, kind: comma_app_state::FileKind::KindMarkdown, body: "", mime: "" },
@@ -206,6 +208,8 @@ test "P-455 R5: peer-B versions and peer-filtered views go to the node, changed 
   let _ = fs_write(w, r.root + "/docs/report.pdf", "device-A-bytes")
   let worker = SynchLink::new()
   let host = install_synch_host(r.b, worker, r.dir, r.root, "")
+  (r.b.ports.dispatch)(comma_core::CoreCmd::DriveNodeReady("key:peer-a", "", "Test-Mac"))
+  r.b.sync()
   let cfg_st = SynchWorkerState::new()
   match worker.cmds.recv_timeout(0L) {
     Ok(Some(cmd)) => {
@@ -346,6 +350,8 @@ test "P-474: signing out stops the reads through the node its worker was given" 
   let r = la_rig(w)
   let worker = SynchLink::new()
   let _ = install_synch_host(r.b, worker, r.dir, r.root, "")
+  (r.b.ports.dispatch)(comma_core::CoreCmd::DriveNodeReady("key:peer-a", "", "Test-Mac"))
+  r.b.sync()
   r.b.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::AttachDriveFile("home", "synch:notes:far.md", "far.md"))))
   let mut asked = 0
   while worker.cmds.recv_timeout(0L) is Ok(Some(cmd)) {
@@ -357,4 +363,237 @@ test "P-474: signing out stops the reads through the node its worker was given" 
   la_done(w, r)
   debug_assert(asked > 0 && before < asked, "its read left to run while signed in")
   debug_assert(worker.reads_dropped.load() >= asked, "stopped with the session")
+}
+
+fn la_has_file(files : Array[comma_app_state::DriveFile], name : String) -> Bool {
+  for f in files {
+    if f.name == name {
+      return true
+    }
+  }
+  false
+}
+
+fn la_has_mention(rows : Array[comma_app_state::MentionRow], name : String) -> Bool {
+  for row in rows {
+    if row.label == name || row.detail.contains(name) {
+      return true
+    }
+  }
+  false
+}
+
+fn la_sign_in_account(
+  fake : comma_core::FakeHost,
+  b : comma_bridge::Bridge,
+  settle : () -> Unit,
+  email : String,
+  uid : String,
+  ws_id : String,
+  grp_id : String,
+) -> Unit {
+  b.act(comma_app_state::AppAction::TypeEmail(email))
+  b.act(comma_app_state::AppAction::SubmitEmail)
+  debug_assert(fake.respond("POST", "/v1/comma/auth/email/login", 200, "{\"challenge_id\":\"ch_" + uid + "\",\"expires_in\":600}"), "login " + uid)
+  settle()
+  b.act(comma_app_state::AppAction::TypeCode("123456"))
+  debug_assert(fake.respond("POST", "/v1/comma/auth/email/verify", 200, "{\"expires_at\":2000000000,\"session_id\":\"s_" + uid + "\",\"token\":\"tok_" + uid + "\",\"user\":{\"id\":\"" + uid + "\",\"email\":\"" + email + "\",\"name\":\"" + uid + "\"}}"), "verify " + uid)
+  settle()
+  debug_assert(fake.respond("GET", "/v1/comma/me/profile", 200, "{\"id\":\"" + uid + "\",\"email\":\"" + email + "\",\"name\":\"" + uid + "\"}"), "profile " + uid)
+  let ws_json = "{\"data\":[{\"group_id\":\"" + grp_id + "\",\"id\":\"" + ws_id + "\",\"name\":\"Workspace " + uid + "\",\"kind\":\"standard\",\"status\":\"ready\"}]}"
+  let mut ws_answered = 0
+  while fake.respond("GET", "/v1/comma/workspaces", 200, ws_json) {
+    ws_answered = ws_answered + 1
+  }
+  debug_assert(ws_answered >= 1, "workspaces " + uid)
+  debug_assert(fake.respond("POST", "/v1/comma/me/bootstrap", 200, "{\"status\":\"ready\",\"workspace\":{\"id\":\"" + ws_id + "\",\"group_id\":\"" + grp_id + "\",\"name\":\"Workspace " + uid + "\"}}"), "bootstrap " + uid)
+  settle()
+  while fake.respond("GET", "/v1/comma/workspaces", 200, ws_json) {}
+  settle()
+}
+
+test "PR-9820: cold-start unobserved local Drive isolates data plane and NodeUnavailable reveals hosted comma-drive files" (w : World) {
+  let dir = "/tmp/comma-9820-cold-" + comma_net::os_random_i64().abs().to_string()
+  let root = dir + "/drive"
+  let _ = fs_mkdir_p(w, root)
+  let _ = fs_write(w, root + "/local-only.md", "local-only-secret")
+  let fake = comma_core::FakeHost::new(host_info(comma_protocol::CommaChannel::Staging, 71L))
+  let sig = comma_core::CoreSignals::new(fake.core)
+  let uploads : Array[String] = []
+  let ports = comma_bridge::BridgePorts::{
+    core: fake.core,
+    signals: sig,
+    dispatch: fn(c : comma_core::CoreCmd) {
+      match c {
+        comma_core::CoreCmd::UploadGroupFile(_, name, _) => uploads.push(name)
+        comma_core::CoreCmd::UploadGroupFileIn(_, _, name, _) => uploads.push(name)
+        _ => ()
+      }
+      fake.cmd(c)
+      let _ = sig.apply(fake.core)
+    },
+    open_url: fn(_u : String) { () },
+    platform: comma_app_state::Platform::MacOS,
+    traffic_lights: false,
+  }
+  let b = comma_bridge::Bridge::new(ports)
+  let settle = fn() {
+    let _ = sig.apply(fake.core)
+    b.sync()
+  }
+  let worker = SynchLink::new()
+  let host = install_synch_host(b, worker, dir, root, "")
+  fake.start()
+  settle()
+  la_sign_in_account(fake, b, settle, "lin@example.com", "u_cold", "ws_cold", "g_cold")
+
+  // Run real Configure (populates local "comma-drive" space with local-only.md) without Start/observation.
+  let cfg_st = SynchWorkerState::new()
+  let mut saw_configure = false
+  while worker.cmds.recv_timeout(0L) is Ok(Some(cmd)) {
+    match cmd {
+      SynchCmd::Configure(_, _, _) => {
+        saw_configure = true
+        let evs : Array[SynchEv] = []
+        synch_worker_step(w, cfg_st, cmd, fn(ev : SynchEv) { evs.push(ev) })
+        for ev in evs {
+          host.on_event(ev)
+        }
+      }
+      _ => ()
+    }
+  }
+  debug_assert(saw_configure, "real Configure ran")
+  b.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::DriveLocalUpdated(comma_app_state::DriveLocalState::{
+    ..comma_app_state::drive_local_off(),
+    node: comma_app_state::DriveNodeStatus::NodeStarting,
+  })))
+  b.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Place(comma_app_state::Nav::Drive)))
+  settle()
+
+  // Before node observation: data plane stays fail-closed while control/status plane shows NodeStarting banner.
+  debug_assert(!b.model.workspace_local_drive.get(), "data-plane workspace_local_drive stays false before observation")
+  debug_assert(b.model.ui.drive_local.get().is_active(), "control-plane ui.drive_local stays active during cold start")
+  debug_assert(!la_has_file(b.model.files.get(), "local-only.md"), "unobserved local file hidden from Drive list")
+  debug_assert(!la_has_mention(b.mention_drive_rows("", 50).0, "local-only.md"), "unobserved local file hidden from @ mentions")
+  while worker.cmds.recv_timeout(0L) is Ok(Some(_)) {}
+  b.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::AttachDriveFile("home", "synch:comma-drive:local-only.md", "local-only.md"))))
+  settle()
+  let mut saw_attach_read = false
+  while worker.cmds.recv_timeout(0L) is Ok(Some(cmd)) {
+    if cmd is SynchCmd::ReadFileForAttach(_, _, _, _) {
+      saw_attach_read = true
+    }
+  }
+  debug_assert(!saw_attach_read && uploads.length() == 0, "AttachDriveFile must not read or upload unobserved local file")
+
+  // NodeUnavailable keeps status banner AND lets hosted /drive/tree ("comma-drive") surface without being shadowed.
+  b.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::DriveLocalUpdated(comma_app_state::DriveLocalState::{
+    ..comma_app_state::drive_local_off(),
+    node: comma_app_state::DriveNodeStatus::NodeUnavailable("missing synch"),
+  })))
+  settle()
+  debug_assert(b.model.ui.drive_local.get().node == comma_app_state::DriveNodeStatus::NodeUnavailable("missing synch"), "NodeUnavailable banner preserved")
+  debug_assert(!b.model.workspace_local_drive.get(), "workspace_local_drive remains false on NodeUnavailable")
+  debug_assert(fake.respond("GET", "/v1/comma/groups/g_cold/drive/tree", 200, "{\"entries\":[{\"path\":\"cloud-plan.md\",\"name\":\"cloud-plan.md\",\"kind\":\"file\",\"size\":42,\"modified_at\":200}]}"), "hosted /drive/tree requested on NodeUnavailable")
+  settle()
+  debug_assert(la_has_file(b.model.files.get(), "cloud-plan.md"), "hosted comma-drive cloud-plan.md visible (not shadowed by Configure)")
+  debug_assert(!la_has_file(b.model.files.get(), "local-only.md"), "local-only.md remains hidden on NodeUnavailable")
+  px_done(w, dir)
+}
+
+test "PR-9820: cross-account sign-out during SetDomain DNS wait isolates account B from account A local Drive" (w : World) {
+  let dir = "/tmp/comma-9820-xacct-" + comma_net::os_random_i64().abs().to_string()
+  let root = dir + "/drive"
+  let _ = fs_mkdir_p(w, root)
+  let _ = fs_write(w, root + "/acct-a-secret.md", "account-a-bytes")
+  let fake = comma_core::FakeHost::new(host_info(comma_protocol::CommaChannel::Staging, 72L))
+  let sig = comma_core::CoreSignals::new(fake.core)
+  let uploads : Array[String] = []
+  let ports = comma_bridge::BridgePorts::{
+    core: fake.core,
+    signals: sig,
+    dispatch: fn(c : comma_core::CoreCmd) {
+      match c {
+        comma_core::CoreCmd::UploadGroupFile(_, name, _) => uploads.push(name)
+        comma_core::CoreCmd::UploadGroupFileIn(_, _, name, _) => uploads.push(name)
+        _ => ()
+      }
+      fake.cmd(c)
+      let _ = sig.apply(fake.core)
+    },
+    open_url: fn(_u : String) { () },
+    platform: comma_app_state::Platform::MacOS,
+    traffic_lights: false,
+  }
+  let b = comma_bridge::Bridge::new(ports)
+  let settle = fn() {
+    let _ = sig.apply(fake.core)
+    b.sync()
+  }
+  let worker = SynchLink::new()
+  let host = install_synch_host(b, worker, dir, root, "")
+  fake.start()
+  settle()
+
+  // Account A signs in, Configure populates local_drive_said.v, node reports unbound key:node1 and enrolls zone_a.
+  la_sign_in_account(fake, b, settle, "lin@example.com", "u_a", "ws_a", "g_a")
+  let cfg_st = SynchWorkerState::new()
+  while worker.cmds.recv_timeout(0L) is Ok(Some(cmd)) {
+    if cmd is SynchCmd::Configure(_, _, _) {
+      let evs : Array[SynchEv] = []
+      synch_worker_step(w, cfg_st, cmd, fn(ev : SynchEv) { evs.push(ev) })
+      for ev in evs {
+        host.on_event(ev)
+      }
+    }
+  }
+  b.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::DriveLocalUpdated(comma_app_state::DriveLocalState::{
+    ..comma_app_state::drive_local_off(),
+    node: comma_app_state::DriveNodeStatus::NodeReady,
+    device_name: "Lin's Mac",
+    devices: [comma_app_state::DriveDevice::{ id: "key:node1", label: "key:node1", current: true }],
+  })))
+  settle()
+  debug_assert(fake.respond("GET", "/v1/comma/me/synchronicity/status?workspace_id=ws_a", 200, "{\"status\":\"ready\"}"), "ws_a synch status ready")
+  settle()
+  debug_assert(fake.respond("PUT", "/v1/comma/me/synchronicity/devices/current", 200, "{\"domain\":\"zone-a.sync.test\"}"), "ws_a enrolled zone-a")
+  settle()
+  // Daemon enters SetDomain DNS waiting period (NodeStarting, domain == "").
+  b.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::DriveLocalUpdated(comma_app_state::DriveLocalState::{
+    ..comma_app_state::drive_local_off(),
+    node: comma_app_state::DriveNodeStatus::NodeStarting,
+    domain: "",
+  })))
+  settle()
+
+  // Account A signs out; Account B signs in to ws_b while daemon is still NodeStarting + domain == "".
+  b.act(comma_app_state::AppAction::SignOut)
+  settle()
+  la_sign_in_account(fake, b, settle, "mei@example.com", "u_b", "ws_b", "g_b")
+  b.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Place(comma_app_state::Nav::Drive)))
+  settle()
+
+  debug_assert(!fake.core.workspace_uses_local_drive("ws_b"), "ws_b must not use local drive")
+  debug_assert(!fake.core.workspace_shows_local_drive("ws_b"), "ws_b must not show local drive banner during A's SetDomain wait")
+  debug_assert(!b.model.workspace_local_drive.get(), "model.workspace_local_drive is false for account B")
+  debug_assert(b.model.ui.drive_local.get().node == comma_app_state::DriveNodeStatus::NodeOff, "ui.drive_local is NodeOff for account B")
+
+  debug_assert(fake.respond("GET", "/v1/comma/groups/g_b/drive/tree", 200, "{\"entries\":[{\"path\":\"cloud-b.md\",\"name\":\"cloud-b.md\",\"kind\":\"file\",\"size\":12,\"modified_at\":300}]}"), "account B fetched hosted /drive/tree immediately")
+  settle()
+  debug_assert(la_has_file(b.model.files.get(), "cloud-b.md"), "account B sees its own hosted cloud-b.md")
+  debug_assert(!la_has_file(b.model.files.get(), "acct-a-secret.md"), "account B must not see account A's local file")
+  debug_assert(!la_has_mention(b.mention_drive_rows("", 50).0, "acct-a-secret.md"), "account B @ mentions must not include account A's local file")
+
+  while worker.cmds.recv_timeout(0L) is Ok(Some(_)) {}
+  b.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::AttachDriveFile("home", "synch:comma-drive:acct-a-secret.md", "acct-a-secret.md"))))
+  settle()
+  let mut saw_attach_read = false
+  while worker.cmds.recv_timeout(0L) is Ok(Some(cmd)) {
+    if cmd is SynchCmd::ReadFileForAttach(_, _, _, _) {
+      saw_attach_read = true
+    }
+  }
+  debug_assert(!saw_attach_read && uploads.length() == 0, "account B AttachDriveFile must not read or upload account A's local file")
+  px_done(w, dir)
 }

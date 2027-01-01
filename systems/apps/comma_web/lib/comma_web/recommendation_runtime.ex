@@ -286,7 +286,8 @@ defmodule CommaWeb.RecommendationRuntime do
              draft,
              delivery_modes,
              evidence,
-             remaining
+             remaining,
+             fallback: run.trigger == "schedule"
            ) do
       kept = Enum.reject(selected, &MapSet.member?(suppressed, &1["id"]))
       {Map.put(draft, "selected", kept), briefs, Map.merge(metadata, brief_meta)}
@@ -400,25 +401,57 @@ defmodule CommaWeb.RecommendationRuntime do
     if Comma.RecommendationMemberSelection.candidates(context) == [] do
       {:ok, %{"selected" => []}, %{"inputBytes" => 0, "modelDurationMs" => 0}}
     else
-      with {:ok, model} <-
-             stage(
-               model(RecommendationRenderer.agent_id(workspace, run)),
-               :model_configuration_unavailable
-             ),
-           remaining = min(remaining, RecommendationGenerate.remaining_ms(run)),
-           true <- remaining > 0 do
-        RecommendationRenderer.render(
-          workspace,
-          model,
-          profile,
-          run,
-          collection,
-          context,
-          remaining
-        )
+      if run.trigger == "schedule" do
+        remaining = min(remaining, RecommendationGenerate.remaining_ms(run))
+
+        if remaining > 0 do
+          case CommaWeb.ProactiveModel.run_with_fallback(
+                 workspace,
+                 remaining,
+                 fn model, remaining_ms ->
+                   RecommendationRenderer.render(
+                     workspace,
+                     model,
+                     profile,
+                     run,
+                     collection,
+                     context,
+                     remaining_ms
+                   )
+                 end,
+                 caller: "recommendation_runtime",
+                 agent_id: RecommendationRenderer.agent_id(workspace, run)
+               ) do
+            {:error, :recommendation_model_unavailable} ->
+              {:error, :model_configuration_unavailable}
+
+            other ->
+              other
+          end
+        else
+          {:error, :recommendation_run_timed_out}
+        end
       else
-        false -> {:error, :recommendation_run_timed_out}
-        error -> error
+        with {:ok, model} <-
+               stage(
+                 model(RecommendationRenderer.agent_id(workspace, run)),
+                 :model_configuration_unavailable
+               ),
+             remaining = min(remaining, RecommendationGenerate.remaining_ms(run)),
+             true <- remaining > 0 do
+          RecommendationRenderer.render(
+            workspace,
+            model,
+            profile,
+            run,
+            collection,
+            context,
+            remaining
+          )
+        else
+          false -> {:error, :recommendation_run_timed_out}
+          error -> error
+        end
       end
     end
   end

@@ -191,7 +191,7 @@ def validate_pion_station_proof(r, steps, pass_ids, partial_ids, args):
     return errs
 
 
-def main():
+def main(argv=None):
     ap = argparse.ArgumentParser()
     ap.add_argument("receipt_json")
     ap.add_argument("--mode", choices=("full", "main-only"), default="full")
@@ -204,7 +204,7 @@ def main():
     ap.add_argument("--main-zip-sha256", required=True)
     ap.add_argument("--cloud-rehearsal", action="store_true")
     ap.add_argument("--require-pion-smoke", action="store_true")
-    args = ap.parse_args()
+    args = ap.parse_args(argv)
 
     if args.mode == "full":
         missing = [

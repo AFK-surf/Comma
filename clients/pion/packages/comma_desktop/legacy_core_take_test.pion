@@ -116,7 +116,7 @@ test "earlier app's databases: an account's unsent rows handed over, its log's i
   ])
   let before = lkt_files(electron)
   let got = lkt_take(w, electron, pion, comma_net::MemorySecretStore::new())
-  let want = "{\"accounts\":[{\"db\":\"account-salix.example.com-u_lin\",\"docs\":{\"chatDraft:g/c\":\"words\",\"chat:g/old\":{\"draft\":\"older\"}},\"metas\":{\"activeWorkspace\":\"ws_1\"},\"stations\":{\"mac-1\":\"ws_1\"}}]}"
+  let want = "{\"accounts\":[{\"db\":\"account-salix.example.com-u_lin\",\"docs\":{\"chat:g/old\":{\"draft\":\"older\"},\"chatDraft:g/c\":\"words\"},\"metas\":{\"activeWorkspace\":\"ws_1\"},\"stations\":{\"mac-1\":\"ws_1\"}}]}"
   debug_assert(lkt_said(got) == lkt_said(Some(want)), got.unwrap_or("none"))
   debug_assert(lkt_files(electron) == before, "the old app's files as they were, none added")
   lkt_no_copies(pion)

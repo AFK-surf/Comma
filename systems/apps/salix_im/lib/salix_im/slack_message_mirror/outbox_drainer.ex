@@ -23,8 +23,6 @@ defmodule SalixIM.SlackMessageMirror.OutboxDrainer do
   the local drainer immediately (coalesced while a batch is in flight); an
   immediate next tick also runs while batches come back full, and the periodic
   `drain_ms` timer remains as fallback.
-
-  Model: `tla/salix/SlackMirrorOutbox.tla`.
   """
 
   use SystemsRuntime.Server

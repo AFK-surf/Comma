@@ -612,9 +612,10 @@ defmodule CommaWeb.MemberSourceIngest do
         source_id,
         claim_token,
         effective_retry_count,
-        transient_reason
+        transient_failure
       ) do
     args = %{"profile_id" => profile_id, "source_id" => source_id}
+    {transient_reason, retry_after_ms} = normalize_signal_transient(transient_failure)
 
     case with_signal_lock(profile_id, source_id, fn ->
            ownership_ok? =
@@ -628,7 +629,8 @@ defmodule CommaWeb.MemberSourceIngest do
                 effective_retry_count < @signal_max_retries do
              now = SystemsClock.utc_now()
              next_retry = effective_retry_count + 1
-             retry_at = DateTime.add(now, signal_retry_backoff_s(next_retry), :second)
+             delay_s = signal_retry_delay_s(next_retry, retry_after_ms)
+             retry_at = DateTime.add(now, delay_s, :second)
 
              case coalesce_pending_signal_job(args, retry_at, next_retry, job.id) do
                {:ok, _id} -> :ok
@@ -643,6 +645,12 @@ defmodule CommaWeb.MemberSourceIngest do
     end
   end
 
+  defp normalize_signal_transient(%{reason: reason, retry_after_ms: ms}) when is_binary(reason),
+    do: {reason, if(is_integer(ms) and ms > 0, do: ms, else: nil)}
+
+  defp normalize_signal_transient(reason) when is_binary(reason), do: {reason, nil}
+  defp normalize_signal_transient(_other), do: {nil, nil}
+
   defp signal_retry_count(%{"signal_retry_count" => count})
        when is_integer(count) and count >= 0,
        do: count
@@ -652,6 +660,19 @@ defmodule CommaWeb.MemberSourceIngest do
   defp signal_retry_backoff_s(1), do: 10
   defp signal_retry_backoff_s(2), do: 25
   defp signal_retry_backoff_s(_), do: 45
+
+  defp signal_retry_delay_s(next_retry, retry_after_ms)
+       when is_integer(retry_after_ms) and retry_after_ms > 0 do
+    hint_s = min(div(retry_after_ms + 999, 1_000) + 1, 61)
+
+    if next_retry == 1 do
+      max(hint_s, 2)
+    else
+      max(signal_retry_backoff_s(next_retry), hint_s)
+    end
+  end
+
+  defp signal_retry_delay_s(next_retry, _retry_after_ms), do: signal_retry_backoff_s(next_retry)
 
   @impl Oban.Worker
   def timeout(_job), do: 120_000
@@ -835,17 +856,39 @@ defmodule CommaWeb.MemberSourceIngest do
     with {:ok, profile} <- Recommendations.get_runtime_profile(workspace["id"], owner),
          enabled = MemberSourceItems.enabled_source_ids(profile),
          read = Enum.filter(enabled, &(is_nil(opts[:source_ids]) or &1 in opts[:source_ids])) do
-      if enabled == [] and not MemberSourceItems.has_pooled_data?(profile.id) do
-        if opts[:proactive] == true and
-             zero_source_owner_recently_active?(workspace, owner, SystemsClock.utc_now()) do
+      if enabled == [] and not MemberSourceItems.has_external_pooled_data?(profile.id) do
+        if opts[:proactive] == true do
           bypass_billing? = Keyword.get(opts, :bypass_billing_cooldown, false) == true
-          # The portrait and glossary can still learn from Home messages,
-          # memory notes, and Tasks even without external sources.
-          CommaWeb.MemberPortrait.enqueue(profile, bypass_billing_cooldown: bypass_billing?)
+          now = SystemsClock.utc_now()
 
-          CommaWeb.MemberGlossary.enqueue(workspace["id"],
-            bypass_billing_cooldown: bypass_billing?
-          )
+          if zero_source_owner_recently_active?(workspace, owner, now) do
+            # The portrait and glossary can still learn from Home messages,
+            # memory notes, and Tasks even without external sources.
+            CommaWeb.MemberPortrait.enqueue(profile, bypass_billing_cooldown: bypass_billing?)
+
+            CommaWeb.MemberGlossary.enqueue(workspace["id"],
+              bypass_billing_cooldown: bypass_billing?
+            )
+
+            if has_confirmed_portrait_interests?(workspace) do
+              CommaWeb.ProactiveDreamer.enqueue(profile, bypass_billing_cooldown: bypass_billing?)
+            end
+          end
+
+          # Drain any existing pending or due open-web work even outside active exploration windows.
+          {pending?, due?} = MemberSourceItems.proactive_work(profile, now)
+
+          if pending? do
+            _ = ProactiveCheck.enqueue(profile.id, bypass_billing_cooldown: bypass_billing?)
+          else
+            ProactiveCheck.schedule_wakeup(
+              profile.id,
+              SystemsClock.system_time(:millisecond),
+              bypass_billing_cooldown: bypass_billing?
+            )
+          end
+
+          if due?, do: _ = enqueue_due(profile, bypass_billing?, opts)
         end
 
         {:ok, %{new: 0, changed: 0}, nil}
@@ -859,26 +902,39 @@ defmodule CommaWeb.MemberSourceIngest do
                  profile.proactive_reset_generation,
                  opts
                ) do
+          if opts[:manual_refresh] != true and
+               Enum.any?(collection.facts, &(&1["toolkit"] == "slack")),
+             do: notify_slack(workspace["default_group_id"])
+
           # Triggers and the proactive consumer serve the owner's automatic
           # messages. Arrivals that Routine records wait for the next chain run.
           if opts[:proactive] == true do
             bypass_billing? = Keyword.get(opts, :bypass_billing_cooldown, false) == true
             if enabled != [], do: MemberSourceTriggers.ensure(workspace, profile.id)
 
-            # The portrait tells the consumer which arrivals are the owner's.
-            CommaWeb.MemberPortrait.enqueue(profile, bypass_billing_cooldown: bypass_billing?)
-            # The same day's glossary refresh reads the same Home conversation.
-            CommaWeb.MemberGlossary.enqueue(workspace["id"],
-              bypass_billing_cooldown: bypass_billing?
-            )
+            if enabled != [] or
+                 zero_source_owner_recently_active?(workspace, owner, SystemsClock.utc_now()) do
+              # The portrait tells the consumer which arrivals are the owner's.
+              CommaWeb.MemberPortrait.enqueue(profile, bypass_billing_cooldown: bypass_billing?)
+              # The same day's glossary refresh reads the same Home conversation.
+              CommaWeb.MemberGlossary.enqueue(workspace["id"],
+                bypass_billing_cooldown: bypass_billing?
+              )
 
-            # What the owner left open in their own Slack messages, for the notebook.
-            if has_enabled_slack?(profile),
-              do: CommaWeb.OpenThreads.enqueue(profile, bypass_billing_cooldown: bypass_billing?)
+              # What the owner left open in their own Slack messages, for the notebook.
+              if has_enabled_slack?(profile),
+                do:
+                  CommaWeb.OpenThreads.enqueue(profile, bypass_billing_cooldown: bypass_billing?)
+
+              if has_confirmed_portrait_interests?(workspace) do
+                CommaWeb.ProactiveDreamer.enqueue(profile,
+                  bypass_billing_cooldown: bypass_billing?
+                )
+              end
+            end
 
             {pending?, due?} =
               cond do
-                enabled == [] -> {false, false}
                 opts[:source_ids] -> {MemberSourceItems.pending?(profile.id), false}
                 true -> MemberSourceItems.proactive_work(profile, SystemsClock.utc_now())
               end
@@ -891,13 +947,11 @@ defmodule CommaWeb.MemberSourceIngest do
                        ),
                      do: {:ok, counts, collection}
               else
-                if enabled != [] do
-                  ProactiveCheck.schedule_wakeup(
-                    profile.id,
-                    SystemsClock.system_time(:millisecond),
-                    bypass_billing_cooldown: bypass_billing?
-                  )
-                end
+                ProactiveCheck.schedule_wakeup(
+                  profile.id,
+                  SystemsClock.system_time(:millisecond),
+                  bypass_billing_cooldown: bypass_billing?
+                )
 
                 {:ok, counts, collection}
               end
@@ -930,6 +984,16 @@ defmodule CommaWeb.MemberSourceIngest do
     cutoff_ms = DateTime.to_unix(cutoff, :millisecond)
 
     recent_auth_session?(owner, cutoff) or recent_home_activity?(workspace, cutoff_ms)
+  end
+
+  defp has_confirmed_portrait_interests?(workspace) when is_map(workspace) do
+    workspace
+    |> CommaWeb.StandingMemoryAdapter.closed_portrait_statements()
+    |> CommaWeb.MemberPortrait.closed_discovery_interests() != []
+  rescue
+    _ -> false
+  catch
+    :exit, _ -> false
   end
 
   defp recent_auth_session?(owner, cutoff) when is_binary(owner) do
@@ -978,7 +1042,7 @@ defmodule CommaWeb.MemberSourceIngest do
 
   defp run_signal_ingest(workspace, user_id, source_id, bypass_billing?) do
     opts =
-      [source_ids: [source_id], proactive: true]
+      [source_ids: [source_id], proactive: true, signal: true]
       |> then(fn list ->
         if bypass_billing?, do: Keyword.put(list, :bypass_billing_cooldown, true), else: list
       end)
@@ -990,12 +1054,12 @@ defmodule CommaWeb.MemberSourceIngest do
             Logger.info("member_source_ingest signal outcome=#{inspect(outcome)}")
             nil
 
-          reason ->
+          %{reason: reason, retry_after_ms: retry_after_ms} = transient ->
             Logger.warning(
-              "member_source_ingest signal transient_failure source_id=#{source_id} reason=#{reason}"
+              "member_source_ingest signal transient_failure source_id=#{source_id} reason=#{reason} retry_after_ms=#{inspect(retry_after_ms)}"
             )
 
-            reason
+            transient
         end
 
       {:ok, :idle} ->
@@ -1009,9 +1073,24 @@ defmodule CommaWeb.MemberSourceIngest do
   end
 
   defp signal_transient_failure(%{failures: failures}, source_id) when is_list(failures) do
-    case Enum.find(failures, &(&1["sourceId"] == source_id and &1["transient"] == true)) do
-      nil -> nil
-      failure -> failure["message"] || failure["class"] || "transient"
+    case Enum.filter(failures, &(&1["sourceId"] == source_id and &1["transient"] == true)) do
+      [] ->
+        nil
+
+      [first | _] = matched ->
+        retry_after_ms =
+          matched
+          |> Enum.map(& &1["retryAfterMs"])
+          |> Enum.filter(&(is_integer(&1) and &1 > 0))
+          |> case do
+            [] -> nil
+            values -> Enum.max(values)
+          end
+
+        %{
+          reason: first["message"] || first["class"] || "transient",
+          retry_after_ms: retry_after_ms
+        }
     end
   end
 
@@ -1196,12 +1275,18 @@ defmodule CommaWeb.MemberSourceIngest do
       0
   end
 
-  defp has_enabled_slack?(%RecommendationProfile{sources: sources}) do
-    Enum.any?(sources || [], fn source ->
-      source["enabled"] == true and
-        (source["appId"] == "slack" or source["toolkit"] == "slack")
-    end)
+  defp notify_slack(group) do
+    with {:ok, _} <- Comma.Workspaces.sole_owner_user_id(group),
+         {:ok, w} <- SalixStore.HomeWidgets.get_active_by_seed_key(group, "app:slack"),
+         true <- Comma.HomeOnboarding.slack_starter?(w) do
+      event = Map.take(w, ~w(space_id view_rev revision ui_ref))
+      payload = Map.merge(event, %{"widget" => w, "widget_id" => w["id"]})
+      SalixStore.HomeEvents.broadcast(group, "widget.ui_refreshed", payload)
+    end
   end
+
+  defp has_enabled_slack?(profile),
+    do: MemberSourceItems.enabled_source_ids(profile, "slack") != []
 
   # Enqueue a one-time Day-1 first-5-minute audit atomically inside the locked
   # profile transaction whenever a core source transitions from unbaselined to
@@ -1253,7 +1338,7 @@ defmodule CommaWeb.MemberSourceIngest do
     do: record(profile_id, collection, enabled, expected_reset_generation, opts)
 
   defp record(profile_id, collection, enabled, expected_reset_generation, opts) do
-    proactive? = Keyword.get(opts, :proactive, false) == true
+    proactive? = opts[:proactive] == true or opts[:first_audit_proactive] == true
     bypass_billing? = Keyword.get(opts, :bypass_billing_cooldown, false) == true
 
     enqueue_fn =
@@ -1342,16 +1427,30 @@ defmodule CommaWeb.MemberSourceIngest do
 
   defp read(_workspace, _profile, _owner, [], _opts), do: {:ok, %{facts: [], failures: []}}
 
-  defp read(workspace, profile, owner, source_ids, opts),
-    do:
-      RecommendationSourceCollector.collect(
-        workspace,
-        with_targets(
-          workspace,
-          Enum.filter(profile.sources, &(&1["connectionId"] in source_ids))
-        ),
-        opts |> Keyword.take([:collection_timeout_ms]) |> Keyword.put(:member_user_id, owner)
-      )
+  defp read(workspace, profile, owner, source_ids, opts) do
+    sync_cursors = MemberSourceItems.sync_cursors(profile.id)
+    signal? = Keyword.get(opts, :signal, false) == true
+
+    sources =
+      profile.sources
+      |> Enum.filter(&(&1["connectionId"] in source_ids))
+      |> then(&with_targets(workspace, &1))
+      |> Enum.map(fn source ->
+        source =
+          case Map.get(sync_cursors, source["connectionId"]) do
+            %{} = cursor -> Map.put(source, "syncCursor", cursor)
+            nil -> source
+          end
+
+        if signal?, do: Map.put(source, "syncSignal", true), else: source
+      end)
+
+    RecommendationSourceCollector.collect(
+      workspace,
+      sources,
+      opts |> Keyword.take([:collection_timeout_ms]) |> Keyword.put(:member_user_id, owner)
+    )
+  end
 
   @doc """
   The pool's current items in the collection shape Routine consumes. Options:
@@ -1456,7 +1555,7 @@ defmodule CommaWeb.MemberSourceIngest do
 
     bound =
       if is_map(state.bound),
-        do: Map.drop(state.bound, ~w(answeredThreads)),
+        do: Map.drop(state.bound, ~w(answeredThreads syncCursor)),
         else: state.bound
 
     prior_urls =
@@ -1600,6 +1699,10 @@ defmodule CommaWeb.MemberSourceIngest do
            "bound" => fact["bound"],
            "lanes" => fact["lanes"] || [],
            "answered_threads" => fact["answeredThreads"] || %{},
+           "incremental" => fact["incremental"] == true,
+           "removed_thread_ids" => fact["removedThreadIds"] || [],
+           "removed_message_ids" => fact["removedMessageIds"] || [],
+           "sync_cursor" => fact["syncCursor"],
            "collected_at" => fact["collectedAt"],
            "warning" => failures[fact["sourceId"]],
            "items" => items[fact["sourceId"]] || []

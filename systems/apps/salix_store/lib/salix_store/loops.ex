@@ -801,6 +801,30 @@ defmodule SalixStore.Loops do
     _ -> {:error, :unavailable}
   end
 
+  @doc """
+  Distinct `agent_id`s that own at least one `status = "active"` Loop in
+  `group_id` (bounded by `limit`, ordered deterministically by `agent_id`).
+  """
+  @spec list_active_agent_ids_by_group(String.t(), pos_integer()) ::
+          {:ok, [String.t()]} | {:error, :unavailable}
+  def list_active_agent_ids_by_group(group_id, limit \\ 200)
+      when is_binary(group_id) and group_id != "" and is_integer(limit) and limit > 0 and
+             limit <= 500 do
+    rows =
+      from(r in Row,
+        where: r.group_id == ^group_id and r.status == "active" and not is_nil(r.agent_id),
+        distinct: r.agent_id,
+        order_by: [asc: r.agent_id],
+        limit: ^limit,
+        select: r.agent_id
+      )
+      |> Repo.all()
+
+    {:ok, rows}
+  rescue
+    _ -> {:error, :unavailable}
+  end
+
   @doc "How many active Loops `agent_id` and its Group hold: `{agent_count, group_count}`."
   @spec active_counts(String.t(), String.t()) ::
           {:ok, {non_neg_integer(), non_neg_integer()}} | {:error, :unavailable}

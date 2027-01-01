@@ -672,8 +672,8 @@ test "P-344 self serve organization limit" {
   debug_assert(team_failed_words("self_serve_org_limit_reached") == msg("workspace_create_limit"), "team creation limit")
 }
 
-test "Onboarding: a late legacy email closes the automatic intro" {
-  let m = obh_model("alice")
+test "Onboarding: a late legacy email closes the automatic v1 intro" {
+  let m = obh_model("alice", v2=false)
   obh_pref(m, "onboardingCompletedUserIds", "bob@example.com")
   m.act(comma_app_state::AppAction::AccountSwitched("bob"))
   let t = fs_page(m)
@@ -687,19 +687,64 @@ test "Onboarding: a late legacy email closes the automatic intro" {
 }
 
 test "Onboarding: Settings opens an explicit replay for a completed desktop account" {
+  for v2 in ["0", "1"] {
+    let m = comma_app_state::AppModel::new(tasks=[], platform=comma_app_state::Platform::MacOS)
+    m.act(comma_app_state::AppAction::AccountSwitched("bob"))
+    obh_email(m, "bob@example.com")
+    obh_pref(m, "onboardingCompletedUserIds", "bob@example.com")
+    obh_pref(m, "onboardingV2", v2)
+    m.act(comma_app_state::AppAction::PrefsReady)
+    m.act(comma_app_state::AppAction::OpenSettings(comma_app_state::SettingsTab::General))
+    let t = fs_page(m)
+    debug_assert(m.more.onboarding.untracked() is None)
+    t.wheel(820.0, 450.0, 2000.0)
+    t.run_for(200.0)
+    t.click(view::Role::Button, label=msg("settings_onboarding_replay_action"))
+    t.run_for(100.0)
+    debug_assert(m.more.onboarding.untracked() is Some(o) && o.desktop && o.replay && o.phase == comma_app_state::OnboardingPhase::Intro)
+    debug_assert((m.more.onboarding_v2_show.untracked() > 0) == (v2 == "1"))
+    t.dispose()
+  }
+}
+
+test "Onboarding: Settings › Debug's Onboarding v2 switch picks the version Replay onboarding opens, both ways" {
   let m = comma_app_state::AppModel::new(tasks=[], platform=comma_app_state::Platform::MacOS)
   m.act(comma_app_state::AppAction::AccountSwitched("bob"))
   obh_email(m, "bob@example.com")
   obh_pref(m, "onboardingCompletedUserIds", "bob@example.com")
   m.act(comma_app_state::AppAction::PrefsReady)
-  m.act(comma_app_state::AppAction::OpenSettings(comma_app_state::SettingsTab::General))
   let t = fs_page(m)
-  debug_assert(m.more.onboarding.untracked() is None)
-  t.wheel(820.0, 450.0, 2000.0)
-  t.run_for(200.0)
-  t.click(view::Role::Button, label=msg("settings_onboarding_replay_action"))
-  t.run_for(100.0)
-  debug_assert(m.more.onboarding.untracked() is Some(o) && o.desktop && o.replay && o.phase == comma_app_state::OnboardingPhase::Intro)
-  debug_assert(m.more.onboarding_v2_show.untracked() > 0)
+  debug_assert(!onboarding_v2_enabled(m), "off by default")
+  let flip = fn() {
+    m.act(comma_app_state::AppAction::OpenSettings(comma_app_state::SettingsTab::Debug))
+    t.run_shown(500.0)
+    t.wheel(820.0, 450.0, 4000.0)
+    t.run_shown(300.0)
+    debug_assert(t.query(view::Role::Switch, label=msg("settings_debug_onboarding_v2")) is Some(_), "Debug shows the switch")
+    t.click(view::Role::Switch, label=msg("settings_debug_onboarding_v2"))
+    t.run_shown(300.0)
+  }
+  let replay = fn() {
+    m.act(comma_app_state::AppAction::OpenSettings(comma_app_state::SettingsTab::General))
+    t.run_shown(500.0)
+    t.wheel(820.0, 450.0, 2000.0)
+    t.run_for(200.0)
+    t.click(view::Role::Button, label=msg("settings_onboarding_replay_action"))
+    t.run_for(100.0)
+    debug_assert(m.more.onboarding.untracked() is Some(o) && o.desktop && o.replay && o.phase == comma_app_state::OnboardingPhase::Intro)
+  }
+  let leave = fn() {
+    m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::OnboardingClose))
+    t.run_for(3000.0)
+  }
+  flip()
+  debug_assert(onboarding_v2_enabled(m) && m.pref(comma_app_state::onboarding_v2_pref, "") == "true", "on")
+  replay()
+  debug_assert(m.more.onboarding_v2_show.untracked() > 0, "on: Replay mounts the multi-tab v2")
+  leave()
+  flip()
+  debug_assert(!onboarding_v2_enabled(m) && m.pref(comma_app_state::onboarding_v2_pref, "") == "false", "off again")
+  replay()
+  debug_assert(m.more.onboarding_v2_show.untracked() == 0, "off: Replay mounts no v2 stage")
   t.dispose()
 }

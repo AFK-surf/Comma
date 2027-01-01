@@ -46,6 +46,15 @@ For investigations only, keep the best current explanation and the missing evide
 Check for that evidence when a new lead appears.
 Timing can rule out some explanations, but a causal claim needs evidence that links the events.
 
+Distinguish exact monitoring from open discovery.
+Run exact checks literally when the user gives a fixed URL, command, or rule.
+For open discovery, expand queries with immutable cross-lingual tokens such as an official domain or store `id<digits>` token.
+Check public rankings with `asc.public_market` when store demand changes.
+
+Apply new owner Task or Home follow-ups while keeping stated exclusions and quiet rules.
+After several quiet runs, retire dead queries and test one new angle.
+Stay silent with `end_turn(outcome: "done", no_reply: true)` or `loop.quiet` when no verified change exists.
+
 If the 16 KiB Loop search response sets `truncated`, keep the previous checkpoint.
 Pass the incomplete search to the Worker.
 

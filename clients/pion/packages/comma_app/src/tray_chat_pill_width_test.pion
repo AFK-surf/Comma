@@ -1,0 +1,438 @@
+// Tests for header name pill maximum width and single-line ellipsis truncation on macOS (`tray_chat.pion`) and
+// Windows (`tray_chat_win.pion`).
+
+import "comma_app_state"
+import "comma_i18n"
+import "comma_tokens"
+import "comma_ui"
+import "signals"
+import "ui"
+import "view"
+
+let PILL_LONG_LATIN : String = "lin.example.longname.0123456789 Router"
+let PILL_LONG_ZH : String = "示例用的一个特别特别长的路由助手名字"
+
+fn pill_rects_overlap(
+  a : (Double, Double, Double, Double),
+  b : (Double, Double, Double, Double),
+) -> Bool {
+  a.0 < b.0 + b.2 && b.0 < a.0 + a.2 && a.1 < b.1 + b.3 && b.1 < a.1 + a.3
+}
+
+fn pill_find_words(t : ui::Tester, text : String) -> view::Drawn {
+  for d in t.drawn() {
+    if d.words == text && d.alpha > 0.5 && d.w > 0.0 {
+      return d
+    }
+  }
+  panic("pill_find_words: did not find drawn words \{text}")
+}
+
+fn pill_mac_harness(
+  name : String,
+  expanded~ : Bool = false,
+) -> (ui::Tester, comma_app_state::AppModel) {
+  let m = tray_call_model()
+  let _ = m.dispatch(comma_app_state::AppAction::RouterNamed(name))
+  let open_sig = signals::signal(true)
+  open_sig.set_broadcast(true)
+  let rev_sig = signals::signal(1)
+  rev_sig.set_broadcast(true)
+  let place_sig = signals::signal(tray_chat_placement_default)
+  place_sig.set_broadcast(true)
+  let focus_sig = signals::signal(true)
+  focus_sig.set_broadcast(true)
+  let w = TRAY_CHAT_WIDTH + TRAY_CHAT_SHADOW_PAD * 2.0
+  let h = TRAY_CHAT_EXPANDED_HEIGHT + tray_chat_placement_default.panel_y + TRAY_CHAT_SHADOW_PAD
+  let t = ui::Tester::tree(
+    fn(root : view::View) {
+      tray_chat_tree(
+        root,
+        m,
+        fn() { open_sig.get() },
+        fn() { rev_sig.get() },
+        fn() { place_sig.get() },
+        fn() { focus_sig.get() },
+        tray_chat_callbacks_noop,
+      )
+    },
+    w=w,
+    h=h,
+    theme=comma_ui::ui_theme,
+    platform=0,
+    fanout_limit=0,
+  )
+  t.run_for(650.0)
+  if expanded {
+    t.click(view::Role::Button, label=msg("router_chat_expand"))
+    t.run_for(650.0)
+  }
+  (t, m)
+}
+
+fn pill_win_harness(name : String) -> ui::Tester {
+  let m = comma_app_state::AppModel::new(
+    route=comma_app_state::Route::Home,
+    platform=comma_app_state::Platform::Windows,
+    version="1.0.24",
+  )
+  let _ = m.dispatch(comma_app_state::AppAction::AccountLoaded(comma_app_state::Account::{
+    name: "Lin",
+    email: "lin@example.com",
+    workspace: "Lin's Workspace",
+  }))
+  let _ = m.dispatch(comma_app_state::AppAction::RouterNamed(name))
+  let open_sig = signals::signal(true)
+  open_sig.set_broadcast(true)
+  let rev_sig = signals::signal(1)
+  rev_sig.set_broadcast(true)
+  let p = TrayChatWinPlacement::{
+    win_x: 0.0,
+    win_y: 0.0,
+    win_w: 388.0,
+    win_h: 292.0,
+    panel_x: 24.0,
+    panel_y: 16.0,
+    panel_w: TRAY_CHAT_WIDTH,
+    expanded_h: 220.0,
+    anchor_bottom: true,
+    scale: 2.0,
+  }
+  let place_sig = signals::signal(p)
+  place_sig.set_broadcast(true)
+  let focus_sig = signals::signal(true)
+  focus_sig.set_broadcast(true)
+  let t = ui::Tester::tree(
+    fn(root : view::View) {
+      tray_chat_win_tree(
+        root,
+        m,
+        fn() { open_sig.get() },
+        fn() { rev_sig.get() },
+        fn() { place_sig.get() },
+        fn() { focus_sig.get() },
+        tray_chat_win_callbacks_noop,
+        backdrop=false,
+      )
+    },
+    w=388.0,
+    h=292.0,
+    theme=comma_ui::ui_theme,
+    platform=1,
+    fanout_limit=0,
+  )
+  t.run_for(450.0)
+  t
+}
+
+fn pill_runs_in(
+  t : ui::Tester,
+  pill : (Double, Double, Double, Double),
+) -> Array[ui::TextRun] {
+  let out : Array[ui::TextRun] = []
+  for r in t.text_runs() {
+    let cx = (r.x0 + r.x1) * 0.5
+    let cy = (r.top + r.bottom) * 0.5
+    if cx >= pill.0 && cx <= pill.0 + pill.2 && cy >= pill.1 && cy <= pill.1 + pill.3 {
+      out.push(r)
+    }
+  }
+  out
+}
+
+fn pill_assert_truncated_run(
+  t : ui::Tester,
+  pill : (Double, Double, Double, Double),
+  full_name : String,
+  tag : String,
+) -> Unit {
+  let runs = pill_runs_in(t, pill)
+  debug_assert(
+    runs.length() == 1,
+    "\{tag}: expected 1 text run in pill, got \{runs.length()}",
+  )
+  let r = runs[0]
+  debug_assert(
+    r.text != full_name,
+    "\{tag}: expected truncated run text != full name, got \"\{r.text}\"",
+  )
+  let ell = "\u{2026}"
+  debug_assert(
+    r.text.ends_with(ell),
+    "\{tag}: expected run text to end with ellipsis (U+2026), got \"\{r.text}\"",
+  )
+  let prefix = r.text.slice(0, r.text.length() - ell.length())
+  debug_assert(
+    prefix.length() > 0 && full_name.starts_with(prefix),
+    "\{tag}: expected non-empty prefix of full name before ellipsis, got prefix=\"\{prefix}\" run=\"\{r.text}\"",
+  )
+  let content_l = pill.0 + comma_tokens::space_lg
+  let content_r = pill.0 + pill.2 - comma_tokens::space_lg
+  debug_assert(
+    r.x0 >= content_l - 0.5 && r.x1 <= content_r + 0.5,
+    "\{tag}: run span [\{r.x0}, \{r.x1}] outside pill content [\{content_l}, \{content_r}]",
+  )
+}
+
+fn pill_assert_mac_capped(
+  t : ui::Tester,
+  name : String,
+  tag : String,
+  expanded~ : Bool = false,
+  pin_tight~ : Bool = false,
+) -> Unit {
+  let btn_label = if expanded { msg("router_chat_restore") } else { msg("router_chat_expand") }
+  let pill = t.get(view::Role::Button, label=btn_label).rect
+  let call = t.get(view::Role::Button, label=msg("voice_call_start")).rect
+  let words = pill_find_words(t, name)
+  let panel_x = tray_chat_placement_default.panel_x
+
+  debug_assert(
+    pill.2 <= TRAY_CHAT_PILL_MAX_WIDTH + 0.5,
+    "\{tag}: pill width \{pill.2} exceeds TRAY_CHAT_PILL_MAX_WIDTH (\{TRAY_CHAT_PILL_MAX_WIDTH})",
+  )
+  debug_assert(
+    pill.0 >= panel_x - 0.5 && pill.0 + pill.2 <= panel_x + TRAY_CHAT_WIDTH + 0.5,
+    "\{tag}: pill [\{pill.0}, \{pill.0 + pill.2}] overflows panel [\{panel_x}, \{panel_x + TRAY_CHAT_WIDTH}]",
+  )
+  let gap = TRAY_CALL_BTN_GAP - 0.5
+  let call_zone = (
+    call.0 - gap,
+    call.1 - gap,
+    call.2 + 2.0 * gap,
+    call.3 + 2.0 * gap,
+  )
+  debug_assert(
+    !pill_rects_overlap(pill, call_zone),
+    "\{tag}: pill (\{pill.0}, \{pill.1}, \{pill.2}, \{pill.3}) intersects call button + gap (\{call_zone.0}, \{call_zone.1}, \{call_zone.2}, \{call_zone.3})",
+  )
+  let content_l = pill.0 + comma_tokens::space_lg
+  let content_r = pill.0 + pill.2 - comma_tokens::space_lg
+  debug_assert(
+    words.x >= content_l - 0.5 && words.x + words.w <= content_r + 0.5,
+    "\{tag}: name words [\{words.x}, \{words.x + words.w}] outside pill content [\{content_l}, \{content_r}]",
+  )
+  if pin_tight {
+    let actual_gap = call.0 - (pill.0 + pill.2)
+    debug_assert(
+      (actual_gap - TRAY_CALL_BTN_GAP).abs() <= 0.5,
+      "\{tag}: gap to call button \{actual_gap} != TRAY_CALL_BTN_GAP (\{TRAY_CALL_BTN_GAP})",
+    )
+    let pill_cx = pill.0 + pill.2 * 0.5
+    let panel_cx = panel_x + TRAY_CHAT_WIDTH * 0.5
+    debug_assert(
+      (pill_cx - panel_cx).abs() <= 0.5,
+      "\{tag}: pill center \{pill_cx} != panel center \{panel_cx}",
+    )
+  }
+}
+
+fn pill_assert_win_capped(t : ui::Tester, name : String, tag : String) -> Unit {
+  let pill = t.get(view::Role::Button, label=msg("router_chat_expand")).rect
+  let words = pill_find_words(t, name)
+  let panel_x = 24.0
+
+  debug_assert(
+    pill.2 <= TRAY_CHAT_PILL_MAX_WIDTH + 0.5,
+    "\{tag}: win pill width \{pill.2} exceeds TRAY_CHAT_PILL_MAX_WIDTH (\{TRAY_CHAT_PILL_MAX_WIDTH})",
+  )
+  debug_assert(
+    pill.0 >= panel_x - 0.5 && pill.0 + pill.2 <= panel_x + TRAY_CHAT_WIDTH + 0.5,
+    "\{tag}: win pill [\{pill.0}, \{pill.0 + pill.2}] overflows panel [\{panel_x}, \{panel_x + TRAY_CHAT_WIDTH}]",
+  )
+  let content_l = pill.0 + comma_tokens::space_lg
+  let content_r = pill.0 + pill.2 - comma_tokens::space_lg
+  debug_assert(
+    words.x >= content_l - 0.5 && words.x + words.w <= content_r + 0.5,
+    "\{tag}: win name words [\{words.x}, \{words.x + words.w}] outside pill content [\{content_l}, \{content_r}]",
+  )
+  pill_assert_truncated_run(t, pill, name, tag)
+}
+
+test "tray chat pill width P1: macOS long Latin name stays within cap, inside panel, clear of call button, words in content box" {
+  let prev_locale = signals::untracked(fn() { locale() })
+  let prev_dark = comma_ui::dark_override()
+  let prev_theme = signals::untracked(fn() { comma_ui::theme_sample() })
+  set_locale(comma_i18n::Locale::En)
+  comma_ui::set_dark(Some(false))
+  comma_ui::set_theme(Some(comma_tokens::default_theme))
+
+  let (t, _m) = pill_mac_harness(PILL_LONG_LATIN)
+  pill_assert_mac_capped(t, PILL_LONG_LATIN, "P1", pin_tight=true)
+  t.dispose()
+
+  set_locale(prev_locale)
+  comma_ui::set_dark(prev_dark)
+  comma_ui::set_theme(prev_theme)
+}
+
+test "tray chat pill width P2: macOS short name Comma is not compressed and equals natural width + 2*space_lg" {
+  let prev_locale = signals::untracked(fn() { locale() })
+  let prev_dark = comma_ui::dark_override()
+  let prev_theme = signals::untracked(fn() { comma_ui::theme_sample() })
+  set_locale(comma_i18n::Locale::En)
+  comma_ui::set_dark(Some(false))
+  comma_ui::set_theme(Some(comma_tokens::default_theme))
+
+  let (t, _m) = pill_mac_harness("Comma")
+  let pill = t.get(view::Role::Button, label=msg("router_chat_expand")).rect
+  let (nat_w, _) = ui::host_words_measure(
+    "Comma",
+    comma_ui::words_in(comma_tokens::type_small, weight=comma_tokens::weight_semibold),
+    -1.0,
+    1.0,
+  )
+  debug_assert(
+    pill.2 < TRAY_CHAT_PILL_MAX_WIDTH,
+    "P2: short pill width \{pill.2} must be < cap \{TRAY_CHAT_PILL_MAX_WIDTH}",
+  )
+  debug_assert(
+    tray_chat_approx(pill.2, nat_w + 2.0 * comma_tokens::space_lg, 0.5),
+    "P2: short pill width \{pill.2} != natural \{nat_w} + 2*space_lg (\{nat_w + 2.0 * comma_tokens::space_lg})",
+  )
+  let runs = pill_runs_in(t, pill)
+  debug_assert(
+    runs.length() == 1 && runs[0].text == "Comma",
+    "P2: expected single run \"Comma\" in pill, got count=\{runs.length()}",
+  )
+  t.dispose()
+
+  set_locale(prev_locale)
+  comma_ui::set_dark(prev_dark)
+  comma_ui::set_theme(prev_theme)
+}
+
+test "tray chat pill width P3: macOS boundary grows strictly before cap and stays at cap after" {
+  let prev_locale = signals::untracked(fn() { locale() })
+  let prev_dark = comma_ui::dark_override()
+  let prev_theme = signals::untracked(fn() { comma_ui::theme_sample() })
+  set_locale(comma_i18n::Locale::En)
+  comma_ui::set_dark(Some(false))
+  comma_ui::set_theme(Some(comma_tokens::default_theme))
+
+  let (t, m) = pill_mac_harness("a")
+  let look = comma_ui::words_in(comma_tokens::type_small, weight=comma_tokens::weight_semibold)
+  let mut s = ""
+  let mut prev_w = 0.0
+  let mut cap_len = 0
+  for n in 1..=55 {
+    s = s + "a"
+    let _ = m.dispatch(comma_app_state::AppAction::RouterNamed(s))
+    t.frame(ms=16.0)
+    let pill = t.get(view::Role::Button, label=msg("router_chat_expand")).rect
+    let (nat_w, _) = ui::host_words_measure(s, look, -1.0, 1.0)
+    if cap_len == 0 {
+      if pill.2 >= TRAY_CHAT_PILL_MAX_WIDTH - 0.5 {
+        cap_len = n
+        debug_assert(
+          tray_chat_approx(pill.2, TRAY_CHAT_PILL_MAX_WIDTH, 0.5),
+          "P3: at cap_len=\{n}, pill.2=\{pill.2} != cap \{TRAY_CHAT_PILL_MAX_WIDTH}",
+        )
+      } else {
+        debug_assert(
+          pill.2 > prev_w,
+          "P3: n=\{n} pill width \{pill.2} did not strictly increase over \{prev_w}",
+        )
+        debug_assert(
+          tray_chat_approx(pill.2, nat_w + 2.0 * comma_tokens::space_lg, 0.5),
+          "P3: n=\{n} before cap, pill.2=\{pill.2} != nat_w+2*space_lg (\{nat_w + 2.0 * comma_tokens::space_lg})",
+        )
+      }
+      prev_w = pill.2
+    } else if n <= cap_len + 15 {
+      debug_assert(
+        tray_chat_approx(pill.2, TRAY_CHAT_PILL_MAX_WIDTH, 0.5),
+        "P3: n=\{n} after cap_len=\{cap_len}, pill.2=\{pill.2} != cap \{TRAY_CHAT_PILL_MAX_WIDTH}",
+      )
+    }
+  }
+  debug_assert(cap_len > 3 && cap_len <= 40, "P3: expected reasonable cap_len, got \{cap_len}")
+  t.dispose()
+
+  set_locale(prev_locale)
+  comma_ui::set_dark(prev_dark)
+  comma_ui::set_theme(prev_theme)
+}
+
+test "tray chat pill width P4: macOS long Chinese name stays within cap, inside panel, clear of call button, words in content box" {
+  let prev_locale = signals::untracked(fn() { locale() })
+  let prev_dark = comma_ui::dark_override()
+  let prev_theme = signals::untracked(fn() { comma_ui::theme_sample() })
+  set_locale(comma_i18n::Locale::En)
+  comma_ui::set_dark(Some(false))
+  comma_ui::set_theme(Some(comma_tokens::default_theme))
+
+  let (t, _m) = pill_mac_harness(PILL_LONG_ZH)
+  pill_assert_mac_capped(t, PILL_LONG_ZH, "P4")
+  t.dispose()
+
+  set_locale(prev_locale)
+  comma_ui::set_dark(prev_dark)
+  comma_ui::set_theme(prev_theme)
+}
+
+test "tray chat pill width P5: macOS expanded panel with long Latin name stays within cap, inside panel, clear of call button, words in content box" {
+  let prev_locale = signals::untracked(fn() { locale() })
+  let prev_dark = comma_ui::dark_override()
+  let prev_theme = signals::untracked(fn() { comma_ui::theme_sample() })
+  set_locale(comma_i18n::Locale::En)
+  comma_ui::set_dark(Some(false))
+  comma_ui::set_theme(Some(comma_tokens::default_theme))
+
+  let (t, _m) = pill_mac_harness(PILL_LONG_LATIN, expanded=true)
+  pill_assert_mac_capped(t, PILL_LONG_LATIN, "P5", expanded=true)
+  t.dispose()
+
+  set_locale(prev_locale)
+  comma_ui::set_dark(prev_dark)
+  comma_ui::set_theme(prev_theme)
+}
+
+test "tray chat pill width P6: Windows long Latin and Chinese names stay within cap, inside panel, words in content box" {
+  let prev_locale = signals::untracked(fn() { locale() })
+  let prev_dark = comma_ui::dark_override()
+  let prev_theme = signals::untracked(fn() { comma_ui::theme_sample() })
+  set_locale(comma_i18n::Locale::En)
+  comma_ui::set_dark(Some(false))
+  comma_ui::set_theme(Some(comma_tokens::default_theme))
+
+  let t_lat = pill_win_harness(PILL_LONG_LATIN)
+  pill_assert_win_capped(t_lat, PILL_LONG_LATIN, "P6-latin")
+  t_lat.dispose()
+
+  let t_zh = pill_win_harness(PILL_LONG_ZH)
+  pill_assert_win_capped(t_zh, PILL_LONG_ZH, "P6-zh")
+  t_zh.dispose()
+
+  set_locale(prev_locale)
+  comma_ui::set_dark(prev_dark)
+  comma_ui::set_theme(prev_theme)
+}
+
+test "tray chat pill width P7: long name is laid out on one line narrower than its natural width with ellipsis enabled" {
+  let prev_locale = signals::untracked(fn() { locale() })
+  let prev_dark = comma_ui::dark_override()
+  let prev_theme = signals::untracked(fn() { comma_ui::theme_sample() })
+  set_locale(comma_i18n::Locale::En)
+  comma_ui::set_dark(Some(false))
+  comma_ui::set_theme(Some(comma_tokens::default_theme))
+
+  let (t, _m) = pill_mac_harness(PILL_LONG_LATIN)
+  let pill = t.get(view::Role::Button, label=msg("router_chat_expand")).rect
+  let d = pill_find_words(t, PILL_LONG_LATIN)
+  let (whole, _) = ui::host_words_measure(
+    PILL_LONG_LATIN,
+    comma_ui::words_in(comma_tokens::type_small, weight=comma_tokens::weight_semibold),
+    -1.0,
+    1.0,
+  )
+  pill_assert_truncated_run(t, pill, PILL_LONG_LATIN, "P7")
+  debug_assert(d.words_look.max_lines == 1, "P7: expected max_lines == 1, got \{d.words_look.max_lines}")
+  debug_assert(d.words_look.ellipsis(), "P7: expected words_look.ellipsis() == true")
+  debug_assert(d.w < whole - 1.0, "P7: expected laid-out width \{d.w} < unwrapped natural width \{whole}")
+  t.dispose()
+
+  set_locale(prev_locale)
+  comma_ui::set_dark(prev_dark)
+  comma_ui::set_theme(prev_theme)
+}

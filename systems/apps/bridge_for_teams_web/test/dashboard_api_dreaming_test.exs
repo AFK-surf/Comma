@@ -13,7 +13,8 @@ defmodule BridgeForTeamsWeb.DashboardAPIDreamingTest do
   use BridgeForTeamsWeb.DashboardCase, async: false
 
   use SystemsClock.Test,
-    scope: ["Elixir.SalixStore", "Elixir.BridgeForTeamsWeb", "Elixir.BridgeForTeams"]
+    scope: ["Elixir.SalixStore", "Elixir.BridgeForTeamsWeb", "Elixir.BridgeForTeams"],
+    epoch: ~U[2026-06-01 00:00:00Z]
 
   import Ecto.Query
 
@@ -170,7 +171,9 @@ defmodule BridgeForTeamsWeb.DashboardAPIDreamingTest do
          ctx do
       %{conn: conn, org: org, cxo: cxo} = ctx
       enabled_at = global_read_on!(ctx)
-      enable!(conn, org)
+      schedule = enable!(conn, org)
+      {:ok, initial_cursor, _} = DateTime.from_iso8601(schedule["last_window_until_at"])
+      assert DateTime.compare(initial_cursor, enabled_at) != :lt
 
       # Not due before one period has passed.
       assert {:ok, 0} = DreamingDistillation.run_due()
@@ -567,8 +570,10 @@ defmodule BridgeForTeamsWeb.DashboardAPIDreamingTest do
   end
 
   defp enable!(conn, org) do
-    assert %{"schedule" => %{"enabled" => true}} =
+    assert %{"schedule" => %{"enabled" => true} = schedule} =
              conn |> put(api_path(org), %{"enabled" => true}) |> json_response(200) |> data()
+
+    schedule
   end
 
   defp iso(%DateTime{} = at), do: at |> DateTime.truncate(:second) |> DateTime.to_iso8601()

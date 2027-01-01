@@ -67,6 +67,8 @@ defmodule CommaWeb.MonoidLink.CLI do
               {:ok, map()} | {:error, term()}
   @callback status(String.t(), String.t(), String.t(), keyword()) ::
               {:ok, map()} | {:error, term()}
+  @callback meeting_ticket(String.t(), String.t(), String.t(), keyword()) ::
+              {:ok, map()} | {:error, :no_active_meeting | term()}
   @callback leave(String.t(), String.t(), String.t(), keyword()) ::
               :ok | {:error, term()}
   @callback computer(String.t(), String.t(), String.t(), String.t(), map(), keyword()) ::
@@ -762,6 +764,15 @@ defmodule CommaWeb.MonoidLink.CLI do
       :status ->
         {:ok, base ++ ["room", "status", params.room_number, "--computer"], nil}
 
+      :meeting_ticket ->
+        extra =
+          case params[:name] do
+            label when is_binary(label) and label != "" -> ["--name", label]
+            _ -> []
+          end
+
+        {:ok, base ++ ["room", "meeting-ticket", params.room_number] ++ extra, nil}
+
       :leave ->
         {:ok, base ++ ["room", "leave", params.room_number, "--wipe"], nil}
 
@@ -1059,6 +1070,76 @@ defmodule CommaWeb.MonoidLink.CLI do
     end
   end
 
+  @doc """
+  Requests a short-lived `monoid.stream` meeting ticket via
+  `monoid-link room meeting-ticket <room_number> [--name <label>] --json`.
+
+  Distinguishes `{:ok, ticket_map}`, `{:error, :no_active_meeting}`, and other
+  errors cleanly.
+  """
+  @spec meeting_ticket(String.t(), String.t(), String.t(), keyword()) ::
+          {:ok, map()} | {:error, :no_active_meeting | term()}
+  def meeting_ticket(server_url, home_dir, room_number, opts \\ []) do
+    raw_name = Keyword.get(opts, :name)
+
+    with {:ok, server} <- validate_server_url(server_url),
+         {:ok, valid_room} <- validate_room_number(room_number),
+         {:ok, valid_name} <- validate_optional_meeting_name(raw_name),
+         {:ok, args, nil} <-
+           build_args(:meeting_ticket, server, home_dir, %{
+             room_number: valid_room,
+             name: valid_name
+           }) do
+      case run_json(home_dir, args, nil, opts) do
+        {:ok, %{"ok" => true, "ticket" => ticket} = payload}
+        when is_binary(ticket) and ticket != "" ->
+          {:ok, normalize_meeting_ticket(payload)}
+
+        {:ok, %{"ok" => false, "error" => "no_active_meeting"}} ->
+          {:error, :no_active_meeting}
+
+        {:ok, %{"ok" => false, "error" => code}} when is_binary(code) and code != "" ->
+          {:error, {:meeting_ticket_failed, code}}
+
+        {:ok, %{"ok" => false}} ->
+          {:error, {:meeting_ticket_failed, "invalid_response"}}
+
+        {:ok, _other} ->
+          {:error, :invalid_cli_output}
+
+        {:error, {:cli_error, "no_active_meeting", _status, _req_id}} ->
+          {:error, :no_active_meeting}
+
+        {:error, {:cli_error, "no_active_meeting", _status}} ->
+          {:error, :no_active_meeting}
+
+        {:error, _reason} = err ->
+          err
+      end
+    end
+  end
+
+  defp validate_optional_meeting_name(nil), do: {:ok, nil}
+
+  defp validate_optional_meeting_name(raw) when is_binary(raw) do
+    if String.trim(raw) == "", do: {:ok, nil}, else: validate_bot_name(raw)
+  end
+
+  defp validate_optional_meeting_name(_), do: {:error, :invalid_bot_name}
+
+  defp normalize_meeting_ticket(payload) do
+    %{
+      "call_id" => payload["call_id"],
+      "stream_room_id" => payload["stream_room_id"],
+      "ticket" => payload["ticket"],
+      "exp_utc_s" => payload["exp_utc_s"],
+      "participant_id" => payload["participant_id"],
+      "candidate_pops" => List.wrap(payload["candidate_pops"])
+    }
+    |> Enum.reject(fn {k, v} -> k != "candidate_pops" and is_nil(v) end)
+    |> Map.new()
+  end
+
   @spec leave(String.t(), String.t(), String.t(), keyword()) ::
           :ok | {:error, :timeout | :leave_failed | term()}
   def leave(server_url, home_dir, room_number, opts \\ []) do
@@ -1223,7 +1304,21 @@ defmodule CommaWeb.MonoidLink.CLI do
     end
   end
 
-  defp cli_env do
-    [{~c"MONOID_LINK_STORAGE", ~c"file"}]
+  # Clear station/monoid env vars so `monoid-link room wait` never enters
+  # station `use_job_start` mode. `:erlang.open_port/2` uses `false` to unset.
+  @doc false
+  @spec cli_env() :: [{charlist(), charlist() | false}]
+  def cli_env do
+    cleared =
+      System.get_env()
+      |> Map.keys()
+      |> Enum.filter(fn key ->
+        key != "MONOID_LINK_STORAGE" and
+          (String.starts_with?(key, "STILLFAIL_") or String.starts_with?(key, "MONOID_"))
+      end)
+      |> Enum.sort()
+      |> Enum.map(&{String.to_charlist(&1), false})
+
+    cleared ++ [{~c"MONOID_LINK_STORAGE", ~c"file"}]
   end
 end

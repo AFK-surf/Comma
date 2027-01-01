@@ -4,8 +4,7 @@ defmodule SalixAnalytics.SlackMessageSearchIndex do
 
   Ranking never reads canonical text/payload. A bounded second read observes
   source-write identities from the actual FINAL winners in both source tables.
-  MessageSearchSource.tla models those observations; MessageSearchComponentRow.tla
-  models complete rows and sequence-fenced replacement.
+  Those observations verify complete rows and sequence-fenced replacement.
   """
   alias SalixAnalytics.SlackSemanticIndex, as: Transport
 
@@ -15,11 +14,12 @@ defmodule SalixAnalytics.SlackMessageSearchIndex do
   @external_resource @source_path
   @source File.read!(@source_path)
   @rank_budget [
-    max_rows_to_read: 2_097_152,
-    max_bytes_to_read: 512 * 1024 * 1024,
+    max_rows_to_read: 8_388_608,
+    max_bytes_to_read: 2 * 1024 * 1024 * 1024,
     max_memory_usage: 256 * 1024 * 1024,
     max_execution_time: 4,
-    max_threads: 2,
+    max_threads: 4,
+    max_block_size: 4_096,
     pool_timeout: 1_000,
     query_wait_ms: 4_500
   ]
@@ -175,31 +175,110 @@ defmodule SalixAnalytics.SlackMessageSearchIndex do
   end
 
   @doc false
-  def candidates_sql(mode, kind \\ "") do
-    rows =
-      case {mode, kind} do
-        {:semantic, _} ->
-          """
-          SELECT tenant_id, group_id, connect_id, connect_generation, workspace_id, channel_id,
-            message_ts_us, component, toString(build_id) AS build_id, message_identity, payload_identity,
-            indexOf(distances, arrayMin(distances)) AS unit, arrayMin(distances) AS distance,
-            toUInt64(0) AS match_offset, toUInt64(0) AS match_length
-          FROM (
-            SELECT #{@component_metadata}, arrayMap((v, k) ->
-              if(length(v)=256 AND ({kind:String}='' OR k={kind:String}),
-                cosineDistance(v, {vector:Array(Float32)}), toFloat64('inf')),
-              embeddings, kinds) AS distances
-            FROM (#{current_components(:semantic)})
-          ) WHERE notEmpty(distances) AND isFinite(distance)
-          """
+  def candidates_sql(mode, kind \\ "")
 
-        {:keyword, "message_text"} ->
+  def candidates_sql(:semantic, kind) do
+    live_ids = semantic_live_ids(kind)
+    distance_expr = semantic_distance_expr(kind)
+
+    kind_filter =
+      if kind == "",
+        do: "",
+        else: "\n          AND has(kinds, {kind:String})"
+
+    # Two-step Top-N late materialization:
+    # 1) top_sources aggregates only scalar min(row_dist) per message key using
+    #    live_ids once, keeping AggregatingTransform memory well under 256 MiB.
+    # 2) top_connect_sources expands the <= 200 winning message keys with
+    #    connect_id so Stage 2 point-reads the 6-column primary key prefix of
+    #    slack_message_search_components FINAL without a second full scan.
+    top_sources = """
+    SELECT workspace_id, channel_id, message_ts_us
+    FROM (
+      SELECT workspace_id, channel_id, message_ts_us,
+        #{distance_expr} AS distances,
+        arrayMin(distances) AS row_dist
+      FROM #{@table} #{scope_filter()}
+        AND build_id IN (#{live_ids})
+    )
+    WHERE notEmpty(distances) AND isFinite(row_dist)
+    GROUP BY workspace_id, channel_id, message_ts_us
+    ORDER BY min(row_dist) ASC, message_ts_us DESC, workspace_id ASC, channel_id ASC
+    LIMIT {count:UInt32}
+    """
+
+    top_connect_sources = """
+    SELECT cw.1 AS connect_id, s.workspace_id AS workspace_id,
+      s.channel_id AS channel_id, s.message_ts_us AS message_ts_us
+    FROM (#{top_sources}) AS s
+    ARRAY JOIN JSONExtract({connects:String}, 'Array(Tuple(String,String))') AS cw
+    WHERE cw.2 = s.workspace_id
+    """
+
+    """
+    SELECT tenant_id, group_id, workspace_id, channel_id, message_ts_us,
+      hit.1 AS connect_id, hit.2 AS connect_generation, hit.3 AS component,
+      hit.4 AS build_id, hit.5 AS message_identity, hit.6 AS payload_identity,
+      hit.7 AS unit, hit.8 AS match_offset, hit.9 AS match_length, distance
+    FROM (
+      SELECT tenant_id, group_id, workspace_id, channel_id, message_ts_us,
+        argMin(
+          tuple(connect_id, connect_generation, component, toString(build_id),
+            message_identity, payload_identity, row_unit, toUInt64(0), toUInt64(0)),
+          tuple(row_dist, component, row_unit, connect_id)
+        ) AS hit,
+        min(row_dist) AS distance
+      FROM (
+        SELECT m.tenant_id AS tenant_id, m.group_id AS group_id, m.connect_id AS connect_id,
+          m.connect_generation AS connect_generation, m.workspace_id AS workspace_id,
+          m.channel_id AS channel_id, m.message_ts_us AS message_ts_us, m.component AS component,
+          m.build_id AS build_id, m.message_identity AS message_identity,
+          m.payload_identity AS payload_identity,
+          m.distances AS distances,
+          arrayMin(m.distances) AS row_dist,
+          toUInt64(indexOf(m.distances, row_dist)) AS row_unit
+        FROM (
+          SELECT #{@component_metadata}, change_epoch,
+            #{distance_expr} AS distances
+          FROM #{@table} FINAL
+          PREWHERE tenant_id={tenant_id:String} AND group_id={group_id:String}
+            AND (connect_id, workspace_id, channel_id, message_ts_us) IN (#{top_connect_sources})
+          WHERE ({sender:String}='' OR actor_id={sender:String})#{kind_filter}
+        ) AS m
+        INNER JOIN (
+          SELECT connect_id, workspace_id, channel_id, message_ts_us, change_epoch,
+            message_identity, payload_identity
+          FROM #{@documents} FINAL #{scope_filter()}
+          WHERE NOT deleted
+            AND ({sender:String}='' OR actor_id={sender:String})
+        ) AS d
+        ON m.connect_id = d.connect_id
+          AND m.workspace_id = d.workspace_id
+          AND m.channel_id = d.channel_id
+          AND m.message_ts_us = d.message_ts_us
+          AND m.change_epoch = d.change_epoch
+          AND m.message_identity = d.message_identity
+          AND m.payload_identity = d.payload_identity
+      )
+      WHERE notEmpty(distances) AND isFinite(row_dist)
+      GROUP BY tenant_id, group_id, workspace_id, channel_id, message_ts_us
+    )
+    ORDER BY distance ASC, message_ts_us DESC, workspace_id ASC, channel_id ASC
+    LIMIT {count:UInt32}
+    FORMAT JSONEachRow
+    """
+  end
+
+  def candidates_sql(:keyword, kind) do
+    rows =
+      case kind do
+        "message_text" ->
           keyword_document_rows()
 
-        {:keyword, ""} ->
+        "" ->
           keyword_document_rows() <> "\nUNION ALL\n" <> keyword_attachment_rows()
 
-        {:keyword, _} ->
+        _ ->
           keyword_attachment_rows()
       end
 
@@ -293,7 +372,13 @@ defmodule SalixAnalytics.SlackMessageSearchIndex do
       FROM #{@documents} FINAL #{scope_filter()}
       WHERE NOT deleted
         AND ({sender:String}='' OR actor_id={sender:String})
-        AND lowerUTF8(search_text) LIKE {query_like_lower:String}
+        AND (connect_id, workspace_id, channel_id, message_ts_us) IN (
+          SELECT connect_id, workspace_id, channel_id, message_ts_us
+          FROM #{@documents} #{scope_filter()}
+          WHERE ({sender:String}='' OR actor_id={sender:String})
+            AND lowerUTF8(search_text) LIKE {query_like_lower:String}
+            AND positionCaseInsensitiveUTF8(search_text, {query:String}) > 0
+        )
         AND pos > 0
     )
     """
@@ -308,28 +393,32 @@ defmodule SalixAnalytics.SlackMessageSearchIndex do
     FROM (
       SELECT #{@component_metadata}, unit, positionCaseInsensitiveUTF8(chunk, {query:String}) AS pos
       FROM (
-        WITH matched AS (
-          SELECT #{@component_metadata}, change_epoch, chunks, kinds
-          FROM #{@table} FINAL #{scope_filter()} AND file_id != ''
-          WHERE ({sender:String}='' OR actor_id={sender:String})
-            AND ({kind:String}='' OR has(kinds, {kind:String}))
-            AND arrayExists(c -> positionCaseInsensitiveUTF8(c, {query:String}) > 0, chunks)
-        )
         SELECT m.tenant_id AS tenant_id, m.group_id AS group_id, m.connect_id AS connect_id,
           m.connect_generation AS connect_generation, m.workspace_id AS workspace_id,
           m.channel_id AS channel_id, m.message_ts_us AS message_ts_us, m.component AS component,
           m.build_id AS build_id, m.message_identity AS message_identity,
           m.payload_identity AS payload_identity, m.chunks AS chunks, m.kinds AS kinds
-        FROM matched AS m
+        FROM (
+          SELECT #{@component_metadata}, change_epoch, chunks, kinds
+          FROM #{@table} FINAL #{scope_filter()} AND file_id != ''
+          WHERE ({sender:String}='' OR actor_id={sender:String})
+            AND ({kind:String}='' OR has(kinds, {kind:String}))
+            AND (connect_id, workspace_id, channel_id, message_ts_us, component) IN (
+              SELECT connect_id, workspace_id, channel_id, message_ts_us, component
+              FROM #{@table} #{scope_filter()} AND file_id != ''
+              WHERE ({sender:String}='' OR actor_id={sender:String})
+                AND ({kind:String}='' OR has(kinds, {kind:String}))
+                AND lowerUTF8(arrayStringConcat(chunks, ' ')) LIKE {query_like_lower:String}
+                AND arrayExists(c -> positionCaseInsensitiveUTF8(c, {query:String}) > 0, chunks)
+            )
+            AND arrayExists(c -> positionCaseInsensitiveUTF8(c, {query:String}) > 0, chunks)
+        ) AS m
         INNER JOIN (
           SELECT connect_id, workspace_id, channel_id, message_ts_us, change_epoch,
             message_identity, payload_identity
           FROM #{@documents} FINAL #{scope_filter()}
           WHERE NOT deleted
             AND ({sender:String}='' OR actor_id={sender:String})
-            AND (connect_id, workspace_id, channel_id, message_ts_us) IN (
-              SELECT connect_id, workspace_id, channel_id, message_ts_us FROM matched
-            )
         ) AS d
         ON m.connect_id = d.connect_id
           AND m.workspace_id = d.workspace_id
@@ -345,20 +434,67 @@ defmodule SalixAnalytics.SlackMessageSearchIndex do
     """
   end
 
+  @case_folding_wildcard_chars MapSet.new([
+                                 "Σ",
+                                 "σ",
+                                 "ς",
+                                 "İ",
+                                 "I",
+                                 "ı",
+                                 "ß",
+                                 "ẞ",
+                                 "ͅ",
+                                 "ϴ",
+                                 "ϐ",
+                                 "ϑ",
+                                 "ϕ",
+                                 "ϖ",
+                                 "ϰ",
+                                 "ϱ",
+                                 "ϵ"
+                               ])
+
   @doc false
   def query_like_pattern(query) when is_binary(query) do
-    # Bound the LIKE skip-index probe to the first 32 graphemes to keep bloom-filter
-    # 4-gram work bounded on long queries while remaining a sound superset of
-    # positionCaseInsensitiveUTF8/2.
-    escaped =
+    # Bound the LIKE skip-index probe to the first 32 graphemes while replacing
+    # characters whose ClickHouse ICU lowerUTF8 folding can diverge from Elixir
+    # String.downcase/1 (e.g., Greek final sigma ΣΣ -> σς vs σσ) with `%` so
+    # the skip-index LIKE remains a sound superset of positionCaseInsensitiveUTF8/2.
+    tokens =
       query
-      |> String.slice(0, 32)
-      |> String.downcase()
-      |> String.replace("\\", "\\\\")
-      |> String.replace("%", "\\%")
-      |> String.replace("_", "\\_")
+      |> String.graphemes()
+      |> Enum.take(32)
+      |> Enum.map(fn
+        "\\" ->
+          {:lit, "\\\\"}
 
-    "%" <> escaped <> "%"
+        "%" ->
+          {:lit, "\\%"}
+
+        "_" ->
+          {:lit, "\\_"}
+
+        g ->
+          down = String.downcase(g)
+          single_cp? = match?([_], String.codepoints(g)) and match?([_], String.codepoints(down))
+
+          if not single_cp? or MapSet.member?(@case_folding_wildcard_chars, g) do
+            :wildcard
+          else
+            {:lit, down}
+          end
+      end)
+
+    ([:wildcard] ++ tokens ++ [:wildcard])
+    |> Enum.reduce([], fn
+      :wildcard, [:wildcard | _] = acc -> acc
+      token, acc -> [token | acc]
+    end)
+    |> Enum.reverse()
+    |> Enum.map_join("", fn
+      :wildcard -> "%"
+      {:lit, s} -> s
+    end)
   end
 
   def query_like_pattern(_), do: "%"
@@ -373,21 +509,26 @@ defmodule SalixAnalytics.SlackMessageSearchIndex do
     """
   end
 
-  defp current_components(:semantic) do
-    # The lexical row is also the index's current message state. Joining its
-    # narrow metadata suppresses removed slices and deletion tombstones before
-    # ranking, without querying canonical content or inventing a second source
-    # authority. FINAL resolves only build IDs before loading wide arrays:
-    # merging vector columns across unmerged parts can exceed the query budget.
-    # A build owns one immutable complete row, so duplicate physical packets
-    # are equivalent and the later source grouping absorbs them. Final source/PG
-    # checks still decide what may be returned. MessageSearchComponentRow models
-    # this immutable-packet/late-read boundary; this does not add a publisher.
+  defp semantic_live_ids(kind) do
+    kind_filter =
+      if kind == "",
+        do: "",
+        else: "\n  AND has(kinds, {kind:String})"
+
     """
-    SELECT #{@component_metadata}, embeddings, kinds FROM #{@table} #{scope_filter()}
-    WHERE build_id IN (SELECT build_id FROM #{@table} FINAL #{scope_filter()})
-    AND #{current_document_filter()}
+    SELECT build_id
+    FROM #{@table} FINAL #{scope_filter()}
+    WHERE ({sender:String}='' OR actor_id={sender:String})#{kind_filter}
+      AND #{current_document_filter()}
     """
+  end
+
+  defp semantic_distance_expr("") do
+    "arrayMap(v -> if(length(v)=256, cosineDistance(v, {vector:Array(Float32)}), toFloat64('inf')), embeddings)"
+  end
+
+  defp semantic_distance_expr(_kind) do
+    "arrayMap((v, k) -> if(length(v)=256 AND k={kind:String}, cosineDistance(v, {vector:Array(Float32)}), toFloat64('inf')), embeddings, kinds)"
   end
 
   @doc "Only sorting keys, source-write IDs and deletion state; no body/JSON access."

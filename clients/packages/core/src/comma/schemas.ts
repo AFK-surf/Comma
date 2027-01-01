@@ -2031,6 +2031,21 @@ export const agentModelsSchema = lazySchema(() =>
   })
 );
 
+/** A workspace's provider warning (`GET …/provider-warning`, and what closing its notice answers). */
+export const providerWarningAnswerSchema = lazySchema(() =>
+  z.object({
+    warning: z
+      .object({
+        profile_id: z.string().min(1),
+        provider: z.string(),
+        account_label: z.string().nullable().optional(),
+        epoch: z.string().min(1),
+        dismissed: z.boolean(),
+      })
+      .nullable(),
+  })
+);
+
 /** A profile: a signed-in subscription or a provider API key the system may route model requests through. */
 export const modelProfileSchema = lazySchema(() =>
   z.object({
@@ -2390,7 +2405,12 @@ export const profileSchema = lazySchema(() =>
 
 /** `/me/synchronicity/status`: the Workspace's network on the control plane. */
 export const synchronicityStatusSchema = lazySchema(() =>
-  z.object({ status: z.enum(["unconfigured", "provisioning", "ready"]) }).strip()
+  z
+    .object({
+      status: z.enum(["unconfigured", "provisioning", "ready"]),
+      org_slug: z.string().nullable().optional(),
+    })
+    .strip()
 );
 
 /** `/me/synchronicity/devices/current`: this device, enrolled in the Workspace's network. */

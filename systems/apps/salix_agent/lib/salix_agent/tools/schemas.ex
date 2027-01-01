@@ -187,6 +187,11 @@ defmodule SalixAgent.Tools.Schemas do
           "type" => "string",
           "description" =>
             "Glob pattern matched against full visible file paths, e.g. '**/*.md' ('*' = within one segment, '**' = across segments, '?' = one char)"
+        },
+        "prefix" => %{
+          "type" => "string",
+          "description" =>
+            "Optional visible path prefix to list before matching; pass /drive or /org (or start pattern with /drive/ or /org/) to search those mounts"
         }
       },
       "required" => ["pattern"]
@@ -214,17 +219,11 @@ defmodule SalixAgent.Tools.Schemas do
           "type" => "string",
           "description" => "Specific and relevant search query for up-to-date web information"
         },
-        "provider" => %{
-          "type" => "string",
-          "enum" => ["exa", "google"],
-          "description" =>
-            "Exa returns original URLs for web.read_pages. Google Search returns one answer with display-only citations. Omit to use the deployment default."
-        },
         "type" => %{
           "type" => "string",
           "enum" => ["auto", "deep", "deep-lite", "fast"],
           "description" =>
-            "Exa only. Use deep only if a focused search misses important sources and a broader search could help."
+            "Use deep only if a focused search misses important sources and a broader search could help."
         },
         "include_text" => %{
           "type" => "array",
@@ -232,42 +231,39 @@ defmodule SalixAgent.Tools.Schemas do
           "maxItems" => 1,
           "items" => %{"type" => "string", "minLength" => 1},
           "description" =>
-            "Exa only. Require one phrase (1 to 100 UTF-8 bytes after trimming, no control characters)."
+            "Require one exact phrase (1 to 100 UTF-8 bytes after trimming, no control characters) that appears verbatim on the page (for example a full domain or full store token like id<digits>). Never strip URL prefixes into bare digits."
         },
         "max_age_hours" => %{
           "type" => "integer",
           "minimum" => -1,
           "maximum" => 8760,
           "description" =>
-            "Exa only. Maximum cache age in hours. Use 0 for a live fetch or -1 for cache only."
+            "Maximum cache age in hours. Use 0 for a live fetch or -1 for cache only."
         },
         "limit" => %{
           "type" => "integer",
           "minimum" => 1,
           "maximum" => 10,
-          "description" =>
-            "Requested sources (default 5). Google Search keeps all citations together, so the count can differ."
+          "description" => "Maximum number of results (default 5)."
         },
         "include_domains" => %{
           "type" => "array",
           "minItems" => 1,
           "maxItems" => 10,
           "items" => %{"type" => "string", "maxLength" => 253},
-          "description" =>
-            "DNS hostnames only. Google Search uses site: query operators and can cite other domains."
+          "description" => "DNS hostnames to include."
         },
         "exclude_domains" => %{
           "type" => "array",
           "minItems" => 1,
           "maxItems" => 10,
           "items" => %{"type" => "string", "maxLength" => 253},
-          "description" =>
-            "DNS hostnames to exclude. Google Search uses -site: query operators without filtering individual citations. Do not combine with include_domains."
+          "description" => "DNS hostnames to exclude. Do not combine with include_domains."
         },
         "start_published_date" => %{
           "type" => "string",
           "description" =>
-            "YYYY-MM-DD UTC or ISO 8601 with time zone. Google Search uses after: with the UTC date. Check publication dates."
+            "Earliest publication date. Use YYYY-MM-DD UTC or ISO 8601 with a time zone."
         }
       },
       "required" => ["query"]

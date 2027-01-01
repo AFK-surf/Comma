@@ -632,7 +632,9 @@ pub fn tray_chat_win_tree(
               fn(pill : view::View) -> Unit {
                 let hovered = comma_ui::eased_by(pill, fn() { comma_ui::lit(pill, fn() { true }) }, comma_tokens::ms_feedback_out, comma_tokens::ease_smooth_out)
                 let _ = pill
+                  .as_row()
                   .height(view::Live::Is(Some(TRAY_CHAT_PILL_HEIGHT)))
+                  .max_width(view::Live::Is(Some(TRAY_CHAT_PILL_MAX_WIDTH)))
                   .padding(view::Live::Is((comma_tokens::space_lg, 0.0, comma_tokens::space_lg, 0.0)))
                   .lines_up(view::Live::Is(Some(view::Along::Middle)))
                   .lies_along(view::Live::Is(view::Lies::Middle))
@@ -657,6 +659,7 @@ pub fn tray_chat_win_tree(
                   weight=comma_tokens::weight_semibold,
                   max_lines=1,
                 )
+                  .shrink(view::Live::Is(1.0))
               },
               hover_ground=false,
             )

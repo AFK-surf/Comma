@@ -1473,4 +1473,322 @@ defmodule SalixAgent.ToolDisclosureGatingTest do
 
     assert :none = ContextProviders.prepare_activation_delta(adopted_v2, config_for.(disc_v2))
   end
+
+  test "proactive.* tools stay disclosed to Comma Home Routers (bare/standard/guest/team) and are hidden from Workers and CFT Swarm / CMFT contexts" do
+    proactive_tools = ~w(proactive.state proactive.watch proactive.act proactive.thread)
+
+    # 1. Bare Router context (no group_id/adapter) and Comma Home workspace kinds keep proactive.*.
+    for extra <- [
+          %{},
+          %{workspace_kind: "standard"},
+          %{workspace_kind: "guest"},
+          %{workspace_kind: "team"}
+        ] do
+      ctx = SalixAgent.TestSupport.with_plugin_projection(extra)
+      disc = ToolDisclosure.materialize_static("router", :internal, ctx)
+      disc_ctx = Map.put(ctx, :tool_disclosure, disc)
+      names = Enum.map(disc["tools"], & &1["name"])
+
+      for name <- proactive_tools do
+        assert name in names, "expected #{name} in Home Router disclosure for #{inspect(extra)}"
+        assert ToolDisclosure.callable?(disc_ctx, name)
+        assert ToolDisclosure.helpable?(disc_ctx, name)
+        entry = Enum.find(disc["tools"], &(&1["name"] == name))
+        assert entry["router_only"] == true
+      end
+    end
+
+    # 2. Workers (internal and external) never see or call proactive.*.
+    for runtime_kind <- [:internal, :external] do
+      ctx = SalixAgent.TestSupport.with_plugin_projection(%{runtime_kind: runtime_kind})
+      disc = ToolDisclosure.materialize_static("worker", runtime_kind, ctx)
+      disc_ctx = Map.put(ctx, :tool_disclosure, disc)
+      names = Enum.map(disc["tools"], & &1["name"])
+
+      for name <- proactive_tools do
+        refute name in names, "worker (#{runtime_kind}) must not disclose #{name}"
+        refute ToolDisclosure.callable?(disc_ctx, name)
+        refute ToolDisclosure.helpable?(disc_ctx, name)
+      end
+    end
+
+    # 3. CFT Swarm Routers (standard / cxo / privacy) and cmft_workspace Routers/Workers reject proactive.*.
+    for {role, extra} <- [
+          {"router", %{cft_swarm: true}},
+          {"router", %{standard_cft_swarm: true}},
+          {"router", %{cmft_workspace: true}},
+          {"worker", %{cmft_workspace: true}},
+          {"router", %{privacy_cft_policy: :unbound}},
+          {"router", %{collaboration_policy: :restricted}}
+        ] do
+      ctx = SalixAgent.TestSupport.with_plugin_projection(extra)
+      disc = ToolDisclosure.materialize_static(role, :external, ctx)
+      disc_ctx = Map.put(ctx, :tool_disclosure, disc)
+      names = Enum.map(disc["tools"], & &1["name"])
+
+      for name <- proactive_tools do
+        refute name in names, "#{role} with #{inspect(extra)} must not disclose #{name}"
+        refute ToolDisclosure.callable?(disc_ctx, name)
+        refute ToolDisclosure.helpable?(disc_ctx, name)
+      end
+    end
+
+    # 4. RoundConfig flags bridge-owned CFT Swarm Groups (standard, cxo, privacy) so proactive.* is excluded.
+    for project_kind <- [nil, "standard", "cxo", "privacy"] do
+      tenant_id = SalixAgent.TestSupport.new_tenant_id()
+      group_id = SalixStore.Ids.new_group_id(tenant_id)
+
+      group_attrs =
+        %{"billing_owner" => %{"surface" => "bridge"}}
+        |> then(&if(project_kind, do: Map.put(&1, "project_kind", project_kind), else: &1))
+
+      SalixAgent.TestSupport.create_control_group!(group_id, group_attrs)
+
+      %{"agent_id" => router_id} =
+        SalixAgent.TestSupport.create_control_agent_in_group!(tenant_id, group_id, %{
+          "role" => "router",
+          "name" => "Swarm Router"
+        })
+
+      assert {:ok, cfg} =
+               SalixAgent.RoundConfig.build_runtime_session_config(router_id, "router", %{})
+
+      disc = cfg[:tool_disclosure]
+      disc_ctx = %{tool_disclosure: disc}
+      names = Enum.map(disc["tools"], & &1["name"])
+
+      for name <- proactive_tools do
+        refute name in names,
+               "CFT Swarm (#{inspect(project_kind)}) Router must not disclose #{name}"
+
+        refute ToolDisclosure.callable?(disc_ctx, name)
+        refute ToolDisclosure.helpable?(disc_ctx, name)
+      end
+
+      # Direct ToolDisclosure without pre-populated cft_swarm flag falls back to GroupContext.
+      direct_ctx =
+        SalixAgent.TestSupport.with_plugin_projection(%{
+          tenant_id: tenant_id,
+          group_id: group_id
+        })
+
+      direct_disc = ToolDisclosure.materialize_static("router", :external, direct_ctx)
+      direct_disc_ctx = Map.put(direct_ctx, :tool_disclosure, direct_disc)
+
+      for name <- proactive_tools do
+        refute ToolDisclosure.callable?(direct_disc_ctx, name)
+        refute ToolDisclosure.helpable?(direct_disc_ctx, name)
+      end
+    end
+
+    # 5a. Restricted guest policy still blocks all proactive.* tools via GuestPolicy.
+    restricted_guest_ctx =
+      SalixAgent.PolicyDecoder.with_ordinary_defaults(%{
+        guest_policy: :restricted,
+        workspace_kind: "guest"
+      })
+      |> SalixAgent.TestSupport.with_plugin_projection()
+
+    restricted_guest_disc =
+      ToolDisclosure.materialize_static("router", :internal, restricted_guest_ctx)
+
+    restricted_guest_disc_ctx =
+      Map.put(restricted_guest_ctx, :tool_disclosure, restricted_guest_disc)
+
+    restricted_guest_names = Enum.map(restricted_guest_disc["tools"], & &1["name"])
+
+    for name <- proactive_tools do
+      refute name in restricted_guest_names
+      refute ToolDisclosure.callable?(restricted_guest_disc_ctx, name)
+      refute ToolDisclosure.helpable?(restricted_guest_disc_ctx, name)
+    end
+
+    # 5b. CFT Swarm bridge Group under an isolation policy (e.g. cxo_dreaming_policy: :read_only)
+    # retains cft_swarm: true so direct Proactive.disclosed?/1 calls stay false.
+    iso_tenant_id = SalixAgent.TestSupport.new_tenant_id()
+    iso_group_id = SalixStore.Ids.new_group_id(iso_tenant_id)
+
+    SalixAgent.TestSupport.create_control_group!(iso_group_id, %{
+      "billing_owner" => %{"surface" => "bridge"},
+      "project_kind" => "cxo"
+    })
+
+    %{"agent_id" => dreaming_agent_id} =
+      SalixAgent.TestSupport.create_control_agent_in_group!(iso_tenant_id, iso_group_id, %{
+        "role" => "worker",
+        "purpose" => "cxo_dreaming_worker",
+        "name" => "Dreaming Worker"
+      })
+
+    assert {:ok, iso_cfg} =
+             SalixAgent.RoundConfig.build_runtime_session_config(
+               dreaming_agent_id,
+               "worker",
+               %{retain_round_inputs: true}
+             )
+
+    isolated_group_flags = iso_cfg[:round_inputs][:group_flags]
+    assert isolated_group_flags[:cft_swarm] == true
+    refute SalixAgent.Tools.Proactive.disclosed?(Map.put(isolated_group_flags, :role, "router"))
+  end
+
+  test "Salix internal help and provider_apis_list scope internal manual by role with SalixIM.Provider" do
+    prev_im_provider = SystemsRuntime.get_env(:salix_agent, :im_provider_mod)
+    SystemsRuntime.put_env(:salix_agent, :im_provider_mod, SalixIM.Provider)
+
+    on_exit(fn ->
+      case prev_im_provider do
+        nil -> SystemsRuntime.delete_env(:salix_agent, :im_provider_mod)
+        val -> SystemsRuntime.put_env(:salix_agent, :im_provider_mod, val)
+      end
+    end)
+
+    tenant_id = SalixAgent.TestSupport.new_tenant_id()
+    group_id = SalixStore.Ids.new_group_id(tenant_id)
+    SalixAgent.TestSupport.create_control_group!(group_id, %{"name" => "Help Scoping Group"})
+
+    %{"agent_id" => router_id} =
+      SalixAgent.TestSupport.create_control_agent_in_group!(tenant_id, group_id, %{
+        "role" => "router",
+        "name" => "Router"
+      })
+
+    %{"agent_id" => worker_id} =
+      SalixAgent.TestSupport.create_control_agent_in_group!(tenant_id, group_id, %{
+        "role" => "worker",
+        "name" => "Worker"
+      })
+
+    assert {:ok, router_cfg} =
+             SalixAgent.RoundConfig.build_runtime_session_config(router_id, "router", %{})
+
+    assert {:ok, worker_cfg} =
+             SalixAgent.RoundConfig.build_runtime_session_config(worker_id, "worker", %{})
+
+    router_ctx = %{
+      agent_id: router_id,
+      tenant_id: tenant_id,
+      group_id: group_id,
+      role: "router",
+      runtime_kind: :internal,
+      tool_disclosure: router_cfg[:tool_disclosure]
+    }
+
+    worker_ctx = %{
+      agent_id: worker_id,
+      tenant_id: tenant_id,
+      group_id: group_id,
+      role: "worker",
+      runtime_kind: :internal,
+      tool_disclosure: worker_cfg[:tool_disclosure]
+    }
+
+    router_help =
+      SalixAgent.Tools.help(%{"tool" => "im_api.internal.task.create"}, router_ctx)
+      |> Jason.decode!()
+
+    assert router_help["input_schema"]["required"] == ["connect_id", "content", "runs_on"]
+    refute Map.has_key?(router_help["input_schema"]["properties"], "dedup_key")
+    refute Map.has_key?(router_help["input_schema"]["properties"], "report_to")
+
+    worker_help =
+      SalixAgent.Tools.help(%{"tool" => "im_api.internal.task.create"}, worker_ctx)
+      |> Jason.decode!()
+
+    assert worker_help["input_schema"]["required"] == ["connect_id", "content"]
+
+    assert Enum.sort(Map.keys(worker_help["input_schema"]["properties"])) ==
+             Enum.sort(~w(connect_id content title runs_on repo model files dedup_key report_to))
+
+    assert get_in(worker_help, [
+             "input_schema",
+             "properties",
+             "runs_on",
+             "properties"
+           ]) == %{"kind" => %{"type" => "string", "enum" => ["sandbox", "salix"]}}
+
+    worker_listed =
+      SalixAgent.Tools.ImRouter.provider_apis_list(%{"provider" => "internal"}, worker_ctx)
+      |> Jason.decode!()
+
+    worker_op_ids = Enum.map(worker_listed["apis"], & &1["operation_id"])
+    refute "im_api.internal.apps.create" in worker_op_ids
+    refute "im_api.internal.task.update" in worker_op_ids
+    assert "im_api.internal.task.create" in worker_op_ids
+    assert "im_api.internal.task.keepalive" in worker_op_ids
+
+    router_listed =
+      SalixAgent.Tools.ImRouter.provider_apis_list(%{"provider" => "internal"}, router_ctx)
+      |> Jason.decode!()
+
+    router_ops_by_id = Map.new(router_listed["apis"], &{&1["operation_id"], &1})
+    assert Map.has_key?(router_ops_by_id, "im_api.internal.apps.create")
+    assert router_ops_by_id["im_api.internal.task.update"]["router_only"] == true
+    refute Map.has_key?(router_ops_by_id, "im_api.internal.task.keepalive")
+
+    # 1. Agent-scoped router ctx without explicit :role must not be re-filtered as worker.
+    assert is_map(
+             SalixAgent.Tools.ImRouter.builtin_help_entry("im_api.internal.task.update", %{
+               agent_id: router_id
+             })
+           )
+
+    router_help_no_role =
+      SalixAgent.Tools.help(%{"tool" => "im_api.internal.task.update"}, %{
+        agent_id: router_id,
+        tool_disclosure: router_cfg[:tool_disclosure]
+      })
+      |> Jason.decode!()
+
+    assert is_map(router_help_no_role["input_schema"])
+
+    router_listed_no_role =
+      SalixAgent.Tools.ImRouter.provider_apis_list(%{"provider" => "internal"}, %{
+        agent_id: router_id
+      })
+      |> Jason.decode!()
+
+    router_no_role_ops_by_id = Map.new(router_listed_no_role["apis"], &{&1["operation_id"], &1})
+    assert router_no_role_ops_by_id["im_api.internal.task.update"]["router_only"] == true
+    assert Map.has_key?(router_no_role_ops_by_id, "im_api.internal.apps.create")
+    refute Map.has_key?(router_no_role_ops_by_id, "im_api.internal.task.keepalive")
+
+    # 2. Agent-scoped worker ctx without explicit :role hides router-only and disallowed ops.
+    assert is_nil(
+             SalixAgent.Tools.ImRouter.builtin_help_entry("im_api.internal.task.update", %{
+               agent_id: worker_id
+             })
+           )
+
+    assert is_nil(
+             SalixAgent.Tools.ImRouter.builtin_help_entry("im_api.internal.apps.create", %{
+               agent_id: worker_id
+             })
+           )
+
+    worker_listed_no_role =
+      SalixAgent.Tools.ImRouter.provider_apis_list(%{"provider" => "internal"}, %{
+        agent_id: worker_id
+      })
+      |> Jason.decode!()
+
+    worker_no_role_op_ids = Enum.map(worker_listed_no_role["apis"], & &1["operation_id"])
+    refute "im_api.internal.task.update" in worker_no_role_op_ids
+    refute "im_api.internal.apps.create" in worker_no_role_op_ids
+
+    # 3. Padded " internal " provider input trims to canonical "internal" without leaking router ops.
+    worker_listed_padded =
+      SalixAgent.Tools.ImRouter.provider_apis_list(%{"provider" => " internal "}, worker_ctx)
+      |> Jason.decode!()
+
+    assert worker_listed_padded == worker_listed
+    assert worker_listed_padded["provider"] == "internal"
+
+    assert is_nil(
+             SalixAgent.Tools.ImRouter.builtin_help_entry(
+               "im_api. internal .task.update",
+               router_ctx
+             )
+           )
+  end
 end

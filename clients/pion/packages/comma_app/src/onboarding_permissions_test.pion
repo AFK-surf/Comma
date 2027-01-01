@@ -1,0 +1,352 @@
+// The onboarding's grants card (PermissionsPanel.tsx, permissionsStep.test.tsx): each state of a row, and every way a
+// grant waited for stops being waited for.
+
+import "comma_app_state"
+import "comma_i18n"
+import "comma_ui"
+import "signals"
+import "ui"
+import "view"
+
+// (the card alone, over a host that says each Allow opened as `opens` says; `up` puts it away)
+struct GrantCard {
+  t : ui::Tester
+  m : comma_app_state::AppModel
+  asked : Array[String]
+  mut reads : Int
+  mut opens : Bool
+  up : signals::Signal[Bool]
+  done : Array[comma_app_state::OnboardingResult]
+}
+
+let grants_unasked : comma_app_state::HostPermissions = comma_app_state::HostPermissions::{ ..comma_app_state::host_permissions_default, available: true }
+
+fn grant_card(start~ : comma_app_state::HostPermissions = grants_unasked) -> GrantCard {
+  set_locale(comma_i18n::Locale::En)
+  comma_ui::set_dark(Some(false))
+  let m = comma_app_state::AppModel::new(route=comma_app_state::Route::Home, platform=comma_app_state::Platform::MacOS, tasks=[])
+  let up = signals::signal(true)
+  let done : Array[comma_app_state::OnboardingResult] = []
+  m.act(comma_app_state::AppAction::HostPermissionsLoaded(start))
+  let t = ui::Tester::tree(fn(root : view::View) {
+    root.show(fn() { up.get() }, fn(slot : view::View) {
+      let _ = slot.width(view::Live::Is(Some(480.0)))
+      desktop_card_permissions(slot, m, fn() { "Nova" }, "", fn() { false }, fn(_v : view::View) { () }, fn(r : comma_app_state::OnboardingResult, _w : Option[String]) { done.push(r) })
+    })
+  }, w=640.0, h=480.0, theme=comma_ui::ui_theme, platform=0)
+  let g = GrantCard::{ t, m, asked: [], reads: 0, opens: true, up, done }
+  m.on_effect(fn(e : comma_app_state::Effect) {
+    match e {
+      comma_app_state::Effect::RequestHostPermission(id) => {
+        g.asked.push(id)
+        let _ = m.dispatch(comma_app_state::AppAction::HostPermissionAsked(id, g.opens))
+      }
+      comma_app_state::Effect::ReadHostPermissions => g.reads = g.reads + 1
+      _ => ()
+    }
+  })
+  t.app_state(true, true)
+  t.run_for(600.0)
+  // (the card's own first read: grants_read_test.pion)
+  g.reads = 0
+  g
+}
+
+fn GrantCard::says(self : GrantCard, hp : comma_app_state::HostPermissions) -> Unit {
+  self.m.act(comma_app_state::AppAction::HostPermissionsLoaded(hp))
+  self.t.run_for(300.0)
+}
+
+fn GrantCard::allow(self : GrantCard, title : String) -> Unit {
+  self.t.click(view::Role::Button, label=msg("onboarding_permissions_allow_named", args=[("permission", msg(title))]))
+  self.t.run_for(300.0)
+}
+
+fn GrantCard::offers(self : GrantCard, title : String) -> Bool {
+  self.t.query(view::Role::Button, label=msg("onboarding_permissions_allow_named", args=[("permission", msg(title))])) is Some(_)
+}
+
+fn GrantCard::waits(self : GrantCard) -> Bool {
+  self.t.query(view::Role::Status, label=msg("onboarding_permissions_waiting")) is Some(_)
+}
+
+fn GrantCard::allowed(self : GrantCard) -> Bool {
+  self.t.query(view::Role::Status, label=msg("onboarding_permissions_allowed")) is Some(_)
+}
+
+fn GrantCard::settings(self : GrantCard) -> Bool {
+  self.t.query(view::Role::Button, label=msg("onboarding_permissions_open_settings")) is Some(_)
+}
+
+// (how many times `key`'s words are seen, and in which ink)
+fn GrantCard::seen(self : GrantCard, key : String) -> Array[Int64] {
+  let out : Array[Int64] = []
+  for d in self.t.drawn() {
+    if d.words == msg(key) && d.alpha > 0.05 {
+      out.push(d.ink)
+    }
+  }
+  out
+}
+
+fn GrantCard::wrong(self : GrantCard, key : String) -> Int {
+  let inks = self.seen(key)
+  for i in inks {
+    debug_assert(i == signals::untracked(fn() { comma_ui::colors().text_error_primary }), "said in the error's red")
+  }
+  debug_assert((self.t.query(view::Role::Status, label=msg(key)) is Some(_)) == (inks.length() > 0), "and read out")
+  inks.length()
+}
+
+let ax : String = "onboarding_permissions_accessibility"
+let sr : String = "onboarding_permissions_screen_recording"
+let nt : String = "onboarding_permissions_notifications"
+
+test "P-607 grants: nothing is offered before the system's first answer; then Allow, or Allowed" {
+  let checking = comma_app_state::PermStatus::PermChecking
+  let g = grant_card(start=comma_app_state::HostPermissions::{ ..grants_unasked, accessibility: checking, screen_recording: checking, notifications: checking })
+  debug_assert(g.seen("onboarding_permissions_allow").length() == 0 && g.seen("onboarding_permissions_allowed").length() == 0 && g.seen("onboarding_permissions_open_settings").length() == 0, "the right side is empty")
+  debug_assert(!g.offers(ax) && !g.offers(sr) && !g.offers(nt) && !g.waits(), "nor anything to press")
+  debug_assert(g.seen(ax).length() == 1 && g.seen("onboarding_permissions_accessibility_description").length() == 1, "the row itself is there")
+  debug_assert(g.t.query(view::Role::Button, label=msg("onboarding_skip_for_now")) is Some(_), "and can be skipped")
+  g.says(comma_app_state::HostPermissions::{ ..grants_unasked, accessibility: comma_app_state::PermStatus::PermGranted })
+  debug_assert(!g.offers(ax) && g.allowed() && g.offers(sr) && g.offers(nt) && g.seen("onboarding_permissions_allow").length() == 2, "answered: what is left is offered")
+  g.t.dispose()
+  // (a host that never said it has these grants)
+  let g = grant_card(start=comma_app_state::host_permissions_default)
+  debug_assert(!g.offers(ax) && !g.offers(nt), "no host: nothing")
+  g.t.dispose()
+}
+
+test "P-607 grants: Allow turns until the grant is given, and takes no second press" {
+  let g = grant_card()
+  g.allow(ax)
+  debug_assert(g.asked == ["accessibility"] && g.waits() && g.offers(ax), "asked, the row waits")
+  debug_assert(g.seen("onboarding_permissions_allow").length() == 2, "the mark in its label's place")
+  g.allow(ax)
+  debug_assert(g.asked.length() == 1, "a press while it waits does nothing")
+  g.says(comma_app_state::HostPermissions::{ ..grants_unasked, accessibility: comma_app_state::PermStatus::PermGranted })
+  debug_assert(!g.waits() && g.allowed() && !g.offers(ax), "given: Allowed")
+  g.t.run_for(200000.0)
+  debug_assert(g.reads == 0, "and no timer left")
+  g.t.dispose()
+}
+
+test "P-607 grants: back in Comma the wait ends once the grant was read again, given or not" {
+  let g = grant_card()
+  g.allow(ax)
+  g.t.app_state(true, false)
+  g.t.run_for(20000.0)
+  debug_assert(g.waits() && g.reads == 0, "away in System Settings: it waits")
+  g.t.app_state(true, true)
+  g.t.run_for(200.0)
+  debug_assert(g.reads == 1 && g.waits(), "back: read again, waited for till that says")
+  g.t.run_for(900.0)
+  debug_assert(!g.waits() && g.offers(ax) && g.seen("onboarding_permissions_allow").length() == 3, "not given: Allow again")
+  debug_assert(g.wrong("onboarding_permissions_open_failed") == 0, "nothing went wrong")
+  // (a second time, given while away)
+  g.allow(ax)
+  debug_assert(g.asked.length() == 2 && g.waits(), "asked again")
+  g.t.app_state(true, false)
+  g.t.run_for(1000.0)
+  g.t.app_state(true, true)
+  g.t.run_for(200.0)
+  g.says(comma_app_state::HostPermissions::{ ..grants_unasked, accessibility: comma_app_state::PermStatus::PermGranted })
+  debug_assert(!g.waits() && g.allowed(), "given: Allowed")
+  g.t.dispose()
+}
+
+test "P-607 grants: a window hidden and shown again ends the wait too, focused or not" {
+  let g = grant_card()
+  g.allow(sr)
+  g.t.app_state(false, false)
+  g.t.run_for(1000.0)
+  g.t.app_state(true, false)
+  g.t.run_for(1500.0)
+  debug_assert(g.reads == 1 && !g.waits() && g.offers(sr), "shown again: read, and offered again")
+  g.t.dispose()
+}
+
+test "P-607 grants: a new Allow waits for its own return, with what waited before it" {
+  let g = grant_card()
+  g.allow(ax)
+  g.t.app_state(true, false)
+  g.t.run_for(1000.0)
+  g.t.app_state(true, true)
+  g.t.run_for(100.0)
+  g.allow(sr)
+  g.t.run_for(3000.0)
+  debug_assert(g.waits() && g.seen("onboarding_permissions_allow").length() == 1, "both wait: the first return does not end the second flow")
+  g.t.app_state(true, false)
+  g.t.run_for(1000.0)
+  g.t.app_state(true, true)
+  g.t.run_for(1200.0)
+  debug_assert(!g.waits() && g.seen("onboarding_permissions_allow").length() == 3, "back from it: both offered again")
+  g.t.dispose()
+}
+
+test "P-607 grants: an Allow that opened nothing stops at once and says so, until the next" {
+  let g = grant_card()
+  g.opens = false
+  g.allow(sr)
+  debug_assert(!g.waits() && g.offers(sr) && g.wrong("onboarding_permissions_open_failed") == 1, "said in the description's place, Allow again")
+  debug_assert(g.seen("onboarding_permissions_screen_recording_description").length() == 0 && g.seen("onboarding_permissions_accessibility_description").length() == 1, "that row's alone")
+  // (the same answer again)
+  g.allow(sr)
+  debug_assert(!g.waits() && g.wrong("onboarding_permissions_open_failed") == 1 && g.asked.length() == 2, "failed twice: not waited for either")
+  // (another row's failure takes its place)
+  g.allow(ax)
+  debug_assert(g.wrong("onboarding_permissions_open_failed") == 1 && g.seen("onboarding_permissions_screen_recording_description").length() == 1, "the last one says it")
+  g.opens = true
+  g.allow(ax)
+  debug_assert(g.waits() && g.wrong("onboarding_permissions_open_failed") == 0, "opened: the words are the row's own again")
+  g.opens = false
+  g.allow(sr)
+  debug_assert(g.waits() && g.wrong("onboarding_permissions_open_failed") == 1 && g.seen("onboarding_permissions_allow").length() == 2, "one failing leaves the other waiting")
+  g.t.app_state(true, false)
+  g.t.app_state(true, true)
+  g.t.run_for(1500.0)
+  debug_assert(!g.waits(), "which its return ends")
+  debug_assert(g.wrong("onboarding_permissions_open_failed") == 1, "what failed is still said")
+  g.opens = true
+  g.allow(sr)
+  g.t.app_state(true, false)
+  g.t.app_state(true, true)
+  g.t.run_for(1500.0)
+  debug_assert(!g.waits() && g.wrong("onboarding_permissions_open_failed") == 0, "opened since and back from it, not given: the old failure is not said again")
+  g.t.dispose()
+}
+
+test "P-607 grants: with nothing else to end it, the wait ends by itself" {
+  let g = grant_card()
+  g.allow(ax)
+  g.t.run_for(perm_wait_limit_ms - 2000.0)
+  debug_assert(g.waits() && g.reads == 0, "still waited for")
+  g.t.run_for(2500.0)
+  debug_assert(!g.waits() && g.reads == 1 && g.offers(ax), "read once more, Allow again")
+  g.allow(ax)
+  debug_assert(g.asked.length() == 2 && g.waits(), "which asks again")
+  g.t.dispose()
+}
+
+test "P-607 grants: the card put away while it waits leaves nothing behind" {
+  let g = grant_card()
+  g.allow(ax)
+  g.up.set(false)
+  g.t.run_for(300.0)
+  g.t.app_state(true, false)
+  g.t.app_state(true, true)
+  g.t.run_for(perm_wait_limit_ms + 5000.0)
+  debug_assert(g.reads == 0 && !g.waits(), "no timer, no read of its own")
+  g.up.set(true)
+  g.t.run_for(600.0)
+  debug_assert(!g.waits() && g.offers(ax), "made again: Allow")
+  // (closed with the window)
+  g.allow(ax)
+  g.t.dispose()
+}
+
+test "P-607 grants: notifications answer without leaving Comma: allowed, or refused to System Settings" {
+  let g = grant_card()
+  g.allow(nt)
+  debug_assert(g.asked == ["notifications"] && g.waits(), "the system's prompt is up")
+  g.says(comma_app_state::HostPermissions::{ ..grants_unasked, notifications: comma_app_state::PermStatus::PermDenied })
+  debug_assert(!g.waits() && !g.offers(nt) && g.settings() && g.wrong("onboarding_permissions_open_failed") == 0, "refused: only System Settings changes it")
+  g.t.click(view::Role::Button, label=msg("onboarding_permissions_open_settings"))
+  g.t.run_for(300.0)
+  debug_assert(g.asked == ["notifications", "notifications"] && !g.waits() && g.settings(), "opened, not waited for")
+  g.opens = false
+  g.t.click(view::Role::Button, label=msg("onboarding_permissions_open_settings"))
+  g.t.run_for(300.0)
+  debug_assert(g.wrong("onboarding_permissions_open_failed") == 1 && g.settings(), "not opened: said")
+  g.says(comma_app_state::HostPermissions::{ ..grants_unasked, notifications: comma_app_state::PermStatus::PermGranted })
+  debug_assert(g.allowed() && !g.settings() && g.wrong("onboarding_permissions_open_failed") == 0, "allowed there")
+  g.t.dispose()
+}
+
+test "P-607 grants: refused Accessibility and Screen Recording are still asked by Allow" {
+  let denied = comma_app_state::PermStatus::PermDenied
+  let g = grant_card(start=comma_app_state::HostPermissions::{ ..grants_unasked, accessibility: denied, screen_recording: denied })
+  debug_assert(g.offers(ax) && g.offers(sr) && !g.settings(), "Allow, never System Settings")
+  g.allow(ax)
+  debug_assert(g.waits(), "waited for as the first time")
+  g.t.dispose()
+}
+
+test "P-607 grants: one that cannot be read says so in red: Allow stays, System Settings for notifications" {
+  let unreadable = comma_app_state::PermStatus::PermUnreadable
+  let g = grant_card(start=comma_app_state::HostPermissions::{ ..grants_unasked, accessibility: unreadable, screen_recording: unreadable, notifications: unreadable })
+  debug_assert(g.wrong("onboarding_permissions_unreadable") == 3, "each row says it")
+  debug_assert(g.offers(ax) && g.offers(sr) && !g.offers(nt) && g.settings(), "the right side as Electron's")
+  g.opens = false
+  g.allow(ax)
+  debug_assert(g.wrong("onboarding_permissions_open_failed") == 1 && g.wrong("onboarding_permissions_unreadable") == 2, "an Allow that opened nothing says that instead")
+  g.says(grants_unasked)
+  debug_assert(g.wrong("onboarding_permissions_unreadable") == 0, "read: its own words again")
+  g.t.dispose()
+}
+
+test "P-607 grants: skipped until every grant is allowed; a row that settles hands the focus on" {
+  let yes = comma_app_state::PermStatus::PermGranted
+  let g = grant_card(start=comma_app_state::HostPermissions::{ ..grants_unasked, accessibility: yes, screen_recording: yes })
+  debug_assert(g.t.query(view::Role::Button, label=msg("onboarding_continue")) is None, "two of three: not Continue")
+  // (reached and pressed by the keys, as a pointer's press leaves the focus where it is)
+  let name = msg("onboarding_permissions_allow_named", args=[("permission", msg(nt))])
+  for _i in 0..<8 {
+    if !g.t.focus_said().contains(name) {
+      g.t.key(ui::key_tab)
+      g.t.run_for(20.0)
+    }
+  }
+  g.t.key(ui::key_enter)
+  g.t.run_for(300.0)
+  debug_assert(g.asked == ["notifications"] && g.waits() && g.t.focus_said().contains(name), "pressed, the button keeps the focus while it waits: " + g.t.focus_said())
+  g.says(comma_app_state::HostPermissions::{ ..grants_unasked, accessibility: yes, screen_recording: yes, notifications: yes })
+  debug_assert(g.t.focus_said().contains(msg("onboarding_continue")), "handed to Continue: " + g.t.focus_said())
+  g.t.click(view::Role::Button, label=msg("onboarding_continue"))
+  g.t.run_for(100.0)
+  debug_assert(g.done == [comma_app_state::OnboardingResult::Permissions(3, 3, true, [])], "all three told")
+  g.t.dispose()
+  let g = grant_card(start=comma_app_state::HostPermissions::{ ..grants_unasked, accessibility: yes })
+  g.t.click(view::Role::Button, label=msg("onboarding_skip_for_now"))
+  g.t.run_for(100.0)
+  debug_assert(g.done == [comma_app_state::OnboardingResult::Permissions(1, 3, false, ["screenRecording", "notifications"])], "skipped: what is missing told")
+  g.t.dispose()
+}
+
+test "P-607 grants: a row's words keep their room as its right side changes" {
+  let g = grant_card()
+  let room = fn() {
+    let mut w = 0.0
+    for d in g.t.drawn() {
+      if d.words == msg("onboarding_permissions_accessibility_description") || d.words == msg("onboarding_permissions_notifications_description", args=[("name", "Nova")]) {
+        w = w + d.w
+      }
+    }
+    w
+  }
+  let before = room()
+  let yes = comma_app_state::PermStatus::PermGranted
+  g.says(comma_app_state::HostPermissions::{ ..grants_unasked, accessibility: yes, notifications: comma_app_state::PermStatus::PermDenied })
+  let after = room()
+  debug_assert(before > 0.0 && before == after, "\{before} \{after}")
+  g.t.dispose()
+}
+
+test "P-607 grants: what a row does not offer cannot be reached by the keys" {
+  let yes = comma_app_state::PermStatus::PermGranted
+  let g = grant_card(start=comma_app_state::HostPermissions::{ ..grants_unasked, accessibility: yes, screen_recording: yes, notifications: comma_app_state::PermStatus::PermDenied })
+  let reached : Array[String] = []
+  for _i in 0..<8 {
+    g.t.key(ui::key_tab)
+    g.t.run_for(20.0)
+    let at = g.t.focus_said()
+    if !reached.contains(at) {
+      reached.push(at)
+    }
+  }
+  let all = reached.join(" / ")
+  debug_assert(all.contains(msg("onboarding_permissions_open_settings")) && all.contains(msg("onboarding_skip_for_now")), all)
+  debug_assert(!all.contains(msg("onboarding_permissions_allow_named", args=[("permission", "")]).trim().to_string()), "an allowed or refused row's Allow is gone: " + all)
+  g.t.dispose()
+}

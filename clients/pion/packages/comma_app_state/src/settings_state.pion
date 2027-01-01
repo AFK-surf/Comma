@@ -834,6 +834,8 @@ pub struct SettingsFeed {
   // choice differs.
   mesh_at_launch : String
   profiles_loading : Bool
+  // What came of a `FindProfile`: its number and the profile, as `models` has it now ("" none, or not read).
+  profile_found : Option[(Int, String)]
   redeemed : Bool
   quote : Option[PlanQuote]
   // The app's channel (production, staging, development): where Comma for Teams is bought.
@@ -972,6 +974,7 @@ pub let settings_feed_empty : SettingsFeed = SettingsFeed::{
   meeting_bot_failed: false,
   mesh_at_launch: "",
   profiles_loading: false,
+  profile_found: None,
   redeemed: false,
   quote: None,
   channel: "production",
@@ -1104,6 +1107,9 @@ pub enum SettingsCmd {
   MoreShared
   // The next page of profiles (`models.moreProfiles`).
   MoreProfiles
+  // A profile to sign in again read again and looked for (`models.findProfile`): the ask's number, its workspace, the
+  // profile ("" the first of the source that was signed out), the source.
+  FindProfile(Int, String, String, String)
   SetBriefing(String, String)
   // The owner's automatic proactive messages on or off (`proactive.set`); `proactive` is busy meanwhile.
   SetProactive(Bool)

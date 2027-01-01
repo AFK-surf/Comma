@@ -46,6 +46,18 @@ pub fn task_files_path(group : String, cursor : Option[String]) -> String {
   }
 }
 
+/// `/v1/comma/me/synchronicity/status`: workspace Synchronicity network state and optional `org_slug`.
+pub struct SynchronicityStatus {
+  pub status : String
+  pub org_slug : String
+}
+
+pub fn decode_synchronicity_status(v : json::Json) -> SynchronicityStatus {
+  let status = v.get_str("status").unwrap_or("")
+  let org_slug = v.get_str("org_slug").unwrap_or("")
+  SynchronicityStatus::{ status, org_slug }
+}
+
 // `hostedTreeSchema` (drive/index.ts:90).
 pub struct DriveTreeEntry {
   pub path : String

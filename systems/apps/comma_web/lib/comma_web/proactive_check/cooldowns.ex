@@ -10,7 +10,14 @@ defmodule CommaWeb.ProactiveCheck.Cooldowns do
 
   alias Comma.{MemberSourceItems, Repo}
   alias Comma.Data.RecommendationProfile
-  alias CommaWeb.{ProactiveSourceError, RecommendationRenderer, RecommendationRuntime}
+
+  alias CommaWeb.{
+    ProactiveModel,
+    ProactiveSourceError,
+    RecommendationRenderer,
+    RecommendationRuntime
+  }
+
   alias SalixAgent.AccountPool
 
   # Worker name stored in `oban_jobs.worker`. Always refers to the Oban worker
@@ -42,6 +49,9 @@ defmodule CommaWeb.ProactiveCheck.Cooldowns do
     subscription_quota_exhausted
     quota_exhausted
     subscription_accounts_unavailable
+    subscription_accounts_cooling
+    subscription_refresh_unavailable
+    subscription_rate_limited
     model_unavailable
   )
   @provider_cancel_resume_clear %{
@@ -189,18 +199,22 @@ defmodule CommaWeb.ProactiveCheck.Cooldowns do
 
   @doc false
   def billing_recovery(workspace) when is_map(workspace) do
-    llm_result = resolve_router_llm(workspace)
+    case resolve_router_choice_and_llm(workspace) do
+      {:ok, %{"kind" => "catalog", "platform" => true}, llm_opts} ->
+        platform_billing_recovery(workspace, {:ok, llm_opts})
 
-    case llm_result do
-      {:ok, llm_opts} ->
+      {:ok, %{"kind" => "catalog"} = model, llm_opts} ->
+        catalog_billing_recovery(workspace, model, llm_opts)
+
+      {:ok, _model, llm_opts} ->
         if SalixAgent.LLMMetering.tenant_funded_route?(llm_opts) do
           :ok
         else
-          platform_billing_recovery(workspace, llm_result)
+          platform_billing_recovery(workspace, {:ok, llm_opts})
         end
 
-      _ ->
-        platform_billing_recovery(workspace, llm_result)
+      :error ->
+        platform_billing_recovery(workspace, :error)
     end
   rescue
     exception -> {:error, {:billing_check_unavailable, exception.__struct__}}
@@ -210,15 +224,106 @@ defmodule CommaWeb.ProactiveCheck.Cooldowns do
 
   def billing_recovery(_workspace), do: {:error, :workspace_unavailable}
 
-  defp resolve_router_llm(workspace) do
+  defp resolve_router_choice_and_llm(workspace) do
     with agent_id when is_binary(agent_id) and agent_id != "" <- workspace["router_agent_id"],
          tenant_id when is_binary(tenant_id) and tenant_id != "" <- workspace["salix_tenant_id"],
-         {:ok, model} <- RecommendationRuntime.model(agent_id) do
-      SalixAgent.ModelChoice.resolve_llm(model, tenant_id)
+         {:ok, model} <- RecommendationRuntime.model(agent_id),
+         {:ok, llm_opts} <- SalixAgent.ModelChoice.resolve_llm(model, tenant_id) do
+      {:ok, model, llm_opts}
     else
       _ -> :error
     end
   end
+
+  defp catalog_billing_recovery(workspace, model, _llm_opts) do
+    tenant_id = workspace["salix_tenant_id"]
+    pool_connected? = is_binary(tenant_id) and AccountPool.connection(tenant_id) == :ok
+
+    cond do
+      pool_connected? and AccountPool.choice_dispatchable?(tenant_id, model) ->
+        :ok
+
+      ProactiveModel.fallback_eligible?(workspace, model) ->
+        if pool_connected? and
+             AccountPool.fallback_subscription_model(tenant_id, [model["model"]]) != :none do
+          :ok
+        else
+          case ProactiveModel.free_router_candidate(workspace) do
+            {:ok, free_choice} ->
+              if free_router_admitted?(workspace, free_choice) do
+                :ok
+              else
+                {:error, {:provider_unavailable, "subscription_accounts_unavailable", nil}}
+              end
+
+            :none ->
+              {:error, {:provider_unavailable, "subscription_accounts_unavailable", nil}}
+          end
+        end
+
+      true ->
+        {:error, {:provider_unavailable, "subscription_accounts_unavailable", nil}}
+    end
+  end
+
+  @doc false
+  def free_router_admitted?(workspace, free_choice)
+      when is_map(workspace) and is_map(free_choice) do
+    {_require?, clean_choice} = ProactiveModel.unwrap_free_router_fallback(free_choice)
+
+    with group_id when is_binary(group_id) and group_id != "" <-
+           workspace["default_group_id"] || workspace["salix_group_id"],
+         tenant_id when is_binary(tenant_id) and tenant_id != "" <- workspace["salix_tenant_id"],
+         {:ok, llm_opts} <- SalixAgent.ModelChoice.resolve_llm(clean_choice, tenant_id),
+         {:ok, group} <- SalixAgent.GroupContext.get(group_id, tenant_id),
+         true <- group["project_kind"] != "privacy",
+         %{} = raw_billing <- group["billing_owner"],
+         billing = RecommendationRenderer.ensure_billing_tenant_id(raw_billing, tenant_id),
+         account_id when is_binary(account_id) and account_id != "" <-
+           billing["billing_account_id"] || billing[:billing_account_id] do
+      base_fact = %{
+        request_id: "req-" <> Base.encode16(SystemsRuntime.Proc.random_bytes(16), case: :lower),
+        billing_account_id: account_id,
+        billing_context: billing,
+        entrypoint: "proactive_billing_recheck",
+        actor_type: "system",
+        estimated_credits: 1,
+        salix_agent_id: workspace["router_agent_id"],
+        session_id: workspace["id"],
+        model_purpose: :proactive,
+        credential_scope: "platform",
+        tenant_account_pool: false,
+        platform_route: AccountPool.platform_route?(llm_opts),
+        catalog_model: llm_opts["catalog_model"] || llm_opts[:catalog_model]
+      }
+
+      case extract_provider_sku(llm_opts) do
+        {:ok, provider, sku} ->
+          fact = Map.merge(base_fact, %{provider: provider, sku: sku, model: sku})
+
+          case SalixAgent.LLMMetering.before_llm_call(fact) do
+            {:ok, %{} = decision} ->
+              (Map.get(decision, :allowed?) == true or Map.get(decision, "allowed?") == true) and
+                (Map.get(decision, :billing_exemption) == "free_router_model" or
+                   Map.get(decision, "billing_exemption") == "free_router_model")
+
+            _ ->
+              false
+          end
+
+        :error ->
+          false
+      end
+    else
+      _ -> false
+    end
+  rescue
+    _ -> false
+  catch
+    :exit, _ -> false
+  end
+
+  def free_router_admitted?(_workspace, _free_choice), do: false
 
   defp platform_billing_recovery(workspace, llm_result) do
     with group_id when is_binary(group_id) and group_id != "" <- workspace["default_group_id"],
@@ -578,8 +683,6 @@ defmodule CommaWeb.ProactiveCheck.Cooldowns do
       is_catalog? =
         match?(%{"kind" => "catalog", "model" => m} when is_binary(m), current_model)
 
-      pool_connected? = is_catalog? and AccountPool.connection(tenant_id) == :ok
-
       recoverable_reason? =
         is_nil(cancel_reason) or
           recoverable_subscription_reason?(cancel_reason) or
@@ -590,15 +693,20 @@ defmodule CommaWeb.ProactiveCheck.Cooldowns do
           if current_model["platform"] == true do
             true
           else
-            pool_connected? and catalog_or_fallback_ready?(tenant_id, current_model)
+            catalog_or_fallback_ready?(workspace, tenant_id, current_model)
           end
 
         switched? ->
           true
 
-        pool_connected? and recoverable_reason? and
+        is_catalog? and recoverable_reason? and
             not pinned_api_key_choice?(tenant_id, current_model) ->
-          subscription_or_fallback_ready?(tenant_id, current_model, failed_fallback_model)
+          subscription_or_fallback_ready?(
+            workspace,
+            tenant_id,
+            current_model,
+            failed_fallback_model
+          )
 
         true ->
           false
@@ -632,25 +740,45 @@ defmodule CommaWeb.ProactiveCheck.Cooldowns do
     _ -> false
   end
 
-  defp catalog_or_fallback_ready?(tenant_id, current_model) do
-    model_id = current_model["model"]
-
-    AccountPool.choice_dispatchable?(tenant_id, current_model) or
-      (fallback_eligible_choice?(current_model) and
-         AccountPool.fallback_subscription_model(tenant_id, [model_id]) != :none)
+  defp catalog_or_fallback_ready?(workspace, tenant_id, current_model) do
+    subscription_or_fallback_ready?(workspace, tenant_id, current_model, nil)
   end
 
-  defp subscription_or_fallback_ready?(tenant_id, current_model, failed_fallback_model) do
+  defp subscription_or_fallback_ready?(workspace, tenant_id, current_model, failed_fallback_model) do
     model_id = current_model["model"]
+    pool_connected? = AccountPool.connection(tenant_id) == :ok
 
     exclude =
       [model_id, failed_fallback_model]
       |> Enum.filter(&(is_binary(&1) and &1 != ""))
       |> Enum.uniq()
 
-    AccountPool.choice_dispatchable?(tenant_id, current_model) or
-      (fallback_eligible_choice?(current_model) and
-         AccountPool.fallback_subscription_model(tenant_id, exclude) != :none)
+    cond do
+      pool_connected? and AccountPool.choice_dispatchable?(tenant_id, current_model) ->
+        true
+
+      ProactiveModel.fallback_eligible?(workspace, current_model) ->
+        exclude_catalog = ProactiveModel.exclude_catalog_models(exclude)
+
+        cond do
+          pool_connected? and
+              AccountPool.fallback_subscription_model(tenant_id, exclude_catalog) != :none ->
+            true
+
+          true ->
+            case ProactiveModel.free_router_candidate(workspace) do
+              {:ok, free_choice} ->
+                not ProactiveModel.free_router_excluded?(free_choice, exclude) and
+                  free_router_admitted?(workspace, free_choice)
+
+              :none ->
+                false
+            end
+        end
+
+      true ->
+        false
+    end
   end
 
   defp pinned_api_key_choice?(tenant_id, %{"profile_id" => pin})
@@ -836,10 +964,9 @@ defmodule CommaWeb.ProactiveCheck.Cooldowns do
       end
 
     failed_fallback_model =
-      with %{"model" => failing_id} when is_binary(failing_id) and failing_id != "" <-
-             failing_choice,
-           %{"model" => router_id} when is_binary(router_id) and router_id != failing_id <-
-             router_choice do
+      with failing_id when is_binary(failing_id) and failing_id != "" <-
+             model_choice_identifier(failing_choice),
+           true <- failing_id != model_id do
         failing_id
       else
         _ -> nil
@@ -1221,7 +1348,7 @@ defmodule CommaWeb.ProactiveCheck.Cooldowns do
   def retryable_with_fallback?({:error, :batch_aborted}), do: true
 
   def retryable_with_fallback?({:error, reason}),
-    do: transient_model_error?(reason) or subscription_fallback_reason?(reason)
+    do: subscription_fallback_reason?(reason)
 
   def retryable_with_fallback?(_result), do: false
 

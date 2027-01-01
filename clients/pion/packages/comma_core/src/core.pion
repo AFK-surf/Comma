@@ -731,6 +731,8 @@ pub struct Core {
   live_control : LiveControlState
   // Desktop host-only RPCs & local_file sends (local_station.pion).
   host_rpc : HostRpcState
+  // Whether the host provides a desktop local Drive node (Bridge::on_local_drive).
+  mut has_local_drive : Bool
   // The `client_request_id`s this device's sends went under since the core started (Core::send_id), each with its
   // place in the order they were sent (1 the first): what tells a turn sent here from the same turn read back or synced,
   // and one sent before a view opened from one sent since (Core::sent_order, Core::newest_sent_order).
@@ -955,6 +957,7 @@ pub fn Core::new(info : HostInfo, direct_media~ : Bool = true) -> Core {
     voice_call: new_voice_call_state(info.client_kind == comma_protocol::ClientKind::Electron),
     live_control: new_live_control_state(),
     host_rpc: new_host_rpc_state(),
+    has_local_drive: false,
     sent_ids: Map::new(),
     direct_sends: [],
     client_location: None,
@@ -1340,6 +1343,7 @@ fn Core::on_cmd(self : Core, cmd : CoreCmd) -> Unit {
     CoreCmd::AnswerCaptcha(id, token) => self.answer_captcha(id, token)
     CoreCmd::Extra(x) => self.on_extra_cmd(x)
     CoreCmd::DeviceSetup(x) => self.on_device_setup_cmd(x)
+    CoreCmd::PrewarmHttp => self.emit(Effect::PrewarmHttp)
     CoreCmd::Connector(x) => self.on_conn_cmd(x)
     CoreCmd::ChatMore(x) => self.on_chatx_cmd(x)
     CoreCmd::FollowWorkers(asks) => self.follow_workers(asks.to_array())

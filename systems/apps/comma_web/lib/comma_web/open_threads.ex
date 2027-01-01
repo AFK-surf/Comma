@@ -813,9 +813,15 @@ defmodule CommaWeb.OpenThreads do
   defp closed(workspace, news, tracked, github_evidence, timeout_ms) do
     input = build_verification_input(news, tracked, github_evidence)
 
-    with {:ok, model} <- RecommendationRuntime.model(workspace["router_agent_id"]),
-         {:ok, %{"items" => items}} when is_list(items) <-
-           RecommendationRenderer.open_threads_check(workspace, model, input, timeout_ms) do
+    with {:ok, %{"items" => items}} when is_list(items) <-
+           CommaWeb.ProactiveModel.run_with_fallback(
+             workspace,
+             timeout_ms,
+             fn model, remaining_ms ->
+               RecommendationRenderer.open_threads_check(workspace, model, input, remaining_ms)
+             end,
+             caller: "open_threads_check"
+           ) do
       judged =
         for %{"id" => id, "open" => open} <- items,
             is_boolean(open) and Map.has_key?(news, id),
@@ -844,9 +850,15 @@ defmodule CommaWeb.OpenThreads do
   end
 
   defp extract(workspace, profile, input) do
-    with {:ok, model} <- RecommendationRuntime.model(workspace["router_agent_id"]),
-         {:ok, answer} <-
-           RecommendationRenderer.open_threads(workspace, model, profile, input, @timeout_ms),
+    with {:ok, answer} <-
+           CommaWeb.ProactiveModel.run_with_fallback(
+             workspace,
+             @timeout_ms,
+             fn model, remaining_ms ->
+               RecommendationRenderer.open_threads(workspace, model, profile, input, remaining_ms)
+             end,
+             caller: "open_threads"
+           ),
          {:ok, entries} <- build(answer, input) do
       {:ok, entries, closed_previous(answer, input)}
     end

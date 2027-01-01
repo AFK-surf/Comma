@@ -1107,7 +1107,9 @@ defmodule SalixIM.Provider.Slack.MessageRenderer do
   defp put_initial_options(element, []), do: Map.delete(element, "initial_options")
   defp put_initial_options(element, options), do: Map.put(element, "initial_options", options)
 
-  defp validate_markdown_limit(blocks) do
+  @doc false
+  @spec validate_markdown_limit([map()]) :: :ok | {:error, :markdown_too_long}
+  def validate_markdown_limit(blocks) do
     length =
       blocks
       |> Enum.filter(&(&1["type"] == "markdown"))

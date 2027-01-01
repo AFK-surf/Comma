@@ -5244,6 +5244,84 @@ defmodule CommaWeb.RecommendationMemberSourceTest do
     assert t2 - t1 >= 1_000
   end
 
+  test "RecommendationMemberRead.request honors Retry-After within budget and skips retry when Retry-After exceeds remaining budget" do
+    {:ok, agent} = Agent.start_link(fn -> [] end)
+
+    # 1. Retry-After: 2s within 10s budget sleeps full 2,000ms and retries once.
+    deadline = CommaWeb.RecommendationMemberRead.deadline(10_000)
+
+    assert {:ok, :recovered_after_2s} =
+             CommaWeb.RecommendationMemberRead.request(deadline, fn ->
+               started = SystemsClock.monotonic_time(:millisecond)
+
+               attempt =
+                 Agent.get_and_update(agent, fn calls ->
+                   n = length(calls) + 1
+                   {n, calls}
+                 end)
+
+               finished = SystemsClock.monotonic_time(:millisecond)
+               Agent.update(agent, &(&1 ++ [{started, finished}]))
+
+               if attempt == 1,
+                 do: {:error, {:http, 429, 2_000}},
+                 else: {:ok, :recovered_after_2s}
+             end)
+
+    assert [{_s1, e1}, {s2, _e2}] = Agent.get(agent, & &1)
+    assert s2 - e1 >= 2_000
+
+    # 2. Retry-After: 35s exceeds remaining 10s budget -> returns original 3-tuple immediately without sleeping.
+    Agent.update(agent, fn _ -> [] end)
+    t_before = SystemsClock.monotonic_time(:millisecond)
+    short_deadline = CommaWeb.RecommendationMemberRead.deadline(10_000)
+
+    assert {:error, {:http, 429, 35_000}} =
+             CommaWeb.RecommendationMemberRead.request(short_deadline, fn ->
+               Agent.update(agent, &(&1 ++ [:called]))
+               {:error, {:http, 429, 35_000}}
+             end)
+
+    t_after = SystemsClock.monotonic_time(:millisecond)
+    assert Agent.get(agent, & &1) == [:called]
+    assert t_after - t_before < 500
+
+    # 3. retry_after_ms clamps > 60s to 60_000 and returns nil for non-429.
+    assert CommaWeb.RecommendationMemberRead.retry_after_ms({:http, 429, 120_000}) == 60_000
+
+    assert CommaWeb.RecommendationMemberRead.retry_after_ms({:member_provider_http, 429, 4_000}) ==
+             4_000
+
+    assert CommaWeb.RecommendationMemberRead.retry_after_ms({:http, 429}) == nil
+    assert CommaWeb.RecommendationMemberRead.retry_after_ms({:http, 500}) == nil
+    assert CommaWeb.RecommendationMemberRead.transient?({:member_provider_http, 429, 3_000})
+
+    # 4. Retry-After < 1s still respects the 1,000ms minimum throttle backoff floor.
+    Agent.update(agent, fn _ -> [] end)
+    floor_deadline = CommaWeb.RecommendationMemberRead.deadline(10_000)
+
+    assert {:ok, :recovered_floor} =
+             CommaWeb.RecommendationMemberRead.request(floor_deadline, fn ->
+               started = SystemsClock.monotonic_time(:millisecond)
+
+               attempt =
+                 Agent.get_and_update(agent, fn calls ->
+                   n = length(calls) + 1
+                   {n, calls}
+                 end)
+
+               finished = SystemsClock.monotonic_time(:millisecond)
+               Agent.update(agent, &(&1 ++ [{started, finished}]))
+
+               if attempt == 1,
+                 do: {:error, {:http, 429, 500}},
+                 else: {:ok, :recovered_floor}
+             end)
+
+    assert [{_fs1, fe1}, {fs2, _fe2}] = Agent.get(agent, & &1)
+    assert fs2 - fe1 >= 1_000
+  end
+
   defp github_issue(id, assignee),
     do: %{
       "id" => id,

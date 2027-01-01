@@ -38,7 +38,7 @@ defmodule CommaWeb.MonoidLink.Session do
   require Logger
   require SystemsRuntime.Proc
 
-  alias CommaWeb.MonoidLink.{Agent, CLI}
+  alias CommaWeb.MonoidLink.{Agent, CLI, MeetingListener}
   alias SalixAgent.EventArchive.Emit
 
   @default_scope CommaWeb.MonoidLink
@@ -62,10 +62,24 @@ defmodule CommaWeb.MonoidLink.Session do
   @max_transcript_speaker_bytes 256
   @max_finalized_call_ids 64
   @max_closed_call_ids 64
+  @max_idle_reopen_call_ids 64
+  @max_billing_stopped_call_ids 64
   @max_failed_final_snapshots 8
   @max_minutes_seen_seqs 64
   @max_pending_meeting_requests 8
+  @max_listener_restarts 3
+  @listener_restart_base_ms 1_000
+  @default_meeting_drain_wait_ms 12_000
+  @listener_stop_timeout_ms 500
   @empty_transcript_reply "目前还没有收到会议语音转写内容"
+  @billing_unavailable_notice "Comma billing is unavailable for this workspace, so meeting transcription paused. Check Comma Settings → Usage & billing to continue."
+  @fatal_billing_reasons [
+    :insufficient_credits,
+    :missing_account,
+    :account_inactive,
+    :missing_pricing,
+    :media_billing_context_missing
+  ]
   @terminal_exit_codes [3, 10, 11, 12]
   @terminal_events ~w(disconnected revoked room_ended expired superseded)
   @terminal_server_states ~w(disconnected revoked room_ended expired)
@@ -134,7 +148,12 @@ defmodule CommaWeb.MonoidLink.Session do
                          computer_reply_timeout_ms:
                            attrs[:computer_reply_timeout_ms] || @default_computer_reply_timeout_ms,
                          wait_reconnect_base_ms: attrs[:wait_reconnect_base_ms] || 1_000,
-                         wait_timeout_reconnect_ms: attrs[:wait_timeout_reconnect_ms] || 100
+                         wait_timeout_reconnect_ms: attrs[:wait_timeout_reconnect_ms] || 100,
+                         meeting_listener_starter: attrs[:meeting_listener_starter],
+                         meeting_drain_wait_ms:
+                           attrs[:meeting_drain_wait_ms] || @default_meeting_drain_wait_ms,
+                         listener_restart_base_ms:
+                           attrs[:listener_restart_base_ms] || @listener_restart_base_ms
                        }
                      ]},
                   restart: :temporary,
@@ -447,12 +466,32 @@ defmodule CommaWeb.MonoidLink.Session do
           meeting_finalized_order: :queue.new(),
           meeting_closed_call_ids: MapSet.new(),
           meeting_closed_order: :queue.new(),
+          meeting_idle_reopen_after_seq: %{},
+          meeting_idle_reopen_order: :queue.new(),
+          meeting_last_seen_seq: -1,
+          meeting_billing_stopped_call_ids: MapSet.new(),
+          meeting_billing_stopped_order: :queue.new(),
           meeting_in_flight_final_call_id: nil,
           meeting_in_flight_final_snapshot: nil,
+          meeting_in_flight_final_reopenable?: false,
           meeting_failed_final_snapshots: %{},
           meeting_failed_final_order: :queue.new(),
           meeting_minutes_seen_seqs: MapSet.new(),
           meeting_minutes_seen_order: :queue.new(),
+          meeting_listener: nil,
+          meeting_listener_starter: arg[:meeting_listener_starter],
+          meeting_ticket_task: nil,
+          meeting_refresh_task: nil,
+          meeting_drain_timer: nil,
+          meeting_drain_call_id: nil,
+          meeting_drain_reopenable?: false,
+          meeting_drain_wait_ms: arg[:meeting_drain_wait_ms] || @default_meeting_drain_wait_ms,
+          meeting_listener_restart_call_id: nil,
+          meeting_listener_restart_count: 0,
+          meeting_listener_restart_timer: nil,
+          meeting_call_started_at_ms: nil,
+          meeting_listener_instance_seq: 0,
+          listener_restart_base_ms: arg[:listener_restart_base_ms] || @listener_restart_base_ms,
           turn_task: nil,
           turn_retry_timer: nil,
           turn_retry_attempts: 0,
@@ -581,6 +620,18 @@ defmodule CommaWeb.MonoidLink.Session do
   def handle_call(:confirm_handoff, _from, state) do
     if state.handoff_ack_timer, do: _ = SystemsClock.cancel_timer(state.handoff_ack_timer)
     state = demonitor_caller(%{state | handoff_ack_timer: nil, caller_handed_off?: true})
+
+    state =
+      cond do
+        is_binary(state.meeting_call_id) and
+          not call_blocked_for_live_events?(state, state.meeting_call_id) and
+            not call_billing_stopped?(state, state.meeting_call_id) ->
+          maybe_start_meeting_listener(state, state.meeting_call_id)
+
+        true ->
+          maybe_probe_active_meeting(state)
+      end
+
     {:noreply, state} = maybe_start_next_turn(state)
     {:reply, :ok, state}
   end
@@ -963,6 +1014,311 @@ defmodule CommaWeb.MonoidLink.Session do
 
   def handle_info(:retry_turn, state), do: {:noreply, %{state | turn_retry_timer: nil}}
 
+  # ---- direct monoid.stream MeetingListener events ----
+
+  def handle_info(
+        {:meeting_ticket_result, :probe, result},
+        %{meeting_ticket_task: %{call_id: :probe}} = state
+      ) do
+    if state.meeting_ticket_task.mon_ref,
+      do: SystemsRuntime.Proc.demonitor(state.meeting_ticket_task.mon_ref, [:flush])
+
+    state = %{state | meeting_ticket_task: nil}
+
+    case result do
+      {:ok, %{"call_id" => call_id} = ticket} when is_binary(call_id) and call_id != "" ->
+        cond do
+          state.stopping? or not state.caller_handed_off? ->
+            {:noreply, state}
+
+          not is_nil(state.meeting_listener) ->
+            {:noreply, state}
+
+          call_blocked_for_live_events?(state, call_id) or call_billing_stopped?(state, call_id) ->
+            {:noreply, state}
+
+          is_binary(state.meeting_call_id) and state.meeting_call_id != call_id ->
+            {:noreply, state}
+
+          true ->
+            state =
+              state
+              |> maybe_close_replaced_call(call_id)
+              |> switch_meeting_call(call_id)
+              |> launch_meeting_listener(call_id, ticket)
+
+            {:noreply, state}
+        end
+
+      {:error, :no_active_meeting} ->
+        {:noreply, state}
+
+      {:error, reason} ->
+        Logger.warning("monoid_link_meeting_probe_failed reason=#{safe_reason(reason)}")
+
+        if is_nil(state.meeting_listener) and not state.stopping? and state.caller_handed_off? do
+          {:noreply, schedule_meeting_listener_restart(state, :probe)}
+        else
+          {:noreply, state}
+        end
+
+      _other ->
+        {:noreply, state}
+    end
+  end
+
+  def handle_info(
+        {:meeting_ticket_result, call_id, result},
+        %{meeting_ticket_task: %{call_id: call_id}} = state
+      ) do
+    if state.meeting_ticket_task.mon_ref,
+      do: SystemsRuntime.Proc.demonitor(state.meeting_ticket_task.mon_ref, [:flush])
+
+    state = %{state | meeting_ticket_task: nil}
+
+    cond do
+      state.stopping? or call_billing_stopped?(state, call_id) ->
+        {:noreply, state}
+
+      call_blocked_for_live_events?(state, call_id) or state.meeting_call_id != call_id ->
+        {:noreply, state}
+
+      match?({:ok, %{}}, result) ->
+        {:ok, ticket} = result
+        ticket_call_id = ticket["call_id"] || ticket[:call_id]
+
+        if is_binary(ticket_call_id) and ticket_call_id != "" and ticket_call_id != call_id do
+          Logger.warning("monoid_link_meeting_ticket_call_mismatch")
+          {:noreply, state}
+        else
+          {:noreply, launch_meeting_listener(state, call_id, ticket)}
+        end
+
+      result == {:error, :no_active_meeting} ->
+        {:noreply, state}
+
+      true ->
+        Logger.warning(
+          "monoid_link_meeting_ticket_failed reason=#{safe_reason(elem_or_self(result))}"
+        )
+
+        {:noreply, schedule_meeting_listener_restart(state, call_id)}
+    end
+  end
+
+  def handle_info({:meeting_ticket_result, _stale_call_id, _result}, state), do: {:noreply, state}
+
+  def handle_info(
+        {:monoid_link_refresh_ticket, call_id, listener_pid},
+        %{meeting_listener: %{call_id: call_id, pid: listener_pid}, stopping?: false} = state
+      ) do
+    cond do
+      call_blocked_for_live_events?(state, call_id) or call_billing_stopped?(state, call_id) ->
+        {:noreply, state}
+
+      not is_nil(state.meeting_refresh_task) ->
+        {:noreply, state}
+
+      true ->
+        session_pid = SystemsRuntime.Proc.self()
+
+        %{
+          cli_mod: cli_mod,
+          server_url: server_url,
+          home_dir: home_dir,
+          room_number: room_number,
+          bot_name: bot_name,
+          cli_opts: cli_opts
+        } = state
+
+        ticket_opts = Keyword.put_new(cli_opts, :name, bot_name)
+
+        case start_monitored_task(state.task_supervisor, fn ->
+               result = cli_mod.meeting_ticket(server_url, home_dir, room_number, ticket_opts)
+
+               SystemsRuntime.Proc.send(
+                 session_pid,
+                 {:meeting_refresh_ticket_result, call_id, listener_pid, result}
+               )
+             end) do
+          {:ok, task} ->
+            {:noreply, %{state | meeting_refresh_task: Map.put(task, :call_id, call_id)}}
+
+          {:error, reason} ->
+            Logger.warning(
+              "monoid_link_ticket_refresh_start_failed reason=#{safe_reason(reason)}"
+            )
+
+            SystemsRuntime.Proc.send(
+              listener_pid,
+              {:monoid_link_ticket_updated, call_id, {:error, reason}}
+            )
+
+            {:noreply, state}
+        end
+    end
+  end
+
+  def handle_info({:monoid_link_refresh_ticket, _call_id, _pid}, state), do: {:noreply, state}
+
+  def handle_info(
+        {:meeting_refresh_ticket_result, call_id, listener_pid, result},
+        %{meeting_refresh_task: %{call_id: call_id}} = state
+      ) do
+    if state.meeting_refresh_task.mon_ref,
+      do: SystemsRuntime.Proc.demonitor(state.meeting_refresh_task.mon_ref, [:flush])
+
+    state = %{state | meeting_refresh_task: nil}
+
+    if is_pid(listener_pid) and SystemsRuntime.Proc.alive?(listener_pid) do
+      SystemsRuntime.Proc.send(listener_pid, {:monoid_link_ticket_updated, call_id, result})
+    end
+
+    {:noreply, state}
+  end
+
+  def handle_info({:meeting_refresh_ticket_result, _call_id, _pid, _result}, state),
+    do: {:noreply, state}
+
+  def handle_info(
+        {:restart_meeting_listener, :probe},
+        %{meeting_listener_restart_call_id: :probe, stopping?: false} = state
+      ) do
+    state = %{state | meeting_listener_restart_timer: nil}
+    {:noreply, maybe_probe_active_meeting(state)}
+  end
+
+  def handle_info(
+        {:restart_meeting_listener, call_id},
+        %{meeting_listener_restart_call_id: call_id, stopping?: false} = state
+      ) do
+    state = %{state | meeting_listener_restart_timer: nil}
+
+    if state.meeting_call_id == call_id and
+         not call_blocked_for_live_events?(state, call_id) and
+         not call_billing_stopped?(state, call_id) do
+      {:noreply, maybe_start_meeting_listener(state, call_id)}
+    else
+      {:noreply, state}
+    end
+  end
+
+  def handle_info({:restart_meeting_listener, _stale_call_id}, state),
+    do: {:noreply, %{state | meeting_listener_restart_timer: nil}}
+
+  def handle_info({:monoid_link_audio_transcript, call_id, entry}, %{stopping?: false} = state)
+      when is_binary(call_id) and is_map(entry) do
+    words = entry[:words] || entry["words"] || ""
+
+    allowed? =
+      is_binary(words) and String.trim(words) != "" and
+        (call_id == state.meeting_drain_call_id or
+           not call_blocked_for_live_events?(state, call_id))
+
+    if allowed? do
+      meeting =
+        %{
+          "kind" => "transcript",
+          "call_id" => call_id,
+          "words" => words,
+          "seq" => entry[:seq] || entry["seq"],
+          "start_ms" => entry[:start_ms] || entry["start_ms"],
+          "end_ms" => entry[:end_ms] || entry["end_ms"],
+          "speaker" => entry[:speaker] || entry["speaker"] || ""
+        }
+        |> Enum.reject(fn {_k, v} -> is_nil(v) end)
+        |> Map.new()
+
+      meta_msg = %{
+        "audio_listener" => true,
+        "instance_id" => entry[:instance_id] || entry["instance_id"],
+        "instance_seq" => entry[:instance_seq] || entry["instance_seq"] || 0
+      }
+
+      next_state =
+        if call_id == state.meeting_drain_call_id do
+          append_meeting_transcript(state, meeting, meta_msg)
+        else
+          state
+          |> maybe_close_replaced_call(call_id)
+          |> switch_meeting_call(call_id)
+          |> append_meeting_transcript(meeting, meta_msg)
+        end
+
+      {:noreply, next_state}
+    else
+      {:noreply, state}
+    end
+  end
+
+  def handle_info({:monoid_link_audio_transcript, _call_id, _entry}, state), do: {:noreply, state}
+
+  def handle_info({:monoid_link_billing_exhausted, call_id, reason}, %{stopping?: false} = state) do
+    handle_meeting_billing_halted(state, call_id, reason)
+  end
+
+  def handle_info({:monoid_link_billing_exhausted, call_id}, %{stopping?: false} = state) do
+    handle_meeting_billing_halted(state, call_id, :insufficient_credits)
+  end
+
+  def handle_info(
+        {:monoid_link_listener_stable, call_id},
+        %{
+          stopping?: false,
+          meeting_listener: %{call_id: call_id},
+          meeting_listener_restart_call_id: call_id
+        } = state
+      ) do
+    {:noreply, %{state | meeting_listener_restart_count: 0}}
+  end
+
+  def handle_info({:monoid_link_listener_stable, _call_id}, state), do: {:noreply, state}
+
+  def handle_info({:monoid_link_listener_kicked, call_id, _reason}, %{stopping?: false} = state)
+      when is_binary(call_id) do
+    state =
+      state
+      |> clear_idle_reopen(call_id)
+      |> mark_call_closed(call_id)
+      |> cancel_meeting_listener_restart(call_id)
+      |> cancel_meeting_ticket_task_for_call(call_id)
+      |> stop_meeting_listener_for_call(call_id)
+
+    {:noreply, state}
+  end
+
+  def handle_info(
+        {:monoid_link_listener_ended, call_id, "alone_timeout"},
+        %{stopping?: false} = state
+      )
+      when is_binary(call_id) do
+    state = begin_idle_timeout_end_or_drain(state, call_id)
+    maybe_start_next_turn(state)
+  end
+
+  def handle_info({:monoid_link_listener_ended, call_id, _reason}, %{stopping?: false} = state)
+      when is_binary(call_id) do
+    state = begin_meeting_end_or_drain(state, call_id)
+    maybe_start_next_turn(state)
+  end
+
+  def handle_info(
+        {:monoid_link_listener_drained, call_id},
+        %{meeting_drain_call_id: call_id} = state
+      ) do
+    state = finish_meeting_drain_and_finalize(state, call_id)
+    maybe_start_next_turn(state)
+  end
+
+  def handle_info({:monoid_link_listener_drained, _other_call_id}, state), do: {:noreply, state}
+
+  def handle_info({:meeting_drain_timeout, call_id}, %{meeting_drain_call_id: call_id} = state) do
+    state = finish_meeting_drain_and_finalize(state, call_id)
+    maybe_start_next_turn(state)
+  end
+
+  def handle_info({:meeting_drain_timeout, _stale_call_id}, state), do: {:noreply, state}
+
   # ---- caller & task monitor exits ----
 
   def handle_info({:DOWN, mon_ref, :process, _pid, _reason}, %{caller_mon_ref: mon_ref} = state)
@@ -1002,6 +1358,54 @@ defmodule CommaWeb.MonoidLink.Session do
         sent_flag = state.turn_task[:minutes_sent_flag]
         state = settle_crashed_in_flight_final_minutes(%{state | turn_task: nil}, sent_flag)
         if state.stopping?, do: {:noreply, state}, else: maybe_start_next_turn(state)
+
+      match?(%{mon_ref: ^mon_ref}, state.meeting_ticket_task) ->
+        %{call_id: ticket_call_id} = state.meeting_ticket_task
+        Logger.warning("monoid_link_meeting_ticket_task_down reason=#{safe_reason(reason)}")
+        state = %{state | meeting_ticket_task: nil}
+
+        cond do
+          state.stopping? or not state.caller_handed_off? ->
+            {:noreply, state}
+
+          ticket_call_id == :probe and is_nil(state.meeting_listener) ->
+            {:noreply, schedule_meeting_listener_restart(state, :probe)}
+
+          is_binary(ticket_call_id) and state.meeting_call_id == ticket_call_id and
+            not call_blocked_for_live_events?(state, ticket_call_id) and
+              not call_billing_stopped?(state, ticket_call_id) ->
+            {:noreply, schedule_meeting_listener_restart(state, ticket_call_id)}
+
+          true ->
+            {:noreply, state}
+        end
+
+      match?(%{mon_ref: ^mon_ref}, state.meeting_refresh_task) ->
+        Logger.warning("monoid_link_meeting_refresh_task_down reason=#{safe_reason(reason)}")
+        {:noreply, %{state | meeting_refresh_task: nil}}
+
+      match?(%{mon_ref: ^mon_ref}, state.meeting_listener) ->
+        %{call_id: listener_call_id} = state.meeting_listener
+        state = %{state | meeting_listener: nil}
+
+        cond do
+          state.meeting_drain_call_id == listener_call_id and not state.stopping? ->
+            state = finish_meeting_drain_and_finalize(state, listener_call_id)
+            maybe_start_next_turn(state)
+
+          not state.stopping? and
+            state.meeting_call_id == listener_call_id and
+            not call_blocked_for_live_events?(state, listener_call_id) and
+              not call_billing_stopped?(state, listener_call_id) ->
+            Logger.warning(
+              "monoid_link_listener_exited_unexpectedly reason=#{safe_reason(reason)}"
+            )
+
+            {:noreply, schedule_meeting_listener_restart(state, listener_call_id)}
+
+          true ->
+            {:noreply, state}
+        end
 
       true ->
         {matched_token, _} =
@@ -1095,6 +1499,7 @@ defmodule CommaWeb.MonoidLink.Session do
   end
 
   defp handle_single_message(msg, pre_join?, state) do
+    state = record_meeting_seen_seq(state, msg["seq"])
     state = handle_message_computer_frame(msg, state)
 
     if pre_join? do
@@ -1139,13 +1544,29 @@ defmodule CommaWeb.MonoidLink.Session do
 
   defp valid_meeting_event(_), do: :error
 
-  defp handle_meeting_event(%{"kind" => "started", "call_id" => call_id}, _msg, state) do
-    if call_blocked_for_live_events?(state, call_id) do
-      state
-    else
-      state
-      |> maybe_close_replaced_call(call_id)
-      |> switch_meeting_call(call_id)
+  defp handle_meeting_event(%{"kind" => "started", "call_id" => call_id}, msg, state) do
+    cond do
+      call_billing_stopped?(state, call_id) ->
+        state
+
+      idle_reopen_allowed?(state, call_id, msg) ->
+        state
+        |> maybe_finalize_reopenable_drain(call_id)
+        |> clear_idle_reopen(call_id)
+        |> maybe_finalize_draining_before_new_call(call_id)
+        |> maybe_close_replaced_call(call_id)
+        |> switch_meeting_call(call_id)
+        |> maybe_start_meeting_listener(call_id)
+
+      call_blocked_for_live_events?(state, call_id) ->
+        state
+
+      true ->
+        state
+        |> maybe_finalize_draining_before_new_call(call_id)
+        |> maybe_close_replaced_call(call_id)
+        |> switch_meeting_call(call_id)
+        |> maybe_start_meeting_listener(call_id)
     end
   end
 
@@ -1156,14 +1577,25 @@ defmodule CommaWeb.MonoidLink.Session do
       String.trim(raw_words) == "" ->
         state
 
+      not is_nil(state.meeting_drain_call_id) ->
+        # Never allow external chat transcript frames to switch or corrupt state during drain.
+        state
+
       call_blocked_for_live_events?(state, call_id) ->
         state
 
-      true ->
+      is_binary(state.meeting_call_id) and state.meeting_call_id != call_id and
+          not call_blocked_for_live_events?(state, state.meeting_call_id) ->
+        # External chat transcript frames must never replace or close an active meeting.
         state
-        |> maybe_close_replaced_call(call_id)
+
+      state.meeting_call_id != call_id ->
+        state
         |> switch_meeting_call(call_id)
         |> append_meeting_transcript(meeting, msg)
+
+      true ->
+        append_meeting_transcript(state, meeting, msg)
     end
   end
 
@@ -1199,19 +1631,191 @@ defmodule CommaWeb.MonoidLink.Session do
   end
 
   defp handle_meeting_event(%{"kind" => "ended", "call_id" => call_id}, _msg, state) do
-    state = mark_call_closed(state, call_id)
+    begin_meeting_end_or_drain(state, call_id)
+  end
+
+  defp handle_meeting_event(_meeting, _msg, state), do: state
+
+  defp begin_idle_timeout_end_or_drain(state, call_id) do
+    cond do
+      call_blocked_for_live_events?(state, call_id) or call_billing_stopped?(state, call_id) ->
+        state
+
+      state.meeting_drain_call_id == call_id ->
+        state
+
+      true ->
+        state =
+          state
+          |> record_idle_reopen(call_id, state.meeting_last_seen_seq)
+          |> cancel_meeting_listener_restart(call_id)
+          |> cancel_meeting_ticket_task_for_call(call_id)
+
+        start_meeting_drain_or_finalize(state, call_id, reopenable?: true)
+    end
+  end
+
+  defp begin_meeting_end_or_drain(state, call_id) do
+    state =
+      state
+      |> clear_idle_reopen(call_id)
+      |> mark_call_closed(call_id)
+      |> cancel_meeting_listener_restart(call_id)
+      |> cancel_meeting_ticket_task_for_call(call_id)
+
+    if state.meeting_drain_call_id == call_id do
+      %{state | meeting_drain_reopenable?: false}
+    else
+      start_meeting_drain_or_finalize(state, call_id, reopenable?: false)
+    end
+  end
+
+  defp start_meeting_drain_or_finalize(state, call_id, opts) do
+    reopenable? = Keyword.get(opts, :reopenable?, false)
+
+    case state.meeting_listener do
+      %{call_id: ^call_id} = listener ->
+        if state.meeting_drain_timer, do: _ = SystemsClock.cancel_timer(state.meeting_drain_timer)
+
+        timer =
+          SystemsClock.send_after(
+            SystemsRuntime.Proc.self(),
+            {:meeting_drain_timeout, call_id},
+            state.meeting_drain_wait_ms + 2_000
+          )
+
+        _ = MeetingListener.begin_drain(listener.pid, state.meeting_drain_wait_ms)
+
+        %{
+          state
+          | meeting_drain_call_id: call_id,
+            meeting_drain_reopenable?: reopenable?,
+            meeting_drain_timer: timer,
+            meeting_listener: Map.put(listener, :draining?, true)
+        }
+
+      _ ->
+        finalize_meeting_call(state, call_id, reopenable?: reopenable?)
+    end
+  end
+
+  defp finish_meeting_drain_and_finalize(state, call_id) do
+    if state.meeting_drain_timer, do: _ = SystemsClock.cancel_timer(state.meeting_drain_timer)
+    reopenable? = state.meeting_drain_reopenable?
+
+    state =
+      %{
+        state
+        | meeting_drain_timer: nil,
+          meeting_drain_call_id: nil,
+          meeting_drain_reopenable?: false
+      }
+      |> stop_meeting_listener_for_call(call_id)
+
+    finalize_meeting_call(state, call_id, reopenable?: reopenable?)
+  end
+
+  defp maybe_finalize_reopenable_drain(
+         %{meeting_drain_call_id: call_id, meeting_drain_reopenable?: true} = state,
+         call_id
+       ) do
+    finish_meeting_drain_and_finalize(state, call_id)
+  end
+
+  defp maybe_finalize_reopenable_drain(state, _call_id), do: state
+
+  defp maybe_finalize_draining_before_new_call(
+         %{meeting_drain_call_id: nil} = state,
+         _new_call_id
+       ),
+       do: state
+
+  defp maybe_finalize_draining_before_new_call(
+         %{meeting_drain_call_id: call_id} = state,
+         call_id
+       ),
+       do: state
+
+  defp maybe_finalize_draining_before_new_call(
+         %{meeting_drain_call_id: old_call_id} = state,
+         _new_call_id
+       ) do
+    finish_meeting_drain_and_finalize(state, old_call_id)
+  end
+
+  defp finalize_meeting_call(state, call_id, opts) do
+    reopenable? = Keyword.get(opts, :reopenable?, false)
+    has_failed? = Map.has_key?(state.meeting_failed_final_snapshots, call_id)
+    has_live? = state.meeting_call_id == call_id and state.meeting_transcript_count > 0
 
     cond do
       call_finalizing_or_finalized?(state, call_id) ->
         state
 
-      Map.has_key?(state.meeting_failed_final_snapshots, call_id) ->
+      reopenable? ->
+        state =
+          if has_live? do
+            snapshot = meeting_transcript_snapshot(state)
+
+            case enqueue_meeting_turn(state, %{
+                   mode: :final_minutes,
+                   call_id: call_id,
+                   transcript: snapshot,
+                   reopenable?: true
+                 }) do
+              {:enqueued, next_state} ->
+                next_state
+
+              {:rejected, next_state} ->
+                put_failed_final_snapshot(next_state, call_id, snapshot)
+            end
+          else
+            state
+          end
+
+        if state.meeting_call_id == call_id,
+          do: clear_meeting_call_buffer(state),
+          else: state
+
+      has_failed? and has_live? ->
+        failed_snapshot = Map.fetch!(state.meeting_failed_final_snapshots, call_id)
+        live_snapshot = meeting_transcript_snapshot(state)
+
+        state =
+          case enqueue_meeting_turn(state, %{
+                 mode: :final_minutes,
+                 call_id: call_id,
+                 transcript: failed_snapshot,
+                 reopenable?: true
+               }) do
+            {:enqueued, next_state} -> drop_failed_final_snapshot(next_state, call_id)
+            {:rejected, next_state} -> next_state
+          end
+
+        next_state =
+          case enqueue_meeting_turn(state, %{
+                 mode: :final_minutes,
+                 call_id: call_id,
+                 transcript: live_snapshot,
+                 reopenable?: false
+               }) do
+            {:enqueued, enqueued_state} ->
+              enqueued_state
+
+            {:rejected, rejected_state} ->
+              put_failed_final_snapshot(rejected_state, call_id, live_snapshot)
+          end
+
+        clear_meeting_call_buffer(next_state)
+
+      has_failed? ->
         snapshot = Map.fetch!(state.meeting_failed_final_snapshots, call_id)
 
         case enqueue_meeting_turn(state, %{
                mode: :final_minutes,
                call_id: call_id,
-               transcript: snapshot
+               transcript: snapshot,
+               reopenable?: false
              }) do
           {:enqueued, next_state} ->
             drop_failed_final_snapshot(next_state, call_id)
@@ -1220,27 +1824,372 @@ defmodule CommaWeb.MonoidLink.Session do
             next_state
         end
 
-      state.meeting_call_id == call_id and state.meeting_transcript_count > 0 ->
+      has_live? ->
         snapshot = meeting_transcript_snapshot(state)
 
-        case enqueue_meeting_turn(state, %{
-               mode: :final_minutes,
-               call_id: call_id,
-               transcript: snapshot
-             }) do
-          {:enqueued, next_state} ->
-            next_state
+        next_state =
+          case enqueue_meeting_turn(state, %{
+                 mode: :final_minutes,
+                 call_id: call_id,
+                 transcript: snapshot,
+                 reopenable?: false
+               }) do
+            {:enqueued, enqueued_state} ->
+              enqueued_state
 
-          {:rejected, next_state} ->
-            put_failed_final_snapshot(next_state, call_id, snapshot)
-        end
+            {:rejected, rejected_state} ->
+              put_failed_final_snapshot(rejected_state, call_id, snapshot)
+          end
+
+        clear_meeting_call_buffer(next_state)
 
       true ->
         state
     end
   end
 
-  defp handle_meeting_event(_meeting, _msg, state), do: state
+  defp maybe_start_meeting_listener(state, call_id) do
+    billing_account_id = state.workspace["billing_account_id"]
+
+    cond do
+      state.stopping? or not state.caller_handed_off? ->
+        state
+
+      call_billing_stopped?(state, call_id) ->
+        state
+
+      not (is_binary(billing_account_id) and String.trim(billing_account_id) != "") ->
+        state
+
+      not state.joined? or not is_binary(state.room_number) ->
+        state
+
+      match?(%{call_id: ^call_id}, state.meeting_listener) ->
+        state
+
+      match?(%{call_id: ^call_id}, state.meeting_ticket_task) ->
+        state
+
+      call_blocked_for_live_events?(state, call_id) ->
+        state
+
+      true ->
+        state =
+          state
+          |> stop_meeting_listener()
+          |> cancel_meeting_ticket_task()
+
+        start_meeting_ticket_task(state, call_id)
+    end
+  end
+
+  defp maybe_probe_active_meeting(state) do
+    billing_account_id = state.workspace["billing_account_id"]
+
+    cond do
+      state.stopping? or not state.caller_handed_off? ->
+        state
+
+      not is_nil(state.meeting_listener) or not is_nil(state.meeting_ticket_task) ->
+        state
+
+      not (is_binary(billing_account_id) and String.trim(billing_account_id) != "") ->
+        state
+
+      not state.joined? or not is_binary(state.room_number) ->
+        state
+
+      true ->
+        start_meeting_ticket_task(state, :probe)
+    end
+  end
+
+  defp start_meeting_ticket_task(state, call_id) do
+    session_pid = SystemsRuntime.Proc.self()
+
+    %{
+      cli_mod: cli_mod,
+      server_url: server_url,
+      home_dir: home_dir,
+      room_number: room_number,
+      bot_name: bot_name,
+      cli_opts: cli_opts
+    } = state
+
+    ticket_opts = Keyword.put_new(cli_opts, :name, bot_name)
+
+    case start_monitored_task(state.task_supervisor, fn ->
+           result = cli_mod.meeting_ticket(server_url, home_dir, room_number, ticket_opts)
+           SystemsRuntime.Proc.send(session_pid, {:meeting_ticket_result, call_id, result})
+         end) do
+      {:ok, task} ->
+        %{state | meeting_ticket_task: Map.put(task, :call_id, call_id)}
+
+      {:error, reason} ->
+        Logger.warning("monoid_link_meeting_ticket_start_failed reason=#{safe_reason(reason)}")
+        schedule_meeting_listener_restart(state, call_id)
+    end
+  end
+
+  defp handle_meeting_billing_halted(state, call_id, reason) do
+    state =
+      state
+      |> clear_idle_reopen(call_id)
+      |> mark_call_billing_stopped(call_id)
+      |> cancel_meeting_listener_restart(call_id)
+      |> cancel_meeting_ticket_task_for_call(call_id)
+      |> stop_meeting_listener_for_call(call_id)
+
+    state =
+      cond do
+        reason not in @fatal_billing_reasons ->
+          Logger.warning(
+            "monoid_link_meeting_billing_transient_halt reason=#{safe_reason(reason)}"
+          )
+
+          state
+
+        state.billing_notice_sent? ->
+          state
+
+        true ->
+          notice =
+            if reason == :insufficient_credits,
+              do: Agent.credits_notice(),
+              else: @billing_unavailable_notice
+
+          send_credits_notice_async(%{state | billing_notice_sent?: true}, notice)
+      end
+
+    {:noreply, state}
+  end
+
+  defp call_billing_stopped?(state, call_id) do
+    MapSet.member?(state.meeting_billing_stopped_call_ids, call_id)
+  end
+
+  defp mark_call_billing_stopped(state, call_id) when is_binary(call_id) and call_id != "" do
+    if MapSet.member?(state.meeting_billing_stopped_call_ids, call_id) do
+      state
+    else
+      stopped = MapSet.put(state.meeting_billing_stopped_call_ids, call_id)
+      order = :queue.in(call_id, state.meeting_billing_stopped_order)
+
+      if MapSet.size(stopped) > @max_billing_stopped_call_ids do
+        {{:value, oldest}, trimmed_order} = :queue.out(order)
+
+        %{
+          state
+          | meeting_billing_stopped_call_ids: MapSet.delete(stopped, oldest),
+            meeting_billing_stopped_order: trimmed_order
+        }
+      else
+        %{state | meeting_billing_stopped_call_ids: stopped, meeting_billing_stopped_order: order}
+      end
+    end
+  end
+
+  defp mark_call_billing_stopped(state, _call_id), do: state
+
+  defp schedule_meeting_listener_restart(state, call_id) do
+    count =
+      if state.meeting_listener_restart_call_id == call_id,
+        do: state.meeting_listener_restart_count,
+        else: 0
+
+    if count >= @max_listener_restarts do
+      Logger.warning("monoid_link_listener_restart_exhausted")
+      state
+    else
+      delay = state.listener_restart_base_ms * trunc(:math.pow(2, count))
+
+      if state.meeting_listener_restart_timer,
+        do: _ = SystemsClock.cancel_timer(state.meeting_listener_restart_timer)
+
+      timer =
+        SystemsClock.send_after(
+          SystemsRuntime.Proc.self(),
+          {:restart_meeting_listener, call_id},
+          delay
+        )
+
+      %{
+        state
+        | meeting_listener_restart_call_id: call_id,
+          meeting_listener_restart_count: count + 1,
+          meeting_listener_restart_timer: timer
+      }
+    end
+  end
+
+  defp cancel_meeting_listener_restart(
+         %{meeting_listener_restart_call_id: call_id} = state,
+         call_id
+       ) do
+    if state.meeting_listener_restart_timer,
+      do: _ = SystemsClock.cancel_timer(state.meeting_listener_restart_timer)
+
+    %{
+      state
+      | meeting_listener_restart_call_id: nil,
+        meeting_listener_restart_count: 0,
+        meeting_listener_restart_timer: nil
+    }
+  end
+
+  defp cancel_meeting_listener_restart(state, _call_id), do: state
+
+  defp launch_meeting_listener(state, call_id, ticket) do
+    now_ms = SystemsClock.monotonic_time(:millisecond)
+    started_at_ms = state.meeting_call_started_at_ms || now_ms
+    time_offset_ms = max(now_ms - started_at_ms, 0)
+    instance_seq = state.meeting_listener_instance_seq + 1
+
+    state = %{
+      state
+      | meeting_call_started_at_ms: started_at_ms,
+        meeting_listener_instance_seq: instance_seq
+    }
+
+    starter =
+      state.meeting_listener_starter ||
+        fn _st, cid, tk ->
+          MeetingListener.start_link(%{
+            session_pid: SystemsRuntime.Proc.self(),
+            call_id: cid,
+            workspace: state.workspace,
+            ticket: tk,
+            instance_seq: instance_seq,
+            time_offset_ms: time_offset_ms,
+            drain_timeout_ms: state.meeting_drain_wait_ms
+          })
+        end
+
+    case starter.(state, call_id, ticket) do
+      {:ok, pid} when is_pid(pid) ->
+        mon_ref = SystemsRuntime.Proc.monitor(pid)
+
+        %{
+          state
+          | meeting_listener: %{pid: pid, mon_ref: mon_ref, call_id: call_id, draining?: false}
+        }
+
+      {:error, reason} ->
+        Logger.warning("monoid_link_listener_start_failed reason=#{safe_reason(reason)}")
+        schedule_meeting_listener_restart(state, call_id)
+    end
+  end
+
+  defp stop_meeting_listener_for_call(%{meeting_listener: %{call_id: call_id}} = state, call_id),
+    do: stop_meeting_listener(state)
+
+  defp stop_meeting_listener_for_call(state, _call_id), do: state
+
+  defp stop_meeting_listener(state, timeout_ms \\ 2_000)
+
+  defp stop_meeting_listener(%{meeting_listener: nil} = state, _timeout_ms), do: state
+
+  defp stop_meeting_listener(
+         %{meeting_listener: %{pid: pid, mon_ref: mon_ref}} = state,
+         timeout_ms
+       ) do
+    if is_reference(mon_ref), do: SystemsRuntime.Proc.demonitor(mon_ref, [:flush])
+
+    if is_pid(pid) and SystemsRuntime.Proc.alive?(pid),
+      do: _ = MeetingListener.stop(pid, timeout_ms)
+
+    %{state | meeting_listener: nil}
+  end
+
+  defp cancel_meeting_ticket_task_for_call(
+         %{meeting_ticket_task: %{call_id: call_id}} = state,
+         call_id
+       ),
+       do: cancel_meeting_ticket_task(state)
+
+  defp cancel_meeting_ticket_task_for_call(state, _call_id), do: state
+
+  defp cancel_meeting_ticket_task(%{meeting_ticket_task: nil} = state), do: state
+
+  defp cancel_meeting_ticket_task(%{meeting_ticket_task: task} = state) do
+    cancel_and_await_tasks([task])
+    %{state | meeting_ticket_task: nil}
+  end
+
+  defp send_credits_notice_async(state, notice) do
+    turn_id = "mlk_credits_#{SystemsRuntime.Proc.unique_integer([:positive])}"
+    archive_session_id = "monoid_link:" <> state.session_id
+
+    archive_ctx = %{
+      tenant_id: state.workspace["salix_tenant_id"],
+      agent_id: state.workspace["router_agent_id"],
+      session_id: archive_session_id,
+      round_id: turn_id,
+      billing_context: %{
+        "billing_account_id" => state.workspace["billing_account_id"],
+        "surface" => "comma",
+        "product_owner_type" => "workspace",
+        "product_owner_id" => state.workspace["id"],
+        "salix_tenant_id" => state.workspace["salix_tenant_id"],
+        "salix_group_id" => state.workspace["default_group_id"],
+        "salix_agent_id" => state.workspace["router_agent_id"],
+        "charge_policy" => "platform_paid",
+        "entrypoint" => "monoid_link_bot",
+        "actor_type" => "user",
+        "actor_user_id" => state.user["id"]
+      }
+    }
+
+    %{
+      cli_mod: cli_mod,
+      server_url: server_url,
+      home_dir: home_dir,
+      room_number: room_number,
+      cli_opts: cli_opts
+    } = state
+
+    _ =
+      start_monitored_task(state.task_supervisor, fn ->
+        reservation = Emit.reserve_egress(archive_ctx, archive_session_id)
+
+        case cli_mod.send_message(server_url, home_dir, room_number, notice, cli_opts) do
+          {:ok, _} ->
+            _ =
+              Emit.egress(
+                archive_ctx,
+                archive_session_id,
+                %{
+                  "provider" => "monoid_link",
+                  "kind" => "credits_notice",
+                  "room_number" => room_number,
+                  "bytes" => byte_size(notice),
+                  "ok" => true
+                },
+                reservation
+              )
+
+          {:error, reason} ->
+            _ =
+              Emit.egress(
+                archive_ctx,
+                archive_session_id,
+                %{
+                  "provider" => "monoid_link",
+                  "kind" => "credits_notice",
+                  "room_number" => room_number,
+                  "ok" => false,
+                  "error" => safe_reason(reason)
+                },
+                reservation
+              )
+        end
+      end)
+
+    state
+  end
+
+  defp elem_or_self({:error, reason}), do: reason
+  defp elem_or_self(other), do: other
 
   defp maybe_close_replaced_call(%{meeting_call_id: nil} = state, _new_call_id), do: state
 
@@ -1252,30 +2201,120 @@ defmodule CommaWeb.MonoidLink.Session do
 
   defp call_blocked_for_live_events?(state, call_id) do
     MapSet.member?(state.meeting_closed_call_ids, call_id) or
-      call_finalizing_or_finalized?(state, call_id)
+      MapSet.member?(state.meeting_finalized_call_ids, call_id) or
+      Map.has_key?(state.meeting_idle_reopen_after_seq, call_id) or
+      has_blocking_final?(state, call_id)
   end
 
   defp call_finalizing_or_finalized?(state, call_id) do
     MapSet.member?(state.meeting_finalized_call_ids, call_id) or
-      state.meeting_in_flight_final_call_id == call_id or
-      has_pending_final?(state.pending_messages, call_id)
+      has_blocking_final?(state, call_id)
   end
 
-  defp has_pending_final?(pending, call_id) do
-    Enum.any?(pending, &match?({:meeting, %{mode: :final_minutes, call_id: ^call_id}}, &1))
+  defp has_blocking_final?(state, call_id) do
+    (state.meeting_in_flight_final_call_id == call_id and
+       not state.meeting_in_flight_final_reopenable?) or
+      Enum.any?(state.pending_messages, fn
+        {:meeting, %{mode: :final_minutes, call_id: ^call_id} = req} ->
+          req[:reopenable?] != true
+
+        _ ->
+          false
+      end)
+  end
+
+  defp idle_reopen_allowed?(state, call_id, msg) do
+    case Map.fetch(state.meeting_idle_reopen_after_seq, call_id) do
+      {:ok, reopen_after_seq} ->
+        if call_finalizing_or_finalized?(state, call_id) or
+             MapSet.member?(state.meeting_closed_call_ids, call_id) or
+             call_billing_stopped?(state, call_id) do
+          false
+        else
+          case msg["seq"] do
+            seq when is_integer(seq) -> seq > reopen_after_seq
+            _ -> state.meeting_drain_call_id != call_id
+          end
+        end
+
+      :error ->
+        false
+    end
+  end
+
+  defp record_meeting_seen_seq(state, seq) when is_integer(seq) and seq >= 0 do
+    if seq > state.meeting_last_seen_seq do
+      %{state | meeting_last_seen_seq: seq}
+    else
+      state
+    end
+  end
+
+  defp record_meeting_seen_seq(state, _seq), do: state
+
+  defp record_idle_reopen(state, call_id, seq) when is_binary(call_id) and call_id != "" do
+    existing? = Map.has_key?(state.meeting_idle_reopen_after_seq, call_id)
+    reopen_map = Map.put(state.meeting_idle_reopen_after_seq, call_id, seq)
+
+    if existing? do
+      %{state | meeting_idle_reopen_after_seq: reopen_map}
+    else
+      order = :queue.in(call_id, state.meeting_idle_reopen_order)
+
+      if map_size(reopen_map) > @max_idle_reopen_call_ids do
+        {{:value, oldest}, trimmed_order} = :queue.out(order)
+
+        %{
+          state
+          | meeting_idle_reopen_after_seq: Map.delete(reopen_map, oldest),
+            meeting_idle_reopen_order: trimmed_order
+        }
+      else
+        %{state | meeting_idle_reopen_after_seq: reopen_map, meeting_idle_reopen_order: order}
+      end
+    end
+  end
+
+  defp record_idle_reopen(state, _call_id, _seq), do: state
+
+  defp clear_idle_reopen(state, call_id) do
+    if Map.has_key?(state.meeting_idle_reopen_after_seq, call_id) do
+      order = :queue.filter(&(&1 != call_id), state.meeting_idle_reopen_order)
+
+      %{
+        state
+        | meeting_idle_reopen_after_seq: Map.delete(state.meeting_idle_reopen_after_seq, call_id),
+          meeting_idle_reopen_order: order
+      }
+    else
+      state
+    end
   end
 
   defp settle_in_flight_final_minutes(%{meeting_in_flight_final_call_id: nil} = state, _result),
     do: state
 
   defp settle_in_flight_final_minutes(
-         %{meeting_in_flight_final_call_id: call_id} = state,
+         %{
+           meeting_in_flight_final_call_id: call_id,
+           meeting_in_flight_final_reopenable?: reopenable?
+         } = state,
          {:ok, %{sent: true}}
        ) do
+    state =
+      if reopenable? do
+        state
+      else
+        mark_call_finalized(state, call_id)
+      end
+
     state
-    |> mark_call_finalized(call_id)
     |> drop_failed_final_snapshot(call_id)
-    |> Map.merge(%{meeting_in_flight_final_call_id: nil, meeting_in_flight_final_snapshot: nil})
+    |> Map.merge(%{
+      meeting_in_flight_final_call_id: nil,
+      meeting_in_flight_final_snapshot: nil,
+      meeting_in_flight_final_reopenable?: false
+    })
   end
 
   defp settle_in_flight_final_minutes(
@@ -1285,12 +2324,16 @@ defmodule CommaWeb.MonoidLink.Session do
        ) do
     state
     |> put_failed_final_snapshot(call_id, snapshot)
-    |> Map.merge(%{meeting_in_flight_final_call_id: nil, meeting_in_flight_final_snapshot: nil})
+    |> Map.merge(%{
+      meeting_in_flight_final_call_id: nil,
+      meeting_in_flight_final_snapshot: nil,
+      meeting_in_flight_final_reopenable?: false
+    })
   end
 
   # On abnormal task crash, inspect the Session-owned sent_flag atomic:
   # - 0 (definitely not sent): keep the snapshot for retry on the next ended(call_id).
-  # - > 0 or missing flag (sent or outcome unknown): mark finalized to avoid blind resends.
+  # - > 0 or missing flag (sent or outcome unknown): mark finalized (unless reopenable) to avoid blind resends.
   defp settle_crashed_in_flight_final_minutes(
          %{meeting_in_flight_final_call_id: nil} = state,
          _sent_flag
@@ -1298,8 +2341,11 @@ defmodule CommaWeb.MonoidLink.Session do
        do: state
 
   defp settle_crashed_in_flight_final_minutes(
-         %{meeting_in_flight_final_call_id: call_id, meeting_in_flight_final_snapshot: snapshot} =
-           state,
+         %{
+           meeting_in_flight_final_call_id: call_id,
+           meeting_in_flight_final_snapshot: snapshot,
+           meeting_in_flight_final_reopenable?: reopenable?
+         } = state,
          sent_flag
        ) do
     definitely_unsent? = is_reference(sent_flag) and :atomics.get(sent_flag, 1) == 0
@@ -1307,12 +2353,26 @@ defmodule CommaWeb.MonoidLink.Session do
     if definitely_unsent? do
       state
       |> put_failed_final_snapshot(call_id, snapshot)
-      |> Map.merge(%{meeting_in_flight_final_call_id: nil, meeting_in_flight_final_snapshot: nil})
+      |> Map.merge(%{
+        meeting_in_flight_final_call_id: nil,
+        meeting_in_flight_final_snapshot: nil,
+        meeting_in_flight_final_reopenable?: false
+      })
     else
+      state =
+        if reopenable? do
+          state
+        else
+          mark_call_finalized(state, call_id)
+        end
+
       state
-      |> mark_call_finalized(call_id)
       |> drop_failed_final_snapshot(call_id)
-      |> Map.merge(%{meeting_in_flight_final_call_id: nil, meeting_in_flight_final_snapshot: nil})
+      |> Map.merge(%{
+        meeting_in_flight_final_call_id: nil,
+        meeting_in_flight_final_snapshot: nil,
+        meeting_in_flight_final_reopenable?: false
+      })
     end
   end
 
@@ -1402,21 +2462,35 @@ defmodule CommaWeb.MonoidLink.Session do
   defp record_minutes_seen_seq(state, _seq), do: state
 
   defp meeting_transcript_snapshot(state) do
-    state.meeting_transcript |> :queue.to_list() |> Enum.map(fn {entry, _bytes} -> entry end)
+    state.meeting_transcript
+    |> :queue.to_list()
+    |> Enum.with_index()
+    |> Enum.sort_by(fn {{entry, _bytes}, idx} ->
+      {entry["instance_seq"] || 0, entry["start_ms"] || 0, entry["seq"] || 0, idx}
+    end)
+    |> Enum.map(fn {{entry, _bytes}, _idx} -> entry end)
   end
 
-  defp switch_meeting_call(%{meeting_call_id: call_id} = state, call_id), do: state
-
-  defp switch_meeting_call(state, call_id) do
+  defp clear_meeting_call_buffer(state) do
     %{
       state
-      | meeting_call_id: call_id,
+      | meeting_call_id: nil,
+        meeting_call_started_at_ms: nil,
+        meeting_listener_instance_seq: 0,
         meeting_transcript: :queue.new(),
         meeting_transcript_count: 0,
         meeting_transcript_bytes: 0,
         meeting_transcript_seen: MapSet.new(),
         meeting_transcript_seen_order: :queue.new()
     }
+  end
+
+  defp switch_meeting_call(%{meeting_call_id: call_id} = state, call_id), do: state
+
+  defp switch_meeting_call(state, call_id) do
+    state
+    |> clear_meeting_call_buffer()
+    |> Map.put(:meeting_call_id, call_id)
   end
 
   defp append_meeting_transcript(state, meeting, msg) do
@@ -1431,6 +2505,9 @@ defmodule CommaWeb.MonoidLink.Session do
       cond do
         is_integer(channel_seq) and channel_seq >= 0 ->
           {:channel_seq, channel_seq}
+
+        msg["audio_listener"] == true and is_integer(inner_seq) ->
+          {:audio_listener, call_id, msg["instance_id"], inner_seq}
 
         not is_nil(inner_seq) or is_binary(client_msg_id) ->
           {:inner, call_id, speaker_raw, inner_seq, client_msg_id}
@@ -1449,6 +2526,7 @@ defmodule CommaWeb.MonoidLink.Session do
 
       entry = %{
         "call_id" => call_id,
+        "instance_seq" => msg["instance_seq"] || 0,
         "seq" => inner_seq,
         "start_ms" => meeting["start_ms"],
         "end_ms" => meeting["end_ms"],
@@ -1695,11 +2773,55 @@ defmodule CommaWeb.MonoidLink.Session do
         _ -> 0
       end
 
-    messages
-    |> Enum.drop(skip_count)
-    |> Enum.reduce(state, fn msg, acc ->
-      if is_map(msg), do: route_live_message(msg, acc), else: acc
-    end)
+    state =
+      Enum.reduce(messages, state, fn msg, acc ->
+        if is_map(msg), do: record_meeting_seen_seq(acc, msg["seq"]), else: acc
+      end)
+
+    state =
+      messages
+      |> Enum.drop(skip_count)
+      |> Enum.reduce(state, fn msg, acc ->
+        if is_map(msg), do: route_live_message(msg, acc), else: acc
+      end)
+
+    maybe_resume_active_meeting_from_history(state, messages)
+  end
+
+  defp maybe_resume_active_meeting_from_history(state, messages) do
+    if is_nil(state.meeting_listener) and is_nil(state.meeting_ticket_task) do
+      last_event =
+        Enum.reduce(messages, nil, fn
+          msg, acc when is_map(msg) ->
+            case valid_meeting_event(msg) do
+              {:ok, %{"kind" => kind, "call_id" => call_id}} when kind in ["started", "ended"] ->
+                {kind, call_id}
+
+              _ ->
+                acc
+            end
+
+          _msg, acc ->
+            acc
+        end)
+
+      case last_event do
+        {"started", call_id} ->
+          if call_blocked_for_live_events?(state, call_id) do
+            state
+          else
+            state
+            |> maybe_close_replaced_call(call_id)
+            |> switch_meeting_call(call_id)
+            |> maybe_start_meeting_listener(call_id)
+          end
+
+        _ ->
+          state
+      end
+    else
+      state
+    end
   end
 
   defp resolve_pending_computer_reply(state, comp) do
@@ -2140,10 +3262,10 @@ defmodule CommaWeb.MonoidLink.Session do
            SystemsRuntime.Proc.send(session_pid, {:turn_result, task_ref, result})
          end) do
       {:ok, task} ->
-        {in_flight_final, in_flight_snap} =
+        {in_flight_final, in_flight_snap, in_flight_reopenable?} =
           if req.mode == :final_minutes,
-            do: {req.call_id, req.transcript},
-            else: {nil, nil}
+            do: {req.call_id, req.transcript, req[:reopenable?] == true},
+            else: {nil, nil, false}
 
         task_entry =
           task
@@ -2161,7 +3283,8 @@ defmodule CommaWeb.MonoidLink.Session do
              turn_task: task_entry,
              turn_retry_attempts: 0,
              meeting_in_flight_final_call_id: in_flight_final,
-             meeting_in_flight_final_snapshot: in_flight_snap
+             meeting_in_flight_final_snapshot: in_flight_snap,
+             meeting_in_flight_final_reopenable?: in_flight_reopenable?
          }}
 
       {:error, :max_children} ->
@@ -2496,6 +3619,12 @@ defmodule CommaWeb.MonoidLink.Session do
     if state.wait_reconnect_timer, do: _ = SystemsClock.cancel_timer(state.wait_reconnect_timer)
     if state.turn_retry_timer, do: _ = SystemsClock.cancel_timer(state.turn_retry_timer)
     if state.handoff_ack_timer, do: _ = SystemsClock.cancel_timer(state.handoff_ack_timer)
+    if state.meeting_drain_timer, do: _ = SystemsClock.cancel_timer(state.meeting_drain_timer)
+
+    if state.meeting_listener_restart_timer,
+      do: _ = SystemsClock.cancel_timer(state.meeting_listener_restart_timer)
+
+    state = stop_meeting_listener(state, @listener_stop_timeout_ms)
 
     for waiter <- state.join_waiters do
       SystemsRuntime.Server.reply(waiter, {:error, :session_stopped})
@@ -2510,7 +3639,9 @@ defmodule CommaWeb.MonoidLink.Session do
       [
         state.join_task,
         state.turn_task,
-        state.status_task | Enum.map(state.computer_tasks, fn {_t, e} -> e.task end)
+        state.status_task,
+        state.meeting_ticket_task,
+        state.meeting_refresh_task | Enum.map(state.computer_tasks, fn {_t, e} -> e.task end)
       ]
       |> Enum.reject(&is_nil/1)
 
@@ -2560,12 +3691,29 @@ defmodule CommaWeb.MonoidLink.Session do
         meeting_finalized_order: :queue.new(),
         meeting_closed_call_ids: MapSet.new(),
         meeting_closed_order: :queue.new(),
+        meeting_idle_reopen_after_seq: %{},
+        meeting_idle_reopen_order: :queue.new(),
+        meeting_last_seen_seq: -1,
+        meeting_billing_stopped_call_ids: MapSet.new(),
+        meeting_billing_stopped_order: :queue.new(),
         meeting_in_flight_final_call_id: nil,
         meeting_in_flight_final_snapshot: nil,
+        meeting_in_flight_final_reopenable?: false,
         meeting_failed_final_snapshots: %{},
         meeting_failed_final_order: :queue.new(),
         meeting_minutes_seen_seqs: MapSet.new(),
         meeting_minutes_seen_order: :queue.new(),
+        meeting_listener: nil,
+        meeting_ticket_task: nil,
+        meeting_refresh_task: nil,
+        meeting_drain_timer: nil,
+        meeting_drain_call_id: nil,
+        meeting_drain_reopenable?: false,
+        meeting_listener_restart_call_id: nil,
+        meeting_listener_restart_count: 0,
+        meeting_listener_restart_timer: nil,
+        meeting_call_started_at_ms: nil,
+        meeting_listener_instance_seq: 0,
         leave_result: leave_result,
         cleaned_up?: true
     }

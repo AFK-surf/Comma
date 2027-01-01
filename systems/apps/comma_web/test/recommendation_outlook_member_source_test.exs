@@ -14,8 +14,25 @@ defmodule CommaWeb.RecommendationOutlookMemberSourceTest do
         "/v1.0/me" ->
           profile
 
+        "/v1.0/me/mailFolders/inbox/messages/delta" ->
+          # Text bodies + 40-item page size + isDraft tracking for delta seeding.
+          assert query["$select"] =~ "uniqueBody"
+          assert query["$select"] =~ "isDraft"
+
+          assert [
+                   %{
+                     "name" => "Prefer",
+                     "value" => ~s(outlook.body-content-type="text", odata.maxpagesize=40)
+                   }
+                 ] = opts[:parameters]
+
+          assert query["$filter"] =~ "receivedDateTime ge"
+          assert query["$orderby"] == "receivedDateTime desc"
+          refute query["$filter"] =~ "importance"
+          mail
+
         "/v1.0/me/mailFolders/inbox/messages" ->
-          # Text bodies, so the message's own text replaces the short preview.
+          # Fallback path when /messages/delta returns non-transient 4xx/501.
           assert query["$select"] =~ "uniqueBody"
 
           assert [%{"name" => "Prefer", "value" => ~s(outlook.body-content-type="text")}] =
@@ -25,7 +42,7 @@ defmodule CommaWeb.RecommendationOutlookMemberSourceTest do
           assert query["$filter"] =~ "receivedDateTime ge"
           assert query["$orderby"] == "receivedDateTime desc"
           refute query["$filter"] =~ "importance"
-          mail
+          Keyword.get(answers, :fallback_mail, mail)
 
         "/v1.0/me/calendarView" ->
           assert query["$top"] == "40"
@@ -906,5 +923,426 @@ defmodule CommaWeb.RecommendationOutlookMemberSourceTest do
     by_id = Map.new(items, &{&1["id"], &1})
     assert by_id["allday-1"]["isAllDay"] == true
     refute Map.has_key?(by_id["timed-1"], "isAllDay")
+  end
+
+  describe "Outlook deltaLink cursor seeding and signal incremental sync" do
+    @now ~U[2026-10-03 12:00:00Z]
+    @now_ms DateTime.to_unix(@now, :millisecond)
+    @delta_1 "https://graph.microsoft.com/v1.0/me/mailFolders/inbox/messages/delta?$deltatoken=tok1"
+    @delta_2 "https://graph.microsoft.com/v1.0/me/mailFolders/inbox/messages/delta?$deltatoken=tok2"
+    @next_2 "https://graph.microsoft.com/v1.0/me/mailFolders/inbox/messages/delta?$skiptoken=page2"
+    @next_3 "https://graph.microsoft.com/v1.0/me/mailFolders/inbox/messages/delta?$skiptoken=page3"
+    @next_4 "https://graph.microsoft.com/v1.0/me/mailFolders/inbox/messages/delta?$skiptoken=page4"
+
+    defp sample_mail(id, conv, received \\ "2026-10-03T11:30:00Z", extra \\ %{}) do
+      Map.merge(
+        %{
+          "id" => id,
+          "conversationId" => conv,
+          "webLink" => "https://outlook.office.com/mail/#{id}",
+          "subject" => "Subject #{id}",
+          "receivedDateTime" => received,
+          "from" => %{"emailAddress" => %{"address" => "person@example.com"}},
+          "bodyPreview" => "Preview #{id}"
+        },
+        extra
+      )
+    end
+
+    test "full sync seeds syncCursor from page 1 deltaLink with zero extra requests" do
+      {:ok, calls} = Agent.start_link(fn -> [] end)
+
+      request = fn "GET", url, _opts ->
+        Agent.update(calls, &[url | &1])
+
+        case URI.parse(url).path do
+          "/v1.0/me" ->
+            {:ok, %{"id" => "user-1", "mail" => "me@example.com"}}
+
+          "/v1.0/me/mailFolders/inbox/messages/delta" ->
+            {:ok,
+             %{
+               "value" => [sample_mail("m1", "t1")],
+               "@odata.deltaLink" => @delta_1
+             }}
+
+          _ ->
+            {:ok, %{"value" => []}}
+        end
+      end
+
+      assert {:ok, data, %{"provider_user_id" => "user-1"}} = Source.read(request, @now)
+
+      assert data[:source_sync_cursor] == %{
+               "outlookDeltaLink" => @delta_1,
+               "userId" => "user-1",
+               "fullSyncAt" => @now_ms
+             }
+
+      delta_calls =
+        calls
+        |> Agent.get(& &1)
+        |> Enum.filter(&String.contains?(&1, "/mailFolders/inbox/messages/delta"))
+
+      assert length(delta_calls) == 1
+    end
+
+    test "full sync follows up to 3 delta pages to seed cursor while keeping page 1 messages" do
+      request = fn "GET", url, _opts ->
+        cond do
+          url == @next_2 ->
+            {:ok, %{"value" => [sample_mail("m_p2", "t_p2")], "@odata.nextLink" => @next_3}}
+
+          url == @next_3 ->
+            {:ok, %{"value" => [sample_mail("m_p3", "t_p3")], "@odata.deltaLink" => @delta_1}}
+
+          URI.parse(url).path == "/v1.0/me" ->
+            {:ok, %{"id" => "user-1", "mail" => "me@example.com"}}
+
+          URI.parse(url).path == "/v1.0/me/mailFolders/inbox/messages/delta" ->
+            {:ok,
+             %{
+               "value" => [sample_mail("m_p1", "t_p1")],
+               "@odata.nextLink" => @next_2
+             }}
+
+          true ->
+            {:ok, %{"value" => []}}
+        end
+      end
+
+      assert {:ok, data, _} = Source.read(request, @now)
+      assert Enum.map(data["messages"], & &1["messageId"]) == ["m_p1"]
+      assert data[:source_sync_cursor]["outlookDeltaLink"] == @delta_1
+    end
+
+    test "full sync over 3 delta pages without deltaLink succeeds without seeding cursor" do
+      request = fn "GET", url, _opts ->
+        cond do
+          url == @next_2 ->
+            {:ok, %{"value" => [], "@odata.nextLink" => @next_3}}
+
+          url == @next_3 ->
+            {:ok, %{"value" => [], "@odata.nextLink" => @next_4}}
+
+          url == @next_4 ->
+            flunk("must not follow beyond 3 delta pages")
+
+          URI.parse(url).path == "/v1.0/me" ->
+            {:ok, %{"id" => "user-1", "mail" => "me@example.com"}}
+
+          URI.parse(url).path == "/v1.0/me/mailFolders/inbox/messages/delta" ->
+            {:ok, %{"value" => [sample_mail("m1", "t1")], "@odata.nextLink" => @next_2}}
+
+          true ->
+            {:ok, %{"value" => []}}
+        end
+      end
+
+      assert {:ok, data, _} = Source.read(request, @now)
+      assert Enum.map(data["messages"], & &1["messageId"]) == ["m1"]
+      refute Map.has_key?(data, :source_sync_cursor)
+    end
+
+    test "full sync falls back seamlessly to /messages when /messages/delta returns 400" do
+      assert {:ok, data, _} =
+               read(
+                 {:error, {:member_provider_http, 400}},
+                 {:ok, %{"value" => []}},
+                 fallback_mail: {:ok, %{"value" => [sample_mail("m_fb", "t_fb")]}}
+               )
+
+      assert Enum.map(data["messages"], & &1["messageId"]) == ["m_fb"]
+      refute Map.has_key?(data, :source_sync_cursor)
+    end
+
+    test "signal incremental read makes only 2 Graph calls, skips calendar/junk/subfolders/SentItems, handles removals and sparse updates" do
+      {:ok, paths} = Agent.start_link(fn -> [] end)
+
+      cursor = %{
+        "outlookDeltaLink" => @delta_1,
+        "userId" => "user-1",
+        "fullSyncAt" => @now_ms - 5 * 60 * 1_000
+      }
+
+      request = fn "GET", url, opts ->
+        uri = URI.parse(url)
+        Agent.update(paths, &[uri.path | &1])
+
+        cond do
+          uri.path == "/v1.0/me" ->
+            {:ok, %{"id" => "user-1", "mail" => "me@example.com"}}
+
+          url == @delta_1 ->
+            assert [
+                     %{
+                       "name" => "Prefer",
+                       "value" => ~s(outlook.body-content-type="text", odata.maxpagesize=40)
+                     }
+                   ] = opts[:parameters]
+
+            {:ok,
+             %{
+               "value" => [
+                 # Normal new message
+                 sample_mail("m_new", "t_new", "2026-10-03T11:55:00Z"),
+                 # Message added then removed in same batch -> last occurrence wins (removed)
+                 sample_mail("m_churn", "t_churn", "2026-10-03T11:50:00Z"),
+                 %{"id" => "m_churn", "@removed" => %{"reason" => "deleted"}},
+                 # Direct @removed
+                 %{"id" => "m_del", "@removed" => %{"reason" => "changed"}},
+                 # Draft -> removed
+                 sample_mail("m_draft", "t_draft", "2026-10-03T11:45:00Z", %{"isDraft" => true}),
+                 # Older than 7 days -> removed
+                 sample_mail("m_old", "t_old", "2026-09-20T11:00:00Z"),
+                 # Sparse property update (no webLink/conversationId) -> ignored
+                 %{"id" => "m_sparse", "isRead" => true}
+               ],
+               "@odata.deltaLink" => @delta_2
+             }}
+
+          true ->
+            flunk("unexpected Graph request during signal incremental sync: #{url}")
+        end
+      end
+
+      assert {:ok, data, %{"provider_user_id" => "user-1"}} =
+               Source.read(request, @now, sync_cursor: cursor, signal: true)
+
+      called_paths = Agent.get(paths, &Enum.reverse/1)
+      assert called_paths == ["/v1.0/me", "/v1.0/me/mailFolders/inbox/messages/delta"]
+      assert data[:source_incremental] == true
+      assert data["items"] == []
+      assert Enum.map(data["messages"], & &1["messageId"]) == ["m_new"]
+      assert data[:source_removed_message_ids] == ["m_churn", "m_del", "m_draft", "m_old"]
+
+      assert data[:source_sync_cursor] == %{
+               "outlookDeltaLink" => @delta_2,
+               "userId" => "user-1",
+               "fullSyncAt" => cursor["fullSyncAt"]
+             }
+    end
+
+    test "periodic poll (signal: false) with valid cursor still runs full sync and refreshes calendar" do
+      {:ok, paths} = Agent.start_link(fn -> [] end)
+
+      cursor = %{
+        "outlookDeltaLink" => @delta_1,
+        "userId" => "user-1",
+        "fullSyncAt" => @now_ms - 5 * 60 * 1_000
+      }
+
+      request = fn "GET", url, _opts ->
+        uri = URI.parse(url)
+        Agent.update(paths, &[uri.path | &1])
+
+        case uri.path do
+          "/v1.0/me" ->
+            {:ok, %{"id" => "user-1", "mail" => "me@example.com"}}
+
+          "/v1.0/me/calendarView" ->
+            {:ok,
+             %{
+               "value" => [
+                 %{
+                   "id" => "ev-1",
+                   "subject" => "Standup",
+                   "webLink" => "https://outlook.office.com/calendar/ev-1",
+                   "organizer" => %{"emailAddress" => %{"address" => "me@example.com"}}
+                 }
+               ]
+             }}
+
+          "/v1.0/me/mailFolders/inbox/messages/delta" ->
+            {:ok, %{"value" => [sample_mail("m1", "t1")], "@odata.deltaLink" => @delta_2}}
+
+          _ ->
+            {:ok, %{"value" => []}}
+        end
+      end
+
+      assert {:ok, data, _} = Source.read(request, @now, sync_cursor: cursor, signal: false)
+      called_paths = Agent.get(paths, & &1)
+      assert "/v1.0/me/calendarView" in called_paths
+      refute data[:source_incremental] == true
+      assert length(data["items"]) == 1
+      assert data[:source_sync_cursor]["fullSyncAt"] == @now_ms
+    end
+
+    test "falls back to full sync on 60m expiry, userId mismatch, 410, 404, >3 pages, >20 items, and invalid nextLink host" do
+      full_sync_stub = fn extra_handler ->
+        fn "GET", url, _opts ->
+          uri = URI.parse(url)
+
+          case extra_handler.(url, uri) do
+            :passthrough ->
+              case uri.path do
+                "/v1.0/me" ->
+                  {:ok, %{"id" => "user-1", "mail" => "me@example.com"}}
+
+                "/v1.0/me/mailFolders/inbox/messages/delta" ->
+                  {:ok,
+                   %{"value" => [sample_mail("m_full", "t_full")], "@odata.deltaLink" => @delta_2}}
+
+                "/v1.0/me/calendarView" ->
+                  {:ok,
+                   %{
+                     "value" => [
+                       %{
+                         "id" => "ev-full",
+                         "subject" => "Full Sync Event",
+                         "webLink" => "https://outlook.office.com/calendar/ev-full",
+                         "organizer" => %{"emailAddress" => %{"address" => "me@example.com"}}
+                       }
+                     ]
+                   }}
+
+                _ ->
+                  {:ok, %{"value" => []}}
+              end
+
+            result ->
+              result
+          end
+        end
+      end
+
+      fresh_cursor = %{
+        "outlookDeltaLink" => @delta_1,
+        "userId" => "user-1",
+        "fullSyncAt" => @now_ms - 5 * 60 * 1_000
+      }
+
+      # 1. 60 minutes elapsed
+      stale_cursor = %{fresh_cursor | "fullSyncAt" => @now_ms - 60 * 60 * 1_000}
+
+      assert {:ok, d_stale, _} =
+               Source.read(full_sync_stub.(fn _, _ -> :passthrough end), @now,
+                 sync_cursor: stale_cursor,
+                 signal: true
+               )
+
+      refute d_stale[:source_incremental] == true
+      assert length(d_stale["items"]) == 1
+
+      # 2. userId changed
+      other_user_cursor = %{fresh_cursor | "userId" => "user-other"}
+
+      assert {:ok, d_user, _} =
+               Source.read(full_sync_stub.(fn _, _ -> :passthrough end), @now,
+                 sync_cursor: other_user_cursor,
+                 signal: true
+               )
+
+      refute d_user[:source_incremental] == true
+      assert d_user[:source_sync_cursor]["userId"] == "user-1"
+
+      # 3. 410 Gone and 404 Not Found
+      for code <- [410, 404] do
+        req =
+          full_sync_stub.(fn
+            @delta_1, _ -> {:error, {:member_provider_http, code}}
+            _, _ -> :passthrough
+          end)
+
+        assert {:ok, d_code, _} =
+                 Source.read(req, @now, sync_cursor: fresh_cursor, signal: true)
+
+        refute d_code[:source_incremental] == true
+        assert length(d_code["items"]) == 1
+      end
+
+      # 4. >3 delta pages
+      req_pages =
+        full_sync_stub.(fn
+          @delta_1, _ -> {:ok, %{"value" => [], "@odata.nextLink" => @next_2}}
+          @next_2, _ -> {:ok, %{"value" => [], "@odata.nextLink" => @next_3}}
+          @next_3, _ -> {:ok, %{"value" => [], "@odata.nextLink" => @next_4}}
+          _, _ -> :passthrough
+        end)
+
+      assert {:ok, d_pages, _} =
+               Source.read(req_pages, @now, sync_cursor: fresh_cursor, signal: true)
+
+      refute d_pages[:source_incremental] == true
+      assert length(d_pages["items"]) == 1
+
+      # 5. >20 delta items
+      many_items = for i <- 1..21, do: sample_mail("m#{i}", "t#{i}")
+
+      req_many =
+        full_sync_stub.(fn
+          @delta_1, _ -> {:ok, %{"value" => many_items, "@odata.deltaLink" => @delta_2}}
+          _, _ -> :passthrough
+        end)
+
+      assert {:ok, d_many, _} =
+               Source.read(req_many, @now, sync_cursor: fresh_cursor, signal: true)
+
+      refute d_many[:source_incremental] == true
+
+      # 6. Invalid @odata.nextLink host (SSRF guard)
+      req_ssrf =
+        full_sync_stub.(fn
+          @delta_1, _ ->
+            {:ok,
+             %{
+               "value" => [],
+               "@odata.nextLink" =>
+                 "https://evil.example.com/v1.0/me/mailFolders/inbox/messages/delta"
+             }}
+
+          _, _ ->
+            :passthrough
+        end)
+
+      assert {:ok, d_ssrf, _} =
+               Source.read(req_ssrf, @now, sync_cursor: fresh_cursor, signal: true)
+
+      refute d_ssrf[:source_incremental] == true
+    end
+
+    test "transient (429 with Retry-After, 503) and auth (401, 403) errors on /me or deltaLink propagate without full fallback" do
+      cursor = %{
+        "outlookDeltaLink" => @delta_1,
+        "userId" => "user-1",
+        "fullSyncAt" => @now_ms - 5 * 60 * 1_000
+      }
+
+      errors = [
+        {:member_provider_http, 429, 5_000},
+        {:member_provider_http, 503},
+        {:member_provider_http, 401},
+        {:member_provider_http, 403}
+      ]
+
+      for err <- errors do
+        # Error on /me
+        req_me = fn "GET", url, _opts ->
+          case URI.parse(url).path do
+            "/v1.0/me" -> {:error, err}
+            other -> flunk("must not fall back to full sync after /me error, got #{other}")
+          end
+        end
+
+        assert {:error, ^err} = Source.read(req_me, @now, sync_cursor: cursor, signal: true)
+
+        # Error on deltaLink
+        req_delta = fn "GET", url, _opts ->
+          cond do
+            URI.parse(url).path == "/v1.0/me" ->
+              {:ok, %{"id" => "user-1", "mail" => "me@example.com"}}
+
+            url == @delta_1 ->
+              {:error, err}
+
+            true ->
+              flunk("must not fall back to full sync after deltaLink error, got #{url}")
+          end
+        end
+
+        assert {:error, ^err} = Source.read(req_delta, @now, sync_cursor: cursor, signal: true)
+      end
+    end
   end
 end

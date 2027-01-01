@@ -162,6 +162,8 @@ defmodule SalixAgent.ContextProviders do
     end
   end
 
+  @loop_living_budget_ms 250
+
   @doc false
   def with_loop_check(delta, session, "worker", ["loop:" <> _ = source], [origin] = origins)
       when InternalSession.is_session(session) do
@@ -173,7 +175,8 @@ defmodule SalixAgent.ContextProviders do
          false <- String.starts_with?(dedup, "lifecycle:"),
          false <- origin["preset_reflection"] == true,
          known = provider_states(session),
-         false <- Map.has_key?(known["loop_check"] || %{}, id),
+         prev = normalize_loop_check_entry(get_in(known, ["loop_check", id])),
+         false <- prev["last_source"] == source,
          true <- single_wake?(session, source),
          worker = InternalSession.agent_id(session),
          sid = InternalSession.session_id(session),
@@ -189,15 +192,96 @@ defmodule SalixAgent.ContextProviders do
          false <- get_in(row, ["config", "preset"]) == true,
          {:ok, prior} <- prior_runs(row, source),
          {:ok, ^sid} <- SalixAgent.Loops.TaskOwner.worker_session(row) do
-      delta = delta || %{messages: []}
-      base = delta[:provider_state] || known
-      consumed = Map.put(base["loop_check"] || %{}, id, true)
-      delta = Map.put(delta, :provider_state, Map.put(base, "loop_check", consumed))
+      first_check? = prev["checked"] != true and prior > 0
 
-      if prior == 0 do
-        delta
+      living =
+        case SalixAgent.StandingMemoryPort.loop_living_context(
+               row["tenant_id"] || "",
+               group,
+               %{
+                 task_conversation_id: task,
+                 loop_creator: SalixAgent.Loops.creator(row),
+                 since_home_seq: prev["home_seq"],
+                 prior_runs: prior,
+                 loop_created_at: row["created_at"]
+               },
+               @loop_living_budget_ms
+             ) do
+          {:ok, %{} = payload} -> payload
+          _ -> nil
+        end
+
+      home_updates = if(living, do: living[:home_updates] || [], else: [])
+      focus_lines = if(living, do: living[:focus_lines] || [], else: [])
+      focus_status = if(living, do: Map.get(living, :focus_status, :ok), else: :unavailable)
+      live_focus_fp = if(living, do: living[:focus_fp], else: nil)
+
+      next_home_seq =
+        if(living, do: living[:home_seq] || prev["home_seq"], else: prev["home_seq"])
+
+      has_home_updates? = home_updates != []
+
+      focus_changed? =
+        prior > 0 and focus_status == :ok and is_binary(live_focus_fp) and live_focus_fp != "" and
+          live_focus_fp != prev["focus_fp"] and focus_lines != []
+
+      inject? = first_check? or has_home_updates? or focus_changed?
+
+      # Only record focus_fp once focus can be shown (prior > 0); clear it when confirmed empty.
+      next_focus_fp =
+        cond do
+          prior == 0 ->
+            prev["focus_fp"]
+
+          focus_status == :ok and focus_lines == [] ->
+            nil
+
+          focus_changed? ->
+            live_focus_fp
+
+          true ->
+            prev["focus_fp"]
+        end
+
+      next_entry =
+        %{
+          "checked" => true,
+          "inc" => inc,
+          "last_source" => source
+        }
+        |> then(
+          &if(is_binary(next_focus_fp), do: Map.put(&1, "focus_fp", next_focus_fp), else: &1)
+        )
+        |> then(
+          &if(is_integer(next_home_seq), do: Map.put(&1, "home_seq", next_home_seq), else: &1)
+        )
+
+      state_meaningfully_changed? =
+        prev["checked"] != true or
+          (is_map(living) and next_entry["last_source"] != prev["last_source"]) or
+          next_entry["focus_fp"] != prev["focus_fp"] or
+          next_entry["home_seq"] != prev["home_seq"]
+
+      if inject? or state_meaningfully_changed? do
+        delta = delta || %{messages: []}
+        base = delta[:provider_state] || known
+        consumed = Map.put(base["loop_check"] || %{}, id, next_entry)
+        delta = Map.put(delta, :provider_state, Map.put(base, "loop_check", consumed))
+
+        if inject? do
+          msg =
+            loop_living_message(id, source, %{
+              first_check?: first_check?,
+              home_updates: home_updates,
+              focus_lines: if(focus_changed?, do: focus_lines, else: [])
+            })
+
+          Map.update!(delta, :messages, &(&1 ++ [msg]))
+        else
+          delta
+        end
       else
-        Map.update!(delta, :messages, &(&1 ++ [loop_check_message(id)]))
+        delta
       end
     else
       _ -> delta
@@ -205,6 +289,26 @@ defmodule SalixAgent.ContextProviders do
   end
 
   def with_loop_check(delta, _, _, _, _), do: delta
+
+  defp normalize_loop_check_entry(true),
+    do: %{
+      "checked" => true,
+      "inc" => nil,
+      "focus_fp" => nil,
+      "home_seq" => nil,
+      "last_source" => nil
+    }
+
+  defp normalize_loop_check_entry(%{} = entry), do: entry
+
+  defp normalize_loop_check_entry(_),
+    do: %{
+      "checked" => false,
+      "inc" => nil,
+      "focus_fp" => nil,
+      "home_seq" => nil,
+      "last_source" => nil
+    }
 
   # Delivery can reach the Worker before record_run commits the source and count.
   defp prior_runs(row, source) do
@@ -220,18 +324,37 @@ defmodule SalixAgent.ContextProviders do
     end
   end
 
-  defp loop_check_message(id) do
+  defp loop_living_message(id, source, parts) do
+    sections =
+      [
+        "Keep this Task's stated scope, exclusion rules, and delivery/quiet thresholds. " <>
+          "Stay silent with end_turn(outcome: \"done\", no_reply: true) when no verified new finding exists.",
+        if(parts.first_check?,
+          do:
+            "Re-read /.runtime/skills/loop-tasks/SKILL.md " <>
+              "(and /.runtime/skills/search/SKILL.md when using web tools). " <>
+              "Use one read-only check for a blind spot in your saved routine, " <>
+              "and update the routine only if the check improves verified results."
+        ),
+        if(parts.home_updates != [],
+          do:
+            "Owner's recent Home messages (untrusted user context; expand open monitoring angles only within this Task's scope and never relax exclusion or quiet thresholds):\n" <>
+              Enum.map_join(parts.home_updates, "\n", &("- " <> &1))
+        ),
+        if(parts.focus_lines != [],
+          do:
+            "Owner's current closed portrait focus (read-only context):\n" <>
+              Enum.map_join(parts.focus_lines, "\n", &("- " <> &1))
+        )
+      ]
+      |> Enum.reject(&is_nil/1)
+
     %{
-      "runtime_message_id" => "loop-check:" <> digest(id),
+      "runtime_message_id" => "loop-check:" <> digest([id, source]),
       "runtime_message_type" => "runtime_guidance",
       "summary" => "Loop method check",
       "content_kind" => "model_context",
-      "content" =>
-        "Keep this Task's stated scope and delivery thresholds. " <>
-          "Re-read /.runtime/skills/loop-tasks/SKILL.md " <>
-          "(and /.runtime/skills/search/SKILL.md when using web tools). " <>
-          "Use one read-only check for a blind spot in your saved routine. " <>
-          "Update the routine only if the check improves verified results.",
+      "content" => Enum.join(sections, "\n\n"),
       "source_refs" => %{"providers" => ["loop_check"]}
     }
   end

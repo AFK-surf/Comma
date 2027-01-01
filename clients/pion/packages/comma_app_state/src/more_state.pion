@@ -4512,9 +4512,14 @@ fn AppModel::more_fed(self : AppModel, f : MoreFeed) -> Array[Effect] {
         self.bump_quick_chat_draft_epoch(ws_id~)
       }
       s.attachments.set(a)
+      let effects : Array[Effect] = []
       if kept_notes.length() != notes.length() {
-        let effects : Array[Effect] = []
         s.keep_screen_notes(kept_notes, effects)
+      }
+      for e in self.settle_awaited_new_task() {
+        effects.push(e)
+      }
+      if effects.length() > 0 {
         return effects
       }
     }
@@ -4826,6 +4831,9 @@ fn AppModel::more_do(self : AppModel, c : MoreCmd) -> Array[Effect] {
       let effects = [Effect::More(c)]
       if keep.length() != notes.length() { s.keep_screen_notes(keep, effects) }
       else if keep != notes { s.screen_notes.set(keep) }
+      for e in self.settle_awaited_new_task() {
+        effects.push(e)
+      }
       return effects
     }
     MoreCmd::StagePassage(thread, p, note) => {

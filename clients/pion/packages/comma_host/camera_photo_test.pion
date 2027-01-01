@@ -146,7 +146,7 @@ test "camera photos: a file picked for a conversation where none is made a JPEG 
   t.dispose()
 }
 
-test "camera photos: New task leaves them out whatever the host, pasted, dropped or picked; the rest goes on" {
+test "camera photos: New task transcodes them to JPEG where the host makes JPEGs, and leaves them out otherwise" {
   let task = comma_app_state::new_task_thread
   for makes in [true, false] {
     for way in ["paste", "drop", "drop bytes", "pick", "held"] {
@@ -172,12 +172,19 @@ test "camera photos: New task leaves them out whatever the host, pasted, dropped
             hostapi::Picked::{ name: "IMG_1.HEIC", bytes: Bytes::new(0), held: 1, size: 5.0, src: "" },
             hostapi::Picked::{ name: "a.txt", bytes: Bytes::new(0), held: 2, size: 3.0, src: "" },
           ])
-          debug_assert(t.picked_release_calls().contains(1), at + ": the photo's handle let go")
+          if !makes {
+            debug_assert(t.picked_release_calls().contains(1), at + ": the photo's handle let go")
+          }
         }
       }
       w.run_photos(t)
-      debug_assert(cph_names(b, task) == ["a.txt"], at + ": " + cph_names(b, task).join(","))
-      debug_assert(cph_said(b) == [cph_left_out], at + ": said once")
+      if makes {
+        debug_assert(cph_names(b, task) == ["IMG_1.jpg", "a.txt"], at + ": " + cph_names(b, task).join(","))
+        debug_assert(cph_said(b).length() == 0, at + ": no unsupported toast when transcoder installed")
+      } else {
+        debug_assert(cph_names(b, task) == ["a.txt"], at + ": " + cph_names(b, task).join(","))
+        debug_assert(cph_said(b) == [cph_left_out], at + ": said once")
+      }
       h.close()
       t.dispose()
     }
@@ -363,4 +370,101 @@ test "camera photos: one left out takes no file's place; one being made a JPEG h
   debug_assert(cph_names(b2, "home").contains("IMG_1.jpg"), "and it goes there")
   h2.close()
   t2.dispose()
+}
+
+test "camera photos: New task failed HEIC retries under active draft key without pruning, and 30s timeout releases queued held handles" {
+  // 1) Open real New Task draft (non-empty d.key), fail HEIC transcode once, click Retry -> succeeds without prune_stale_new_task dropping it.
+  let b = signed_in()
+  let t = blank()
+  let w = held_worker()
+  let h = install_files(b, w.worker, makes_jpegs=true)
+  let task = comma_app_state::new_task_thread
+  b.act(comma_app_state::AppAction::OpenNewTask)
+  let nt_key = match signals::untracked(fn() { b.model.new_task.get() }) { Some(d) => d.key; None => "" }
+  debug_assert(nt_key != "", "active New Task has non-empty key")
+
+  // Put a HEIC via MoreCmd::Attach -> held photo fails on first transcode ("bad").
+  b.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(
+    comma_app_state::MoreCmd::Attach(task, [("p_heic", "IMG_RETRY.HEIC", "bad".to_bytes())], true)
+  )))
+  w.run_photos(t)
+  debug_assert(cph_names(b, task) == ["IMG_RETRY.HEIC!"], "first transcode fails as AttachFailed: " + cph_names(b, task).join(","))
+
+  // RetryAttachment routes through on_held_photos -> FilesHost::make_held (must capture active nt_key, not "").
+  let failed_items = signals::untracked(fn() { b.model.pasted_for(task).items })
+  debug_assert(failed_items.length() == 1, "one failed HEIC row on New Task")
+  let retry_key = failed_items[0].key
+  let before_n = w.held.length()
+  b.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(
+    comma_app_state::MoreCmd::RetryAttachment(retry_key)
+  )))
+  frames(t, 3)
+  debug_assert(w.held.length() == before_n + 1, "retry dispatched to worker and NOT pruned by prune_stale_new_task")
+  match w.held[before_n] {
+    (FilesCmd::PhotoJpeg(id, "IMG_RETRY.HEIC", _, _, _, _), emit) => emit(FilesEv::HeldRead(id, "IMG_RETRY.jpg", Ok("jpeg")))
+    _ => debug_assert(false, "expected PhotoJpeg retry command")
+  }
+  frames(t, 4)
+  debug_assert(cph_names(b, task) == ["IMG_RETRY.jpg"], "retry succeeded and converted to IMG_RETRY.jpg: " + cph_names(b, task).join(","))
+  h.close()
+  t.dispose()
+
+  // 2) Two queued held > 0 HEIC photos hit 30s PHOTO_WAIT_MS timeout -> BOTH held handles are released via picked_release (no leak on 2nd queued FileWaits item).
+  let b2 = signed_in()
+  let t2 = blank()
+  let w2 = held_worker()
+  let h2 = install_files(b2, w2.worker, makes_jpegs=true)
+  b2.act(comma_app_state::AppAction::OpenNewTask)
+  t2.picks_held([("first.heic", cph_photo(), ""), ("second.heic", cph_photo(), "")])
+  take_picked_attachments(b2, task, [
+    hostapi::Picked::{ name: "first.heic", bytes: Bytes::new(0), held: 1, size: 5.0, src: "" },
+    hostapi::Picked::{ name: "second.heic", bytes: Bytes::new(0), held: 2, size: 5.0, src: "" },
+  ])
+  frames(t2, 2)
+  debug_assert(w2.held.length() == 1, "first held photo in worker, second still queued in FileWaits")
+  t2.run_for(PHOTO_WAIT_MS + 1500.0)
+  let rel_during_stall = t2.picked_release_calls()
+  debug_assert(rel_during_stall.contains(2), "queued FileWaits held handle 2 released on 30s timeout without waiting for stalled worker")
+  // When the stalled worker finally runs cmd 0, it observes gone==1 and releases handle 1 once (no double release).
+  let (cmd0, emit0) = w2.held[0]
+  files_step_with(cph_read, cmd0, emit0, jpeg=made_here)
+  frames(t2, 3)
+  let rel = t2.picked_release_calls()
+  debug_assert(rel.contains(1) && rel.contains(2), "both held handles (1 and 2) cleanly released: " + rel.length().to_string())
+  h2.close()
+  t2.dispose()
+
+  // 3) Real held > 0 HEIC handle fails first transcode -> ReadHeld preserves bounded raw bytes via HeldPhotoRetryable -> in-place Retry succeeds and delivers .jpg
+  let b3 = signed_in()
+  let t3 = blank()
+  let w3 = held_worker()
+  let h3 = install_files(b3, w3.worker, makes_jpegs=true)
+  b3.act(comma_app_state::AppAction::OpenNewTask)
+  t3.picks_held([("IMG_HELD.HEIC", cph_photo(), "")])
+  take_picked_attachments(b3, task, [
+    hostapi::Picked::{ name: "IMG_HELD.HEIC", bytes: Bytes::new(0), held: 1, size: 5.0, src: "" },
+  ])
+  frames(t3, 2)
+  debug_assert(w3.held.length() == 1, "ReadHeld dispatched to worker")
+  // First attempt: jpeg transcoder fails (returns None) -> HeldPhotoRetryable retains raw bytes and releases handle 1.
+  let (hcmd0, hemit0) = w3.held[0]
+  files_step_with(cph_read, hcmd0, hemit0, jpeg=fn(_b : Bytes) { None })
+  frames(t3, 4)
+  debug_assert(t3.picked_release_calls().contains(1), "held handle 1 released after read")
+  debug_assert(cph_names(b3, task) == ["IMG_HELD.HEIC!"], "failed held HEIC row shown on New Task: " + cph_names(b3, task).join(","))
+  let held_failed_items = signals::untracked(fn() { b3.model.pasted_for(task).items })
+  debug_assert(held_failed_items.length() == 1, "1 failed row")
+  // RetryAttachment routes through make_held with retained raw bytes -> second attempt with made_here succeeds.
+  let retry_before = w3.held.length()
+  b3.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(
+    comma_app_state::MoreCmd::RetryAttachment(held_failed_items[0].key)
+  )))
+  frames(t3, 3)
+  debug_assert(w3.held.length() == retry_before + 1, "in-place retry dispatched to worker")
+  let (hcmd1, hemit1) = w3.held[retry_before]
+  files_step_with(cph_read, hcmd1, hemit1, jpeg=made_here)
+  frames(t3, 4)
+  debug_assert(cph_names(b3, task) == ["IMG_HELD.jpg"], "in-place retry on held HEIC succeeded: " + cph_names(b3, task).join(","))
+  h3.close()
+  t3.dispose()
 }

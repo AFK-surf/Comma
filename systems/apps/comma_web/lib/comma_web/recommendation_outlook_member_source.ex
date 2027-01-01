@@ -25,6 +25,15 @@ defmodule CommaWeb.RecommendationOutlookMemberSource do
   # sees where they came from.
   @junk 10
   @mail_select "id,conversationId,parentFolderId,subject,from,receivedDateTime,bodyPreview,uniqueBody,webLink,importance,hasAttachments"
+  @full_reconcile_ms 60 * 60 * 1_000
+  @max_delta_pages 3
+  @max_delta_messages 20
+  @delta_prefer ~s(outlook.body-content-type="text", odata.maxpagesize=40)
+  @delta_prefer_header %{
+    "name" => "Prefer",
+    "value" => @delta_prefer,
+    "type" => "header"
+  }
 
   @doc """
   Bounded, read-only read of the member's own sent Outlook messages of the last
@@ -124,7 +133,22 @@ defmodule CommaWeb.RecommendationOutlookMemberSource do
 
   defp clean_sent_text(_value, _max_chars), do: ""
 
-  def read(request, now) do
+  def read(request, now, opts \\ []) do
+    sync_cursor = Keyword.get(opts, :sync_cursor)
+    signal? = Keyword.get(opts, :signal, false) == true
+    now_ms = DateTime.to_unix(now, :millisecond)
+
+    if signal? and valid_outlook_cursor?(sync_cursor, now_ms) do
+      case read_outlook_incremental(request, now, sync_cursor) do
+        :fallback_full -> read_outlook_full(request, now)
+        other -> other
+      end
+    else
+      read_outlook_full(request, now)
+    end
+  end
+
+  defp read_outlook_full(request, now) do
     since = now |> DateTime.add(-@week) |> DateTime.to_iso8601()
     sent_since = now |> DateTime.add(-@sent_days * 86_400) |> DateTime.to_iso8601()
     until = now |> DateTime.add(@week) |> DateTime.to_iso8601()
@@ -141,6 +165,15 @@ defmodule CommaWeb.RecommendationOutlookMemberSource do
           "$select" => @mail_select
         })
     end
+
+    inbox_delta_url =
+      @graph <>
+        "/mailFolders/inbox/messages/delta?" <>
+        URI.encode_query(%{
+          "$filter" => "receivedDateTime ge #{since}",
+          "$orderby" => "receivedDateTime desc",
+          "$select" => @mail_select <> ",isDraft"
+        })
 
     unread_all_url =
       @graph <>
@@ -163,12 +196,13 @@ defmodule CommaWeb.RecommendationOutlookMemberSource do
         })
 
     mail_opts = [parameters: [ProactiveOutlookMailSource.text_body()], max_bytes: @mail_bytes]
+    delta_mail_opts = [parameters: [@delta_prefer_header], max_bytes: @mail_bytes]
 
-    [profile, mail, calendar, junk, unread_all, sent] =
+    [profile, inbox_delta, calendar, junk, unread_all, sent] =
       RecommendationMemberRead.map(
         [
           {@graph <> "?$select=id,mail,userPrincipalName", []},
-          {mail_url.("inbox"), mail_opts},
+          {inbox_delta_url, delta_mail_opts},
           {@graph <>
              "/calendarView?" <>
              URI.encode_query(%{
@@ -189,8 +223,23 @@ defmodule CommaWeb.RecommendationOutlookMemberSource do
 
     with {:ok, %{"id" => id} = me} when is_binary(id) and id != "" <- profile,
          true <- is_binary(me["mail"]) or is_binary(me["userPrincipalName"]) do
+      {mail, from_delta?} =
+        case inbox_delta do
+          {:error, {:member_provider_http, code}} when code in [400, 404, 405, 501] ->
+            {request.("GET", mail_url.("inbox"), mail_opts), false}
+
+          other ->
+            {other, true}
+        end
+
       mailbox = Enum.find([me["mail"], me["userPrincipalName"]], &(is_binary(&1) and &1 != ""))
       {inbox_items, mail_error} = messages(mail)
+
+      delta_link =
+        if from_delta? and is_nil(mail_error),
+          do: seed_delta_link(request, mail, delta_mail_opts),
+          else: nil
+
       junk_items = junk(junk, inbox_items)
       sent_index = index_sent_resp(sent)
       answered_threads = positive_sent_by_conv(sent)
@@ -253,6 +302,17 @@ defmodule CommaWeb.RecommendationOutlookMemberSource do
             do: Map.put(data, :source_answered_threads, answered_threads),
             else: data
 
+        data =
+          if is_binary(delta_link) do
+            Map.put(data, :source_sync_cursor, %{
+              "outlookDeltaLink" => delta_link,
+              "userId" => id,
+              "fullSyncAt" => DateTime.to_unix(now, :millisecond)
+            })
+          else
+            data
+          end
+
         {:ok, RecommendationMemberRead.warn(data, failures), %{"provider_user_id" => id}}
       end
     else
@@ -261,11 +321,274 @@ defmodule CommaWeb.RecommendationOutlookMemberSource do
     end
   end
 
+  defp read_outlook_incremental(request, now, cursor) do
+    case request.("GET", @graph <> "?$select=id,mail,userPrincipalName", []) do
+      {:ok, %{"id" => id} = me} when is_binary(id) and id != "" ->
+        cond do
+          not (is_binary(me["mail"]) or is_binary(me["userPrincipalName"])) ->
+            {:error, :invalid_provider_response}
+
+          id != cursor["userId"] ->
+            :fallback_full
+
+          true ->
+            delta_mail_opts = [parameters: [@delta_prefer_header], max_bytes: @mail_bytes]
+
+            case fetch_outlook_delta(
+                   request,
+                   cursor["outlookDeltaLink"],
+                   delta_mail_opts,
+                   @max_delta_pages,
+                   [],
+                   0
+                 ) do
+              {:ok, raw_entries, next_delta_link} ->
+                {messages, removed_message_ids} = classify_delta_entries(raw_entries, now)
+
+                data = %{
+                  "messages" => messages,
+                  "items" => [],
+                  "memberRelation" => "your_recent_inbox_and_upcoming_events",
+                  :source_incremental => true,
+                  :source_sync_cursor => %{
+                    "outlookDeltaLink" => next_delta_link,
+                    "userId" => id,
+                    "fullSyncAt" => cursor["fullSyncAt"]
+                  }
+                }
+
+                data =
+                  if removed_message_ids != [],
+                    do: Map.put(data, :source_removed_message_ids, removed_message_ids),
+                    else: data
+
+                {:ok, data, %{"provider_user_id" => id}}
+
+              :fallback_full ->
+                :fallback_full
+
+              {:error, _} = error ->
+                error
+            end
+        end
+
+      {:error, _} = error ->
+        error
+
+      _ ->
+        {:error, :invalid_provider_response}
+    end
+  end
+
+  defp seed_delta_link(request, {:ok, %{} = body}, delta_mail_opts) do
+    cond do
+      valid_graph_delta_url?(body["@odata.deltaLink"]) ->
+        body["@odata.deltaLink"]
+
+      valid_graph_delta_url?(body["@odata.nextLink"]) ->
+        follow_seed_delta_link(
+          request,
+          body["@odata.nextLink"],
+          delta_mail_opts,
+          @max_delta_pages - 1
+        )
+
+      true ->
+        nil
+    end
+  end
+
+  defp seed_delta_link(_request, _mail, _delta_mail_opts), do: nil
+
+  defp follow_seed_delta_link(_request, _url, _opts, pages_left) when pages_left <= 0, do: nil
+
+  defp follow_seed_delta_link(request, url, opts, pages_left) do
+    if valid_graph_delta_url?(url) do
+      case request.("GET", url, opts) do
+        {:ok, %{} = body} ->
+          cond do
+            valid_graph_delta_url?(body["@odata.deltaLink"]) ->
+              body["@odata.deltaLink"]
+
+            pages_left > 1 and valid_graph_delta_url?(body["@odata.nextLink"]) ->
+              follow_seed_delta_link(request, body["@odata.nextLink"], opts, pages_left - 1)
+
+            true ->
+              nil
+          end
+
+        _ ->
+          nil
+      end
+    else
+      nil
+    end
+  end
+
+  defp fetch_outlook_delta(_request, _url, _opts, pages_left, _acc_rev, _count)
+       when pages_left <= 0,
+       do: :fallback_full
+
+  defp fetch_outlook_delta(request, url, opts, pages_left, acc_rev, count) do
+    if not valid_graph_delta_url?(url) do
+      :fallback_full
+    else
+      case request.("GET", url, opts) do
+        {:ok, %{"value" => value} = body} when is_list(value) ->
+          if not Enum.all?(value, &is_map/1) do
+            :fallback_full
+          else
+            next_count = count + length(value)
+
+            if next_count > @max_delta_messages do
+              :fallback_full
+            else
+              next_acc_rev = Enum.reverse(value, acc_rev)
+
+              cond do
+                Map.has_key?(body, "@odata.deltaLink") ->
+                  if valid_graph_delta_url?(body["@odata.deltaLink"]) do
+                    {:ok, Enum.reverse(next_acc_rev), body["@odata.deltaLink"]}
+                  else
+                    :fallback_full
+                  end
+
+                Map.has_key?(body, "@odata.nextLink") ->
+                  if pages_left <= 1 do
+                    :fallback_full
+                  else
+                    fetch_outlook_delta(
+                      request,
+                      body["@odata.nextLink"],
+                      opts,
+                      pages_left - 1,
+                      next_acc_rev,
+                      next_count
+                    )
+                  end
+
+                true ->
+                  :fallback_full
+              end
+            end
+          end
+
+        {:error, reason} ->
+          if transient_or_auth_error?(reason), do: {:error, reason}, else: :fallback_full
+
+        _ ->
+          :fallback_full
+      end
+    end
+  end
+
+  defp classify_delta_entries(entries, now) do
+    cutoff_us = DateTime.to_unix(DateTime.add(now, -@week), :microsecond)
+
+    by_id =
+      entries
+      |> Enum.with_index()
+      |> Enum.reduce(%{}, fn {m, idx}, acc ->
+        cond do
+          Map.has_key?(m, "@removed") ->
+            if is_binary(m["id"]) and m["id"] != "",
+              do: Map.put(acc, m["id"], {:remove, idx}),
+              else: acc
+
+          true ->
+            with id when is_binary(id) and id != "" <- m["id"],
+                 conv when is_binary(conv) and conv != "" <- m["conversationId"],
+                 link when is_binary(link) <- m["webLink"],
+                 true <- outlook_url?(link),
+                 {:ok, received_us} <- parse_iso_us(m["receivedDateTime"]) do
+              if m["isDraft"] == true or received_us < cutoff_us do
+                Map.put(acc, id, {:remove, idx})
+              else
+                Map.put(acc, id, {:keep, m, received_us, idx})
+              end
+            else
+              _ -> acc
+            end
+        end
+      end)
+
+    messages =
+      by_id
+      |> Enum.flat_map(fn
+        {_id, {:keep, m, received_us, idx}} -> [{received_us, idx, m}]
+        _ -> []
+      end)
+      |> Enum.sort_by(fn {received_us, idx, _m} -> {received_us, idx} end, :desc)
+      |> Enum.map(&elem(&1, 2))
+      |> Enum.uniq_by(& &1["conversationId"])
+      |> Enum.map(&build_message/1)
+
+    removed_message_ids =
+      by_id
+      |> Enum.flat_map(fn
+        {id, {:remove, idx}} -> [{idx, id}]
+        _ -> []
+      end)
+      |> Enum.sort_by(&elem(&1, 0), :asc)
+      |> Enum.map(&elem(&1, 1))
+
+    {messages, removed_message_ids}
+  end
+
+  defp valid_outlook_cursor?(
+         %{"outlookDeltaLink" => link, "userId" => user_id, "fullSyncAt" => full_sync_at},
+         now_ms
+       )
+       when is_binary(link) and is_binary(user_id) and user_id != "" and
+              is_integer(full_sync_at) and full_sync_at > 0 do
+    valid_graph_delta_url?(link) and now_ms - full_sync_at < @full_reconcile_ms
+  end
+
+  defp valid_outlook_cursor?(_cursor, _now_ms), do: false
+
+  defp valid_graph_delta_url?(url) when is_binary(url) do
+    byte_size(url) > 0 and byte_size(url) <= 4_096 and
+      not Regex.match?(~r/[\s\x00-\x1F\x7F]/u, url) and
+      not String.contains?(url, "\\") and
+      case URI.parse(url) do
+        %URI{
+          scheme: "https",
+          host: "graph.microsoft.com",
+          userinfo: nil,
+          port: port,
+          path: path,
+          fragment: nil
+        }
+        when port in [nil, 443] and is_binary(path) ->
+          String.starts_with?(path, "/v1.0/") and
+            String.ends_with?(path, "/messages/delta") and
+            not String.contains?(path, "..") and
+            not String.contains?(String.downcase(path), "%2e") and
+            not String.contains?(String.downcase(path), "%5c")
+
+        _ ->
+          false
+      end
+  end
+
+  defp valid_graph_delta_url?(_url), do: false
+
+  defp transient_or_auth_error?(reason) do
+    RecommendationMemberRead.transient?(reason) or
+      reason in [
+        {:member_provider_http, 401},
+        {:member_provider_http, 403},
+        {:http, 401},
+        {:http, 403}
+      ]
+  end
+
   defp messages({:ok, %{"value" => value}}) when is_list(value) do
     items =
       value
       |> Enum.filter(fn m ->
-        is_map(m) and is_binary(m["id"]) and is_binary(m["conversationId"]) and
+        is_map(m) and m["isDraft"] != true and is_binary(m["id"]) and
+          is_binary(m["conversationId"]) and
           is_binary(m["webLink"]) and outlook_url?(m["webLink"]) and
           is_binary(m["receivedDateTime"])
       end)

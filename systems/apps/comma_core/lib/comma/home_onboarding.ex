@@ -23,7 +23,7 @@ defmodule Comma.HomeOnboarding do
   require Logger
 
   alias Comma.HomeOnboarding.{Geo, Holidays, Monoid, Weather}
-  alias Comma.PluginInstallations
+  alias Comma.{MemberSourceItems, PluginInstallations, Recommendations, Workspaces}
   alias SalixStore.{DynamicUIView, HomeWidgets, Ids, StillfailStations}
 
   @whitelisted_slugs MapSet.new(~w(
@@ -415,9 +415,132 @@ defmodule Comma.HomeOnboarding do
 
   defp untouched?(_), do: false
 
+  def slack_starter?(w) do
+    w["seed_key"] == "app:slack" and is_nil(w["source_conversation_id"]) and
+      (untouched?(w) or HomeWidgets.system_refreshed_slack?(w))
+  end
+
+  def sole_viewer?(workspace, owner), do: viewer_access(workspace, owner) == true
+
+  defp viewer_access(workspace, owner) do
+    group = workspace["default_group_id"]
+
+    with true <- workspace["status"] == "active" and workspace["kind"] in ~w(standard team),
+         {:ok, ^owner} <- Workspaces.sole_owner_user_id(group),
+         {:ok, record} <- SalixAgent.GroupContext.get(group, workspace["salix_tenant_id"]) do
+      record["project_kind"] != "privacy"
+    else
+      {:error, _} -> :unavailable
+      _ -> false
+    end
+  end
+
+  def slack_source(widget, group, user) do
+    owner = user["id"]
+
+    with true <- slack_starter?(widget),
+         {:ok, ws} <- Workspaces.get_by_group(group),
+         true <- viewer_access(ws, owner) do
+      case Recommendations.get_runtime_profile(ws["id"], owner) do
+        {:ok, profile} ->
+          ids = MemberSourceItems.enabled_source_ids(profile, "slack")
+          if ids == [], do: :unbound, else: {:slack, profile, ids}
+
+        {:error, :not_found} ->
+          :unbound
+      end
+    end
+  rescue
+    _ -> :unavailable
+  catch
+    :exit, _ -> :unavailable
+  end
+
+  def redact_slack(widget, opts \\ []) do
+    if slack_starter?(widget) do
+      guide = project_starter(widget, nil, opts)
+      guide = if is_nil(widget["ui_ref"]), do: guide, else: Map.put(guide, "ui_ref", nil)
+
+      guide =
+        if HomeWidgets.system_refreshed_slack?(widget),
+          do: Map.put(guide, "title", "Slack"),
+          else: guide
+
+      if (widget["view_rev"] || 1) > 1,
+        do: put_in(guide, ["state_json", "_ephemeral_view_rev"], widget["view_rev"]),
+        else: guide
+    else
+      widget
+    end
+  end
+
+  defp project_slack(widget, guide, opts) do
+    group = opts[:group_id]
+    user = opts[:user]
+
+    with {:slack, profile, _} <- slack_source(widget, group, user),
+         {:ok, items} <- Comma.Salix.Client.home_slack_items(group, user, profile) do
+      zh = Comma.Locale.zh?(locale(opts))
+      rows = Enum.map(items, &slack_row/1)
+      payload = guide["ui_payload"]
+      subtitle = if zh, do: "提及、私信和相关讨论", else: "Mentions, messages and threads"
+
+      button =
+        Map.put(
+          List.last(payload["view"]["children"]),
+          "label",
+          if(zh, do: "刷新", else: "Refresh")
+        )
+
+      content =
+        if rows == [] do
+          %{
+            "type" => "text",
+            "text" => if(zh, do: "已同步，暂无待看的消息", else: "Up to date. No new messages.")
+          }
+        else
+          %{"type" => "list", "items" => rows}
+        end
+
+      view = %{
+        payload["view"]
+        | "density" => "compact",
+          "subtitle" => subtitle,
+          "children" => [content, button]
+      }
+
+      :ok = DynamicUIView.validate(view, payload["state"])
+      put_in(guide, ["ui_payload", "view"], view)
+    else
+      status when status in [:unbound, false] ->
+        if HomeWidgets.system_refreshed_slack?(widget), do: widget, else: guide
+
+      _ ->
+        guide
+    end
+  rescue
+    _ -> guide
+  catch
+    :exit, _ -> guide
+  end
+
+  defp slack_row(item) do
+    label =
+      Comma.ProviderDisplay.channel_label("slack", item.facts["channelName"]) ||
+        item.quote["author"] || ""
+
+    meta = label |> String.trim() |> String.slice(0, 30)
+    row = %{"title" => item.title, "action" => %{"openUrl" => item.url}}
+    if meta == "", do: row, else: Map.put(row, "meta", meta)
+  end
+
   @doc "Identify starter cards from server metadata, including meetings created before seed keys."
   def project_widget(widget, geo_or_fun, opts \\ []) do
-    if untouched?(widget), do: project_starter(widget, geo_or_fun, opts), else: widget
+    cond do
+      slack_starter?(widget) -> project_slack(widget, redact_slack(widget, opts), opts)
+      untouched?(widget) -> project_starter(widget, geo_or_fun, opts)
+      true -> widget
+    end
   rescue
     _ ->
       if is_map(widget) and widget["seed_key"] == Monoid.seed_key() and
@@ -758,8 +881,10 @@ defmodule Comma.HomeOnboarding do
       body: if(zh, do: "已连接，随时同步最新会话状态。", else: "Connected — live session status."),
       request:
         if(zh,
-          do: "调用 internal.station_task.list（source: \"stillfail\"）获取当前 Monoid 工作区中待我处理与进行中的最新会话状态并更新此小组件。",
-          else: "Call internal.station_task.list (source: \"stillfail\") to fetch the latest Monoid sessions waiting on me or currently running and update this widget."
+          do:
+            "调用 internal.station_task.list（source: \"stillfail\"）获取当前 Monoid 工作区中待我处理与进行中的最新会话状态并更新此小组件。",
+          else:
+            "Call internal.station_task.list (source: \"stillfail\") to fetch the latest Monoid sessions waiting on me or currently running and update this widget."
         )
     }
   end

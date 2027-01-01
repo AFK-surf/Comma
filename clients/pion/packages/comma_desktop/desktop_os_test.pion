@@ -543,17 +543,18 @@ test "sheet: below the menu bar over the Dock, at the menu bar's level, the main
   scr.work = (0.0, 25.0, 1512.0, 957.0)
   s.fit()
   debug_assert(scr.frames.length() == 1, "a shorter menu bar: moved")
-  b.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::OnboardingV2Leaving))
-  t.frame(ms=16.0)
-  debug_assert(s.exiting && scr.clicks == [false, true] && scr.closed == [] && scr.mains == [false])
+  // (Start chatting: its words leave, the light lifts, then it closes and the main window comes back)
   b.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::OnboardingClose))
   t.frame(ms=16.0)
+  debug_assert(scr.clicks == [false, true], "Exit immediately sets ignores_mouse(true) so fading sheet never swallows clicks")
+  debug_assert(scr.closed.length() == 0, "still there while the light lifts")
+  t.run_for(comma_tokens::ms_dialog_exit + comma_tokens::ms_onboarding_exit + 50.0)
   debug_assert(scr.closed == [3] && scr.mains == [false, true] && s.closed == 1, "closed after the exit; the main window back in front")
   t.dispose()
   comma_app::set_onboarding_windowed(false)
 }
 
-test "sheet: visible sheet closes on Exit even when hidden Window 0 stops pumping frames" {
+test "sheet: exit timer fires on visible sheet window even when hidden Window 0 stops pumping frames" {
   let b = signed_in_bridge()
   let scr = fake_screens()
   let sheets : Array[OnboardingSheet] = []
@@ -571,11 +572,12 @@ test "sheet: visible sheet closes on Exit even when hidden Window 0 stops pumpin
   t_main.dispose()
   let t_sheet = ui::Tester::tree(fn(root : view::View) { s.tree(root) }, w=1512.0, h=949.0)
   t_sheet.frame(ms=16.0)
-  b.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::OnboardingV2Leaving))
-  t_sheet.frame(ms=16.0)
-  debug_assert(s.exiting && scr.clicks == [false, true] && scr.closed == [] && scr.mains == [false])
+  // (trigger exit while only the visible sheet window is pumping frames)
   b.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::OnboardingClose))
   t_sheet.frame(ms=16.0)
+  debug_assert(scr.clicks == [false, true], "mouse pass-through enabled immediately on Exit")
+  debug_assert(scr.closed.length() == 0 && scr.mains == [false], "still open while light lifts")
+  t_sheet.run_for(comma_tokens::ms_dialog_exit + comma_tokens::ms_onboarding_exit + 50.0)
   debug_assert(scr.closed == [3] && scr.mains == [false, true] && s.wid == 0 && s.closed == 1, "sheet closes and restores main window with zero Window 0 frames")
   t_sheet.dispose()
   comma_app::set_onboarding_windowed(false)
@@ -662,7 +664,7 @@ test "sheet: external close via when_window_closed restores hidden main window a
   s.close_now()
   debug_assert(s.closed == 1 && mains == [false, true], "close_now after external close is idempotent")
   // (active close_now clears wid before window_close_here fires when_window_closed, so closed is counted once)
-  b.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::OnboardingReplayDesktop(true, true)))
+  b.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::OnboardingBeginDesktop(true, true)))
   t.frame(ms=16.0)
   let sheet_wid2 = s.wid
   debug_assert(sheet_wid2 > 0 && mains == [false, true, false], "second sheet opened")
@@ -2936,4 +2938,121 @@ test "deferred calendar and location grants refresh off the render thread" {
   lw.close()
   debug_assert(ctx.recv() is None, "no extra commands")
   t.dispose()
+}
+
+test "sheet: v2 below the menu bar over the Dock, at the menu bar's level, the main window aside; it exits as the light lifts" {
+  let b = signed_in_bridge()
+  b.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::SetPref(comma_app_state::onboarding_v2_pref, "true"))))
+  let scr = fake_screens()
+  let sheets : Array[OnboardingSheet] = []
+  let t = ui::Tester::tree(fn(root : view::View) {
+    let s = install_onboarding_sheet(b, ports=scr.ports())
+    s.follow(root)
+    sheets.push(s)
+  })
+  t.frame(ms=16.0)
+  b.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::OnboardingBeginDesktop(true, true)))
+  t.frame(ms=16.0)
+  let s = sheets[0]
+  debug_assert(s.opened == 1 && scr.specs.length() == 1, "the onboarding opened its sheet")
+  let spec = scr.specs[0]
+  debug_assert(spec.contains("\"borderless\":true") && spec.contains("\"clear\":true") && spec.contains("\"level\":\"main_menu\"") && spec.contains("\"stepDownOnResign\":true"), "borderless, clear, above the Dock, stepping down as Comma resigns")
+  debug_assert(spec.contains("\"y\":33") && spec.contains("\"h\":949") && spec.contains("\"w\":1512"), "from below the menu bar to the display's foot, the Dock covered")
+  debug_assert(scr.clicks == [false] && scr.levels == [hostapi::WindowLevel::MainMenu.to_int()] && scr.mains == [false], "every click its own; the main window steps aside")
+  // (the Dock moved to the left, Comma back in front: fitted again)
+  scr.work = (80.0, 33.0, 1432.0, 949.0)
+  s.fit()
+  debug_assert(scr.frames.length() == 0, "the same bounds below the menu bar: nothing to move")
+  scr.work = (0.0, 25.0, 1512.0, 957.0)
+  s.fit()
+  debug_assert(scr.frames.length() == 1, "a shorter menu bar: moved")
+  b.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::OnboardingV2Leaving))
+  t.frame(ms=16.0)
+  debug_assert(s.exiting && scr.clicks == [false, true] && scr.closed == [] && scr.mains == [false])
+  b.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::OnboardingClose))
+  t.frame(ms=16.0)
+  debug_assert(scr.closed == [3] && scr.mains == [false, true] && s.closed == 1, "closed after the exit; the main window back in front")
+  t.dispose()
+  comma_app::set_onboarding_windowed(false)
+}
+
+test "sheet: v2 visible sheet closes on Exit even when hidden Window 0 stops pumping frames" {
+  let b = signed_in_bridge()
+  b.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::SetPref(comma_app_state::onboarding_v2_pref, "true"))))
+  let scr = fake_screens()
+  let sheets : Array[OnboardingSheet] = []
+  let t_main = ui::Tester::tree(fn(root : view::View) {
+    let s = install_onboarding_sheet(b, ports=scr.ports())
+    s.follow(root)
+    sheets.push(s)
+  })
+  t_main.frame(ms=16.0)
+  b.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::OnboardingBeginDesktop(true, true)))
+  t_main.frame(ms=16.0)
+  let s = sheets[0]
+  debug_assert(s.wid == 3 && scr.mains == [false] && scr.clicks == [false], "sheet opened and main window hidden")
+  // (simulate real macOS/Windows stopping Window 0's frame pump once hidden: dispose t_main completely)
+  t_main.dispose()
+  let t_sheet = ui::Tester::tree(fn(root : view::View) { s.tree(root) }, w=1512.0, h=949.0)
+  t_sheet.frame(ms=16.0)
+  b.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::OnboardingV2Leaving))
+  t_sheet.frame(ms=16.0)
+  debug_assert(s.exiting && scr.clicks == [false, true] && scr.closed == [] && scr.mains == [false])
+  b.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::OnboardingClose))
+  t_sheet.frame(ms=16.0)
+  debug_assert(scr.closed == [3] && scr.mains == [false, true] && s.wid == 0 && s.closed == 1, "sheet closes and restores main window with zero Window 0 frames")
+  t_sheet.dispose()
+  comma_app::set_onboarding_windowed(false)
+}
+
+test "sheet: replays in one sign-in that switch the version never let an earlier exit close the next sheet" {
+  let b = signed_in_bridge()
+  let scr = fake_screens()
+  let sheets : Array[OnboardingSheet] = []
+  let t = ui::Tester::tree(fn(root : view::View) {
+    let s = install_onboarding_sheet(b, ports=scr.ports())
+    s.follow(root)
+    sheets.push(s)
+  })
+  let v2 = fn(on : String) {
+    b.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::SetPref(comma_app_state::onboarding_v2_pref, on))))
+  }
+  let replay = fn() {
+    b.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::OnboardingReplayDesktop(true, true)))
+    t.frame(ms=16.0)
+  }
+  let close = fn() {
+    b.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::OnboardingClose))
+    t.frame(ms=16.0)
+  }
+  let exit_ms = comma_tokens::ms_dialog_exit + comma_tokens::ms_onboarding_exit
+  t.frame(ms=16.0)
+  replay()
+  let s = sheets[0]
+  debug_assert(s.opened == 1 && !s.v2, "off: the first replay opens the v1 sheet")
+  close()
+  debug_assert(s.exiting && scr.closed == [], "v1 exit is fading")
+  // (OFF -> ON while the v1 light still lifts)
+  v2("true")
+  replay()
+  debug_assert(scr.closed == [3] && s.opened == 2 && s.v2 && s.wid == 3 && !s.exiting, "the v1 sheet goes at once and the v2 sheet opens")
+  t.run_for(exit_ms + 50.0)
+  debug_assert(scr.closed == [3] && s.wid == 3, "the v1 exit timer never closes the v2 sheet")
+  // (ON -> OFF: v2 leaves at once, the next replay is v1 again)
+  close()
+  debug_assert(scr.closed == [3, 3] && s.wid == 0, "v2 closes on Exit")
+  v2("false")
+  replay()
+  debug_assert(s.opened == 3 && !s.v2 && s.wid == 3, "off again: v1 sheet")
+  close()
+  t.run_for(exit_ms / 2.0)
+  replay()
+  debug_assert(s.opened == 3 && !s.exiting && scr.clicks[scr.clicks.length() - 1] == false, "a replay during the v1 exit keeps the same sheet and takes clicks again")
+  t.run_for(exit_ms + 50.0)
+  debug_assert(scr.closed == [3, 3] && s.wid == 3, "the cancelled v1 exit never closes the replayed sheet")
+  close()
+  t.run_for(exit_ms + 50.0)
+  debug_assert(scr.closed == [3, 3, 3] && s.wid == 0 && scr.mains[scr.mains.length() - 1], "the last v1 exit closes it and the main window comes back")
+  t.dispose()
+  comma_app::set_onboarding_windowed(false)
 }

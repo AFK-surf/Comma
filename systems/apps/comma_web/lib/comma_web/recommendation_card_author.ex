@@ -141,8 +141,33 @@ defmodule CommaWeb.RecommendationCardAuthor do
   `result` has `:briefs` (`%{prompt_id => brief}`) and `:suppressed_ids` (`MapSet` of
   explicitly non-actionable or live-settled item IDs).
   """
-  def author(workspace, model, profile, run, context, draft, delivery_modes, evidence, timeout_ms)
-      when is_map(draft) and is_integer(timeout_ms) and timeout_ms >= @min_budget_ms do
+  def author(
+        workspace,
+        model,
+        profile,
+        run,
+        context,
+        draft,
+        delivery_modes,
+        evidence,
+        timeout_ms,
+        opts \\ []
+      )
+
+  def author(
+        workspace,
+        model,
+        profile,
+        run,
+        context,
+        draft,
+        delivery_modes,
+        evidence,
+        timeout_ms,
+        opts
+      )
+      when is_map(draft) and is_integer(timeout_ms) and timeout_ms >= @min_budget_ms and
+             is_list(opts) do
     selected = draft["selected"] || []
     entries = resolve_selected_entries(selected, context)
 
@@ -197,7 +222,8 @@ defmodule CommaWeb.RecommendationCardAuthor do
               delivery_modes,
               evidence,
               llm_timeout_ms,
-              started
+              started,
+              opts
             )
           end
       end
@@ -213,7 +239,8 @@ defmodule CommaWeb.RecommendationCardAuthor do
         _draft,
         _modes,
         _evidence,
-        _timeout_ms
+        _timeout_ms,
+        _opts
       ),
       do: {:error, :insufficient_budget}
 
@@ -228,44 +255,39 @@ defmodule CommaWeb.RecommendationCardAuthor do
          delivery_modes,
          evidence,
          llm_timeout_ms,
-         started
+         started,
+         opts
        ) do
-    tenant_id = workspace["salix_tenant_id"]
     locale = context[:locale] || Comma.Accounts.locale(profile.user_id)
     selected_ids = MapSet.new(items, & &1["id"])
 
+    dispatch = fn active_model, remaining_ms ->
+      dispatch_authoring_llm(
+        workspace,
+        active_model,
+        run,
+        items,
+        selected_ids,
+        context,
+        delivery_modes,
+        evidence,
+        locale,
+        remaining_ms
+      )
+    end
+
     llm_result =
-      with {:ok, llm_opts} <- ModelChoice.resolve_llm(model, tenant_id),
-           {:ok, group} <- GroupContext.get(workspace["default_group_id"], tenant_id),
-           {:ok, job} <-
-             DependencyJob.start(
-               :llm,
-               tenant_id,
-               fn ->
-                 request(
-                   workspace,
-                   run,
-                   items,
-                   selected_ids,
-                   context,
-                   delivery_modes,
-                   evidence,
-                   locale,
-                   llm_opts,
-                   RecommendationRenderer.ensure_billing_tenant_id(
-                     group["billing_owner"] || %{},
-                     tenant_id
-                   )
-                 )
-               end,
-               timeout_ms: llm_timeout_ms
-             ) do
-        case DependencyJob.yield(job, :infinity) do
-          {:ok, result} -> result
-          {:exit, {:dependency_timeout, :llm}} -> {:error, :model_timed_out}
-          {:exit, _reason} -> {:error, :model_request_failed}
-          nil -> {:error, :model_timed_out}
-        end
+      if Keyword.get(opts, :fallback, false) == true do
+        CommaWeb.ProactiveModel.run_with_fallback(
+          workspace,
+          llm_timeout_ms,
+          dispatch,
+          caller: "recommendation_card_author",
+          agent_id: RecommendationRenderer.agent_id(workspace, run),
+          primary_model: model
+        )
+      else
+        dispatch.(model, llm_timeout_ms)
       end
 
     case llm_result do
@@ -279,6 +301,57 @@ defmodule CommaWeb.RecommendationCardAuthor do
 
       {:error, _reason} = error ->
         fallback_or_error(run, auto_suppressed, started, error)
+    end
+  end
+
+  defp dispatch_authoring_llm(
+         workspace,
+         model,
+         run,
+         items,
+         selected_ids,
+         context,
+         delivery_modes,
+         evidence,
+         locale,
+         llm_timeout_ms
+       ) do
+    tenant_id = workspace["salix_tenant_id"]
+    {require_free?, clean_model} = CommaWeb.ProactiveModel.unwrap_free_router_fallback(model)
+
+    with {:ok, llm_opts} <- ModelChoice.resolve_llm(clean_model, tenant_id),
+         llm_opts =
+           CommaWeb.ProactiveModel.put_free_router_requirement(llm_opts, require_free?),
+         {:ok, group} <- GroupContext.get(workspace["default_group_id"], tenant_id),
+         {:ok, job} <-
+           DependencyJob.start(
+             :llm,
+             tenant_id,
+             fn ->
+               request(
+                 workspace,
+                 run,
+                 items,
+                 selected_ids,
+                 context,
+                 delivery_modes,
+                 evidence,
+                 locale,
+                 llm_opts,
+                 RecommendationRenderer.ensure_billing_tenant_id(
+                   group["billing_owner"] || %{},
+                   tenant_id
+                 )
+               )
+             end,
+             timeout_ms: llm_timeout_ms
+           ) do
+      case DependencyJob.yield(job, :infinity) do
+        {:ok, result} -> result
+        {:exit, {:dependency_timeout, :llm}} -> {:error, :model_timed_out}
+        {:exit, _reason} -> {:error, :model_request_failed}
+        nil -> {:error, :model_timed_out}
+      end
     end
   end
 
@@ -793,22 +866,33 @@ defmodule CommaWeb.RecommendationCardAuthor do
       ]
       |> maybe_put_session_id(workspace)
 
-    result = LLM.complete_stream(messages, [], fn _delta -> :ok end, llm_opts, identity)
+    output_received = SystemsRuntime.Atomics.new(1, [])
+
+    on_delta = fn _delta ->
+      SystemsRuntime.Atomics.put(output_received, 1, 1)
+      :ok
+    end
+
+    result = LLM.complete_stream(messages, [], on_delta, llm_opts, identity)
 
     duration_ms = SystemsClock.monotonic_time(:millisecond) - started
 
-    with {:ok, text, meta} <- RecommendationRenderer.content(result),
-         {:ok, parsed} <-
-           parse_response(text, selected_ids, context, delivery_modes, evidence) do
-      {:ok, parsed,
-       %{
-         "briefDurationMs" => duration_ms,
-         "briefInputBytes" => byte_size(Jason.encode!(messages)),
-         "briefCount" => map_size(parsed.briefs),
-         "suppressedCount" => MapSet.size(parsed.suppressed_ids),
-         "briefUsage" =>
-           Map.take(meta["usage"] || %{}, ~w(prompt_tokens completion_tokens total_tokens))
-       }}
+    if match?({:error, _}, result) and SystemsRuntime.Atomics.get(output_received, 1) != 0 do
+      {:error, {:model_error, "stream_interrupted_after_output"}}
+    else
+      with {:ok, text, meta} <- RecommendationRenderer.content(result),
+           {:ok, parsed} <-
+             parse_response(text, selected_ids, context, delivery_modes, evidence) do
+        {:ok, parsed,
+         %{
+           "briefDurationMs" => duration_ms,
+           "briefInputBytes" => byte_size(Jason.encode!(messages)),
+           "briefCount" => map_size(parsed.briefs),
+           "suppressedCount" => MapSet.size(parsed.suppressed_ids),
+           "briefUsage" =>
+             Map.take(meta["usage"] || %{}, ~w(prompt_tokens completion_tokens total_tokens))
+         }}
+      end
     end
   end
 

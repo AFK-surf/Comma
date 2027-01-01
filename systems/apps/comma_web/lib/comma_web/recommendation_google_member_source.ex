@@ -32,6 +32,10 @@ defmodule CommaWeb.RecommendationGoogleMemberSource do
   @sent_reply_excluded_labels ~w(INBOX SENT SPAM TRASH DRAFT CHAT CATEGORY_PROMOTIONS)
   @promo_window 5
   @junk 10
+  @full_sync_interval_ms 60 * 60 * 1_000
+  @history_max_pages 3
+  @history_page_size 100
+  @history_max_threads 20
 
   @doc """
   Bounded metadata read of the member's own sent Gmail messages of the last 30
@@ -131,6 +135,441 @@ defmodule CommaWeb.RecommendationGoogleMemberSource do
 
   defp clean_sent_text(_value, _max_chars), do: ""
 
+  defp incremental_cursor(opts, %DateTime{} = now) do
+    now_ms = DateTime.to_unix(now, :millisecond)
+
+    case Keyword.get(opts, :sync_cursor) do
+      %{
+        "gmailHistoryId" => hid,
+        "mailbox" => mailbox,
+        "fullSyncAt" => full_sync_at
+      }
+      when is_binary(hid) and is_binary(mailbox) and mailbox != "" and
+             is_integer(full_sync_at) and full_sync_at > 0 ->
+        if valid_history_id(hid) != nil and now_ms - full_sync_at < @full_sync_interval_ms do
+          {:ok,
+           %{
+             history_id: hid,
+             mailbox: mailbox,
+             full_sync_at: full_sync_at
+           }}
+        else
+          :full
+        end
+
+      _ ->
+        :full
+    end
+  end
+
+  defp read_gmail_incremental(
+         request,
+         %DateTime{} = now,
+         opts,
+         %{history_id: prev_history_id, mailbox: prev_mailbox, full_sync_at: prev_full_sync_at}
+       ) do
+    case request.("GET", @gmail <> "/profile", []) do
+      {:ok, %{"emailAddress" => email} = profile} when is_binary(email) and email != "" ->
+        if String.downcase(email) != String.downcase(prev_mailbox) do
+          read_gmail_full(request, now, opts, {:ok, profile})
+        else
+          profile_history_id = valid_history_id(profile["historyId"])
+
+          case fetch_gmail_history(
+                 request,
+                 prev_history_id,
+                 nil,
+                 @history_max_pages,
+                 [],
+                 MapSet.new(),
+                 nil
+               ) do
+            :fallback_full ->
+              read_gmail_full(request, now, opts, {:ok, profile})
+
+            {:error, _} = error ->
+              error
+
+            {:ok, [], history_id} ->
+              next_hid = max_history_id(prev_history_id, history_id || profile_history_id)
+
+              {:ok,
+               %{
+                 "messages" => [],
+                 "memberRelation" => "awaiting_your_reply",
+                 :source_incremental => true,
+                 :source_removed_thread_ids => [],
+                 :source_sync_cursor => %{
+                   "gmailHistoryId" => next_hid,
+                   "mailbox" => email,
+                   "fullSyncAt" => prev_full_sync_at
+                 }
+               }, %{"provider_mailbox" => email}}
+
+            {:ok, thread_ids, history_id} ->
+              terms = target_terms(opts)
+              now_ms = DateTime.to_unix(now, :millisecond)
+              cutoff_ms = now_ms - @week * 1_000
+              sent_cutoff_ms = now_ms - 30 * 86_400 * 1_000
+
+              raw_threads =
+                RecommendationMemberRead.map(
+                  thread_ids,
+                  &{&1,
+                   bind_thread_response(
+                     &1,
+                     request.("GET", @gmail <> "/threads/" <> &1 <> "?format=full", [])
+                   )},
+                  @thread_concurrency
+                )
+
+              {items_rev, removed_rev, transient_error, unauthorized?, unreadable?} =
+                Enum.reduce(raw_threads, {[], [], nil, false, false}, fn {tid, res},
+                                                                         {items_acc, rem_acc,
+                                                                          trans_err, unauth?,
+                                                                          unread?} ->
+                  case res do
+                    {:ok, thread} when is_map(thread) ->
+                      case classify_incremental_thread(
+                             thread,
+                             tid,
+                             email,
+                             terms,
+                             cutoff_ms,
+                             sent_cutoff_ms
+                           ) do
+                        {:ok, item} ->
+                          {[item | items_acc], rem_acc, trans_err, unauth?, unread?}
+
+                        :removed ->
+                          {items_acc, [tid | rem_acc], trans_err, unauth?, unread?}
+
+                        :missing ->
+                          {items_acc, rem_acc, trans_err, unauth?, true}
+                      end
+
+                    {:error, {:member_provider_http, 404}} ->
+                      {items_acc, [tid | rem_acc], trans_err, unauth?, unread?}
+
+                    {:error, {:member_provider_http, 401}} ->
+                      {items_acc, rem_acc, trans_err, true, true}
+
+                    {:error, reason} ->
+                      next_trans =
+                        if is_nil(trans_err) and RecommendationMemberRead.transient?(reason),
+                          do: reason,
+                          else: trans_err
+
+                      {items_acc, rem_acc, next_trans, unauth?, true}
+
+                    _other ->
+                      {items_acc, rem_acc, trans_err, unauth?, true}
+                  end
+                end)
+
+              items = Enum.reverse(items_rev)
+              removed_tids = Enum.reverse(removed_rev)
+
+              if unauthorized? and items == [] and removed_tids == [] do
+                {:error, {:member_provider_http, 401}}
+              else
+                next_hid =
+                  if is_nil(transient_error) and not unreadable? do
+                    max_history_id(prev_history_id, history_id || profile_history_id)
+                  else
+                    prev_history_id
+                  end
+
+                data = %{
+                  "messages" => items,
+                  "memberRelation" => "awaiting_your_reply",
+                  :source_incremental => true,
+                  :source_removed_thread_ids => removed_tids,
+                  :source_sync_cursor => %{
+                    "gmailHistoryId" => next_hid,
+                    "mailbox" => email,
+                    "fullSyncAt" => prev_full_sync_at
+                  }
+                }
+
+                data =
+                  if not is_nil(transient_error) or unreadable? do
+                    Map.put(data, :source_warnings, [
+                      transient_error || :member_source_context_unavailable
+                    ])
+                  else
+                    data
+                  end
+
+                {:ok, data, %{"provider_mailbox" => email}}
+              end
+          end
+        end
+
+      {:error, _} = error ->
+        error
+
+      _ ->
+        {:error, :invalid_provider_response}
+    end
+  end
+
+  defp fetch_gmail_history(
+         _request,
+         _start_history_id,
+         _page_token,
+         0,
+         _tids_rev,
+         _seen,
+         _latest_hid
+       ),
+       do: :fallback_full
+
+  defp fetch_gmail_history(
+         request,
+         start_history_id,
+         page_token,
+         pages_left,
+         tids_rev,
+         seen,
+         latest_hid
+       ) do
+    params =
+      %{"startHistoryId" => start_history_id, "maxResults" => @history_page_size}
+      |> then(fn map ->
+        if is_binary(page_token) and page_token != "",
+          do: Map.put(map, "pageToken", page_token),
+          else: map
+      end)
+
+    url = @gmail <> "/history?" <> URI.encode_query(params)
+
+    case request.("GET", url, []) do
+      {:ok, %{} = body} ->
+        history_entries = Map.get(body, "history", [])
+        next_page_token = Map.get(body, "nextPageToken")
+        page_hid = valid_history_id(body["historyId"])
+        first_hid = latest_hid || page_hid
+
+        valid_entries? =
+          is_list(history_entries) and Enum.all?(history_entries, &is_map/1) and
+            (is_nil(next_page_token) or is_binary(next_page_token))
+
+        if not valid_entries? do
+          :fallback_full
+        else
+          {next_rev, next_seen} =
+            history_entries
+            |> extract_history_thread_ids()
+            |> Enum.reduce({tids_rev, seen}, fn tid, {acc_rev, acc_seen} ->
+              if MapSet.member?(acc_seen, tid) do
+                {acc_rev, acc_seen}
+              else
+                {[tid | acc_rev], MapSet.put(acc_seen, tid)}
+              end
+            end)
+
+          cond do
+            MapSet.size(next_seen) > @history_max_threads ->
+              :fallback_full
+
+            is_binary(next_page_token) and next_page_token != "" ->
+              fetch_gmail_history(
+                request,
+                start_history_id,
+                next_page_token,
+                pages_left - 1,
+                next_rev,
+                next_seen,
+                first_hid
+              )
+
+            true ->
+              {:ok, Enum.reverse(next_rev), first_hid}
+          end
+        end
+
+      {:error, {:member_provider_http, 404}} ->
+        :fallback_full
+
+      {:error, :not_found} ->
+        :fallback_full
+
+      {:error, reason} ->
+        if RecommendationMemberRead.transient?(reason) or
+             reason in [
+               {:member_provider_http, 401},
+               {:member_provider_http, 403},
+               {:http, 401},
+               {:http, 403}
+             ] do
+          {:error, reason}
+        else
+          :fallback_full
+        end
+
+      _other ->
+        :fallback_full
+    end
+  end
+
+  defp extract_history_thread_ids(entries) do
+    Enum.flat_map(entries, fn entry ->
+      ~w(messagesAdded messagesDeleted labelsAdded labelsRemoved)
+      |> Enum.flat_map(fn key ->
+        entry
+        |> Map.get(key, [])
+        |> List.wrap()
+        |> Enum.flat_map(fn
+          %{"message" => %{"threadId" => tid}} -> if valid_id?(tid), do: [tid], else: []
+          %{"threadId" => tid} -> if valid_id?(tid), do: [tid], else: []
+          _ -> []
+        end)
+      end)
+    end)
+  end
+
+  defp classify_incremental_thread(
+         %{"id" => thread_id, "messages" => [_ | _] = messages} = thread,
+         expected_id,
+         email,
+         terms,
+         cutoff_ms,
+         sent_cutoff_ms
+       )
+       when thread_id == expected_id do
+    latest = latest_non_draft_message(messages)
+
+    if stale_incremental_message?(latest, cutoff_ms) do
+      :removed
+    else
+      case awaiting(thread, email) do
+        {:ok, item} ->
+          {:ok, item}
+
+        :missing ->
+          :missing
+
+        :closed ->
+          labels = if is_map(latest), do: latest["labelIds"], else: nil
+
+          cond do
+            terms != [] and is_list(labels) and valid_id?(latest["id"]) and
+              "INBOX" in labels and "CATEGORY_PROMOTIONS" in labels and
+                Enum.all?(~w(SENT SPAM TRASH), &(&1 not in labels)) ->
+              with {:ok, item} <- mail_item(latest, thread_id, email, "inbox"),
+                   true <- matches_any_term?(item, terms) do
+                {:ok, Map.put(item, "memberRelation", "mentions_your_work")}
+              else
+                _ -> :removed
+              end
+
+            is_list(labels) and valid_id?(latest["id"]) and
+              "SPAM" in labels and "SENT" not in labels ->
+              case mail_item(latest, thread_id, email, "spam") do
+                {:ok, item} -> {:ok, Map.put(item, "memberRelation", "in_your_junk_folder")}
+                _ -> :removed
+              end
+
+            true ->
+              case incremental_sent_reply_item(
+                     thread,
+                     thread_id,
+                     email,
+                     cutoff_ms,
+                     sent_cutoff_ms
+                   ) do
+                {:ok, item} -> {:ok, item}
+                :skip -> :removed
+              end
+          end
+      end
+    end
+  end
+
+  defp classify_incremental_thread(
+         _thread,
+         _expected_id,
+         _email,
+         _terms,
+         _cutoff_ms,
+         _sent_cutoff_ms
+       ),
+       do: :missing
+
+  defp stale_incremental_message?(%{"internalDate" => raw}, cutoff_ms) do
+    case strict_internal_ms(raw) do
+      {:ok, ms} -> ms < cutoff_ms
+      :error -> false
+    end
+  end
+
+  defp stale_incremental_message?(_latest, _cutoff_ms), do: false
+
+  defp incremental_sent_reply_item(
+         %{"id" => tid, "messages" => [_ | _] = messages} = thread,
+         expected_id,
+         email,
+         cutoff_ms,
+         sent_cutoff_ms
+       )
+       when tid == expected_id do
+    with false <- Map.has_key?(thread, "nextPageToken"),
+         true <- Enum.all?(messages, &valid_thread_message?(&1, expected_id)),
+         non_draft = Enum.reject(messages, &("DRAFT" in &1["labelIds"])),
+         [_ | _] <- non_draft,
+         {:ok, stamped} <- stamp_internal_ms(non_draft) do
+      max_ms = stamped |> Enum.map(&elem(&1, 1)) |> Enum.max()
+      newest = for {m, ms} <- stamped, ms == max_ms, do: m
+
+      earlier_sent? =
+        Enum.any?(stamped, fn {m, ms} ->
+          labels = m["labelIds"]
+
+          ms < max_ms and ms >= sent_cutoff_ms and "SENT" in labels and "TRASH" not in labels and
+            "SPAM" not in labels
+        end)
+
+      latest_eligible? =
+        Enum.all?(newest, fn m ->
+          labels = m["labelIds"]
+          "UNREAD" in labels and Enum.all?(@sent_reply_excluded_labels, &(&1 not in labels))
+        end)
+
+      latest = List.last(newest)
+
+      with true <- max_ms >= cutoff_ms,
+           true <- earlier_sent?,
+           true <- latest_eligible?,
+           {:ok, item} <- mail_item(latest, tid, email, "all", fallback_subject?: true) do
+        {:ok,
+         item
+         |> Map.put("memberRelation", "replied_in_your_thread")
+         |> Map.put("memberLane", "gmail_sent_replies")}
+      else
+        _ -> :skip
+      end
+    else
+      _ -> :skip
+    end
+  end
+
+  defp incremental_sent_reply_item(_thread, _expected_id, _email, _cutoff_ms, _sent_cutoff_ms),
+    do: :skip
+
+  defp valid_history_id(value) when is_binary(value) do
+    if Regex.match?(~r/\A\d+\z/, value), do: value, else: nil
+  end
+
+  defp valid_history_id(_value), do: nil
+
+  defp max_history_id(nil, b), do: b
+  defp max_history_id(a, nil), do: a
+
+  defp max_history_id(a, b) when is_binary(a) and is_binary(b) do
+    if String.to_integer(b) >= String.to_integer(a), do: b, else: a
+  end
+
   # Recent inbox mail delivered to the member's mailbox (including shared
   # aliases and groups), read or not. Provider importance and social
   # categories do not decide whether a matter needs the member. As before,
@@ -142,34 +581,35 @@ defmodule CommaWeb.RecommendationGoogleMemberSource do
   # bounded query rescues matching promotions-tab newsletters/digests that
   # specifically name the member's own products or projects.
   # The most recent spam follows it, marked as junk.
-  def read(toolkit, request, now, opts \\ [])
-
-  def read("gmail", request, %DateTime{} = now, opts) do
+  defp read_gmail_full(request, %DateTime{} = now, opts, prefetched_profile) do
     terms = target_terms(opts)
 
-    base_urls = [
-      @gmail <> "/profile",
+    thread_urls = [
       threads_url("is:important " <> @awaiting, @window),
       threads_url(@primary, @window),
       threads_url(@awaiting, @recent_window),
       threads_url(@spam, @junk)
     ]
 
-    urls =
+    thread_urls =
       if terms == [],
-        do: base_urls,
-        else: base_urls ++ [threads_url(promotions_query(terms), @promo_window)]
+        do: thread_urls,
+        else: thread_urls ++ [threads_url(promotions_query(terms), @promo_window)]
 
-    [profile, important, primary, recent, spam | promo_rest] =
-      RecommendationMemberRead.map(
-        urls,
-        &request.("GET", &1, []),
-        length(urls)
-      )
+    profile =
+      if is_nil(prefetched_profile),
+        do: request.("GET", @gmail <> "/profile", []),
+        else: prefetched_profile
 
-    promo = List.first(promo_rest)
-
-    with {:ok, %{"emailAddress" => email}} when is_binary(email) and email != "" <- profile,
+    with {:ok, %{"emailAddress" => email} = profile_data}
+         when is_binary(email) and email != "" <- profile,
+         [important, primary, recent, spam | promo_rest] =
+           RecommendationMemberRead.map(
+             thread_urls,
+             &request.("GET", &1, []),
+             length(thread_urls)
+           ),
+         promo = List.first(promo_rest),
          {:ok, important} when is_map(important) <- important,
          {:ok, recent} when is_map(recent) <- recent do
       primary_threads =
@@ -324,6 +764,20 @@ defmodule CommaWeb.RecommendationGoogleMemberSource do
                   transient_error || :member_source_context_unavailable
                 ])
 
+          data =
+            case {missing == 0 and is_nil(transient_error),
+                  valid_history_id(profile_data["historyId"])} do
+              {true, history_id} when is_binary(history_id) ->
+                Map.put(data, :source_sync_cursor, %{
+                  "gmailHistoryId" => history_id,
+                  "mailbox" => email,
+                  "fullSyncAt" => DateTime.to_unix(now, :millisecond)
+                })
+
+              _ ->
+                data
+            end
+
           {:ok, data, %{"provider_mailbox" => email}}
 
         {:error, _} = error ->
@@ -333,6 +787,18 @@ defmodule CommaWeb.RecommendationGoogleMemberSource do
     else
       {:error, _} = error -> error
       _ -> {:error, :invalid_provider_response}
+    end
+  end
+
+  def read(toolkit, request, now, opts \\ [])
+
+  def read("gmail", request, %DateTime{} = now, opts) do
+    case incremental_cursor(opts, now) do
+      {:ok, cursor} ->
+        read_gmail_incremental(request, now, opts, cursor)
+
+      :full ->
+        read_gmail_full(request, now, opts, nil)
     end
   end
 

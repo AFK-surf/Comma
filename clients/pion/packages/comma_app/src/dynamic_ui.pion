@@ -39,6 +39,8 @@ pub struct DynamicUiMount {
   pub scheme : () -> String
   pub locale : () -> String
   pub time_zone : String
+  pub is_tile : Bool
+  pub in_view : () -> Bool
   pub told : (DynamicUiTold) -> Unit
 }
 
@@ -154,8 +156,11 @@ fn ui_widget_kept_node(parent : view::View, m : comma_app_state::AppModel, w : c
       let (p, _, _) = k
       let _ = slot_box.min_width(view::Live::Is(Some(0.0))).gap(view::Live::Is(comma_tokens::space_md))
       if p == 1 {
-        // (Reload as wide as its words, not the column)
+        // (Reload as wide as its words, not the column; keep its height in a scroll so eviction never collapses content above)
         let _ = slot_box.lines_up(view::Live::Is(Some(view::Along::Start)))
+        if n.scroll_holding() is Some(_) {
+          let _ = slot_box.min_height(view::Live::Is(Some(signals::untracked(fn() { height.get() }))))
+        }
         summary(slot_box)
         let _ = comma_ui::button_node(slot_box, fn() { msg("chat_ui_reload") }, fn() { set_phase(0, "") }, hierarchy=comma_ui::Hierarchy::SecondaryGray, size=comma_ui::Size::Small)
         return
@@ -166,15 +171,28 @@ fn ui_widget_kept_node(parent : view::View, m : comma_app_state::AppModel, w : c
         return
       }
       if p == 3 {
-        // (its size held, empty; it runs once laid out in view: scrolled, the view grown or what is above it shrunk
-        // (DynamicUiWidget.tsx `released` "away"))
+        // (its size held, empty; it runs once laid out or scrolled into view: GPU scroll_off, the view grown or what is
+        // above it shrunk (DynamicUiWidget.tsx `released` "away"))
         let _ = slot_box.height(view::Live::Is(Some(signals::untracked(fn() { height.get() }))))
         let fired = signals::ref_new(false)
-        let run = fn(_x : Double, _y : Double, _w : Double, _h : Double) {
-          if !fired.v && slot_in_view_state(slot_box) == 1 { fired.v = true; let _ = ui::after(slot_box, 0.0, fn() { set_phase(0, "") }) }
+        let check = fn() {
+          if !fired.v && slot_in_view_state(slot_box) == 1 {
+            fired.v = true
+            let _ = ui::after(slot_box, 0.0, fn() { set_phase(0, "") })
+          }
         }
+        let run = fn(_x : Double, _y : Double, _w : Double, _h : Double) { check() }
         let _ = slot_box.on_layout(run)
-        match n.scroll_holding() { Some(sc) => match sc.shown_by() { Some(host) => { let _ = slot_box.owns(host.on_layout(run)) }; None => () }; None => () }
+        match n.scroll_holding() {
+          Some(sc) => {
+            match sc.shown_by() {
+              Some(host) => { let _ = slot_box.owns(host.on_layout(run)) }
+              None => ()
+            }
+            slot_box.reacts(fn() { (sc.drawn(slot_box.tree), sc.reach()) }, fn(_ : (Double, Double)) { check() })
+          }
+          None => ()
+        }
         return
       }
       let ready = signals::ref_new(false)
@@ -213,6 +231,8 @@ fn ui_widget_kept_node(parent : view::View, m : comma_app_state::AppModel, w : c
         scheme: fn() { if comma_ui::is_dark() { "dark" } else { "light" } },
         locale: fn() { if locale() == comma_i18n::Locale::ZhCn { "zh-CN" } else { "en" } },
         time_zone: tz,
+        is_tile: size.is_tile(),
+        in_view: fn() { slot_in_view_state(n) == 1 },
         told,
       }
       if try_web_slot(slot, WebSlot::DynamicUiSlot(mount)) {

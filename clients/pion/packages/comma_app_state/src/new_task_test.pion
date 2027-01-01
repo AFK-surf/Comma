@@ -355,3 +355,84 @@ test "new task state: a coding sandbox's run and its effort are kept with its pl
   debug_assert(m.new_task_sandbox_run.get() == ("codex\t\t", "") && m.new_task_cloud_effort.get() == "", "at its default")
   debug_assert(m.dispatch(AppAction::NewTaskSandboxRunRestore("claude\tpf\topus", "low")) == [] && m.new_task_sandbox_run.get() == ("claude\tpf\topus", "low"), "put back")
 }
+
+test "new task state: Create during Uploading or Preparing queues submit and auto-dispatches once ready; failure fails open to Editing" {
+  let m = nt_model()
+  let _ = m.dispatch(AppAction::NewTaskModelsLoaded([
+    NewTaskModel::{ id: "", name: "", vendor: "comma", family: "", efforts: [], explicit: false, default: true },
+  ]))
+  let feed = fn(a : Attachments) {
+    m.dispatch(AppAction::More(MoreAct::Fed(MoreFeed::Attachments(ThreadAttachments::new().with(new_task_thread, a)))))
+  }
+
+  // 1) Preparing -> click Create with empty text -> enters NewTaskStarting, then Preparing hands off to Uploading -> stays waiting -> Uploaded auto-emits StartTask
+  debug_assert(m.dispatch(AppAction::NewTaskPreparing(true)) == [], "preparing started")
+  debug_assert(m.new_task_has_files() && !m.new_task_files_failed(), "preparing counts as having files without failure")
+  let key1 = nt_key(m)
+  debug_assert(m.dispatch(AppAction::NewTaskSubmit) == [], "Create during preparing queues without dispatching StartTask yet")
+  debug_assert(m.new_task_awaiting_uploads.get() && m.new_task.get() is Some(d) && d.stage == NewTaskStage::NewTaskStarting, "immediately locked in NewTaskStarting")
+  let (draft1, _) = Attachments::new().add([("k1", "shot.jpg", 400000L)], true)
+  debug_assert(feed(draft1) == [], "handing off from preparing to Uploading stays waiting")
+  debug_assert(m.dispatch(AppAction::NewTaskPreparing(false)) == [], "preparing finished while Uploading is still active: stays waiting")
+  let fx1 = feed(draft1.uploaded("k1", Ok("/uploads/shot.jpg")))
+  debug_assert(fx1.length() == 1, "upload completion auto-dispatches StartTask: " + fx1.length().to_string())
+  match fx1[0] {
+    Effect::StartTask(k, words) => debug_assert(k == key1 && words.contains("shot.jpg (workspace file: /uploads/shot.jpg)"), "auto-dispatched with uploaded path: " + words)
+    _ => debug_assert(false, "expected StartTask")
+  }
+  debug_assert(!m.new_task_awaiting_uploads.get(), "awaiting flag cleared after dispatch")
+  let _ = m.dispatch(AppAction::NewTaskStarted(key1, "conv-1"))
+
+  // 2) Failure while awaiting uploads fails open back to NewTaskEditing (never deadlocks in NewTaskStarting)
+  let _ = m.dispatch(AppAction::OpenNewTask)
+  let _ = m.dispatch(AppAction::NewTaskType("Analyze screenshot"))
+  let (draft2, _) = Attachments::new().add([("k2", "broken.jpg", 500000L)], true)
+  let _ = feed(draft2)
+  debug_assert(m.dispatch(AppAction::NewTaskSubmit) == [], "Create during Uploading queues submit")
+  debug_assert(m.new_task_awaiting_uploads.get() && m.new_task.get() is Some(d) && d.stage == NewTaskStage::NewTaskStarting, "awaiting upload in Starting")
+  debug_assert(feed(draft2.uploaded("k2", Err("timeout"))) == [], "upload failure emits no StartTask")
+  debug_assert(!m.new_task_awaiting_uploads.get(), "awaiting cleared on failure")
+  debug_assert(m.new_task.get() is Some(d) && d.stage == NewTaskStage::NewTaskEditing, "fails open back to NewTaskEditing")
+  debug_assert(m.new_task_files_failed(), "failed flag set")
+  debug_assert(m.dispatch(AppAction::NewTaskSubmit) == [], "submit blocked while failed attachment remains")
+  // Removing the failed attachment lets the user submit the text cleanly
+  let _ = m.dispatch(AppAction::More(MoreAct::Do(MoreCmd::RemoveAttachment("k2"))))
+  debug_assert(!m.new_task_files_failed(), "failed flag cleared after removing failed attachment")
+  let fx2 = m.dispatch(AppAction::NewTaskSubmit)
+  debug_assert(fx2.length() == 1 && fx2[0] is Effect::StartTask(_, "Analyze screenshot"), "submit succeeds after removing failed attachment")
+}
+
+test "new task state: WorkspaceSwitched and offline computer fail-open unlock queued NewTaskStarting" {
+  // 1) WorkspaceSwitched while queued awaiting uploads unlocks stage back to NewTaskEditing
+  let m = nt_model()
+  let _ = m.dispatch(AppAction::NewTaskModelsLoaded([
+    NewTaskModel::{ id: "", name: "", vendor: "comma", family: "", efforts: [], explicit: false, default: true },
+  ]))
+  let (draft, _) = Attachments::new().add([("k_ws", "shot.jpg", 400000L)], true)
+  let _ = m.dispatch(AppAction::More(MoreAct::Fed(MoreFeed::Attachments(ThreadAttachments::new().with(new_task_thread, draft)))))
+  debug_assert(m.dispatch(AppAction::NewTaskSubmit) == [], "queued in NewTaskStarting")
+  debug_assert(m.new_task_awaiting_uploads.get() && m.new_task.get() is Some(d) && d.stage == NewTaskStage::NewTaskStarting, "awaiting upload before WorkspaceSwitched")
+  let _ = m.dispatch(AppAction::WorkspaceSwitched)
+  debug_assert(!m.new_task_awaiting_uploads.get(), "WorkspaceSwitched clears new_task_awaiting_uploads")
+  debug_assert(m.new_task.get() is Some(d) && d.stage == NewTaskStage::NewTaskEditing, "WorkspaceSwitched unlocks draft from NewTaskStarting to NewTaskEditing")
+
+  // 2) Selected personal computer removed from NewTaskPlacesKnown while awaiting uploads fails open immediately
+  let m2 = nt_model()
+  let _ = m2.dispatch(AppAction::NewTaskPlacesKnown(Some([("st_lab", true)]), true))
+  let _ = m2.dispatch(AppAction::NewTaskSetTarget(NewTaskTarget::TargetComputer("st_lab")))
+  let run = NewTaskComputerRun::{ key: "codex", profile: "p", profile_name: "Default", runtime: "codex", model: "", efforts: [] }
+  let _ = m2.dispatch(AppAction::NewTaskComputerRunsLoaded(NewTaskComputerRuns::{ station: "st_lab", loading: false, failed: "", runs: [run] }))
+  let (draft2, _) = Attachments::new().add([("k_pc", "shot.jpg", 400000L)], true)
+  let feed2 = fn(a : Attachments) {
+    m2.dispatch(AppAction::More(MoreAct::Fed(MoreFeed::Attachments(ThreadAttachments::new().with(new_task_thread, a)))))
+  }
+  let _ = feed2(draft2)
+  debug_assert(m2.dispatch(AppAction::NewTaskSubmit) == [], "queued awaiting upload on st_lab")
+  debug_assert(m2.new_task_awaiting_uploads.get() && m2.new_task.get() is Some(d) && d.stage == NewTaskStage::NewTaskStarting, "locked in NewTaskStarting on st_lab")
+  // Computer disappears from roster -> immediate fail-open back to NewTaskEditing
+  debug_assert(m2.dispatch(AppAction::NewTaskPlacesKnown(Some([]), true)) == [], "removing computer emits no fallback StartTask")
+  debug_assert(!m2.new_task_awaiting_uploads.get(), "awaiting cleared when computer leaves roster")
+  debug_assert(m2.new_task.get() is Some(d) && d.stage == NewTaskStage::NewTaskEditing, "unlocked back to NewTaskEditing")
+  // Late upload completion must NOT auto-submit
+  debug_assert(feed2(draft2.uploaded("k_pc", Ok("/uploads/shot.jpg"))) == [], "subsequent upload completion does not auto-submit after target loss")
+}

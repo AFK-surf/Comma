@@ -42,8 +42,8 @@ pub enum SynchCmd {
   RemoveSpace(String)
   SetView(String, String)
   Restart
-  // The node named by this zone (its enrollment's answer): set, the daemon restarted (synch_life.pion `set_domain`).
-  SetDomain(String)
+  // The node named by this zone (its enrollment's answer): (seq, workspace_id, zone, expected_origin) set, the daemon restarted (synch_life.pion `set_domain`).
+  SetDomain(Int, String, String, String)
   // Drive's Try again (the core's `drive.restart`, Main's `ensureStarted`): a node that is not running brought up, a live
   // daemon never stopped.
   EnsureStarted
@@ -78,6 +78,7 @@ pub enum SynchEv {
   KeptOffline(Bool, ImmArray[String], String) // (kept or let go, the names of the files that changed, why one could not)
   KeptVersion(String, String, String, String) // (the file, the version kept, the file's name, why it could not be: "" kept)
   FileReadForAttach(Int, Result[ImmBytes, String]) // (req_id, bytes or error reason)
+  SetDomainFailed(Int, String, Bool) // (seq, workspace_id, persisted) when `synch domain set` or name-wait failed/timed out
 }
 
 // A single scoped consumer runs the commands. Only immutable listing data crosses
@@ -343,6 +344,9 @@ pub struct SynchWorkerState {
   // (attachments of another device's version, to be read through the node: each started on a thread of its own once the
   // command that asked is done)
   mut pending_reads : Array[SynchAttachRead]
+  // Tracked SetDomain(seq, ws, zone) awaiting DNS naming confirmation (`domain != ""`).
+  mut pending_domain_seq : Int
+  mut pending_domain_ws : String
 }
 
 pub fn SynchWorkerState::new(abort~ : AtomicInt = AtomicInt::new(0)) -> SynchWorkerState {
@@ -383,6 +387,41 @@ pub fn SynchWorkerState::new(abort~ : AtomicInt = AtomicInt::new(0)) -> SynchWor
     pending_adoption: None,
     adopting: false,
     pending_reads: [],
+    pending_domain_seq: 0,
+    pending_domain_ws: "",
+  }
+}
+
+///|
+/// Settles an in-flight tracked `SetDomain(seq, ws, zone)` once `st.life` leaves `"starting"` (name-wait):
+/// clears on confirmed `domain != ""`, or emits `SynchEv::SetDomainFailed(seq, ws)` if naming failed/timed out.
+fn SynchWorkerState::settle_pending_domain(self : SynchWorkerState, emit : (SynchEv) -> Unit) -> Unit {
+  if self.pending_domain_seq <= 0 {
+    return
+  }
+  if self.domain != "" {
+    self.pending_domain_seq = 0
+    self.pending_domain_ws = ""
+    return
+  }
+  if self.life.status != "starting" {
+    let seq = self.pending_domain_seq
+    let ws = self.pending_domain_ws
+    self.pending_domain_seq = 0
+    self.pending_domain_ws = ""
+    if ws != "" && !self.life.closed && self.abort.load() == 0 {
+      emit(SynchEv::SetDomainFailed(seq, ws, true))
+    }
+  }
+}
+
+pub fn synch_worker_tick(w : World, st : SynchWorkerState, emit : (SynchEv) -> Unit) -> Unit {
+  if st.abort.load() == 0 && st.held == "" {
+    let p = st.ports(w, emit)
+    st.life.tick_name(p)
+    st.settle_pending_domain(emit)
+    st.life.tick_keep(p)
+    st.settle_pending_domain(emit)
   }
 }
 
@@ -1337,7 +1376,18 @@ fn parse_local_space_seq(space_id : String) -> Int {
 fn synch_held_step(st : SynchWorkerState, w : World, cmd : SynchCmd, emit : (SynchEv) -> Unit) -> Unit {
   match cmd {
     SynchCmd::AdoptionDone(_) => { st.adopting = false; return }
-    SynchCmd::Hold(why) => st.held = why
+    SynchCmd::Hold(why) => {
+      st.held = why
+      if st.pending_domain_seq > 0 {
+        let seq = st.pending_domain_seq
+        let ws = st.pending_domain_ws
+        st.pending_domain_seq = 0
+        st.pending_domain_ws = ""
+        if ws != "" && !st.life.closed && st.abort.load() == 0 {
+          emit(SynchEv::SetDomainFailed(seq, ws, false))
+        }
+      }
+    }
     SynchCmd::UploadBytes(_, _, items) => {
       for it in items.to_array() {
         emit(SynchEv::TransferResult(it.0, false, st.held))
@@ -1353,9 +1403,13 @@ fn synch_held_step(st : SynchWorkerState, w : World, cmd : SynchCmd, emit : (Syn
     SynchCmd::ImportPaths(_, _, _) | SynchCmd::KeepOffline(_, _) |
     SynchCmd::KeepVersion(_, _) | SynchCmd::RetrySync | SynchCmd::RenameSpace(_, _) |
     SynchCmd::RemoveSpace(_) | SynchCmd::Restart | SynchCmd::EnsureStarted => emit(SynchEv::Notice(false, st.held))
+    SynchCmd::SetDomain(seq, ws, _, _) =>
+      if seq > 0 && ws != "" {
+        emit(SynchEv::SetDomainFailed(seq, ws, false))
+      }
     // (said again below; nothing else to do: no settings read, no view kept, no daemon to start or stop)
     SynchCmd::Configure(_, _, _) | SynchCmd::Refresh | SynchCmd::LoadFileVersions(_) | SynchCmd::SetView(_, _) |
-    SynchCmd::SetDomain(_) | SynchCmd::Took(_, _, _, _) | SynchCmd::Start | SynchCmd::Seen(_) | SynchCmd::Front | SynchCmd::Close => ()
+    SynchCmd::Took(_, _, _, _) | SynchCmd::Start | SynchCmd::Seen(_) | SynchCmd::Front | SynchCmd::Close => ()
   }
   st.synch_bin = ""
   st.node_status = "unavailable"
@@ -1586,7 +1640,7 @@ pub fn synch_worker_step(w : World, st : SynchWorkerState, cmd : SynchCmd, emit 
   }
   match cmd {
     SynchCmd::Configure(_, _, _) | SynchCmd::Hold(_) | SynchCmd::Close | SynchCmd::Seen(false) |
-    SynchCmd::SetDomain(_) | SynchCmd::Restart | SynchCmd::SetSpacesSynced(_, _, _) | SynchCmd::RemoveSpace(_) |
+    SynchCmd::SetDomain(_, _, _, _) | SynchCmd::Restart | SynchCmd::SetSpacesSynced(_, _, _) | SynchCmd::RemoveSpace(_) |
     SynchCmd::Delete(_, _) | SynchCmd::KeepVersion(_, _) => st.cancel_adoption()
     _ => ()
   }
@@ -1656,8 +1710,12 @@ pub fn synch_worker_step(w : World, st : SynchWorkerState, cmd : SynchCmd, emit 
       st.node_status = "starting"
       st.node_reason = ""
       emit(SynchEv::Snapshot(st.encode_snapshot(w)))
+      st.settle_pending_domain(emit)
     }
-    SynchCmd::Start => st.life.boot(st.ports(w, emit))
+    SynchCmd::Start => {
+      st.life.boot(st.ports(w, emit))
+      st.settle_pending_domain(emit)
+    }
     SynchCmd::Seen(on) => st.life.seen(st.ports(w, emit), on)
     SynchCmd::Front => st.life.front(st.ports(w, emit))
     SynchCmd::ReadFileForAttach(req_id, file_id, expected_origin, expected_root) =>
@@ -1669,7 +1727,11 @@ pub fn synch_worker_step(w : World, st : SynchWorkerState, cmd : SynchCmd, emit 
           }
         None => emit(SynchEv::FileReadForAttach(req_id, read_local_synch_file_for_attach(w, st, file_id, os, expected_origin~, expected_root~)))
       }
-    SynchCmd::Close => st.life.close(st.ports(w, emit))
+    SynchCmd::Close => {
+      st.pending_domain_seq = 0
+      st.pending_domain_ws = ""
+      st.life.close(st.ports(w, emit))
+    }
     SynchCmd::Refresh => {
       match st.control_run(w, ["source", "scan"]) {
         Ok(_) => {
@@ -1685,6 +1747,7 @@ pub fn synch_worker_step(w : World, st : SynchWorkerState, cmd : SynchCmd, emit 
         }
       }
       emit(SynchEv::Snapshot(st.encode_snapshot(w)))
+      st.settle_pending_domain(emit)
     }
     SynchCmd::Hold(why) => synch_held_step(st, w, SynchCmd::Hold(why), emit)
     // (`drive.restart`: starting said at once, then `ensureStarted`, then what Drive shows of the node)
@@ -1694,11 +1757,46 @@ pub fn synch_worker_step(w : World, st : SynchWorkerState, cmd : SynchCmd, emit 
       (p.emit)()
       st.life.ensure_started(p)
       st.life.refresh(p)
+      st.settle_pending_domain(emit)
     }
-    SynchCmd::SetDomain(zone) => {
+    SynchCmd::SetDomain(seq, ws, zone, expected_origin) => {
       let p = st.ports(w, emit)
-      st.life.set_domain(p, zone)
-      st.life.refresh(p)
+      if st.domain != "" {
+        st.pending_domain_seq = 0
+        st.pending_domain_ws = ""
+        st.life.refresh(p)
+        return
+      }
+      if expected_origin != "" && st.own_origin != "" && st.own_origin != expected_origin {
+        st.pending_domain_seq = 0
+        st.pending_domain_ws = ""
+        if seq > 0 && ws != "" && !st.life.closed && st.abort.load() == 0 {
+          emit(SynchEv::SetDomainFailed(seq, ws, false))
+        }
+        st.life.refresh(p)
+        return
+      }
+      let res = st.life.set_domain(p, zone)
+      match res {
+        SynchSetDomain::SetDomainFailed(persisted) => {
+          st.pending_domain_seq = 0
+          st.pending_domain_ws = ""
+          if seq > 0 && ws != "" && !st.life.closed && st.abort.load() == 0 {
+            emit(SynchEv::SetDomainFailed(seq, ws, persisted))
+          }
+          st.life.refresh(p)
+        }
+        SynchSetDomain::SetDomainAborted => {
+          st.pending_domain_seq = 0
+          st.pending_domain_ws = ""
+        }
+        SynchSetDomain::SetDomainRestarting => {
+          st.pending_domain_seq = seq
+          st.pending_domain_ws = ws
+          st.life.refresh(p)
+          st.settle_pending_domain(emit)
+        }
+      }
     }
     SynchCmd::Restart => {
       let p = st.ports(w, emit)
@@ -1709,6 +1807,7 @@ pub fn synch_worker_step(w : World, st : SynchWorkerState, cmd : SynchCmd, emit 
         emit(SynchEv::Notice(false, "Restart failed: " + st.life.reason))
       }
       st.life.refresh(p)
+      st.settle_pending_domain(emit)
     }
     SynchCmd::UploadBytes(space, folder, items) => {
       let root = match st.space_root(space) {
@@ -2259,7 +2358,7 @@ fn synch_dispatch(w : World, st : SynchWorkerState, link : SynchLink, emit : (Sy
         }
       }
       Ok(None) => break
-      Err(_) => if st.abort.load() == 0 && st.held == "" { st.life.tick(st.ports(w, emit)) }
+      Err(_) => synch_worker_tick(w, st, emit)
     }
     let reads = st.pending_reads
     st.pending_reads = []
@@ -2391,7 +2490,7 @@ pub fn install_synch_host(
         true
       }
       comma_app_state::SurfaceFx::LocalDriveSetDomain(zone) => {
-        worker.send(SynchCmd::SetDomain(zone))
+        worker.send(SynchCmd::SetDomain(0, "", zone, ""))
         true
       }
       // (Drive read again: the core's `drive.refresh` gives the node its five restarts again)
@@ -2421,6 +2520,10 @@ pub fn install_synch_host(
   bridge.on_local_drive_reads_dropped(fn(req_id : Int) { worker.drop_reads(req_id) })
   bridge.on_local_drive_delete(fn(req : Int, ids : Array[String]) -> Bool {
     worker.send(SynchCmd::Delete(req, ids.to_imm()))
+    true
+  })
+  bridge.on_local_drive_set_domain(fn(seq : Int, ws : String, zone : String, expected_origin : String) -> Bool {
+    worker.send(SynchCmd::SetDomain(seq, ws, zone, expected_origin))
     true
   })
   // (held first: the configuring that follows then says why, and starts nothing)
@@ -2513,6 +2616,7 @@ fn SynchHost::on_event(self : SynchHost, ev : SynchEv) -> Unit {
       }
       self.bridge.deliver_local_drive_read(req_id, out)
     }
+    SynchEv::SetDomainFailed(seq, ws, persisted) => self.bridge.deliver_local_drive_set_domain_failed(seq, ws, persisted~)
   }
 }
 

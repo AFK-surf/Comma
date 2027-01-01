@@ -7,7 +7,7 @@ defmodule CommaWeb.IMessagePhotonTest do
 
   alias Comma.IMessageLinks
   alias CommaWeb.{IMessageIntegration, IMessagePhotonRuntime}
-  alias SalixIM.PhotonIMessage
+  alias SalixIM.{PhotonDeliveryGuard, PhotonIMessage}
 
   @webhook_secret "whsec_" <> Base.encode64("photon webhook test secret")
   @webhook_id "evt-photon-test"
@@ -124,6 +124,12 @@ defmodule CommaWeb.IMessagePhotonTest do
     defp respond(conn, "POST", "/messages") do
       response =
         case setting(:photon_test_send_response, nil) do
+          fun when is_function(fun, 2) ->
+            fun.(
+              Jason.decode!(conn.assigns.request_body),
+              get_req_header(conn, "idempotency-key")
+            )
+
           %{with_parent: parent, without_parent: plain} ->
             if Map.has_key?(Jason.decode!(conn.assigns.request_body), "parentMessageId"),
               do: parent,
@@ -151,11 +157,20 @@ defmodule CommaWeb.IMessagePhotonTest do
     end
 
     defp respond(conn, "POST", "/attachments") do
+      if is_function(hook = setting(:photon_test_on_upload, nil), 0) do
+        SystemsRuntime.delete_env(:comma_web, :photon_test_on_upload)
+        hook.()
+      end
+
       [content_type] = get_req_header(conn, "content-type")
 
-      case Plug.Conn.Utils.media_type(content_type) do
-        {:ok, "multipart", "related", %{"boundary" => _} = params} when map_size(params) == 1 ->
+      case {setting(:photon_test_upload_status, 201), Plug.Conn.Utils.media_type(content_type)} do
+        {201, {:ok, "multipart", "related", %{"boundary" => _} = params}}
+        when map_size(params) == 1 ->
           json(conn, 201, %{"id" => "att-out", "contentType" => "image/png"})
+
+        {status, _} when status != 201 ->
+          json(conn, status, %{"code" => "UPSTREAM_FAILURE"})
 
         _ ->
           json(conn, 400, %{"code" => "INVALID_ATTACHMENT_REQUEST"})
@@ -277,6 +292,7 @@ defmodule CommaWeb.IMessagePhotonTest do
       for {app, key} <- [
             {:salix_im, :imessage},
             {:salix_im, :imessage_photon},
+            {:salix_im, :imessage_photon_guard},
             {:salix_im, :agent_delivery_mod},
             {:salix_im, :agent_workspace_mod},
             {:comma_web, :photon_test_pid},
@@ -285,11 +301,14 @@ defmodule CommaWeb.IMessagePhotonTest do
             {:comma_web, :photon_test_assignments},
             {:comma_web, :photon_test_mode},
             {:comma_web, :photon_test_resources},
-            {:comma_web, :photon_test_send_response}
+            {:comma_web, :photon_test_send_response},
+            {:comma_web, :photon_test_upload_status},
+            {:comma_web, :photon_test_on_upload}
           ],
           do: {app, key, SystemsRuntime.get_env(app, key)}
 
     on_exit(fn ->
+      PhotonDeliveryGuard.reset(@space)
       CommaWeb.TestRepoSandbox.stop_owner(comma_owner)
       Ecto.Adapters.SQL.Sandbox.stop_owner(billing_owner)
 
@@ -319,6 +338,7 @@ defmodule CommaWeb.IMessagePhotonTest do
     SystemsRuntime.put_env(:salix_im, :agent_delivery_mod, Delivery)
     SystemsRuntime.put_env(:salix_im, :agent_workspace_mod, Workspace)
     SystemsRuntime.put_env(:comma_web, :photon_test_pid, SystemsRuntime.Proc.self())
+    PhotonDeliveryGuard.reset(@space)
 
     {:ok, user} =
       Comma.Accounts.create_user(%{
@@ -1559,6 +1579,23 @@ defmodule CommaWeb.IMessagePhotonTest do
     SystemsRuntime.put_env(:comma_web, :photon_test_received, [message])
     assert :ok = IMessagePhotonRuntime.run_once()
     assert [] = drain_sends()
+
+    # A verified push still runs when the API list returns 200 with an empty page.
+    pushed_200 =
+      received(
+        "m-pushed-200",
+        @alice,
+        %{"type" => "text", "format" => "plain", "text" => "hello from push"},
+        DateTime.to_iso8601(DateTime.add(SystemsClock.utc_now(), 1, :second))
+      )
+
+    SystemsRuntime.put_env(:comma_web, :photon_test_list_status, 200)
+    SystemsRuntime.put_env(:comma_web, :photon_test_received, [])
+    assert {:hold, _} = IMessagePhotonRuntime.run_once(pushed: [pushed_200])
+    SystemsClock.run_for(2_100)
+    assert :ok = IMessagePhotonRuntime.run_once(pushed: [pushed_200])
+    settle_receive({:router_input, _agent, payload, _opts})
+    assert inspect(payload) =~ "hello from push"
   end
 
   test "a pushed Message stays until a pass handles it" do
@@ -2520,6 +2557,769 @@ defmodule CommaWeb.IMessagePhotonTest do
 
     assert {:ok, %{"message" => %{"created_at" => "2026-12-28T06:39:54Z"}}} =
              PhotonIMessage.to_event(dated)
+  end
+
+  test "three 502 message.failed webhooks pause Photon sends before HTTP upload/post until inbound message resets",
+       %{workspace: workspace, user: user} do
+    agent = bind(workspace, user)
+    %{connect_id: connect_id} = IMessageLinks.get_link(workspace["id"])
+    now = DateTime.to_unix(SystemsClock.utc_now())
+    created_at = DateTime.to_iso8601(SystemsClock.utc_now())
+
+    for i <- 1..3 do
+      payload =
+        Jason.encode!(%{
+          "type" => "message.failed",
+          "data" => %{
+            "object" => %{
+              "id" => "pho_msg_502_#{i}",
+              "platform" => "imessage",
+              "status" => "failed",
+              "createdAt" => created_at,
+              "space" => %{"id" => @space},
+              "content" => %{"type" => "text", "text" => "private link"},
+              "failure" => %{
+                "code" => "MESSAGE_DELIVERY_FAILED",
+                "status" => 502,
+                "title" => "Message Delivery Failed",
+                "detail" => "iMessage couldn't deliver this message to the recipient."
+              }
+            }
+          }
+        })
+
+      assert webhook(payload, now, sign(payload, now)).status == 200
+    end
+
+    # Text, image, and file sends are all blocked locally with zero Photon requests (no uploads either).
+    assert {:error,
+            %{
+              "code" => "imessage_delivery_paused",
+              "delivery_status" => "not_sent",
+              "retryable" => false,
+              "cooldown_tier" => 1,
+              "retry_after_seconds" => retry_s
+            }} = imessage_call(agent, connect_id, "imessage.send_message", %{"text" => "push 1"})
+
+    assert retry_s in 1799..1800
+
+    assert {:error, %{"code" => "imessage_delivery_paused", "delivery_status" => "not_sent"}} =
+             imessage_call(agent, connect_id, "imessage.send_image", %{"path" => "/result.png"})
+
+    assert {:error, %{"code" => "imessage_delivery_paused", "delivery_status" => "not_sent"}} =
+             imessage_call(agent, connect_id, "imessage.send_file", %{"path" => "/clip.mp4"})
+
+    refute_received {:photon, "POST", "/messages", _, _}
+    refute_received {:photon, "POST", "/attachments", _, _}
+
+    # A new inbound message from the bound user immediately lifts the pause.
+    assert :ok = IMessageIntegration.handle_event(event("m-resume", @alice, "hey?"))
+
+    assert {:ok, %{"message_id" => "pho_msg_sent"}} =
+             imessage_call(agent, connect_id, "imessage.send_message", %{"text" => "back online"})
+
+    assert_received {:photon, "POST", "/messages", _, _}
+  end
+
+  test "unanswered one-way outbound rate limit blocks the 21st send without HTTP, counts reply fallback once, and resets on inbound",
+       %{workspace: workspace, user: user} do
+    agent = bind(workspace, user)
+    %{connect_id: connect_id} = IMessageLinks.get_link(workspace["id"])
+
+    # Reset the post-bind counter cleanly via an inbound message, then configure a small limit to test fallback + cap.
+    SystemsRuntime.put_env(:salix_im, :imessage_photon_guard, unanswered_limit: 3)
+    assert :ok = IMessageIntegration.handle_event(event("m-start", @alice, "start"))
+
+    # Send 1: reply rejected with 422 -> plain fallback succeeds and counts as 1 logical send, not 2.
+    SystemsRuntime.put_env(:comma_web, :photon_test_send_response, %{
+      with_parent: {422, %{"code" => "MESSAGE_TYPE_UNSUPPORTED"}},
+      without_parent: {202, %{"id" => "pho_msg_plain", "status" => "dispatched"}}
+    })
+
+    assert {:ok, %{"message_id" => "pho_msg_plain", "reply_fallback" => "ordinary_message"}} =
+             imessage_call(agent, connect_id, "imessage.send_message", %{
+               "text" => "one",
+               "reply_to_message_id" => "pho_msg_parent"
+             })
+
+    SystemsRuntime.delete_env(:comma_web, :photon_test_send_response)
+    flush_requests()
+
+    # Sends 2 and 3 succeed; send 4 is locally rate-limited with zero Photon HTTP traffic.
+    assert {:ok, %{"message_id" => "pho_msg_sent"}} =
+             imessage_call(agent, connect_id, "imessage.send_message", %{"text" => "two"})
+
+    assert {:ok, %{"message_id" => "pho_msg_sent"}} =
+             imessage_call(agent, connect_id, "imessage.send_message", %{"text" => "three"})
+
+    flush_requests()
+
+    assert {:error,
+            %{
+              "code" => "imessage_outbound_rate_limited",
+              "delivery_status" => "not_sent",
+              "retryable" => false,
+              "unanswered_limit" => 3,
+              "retry_after_seconds" => retry_s
+            }} = imessage_call(agent, connect_id, "imessage.send_message", %{"text" => "four"})
+
+    assert retry_s > 0
+    refute_received {:photon, "POST", "/messages", _, _}
+
+    # Recipient replies -> unanswered counter resets immediately and next send succeeds.
+    assert :ok = IMessageIntegration.handle_event(event("m-reply", @alice, "got it"))
+
+    assert {:ok, %{"message_id" => "pho_msg_sent"}} =
+             imessage_call(agent, connect_id, "imessage.send_message", %{"text" => "after reply"})
+
+    assert_received {:photon, "POST", "/messages", _, _}
+  end
+
+  test "changed-text resend_token cannot bypass unanswered cap while same-key retry at cap still runs",
+       %{workspace: workspace, user: user} do
+    agent = bind(workspace, user)
+    %{connect_id: connect_id} = IMessageLinks.get_link(workspace["id"])
+    SystemsRuntime.put_env(:salix_im, :imessage_photon_guard, unanswered_limit: 2)
+    assert :ok = IMessageIntegration.handle_event(event("m-resend-cap-start", @alice, "start"))
+
+    # Send 1 returns delivery_unknown with resend_token; Send 2 succeeds -> 2/2 slots used.
+    SystemsRuntime.put_env(:comma_web, :photon_test_send_response, [
+      {202, %{}},
+      {202, %{"id" => "pho_msg_2", "status" => "dispatched"}}
+    ])
+
+    assert {:error, %{"code" => "imessage_delivery_unknown", "resend_token" => token}} =
+             imessage_call(agent, connect_id, "imessage.send_message", %{"text" => "original"})
+
+    assert {:ok, %{"message_id" => "pho_msg_2"}} =
+             imessage_call(agent, connect_id, "imessage.send_message", %{"text" => "second"})
+
+    flush_requests()
+    SystemsRuntime.put_env(:comma_web, :photon_test_sent, [])
+
+    # Retrying the exact same text/key at 2/2 still reaches Photon (existing slot, not 3rd slot).
+    SystemsRuntime.put_env(:comma_web, :photon_test_send_response, [
+      {202, %{"id" => "pho_msg_1", "status" => "dispatched"}}
+    ])
+
+    assert {:ok, %{"message_id" => "pho_msg_1"}} =
+             imessage_call(agent, connect_id, "imessage.send_message", %{
+               "text" => "original",
+               "resend_token" => token
+             })
+
+    assert_received {:photon, "POST", "/messages", _, _}
+    flush_requests()
+
+    # Presenting different text with the same token gets IDEMPOTENCY_KEY_REUSED and is then
+    # blocked by the 2/2 cap instead of bypassing admission with a new send.
+    SystemsRuntime.put_env(:comma_web, :photon_test_send_response, [
+      {422, %{"code" => "IDEMPOTENCY_KEY_REUSED"}}
+    ])
+
+    assert {:error,
+            %{"code" => "imessage_outbound_rate_limited", "delivery_status" => "not_sent"}} =
+             imessage_call(agent, connect_id, "imessage.send_message", %{
+               "text" => "different text trying to bypass",
+               "resend_token" => token
+             })
+
+    # Only the original token check POST reached Photon; no second POST for the changed text.
+    assert_received {:photon, "POST", "/messages", _, _}
+    refute_received {:photon, "POST", "/messages", _, _}
+  end
+
+  test "definite not_sent rejections release outbound quota so valid follow-up text still sends",
+       %{workspace: workspace, user: user} do
+    agent = bind(workspace, user)
+    %{connect_id: connect_id} = IMessageLinks.get_link(workspace["id"])
+    SystemsRuntime.put_env(:salix_im, :imessage_photon_guard, unanswered_limit: 1)
+    assert :ok = IMessageIntegration.handle_event(event("m-not-sent-start", @alice, "start"))
+
+    # A 422 unsupported reaction returns not_sent and must release the single slot.
+    SystemsRuntime.put_env(:comma_web, :photon_test_send_response, [
+      {422, %{"code" => "UNSUPPORTED_CONTENT"}}
+    ])
+
+    assert {:error, %{"code" => "imessage_reaction_unsupported", "delivery_status" => "not_sent"}} =
+             imessage_call(agent, connect_id, "imessage.react", %{
+               "message_id" => "pho_msg_mine",
+               "emoji" => "👍"
+             })
+
+    SystemsRuntime.delete_env(:comma_web, :photon_test_send_response)
+    flush_requests()
+
+    # The recommended ordinary text still gets the freed slot.
+    assert {:ok, %{"message_id" => "pho_msg_sent"}} =
+             imessage_call(agent, connect_id, "imessage.send_message", %{"text" => "plain text"})
+
+    assert_received {:photon, "POST", "/messages", _, _}
+  end
+
+  test "post-connect pre-bind history replay does not wipe welcome sends, and direct provider rejects is_from_me",
+       %{workspace: workspace, session: session} do
+    SystemsRuntime.put_env(:salix_im, :imessage_photon_guard, unanswered_limit: 3)
+    now = SystemsClock.utc_now()
+    at = fn seconds -> now |> DateTime.add(seconds, :second) |> DateTime.to_iso8601() end
+
+    text = fn id, handle, body, seconds ->
+      received(id, handle, %{"type" => "text", "format" => "plain", "text" => body}, at.(seconds))
+    end
+
+    assert :ok = IMessageIntegration.handle_event(event("u-guard-1", @alice, "hello?"))
+    assert [_guidance] = drain_sends()
+
+    attempt =
+      api(session, :post, path(workspace) <> "/connect", %{"handle" => @alice}) |> json(201)
+
+    flush_requests()
+    code = text.("u-guard-code", @alice, attempt["code"], 600)
+    pre_bind = text.("u-guard-pre", @alice, "older question", 300)
+    SystemsRuntime.put_env(:comma_web, :photon_test_received, [code, pre_bind])
+
+    {:ok, code_event} = PhotonIMessage.to_event(code)
+    assert :ok = IMessageIntegration.handle_event(code_event)
+    assert [_welcome, _card, _caption] = drain_sends()
+    settle_receive({:router_input, router, _payload, _opts})
+
+    %{connect_id: connect_id} = IMessageLinks.get_link(workspace["id"])
+
+    # Welcome + contact card + caption consumed all 3 slots; replaying pre_bind must NOT have cleared them.
+    assert {:error, %{"code" => "imessage_outbound_rate_limited"}} =
+             imessage_call(router, connect_id, "imessage.send_message", %{"text" => "fourth"})
+
+    # Direct Provider.IMessage.inbound must reject is_from_me: true and keep the guard intact.
+    {:ok, active_connect} =
+      IMessageIntegration.active_connect(workspace, IMessageLinks.get_link(workspace["id"]))
+
+    self_event = put_in(event("m-self", @alice, "echo"), ["message", "is_from_me"], true)
+
+    assert {:error, :imessage_link_inconsistent} =
+             SalixIM.Provider.IMessage.inbound(active_connect, self_event)
+
+    assert {:error, %{"code" => "imessage_outbound_rate_limited"}} =
+             imessage_call(router, connect_id, "imessage.send_message", %{
+               "text" => "still fourth"
+             })
+  end
+
+  test "signed message.failed webhooks with missing createdAt or pre-inbound/pre-cooldown timestamps do not trip or escalate",
+       %{workspace: workspace, user: user} do
+    agent = bind(workspace, user)
+    %{connect_id: connect_id} = IMessageLinks.get_link(workspace["id"])
+    now = SystemsClock.utc_now()
+    now_unix = DateTime.to_unix(now)
+
+    # 3 webhooks missing createdAt never pause the Space.
+    for i <- 1..3 do
+      payload =
+        Jason.encode!(%{
+          "type" => "message.failed",
+          "data" => %{
+            "object" => %{
+              "id" => "pho_msg_no_date_#{i}",
+              "platform" => "imessage",
+              "status" => "failed",
+              "space" => %{"id" => @space},
+              "content" => %{"type" => "text", "text" => "private"},
+              "failure" => %{"code" => "MESSAGE_DELIVERY_FAILED", "status" => 502}
+            }
+          }
+        })
+
+      assert webhook(payload, now_unix, sign(payload, now_unix)).status == 200
+    end
+
+    assert {:ok, %{"message_id" => "pho_msg_sent"}} =
+             imessage_call(agent, connect_id, "imessage.send_message", %{"text" => "still open"})
+
+    flush_requests()
+
+    # Inbound at T, followed by 3 delayed webhooks created 5s BEFORE T -> ignored, never pause.
+    {:ok, inbound_ev} =
+      PhotonIMessage.to_event(
+        received(
+          "m-inbound-boundary",
+          @alice,
+          %{"type" => "text", "format" => "plain", "text" => "ping"},
+          DateTime.to_iso8601(now)
+        )
+      )
+
+    assert :ok = IMessageIntegration.handle_event(inbound_ev)
+    pre_inbound_iso = now |> DateTime.add(-5, :second) |> DateTime.to_iso8601()
+
+    for i <- 1..3 do
+      payload =
+        Jason.encode!(%{
+          "type" => "message.failed",
+          "data" => %{
+            "object" => %{
+              "id" => "pho_msg_pre_in_#{i}",
+              "platform" => "imessage",
+              "status" => "failed",
+              "createdAt" => pre_inbound_iso,
+              "space" => %{"id" => @space},
+              "content" => %{"type" => "text", "text" => "private"},
+              "failure" => %{"code" => "MESSAGE_DELIVERY_FAILED", "status" => 502}
+            }
+          }
+        })
+
+      assert webhook(payload, now_unix, sign(payload, now_unix)).status == 200
+    end
+
+    assert {:ok, %{"message_id" => "pho_msg_sent"}} =
+             imessage_call(agent, connect_id, "imessage.send_message", %{"text" => "not paused"})
+  end
+
+  test "failed image upload releases its reserved slot and rate-limited media skips upload", %{
+    workspace: workspace,
+    user: user
+  } do
+    agent = bind(workspace, user)
+    %{connect_id: connect_id} = IMessageLinks.get_link(workspace["id"])
+    SystemsRuntime.put_env(:salix_im, :imessage_photon_guard, unanswered_limit: 1)
+    assert :ok = IMessageIntegration.handle_event(event("m-upload-start", @alice, "start"))
+
+    # A failing upload returns unavailable and must release the single reserved slot.
+    SystemsRuntime.put_env(:comma_web, :photon_test_upload_status, 502)
+
+    assert {:error, :imessage_image_unavailable} =
+             imessage_call(agent, connect_id, "imessage.send_image", %{"path" => "/result.png"})
+
+    assert_received {:photon, "POST", "/attachments", _, _}
+    refute_received {:photon, "POST", "/messages", _, _}
+
+    # With upload healthy again, the freed slot admits one image send.
+    SystemsRuntime.delete_env(:comma_web, :photon_test_upload_status)
+
+    assert {:ok, %{"message_id" => "pho_msg_sent"}} =
+             imessage_call(agent, connect_id, "imessage.send_image", %{"path" => "/result.png"})
+
+    assert_received {:photon, "POST", "/attachments", _, _}
+    assert_received {:photon, "POST", "/messages", _, _}
+
+    # At limit (1/1), another image/file send is rejected BEFORE uploading bytes to Photon.
+    assert {:error, %{"code" => "imessage_outbound_rate_limited"}} =
+             imessage_call(agent, connect_id, "imessage.send_image", %{"path" => "/result.png"})
+
+    assert {:error, %{"code" => "imessage_outbound_rate_limited"}} =
+             imessage_call(agent, connect_id, "imessage.send_file", %{"path" => "/clip.mp4"})
+
+    refute_received {:photon, "POST", "/attachments", _, _}
+    refute_received {:photon, "POST", "/messages", _, _}
+  end
+
+  test "ambiguous plain fallback preserves exact resend_token key and single charge at limit", %{
+    workspace: workspace,
+    user: user
+  } do
+    agent = bind(workspace, user)
+    %{connect_id: connect_id} = IMessageLinks.get_link(workspace["id"])
+    SystemsRuntime.put_env(:salix_im, :imessage_photon_guard, unanswered_limit: 1)
+    assert :ok = IMessageIntegration.handle_event(event("m-fb-start", @alice, "start"))
+
+    # Inline reply gets 422 MESSAGE_TYPE_UNSUPPORTED, plain fallback gets 202 without ID.
+    SystemsRuntime.put_env(:comma_web, :photon_test_send_response, %{
+      with_parent: {422, %{"code" => "MESSAGE_TYPE_UNSUPPORTED"}},
+      without_parent: {202, %{}}
+    })
+
+    assert {:error, %{"code" => "imessage_delivery_unknown", "resend_token" => token}} =
+             imessage_call(agent, connect_id, "imessage.send_message", %{
+               "text" => "fallback text",
+               "reply_to_message_id" => "pho_msg_mine"
+             })
+
+    assert_received {:photon, "POST", "/messages", _reply_body, [reply_key]}
+    assert_received {:photon, "POST", "/messages", _plain_body, [fallback_key]}
+    assert reply_key != fallback_key
+
+    # Retrying identical text with the returned token at limit 1/1 uses the exact fallback key
+    # and keeps total occupancy at 1/1.
+    SystemsRuntime.delete_env(:comma_web, :photon_test_send_response)
+    SystemsRuntime.put_env(:comma_web, :photon_test_sent, [])
+
+    assert {:ok, %{"message_id" => "pho_msg_sent"}} =
+             imessage_call(agent, connect_id, "imessage.send_message", %{
+               "text" => "fallback text",
+               "resend_token" => token
+             })
+
+    assert_received {:photon, "POST", "/messages", _retry_body, [^fallback_key]}
+
+    # A new send is still blocked by the 1/1 cap (single charge preserved).
+    assert {:error, %{"code" => "imessage_outbound_rate_limited"}} =
+             imessage_call(agent, connect_id, "imessage.send_message", %{"text" => "extra"})
+
+    refute_received {:photon, "POST", "/messages", _, _}
+  end
+
+  test "concurrent changed-text refusal cannot erase another caller's accepted send on the same key",
+       %{workspace: workspace, user: user} do
+    agent = bind(workspace, user)
+    %{connect_id: connect_id} = IMessageLinks.get_link(workspace["id"])
+    SystemsRuntime.put_env(:salix_im, :imessage_photon_guard, unanswered_limit: 1)
+    assert :ok = IMessageIntegration.handle_event(event("m-race-start", @alice, "start"))
+
+    # First obtain a valid resend_token for "orig", then clear the guard with an inbound message.
+    SystemsRuntime.put_env(:comma_web, :photon_test_send_response, {202, %{}})
+
+    assert {:error, %{"code" => "imessage_delivery_unknown", "resend_token" => token}} =
+             imessage_call(agent, connect_id, "imessage.send_message", %{"text" => "orig"})
+
+    flush_requests()
+    assert :ok = IMessageIntegration.handle_event(event("m-race-reset", @alice, "reset"))
+    SystemsRuntime.put_env(:comma_web, :photon_test_sent, [])
+
+    parent = SystemsRuntime.Proc.self()
+
+    # Caller A (changed text) reserves K first and pauses inside Photon POST until caller B
+    # (same text) joins K and completes with 202 accepted; then A receives IDEMPOTENCY_KEY_REUSED.
+    SystemsRuntime.put_env(:comma_web, :photon_test_send_response, fn body, _keys ->
+      case get_in(body, ["content", "text"]) do
+        "changed" ->
+          SystemsRuntime.Proc.send(parent, {:caller_a_in_flight, SystemsRuntime.Proc.self()})
+
+          receive do
+            :release_a -> {422, %{"code" => "IDEMPOTENCY_KEY_REUSED"}}
+          end
+
+        "orig" ->
+          nil
+      end
+    end)
+
+    task_a =
+      SystemsRuntime.Task.async(fn ->
+        imessage_call(agent, connect_id, "imessage.send_message", %{
+          "text" => "changed",
+          "resend_token" => token
+        })
+      end)
+
+    handler_a =
+      receive do
+        {:caller_a_in_flight, pid} -> pid
+      end
+
+    assert {:ok, %{"message_id" => "pho_msg_sent"}} =
+             imessage_call(agent, connect_id, "imessage.send_message", %{
+               "text" => "orig",
+               "resend_token" => token
+             })
+
+    SystemsRuntime.Proc.send(handler_a, :release_a)
+
+    assert {:error, %{"code" => "imessage_outbound_rate_limited"}} =
+             SystemsRuntime.Task.await(task_a, :infinity)
+  end
+
+  test "post-upload revalidation blocks dispatch on mid-upload pause or cap fill and reacquires after reset",
+       %{workspace: workspace, user: user} do
+    agent = bind(workspace, user)
+    %{connect_id: connect_id} = IMessageLinks.get_link(workspace["id"])
+    SystemsRuntime.put_env(:salix_im, :imessage_photon_guard, unanswered_limit: 1)
+    now = SystemsClock.utc_now()
+    parent = SystemsRuntime.Proc.self()
+
+    arm_upload_barrier = fn ->
+      SystemsRuntime.put_env(:comma_web, :photon_test_on_upload, fn ->
+        SystemsRuntime.Proc.send(parent, {:upload_barrier, SystemsRuntime.Proc.self()})
+
+        receive do
+          :continue_upload -> :ok
+        end
+      end)
+    end
+
+    # 1) Space pauses mid-upload -> upload completes, but message POST is blocked with imessage_delivery_paused.
+    assert :ok = IMessageIntegration.handle_event(event("m-up-pause-init", @alice, "init"))
+    now_ms = SystemsClock.system_time(:millisecond)
+    arm_upload_barrier.()
+
+    task1 =
+      SystemsRuntime.Task.async(fn ->
+        imessage_call(agent, connect_id, "imessage.send_image", %{"path" => "/result.png"})
+      end)
+
+    uploader1 =
+      receive do
+        {:upload_barrier, pid} -> pid
+      end
+
+    for i <- 1..3 do
+      PhotonDeliveryGuard.record_failure(%{
+        message_id: "mid-upload-502-#{i}",
+        space_id: @space,
+        content_type: "text",
+        failure_code: "MESSAGE_DELIVERY_FAILED",
+        failure_status: 502,
+        created_at_ms: now_ms + 1_000
+      })
+    end
+
+    SystemsRuntime.Proc.send(uploader1, :continue_upload)
+
+    assert {:error, %{"code" => "imessage_delivery_paused"}} =
+             SystemsRuntime.Task.await(task1, :infinity)
+
+    assert_received {:photon, "POST", "/attachments", _, _}
+    refute_received {:photon, "POST", "/messages", _, _}
+
+    # 2) Inbound reset + another text fills 1/1 cap mid-upload -> image POST is blocked with imessage_outbound_rate_limited.
+    t2 = DateTime.add(now, 10, :second)
+
+    {:ok, reset_ev1} =
+      PhotonIMessage.to_event(
+        received(
+          "m-up-r1",
+          @alice,
+          %{"type" => "text", "format" => "plain", "text" => "ok"},
+          DateTime.to_iso8601(t2)
+        )
+      )
+
+    assert :ok = IMessageIntegration.handle_event(reset_ev1)
+
+    t3 = DateTime.add(now, 20, :second)
+
+    {:ok, reset_ev2} =
+      PhotonIMessage.to_event(
+        received(
+          "m-up-r2",
+          @alice,
+          %{"type" => "text", "format" => "plain", "text" => "hi"},
+          DateTime.to_iso8601(t3)
+        )
+      )
+
+    arm_upload_barrier.()
+
+    task2 =
+      SystemsRuntime.Task.async(fn ->
+        imessage_call(agent, connect_id, "imessage.send_image", %{"path" => "/result.png"})
+      end)
+
+    uploader2 =
+      receive do
+        {:upload_barrier, pid} -> pid
+      end
+
+    assert :ok = IMessageIntegration.handle_event(reset_ev2)
+
+    assert {:ok, _} =
+             imessage_call(agent, connect_id, "imessage.send_message", %{"text" => "took slot"})
+
+    SystemsRuntime.Proc.send(uploader2, :continue_upload)
+
+    assert {:error, %{"code" => "imessage_outbound_rate_limited"}} =
+             SystemsRuntime.Task.await(task2, :infinity)
+
+    assert_received {:photon, "POST", "/attachments", _, _}
+    # Only the text message posted; zero attachment POST /messages.
+    posts = drain_sends() |> Enum.map(&Jason.decode!/1)
+    assert [%{"content" => %{"type" => "text", "text" => "took slot"}}] = posts
+
+    # 3) Inbound reset mid-upload with open cap -> image reacquires 1 slot and preserves 1 charge.
+    t4 = DateTime.add(now, 30, :second)
+
+    {:ok, reset_ev3} =
+      PhotonIMessage.to_event(
+        received(
+          "m-up-r3",
+          @alice,
+          %{"type" => "text", "format" => "plain", "text" => "go"},
+          DateTime.to_iso8601(t4)
+        )
+      )
+
+    assert :ok = IMessageIntegration.handle_event(reset_ev3)
+
+    t5 = DateTime.add(now, 40, :second)
+
+    {:ok, reset_ev4} =
+      PhotonIMessage.to_event(
+        received(
+          "m-up-r4",
+          @alice,
+          %{"type" => "text", "format" => "plain", "text" => "go2"},
+          DateTime.to_iso8601(t5)
+        )
+      )
+
+    arm_upload_barrier.()
+
+    task3 =
+      SystemsRuntime.Task.async(fn ->
+        imessage_call(agent, connect_id, "imessage.send_image", %{"path" => "/result.png"})
+      end)
+
+    uploader3 =
+      receive do
+        {:upload_barrier, pid} -> pid
+      end
+
+    assert :ok = IMessageIntegration.handle_event(reset_ev4)
+    SystemsRuntime.Proc.send(uploader3, :continue_upload)
+
+    assert {:ok, %{"message_id" => "pho_msg_sent"}} = SystemsRuntime.Task.await(task3, :infinity)
+    assert_received {:photon, "POST", "/attachments", _, _}
+    assert_received {:photon, "POST", "/messages", _, _}
+
+    assert {:error, %{"code" => "imessage_outbound_rate_limited"}} =
+             imessage_call(agent, connect_id, "imessage.send_message", %{"text" => "over cap"})
+  end
+
+  test "replaying the last message of a burst does not reset the guard while a distinct equal-timestamp message does",
+       %{workspace: workspace, user: user} do
+    agent = bind(workspace, user)
+    %{connect_id: connect_id} = IMessageLinks.get_link(workspace["id"])
+    SystemsRuntime.put_env(:salix_im, :imessage_photon_guard, unanswered_limit: 1)
+
+    t0 = DateTime.add(SystemsClock.utc_now(), 10, :second)
+    t1 = DateTime.add(t0, 1, :second)
+
+    {:ok, ev_a} =
+      PhotonIMessage.to_event(
+        received(
+          "m-burst-a",
+          @alice,
+          %{"type" => "text", "format" => "plain", "text" => "part 1"},
+          DateTime.to_iso8601(t0)
+        )
+      )
+
+    {:ok, ev_b} =
+      PhotonIMessage.to_event(
+        received(
+          "m-burst-b",
+          @alice,
+          %{"type" => "text", "format" => "plain", "text" => "part 2"},
+          DateTime.to_iso8601(t1)
+        )
+      )
+
+    merged = IMessagePhotonRuntime.merge([{"m-burst-a", t0, ev_a}, {"m-burst-b", t1, ev_b}])
+    assert :ok = IMessageIntegration.handle_event(merged)
+
+    assert {:ok, %{"message_id" => "pho_msg_sent"}} =
+             imessage_call(agent, connect_id, "imessage.send_message", %{"text" => "first"})
+
+    assert {:error, %{"code" => "imessage_outbound_rate_limited"}} =
+             imessage_call(agent, connect_id, "imessage.send_message", %{"text" => "second"})
+
+    # Replaying the last message of the burst alone (same timestamp t1) must NOT reset the cap.
+    assert :ok = IMessageIntegration.handle_event(ev_b)
+
+    assert {:error, %{"code" => "imessage_outbound_rate_limited"}} =
+             imessage_call(agent, connect_id, "imessage.send_message", %{"text" => "still capped"})
+
+    # A brand-new message with the exact same timestamp t1 DOES reset the cap.
+    {:ok, ev_c} =
+      PhotonIMessage.to_event(
+        received(
+          "m-burst-c",
+          @alice,
+          %{"type" => "text", "format" => "plain", "text" => "new msg"},
+          DateTime.to_iso8601(t1)
+        )
+      )
+
+    assert :ok = IMessageIntegration.handle_event(ev_c)
+
+    assert {:ok, %{"message_id" => "pho_msg_sent"}} =
+             imessage_call(agent, connect_id, "imessage.send_message", %{"text" => "resumed"})
+  end
+
+  test "65-message burst and tied latest-millisecond replays cannot clear pause or cap while a new equal-timestamp ID does",
+       %{workspace: workspace, user: user} do
+    agent = bind(workspace, user)
+    %{connect_id: connect_id} = IMessageLinks.get_link(workspace["id"])
+    SystemsRuntime.put_env(:salix_im, :imessage_photon_guard, unanswered_limit: 1)
+
+    base = DateTime.add(SystemsClock.utc_now(), 10, :second)
+
+    # Messages 1..63 advance by 100ms; messages 64 and 65 tie at the latest millisecond.
+    burst_items =
+      for i <- 1..65 do
+        offset_ms = if i >= 64, do: 6_400, else: i * 100
+        ts = DateTime.add(base, offset_ms, :millisecond)
+        id = "m-burst65-#{i}"
+
+        {:ok, ev} =
+          PhotonIMessage.to_event(
+            received(
+              id,
+              @alice,
+              %{"type" => "text", "format" => "plain", "text" => "line #{i}"},
+              DateTime.to_iso8601(ts)
+            )
+          )
+
+        {id, ts, ev}
+      end
+
+    merged = IMessagePhotonRuntime.merge(burst_items)
+    assert merged["message"]["latest_source_message_ids"] == ["m-burst65-64", "m-burst65-65"]
+    assert :ok = IMessageIntegration.handle_event(merged)
+
+    {_, t_last, ev_64} = Enum.at(burst_items, 63)
+    {_, _, ev_65} = Enum.at(burst_items, 64)
+
+    # Fill 1/1 cap, then replay #64 and #65 alone: neither may reset the cap.
+    assert {:ok, %{"message_id" => "pho_msg_sent"}} =
+             imessage_call(agent, connect_id, "imessage.send_message", %{"text" => "capped-1"})
+
+    assert :ok = IMessageIntegration.handle_event(ev_64)
+    assert :ok = IMessageIntegration.handle_event(ev_65)
+
+    assert {:error, %{"code" => "imessage_outbound_rate_limited"}} =
+             imessage_call(agent, connect_id, "imessage.send_message", %{"text" => "blocked-cap"})
+
+    # Also open Tier 1 pause; replaying #65 alone must NOT clear the pause either.
+    t_last_ms = DateTime.to_unix(t_last, :millisecond)
+
+    for i <- 1..3 do
+      PhotonDeliveryGuard.record_failure(%{
+        message_id: "b65-fail-#{i}",
+        space_id: @space,
+        content_type: "text",
+        failure_code: "MESSAGE_DELIVERY_FAILED",
+        failure_status: 502,
+        created_at_ms: t_last_ms + i
+      })
+    end
+
+    assert {:error, %{"code" => "imessage_delivery_paused"}} =
+             imessage_call(agent, connect_id, "imessage.send_message", %{
+               "text" => "blocked-pause"
+             })
+
+    assert :ok = IMessageIntegration.handle_event(ev_65)
+
+    assert {:error, %{"code" => "imessage_delivery_paused"}} =
+             imessage_call(agent, connect_id, "imessage.send_message", %{
+               "text" => "still-paused"
+             })
+
+    # A brand-new message #66 at the exact same latest millisecond t_last DOES clear both guards.
+    {:ok, ev_66} =
+      PhotonIMessage.to_event(
+        received(
+          "m-burst65-66",
+          @alice,
+          %{"type" => "text", "format" => "plain", "text" => "fresh at same ms"},
+          DateTime.to_iso8601(t_last)
+        )
+      )
+
+    assert :ok = IMessageIntegration.handle_event(ev_66)
+
+    assert {:ok, %{"message_id" => "pho_msg_sent"}} =
+             imessage_call(agent, connect_id, "imessage.send_message", %{"text" => "unblocked"})
   end
 
   defp bind(workspace, user) do

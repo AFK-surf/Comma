@@ -1,12 +1,12 @@
 defmodule SalixIM.Provider.Slack.QuestionCard do
   @moduledoc """
-  A question on an Agent's Slack message (`SalixIM.QuestionCard`), as Block
-  Kit: 1-3 short single-select options without details render as a row of
-  one-click buttons (the recommended one last and styled `primary`); longer,
-  detailed, or 4-6 option sets render as radio buttons with the recommended
-  one last and chosen already, plus a confirm button; text questions render a
-  field and a send button. The press comes to `/v1/im/slack/interactions`;
-  once taken, the message is changed to say who answered what.
+  Slack shows one-click buttons for 1 to 3 single-select options with labels
+  of at most 24 characters. It lists option details above the buttons and
+  marks the recommended button as `primary`. For longer labels or 4 to 6
+  options, Slack shows radio buttons and a confirm button. The recommended
+  option comes last and is preselected on radio buttons. Text questions
+  use a field and a send button. After a press on `/v1/im/slack/interactions`,
+  the message shows who answered and what they chose.
 
   The blocks are the runtime's own: the send operations still refuse any
   interactive block an Agent writes.
@@ -20,6 +20,7 @@ defmodule SalixIM.Provider.Slack.QuestionCard do
   @field "bft_question_text"
   @actions_block "bft_question_actions"
   @waiting_block "bft_question_waiting"
+  @details_block "bft_question_details"
   @one_click_max_options 3
   @one_click_label_chars 24
   @option_chars 75
@@ -27,13 +28,19 @@ defmodule SalixIM.Provider.Slack.QuestionCard do
   @v1_prefix "v1:"
   @v1_locales ~w(en zh-CN)
 
-  @doc """
-  The blocks a question adds under a message's own blocks: a line that
-  mentions who decides, when the card names someone, so Slack notifies them;
-  then the options or the field, and the button.
-  """
+  @doc "Option details, the optional decider mention, and the question controls."
   @spec blocks(map()) :: [map()]
-  def blocks(question), do: waiting_blocks(question) ++ question_blocks(question)
+  def blocks(question) do
+    if one_click_buttons?(question) do
+      options = question["options"]
+      locale = question["locale"]
+
+      one_click_detail_blocks(options, locale) ++
+        waiting_blocks(question) ++ [one_click_actions(options, locale)]
+    else
+      waiting_blocks(question) ++ question_blocks(question)
+    end
+  end
 
   defp waiting_blocks(%{"assignee" => assignee, "locale" => locale}) when is_binary(assignee),
     do: [
@@ -48,37 +55,47 @@ defmodule SalixIM.Provider.Slack.QuestionCard do
 
   defp waiting_blocks(_question), do: []
 
-  defp question_blocks(
-         %{"type" => "options", "options" => options, "locale" => locale} = question
-       ) do
-    if one_click_buttons?(question) do
-      elements =
-        options
-        |> Enum.with_index()
-        |> Enum.map(fn {option, index} ->
-          button = %{
-            "type" => "button",
-            "action_id" => @one_click_prefix <> Integer.to_string(index),
-            "text" => plain(option["label"]),
-            "value" => one_click_value(option["label"], locale)
-          }
+  defp one_click_detail_blocks(options, locale) do
+    separator = if locale == "zh-CN", do: "：", else: ": "
 
-          if option["recommended"] == true,
-            do: Map.put(button, "style", "primary"),
-            else: button
-        end)
+    lines =
+      for option <- options, detail = trim(option["detail"]), detail != "" do
+        "- **#{inline(option["label"])}**#{separator}#{inline(detail)}"
+      end
 
-      [
-        %{
-          "type" => "actions",
-          "block_id" => @actions_block,
-          "elements" => elements
-        }
-      ]
-    else
-      radio_question_blocks(options, locale)
+    case lines do
+      [] ->
+        []
+
+      _ ->
+        [%{"type" => "markdown", "block_id" => @details_block, "text" => Enum.join(lines, "\n")}]
     end
   end
+
+  defp inline(text), do: text |> String.replace(~r/\R+/u, " ") |> escape()
+
+  defp one_click_actions(options, locale) do
+    elements =
+      options
+      |> Enum.with_index()
+      |> Enum.map(fn {option, index} ->
+        button = %{
+          "type" => "button",
+          "action_id" => @one_click_prefix <> Integer.to_string(index),
+          "text" => plain(option["label"]),
+          "value" => one_click_value(option["label"], locale)
+        }
+
+        if option["recommended"] == true,
+          do: Map.put(button, "style", "primary"),
+          else: button
+      end)
+
+    %{"type" => "actions", "block_id" => @actions_block, "elements" => elements}
+  end
+
+  defp question_blocks(%{"type" => "options", "options" => options, "locale" => locale}),
+    do: radio_question_blocks(options, locale)
 
   defp question_blocks(%{"type" => "text", "placeholder" => placeholder, "locale" => locale}) do
     hint = if placeholder == "", do: QuestionCard.label(locale, :placeholder), else: placeholder
@@ -174,7 +191,7 @@ defmodule SalixIM.Provider.Slack.QuestionCard do
 
         is_binary(label) and
           String.trim(label) != "" and
-          detail in [nil, ""] and
+          (is_nil(detail) or is_binary(detail)) and
           String.length(label) <= @one_click_label_chars and
           codepoint_count(label) <= @option_chars and
           codepoint_count(one_click_value(label, locale)) <= @value_chars
@@ -351,7 +368,8 @@ defmodule SalixIM.Provider.Slack.QuestionCard do
   def answered_blocks(blocks, user_id, said, locale) do
     kept =
       Enum.reject(List.wrap(blocks), fn block ->
-        is_map(block) and block["block_id"] in [@actions_block, @field, @waiting_block]
+        is_map(block) and
+          block["block_id"] in [@actions_block, @field, @waiting_block, @details_block]
       end)
 
     kept ++

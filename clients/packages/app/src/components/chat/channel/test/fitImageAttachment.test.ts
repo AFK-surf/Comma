@@ -1,6 +1,10 @@
 import { MAX_ATTACHMENT_BYTES } from "@comma/core/chat";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { fitImageAttachment } from "../fitImageAttachment";
+import {
+  fitImageAttachment,
+  isAnimatedPng,
+  PNG_COMPACT_MIN_BYTES,
+} from "../fitImageAttachment";
 
 type Encode = { height: number; quality?: number; type: string; width: number };
 
@@ -58,10 +62,66 @@ describe("fitImageAttachment", () => {
 
   it("leaves an image that fits as it is", async () => {
     const { close, encodes } = stubCanvas({ height: 1000, width: 1000 }, () => fitting);
-    const file = input("shot.png", MAX_ATTACHMENT_BYTES);
+    const file = input("shot.png", PNG_COMPACT_MIN_BYTES);
     await expect(fitImageAttachment(file)).resolves.toBe(file);
     expect(encodes).toEqual([]);
     expect(close).toHaveBeenCalled();
+  });
+
+  it("compacts an opaque PNG over 1.0 MB to JPEG when it shrinks at least 2x", async () => {
+    const originalSize = 6_000_000;
+    const compactSize = 800_000;
+    const { encodes } = stubCanvas({ height: 1158, width: 2592 }, () => compactSize);
+    await expect(
+      fitImageAttachment(input("screenshot.png", originalSize))
+    ).resolves.toMatchObject({
+      name: "screenshot.jpg",
+      size: compactSize,
+    });
+    expect(encodes).toEqual([
+      { height: 1158, quality: 0.82, type: "image/jpeg", width: 2592 },
+    ]);
+  });
+
+  it("keeps an opaque PNG over 1.0 MB when JPEG does not shrink at least 2x", async () => {
+    const originalSize = 3_000_000;
+    const { encodes } = stubCanvas({ height: 1000, width: 1600 }, () => 1_800_000);
+    const file = input("diagram.png", originalSize);
+    await expect(fitImageAttachment(file)).resolves.toBe(file);
+    expect(encodes).toEqual([
+      { height: 1000, quality: 0.82, type: "image/jpeg", width: 1600 },
+    ]);
+  });
+
+  it("keeps a transparent PNG over 1.0 MB untouched", async () => {
+    const { encodes } = stubCanvas({ height: 1000, width: 1600 }, () => 400_000, 128);
+    const file = input("overlay.png", 6_000_000);
+    await expect(fitImageAttachment(file)).resolves.toBe(file);
+    expect(encodes).toEqual([]);
+  });
+
+  it("keeps an animated PNG (acTL before IDAT) over 1.0 MB untouched without decoding", async () => {
+    const { encodes } = stubCanvas({ height: 1000, width: 1600 }, () => 400_000);
+    const apngBytes = new Uint8Array([
+      // PNG signature
+      0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a,
+      // IHDR (len 13 + type + 13 data + 4 crc)
+      0, 0, 0, 13, 0x49, 0x48, 0x44, 0x52, 0, 0, 0, 1, 0, 0, 0, 1, 8, 2, 0, 0, 0, 0, 0,
+      0, 0,
+      // acTL (len 8 + type + 8 data + 4 crc)
+      0, 0, 0, 8, 0x61, 0x63, 0x54, 0x4c, 0, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0,
+      // IDAT (len 0 + type + 4 crc)
+      0, 0, 0, 0, 0x49, 0x44, 0x41, 0x54, 0, 0, 0, 0,
+    ]);
+    expect(isAnimatedPng(apngBytes)).toBe(true);
+    const file = {
+      data: new Blob([apngBytes], { type: "image/png" }),
+      name: "anim.png",
+      size: 6_000_000,
+    };
+    await expect(fitImageAttachment(file)).resolves.toBe(file);
+    expect(createImageBitmap).not.toHaveBeenCalled();
+    expect(encodes).toEqual([]);
   });
 
   it("does not read a file that is no image, or a GIF", async () => {
@@ -92,7 +152,7 @@ describe("fitImageAttachment", () => {
     });
     expect(encodes.at(-1)).toEqual({
       height: 2000,
-      quality: 0.85,
+      quality: 0.82,
       type: "image/jpeg",
       width: 3000,
     });

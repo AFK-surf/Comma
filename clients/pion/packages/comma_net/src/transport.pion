@@ -138,7 +138,7 @@ let KEEP_ALIVE_MAX_TOTAL : Int = 16
 
 let KEEP_ALIVE_MAX_PER_KEY : Int = 6
 
-let KEEP_ALIVE_IDLE_TTL_MS : Int64 = 25000L
+let KEEP_ALIVE_IDLE_TTL_MS : Int64 = 75000L
 
 struct PooledConn {
   key : String
@@ -147,6 +147,16 @@ struct PooledConn {
 }
 
 let http_conn_pool : Mutex[Array[PooledConn]] = Mutex::new([])
+
+let prewarming_keys : Mutex[Array[String]] = Mutex::new([])
+
+fn is_prewarming(key : String) -> Bool {
+  let mut active = false
+  prewarming_keys.with_lock(fn(keys : Array[String]) -> Unit {
+    active = keys.contains(key)
+  })
+  active
+}
 
 // (a connection is reused only by a request that would go the same way: the proxies, what they speak and who asks)
 fn pool_key(o : Origin, route : ImmArray[ProxyChoice]) -> String {
@@ -263,6 +273,57 @@ fn pool_park(w : World, key : String, c : Conn) -> Unit {
   }
 }
 
+///|
+/// Speculatively warms one HTTPS Keep-Alive connection to `o` if the pool has no fresh idle socket for it and no
+/// prewarm dial for the same route key is already in flight. Plain HTTP origins (e.g. loopback tests) are skipped.
+pub fn prewarm_origin(w : World, o : Origin) -> Unit {
+  if o.scheme != "https" {
+    return
+  }
+  let route = proxy_route(w, o, 10000)
+  let key = pool_key(o, route)
+  let now = clock_now_ms(w)
+  let mut has_warm = false
+  http_conn_pool.with_lock(fn(entries : Array[PooledConn]) -> Unit {
+    for e in entries {
+      if e.key == key {
+        let age = now - e.parked_at_ms
+        if age >= 0L && age < KEEP_ALIVE_IDLE_TTL_MS {
+          has_warm = true
+          break
+        }
+      }
+    }
+  })
+  if has_warm {
+    return
+  }
+  let mut claimed = false
+  prewarming_keys.with_lock(fn(keys : Array[String]) -> Unit {
+    if !keys.contains(key) {
+      keys.push(key)
+      claimed = true
+    }
+  })
+  if !claimed {
+    return
+  }
+  match conn_open(w, o, route, comma_tls::Interrupt::new(), connect_timeout_ms=10000) {
+    Ok((c, _)) => pool_park(w, key, c)
+    Err(_) => ()
+  }
+  prewarming_keys.with_lock(fn(keys : Array[String]) -> Unit {
+    let mut i = 0
+    while i < keys.length() {
+      if keys[i] == key {
+        let _ = keys.remove(i)
+      } else {
+        i = i + 1
+      }
+    }
+  })
+}
+
 // Sends `request` (its encoded bytes) and reads the answer, telling `on_event` each part as it arrives; `on_event`
 // answers false to stop (the core closed the stream or gave the request up). Firing `intr` from another thread ends a
 // connect, write or read under way at once (the socket is shut down), so a cancelled stream stops now rather than at
@@ -365,12 +426,42 @@ fn exchange_routed(
   while attempt < 2 {
     let mut from_pool = false
     let (c, absolute) = if pool && attempt == 0 {
-      match pool_checkout(w, key, intr) {
+      let mut picked = pool_checkout(w, key, intr)
+      let mut dial_timeout_ms = connect_timeout_ms
+      if picked is None && is_prewarming(key) {
+        let connect_started_us = clock_monotonic_us()
+        let cap_ms = if connect_timeout_ms > 0 && connect_timeout_ms < 1500 { connect_timeout_ms } else { 1500 }
+        let wait_deadline_us = connect_started_us + cap_ms.to_int64() * 1000L
+        while is_prewarming(key) && clock_monotonic_us() < wait_deadline_us {
+          if intr.fired() {
+            return Err("cancelled")
+          }
+          sleep_ms(w, 10)
+          picked = pool_checkout(w, key, intr)
+          if picked is Some(_) {
+            break
+          }
+        }
+        if picked is None {
+          if intr.fired() {
+            return Err("cancelled")
+          }
+          picked = pool_checkout(w, key, intr)
+        }
+        if picked is None && connect_timeout_ms > 0 {
+          let elapsed_ms = ((clock_monotonic_us() - connect_started_us + 999L) / 1000L).to_int()
+          dial_timeout_ms = connect_timeout_ms - elapsed_ms
+          if dial_timeout_ms <= 0 {
+            return Err("connect timed out")
+          }
+        }
+      }
+      match picked {
         Some(reused) => {
           from_pool = true
           (reused, None)
         }
-        None => conn_open(w, o, route, intr, verify_cert~, connect_timeout_ms~)?
+        None => conn_open(w, o, route, intr, verify_cert~, connect_timeout_ms=dial_timeout_ms)?
       }
     } else {
       conn_open(w, o, route, intr, verify_cert~, connect_timeout_ms~)?

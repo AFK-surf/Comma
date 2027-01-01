@@ -27,22 +27,34 @@ promise anything.
 
 - Call `drive.status` first when a task depends on the Drive. If the personal
   cloud `/drive` mount is not available, check whether the user has an online
-  connected desktop computer (`device.list` / `device.get`) with Comma Desktop
-  local sync enabled — its default local sync folder is `~/Comma Drive` on
-  macOS/Linux (`%USERPROFILE%\Comma Drive` on Windows; older or custom installs
-  may use `~/Drive` or the path in `comma-drive-settings.json`) — before
-  telling the user their personal Drive is unavailable. Do not fall back to a
-  personal computer's `~/Comma Drive` for a Team Workspace or CFT Swarm's
-  organization `/org` Drive. If neither cloud mount nor local sync is
-  reachable, say so and use the workspace instead. Do not retry in a loop.
+  connected desktop computer (`device.list` / `device.get`) before telling the
+  user their personal Drive is unavailable. **Only when the desktop command
+  environment has `SYNCH_DATA_DIR` set** (which means Comma Desktop verified
+  that this machine's Drive node belongs to the current Workspace and granted
+  access) may you access local Drive files via `synch` CLI (`synch source ls`,
+  `synch ls comma-drive`) to locate the active or added shared spaces and sync
+  roots for that `SYNCH_DATA_DIR`. If `SYNCH_DATA_DIR` is **not** set on the
+  desktop machine — even when the machine is online, it may be bound to another
+  Workspace or account and intentionally isolated, or Drive sync may not be
+  enabled for this Workspace — **never guess or read default disk folders such
+  as `~/Comma Drive`, `~/Drive`, or `%USERPROFILE%\Comma Drive`**. Never fall
+  back to a personal computer's local directory for a Team Workspace or CFT
+  Swarm's organization `/org` Drive. If neither cloud mount nor an authorized
+  `SYNCH_DATA_DIR` desktop sync is reachable, say so plainly (noting that the
+  user can confirm the active Workspace or sign in and enable Drive sync in
+  Comma Desktop for this Workspace) and use the workspace instead. Do not retry
+  in a loop.
 - In a Team Workspace or CFT Swarm the organization's shared Drive is `/org`,
   not `/drive`. When `drive.status` lists `organization_drive` as available,
   that is the Drive people mean: use `/org/...` with the same file tools
-  (`fs.glob` and `fs.move_file` do not work there) and do not say that no
-  Drive is bound.
-- `fs.glob` and `fs.grep` over the whole tree do not include the Drive. Name
-  `/drive/...` as the prefix to search it. A listing stops at the first 2,000
-  files. Ask the user for a folder when the Drive is larger.
+  (`fs.move_file` does not work there; for `fs.glob` pass a `/org/...` pattern
+  or `prefix: "/org"`, and for `fs.grep` pass `prefix: "/org"` because its
+  `pattern` searches file contents) and do not say that no Drive is bound.
+- `fs.glob` and `fs.grep` over the whole tree do not include the Drive. For
+  `fs.glob`, pass a `/drive/...` pattern (or `prefix: "/drive"`). For `fs.grep`,
+  pass `prefix: "/drive"` because `pattern` matches file contents. A listing
+  stops at the first 2,000 entries. Ask the user for a folder when the Drive is
+  larger.
 - A file the user just saved on a computer that is now offline may not be in
   the hosted copy yet. If a read misses a file they say exists, tell them it has
   not synced yet rather than that it does not exist.
@@ -59,6 +71,11 @@ promise anything.
   device can remove it. Say so and stop. This is not an error.
 - A full read stops at 10 MB, and the tool says when it cut a file short. Use
   `start_line` and `num_lines` for long text files.
-- A Drive that was never opened in the Comma desktop app has no synced folder
-  yet. If every read answers not found and `drive.status` reports no replica
-  attached, ask the user to open Comma Drive on their computer once.
+- Comma Desktop automatically publishes the default sync folder and enrolls the
+  device while signed in. If every cloud read answers not found and
+  `drive.status` reports no replica attached, first check an online connected
+  desktop computer as described above (only when `SYNCH_DATA_DIR` is injected,
+  using `synch source ls` / `synch ls comma-drive`; never guess `~/Comma Drive`
+  or `%USERPROFILE%\Comma Drive` when `SYNCH_DATA_DIR` is unset); if no
+  authorized desktop replica is online, ask the user to confirm the active
+  Workspace or open and sign in to Comma Desktop so it can stay online and sync.

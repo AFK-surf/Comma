@@ -526,6 +526,10 @@ pub struct Shell {
   // Injectable Windows session-lock probe (`comma_point_is_screen_locked()` on Windows; false on other OSes unless overridden in tests).
   screen_locked : () -> Bool
   mut screen_locked_seen : Bool
+  // Custom-drawn pure Invar macOS menu bar hover tooltip host (`tray_tip.pion`; installed only when `tray_tip` ports are given).
+  pub tray_tip : Option[TrayTipHost]
+  // Whether this shell was installed for macOS (defaults to `desktop_os() == DesktopOs::MacOS`).
+  is_mac : Bool
   // Real monotonic clock (ms) for tray debounce / open-refresh / timeout elapsed windows (never freezes when Core.step is idle).
   tray_mono_ms : () -> Int64
   // Real Unix epoch wall clock (ms) for tray relative timestamps ("Updated Xm ago", "resets 4d") and recording stop times.
@@ -553,12 +557,18 @@ pub struct Shell {
 /// (36×36 pixels, 18 points at 2×, black on clear), its bytes as base64. A template: the menu bar tints it.
 let TRAY_ICON_PNG_B64 : String = "iVBORw0KGgoAAAANSUhEUgAAACQAAAAkCAYAAADhAJiYAAAACXBIWXMAAAPoAAAD6AG1e1JrAAADIklEQVR4nN2YXYhNURTHf/eOGcZHlJQoH3mTElGSzyJvHr1Q5EHKlGSYpykiefOAIikUL8qTkGEePAiJGrqpEXmQRpSPCc2cc4+21qp1t33uPffec1JW7fZp773W+u///u+zzz7wH1tJyj9L3gFMAMqB/rL0dRQNsiRJQjZJSsgKAVY2QbuAtcAJ4BowCLyRMihtrm8N0GkmE2KzLVa6gX3AayDJWIbFx/nmwlaH1BuAiiSpShmXEpm2yLRrm/N5IazamE0zU5LnPiCWwJF5zlJi8VHf3oAEMpmu95kWgdQDdsrL0dCU0l4JoPQnbRZdUve8PysoBbPJzCwPMBaUAlvv5fzLSmbAY7NUSc5FYz40OYN6UqR7CgSTeLF3pLGkCN2LbMgsV1JQ0dhPDZgallRcqwoGkhgt6YZZ6mH4Y+4wdHbUDExyFLF9SSZejj4PQw26yzkBilI0aN9nmuOcryO7dg/a1E/s+ToA34GfgXEK6G6aoN3nw9s2AMVm5jeB7cAyYDawCNgI9AOvDFhXvzOHbw2giXI6twIoNsHXhXaNsU45BcbEZwSYGgLk7L6HPmkCzLAwYfWwANgm77atwAyTb7f4vZRvrBrTABebFHVV6l/AChNrMnAc+OaNew/sNHkvAfdCjOqW628S0LjUZ00cV24b9vTsslt/r4xfCGwOAdJtv9wkqWZkJzbsODss7WOBGCqFT8D8EBBfR47uZxmFHRvt6C7pEk3U81cxHzSbKWiqo10ZhR1JPWBizAVGGzCsK3DBy5vKkqsfZQClfXdMjDlNADrfCJDtdELToGmBdUkqhnYn6OcNlkwB9RgfsoA6YJgIgaoaTSw2/j2mPU5h1eluprcydU133Wkzq9CMNcExM1s3oVsBlpSZUXMlyvyhb2+ah7yrTBxg6SuwxCSZApwEPgA/jM+I3PHsSrR0a92SclGMzDZ+Akw3TCGH6xfpvyKibwlMCFS3nEmVwPIpU0OGgXnADeA6sDLvO37ZiM/NfjVwRGY9ICL9CHwGrsp4x9YsL0YuYBCr9zvGbftpoVO7CCBpwNJ+WNlxTf3p+A2B0GniNQToEwAAAABJRU5ErkJggg=="
 
-// (the shown tray's head, up to its tooltip, `right` its secondary click's: on macOS Comma's own template icon, as
-// status-tray.ts's CommaTemplate.png, with no title beside it, the title the product's, said when the icon makes no
-// image and as the menu's name; elsewhere "Comma")
-fn tray_head(mac : Bool, product : String, right : String, tooltip : String) -> String {
+// (the shown tray's head, up to its tooltip/hover fields, `right` its secondary click's: on macOS Comma's own template
+// icon, as status-tray.ts's CommaTemplate.png, with no title beside it, the title the product's, said when the icon
+// makes no image and as the menu's name; elsewhere "Comma". When `tip_on` is true on macOS, omit `"tooltip"` so the
+// OS never shows a native tooltip over the custom hover bubble, and add `"hover":"event"` + `"accessibility_help"`)
+fn tray_head(mac : Bool, product : String, right : String, tooltip : String, tip_on~ : Bool = false, a11y_help~ : String = "") -> String {
   let icon = if mac { ",\"icon_png\":" + quoted(TRAY_ICON_PNG_B64) + ",\"template\":true,\"show_title\":false" } else { "" }
-  "{\"title\":" + quoted(if mac { product } else { "Comma" }) + ",\"role\":\"tray\",\"left\":\"event\"," + right + "\"macos\":true" + icon + ",\"tooltip\":" + quoted(tooltip)
+  let tip_fields = if mac && tip_on {
+    ",\"hover\":\"event\",\"accessibility_help\":" + quoted(a11y_help)
+  } else {
+    ",\"tooltip\":" + quoted(tooltip)
+  }
+  "{\"title\":" + quoted(if mac { product } else { "Comma" }) + ",\"role\":\"tray\",\"left\":\"event\"," + right + "\"macos\":true" + icon + tip_fields
 }
 
 ///|
@@ -568,7 +578,7 @@ fn tray_head(mac : Bool, product : String, right : String, tooltip : String) -> 
 /// "" none). `shortcuts`: the app's shortcuts with this device's changes (`AppModel::shortcut_table`), shown on the
 /// menu bar's commands as application-menu.ts shows them (a chord as the item's keys, a sequence after its title).
 /// `checked`: the sidebars' commands ticked (application-menu.ts's checkboxes, `app_menu_checked`), the rest unticked.
-pub fn menus_json(mac : Bool, icon : Bool, tasks~ : Array[TrayTask] = [], quick_chat~ : Bool = false, quick_cua~ : Option[String] = None, open_keys~ : String = "", shortcuts~ : Array[(comma_app_state::Shortcut, comma_app_state::Binding)] = [], windows~ : Bool = false, product~ : String = "Comma", enabled~ : Array[String] = [], checked~ : Array[String] = []) -> String {
+pub fn menus_json(mac : Bool, icon : Bool, tasks~ : Array[TrayTask] = [], quick_chat~ : Bool = false, quick_cua~ : Option[String] = None, open_keys~ : String = "", shortcuts~ : Array[(comma_app_state::Shortcut, comma_app_state::Binding)] = [], windows~ : Bool = false, product~ : String = "Comma", enabled~ : Array[String] = [], checked~ : Array[String] = [], tip_on~ : Bool = false) -> String {
   let item = fn(title : String, what : String) { "{\"title\":" + quoted(title) + ",\"action\":" + quoted(what) + "}" }
   // (an application menu command (`app_menu_action`): greyed while it cannot be done now, as `enabled` says)
   let command = fn(title : String, id : String) {
@@ -680,7 +690,8 @@ pub fn menus_json(mac : Bool, icon : Bool, tasks~ : Array[TrayTask] = [], quick_
     // opens the tray menu; when signed out or guest, either click opens the tray menu; Linux's tray host shows `items`
     // on a right click itself, as Electron's did)
     let right = if mac || windows { "\"right\":\"event\"," } else { "" }
-    menus.push(tray_head(mac, product, right, product) + ",\"items\":[" + rows.join(",") + "]}")
+    let a11y_help = if mac && tip_on { comma_app::msg("electron_tray_tip_a11y") } else { "" }
+    menus.push(tray_head(mac, product, right, product, tip_on~, a11y_help~) + ",\"items\":[" + rows.join(",") + "]}")
   } else if windows {
     // (Windows has no menu bar: when the tray icon is disabled, tell the host to suppress it even across Explorer
     // restarts and let closing the main window quit cleanly instead of minimizing to the taskbar; macOS omits the
@@ -864,7 +875,7 @@ fn window_to_front() -> Unit {
 /// The shell installed for `bridge` before `ui::run`: what the system says, the shortcut, the menus, the preferences,
 /// and the model's shell effects. `prefs` this device's as read before the window (an icon turned off never shows).
 /// `tray_chat` installs the menu bar chat panel host with those ports; omitted leaves it uninstalled.
-pub fn install_shell(bridge : comma_bridge::Bridge, channel : comma_protocol::CommaChannel, feed : String, updates : ui::Worker[UpdateCmd, UpdateEv], mini : comma_host::MiniAppHost, prefs~ : DeskPrefs = default_desk_prefs(), mono_ms~ : () -> Int64 = fn() { clock_monotonic_us() / 1000L }, wall_ms~ : Option[() -> Int64] = None, update_clock~ : UpdateClock = UpdateClock::new(), browser_downloads? : ui::Worker[BrowserDownloadCmd, BrowserDownloadEv], tray_chat? : TrayChatPorts, mac~ : Bool = desktop_os() == DesktopOs::MacOS, windows~ : Bool = bridge.ports.platform == comma_app_state::Platform::Windows, screen_locked~ : () -> Bool = fn() { desktop_os() == DesktopOs::Windows && unsafe { comma_point_is_screen_locked() } != 0 }) -> Shell {
+pub fn install_shell(bridge : comma_bridge::Bridge, channel : comma_protocol::CommaChannel, feed : String, updates : ui::Worker[UpdateCmd, UpdateEv], mini : comma_host::MiniAppHost, prefs~ : DeskPrefs = default_desk_prefs(), mono_ms~ : () -> Int64 = fn() { clock_monotonic_us() / 1000L }, wall_ms~ : Option[() -> Int64] = None, update_clock~ : UpdateClock = UpdateClock::new(), browser_downloads? : ui::Worker[BrowserDownloadCmd, BrowserDownloadEv], tray_chat? : TrayChatPorts, tray_tip? : TrayTipPorts, mac~ : Bool = desktop_os() == DesktopOs::MacOS, windows~ : Bool = bridge.ports.platform == comma_app_state::Platform::Windows, screen_locked~ : () -> Bool = fn() { desktop_os() == DesktopOs::Windows && unsafe { comma_point_is_screen_locked() } != 0 }) -> Shell {
   if mac {
     mac_notice_auth_clear()
   }
@@ -874,7 +885,11 @@ pub fn install_shell(bridge : comma_bridge::Bridge, channel : comma_protocol::Co
     Some(ports) => Some(TrayChatHost::new(ports~, windows~))
     None => None
   }
-  let sh = Shell::{ bridge, scheme: comma_protocol::config_for(channel).url_scheme, product: product_name(channel), feed, updates, fetching: "", fetching_file: "", check_in_flight: false, menus_said: "", docs_waiting: [], picks: [], mini, docs_native: [], document_sources: Map::new(), document_change: signals::signal(0), screen_sources: Map::new(), screen_change: signals::signal(0), desk: None, quick: None, cua: None, point_ask: None, audio: None, voice_sample: None, voice_call, mac: None, nearby: None, notch: None, file_card_presenter: None, call_delivery: None, proactivity: None, downloads: "", sounds: "", hotkeys: ("", ""), open_suspended: false, cua_menu_seen: None, point_ask_hotkey_seen: None, point_ask_rebind_seen: 0, point_ask_env_override: false, quick_chat_enabled: true, focused_seen: ui::window_focused_of(0), front_seen: ui::app_focused(), delivered: comma_app_state::DeliveredNotices::new(), notice_mac: mac, pending_notices: [], notice_perm_seen: (false, ""), update_sched: UpdateSchedule::new(), update_clock, tray, tray_chat, tray_chat_windows: windows, screen_locked, screen_locked_seen: false, tray_mono_ms: mono_ms, wall_now_ms: wall_ms, on_quit: None, on_update_quit: None, draft_app: None, quitting: false, velo: None, velo_missing: false, unified: false, velo_ready: false }
+  let tray_tip : Option[TrayTipHost] = match tray_tip {
+    Some(ports) => Some(TrayTipHost::new(ports))
+    None => None
+  }
+  let sh = Shell::{ bridge, scheme: comma_protocol::config_for(channel).url_scheme, product: product_name(channel), feed, updates, fetching: "", fetching_file: "", check_in_flight: false, menus_said: "", docs_waiting: [], picks: [], mini, docs_native: [], document_sources: Map::new(), document_change: signals::signal(0), screen_sources: Map::new(), screen_change: signals::signal(0), desk: None, quick: None, cua: None, point_ask: None, audio: None, voice_sample: None, voice_call, mac: None, nearby: None, notch: None, file_card_presenter: None, call_delivery: None, proactivity: None, downloads: "", sounds: "", hotkeys: ("", ""), open_suspended: false, cua_menu_seen: None, point_ask_hotkey_seen: None, point_ask_rebind_seen: 0, point_ask_env_override: false, quick_chat_enabled: true, focused_seen: ui::window_focused_of(0), front_seen: ui::app_focused(), delivered: comma_app_state::DeliveredNotices::new(), notice_mac: mac, pending_notices: [], notice_perm_seen: (false, ""), update_sched: UpdateSchedule::new(), update_clock, tray, tray_chat, tray_chat_windows: windows, screen_locked, screen_locked_seen: false, tray_tip, is_mac: mac, tray_mono_ms: mono_ms, wall_now_ms: wall_ms, on_quit: None, on_update_quit: None, draft_app: None, quitting: false, velo: None, velo_missing: false, unified: false, velo_ready: false }
   match sh.tray_chat {
     Some(tc) => {
       // (Home attaches its claim of what the panel hands it as `home_page` mounts, and only with this on: on here,
@@ -926,6 +941,15 @@ pub fn install_shell(bridge : comma_bridge::Bridge, channel : comma_protocol::Co
         Some(tc) if tc.windows => tc.close_instant(reason="display_changed")
         _ => ()
       }
+    }
+    if sh.tray_tip is Some(_) && json.contains("\"tray_hover\"") {
+      match hostapi::system_tray_hover(json) {
+        Some(ev) => sh.tray_hover(ev)
+        None => ()
+      }
+    }
+    if sh.tray_tip is Some(tt) && json.contains("\"display_changed\"") && hostapi::system_display_changed(json) {
+      tt.dismiss((sh.tray_mono_ms)())
     }
     match hostapi::system_window_blur(json) {
       Some(wid) => {
@@ -1073,6 +1097,7 @@ pub fn install_shell(bridge : comma_bridge::Bridge, channel : comma_protocol::Co
     match sh.call_delivery { Some(cd) => cd.poll(bridge.ports.core, fn() { unsafe { comma_point_is_screen_locked() } != 0 }, local_device=fn(ws) { bridge.voice_call_local_device(ws) }); None => () }
     sh.tray_tick()
     match sh.tray_chat { Some(_) => sh.tray_call_sync(); None => () }
+    match sh.tray_tip { Some(_) => sh.tray_tip_tick(); None => () }
   })
   // (the security check in the dialog's own web view)
   bridge.captcha_in_view = true
@@ -1089,6 +1114,13 @@ pub fn install_shell(bridge : comma_bridge::Bridge, channel : comma_protocol::Co
     Some(tc) => {
       comma_host::window_kind("tray-chat", fn(root : view::View, _wid : Int, _what : String) { sh.tray_chat_window_tree(root) })
       ui::when_window_closed(fn(wid : Int) { tc.host_closed(wid) })
+    }
+    None => ()
+  }
+  match sh.tray_tip {
+    Some(tt) => {
+      comma_host::window_kind("tray-tip", fn(root : view::View, _wid : Int, _what : String) { tray_tip_window_tree(root, tt) })
+      ui::when_window_closed(fn(wid : Int) { tt.host_closed(wid) })
     }
     None => ()
   }
@@ -1130,13 +1162,18 @@ pub fn quitting_menus_json(icon : Bool, windows~ : Bool = false, mac~ : Bool = f
 /// The quit entered: the tray's panel closed, its menu one row saying the app is quitting (the tooltip too) when the
 /// tray icon is enabled or the hidden-tray policy preserved when disabled, and nothing after this brings a window back
 /// (the tray, its menu, the global shortcuts, a link).
-pub fn Shell::enter_quitting(self : Shell, windows~ : Bool = desktop_os() == DesktopOs::Windows, mac~ : Bool = desktop_os() == DesktopOs::MacOS) -> Unit {
+pub fn Shell::enter_quitting(self : Shell, windows~ : Bool = desktop_os() == DesktopOs::Windows, mac? : Bool) -> Unit {
+  let mac = mac.unwrap_or(self.is_mac)
   self.quitting = true
   self.clear_pending_notices()
   mac_notice_auth_clear()
   self.tray.close_panel((self.tray_mono_ms)())
   match self.tray_chat {
     Some(tc) => tc.close_panel()
+    None => ()
+  }
+  match self.tray_tip {
+    Some(tt) => tt.close_panel()
     None => ()
   }
   match self.notch {
@@ -1231,7 +1268,8 @@ fn Shell::set_tray_chat_explicit(self : Shell, active : Bool) -> Unit {
   }
 }
 
-fn Shell::tray_route(self : Shell, kind : String, mac~ : Bool = desktop_os() == DesktopOs::MacOS, windows~ : Bool = self.tray_chat_windows) -> TrayClickRoute {
+fn Shell::tray_route(self : Shell, kind : String, mac? : Bool, windows~ : Bool = self.tray_chat_windows) -> TrayClickRoute {
+  let mac = mac.unwrap_or(self.is_mac)
   match self.tray_chat {
     Some(_) => tray_click_route(mac, self.tray_chat_eligible(), kind, windows~)
     None => TrayClickRoute::TrayMenu
@@ -1370,7 +1408,8 @@ fn Shell::tray_call_ran_ms(self : Shell) -> Int64 {
 // What the menu bar says of the call at this moment and how long till that changes (`comma_app::tray_call_mini_label`;
 // None: no call, or the chat panel is not what a left click opens here): read from the model each time, by each
 // frame's `tray_call_sync` and by the panel's host as it begins to close (`TrayChatHost::said_by`).
-fn Shell::tray_call_said(self : Shell, mac~ : Bool = desktop_os() == DesktopOs::MacOS) -> Option[(String, Int64)] {
+fn Shell::tray_call_said(self : Shell, mac? : Bool) -> Option[(String, Int64)] {
+  let mac = mac.unwrap_or(self.is_mac)
   if self.tray_chat is None {
     return None
   }
@@ -1385,7 +1424,8 @@ fn Shell::tray_call_said(self : Shell, mac~ : Bool = desktop_os() == DesktopOs::
 
 // (the call in the menu bar while the chat panel is closed: where the panel is what a left click opens;
 // on Windows, runs the per-frame environment & no-foreground watchdog instead)
-fn Shell::tray_call_sync(self : Shell, mac~ : Bool = desktop_os() == DesktopOs::MacOS) -> Unit {
+fn Shell::tray_call_sync(self : Shell, mac? : Bool) -> Unit {
+  let mac = mac.unwrap_or(self.is_mac)
   let tc = match self.tray_chat {
     Some(tc) => tc
     None => return
@@ -1415,7 +1455,46 @@ fn Shell::tray_call_sync(self : Shell, mac~ : Bool = desktop_os() == DesktopOs::
   }
 }
 
-fn Shell::tray_activate(self : Shell, ev : hostapi::TrayActivate, mac~ : Bool = desktop_os() == DesktopOs::MacOS, windows~ : Bool = self.tray_chat_windows) -> Unit {
+fn Shell::tray_tip_on(self : Shell) -> Bool {
+  self.is_mac && !self.quitting && self.tray_tip is Some(_) && self.tray_chat is Some(_) &&
+    signals::untracked(fn() { self.bridge.model.desktop.get().in_menu_bar }) && self.tray_chat_eligible()
+}
+
+fn Shell::tray_tip_cond(self : Shell) -> TrayTipCond {
+  let chat_busy = match self.tray_chat {
+    Some(tc) => tc.is_busy()
+    None => false
+  }
+  let call_active = signals::untracked(fn() { self.bridge.model.more.desktop_call.get().active() })
+  TrayTipCond::{ tip_on: self.tray_tip_on(), busy: self.tray.open || chat_busy || call_active }
+}
+
+fn Shell::tray_tip_sync(self : Shell) -> Unit {
+  match self.tray_tip {
+    Some(tt) => tt.on_cond(self.tray_tip_cond(), (self.tray_mono_ms)())
+    None => ()
+  }
+}
+
+fn Shell::tray_hover(self : Shell, ev : hostapi::TrayHover) -> Unit {
+  if self.quitting {
+    return
+  }
+  match self.tray_tip {
+    Some(tt) => tt.on_hover(ev, self.tray_tip_cond(), (self.tray_mono_ms)())
+    None => ()
+  }
+}
+
+fn Shell::tray_tip_tick(self : Shell) -> Unit {
+  match self.tray_tip {
+    Some(tt) => tt.on_tick(self.tray_tip_cond(), (self.tray_mono_ms)())
+    None => ()
+  }
+}
+
+fn Shell::tray_activate(self : Shell, ev : hostapi::TrayActivate, mac? : Bool, windows~ : Bool = self.tray_chat_windows) -> Unit {
+  let mac = mac.unwrap_or(self.is_mac)
   if self.quitting {
     return
   }
@@ -1423,6 +1502,10 @@ fn Shell::tray_activate(self : Shell, ev : hostapi::TrayActivate, mac~ : Bool = 
     return
   }
   let mono_ms = (self.tray_mono_ms)()
+  match self.tray_tip {
+    Some(tt) => tt.dismiss(mono_ms)
+    None => ()
+  }
   match self.tray_chat {
     Some(tc) => match self.tray_route(ev.kind, mac~, windows~) {
       TrayClickRoute::TrayChat => {
@@ -1733,7 +1816,10 @@ pub fn router_banner_plan(ns : Array[comma_app_state::RouterNotice], allowed~ : 
 /// the Dock's badge (none on Windows).
 pub fn Shell::follow(self : Shell, root : view::View) -> Unit {
   let m = self.bridge.model
-  root.reacts(fn() { (m.desktop.get().in_menu_bar, comma_app::locale(), quick_chat_runs(m)) }, fn(_x : (Bool, comma_i18n::Locale, Bool)) { self.say_menus() }, at_start=false)
+  root.reacts(fn() { (m.desktop.get().in_menu_bar, comma_app::locale(), quick_chat_runs(m)) }, fn(_x : (Bool, comma_i18n::Locale, Bool)) {
+    self.say_menus()
+    self.tray_tip_sync()
+  }, at_start=false)
   // Close floating tray panels whenever `in_menu_bar` turns false — including direct `DesktopLoaded` prefs backfill.
   root.reacts(fn() { m.desktop.get().in_menu_bar }, fn(on : Bool) {
     if !on {
@@ -1744,6 +1830,15 @@ pub fn Shell::follow(self : Shell, root : view::View) -> Unit {
       }
     }
   }, at_start=false)
+  if self.tray_tip is Some(_) {
+    root.reacts(fn() { m.floating_router_on() }, fn(_on : Bool) {
+      self.say_menus()
+      self.tray_tip_sync()
+    }, at_start=false)
+    root.reacts(fn() { m.more.desktop_call.get().active() }, fn(_on : Bool) {
+      self.tray_tip_sync()
+    }, at_start=false)
+  }
   // (the shortcuts as this device changed them: the menu bar's keys with them)
   root.reacts(fn() { m.pref(comma_app_state::shortcuts_pref, "") }, fn(_s : String) { self.say_menus() }, at_start=false)
   match self.voice_sample {
@@ -1904,7 +1999,8 @@ fn Shell::say_menus(self : Shell) -> Unit {
   let tasks = if signed_in { tray_tasks(signals::untracked(fn() { m.salix_tasks() })) } else { [] }
   let open_keys = signals::untracked(fn() { tray_open_keys(m.pref("openCommaShortcutStatus", ""), m.pref(comma_app_state::open_comma_pref, comma_app_state::open_comma_default)) })
   let qc_on = signals::untracked(fn() { quick_chat_runs(m) })
-  let json = menus_json(desktop_os() == DesktopOs::MacOS, signals::untracked(fn() { m.desktop.get().in_menu_bar }), tasks~, quick_chat=self.quick is Some(_) && signed_in && qc_on, quick_cua=self.cua_row(), open_keys~, shortcuts=signals::untracked(fn() { m.shortcut_table() }), windows=desktop_os() == DesktopOs::Windows, product=self.product, enabled=signals::untracked(fn() { app_menu_enabled(m) }), checked=signals::untracked(fn() { app_menu_checked(m) }))
+  let tip_on = self.tray_tip_on()
+  let json = menus_json(self.is_mac, signals::untracked(fn() { m.desktop.get().in_menu_bar }), tasks~, quick_chat=self.quick is Some(_) && signed_in && qc_on, quick_cua=self.cua_row(), open_keys~, shortcuts=signals::untracked(fn() { m.shortcut_table() }), windows=desktop_os() == DesktopOs::Windows, product=self.product, enabled=signals::untracked(fn() { app_menu_enabled(m) }), checked=signals::untracked(fn() { app_menu_checked(m) }), tip_on~)
   if json != self.menus_said {
     self.menus_said = json
     hostapi::menu_setup(json)
@@ -2376,6 +2472,10 @@ pub fn Shell::effect(self : Shell, e : comma_app_state::Effect) -> Unit {
         self.tray.close_panel((self.tray_mono_ms)())
         match self.tray_chat {
           Some(tc) => tc.close_panel()
+          None => ()
+        }
+        match self.tray_tip {
+          Some(tt) => tt.close_panel()
           None => ()
         }
       }

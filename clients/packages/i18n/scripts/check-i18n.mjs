@@ -151,12 +151,21 @@ if (
 )
   throw new Error("Punctuation check self-test failed.");
 
-function zhWorkspaceIssue(key, value) {
+function zhWorkspaceIssue(key, value, enValue) {
   if (key.startsWith("admin_")) return null;
+  const isWorkspaceEntry =
+    key.toLowerCase().includes("workspace") ||
+    strings(enValue).some((s) => /\bworkspaces?\b/i.test(s));
   for (const text of strings(value)) {
     const stripped = text.replace(/\{[^}]*\}/g, "").replace(/Condensed Workspace/g, "");
     if (/\bworkspace\b/i.test(stripped)) {
       return "uses bare English 'Workspace' in Chinese UI text instead of '工作区' / '团队工作区'";
+    }
+    if (/(工作空间|团队空间|公司工作空间|公司空间|个人空间|工位)/u.test(stripped)) {
+      return "uses legacy Chinese workspace term instead of '工作区' / '团队工作区'";
+    }
+    if (isWorkspaceEntry && stripped.includes("空间")) {
+      return "translates English 'workspace' as '空间' instead of '工作区' / '团队工作区'";
     }
   }
   return null;
@@ -165,6 +174,11 @@ if (
   !zhWorkspaceIssue("demo", "从你的 Team Workspace 选择") ||
   !zhWorkspaceIssue("demo", "credits 会加到当前 workspace。") ||
   !zhWorkspaceIssue("demo", "使用本 Workspace 的账号与额度。") ||
+  !zhWorkspaceIssue("settings_group_your_workspace", "你的空间", "Your workspace") ||
+  !zhWorkspaceIssue("workspace_create_submit", "创建空间", "Create workspace") ||
+  !zhWorkspaceIssue("demo", "切换到个人空间", "Switch to personal") ||
+  zhWorkspaceIssue("drive_spaces", "空间", "Spaces") ||
+  zhWorkspaceIssue("settings_group_your_workspace", "你的工作区", "Your workspace") ||
   zhWorkspaceIssue("demo", "将加入 {workspace} 的“{chat}”") ||
   zhWorkspaceIssue("demo", "启用 Condensed Workspace") ||
   zhWorkspaceIssue("admin_demo", "Team Workspace")
@@ -194,7 +208,7 @@ for (const [index, locale] of locales.entries()) {
       throw new Error(`${locale}.${key} ${issue}.`);
     }
     if (locale === "zh-CN") {
-      const wsIssue = zhWorkspaceIssue(key, value);
+      const wsIssue = zhWorkspaceIssue(key, value, source.get(key));
       if (wsIssue) {
         throw new Error(`${locale}.${key} ${wsIssue}.`);
       }

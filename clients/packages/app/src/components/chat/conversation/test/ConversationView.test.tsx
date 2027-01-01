@@ -1355,6 +1355,55 @@ describe("ConversationView", () => {
     await waitFor(() => expect(screen.queryByTestId("provider-quota")).toBeNull());
   });
 
+  it.each([
+    ["standard", 2],
+    ["team", 0],
+    ["guest", 0],
+  ] as const)(
+    "reads a %s workspace's plan warning again at %i of two sign-in stops",
+    async (kind, reads) => {
+      const control: { stop?: (updatedAt: number) => void } = {};
+      function Harness() {
+        const [updatedAt, stop] = useState(0);
+        control.stop = stop;
+        return (
+          <ConversationViewWithDraft
+            actions={createActions()}
+            state={state({
+              messages: [message("msg_plan", "user", "Continue")],
+              participantStatus: {
+                conversationId: "cnv_1",
+                participantId: "ptp_1",
+                updatedAt,
+                status: "",
+                ...(updatedAt === 0
+                  ? { state: "active" }
+                  : { state: "error", issue: "subscription_authentication_required" }),
+              },
+            })}
+            workspaceId="wsp_1"
+          />
+        );
+      }
+      const core = createScriptedCore({
+        values: ({ topic }) =>
+          topic === "workspace"
+            ? { status: "ready", workspace: { id: "wsp_1", name: "Mine", kind } }
+            : undefined,
+      });
+      renderConversation(<Harness />, core.wrap);
+      await act(async () => {});
+      expect(core.sentTo("providerWarning.refresh")).toEqual([]);
+      for (const at of [1_780_000_000_300, 1_780_000_000_300, 1_780_000_009_000]) {
+        act(() => control.stop?.(at));
+        await act(async () => {});
+      }
+      expect(core.sentTo("providerWarning.refresh")).toEqual(
+        Array.from({ length: reads }, () => ({ workspace: "wsp_1" }))
+      );
+    }
+  );
+
   it("translates mounted desktop notices and keeps only the recording card for worker instructions", async () => {
     const prompt =
       "Process this saved meeting recording in THIS Task. Do not create another Task.";

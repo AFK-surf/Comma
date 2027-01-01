@@ -24,6 +24,7 @@ fn settings_devices_pages() -> Array[(String, Double, Double, Int)] {
     // naming the workspace, and Sandbox settings' uninstall confirming what it deletes (1340-1342)
     ("39-settings-device-sandbox", 1440.0, 900.0, 1340),
     ("39-settings-device-sandbox-expanded", 1440.0, 900.0, 1351),
+    ("39-settings-device-sandbox-error-expanded", 1440.0, 900.0, 1352),
     ("39-settings-device-sandbox-disconnect", 1440.0, 900.0, 1341),
     ("39-settings-device-sandbox-uninstall", 1440.0, 900.0, 1342),
     // This Mac's binding gone: Recover looks for its earlier connections (1343), one chosen shows its facts (1344)
@@ -87,7 +88,7 @@ fn settings_devices_state(m : comma_app_state::AppModel, which : Int) -> Unit {
         let _ = m.dispatch(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Dialog(comma_app_state::SettingsDialog::AddDevice)))
       }
     }
-    188 | 189 | 1340 | 1341 | 1342 | 1343 | 1344 | 1345 | 1346 | 1347 | 1348 | 1349 | 1350 | 1351 | 9991 => {
+    188 | 189 | 1340 | 1341 | 1342 | 1343 | 1344 | 1345 | 1346 | 1347 | 1348 | 1349 | 1350 | 1351 | 1352 | 9991 => {
       let _ = m.dispatch(comma_app_state::AppAction::OpenSettings(comma_app_state::SettingsTab::Devices))
       let _ = m.dispatch(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::DevicesLoaded(shot_devices())))
       if which == 9991 {
@@ -171,7 +172,7 @@ fn settings_devices_script(name : String) -> String {
   if said != "" {
     return said
   }
-  if name == "39-settings-device-sandbox-expanded" {
+  if name == "39-settings-device-sandbox-expanded" || name == "39-settings-device-sandbox-error-expanded" {
     "tap " + comma_app::msg("settings_devices_open", args=[("name", "Lin MacBook Pro")]) + "\nwait 600\nwheel 700\nwait 300\ntap " + comma_app::msg("compute_sandbox_details") + "\nwait 100\nwheel 700"
   } else if name == "39-settings-device-sandbox" {
     "tap " + comma_app::msg("settings_devices_open", args=[("name", "Lin MacBook Pro")]) + "\nwait 600\nwheel 700\nwait 600"
@@ -208,6 +209,20 @@ fn shot_compute_port(which : Int) -> comma_app::ComputePort {
     1341 => comma_app::LocalSandboxState::{ ..comma_app::local_sandbox_disabled(), status: comma_app::LocalSandboxStatus::Preparing, download_percent: 64 }
     1342 => comma_app::LocalSandboxState::{ ..comma_app::local_sandbox_disabled(), status: comma_app::LocalSandboxStatus::Migrating }
     1343 => comma_app::LocalSandboxState::{ ..comma_app::local_sandbox_disabled(), status: comma_app::LocalSandboxStatus::Error }
+    1352 => comma_app::LocalSandboxState::{
+      ..comma_app::local_sandbox_disabled(),
+      status: comma_app::LocalSandboxStatus::Error,
+      used_bytes: 106200000L,
+      runtime_bytes: 106200000L,
+      state_bytes: 0L,
+      cache_bytes: 0L,
+      cpus: 4,
+      memory_bytes: 4294967296L,
+      running_sandboxes: 0,
+      image_count: 0,
+      error_code: comma_app::LocalSandboxErrorCode::StartFailed,
+      error_reason: "vz: failed to boot guest kernel: exit status 1",
+    }
     _ => comma_app::local_sandbox_disabled(eligible=true)
   }
   comma_app::ComputePort::{

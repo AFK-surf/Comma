@@ -392,7 +392,7 @@ defmodule CommaWeb.IMessagePhotonRuntime do
 
   def merge([{_, _, first} | _] = events) do
     messages = Enum.map(events, fn {_, _, event} -> event["message"] end)
-    {last_id, _, _} = List.last(events)
+    {last_id, _last_at, _} = List.last(events)
     ids = Enum.map(events, fn {id, _, _} -> id end)
     digest = :crypto.hash(:sha256, Enum.join(ids, ",")) |> Base.url_encode64(padding: false)
 
@@ -423,6 +423,8 @@ defmodule CommaWeb.IMessagePhotonRuntime do
         do: primary_source,
         else: messages |> Enum.reverse() |> Enum.find(&nonblank_string(&1["created_at"]))
 
+    {latest_created_at, latest_source_ids} = latest_watermark(events)
+
     message =
       first["message"]
       |> Map.merge(%{
@@ -433,8 +435,14 @@ defmodule CommaWeb.IMessagePhotonRuntime do
         "mentions" => mentions,
         "bot_mentioned" => bot_mentioned,
         "reply_to_message_id" => reply_source && reply_source["reply_to_message_id"],
-        "source_message_ids" => ids
+        "source_message_ids" => ids,
+        "latest_source_message_ids" => latest_source_ids
       })
+      |> then(fn merged ->
+        if is_binary(latest_created_at),
+          do: Map.put(merged, "latest_created_at", latest_created_at),
+          else: merged
+      end)
       |> then(fn merged ->
         case created_at_source && created_at_source["created_at"] do
           created_at when is_binary(created_at) and created_at != "" ->
@@ -456,6 +464,37 @@ defmodule CommaWeb.IMessagePhotonRuntime do
 
     %{first | "event_id" => last_id, "message" => message}
   end
+
+  defp latest_watermark(events) do
+    parsed = Enum.map(events, fn {id, at, _event} -> {id, at, at_to_ms(at)} end)
+
+    case parsed |> Enum.map(&elem(&1, 2)) |> Enum.reject(&is_nil/1) do
+      [] ->
+        {nil, Enum.map(events, &elem(&1, 0))}
+
+      timestamps ->
+        max_ms = Enum.max(timestamps)
+        matching = Enum.filter(parsed, fn {_id, _at, ms} -> ms == max_ms end)
+        latest_ids = matching |> Enum.map(&elem(&1, 0)) |> Enum.uniq()
+        {_id, latest_at, _ms} = List.last(matching)
+        {at_to_iso8601(latest_at), latest_ids}
+    end
+  end
+
+  defp at_to_ms(%DateTime{} = dt), do: DateTime.to_unix(dt, :millisecond)
+
+  defp at_to_ms(value) when is_binary(value) do
+    case DateTime.from_iso8601(value) do
+      {:ok, dt, _offset} -> DateTime.to_unix(dt, :millisecond)
+      _ -> nil
+    end
+  end
+
+  defp at_to_ms(_value), do: nil
+
+  defp at_to_iso8601(%DateTime{} = dt), do: DateTime.to_iso8601(dt)
+  defp at_to_iso8601(value) when is_binary(value), do: nonblank_string(value)
+  defp at_to_iso8601(_value), do: nil
 
   defp checkpoint(cursor, id, created_at) do
     since =

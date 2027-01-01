@@ -373,6 +373,11 @@ const usable = (account: ModelProfile) =>
   !account.disabled &&
   (!isSubscription(account) || ["active", "connected"].includes(account.status));
 
+/** Whether a plan's sign-in ended: it serves nothing, on or off, until the person signs in again. */
+export const signInLapsed = (account: ModelProfile) =>
+  isSubscription(account) &&
+  !["active", "connected", "checking"].includes(account.status);
+
 const isTokenDance = (account: ModelProfile) =>
   account.source === "custom" &&
   !!account.connection?.endpoint?.startsWith("https://tokendance.space/");

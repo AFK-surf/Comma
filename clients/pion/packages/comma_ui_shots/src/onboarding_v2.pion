@@ -57,6 +57,7 @@ fn ob_shot_widget(id : String, space : String, beside : Bool, title : String, pa
 fn ob_shot_model(w : Double, h : Double, platform : comma_app_state::Platform) -> comma_app_state::AppModel {
   let m = comma_app_state::AppModel::new(w~, h~, tasks=[], platform~)
   shot_home_desk(m, 139)
+  let _ = m.dispatch(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::SetPref(comma_app_state::onboarding_v2_pref, "true"))))
   let _ = m.dispatch(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Loaded(comma_app_state::SettingsFeed::{ ..m.settings_feed.untracked(), home_spaces_enabled: true })))
   let _ = m.dispatch(comma_app_state::AppAction::Clock(comma_app_state::fixture_now_ms))
   let (sky, degrees) = ob_shot_payload("weather")

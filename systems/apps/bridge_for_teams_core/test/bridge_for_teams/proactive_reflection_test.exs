@@ -628,8 +628,29 @@ defmodule BridgeForTeams.ProactiveReflectionTest do
 
         refute first == second
 
-        # Same conversations and timestamp, only toggling has_monoid_workspace? binding.
-        assert {:deliver, cloud_same} = ProactiveReflection.preset_prompt(group, "2h", @now)
+        # Same conversations and timestamp across all 3 execution/workspace modes x 2 wake kinds.
+        assert {:deliver, cloud_first} = ProactiveReflection.preset_prompt(group, "2h", @now)
+
+        assert {:deliver, cloud_same} =
+                 ProactiveReflection.preset_prompt(group, "2h", @now, %{
+                   last_wake_at_ms: same_day_wake_ms
+                 })
+
+        Repo.update!(
+          Ecto.Changeset.change(project,
+            execution_mode: "cmft",
+            cmft_workspace_device_id: nil,
+            cmft_workspace_mode: nil
+          )
+        )
+
+        assert {:deliver, cmft_unbound_first} =
+                 ProactiveReflection.preset_prompt(group, "2h", @now)
+
+        assert {:deliver, cmft_unbound_same} =
+                 ProactiveReflection.preset_prompt(group, "2h", @now, %{
+                   last_wake_at_ms: same_day_wake_ms
+                 })
 
         Repo.update!(
           Ecto.Changeset.change(project,
@@ -639,8 +660,30 @@ defmodule BridgeForTeams.ProactiveReflectionTest do
           )
         )
 
-        assert {:deliver, bound_same} = ProactiveReflection.preset_prompt(group, "2h", @now)
-        refute bound_same == cloud_same
+        assert {:deliver, cmft_bound_first} =
+                 ProactiveReflection.preset_prompt(group, "2h", @now)
+
+        assert {:deliver, cmft_bound_same} =
+                 ProactiveReflection.preset_prompt(group, "2h", @now, %{
+                   last_wake_at_ms: same_day_wake_ms
+                 })
+
+        assert byte_size(cloud_first) > byte_size(cloud_same)
+        assert byte_size(cmft_unbound_first) > byte_size(cmft_unbound_same)
+        assert byte_size(cmft_bound_first) > byte_size(cmft_unbound_first)
+        refute cmft_unbound_same == cloud_same
+        refute cmft_unbound_first == cloud_first
+        assert cmft_bound_same == cmft_unbound_same
+
+        assert MapSet.size(
+                 MapSet.new([
+                   cloud_first,
+                   cloud_same,
+                   cmft_unbound_first,
+                   cmft_unbound_same,
+                   cmft_bound_first
+                 ])
+               ) == 5
 
         Ecto.Adapters.SQL.query!(
           BillingCore.Repo,

@@ -9,6 +9,7 @@ defmodule SalixAgent.LLM.Error do
 
   @preview_bytes 4096
   @subscription_accounts_unavailable "subscription accounts unavailable"
+  @subscription_refresh_unavailable "subscription refresh temporarily unavailable"
   @long_provider_retry_ms 60_000
 
   alias SalixVerifiedKernel.Provider, as: Kernel
@@ -155,6 +156,10 @@ defmodule SalixAgent.LLM.Error do
             SalixAgent.AccountPool.subscription_pool_funding?(meta["funding"]) ->
           "subscription_quota_exhausted"
 
+        raw_reason == "rate_limited" and
+            SalixAgent.AccountPool.subscription_pool_funding?(meta["funding"]) ->
+          "subscription_rate_limited"
+
         raw_reason == "model_unavailable" and
             match?(%{"source" => "platform"}, meta["funding"]) ->
           "platform_model_unavailable"
@@ -169,16 +174,26 @@ defmodule SalixAgent.LLM.Error do
   def account_provider_error(%{} = meta) do
     status = meta["status"] || meta[:status]
     body = (meta["body"] || meta[:body] || "") |> to_string() |> String.downcase()
+    funding = meta["funding"] || meta[:funding]
     retry_after_ms = provider_retry_after_ms(meta)
 
     cond do
       status == 429 and is_integer(retry_after_ms) and retry_after_ms >= @long_provider_retry_ms ->
-        {:ok, "rate_limited", retry_after_ms}
+        if SalixAgent.AccountPool.subscription_pool_funding?(funding) do
+          {:ok, "subscription_rate_limited", retry_after_ms}
+        else
+          {:ok, "rate_limited", retry_after_ms}
+        end
 
       status in [401, 402, 403, 404] ->
         {:ok, "http_#{status}", nil}
 
-      status == 503 and String.contains?(body, @subscription_accounts_unavailable) ->
+      status == 503 and String.contains?(body, @subscription_refresh_unavailable) and
+          subscription_503_funding?(funding) ->
+        {:ok, "subscription_refresh_unavailable", retry_after_ms}
+
+      status == 503 and String.contains?(body, @subscription_accounts_unavailable) and
+          subscription_503_funding?(funding) ->
         cond do
           is_nil(retry_after_ms) ->
             {:ok, "subscription_accounts_unavailable", nil}
@@ -191,7 +206,7 @@ defmodule SalixAgent.LLM.Error do
         end
 
       provider_quota_exhausted?(meta) ->
-        if SalixAgent.AccountPool.subscription_pool_funding?(meta["funding"]) do
+        if SalixAgent.AccountPool.subscription_pool_funding?(funding) do
           {:ok, "subscription_quota_exhausted", nil}
         else
           {:ok, "provider_quota_exhausted", nil}
@@ -202,6 +217,11 @@ defmodule SalixAgent.LLM.Error do
     end
   end
 
+  defp subscription_503_funding?(nil), do: true
+
+  defp subscription_503_funding?(funding),
+    do: SalixAgent.AccountPool.subscription_pool_funding?(funding)
+
   defp provider_retry_after_ms(meta) when is_map(meta) do
     cond do
       is_integer(meta["retry_after_ms"]) and meta["retry_after_ms"] > 0 ->
@@ -210,9 +230,9 @@ defmodule SalixAgent.LLM.Error do
       is_integer(meta[:retry_after_ms]) and meta[:retry_after_ms] > 0 ->
         meta[:retry_after_ms]
 
-      is_integer(get_in(meta, ["funding", "reset_at"])) ->
+      is_map(meta["funding"]) and is_integer(meta["funding"]["reset_at"]) ->
         diff =
-          get_in(meta, ["funding", "reset_at"]) * 1000 - SystemsClock.system_time(:millisecond)
+          meta["funding"]["reset_at"] * 1000 - SystemsClock.system_time(:millisecond)
 
         if diff > 0, do: diff, else: nil
 

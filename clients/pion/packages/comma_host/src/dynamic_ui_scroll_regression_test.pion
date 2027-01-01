@@ -1,0 +1,405 @@
+// Regression tests for DynamicUiSlot wheel passthrough, phase-3 scroll wake, unlaid-out in_view gating,
+// Home tile vs chat pool isolation, and eviction height preservation.
+
+import "comma_app"
+import "comma_app_state"
+import "comma_i18n"
+import "comma_ui"
+import "signals"
+import "ui"
+import "view"
+
+fn dsr_save_globals() -> (comma_i18n::Locale, Option[Bool], Option[ui::Pointing], Option[Bool]) {
+  let prev = (comma_app::locale(), comma_ui::dark_override(), ui::pointing_override(), ui::reduced_motion_override())
+  comma_app::set_locale(comma_i18n::Locale::En)
+  comma_ui::set_dark(Some(false))
+  ui::set_pointing(None)
+  ui::set_reduced_motion(None)
+  prev
+}
+
+fn dsr_restore_globals(prev : (comma_i18n::Locale, Option[Bool], Option[ui::Pointing], Option[Bool])) -> Unit {
+  comma_app::set_web_views(None)
+  ui::set_reduced_motion(prev.3)
+  ui::set_pointing(prev.2)
+  comma_ui::set_dark(prev.1)
+  comma_app::set_locale(prev.0)
+}
+
+fn dsr_widget(id : String) -> comma_app_state::UiWidget {
+  comma_app_state::UiWidget::{
+    id: "ui:" + id,
+    message_id: id,
+    thread: "home",
+    title: "Card " + id,
+    summary: "Summary " + id,
+    content_id: "cid-" + id,
+    state_key: "sk-" + id,
+    payload_json: "{\"html\":\"<div>" + id + "</div>\"}",
+    origin_task_id: "",
+  }
+}
+
+test "DynamicUi scroll: wheel over mounted DynamicUiSlot passes through to scroll container" {
+  let prev = dsr_save_globals()
+  let mount_ok = [false]
+  comma_app::set_web_views(Some(fn(slot : view::View, what : comma_app::WebSlot) -> Bool {
+    match what {
+      comma_app::WebSlot::DynamicUiSlot(mount) => {
+        let ok = mount_dynamic_ui(slot, mount)
+        if ok { mount_ok[0] = true }
+        ok
+      }
+      _ => false
+    }
+  }))
+  let m = comma_app_state::AppModel::new(tasks=[], threads=[])
+  let sc = view::Scroll::new()
+  let t = ui::Tester::tree(fn(root : view::View) {
+    let _ = comma_ui::scroll_area_node(root, fn(col : view::View) {
+      let _ = comma_app::ui_widget_node(col, m, dsr_widget("wheel-card"))
+      let _ = col.box(fn(filler : view::View) {
+        let _ = filler.height(view::Live::Is(Some(1200.0)))
+      })
+    }, label="du-wheel-scroll", scroll=sc)
+  }, w=600.0, h=400.0, theme=comma_ui::ui_theme, platform=0)
+  t.run_shown(300.0)
+  let running_while_mounted = dynamic_ui_chat_pages.running()
+  let before = sc.drawn_now()
+  let sa = t.get(view::Role::ScrollArea, label="du-wheel-scroll").rect
+  // Wheel directly over the DynamicUiSlot card (top 160pt of the scroll area).
+  t.wheel(sa.0 + sa.2 * 0.5, sa.1 + 80.0, 120.0)
+  t.run_shown(300.0)
+  let after = sc.drawn_now()
+  t.dispose()
+  let chat_after = dynamic_ui_chat_pages.running()
+  let tile_after = dynamic_ui_tile_pages.running()
+  dsr_restore_globals(prev)
+  debug_assert(mount_ok[0] && running_while_mounted == 1, "DynamicUiSlot must genuinely mount in chat pool: ok=\{mount_ok[0]} running=\{running_while_mounted}")
+  debug_assert(chat_after == 0 && tile_after == 0, "pools must be empty after dispose: chat=\{chat_after} tile=\{tile_after}")
+  debug_assert(after > before + 60.0, "wheel over DynamicUiSlot must scroll parent container: before=\{before} after=\{after}")
+}
+
+test "DynamicUi scroll: phase 3 wakes on GPU scroll_off in ListWindow without re-layout" {
+  let prev = dsr_save_globals()
+  let mount_counts : Map[String, Int] = Map::new()
+  comma_app::set_web_views(Some(fn(slot : view::View, what : comma_app::WebSlot) -> Bool {
+    match what {
+      comma_app::WebSlot::DynamicUiSlot(mount) => {
+        // Align with real mount_dynamic_ui: if dynamic_ui_admit rejects, return true so widget enters phase 3.
+        if !dynamic_ui_admit(dynamic_ui_chat_pages, slot, mount, fn() { () }) {
+          return true
+        }
+        let cid = mount.widget.content_id
+        mount_counts[cid] = mount_counts.get(cid).unwrap_or(0) + 1
+        let _ = ui::after(slot, 0.0, fn() {
+          (mount.told)(comma_app::DynamicUiTold::UiReady)
+          (mount.told)(comma_app::DynamicUiTold::UiHeight(120.0))
+        })
+        true
+      }
+      _ => false
+    }
+  }))
+  // Place 3 cards near the bottom (fill the 3-slot pool in view), a spacer message at 20, and a 4th card at 19
+  // offscreen above them (starts phase 3) so scrolling up pushes m-23 strictly below viewport before m-19 enters.
+  let msgs : Array[comma_app_state::Message] = []
+  for i in 0..<24 {
+    let at = comma_app_state::fixture_now_ms + i.to_int64() * 60000L
+    if i == 19 || i == 21 || i == 22 || i == 23 {
+      msgs.push(comma_app_state::Message::{
+        id: "m-\{i}",
+        from: "Assistant",
+        at_ms: at,
+        parts: [comma_app_state::Part::Card(comma_app_state::Card::UiWidget(dsr_widget("m-\{i}")))],
+      })
+    } else if i == 20 {
+      msgs.push(comma_app_state::Message::{
+        id: "m-20",
+        from: "",
+        at_ms: at,
+        parts: [comma_app_state::Part::Said("Spacer line 1\nSpacer line 2\nSpacer line 3")],
+      })
+    } else {
+      msgs.push(comma_app_state::Message::{
+        id: "m-\{i}",
+        from: if i % 2 == 0 { "" } else { "Assistant" },
+        at_ms: at,
+        parts: [comma_app_state::Part::Said("Message \{i}: line one\nline two\nline three")],
+      })
+    }
+  }
+  let m = comma_app_state::AppModel::new(tasks=[], threads=[])
+  m.act(comma_app_state::AppAction::ChatLoaded("home", msgs))
+  let ts = comma_app::thread_scroll()
+  let t = ui::Tester::tree(fn(root : view::View) {
+    comma_app::followed_thread_node(root, fn() { m.chat.get() }, m, "home", ts)
+  }, w=600.0, h=420.0, theme=comma_ui::ui_theme, platform=0)
+  t.run_shown(500.0)
+  let running_before = dynamic_ui_chat_pages.running()
+  let count_19_before = mount_counts.get("cid-m-19")
+  let area = t.get(view::Role::ScrollArea, label=comma_app::msg("chat_region")).rect
+  // Scroll up via wheel (GPU scroll_off): m-23 leaves viewport bottom first, then m-19 enters viewport top,
+  // wakes from phase 3, and evicts offscreen m-23 via UiWaiting.
+  let mut step = 0
+  while mount_counts.get("cid-m-19") is None && step < 12 {
+    t.wheel(area.0 + area.2 * 0.5, area.1 + area.3 * 0.5, -80.0)
+    t.run_shown(100.0)
+    step += 1
+  }
+  t.run_shown(300.0)
+  let count_19_after = mount_counts.get("cid-m-19")
+  t.dispose()
+  let chat_after1 = dynamic_ui_chat_pages.running()
+  let tile_after1 = dynamic_ui_tile_pages.running()
+  debug_assert(running_before == 3, "3 in-view cards must fill chat pool before scroll: running=\{running_before}")
+  debug_assert(count_19_before is None, "offscreen 4th card must not mount while 3 in-view slots fill pool")
+  debug_assert(count_19_after == Some(1), "phase 3 widget must wake once on wheel scroll into view (no remount loop): after=\{count_19_after.unwrap_or(0)}")
+  debug_assert(chat_after1 == 0 && tile_after1 == 0, "pools must be empty after dispose: chat=\{chat_after1} tile=\{tile_after1}")
+
+  // Also verify full-pool UiWaiting eviction -> phase 3 -> wheel wake in a non-virtualized scroll_area_node
+  // where offscreen cards remain mounted (slot_in_view_state == -1).
+  let sa_counts : Map[String, Int] = Map::new()
+  let sa_waiting = [0]
+  let sa_hard = [0]
+  comma_app::set_web_views(Some(fn(slot : view::View, what : comma_app::WebSlot) -> Bool {
+    match what {
+      comma_app::WebSlot::DynamicUiSlot(mount) => {
+        let wrapped = comma_app::DynamicUiMount::{
+          ..mount,
+          told: fn(ev : comma_app::DynamicUiTold) {
+            if ev == comma_app::DynamicUiTold::UiWaiting {
+              sa_waiting[0] += 1
+            } else if ev == comma_app::DynamicUiTold::UiEvicted {
+              sa_hard[0] += 1
+            }
+            (mount.told)(ev)
+          },
+        }
+        if !dynamic_ui_admit(dynamic_ui_chat_pages, slot, wrapped, fn() { () }) {
+          return true
+        }
+        let cid = mount.widget.content_id
+        sa_counts[cid] = sa_counts.get(cid).unwrap_or(0) + 1
+        let _ = ui::after(slot, 0.0, fn() {
+          (mount.told)(comma_app::DynamicUiTold::UiReady)
+          (mount.told)(comma_app::DynamicUiTold::UiHeight(120.0))
+        })
+        true
+      }
+      _ => false
+    }
+  }))
+  let sc2 = view::Scroll::new()
+  let t2 = ui::Tester::tree(fn(root : view::View) {
+    let _ = comma_ui::scroll_area_node(root, fn(col : view::View) {
+      let _ = col.gap(view::Live::Is(12.0))
+      for i in 0..<4 {
+        if i == 3 {
+          let _ = col.box(fn(sp : view::View) { let _ = sp.height(view::Live::Is(Some(140.0))) })
+        }
+        let _ = comma_app::ui_widget_node(col, m, dsr_widget("sa-\{i}"))
+      }
+    }, label="du-phase3-evict", scroll=sc2)
+  }, w=600.0, h=380.0, theme=comma_ui::ui_theme, platform=0)
+  t2.run_shown(300.0)
+  let sa_running_before = dynamic_ui_chat_pages.running()
+  let sa_c3_before = sa_counts.get("cid-sa-3")
+  let sa_rect = t2.get(view::Role::ScrollArea, label="du-phase3-evict").rect
+  // Scroll down so sa-0 moves strictly offscreen above while sa-3 enters viewport -> sa-0 evicted via UiWaiting
+  for _ in 0..<4 {
+    t2.wheel(sa_rect.0 + sa_rect.2 * 0.5, sa_rect.1 + sa_rect.3 * 0.5, 90.0)
+    t2.run_shown(100.0)
+  }
+  t2.run_shown(200.0)
+  let sa_c3_after = sa_counts.get("cid-sa-3")
+  let sa_waiting_after = sa_waiting[0]
+  let sa_hard_after = sa_hard[0]
+  // Scroll back up so sa-0 wakes from its UiWaiting-induced phase 3 and remounts once
+  for _ in 0..<4 {
+    t2.wheel(sa_rect.0 + sa_rect.2 * 0.5, sa_rect.1 + sa_rect.3 * 0.5, -90.0)
+    t2.run_shown(100.0)
+  }
+  t2.run_shown(200.0)
+  let sa_c0_after = sa_counts.get("cid-sa-0")
+  t2.dispose()
+  let chat_after = dynamic_ui_chat_pages.running()
+  let tile_after = dynamic_ui_tile_pages.running()
+  dsr_restore_globals(prev)
+  debug_assert(sa_running_before == 3 && sa_c3_before is None, "3 top cards fill pool while 4th offscreen waits: running=\{sa_running_before}")
+  debug_assert(sa_c3_after == Some(1), "4th card wakes once on scroll down: c3=\{sa_c3_after.unwrap_or(0)}")
+  debug_assert(sa_waiting_after >= 1 && sa_hard_after == 0, "offscreen sa-0 must be evicted via UiWaiting (not UiEvicted): waiting=\{sa_waiting_after} hard=\{sa_hard_after}")
+  debug_assert(sa_c0_after == Some(2), "evicted sa-0 must wake from phase 3 when scrolled back into view: c0=\{sa_c0_after.unwrap_or(0)}")
+  debug_assert(chat_after == 0 && tile_after == 0, "pools must be empty after dispose: chat=\{chat_after} tile=\{tile_after}")
+}
+
+test "DynamicUi scroll: unlaid-out slot (state 0) never evicts in-view pages or receives UiEvicted" {
+  let prev = dsr_save_globals()
+  let pages = DynamicUiPages::new()
+  let told_events : Array[comma_app::DynamicUiTold] = []
+  let newcomer_told : Array[comma_app::DynamicUiTold] = []
+  let admitted_newcomer = [false]
+  let show_newcomer = signals::signal(false)
+  let t = ui::Tester::tree(fn(root : view::View) {
+    let _ = comma_ui::scroll_area_node(root, fn(col : view::View) {
+      for i in 0..<3 {
+        let _ = col.box(fn(b : view::View) {
+          let _ = b.height(view::Live::Is(Some(100.0)))
+          let w = dsr_widget("in-\{i}")
+          let mount = comma_app::DynamicUiMount::{
+            widget: w,
+            saved: fn() { ("", "") },
+            scheme: fn() { "light" },
+            locale: fn() { "en" },
+            time_zone: "",
+            is_tile: false,
+            in_view: fn() { false },
+            told: fn(ev : comma_app::DynamicUiTold) { told_events.push(ev) },
+          }
+          let _ = dynamic_ui_admit(pages, b, mount, fn() { () })
+        })
+      }
+      col.show(fn() { show_newcomer.get() }, fn(unlaid : view::View) {
+        let mount = comma_app::DynamicUiMount::{
+          widget: dsr_widget("unlaid"),
+          saved: fn() { ("", "") },
+          scheme: fn() { "light" },
+          locale: fn() { "en" },
+          time_zone: "",
+          is_tile: false,
+          in_view: fn() { false },
+          told: fn(ev : comma_app::DynamicUiTold) { newcomer_told.push(ev) },
+        }
+        admitted_newcomer[0] = dynamic_ui_admit(pages, unlaid, mount, fn() { () })
+      }, at_once=true)
+    })
+  }, w=600.0, h=400.0, theme=comma_ui::ui_theme, platform=0)
+  t.run_shown(100.0)
+  show_newcomer.set(true)
+  t.run_shown(100.0)
+  t.dispose()
+  debug_assert(pages.running() == 0, "local pool empty after dispose: running=\{pages.running()}")
+  debug_assert(!admitted_newcomer[0], "unlaid-out slot (state 0) must not evict 3 in-view pages")
+  debug_assert(newcomer_told.contains(comma_app::DynamicUiTold::UiWaiting), "rejected unlaid-out slot must receive UiWaiting")
+  debug_assert(!told_events.contains(comma_app::DynamicUiTold::UiEvicted), "existing in-view pages must not be evicted by unlaid-out newcomer")
+
+  // Real ui_widget_node mount path under a FULL 3-slot pool: when inner child slot is unlaid-out (state 0) on
+  // phase 3 -> phase 0 transition, DynamicUiPages::admit MUST call mount.in_view() (outer n visibility fallback)
+  // to evict an existing in-view slot and admit the newcomer.
+  let seen_slot_state = [-99]
+  let seen_fallback_in_view = [false]
+  let fallback_admitted = [false]
+  let held_ids : Array[Int] = []
+  for _ in 0..<3 {
+    match dynamic_ui_chat_pages.admit(fn() { () }, fn() { () }, fn() { true }) {
+      Some(id) => held_ids.push(id)
+      None => ()
+    }
+  }
+  debug_assert(dynamic_ui_chat_pages.running() == 3, "pool must be full (3 in-view slots) before mounting fallback card")
+  let m = comma_app_state::AppModel::new(tasks=[], threads=[])
+  comma_app::set_web_views(Some(fn(slot : view::View, what : comma_app::WebSlot) -> Bool {
+    match what {
+      comma_app::WebSlot::DynamicUiSlot(mount) => {
+        seen_slot_state[0] = comma_app::slot_in_view_state(slot)
+        seen_fallback_in_view[0] = (mount.in_view)()
+        let ok = dynamic_ui_admit(dynamic_ui_chat_pages, slot, mount, fn() { () })
+        fallback_admitted[0] = ok
+        ok
+      }
+      _ => false
+    }
+  }))
+  let t2 = ui::Tester::tree(fn(root : view::View) {
+    let _ = comma_ui::scroll_area_node(root, fn(col : view::View) {
+      let _ = comma_app::ui_widget_node(col, m, dsr_widget("fallback-in-view"))
+    })
+  }, w=600.0, h=400.0, theme=comma_ui::ui_theme, platform=0)
+  t2.run_shown(200.0)
+  t2.dispose()
+  for id in held_ids {
+    dynamic_ui_chat_pages.release(id)
+  }
+  let chat_after = dynamic_ui_chat_pages.running()
+  let tile_after = dynamic_ui_tile_pages.running()
+  dsr_restore_globals(prev)
+  debug_assert(seen_slot_state[0] == 0 && seen_fallback_in_view[0] && fallback_admitted[0], "real ui_widget_node unlaid child slot must fall back to outer n visibility under full pool: st=\{seen_slot_state[0]} fallback=\{seen_fallback_in_view[0]} admitted=\{fallback_admitted[0]}")
+  debug_assert(chat_after == 0 && tile_after == 0, "pools must be empty after dispose: chat=\{chat_after} tile=\{tile_after}")
+}
+
+test "DynamicUi scroll: Home tiles and chat stream use isolated pools and eviction preserves card height" {
+  let prev = dsr_save_globals()
+  let m = comma_app_state::AppModel::new(tasks=[], threads=[])
+  // Test 1: Home tiles mounted via mount_dynamic_ui do not evict chat stream widgets.
+  comma_app::set_web_views(Some(fn(slot : view::View, what : comma_app::WebSlot) -> Bool {
+    match what {
+      comma_app::WebSlot::DynamicUiSlot(mount) => {
+        let ok = mount_dynamic_ui(slot, mount)
+        if ok {
+          let _ = ui::after(slot, 16.0, fn() {
+            (mount.told)(comma_app::DynamicUiTold::UiReady)
+            (mount.told)(comma_app::DynamicUiTold::UiHeight(480.0))
+          })
+        }
+        ok
+      }
+      _ => false
+    }
+  }))
+  let t = ui::Tester::tree(fn(root : view::View) {
+    let _ = root.row(view::Live::Is(true)).fill()
+    let _ = root.box(fn(left : view::View) {
+      let _ = left.width(view::Live::Is(Some(400.0))).fill()
+      for i in 0..<3 {
+        let _ = comma_app::ui_widget_node(left, m, dsr_widget("home-tile-\{i}"), size=comma_app::ViewSize::Medium)
+      }
+    })
+    let _ = root.box(fn(right : view::View) {
+      let _ = right.grow(view::Live::Is(1.0)).fill()
+      let _ = comma_ui::scroll_area_node(right, fn(col : view::View) {
+        let _ = comma_app::ui_widget_node(col, m, dsr_widget("chat-card-1"), size=comma_app::ViewSize::Chat)
+      })
+    })
+  }, w=1000.0, h=700.0, theme=comma_ui::ui_theme, platform=0)
+  t.run_shown(400.0)
+  let tile_running = dynamic_ui_tile_pages.running()
+  let chat_running = dynamic_ui_chat_pages.running()
+  let reloads = t.all(view::Role::Button, label=comma_app::msg("chat_ui_reload")).length()
+  t.dispose()
+  let tile_after1 = dynamic_ui_tile_pages.running()
+  let chat_after1 = dynamic_ui_chat_pages.running()
+  debug_assert(tile_running == 3 && chat_running == 1, "isolated pools must hold 3 tiles and 1 chat card: tile=\{tile_running} chat=\{chat_running}")
+  debug_assert(tile_after1 == 0 && chat_after1 == 0, "pools must be empty after dispose: tile=\{tile_after1} chat=\{chat_after1}")
+  debug_assert(reloads == 0, "Home tiles must not evict chat cards (or vice versa): reloads=\{reloads}")
+
+  // Test 2: Evicting a 480pt chat card in a scroll preserves its 480pt footprint (no collapse).
+  let card_mount : Array[Option[comma_app::DynamicUiMount]] = [None]
+  let card_box : Array[Option[view::View]] = [None]
+  comma_app::set_web_views(Some(fn(_slot : view::View, what : comma_app::WebSlot) -> Bool {
+    match what {
+      comma_app::WebSlot::DynamicUiSlot(mount) => {
+        card_mount[0] = Some(mount)
+        (mount.told)(comma_app::DynamicUiTold::UiReady)
+        (mount.told)(comma_app::DynamicUiTold::UiHeight(480.0))
+        true
+      }
+      _ => false
+    }
+  }))
+  let t2 = ui::Tester::tree(fn(root : view::View) {
+    let _ = comma_ui::scroll_area_node(root, fn(col : view::View) {
+      card_box[0] = Some(comma_app::ui_widget_node(col, m, dsr_widget("evict-height-card")))
+    })
+  }, w=600.0, h=700.0, theme=comma_ui::ui_theme, platform=0)
+  t2.run_shown(200.0)
+  let h_before = match card_box[0] { Some(v) => v.rect().3; None => 0.0 }
+  match card_mount[0] { Some(mt) => (mt.told)(comma_app::DynamicUiTold::UiEvicted); None => () }
+  t2.run_shown(200.0)
+  let h_after = match card_box[0] { Some(v) => v.rect().3; None => 0.0 }
+  t2.dispose()
+  let tile_after2 = dynamic_ui_tile_pages.running()
+  let chat_after2 = dynamic_ui_chat_pages.running()
+  dsr_restore_globals(prev)
+  debug_assert(tile_after2 == 0 && chat_after2 == 0, "pools must be empty after dispose: tile=\{tile_after2} chat=\{chat_after2}")
+  debug_assert(h_before >= 479.0 && h_after >= 479.0, "evicted chat card must keep its height instead of collapsing: before=\{h_before} after=\{h_after}")
+}

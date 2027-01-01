@@ -3676,9 +3676,11 @@ defmodule SalixIM.ConversationsTest do
 
     worker_part = Enum.find(participants, &(&1["agent_id"] == worker_id))
     router_part = Enum.find(participants, &(&1["agent_id"] == router_id))
-    assert worker_part["payload"]["session_model"] == default_model
+    assert worker_part["payload"]["session_model"] == nil
+    refute Map.has_key?(worker_part["payload"], "session_model_explicit")
 
-    # Worker scanning context-only seq=1 produces conversation_scan_only with birth model intact.
+    # Worker scanning context-only seq=1 produces conversation_scan_only; an
+    # explicit session_model on the Worker participant stays intact on birth.
     {:ok, worker_binding} =
       SalixIM.ConversationSource.binding(worker_id, %{
         group_id: group_id,
@@ -3689,8 +3691,15 @@ defmodule SalixIM.ConversationsTest do
     assert {:ok, [seq1]} = Conversations.list_group_conversation_messages(group_id, id, limit: 10)
     assert {:ok, scan_entry} = SalixIM.ConversationSource.entry(worker_binding, seq1)
     assert scan_entry.conversation_scan_only == true
-    assert scan_entry.payload.model == default_model
+    refute Map.has_key?(scan_entry.payload, :model)
     assert scan_entry.payload.name == "Meeting · Nov 24, 10:59 AM"
+
+    explicit_binding =
+      put_in(worker_binding, [:participant, "payload", "session_model"], default_model)
+
+    assert {:ok, explicit_scan_entry} = SalixIM.ConversationSource.entry(explicit_binding, seq1)
+    assert explicit_scan_entry.conversation_scan_only == true
+    assert explicit_scan_entry.payload.model == default_model
 
     # Finalize appends the meeting recording addressed only to the Worker.
     assert {:ok, %{"status" => "active"}} =

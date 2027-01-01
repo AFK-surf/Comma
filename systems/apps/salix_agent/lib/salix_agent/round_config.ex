@@ -51,7 +51,7 @@ defmodule SalixAgent.RoundConfig do
 
         with [group_flags_result, im_result, mcp_result] <-
                run_parallel_reads([
-                 fn -> {:ok, group_flags(base_disclosure_context, role)} end,
+                 fn -> {:ok, group_flags(base_disclosure_context, role, round_group)} end,
                  if(role == "worker",
                    do: {:known, {:ok, nil}},
                    else: fn ->
@@ -115,7 +115,7 @@ defmodule SalixAgent.RoundConfig do
          runtime_config = SalixAgent.AgentRuntimeConfig.from_control(agent_record),
          [llm_result, session_config_result] <-
            run_parallel([
-             fn -> SalixAgent.LlmResolver.resolve_runtime(agent_id, agent_record) end,
+             fn -> resolve_round_llm(agent_id, agent_record, session_context) end,
              fn ->
                build_runtime_session_config_from_runtime(
                  agent_id,
@@ -151,7 +151,7 @@ defmodule SalixAgent.RoundConfig do
              runtime = SalixAgent.AgentRuntimeConfig.from_control(record),
              [llm, plugin, skills, group_search] <-
                run_parallel([
-                 fn -> SalixAgent.LlmResolver.resolve_runtime(agent_id, record) end,
+                 fn -> resolve_snapshot_llm(agent_id, record) end,
                  fn -> runtime_plugin_projection(runtime) end,
                  fn ->
                    {policies, _scope} =
@@ -284,7 +284,7 @@ defmodule SalixAgent.RoundConfig do
         fn -> SalixAgent.Control.get_record(agent_id) end,
         fn ->
           if is_map(previous_record),
-            do: SalixAgent.LlmResolver.resolve_runtime(agent_id, previous_record),
+            do: resolve_snapshot_llm(agent_id, previous_record),
             else: {:error, :missing_provider_record}
         end,
         fn -> round_catalog_versions(agent_id, inputs) end
@@ -296,7 +296,7 @@ defmodule SalixAgent.RoundConfig do
          {:ok, llm_opts} <-
            if(record == previous_record,
              do: llm,
-             else: SalixAgent.LlmResolver.resolve_runtime(agent_id, record)
+             else: resolve_snapshot_llm(agent_id, record)
            ),
          {:ok, plugins, skills, group_search, sandbox} <-
            catalog do
@@ -455,7 +455,7 @@ defmodule SalixAgent.RoundConfig do
   end
 
   defp do_materialize_round_snapshot(agent_id, snapshot, session_context) do
-    with {:ok, llm_opts} <- session_llm_opts(snapshot, session_context) do
+    with {:ok, llm_opts} <- session_llm_opts(agent_id, snapshot, session_context) do
       llm_opts =
         llm_opts
         |> maybe_apply_voice_cua_model(snapshot, session_context)
@@ -501,15 +501,72 @@ defmodule SalixAgent.RoundConfig do
 
   # The snapshot is the Agent's and is shared by its Sessions; a Session with
   # its own model choice (`SalixAgent.ModelChoice`) replaces only the model.
-  defp session_llm_opts(snapshot, %{model: model}) when is_map(model) and map_size(model) > 0,
-    do:
-      SalixAgent.LlmResolver.session_llm(model, %{
+  # For Workers with no explicit Session model, resolve dynamically on each
+  # round so Group/product `default_task_model` edits apply even while the
+  # shared snapshot stays warm.
+  defp session_llm_opts(agent_id, snapshot, %{model: model})
+       when is_map(model) and map_size(model) > 0 do
+    record = snapshot_provider_record(agent_id, snapshot)
+
+    with {:ok, llm} <- SalixAgent.LlmResolver.session_llm(model, record) do
+      {:ok, SalixAgent.AgentModel.with_handover(llm, record)}
+    end
+  end
+
+  defp session_llm_opts(agent_id, %{role: "worker"} = snapshot, _session_context) do
+    record = snapshot_provider_record(agent_id, snapshot)
+
+    cond do
+      SalixAgent.LlmResolver.dynamic_worker_session_resolver?() ->
+        SalixAgent.LlmResolver.resolve_worker_session_runtime(agent_id, record)
+
+      snapshot.llm_opts == :deferred ->
+        SalixAgent.LlmResolver.resolve_runtime(agent_id, record)
+
+      true ->
+        {:ok, snapshot.llm_opts}
+    end
+  end
+
+  defp session_llm_opts(_agent_id, snapshot, _session_context), do: {:ok, snapshot.llm_opts}
+
+  defp snapshot_provider_record(agent_id, snapshot) do
+    snapshot[:provider_record] ||
+      %{
+        "agent_id" => agent_id,
         "tenant_id" => snapshot.runtime_config[:tenant_id],
         "group_id" => snapshot.runtime_config[:group_id],
         "role" => snapshot.role
-      })
+      }
+  end
 
-  defp session_llm_opts(snapshot, _session_context), do: {:ok, snapshot.llm_opts}
+  defp resolve_round_llm(_agent_id, agent_record, %{model: model})
+       when is_map(model) and map_size(model) > 0 do
+    with {:ok, llm} <- SalixAgent.LlmResolver.session_llm(model, agent_record) do
+      {:ok, SalixAgent.AgentModel.with_handover(llm, agent_record)}
+    end
+  end
+
+  defp resolve_round_llm(agent_id, %{"role" => "worker"} = agent_record, _session_context),
+    do: SalixAgent.LlmResolver.resolve_worker_session_runtime(agent_id, agent_record)
+
+  defp resolve_round_llm(agent_id, agent_record, _session_context),
+    do: SalixAgent.LlmResolver.resolve_runtime(agent_id, agent_record)
+
+  # Dynamic Workers resolve their LLM once at `materialize_round_snapshot/3`
+  # after seeing `session_context[:model]`, so a broken or unavailable Group or
+  # product default never blocks a Session that explicitly pinned a valid model
+  # and normal rounds do not resolve twice.
+  defp resolve_snapshot_llm(agent_id, %{"role" => "worker"} = record) do
+    if SalixAgent.LlmResolver.dynamic_worker_session_resolver?() do
+      {:ok, :deferred}
+    else
+      SalixAgent.LlmResolver.resolve_runtime(agent_id, record)
+    end
+  end
+
+  defp resolve_snapshot_llm(agent_id, record),
+    do: SalixAgent.LlmResolver.resolve_runtime(agent_id, record)
 
   defp maybe_apply_voice_cua_model(llm_opts, _snapshot, %{model: model})
        when is_map(model) and map_size(model) > 0,
@@ -919,7 +976,7 @@ defmodule SalixAgent.RoundConfig do
              cond do
                cached -> {:known, {:ok, cached.group_flags}}
                base_snapshot -> {:known, {:ok, base_snapshot.group_flags}}
-               true -> fn -> {:ok, group_flags(base_disclosure_context, role)} end
+               true -> fn -> {:ok, group_flags(base_disclosure_context, role, round_group)} end
              end,
              if(reuse_base_im?,
                do: {:known, {:ok, base_snapshot.im_snapshot}},
@@ -1199,15 +1256,8 @@ defmodule SalixAgent.RoundConfig do
   end
 
   # One read of the Group record answers every Group-owned flag a round uses.
-  defp group_flags(ctx, role) do
-    group =
-      with tenant_id when is_binary(tenant_id) and tenant_id != "" <- ctx[:tenant_id],
-           group_id when is_binary(group_id) and group_id != "" <- ctx[:group_id],
-           {:ok, group} <- SalixAgent.GroupContext.get(group_id, tenant_id) do
-        group
-      else
-        _ -> %{}
-      end
+  defp group_flags(ctx, role, loaded_group) do
+    group = if is_map(loaded_group), do: loaded_group, else: %{}
 
     cloud_vm_retired = SalixAgent.Sandboxes.cloud_vm_retired?(group)
     {workspace_kind, org_id, workspace_status} = resolve_workspace_domain(ctx[:group_id], group)
@@ -1237,7 +1287,8 @@ defmodule SalixAgent.RoundConfig do
       cross_swarm_ask: role == "router" and SalixAgent.Tools.CrossSwarmAsk.standard_swarm?(group),
       # Every Agent of a `"standard"` CFT Swarm sees its audience-scoped
       # built-in skills (`SalixAgent.SkillProjection.standard_cft_swarm_group?/1`).
-      standard_cft_swarm: SalixAgent.SkillProjection.standard_cft_swarm_group?(group)
+      standard_cft_swarm: SalixAgent.SkillProjection.standard_cft_swarm_group?(group),
+      cft_swarm: SalixAgent.Tools.Proactive.cft_swarm_group?(group)
     }
   end
 

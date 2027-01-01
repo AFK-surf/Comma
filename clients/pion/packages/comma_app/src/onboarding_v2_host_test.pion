@@ -5,9 +5,10 @@ import "hostapi"
 import "ui"
 import "view"
 
-fn obh_model(uid : String) -> comma_app_state::AppModel {
+fn obh_model(uid : String, v2~ : Bool = true) -> comma_app_state::AppModel {
   let m = comma_app_state::AppModel::new(tasks=[], plugins=[], account=comma_app_state::Account::{ ..comma_app_state::fixture_account, email: "alice@example.com" })
   m.act(comma_app_state::AppAction::AccountSwitched(uid))
+  if v2 { obh_pref(m, comma_app_state::onboarding_v2_pref, "true") }
   mac_onboarding(m)
   m
 }
@@ -706,6 +707,7 @@ fn obh_router(t : ui::Tester, m : comma_app_state::AppModel) -> comma_app_state:
 
 test "onboarding v2 host: W1-9 Windows first login and Settings replay practice on Router without Mac" {
   let m = comma_app_state::AppModel::new(tasks=[], plugins=[], platform=comma_app_state::Platform::Windows)
+  obh_pref(m, comma_app_state::onboarding_v2_pref, "true")
   m.act(comma_app_state::AppAction::AccountSwitched("win"))
   let t = fs_page(m)
   m.act(comma_app_state::AppAction::PrefsReady)
@@ -781,4 +783,27 @@ test "onboarding v2 host: 100x mount, router subscribe, quit-reopen, account-swi
     }
     released(m)
   }
+}
+
+test "onboarding v2 host: the device switch defaults to the old sheet and overrides either runtime default" {
+  let m = obh_model("alice", v2=false)
+  debug_assert(!onboarding_v2_enabled(m))
+  set_onboarding_v2_default(true)
+  debug_assert(onboarding_v2_enabled(m))
+  for no in ["0", "false"] {
+    obh_pref(m, "onboardingV2", no)
+    debug_assert(!onboarding_v2_enabled(m))
+  }
+  set_onboarding_v2_default(false)
+  let t = ui::Tester::tree(fn(root : view::View) { onboarding_sheet_tree(root, m) }, w=1440.0, h=900.0, theme=comma_ui::ui_theme)
+  t.run_for(4500.0)
+  debug_assert(t.query(view::Role::Dialog, label=msg("onboarding_dialog_label")) is Some(_))
+  t.dispose()
+  obh_pref(m, "onboardingV2", "1")
+  let next = ui::Tester::tree(fn(root : view::View) { onboarding_sheet_tree(root, m) }, w=1440.0, h=900.0, theme=comma_ui::ui_theme)
+  next.run_for(4500.0)
+  next.click(view::Role::Button, label=msg("onboarding_intro_start"))
+  next.run_for(2000.0)
+  debug_assert(m.pref("onboardingResume:alice", "") != "", "the v2 stage has reached its first question")
+  next.dispose()
 }

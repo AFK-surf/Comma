@@ -63,6 +63,7 @@ defmodule CommaWeb.HomeLayoutEndpoints do
           user: user,
           group_id: group_id
         )
+
       conn = put_resp_header(conn, "cache-control", "no-cache")
 
       SalixWeb.EventStream.open(conn, CommaWeb.EventStreams, fn conn ->
@@ -104,7 +105,9 @@ defmodule CommaWeb.HomeLayoutEndpoints do
         layout =
           body["layout"]
           |> HomeOnboarding.refresh_ephemeral_layout(fn -> Geo.from_conn(conn) end,
-            locale: locale
+            locale: locale,
+            user: user,
+            group_id: group_id!(workspace)
           )
           |> rewrite_layout_workspace_id(workspace["id"])
 
@@ -473,7 +476,8 @@ defmodule CommaWeb.HomeLayoutEndpoints do
   end
 
   defp project_event_widget(%{"widget" => widget} = event, geo, project_opts) do
-    Map.put(event, "widget", HomeOnboarding.project_widget(widget, geo, project_opts))
+    projected = HomeOnboarding.project_widget(widget, geo, project_opts)
+    Map.merge(event, %{"widget" => projected, "ui_ref" => projected["ui_ref"]})
   end
 
   defp project_event_widget(event, _, _), do: event

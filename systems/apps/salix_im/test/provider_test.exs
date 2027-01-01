@@ -6090,7 +6090,7 @@ defmodule SalixIM.ProviderTest do
                    "assignee" => "U1",
                    "options" => [
                      %{"label" => "Roll forward", "recommended" => true},
-                     %{"label" => "Rollback"}
+                     %{"label" => "Rollback", "detail" => "Restore the last release"}
                    ]
                  }
                })
@@ -6100,6 +6100,7 @@ defmodule SalixIM.ProviderTest do
       reply_blocks = Jason.decode!(reply_req.params["blocks"])
       assert length(reply_blocks) == 50
       assert :ok = SalixIM.Provider.Slack.MessageRenderer.validate_block_limit(reply_blocks)
+      assert Enum.any?(reply_blocks, &(&1["block_id"] == "bft_question_details"))
       assert Enum.any?(reply_blocks, &(&1["block_id"] == "bft_question_waiting"))
       assert Enum.any?(reply_blocks, &(&1["block_id"] == "bft_question_actions"))
       assert length(SalixIM.OpenQuestionCards.open(:slack, connect, "C9", "2.0")) == 1
@@ -6177,6 +6178,30 @@ defmodule SalixIM.ProviderTest do
 
       assert length(MockSlack.requests("chat.postMessage")) == before_posts
       assert length(MockSlack.requests("chat.update")) == before_updates
+    end
+
+    test "slack checks the combined Markdown size before posting a question",
+         %{agent_id: agent_id, slack_connect_id: connect_id} do
+      MockSlack.respond("chat.postMessage", %{"ok" => true, "channel" => "C9", "ts" => "2.1"})
+
+      post = fn count ->
+        call(agent_id, "slack", "slack.reply_message", connect_id, %{
+          "channel" => "C9",
+          "thread_ts" => "2.0",
+          "text" => String.duplicate("x", 11_900),
+          "question" => %{
+            "type" => "options",
+            "options" => [%{"label" => "Go", "detail" => String.duplicate("&", count)}]
+          }
+        })
+      end
+
+      # "- **Go**: " takes 10 characters. Each escaped ampersand takes five.
+      assert {:error, reason} = post.(19)
+      assert reason =~ "12,000"
+      assert MockSlack.requests("chat.postMessage") == []
+      assert {:ok, _} = post.(18)
+      assert [_] = MockSlack.requests("chat.postMessage")
     end
 
     test "slack rejects an oversized kv before posting and sends the corrected view and question together",
@@ -17396,12 +17421,15 @@ defmodule SalixIM.ProviderTest do
     posted = MockSlack.last_request("chat.postMessage").params
     blocks = Jason.decode!(posted["blocks"])
     actions = Enum.find(blocks, &(&1["block_id"] == "bft_question_actions"))
-    [pick, send] = actions["elements"]
+    [wait_btn, upgrade_btn] = actions["elements"]
+    assert wait_btn["action_id"] == "bft_question_pick_0"
+    assert wait_btn["text"]["text"] == "Wait for Electron"
+    assert upgrade_btn["action_id"] == "bft_question_pick_1"
+    assert upgrade_btn["text"]["text"] == "Upgrade now"
+    assert upgrade_btn["style"] == "primary"
 
-    # The recommended option is shown last and chosen already.
-    assert Enum.map(pick["options"], & &1["text"]["text"]) == ["Wait for Electron", "Upgrade now"]
-    assert pick["initial_option"]["value"] == "1"
-    assert send["text"]["text"] == "确认"
+    assert %{"text" => "- **Wait for Electron**：Keeps one Node version"} =
+             Enum.find(blocks, &(&1["block_id"] == "bft_question_details"))
 
     # The card mentions who decides, and is marked while it waits.
     assert %{"elements" => [%{"text" => "⏳ 等待 <@U9> 决定"}]} =
@@ -17430,14 +17458,7 @@ defmodule SalixIM.ProviderTest do
           "text" => posted["text"],
           "blocks" => blocks
         },
-        "actions" => [Map.put(send, "action_ts", action_ts)],
-        "state" => %{
-          "values" => %{
-            "bft_question_actions" => %{
-              "bft_question_pick" => %{"selected_option" => %{"value" => "1"}}
-            }
-          }
-        }
+        "actions" => [Map.put(upgrade_btn, "action_ts", action_ts)]
       }
 
       raw = "payload=" <> URI.encode_www_form(Jason.encode!(payload))
@@ -17471,7 +17492,10 @@ defmodule SalixIM.ProviderTest do
              %{"type" => "mrkdwn", "text" => "✓ <@U1> 回答：Upgrade now"}
            ]
 
-    refute Enum.any?(answered, &(&1["block_id"] == "bft_question_waiting"))
+    refute Enum.any?(
+             answered,
+             &(&1["block_id"] in ["bft_question_waiting", "bft_question_details"])
+           )
 
     # Anyone may answer; the card no longer waits.
     assert eventually(fn ->
@@ -17647,6 +17671,88 @@ defmodule SalixIM.ProviderTest do
            ]
 
     assert SalixIM.OpenQuestionCards.open(:slack, connect, "D1", nil) == []
+  end
+
+  test "a four-option Slack question sends the selected radio option to the Router on confirmation",
+       %{tenant: tenant, group_id: group_id, agent_id: agent_id} do
+    secret = "slack-radio-secret"
+    connect = seed_slack_inbound_connect(group_id, tenant, "sl-radio", secret)
+    MockSlack.respond("chat.postMessage", %{"ok" => true, "channel" => "C1", "ts" => "710.1"})
+
+    assert {:ok, _} =
+             SalixIM.Provider.Slack.call(nil, tenant, connect, "slack.reply_message", %{
+               "channel" => "C1",
+               "thread_ts" => "710.0",
+               "text" => "When should we ship?",
+               "question" => %{
+                 "type" => "options",
+                 "locale" => "zh-CN",
+                 "options" => [
+                   %{"label" => "Monday", "recommended" => true},
+                   %{"label" => "Tuesday", "detail" => "After review"},
+                   %{"label" => "Wednesday"},
+                   %{"label" => "Thursday"}
+                 ]
+               }
+             })
+
+    posted = MockSlack.last_request("chat.postMessage").params
+    blocks = Jason.decode!(posted["blocks"])
+    actions = Enum.find(blocks, &(&1["block_id"] == "bft_question_actions"))
+
+    assert [%{"type" => "radio_buttons"} = pick, %{"action_id" => "bft_question_send"} = send] =
+             actions["elements"]
+
+    assert pick["initial_option"]["text"]["text"] == "Monday"
+    assert send["text"]["text"] == "确认"
+    choice = hd(pick["options"])
+    assert choice["description"]["text"] == "After review"
+
+    payload = %{
+      "type" => "block_actions",
+      "api_app_id" => "A1",
+      "team" => %{"id" => "T1"},
+      "user" => %{"id" => "U1"},
+      "channel" => %{"id" => "C1"},
+      "message" => %{
+        "ts" => "710.1",
+        "thread_ts" => "710.0",
+        "text" => posted["text"],
+        "blocks" => blocks
+      },
+      "actions" => [Map.put(send, "action_ts", "710.2")],
+      "state" => %{
+        "values" => %{
+          actions["block_id"] => %{pick["action_id"] => %{"selected_option" => choice}}
+        }
+      }
+    }
+
+    raw = "payload=" <> URI.encode_www_form(Jason.encode!(payload))
+    SalixAgent.LLM.Mock.script([{:final, "ack"}])
+
+    assert {:ok, :accepted} =
+             SalixIM.ProviderHTTP.handle_slack_interaction(
+               "A1",
+               payload,
+               sign_slack_body(raw, secret),
+               raw
+             )
+
+    assert_router_session_delivery(
+      tenant,
+      group_id,
+      agent_id,
+      "im_provider:slack:#{connect["connect_id"]}:question:C1:710.1",
+      "Tuesday"
+    )
+
+    [update] = MockSlack.requests("chat.update")
+    answered = Jason.decode!(update.params["blocks"])
+
+    assert List.last(answered)["elements"] == [
+             %{"type" => "mrkdwn", "text" => "✓ <@U1> 回答：Tuesday"}
+           ]
   end
 
   test "a Slack one-click question card submits on a single press and ignores duplicate presses",

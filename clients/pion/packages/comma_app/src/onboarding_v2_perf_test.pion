@@ -90,7 +90,7 @@ fn ob_perf_space(d : comma_app_state::ObDraft, facts : comma_app_state::ObFacts)
 }
 
 // (`at`: come back to that step, after a restart, with nothing of the opening; `knows`: what the app knows by then)
-fn ob_perf_start(reduced~ : Bool = false, platform~ : comma_app_state::Platform = comma_app_state::Platform::MacOS, zh~ : Bool = false, screen~ : (Double, Double) = (1440.0, 900.0), hz~ : Double = 240.0, at~ : Option[comma_app_state::ObStep] = None, knows~ : (comma_app_state::ObFacts) -> comma_app_state::ObFacts = fn(f) { f }) -> ObPerf {
+fn ob_perf_start(reduced~ : Bool = false, platform~ : comma_app_state::Platform = comma_app_state::Platform::MacOS, zh~ : Bool = false, screen~ : (Double, Double) = (1440.0, 900.0), hz~ : Double = 60.0, host_frames~ : Bool = false, at~ : Option[comma_app_state::ObStep] = None, knows~ : (comma_app_state::ObFacts) -> comma_app_state::ObFacts = fn(f) { f }) -> ObPerf {
   let (w, h) = screen
   let (ww, wh) = (if w > 1300.0 { 1200.0 } else { w - 80.0 }, if h > 860.0 { 776.0 } else { h - 90.0 })
   let mac = hsp_model(w=ww, h=wh)
@@ -134,7 +134,9 @@ fn ob_perf_start(reduced~ : Bool = false, platform~ : comma_app_state::Platform 
     })
   }, w~, h~, scale=2.0, env~, time=ob_perf_began, theme=comma_ui::ui_theme)
   let dt = 1000.0 / hz
-  t.set_frame_period(dt)
+  if host_frames || hz != 60.0 {
+    t.set_frame_period(dt)
+  }
   clock.v = fn() { t.time() }
   let root = match holds.v { Some(root) => root; None => panic("no root") }
   ObPerf::{ t, root, there, dt, flow, facts, m, being, host, did, shown, drawn: signals::ref_new((0, 0, 0.0)), wrong: [] }
@@ -337,7 +339,7 @@ let ob_perf_atlas_ms : Double = 600.0
 
 // (straight through all of it, resting where someone would)
 fn ob_perf_walk(world : World, hz : Double) -> Unit {
-  let p = ob_perf_start(hz~)
+  let p = ob_perf_start(hz~, host_frames=true)
   p.t.record_host()
   p.moves(world, "the light, and the mark comes", ob_mark_ms + comma_tokens::ms_onboarding_logo_enter, whole=ob_mark_ms)
   p.moves(world, "the mark's loop, and the welcome", ob_loop_ms + 100.0, whole=ob_perf_atlas_ms)
@@ -738,14 +740,16 @@ test "onboarding v2: a Space's cards go over to the colours picked as one, whoev
   }
   let told : Array[String] = []
   let wrong : Array[String] = []
+  let dt = 1000.0 / 240.0
+  p.t.set_frame_period(dt)
   for name in ["glacier", "peony", "plain"] {
     let mut was = now()[0]
     let all = apart(was, ground(name))
     let mut step = 0.0
     let mut split = 0
     picks(name)
-    for _ in 0..<(700.0 / p.dt).to_int() {
-      p.t.frame(ms=p.dt)
+    for _ in 0..<(700.0 / dt).to_int() {
+      p.t.frame(ms=dt)
       let at = now()
       if at.length() != 1 { split += 1 }
       let d = apart(was, at[0])

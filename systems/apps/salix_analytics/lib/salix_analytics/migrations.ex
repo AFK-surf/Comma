@@ -10,6 +10,13 @@ defmodule SalixAnalytics.Migrations do
   @migration_table "analytics_schema_migrations"
   @default_table "salix_analytics.events"
   @migration_receive_timeout_ms 300_000
+  @accepted_legacy_checksums %{
+    # Staging applied the initial #9877 SQL before #9891 bounded its memory
+    # footprint for Production and fresh installs; both produce identical rows.
+    {20_261_231_000_002, "20261231000002_scrub_attachment_control_values.sql"} => [
+      "e6850496b5176b5edfc3195d9ae4fa86b6db2e85c1b2262fde36922832d4170a"
+    ]
+  }
   # The agent-telemetry tables appear in both generations while the v1→v2
   # seam is open (20260723000001..3): identity rewrites must touch frozen v1
   # rows (still read behind the seam) and live v2 rows alike. The rewritten
@@ -238,7 +245,10 @@ defmodule SalixAnalytics.Migrations do
     |> render_sql(cfg)
     |> statements()
     |> Enum.reduce_while(:ok, fn statement, :ok ->
-      case query(cfg, statement, "", receive_timeout: @migration_receive_timeout_ms) do
+      case query(cfg, statement, "",
+             sql_in_body: true,
+             receive_timeout: @migration_receive_timeout_ms
+           ) do
         {:ok, _} -> {:cont, :ok}
         {:error, reason} -> {:halt, {:error, {:migration_failed, migration.name, reason}}}
       end
@@ -312,7 +322,7 @@ defmodule SalixAnalytics.Migrations do
     migrations
     |> Enum.find(fn migration ->
       checksum = applied[migration.version]
-      is_binary(checksum) and checksum != migration.checksum
+      is_binary(checksum) and not accepted_checksum?(migration, checksum)
     end)
     |> case do
       nil ->
@@ -321,6 +331,11 @@ defmodule SalixAnalytics.Migrations do
       migration ->
         {:error, {:checksum_mismatch, migration.version, migration.name}}
     end
+  end
+
+  defp accepted_checksum?(migration, checksum) do
+    checksum == migration.checksum or
+      checksum in Map.get(@accepted_legacy_checksums, {migration.version, migration.name}, [])
   end
 
   defp record_migration(cfg, migration) do

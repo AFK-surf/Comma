@@ -31,6 +31,77 @@ pub let GROUP_UPLOAD_CONCURRENCY : Int = 4
 /// Maximum number of concurrent parts in flight for a single chunked upload.
 pub let PART_UPLOAD_CONCURRENCY : Int = 4
 
+// Maximum number of session-scoped CAS upload receipts retained per DriveLive (cleared on SignOut / reset_live).
+let UPLOAD_CAS_MAX : Int = 64
+
+fn upload_cas_clean_name(name : String) -> String {
+  let clean = StringBuilder()
+  for i in 0..<name.length() {
+    let c = name.code_unit_at(i)
+    if c == 0x22 || c == 0x0D || c == 0x0A {
+      clean.write_string("_")
+    } else {
+      clean.write_string(name.slice(i, i + 1))
+    }
+  }
+  clean.to_string()
+}
+
+// Deterministic 8-byte-unrolled 128-bit (two independent 64-bit lanes) content digest over all bytes of a simple upload.
+fn upload_cas_hash(data : ImmArray[Byte]) -> (Int64, Int64) {
+  let mut h1 = -3750763034362895579L
+  let mut h2 = 7664345821815920749L
+  let n = data.length()
+  let mut i = 0
+  while i + 7 < n {
+    let w0 = data[i].to_int().to_int64() |
+      (data[i + 1].to_int().to_int64() << 8) |
+      (data[i + 2].to_int().to_int64() << 16) |
+      (data[i + 3].to_int().to_int64() << 24)
+    let w1 = data[i + 4].to_int().to_int64() |
+      (data[i + 5].to_int().to_int64() << 8) |
+      (data[i + 6].to_int().to_int64() << 16) |
+      (data[i + 7].to_int().to_int64() << 24)
+    h1 = (h1 ^ w0) * 1099511628211L
+    h1 = (h1 ^ w1) * 1099511628211L
+    h2 = (h2 ^ (w0 + i.to_int64() * 31L + 1L)) * 6364136223846793005L + 1442695040888963407L
+    h2 = (h2 ^ (w1 + (i + 4).to_int64() * 31L + 1L)) * 6364136223846793005L + 1442695040888963407L
+    i = i + 8
+  }
+  while i < n {
+    let b = data[i].to_int().to_int64()
+    h1 = (h1 ^ b) * 1099511628211L
+    h2 = (h2 ^ (b + i.to_int64() * 31L + 1L)) * 6364136223846793005L + 1442695040888963407L
+    i = i + 1
+  }
+  h1 = h1 ^ n.to_int64()
+  h2 = h2 ^ (n.to_int64() * -7046029254386353131L)
+  (h1, h2)
+}
+
+fn upload_cas_lookup(d : DriveState, group_id : String, clean_name : String, len : Int, h1 : Int64, h2 : Int64) -> Option[String] {
+  for e in d.upload_cas {
+    if e.0 == group_id && e.1 == clean_name && e.2 == len && e.3 == h1 && e.4 == h2 {
+      return Some(e.5)
+    }
+  }
+  None
+}
+
+fn upload_cas_put(d : DriveState, group_id : String, clean_name : String, len : Int, h1 : Int64, h2 : Int64, path : String) -> Unit {
+  for i in 0..<d.upload_cas.length() {
+    let e = d.upload_cas[i]
+    if e.0 == group_id && e.1 == clean_name && e.2 == len && e.3 == h1 && e.4 == h2 {
+      d.upload_cas[i] = (group_id, clean_name, len, h1, h2, path)
+      return
+    }
+  }
+  while d.upload_cas.length() >= UPLOAD_CAS_MAX {
+    let _ = d.upload_cas.remove(0)
+  }
+  d.upload_cas.push((group_id, clean_name, len, h1, h2, path))
+}
+
 // Extensions accepted by single-request `POST /v1/comma/groups/{group}/files` (`Comma.GroupFiles.allowed_extensions`).
 let SIMPLE_UPLOAD_EXTS : Array[String] = [
   ".png", ".jpg", ".jpeg", ".gif", ".webp",
@@ -167,16 +238,14 @@ pub fn multipart_file(boundary : String, name : String, data : ImmArray[Byte]) -
   }
   let head = ("--" + boundary + "\r\nContent-Disposition: form-data; name=\"file\"; filename=\"" + clean.to_string() + "\"\r\nContent-Type: application/octet-stream\r\n\r\n").to_bytes()
   let tail = ("\r\n--" + boundary + "--\r\n").to_bytes()
-  let out = Bytes::new(head.length() + data.length() + tail.length())
-  for i in 0..<head.length() {
-    out[i] = head[i]
+  let hlen = head.length()
+  let dlen = data.length()
+  let out = Bytes::new(hlen + dlen + tail.length())
+  head.blit_to(out, 0, 0, hlen)
+  for i in 0..<dlen {
+    out[hlen + i] = data[i]
   }
-  for i in 0..<data.length() {
-    out[head.length() + i] = data[i]
-  }
-  for i in 0..<tail.length() {
-    out[head.length() + data.length() + i] = tail[i]
-  }
+  tail.blit_to(out, 0, hlen + dlen, tail.length())
   out
 }
 
@@ -253,6 +322,38 @@ fn Core::enqueue_group_upload(
   }
   if self.lease().is_none() {
     return fail("signed_out")
+  }
+  // Session-scoped CAS receipt reuse: O(n) 128-bit full-byte digest, 0 network I/O on hit.
+  if task == "" {
+    match source {
+      GroupUploadSource::Simple(data) => {
+        let clean_name = upload_cas_clean_name(name)
+        let (h1, h2) = upload_cas_hash(data)
+        match upload_cas_lookup(d, group_id, clean_name, data.length(), h1, h2) {
+          Some(cached_path) => {
+            d.failed_sources.remove(key)
+            d.uploads.set(key, GroupUpload::Uploaded(cached_path))
+            d.upload_groups.set(key, group_id)
+            d.upload_progress.set(key, GroupUploadProgress::{
+              uploaded_bytes: size,
+              total_bytes: size,
+              uploaded_parts: 1,
+              total_parts: 1,
+              chunked: false,
+            })
+            let mime = comma_protocol::infer_mime_from_name(name)
+            if mime.starts_with("image/") {
+              self.seed_media(comma_protocol::FileSource::GroupFile(group_id, "", cached_path), data, mime)
+            }
+            self.bump_drive()
+            self.release_held()
+            return
+          }
+          None => ()
+        }
+      }
+      _ => ()
+    }
   }
   d.upload_seq = d.upload_seq + 1
   let seq = d.upload_seq
@@ -660,7 +761,18 @@ fn Core::finish_group_upload_job(self : Core, job : GroupUploadJob, r : Result[S
       // Seed just-uploaded image bytes into the bounded in-memory media cache so the sender's landed
       // message renders immediately with 0 network re-download round-trips.
       match job.source {
-        GroupUploadSource::Simple(data) | GroupUploadSource::ChunkedBytes(data) => {
+        GroupUploadSource::Simple(data) => {
+          if job.task == "" {
+            let clean_name = upload_cas_clean_name(job.name)
+            let (h1, h2) = upload_cas_hash(data)
+            upload_cas_put(d, job.group_id, clean_name, data.length(), h1, h2, p)
+          }
+          let mime = comma_protocol::infer_mime_from_name(job.name)
+          if mime.starts_with("image/") {
+            self.seed_media(comma_protocol::FileSource::GroupFile(job.group_id, job.task, p), data, mime)
+          }
+        }
+        GroupUploadSource::ChunkedBytes(data) => {
           let mime = comma_protocol::infer_mime_from_name(job.name)
           if mime.starts_with("image/") {
             self.seed_media(comma_protocol::FileSource::GroupFile(job.group_id, job.task, p), data, mime)

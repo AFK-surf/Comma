@@ -579,6 +579,48 @@ defmodule CommaWeb.ProactiveCheck.Pipeline do
 
   @doc false
   def screen_one(matter, context, ports, portrait_terms, load_evidence? \\ true) do
+    case get_in(ports, [:resume_by_id, matter["id"]]) do
+      %{} = resume ->
+        resume_llm_screen(resume, context, ports)
+
+      _ ->
+        do_screen_one(matter, context, ports, portrait_terms, load_evidence?)
+    end
+  end
+
+  defp resume_llm_screen(resume, context, ports) do
+    ports =
+      ports
+      |> Map.update!(:llm, &bounded_llm(&1, ports, resume.deadline_ms))
+      |> Map.put(:locale, context[:locale])
+
+    {result, meta} =
+      investigate_loop(
+        resume.matter,
+        resume.input,
+        resume.now,
+        resume.known,
+        resume.env,
+        resume.local,
+        resume.effective_notebook,
+        resume.identity,
+        resume.timezone,
+        ports,
+        resume.allow_investigate?,
+        resume.round,
+        resume.max_rounds,
+        resume.deadline_ms,
+        resume.query_outcomes,
+        resume.queries,
+        resume.findings,
+        resume.standing_memory,
+        resume.can_strip_retry?
+      )
+
+    {{resume.matter, result}, meta}
+  end
+
+  defp do_screen_one(matter, context, ports, portrait_terms, load_evidence?) do
     sources = Map.get(ports, :sources, %{})
     with_evidence = Map.get(sources, :with_evidence, & &1)
 
@@ -681,6 +723,10 @@ defmodule CommaWeb.ProactiveCheck.Pipeline do
 
           :none ->
             cond do
+              matter["sourceId"] == Comma.MemberSourceItems.discovery_source_id() or
+                  matter["toolkit"] == "open_web" ->
+                screen_open_web_discovery(matter, context, ports, portrait_terms)
+
               github_notification_mail_covered?(matter, context[:github_anchors]) ->
                 assessment = %{
                   "role" => "reference",
@@ -743,6 +789,93 @@ defmodule CommaWeb.ProactiveCheck.Pipeline do
                 end
             end
         end
+    end
+  end
+
+  defp screen_open_web_discovery(matter, context, ports, _portrait_terms) do
+    facts = if is_map(matter["facts"]), do: matter["facts"], else: %{}
+    interest_term = String.trim(to_string(facts["interestTerm"] || ""))
+    moment_key = String.trim(to_string(facts["momentKey"] || ""))
+    event_date = facts["eventDate"]
+
+    closed_statements = context[:closed_statements] || []
+
+    active_interest_terms =
+      CommaWeb.MemberPortrait.closed_discovery_interest_terms(closed_statements)
+
+    term_active? =
+      interest_term != "" and
+        Enum.any?(active_interest_terms, &(String.downcase(&1) == String.downcase(interest_term)))
+
+    location_ok? =
+      CommaWeb.MemberPortrait.discovery_location_matches?(facts["location"], closed_statements)
+
+    date_valid? =
+      is_binary(event_date) and match?({:ok, _}, Date.from_iso8601(String.trim(event_date)))
+
+    if not term_active? or not location_ok? or moment_key == "" or not date_valid? do
+      assessment = %{
+        "open_web" => true,
+        "decision" => "briefing",
+        "role" => "reference",
+        "reason" => "open_web_discovery_dropped_ungrounded_or_missing_facts"
+      }
+
+      {{matter, {:ok, {:settle_local, "briefing", assessment}}},
+       empty_meta(matter, :open_web_discovery)}
+    else
+      matter = Map.put(matter, "matchedPortraitTerms", [interest_term])
+      title = String.trim(matter["title"] || "")
+      why_now = String.trim(facts["whyNow"] || title)
+
+      answer = %{
+        "id" => matter["id"],
+        "continues" => nil,
+        "repeats" => false,
+        "code" => false,
+        "moment" => "delight",
+        "momentKey" => moment_key,
+        "eventDate" => event_date,
+        "eventEndDate" => facts["eventEndDate"],
+        "role" => "reference",
+        "link" => "portrait",
+        "cost" => "",
+        "due" => nil,
+        "reversible" => true,
+        "decision" => "interrupt",
+        "quietReason" => nil,
+        "reason" => if(why_now != "", do: why_now, else: title),
+        "message" => title
+      }
+
+      result =
+        ProactiveCheck.decide(
+          answer,
+          matter,
+          clock_at(ports),
+          context[:tracked_matters] || [],
+          timezone: context[:timezone]
+        )
+        |> case do
+          {:ok, {:handoff, item, msg}} ->
+            updated =
+              Map.update(
+                item,
+                "assessment",
+                %{"open_web" => true},
+                &Map.put(&1, "open_web", true)
+              )
+
+            {:ok, {:handoff, updated, msg}}
+
+          {:ok, {tag, decision, assessment}} when tag in [:settle, :settle_local] ->
+            {:ok, {tag, decision, Map.put(assessment, "open_web", true)}}
+
+          other ->
+            other
+        end
+
+      {{matter, result}, empty_meta(matter, :open_web_discovery)}
     end
   end
 
@@ -1292,7 +1425,27 @@ defmodule CommaWeb.ProactiveCheck.Pipeline do
            local: local,
            query_outcomes: query_outcomes,
            queries: all_queries,
-           findings: all_findings
+           findings: all_findings,
+           resume: %{
+             matter: matter,
+             input: input,
+             now: now,
+             known: known,
+             env: env,
+             local: local,
+             effective_notebook: effective_notebook,
+             identity: identity,
+             timezone: timezone,
+             allow_investigate?: allow_investigate?,
+             round: round,
+             max_rounds: max_rounds,
+             deadline_ms: deadline_ms,
+             query_outcomes: query_outcomes,
+             queries: all_queries,
+             findings: all_findings,
+             standing_memory: guard_standing_memory,
+             can_strip_retry?: can_strip_retry?
+           }
          }}
     end
   end

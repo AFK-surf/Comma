@@ -58,7 +58,6 @@ defmodule CommaWeb.MemberPortrait do
     RecommendationRenderer
   }
 
-  alias CommaWeb.RecommendationRuntime
   alias SalixIM.{Conversations, MailInteraction}
   alias SalixAgent.{AgentActor, AgentWorkspace, StorageAuthorization}
 
@@ -118,8 +117,11 @@ defmodule CommaWeb.MemberPortrait do
   @home_owner_types [nil, "text", "quick_chat"]
   @max_entries RecommendationRenderer.portrait_max_entries()
   @max_alias_entries 2
+  @max_location_entries 1
   @max_interest_entries 10
   @max_watch_targets 4
+  @persona_bytes 2_400
+  @standing_memory_bytes 2_400
   @personal_signal_noise_re ~r/(\[ALERT|\[RESOLVED|\[P[0-3]\]|Run failed:)/iu
   @entry_chars 240
   @portrait_bytes 6_144
@@ -136,6 +138,7 @@ defmodule CommaWeb.MemberPortrait do
     "duty" => ["职责", "duty"],
     "ongoing" => ["进行中", "ongoing"],
     "place" => ["常在", "place"],
+    "location" => ["常驻地", "location"],
     "preference" => ["偏好", "preference"],
     "interest" => ["兴趣", "interest"],
     "exclusion" => ["不归你", "exclusion"]
@@ -146,7 +149,7 @@ defmodule CommaWeb.MemberPortrait do
                    into: %{},
                    do: {String.downcase(label), kind}
                  )
-  @leading_label_re ~r/\A(名字与账号|alias|职责|duty|进行中|ongoing|常在|place|偏好|preference|兴趣|interest|不归你|exclusion)\s*[:：]\s*/iu
+  @leading_label_re ~r/\A(名字与账号|alias|职责|duty|进行中|ongoing|常在|place|常驻地|location|偏好|preference|兴趣|interest|不归你|exclusion)\s*[:：]\s*/iu
 
   @doc "Queues the day's portrait refresh; later calls the same day join it."
   def enqueue(%RecommendationProfile{} = profile, opts \\ []) when is_list(opts) do
@@ -246,7 +249,7 @@ defmodule CommaWeb.MemberPortrait do
     agent = workspace["router_agent_id"]
     has_external_sources? = Comma.MemberSourceItems.enabled_source_ids(profile) != []
 
-    with {:ok, note} <- read_note(agent),
+    with {:ok, note, note_version} <- read_note_with_version(agent),
          {:ok, billing} <- billing(workspace),
          :ok <-
            if(has_external_sources?,
@@ -303,21 +306,29 @@ defmodule CommaWeb.MemberPortrait do
              now_ms,
              engagement_opts
            ),
+         {persona_entries, persona_checked?} = persona_evidence_checked(agent),
+         {outside_facts, outside_truncated?} = outside_section_statements_checked(note),
          extra = %{
            "memory" => memory_notes(agent),
+           "persona" => persona_entries,
+           "personaChecked" => persona_checked?,
+           "standingMemory" => standing_memory_evidence(workspace, ctx.group_id, agent),
            "tasks" => recent_tasks(ctx.group_id, profile.user_id, workspace),
            "personalSignals" => personal_signals_from_items(pool_items),
            "calendar" => calendar_signals_from_items(pool_items),
            "sentMail" => sent_mail(workspace, profile),
            "deliveryEngagement" => engagement,
            "feedbackSignals" => verified_feedback,
-           "desktopFeedback" => desktop_feedback(workspace, profile, home_conversation, now_ms)
+           "desktopFeedback" => desktop_feedback(workspace, profile, home_conversation, now_ms),
+           "closedPrevious" => closed_section_statements(note),
+           "outsideFacts" => outside_facts,
+           "factsChecked" => not outside_truncated?
          },
          input =
            input(
              own,
              history_with_questions,
-             statements(note),
+             [],
              handle,
              own_work_from_items(pool_items),
              extra
@@ -330,26 +341,49 @@ defmodule CommaWeb.MemberPortrait do
                  do: :ok,
                  else: authorize_storage_write(agent, @path, billing)
                ),
-             {:ok, model} <- RecommendationRuntime.model(agent),
              {:ok, answer} <-
-               RecommendationRenderer.portrait(workspace, model, profile, input, @timeout_ms),
+               CommaWeb.ProactiveModel.run_with_fallback(
+                 workspace,
+                 @timeout_ms,
+                 fn model, remaining_ms ->
+                   RecommendationRenderer.portrait(workspace, model, profile, input, remaining_ms)
+                 end,
+                 caller: "member_portrait",
+                 agent_id: agent
+               ),
              {:ok, entries} <- build(answer, input) do
           content = render_note(note, entries, Comma.Accounts.locale(profile.user_id))
 
           if content == note do
             {:ok, length(entries), true}
           else
-            with {:ok, event} <- AgentWorkspace.prepare_write(agent, @path, content),
+            with {:ok, raw_event} <- AgentWorkspace.prepare_managed_write(agent, @path, content),
+                 event = put_note_precondition(raw_event, note_version),
+                 op_id = portrait_operation_id(note, note_version, event),
                  {:ok, _} <-
-                   AgentActor.commit_workspace_operation(
-                     agent,
-                     "comma:portrait:" <>
-                       Date.to_iso8601(SystemsClock.utc_now() |> DateTime.to_date()),
-                     %{"entries" => length(entries)},
-                     [event],
-                     billing_context: billing,
-                     actor_type: "system"
+                   commit_portrait_write(agent, op_id, length(entries), event, billing) do
+              prev_discovery_terms =
+                note
+                |> active_closed_section_statements()
+                |> closed_discovery_interest_terms()
+                |> MapSet.new(&String.downcase/1)
+
+              new_discovery_terms =
+                content
+                |> active_closed_section_statements()
+                |> closed_discovery_interest_terms()
+                |> MapSet.new(&String.downcase/1)
+
+              if MapSet.size(new_discovery_terms) > 0 and
+                   not MapSet.subset?(new_discovery_terms, prev_discovery_terms) and
+                   Comma.Workspaces.personal_owner?(workspace, profile.user_id) and
+                   match?(
+                     {:ok, true},
+                     CommaWeb.Proactive.automatic?(ctx.group_id, profile.user_id)
                    ) do
+                _ = CommaWeb.ProactiveDreamer.enqueue(profile)
+              end
+
               {:ok, length(entries), true}
             end
           end
@@ -360,7 +394,7 @@ defmodule CommaWeb.MemberPortrait do
 
   @portrait_evidence_keys ~w(
     ownMessages activeChannels sentMail calendar ownWork personalSignals feedbackSignals
-    desktopFeedback memory tasks conversation facts previous
+    desktopFeedback memory persona standingMemory tasks conversation facts previous
   )
 
   @doc false
@@ -408,6 +442,150 @@ defmodule CommaWeb.MemberPortrait do
   end
 
   defp read_note(_agent), do: {:error, :router_unavailable}
+
+  # Read the manifest entry and immutable blob body together so conditional writes
+  # bind to the exact file version that produced the portrait.
+  defp read_note_with_version(agent) when is_binary(agent) do
+    case AgentWorkspace.entry(agent, @path) do
+      {:ok, %{"ref" => ref} = entry} ->
+        with {:ok, body} <- SalixStore.Blob.get(agent, ref) do
+          {:ok, body, note_version(entry)}
+        end
+
+      {:error, :not_found} ->
+        {:ok, "", :missing}
+
+      {:error, _} = error ->
+        error
+    end
+  end
+
+  defp read_note_with_version(_agent), do: {:error, :router_unavailable}
+
+  defp note_version(entry) when is_map(entry) do
+    ref = Map.get(entry, "ref") || Map.get(entry, :ref)
+
+    uuid =
+      case ref do
+        %{"uuid" => u} when is_binary(u) and u != "" -> u
+        %{uuid: u} when is_binary(u) and u != "" -> u
+        _ -> nil
+      end
+
+    hash =
+      case Map.get(entry, "hash") || Map.get(entry, :hash) do
+        h when is_binary(h) and h != "" -> h
+        _ -> nil
+      end
+
+    %{uuid: uuid, hash: hash}
+  end
+
+  defp put_note_precondition(event, :missing), do: Map.put(event, "if_none_match", true)
+
+  defp put_note_precondition(event, %{uuid: uuid}) when is_binary(uuid) and uuid != "",
+    do: Map.put(event, "if_match_uuid", uuid)
+
+  defp put_note_precondition(event, %{hash: hash}) when is_binary(hash) and hash != "",
+    do: Map.put(event, "if_match_hash", hash)
+
+  defp put_note_precondition(event, _version), do: event
+
+  defp portrait_operation_id(note, version, event) do
+    date_str = Date.to_iso8601(SystemsClock.utc_now() |> DateTime.to_date())
+
+    base_token =
+      case version do
+        :missing -> "missing"
+        %{uuid: uuid} when is_binary(uuid) and uuid != "" -> uuid
+        %{hash: hash} when is_binary(hash) and hash != "" -> hash
+        _ -> short_sha256(note)
+      end
+
+    attempt_token =
+      case get_in(event, ["ref", "uuid"]) do
+        uuid when is_binary(uuid) and uuid != "" -> uuid
+        _ -> event["hash"] || short_sha256(note)
+      end
+
+    "comma:portrait:" <> date_str <> ":" <> base_token <> ":" <> attempt_token
+  end
+
+  defp short_sha256(binary) when is_binary(binary),
+    do: :crypto.hash(:sha256, binary) |> Base.encode16(case: :lower) |> binary_part(0, 16)
+
+  defp commit_portrait_write(agent, op_id, entry_count, event, billing) do
+    opts = [billing_context: billing, actor_type: "system"]
+
+    res =
+      if Map.has_key?(event, "if_match_hash") do
+        AgentActor.commit_conditional_workspace_operation(
+          agent,
+          op_id,
+          %{"entries" => entry_count},
+          [event],
+          opts
+        )
+      else
+        AgentActor.commit_workspace_operation(
+          agent,
+          op_id,
+          %{"entries" => entry_count},
+          [event],
+          opts
+        )
+      end
+
+    case res do
+      {:ok, _} = ok ->
+        ok
+
+      {:error, reason} = err ->
+        if definite_uncommitted_write_error?(reason) do
+          _ = AgentWorkspace.discard_prepared_write(event)
+          err
+        else
+          # Never delete a prepared blob after an ambiguous commit outcome: the manifest
+          # PUT may already point at `event["ref"]["uuid"]`. Re-read to confirm, else
+          # defer cleanup to the managed prepared-blob sweeper.
+          reconcile_ambiguous_portrait_write(agent, op_id, event, entry_count, reason)
+        end
+    end
+  end
+
+  defp definite_uncommitted_write_error?(reason) do
+    reason in [
+      :uuid_mismatch,
+      :hash_mismatch,
+      :destination_exists,
+      :stale_workspace,
+      :not_agent_owner,
+      :invalid_operation_id,
+      :session_owner_outdated,
+      :insufficient_credits,
+      :storage_quota_exceeded
+    ] or
+      match?({:storage_quota_exceeded, _}, reason) or
+      match?({:billing_denied, _}, reason) or
+      match?({:billing_unavailable, _}, reason)
+  end
+
+  defp reconcile_ambiguous_portrait_write(agent, op_id, event, entry_count, reason) do
+    ref = event["ref"]
+    my_uuid = is_map(ref) && (ref["uuid"] || ref[:uuid])
+
+    case AgentWorkspace.entry(agent, @path) do
+      {:ok, %{"ref" => %{"uuid" => ^my_uuid}}} when is_binary(my_uuid) and my_uuid != "" ->
+        _ = SalixStore.Blob.adopt(ref)
+        {:ok, %{"entries" => entry_count}}
+
+      _ ->
+        case AgentWorkspace.operation_result(agent, op_id) do
+          {:ok, result} -> {:ok, result}
+          _ -> {:error, reason}
+        end
+    end
+  end
 
   @missing_question_limit 8
 
@@ -952,6 +1130,459 @@ defmodule CommaWeb.MemberPortrait do
     {Enum.reverse(kept), left}
   end
 
+  @persona_source_cap_bytes 960
+
+  @doc false
+  def persona_evidence_checked(agent) when is_binary(agent) do
+    prompt_res = read_router_persona_prompt(agent)
+    agent_md_res = read_agent_md_persona(agent)
+
+    checked? =
+      match?({:ok, _}, prompt_res) and match?({:ok, _}, agent_md_res)
+
+    entries =
+      [
+        case prompt_res do
+          {tag, text} when tag in [:ok, :truncated] and is_binary(text) ->
+            %{"source" => "router_prompt", "text" => text}
+
+          _ ->
+            nil
+        end,
+        case agent_md_res do
+          {tag, text} when tag in [:ok, :truncated] and is_binary(text) ->
+            %{"source" => "agent_md", "text" => text}
+
+          _ ->
+            nil
+        end
+      ]
+      |> Enum.reject(&is_nil/1)
+
+    {entries, checked?}
+  end
+
+  def persona_evidence_checked(_agent), do: {[], false}
+
+  defp read_router_persona_prompt(agent) do
+    case SalixAgent.Control.get(agent) do
+      {:ok, record} ->
+        case SalixVoice.RouterPersona.own_instructions(record) do
+          text when is_binary(text) ->
+            cap_persona_source("router_prompt", text)
+
+          _ ->
+            {:ok, :empty}
+        end
+
+      {:error, :not_found} ->
+        {:ok, :empty}
+
+      _ ->
+        :unavailable
+    end
+  rescue
+    _ -> :unavailable
+  catch
+    :exit, _ -> :unavailable
+  end
+
+  defp read_agent_md_persona(agent) do
+    case AgentWorkspace.read(agent, "/memory/semantic/agent.md") do
+      {:ok, body} when is_binary(body) ->
+        if String.valid?(body), do: cap_persona_source("agent_md", body), else: {:ok, :empty}
+
+      {:error, :not_found} ->
+        {:ok, :empty}
+
+      _ ->
+        :unavailable
+    end
+  rescue
+    _ -> :unavailable
+  catch
+    :exit, _ -> :unavailable
+  end
+
+  defp cap_persona_source(source, raw) do
+    trimmed = String.trim(raw)
+
+    if trimmed == "" do
+      {:ok, :empty}
+    else
+      slot_bytes = div(@persona_bytes, 2)
+
+      {fitted, truncated?} =
+        fit_persona_text(source, trimmed, @persona_source_cap_bytes, slot_bytes)
+
+      if truncated?, do: {:truncated, fitted}, else: {:ok, fitted}
+    end
+  end
+
+  defp fit_persona_text(source, text, max_raw_bytes, max_json_bytes) do
+    initial = slice_utf8(text, max_raw_bytes)
+    {fitted, json_trimmed?} = shrink_persona_json(source, initial, max_json_bytes)
+    {fitted, json_trimmed? or byte_size(initial) < byte_size(text)}
+  end
+
+  defp shrink_persona_json(source, text, max_json_bytes) do
+    encoded = byte_size(Jason.encode!(%{"source" => source, "text" => text}))
+
+    if encoded <= max_json_bytes do
+      {text, false}
+    else
+      excess = encoded - max_json_bytes
+      next_cap = max(byte_size(text) - max(excess, 16), 0)
+      {fitted, _} = shrink_persona_json(source, slice_utf8(text, next_cap), max_json_bytes)
+      {fitted, true}
+    end
+  end
+
+  @doc false
+  def standing_memory_evidence(workspace, group_id, agent)
+      when is_map(workspace) and is_binary(group_id) and is_binary(agent) do
+    with true <- SystemsRuntime.get_env(:salix_agent, :standing_memory_enabled, true) == true,
+         true <- standing_memory_workspace_enabled?(workspace),
+         {:ok, %{statements: stmts, workspace_enabled?: enabled?}}
+         when is_list(stmts) and enabled? != false <-
+           SalixStore.CondensedWorkspaces.get_standing_memory(group_id, agent) do
+      now = SystemsClock.utc_now()
+
+      stmts
+      |> Enum.reject(&SalixStore.StandingMemoryPolicy.expired?(&1, now))
+      |> Enum.flat_map(fn
+        %{"text" => text} = stmt when is_binary(text) and text != "" ->
+          [
+            %{
+              "kind" => stmt["kind"] || "preference",
+              "origin" => stmt["origin"] || "auto",
+              "text" => slice_utf8(String.trim(text), 384)
+            }
+          ]
+
+        _ ->
+          []
+      end)
+      |> bound_entries(@standing_memory_bytes)
+    else
+      _ -> []
+    end
+  rescue
+    _ -> []
+  catch
+    :exit, _ -> []
+  end
+
+  def standing_memory_evidence(_workspace, _group_id, _agent), do: []
+
+  defp standing_memory_workspace_enabled?(%Comma.Data.Workspace{} = ws) do
+    match?({:ok, {true, false}}, Comma.StandingMemory.effective_toggle_checked(ws))
+  end
+
+  defp standing_memory_workspace_enabled?(%{"id" => id}) when is_binary(id) and id != "" do
+    case Comma.Repo.get(Comma.Data.Workspace, id) do
+      %Comma.Data.Workspace{} = ws ->
+        match?({:ok, {true, false}}, Comma.StandingMemory.effective_toggle_checked(ws))
+
+      _ ->
+        false
+    end
+  end
+
+  defp standing_memory_workspace_enabled?(_), do: false
+
+  @atx_heading_re ~r/^([#]{1,6})\s+(.+?)\s*#*$/u
+  @whole_strikethrough_re ~r/\A~~(?:(?!~~).)+~~\z/u
+  @inline_strikethrough_re ~r/~~(?:(?!~~).)+~~/u
+  @inactive_bracket_re ~r/[（(\[【][^）)\]】]{0,24}(?:已暂停|暂停使用|暂停|已停用|已作废|已废弃|已取消|\b(?:paused|deprecated|disabled|archived|obsolete)\b)[^）)\]】]{0,24}[）)\]】]/iu
+  @inactive_colon_re ~r/(?:[:：]\s*(?:已暂停|暂停使用|暂停|已停用|已作废|已废弃|已取消|\b(?:paused|deprecated|disabled|archived|obsolete)\b)(?:\s|$|[，,。.;；!！])|(?:^|\s)(?:已暂停|暂停使用|暂停|已停用|已作废|已废弃|已取消|\b(?:paused|deprecated|disabled|archived|obsolete)\b)\s*[:：])/iu
+  @inactive_heading_prefix_re ~r/\A(?:(?:已暂停|暂停使用|已停用|已作废|已废弃|已取消)的?|(?:paused|deprecated|disabled|archived|obsolete)\b)/iu
+  @bullet_prefix_re ~r/\A[-*+]\s+/u
+  @max_outside_heading_bytes 120
+  @max_outside_facts_bytes 16_384
+
+  @doc false
+  def closed_section_statements(note) when is_binary(note) do
+    case inspect_note_sections(note) do
+      %{status: :closed, section: section} ->
+        section
+        |> parse_closed_lines()
+        |> Enum.map(&%{"text" => &1})
+
+      _ ->
+        []
+    end
+  end
+
+  def closed_section_statements(_note), do: []
+
+  @doc """
+  Closed portrait statements reconciled against the active outside-section facts
+  of the same `note` snapshot so deletions, paused headings, inline
+  strikethroughs, or unconfirmed truncated regions withdraw `source: facts`
+  anchors before the next portrait job.
+  """
+  def active_closed_section_statements(note) when is_binary(note) do
+    note
+    |> closed_section_statements()
+    |> reconcile_snapshot_statements(note)
+  end
+
+  def active_closed_section_statements(_note), do: []
+
+  defp reconcile_snapshot_statements([], _note), do: []
+
+  defp reconcile_snapshot_statements(stmts, note) do
+    # Always fail closed for current egress on `source: facts`: even when outside
+    # facts hit the 16 KiB cap (where `refresh/4` preserves storage via
+    # `factsChecked: false`), only `source: facts` entries confirmed in the
+    # visible active outside corpus are authorized for outbound queries/delivery.
+    {outside_stmts, _truncated?} = outside_section_statements_checked(note)
+
+    facts_corpus =
+      outside_stmts
+      |> Enum.map_join("\n", &(&1["text"] || ""))
+      |> String.downcase()
+
+    corpora = %{"facts" => {true, facts_corpus}}
+
+    Enum.flat_map(stmts, fn stmt ->
+      case parse_entry(stmt) do
+        %{"source" => "facts"} = entry ->
+          case reconcile_standing_entry(entry, corpora) do
+            :drop ->
+              []
+
+            {:keep, updated} ->
+              if updated["watch"] == entry["watch"] do
+                [stmt]
+              else
+                [
+                  Map.put(
+                    stmt,
+                    "text",
+                    rewrite_statement_watches(stmt["text"], updated["watch"])
+                  )
+                ]
+              end
+          end
+
+        _ ->
+          [stmt]
+      end
+    end)
+  end
+
+  defp rewrite_statement_watches(raw, watches) when is_binary(raw) do
+    base = Regex.replace(~r/ · watch: .*$/u, raw, "")
+
+    case List.wrap(watches) do
+      [] -> base
+      list -> base <> " · watch: " <> Enum.join(list, ", ")
+    end
+  end
+
+  @doc false
+  def outside_section_statements(note, opts \\ []) when is_list(opts) do
+    {stmts, _truncated?} = outside_section_statements_checked(note, opts)
+    stmts
+  end
+
+  @doc false
+  def outside_section_statements_checked(note, opts \\ [])
+
+  def outside_section_statements_checked(note, opts) when is_binary(note) and is_list(opts) do
+    %{outside_chunks: chunks} = inspect_note_sections(note)
+
+    {lines, truncated?} =
+      parse_outside_chunks(
+        chunks,
+        Keyword.put_new(opts, :include_heading, true)
+      )
+
+    {Enum.map(lines, &%{"text" => &1}), truncated?}
+  end
+
+  def outside_section_statements_checked(_note, _opts), do: {[], false}
+
+  defp parse_closed_lines(text) when is_binary(text) do
+    {lines_rev, _fence} =
+      text
+      |> String.split("\n")
+      |> Enum.reduce({[], nil}, fn raw_line, {acc, fence} ->
+        trimmed = String.trim(raw_line)
+
+        cond do
+          fence != nil ->
+            next_fence = if closing_fence?(trimmed, fence), do: nil, else: fence
+            {acc, next_fence}
+
+          opened = fence_open(trimmed) ->
+            {acc, opened}
+
+          true ->
+            line = String.replace_prefix(trimmed, "- ", "")
+
+            if line == "" or String.starts_with?(line, ["<!--", "#"]) do
+              {acc, nil}
+            else
+              {[line | acc], nil}
+            end
+        end
+      end)
+
+    Enum.reverse(lines_rev)
+  end
+
+  defp parse_outside_chunks(chunks, opts) when is_list(chunks) and is_list(opts) do
+    include_heading? = Keyword.get(opts, :include_heading, false)
+    max_heading_bytes = Keyword.get(opts, :max_heading_bytes, @max_outside_heading_bytes)
+    max_bytes = Keyword.get(opts, :max_bytes, @max_outside_facts_bytes)
+
+    {lines_rev, _stack, _used, truncated?} =
+      Enum.reduce_while(chunks, {[], [], 0, false}, fn chunk, {acc, stack, used, _trunc?} ->
+        case parse_note_lines(chunk, stack, include_heading?, max_heading_bytes, max_bytes, used) do
+          {chunk_lines, next_stack, next_used, true} ->
+            {:halt, {Enum.reverse(chunk_lines, acc), next_stack, next_used, true}}
+
+          {chunk_lines, next_stack, next_used, false} ->
+            {:cont, {Enum.reverse(chunk_lines, acc), next_stack, next_used, false}}
+        end
+      end)
+
+    {Enum.reverse(lines_rev), truncated?}
+  end
+
+  defp parse_note_lines(text, initial_stack, include_heading?, max_heading_bytes, max_bytes, used)
+       when is_binary(text) do
+    {lines_rev, stack, _fence, final_used, truncated?} =
+      text
+      |> String.split("\n")
+      |> Enum.reduce_while(
+        {[], initial_stack, nil, used, false},
+        fn raw_line, {acc, stack, fence, cur_used, _trunc?} ->
+          trimmed = String.trim(raw_line)
+
+          cond do
+            fence != nil ->
+              next_fence = if closing_fence?(trimmed, fence), do: nil, else: fence
+              {:cont, {acc, stack, next_fence, cur_used, false}}
+
+            opened = fence_open(trimmed) ->
+              {:cont, {acc, stack, opened, cur_used, false}}
+
+            trimmed == "" or forged_portrait_comment?(trimmed) ->
+              {:cont, {acc, stack, nil, cur_used, false}}
+
+            match = Regex.run(@atx_heading_re, trimmed) ->
+              [_, hashes, raw_title] = match
+              level = String.length(hashes)
+              clean_title = String.trim(raw_title)
+              inactive? = inactive_heading?(clean_title)
+              active_title = if inactive?, do: "", else: strip_inline_strikethrough(clean_title)
+              bounded_title = slice_utf8(active_title, max_heading_bytes)
+              next_stack = Enum.drop_while(stack, fn {lvl, _, _} -> lvl >= level end)
+
+              {:cont,
+               {acc, [{level, bounded_title, inactive?} | next_stack], nil, cur_used, false}}
+
+            true ->
+              raw_body = trimmed |> String.replace(@bullet_prefix_re, "") |> String.trim()
+
+              skip? =
+                raw_body == "" or
+                  Enum.any?(stack, fn {_lvl, _title, inactive?} -> inactive? end) or
+                  inactive_line?(raw_body) or
+                  forged_portrait_comment?(raw_body) or
+                  Enum.any?(@prefixes, &String.starts_with?(raw_body, &1))
+
+              if skip? do
+                {:cont, {acc, stack, nil, cur_used, false}}
+              else
+                line = strip_inline_strikethrough(raw_body)
+
+                if line == "" do
+                  {:cont, {acc, stack, nil, cur_used, false}}
+                else
+                  formatted =
+                    case {include_heading?, stack} do
+                      {true, [{_lvl, heading, false} | _]} when heading != "" ->
+                        "[#{heading}] #{line}"
+
+                      _ ->
+                        line
+                    end
+
+                  next_used = cur_used + byte_size(formatted) + 1
+
+                  if next_used > max_bytes do
+                    {:halt, {acc, stack, nil, cur_used, true}}
+                  else
+                    {:cont, {[formatted | acc], stack, nil, next_used, false}}
+                  end
+                end
+              end
+          end
+        end
+      )
+
+    {Enum.reverse(lines_rev), stack, final_used, truncated?}
+  end
+
+  defp strip_inline_strikethrough(line) when is_binary(line) do
+    stripped =
+      line
+      |> String.replace(@inline_strikethrough_re, " ")
+      |> String.replace(~r/\s+/u, " ")
+      |> String.trim()
+
+    if Regex.match?(~r/[\p{L}\p{N}]/u, stripped), do: stripped, else: ""
+  end
+
+  defp fence_open(trimmed) when is_binary(trimmed) do
+    case leading_fence_run(trimmed) do
+      {char, len} when len >= 3 -> {char, len}
+      _ -> nil
+    end
+  end
+
+  defp closing_fence?(trimmed, {char, min_len}) when is_binary(trimmed) do
+    case leading_fence_run(trimmed) do
+      {^char, len} when len >= min_len ->
+        rest = binary_part(trimmed, len, byte_size(trimmed) - len)
+        String.trim(rest) == ""
+
+      _ ->
+        false
+    end
+  end
+
+  defp leading_fence_run(<<ch, _::binary>> = bin) when ch in [?`, ?~],
+    do: {<<ch>>, count_leading_byte(bin, ch, 0)}
+
+  defp leading_fence_run(_), do: nil
+
+  defp count_leading_byte(<<ch, rest::binary>>, ch, acc),
+    do: count_leading_byte(rest, ch, acc + 1)
+
+  defp count_leading_byte(_rest, _ch, acc), do: acc
+
+  defp forged_portrait_comment?(line) do
+    String.starts_with?(line, "<!--") or
+      String.contains?(line, "<!-- comma:portrait") or
+      String.contains?(line, "<!-- /comma:portrait")
+  end
+
+  defp inactive_heading?(title) do
+    Regex.match?(@inactive_heading_prefix_re, title) or inactive_line?(title)
+  end
+
+  defp inactive_line?(line) do
+    Regex.match?(@whole_strikethrough_re, line) or
+      Regex.match?(@inactive_bracket_re, line) or
+      Regex.match?(@inactive_colon_re, line)
+  end
+
   # Bounded titles and brief notes of the owner's recent Comma Tasks and
   # connected station chats, using existing indexes with zero external API calls.
   @doc false
@@ -983,7 +1614,9 @@ defmodule CommaWeb.MemberPortrait do
       end
 
     station_rows =
-      case CommaWeb.ProactiveOwner.owner_station_rows_result(group_id, owner_id, 20, workspace) do
+      case CommaWeb.ProactiveOwner.owner_station_rows_result(group_id, owner_id, 20, workspace,
+             since: since
+           ) do
         {:ok, rows} ->
           rows
 
@@ -1016,7 +1649,7 @@ defmodule CommaWeb.MemberPortrait do
         end
       end)
 
-    (comma_tasks ++ station_tasks)
+    alternate_tasks(comma_tasks, station_tasks)
     |> Enum.uniq_by(&{&1["source"], &1["title"]})
     |> Enum.take(@tasks_limit)
     |> bound_entries(@tasks_bytes)
@@ -1028,6 +1661,9 @@ defmodule CommaWeb.MemberPortrait do
 
       []
   end
+
+  defp alternate_tasks([], rest), do: rest
+  defp alternate_tasks([head | tail], other), do: [head | alternate_tasks(other, tail)]
 
   defp clean_text(text, max_chars) when is_binary(text) do
     text |> String.replace(~r/\s+/u, " ") |> String.trim() |> String.slice(0, max_chars)
@@ -1163,7 +1799,15 @@ defmodule CommaWeb.MemberPortrait do
       |> elem(0)
       |> Enum.reverse()
 
-    {previous, facts} = Enum.split_with(statements || [], &portrait?/1)
+    {previous, facts} =
+      if Map.has_key?(extra, "closedPrevious") or Map.has_key?(extra, "outsideFacts") do
+        {
+          List.wrap(extra["closedPrevious"]),
+          List.wrap(extra["outsideFacts"])
+        }
+      else
+        Enum.split_with(statements || [], &portrait?/1)
+      end
 
     memory =
       extra
@@ -1171,6 +1815,20 @@ defmodule CommaWeb.MemberPortrait do
       |> List.wrap()
       |> Enum.filter(&is_map/1)
       |> bound_entries(@memory_bytes)
+
+    {persona, persona_truncated?} =
+      extra
+      |> Map.get("persona", [])
+      |> List.wrap()
+      |> Enum.filter(&(is_map(&1) and is_binary(&1["text"]) and String.trim(&1["text"]) != ""))
+      |> bound_persona_entries(@persona_bytes)
+
+    standing_memory =
+      extra
+      |> Map.get("standingMemory", [])
+      |> List.wrap()
+      |> Enum.filter(&(is_map(&1) and is_binary(&1["text"]) and String.trim(&1["text"]) != ""))
+      |> bound_entries(@standing_memory_bytes)
 
     tasks =
       extra
@@ -1231,6 +1889,8 @@ defmodule CommaWeb.MemberPortrait do
       "desktopFeedback" => desktop_feedback,
       "deliveryEngagement" => engagement,
       "memory" => memory,
+      "persona" => persona,
+      "standingMemory" => standing_memory,
       "tasks" => tasks,
       "conversation" => member_home_conversation(home_messages),
       "facts" => Enum.map(facts, & &1["text"]),
@@ -1241,6 +1901,40 @@ defmodule CommaWeb.MemberPortrait do
         |> Enum.map(&Map.take(&1, ~w(kind text seen watch source)))
     }
     |> Map.reject(fn {_key, value} -> value in [nil, [], %{}] end)
+    |> then(fn map ->
+      if extra["personaChecked"] == true and not persona_truncated? do
+        Map.put(map, "personaChecked", true)
+      else
+        map
+      end
+    end)
+    |> then(fn map ->
+      if extra["factsChecked"] == true do
+        Map.put(map, "factsChecked", true)
+      else
+        map
+      end
+    end)
+  end
+
+  defp bound_persona_entries(entries, max_bytes) do
+    slot_bytes = div(max_bytes, 2)
+
+    {kept_rev, truncated?} =
+      entries
+      |> Enum.take(2)
+      |> Enum.reduce({[], false}, fn entry, {acc, trunc?} ->
+        source = to_string(entry["source"] || "persona")
+        text = String.trim(entry["text"] || "")
+
+        {fitted, did_trim?} =
+          fit_persona_text(source, text, @persona_source_cap_bytes, slot_bytes)
+
+        updated = Map.put(entry, "text", fitted)
+        {[updated | acc], trunc? or did_trim?}
+      end)
+
+    {Enum.reverse(kept_rev), truncated? or length(entries) > 2}
   end
 
   defp bound_delivery_engagement(%{} = engagement) when map_size(engagement) > 0 do
@@ -2718,6 +3412,7 @@ defmodule CommaWeb.MemberPortrait do
       |> Enum.group_by(& &1["text"], & &1["source"])
 
     evidence_texts = evidence_text_map(input)
+    location_texts = location_evidence_texts(input)
     active_base_corpus = active_corpus(input)
 
     desktop_feedback_items =
@@ -2746,6 +3441,8 @@ defmodule CommaWeb.MemberPortrait do
               {"conversation", "home"},
               {"facts", "facts"},
               {"memory", "memory"},
+              {"persona", "persona"},
+              {"standingMemory", "standingMemory"},
               {"tasks", "tasks"},
               {"sentMail", "sentMail"},
               {"calendar", "calendar"}
@@ -2775,6 +3472,31 @@ defmodule CommaWeb.MemberPortrait do
       |> MapSet.delete("")
 
     interest_allowed = MapSet.union(active_allowed, passive_allowed)
+
+    owner_standing_memory? =
+      input["standingMemory"]
+      |> List.wrap()
+      |> Enum.any?(
+        &(is_map(&1) and &1["origin"] == "owner" and is_binary(&1["text"]) and &1["text"] != "")
+      )
+
+    location_allowed =
+      MapSet.new(
+        Enum.map(input["ownMessages"] || [], & &1["permalink"]) ++
+          for(
+            {enabled?, evidence} <- [
+              {input["conversation"] not in [nil, []], "home"},
+              {owner_standing_memory?, "standingMemory"},
+              {input["ownMessages"] not in [nil, []], "ownMessages"},
+              {input["facts"] not in [nil, []], "facts"}
+            ],
+            enabled?,
+            do: evidence
+          )
+      )
+      |> MapSet.delete(nil)
+      |> MapSet.delete("")
+
     guard_allowed = MapSet.union(active_allowed, feedback_allowed)
     feedback_signals = List.wrap(input["feedbackSignals"])
     feedback_bucket_idents = feedback_signal_bucket_idents(feedback_signals)
@@ -2787,19 +3509,36 @@ defmodule CommaWeb.MemberPortrait do
               sensitive_content?(text) do
            []
          else
-           {text, source} = entry_text(kind, text, evidence, own)
+           {raw_text, source} = entry_text(kind, text, evidence, own)
+
+           {text, location_ok?} =
+             if kind == "location" do
+               case normalize_and_ground_location(
+                      raw_text,
+                      evidence,
+                      location_allowed,
+                      location_texts,
+                      seen
+                    ) do
+                 {:ok, clean_city} -> {clean_city, true}
+                 :error -> {"", false}
+               end
+             else
+               {raw_text, true}
+             end
 
            allowed =
              case kind do
                "interest" -> interest_allowed
+               "location" -> location_allowed
                kind when kind in ~w(exclusion preference) -> guard_allowed
                _ -> active_allowed
              end
 
-           prev_seen = Map.get(seen, {kind, text})
+           prev_seen = Map.get(seen, {kind, text}) || Map.get(seen, {kind, raw_text})
            date = entry_date(evidence, allowed, prev_seen, today)
 
-           source =
+           initial_source =
              case {kind, evidence, previous_sources[text]} do
                {"ongoing", ["previous"], [url]} -> url
                _ -> source
@@ -2810,7 +3549,10 @@ defmodule CommaWeb.MemberPortrait do
            watch_corpus =
              watch_corpus_for_entry(
                kind,
-               if(source && evidence != ["previous"], do: [source], else: evidence),
+               if(initial_source && evidence != ["previous"],
+                 do: [initial_source],
+                 else: evidence
+               ),
                allowed,
                evidence_texts,
                active_base_corpus,
@@ -2848,6 +3590,21 @@ defmodule CommaWeb.MemberPortrait do
                  {"", []}
              end
 
+           source =
+             resolve_entry_source(
+               kind,
+               evidence,
+               text,
+               raw_text,
+               filtered_watch,
+               initial_source,
+               input["previous"] || [],
+               interest_allowed,
+               location_allowed,
+               evidence_texts,
+               location_texts
+             )
+
            guard_ok? =
              if kind in ~w(exclusion preference) and "feedbackSignals" in evidence and
                   MapSet.size(feedback_bucket_idents) > 0 do
@@ -2868,7 +3625,8 @@ defmodule CommaWeb.MemberPortrait do
                true
              end
 
-           if guard_ok? and text != "" and kind in RecommendationRenderer.portrait_kinds() and
+           if guard_ok? and location_ok? and text != "" and
+                kind in RecommendationRenderer.portrait_kinds() and
                 date != nil and fresh_entry?(kind, date, today),
               do: [
                 %{
@@ -2886,14 +3644,589 @@ defmodule CommaWeb.MemberPortrait do
        _ ->
          []
      end)
+     |> carry_forward_durable_previous(input, today)
      |> dedup_and_prioritize()}
   end
+
+  @location_outer_punct_re ~r/^[[:punct:]\s。，、：；！？]+|[[:punct:]\s。，、：；！？]+$/u
+  @location_prefix_re ~r/^(?:目前在|现居于?|现住在|平时在|常在|常驻城市[:：]?|常驻地[:：]?|常驻于?|居住在|居住于|住在|位于|所在城市[:：]?|based in|lives in|located in|working in)\s*/iu
+  @location_inner_punct_re ~r/[，,。；;！？!\n]/u
+  @location_forbidden_re ~r/[\p{N}@\/\\:：]/u
+  @location_street_re ~r/(?:[\p{Han}](?:大道|街道|甬道|路|街|巷|弄|胡同|号|室|栋|单元|楼|大厦|小区|花园|广场|苑|村)(?:$|[东西南北中前后上下内外]?(?:段|区|侧|口|门|商圈))|(?:大道|街道|甬道|胡同|大厦|小区|单元)|\b(?:street|ave|avenue|rd|road|blvd|boulevard|lane|ln|ct|court|way|apt|suite|ste|floor|fl|bldg|building)\b|\bst\.?$)/iu
+
+  defp normalize_location_name(text) when is_binary(text) do
+    city =
+      text
+      |> String.replace(@location_outer_punct_re, "")
+      |> String.replace(@location_prefix_re, "")
+      |> String.replace(@location_outer_punct_re, "")
+
+    len = String.length(city)
+
+    if len >= 2 and len <= 32 and
+         not Regex.match?(@location_inner_punct_re, city) and
+         not Regex.match?(@location_forbidden_re, city) and
+         not Regex.match?(@location_street_re, city) and
+         not address_pattern?(city) and
+         not credential?(city) do
+      {:ok, city}
+    else
+      :error
+    end
+  end
+
+  defp normalize_location_name(_), do: :error
+
+  defp resolve_entry_source(
+         "interest",
+         ev,
+         text,
+         _raw_text,
+         filtered_watch,
+         initial_source,
+         previous,
+         interest_allowed,
+         _location_allowed,
+         evidence_texts,
+         _location_texts
+       ) do
+    active_ev = ev |> Enum.filter(&MapSet.member?(interest_allowed, &1)) |> Enum.uniq()
+    non_standing_ev = Enum.reject(active_ev, &(&1 in ["persona", "facts"]))
+
+    prev_src =
+      if("previous" in ev, do: previous_source_for(previous, "interest", text), else: nil)
+
+    persona_ok? =
+      "persona" in active_ev and
+        interest_supported_by_refs?(text, filtered_watch, ["persona"], evidence_texts)
+
+    facts_ok? =
+      "facts" in active_ev and
+        interest_supported_by_refs?(text, filtered_watch, ["facts"], evidence_texts)
+
+    cond do
+      interest_supported_by_refs?(text, filtered_watch, non_standing_ev, evidence_texts) ->
+        initial_source
+
+      # Switching away from a prior standing source requires the new source's visible
+      # corpus to actually contain the term; truncated/unrelated persona cannot launder facts.
+      prev_src == "facts" and not persona_ok? ->
+        "facts"
+
+      prev_src == "persona" and not facts_ok? ->
+        "persona"
+
+      persona_ok? and not facts_ok? ->
+        "persona"
+
+      facts_ok? and not persona_ok? ->
+        "facts"
+
+      persona_ok? and facts_ok? ->
+        if(prev_src == "persona", do: "persona", else: "facts")
+
+      "persona" in active_ev and "facts" not in active_ev ->
+        "persona"
+
+      "facts" in active_ev ->
+        "facts"
+
+      prev_src in ["persona", "facts"] ->
+        prev_src
+
+      true ->
+        initial_source
+    end
+  end
+
+  defp resolve_entry_source(
+         "location",
+         ev,
+         text,
+         raw_text,
+         _filtered_watch,
+         initial_source,
+         previous,
+         _interest_allowed,
+         location_allowed,
+         _evidence_texts,
+         location_texts
+       ) do
+    active_ev = ev |> Enum.filter(&MapSet.member?(location_allowed, &1)) |> Enum.uniq()
+    non_facts_ev = Enum.reject(active_ev, &(&1 == "facts"))
+
+    prev_src =
+      if "previous" in ev do
+        previous_source_for(previous, "location", text) ||
+          previous_source_for(previous, "location", raw_text)
+      else
+        nil
+      end
+
+    cond do
+      Enum.any?(non_facts_ev, &location_grounded_in_ref?(text, &1, location_texts)) ->
+        initial_source
+
+      "facts" in active_ev and location_grounded_in_ref?(text, "facts", location_texts) ->
+        "facts"
+
+      prev_src == "facts" ->
+        "facts"
+
+      true ->
+        initial_source
+    end
+  end
+
+  defp resolve_entry_source(
+         _kind,
+         _ev,
+         _text,
+         _raw_text,
+         _filtered_watch,
+         initial_source,
+         _previous,
+         _interest_allowed,
+         _location_allowed,
+         _evidence_texts,
+         _location_texts
+       ),
+       do: initial_source
+
+  defp interest_supported_by_refs?(_text, _watches, [], _evidence_texts), do: false
+
+  defp interest_supported_by_refs?(text, watches, refs, evidence_texts) do
+    corpus =
+      refs
+      |> Enum.map(&Map.get(evidence_texts, &1, ""))
+      |> Enum.reject(&(&1 == ""))
+      |> Enum.join("\n")
+
+    if corpus == "" do
+      false
+    else
+      terms =
+        for "term:" <> raw <- List.wrap(watches),
+            t = String.trim(raw),
+            t != "",
+            do: t
+
+      if terms != [] do
+        Enum.all?(terms, &Comma.ProactiveText.term_in_text?(&1, corpus, corpus))
+      else
+        text != "" and String.contains?(corpus, String.downcase(text))
+      end
+    end
+  end
+
+  defp location_grounded_in_ref?(city, ref, location_texts)
+       when is_binary(city) and city != "" do
+    corpus = Map.get(location_texts, ref, "")
+    terms = location_match_terms(city)
+
+    corpus != "" and terms != [] and
+      Enum.any?(terms, &Comma.ProactiveText.term_in_text?(&1, corpus, corpus))
+  end
+
+  defp location_grounded_in_ref?(_city, _ref, _location_texts), do: false
+
+  defp normalize_and_ground_location(
+         raw_text,
+         evidence,
+         location_allowed,
+         location_texts,
+         seen
+       ) do
+    with {:ok, city} <- normalize_location_name(raw_text) do
+      active_refs = Enum.filter(evidence, &MapSet.member?(location_allowed, &1))
+
+      cond do
+        active_refs == [] ->
+          prev_seen = Map.get(seen, {"location", city}) || Map.get(seen, {"location", raw_text})
+          if prev_seen != nil and "previous" in evidence, do: {:ok, city}, else: :error
+
+        true ->
+          corpus =
+            active_refs
+            |> Enum.map(&Map.get(location_texts, &1, ""))
+            |> Enum.reject(&(&1 == ""))
+            |> Enum.join("\n")
+
+          core = String.trim_trailing(city, "市")
+
+          candidates =
+            if core != city and String.length(core) >= 2, do: [city, core], else: [city]
+
+          if corpus != "" and
+               Enum.any?(candidates, &Comma.ProactiveText.term_in_text?(&1, corpus, corpus)) do
+            {:ok, city}
+          else
+            :error
+          end
+      end
+    end
+  end
+
+  defp location_evidence_texts(input) do
+    add = fn acc, key, parts ->
+      if is_binary(key) and key != "" do
+        text =
+          parts
+          |> List.flatten()
+          |> Enum.filter(&is_binary/1)
+          |> Enum.join("\n")
+          |> String.downcase()
+
+        if text != "", do: Map.update(acc, key, text, &(&1 <> "\n" <> text)), else: acc
+      else
+        acc
+      end
+    end
+
+    owner_standing =
+      input["standingMemory"]
+      |> List.wrap()
+      |> Enum.filter(&(is_map(&1) and &1["origin"] == "owner"))
+      |> Enum.map(& &1["text"])
+
+    %{}
+    |> then(&add.(&1, "home", Enum.map(input["conversation"] || [], fn m -> m["text"] end)))
+    |> then(&add.(&1, "standingMemory", owner_standing))
+    |> then(&add.(&1, "facts", input["facts"] || []))
+    |> then(
+      &add.(
+        &1,
+        "ownMessages",
+        Enum.map(input["ownMessages"] || [], fn m -> m["text"] end)
+      )
+    )
+    |> then(fn acc ->
+      Enum.reduce(input["ownMessages"] || [], acc, fn msg, map ->
+        add.(map, msg["permalink"], [msg["text"]])
+      end)
+    end)
+  end
+
+  defp previous_source_for(previous, kind, text) when is_list(previous) do
+    down = String.downcase(text)
+
+    Enum.find_value(previous, fn
+      %{"kind" => ^kind, "text" => prev_text, "source" => src}
+      when is_binary(prev_text) and is_binary(src) ->
+        cleaned = strip_leading_kind_labels(prev_text)
+
+        matches? =
+          String.downcase(cleaned) == down or
+            (kind == "location" and
+               match?({:ok, norm} when norm == text, normalize_location_name(cleaned)))
+
+        if matches?, do: src
+
+      _ ->
+        nil
+    end)
+  end
+
+  defp carry_forward_durable_previous(built, input, today) do
+    previous = List.wrap(input["previous"])
+    persona_checked? = input["personaChecked"] == true
+    facts_checked? = input["factsChecked"] == true
+
+    persona_corpus =
+      input
+      |> Map.get("persona", [])
+      |> List.wrap()
+      |> Enum.map_join("\n", &(&1["text"] || ""))
+      |> String.downcase()
+
+    facts_corpus =
+      input
+      |> Map.get("facts", [])
+      |> List.wrap()
+      |> Enum.filter(&is_binary/1)
+      |> Enum.join("\n")
+      |> String.downcase()
+
+    standing_corpora = %{
+      "persona" => {persona_checked?, persona_corpus},
+      "facts" => {facts_checked?, facts_corpus}
+    }
+
+    # Reconcile any LLM-emitted standing-source entry against its active corpus.
+    built =
+      Enum.flat_map(built, fn entry ->
+        case reconcile_standing_entry(entry, standing_corpora) do
+          {:keep, updated} -> [updated]
+          :drop -> []
+        end
+      end)
+
+    present_keys =
+      MapSet.new(built, fn e -> {e["kind"], String.downcase(e["text"])} end)
+
+    has_new_location? = Enum.any?(built, &(&1["kind"] == "location"))
+
+    carried_exclusions =
+      for %{"kind" => "exclusion", "text" => raw_text, "seen" => raw_seen} = prev <- previous,
+          text = normalize_entry_text(raw_text),
+          text != "",
+          not sensitive_content?(text),
+          seen_date = parse_seen_date(raw_seen),
+          is_struct(seen_date, Date),
+          not MapSet.member?(present_keys, {"exclusion", String.downcase(text)}) do
+        %{
+          "kind" => "exclusion",
+          "text" => text,
+          "seen" => seen_date,
+          "watch" => normalize_carried_watches(prev["watch"], "exclusion")
+        }
+        |> Map.reject(fn {_k, v} -> v in [nil, []] end)
+      end
+
+    all_exclusions =
+      Enum.filter(built, &(&1["kind"] == "exclusion")) ++ carried_exclusions
+
+    excluded_terms = exclusion_term_set(all_exclusions)
+
+    carried_other =
+      for %{"kind" => kind, "text" => raw_text, "seen" => raw_seen} = prev <- previous,
+          kind == "location" or (kind == "interest" and prev["source"] in ["persona", "facts"]),
+          not (kind == "location" and has_new_location?),
+          text = normalize_entry_text(raw_text),
+          text != "",
+          not sensitive_content?(text),
+          {:ok, text} <-
+            [if(kind == "location", do: normalize_location_name(text), else: {:ok, text})],
+          seen_date = parse_seen_date(raw_seen),
+          is_struct(seen_date, Date),
+          fresh_entry?(kind, seen_date, today),
+          not MapSet.member?(present_keys, {kind, String.downcase(text)}),
+          watches = normalize_carried_watches(prev["watch"], kind),
+          candidate =
+            %{
+              "kind" => kind,
+              "text" => text,
+              "seen" => seen_date,
+              "source" => carried_standing_source(kind, prev["source"]),
+              "watch" => watches
+            }
+            |> Map.reject(fn {_k, v} -> v in [nil, []] end),
+          {:keep, kept} <- [reconcile_standing_entry(candidate, standing_corpora)] do
+        kept
+      end
+
+    # Apply the unified exclusion set across BOTH newly built and carried interest/location entries.
+    (built ++ carried_exclusions ++ carried_other)
+    |> Enum.reject(fn entry ->
+      entry["kind"] in ["interest", "location"] and
+        excluded_by_entries?(entry, excluded_terms, all_exclusions)
+    end)
+  end
+
+  defp carried_standing_source("interest", src) when src in ["persona", "facts"], do: src
+  defp carried_standing_source("location", "facts"), do: "facts"
+  defp carried_standing_source(_kind, _src), do: nil
+
+  defp normalize_carried_watches(_watches, "location"), do: []
+
+  defp normalize_carried_watches(watches, kind) do
+    watches
+    |> List.wrap()
+    |> Enum.filter(&is_binary/1)
+    |> Enum.map(&String.trim/1)
+    |> Enum.filter(fn
+      "term:" <> rest -> String.trim(rest) != ""
+      "#" <> rest when kind != "interest" -> String.trim(rest) != ""
+      "repo:" <> rest when kind != "interest" -> String.trim(rest) != ""
+      _ -> false
+    end)
+    |> Enum.uniq_by(&String.downcase/1)
+    |> Enum.take(@max_watch_targets)
+  end
+
+  defp exclusion_term_set(exclusions) do
+    for e <- exclusions,
+        "term:" <> raw <- List.wrap(e["watch"]),
+        term = raw |> String.trim() |> String.downcase(),
+        term != "",
+        into: MapSet.new(),
+        do: term
+  end
+
+  defp excluded_by_entries?(%{"kind" => kind} = entry, excluded_terms, exclusions) do
+    text = entry["text"] || ""
+    down_text = String.downcase(text)
+
+    entry_terms =
+      case kind do
+        "location" ->
+          location_match_terms(text)
+
+        _ ->
+          for "term:" <> raw <- List.wrap(entry["watch"]),
+              term = raw |> String.trim() |> String.downcase(),
+              term != "",
+              do: term
+      end
+
+    term_match? =
+      Enum.any?(entry_terms, &MapSet.member?(excluded_terms, &1)) or
+        Enum.any?(excluded_terms, &Comma.ProactiveText.term_in_text?(&1, down_text, down_text))
+
+    text_match? =
+      Enum.any?(exclusions, fn exc ->
+        exc_down = exc["text"] |> to_string() |> String.trim() |> String.downcase()
+
+        exc_down != "" and
+          (Comma.ProactiveText.term_in_text?(exc_down, down_text, down_text) or
+             Enum.any?(
+               entry_terms,
+               &(Comma.ProactiveText.term_in_text?(&1, exc_down, exc_down) or
+                   Comma.ProactiveText.term_in_text?(exc_down, &1, &1))
+             ))
+      end)
+
+    term_match? or text_match?
+  end
+
+  defp location_match_terms(text) when is_binary(text) do
+    city =
+      text
+      |> String.replace(@location_outer_punct_re, "")
+      |> String.replace(@location_prefix_re, "")
+      |> String.replace(@location_outer_punct_re, "")
+
+    core = String.trim_trailing(city, "市")
+
+    [city, if(core != city and String.length(core) >= 2, do: core)]
+    |> Enum.reject(&is_nil/1)
+    |> Enum.map(&String.downcase/1)
+    |> Enum.reject(&(&1 == ""))
+    |> Enum.uniq()
+  end
+
+  defp location_match_terms(_), do: []
+
+  defp reconcile_standing_entry(%{"source" => source} = entry, standing_corpora)
+       when source in ["persona", "facts"] do
+    case Map.get(standing_corpora, source, {false, ""}) do
+      {false, _corpus} ->
+        {:keep, entry}
+
+      {true, ""} ->
+        :drop
+
+      {true, corpus} ->
+        case entry["kind"] do
+          "location" ->
+            terms = location_match_terms(entry["text"] || "")
+
+            if terms != [] and
+                 Enum.any?(terms, &Comma.ProactiveText.term_in_text?(&1, corpus, corpus)),
+               do: {:keep, entry},
+               else: :drop
+
+          _ ->
+            watches = List.wrap(entry["watch"])
+            text = entry["text"] || ""
+
+            terms =
+              for "term:" <> raw <- watches,
+                  t = String.trim(raw),
+                  t != "",
+                  do: t
+
+            cond do
+              terms == [] ->
+                if String.contains?(corpus, String.downcase(text)),
+                  do: {:keep, entry},
+                  else: :drop
+
+              true ->
+                surviving =
+                  Enum.filter(
+                    terms,
+                    &Comma.ProactiveText.term_in_text?(&1, corpus, corpus)
+                  )
+
+                cond do
+                  surviving == [] ->
+                    :drop
+
+                  length(surviving) == length(terms) ->
+                    {:keep, entry}
+
+                  # Multi-topic sentence had at least one standing term removed: drop the stale
+                  # combined sentence if the text still contains a dropped term, or narrow watches.
+                  true ->
+                    dropped = terms -- surviving
+                    text_down = String.downcase(text)
+
+                    if Enum.any?(
+                         dropped,
+                         &Comma.ProactiveText.term_in_text?(&1, text_down, text_down)
+                       ) do
+                      :drop
+                    else
+                      {:keep, Map.put(entry, "watch", Enum.map(surviving, &("term:" <> &1)))}
+                    end
+                end
+            end
+        end
+    end
+  end
+
+  defp reconcile_standing_entry(entry, _standing_corpora), do: {:keep, entry}
+
+  @phone_span_re ~r/(?<![A-Za-z0-9_\/.#-])(?:\+?\d[\d .\-]{5,18}\d|\(\d{2,4}\)\s*\d[\d .\-]{4,14}\d)(?![A-Za-z0-9_\/.])/u
+  @embedded_phone_re ~r/(?<!\d)(?:\d{3,4}[ .\-]\d{3,4}[ .\-]\d{3,4}|\d{10,11})(?!\d)/u
+  @calendar_date_span_re ~r/^(?:\d{4}[.\-\s]\d{1,2}[.\-\s]\d{1,2}|\d{1,2}[.\-\s]\d{1,2}[.\-\s]\d{4})$/
+  @compact_date_span_re ~r/^(?:19|20)\d{2}(?:0[1-9]|1[0-2])(?:0[1-9]|[12]\d|3[01])$/
 
   defp sensitive_numbers?(text) do
     Regex.match?(
       ~r/(?<!\d)(?:\d[ -]?){12,18}\d(?!\d)|(?:\bexp(?:ires?|iry|iration)?(?: date)?|有效期)\s*[:：]?\s*\d{1,2}\s*[\/.-]\s*\d{2,4}/iu,
       text
-    )
+    ) or standalone_phone_number?(text)
+  end
+
+  defp standalone_phone_number?(text) when is_binary(text) do
+    scrubbed = Regex.replace(@url_re, text, " ")
+
+    embedded_hit? =
+      @embedded_phone_re
+      |> Regex.scan(scrubbed)
+      |> Enum.any?(fn [span] ->
+        trimmed = String.trim(span)
+        not Regex.match?(@calendar_date_span_re, trimmed)
+      end)
+
+    embedded_hit? or
+      @phone_span_re
+      |> Regex.scan(scrubbed)
+      |> Enum.any?(fn [span] ->
+        trimmed = String.trim(span)
+
+        if Regex.match?(@calendar_date_span_re, trimmed) do
+          false
+        else
+          digits = String.replace(trimmed, ~r/\D/, "")
+          digit_len = byte_size(digits)
+
+          cond do
+            digit_len >= 10 ->
+              true
+
+            digit_len in 7..9 ->
+              not (digit_len == 8 and Regex.match?(@compact_date_span_re, trimmed)) and
+                (not String.contains?(trimmed, " ") or String.starts_with?(trimmed, "+") or
+                   String.contains?(trimmed, ["-", "("]))
+
+            true ->
+              false
+          end
+        end
+      end)
   end
 
   defp credential?(text) do
@@ -3028,7 +4361,9 @@ defmodule CommaWeb.MemberPortrait do
 
   defp repo_in_corpus?(_down_repo, _corpus), do: false
 
-  defp fresh_entry?(kind, _date, _today) when kind in ~w(exclusion preference interest), do: true
+  defp fresh_entry?(kind, _date, _today) when kind in ~w(exclusion preference interest location),
+    do: true
+
   defp fresh_entry?("ongoing", date, today), do: Date.diff(today, date) <= @ongoing_expire_days
   defp fresh_entry?(_kind, date, today), do: Date.diff(today, date) <= @expire_days
 
@@ -3036,12 +4371,12 @@ defmodule CommaWeb.MemberPortrait do
     Enum.reduce(previous, %{}, fn
       %{"kind" => kind, "text" => text, "seen" => seen}, acc
       when is_binary(kind) and is_binary(text) ->
-        Map.put(acc, {kind, strip_leading_kind_labels(text)}, parse_seen_date(seen))
+        put_previous_seen(acc, kind, strip_leading_kind_labels(text), parse_seen_date(seen))
 
       %{"text" => text, "seen" => seen}, acc when is_binary(text) ->
         case extract_kind_and_rest(String.trim_leading(text)) do
           {kind, rest} ->
-            Map.put(acc, {kind, strip_leading_kind_labels(rest)}, parse_seen_date(seen))
+            put_previous_seen(acc, kind, strip_leading_kind_labels(rest), parse_seen_date(seen))
 
           nil ->
             acc
@@ -3051,6 +4386,17 @@ defmodule CommaWeb.MemberPortrait do
         acc
     end)
   end
+
+  defp put_previous_seen(acc, "location", cleaned, parsed) do
+    acc = Map.put(acc, {"location", cleaned}, parsed)
+
+    case normalize_location_name(cleaned) do
+      {:ok, norm} -> Map.put(acc, {"location", norm}, parsed)
+      :error -> acc
+    end
+  end
+
+  defp put_previous_seen(acc, kind, cleaned, parsed), do: Map.put(acc, {kind, cleaned}, parsed)
 
   defp parse_seen_date(%Date{} = date), do: date
 
@@ -3096,15 +4442,29 @@ defmodule CommaWeb.MemberPortrait do
         rev_order |> Enum.reverse() |> Enum.map(&Map.fetch!(by_key, &1))
       end)
 
-    indexed = Enum.with_index(deduped)
+    prioritize_entries(deduped)
+  end
 
-    {guards, rest} =
-      Enum.split_with(indexed, fn {e, _} -> e["kind"] in ~w(exclusion preference) end)
+  @primary_preference_limit 8
 
+  # Single canonical priority order shared by entry-count (55) and byte (6,144 B)
+  # budgets: exclusions, city location, primary preferences, primary aliases,
+  # primary interests, urgent ongoing work, primary duties, then overflow tiers.
+  defp prioritize_entries(entries) do
+    indexed = Enum.with_index(entries)
+
+    {exclusions, rest} = Enum.split_with(indexed, fn {e, _} -> e["kind"] == "exclusion" end)
+    {locations, rest} = Enum.split_with(rest, fn {e, _} -> e["kind"] == "location" end)
+    {preferences, rest} = Enum.split_with(rest, fn {e, _} -> e["kind"] == "preference" end)
     {aliases, rest} = Enum.split_with(rest, fn {e, _} -> e["kind"] == "alias" end)
     {duties, rest} = Enum.split_with(rest, fn {e, _} -> e["kind"] == "duty" end)
     {ongoing, rest} = Enum.split_with(rest, fn {e, _} -> e["kind"] == "ongoing" end)
     {interests, places} = Enum.split_with(rest, fn {e, _} -> e["kind"] == "interest" end)
+
+    capped_locations = locations |> sort_newest_first() |> Enum.take(@max_location_entries)
+
+    {primary_preferences, extra_preferences} =
+      Enum.split(sort_newest_first(preferences), @primary_preference_limit)
 
     capped_interests = interests |> sort_newest_first() |> Enum.take(@max_interest_entries)
     {primary_aliases, extra_aliases} = Enum.split(sort_newest_first(aliases), @max_alias_entries)
@@ -3120,11 +4480,15 @@ defmodule CommaWeb.MemberPortrait do
 
     {primary_interests, extra_interests} = Enum.split(capped_interests, 3)
 
-    (sort_newest_first(guards) ++
+    (sort_newest_first(exclusions) ++
+       capped_locations ++
+       primary_preferences ++
        primary_aliases ++
-       primary_work ++
        primary_interests ++
-       sort_newest_first(places) ++ extra_work ++ extra_interests ++ extra_aliases)
+       primary_work ++
+       extra_interests ++
+       sort_newest_first(places) ++
+       extra_preferences ++ extra_work ++ extra_aliases)
     |> Enum.take(@max_entries)
     |> Enum.map(&elem(&1, 0))
   end
@@ -3266,12 +4630,27 @@ defmodule CommaWeb.MemberPortrait do
       )
     )
     |> then(&add.(&1, "home", Enum.map(input["conversation"] || [], fn m -> m["text"] end)))
+    |> then(
+      &add.(
+        &1,
+        "ownMessages",
+        Enum.flat_map(input["ownMessages"] || [], fn m -> own_message_parts(m) end)
+      )
+    )
     |> then(&add.(&1, "facts", input["facts"] || []))
     |> then(
       &add.(
         &1,
         "memory",
         Enum.flat_map(input["memory"] || [], fn m -> [m["path"], m["text"]] end)
+      )
+    )
+    |> then(&add.(&1, "persona", Enum.map(input["persona"] || [], fn p -> p["text"] end)))
+    |> then(
+      &add.(
+        &1,
+        "standingMemory",
+        Enum.map(input["standingMemory"] || [], fn s -> s["text"] end)
       )
     )
     |> then(
@@ -3288,7 +4667,9 @@ defmodule CommaWeb.MemberPortrait do
       &add.(
         &1,
         "calendar",
-        Enum.flat_map(input["calendar"] || [], fn c -> [c["title"], c["attendees"]] end)
+        Enum.flat_map(input["calendar"] || [], fn c ->
+          [c["title"], c["attendees"]]
+        end)
       )
     )
     |> then(
@@ -3340,6 +4721,8 @@ defmodule CommaWeb.MemberPortrait do
         &[&1["title"], &1["url"], &1["toolkit"]]
       ),
       Enum.flat_map(input["memory"] || [], &[&1["path"], &1["text"]]),
+      Enum.map(input["persona"] || [], & &1["text"]),
+      Enum.map(input["standingMemory"] || [], & &1["text"]),
       Enum.flat_map(input["tasks"] || [], &[&1["title"], &1["note"]]),
       Enum.map(input["conversation"] || [], & &1["text"]),
       input["facts"] || []
@@ -3421,6 +4804,8 @@ defmodule CommaWeb.MemberPortrait do
   # At most four targets an entry: "#channel", "repo:owner/name", and a
   # distinctive proper name "term:<name>", each named by the input.
   # `interest` entries persist `term:` targets only (never `#channel`/`repo:`).
+  defp watch(_targets, _corpus, "location", _exact_idents), do: []
+
   defp watch(targets, corpus, kind, exact_idents) do
     targets
     |> Enum.filter(&is_binary/1)
@@ -3464,11 +4849,23 @@ defmodule CommaWeb.MemberPortrait do
   @file_extension_term_re ~r/\.(?:md|markdown|txt|json|jsonl|ya?ml|toml|xml|csv|tsv|pdf|docx?|xlsx?|pptx?|png|jpe?g|gif|webp|svg|exs?|tsx?|jsx?|mjs|cjs|py|rs|go|rb|java|kt|swift|c|h|cpp|hpp|cs|sh|sql|html?|css|scss|log|lock|zip|tar|gz)$/i
   @numeric_only_term_re ~r/^[\d._\-\s]+$/
 
+  @watch_en_address_re ~r/(?:\b\d+[A-Za-z]?\s+.{0,32}\b(?:st|street|ave|avenue|rd|road|blvd|boulevard|lane|ln|dr|drive|ct|court|way|apt|suite|ste|floor|fl|bldg|building|room|rm)\b|\b(?:apt|suite|ste|room|rm|floor|fl|bldg)\s+\d+[A-Za-z]?\b)/iu
+  @watch_zh_address_re ~r/(?:(?:大道|街道|甬道|路|街|巷|弄|胡同).*(?:\p{N}|[一二三四五六七八九十百千万零〇两]+(?:弄|号|室|栋|单元|楼|层))|\p{N}\s*(?:弄|号|室|栋|单元|楼|层)|(?:大道|街道|甬道|路|巷|弄|胡同|大厦|小区|单元)$)/u
+
+  defp address_pattern?(name) when is_binary(name) do
+    Regex.match?(@watch_en_address_re, name) or Regex.match?(@watch_zh_address_re, name)
+  end
+
   defp valid_term?(name, down) do
     len = String.length(name)
     has_han? = Regex.match?(~r/\p{Han}/u, name)
 
     (len >= 3 or (has_han? and len >= 2)) and len <= 48 and
+      not String.contains?(name, ["@", ":", "/"]) and
+      not Regex.match?(~r/\p{N}{5,}/u, name) and
+      not sensitive_numbers?(name) and
+      not credential?(name) and
+      not address_pattern?(name) and
       Regex.match?(~r/^[\p{L}\p{N}][\p{L}\p{N} ._-]{0,47}$/u, name) and
       not Regex.match?(@file_extension_term_re, name) and
       not Regex.match?(@numeric_only_term_re, name) and
@@ -3604,14 +5001,9 @@ defmodule CommaWeb.MemberPortrait do
       |> Enum.take(@max_work_terms)
 
     interest_terms =
-      for %{"kind" => "interest"} = e <- parsed,
-          "term:" <> raw_name <- e["watch"] || [],
-          name = String.trim(raw_name),
-          name != "",
-          not MapSet.member?(excluded, String.downcase("term:" <> name)),
-          uniq: true do
-        name
-      end
+      parsed
+      |> closed_discovery_interests()
+      |> Enum.flat_map(& &1.terms)
       |> Enum.uniq_by(&String.downcase/1)
       |> Enum.take(@max_interest_terms)
 
@@ -3628,9 +5020,131 @@ defmodule CommaWeb.MemberPortrait do
     }
   end
 
+  @doc """
+  Confirmed open-world discovery interests extracted strictly from closed-section
+  portrait statements (or parsed entries), filtered by closed exclusions and
+  unbounded by `targets/1`'s 10-term Gmail cap. Shared by Stage 1 Dreamer and
+  Stage 1.5 Pipeline screening so both stages observe the exact same active set.
+  """
+  def closed_discovery_interests(statements_or_entries) when is_list(statements_or_entries) do
+    parsed =
+      case statements_or_entries do
+        [%{"kind" => _} | _] -> statements_or_entries
+        _ -> entries(statements_or_entries)
+      end
+
+    exclusions = Enum.filter(parsed, &(&1["kind"] == "exclusion"))
+    excluded_terms = exclusion_term_set(exclusions)
+
+    for %{"kind" => "interest"} = e <- parsed,
+        not excluded_by_entries?(e, excluded_terms, exclusions),
+        terms =
+          for(
+            "term:" <> raw <- List.wrap(e["watch"]),
+            t = String.trim(raw),
+            t != "",
+            down = String.downcase(t),
+            valid_term?(t, down),
+            not MapSet.member?(excluded_terms, down),
+            not Enum.any?(exclusions, fn exc ->
+              exc_down = exc["text"] |> to_string() |> String.trim() |> String.downcase()
+
+              exc_down != "" and
+                (Comma.ProactiveText.term_in_text?(down, exc_down, exc_down) or
+                   Comma.ProactiveText.term_in_text?(exc_down, down, down))
+            end),
+            uniq: true,
+            do: t
+          ),
+        terms != [] do
+      %{text: e["text"] || "", terms: terms, seen: e["seen"]}
+    end
+  end
+
+  def closed_discovery_interests(_), do: []
+
+  @doc "Unique active discovery interest terms from closed-section portrait statements."
+  def closed_discovery_interest_terms(statements) do
+    statements
+    |> closed_discovery_interests()
+    |> Enum.flat_map(& &1.terms)
+    |> Enum.uniq_by(&String.downcase/1)
+  end
+
+  @doc """
+  Active primary city from closed-section portrait statements (or parsed entries),
+  re-validated through `normalize_location_name/1` and filtered by closed
+  exclusions so legacy or hand-edited street addresses never reach public search.
+  """
+  def closed_discovery_location(statements_or_entries) when is_list(statements_or_entries) do
+    parsed =
+      case statements_or_entries do
+        [%{"kind" => _} | _] -> statements_or_entries
+        _ -> entries(statements_or_entries)
+      end
+
+    exclusions = Enum.filter(parsed, &(&1["kind"] == "exclusion"))
+    excluded_terms = exclusion_term_set(exclusions)
+
+    case Enum.find(parsed, &(&1["kind"] == "location")) do
+      %{"text" => text} = loc when is_binary(text) ->
+        with {:ok, clean_city} <- normalize_location_name(text),
+             false <-
+               excluded_by_entries?(Map.put(loc, "text", clean_city), excluded_terms, exclusions) do
+          clean_city
+        else
+          _ -> nil
+        end
+
+      _ ->
+        nil
+    end
+  end
+
+  def closed_discovery_location(_), do: nil
+
+  @doc """
+  True when an open-web discovery candidate's city matches the owner's current
+  closed-section `location` (or when the candidate carries no city).
+  """
+  def discovery_location_matches?(candidate_location, closed_statements) do
+    cand = String.trim(to_string(candidate_location || ""))
+
+    if cand == "" do
+      true
+    else
+      case closed_discovery_location(closed_statements) do
+        current when is_binary(current) ->
+          cand_key = normalize_discovery_location_key(cand)
+          clipped_current = Comma.ProactiveText.slice_utf8(current, 80)
+
+          cand_key != "" and
+            cand_key in [
+              normalize_discovery_location_key(current),
+              normalize_discovery_location_key(clipped_current)
+            ]
+
+        _ ->
+          false
+      end
+    end
+  end
+
+  defp normalize_discovery_location_key(text) when is_binary(text) do
+    cleaned =
+      text
+      |> String.replace(@location_outer_punct_re, "")
+      |> String.replace(@location_prefix_re, "")
+      |> String.replace(@location_outer_punct_re, "")
+      |> String.downcase()
+
+    core = String.trim_trailing(cleaned, "市")
+    if core != cleaned and String.length(core) >= 2, do: core, else: cleaned
+  end
+
   defp work_watched_targets(parsed, excluded) do
     for %{"kind" => kind} = e <- parsed,
-        kind not in ~w(exclusion preference interest),
+        kind not in ~w(exclusion preference interest location),
         t <- e["watch"] || [],
         norm = normalize_watch_target(t),
         norm != nil,
@@ -3650,7 +5164,7 @@ defmodule CommaWeb.MemberPortrait do
 
   defp normalize_watch_target("term:" <> raw_name) do
     name = String.trim(raw_name)
-    if name == "", do: nil, else: "term:" <> name
+    if valid_term?(name, String.downcase(name)), do: "term:" <> name
   end
 
   defp normalize_watch_target(target) when is_binary(target) do
@@ -3675,16 +5189,11 @@ defmodule CommaWeb.MemberPortrait do
   def with_targets(source, _targets, _now), do: source
 
   defp targets_for("slack", targets) do
-    case targets["channels"] || [] do
-      [] ->
-        %{}
-
-      channels ->
-        work_terms = Map.get(targets, "work_terms", targets["terms"] || [])
-
-        %{"channels" => channels, "terms" => work_terms}
-        |> Map.reject(fn {_k, v} -> v == [] end)
-    end
+    %{
+      "channels" => Enum.take(targets["channels"] || [], 8),
+      "terms" => targets["work_terms"] || []
+    }
+    |> Map.reject(fn {_k, v} -> v == [] end)
   end
 
   defp targets_for("github", targets),
@@ -3712,7 +5221,7 @@ defmodule CommaWeb.MemberPortrait do
 
     {rest_text, seen, source, watch} =
       case Regex.run(
-             ~r|^(.*) · (\d{4}-\d{2}-\d{2})(?: · source: (https://\S+))?(?: · watch: (.*))?$|u,
+             ~r"^(.*) · (\d{4}-\d{2}-\d{2})(?: · source: (persona|facts|https://\S+))?(?: · watch: (.*))?$"u,
              body
            ) do
         [_, rest, date | parts] ->
@@ -3765,84 +5274,213 @@ defmodule CommaWeb.MemberPortrait do
   end
 
   @doc """
-  The file body with its portrait section replaced by `entries`, in their
-  order, until #{@portrait_bytes} bytes of rendered entry lines (excluding
-  markers). Text outside the section stays; a body without the section gets it
-  at the end.
+  The file body with its portrait section replaced by `entries`, using the same
+  canonical priority order as `build/3` across entry-count and #{@portrait_bytes}-byte
+  budgets. Text outside the section stays; a body without markers gets the
+  section at the end; a malformed/nested marker layout is returned unchanged so
+  handwritten lines are never overwritten.
   """
   def render_note(note, entries, locale) do
-    lines =
-      entries
-      |> Enum.map(fn entry ->
-        source_suffix = if entry["source"], do: " · source: " <> entry["source"], else: ""
+    body = note || ""
 
-        watch_suffix =
-          case Enum.map(entry["watch"] || [], &sanitize_marker_text/1)
-               |> Enum.reject(&(&1 == "")) do
-            [] -> ""
-            targets -> " · watch: " <> Enum.join(targets, ", ")
-          end
+    case inspect_note_sections(body) do
+      %{status: :malformed} ->
+        body
 
-        "- " <>
-          prefix(locale) <>
-          label(entry["kind"], locale) <>
-          ": " <>
-          sanitize_marker_text(entry["text"]) <>
-          " · " <>
-          Date.to_iso8601(entry["seen"]) <>
-          source_suffix <> watch_suffix
-      end)
-      |> Enum.reduce_while({[], @portrait_bytes}, fn line, {kept, budget} ->
-        size = byte_size(line) + 1
+      %{before: before, rest: rest} ->
+        lines =
+          entries
+          |> prioritize_entries()
+          |> Enum.map(fn entry ->
+            source_suffix = if entry["source"], do: " · source: " <> entry["source"], else: ""
 
-        if size > budget,
-          do: {:halt, {kept, budget}},
-          else: {:cont, {[line | kept], budget - size}}
-      end)
-      |> elem(0)
-      |> Enum.reverse()
+            watch_suffix =
+              case Enum.map(entry["watch"] || [], &sanitize_marker_text/1)
+                   |> Enum.reject(&(&1 == "")) do
+                [] -> ""
+                targets -> " · watch: " <> Enum.join(targets, ", ")
+              end
 
-    section = Enum.join([@start_marker | lines] ++ [@end_marker], "\n")
-    {before, _old, rest} = split(note || "")
+            "- " <>
+              prefix(locale) <>
+              label(entry["kind"], locale) <>
+              ": " <>
+              sanitize_marker_text(entry["text"]) <>
+              " · " <>
+              Date.to_iso8601(entry["seen"]) <>
+              source_suffix <> watch_suffix
+          end)
+          |> Enum.reduce({[], @portrait_bytes}, fn line, {kept, budget} ->
+            size = byte_size(line) + 1
 
-    [String.trim_trailing(before), section, String.trim_leading(rest)]
-    |> Enum.reject(&(&1 == ""))
-    |> Enum.join("\n\n")
-    |> Kernel.<>("\n")
+            if size > budget,
+              do: {kept, budget},
+              else: {[line | kept], budget - size}
+          end)
+          |> elem(0)
+          |> Enum.reverse()
+
+        section = Enum.join([@start_marker | lines] ++ [@end_marker], "\n")
+
+        [String.trim_trailing(before), section, String.trim_leading(rest)]
+        |> Enum.reject(&(&1 == ""))
+        |> Enum.join("\n\n")
+        |> Kernel.<>("\n")
+    end
   end
 
   @doc "Keeps hand-written memory outside the generated portrait before indexing."
-  def research_text(@path, note) do
-    {before, _portrait, rest} = split(note)
-    if rest == "", do: before, else: before <> "\n" <> research_text(@path, rest)
+  def research_text(@path, note) when is_binary(note) do
+    %{outside_chunks: chunks} = inspect_note_sections(note)
+    chunks |> Enum.reject(&(&1 == "")) |> Enum.join("\n")
   end
 
   def research_text(_path, note), do: note
 
-  # Match only complete marker lines. A truncated write owns only its entry lines.
-  @header ~r/^<!-- comma:portrait(?::[^>\r\n]*)? -->\r?$/m
-  @footer ~r/^<!-- \/comma:portrait -->\r?$/m
-  defp split(note) do
-    case String.split(note, @header, parts: 2) do
-      [before, tail] ->
-        case String.split(tail, @footer, parts: 2) do
-          [section, rest] ->
-            {before, section, rest}
+  @header_line_re ~r/\A<!-- comma:portrait(?::[^>\r\n]*)? -->\r?\z/
+  @footer_line_re ~r/\A<!-- \/comma:portrait -->\r?\z/
 
-          [section] ->
-            {entries, rest} =
-              section
-              |> String.split("\n")
-              |> Enum.split_while(
-                &(&1 == "" or String.starts_with?(&1, ["- About you · ", "- 关于你 · "]))
-              )
+  # Single fence-aware marker classifier shared by reading, writing, and indexing.
+  # Only one clean `header..footer` pair is `:closed`; nested/duplicate/stray markers
+  # are `:malformed` so neither discovery nor `render_note/3` acts on ambiguous spans.
+  defp inspect_note_sections(note) when is_binary(note) do
+    lines = String.split(note, "\n")
 
-            {before, Enum.join(entries, "\n"), Enum.join(rest, "\n")}
+    {headers_rev, footers_rev, _h_count, _f_count, malformed_inner?, final_fence} =
+      lines
+      |> Enum.with_index()
+      |> Enum.reduce({[], [], 0, 0, false, nil}, fn {line, idx}, {hs, fs, hc, fc, bad?, fence} ->
+        trimmed = String.trim(line)
+
+        cond do
+          fence != nil ->
+            next_fence = if closing_fence?(trimmed, fence), do: nil, else: fence
+            {hs, fs, hc, fc, bad?, next_fence}
+
+          opened = fence_open(trimmed) ->
+            {hs, fs, hc, fc, bad?, opened}
+
+          Regex.match?(@header_line_re, line) ->
+            {[idx | hs], fs, hc + 1, fc, bad?, nil}
+
+          Regex.match?(@footer_line_re, line) ->
+            {hs, [idx | fs], hc, fc + 1, bad?, nil}
+
+          hc > fc and
+              (String.contains?(line, "<!-- comma:portrait") or
+                 String.contains?(line, "<!-- /comma:portrait")) ->
+            {hs, fs, hc, fc, true, nil}
+
+          true ->
+            {hs, fs, hc, fc, bad?, nil}
         end
+      end)
 
-      [before] ->
-        {before, "", ""}
+    headers = Enum.reverse(headers_rev)
+    footers = Enum.reverse(footers_rev)
+
+    cond do
+      final_fence != nil or malformed_inner? ->
+        %{
+          status: :malformed,
+          before: note,
+          section: "",
+          rest: "",
+          outside_chunks: malformed_outside_chunks(lines)
+        }
+
+      headers == [] and footers == [] ->
+        %{status: :none, before: note, section: "", rest: "", outside_chunks: [note]}
+
+      match?([_], headers) and match?([_], footers) and hd(headers) < hd(footers) ->
+        [h] = headers
+        [f] = footers
+        before = lines |> Enum.slice(0, h) |> Enum.join("\n")
+        section = lines |> Enum.slice((h + 1)..(f - 1)//1) |> Enum.join("\n")
+        rest = lines |> Enum.drop(f + 1) |> Enum.join("\n")
+
+        %{
+          status: :closed,
+          before: before,
+          section: section,
+          rest: rest,
+          outside_chunks: [before, rest]
+        }
+
+      match?([_], headers) and footers == [] ->
+        [h] = headers
+        before = lines |> Enum.slice(0, h) |> Enum.join("\n")
+
+        {entries, tail} =
+          lines
+          |> Enum.drop(h + 1)
+          |> Enum.split_while(
+            &(&1 == "" or String.starts_with?(&1, ["- About you · ", "- 关于你 · "]))
+          )
+
+        section = Enum.join(entries, "\n")
+        rest = Enum.join(tail, "\n")
+
+        %{
+          status: :truncated,
+          before: before,
+          section: section,
+          rest: rest,
+          outside_chunks: [before, rest]
+        }
+
+      true ->
+        %{
+          status: :malformed,
+          before: note,
+          section: "",
+          rest: "",
+          outside_chunks: malformed_outside_chunks(lines)
+        }
     end
+  end
+
+  defp inspect_note_sections(_note),
+    do: %{status: :none, before: "", section: "", rest: "", outside_chunks: []}
+
+  defp malformed_outside_chunks(lines) do
+    {chunks_rev, cur_rev, _depth, _fence} =
+      Enum.reduce(lines, {[], [], 0, nil}, fn line, {chunks, cur, depth, fence} ->
+        trimmed = String.trim(line)
+
+        cond do
+          fence != nil ->
+            next_fence = if closing_fence?(trimmed, fence), do: nil, else: fence
+            next_cur = if depth == 0, do: [line | cur], else: cur
+            {chunks, next_cur, depth, next_fence}
+
+          opened = fence_open(trimmed) ->
+            next_cur = if depth == 0, do: [line | cur], else: cur
+            {chunks, next_cur, depth, opened}
+
+          Regex.match?(@header_line_re, line) ->
+            chunks =
+              if cur == [], do: chunks, else: [cur |> Enum.reverse() |> Enum.join("\n") | chunks]
+
+            {chunks, [], depth + 1, nil}
+
+          Regex.match?(@footer_line_re, line) ->
+            {chunks, [], max(depth - 1, 0), nil}
+
+          depth == 0 ->
+            {chunks, [line | cur], 0, nil}
+
+          true ->
+            {chunks, cur, depth, nil}
+        end
+      end)
+
+    final =
+      if cur_rev == [],
+        do: chunks_rev,
+        else: [cur_rev |> Enum.reverse() |> Enum.join("\n") | chunks_rev]
+
+    Enum.reverse(final)
   end
 
   defp sanitize_marker_text(text) when is_binary(text) do
@@ -3878,16 +5516,25 @@ defmodule CommaWeb.MemberPortrait do
   end
 
   def statements(note) when is_binary(note) do
-    {before, section, rest} = split(note)
+    %{status: status, section: section, outside_chunks: chunks} = inspect_note_sections(note)
+    {outside_lines, _truncated?} = parse_outside_chunks(chunks, include_heading: false)
 
-    lines = fn text ->
-      text
-      |> String.split("\n")
-      |> Enum.map(&(&1 |> String.trim() |> String.replace_prefix("- ", "")))
-      |> Enum.reject(&(&1 == "" or String.starts_with?(&1, ["<!--", "#"])))
-    end
+    closed_stmts =
+      case status do
+        :closed ->
+          active_closed_section_statements(note)
 
-    Enum.map(lines.(section) ++ lines.(before <> "\n" <> rest), &%{"text" => &1})
+        :truncated ->
+          section
+          |> parse_closed_lines()
+          |> Enum.map(&%{"text" => &1})
+          |> reconcile_snapshot_statements(note)
+
+        _ ->
+          []
+      end
+
+    closed_stmts ++ Enum.map(outside_lines, &%{"text" => &1})
   end
 
   def statements(_other), do: []

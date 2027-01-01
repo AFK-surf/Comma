@@ -9,9 +9,6 @@ defmodule SalixAnalytics.SlackSemanticIndex do
 
   require Logger
 
-  @source_path Path.expand("../../priv/slack_semantic/source.sql", __DIR__)
-  @external_resource @source_path
-  @source File.read!(@source_path)
   @max_body 2 * 1024 * 1024
 
   # runtime.exs supplies the existing COMMA_ENVIRONMENT; no JSON activation field.
@@ -65,9 +62,6 @@ defmodule SalixAnalytics.SlackSemanticIndex do
   end
 
   defp config, do: SystemsRuntime.get_env(:salix_analytics, :slack_semantic_search, [])
-
-  @doc false
-  def source_sql(database), do: String.replace(@source, "{{database}}", database)
 
   @doc false
   def query(sql, params, limit, budget \\ []) do
@@ -194,14 +188,6 @@ defmodule SalixAnalytics.SlackSemanticIndex do
   end
 
   @doc false
-  def source_document(scope, timestamp) do
-    {ch, database} = database_config()
-
-    sql = "SELECT * FROM (#{source_sql(database)}) WHERE NOT deleted LIMIT 1 FORMAT JSONEachRow"
-    read_rows(ch, sql, scope_params(scope, timestamp, timestamp + 1), 1)
-  end
-
-  @doc false
   def media(path, mime, opts \\ []) do
     cancelled = Keyword.get(opts, :cancelled, fn -> false end)
 
@@ -300,25 +286,30 @@ defmodule SalixAnalytics.SlackSemanticIndex do
     ]
   end
 
-  defp read_rows(ch, sql, params, count, budget \\ []) do
-    settings = [
-      output_format_json_quote_64bit_integers: 0,
-      join_use_nulls: 0,
-      max_rows_to_read: Keyword.get(budget, :max_rows_to_read, 65_536),
-      max_bytes_to_read: Keyword.get(budget, :max_bytes_to_read, 64 * 1024 * 1024),
-      max_memory_usage: Keyword.get(budget, :max_memory_usage, 128 * 1024 * 1024),
-      max_execution_time: Keyword.get(budget, :max_execution_time, 2),
-      max_threads: Keyword.get(budget, :max_threads, 1),
-      # Canonical/legacy month keys and the independent search's tenant
-      # bucket are immutable. Versions cannot cross these partitions.
-      # This lets FINAL prune irrelevant months before enforcing row limits.
-      do_not_merge_across_partitions_select_final: 1,
-      max_result_rows: Keyword.get(budget, :max_result_rows, 40),
-      max_result_bytes: @max_body,
-      read_overflow_mode: "throw",
-      result_overflow_mode: "throw",
-      timeout_overflow_mode: "throw"
-    ]
+  defp read_rows(ch, sql, params, count, budget) do
+    settings =
+      [
+        output_format_json_quote_64bit_integers: 0,
+        join_use_nulls: 0,
+        max_rows_to_read: Keyword.get(budget, :max_rows_to_read, 65_536),
+        max_bytes_to_read: Keyword.get(budget, :max_bytes_to_read, 64 * 1024 * 1024),
+        max_memory_usage: Keyword.get(budget, :max_memory_usage, 128 * 1024 * 1024),
+        max_execution_time: Keyword.get(budget, :max_execution_time, 2),
+        max_threads: Keyword.get(budget, :max_threads, 1),
+        # Canonical/legacy month keys and the independent search's tenant
+        # bucket are immutable. Versions cannot cross these partitions.
+        # This lets FINAL prune irrelevant months before enforcing row limits.
+        do_not_merge_across_partitions_select_final: 1,
+        max_result_rows: Keyword.get(budget, :max_result_rows, 40),
+        max_result_bytes: @max_body,
+        read_overflow_mode: "throw",
+        result_overflow_mode: "throw",
+        timeout_overflow_mode: "throw"
+      ] ++
+        case Keyword.fetch(budget, :max_block_size) do
+          {:ok, size} when is_integer(size) and size > 0 -> [max_block_size: size]
+          _ -> []
+        end
 
     request_opts =
       if Keyword.get(budget, :multipart_params, false) do

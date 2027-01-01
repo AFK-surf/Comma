@@ -428,6 +428,9 @@ pub enum Effect {
   DismissCreditWarning
   // Watch (true) or unwatch (false) workspace credit warnings in core (`useCreditWarning.ts`).
   WatchCreditWarning(Bool)
+  // The workspace's provider warning read, unless it was within so many ms; its notice closed (useProviderWarning.ts).
+  ReadProviderWarning(Int64)
+  DismissProviderWarning(String, String)
   // What the Mac apps ask of the host (mac_apps.pion).
   MacApps(MacAppsFx)
   // What Blender asks of the host and the bridge (blender.pion).
@@ -725,6 +728,9 @@ pub enum AppAction {
   CloseNewTask
   NewTaskType(String)
   NewTaskSubmit
+  NewTaskPreparing(Bool)
+  NewTaskClipWaiting(Bool)
+  NewTaskCancelAwaited
   NewTaskStarted(String, String)
   NewTaskFailed(String, String)
   // What the New task window makes ("task", "request" or "together": its title's chip); a request's recipient (its
@@ -956,9 +962,13 @@ pub struct AppModel {
   // The workspace worked in is a Team Workspace (`AppAction::WorkspaceKind`).
   workspace_team : signals::Signal[Bool]
   // The workspace worked in may use this computer's Drive (`AppAction::WorkspaceKind`, the core's
-  // `workspace_local_drive`): a person's own workspace; a guest's or a Team Workspace's Drive has no node, nor has one
-  // not listed yet (the app's start, after signing out or a switch, until the core says).
+  // `workspace_local_drive` / `workspace_uses_local_drive`): a person's own workspace; a guest's or a Team
+  // Workspace's Drive has no node, nor has one not listed yet or before the local daemon's identity is observed.
   workspace_local_drive : signals::Signal[Bool]
+  // Control/status-plane gate for projecting `ui.drive_local` and `SynchLife::Seen` (`Core::workspace_shows_local_drive`):
+  // stays true during eligible cold start / NodeUnavailable so status banners remain visible while data-plane
+  // `workspace_local_drive` stays fail-closed.
+  workspace_shows_local_node : signals::Signal[Bool]
   // The host's local Drive node as it last said it (its state, its spaces and files): shown only where the workspace
   // may use it (drive/index.ts:278-281: otherwise `#useNode` false and `status: "off"`).
   local_drive_said : signals::Ref[Option[(DriveLocalState, Array[DriveSpace], Array[DriveFile])]]
@@ -1162,6 +1172,9 @@ pub struct AppModel {
   new_task_models : signals::Signal[Array[NewTaskModel]]
   // (none of them read yet: the model chip spins in place of its mark, NewStationTaskDialog.tsx PropertyChip `loading`)
   new_task_models_loading : signals::Signal[Bool]
+  pub new_task_preparing : signals::Signal[Bool]
+  pub new_task_clip_waiting : signals::Signal[Bool]
+  pub new_task_awaiting_uploads : signals::Signal[Bool]
   new_task_pending : signals::Signal[Array[NewTaskPending]]
   // (the run chosen for a coding sandbox, its key ("" none: the first), and its reasoning effort ("" its default))
   new_task_sandbox_run : signals::Signal[(String, String)]
@@ -1317,6 +1330,7 @@ pub fn AppModel::new(
     asks: signals::signal([]),
     workspace_team: signals::signal(false),
     workspace_local_drive: signals::signal(local_drive),
+    workspace_shows_local_node: signals::signal(local_drive),
     local_drive_said: signals::ref_new(None),
     local_drive_ver: signals::ref_new(0),
     hosted_drive_said: signals::ref_new((spaces.copy(), files)),
@@ -1438,6 +1452,9 @@ pub fn AppModel::new(
     new_task_cloud_effort: signals::signal(""),
     new_task_models: signals::signal([]),
     new_task_models_loading: signals::signal(false),
+    new_task_preparing: signals::signal(false),
+    new_task_clip_waiting: signals::signal(false),
+    new_task_awaiting_uploads: signals::signal(false),
     new_task_pending: signals::signal([]),
     new_task_sandbox_run: signals::signal(("", "")),
     new_task_stays: false,
@@ -2879,6 +2896,7 @@ fn AppModel::apply(self : AppModel, a : AppAction) -> Array[Effect] {
       self.doc_pictures.clear()
       self.mac.forget(true)
       self.quick_chat.forget()
+      self.provider_notice_gone()
       self.rich.forget()
       self.tasks_known = false
       self.landing = false
@@ -2905,6 +2923,9 @@ fn AppModel::apply(self : AppModel, a : AppAction) -> Array[Effect] {
       self.palette.set(None)
       self.new_task.set(None)
       self.new_task_open.set(false)
+      self.new_task_preparing.set(false)
+      self.new_task_clip_waiting.set(false)
+      self.new_task_awaiting_uploads.set(false)
       self.new_task_pending.set([])
       self.new_task_models.set([])
       self.task_run_models.set(task_run_models_none)
@@ -2931,6 +2952,7 @@ fn AppModel::apply(self : AppModel, a : AppAction) -> Array[Effect] {
       self.workspace_team.set(false)
       // (no grant until the core lists the workspace: the node's state shown off with it)
       self.workspace_local_drive.set(false)
+      self.workspace_shows_local_node.set(false)
       self.ui.drive_local.set(drive_local_off())
       self.hosted_drive_said.v = ([], [])
       self.spaces.clear()
@@ -3013,10 +3035,22 @@ fn AppModel::apply(self : AppModel, a : AppAction) -> Array[Effect] {
       self.dictation_dropped(fx)
       self.more.forget(false)
       self.mac.forget(false)
+      self.provider_notice_gone()
       self.rich.forget()
       self.new_task_models.set([])
       self.task_run_models.set(task_run_models_none)
       self.new_task_models_loading.set(false)
+      let was_awaiting = signals::untracked(fn() { self.new_task_awaiting_uploads.get() })
+      self.new_task_preparing.set(false)
+      self.new_task_clip_waiting.set(false)
+      self.new_task_awaiting_uploads.set(false)
+      if was_awaiting {
+        match signals::untracked(fn() { self.new_task.get() }) {
+          Some(d) if d.stage == NewTaskStage::NewTaskStarting =>
+            self.new_task.set(Some(NewTaskDraft::{ ..d, stage: NewTaskStage::NewTaskEditing }))
+          _ => ()
+        }
+      }
       self.new_task_stillfail_models.set([])
       self.new_task_cloud_effort.set("")
       self.station_choices.clear()
@@ -3037,6 +3071,7 @@ fn AppModel::apply(self : AppModel, a : AppAction) -> Array[Effect] {
       self.workspace_team.set(false)
       // (no grant until the core lists the workspace: the node's state shown off with it)
       self.workspace_local_drive.set(false)
+      self.workspace_shows_local_node.set(false)
       self.ui.drive_local.set(drive_local_off())
       self.hosted_drive_said.v = ([], [])
       self.spaces.clear()
@@ -3470,8 +3505,15 @@ fn AppModel::apply(self : AppModel, a : AppAction) -> Array[Effect] {
       if signals::untracked(fn() { self.workspace_team.get() }) != team {
         self.workspace_team.set(team)
       }
-      if signals::untracked(fn() { self.workspace_local_drive.get() }) != local_drive {
+      let prev_local = signals::untracked(fn() { self.workspace_local_drive.get() })
+      let prev_shown = signals::untracked(fn() { self.workspace_shows_local_node.get() })
+      if prev_local != local_drive {
         self.workspace_local_drive.set(local_drive)
+      }
+      if prev_shown != local_drive {
+        self.workspace_shows_local_node.set(local_drive)
+      }
+      if prev_local != local_drive {
         // (the node's spaces and state go with a workspace that may not use it and come back with one that may:
         // drive/index.ts:787-790)
         match self.local_drive_said.v {
@@ -3479,7 +3521,18 @@ fn AppModel::apply(self : AppModel, a : AppAction) -> Array[Effect] {
             self.show_drive()
             self.ui.drive_local.set(if local_drive { state } else { drive_local_off() })
           }
-          None => ()
+          None =>
+            if !local_drive && signals::untracked(fn() { self.ui.drive_local.get() }) != drive_local_off() {
+              self.ui.drive_local.set(drive_local_off())
+            }
+        }
+      } else if prev_shown != local_drive {
+        let shown = match self.local_drive_said.v {
+          Some((state, _, _)) if local_drive => state
+          _ => drive_local_off()
+        }
+        if signals::untracked(fn() { self.ui.drive_local.get() }) != shown {
+          self.ui.drive_local.set(shown)
         }
       }
       none
@@ -4076,6 +4129,9 @@ fn AppModel::apply(self : AppModel, a : AppAction) -> Array[Effect] {
         model: None,
       }))
       self.new_task_open.set(true)
+      self.new_task_preparing.set(false)
+      self.new_task_clip_waiting.set(false)
+      self.new_task_awaiting_uploads.set(false)
       self.new_task_kept.set(None)
       self.new_task_remembered_place_holds_for.set("")
       self.new_task_computer.set(new_task_computer_none)
@@ -4103,6 +4159,9 @@ fn AppModel::apply(self : AppModel, a : AppAction) -> Array[Effect] {
         model: None,
       }))
       self.new_task_open.set(true)
+      self.new_task_preparing.set(false)
+      self.new_task_clip_waiting.set(false)
+      self.new_task_awaiting_uploads.set(false)
       none
     }
     AppAction::CloseNewTask => {
@@ -4114,6 +4173,9 @@ fn AppModel::apply(self : AppModel, a : AppAction) -> Array[Effect] {
       self.new_task_auto_computer = ""
       self.new_task_exhausted_to_cloud = false
       self.new_task_exhausted_auto.clear()
+      self.new_task_preparing.set(false)
+      self.new_task_clip_waiting.set(false)
+      self.new_task_awaiting_uploads.set(false)
       self.new_task_open.set(false)
       // (its files go with the window)
       self.let_go_new_task_files()
@@ -4123,12 +4185,37 @@ fn AppModel::apply(self : AppModel, a : AppAction) -> Array[Effect] {
         Some(d) =>
           if d.stage != NewTaskStage::NewTaskStarting {
             self.new_task.set(Some(NewTaskDraft::{ ..d, text, stage: NewTaskStage::NewTaskEditing }))
+          } else if signals::untracked(fn() { self.new_task_awaiting_uploads.get() }) {
+            self.new_task.set(Some(NewTaskDraft::{ ..d, text }))
           }
         None => ()
       }
       none
     }
     AppAction::NewTaskSubmit => self.submit_new_task()
+    AppAction::NewTaskPreparing(on) => {
+      if signals::untracked(fn() { self.new_task_preparing.get() }) != on {
+        self.new_task_preparing.set(on)
+      }
+      self.settle_awaited_new_task()
+    }
+    AppAction::NewTaskClipWaiting(on) => {
+      if signals::untracked(fn() { self.new_task_clip_waiting.get() }) != on {
+        self.new_task_clip_waiting.set(on)
+      }
+      self.settle_awaited_new_task()
+    }
+    AppAction::NewTaskCancelAwaited => {
+      if signals::untracked(fn() { self.new_task_awaiting_uploads.get() }) {
+        self.new_task_awaiting_uploads.set(false)
+        match signals::untracked(fn() { self.new_task.get() }) {
+          Some(d) if d.stage == NewTaskStage::NewTaskStarting =>
+            self.new_task.set(Some(NewTaskDraft::{ ..d, stage: NewTaskStage::NewTaskEditing }))
+          _ => ()
+        }
+      }
+      none
+    }
     AppAction::NewTaskStarted(key, conv) => self.new_task_made(key, conv)
     AppAction::NewTaskFailed(key, why) => self.new_task_refused(key, why)
     AppAction::NewTaskChoices(on) => self.new_task_choices(on)

@@ -220,7 +220,10 @@ defmodule SalixIM.TaskModelSelection do
           Enum.map(participants, fn participant ->
             if participant["agent_id"] == worker_id and
                  SalixIM.TaskSessionSlots.primary_worker?(participant),
-               do: put_in(participant, ["payload", "session_model"], model),
+               do:
+                 participant
+                 |> put_in(["payload", "session_model"], model)
+                 |> put_in(["payload", "session_model_explicit"], true),
                else: participant
           end)
         end)
@@ -298,27 +301,35 @@ defmodule SalixIM.TaskModelSelection do
   """
   def configure_ingress(spec, group, task_model, content) do
     with nil <- effective(group["task_model_selection"]),
-         true <- task_model == @builtin,
          %{} = policy <- platform_policy(group) do
-      worker =
-        Enum.find(
-          spec["conversation"]["participants"],
-          &(&1["agent_id"] == spec["worker_agent_id"])
-        )
+      case resolve_routing_model(task_model) do
+        {:ok, model} when model == @builtin ->
+          worker =
+            Enum.find(
+              spec["conversation"]["participants"],
+              &(&1["agent_id"] == spec["worker_agent_id"])
+            )
 
-      case worker do
-        %{"payload" => %{"session_id" => session_id}}
-        when is_binary(session_id) and session_id != "" ->
-          context = %{
-            "agent_id" => worker["agent_id"],
-            "session_id" => session_id,
-            "billing_context" => worker["delivery_billing_context"] || %{}
-          }
+          case worker do
+            %{"payload" => %{"session_id" => session_id}}
+            when is_binary(session_id) and session_id != "" ->
+              context = %{
+                "agent_id" => worker["agent_id"],
+                "session_id" => session_id,
+                "billing_context" => worker["delivery_billing_context"] || %{}
+              }
 
-          {:ok, put_selection(spec, policy, content, context, group, "platform")}
+              {:ok, put_selection(spec, policy, content, context, group, "platform")}
 
-        _ ->
-          {:error, {:bad_request, "Task model selection requires a Worker Session"}}
+            _ ->
+              {:error, {:bad_request, "Task model selection requires a Worker Session"}}
+          end
+
+        {:ok, _other_model} ->
+          {:ok, spec}
+
+        {:error, _reason} = error ->
+          error
       end
     else
       _ -> {:ok, spec}
@@ -327,19 +338,32 @@ defmodule SalixIM.TaskModelSelection do
 
   # The platform route table cut to the hosted model allowance of the
   # Group's billing account (`TaskCreate.govern_platform_routing/2`).
-  defp configure_platform(spec, group, attrs, delegator_id, task_model)
-       when task_model == @builtin do
+  defp configure_platform(spec, group, attrs, delegator_id, task_model) do
     case platform_policy(group) do
       nil ->
         {:ok, spec}
 
       policy ->
-        with {:ok, context} <- decision_context(spec, attrs, delegator_id),
-             do: {:ok, put_selection(spec, policy, attrs["content"], context, group, "platform")}
+        case resolve_routing_model(task_model) do
+          {:ok, model} when model == @builtin ->
+            with {:ok, context} <- decision_context(spec, attrs, delegator_id),
+                 do:
+                   {:ok,
+                    put_selection(spec, policy, attrs["content"], context, group, "platform")}
+
+          {:ok, _other_model} ->
+            {:ok, spec}
+
+          {:error, _reason} = error ->
+            error
+        end
     end
   end
 
-  defp configure_platform(spec, _group, _attrs, _delegator_id, _task_model), do: {:ok, spec}
+  defp resolve_routing_model(fun) when is_function(fun, 0), do: fun.()
+  defp resolve_routing_model({:ok, _model} = result), do: result
+  defp resolve_routing_model({:error, _reason} = error), do: error
+  defp resolve_routing_model(model), do: {:ok, model}
 
   # An active, well-formed platform route table, or nil.
   defp platform_policy do

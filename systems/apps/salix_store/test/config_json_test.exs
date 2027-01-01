@@ -146,7 +146,11 @@ defmodule SalixStore.ConfigJsonTest do
           {"maps a complete integration config and normalizes the origin",
            "https://sync.example.test/", "https://sync.example.test"},
           {"allows HTTP only for loopback development origins", "http://127.0.0.1:4400/",
-           "http://127.0.0.1:4400"}
+           "http://127.0.0.1:4400"},
+          {"allows HTTP for localhost development origins", "http://localhost:4400/",
+           "http://localhost:4400"},
+          {"allows HTTP for IPv6 loopback development origins", "http://[::1]:4400/",
+           "http://[::1]:4400"}
         ] do
       test name do
         secret = String.duplicate("s", 32)

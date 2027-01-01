@@ -292,6 +292,33 @@ defmodule SalixAgent.AgentControl do
     end
   end
 
+  @doc "Batch-read valid persisted agent records for `agent_ids` in `tenant_id`/`group_id`."
+  def get_records(tenant_id, group_id, agent_ids)
+      when is_binary(tenant_id) and is_binary(group_id) and is_list(agent_ids) do
+    valid_ids =
+      agent_ids
+      |> Enum.filter(&Ids.valid_agent_id?/1)
+      |> Enum.uniq()
+
+    if valid_ids == [] do
+      {:ok, %{}}
+    else
+      with {:ok, raw_map} <- AgentPGStore.read_configs_by_ids(tenant_id, group_id, valid_ids) do
+        {:ok,
+         Enum.reduce(raw_map, %{}, fn {agent_id, rec}, acc ->
+           if valid_record?(agent_id, rec) and rec["tenant_id"] == tenant_id and
+                rec["group_id"] == group_id do
+             Map.put(acc, agent_id, rec)
+           else
+             acc
+           end
+         end)}
+      end
+    end
+  end
+
+  def get_records(_tenant_id, _group_id, _agent_ids), do: {:ok, %{}}
+
   @doc """
   Returns whether a control record is archived.
 

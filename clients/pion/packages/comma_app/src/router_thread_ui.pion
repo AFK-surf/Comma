@@ -348,22 +348,137 @@ pub fn router_thread_pane(
     let body_ref : signals::Ref[Option[view::View]] = signals::ref_new(None)
     let follow = signals::ref_new(true)
     let reach_was = signals::ref_new(0.0)
+    let drawn_was = signals::ref_new(0.0)
+    let settled : signals::Signal[Bool] = signals::signal(false)
+    let root_was = signals::ref_new("")
+    let first_reply_was = signals::ref_new("")
+    let prepend_anchor : signals::Ref[Option[(String, Double)]] = signals::ref_new(None)
+    let wait_body_h : signals::Ref[Option[() -> Unit]] = signals::ref_new(None)
+    let clear_wait_body_h = fn() {
+      match wait_body_h.v {
+        Some(stop) => {
+          wait_body_h.v = None
+          stop()
+        }
+        None => ()
+      }
+    }
     let _ = pane.box(fn(body : view::View) -> Unit {
       let _ = body.fill().min_height(view::Live::Is(Some(0.0)))
+      let _ = body.owns(fn() {
+        clear_wait_body_h()
+        body_ref.v = None
+        row_views.clear()
+      })
       body_ref.v = Some(body)
-      body.reacts(fn() { sc.reach() }, fn(r : Double) {
-        // (opens at its latest reply with no motion; keeps its place as older replies load above; follows new replies
-        // while the reader is at the end)
-        if follow.v || reach_was.v - sc.at(body.tree) <= 24.0 {
+      let finish_settle = fn() {
+        guard body_ref.v is Some(b) && b.alive() && b.rect().3 > 0.0 else { return }
+        if settled.untracked() { return }
+        let ready = match m.rt.pane.untracked() {
+          Some(p) if p.root_id == signals::untracked(shown_root) =>
+            p.status != "error" && p.status != "not-found" && !(p.root is None && p.status == "loading")
+          _ => false
+        }
+        if !ready { return }
+        clear_wait_body_h()
+        let r = sc.most()
+        if follow.v {
           sc.put(r)
-        } else {
-          sc.grew_above(r - reach_was.v)
         }
         reach_was.v = r
+        drawn_was.v = sc.at(b.tree)
+        prepend_anchor.v = None
+        settled.set(true)
+      }
+      let settle_ready = fn() {
+        guard body_ref.v is Some(b) && b.alive() else { return }
+        if settled.untracked() { return }
+        let ready = match m.rt.pane.untracked() {
+          Some(p) if p.root_id == signals::untracked(shown_root) =>
+            p.status != "error" && p.status != "not-found" && !(p.root is None && p.status == "loading")
+          _ => false
+        }
+        if !ready { return }
+        if b.rect().3 <= 0.0 {
+          if wait_body_h.v is None {
+            wait_body_h.v = Some(b.on_layout(fn(_x : Double, _y : Double, _w : Double, h : Double) {
+              if h > 0.0 {
+                clear_wait_body_h()
+                if body_ref.v is Some(bv) && bv.alive() {
+                  let _ = bv.after_layout(finish_settle)
+                }
+              }
+            }))
+          }
+          return
+        }
+        finish_settle()
+      }
+      // Registered before scroll_area_node so old row_views still hold the previous frame's laid-out rects on prepend.
+      body.reacts(fn() {
+        let root = shown_root()
+        let first_id = match m.rt.pane.get() {
+          Some(p) if p.root_id == root => if p.replies.length() > 0 { p.replies[0].id } else { "" }
+          _ => ""
+        }
+        (root, first_id)
+      }, fn(cur : (String, String)) {
+        let (root, first_id) = cur
+        if root != root_was.v {
+          clear_wait_body_h()
+          root_was.v = root
+          follow.v = true
+          reach_was.v = 0.0
+          drawn_was.v = 0.0
+          settled.set(false)
+          first_reply_was.v = first_id
+          prepend_anchor.v = None
+          let _ = body.after_layout(settle_ready)
+          return
+        }
+        if settled.untracked() && !follow.v && first_id != "" && first_reply_was.v != "" && first_id != first_reply_was.v {
+          let prev_id = first_reply_was.v
+          let mut prev_still_present = false
+          match m.rt.pane.untracked() {
+            Some(p) if p.root_id == root => {
+              for x in p.replies {
+                if x.id == prev_id {
+                  prev_still_present = true
+                  break
+                }
+              }
+            }
+            _ => ()
+          }
+          if prev_still_present {
+            match (row_views.get(prev_id), body_ref.v) {
+              (Some(rv), Some(bv)) if rv.alive() && bv.alive() => {
+                let (_, ry, _, rh) = rv.rect()
+                let (_, by, _, bh) = bv.rect()
+                // Only anchor when the insertion point is above the viewport bottom; if a tall root fills the viewport
+                // above the first reply, prepending below it must not pull the root upward.
+                if bh > 0.0 && rh > 0.0 && ry < by + bh - 0.5 {
+                  prepend_anchor.v = Some((prev_id, (ry - by) + sc.at(bv.tree)))
+                }
+              }
+              _ => ()
+            }
+          }
+        }
+        if first_id != "" {
+          first_reply_was.v = first_id
+        }
       })
-      body.reacts(shown_root, fn(_r : String) {
-        follow.v = true
-      })
+      body.reacts(fn() { sc.reach() }, fn(r : Double) {
+        if !settled.untracked() { return }
+        if r != reach_was.v {
+          reach_was.v = r
+          if follow.v && prepend_anchor.v is None {
+            sc.put(r)
+            drawn_was.v = sc.at(body.tree)
+          }
+        }
+      }, at_start=false)
       let _ = comma_ui::scroll_area_node(body, fn(s : view::View) {
         let _ = s.min_height(view::Live::Is(Some(0.0))).grow(view::Live::Is(1.0)).padding(view::Live::Is((comma_tokens::space_xl, comma_tokens::space_xl, comma_tokens::space_xl, comma_tokens::space_lg)))
         s.switch_by(fn() {
@@ -425,7 +540,7 @@ pub fn router_thread_pane(
             }
           }, fn(o : view::View) -> Unit {
             let _ = o.lines_up(view::Live::Is(Some(view::Along::Middle)))
-            o.reacts(fn() { sc.at(o.tree) < 240.0 }, fn(near : Bool) -> Unit {
+            o.reacts(fn() { settled.get() && sc.drawn(o.tree) < 240.0 }, fn(near : Bool) -> Unit {
               if near {
                 m.act(comma_app_state::AppAction::RouterThreads(comma_app_state::RtAct::LoadOlder))
               }
@@ -444,6 +559,23 @@ pub fn router_thread_pane(
               let id = x.id
               thread_row(list, m, x, last, fn() { highlight.get() == id }, rows=row_views)
             }
+            let _ = list.after_layout(fn() {
+              guard prepend_anchor.v is Some((aid, old_off)) else { return }
+              prepend_anchor.v = None
+              if follow.v { return }
+              match (row_views.get(aid), body_ref.v) {
+                (Some(rv), Some(bv)) if rv.alive() && bv.alive() => {
+                  let new_off = (rv.rect().1 - bv.rect().1) + sc.at(bv.tree)
+                  let delta = new_off - old_off
+                  if delta.abs() > 0.01 {
+                    sc.grew_above(delta)
+                    drawn_was.v = sc.at(bv.tree)
+                    reach_was.v = sc.most()
+                  }
+                }
+                _ => ()
+              }
+            })
           })
           // (the reply the Router is writing now)
           col.switch_by(fn() {
@@ -457,10 +589,23 @@ pub fn router_thread_pane(
               None => ()
             }
           })
+          let _ = col.after_layout(settle_ready)
         })
       }, label=msg("router_thread_region"), scroll=sc)
-      body.reacts(fn() { sc.at(body.tree) }, fn(at : Double) {
-        follow.v = sc.reach() - at < 24.0
+      body.reacts(fn() { sc.drawn(body.tree) }, fn(at : Double) {
+        if settled.untracked() {
+          let rem = sc.reach() - at
+          follow.v = if rem <= 1.0 {
+            true
+          } else if rem >= 24.0 || at < drawn_was.v - 0.01 {
+            false
+          } else if at > drawn_was.v + 0.01 {
+            true
+          } else {
+            follow.v
+          }
+          drawn_was.v = at
+        }
       }, at_start=false)
     })
     // (a message a link named: scrolled to and marked for a moment)

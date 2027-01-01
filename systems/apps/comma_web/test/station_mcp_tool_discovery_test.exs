@@ -427,6 +427,131 @@ defmodule CommaWeb.StationMcpToolDiscoveryTest do
     assert "tool_call__get_result" in core_names
   end
 
+  test "CMFT Swarm Router and Worker hide proactive.* across MCP discovery/call and receive role-scoped internal.task.create schemas",
+       %{org: org, project: project, station: station, token: router_token} do
+    {:ok, _} =
+      SalixStore.CasRecord.update(SalixStore.Keys.ctl_group(project.salix_group_id), fn group ->
+        Map.put(group, "billing_owner", %{"surface" => "bridge"})
+      end)
+
+    {:ok, %{"agent_id" => worker_agent_id}} =
+      SalixAgent.AgentControl.create(
+        %{"name" => "Worker", "role" => "worker", "group_id" => project.salix_group_id},
+        org.salix_tenant_id
+      )
+
+    worker_session = SalixStore.Ids.new_session_id()
+
+    {:ok, worker_token, _exp} =
+      CmftMcpToken.sign(%{
+        tenant_id: org.salix_tenant_id,
+        group_id: project.salix_group_id,
+        project_id: project.id,
+        agent_id: worker_agent_id,
+        cft_session_id: worker_session,
+        role: "worker",
+        station_id: station.id,
+        source_message_ids: ["src_disc_worker_1"]
+      })
+
+    SystemsRuntime.delete_env(:comma_web, :station_mcp_tools_fn)
+
+    for {role_label, tok} <- [{"router", router_token}, {"worker", worker_token}] do
+      list = mcp_result!(station, tok, "tools/list", %{})
+      names = Enum.map(list["tools"], & &1["name"])
+
+      refute Enum.any?(names, &String.starts_with?(&1, "proactive__")),
+             "#{role_label} tools/list leaked proactive tool"
+
+      cat_search = call_json!(station, tok, "cft_tool_search", %{"category" => "proactive"})
+      assert cat_search["total"] == 0
+      assert cat_search["tools"] == []
+
+      query_search = call_json!(station, tok, "cft_tool_search", %{"query" => "proactive"})
+      assert query_search["total"] == 0
+      assert query_search["tools"] == []
+
+      help_res = call_json!(station, tok, "cft_tool_help", %{"name" => "proactive.state"})
+      assert help_res["tools"] == []
+      assert help_res["unavailable"] == ["proactive.state"]
+
+      meta_denied =
+        mcp_result!(station, tok, "tools/call", %{
+          "name" => "cft_tool_call",
+          "arguments" => %{"name" => "proactive.state", "arguments" => %{}}
+        })
+
+      assert meta_denied["isError"] == true
+
+      direct_denied =
+        mcp_req(station, tok, %{
+          "jsonrpc" => "2.0",
+          "id" => SystemsRuntime.Proc.unique_integer([:positive]),
+          "method" => "tools/call",
+          "params" => %{"name" => "proactive__state", "arguments" => %{}}
+        })
+
+      assert Jason.decode!(direct_denied.resp_body)["error"]["code"] == -32_602
+    end
+
+    # Router gets Router-scoped internal.task.create (no dedup_key/report_to) and no keepalive.
+    router_help =
+      call_json!(station, router_token, "cft_tool_help", %{
+        "names" => ["im_api.internal.task.create", "im_api.internal.task.keepalive"]
+      })
+
+    assert router_help["unavailable"] == ["im_api.internal.task.keepalive"]
+    assert [router_create] = router_help["tools"]
+    assert router_create["inputSchema"]["required"] == ["connect_id", "content", "runs_on"]
+    router_props = router_create["inputSchema"]["properties"]
+    refute Map.has_key?(router_props, "dedup_key")
+    refute Map.has_key?(router_props, "report_to")
+    assert Map.has_key?(router_props, "label_ids")
+    assert Map.has_key?(get_in(router_props, ["runs_on", "properties"]), "device_id")
+
+    router_apps_help =
+      call_json!(station, router_token, "cft_tool_help", %{
+        "name" => "im_api.internal.apps.create"
+      })
+
+    assert router_apps_help["unavailable"] == []
+    assert [%{"name" => "im_api.internal.apps.create"}] = router_apps_help["tools"]
+
+    # Worker gets Worker-scoped internal.task.create (whitelisted params + sandbox/salix runs_on) and keepalive,
+    # and never discovers internal.apps.create.
+    worker_internal_search =
+      call_json!(station, worker_token, "cft_tool_search", %{"query" => "internal"})
+
+    worker_internal_names = Enum.map(worker_internal_search["tools"], & &1["name"])
+    refute "im_api.internal.apps.create" in worker_internal_names
+
+    worker_apps_help =
+      call_json!(station, worker_token, "cft_tool_help", %{
+        "name" => "im_api.internal.apps.create"
+      })
+
+    assert worker_apps_help["tools"] == []
+    assert worker_apps_help["unavailable"] == ["im_api.internal.apps.create"]
+
+    worker_help =
+      call_json!(station, worker_token, "cft_tool_help", %{
+        "names" => ["im_api.internal.task.create", "im_api.internal.task.keepalive"]
+      })
+
+    assert worker_help["unavailable"] == []
+    worker_by_name = Map.new(worker_help["tools"], &{&1["name"], &1})
+    assert Map.has_key?(worker_by_name, "im_api.internal.task.keepalive")
+
+    worker_props = worker_by_name["im_api.internal.task.create"]["inputSchema"]["properties"]
+
+    assert Enum.sort(Map.keys(worker_props)) ==
+             Enum.sort(~w(connect_id content title runs_on repo model files dedup_key report_to))
+
+    assert get_in(worker_props, ["runs_on", "properties"]) == %{
+             "kind" => %{"type" => "string", "enum" => ["sandbox", "salix"]}
+           }
+  end
+
   defp mcp_req(station, token, payload) do
     raw = Jason.encode!(payload)
     ts = Integer.to_string(SystemsClock.system_time(:second))

@@ -112,9 +112,14 @@ pub fn new_task_dialog(f : Frame) -> Unit {
   let tasking = fn() { !together() && !asking() }
   // (a coding session goes once its repository is named and something can run it; a Comma Station not at all here)
   let ready = fn() { place_ready(m) }
-  // (its files: one still uploading or failed holds the Task back, NewStationTaskDialog `createDisabled`)
-  let files_held = fn() { m.new_task_files().1 }
-  let has_files = fn() { m.pasted_for(comma_app_state::new_task_thread).items.length() > 0 }
+  let _ = f.layer.node().reacts(fn() { preparing_for(comma_app_state::new_task_thread).length() > 0 }, fn(on : Bool) -> Unit {
+    if signals::untracked(fn() { m.new_task_preparing.get() }) != on {
+      m.act(comma_app_state::AppAction::NewTaskPreparing(on))
+    }
+  })
+  // (its files: failed attachments block Create; in-flight preparing/uploading files allow Create to queue submit)
+  let files_held = fn() { m.new_task_files_failed() }
+  let has_files = fn() { m.new_task_has_files() || preparing_for(comma_app_state::new_task_thread).length() > 0 }
   let blank = fn() { typed.get().trim(" ").to_string() == "" }
   let disabled = nt_kept(m, fn() {
     if starting() {
@@ -464,14 +469,21 @@ pub fn new_task_dialog(f : Frame) -> Unit {
         })
         // (nested inner composer card: concentric radius `20 - 8 = 12` (`radius_xl`), primary input surface)
         let _ = p.box(fn(card : view::View) -> Unit {
+          let drop_active = fn() { held.get() }
           // (`gap-md px-lg pt-md pb-sm`; the `gap-md` is under each thing there is between the message and the footer, in
           // its own height, so what is not there takes none)
           let edge = comma_tokens::border_width_0_5
-          let _ = card.padding(view::Live::Is((comma_tokens::space_lg + edge, comma_tokens::space_md + edge, comma_tokens::space_lg + edge, comma_tokens::space_sm + edge)))
+          let _ = card
+          .min_height(view::Live::By(fn() { if drop_active() { Some(composer_drop_min_height) } else { None } }))
+          .padding(view::Live::Is((comma_tokens::space_lg + edge, comma_tokens::space_md + edge, comma_tokens::space_lg + edge, comma_tokens::space_sm + edge)))
           comma_ui::face(card, fn() { comma_tokens::radius_xl }, fn() { comma_ui::colors().ai_input_panel_bg_input }, edge=fn() { (comma_tokens::border_width_0_5, comma_ui::colors().border_primary) })
           // (the first message: no frame of its own, text-sm, four lines tall; ↵ a new line, ⌘↵ makes it; a picture pasted goes with it)
           let _ = card.box(fn(body : view::View) -> Unit {
-            let _ = body.margin(view::Live::Is((0.0, 0.0, 0.0, comma_tokens::space_md)))
+            let _ = body
+            .margin(view::Live::Is((0.0, 0.0, 0.0, comma_tokens::space_md)))
+            .alpha(view::Live::By(fn() { if drop_active() { 0.0 } else { 1.0 } }))
+            .points(view::Live::By(fn() { !drop_active() }))
+            .presses(view::Live::By(fn() { !drop_active() }), keeps=true)
             let nf = ui::field(body, field, placeholder=msg("station_task_first_message"), min_lines=4, max_lines=12, enter_sends=false, command_sends=true, submitted=fn(_s : String) { create() }, files=take_files, edited=fn(s : String) {
               typed.set(s)
               m.act(comma_app_state::AppAction::NewTaskType(s))
@@ -482,9 +494,13 @@ pub fn new_task_dialog(f : Frame) -> Unit {
           })
           // (its files (AiInputAttachmentRow): a Task's own; a request and a Task together take none)
           card.show(nt_kept(m, tasking), fn(row : view::View) -> Unit {
-            staged_row(row, field, m, comma_app_state::new_task_thread, fn() { Some(menus) }, fn(_i : Int) { () })
+            staged_row(row, field, m, comma_app_state::new_task_thread, fn() { Some(menus) }, fn(_i : Int) { () }, hidden=drop_active)
           })
           let _ = card.box(fn(slot : view::View) -> Unit {
+            let _ = slot
+            .alpha(view::Live::By(fn() { if drop_active() { 0.0 } else { 1.0 } }))
+            .points(view::Live::By(fn() { !drop_active() }))
+            .presses(view::Live::By(fn() { !drop_active() }))
             // (a refusal; else, for a Task, what holds its place back: nothing can run a sandbox, GitHub not connected or
             // its repositories not read, a Comma Station this app cannot reach)
             slot.switch_by(nt_kept(m, fn() { let why = refused(); if why != "" { (true, why) } else if !tasking() { (false, "") } else { (false, place_problem(m)) } }), fn(er : view::View, said : (Bool, String)) -> Unit {
@@ -504,7 +520,14 @@ pub fn new_task_dialog(f : Frame) -> Unit {
           // (the footer: paperclip + raised repo/branch/model chips on the left; circular ↑ send button on the right;
           // fixed 32pt height so switching between Task / Request / Together never shifts the dialog height)
           let _ = card.box(fn(foot : view::View) -> Unit {
-            let _ = foot.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_md)).height(view::Live::Is(Some(comma_tokens::space_4xl)))
+            let _ = foot
+            .row(view::Live::Is(true))
+            .lines_up(view::Live::Is(Some(view::Along::Middle)))
+            .gap(view::Live::Is(comma_tokens::space_md))
+            .height(view::Live::Is(Some(comma_tokens::space_4xl)))
+            .alpha(view::Live::By(fn() { if drop_active() { 0.0 } else { 1.0 } }))
+            .points(view::Live::By(fn() { !drop_active() }))
+            .presses(view::Live::By(fn() { !drop_active() }))
             foot.switch_by(fn() { if together() { 2 } else if asking() { 1 } else { 0 } }, fn(row : view::View, kind : Int) -> Unit {
               let _ = row.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_md)).grow(view::Live::Is(1.0))
               if kind == 0 {
@@ -539,10 +562,15 @@ pub fn new_task_dialog(f : Frame) -> Unit {
               })
             })
           })
-          // (the drop's overlay over the composer card while files are held over it)
-          let _ = card.box(fn(ov : view::View) -> Unit {
-            let _ = ov.over(view::Live::Is(true), edges=(Some(0.0), Some(0.0), Some(0.0), Some(0.0))).points(view::Live::Is(false))
-            let _ = comma_ui::drop_overlay_node(ov, fn() { held.get() }, fn() { msg("ui_ai_drop_anything_here") }, fn() { msg("ui_ai_drop_types_hint") })
+          // (the drop's overlay over the composer card while files are held over it; concentric corner `12 - 8 = 4`)
+          card.show(drop_active, at_once=true, fn(ov : view::View) -> Unit {
+            let e = comma_ui::opening(ov, drop_active, comma_tokens::ms_feedback_out, comma_tokens::ms_feedback_out, in_ease=comma_tokens::ease_smooth_out, out_ease=comma_tokens::ease_smooth_out)
+            let _ = ov
+            .over(view::Live::Is(true), edges=(Some(0.0), Some(0.0), Some(0.0), Some(0.0)))
+            .points(view::Live::Is(false))
+            .alpha(view::Live::By(fn() { e.shown(ov) }))
+            .scale(view::Live::By(fn() { 0.97 + 0.03 * e.shown(ov) }))
+            let _ = comma_ui::drop_overlay_node(ov, drop_active, fn() { msg("ui_ai_drop_anything_here") }, fn() { msg("ui_ai_drop_types_hint") }, corner=comma_tokens::radius_xl - comma_tokens::space_md)
           })
         })
       }

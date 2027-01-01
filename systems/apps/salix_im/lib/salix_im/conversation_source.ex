@@ -254,7 +254,13 @@ defmodule SalixIM.ConversationSource do
           "source_start_seq" => binding.start_seq,
           "participant_payload" =>
             (binding.participant["payload"] || %{})
-            |> Map.take(["session_model", "session_slot", "session_label", "role_instructions"])
+            |> Map.take([
+              "session_model",
+              "session_model_explicit",
+              "session_slot",
+              "session_label",
+              "role_instructions"
+            ])
             |> Map.put("session_id", binding.session_id)
         })
 
@@ -269,13 +275,19 @@ defmodule SalixIM.ConversationSource do
           |> Map.put(:delivered_at_ms, SystemsClock.system_time(:millisecond))
           |> Map.put(:no_wake, opts[:no_wake] == true or switch_context?(binding, message))
 
-        {:ok,
-         %{
-           source_message_id: opts[:source_message_id],
-           payload: payload,
-           conversation_source: source,
-           conversation_message_id: message["message_id"]
-         }}
+        entry = %{
+          source_message_id: opts[:source_message_id],
+          payload: payload,
+          conversation_source: source,
+          conversation_message_id: message["message_id"]
+        }
+
+        entry =
+          if clear_session_model?(binding, message),
+            do: Map.put(entry, :clear_session_model, true),
+            else: entry
+
+        {:ok, entry}
       else
         {:error, reason, true} = error ->
           if recording_held?(message, reason, SystemsClock.system_time(:millisecond)),
@@ -295,6 +307,23 @@ defmodule SalixIM.ConversationSource do
        }}
     end
   end
+
+  defp clear_session_model?(binding, message) do
+    binding.agent["role"] == "worker" and
+      binding.conversation["kind"] == "agent_task" and
+      binding.participant["role_label"] == "worker" and
+      SalixIM.TaskSessionSlots.primary_worker?(binding.participant) and
+      is_nil(get_in(binding.participant, ["payload", "session_model"])) and
+      get_in(binding.participant, ["payload", "session_model_explicit"]) != true and
+      periodic_wake_message?(message)
+  end
+
+  defp periodic_wake_message?(message) when is_map(message) do
+    metadata = message["metadata"] || %{}
+    metadata["message_type"] == "task_loop_wake" or is_map(metadata["task_schedule"])
+  end
+
+  defp periodic_wake_message?(_message), do: false
 
   defp short_lived_task_opening?(
          %{

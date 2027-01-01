@@ -182,7 +182,9 @@ export class CoreHostService {
   #closed = false;
   #client: CoreClient | null = null;
 
-  readonly #localDrive: (() => LocalDriveSource | undefined) | undefined;
+  readonly #localDrive:
+    | ((op?: "state" | "list" | "run", name?: string) => LocalDriveSource | undefined)
+    | undefined;
   readonly #localFileUpload:
     | ((localFileRef: string) => Promise<{ stream: ReadableStream<Uint8Array> }>)
     | undefined;
@@ -224,7 +226,9 @@ export class CoreHostService {
      * This installation's Drive node, once Main runs it: the core reads its state and listings to index Drive search
      * (core drive-catalog.ts); `driveChanged` says when its files changed.
      */
-    localDrive?: (() => LocalDriveSource | undefined) | undefined;
+    localDrive?:
+      | ((op?: "state" | "list" | "run", name?: string) => LocalDriveSource | undefined)
+      | undefined;
     /** A local file's bytes for an upload the core makes (`fetch` with `localFileRef`), read as the request sends. */
     localFileUpload?:
       | ((localFileRef: string) => Promise<{ stream: ReadableStream<Uint8Array> }>)
@@ -564,7 +568,10 @@ export class CoreHostService {
   ) {
     let out: MainToCore;
     try {
-      const drive = this.#localDrive?.();
+      const drive = this.#localDrive?.(
+        message.op,
+        message.op === "run" ? message.name : undefined
+      );
       if (!drive) throw new Error("Drive is unavailable.");
       let value: unknown;
       if (message.op === "state") value = localDriveState(await drive.state());

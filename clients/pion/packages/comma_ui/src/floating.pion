@@ -36,7 +36,13 @@ fn panel_look(p : view::View, e : Eased, corner : Double, ground : () -> Int64, 
   }))
 }
 
-// (TooltipBubble.tsx in `t`, as far in as `e` is; `shortcut` its keys after its words, `gap-xs`: each a keycap
+///|
+/// Maximum width of a Comma tooltip bubble (`max-w-[min(320px,…)]`), shared by `tooltip_bubble` and
+/// `tooltip_rows_bubble` (and by host windows that size an off-window tooltip holder for natural measurement).
+pub let tooltip_max_width : Double = 320.0
+
+// (TooltipBubble.tsx in `t`, as far in as `e` is; same visual surface as `tooltip_rows_bubble` — keep both in sync;
+// `shortcut` its keys after its words, `gap-xs`: each a keycap
 // `rounded-xs bg-tooltip-shortcut-bg text-[length:calc(var(--text-xs)*0.9)] font-medium leading-none
 // text-tooltip-shortcut-text`, `gap-xxs` apart, one character `size-[calc(18px*0.9)]`, longer `h-[calc(18px*0.9)]
 // min-w-[calc(18px*0.9)] px-xs`; optional `supporting` under it in `text-tooltip-supporting-text`; `more_rows` more lines
@@ -48,7 +54,7 @@ fn tooltip_bubble(t : view::View, e : Eased, label : () -> String, shortcut~ : A
     let py = if has_supporting() || more_rows().length() > 0 { comma_tokens::space_md } else { comma_tokens::space_xs }
     (comma_tokens::space_md, py, comma_tokens::space_md, py)
   }))
-  .max_width(view::Live::Is(Some(320.0)))
+  .max_width(view::Live::Is(Some(tooltip_max_width)))
   .points(view::Live::Is(false))
   .says(view::Live::By(fn() { if instant_close() { None } else { Some(view::said(view::Role::Tooltip, label=label())) } }))
   face(t, fn() { comma_tokens::radius_md }, fn() { colors().tooltip_bg }, edge=fn() { (comma_tokens::border_width_0_5, colors().tooltip_border) }, shadow=fn() { elevation(comma_tokens::shadow_xs, comma_tokens::shadow_dark_xs) })
@@ -95,6 +101,125 @@ fn tooltip_bubble(t : view::View, e : Eased, label : () -> String, shortcut~ : A
     .shrink(view::Live::Is(1.0))
     .words(view::Live::By(supporting), look=words_in(comma_tokens::type_mini, wrap=true))
     .ink(view::Live::By(fn() { colors().tooltip_supporting_text }))
+  })
+}
+
+///|
+/// Which button of the mouse keycap is lit.
+#derive(Eq)
+pub enum MouseKeycapSide {
+  Left
+  Right
+}
+
+///|
+/// One line of a multi-row tooltip bubble: copy on the left, optional trailing mouse button keycap on the right.
+#derive(Eq)
+pub struct TooltipRow {
+  pub label : String
+  pub keycap : Option[MouseKeycapSide]
+}
+
+///|
+/// Mouse button keycap derived from the approved mockup `index.html` `mouseKey()` (viewBox 12×16: buttons y 0–6.75,
+/// x 0–5.5 / 6.5–12, palm y 7.75–16), scaled by the 0.9 keycap factor to 12.15×16.2 (radius 6.075, `clips(true)`):
+/// the active button takes `tooltip_shortcut_text`, the unlit button and palm take `tooltip_shortcut_bg`.
+fn mouse_keycap_node(parent : view::View, side : MouseKeycapSide) -> Unit {
+  let h = 18.0 * 0.9
+  let w = h * 0.75
+  let r = w * 0.5
+  let k = h / 16.0
+  let seam = 1.0 * k
+  let top_h = 6.75 * k
+  let _ = parent.box(fn(cap : view::View) -> Unit {
+    let _ = cap
+    .width(view::Live::Is(Some(w)))
+    .height(view::Live::Is(Some(h)))
+    .radius(view::Live::Is(r))
+    .clips(view::Live::Is(true))
+    .shrink(view::Live::Is(0.0))
+    .gap(view::Live::Is(seam))
+    let _ = cap.box(fn(top : view::View) -> Unit {
+      let _ = top
+      .row(view::Live::Is(true))
+      .width(view::Live::Is(Some(w)))
+      .height(view::Live::Is(Some(top_h)))
+      .gap(view::Live::Is(seam))
+      .shrink(view::Live::Is(0.0))
+      let _ = top.box(fn(lb : view::View) -> Unit {
+        let _ = lb
+        .grow(view::Live::Is(1.0))
+        .height(view::Live::Is(Some(top_h)))
+        .ground(view::Live::By(fn() {
+          if side == MouseKeycapSide::Left { colors().tooltip_shortcut_text } else { colors().tooltip_shortcut_bg }
+        }))
+      })
+      let _ = top.box(fn(rb : view::View) -> Unit {
+        let _ = rb
+        .grow(view::Live::Is(1.0))
+        .height(view::Live::Is(Some(top_h)))
+        .ground(view::Live::By(fn() {
+          if side == MouseKeycapSide::Right { colors().tooltip_shortcut_text } else { colors().tooltip_shortcut_bg }
+        }))
+      })
+    })
+    let _ = cap.box(fn(palm : view::View) -> Unit {
+      let _ = palm
+      .width(view::Live::Is(Some(w)))
+      .grow(view::Live::Is(1.0))
+      .ground(view::Live::By(fn() { colors().tooltip_shortcut_bg }))
+    })
+  })
+}
+
+///|
+/// Public multi-row tooltip bubble face for surfaces hosted in their own window (such as the macOS menu bar hover
+/// tooltip); same visual surface as `tooltip_bubble` — keep both in sync. Renders solid `tooltip_bg` +
+/// `border_width_0_5` `tooltip_border` + `shadow_xs` + `radius_md` + `space_md` padding + `space_xxs` row gap +
+/// `type_mini` `weight_medium` copy + optional trailing mouse keycap. Paints only the face and `group_alpha` from
+/// `shown()` (clamped to `[0, 1]`); how far in it is and any transform (such as scale or reduced-motion policy) are
+/// its caller's responsibility.
+pub fn tooltip_rows_bubble(
+  t : view::View,
+  shown : () -> Double,
+  rows : () -> Array[TooltipRow],
+  a11y_label~ : () -> String = fn() { "" },
+) -> Unit {
+  let _ = t
+  .padding(view::Live::Is((comma_tokens::space_md, comma_tokens::space_md, comma_tokens::space_md, comma_tokens::space_md)))
+  .max_width(view::Live::Is(Some(tooltip_max_width)))
+  .points(view::Live::Is(false))
+  .says(view::Live::By(fn() {
+    let lbl = a11y_label()
+    if lbl == "" { None } else { Some(view::said(view::Role::Tooltip, label=lbl)) }
+  }))
+  face(t, fn() { comma_tokens::radius_md }, fn() { colors().tooltip_bg }, edge=fn() { (comma_tokens::border_width_0_5, colors().tooltip_border) }, shadow=fn() { elevation(comma_tokens::shadow_xs, comma_tokens::shadow_dark_xs) })
+  let _ = t
+  .group_alpha(view::Live::By(fn() { let s = shown(); if s < 0.0 { 0.0 } else if s > 1.0 { 1.0 } else { s } }))
+  t.switch_by(rows, fn(col : view::View, list : Array[TooltipRow]) -> Unit {
+    let _ = col.gap(view::Live::Is(comma_tokens::space_xxs))
+    for item in list {
+      let r = item
+      let _ = col.box(fn(row : view::View) -> Unit {
+        let _ = row
+        .row(view::Live::Is(true))
+        .lines_up(view::Live::Is(Some(view::Along::Middle)))
+        .lies_along(view::Live::Is(view::Lies::Between))
+        .gap(view::Live::Is(comma_tokens::space_md))
+        .min_width(view::Live::Is(Some(0.0)))
+        let _ = row.box(fn(w : view::View) -> Unit {
+          let _ = w
+          .min_width(view::Live::Is(Some(0.0)))
+          .shrink(view::Live::Is(1.0))
+          .words(view::Live::Is(r.label), look=words_in(comma_tokens::type_mini, weight=comma_tokens::weight_medium, max_lines=1))
+          .ink(view::Live::By(fn() { colors().tooltip_text }))
+        })
+        match r.keycap {
+          Some(mside) => mouse_keycap_node(row, mside)
+          None => ()
+        }
+      })
+    }
   })
 }
 
@@ -433,8 +558,8 @@ fn MenuRow::off(self : MenuRow) -> Bool {
 
 ///|
 /// A row of a menu.
-pub fn menu_item(label : String, press : () -> Unit, danger~ : Bool = false, checked~ : Bool = false, mark~ : MenuMark = MenuMark::MarkNone, divided~ : Bool = false, disabled~ : Bool = false, icon? : comma_icons::Icon, leading? : (view::View) -> Unit, face? : Int, shortcut~ : String = "", note~ : String = "", section~ : String = "", children~ : Array[MenuRow] = [], detail~ : String = "", end_icon? : comma_icons::Icon, key~ : String = "", section_dot~ : Bool = false, inset~ : Double = 0.0, strong~ : Bool = false, waits? : () -> Bool) -> MenuRow {
-  MenuRow::{ label, press, danger, checked, mark, divided, disabled, icon, leading, face, shortcut, note, section, children, detail, end_icon, dot: false, sub_width: (0.0, 0.0), sub_bottom: false, sub_apart: false, key, heading: false, section_dot, toggles: None, waits, inset, strong, stays: false, leads: false, one_of: false }
+pub fn menu_item(label : String, press : () -> Unit, danger~ : Bool = false, checked~ : Bool = false, mark~ : MenuMark = MenuMark::MarkNone, divided~ : Bool = false, disabled~ : Bool = false, icon? : comma_icons::Icon, leading? : (view::View) -> Unit, face? : Int, shortcut~ : String = "", note~ : String = "", section~ : String = "", children~ : Array[MenuRow] = [], detail~ : String = "", end_icon? : comma_icons::Icon, key~ : String = "", section_dot~ : Bool = false, inset~ : Double = 0.0, strong~ : Bool = false, dot~ : Bool = false, waits? : () -> Bool) -> MenuRow {
+  MenuRow::{ label, press, danger, checked, mark, divided, disabled, icon, leading, face, shortcut, note, section, children, detail, end_icon, dot, sub_width: (0.0, 0.0), sub_bottom: false, sub_apart: false, key, heading: false, section_dot, toggles: None, waits, inset, strong, stays: false, leads: false, one_of: false }
 }
 
 ///|

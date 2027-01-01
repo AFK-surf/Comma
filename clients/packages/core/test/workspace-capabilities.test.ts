@@ -39,6 +39,7 @@ describe("Workspace capabilities", () => {
       "localDrive",
       "inheritLocationSharing",
       "preferredRecoveryWorkspace",
+      "planSignIn",
     ] as const) {
       expect(standard.has(capability)).toBe(true);
       expect(guest.has(capability)).toBe(false);

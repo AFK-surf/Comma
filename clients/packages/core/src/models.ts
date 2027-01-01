@@ -62,6 +62,7 @@ import {
   DEVICE_SIGN_IN,
   modelsView,
   sandboxTaskRuns,
+  signInLapsed,
 } from "./model-view.ts";
 import type { Workspaces } from "./workspaces.ts";
 
@@ -106,6 +107,8 @@ const resetKey = (ws: string, id: string, version: string, kind: string | undefi
   `modelsReset:${ws}:${id}:${version}${kind ? `:${kind}` : ""}`;
 const RESET_KINDS = ["session", "weekly", "model", "full", "credit"] as const;
 const MAX_SIGN_INS = 16;
+/** The most pages of profiles (25 each) read to find one. */
+const FIND_PROFILE_PAGES = 20;
 
 type Raw = {
   workspace: string | null;
@@ -116,8 +119,8 @@ type Raw = {
   agents: AgentModels | null;
   error: boolean;
 };
-/** `reading`: the page's read in flight. */
-type Shown = Raw & { reading: Deferred.Deferred<void> | null };
+/** `reading`: the page's read in flight. `listed`: the first-page read its `profiles` stand on (`#firstPages`). */
+type Shown = Raw & { reading: Deferred.Deferred<void> | null; listed: number };
 type SignIn = { workspace: string; expiresAt: number; interval: number };
 type Save = { lock: Semaphore.Semaphore; pending: number; version: string | undefined };
 /** A workspace setting's saves: in order, and how many wait. */
@@ -181,6 +184,8 @@ export class Models {
   readonly #workspaces: Workspaces;
   readonly #live: Live;
   readonly #shown = new Map<string, Shown>();
+  /** The reads of a first page of profiles so far, each its number: a later one's answer is the newer list. */
+  #firstPages = 0;
   readonly #views = new LastMade<
     string,
     Pick<
@@ -207,6 +212,8 @@ export class Models {
   >();
   /** Renames of each workspace's Router: a read that started before one does not show the name it replaced. */
   readonly #renames = new Map<string, number>();
+  /** Told the workspace whose profiles this device read again or changed (`onProfilesRead`). */
+  readonly #profilesRead: ((workspace: string) => void)[] = [];
   #accountKey: string | null = null;
 
   constructor(ctx: Ctx, workspaces: Workspaces) {
@@ -231,7 +238,11 @@ export class Models {
               this.#routers.set(ws, cached.agents.agents.router.agent_id);
           }
         }
-        this.#shown.set(keyOf(topic), { ...(held ?? empty()), reading: null });
+        this.#shown.set(keyOf(topic), {
+          ...(held ?? empty()),
+          reading: null,
+          listed: 0,
+        });
         this.#live.run(topic, this.#load(topic));
       },
       stop: (topic) => {
@@ -284,7 +295,7 @@ export class Models {
       for (const topic of kernel.store.liveTopics()) {
         if (topic.topic === "models") {
           this.#live.stop(topic);
-          this.#shown.set(keyOf(topic), { ...empty(), reading: null });
+          this.#shown.set(keyOf(topic), { ...empty(), reading: null, listed: 0 });
           kernel.store.invalidate(topic);
           this.#live.run(topic, this.#load(topic));
         } else if (topic.topic === "router") {
@@ -309,6 +320,14 @@ export class Models {
               this.#reloadProfiles(ws).pipe(Effect.ignore)
             ).pipe(Effect.as(null));
           return Effect.forEach(this.#topics(), (t) => this.#load(t)).pipe(
+            Effect.tap(() =>
+              Effect.sync(() => {
+                const read = [...this.#shown.values()].flatMap((s) =>
+                  s.workspace && !s.error ? [s.workspace] : []
+                );
+                for (const ws of new Set(read)) this.#toldProfilesRead(ws);
+              })
+            ),
             Effect.as(null)
           );
         },
@@ -316,30 +335,29 @@ export class Models {
       "models.moreProfiles": {
         run: (p) => {
           const workspace = params.string(p, "workspace");
-          return Effect.suspend(() => {
-            const after = [...this.#shown.values()].find(
-              (s) => s.workspace === workspace && s.next
-            )?.next;
-            if (!after) return Effect.succeed(null);
-            return this.#send(
-              "GET",
-              `${profilesPath(workspace)}?view=profiles&after=${encodeURIComponent(after)}`,
-              profilePageSchema
-            ).pipe(
-              Effect.tap((page) =>
-                Effect.sync(() =>
-                  this.#each(workspace, (s) => {
-                    const known = s.profiles ?? [];
-                    s.profiles = [
-                      ...known,
-                      ...page.accounts.filter((a) => !known.some((k) => k.id === a.id)),
-                    ];
-                    s.next = page.next;
-                  })
-                )
-              ),
-              Effect.as(null)
-            );
+          return this.#readMoreProfiles(workspace).pipe(Effect.as(null));
+        },
+      },
+      "models.findProfile": {
+        cancellable: true,
+        run: (p) => {
+          const workspace = params.string(p, "workspace");
+          const profile = params.optional(p, "profile");
+          const source = profile ? undefined : params.string(p, "source");
+          const wanted = (a: ModelProfile) =>
+            profile ? a.id === profile : a.source === source && signInLapsed(a);
+          return Effect.gen({ self: this }, function* () {
+            yield* this.#reloadProfiles(workspace);
+            for (let page = 1; ; page += 1) {
+              const shown = [...this.#shown.values()].find(
+                (s) => s.workspace === workspace
+              );
+              const found = shown?.profiles?.find(wanted);
+              if (shown && found)
+                return modelsView(shown.catalog, [found]).profiles![0]!;
+              if (!shown?.next || page >= FIND_PROFILE_PAGES) return null;
+              yield* this.#readMoreProfiles(workspace);
+            }
           });
         },
       },
@@ -437,11 +455,12 @@ export class Models {
               { version }
             ).pipe(
               Effect.tap(() =>
-                Effect.sync(() =>
+                Effect.sync(() => {
                   this.#each(workspace, (s) => {
                     s.profiles = (s.profiles ?? []).filter((a) => a.id !== profile);
-                  })
-                )
+                  });
+                  this.#toldProfilesRead(workspace);
+                })
               ),
               Effect.tap(() => this.#reloadLent(workspace)),
               this.#reloadOnConflict(workspace),
@@ -676,7 +695,7 @@ export class Models {
 
   /** What changed shows on every page of the workspace, and is held for it. */
   #publish(key: string, shown: Shown): void {
-    const { reading: _reading, ...raw } = shown;
+    const { reading: _reading, listed: _listed, ...raw } = shown;
     this.#held.set(key, raw);
     if (!raw.error && raw.workspace && raw.catalog && raw.profiles && raw.agents)
       this.#ctx.session
@@ -782,6 +801,7 @@ export class Models {
         }
         if (shown.workspace !== workspace) Object.assign(shown, empty());
         shown.workspace = workspace;
+        const listed = ++this.#firstPages;
         const read = yield* Effect.all(
           [
             ctx.api.request(account.value, "GET", CATALOG, modelCatalogSchema),
@@ -814,11 +834,10 @@ export class Models {
           const [catalog, page, agents] = read.success;
           Object.assign(shown, {
             catalog: catalog as ModelCatalog,
-            profiles: page.accounts as ModelProfile[],
-            next: page.next,
             agents,
             error: false,
           });
+          this.#list(shown, listed, page);
         }
         this.#publish(key, shown);
       }).pipe(
@@ -835,6 +854,55 @@ export class Models {
     });
   }
 
+  /** A first page of profiles starts the page's list again, unless one asked for later already has. */
+  #list(
+    shown: Shown,
+    listed: number,
+    page: { accounts: unknown[]; next: string }
+  ): void {
+    if (listed < shown.listed) return;
+    shown.profiles = page.accounts as ModelProfile[];
+    shown.next = page.next;
+    shown.listed = listed;
+  }
+
+  /**
+   * The next page of profiles, on every page of the workspace. A page whose list started again or went on meanwhile
+   * does not take it: what it says is older than what shows.
+   */
+  #readMoreProfiles(workspace: string): Effect.Effect<void, CoreError> {
+    return Effect.suspend(() => {
+      const asked = new Map(
+        [...this.#shown.values()]
+          .filter((s) => s.workspace === workspace)
+          .map((s) => [s, { listed: s.listed, next: s.next }])
+      );
+      const after = [...asked.values()].find((s) => s.next)?.next;
+      if (!after) return Effect.void;
+      return this.#send(
+        "GET",
+        `${profilesPath(workspace)}?view=profiles&after=${encodeURIComponent(after)}`,
+        profilePageSchema
+      ).pipe(
+        Effect.tap((page) =>
+          Effect.sync(() =>
+            this.#each(workspace, (s) => {
+              const from = asked.get(s);
+              if (s.listed !== from?.listed || s.next !== from.next) return;
+              const known = s.profiles ?? [];
+              s.profiles = [
+                ...known,
+                ...page.accounts.filter((a) => !known.some((k) => k.id === a.id)),
+              ];
+              s.next = page.next;
+            })
+          )
+        ),
+        Effect.asVoid
+      );
+    });
+  }
+
   /** The first page of profiles again, on every page of the workspace. */
   /** The profiles again on every page of the workspace (a sign-in elsewhere added one); a failed read leaves them. */
   reloadProfiles(workspace: string): Effect.Effect<void> {
@@ -845,21 +913,34 @@ export class Models {
   }
 
   #reloadProfiles(workspace: string): Effect.Effect<void, CoreError> {
-    return this.#send(
-      "GET",
-      `${profilesPath(workspace)}?view=profiles&after=`,
-      profilePageSchema
-    ).pipe(
-      Effect.tap((page) =>
-        Effect.sync(() =>
-          this.#each(workspace, (s) => {
-            s.profiles = page.accounts as ModelProfile[];
-            s.next = page.next;
+    return Effect.suspend(() => {
+      const listed = ++this.#firstPages;
+      return this.#send(
+        "GET",
+        `${profilesPath(workspace)}?view=profiles&after=`,
+        profilePageSchema
+      ).pipe(
+        Effect.tap((page) =>
+          Effect.sync(() => {
+            this.#each(workspace, (s) => this.#list(s, listed, page));
+            this.#toldProfilesRead(workspace);
           })
-        )
-      ),
-      Effect.asVoid
-    );
+        ),
+        Effect.asVoid
+      );
+    });
+  }
+
+  /**
+   * `listener` is told each workspace whose profiles this device read again after a change (a sign-in finished, a
+   * profile saved or removed): what depends on a profile's state reads again.
+   */
+  onProfilesRead(listener: (workspace: string) => void): void {
+    this.#profilesRead.push(listener);
+  }
+
+  #toldProfilesRead(workspace: string): void {
+    for (const listener of this.#profilesRead) listener(workspace);
   }
 
   /** A change refused as a conflict (the profile changed elsewhere) reads the profiles again before it fails. */
@@ -910,6 +991,7 @@ export class Models {
             if (Result.isSuccess(answer)) {
               slot.version = answer.success.version;
               if (slot.pending === 1) this.#replace(workspace, answer.success);
+              this.#toldProfilesRead(workspace);
               return null;
             }
             slot.version = undefined;

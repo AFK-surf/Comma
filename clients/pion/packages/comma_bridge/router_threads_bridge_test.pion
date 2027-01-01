@@ -582,3 +582,23 @@ test "P-478 R2: router thread pending reply decodes Slack HTTPS mention through 
   debug_assert(comma_app::message_copy_words(pending) == raw, "pending reply copy preserves raw wire")
   r.b.assert_current()
 }
+
+test "router threads: folded thread reply images populate chat_files and resolve media_source" {
+  let sum = rtb_sum("u-1", 2, "a-2", 3)
+  let root = rtb_msg("u-1", 1, "user", "Check this thread", summary=sum)
+  let r = rtb_home([root])
+  let reply_user = rtb_msg("u-2", 2, "user", "Look\\n\\nAttached files in your workspace:\\n- shot.png (workspace file: /uploads/AAAAAAAAAAAAAAAAAAAAAA-shot.png)", root="u-1")
+  let reply_agent = rtb_msg("a-2", 3, "agent", "Here is the diagram", root="u-1", more=",{\"type\":\"image\",\"file_name\":\"diagram.png\",\"mime_type\":\"image/png\",\"size\":2048}")
+  rtb_open(r, "u-1", root, [reply_user, reply_agent], sum)
+  let m = r.b.model
+  let u_files = m.files_of("u-2")
+  let a_files = m.files_of("a-2")
+  debug_assert(u_files.length() == 1 && u_files[0].name == "shot.png", "folded user reply upload in chat_files, got \{u_files.length()}")
+  debug_assert(a_files.length() == 1 && a_files[0].name == "diagram.png", "folded agent reply image in chat_files, got \{a_files.length()}")
+  let att_key = comma_app_state::chat_file_key(a_files[0])
+  r.b.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::LoadMedia(att_key))))
+  r.b.sync()
+  let st = m.media_of(att_key)
+  debug_assert(st != Some(comma_app_state::MediaState::MediaRefused("unknown")), "folded thread attachment must resolve conv_of_message")
+  r.b.assert_current()
+}

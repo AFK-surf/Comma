@@ -2,7 +2,7 @@ defmodule SalixStore.SlackMirrorOutboxTest do
   @moduledoc """
   The webhook-to-ClickHouse outbox against a real database.
 
-  What SQL has to hold, from `tla/salix/SlackMirrorOutbox.tla`: a row leaves
+  What SQL has to hold: a row leaves
   only by an explicit delete, a claim keeps two drainers apart until it
   expires, and a deferred row comes back after its backoff with its attempts
   counted.

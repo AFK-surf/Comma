@@ -198,6 +198,10 @@ pub struct Notice {
   stays : Bool
   // Its description as a message key, said in the app's language ("" none: `detail`).
   said_detail : String
+  said_detail_args : Array[(String, String)]
+  // What the person closing it does, by its close button or one of its buttons; not its being taken away (None
+  // nothing).
+  closed : Option[AppAction]
   // Who it is about, their face leading it in place of its tone's mark: their name and their picture's media key ("" none:
   // their initials). ("", "") no one.
   person : (String, String)
@@ -421,6 +425,7 @@ pub enum SurfaceAct {
   // A press, a key or the wheel in Router Chat (useMarkHomeRouterRead.ts `acknowledgeOnInteraction`).
   RouterInteract
   // Desktop local Drive node (Synchronicity thin control-plane client).
+  DriveLocalShown(Bool)
   DriveLocalUpdated(DriveLocalState)
   DriveLocalSetSpacesSynced(Array[(String, Bool)], DriveSyncSay)
   // How turning on the sync of the folders picked went: the picker closed, or left open for another try.
@@ -768,8 +773,8 @@ pub fn task_link(scheme : String, id : String) -> String {
 
 ///|
 /// A notice said now.
-pub fn AppModel::say(self : AppModel, title : String, detail~ : String = "", detail_zh~ : String = "", tone~ : NoticeTone = NoticeTone::NoticeInfo, title_zh~ : String = "", said~ : String = "", said_args~ : Array[(String, String)] = [], actions~ : Array[(String, AppAction)] = [], tertiary~ : Array[Int] = [], key~ : String = "", stays~ : Bool = false, said_detail~ : String = "", file_name~ : String = "", progress? : Double, person~ : (String, String) = ("", "")) -> Unit {
-  let n = Notice::{ serial: self.ui.next(), title, title_zh, detail, detail_zh, tone, said, said_args, actions, tertiary, key, stays, said_detail, person, file_name, progress }
+pub fn AppModel::say(self : AppModel, title : String, detail~ : String = "", detail_zh~ : String = "", tone~ : NoticeTone = NoticeTone::NoticeInfo, title_zh~ : String = "", said~ : String = "", said_args~ : Array[(String, String)] = [], actions~ : Array[(String, AppAction)] = [], tertiary~ : Array[Int] = [], key~ : String = "", stays~ : Bool = false, said_detail~ : String = "", said_detail_args~ : Array[(String, String)] = [], closed? : AppAction, file_name~ : String = "", progress? : Double, person~ : (String, String) = ("", "")) -> Unit {
+  let n = Notice::{ serial: self.ui.next(), title, title_zh, detail, detail_zh, tone, said, said_args, actions, tertiary, key, stays, said_detail, said_detail_args, closed, person, file_name, progress }
   self.ui.notice.set(Some(n))
   let q = signals::untracked(fn() { self.ui.notice_queue.get() }).copy()
   q.push(n)
@@ -1387,11 +1392,15 @@ fn AppModel::surface(self : AppModel, a : SurfaceAct) -> Array[Effect] {
       }
       ui.attachments.set(keep)
       self.forget_attachment_order(picked_key(id))
-      if found { [Effect::Surface(SurfaceFx::CancelAttachment(id))] } else { none }
+      let out : Array[Effect] = if found { [Effect::Surface(SurfaceFx::CancelAttachment(id))] } else { [] }
+      for e in self.settle_awaited_new_task() {
+        out.push(e)
+      }
+      out
     }
     SurfaceAct::AttachmentSaid(id, stage) => {
       self.set_attachment(id, stage)
-      none
+      self.settle_awaited_new_task()
     }
     SurfaceAct::ToggleVoice =>
       match signals::untracked(fn() { ui.voice.get() }) {
@@ -1860,11 +1869,24 @@ fn AppModel::surface(self : AppModel, a : SurfaceAct) -> Array[Effect] {
         out
       }
     }
+    SurfaceAct::DriveLocalShown(shown_on) => {
+      if signals::untracked(fn() { self.workspace_shows_local_node.get() }) != shown_on {
+        self.workspace_shows_local_node.set(shown_on)
+      }
+      let shown = match self.local_drive_said.v {
+        Some((state, _, _)) if shown_on => state
+        _ => drive_local_off()
+      }
+      if signals::untracked(fn() { ui.drive_local.get() }) != shown {
+        ui.drive_local.set(shown)
+      }
+      none
+    }
     SurfaceAct::DriveLocalUpdated(state) => {
       let (spaces, files) = match self.local_drive_said.v { Some((_, sp, fl)) => (sp, fl); None => ([], []) }
       self.local_drive_said.v = Some((state, spaces, files))
-      // (a workspace that may not use this computer's Drive has no node: drive/index.ts:278-281 `status: "off"`)
-      let shown = if signals::untracked(fn() { self.workspace_local_drive.get() }) { state } else { drive_local_off() }
+      // (a workspace that may not show this computer's Drive node has no status banner: drive/index.ts `status: "off"`)
+      let shown = if signals::untracked(fn() { self.workspace_shows_local_node.get() }) { state } else { drive_local_off() }
       if signals::untracked(fn() { ui.drive_local.get() }) != shown {
         ui.drive_local.set(shown)
       }

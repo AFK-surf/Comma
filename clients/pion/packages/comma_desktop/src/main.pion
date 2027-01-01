@@ -825,10 +825,15 @@ fn window(w : World, opts : Opts, info : BuildInfo, role : StartRole, early : Ea
   let prefs = desk_prefs_of(fs_read(w, dir + "/desktop-prefs.json").unwrap_or(""))
   // (what wakes the update checks' frames, the window shown or not: its own thread below)
   let update_clock = UpdateClock::new()
+  // (one shared monotonic wake thread for the tray tooltip dwell/exit, composer's dictation, Quick Chat leave, meeting probes, Quick CUA, preview and shot timers)
+  let wake_hub = WakeHub::new()
+  let tip_wake = wake_hub.slot()
   // (the sidebar browser's download destinations resolved on a thread of their own: the Downloads folder and its names
   // touch the disk, which a synced or scanned folder can hold up)
   let (download_worker, download_ctx) : (ui::Worker[BrowserDownloadCmd, BrowserDownloadEv], ui::WorkerCtx[BrowserDownloadCmd, BrowserDownloadEv]) = ui::Worker::pair()
-  let shell = install_shell(bridge, opts.channel, feed, updates, mini, prefs~, wall_ms=Some(fn() { clock_now_ms(w) }), update_clock~, browser_downloads=download_worker, tray_chat?=tray_chat_ports_for(desktop_os()))
+  // `WakeHub` and `Shell::tray_mono_ms` share `clock_monotonic_us() / 1000L`; WakeHub wakes even while window 0 is hidden.
+  // Tray tooltip resource ceiling: 1 WakeHub slot (arms only the earlier of dwell/exit deadlines when both coexist), 1 reused window per process, no polling.
+  let shell = install_desktop_shell(bridge, opts.channel, feed, updates, mini, prefs~, wall_ms=Some(fn() { clock_now_ms(w) }), update_clock~, browser_downloads=download_worker, tip_wake_at=fn(at : Int64) { tip_wake.wake_at(at) }, tip_wake_cancel=fn() { tip_wake.cancel() })
   // (Drive's Download all kept as one folder in Downloads: its folders and files written on a thread of their own)
   let (drive_folder_worker, drive_folder_ctx) : (ui::Worker[DriveFolderCmd, DriveFolderEv], ui::WorkerCtx[DriveFolderCmd, DriveFolderEv]) = ui::Worker::pair()
   install_drive_folders(bridge, drive_folder_worker)
@@ -848,8 +853,6 @@ fn window(w : World, opts : Opts, info : BuildInfo, role : StartRole, early : Ea
   let files = comma_host::install_files(bridge, files_worker, makes_jpegs=makes_photo_jpegs())
   // (the composer's dictation as it is spoken: its socket on a thread of its own, never behind Quick Chat's)
   let (live_ws_worker, live_ws_ctx) : (ui::Worker[QcWsCmd, QcDictEv], ui::WorkerCtx[QcWsCmd, QcDictEv]) = ui::Worker::pair()
-  // (one shared monotonic wake thread for the composer's dictation, Quick Chat leave, meeting probes, Quick CUA, preview and shot timers)
-  let wake_hub = WakeHub::new()
   let live_wake = wake_hub.slot()
   let live = DictationLive::new(bridge, live_ws_worker, now=fn() { qc_mono_ms() }, wake_at=fn(at : Int64) { live_wake.wake_at(at) })
   let _ = ui::on_before_frame(fn() { live.poll() })
@@ -1705,6 +1708,41 @@ fn window_synch_bin(w : World, res : String) -> String {
     HelperState::Found(p) => p
     HelperState::Missing(_) => ""
   }
+}
+
+///|
+/// Production desktop shell assembly (`main.pion` → `install_shell`): installs the platform-appropriate
+/// tray chat panel (`tray_chat` on macOS and Windows) and menu bar hover tooltip (`tray_tip` on macOS only).
+pub fn install_desktop_shell(
+  bridge : comma_bridge::Bridge,
+  channel : comma_protocol::CommaChannel,
+  feed : String,
+  updates : ui::Worker[UpdateCmd, UpdateEv],
+  mini : comma_host::MiniAppHost,
+  prefs~ : DeskPrefs = default_desk_prefs(),
+  mono_ms~ : () -> Int64 = fn() { clock_monotonic_us() / 1000L },
+  wall_ms~ : Option[() -> Int64] = None,
+  update_clock~ : UpdateClock = UpdateClock::new(),
+  browser_downloads? : ui::Worker[BrowserDownloadCmd, BrowserDownloadEv],
+  tip_wake_at~ : (Int64) -> Unit,
+  tip_wake_cancel~ : () -> Unit,
+  os~ : DesktopOs = desktop_os(),
+) -> Shell {
+  install_shell(
+    bridge,
+    channel,
+    feed,
+    updates,
+    mini,
+    prefs~,
+    mono_ms~,
+    wall_ms~,
+    update_clock~,
+    browser_downloads?=browser_downloads,
+    tray_chat?=tray_chat_ports_for(os),
+    tray_tip?=tray_tip_ports_for(os, wake_at=tip_wake_at, wake_cancel=tip_wake_cancel),
+    mac=os == DesktopOs::MacOS,
+  )
 }
 
 // Where the system keeps downloads (`hostapi::save_file`'s folder): ~/Downloads, %USERPROFILE%\Downloads.

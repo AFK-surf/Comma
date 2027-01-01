@@ -564,16 +564,27 @@ defmodule SalixLlm.Transcribe do
 
   # Dictation sets `min_voiced_seconds` below `@min_voiced_seconds` and keeps
   # the strict 180-amplitude word budget against room noise, typing and coughs.
+  # Callers may override with `strict_word_budget: false` (e.g. live meeting
+  # segments) to keep the adaptive budget while lowering `min_voiced_seconds`.
   # Recordings allow `adaptive_voiced_seconds` so quiet meetings are not
   # misclassified as made-up words while silent chunks still stay skipped.
   defp word_budget_voiced_seconds(chunk, opts) do
     voiced = chunk[:voiced_seconds]
 
+    strict_budget? =
+      case Keyword.fetch(opts, :strict_word_budget) do
+        {:ok, flag} when is_boolean(flag) ->
+          flag
+
+        :error ->
+          is_number(opts[:min_voiced_seconds]) and opts[:min_voiced_seconds] < @min_voiced_seconds
+      end
+
     cond do
       not is_number(voiced) ->
         nil
 
-      is_number(opts[:min_voiced_seconds]) and opts[:min_voiced_seconds] < @min_voiced_seconds ->
+      strict_budget? ->
         voiced
 
       is_number(chunk[:adaptive_voiced_seconds]) ->

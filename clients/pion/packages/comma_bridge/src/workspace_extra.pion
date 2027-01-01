@@ -177,6 +177,7 @@ fn Bridge::settings_effect(self : Bridge, c : comma_app_state::SettingsCmd) -> U
     comma_app_state::SettingsCmd::StopSharing(id) => send(extra(comma_core::ExtraCmd::StopSharing(id)))
     comma_app_state::SettingsCmd::MoreShared => send(extra(comma_core::ExtraCmd::MoreShared))
     comma_app_state::SettingsCmd::MoreProfiles => send(extra(comma_core::ExtraCmd::MoreProfiles))
+    comma_app_state::SettingsCmd::FindProfile(no, ws, profile, source) => send(extra(comma_core::ExtraCmd::FindProfile(no, ws, profile, source)))
     comma_app_state::SettingsCmd::SetBriefing(w, v) => send(extra(comma_core::ExtraCmd::SetBriefing(w, v)))
     comma_app_state::SettingsCmd::SetProactive(on) => send(extra(comma_core::ExtraCmd::SetProactive(on)))
     comma_app_state::SettingsCmd::RemoveVoiceNumber(n) => send(extra(comma_core::ExtraCmd::RemoveVoiceNumber(n)))
@@ -1004,6 +1005,7 @@ pub fn settings_feed_of(v : comma_core::ExtraView, tasks~ : Array[comma_protocol
     meeting_bot_failed: v.meeting_bot_error,
     mesh_at_launch: v.mesh_at_launch,
     profiles_loading: v.profiles_loading,
+    profile_found: match v.profile_found { Some(f) => Some((f.no, f.id)); None => None },
     redeemed: v.redeemed == "ok",
     quote: match v.preview {
       Some((plan, p)) => Some(comma_app_state::PlanQuote::{ plan, effect: p.effect, amount_minor: p.amount_minor, currency: p.currency, period_end_ms: p.period_end * 1000L })
@@ -1470,6 +1472,13 @@ fn Bridge::extra_from_core(self : Bridge) -> Unit {
   }
   if cw != signals::untracked(fn() { self.model.credit_warning() }) {
     self.model_do(comma_app_state::AppAction::Rich(comma_app_state::RichCardAct::SetCreditWarning(cw)))
+  }
+  let pw : Option[comma_app_state::ProviderWarningState] = match v.provider_warning {
+    Some(w) => Some(comma_app_state::ProviderWarningState::{ profile_id: w.profile_id, provider: w.provider, account_label: w.account_label, epoch: w.epoch, dismissed: w.dismissed })
+    None => None
+  }
+  if pw != signals::untracked(fn() { self.model.provider_warning() }) {
+    self.model_do(comma_app_state::AppAction::Rich(comma_app_state::RichCardAct::SetProviderWarning(pw)))
   }
   let grant_times : Array[(String, Int64)] = []
   for gt in v.joined_grant_times {

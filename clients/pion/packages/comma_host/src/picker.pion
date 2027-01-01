@@ -32,9 +32,7 @@ import "ui"
 pub struct PickWait {
   purpose : comma_app_state::PickFor
   ask : hostapi::Pick
-  thread : String
-  workspace : String
-  account : String
+  intake_scope : IntakeScope
   mut stale : Bool
 }
 
@@ -342,14 +340,9 @@ pub fn follow_picks(bridge : comma_bridge::Bridge, waits : Array[PickWait]) -> U
     if waits.length() == 0 {
       return
     }
-    let signed_out = signals::untracked(fn() { bridge.model.route.get() }) == comma_app_state::Route::Login
-    let main_ws = signals::untracked(fn() { bridge.model.ui.workspace_id.get() })
-    let qc_ws = signals::untracked(fn() { bridge.model.quick_chat_workspace() })
-    let cur_acct = signals::untracked(fn() { bridge.model.account.get().email })
     let keep : Array[PickWait] = []
     for w in waits {
-      let cur_ws = if comma_app_state::quick_chat_thread_workspace(w.thread).is_some() { qc_ws } else { main_ws }
-      if signed_out || (w.workspace != "" && w.workspace != cur_ws) || (w.account != "" && w.account != cur_acct) {
+      if !intake_scope_valid(bridge, w.intake_scope) {
         w.stale = true
       }
       if w.stale {
@@ -368,10 +361,10 @@ pub fn follow_picks(bridge : comma_bridge::Bridge, waits : Array[PickWait]) -> U
             comma_app_state::PickFor::PickRebindAttachment(conv, crid, att_id) =>
               take_rebind_attachment(bridge, conv, crid, att_id, files)
             _ if pick_is_chat_attachment(w.purpose) =>
-              take_picked_attachments(bridge, pick_target_thread(w.purpose, w.thread), files)
+              take_picked_attachments(bridge, pick_target_thread(w.purpose, w.intake_scope.thread), files)
             // (Drive's Upload folder on the desktop: the folder itself, by its path, its files read off the render thread)
             comma_app_state::PickFor::PickUploadFolder if picked_folders(files).length() > 0 =>
-              take_picked_folders(bridge, w.thread, files)
+              take_picked_folders(bridge, w.intake_scope.thread, files)
             _ => {
               let got : Array[(String, Bytes)] = []
               let mut held = false
@@ -383,7 +376,7 @@ pub fn follow_picks(bridge : comma_bridge::Bridge, waits : Array[PickWait]) -> U
                   got.push((f.name, f.bytes))
                 }
               }
-              bridge.picked_for(w.thread, w.purpose, got)
+              bridge.picked_for(w.intake_scope.thread, w.purpose, got)
               // (a file the host held, too large to be read whole: not uploaded, said)
               if held && (w.purpose is comma_app_state::PickFor::PickUpload || w.purpose is comma_app_state::PickFor::PickUploadFolder) {
                 bridge.drive_upload_failed()
@@ -472,12 +465,8 @@ fn start_pick_wait(bridge : comma_bridge::Bridge, waits : Array[PickWait], p : c
     Some(ask) => {
       let base_thread = if explicit_thread != "" { explicit_thread } else { bridge.model.thread_now() }
       let thread = pick_target_thread(p, base_thread)
-      let workspace = match comma_app_state::quick_chat_thread_workspace(thread) {
-        Some(ws) if ws != "" => ws
-        _ => signals::untracked(fn() { bridge.model.ui.workspace_id.get() })
-      }
-      let account = signals::untracked(fn() { bridge.model.account.get().email })
-      waits.push(PickWait::{ purpose: p, ask, thread, workspace, account, stale: false })
+      let intake_scope = capture_intake_scope(bridge, thread)
+      waits.push(PickWait::{ purpose: p, ask, intake_scope, stale: false })
       ui::wake_after(100.0)
     }
     None => bridge.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::Notify(comma_app::msg("desktop_no_file_picker"), "", comma_app_state::NoticeTone::NoticeFailed)))

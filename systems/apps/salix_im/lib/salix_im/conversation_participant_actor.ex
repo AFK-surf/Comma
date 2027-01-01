@@ -170,6 +170,9 @@ defmodule SalixIM.ConversationParticipantActor do
   def activate(pid, attrs) when is_map(attrs),
     do: call(pid, {:activate, attrs})
 
+  def clear_legacy_session_model(pid),
+    do: call(pid, :clear_legacy_session_model)
+
   def delete(pid) do
     call(pid, :delete)
   catch
@@ -801,6 +804,34 @@ defmodule SalixIM.ConversationParticipantActor do
               end)
 
             participant_result(reply, state)
+        end
+      end)
+
+    {:reply, reply, state}
+  end
+
+  def handle_call(:clear_legacy_session_model, _from, state) do
+    {reply, state} =
+      with_loaded_participant(state, fn state ->
+        participant = state.participant
+
+        if clearable_legacy_session_model?(participant) do
+          reply =
+            ConversationParticipantStore.update(state.store_pid, fn current ->
+              if clearable_legacy_session_model?(current) do
+                Map.put(
+                  current,
+                  "payload",
+                  Map.delete(current["payload"] || %{}, "session_model")
+                )
+              else
+                current
+              end
+            end)
+
+          participant_result(reply, state)
+        else
+          {{:ok, participant}, state}
         end
       end)
 
@@ -2693,6 +2724,15 @@ defmodule SalixIM.ConversationParticipantActor do
     |> Map.delete("task_thread_delivery_fence")
     |> Map.put("updated_at", attrs["updated_at"] || SystemsClock.system_time(:millisecond))
   end
+
+  defp clearable_legacy_session_model?(%{"payload" => %{"session_model" => model} = payload})
+       when is_map(model) and map_size(model) > 0 do
+    payload["session_model_explicit"] != true and
+      model["kind"] != "runtime" and
+      model["profile_id"] in [nil, ""]
+  end
+
+  defp clearable_legacy_session_model?(_participant), do: false
 
   defp deactivate_participant(participant, updated_at) do
     participant

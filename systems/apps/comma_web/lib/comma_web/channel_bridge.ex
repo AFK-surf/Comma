@@ -256,6 +256,18 @@ defmodule CommaWeb.ChannelBridge do
   def resolve_reported_worker_model_label(_group_id, _conversation_id, _primary_pid, _opts),
     do: :passthrough
 
+  @doc false
+  @spec cmft_managed_group?(term()) :: boolean()
+  def cmft_managed_group?(group_id) when is_binary(group_id) and group_id != "" do
+    case CmftControl.resolve_cmft_project(group_id) do
+      {:ok, {:cmft, _project_ctx}} -> true
+      {:error, _reason} -> true
+      _ -> false
+    end
+  end
+
+  def cmft_managed_group?(_group_id), do: false
+
   defp reported_worker_model_label(project_id, agent_id, session_id) do
     case CmftControl.latest_worker_session_model(project_id, agent_id, session_id) do
       {:ok, {runtime, model}} ->

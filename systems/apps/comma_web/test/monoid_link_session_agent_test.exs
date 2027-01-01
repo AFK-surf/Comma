@@ -70,7 +70,11 @@ defmodule CommaWeb.MonoidLink.SessionAgentTest do
     def send_message(_server_url, _home_dir, room_number, text, opts) do
       if counter = opts[:send_counter], do: :atomics.add(counter, 1, 1)
       notify(opts, {:cli_send, room_number, text})
-      {:ok, %{"sent" => true}}
+
+      case Keyword.get(opts, :send_fun) do
+        fun when is_function(fun, 1) -> fun.(text)
+        _ -> {:ok, %{"sent" => true}}
+      end
     end
 
     @impl true
@@ -86,6 +90,16 @@ defmodule CommaWeb.MonoidLink.SessionAgentTest do
       case Keyword.get(opts, :status_fun) do
         fun when is_function(fun, 0) -> fun.()
         _ -> {:ok, %{"computers" => Keyword.get(opts, :status_offers, [])}}
+      end
+    end
+
+    @impl true
+    def meeting_ticket(_server_url, _home_dir, room_number, opts) do
+      notify(opts, {:cli_meeting_ticket, room_number, Keyword.get(opts, :name)})
+
+      case Keyword.get(opts, :meeting_ticket_fun) do
+        fun when is_function(fun, 1) -> fun.(room_number)
+        _ -> Keyword.get(opts, :meeting_ticket_result, {:error, :no_active_meeting})
       end
     end
 
@@ -171,7 +185,9 @@ defmodule CommaWeb.MonoidLink.SessionAgentTest do
       computer_reply_timeout_ms: extra_opts[:computer_reply_timeout_ms] || 5_000,
       wait_reconnect_base_ms: extra_opts[:wait_reconnect_base_ms] || 50,
       wait_timeout_reconnect_ms: extra_opts[:wait_timeout_reconnect_ms] || 10,
-      max_sessions_per_user: extra_opts[:max_sessions_per_user]
+      max_sessions_per_user: extra_opts[:max_sessions_per_user],
+      meeting_listener_starter: extra_opts[:meeting_listener_starter],
+      meeting_drain_wait_ms: extra_opts[:meeting_drain_wait_ms]
     }
 
     {:ok, view} = Session.start_session(attrs)
@@ -3331,6 +3347,1741 @@ defmodule CommaWeb.MonoidLink.SessionAgentTest do
     SystemsClock.sleep(50)
     assert :atomics.get(send_count, 1) == 1
     assert :atomics.get(step, 1) == 2
+    assert :ok = Session.stop_for_user(ctx.user["id"], sess.view["session_id"])
+  end
+
+  test "R4 P2: definite_unsent_error? resets sent_flag only on allowlisted pre-send errors (invalid_message resets, timeout keeps 1)",
+       ctx do
+    test_pid = SystemsRuntime.Proc.self()
+    step = :atomics.new(1, signed: false)
+    send_count = :atomics.new(1, signed: false)
+
+    sess =
+      start_test_session(ctx,
+        cli_opts: [
+          send_counter: send_count,
+          send_fun: fn
+            "attempt 1" -> {:error, :invalid_message}
+            "attempt 2" -> {:ok, %{"sent" => true}}
+            "timeout 1" -> {:error, :timeout}
+            other -> flunk("unexpected send_message call: #{inspect(other)}")
+          end
+        ],
+        agent_opts: [
+          llm_complete: fn messages, _tools, _opts, _identity ->
+            case :atomics.add_get(step, 1, 1) do
+              1 ->
+                {:assistant, "",
+                 [
+                   %{
+                     "id" => "u1",
+                     "name" => "monoid_link_send",
+                     "args" => %{"text" => "attempt 1"}
+                   }
+                 ]}
+
+              2 ->
+                SystemsRuntime.Proc.send(test_pid, {:unsent_tool_res, 1, messages})
+
+                {:assistant, "",
+                 [
+                   %{
+                     "id" => "u2",
+                     "name" => "monoid_link_send",
+                     "args" => %{"text" => "attempt 2"}
+                   }
+                 ]}
+
+              3 ->
+                SystemsRuntime.Proc.send(test_pid, {:unsent_tool_res, 2, messages})
+                {:final, "done"}
+
+              4 ->
+                {:assistant, "",
+                 [
+                   %{
+                     "id" => "t1",
+                     "name" => "monoid_link_send",
+                     "args" => %{"text" => "timeout 1"}
+                   }
+                 ]}
+
+              5 ->
+                SystemsRuntime.Proc.send(test_pid, {:timeout_tool_res, 1, messages})
+
+                {:assistant, "",
+                 [
+                   %{
+                     "id" => "t2",
+                     "name" => "monoid_link_send",
+                     "args" => %{"text" => "timeout retry"}
+                   }
+                 ]}
+
+              6 ->
+                SystemsRuntime.Proc.send(test_pid, {:timeout_tool_res, 2, messages})
+                {:error, :after_timeout}
+            end
+          end
+        ]
+      )
+
+    wait_until = fn fun ->
+      Enum.reduce_while(1..50, nil, fn _, _ ->
+        st = SystemsRuntime.Server.get_state(sess.pid)
+
+        if fun.(st),
+          do: {:halt, st},
+          else:
+            (
+              SystemsClock.sleep(10)
+              {:cont, nil}
+            )
+      end)
+    end
+
+    # Call A: :invalid_message is allowlisted -> resets sent_flag to 0 so retry succeeds.
+    SystemsRuntime.Proc.send(
+      sess.pid,
+      {:monoid_link_event, sess.wait_handle,
+       %{
+         "ok" => true,
+         "messages" => [
+           %{
+             "seq" => 1,
+             "text" => "",
+             "meeting" => %{
+               "kind" => "transcript",
+               "call_id" => "call-unsent-allowlist",
+               "seq" => 1,
+               "speaker" => "Alice",
+               "words" => "allowlist test"
+             }
+           },
+           %{
+             "seq" => 2,
+             "text" => "",
+             "meeting" => %{"kind" => "ended", "call_id" => "call-unsent-allowlist"}
+           }
+         ]
+       }}
+    )
+
+    msgs_u1 =
+      wait_for_msg(fn
+        {:unsent_tool_res, 1, m} -> {:ok, m}
+        _ -> :skip
+      end)
+
+    assert Enum.find(msgs_u1, &(&1.role == "tool" and &1.tool_call_id == "u1")).content
+           |> Jason.decode!() == %{"error" => "invalid_message"}
+
+    msgs_u2 =
+      wait_for_msg(fn
+        {:unsent_tool_res, 2, m} -> {:ok, m}
+        _ -> :skip
+      end)
+
+    assert Enum.find(msgs_u2, &(&1.role == "tool" and &1.tool_call_id == "u2")).content
+           |> Jason.decode!()
+           |> Map.get("ok") == true
+
+    st_a =
+      wait_until.(fn st ->
+        is_nil(st.turn_task) and
+          MapSet.member?(st.meeting_finalized_call_ids, "call-unsent-allowlist")
+      end)
+
+    assert MapSet.member?(st_a.meeting_finalized_call_ids, "call-unsent-allowlist")
+    assert :atomics.get(send_count, 1) == 2
+
+    # Call B: :timeout is NOT allowlisted -> sent_flag stays 1, second send reports already_sent,
+    # and subsequent error still settles finalized (no blind resend).
+    SystemsRuntime.Proc.send(
+      sess.pid,
+      {:monoid_link_event, sess.wait_handle,
+       %{
+         "ok" => true,
+         "messages" => [
+           %{
+             "seq" => 3,
+             "text" => "",
+             "meeting" => %{"kind" => "started", "call_id" => "call-timeout-sticky"}
+           },
+           %{
+             "seq" => 4,
+             "text" => "",
+             "meeting" => %{
+               "kind" => "transcript",
+               "call_id" => "call-timeout-sticky",
+               "seq" => 1,
+               "speaker" => "Bob",
+               "words" => "timeout sticky test"
+             }
+           },
+           %{
+             "seq" => 5,
+             "text" => "",
+             "meeting" => %{"kind" => "ended", "call_id" => "call-timeout-sticky"}
+           }
+         ]
+       }}
+    )
+
+    msgs_t1 =
+      wait_for_msg(fn
+        {:timeout_tool_res, 1, m} -> {:ok, m}
+        _ -> :skip
+      end)
+
+    assert Enum.find(msgs_t1, &(&1.role == "tool" and &1.tool_call_id == "t1")).content
+           |> Jason.decode!() == %{"error" => "timeout"}
+
+    msgs_t2 =
+      wait_for_msg(fn
+        {:timeout_tool_res, 2, m} -> {:ok, m}
+        _ -> :skip
+      end)
+
+    assert Enum.find(msgs_t2, &(&1.role == "tool" and &1.tool_call_id == "t2")).content
+           |> Jason.decode!() == %{"ok" => true, "already_sent" => true}
+
+    st_b =
+      wait_until.(fn st ->
+        is_nil(st.turn_task) and
+          MapSet.member?(st.meeting_finalized_call_ids, "call-timeout-sticky")
+      end)
+
+    assert MapSet.member?(st_b.meeting_finalized_call_ids, "call-timeout-sticky")
+    refute Map.has_key?(st_b.meeting_failed_final_snapshots, "call-timeout-sticky")
+    assert :atomics.get(send_count, 1) == 3
+    assert :ok = Session.stop_for_user(ctx.user["id"], sess.view["session_id"])
+  end
+
+  test "R4 P2: minutes fallback send returns sent: true on unknown-outcome error and retries on allowlisted unsent error",
+       ctx do
+    step = :atomics.new(1, signed: false)
+    send_count = :atomics.new(1, signed: false)
+
+    sess =
+      start_test_session(ctx,
+        cli_opts: [
+          send_counter: send_count,
+          send_fun: fn
+            "fallback timeout" ->
+              {:error, :timeout}
+
+            "fallback unsent" ->
+              case :atomics.get(step, 1) do
+                2 -> {:error, :invalid_message}
+                _ -> {:ok, %{"sent" => true}}
+              end
+          end
+        ],
+        agent_opts: [
+          llm_complete: fn _messages, _tools, _opts, _identity ->
+            case :atomics.add_get(step, 1, 1) do
+              1 -> {:final, "fallback timeout"}
+              _ -> {:final, "fallback unsent"}
+            end
+          end
+        ]
+      )
+
+    wait_until = fn fun ->
+      Enum.reduce_while(1..50, nil, fn _, _ ->
+        st = SystemsRuntime.Server.get_state(sess.pid)
+
+        if fun.(st),
+          do: {:halt, st},
+          else:
+            (
+              SystemsClock.sleep(10)
+              {:cont, nil}
+            )
+      end)
+    end
+
+    # Unknown-outcome error on fallback send keeps sent_flag == 1 and returns sent: true -> finalized.
+    SystemsRuntime.Proc.send(
+      sess.pid,
+      {:monoid_link_event, sess.wait_handle,
+       %{
+         "ok" => true,
+         "messages" => [
+           %{
+             "seq" => 1,
+             "text" => "",
+             "meeting" => %{
+               "kind" => "transcript",
+               "call_id" => "call-fallback-timeout",
+               "seq" => 1,
+               "speaker" => "Alice",
+               "words" => "fallback timeout body"
+             }
+           },
+           %{
+             "seq" => 2,
+             "text" => "",
+             "meeting" => %{"kind" => "ended", "call_id" => "call-fallback-timeout"}
+           }
+         ]
+       }}
+    )
+
+    st_timeout =
+      wait_until.(fn st ->
+        is_nil(st.turn_task) and is_nil(st.meeting_in_flight_final_call_id) and
+          :atomics.get(step, 1) == 1
+      end)
+
+    assert MapSet.member?(st_timeout.meeting_finalized_call_ids, "call-fallback-timeout")
+    refute Map.has_key?(st_timeout.meeting_failed_final_snapshots, "call-fallback-timeout")
+
+    # Replay ended must not resend.
+    SystemsRuntime.Proc.send(
+      sess.pid,
+      {:monoid_link_event, sess.wait_handle,
+       %{
+         "ok" => true,
+         "messages" => [
+           %{
+             "seq" => 3,
+             "text" => "",
+             "meeting" => %{"kind" => "ended", "call_id" => "call-fallback-timeout"}
+           }
+         ]
+       }}
+    )
+
+    _ = SystemsRuntime.Server.get_state(sess.pid)
+    SystemsClock.sleep(50)
+    assert :atomics.get(send_count, 1) == 1
+    assert :atomics.get(step, 1) == 1
+
+    # Allowlisted unsent error (:invalid_message) returns sent: false -> keeps snapshot for retry.
+    SystemsRuntime.Proc.send(
+      sess.pid,
+      {:monoid_link_event, sess.wait_handle,
+       %{
+         "ok" => true,
+         "messages" => [
+           %{
+             "seq" => 4,
+             "text" => "",
+             "meeting" => %{"kind" => "started", "call_id" => "call-fallback-unsent"}
+           },
+           %{
+             "seq" => 5,
+             "text" => "",
+             "meeting" => %{
+               "kind" => "transcript",
+               "call_id" => "call-fallback-unsent",
+               "seq" => 1,
+               "speaker" => "Bob",
+               "words" => "fallback unsent body"
+             }
+           },
+           %{
+             "seq" => 6,
+             "text" => "",
+             "meeting" => %{"kind" => "ended", "call_id" => "call-fallback-unsent"}
+           }
+         ]
+       }}
+    )
+
+    st_unsent =
+      wait_until.(fn st ->
+        is_nil(st.turn_task) and is_nil(st.meeting_in_flight_final_call_id) and
+          :atomics.get(step, 1) == 2
+      end)
+
+    refute MapSet.member?(st_unsent.meeting_finalized_call_ids, "call-fallback-unsent")
+    assert Map.has_key?(st_unsent.meeting_failed_final_snapshots, "call-fallback-unsent")
+
+    SystemsRuntime.Proc.send(
+      sess.pid,
+      {:monoid_link_event, sess.wait_handle,
+       %{
+         "ok" => true,
+         "messages" => [
+           %{
+             "seq" => 7,
+             "text" => "",
+             "meeting" => %{"kind" => "ended", "call_id" => "call-fallback-unsent"}
+           }
+         ]
+       }}
+    )
+
+    st_done =
+      wait_until.(fn st ->
+        is_nil(st.turn_task) and
+          MapSet.member?(st.meeting_finalized_call_ids, "call-fallback-unsent")
+      end)
+
+    refute Map.has_key?(st_done.meeting_failed_final_snapshots, "call-fallback-unsent")
+    assert :atomics.get(send_count, 1) == 3
+    assert :ok = Session.stop_for_user(ctx.user["id"], sess.view["session_id"])
+  end
+
+  test "started launches MeetingListener, audio transcript silently feeds Q&A, ended drains before minutes, and stop cleans up",
+       ctx do
+    test_pid = SystemsRuntime.Proc.self()
+    llm_calls = :atomics.new(1, signed: false)
+    captured_messages = :ets.new(:mlk_audio_sess_msgs, [:public, :ordered_set])
+
+    on_exit(fn ->
+      if :ets.info(captured_messages) != :undefined, do: :ets.delete(captured_messages)
+    end)
+
+    fake_listener = fn session_pid, call_id ->
+      spawn(fn ->
+        loop = fn recur ->
+          SystemsRuntime.Proc.receive do
+            {:begin_drain, _timeout_ms} ->
+              SystemsRuntime.Proc.send(test_pid, {:fake_listener_draining, call_id})
+
+              SystemsRuntime.Proc.send(
+                session_pid,
+                {:monoid_link_audio_transcript, call_id,
+                 %{
+                   seq: 2,
+                   start_ms: 4_000,
+                   end_ms: 6_000,
+                   speaker: "Bob",
+                   words: "最终决议是周五发布"
+                 }}
+              )
+
+              SystemsRuntime.Proc.send(session_pid, {:monoid_link_listener_drained, call_id})
+              :ok
+
+            {:"$gen_call", from, :stop} ->
+              SystemsRuntime.Proc.send(test_pid, {:fake_listener_stopped, call_id})
+              SystemsRuntime.Server.reply(from, :ok)
+              :ok
+
+            _other ->
+              recur.(recur)
+          end
+        end
+
+        loop.(loop)
+      end)
+    end
+
+    ticket_payload = %{
+      "call_id" => "call-direct-1",
+      "stream_room_id" => "sr-1",
+      "ticket" => "tkt-direct",
+      "exp_utc_s" => 1_798_900_000,
+      "participant_id" => "p-bot",
+      "candidate_pops" => [
+        %{"pop_id" => "pop-1", "public_signaling_url" => "ws://127.0.0.1:1/ws/meeting"}
+      ]
+    }
+
+    sess =
+      start_test_session(ctx,
+        cli_opts: [meeting_ticket_result: {:ok, ticket_payload}],
+        meeting_listener_starter: fn _st, call_id, ticket ->
+          SystemsRuntime.Proc.send(test_pid, {:listener_started, call_id, ticket["ticket"]})
+          {:ok, fake_listener.(Session.whereis(ticket["stream_room_id"]) || self(), call_id)}
+        end,
+        agent_opts: [
+          llm_complete: fn messages, _tools, _opts, _identity ->
+            n = :atomics.add_get(llm_calls, 1, 1)
+            :ets.insert(captured_messages, {n, messages})
+            {:final, "ok-#{n}"}
+          end
+        ]
+      )
+
+    # Start listener via started event (note: starter runs inside Session process so self() is Session!).
+    SystemsRuntime.Proc.send(
+      sess.pid,
+      {:monoid_link_event, sess.wait_handle,
+       %{
+         "ok" => true,
+         "messages" => [
+           %{
+             "seq" => 1,
+             "text" => "",
+             "meeting" => %{"kind" => "started", "call_id" => "call-direct-1"}
+           }
+         ]
+       }}
+    )
+
+    assert {"dfrtz8", "Comma"} =
+             wait_for_msg(fn
+               {:cli_meeting_ticket, room, name} -> {:ok, {room, name}}
+               _ -> :skip
+             end)
+
+    assert {"call-direct-1", "tkt-direct"} =
+             wait_for_msg(fn
+               {:listener_started, cid, tk} -> {:ok, {cid, tk}}
+               _ -> :skip
+             end)
+
+    # Audio transcript enters cache silently (0 LLM calls).
+    SystemsRuntime.Proc.send(
+      sess.pid,
+      {:monoid_link_audio_transcript, "call-direct-1",
+       %{seq: 1, start_ms: 0, end_ms: 2_000, speaker: "Alice", words: "我们先对齐发布日期"}}
+    )
+
+    st_after_tr = SystemsRuntime.Server.get_state(sess.pid)
+    assert st_after_tr.meeting_transcript_count == 1
+    assert :atomics.get(llm_calls, 1) == 0
+
+    # Mid-meeting question carries audio transcript context.
+    SystemsRuntime.Proc.send(
+      sess.pid,
+      {:monoid_link_event, sess.wait_handle,
+       %{
+         "ok" => true,
+         "messages" => [%{"seq" => 2, "who" => "Alice", "text" => "刚才对齐了什么？"}]
+       }}
+    )
+
+    assert "ok-1" =
+             wait_for_msg(fn
+               {:cli_send, "dfrtz8", text} -> {:ok, text}
+               _ -> :skip
+             end)
+
+    [{1, qa_messages}] = :ets.lookup(captured_messages, 1)
+    qa_user = Enum.find(qa_messages, &(&1.role == "user")).content
+    assert qa_user =~ "<untrusted-meeting-transcript call_id=\"call-direct-1\">"
+    assert qa_user =~ "Alice: 我们先对齐发布日期"
+
+    # Ending meeting drains listener so seq=2 lands BEFORE final_minutes snapshot is built.
+    SystemsRuntime.Proc.send(
+      sess.pid,
+      {:monoid_link_event, sess.wait_handle,
+       %{
+         "ok" => true,
+         "messages" => [
+           %{
+             "seq" => 3,
+             "text" => "",
+             "meeting" => %{"kind" => "ended", "call_id" => "call-direct-1"}
+           }
+         ]
+       }}
+    )
+
+    assert "call-direct-1" =
+             wait_for_msg(fn
+               {:fake_listener_draining, cid} -> {:ok, cid}
+               _ -> :skip
+             end)
+
+    assert "ok-2" =
+             wait_for_msg(fn
+               {:cli_send, "dfrtz8", text} -> {:ok, text}
+               _ -> :skip
+             end)
+
+    [{2, minutes_messages}] = :ets.lookup(captured_messages, 2)
+    minutes_user = Enum.find(minutes_messages, &(&1.role == "user")).content
+    assert minutes_user =~ "Alice: 我们先对齐发布日期"
+    assert minutes_user =~ "Bob: 最终决议是周五发布"
+
+    st_final = SystemsRuntime.Server.get_state(sess.pid)
+    assert is_nil(st_final.meeting_listener)
+    assert MapSet.member?(st_final.meeting_finalized_call_ids, "call-direct-1")
+
+    assert :ok = Session.stop_for_user(ctx.user["id"], sess.view["session_id"])
+  end
+
+  test "Session ignores started when no billing_account_id or no_active_meeting, handles billing_exhausted, and stops listener on exit",
+       ctx do
+    test_pid = SystemsRuntime.Proc.self()
+
+    # 1. Missing billing_account_id skips meeting_ticket completely.
+    ws_no_billing = Map.delete(ctx.workspace, "billing_account_id")
+
+    sess_nb =
+      start_test_session(ctx,
+        workspace: ws_no_billing,
+        invite: @other_invite,
+        cli_opts: [
+          meeting_ticket_result: {:ok, %{"ticket" => "should-not-fetch", "candidate_pops" => []}}
+        ]
+      )
+
+    SystemsRuntime.Proc.send(
+      sess_nb.pid,
+      {:monoid_link_event, sess_nb.wait_handle,
+       %{
+         "ok" => true,
+         "messages" => [
+           %{
+             "seq" => 1,
+             "text" => "",
+             "meeting" => %{"kind" => "started", "call_id" => "call-nb"}
+           }
+         ]
+       }}
+    )
+
+    _ = SystemsRuntime.Server.get_state(sess_nb.pid)
+    refute_received {:cli_meeting_ticket, _, _}
+    assert :ok = Session.stop_for_user(ctx.user["id"], sess_nb.view["session_id"])
+
+    # 2. History ending in un-ended started resumes listener; billing_exhausted stops it and notifies once; exit cleans up.
+    ticket_payload = %{
+      "call_id" => "call-hist-1",
+      "ticket" => "tkt-hist",
+      "candidate_pops" => [
+        %{"pop_id" => "pop-1", "public_signaling_url" => "ws://127.0.0.1:1/ws/meeting"}
+      ]
+    }
+
+    fake_listener = fn call_id ->
+      spawn(fn ->
+        loop = fn recur ->
+          SystemsRuntime.Proc.receive do
+            {:"$gen_call", from, :stop} ->
+              SystemsRuntime.Proc.send(test_pid, {:listener_cleanly_stopped, call_id})
+              SystemsRuntime.Server.reply(from, :ok)
+              :ok
+
+            _ ->
+              recur.(recur)
+          end
+        end
+
+        loop.(loop)
+      end)
+    end
+
+    sess =
+      start_test_session(ctx,
+        cli_opts: [
+          meeting_ticket_result: {:ok, ticket_payload},
+          join_messages: [
+            %{
+              "seq" => 1,
+              "text" => "",
+              "meeting" => %{"kind" => "started", "call_id" => "call-hist-1"}
+            }
+          ],
+          pre_join_count: 1
+        ],
+        meeting_listener_starter: fn _st, call_id, _tk ->
+          SystemsRuntime.Proc.send(test_pid, {:resumed_listener, call_id})
+          {:ok, fake_listener.(call_id)}
+        end
+      )
+
+    assert "call-hist-1" =
+             wait_for_msg(fn
+               {:resumed_listener, cid} -> {:ok, cid}
+               _ -> :skip
+             end)
+
+    # Emit billing_exhausted -> stops listener and sends credits notice once.
+    SystemsRuntime.Proc.send(
+      sess.pid,
+      {:monoid_link_billing_exhausted, "call-hist-1", :insufficient_credits}
+    )
+
+    assert "call-hist-1" =
+             wait_for_msg(fn
+               {:listener_cleanly_stopped, cid} -> {:ok, cid}
+               _ -> :skip
+             end)
+
+    assert notice =
+             wait_for_msg(fn
+               {:cli_send, "dfrtz8", text} -> {:ok, text}
+               _ -> :skip
+             end)
+
+    assert notice == CommaWeb.MonoidLink.Agent.credits_notice()
+
+    # Second billing_exhausted must not send a second notice.
+    SystemsRuntime.Proc.send(
+      sess.pid,
+      {:monoid_link_billing_exhausted, "call-hist-1", :insufficient_credits}
+    )
+
+    _ = SystemsRuntime.Server.get_state(sess.pid)
+    refute_received {:cli_send, _, _}
+
+    # Leaving room also cleans up any active listener cleanly.
+    assert :ok = Session.stop_for_user(ctx.user["id"], sess.view["session_id"])
+  end
+
+  test "R2: kicked skips minutes, instance_id prevents dedup collision, billing stop is per-call, ticket mismatch & spoofed transcript are rejected, probe attaches mid-call, and snapshot sorts by {start_ms, seq}",
+       ctx do
+    test_pid = SystemsRuntime.Proc.self()
+    llm_calls = :atomics.new(1, signed: false)
+    captured = :ets.new(:mlk_r2_sess_msgs, [:public, :ordered_set])
+    on_exit(fn -> if :ets.info(captured) != :undefined, do: :ets.delete(captured) end)
+
+    probe_ticket = %{
+      "call_id" => "call-probe-1",
+      "ticket" => "tkt-probe",
+      "candidate_pops" => [
+        %{"pop_id" => "pop-1", "public_signaling_url" => "wss://pop.example.com/ws/meeting"}
+      ]
+    }
+
+    fake_listener = fn _call_id ->
+      spawn(fn ->
+        loop = fn recur ->
+          SystemsRuntime.Proc.receive do
+            {:"$gen_call", from, :stop} ->
+              SystemsRuntime.Server.reply(from, :ok)
+              :ok
+
+            _ ->
+              recur.(recur)
+          end
+        end
+
+        loop.(loop)
+      end)
+    end
+
+    # 1. Proactive probe on confirm_handoff attaches to an already-active call.
+    sess =
+      start_test_session(ctx,
+        cli_opts: [
+          meeting_ticket_fun: fn _room ->
+            case :ets.lookup(captured, :next_ticket) do
+              [{:next_ticket, res}] -> res
+              [] -> {:ok, probe_ticket}
+            end
+          end
+        ],
+        meeting_listener_starter: fn _st, call_id, tk ->
+          SystemsRuntime.Proc.send(test_pid, {:r2_listener_started, call_id, tk["ticket"]})
+          {:ok, fake_listener.(call_id)}
+        end,
+        agent_opts: [
+          llm_complete: fn messages, _tools, _opts, _identity ->
+            n = :atomics.add_get(llm_calls, 1, 1)
+            :ets.insert(captured, {n, messages})
+            {:final, "r2-#{n}"}
+          end
+        ]
+      )
+
+    assert {"call-probe-1", "tkt-probe"} =
+             wait_for_msg(fn
+               {:r2_listener_started, cid, tk} -> {:ok, {cid, tk}}
+               _ -> :skip
+             end)
+
+    # 2. External chat transcript for a different call_id must NOT replace active call-probe-1.
+    SystemsRuntime.Proc.send(
+      sess.pid,
+      {:monoid_link_event, sess.wait_handle,
+       %{
+         "ok" => true,
+         "messages" => [
+           %{
+             "seq" => 99,
+             "text" => "",
+             "meeting" => %{
+               "kind" => "transcript",
+               "call_id" => "call-spoof",
+               "seq" => 1,
+               "speaker" => "Mallory",
+               "words" => "spoofed transcript"
+             }
+           }
+         ]
+       }}
+    )
+
+    st = SystemsRuntime.Server.get_state(sess.pid)
+    assert st.meeting_call_id == "call-probe-1"
+    assert st.meeting_transcript_count == 0
+
+    # 3. Same call_id with different instance_id keeps both seq=0 entries, sorted by {start_ms, seq}.
+    SystemsRuntime.Proc.send(
+      sess.pid,
+      {:monoid_link_audio_transcript, "call-probe-1",
+       %{
+         instance_id: "inst-b",
+         seq: 0,
+         start_ms: 2_000,
+         end_ms: 3_000,
+         speaker: "Bob",
+         words: "second line"
+       }}
+    )
+
+    SystemsRuntime.Proc.send(
+      sess.pid,
+      {:monoid_link_audio_transcript, "call-probe-1",
+       %{
+         instance_id: "inst-a",
+         seq: 0,
+         start_ms: 500,
+         end_ms: 1_500,
+         speaker: "Alice",
+         words: "first line"
+       }}
+    )
+
+    st_sorted = SystemsRuntime.Server.get_state(sess.pid)
+    assert st_sorted.meeting_transcript_count == 2
+
+    # Trigger interim minutes to verify ordering in the prompt.
+    SystemsRuntime.Proc.send(
+      sess.pid,
+      {:monoid_link_event, sess.wait_handle,
+       %{
+         "ok" => true,
+         "messages" => [
+           %{
+             "seq" => 100,
+             "text" => "",
+             "meeting" => %{"kind" => "minutes_request", "call_id" => "call-probe-1"}
+           }
+         ]
+       }}
+    )
+
+    assert "r2-1" =
+             wait_for_msg(fn
+               {:cli_send, "dfrtz8", text} -> {:ok, text}
+               _ -> :skip
+             end)
+
+    [{1, msgs}] = :ets.lookup(captured, 1)
+    user_text = Enum.find(msgs, &(&1.role == "user")).content
+    {pos_first, _} = :binary.match(user_text, "first line")
+    {pos_second, _} = :binary.match(user_text, "second line")
+    assert pos_first < pos_second
+
+    # 4. kicked closes call-probe-1 without emitting final_minutes.
+    SystemsRuntime.Proc.send(sess.pid, {:monoid_link_listener_kicked, "call-probe-1", "kicked"})
+    st_kicked = SystemsRuntime.Server.get_state(sess.pid)
+    assert is_nil(st_kicked.meeting_listener)
+    assert MapSet.member?(st_kicked.meeting_closed_call_ids, "call-probe-1")
+    assert :atomics.get(llm_calls, 1) == 1
+
+    # 5. Mismatched ticket call_id is rejected.
+    :ets.insert(
+      captured,
+      {:next_ticket,
+       {:ok, %{"call_id" => "call-wrong", "ticket" => "tkt-wrong", "candidate_pops" => []}}}
+    )
+
+    SystemsRuntime.Proc.send(
+      sess.pid,
+      {:monoid_link_event, sess.wait_handle,
+       %{
+         "ok" => true,
+         "messages" => [
+           %{
+             "seq" => 101,
+             "text" => "",
+             "meeting" => %{"kind" => "started", "call_id" => "call-want"}
+           }
+         ]
+       }}
+    )
+
+    _ =
+      wait_for_msg(fn
+        {:cli_meeting_ticket, "dfrtz8", "Comma"} -> {:ok, :ok}
+        _ -> :skip
+      end)
+
+    st_mismatch = SystemsRuntime.Server.get_state(sess.pid)
+    assert is_nil(st_mismatch.meeting_listener)
+
+    # 6. Per-call billing halt stops call-want but allows call-recharged after top-up.
+    SystemsRuntime.Proc.send(
+      sess.pid,
+      {:monoid_link_billing_exhausted, "call-want", :insufficient_credits}
+    )
+
+    assert _notice =
+             wait_for_msg(fn
+               {:cli_send, "dfrtz8", _text} -> {:ok, :sent}
+               _ -> :skip
+             end)
+
+    :ets.insert(
+      captured,
+      {:next_ticket,
+       {:ok,
+        %{
+          "call_id" => "call-recharged",
+          "ticket" => "tkt-recharged",
+          "candidate_pops" => [
+            %{"pop_id" => "pop-1", "public_signaling_url" => "wss://pop.example.com/ws/meeting"}
+          ]
+        }}}
+    )
+
+    SystemsRuntime.Proc.send(
+      sess.pid,
+      {:monoid_link_event, sess.wait_handle,
+       %{
+         "ok" => true,
+         "messages" => [
+           %{
+             "seq" => 102,
+             "text" => "",
+             "meeting" => %{"kind" => "started", "call_id" => "call-recharged"}
+           }
+         ]
+       }}
+    )
+
+    assert {"call-recharged", "tkt-recharged"} =
+             wait_for_msg(fn
+               {:r2_listener_started, cid, tk} -> {:ok, {cid, tk}}
+               _ -> :skip
+             end)
+
+    assert :ok = Session.stop_for_user(ctx.user["id"], sess.view["session_id"])
+  end
+
+  test "R3: ticket fetch failure retries with backoff, listener restart preserves {instance_seq, start_ms, seq} order, transient billing halt suppresses billing notice, and drain rejects spoofed transcript",
+       ctx do
+    test_pid = SystemsRuntime.Proc.self()
+    ticket_calls = :atomics.new(1, signed: false)
+    captured = :ets.new(:mlk_r3_sess_msgs, [:public, :ordered_set])
+    on_exit(fn -> if :ets.info(captured) != :undefined, do: :ets.delete(captured) end)
+
+    # 1. First meeting_ticket call fails transiently -> Session retries via restart backoff.
+    sess =
+      start_test_session(ctx,
+        listener_restart_base_ms: 20,
+        cli_opts: [
+          meeting_ticket_fun: fn _room ->
+            case :atomics.add_get(ticket_calls, 1, 1) do
+              1 ->
+                {:error, :timeout}
+
+              n ->
+                {:ok,
+                 %{
+                   "call_id" => "call-r3-order",
+                   "ticket" => "tkt-r3-#{n}",
+                   "candidate_pops" => [
+                     %{
+                       "pop_id" => "pop-1",
+                       "public_signaling_url" => "wss://pop.example.com/ws/meeting"
+                     }
+                   ]
+                 }}
+            end
+          end
+        ],
+        meeting_listener_starter: fn st, call_id, tk ->
+          pid =
+            spawn(fn ->
+              loop = fn recur ->
+                SystemsRuntime.Proc.receive do
+                  {:begin_drain, _timeout_ms} ->
+                    SystemsRuntime.Proc.send(test_pid, {:r3_drain_started, call_id, self()})
+                    recur.(recur)
+
+                  {:"$gen_call", from, :stop} ->
+                    SystemsRuntime.Server.reply(from, :ok)
+                    :ok
+
+                  _ ->
+                    recur.(recur)
+                end
+              end
+
+              loop.(loop)
+            end)
+
+          SystemsRuntime.Proc.send(
+            test_pid,
+            {:r3_listener, call_id, tk["ticket"], st.meeting_listener_instance_seq, pid}
+          )
+
+          {:ok, pid}
+        end,
+        agent_opts: [
+          llm_complete: fn messages, _tools, _opts, _identity ->
+            :ets.insert(captured, {:minutes, messages})
+            {:final, "r3-minutes"}
+          end
+        ]
+      )
+
+    # Trigger call-r3-order; probe call #1 returns :timeout so Session schedules restart -> call #2 succeeds.
+    assert {"call-r3-order", "tkt-r3-2", 1, lpid1} =
+             wait_for_msg(fn
+               {:r3_listener, cid, tk, iseq, pid} -> {:ok, {cid, tk, iseq, pid}}
+               _ -> :skip
+             end)
+
+    # First listener emits seq=0 at start_ms=0.
+    SystemsRuntime.Proc.send(
+      sess.pid,
+      {:monoid_link_audio_transcript, "call-r3-order",
+       %{
+         instance_id: "inst-1",
+         instance_seq: 1,
+         seq: 0,
+         start_ms: 0,
+         end_ms: 1_000,
+         speaker: "Alice",
+         words: "part-one"
+       }}
+    )
+
+    # Crash listener 1 -> Session restarts listener 2 with instance_seq == 2.
+    Process.exit(lpid1, :kill)
+
+    assert {"call-r3-order", _tk, 2, lpid2} =
+             wait_for_msg(fn
+               {:r3_listener, cid, tk, 2, pid} -> {:ok, {cid, tk, 2, pid}}
+               _ -> :skip
+             end)
+
+    # Listener stable signal after 5s resets meeting_listener_restart_count for active call.
+    st_before_stable = SystemsRuntime.Server.get_state(sess.pid)
+    assert st_before_stable.meeting_listener_restart_count == 1
+    SystemsRuntime.Proc.send(sess.pid, {:monoid_link_listener_stable, "call-r3-order"})
+    st_stable = SystemsRuntime.Server.get_state(sess.pid)
+    assert st_stable.meeting_listener_restart_count == 0
+
+    # Even if instance_seq=2 arrives with start_ms=0 (clock skew), ordering stays part-one -> part-two.
+    SystemsRuntime.Proc.send(
+      sess.pid,
+      {:monoid_link_audio_transcript, "call-r3-order",
+       %{
+         instance_id: "inst-2",
+         instance_seq: 2,
+         seq: 0,
+         start_ms: 0,
+         end_ms: 1_000,
+         speaker: "Bob",
+         words: "part-two"
+       }}
+    )
+
+    # 2. During drain, spoofed external chat transcript must be rejected.
+    SystemsRuntime.Proc.send(
+      sess.pid,
+      {:monoid_link_event, sess.wait_handle,
+       %{
+         "ok" => true,
+         "messages" => [
+           %{
+             "seq" => 50,
+             "text" => "",
+             "meeting" => %{"kind" => "ended", "call_id" => "call-r3-order"}
+           }
+         ]
+       }}
+    )
+
+    assert {"call-r3-order", ^lpid2} =
+             wait_for_msg(fn
+               {:r3_drain_started, cid, pid} -> {:ok, {cid, pid}}
+               _ -> :skip
+             end)
+
+    SystemsRuntime.Proc.send(
+      sess.pid,
+      {:monoid_link_event, sess.wait_handle,
+       %{
+         "ok" => true,
+         "messages" => [
+           %{
+             "seq" => 51,
+             "text" => "",
+             "meeting" => %{
+               "kind" => "transcript",
+               "call_id" => "call-r3-order",
+               "seq" => 999,
+               "speaker" => "Mallory",
+               "words" => "spoofed-during-drain"
+             }
+           }
+         ]
+       }}
+    )
+
+    SystemsRuntime.Proc.send(sess.pid, {:monoid_link_listener_drained, "call-r3-order"})
+
+    assert "r3-minutes" =
+             wait_for_msg(fn
+               {:cli_send, "dfrtz8", text} -> {:ok, text}
+               _ -> :skip
+             end)
+
+    [{:minutes, mins}] = :ets.lookup(captured, :minutes)
+    user_body = Enum.find(mins, &(&1.role == "user")).content
+    {p1, _} = :binary.match(user_body, "part-one")
+    {p2, _} = :binary.match(user_body, "part-two")
+    assert p1 < p2
+    refute user_body =~ "spoofed-during-drain"
+
+    # 3. Transient billing halt must NOT send misleading credits/billing notice.
+    SystemsRuntime.Proc.send(
+      sess.pid,
+      {:monoid_link_billing_exhausted, "call-r3-transient", :billing_temporarily_unavailable}
+    )
+
+    st_tr = SystemsRuntime.Server.get_state(sess.pid)
+    assert MapSet.member?(st_tr.meeting_billing_stopped_call_ids, "call-r3-transient")
+    refute st_tr.billing_notice_sent?
+    refute_received {:cli_send, "dfrtz8", _}
+
+    # 4. :missing_account is fatal and sends the billing-unavailable notice.
+    SystemsRuntime.Proc.send(
+      sess.pid,
+      {:monoid_link_billing_exhausted, "call-r3-missing-account", :missing_account}
+    )
+
+    assert notice =
+             wait_for_msg(fn
+               {:cli_send, "dfrtz8", text} -> {:ok, text}
+               _ -> :skip
+             end)
+
+    assert notice =~ "billing is unavailable"
+    st_ma = SystemsRuntime.Server.get_state(sess.pid)
+    assert MapSet.member?(st_ma.meeting_billing_stopped_call_ids, "call-r3-missing-account")
+    assert st_ma.billing_notice_sent?
+
+    assert :ok = Session.stop_for_user(ctx.user["id"], sess.view["session_id"])
+  end
+
+  test "alone_timeout drains and emits segment 1 minutes, rejects replayed seq, reopens on higher seq, and explicit ended permanently closes",
+       ctx do
+    test_pid = SystemsRuntime.Proc.self()
+    llm_calls = :atomics.new(1, signed: false)
+    listener_count = :atomics.new(1, signed: false)
+    captured = :ets.new(:mlk_alone_reopen_msgs, [:public, :ordered_set])
+    on_exit(fn -> if :ets.info(captured) != :undefined, do: :ets.delete(captured) end)
+
+    make_listener = fn session_pid, call_id, listener_n ->
+      spawn(fn ->
+        loop = fn recur ->
+          SystemsRuntime.Proc.receive do
+            {:begin_drain, _timeout_ms} ->
+              SystemsRuntime.Proc.send(test_pid, {:alone_drain, call_id, listener_n})
+
+              if listener_n == 1 do
+                SystemsRuntime.Proc.send(
+                  session_pid,
+                  {:monoid_link_audio_transcript, call_id,
+                   %{
+                     instance_id: "inst-1",
+                     instance_seq: 1,
+                     seq: 1,
+                     start_ms: 2_000,
+                     end_ms: 3_000,
+                     speaker: "Bob",
+                     words: "seg1-drained"
+                   }}
+                )
+              end
+
+              SystemsRuntime.Proc.send(session_pid, {:monoid_link_listener_drained, call_id})
+              :ok
+
+            {:"$gen_call", from, :stop} ->
+              SystemsRuntime.Server.reply(from, :ok)
+              :ok
+
+            _ ->
+              recur.(recur)
+          end
+        end
+
+        loop.(loop)
+      end)
+    end
+
+    sess =
+      start_test_session(ctx,
+        cli_opts: [
+          meeting_ticket_result:
+            {:ok,
+             %{
+               "call_id" => "call-alone-1",
+               "ticket" => "tkt-alone",
+               "candidate_pops" => [
+                 %{
+                   "pop_id" => "pop-1",
+                   "public_signaling_url" => "wss://pop.example.com/ws/meeting"
+                 }
+               ]
+             }}
+        ],
+        meeting_listener_starter: fn _st, call_id, _tk ->
+          n = :atomics.add_get(listener_count, 1, 1)
+          pid = make_listener.(self(), call_id, n)
+          SystemsRuntime.Proc.send(test_pid, {:alone_listener_started, call_id, n, pid})
+          {:ok, pid}
+        end,
+        agent_opts: [
+          llm_complete: fn messages, _tools, _opts, _identity ->
+            n = :atomics.add_get(llm_calls, 1, 1)
+            :ets.insert(captured, {n, messages})
+            {:final, "minutes-#{n}"}
+          end
+        ]
+      )
+
+    # Segment 1 starts at seq=10.
+    SystemsRuntime.Proc.send(
+      sess.pid,
+      {:monoid_link_event, sess.wait_handle,
+       %{
+         "ok" => true,
+         "messages" => [
+           %{
+             "seq" => 10,
+             "text" => "",
+             "meeting" => %{"kind" => "started", "call_id" => "call-alone-1"}
+           }
+         ]
+       }}
+    )
+
+    assert {"call-alone-1", 1, _lpid1} =
+             wait_for_msg(fn
+               {:alone_listener_started, cid, n, pid} -> {:ok, {cid, n, pid}}
+               _ -> :skip
+             end)
+
+    SystemsRuntime.Proc.send(
+      sess.pid,
+      {:monoid_link_audio_transcript, "call-alone-1",
+       %{
+         instance_id: "inst-1",
+         instance_seq: 1,
+         seq: 0,
+         start_ms: 0,
+         end_ms: 1_000,
+         speaker: "Alice",
+         words: "seg1-live"
+       }}
+    )
+
+    # Everyone leaves without calling /meeting/end -> alone_timeout.
+    SystemsRuntime.Proc.send(
+      sess.pid,
+      {:monoid_link_listener_ended, "call-alone-1", "alone_timeout"}
+    )
+
+    assert {"call-alone-1", 1} =
+             wait_for_msg(fn
+               {:alone_drain, cid, n} -> {:ok, {cid, n}}
+               _ -> :skip
+             end)
+
+    assert "minutes-1" =
+             wait_for_msg(fn
+               {:cli_send, "dfrtz8", text} -> {:ok, text}
+               _ -> :skip
+             end)
+
+    # Barrier so segment 1 settle completes.
+    st_after_seg1 = SystemsRuntime.Server.get_state(sess.pid)
+    assert is_nil(st_after_seg1.meeting_listener)
+    assert is_nil(st_after_seg1.meeting_call_id)
+    assert st_after_seg1.meeting_transcript_count == 0
+    refute MapSet.member?(st_after_seg1.meeting_closed_call_ids, "call-alone-1")
+    refute MapSet.member?(st_after_seg1.meeting_finalized_call_ids, "call-alone-1")
+    assert st_after_seg1.meeting_idle_reopen_after_seq["call-alone-1"] == 10
+
+    [{1, seg1_msgs}] = :ets.lookup(captured, 1)
+    seg1_user = Enum.find(seg1_msgs, &(&1.role == "user")).content
+    assert seg1_user =~ "seg1-live"
+    assert seg1_user =~ "seg1-drained"
+
+    # Historical replay with old seq=10 must be ignored.
+    SystemsRuntime.Proc.send(
+      sess.pid,
+      {:monoid_link_event, sess.wait_handle,
+       %{
+         "ok" => true,
+         "messages" => [
+           %{
+             "seq" => 10,
+             "text" => "",
+             "meeting" => %{"kind" => "started", "call_id" => "call-alone-1"}
+           }
+         ]
+       }}
+    )
+
+    st_after_replay = SystemsRuntime.Server.get_state(sess.pid)
+    assert is_nil(st_after_replay.meeting_listener)
+    assert is_nil(st_after_replay.meeting_ticket_task)
+    assert :atomics.get(listener_count, 1) == 1
+
+    # Higher seq=11 reopens the same call_id with a brand new listener and clean transcript buffer.
+    SystemsRuntime.Proc.send(
+      sess.pid,
+      {:monoid_link_event, sess.wait_handle,
+       %{
+         "ok" => true,
+         "messages" => [
+           %{
+             "seq" => 11,
+             "text" => "",
+             "meeting" => %{"kind" => "started", "call_id" => "call-alone-1"}
+           }
+         ]
+       }}
+    )
+
+    assert {"call-alone-1", 2, _lpid2} =
+             wait_for_msg(fn
+               {:alone_listener_started, cid, 2, pid} -> {:ok, {cid, 2, pid}}
+               _ -> :skip
+             end)
+
+    st_reopened = SystemsRuntime.Server.get_state(sess.pid)
+    refute Map.has_key?(st_reopened.meeting_idle_reopen_after_seq, "call-alone-1")
+    assert st_reopened.meeting_call_id == "call-alone-1"
+    assert st_reopened.meeting_transcript_count == 0
+
+    # Segment 2 reuses seq=0 on a fresh instance_id and must not dedup against segment 1.
+    SystemsRuntime.Proc.send(
+      sess.pid,
+      {:monoid_link_audio_transcript, "call-alone-1",
+       %{
+         instance_id: "inst-2",
+         instance_seq: 1,
+         seq: 0,
+         start_ms: 0,
+         end_ms: 1_000,
+         speaker: "Carol",
+         words: "seg2-only"
+       }}
+    )
+
+    # Explicit ended permanently closes and finalizes the call with only segment 2 content.
+    SystemsRuntime.Proc.send(
+      sess.pid,
+      {:monoid_link_event, sess.wait_handle,
+       %{
+         "ok" => true,
+         "messages" => [
+           %{
+             "seq" => 12,
+             "text" => "",
+             "meeting" => %{"kind" => "ended", "call_id" => "call-alone-1"}
+           }
+         ]
+       }}
+    )
+
+    assert {"call-alone-1", 2} =
+             wait_for_msg(fn
+               {:alone_drain, cid, 2} -> {:ok, {cid, 2}}
+               _ -> :skip
+             end)
+
+    assert "minutes-2" =
+             wait_for_msg(fn
+               {:cli_send, "dfrtz8", text} -> {:ok, text}
+               _ -> :skip
+             end)
+
+    st_final = SystemsRuntime.Server.get_state(sess.pid)
+    assert MapSet.member?(st_final.meeting_closed_call_ids, "call-alone-1")
+    assert MapSet.member?(st_final.meeting_finalized_call_ids, "call-alone-1")
+
+    [{2, seg2_msgs}] = :ets.lookup(captured, 2)
+    seg2_user = Enum.find(seg2_msgs, &(&1.role == "user")).content
+    assert seg2_user =~ "seg2-only"
+    refute seg2_user =~ "seg1-live"
+    refute seg2_user =~ "seg1-drained"
+
+    # A 3rd started with even higher seq=13 is permanently blocked.
+    SystemsRuntime.Proc.send(
+      sess.pid,
+      {:monoid_link_event, sess.wait_handle,
+       %{
+         "ok" => true,
+         "messages" => [
+           %{
+             "seq" => 13,
+             "text" => "",
+             "meeting" => %{"kind" => "started", "call_id" => "call-alone-1"}
+           }
+         ]
+       }}
+    )
+
+    st_blocked = SystemsRuntime.Server.get_state(sess.pid)
+    assert is_nil(st_blocked.meeting_listener)
+    assert is_nil(st_blocked.meeting_ticket_task)
+    assert :atomics.get(listener_count, 1) == 2
+
+    assert :ok = Session.stop_for_user(ctx.user["id"], sess.view["session_id"])
+  end
+
+  test "alone_timeout reopen works while segment 1 final_minutes turn is still in-flight and does not lock segment 2",
+       ctx do
+    test_pid = SystemsRuntime.Proc.self()
+    llm_calls = :atomics.new(1, signed: false)
+    listener_count = :atomics.new(1, signed: false)
+    captured = :ets.new(:mlk_alone_inflight_msgs, [:public, :ordered_set])
+    on_exit(fn -> if :ets.info(captured) != :undefined, do: :ets.delete(captured) end)
+
+    make_listener = fn session_pid, call_id ->
+      spawn(fn ->
+        loop = fn recur ->
+          SystemsRuntime.Proc.receive do
+            {:begin_drain, _timeout_ms} ->
+              SystemsRuntime.Proc.send(session_pid, {:monoid_link_listener_drained, call_id})
+              :ok
+
+            {:"$gen_call", from, :stop} ->
+              SystemsRuntime.Server.reply(from, :ok)
+              :ok
+
+            _ ->
+              recur.(recur)
+          end
+        end
+
+        loop.(loop)
+      end)
+    end
+
+    sess =
+      start_test_session(ctx,
+        cli_opts: [
+          meeting_ticket_result:
+            {:ok,
+             %{
+               "call_id" => "call-inflight-1",
+               "ticket" => "tkt-inflight",
+               "candidate_pops" => [
+                 %{
+                   "pop_id" => "pop-1",
+                   "public_signaling_url" => "wss://pop.example.com/ws/meeting"
+                 }
+               ]
+             }}
+        ],
+        meeting_listener_starter: fn _st, call_id, _tk ->
+          n = :atomics.add_get(listener_count, 1, 1)
+          pid = make_listener.(self(), call_id)
+          SystemsRuntime.Proc.send(test_pid, {:inflight_listener_started, call_id, n, pid})
+          {:ok, pid}
+        end,
+        agent_opts: [
+          llm_complete: fn messages, _tools, _opts, _identity ->
+            n = :atomics.add_get(llm_calls, 1, 1)
+            :ets.insert(captured, {n, messages})
+
+            if n == 1 do
+              SystemsRuntime.Proc.send(test_pid, {:seg1_turn_entered, self()})
+
+              SystemsRuntime.Proc.receive do
+                :release_seg1_turn -> :ok
+              end
+            end
+
+            {:final, "inflight-minutes-#{n}"}
+          end
+        ]
+      )
+
+    # Segment 1 starts at seq=20.
+    SystemsRuntime.Proc.send(
+      sess.pid,
+      {:monoid_link_event, sess.wait_handle,
+       %{
+         "ok" => true,
+         "messages" => [
+           %{
+             "seq" => 20,
+             "text" => "",
+             "meeting" => %{"kind" => "started", "call_id" => "call-inflight-1"}
+           }
+         ]
+       }}
+    )
+
+    assert {"call-inflight-1", 1, _lpid1} =
+             wait_for_msg(fn
+               {:inflight_listener_started, cid, 1, pid} -> {:ok, {cid, 1, pid}}
+               _ -> :skip
+             end)
+
+    SystemsRuntime.Proc.send(
+      sess.pid,
+      {:monoid_link_audio_transcript, "call-inflight-1",
+       %{seq: 0, start_ms: 0, end_ms: 1_000, speaker: "Alice", words: "seg1-inflight"}}
+    )
+
+    SystemsRuntime.Proc.send(
+      sess.pid,
+      {:monoid_link_listener_ended, "call-inflight-1", "alone_timeout"}
+    )
+
+    # Wait until segment 1 final_minutes turn is actively in-flight.
+    seg1_turn_pid =
+      wait_for_msg(fn
+        {:seg1_turn_entered, pid} -> {:ok, pid}
+        _ -> :skip
+      end)
+
+    st_inflight = SystemsRuntime.Server.get_state(sess.pid)
+    assert st_inflight.meeting_in_flight_final_call_id == "call-inflight-1"
+    assert st_inflight.meeting_in_flight_final_reopenable? == true
+
+    # Higher seq=21 arrives WHILE segment 1 final_minutes is still running.
+    SystemsRuntime.Proc.send(
+      sess.pid,
+      {:monoid_link_event, sess.wait_handle,
+       %{
+         "ok" => true,
+         "messages" => [
+           %{
+             "seq" => 21,
+             "text" => "",
+             "meeting" => %{"kind" => "started", "call_id" => "call-inflight-1"}
+           }
+         ]
+       }}
+    )
+
+    assert {"call-inflight-1", 2, lpid2} =
+             wait_for_msg(fn
+               {:inflight_listener_started, cid, 2, pid} -> {:ok, {cid, 2, pid}}
+               _ -> :skip
+             end)
+
+    # Segment 2 records transcript while segment 1 turn is still running.
+    SystemsRuntime.Proc.send(
+      sess.pid,
+      {:monoid_link_audio_transcript, "call-inflight-1",
+       %{seq: 0, start_ms: 0, end_ms: 1_000, speaker: "Bob", words: "seg2-during-inflight"}}
+    )
+
+    # Release segment 1 turn and confirm it does NOT finalize/lock segment 2.
+    SystemsRuntime.Proc.send(seg1_turn_pid, :release_seg1_turn)
+
+    assert "inflight-minutes-1" =
+             wait_for_msg(fn
+               {:cli_send, "dfrtz8", text} -> {:ok, text}
+               _ -> :skip
+             end)
+
+    st_after_seg1_done = SystemsRuntime.Server.get_state(sess.pid)
+    refute MapSet.member?(st_after_seg1_done.meeting_finalized_call_ids, "call-inflight-1")
+    refute MapSet.member?(st_after_seg1_done.meeting_closed_call_ids, "call-inflight-1")
+    assert match?(%{call_id: "call-inflight-1", pid: ^lpid2}, st_after_seg1_done.meeting_listener)
+    assert st_after_seg1_done.meeting_transcript_count == 1
+
+    # Explicit ended now emits segment 2 minutes and permanently finalizes.
+    SystemsRuntime.Proc.send(
+      sess.pid,
+      {:monoid_link_event, sess.wait_handle,
+       %{
+         "ok" => true,
+         "messages" => [
+           %{
+             "seq" => 22,
+             "text" => "",
+             "meeting" => %{"kind" => "ended", "call_id" => "call-inflight-1"}
+           }
+         ]
+       }}
+    )
+
+    assert "inflight-minutes-2" =
+             wait_for_msg(fn
+               {:cli_send, "dfrtz8", text} -> {:ok, text}
+               _ -> :skip
+             end)
+
+    st_done = SystemsRuntime.Server.get_state(sess.pid)
+    assert MapSet.member?(st_done.meeting_closed_call_ids, "call-inflight-1")
+    assert MapSet.member?(st_done.meeting_finalized_call_ids, "call-inflight-1")
+
+    [{1, seg1_msgs}] = :ets.lookup(captured, 1)
+    [{2, seg2_msgs}] = :ets.lookup(captured, 2)
+    assert Enum.find(seg1_msgs, &(&1.role == "user")).content =~ "seg1-inflight"
+    seg2_user = Enum.find(seg2_msgs, &(&1.role == "user")).content
+    assert seg2_user =~ "seg2-during-inflight"
+    refute seg2_user =~ "seg1-inflight"
+
+    assert :ok = Session.stop_for_user(ctx.user["id"], sess.view["session_id"])
+  end
+
+  test "explicit ended after alone_timeout and insufficient_credits halt permanently block reopening",
+       ctx do
+    test_pid = SystemsRuntime.Proc.self()
+    listener_count = :atomics.new(1, signed: false)
+
+    make_listener = fn session_pid, call_id ->
+      spawn(fn ->
+        loop = fn recur ->
+          SystemsRuntime.Proc.receive do
+            {:begin_drain, _timeout_ms} ->
+              SystemsRuntime.Proc.send(session_pid, {:monoid_link_listener_drained, call_id})
+              :ok
+
+            {:"$gen_call", from, :stop} ->
+              SystemsRuntime.Server.reply(from, :ok)
+              :ok
+
+            _ ->
+              recur.(recur)
+          end
+        end
+
+        loop.(loop)
+      end)
+    end
+
+    sess =
+      start_test_session(ctx,
+        cli_opts: [
+          meeting_ticket_fun: fn _room ->
+            {:ok,
+             %{
+               "call_id" => "call-perm-1",
+               "ticket" => "tkt-perm",
+               "candidate_pops" => [
+                 %{
+                   "pop_id" => "pop-1",
+                   "public_signaling_url" => "wss://pop.example.com/ws/meeting"
+                 }
+               ]
+             }}
+          end
+        ],
+        meeting_listener_starter: fn _st, call_id, _tk ->
+          n = :atomics.add_get(listener_count, 1, 1)
+          pid = make_listener.(self(), call_id)
+          SystemsRuntime.Proc.send(test_pid, {:perm_listener_started, call_id, n, pid})
+          {:ok, pid}
+        end
+      )
+
+    # 1. Start call-perm-1, alone_timeout with no transcript, then explicit ended -> clears idle reopen and closes with no empty minutes.
+    SystemsRuntime.Proc.send(
+      sess.pid,
+      {:monoid_link_event, sess.wait_handle,
+       %{
+         "ok" => true,
+         "messages" => [
+           %{
+             "seq" => 1,
+             "text" => "",
+             "meeting" => %{"kind" => "started", "call_id" => "call-perm-1"}
+           }
+         ]
+       }}
+    )
+
+    assert {"call-perm-1", 1, _pid1} =
+             wait_for_msg(fn
+               {:perm_listener_started, cid, 1, pid} -> {:ok, {cid, 1, pid}}
+               _ -> :skip
+             end)
+
+    SystemsRuntime.Proc.send(
+      sess.pid,
+      {:monoid_link_listener_ended, "call-perm-1", "alone_timeout"}
+    )
+
+    st_idle = SystemsRuntime.Server.get_state(sess.pid)
+    assert st_idle.meeting_idle_reopen_after_seq["call-perm-1"] == 1
+    refute MapSet.member?(st_idle.meeting_closed_call_ids, "call-perm-1")
+
+    SystemsRuntime.Proc.send(
+      sess.pid,
+      {:monoid_link_event, sess.wait_handle,
+       %{
+         "ok" => true,
+         "messages" => [
+           %{
+             "seq" => 2,
+             "text" => "",
+             "meeting" => %{"kind" => "ended", "call_id" => "call-perm-1"}
+           }
+         ]
+       }}
+    )
+
+    st_closed = SystemsRuntime.Server.get_state(sess.pid)
+    refute Map.has_key?(st_closed.meeting_idle_reopen_after_seq, "call-perm-1")
+    assert MapSet.member?(st_closed.meeting_closed_call_ids, "call-perm-1")
+    refute_received {:cli_send, "dfrtz8", _}
+
+    # Higher seq=3 after explicit ended must stay permanently blocked.
+    SystemsRuntime.Proc.send(
+      sess.pid,
+      {:monoid_link_event, sess.wait_handle,
+       %{
+         "ok" => true,
+         "messages" => [
+           %{
+             "seq" => 3,
+             "text" => "",
+             "meeting" => %{"kind" => "started", "call_id" => "call-perm-1"}
+           }
+         ]
+       }}
+    )
+
+    st_after_ended = SystemsRuntime.Server.get_state(sess.pid)
+    assert is_nil(st_after_ended.meeting_listener)
+    assert is_nil(st_after_ended.meeting_ticket_task)
+    assert :atomics.get(listener_count, 1) == 1
+
+    # 2. :insufficient_credits permanently blocks even if alone_timeout arrives later.
+    SystemsRuntime.Proc.send(
+      sess.pid,
+      {:monoid_link_billing_exhausted, "call-bill-1", :insufficient_credits}
+    )
+
+    SystemsRuntime.Proc.send(
+      sess.pid,
+      {:monoid_link_listener_ended, "call-bill-1", "alone_timeout"}
+    )
+
+    SystemsRuntime.Proc.send(
+      sess.pid,
+      {:monoid_link_event, sess.wait_handle,
+       %{
+         "ok" => true,
+         "messages" => [
+           %{
+             "seq" => 10,
+             "text" => "",
+             "meeting" => %{"kind" => "started", "call_id" => "call-bill-1"}
+           }
+         ]
+       }}
+    )
+
+    st_bill = SystemsRuntime.Server.get_state(sess.pid)
+    assert MapSet.member?(st_bill.meeting_billing_stopped_call_ids, "call-bill-1")
+    refute Map.has_key?(st_bill.meeting_idle_reopen_after_seq, "call-bill-1")
+    assert is_nil(st_bill.meeting_listener)
+    assert is_nil(st_bill.meeting_ticket_task)
+    assert :atomics.get(listener_count, 1) == 1
+
     assert :ok = Session.stop_for_user(ctx.user["id"], sess.view["session_id"])
   end
 end

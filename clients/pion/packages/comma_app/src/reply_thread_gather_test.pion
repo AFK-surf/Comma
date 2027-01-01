@@ -932,3 +932,50 @@ test "reply thread: Reply at the foot starts on both drawn rows and returns with
   }
   rtg_done(t)
 }
+
+test "reply thread shows user and agent images when chat_files arrive after message mount" {
+  let msgs = [
+    rtg_said("m1", "Root prompt", 0),
+    rtg_said("m2", "Sent with photo", 1),
+    comma_app_state::Message::{ id: "m3", from: "", at_ms: comma_app_state::fixture_now_ms + 2000L, parts: [] },
+    rtg_agent("m4", "Agent reply with diagram", 3),
+  ]
+  let links = [
+    rtg_link("m2", "m1", "m1"),
+    rtg_link("m3", "m2", "m1"),
+    rtg_link("m4", "m3", "m1"),
+  ]
+  let m = rtg_model(msgs, links)
+  let (t, _) = rtg_page(m, reduced=true)
+  m.act(comma_app_state::AppAction::SetReplyTarget(comma_app_state::ReplyTarget::{ thread: "t-smoke", message_id: "m1", from: "", excerpt: "Root prompt" }))
+  t.frame(ms=20.0)
+  let layer = t.get(view::Role::Group, label=msg("chat_reply_thread"))
+  debug_assert(layer.rect.3 > 0.0, "reply thread layer is open")
+
+  // Simulate ChatFiles arriving after the thread messages mounted (e.g. SyncChat -> MoreFeed::ChatFiles, upload, or commit).
+  let f2 = comma_app_state::ChatFile::{ message: "m2", index: -1, kind: "file", name: "photo.png", mime: "image/png", size: 1200L, local: false, path: "/uploads/photo.png", hosted: false }
+  let f3 = comma_app_state::ChatFile::{ message: "m3", index: -1, kind: "file", name: "only.png", mime: "image/png", size: 1400L, local: false, path: "/uploads/only.png", hosted: false }
+  let f4 = comma_app_state::ChatFile::{ message: "m4", index: 0, kind: "image", name: "diagram.png", mime: "image/png", size: 1600L, local: false, path: "", hosted: false }
+  let png = pixels::png(2, 2, FixedArray::make(16, b'\xFF'))
+  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::ChatFiles([f2, f3, f4]))))
+  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::Media(comma_app_state::picture_key(f2), comma_app_state::MediaState::MediaHere(png, "image/png")))))
+  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::Media(comma_app_state::picture_key(f3), comma_app_state::MediaState::MediaHere(png, "image/png")))))
+  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::Media(comma_app_state::picture_key(f4), comma_app_state::MediaState::MediaHere(png, "image/png")))))
+  t.frame(ms=20.0)
+
+  let count_pics = fn() -> Int {
+    let mut n = 0
+    for g in t.all(view::Role::Group, label=msg("chat_image_group_expand", args=[("count", "1")])) {
+      if g.rect.2 > 0.0 && g.rect.3 > 0.0 {
+        n += 1
+      }
+    }
+    n
+  }
+  let while_open = count_pics()
+  m.act(comma_app_state::AppAction::ClearReplyTarget)
+  t.run_for(400.0)
+  let after_close = count_pics()
+  debug_assert(while_open == after_close + 3, "expected all 3 images (text+img, img-only, agent img) in reply_thread_layer: while_open=\{while_open} after_close=\{after_close}")
+  rtg_done(t)
+}

@@ -672,47 +672,73 @@ defmodule SalixAgent.LLM do
       end
     end
 
-    if metering_disabled?(llm_opts) do
-      SalixAgent.AccountPool.dispatch(llm_opts, call, started?, identity)
-    else
-      context = dispatch_meter_context(llm_opts, identity)
+    require_free? = require_free_router_exemption?(llm_opts)
 
-      case LLMMetering.before_llm_call(context) do
-        {:error, {:billing_unavailable, _decision} = reason} ->
-          {:error, reason}
+    cond do
+      metering_disabled?(llm_opts) and require_free? ->
+        context = dispatch_meter_context(llm_opts, identity)
+        {:error, {:billing_unavailable, free_router_exemption_required_decision(context)}}
 
-        {:error, reason} ->
-          {:error, {:billing_unavailable, fee_control_error_decision(context, reason)}}
+      metering_disabled?(llm_opts) ->
+        SalixAgent.AccountPool.dispatch(llm_opts, call, started?, identity)
 
-        decision ->
-          context = LLMMetering.capture_decision(context, decision)
-          started = SystemsClock.monotonic_time(:millisecond)
-          llm_opts = put_platform_admit(llm_opts, context)
+      true ->
+        context = dispatch_meter_context(llm_opts, identity)
+        platform_route? = SalixAgent.AccountPool.platform_route?(llm_opts)
+        platform_only? = SalixAgent.AccountPool.platform_only_route?(llm_opts)
 
-          try do
-            result = SalixAgent.AccountPool.dispatch(llm_opts, call, started?, identity)
-            duration_ms = SystemsClock.monotonic_time(:millisecond) - started
+        if require_free? and
+             forbidden_free_router_route?(llm_opts, context, platform_route?, platform_only?) do
+          {:error, {:billing_unavailable, free_router_exemption_required_decision(context)}}
+        else
+          case LLMMetering.before_llm_call(context) do
+            {:error, {:billing_unavailable, _decision} = reason} ->
+              {:error, reason}
 
-            _ =
-              LLMMetering.after_llm_call(dispatch_meter_result(context, result, duration_ms))
+            {:error, reason} ->
+              {:error, {:billing_unavailable, fee_control_error_decision(context, reason)}}
 
-            result
-          rescue
-            exception ->
-              duration_ms = SystemsClock.monotonic_time(:millisecond) - started
+            decision ->
+              if require_free? and not platform_only? and
+                   not free_router_exemption_decision?(decision) do
+                {:error, {:billing_unavailable, free_router_exemption_required_decision(context)}}
+              else
+                context = LLMMetering.capture_decision(context, decision)
+                started = SystemsClock.monotonic_time(:millisecond)
 
-              _ =
-                LLMMetering.after_llm_call(
-                  Map.merge(context, %{
-                    status: "error",
-                    duration_ms: duration_ms,
-                    error: Exception.message(exception)
-                  })
-                )
+                llm_opts =
+                  llm_opts
+                  |> put_platform_admit(context)
+                  |> strip_free_router_requirement()
 
-              reraise exception, __STACKTRACE__
+                try do
+                  result = SalixAgent.AccountPool.dispatch(llm_opts, call, started?, identity)
+                  duration_ms = SystemsClock.monotonic_time(:millisecond) - started
+
+                  _ =
+                    LLMMetering.after_llm_call(
+                      dispatch_meter_result(context, result, duration_ms)
+                    )
+
+                  result
+                rescue
+                  exception ->
+                    duration_ms = SystemsClock.monotonic_time(:millisecond) - started
+
+                    _ =
+                      LLMMetering.after_llm_call(
+                        Map.merge(context, %{
+                          status: "error",
+                          duration_ms: duration_ms,
+                          error: Exception.message(exception)
+                        })
+                      )
+
+                    reraise exception, __STACKTRACE__
+                end
+              end
           end
-      end
+        end
     end
   end
 
@@ -881,11 +907,40 @@ defmodule SalixAgent.LLM do
     end
   end
 
+  @doc false
+  def free_router_only_admit_fun(context) when is_map(context) do
+    fn
+      nil ->
+        case LLMMetering.platform_admit(context, nil) do
+          {:ok, _decision} = admitted ->
+            if free_router_exemption_decision?(admitted),
+              do: admitted,
+              else: {:error, free_router_exemption_required_decision(context)}
+
+          {:error, decision} ->
+            {:error, decision}
+
+          _other ->
+            {:error, free_router_exemption_required_decision(context)}
+        end
+
+      _other ->
+        {:error, free_router_exemption_required_decision(context)}
+    end
+  end
+
   defp put_platform_admit(llm_opts, context) do
     admit =
-      if opt(llm_opts, :platform_record_only) == true,
-        do: platform_record_only_admit_fun(context),
-        else: LLMMetering.platform_admit_fun(context)
+      cond do
+        require_free_router_exemption?(llm_opts) ->
+          free_router_only_admit_fun(context)
+
+        opt(llm_opts, :platform_record_only) == true ->
+          platform_record_only_admit_fun(context)
+
+        true ->
+          LLMMetering.platform_admit_fun(context)
+      end
 
     cond do
       not SalixAgent.AccountPool.platform_route?(llm_opts) ->
@@ -901,6 +956,52 @@ defmodule SalixAgent.LLM do
         llm_opts
     end
   end
+
+  defp require_free_router_exemption?(llm_opts),
+    do: opt(llm_opts, :require_free_router_exemption) == true
+
+  defp forbidden_free_router_route?(llm_opts, context, platform_route?, platform_only?) do
+    opt(llm_opts, :platform_record_only) == true or
+      not is_nil(context[:settlement]) or
+      (platform_route? and not platform_only?) or
+      (not platform_route? and LLMMetering.tenant_funded_route?(llm_opts))
+  end
+
+  defp free_router_exemption_decision?({:ok, %{} = decision}) do
+    (Map.get(decision, :allowed?) == true or Map.get(decision, "allowed?") == true) and
+      (Map.get(decision, :billing_exemption) == "free_router_model" or
+         Map.get(decision, "billing_exemption") == "free_router_model")
+  end
+
+  defp free_router_exemption_decision?(_decision), do: false
+
+  defp free_router_exemption_required_decision(context) when is_map(context) do
+    billing_context = Map.get(context, :billing_context) || %{}
+
+    %{
+      allowed?: false,
+      reason: "free_router_exemption_required",
+      resource_kind: :llm,
+      billing_account_id:
+        ctx(billing_context, "billing_account_id") ||
+          ctx(billing_context, :billing_account_id),
+      provider: Map.get(context, :provider),
+      sku: Map.get(context, :model),
+      settlement: Map.get(context, :settlement)
+    }
+  end
+
+  defp strip_free_router_requirement(llm_opts) when is_map(llm_opts) do
+    llm_opts
+    |> Map.delete(:require_free_router_exemption)
+    |> Map.delete("require_free_router_exemption")
+  end
+
+  defp strip_free_router_requirement(llm_opts) when is_list(llm_opts) do
+    Keyword.delete(llm_opts, :require_free_router_exemption)
+  end
+
+  defp strip_free_router_requirement(llm_opts), do: llm_opts
 
   def dispatch_meter_result(context, result, duration_ms) do
     meta = response_meta(result)
@@ -1013,7 +1114,22 @@ defmodule SalixAgent.LLM do
       SalixAgent.LLM.Error.provider_quota(result)
     else
       count_platform_account_failure(meta, llm_opts)
-      SalixAgent.LLM.Error.platform_provider_quota(result)
+
+      platform_route? =
+        opt(llm_opts, :credential_scope) == "platform" or
+          is_binary(opt(llm_opts, :platform_tier))
+
+      tag_platform? =
+        platform_route? and
+          (opt(llm_opts, :require_free_router_exemption) == true or
+             SalixAgent.LLM.Error.provider_quota_exhausted?(meta))
+
+      platform_meta =
+        if tag_platform?,
+          do: Map.put_new(meta, "funding", %{"source" => "platform"}),
+          else: meta
+
+      SalixAgent.LLM.Error.platform_provider_quota({:error, platform_meta})
     end
   end
 

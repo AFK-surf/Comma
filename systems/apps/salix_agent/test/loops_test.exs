@@ -556,7 +556,7 @@ defmodule SalixAgent.LoopsTest do
       assert (initial["run_count"] || 0) == 0
       assert is_nil(initial["last_run_source"])
       assert %{messages: [], provider_state: states} = check(first)
-      assert get_in(states, ["loop_check", row["id"]]) == true
+      assert %{"checked" => true, "inc" => 1} = get_in(states, ["loop_check", row["id"]])
       record(row, 1)
       assert %{messages: [], provider_state: ^states} = check(first)
       second = wake(row, 2, states)
@@ -579,7 +579,10 @@ defmodule SalixAgent.LoopsTest do
 
       assert content =~ ~r/[A-Za-z]/
       refute content =~ ~r/\p{Han}/u
-      assert get_in(delta.provider_state, ["loop_check", row["id"]]) == true
+
+      assert %{"checked" => true, "inc" => 1} =
+               get_in(delta.provider_state, ["loop_check", row["id"]])
+
       record(row, 7)
       assert check(seventh) == delta
       refute check(wake(row, 7, delta.provider_state))
@@ -609,10 +612,166 @@ defmodule SalixAgent.LoopsTest do
       delta = ContextProviders.with_loop_check(base, session, "worker", sources, origins)
       assert delta.messages == base.messages
       assert Map.delete(delta.provider_state, "loop_check") == base.provider_state
-      expected = Map.put(retained, "loop_check", %{row["id"] => true})
+      expected = Map.put(retained, "loop_check", delta.provider_state["loop_check"])
       {next, _, _} = wake(row, 2, delta.provider_state)
       {:delta, updated} = ContextProviders.prepare_activation_delta(next, %{role: "worker"})
       assert Map.take(updated.provider_state, Map.keys(expected)) == expected
+    end
+
+    test "bridges owner Home follow-ups and closed portrait focus while staying backward compatible with legacy loop_check true",
+         %{row: row} do
+      defmodule LivingLoopPortMock do
+        def loop_living_context(_tenant, _group, opts, _budget) do
+          case opts[:since_home_seq] do
+            nil ->
+              {:ok,
+               %{
+                 focus_lines: ["duty: term:Hanmo Maintains Hanmo iPad app"],
+                 focus_fp: "fp_hanmo_v1",
+                 home_updates: ["Check why mainland China orders spiked yesterday afternoon"],
+                 home_seq: 12
+               }}
+
+            12 ->
+              {:ok,
+               %{
+                 focus_lines: ["duty: term:Hanmo Maintains Hanmo iPad app"],
+                 focus_fp: "fp_hanmo_v1",
+                 home_updates: [],
+                 home_seq: 12
+               }}
+          end
+        end
+      end
+
+      prev_port = SystemsRuntime.fetch_env(:salix_agent, :standing_memory_port_mod)
+      SystemsRuntime.put_env(:salix_agent, :standing_memory_port_mod, LivingLoopPortMock)
+
+      on_exit(fn ->
+        case prev_port do
+          {:ok, mod} -> SystemsRuntime.put_env(:salix_agent, :standing_memory_port_mod, mod)
+          :error -> SystemsRuntime.delete_env(:salix_agent, :standing_memory_port_mod)
+        end
+      end)
+
+      record(row, 1)
+      record(row, 2)
+
+      # Legacy `loop_check: %{id => true}` must not re-fire first check, yet still bridges Home follow-up and focus delta.
+      legacy = wake(row, 3, %{"loop_check" => %{row["id"] => true}})
+      delta = check(legacy)
+      assert [%{"content" => content}] = delta.messages
+      assert content =~ "mainland China orders spiked"
+      assert content =~ "Maintains Hanmo iPad app"
+
+      assert %{"checked" => true, "home_seq" => 12, "focus_fp" => "fp_hanmo_v1"} =
+               get_in(delta.provider_state, ["loop_check", row["id"]])
+
+      # Next wake with unchanged focus and no new Home messages still persists last_source without injecting a message.
+      record(row, 3)
+      delta_quiet = check(wake(row, 4, delta.provider_state))
+      assert %{messages: [], provider_state: next_states} = delta_quiet
+      assert get_in(next_states, ["loop_check", row["id"], "last_source"]) == source(row, 4)
+      refute check(wake(row, 4, next_states))
+
+      # Repeated silent no_reply runs do NOT self-nudge without a new Home message or focus delta.
+      record(row, 4)
+      {quiet_sess, quiet_sources, quiet_origins} = wake(row, 5, next_states)
+
+      quiet_msgs =
+        for i <- 1..4 do
+          %{
+            id: i,
+            role: "assistant",
+            tool_calls: [%{name: "end_turn", args: %{"outcome" => "done", "no_reply" => true}}]
+          }
+        end
+
+      shifted_existing =
+        quiet_sess
+        |> InternalSession.get(:messages)
+        |> Enum.with_index(5)
+        |> Enum.map(fn {m, idx} -> Map.put(m, :id, idx) end)
+
+      quiet_sess =
+        InternalSession.open(%{
+          InternalSession.export(quiet_sess)
+          | messages: quiet_msgs ++ shifted_existing,
+            last_ack_message_id: 4,
+            next_message_id: 5 + length(shifted_existing)
+        })
+
+      delta_still_quiet =
+        ContextProviders.with_loop_check(nil, quiet_sess, "worker", quiet_sources, quiet_origins)
+
+      assert %{messages: []} = delta_still_quiet
+    end
+
+    test "prior == 0 does not consume focus_fp before it is shown, and empty focus resets fp", %{
+      row: row
+    } do
+      defmodule FocusTogglePortMock do
+        def loop_living_context(_tenant, _group, _opts, _budget) do
+          case Process.get(:focus_toggle_mode, :hanmo) do
+            :hanmo ->
+              {:ok,
+               %{
+                 focus_status: :ok,
+                 focus_lines: ["Maintains Hanmo iPad app"],
+                 focus_fp: "fp_hanmo_v1",
+                 home_updates: [],
+                 home_seq: 5
+               }}
+
+            :empty ->
+              {:ok,
+               %{
+                 focus_status: :ok,
+                 focus_lines: [],
+                 focus_fp: nil,
+                 home_updates: [],
+                 home_seq: 5
+               }}
+          end
+        end
+      end
+
+      prev_port = SystemsRuntime.fetch_env(:salix_agent, :standing_memory_port_mod)
+      SystemsRuntime.put_env(:salix_agent, :standing_memory_port_mod, FocusTogglePortMock)
+
+      on_exit(fn ->
+        case prev_port do
+          {:ok, mod} -> SystemsRuntime.put_env(:salix_agent, :standing_memory_port_mod, mod)
+          :error -> SystemsRuntime.delete_env(:salix_agent, :standing_memory_port_mod)
+        end
+      end)
+
+      # Run 0 (brand new loop): silent, does NOT consume focus_fp.
+      Process.put(:focus_toggle_mode, :hanmo)
+      d0 = check(wake(row, 1))
+      assert %{messages: [], provider_state: s0} = d0
+      assert is_nil(get_in(s0, ["loop_check", row["id"], "focus_fp"]))
+      record(row, 1)
+
+      # Run 1 (prior == 1): shows focus_lines and records focus_fp.
+      d1 = check(wake(row, 2, s0))
+      assert [%{"content" => c1}] = d1.messages
+      assert c1 =~ "Maintains Hanmo iPad app"
+      assert get_in(d1.provider_state, ["loop_check", row["id"], "focus_fp"]) == "fp_hanmo_v1"
+      record(row, 2)
+
+      # Run 2: confirmed empty portrait clears focus_fp.
+      Process.put(:focus_toggle_mode, :empty)
+      d2 = check(wake(row, 3, d1.provider_state))
+      assert %{messages: [], provider_state: s2} = d2
+      assert is_nil(get_in(s2, ["loop_check", row["id"], "focus_fp"]))
+      record(row, 3)
+
+      # Run 3: restoring the same focus triggers injection again.
+      Process.put(:focus_toggle_mode, :hanmo)
+      d3 = check(wake(row, 4, s2))
+      assert [%{"content" => c3}] = d3.messages
+      assert c3 =~ "Maintains Hanmo iPad app"
     end
 
     test "only a single current Worker wake outside preset and lifecycle events qualifies", %{

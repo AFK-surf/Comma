@@ -2,8 +2,8 @@ defmodule SalixStore.SlackMirrorBackfillLedgerTest do
   @moduledoc """
   The backfill ledger against a real database.
 
-  The rules under test are the ones `tla/salix/SlackMirrorBackfill.tla`
-  proves and that SQL — not the caller — has to enforce: a watermark only
+  The rules under test are the invariants that SQL — not the caller — has to
+  enforce: a watermark only
   moves down, `indexed_to` is set once, and a claim is a dedupe lease that
   expires rather than a fence.
   """
@@ -131,6 +131,47 @@ defmodule SalixStore.SlackMirrorBackfillLedgerTest do
                  Map.put(key(), "channel_id", " C "),
                  1,
                  2
+               )
+    end
+
+    test "coverage/3 aggregates workspace and single-channel completeness, omits older_than on unstarted holes, and validates scope" do
+      ws = %{"tenant_id" => "ten1_ledger", "workspace_id" => "T_COV"}
+      c1 = Map.put(ws, "channel_id", "C_COV_1")
+      c2 = Map.put(ws, "channel_id", "C_COV_2")
+
+      # Empty workspace -> :not_synced
+      assert {:ok, :not_synced} = SlackMirrorBackfillLedger.coverage(ws, nil, 0)
+      assert {:ok, :not_synced} = SlackMirrorBackfillLedger.coverage(ws, "C_COV_1", 0)
+
+      # Single partial channel -> {:incomplete, older_than}
+      {:ok, _} = SlackMirrorBackfillLedger.claim_channel(c1, 60_000)
+      :ok = SlackMirrorBackfillLedger.lower_watermark(c1, 500, 900)
+      assert {:ok, {:incomplete, 500}} = SlackMirrorBackfillLedger.coverage(ws, nil, 0)
+      assert {:ok, {:incomplete, 500}} = SlackMirrorBackfillLedger.coverage(ws, "C_COV_1", 0)
+
+      # after_us >= indexed_from_ts_us -> :complete
+      assert {:ok, :complete} = SlackMirrorBackfillLedger.coverage(ws, nil, 500)
+
+      # Mixed unstarted (indexed_from_ts_us = NULL) + partial (>0) -> {:incomplete, nil} (no misleading older_than)
+      {:ok, _} = SlackMirrorBackfillLedger.claim_channel(c2, 60_000)
+      assert {:ok, {:incomplete, nil}} = SlackMirrorBackfillLedger.coverage(ws, nil, 0)
+      assert {:ok, {:incomplete, nil}} = SlackMirrorBackfillLedger.coverage(ws, nil, 500)
+
+      # Single-channel isolation on C_COV_1 still reports its own older_than
+      assert {:ok, {:incomplete, 500}} = SlackMirrorBackfillLedger.coverage(ws, "C_COV_1", 0)
+      assert {:ok, {:incomplete, nil}} = SlackMirrorBackfillLedger.coverage(ws, "C_COV_2", 0)
+
+      # Exhausting both -> :complete
+      :ok = SlackMirrorBackfillLedger.mark_exhausted(c1)
+      :ok = SlackMirrorBackfillLedger.mark_exhausted(c2)
+      assert {:ok, :complete} = SlackMirrorBackfillLedger.coverage(ws, nil, 0)
+
+      # Malformed scope fails with error
+      assert {:error, :invalid_slack_mirror_channel_key} =
+               SlackMirrorBackfillLedger.coverage(
+                 %{"tenant_id" => "ten1_ledger", "workspace_id" => " "},
+                 nil,
+                 0
                )
     end
   end

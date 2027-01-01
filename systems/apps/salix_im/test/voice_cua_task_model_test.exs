@@ -373,7 +373,12 @@ defmodule SalixIM.VoiceCuaTaskModelTest do
                slack_origin(group_id, "fb-default")
              )
 
-    assert worker_session_model(group_id, default_conv, worker_id) == default
+    assert worker_session_model(group_id, default_conv, worker_id) == nil
+    assert {:ok, worker} = SalixIM.GroupDirectory.get_agent(worker_id)
+
+    assert {:ok, ^default, :pinned} =
+             SalixAgent.AgentModel.worker_session_choice(worker, :execution)
+
     refute_received :select_model_called
   end
 

@@ -2247,4 +2247,569 @@ describe("SynchronicityNodeService space management", () => {
       vi.useRealTimers();
     }
   });
+
+  it("notifies onChange subscribers on normal cold start ready, unavailable, and start error transitions", async () => {
+    const root = await mkdtemp(join(tmpdir(), "synch-onchange-"));
+    try {
+      const caseDataDir = join(root, "data");
+      const defaultRoot = join(root, "drive");
+      const caseBinaryPath = join(root, "fake-synch");
+      await writeFile(caseBinaryPath, "#!/bin/sh\nexit 0\n");
+
+      // 1) Normal cold start -> ready notifies onChange.
+      const control = new FakeSynchControl({
+        spaces: () => [
+          {
+            graceSecs: 0n,
+            id: "comma-drive",
+            sourcePath: defaultRoot,
+            sourcePaused: false,
+            writable: true,
+          },
+        ],
+      });
+      const coldService = new SynchronicityNodeService({
+        binaryPath: caseBinaryPath,
+        control,
+        dataDir: caseDataDir,
+        defaultSpace: { id: "comma-drive", root: defaultRoot },
+        deviceName: "Studio",
+        runCommand: async () => ({ code: 0, stderr: "", stdout: "running" }),
+      });
+      let readyEvents = 0;
+      coldService.subscribeChanges(() => {
+        readyEvents += 1;
+      });
+      await coldService.start();
+      expect((await coldService.state()).status).toBe("ready");
+      expect(readyEvents).toBeGreaterThanOrEqual(1);
+      await coldService.close();
+
+      // 2) Missing binary -> unavailable notifies onChange.
+      const unavailService = new SynchronicityNodeService({
+        binaryPath: join(root, "does-not-exist"),
+        control,
+        dataDir: join(root, "data-unavail"),
+        defaultSpace: { id: "comma-drive", root: defaultRoot },
+        deviceName: "Studio",
+      });
+      let unavailEvents = 0;
+      unavailService.subscribeChanges(() => {
+        unavailEvents += 1;
+      });
+      await unavailService.start();
+      expect((await unavailService.state()).status).toBe("unavailable");
+      expect(unavailEvents).toBeGreaterThanOrEqual(1);
+      await unavailService.close();
+
+      // 3) Startup failure -> error notifies onChange.
+      const errService = new SynchronicityNodeService({
+        binaryPath: caseBinaryPath,
+        control,
+        dataDir: join(root, "data-err"),
+        defaultSpace: { id: "comma-drive", root: defaultRoot },
+        deviceName: "Studio",
+        runCommand: async () => ({ code: 1, stderr: "init boom", stdout: "" }),
+      });
+      let errEvents = 0;
+      errService.subscribeChanges(() => {
+        errEvents += 1;
+      });
+      await errService.start();
+      expect((await errService.state()).status).toBe("error");
+      expect(errEvents).toBeGreaterThanOrEqual(1);
+      await errService.close();
+    } finally {
+      await rm(root, { force: true, recursive: true });
+    }
+  });
+
+  it("setDomain is a no-op when the node already holds a domain", async () => {
+    const root = await mkdtemp(join(tmpdir(), "synch-setdomain-idem-"));
+    try {
+      const caseDataDir = join(root, "data");
+      const defaultRoot = join(root, "drive");
+      const caseBinaryPath = join(root, "fake-synch");
+      await writeFile(caseBinaryPath, "#!/bin/sh\nexit 0\n");
+
+      const domainSetCalls: string[] = [];
+      let cliStops = 0;
+      const control = new FakeSynchControl({
+        run: (command) => {
+          if ("domainSet" in command) {
+            domainSetCalls.push(command.domainSet.domain);
+            return "";
+          }
+          if ("id" in command) {
+            return "origin: studio@existing.sync.test\nnamed by: existing.sync.test\n";
+          }
+          if ("sourceLs" in command) return `comma-drive  ${defaultRoot}  active\n`;
+          return "";
+        },
+        spaces: () => [
+          {
+            graceSecs: 0n,
+            id: "comma-drive",
+            sourcePath: defaultRoot,
+            sourcePaused: false,
+            writable: true,
+          },
+        ],
+      });
+      const existingService = new SynchronicityNodeService({
+        binaryPath: caseBinaryPath,
+        control,
+        dataDir: caseDataDir,
+        defaultSpace: { id: "comma-drive", root: defaultRoot },
+        deviceName: "Studio",
+        runCommand: async (_bin, args) => {
+          if (args[0] === "daemon" && args[1] === "stop") cliStops += 1;
+          return { code: 0, stderr: "", stdout: "running" };
+        },
+      });
+      await existingService.start();
+      const before = await existingService.state();
+      expect(before.domain).toBe("existing.sync.test");
+
+      const after = await existingService.setDomain({ domain: "other.sync.test" });
+      expect(after.domain).toBe("existing.sync.test");
+      expect(domainSetCalls).toHaveLength(0);
+      expect(cliStops).toBe(0);
+      await existingService.close();
+    } finally {
+      await rm(root, { force: true, recursive: true });
+    }
+  });
+
+  it("notifies subscribeChanges listeners when 5-minute DNS name wait times out to error and when it later recovers", async () => {
+    vi.useFakeTimers();
+    const root = await mkdtemp(join(tmpdir(), "synch-name-timeout-"));
+    try {
+      const caseDataDir = join(root, "data");
+      const defaultRoot = join(root, "drive");
+      const caseBinaryPath = join(root, "fake-synch");
+      await writeFile(caseBinaryPath, "#!/bin/sh\nexit 0\n");
+
+      let idMode: "key" | "waiting" | "named" = "key";
+      let domainSetCalls = 0;
+      let daemonStopCalls = 0;
+      const control = new FakeSynchControl({
+        run: (command) => {
+          if ("domainSet" in command) {
+            domainSetCalls += 1;
+            return "";
+          }
+          if ("id" in command) {
+            if (idMode === "key") return "origin: key:mk6tw5zohhabc\n";
+            if (idMode === "waiting") return "waiting on: w1.sync.test\n";
+            return "origin: studio@w1.sync.test\nnamed by: w1.sync.test\n";
+          }
+          if ("sourceLs" in command) return `comma-drive  ${defaultRoot}  active\n`;
+          return "";
+        },
+        spaces: () => [
+          {
+            graceSecs: 0n,
+            id: "comma-drive",
+            sourcePath: defaultRoot,
+            sourcePaused: false,
+            writable: true,
+          },
+        ],
+      });
+      const waitService = new SynchronicityNodeService({
+        binaryPath: caseBinaryPath,
+        control,
+        dataDir: caseDataDir,
+        defaultSpace: { id: "comma-drive", root: defaultRoot },
+        deviceName: "Studio",
+        runCommand: async (_bin, args) => {
+          if (args[0] === "daemon" && args[1] === "stop") daemonStopCalls += 1;
+          return { code: 0, stderr: "", stdout: "running" };
+        },
+      });
+
+      let changeCount = 0;
+      waitService.subscribeChanges(() => {
+        changeCount += 1;
+      });
+      await waitService.start();
+      expect((await waitService.state()).status).toBe("ready");
+
+      // setDomain enters starting while waiting for DNS naming.
+      idMode = "waiting";
+      const waitingState = await waitService.setDomain({ domain: "w1.sync.test" });
+      expect(waitingState.status).toBe("starting");
+      expect(waitingState.domain).toBe("");
+      expect(domainSetCalls).toBe(1);
+
+      // Advance fake clock past 5-minute NAME_WAIT_TIMEOUT_MS: transitions to error and notifies listener.
+      const beforeTimeout = changeCount;
+      await vi.advanceTimersByTimeAsync(5 * 60 * 1000 + 5_000);
+      expect((await waitService.state()).status).toBe("error");
+      expect(changeCount).toBeGreaterThan(beforeTimeout);
+
+      // Late DNS propagation while daemon is still running: retry setDomain() detects named identity
+      // via refreshIdentity and finishes start with ZERO extra domainSet or daemonStop restarts.
+      idMode = "named";
+      const stopsBeforeRecovery = daemonStopCalls;
+      const beforeRecovery = changeCount;
+      const recovered = await waitService.setDomain({ domain: "w1.sync.test" });
+      expect(recovered.status).toBe("ready");
+      expect(recovered.domain).toBe("w1.sync.test");
+      expect(recovered.reason).toBeUndefined();
+      expect(domainSetCalls).toBe(1);
+      expect(daemonStopCalls).toBe(stopsBeforeRecovery);
+      expect(changeCount).toBeGreaterThan(beforeRecovery);
+
+      await waitService.close();
+    } finally {
+      vi.useRealTimers();
+      await rm(root, { force: true, recursive: true });
+    }
+  });
+
+  it("setDomain starts a stopped daemon before setting domain and reaches ready", async () => {
+    const root = await mkdtemp(join(tmpdir(), "synch-setdomain-stopped-"));
+    try {
+      const caseDataDir = join(root, "data");
+      const defaultRoot = join(root, "drive");
+      const caseBinaryPath = join(root, "fake-synch");
+      await writeFile(caseBinaryPath, "#!/bin/sh\nexit 0\n");
+
+      let daemonRunning = false;
+      let startCalls = 0;
+      let domainSetCalls = 0;
+      let named = false;
+      const control = new FakeSynchControl({
+        run: (command) => {
+          if (!daemonRunning) throw new Error("connection refused");
+          if ("domainSet" in command) {
+            domainSetCalls += 1;
+            named = true;
+            return "";
+          }
+          if ("id" in command) {
+            return named
+              ? "origin: studio@w1.sync.test\nnamed by: w1.sync.test\n"
+              : "origin: key:mk6tw5zohhabc\n";
+          }
+          if ("sourceLs" in command) return `comma-drive  ${defaultRoot}  active\n`;
+          return "";
+        },
+        spaces: () => [
+          {
+            graceSecs: 0n,
+            id: "comma-drive",
+            sourcePath: defaultRoot,
+            sourcePaused: false,
+            writable: true,
+          },
+        ],
+      });
+      const stoppedService = new SynchronicityNodeService({
+        binaryPath: caseBinaryPath,
+        control,
+        dataDir: caseDataDir,
+        defaultSpace: { id: "comma-drive", root: defaultRoot },
+        deviceName: "Studio",
+        runCommand: async (_bin, args) => {
+          if (args[0] === "daemon" && args[1] === "status") {
+            return daemonRunning
+              ? { code: 0, stderr: "", stdout: "running" }
+              : { code: 1, stderr: "not running", stdout: "" };
+          }
+          if (args[0] === "daemon" && args[1] === "start") {
+            startCalls += 1;
+            daemonRunning = true;
+            return { code: 0, stderr: "", stdout: "" };
+          }
+          if (args[0] === "daemon" && args[1] === "stop") {
+            daemonRunning = false;
+            return { code: 0, stderr: "", stdout: "" };
+          }
+          return { code: 0, stderr: "", stdout: "" };
+        },
+      });
+
+      const res = await stoppedService.setDomain({ domain: "w1.sync.test" });
+      expect(res.status).toBe("ready");
+      expect(res.domain).toBe("w1.sync.test");
+      expect(startCalls).toBeGreaterThanOrEqual(2);
+      expect(domainSetCalls).toBe(1);
+      await stoppedService.close();
+    } finally {
+      await rm(root, { force: true, recursive: true });
+    }
+  });
+
+  it("openStream rejects without registering a stream when abortStreams runs during control.resolve", async () => {
+    const resolveGate =
+      Promise.withResolvers<Awaited<ReturnType<FakeSynchControl["resolve"]>>>();
+    const { control, service } = readyService();
+    control.resolve = () => resolveGate.promise;
+    await service.start();
+    const pending = service.openStream({
+      contentType: "text/plain",
+      path: "secret.txt",
+      space: "comma-drive",
+    });
+    service.abortStreams();
+    resolveGate.resolve({
+      contentRoot: "root-1",
+      kind: "file",
+      mtimeNs: 1n,
+      origin: "studio@w1.sync.test",
+      path: "secret.txt",
+      size: 6,
+      versions: 1,
+    } as Awaited<ReturnType<FakeSynchControl["resolve"]>>);
+    await expect(pending).rejects.toThrow("Local Drive stream was aborted.");
+    await service.close();
+  });
+
+  it("saveDownload aborts mid-stream when abortStreams is called and writes no completed file", async () => {
+    const chunkGate = Promise.withResolvers<Uint8Array>();
+    const control = new FakeSynchControl({
+      run: (command) => {
+        if ("id" in command) return idOutput;
+        if ("sourceLs" in command) return "comma-drive fs /x\n";
+        return "";
+      },
+      spaces,
+    });
+    control.resolve = async () => ({
+      contentRoot: "root-dl",
+      kind: "file",
+      mtimeNs: 1n,
+      origin: "studio@w1.sync.test",
+      path: "big.bin",
+      size: 10,
+      space: "comma-drive",
+      versions: 1,
+    });
+    control.read = async function* () {
+      yield new Uint8Array([1, 2, 3, 4, 5]);
+      yield await chunkGate.promise;
+    };
+    let completed = false;
+    const service = new SynchronicityNodeService({
+      binaryPath,
+      control,
+      dataDir,
+      defaultSpace: { id: "comma-drive", root: join(dataDir, "Comma Drive") },
+      deviceName: "Studio",
+      runCommand: async () => ({ code: 0, stderr: "", stdout: "" }),
+      saveDownload: async ({ chunks }) => {
+        let received = 0;
+        for await (const chunk of chunks) {
+          received += chunk.byteLength;
+        }
+        completed = received > 0;
+        return { downloadRef: "dl-1", fileName: "big.bin", status: "saved" as const };
+      },
+    });
+    await service.start();
+    const dlPromise = service.saveDownload({
+      fileName: "big.bin",
+      path: "big.bin",
+      space: "comma-drive",
+    });
+    service.abortStreams();
+    chunkGate.resolve(new Uint8Array([6, 7, 8, 9, 10]));
+    await expect(dlPromise).rejects.toThrow("Local Drive download was aborted.");
+    expect(completed).toBe(false);
+    await service.close();
+  });
+
+  it("setDomain transitions to recoverable error on post-stop start failure and ensureStarted recovers to ready with domain", async () => {
+    let failNextStart = false;
+    let domainPersisted = false;
+    let daemonRunning = false;
+    let daemonStarts = 0;
+    let changeEvents = 0;
+    const defaultRoot = join(dataDir, "Comma Drive");
+    const control = new FakeSynchControl({
+      run: (command) => {
+        if ("domainSet" in command) {
+          domainPersisted = true;
+          return "";
+        }
+        if ("daemonStop" in command) {
+          daemonRunning = false;
+          return "";
+        }
+        if ("id" in command) {
+          if (!daemonRunning) throw new Error("daemon is not running");
+          return domainPersisted
+            ? "origin: studio@w1.sync.test\nnamed by: w1.sync.test\n"
+            : "origin: key:mk6tw5zohhabc\n";
+        }
+        if ("sourceLs" in command) return `comma-drive  ${defaultRoot}  active\n`;
+        return "";
+      },
+      spaces: () => [
+        {
+          graceSecs: 0n,
+          id: "comma-drive",
+          sourcePath: defaultRoot,
+          sourcePaused: false,
+          writable: true,
+        },
+      ],
+    });
+    const service = new SynchronicityNodeService({
+      binaryPath,
+      control,
+      dataDir,
+      defaultSpace: { id: "comma-drive", root: defaultRoot },
+      deviceName: "Studio",
+      runCommand: async (_bin, args) => {
+        if (args[0] === "daemon" && args[1] === "status") {
+          return daemonRunning
+            ? { code: 0, stderr: "", stdout: "running\n" }
+            : { code: 1, stderr: "not running", stdout: "" };
+        }
+        if (args[0] === "daemon" && args[1] === "start") {
+          if (failNextStart) {
+            return { code: 1, stderr: "daemon start failed", stdout: "" };
+          }
+          daemonRunning = true;
+          daemonStarts += 1;
+          return { code: 0, stderr: "", stdout: "" };
+        }
+        return { code: 0, stderr: "", stdout: "" };
+      },
+    });
+    service.subscribeChanges(() => {
+      changeEvents += 1;
+    });
+
+    await service.start();
+    expect(await service.state()).toMatchObject({ status: "ready", domain: "" });
+    expect(daemonStarts).toBe(1);
+
+    failNextStart = true;
+    const changesBefore = changeEvents;
+    await expect(service.setDomain({ domain: "w1.sync.test" })).rejects.toThrow(
+      /domain_persisted:/
+    );
+    expect(changeEvents).toBeGreaterThan(changesBefore);
+    // Subsequent state() MUST NOT reject against a stopped daemon; it returns recoverable status: "error".
+    await expect(service.state()).resolves.toMatchObject({ status: "error" });
+
+    // Once start failure clears, ensureStarted() recovers to ready with the persisted domain.
+    failNextStart = false;
+    await expect(service.ensureStarted()).resolves.toMatchObject({
+      status: "ready",
+      domain: "w1.sync.test",
+    });
+    expect(daemonStarts).toBe(2);
+    await service.close();
+  });
+
+  it("setDomain switches to a new domain when daemon is waitingOn an old domain and resets the 5-minute wait window", async () => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
+    let daemonRunning = false;
+    let currentDomain = "old.sync.test";
+    let named = false;
+    const domainSetCalls: string[] = [];
+    const defaultRoot = join(dataDir, "Comma Drive");
+    const control = new FakeSynchControl({
+      run: (command) => {
+        if ("domainSet" in command) {
+          const next = command.domainSet?.domain ?? "";
+          domainSetCalls.push(next);
+          currentDomain = next;
+          named = false;
+          return "";
+        }
+        if ("daemonStop" in command) {
+          daemonRunning = false;
+          return "";
+        }
+        if ("id" in command) {
+          if (!daemonRunning) throw new Error("daemon is not running");
+          return named
+            ? `origin: studio@${currentDomain}\nnamed by: ${currentDomain}\n`
+            : `waiting on: ${currentDomain}\n`;
+        }
+        if ("sourceLs" in command) return `comma-drive  ${defaultRoot}  active\n`;
+        return "";
+      },
+      spaces: () => [
+        {
+          graceSecs: 0n,
+          id: "comma-drive",
+          sourcePath: defaultRoot,
+          sourcePaused: false,
+          writable: true,
+        },
+      ],
+    });
+    const service = new SynchronicityNodeService({
+      binaryPath,
+      control,
+      dataDir,
+      defaultSpace: { id: "comma-drive", root: defaultRoot },
+      deviceName: "Studio",
+      runCommand: async (_bin, args) => {
+        if (args[0] === "daemon" && args[1] === "status") {
+          return daemonRunning
+            ? { code: 0, stderr: "", stdout: "running\n" }
+            : { code: 1, stderr: "not running", stdout: "" };
+        }
+        if (args[0] === "daemon" && args[1] === "start") {
+          daemonRunning = true;
+          return { code: 0, stderr: "", stdout: "" };
+        }
+        return { code: 0, stderr: "", stdout: "" };
+      },
+    });
+
+    try {
+      // Cold start sees waiting on old.sync.test -> status: "starting".
+      await service.start();
+      await expect(service.state()).resolves.toMatchObject({
+        status: "starting",
+        domain: "",
+      });
+
+      // Advance almost to the end of old.sync.test's 5-minute DNS wait window.
+      await vi.advanceTimersByTimeAsync(295_000);
+      await expect(service.state()).resolves.toMatchObject({
+        status: "starting",
+        domain: "",
+      });
+
+      // Calling setDomain with a DIFFERENT domain must invoke domainSet, reset #waitingSince,
+      // and enter a fresh 5-minute wait window for new.sync.test.
+      await expect(
+        service.setDomain({ domain: "new.sync.test" })
+      ).resolves.toMatchObject({
+        status: "starting",
+        domain: "",
+      });
+      expect(domainSetCalls).toEqual(["new.sync.test"]);
+
+      // Advance 60s (355s total > old 300s window, but only 60s into new.sync.test's fresh window):
+      // must still be waiting in "starting", NOT prematurely timed out to "error".
+      await vi.advanceTimersByTimeAsync(60_000);
+      await expect(service.state()).resolves.toMatchObject({
+        status: "starting",
+        domain: "",
+      });
+
+      // Once DNS names new.sync.test, the next 5s poll converges to ready with new.sync.test.
+      named = true;
+      await vi.advanceTimersByTimeAsync(5_000);
+      await expect(service.state()).resolves.toMatchObject({
+        status: "ready",
+        domain: "new.sync.test",
+      });
+    } finally {
+      await service.close();
+      vi.useRealTimers();
+    }
+  });
 });

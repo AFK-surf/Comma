@@ -5264,12 +5264,23 @@ fn duv_render_typed(
     parent.box(fn(t : view::View) -> Unit {
       let _ = t.shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0))).max_width(view::Live::Is(None), within=true)
       let _ = t.owns(fn() { duv_report_dropped_rows(cx, tbl_drop_key, 0) })
-      let tracks = t.tracks(track_rows, fn() { match t.laid_size_told() { Some((w, _)) => w; None => -1.0 } }, share)
       let across = cx.kept.across_of((cx.place)(node))
+      let room_tracks = fn(host : view::View, room : view::Room) -> view::Tracks {
+        host.tracks(track_rows, fn() {
+          let w = room.width()
+          if w > 0.0 {
+            w
+          } else {
+            let fb = duv_cx_room(cx)
+            if fb > 0.0 { fb } else { -1.0 }
+          }
+        }, share)
+      }
       if (is_large_t && body.length() > 1) || (is_tile_t && !is_large_t && body.length() > 0) {
         let _ = t.basis(view::Live::Is(Some(t_total_ask))).clips(view::Live::Is(true))
         duv_gives_way(t, fn() { true })
         let _ = t.by_room(fn(r : view::View, room : view::Room) {
+          let tracks = room_tracks(r, room)
           let slice = fn() -> (Int, Int, Int, Bool) {
             let has = room.height().unwrap_or(t_total_ask)
             if t_total_ask <= has + comma_tokens::border_width_0_5 {
@@ -5310,15 +5321,18 @@ fn duv_render_typed(
           })
         }).grow(view::Live::Is(1.0))
       } else {
-        let slice = fn() -> (Int, Int, Int, Bool) {
-          if !can_paginate_t || body.length() <= t_page_size { return (0, body.length(), 1, false) }
-          let tot = (body.length() + t_page_size - 1) / t_page_size
-          let clamped = duv_clamp_page(t_page.get(), tot)
-          let start = clamped * t_page_size
-          let end = if start + t_page_size < body.length() { start + t_page_size } else { body.length() }
-          (start, end, tot, false)
-        }
-        render_table_slice(t, tracks, across, slice)
+        let _ = t.by_room(fn(held : view::View, room : view::Room) {
+          let tracks = room_tracks(held, room)
+          let slice = fn() -> (Int, Int, Int, Bool) {
+            if !can_paginate_t || body.length() <= t_page_size { return (0, body.length(), 1, false) }
+            let tot = (body.length() + t_page_size - 1) / t_page_size
+            let clamped = duv_clamp_page(t_page.get(), tot)
+            let start = clamped * t_page_size
+            let end = if start + t_page_size < body.length() { start + t_page_size } else { body.length() }
+            (start, end, tot, false)
+          }
+          render_table_slice(held, tracks, across, slice)
+        })
       }
     })
     return

@@ -617,7 +617,10 @@ defmodule CommaWeb.TelegramIntegrationTest do
 
     assert {:ok, _, owner} = CommaWeb.Proactive.scope(ctx)
     assert owner == c.user["id"]
-    assert {:ok, state} = CommaWeb.Proactive.state(%{}, ctx)
+
+    assert {:ok, _, _, home} = CommaWeb.HomeMail.context(c.user, %{}, ctx.group_id)
+    assert {:ok, state} = CommaWeb.Proactive.state(%{}, Map.put(ctx, :conversation_id, home))
+    refute state["focus"] || state["recent_pool"]
     assert is_list(state["sources"])
 
     # The Router learns where a reminder it decided on also reaches the owner.

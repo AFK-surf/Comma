@@ -6,6 +6,7 @@ import type {
   ChatParticipantIssueDetail,
   ChatParticipantStatus,
 } from "@comma/core/chat";
+import { openProviderReconnect } from "../models/providerReconnect";
 import {
   openFundingSettings,
   openUsageBillingSettings,
@@ -92,6 +93,18 @@ export function fundingSourceName(source: string | undefined) {
   return sources[source]?.name;
 }
 
+/** What a plan whose provider signed it out is called, in its toast and above the input. */
+export function providerSignInTitle(
+  source: string | undefined,
+  locale?: CommaLocale
+): string {
+  const provider = fundingSourceName(source);
+  const options = locale ? { locale } : undefined;
+  return provider
+    ? messages.provider_sign_in_expired_title({ provider }, options)
+    : messages.settings_providers_problem_expired(undefined, options);
+}
+
 export function fundingBillingUrl(source: string | undefined) {
   return source ? sources[source]?.billingUrl : undefined;
 }
@@ -175,13 +188,15 @@ export type StopNotice = {
 
 /**
  * The notice for a participant that stopped on something the member fixes:
- * a funding stop, or a model nothing can serve now. The chat shows it in the
- * status line's card; a funding stop also raises it as a toast.
+ * a funding stop, a plan that was signed out, or a model nothing can serve now. The chat shows it in the
+ * status line's card; a funding stop also raises it as a toast. `signInWorkspace`: the workspace whose plans the
+ * member signs in themselves (`usePlanSignInWorkspace`), if it is one; without it a signed-out plan has no notice.
  */
 export function stopNotice(
   status: ChatParticipantStatus,
   locale: CommaLocale,
-  creditsContext?: CreditsStopContext
+  creditsContext?: CreditsStopContext,
+  signInWorkspace?: string
 ): StopNotice | undefined {
   if (status.state !== "error") return undefined;
   const detail = status.issueDetail;
@@ -193,6 +208,24 @@ export function stopNotice(
         {
           label: messages.settings_models_title(undefined, { locale }),
           run: () => openFundingSettings("models", detail?.profileId),
+        },
+      ],
+    };
+  }
+  if (status.issue === "subscription_authentication_required") {
+    if (!signInWorkspace) return undefined;
+    return {
+      title: providerSignInTitle(detail?.source, locale),
+      detail: messages.chat_subscription_sign_in_detail(undefined, { locale }),
+      actions: [
+        {
+          label: messages.settings_providers_reauth(undefined, { locale }),
+          run: () =>
+            openProviderReconnect({
+              workspace: signInWorkspace,
+              profile: detail?.profileId,
+              source: detail?.source,
+            }),
         },
       ],
     };

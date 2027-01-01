@@ -426,6 +426,101 @@ defmodule SalixIM.SlackMirrorServeTest do
     refute log =~ "DB::Exception"
   end
 
+  test "slack.search and get_channel_history use coverage/3, omit older_than on unstarted holes, and fail closed on ledger errors" do
+    SystemsRuntime.put_env(:salix_im, :slack_message_mirror_mod, Mirror)
+    SystemsRuntime.put_env(:salix_im, :slack_message_mirror_reader_mod, Reader)
+
+    Repo.query!("DELETE FROM slack_mirror_channel_watermarks WHERE tenant_id = 'ten1_mirror'")
+
+    # 1) Empty workspace -> not_synced (no older_than)
+    assert {:ok, empty_page} = Slack.call(%{}, connect(), "slack.search", %{"query" => "deploy"})
+    assert empty_page["incomplete"] == %{"reason" => "not_synced"}
+    refute Map.has_key?(empty_page["incomplete"], "older_than")
+
+    # 2) Single partial channel -> not_synced with older_than
+    # 2026-08-10 = 1_786_320_000s
+    c1 = %{
+      "tenant_id" => "ten1_mirror",
+      "workspace_id" => "T_MIRROR",
+      "channel_id" => "C01COV001"
+    }
+
+    c2 = %{
+      "tenant_id" => "ten1_mirror",
+      "workspace_id" => "T_MIRROR",
+      "channel_id" => "C01COV002"
+    }
+
+    {:ok, _} = SalixStore.SlackMirrorBackfillLedger.claim_channel(c1, 60_000)
+
+    :ok =
+      SalixStore.SlackMirrorBackfillLedger.lower_watermark(
+        c1,
+        1_786_320_000_000_000,
+        1_786_500_000_000_000
+      )
+
+    assert {:ok, partial_page} =
+             Slack.call(%{}, connect(), "slack.search", %{"query" => "deploy"})
+
+    assert partial_page["incomplete"] == %{
+             "reason" => "not_synced",
+             "older_than" => "1786320000.000000"
+           }
+
+    # after: past the partial floor -> complete
+    assert {:ok, after_page} =
+             Slack.call(%{}, connect(), "slack.search", %{"query" => "deploy after:2026-08-15"})
+
+    refute Map.has_key?(after_page, "incomplete")
+
+    # 3) Mixed unstarted (NULL) + partial (>0) -> not_synced WITHOUT misleading older_than
+    {:ok, _} = SalixStore.SlackMirrorBackfillLedger.claim_channel(c2, 60_000)
+
+    assert {:ok, mixed_page} = Slack.call(%{}, connect(), "slack.search", %{"query" => "deploy"})
+    assert mixed_page["incomplete"] == %{"reason" => "not_synced"}
+    refute Map.has_key?(mixed_page["incomplete"], "older_than")
+
+    # Single-channel isolation: in:C01COV001 keeps its older_than, in:C01COV002 omits older_than
+    assert {:ok, ch1_page} =
+             Slack.call(%{}, connect(), "slack.search", %{"query" => "in:C01COV001 deploy"})
+
+    assert ch1_page["incomplete"] == %{
+             "reason" => "not_synced",
+             "older_than" => "1786320000.000000"
+           }
+
+    assert {:ok, ch2_page} =
+             Slack.call(%{}, connect(), "slack.search", %{"query" => "in:C01COV002 deploy"})
+
+    assert ch2_page["incomplete"] == %{"reason" => "not_synced"}
+
+    # get_channel_history on unstarted channel omits nil older_than
+    assert {:ok, hist_unstarted} =
+             Slack.call(%{}, connect(), "slack.get_channel_history", %{"channel" => "C01COV002"})
+
+    assert hist_unstarted["incomplete"] == %{"reason" => "not_synced"}
+    refute Map.has_key?(hist_unstarted["incomplete"], "older_than")
+
+    # 4) All exhausted -> complete (no incomplete key)
+    :ok = SalixStore.SlackMirrorBackfillLedger.mark_exhausted(c1)
+    :ok = SalixStore.SlackMirrorBackfillLedger.mark_exhausted(c2)
+
+    assert {:ok, done_page} = Slack.call(%{}, connect(), "slack.search", %{"query" => "deploy"})
+    refute Map.has_key?(done_page, "incomplete")
+
+    # 5) Ledger query error (malformed workspace key) -> fail-closed not_synced on both search & history
+    bad_conn = Map.put(connect(), "workspace_id", " ")
+
+    assert {:ok, err_search} = Slack.call(%{}, bad_conn, "slack.search", %{"query" => "deploy"})
+    assert err_search["incomplete"] == %{"reason" => "not_synced"}
+
+    assert {:ok, err_hist} =
+             Slack.call(%{}, bad_conn, "slack.get_channel_history", %{"channel" => "C01COV001"})
+
+    assert err_hist["incomplete"] == %{"reason" => "not_synced"}
+  end
+
   defp search_all(params, acc) do
     assert {:ok, page} = Slack.call(%{}, connect(), "slack.search", params)
     acc = [page | acc]

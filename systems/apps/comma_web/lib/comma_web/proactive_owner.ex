@@ -32,15 +32,35 @@ defmodule CommaWeb.ProactiveOwner do
   """
   def single_owner_workspace?(%{"owner_user_id" => owner} = workspace, owner_user_id)
       when is_binary(owner_user_id) and owner == owner_user_id do
-    if Map.get(workspace, "kind", "standard") in ["standard", "team"] do
-      members = workspace["members"] || []
-      Enum.map(members, & &1["user_id"]) in [[], [owner_user_id]]
-    else
-      false
-    end
+    group = workspace["default_group_id"] || workspace["salix_group_id"] || workspace["group_id"]
+
+    internal? =
+      not Map.has_key?(workspace, "group_id") and workspace["status"] in [nil, "active"]
+
+    loaded? =
+      case workspace["members"] do
+        [%{"user_id" => ^owner_user_id} = member] -> member["role"] in [nil, "owner"]
+        _ -> false
+      end
+
+    is_nil(workspace["home_group_id"]) and not match?([_, _ | _], workspace["members"]) and
+      Map.get(workspace, "kind", "standard") in ["standard", "team"] and
+      workspace["status"] in [nil, "active", "ready"] and
+      ((internal? and loaded?) or active_sole_owner_group?(group, owner_user_id))
   end
 
   def single_owner_workspace?(_workspace, _owner_user_id), do: false
+
+  defp active_sole_owner_group?(group, owner_user_id) when is_binary(group) do
+    with {:ok, record} <- Comma.Workspaces.get_by_group(group),
+         true <- record["status"] == "active" and record["kind"] in ["standard", "team"] do
+      Comma.Workspaces.sole_owner_user_id(group) == {:ok, owner_user_id}
+    else
+      _ -> false
+    end
+  end
+
+  defp active_sole_owner_group?(_group, _owner_user_id), do: false
 
   @doc """
   True only when `workspace` has `owner_user_id` as its owner and sole member.
@@ -48,7 +68,9 @@ defmodule CommaWeb.ProactiveOwner do
   station bindings be attributed unambiguously to `owner_user_id`.
   """
   def personal_workspace_owner?(workspace, owner_user_id),
-    do: Comma.Workspaces.personal_owner?(workspace, owner_user_id)
+    do:
+      single_owner_workspace?(workspace, owner_user_id) and
+        Map.get(workspace, "kind", "standard") == "standard"
 
   @doc """
   Bound still.fail owner email per `device_id` attributable to `owner_user_id`
@@ -82,12 +104,18 @@ defmodule CommaWeb.ProactiveOwner do
 
   @doc """
   Lists up to `limit` active station rows (Comma Tasks and personal `still.fail`
-  chats) owned by `owner_user_id` in `group_id`, distinguishing empty results
+  chats) involving `owner_user_id` in `group_id`, distinguishing empty results
   (`{:ok, []}`) from lookup or query failures (`{:error, reason}`).
   """
-  def owner_station_rows_result(group_id, owner_user_id, limit \\ 50, workspace \\ nil)
+  def owner_station_rows_result(
+        group_id,
+        owner_user_id,
+        limit \\ 50,
+        workspace \\ nil,
+        opts \\ []
+      )
 
-  def owner_station_rows_result(group_id, owner_user_id, limit, workspace)
+  def owner_station_rows_result(group_id, owner_user_id, limit, workspace, opts)
       when is_binary(group_id) and is_binary(owner_user_id) and is_integer(limit) and limit > 0 do
     case owner_email(owner_user_id) do
       nil ->
@@ -96,13 +124,8 @@ defmodule CommaWeb.ProactiveOwner do
       email ->
         device_emails = device_owner_emails(group_id, owner_user_id, workspace)
 
-        rows =
-          group_id
-          |> SalixStore.StationTaskIndex.list_for_owner(email, device_emails, limit)
-          |> Enum.filter(&station_row_owned_by?(&1, email, device_emails))
-          |> Enum.take(limit)
-
-        {:ok, rows}
+        {:ok,
+         SalixStore.StationTaskIndex.list_for_owner(group_id, email, limit, device_emails, opts)}
     end
   rescue
     e ->
@@ -113,44 +136,8 @@ defmodule CommaWeb.ProactiveOwner do
       {:error, {:exception, e.__struct__}}
   end
 
-  def owner_station_rows_result(_group_id, _owner_user_id, _limit, _workspace),
+  def owner_station_rows_result(_group_id, _owner_user_id, _limit, _workspace, _opts),
     do: {:error, :invalid_args}
-
-  @doc """
-  Fail-closed check that `row` was created by the owner (matching `owner_email`,
-  or the station's bound `device_emails[device_id]` when the caller has already
-  verified the device bindings belong solely to `owner_user_id`).
-  Always rejects nil/blank `owner_email` or nil/blank `created_by`.
-  """
-  def station_row_owned_by?(row, owner_email, device_emails \\ %{})
-      when is_map(row) and is_map(device_emails) do
-    case {normalize_email(owner_email), normalize_email(field(row, :created_by, "created_by"))} do
-      {norm_owner, created_by} when is_binary(norm_owner) and is_binary(created_by) ->
-        created_by in matching_emails(row, norm_owner, device_emails)
-
-      _ ->
-        false
-    end
-  end
-
-  @doc "Normalized owner emails valid for `row`'s device; empty when `owner_email` is nil."
-  def matching_emails(row, owner_email, device_emails \\ %{})
-      when is_map(row) and is_map(device_emails) do
-    case normalize_email(owner_email) do
-      nil ->
-        []
-
-      norm_owner ->
-        device_id = field(row, :device_id, "device_id")
-
-        [
-          norm_owner,
-          if(is_binary(device_id), do: normalize_email(Map.get(device_emails, device_id)))
-        ]
-        |> Enum.reject(&is_nil/1)
-        |> Enum.uniq()
-    end
-  end
 
   @doc "Normalizes a valid email address to trimmed lowercase, else nil."
   def normalize_email(value) when is_binary(value) do
@@ -162,11 +149,4 @@ defmodule CommaWeb.ProactiveOwner do
   end
 
   def normalize_email(_other), do: nil
-
-  defp field(map, atom_key, string_key) do
-    case Map.fetch(map, atom_key) do
-      {:ok, value} -> value
-      :error -> Map.get(map, string_key)
-    end
-  end
 end

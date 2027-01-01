@@ -50,14 +50,30 @@ describe("BFT wording catalog invariants", () => {
       /[\u4e00-\u9fff”」）],\s*|,\s*[\u4e00-\u9fff“（]/.test(v)
     );
     const oldWorkspaceTerms = leaves.filter(([, v]) =>
-      /(工作空间|工位|团队空间)/.test(v)
+      /(工作空间|工位|团队空间|Team\s*空间|公司空间|个人空间|空间额度)/.test(v)
     );
     const brokenInviteOrRequest = leaves.filter(([, v]) => /申(?!请)|邀(?!请)/.test(v));
+
+    const enLeaves: [string, string][] = [];
+    const zhLeaves: [string, string][] = [];
+    collectStrings(en, "", enLeaves);
+    collectStrings(zh, "", zhLeaves);
+    const zhByPath = new Map(zhLeaves);
+    const workspaceAsKongjian = enLeaves.filter(([path, enVal]) => {
+      const zhVal = zhByPath.get(path);
+      return (
+        typeof zhVal === "string" &&
+        (path.toLowerCase().includes("workspace") || /\bworkspaces?\b/i.test(enVal)) &&
+        zhVal.includes("空间")
+      );
+    });
 
     expect(cornerQuotes).toEqual([]);
     expect(halfWidthCjkComma).toEqual([]);
     expect(oldWorkspaceTerms).toEqual([]);
     expect(brokenInviteOrRequest).toEqual([]);
+    expect(workspaceAsKongjian).toEqual([]);
+    expect(zh.members.columnWorkspaceCredits).toBe("工作区额度");
   });
 
   it("uses Intl.PluralRules for English singular and plural counts", () => {

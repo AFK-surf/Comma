@@ -1,0 +1,302 @@
+// A plan its provider signed out, as the window shows it (ProviderWarningToast.tsx, SidebarChrome.tsx,
+// StopNoticeContent.tsx, useModelsCategory.tsx): one notice over every page, closed for this sign-out alone; the
+// account menu's row while it lasts; a stopped chat's card; and the sign-in each begins. A made-up account.
+
+import "comma_app_state"
+import "ui"
+import "view"
+
+fn pwt_warning(epoch~ : String = "e1", dismissed~ : Bool = false, provider~ : String = "codex") -> Option[comma_app_state::ProviderWarningState] {
+  Some(comma_app_state::ProviderWarningState::{ profile_id: "p1", provider, account_label: "lin@example.com", epoch, dismissed })
+}
+
+fn pwt_tell(m : comma_app_state::AppModel, t : ui::Tester, w : Option[comma_app_state::ProviderWarningState]) -> Unit {
+  m.act(comma_app_state::AppAction::Rich(comma_app_state::RichCardAct::SetProviderWarning(w)))
+  t.run_for(500.0)
+}
+
+// (the reader in a workspace of their own, a Team Workspace beside it)
+fn pwt_in(m : comma_app_state::AppModel, at : String) -> Unit {
+  m.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::WorkspacesLoaded([
+    comma_app_state::WorkspaceRef::{ id: "ws_own", name: "Default workspace", kind: "standard", org_name: "", icon_hash: "", status: "", org_status: None },
+    comma_app_state::WorkspaceRef::{ id: "ws_acme", name: "Acme", kind: "team", org_name: "Acme AI, Inc.", icon_hash: "", status: "", org_status: None },
+  ], at)))
+}
+
+fn pwt_page() -> (comma_app_state::AppModel, ui::Tester, Array[comma_app_state::Effect]) {
+  let m = comma_app_state::AppModel::new(w=1440.0, h=900.0, tasks=[])
+  pwt_in(m, "ws_own")
+  let fx = effects_of(m)
+  let t = page(m)
+  t.run_for(300.0)
+  (m, t, fx)
+}
+
+fn pwt_title() -> String {
+  msg("provider_sign_in_expired_title", args=[("provider", "ChatGPT")])
+}
+
+fn pwt_begun(fx : Array[comma_app_state::Effect]) -> Bool {
+  fx.contains(comma_app_state::Effect::Settings(comma_app_state::SettingsCmd::SignInBegin("codex", "p1", "")))
+}
+
+// (the core's answer to the last sign-in asked for: the rows it read, and the profile it found, "" none)
+fn pwt_found(m : comma_app_state::AppModel, t : ui::Tester, id : String, profiles : Array[comma_app_state::ProfileRow]) -> Unit {
+  let no = match m.provider_reconnect() { Some(x) => x.no; None => 0 }
+  smr_load(m, t, smr_feed(profiles~, f=fn(x) { comma_app_state::SettingsFeed::{ ..x, profile_found: Some((no, id)) } }))
+}
+
+// (how often the window's own notice was asked for again at once)
+fn pwt_reads(fx : Array[comma_app_state::Effect]) -> Int {
+  let mut n = 0
+  for e in fx {
+    if e == comma_app_state::Effect::ReadProviderWarning(0L) { n += 1 }
+  }
+  n
+}
+
+// (the Home chat stopped on a signed-out ChatGPT plan, `at` when it came to that)
+fn pwt_stopped(at~ : Int64 = 1000L, provider~ : String = "codex") -> comma_app_state::ChatLive {
+  comma_app_state::ChatLive::{ thread: "home", status: Some(comma_app_state::ParticipantStatusFeed::{ ..cas_status("home", "error", issue="subscription_authentication_required"), source: provider, profile_id: "p1", updated_ms: at }), activity: None, older: false, older_cursor: "", reply: comma_app_state::ReplyWait::NotAwaited }
+}
+
+fn pwt_chat(at : String) -> comma_app_state::AppModel {
+  let sent = comma_app_state::Message::{ id: "u-1", from: "", at_ms: comma_app_state::fixture_now_ms, parts: [comma_app_state::Part::Said("Plan the launch")] }
+  let m = comma_app_state::AppModel::new(tasks=[], chat=[sent])
+  pwt_in(m, at)
+  m
+}
+
+test "provider warning: one notice on whichever page, kept across pages; closed, gone until the next sign-out" {
+  let (m, t, fx) = pwt_page()
+  pwt_tell(m, t, pwt_warning())
+  debug_assert(shows(t, pwt_title()) && shows(t, msg("provider_sign_in_expired_detail", args=[("account", "lin@example.com")])), "the plan and its account")
+  m.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Place(comma_app_state::Nav::People)))
+  t.run_for(20000.0)
+  debug_assert(shows(t, pwt_title()), "on another page, later: still there")
+  pwt_tell(m, t, pwt_warning())
+  debug_assert(smr_count(t, pwt_title()) == 1, "told again: one")
+  t.click(view::Role::Button, label=msg("ui_dismiss_notification"))
+  t.run_for(600.0)
+  debug_assert(!shows(t, pwt_title()), "closed")
+  debug_assert(fx.contains(comma_app_state::Effect::DismissProviderWarning("p1", "e1")), "told to the server")
+  debug_assert(match m.provider_warning() { Some(w) => w.dismissed; None => false }, "still signed out")
+  pwt_tell(m, t, pwt_warning(dismissed=true))
+  debug_assert(!shows(t, pwt_title()), "this sign-out's is not shown again")
+  pwt_tell(m, t, pwt_warning(epoch="e2"))
+  debug_assert(shows(t, pwt_title()), "the next one's is")
+  pwt_tell(m, t, None)
+  t.run_for(600.0)
+  debug_assert(!shows(t, pwt_title()), "signed in again: taken away")
+  t.dispose()
+}
+
+test "provider warning: a closed one keeps the account menu's row, which begins the sign-in; signed in, the row is gone" {
+  let m = pam_menu_model(manage=false, create=false)
+  pwt_in(m, "ws_own")
+  let fx = effects_of(m)
+  let t = page(m)
+  t.run_for(300.0)
+  pwt_tell(m, t, pwt_warning(dismissed=true))
+  let row = msg("settings_providers_reauth_title", args=[("name", "ChatGPT")])
+  let open = fn() {
+    t.click(view::Role::Button, label="Default workspace")
+    t.run_for(400.0)
+  }
+  open()
+  debug_assert(pam_row_y(t, row) > 0.0, "its row, its notice closed")
+  t.click(view::Role::MenuItem, label=row)
+  t.run_for(300.0)
+  debug_assert(m.settings.get() == Some(comma_app_state::SettingsTab::Models), "Model & API")
+  pwt_found(m, t, "p1", [smr_plan(80, status="expired")])
+  t.run_for(300.0)
+  debug_assert(m.models_page.get() == comma_app_state::ModelsPage::ModelsReauth("p1") && pwt_begun(fx), "the plan's own sign-in, begun")
+  m.act(comma_app_state::AppAction::CloseSettings)
+  pwt_tell(m, t, None)
+  open()
+  debug_assert(pam_row_y(t, row) < 0.0 && pam_row_y(t, msg("nav_sign_out")) > 0.0, "signed in again: no row")
+  t.dispose()
+}
+
+test "provider warning: the notice's Sign in again opens the plan's sign-in and answers the notice" {
+  let (m, t, fx) = pwt_page()
+  pwt_tell(m, t, pwt_warning())
+  t.click(view::Role::Button, label=msg("settings_providers_reauth"))
+  t.run_for(600.0)
+  debug_assert(m.settings.get() == Some(comma_app_state::SettingsTab::Models) && !shows(t, pwt_title()), "the notice gone, Model & API open")
+  debug_assert(fx.contains(comma_app_state::Effect::DismissProviderWarning("p1", "e1")), "answered")
+  debug_assert(fx.contains(comma_app_state::Effect::Settings(comma_app_state::SettingsCmd::FindProfile(1, "ws_own", "p1", "codex"))), "the workspace's profiles asked for again")
+  smr_load(m, t, smr_feed(profiles=[smr_plan(80, status="expired")]))
+  debug_assert(!pwt_begun(fx), "not by rows it did not ask for")
+  pwt_found(m, t, "p1", [smr_plan(80, status="expired")])
+  debug_assert(pwt_begun(fx), "begun as they are here")
+  // (left, then opened by hand: nothing begins by itself)
+  m.act(comma_app_state::AppAction::CloseSettings)
+  t.run_for(300.0)
+  fx.clear()
+  m.act(comma_app_state::AppAction::OpenSettings(comma_app_state::SettingsTab::Models))
+  t.run_for(300.0)
+  debug_assert(!pwt_begun(fx), "asked for once, begun once")
+  t.dispose()
+}
+
+test "provider warning: a plan that signed in meanwhile shows its page, with no sign-in begun" {
+  let (m, t, fx) = pwt_page()
+  pwt_tell(m, t, pwt_warning())
+  t.click(view::Role::Button, label=msg("settings_providers_reauth"))
+  t.run_for(300.0)
+  // (the rows from before, then the ones read since)
+  smr_load(m, t, smr_feed(profiles=[smr_plan(80, status="expired")]))
+  debug_assert(m.provider_reconnect() is Some(_), "waits for the read")
+  pwt_found(m, t, "p1", [smr_plan(80)])
+  debug_assert(m.provider_reconnect() is None && m.models_page.get() == comma_app_state::ModelsPage::ModelsProfile("p1") && !pwt_begun(fx), "its page")
+  t.dispose()
+}
+
+test "provider warning: Model & API open already, whose rows still say signed in, goes by the ones read for the ask" {
+  let (m, t, fx) = pwt_page()
+  m.act(comma_app_state::AppAction::OpenSettings(comma_app_state::SettingsTab::Models))
+  smr_load(m, t, smr_feed(profiles=[smr_plan(80)]))
+  pwt_tell(m, t, pwt_warning())
+  t.click(view::Role::Button, label=msg("settings_providers_reauth"))
+  t.run_for(600.0)
+  debug_assert(m.models_page.get() == comma_app_state::ModelsPage::ModelsRoot && m.provider_reconnect() is Some(_), "nothing decided by the old rows")
+  pwt_found(m, t, "p1", [smr_plan(80, status="expired")])
+  debug_assert(pwt_begun(fx) && m.models_page.get() == comma_app_state::ModelsPage::ModelsReauth("p1"), "signed out elsewhere since: its sign-in")
+  // (asked again: an answer to the ask before is not this one's)
+  m.act(comma_app_state::AppAction::CloseSettings)
+  t.run_for(300.0)
+  pwt_tell(m, t, pwt_warning(epoch="e2"))
+  fx.clear()
+  t.click(view::Role::Button, label=msg("settings_providers_reauth"))
+  t.run_for(600.0)
+  smr_load(m, t, smr_feed(profiles=[smr_plan(80, status="expired")], f=fn(x) { comma_app_state::SettingsFeed::{ ..x, profile_found: Some((1, "p1")) } }))
+  debug_assert(!pwt_begun(fx), "the answer to the first ask")
+  pwt_found(m, t, "p1", [smr_plan(80, status="expired")])
+  debug_assert(pwt_begun(fx), "the answer to this one")
+  t.dispose()
+}
+
+test "provider warning: another workspace, or no such profile, lets the sign-in asked for go" {
+  let (m, t, fx) = pwt_page()
+  pwt_tell(m, t, pwt_warning())
+  t.click(view::Role::Button, label=msg("settings_providers_reauth"))
+  t.run_for(300.0)
+  m.ui.workspace_id.set("ws_acme")
+  t.run_for(300.0)
+  debug_assert(m.provider_reconnect() is None, "let go with the workspace")
+  smr_load(m, t, smr_feed(profiles=[smr_plan(80, status="expired")], f=fn(x) { comma_app_state::SettingsFeed::{ ..x, profile_found: Some((1, "p1")) } }))
+  debug_assert(!pwt_begun(fx), "nothing begun in the other one")
+  t.dispose()
+  let (m2, t2, fx2) = pwt_page()
+  pwt_tell(m2, t2, pwt_warning())
+  t2.click(view::Role::Button, label=msg("settings_providers_reauth"))
+  t2.run_for(300.0)
+  pwt_found(m2, t2, "", [])
+  debug_assert(m2.provider_reconnect() is None && m2.models_page.get() == comma_app_state::ModelsPage::ModelsRoot && !pwt_begun(fx2), "none found: the rows")
+  t2.dispose()
+}
+
+test "provider warning: a chat stopped on a signed-out plan names it over the input, its Sign in again begins" {
+  let m = pwt_chat("ws_own")
+  let fx = effects_of(m)
+  cas_live(m, [pwt_stopped()])
+  let (t, _) = cas_tester(m)
+  debug_assert(t.query(view::Role::Alert, label=pwt_title()) is Some(_) && shows(t, msg("chat_subscription_sign_in_detail")), "the stop names the plan and what to do")
+  t.click(view::Role::Button, label=msg("settings_providers_reauth"))
+  t.run_for(300.0)
+  pwt_found(m, t, "p1", [smr_plan(80, status="expired")])
+  debug_assert(m.settings.get() == Some(comma_app_state::SettingsTab::Models) && pwt_begun(fx), "begun for the plan it stopped on")
+  cas_done(t)
+}
+
+test "provider warning: a stopped chat's Sign in again leaves another plan's notice open" {
+  let m = pwt_chat("ws_own")
+  let fx = effects_of(m)
+  cas_live(m, [pwt_stopped()])
+  let (t, _) = cas_tester(m)
+  m.act(comma_app_state::AppAction::Rich(comma_app_state::RichCardAct::SetProviderWarning(Some(comma_app_state::ProviderWarningState::{ profile_id: "p2", provider: "claude", account_label: "lin@example.com", epoch: "e9", dismissed: false }))))
+  t.run_for(500.0)
+  // (the chat's own, not the notice's)
+  match t.query(view::Role::Alert, label=pwt_title()) {
+    Some(card) => t.click(view::Role::Button, label=msg("settings_providers_reauth"), within=card)
+    None => debug_assert(false, "the chat's card")
+  }
+  t.run_for(600.0)
+  debug_assert((match m.provider_reconnect() { Some(x) => x.profile == "p1"; None => false }), "the chat's plan asked for")
+  debug_assert(match m.provider_warning() { Some(w) => w.profile_id == "p2" && !w.dismissed; None => false }, "the other's notice still open")
+  for e in fx {
+    debug_assert(!(e is comma_app_state::Effect::DismissProviderWarning(_, _)), "nothing closed on the server")
+  }
+  cas_done(t)
+}
+
+test "provider warning: each new stop on a sign-in reads the window's own notice at once, one shown already or not" {
+  let m = pwt_chat("ws_own")
+  let fx = effects_of(m)
+  let (t, _) = cas_tester(m)
+  let before = pwt_reads(fx)
+  cas_live(m, [pwt_stopped()])
+  t.run_for(300.0)
+  debug_assert(pwt_reads(fx) == before + 1, "a chat stopped: read at once")
+  pwt_tell(m, t, pwt_warning())
+  debug_assert(pwt_reads(fx) == before + 1, "the same stop: not again")
+  cas_live(m, [pwt_stopped(at=2000L)])
+  t.run_for(300.0)
+  debug_assert(pwt_reads(fx) == before + 2, "stopped again, a warning shown: read at once")
+  cas_done(t)
+}
+
+test "provider warning: in a Team Workspace, or a guest's session, a stop sends nobody to settings of their own" {
+  let managed = msg("chat_issue_subscription_sign_in_managed_source", args=[("provider", "ChatGPT")])
+  for guest in [false, true] {
+    let m = pwt_chat(if guest { "ws_own" } else { "ws_acme" })
+    if guest {
+      m.more.guest_session.set(true)
+    }
+    let (t, _) = cas_tester(m)
+    let fx = effects_of(m)
+    cas_live(m, [pwt_stopped()])
+    t.run_for(400.0)
+    debug_assert(shows(t, managed), "whoever manages it is named, guest \{guest}")
+    debug_assert(t.query(view::Role::Button, label=msg("settings_providers_reauth")) is None, "no sign-in of theirs, guest \{guest}")
+    debug_assert(pwt_reads(fx) == 0, "nor the window's notice asked for, guest \{guest}")
+    // (the workspace known to be their own after all: the card follows)
+    if !guest {
+      m.ui.workspace_id.set("ws_own")
+      cas_live(m, [pwt_stopped()])
+      t.run_for(400.0)
+      debug_assert(t.query(view::Role::Button, label=msg("settings_providers_reauth")) is Some(_) && pwt_reads(fx) == 1, "their own: its sign-in, and its notice read")
+    }
+    cas_done(t)
+  }
+}
+
+test "provider warning: a stopped chat's words alone keep the mark on their first line, folded or not" {
+  // (the mark stands on the first line's middle either way: 8 and half a line under the card's top when they fold)
+  for narrow in [false, true] {
+    let m = pwt_chat("ws_acme")
+    let label = if narrow { msg("chat_issue_subscription_sign_in_managed_source", args=[("provider", "ChatGPT")]) } else { msg("chat_issue_failed") }
+    let stop = pwt_stopped()
+    cas_live(m, [if narrow { stop } else { comma_app_state::ChatLive::{ ..stop, status: Some(cas_status("home", "error", issue="runtime_failed")) } }])
+    let t = page(m, w=if narrow { 400.0 } else { 1440.0 })
+    t.run_for(800.0)
+    match t.query(view::Role::Alert, label~) {
+      Some(card) => {
+        let folded = card.rect.3 > 44.5
+        debug_assert(folded == narrow, "the long one folds in a narrow window, the short one does not: \{card.rect.3}")
+        let first = card.rect.1 + (if folded { 1.0 + comma_tokens::space_md + comma_tokens::type_small.line / 2.0 } else { card.rect.3 / 2.0 })
+        let mut mark = -1.0
+        for d in t.drawn() {
+          let red = comma_ui::colors().fg_error_primary
+          if d.words == "" && (d.ink == red || d.tint == red) && d.x > card.rect.0 && d.y > card.rect.1 && d.y < card.rect.1 + card.rect.3 {
+            mark = d.y + d.h / 2.0
+          }
+        }
+        debug_assert((mark - first).abs() < 1.1, "narrow \{narrow}: the mark at \{mark}, the first line at \{first}")
+      }
+      None => debug_assert(false, "the stop, narrow \{narrow}")
+    }
+    t.dispose()
+  }
+}

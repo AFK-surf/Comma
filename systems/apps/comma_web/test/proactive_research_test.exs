@@ -643,7 +643,7 @@ defmodule CommaWeb.ProactiveResearchTest do
              ProactiveCheck.decide(subscribed_answer, junk, SystemsClock.utc_now(), [])
   end
 
-  test "RecommendationSlackMemberSource prioritizes bots, asks, and watched terms over casual link-only posts" do
+  test "RecommendationSlackMemberSource interleaves work searches with watched-channel priority items ahead of watched-channel link-only posts" do
     now = ~U[2026-11-25 03:05:00Z]
 
     matches = [
@@ -714,11 +714,27 @@ defmodule CommaWeb.ProactiveResearchTest do
           {:ok, %{"ok" => true, "user_id" => "U0OWNER01", "team_id" => "T0TEAM001"}}
 
         "/api/search.messages" ->
-          if String.starts_with?(params["query"] || "", "in:#eng") do
-            {:ok, %{"ok" => true, "messages" => %{"matches" => matches}}}
-          else
-            {:ok, %{"ok" => true, "messages" => %{"matches" => []}}}
-          end
+          work = Map.put(Enum.at(matches, 6), "channel", %{"id" => "C2"})
+
+          hit =
+            Map.put(work, "permalink", "https://example.slack.com/archives/C2/p1795575607000100")
+
+          own = Map.merge(hd(matches), %{"user" => "U0OWNER01", "text" => "Medalsmith"})
+
+          dm = %{
+            hit
+            | "channel" => %{"id" => "D1"},
+              "permalink" => String.replace(hit["permalink"], "C2", "D1")
+          }
+
+          items =
+            case params["query"] do
+              "in:#eng" <> _ -> matches
+              ~s("Medalsmith" -is:dm -is:mpim after:) <> _ -> [dm, own, Enum.at(matches, 5), hit]
+              _ -> []
+            end
+
+          {:ok, %{"ok" => true, "messages" => %{"matches" => items}}}
 
         _ ->
           {:ok, %{"ok" => false}}
@@ -731,16 +747,16 @@ defmodule CommaWeb.ProactiveResearchTest do
       )
 
     urls = Enum.map(data["messages"]["matches"], & &1["permalink"])
-    assert length(urls) == 5
-    # All 3 priority items (bot, watched term, ask) survive despite 5 earlier link-only posts.
-    assert "https://example.slack.com/archives/C1/p1795575606000100" in urls
-    assert "https://example.slack.com/archives/C1/p1795575607000100" in urls
-    assert "https://example.slack.com/archives/C1/p1795575608000100" in urls
-    # At most 2 link-only posts fill the remaining slots.
-    link_only_kept =
-      Enum.count(urls, &(&1 in Enum.map(Enum.take(matches, 5), fn m -> m["permalink"] end)))
+    assert length(urls) == 6
 
-    assert link_only_kept == 2
+    assert urls == [
+             "https://example.slack.com/archives/C1/p1795575606000100",
+             "https://example.slack.com/archives/C2/p1795575607000100",
+             "https://example.slack.com/archives/C1/p1795575607000100",
+             "https://example.slack.com/archives/C1/p1795575608000100",
+             "https://example.slack.com/archives/C1/p1795575601000100",
+             "https://example.slack.com/archives/C1/p1795575602000100"
+           ]
   end
 
   test "RecommendationSlackMemberSource drops human @other-only asks and links in watched channels while keeping bots, broadcasts, and watched terms" do

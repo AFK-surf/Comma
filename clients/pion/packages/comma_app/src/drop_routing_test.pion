@@ -63,6 +63,35 @@ test "drop routing: files let go on New task go with its first message" {
   t.dispose()
 }
 
+test "drop routing: while files are held over New task, hidden controls take no press and the message field keeps focus and mid-draft caret" {
+  let (m, fx, t) = dr_new_task()
+  let (x, y) = dr_new_task_at(t)
+  let attach_rect = t.get(view::Role::Button, label=msg("chat_add_attachment")).rect
+  t.type_text("ab")
+  t.key(ui::key_code_left)
+  t.run_for(50.0)
+  let count_picks = fn() -> Int {
+    let mut n = 0
+    for e in fx {
+      if e is comma_app_state::Effect::Surface(comma_app_state::SurfaceFx::PickFiles(_)) { n += 1 }
+    }
+    n
+  }
+  let p0 = count_picks()
+  t.hold_files(Some((x, y)))
+  t.run_for(250.0)
+  t.tap(attach_rect.0 + attach_rect.2 / 2.0, attach_rect.1 + attach_rect.3 / 2.0)
+  t.run_for(50.0)
+  debug_assert(count_picks() == p0, "hidden New task attach button must not fire while drop overlay is active")
+  t.hold_files(None)
+  t.run_for(100.0)
+  t.type_text("X")
+  t.run_for(50.0)
+  let draft = match m.new_task.untracked() { Some(d) => d.text; None => "" }
+  debug_assert(draft == "aXb", "New task focus and mid-draft caret preserved across drag: " + draft)
+  t.dispose()
+}
+
 test "drop routing: a file the host held (over 25 MiB) is let go and said too large, never sent empty" {
   let (m, fx, t) = dr_new_task()
   let (bx, by) = dr_new_task_at(t)

@@ -528,7 +528,8 @@ test "synch life: the zone its enrollment got is set, the daemon restarted under
   life.boot(rig.ports())
   debug_assert(life.status == "ready", "ready under its key")
   let before = rig.calls.length()
-  life.set_domain(rig.ports(), "w1.sync.test")
+  let res = life.set_domain(rig.ports(), "w1.sync.test")
+  debug_assert(res == SynchSetDomain::SetDomainRestarting, "set_domain returns SetDomainRestarting")
   let after = rig.since(before)
   debug_assert(after == ["domain set w1.sync.test", "daemon stop", "daemon start", "id", "domain refresh"], "set, stopped, started, then waiting: " + after.join(","))
   debug_assert(life.status == "starting" && life.reason == "Waiting for w1.sync.test to name this device.", "waiting: " + life.reason)
@@ -542,16 +543,21 @@ test "synch life: a zone that cannot be set leaves the running node as it is; no
     if cmd.starts_with("domain set") { ran(1, "synch: no") } else if cmd == "daemon status" { ran(1, "no daemon is running") } else { ran(0, "") }
   }
   let life = SynchLife::new()
-  life.set_domain(rig.ports(), "w1.sync.test")
+  debug_assert(life.set_domain(rig.ports(), "w1.sync.test") == SynchSetDomain::SetDomainFailed(false), "not started returns SetDomainFailed(false)")
   debug_assert(rig.calls.length() == 0, "not started: nothing run")
   life.boot(rig.ports())
   let before = rig.calls.length()
-  life.set_domain(rig.ports(), "w1.sync.test")
+  debug_assert(life.set_domain(rig.ports(), "w1.sync.test") == SynchSetDomain::SetDomainFailed(false), "non-zero domain set returns SetDomainFailed(false)")
   debug_assert(rig.since(before) == ["domain set w1.sync.test"], "only the set tried")
   debug_assert(life.status == "ready" && rig.count("daemon stop") == 0, "never stopped")
+  // Timeout on domain set also returns SetDomainFailed(false).
+  rig.answer = fn(cmd : String, _t : Int64) -> SynchRun {
+    if cmd.starts_with("domain set") { SynchRun::{ code: -1, out: "", err: "", timed_out: true, aborted: false } } else { ran(0, "") }
+  }
+  debug_assert(life.set_domain(rig.ports(), "w1.sync.test") == SynchSetDomain::SetDomainFailed(false), "domain set timeout returns SetDomainFailed(false)")
   life.close(rig.ports())
   let closed = rig.calls.length()
-  life.set_domain(rig.ports(), "w1.sync.test")
+  debug_assert(life.set_domain(rig.ports(), "w1.sync.test") == SynchSetDomain::SetDomainAborted, "closed returns SetDomainAborted")
   debug_assert(rig.calls.length() == closed, "nothing after the close")
 }
 
@@ -561,8 +567,298 @@ test "review enroll: failed stop never starts a second daemon" {
   life.boot(rig.ports())
   let n = rig.count("daemon start")
   rig.answer = fn(cmd : String, _t : Int64) -> SynchRun {
-    if cmd == "daemon stop" { ran(1,"access denied") } else { ran(0,"") }
+    if cmd == "daemon stop" { ran(1, "access denied") } else { ran(0, "") }
   }
-  life.set_domain(rig.ports(),"w1.sync.test")
-  debug_assert(rig.count("daemon start")==n,"another start after failed stop")
+  debug_assert(life.set_domain(rig.ports(), "w1.sync.test") == SynchSetDomain::SetDomainFailed(true), "failed stop returns SetDomainFailed(true)")
+  debug_assert(rig.count("daemon start") == n, "another start after failed stop")
+  rig.answer = fn(cmd : String, _t : Int64) -> SynchRun {
+    if cmd == "daemon stop" { SynchRun::{ code: -1, out: "", err: "", timed_out: true, aborted: false } } else { ran(0, "") }
+  }
+  debug_assert(life.set_domain(rig.ports(), "w1.sync.test") == SynchSetDomain::SetDomainFailed(true), "stop timeout returns SetDomainFailed(true)")
+  debug_assert(rig.count("daemon start") == n, "stop timeout never starts second daemon")
+}
+
+test "synch life: synch_worker_step emits SynchEv::SetDomainFailed(seq, ws) on domain set failure and when held" (w : World) {
+  let dir = px_dir(w, "sl_sd")
+  let node_dir = dir + "/node"
+  let root_dir = dir + "/root"
+  let _ = fs_mkdir_p(w, node_dir)
+  let _ = fs_mkdir_p(w, root_dir)
+  let fail_bin = px_program(
+    w,
+    dir + "/synch_fail",
+    "#!/bin/sh\nset -eu\nshift 2\ncase \"$1\" in\n" +
+      "daemon) echo 'daemon running (pid 999)' ;;\n" +
+      "id) printf 'origin: key:own\\n' ;;\n" +
+      "source) echo ok ;;\n" +
+      "domain) echo 'domain set boom' >&2; exit 1 ;;\n" +
+      "*) echo ok ;;\n" +
+      "esac\n",
+  )
+  let st = SynchWorkerState::new()
+  let evs : Array[SynchEv] = []
+  let emit = fn(ev : SynchEv) { evs.push(ev) }
+  synch_worker_step(w, st, SynchCmd::Configure(node_dir, root_dir, fail_bin), emit)
+  synch_worker_step(w, st, SynchCmd::Start, emit)
+  evs.clear()
+  synch_worker_step(w, st, SynchCmd::SetDomain(7, "ws_1", "w1.sync.test", ""), emit)
+  let mut saw_fail = false
+  for ev in evs {
+    match ev {
+      SynchEv::SetDomainFailed(seq, ws, persisted) if seq == 7 && ws == "ws_1" && !persisted => saw_fail = true
+      _ => ()
+    }
+  }
+  debug_assert(saw_fail, "worker emits SetDomainFailed(7, ws_1) when synch domain set fails")
+
+  // Held worker must also emit SetDomainFailed instead of swallowing SetDomain.
+  let held_st = SynchWorkerState::new()
+  let held_evs : Array[SynchEv] = []
+  let held_emit = fn(ev : SynchEv) { held_evs.push(ev) }
+  synch_worker_step(w, held_st, SynchCmd::Hold("held for test"), held_emit)
+  held_evs.clear()
+  synch_worker_step(w, held_st, SynchCmd::SetDomain(9, "ws_2", "w2.sync.test", ""), held_emit)
+  let mut saw_held_fail = false
+  for ev in held_evs {
+    match ev {
+      SynchEv::SetDomainFailed(seq, ws, persisted) if seq == 9 && ws == "ws_2" && !persisted => saw_held_fail = true
+      _ => ()
+    }
+  }
+  debug_assert(saw_held_fail, "held worker emits SetDomainFailed(9, ws_2)")
+  px_done(w, dir)
+}
+
+test "synch life: synch_worker_tick emits SynchEv::SetDomainFailed on 5-min name-wait timeout and SetDomain emits immediately when daemon start fails" (w : World) {
+  let dir = px_dir(w, "sl_wait")
+  let node_dir = dir + "/node"
+  let root_dir = dir + "/root"
+  let _ = fs_mkdir_p(w, node_dir)
+  let _ = fs_mkdir_p(w, root_dir)
+  let flag_file = dir + "/mode"
+  let _ = px_program(w, flag_file, "key")
+  let wait_bin = px_program(
+    w,
+    dir + "/synch_wait",
+    "#!/bin/sh\nset -eu\nshift 2\nmode=$(cat '" + flag_file + "')\ncase \"$1\" in\n" +
+      "daemon)\n" +
+      "  if [ \"$2\" = \"status\" ]; then\n" +
+      "    if [ \"$mode\" = \"start_fail\" ]; then echo 'no daemon is running' >&2; exit 1; fi\n" +
+      "    echo 'daemon running (pid 999)'\n" +
+      "  elif [ \"$2\" = \"start\" ] && [ \"$mode\" = \"start_fail\" ]; then\n" +
+      "    echo 'start boom' >&2; exit 1\n" +
+      "  else\n" +
+      "    echo ok\n" +
+      "  fi\n" +
+      ";;\n" +
+      "id)\n" +
+      "  if [ \"$mode\" = \"waiting\" ]; then printf 'waiting on: w1.sync.test\\n'; else printf 'origin: key:own\\n'; fi\n" +
+      ";;\n" +
+      "source) echo ok ;;\n" +
+      "domain)\n" +
+      "  if [ \"$2\" = \"set\" ] && [ \"$mode\" = \"key\" ]; then printf 'waiting' > '" + flag_file + "'; fi\n" +
+      "  echo ok\n" +
+      ";;\n" +
+      "*) echo ok ;;\n" +
+      "esac\n",
+  )
+
+  // 1) SetDomain enters "starting" (waiting for DNS naming) -> with virtual clock at SYNCH_NAME_WAIT_MS - 1L
+  //    remains "starting" with 0 SetDomainFailed; after SYNCH_NAME_RECHECK_MS past 5 minutes times out into
+  //    "error" with "5 minutes" reason and emits exactly one SetDomainFailed(11, ws_1).
+  let rig = life_rig()
+  rig.ids.clear()
+  rig.ids.push(("key:mk6tw5zohhabc", ""))
+  rig.ids.push(("", "w1.sync.test"))
+  let st = SynchWorkerState::new()
+  let evs : Array[SynchEv] = []
+  let emit = fn(ev : SynchEv) { evs.push(ev) }
+  st.life.boot(rig.ports())
+  debug_assert(st.life.set_domain(rig.ports(), "w1.sync.test") == SynchSetDomain::SetDomainRestarting, "set_domain enters restarting")
+  st.pending_domain_seq = 11
+  st.pending_domain_ws = "ws_1"
+  st.settle_pending_domain(emit)
+  debug_assert(st.life.status == "starting", "entered waiting-for-name starting state: " + st.life.status + " reason=" + st.life.reason)
+  // At +299_999ms (just under 5 minutes), stays "starting" with 0 SetDomainFailed.
+  rig.advance(st.life, SYNCH_NAME_WAIT_MS - 1L)
+  st.settle_pending_domain(emit)
+  debug_assert(st.life.status == "starting", "still starting at 299_999ms: " + st.life.status)
+  let mut failed_early = 0
+  for ev in evs {
+    match ev {
+      SynchEv::SetDomainFailed(_, _, _) => failed_early = failed_early + 1
+      _ => ()
+    }
+  }
+  debug_assert(failed_early == 0, "no SetDomainFailed before 5 minutes")
+  // Advance past 5-minute SYNCH_NAME_WAIT_MS: tick_name times out with "5 minutes" reason and emits once.
+  rig.advance(st.life, SYNCH_NAME_RECHECK_MS)
+  st.settle_pending_domain(emit)
+  debug_assert(st.life.status == "error", "timed out into error: " + st.life.status)
+  debug_assert(st.life.reason.contains("5 minutes"), "timeout reason mentions 5 minutes: " + st.life.reason)
+  let mut timeout_fail_count = 0
+  for ev in evs {
+    match ev {
+      SynchEv::SetDomainFailed(seq, ws, persisted) if seq == 11 && ws == "ws_1" && persisted => timeout_fail_count = timeout_fail_count + 1
+      _ => ()
+    }
+  }
+  debug_assert(timeout_fail_count == 1, "emits exactly one SetDomainFailed(11, ws_1) on 5-min name-wait timeout")
+
+  // 2) SetDomain where domain set + daemon stop succeed, but daemon start immediately fails ->
+  //    SetDomainFailed(12, ws_1) is emitted on the same step.
+  let _ = px_program(w, flag_file, "key")
+  let st2 = SynchWorkerState::new()
+  let evs2 : Array[SynchEv] = []
+  let emit2 = fn(ev : SynchEv) { evs2.push(ev) }
+  synch_worker_step(w, st2, SynchCmd::Configure(node_dir, root_dir, wait_bin), emit2)
+  synch_worker_step(w, st2, SynchCmd::Start, emit2)
+  let _ = px_program(w, flag_file, "start_fail")
+  evs2.clear()
+  synch_worker_step(w, st2, SynchCmd::SetDomain(12, "ws_1", "w1.sync.test", ""), emit2)
+  debug_assert(st2.life.status == "error", "immediate start failure enters error: " + st2.life.status)
+  let mut saw_immediate_fail = false
+  for ev in evs2 {
+    match ev {
+      SynchEv::SetDomainFailed(seq, ws, _) if seq == 12 && ws == "ws_1" => saw_immediate_fail = true
+      _ => ()
+    }
+  }
+  debug_assert(saw_immediate_fail, "SetDomain emits SetDomainFailed(12, ws_1) immediately when restart fails")
+
+  // 3) Drive page OPEN (`shown = true`) with `keep_due` armed on the same tick as 5-min `name_due` timeout:
+  //    driven purely via `life_rig()` virtual clock (no empty-dir Configure), `tick_name` -> `settle_pending_domain`
+  //    MUST emit `SetDomainFailed(13, ws_1, true)` before `tick_keep` can restart into starting!
+  let rig3 = life_rig()
+  rig3.ids.clear()
+  rig3.ids.push(("key:mk6tw5zohhabc", ""))
+  rig3.ids.push(("", "w1.sync.test"))
+  let st3 = SynchWorkerState::new()
+  let evs3 : Array[SynchEv] = []
+  let emit3 = fn(ev : SynchEv) { evs3.push(ev) }
+  st3.life.boot(rig3.ports())
+  st3.life.seen(rig3.ports(), true)
+  debug_assert(st3.life.set_domain(rig3.ports(), "w1.sync.test") == SynchSetDomain::SetDomainRestarting, "set_domain enters restarting")
+  st3.pending_domain_seq = 13
+  st3.pending_domain_ws = "ws_1"
+  st3.settle_pending_domain(emit3)
+  rig3.advance(st3.life, SYNCH_NAME_WAIT_MS - 1L)
+  st3.settle_pending_domain(emit3)
+  st3.life.keep_due = rig3.now + SYNCH_NAME_RECHECK_MS
+  st3.life.keep_backoff = true
+  evs3.clear()
+  rig3.now = rig3.now + SYNCH_NAME_RECHECK_MS
+  st3.life.tick_name(rig3.ports())
+  st3.settle_pending_domain(emit3)
+  st3.life.tick_keep(rig3.ports())
+  st3.settle_pending_domain(emit3)
+  let mut saw_shown_timeout_fail = false
+  for ev in evs3 {
+    match ev {
+      SynchEv::SetDomainFailed(seq, ws, persisted) if seq == 13 && ws == "ws_1" && persisted => saw_shown_timeout_fail = true
+      _ => ()
+    }
+  }
+  debug_assert(saw_shown_timeout_fail, "tick_name emits SetDomainFailed(13, ws_1, true) even when Drive is shown and keep_due fires on the same tick")
+
+  // 4) Real `synch_worker_tick` path: worker in waiting-for-name starting state with expired `waiting_since` /
+  //    `name_due` invokes `synch_worker_tick` -> `tick_name` times out and emits `SetDomainFailed(14, ws_1, true)`.
+  let st4 = SynchWorkerState::new()
+  let evs4 : Array[SynchEv] = []
+  let emit4 = fn(ev : SynchEv) { evs4.push(ev) }
+  synch_worker_step(w, st4, SynchCmd::Configure(node_dir, root_dir, wait_bin), emit4)
+  st4.life.started = true
+  st4.life.status = "starting"
+  st4.life.name_due = 1L
+  st4.life.waiting_since = 1L
+  st4.pending_domain_seq = 14
+  st4.pending_domain_ws = "ws_1"
+  evs4.clear()
+  synch_worker_tick(w, st4, emit4)
+  debug_assert(st4.life.status == "error", "real synch_worker_tick timed out to error: " + st4.life.status)
+  let mut saw_worker_tick_fail = false
+  for ev in evs4 {
+    match ev {
+      SynchEv::SetDomainFailed(seq, ws, persisted) if seq == 14 && ws == "ws_1" && persisted => saw_worker_tick_fail = true
+      _ => ()
+    }
+  }
+  debug_assert(saw_worker_tick_fail, "real synch_worker_tick emits SetDomainFailed(14, ws_1, true) on expired name_deadline")
+
+  // 5) P1-4: SetDomain carrying stale expected_origin (key:oldA) while worker holds key:newB refuses set_domain
+  //    and immediately emits SetDomainFailed(15, ws_1, false) without running `synch domain set`.
+  let _ = px_program(w, flag_file, "key")
+  let st5 = SynchWorkerState::new()
+  let evs5 : Array[SynchEv] = []
+  let emit5 = fn(ev : SynchEv) { evs5.push(ev) }
+  synch_worker_step(w, st5, SynchCmd::Configure(node_dir, root_dir, wait_bin), emit5)
+  st5.life.started = true
+  st5.own_origin = "key:newB"
+  st5.domain = ""
+  evs5.clear()
+  synch_worker_step(w, st5, SynchCmd::SetDomain(15, "ws_1", "stale-a.sync.test", "key:oldA"), emit5)
+  let mut saw_origin_mismatch = false
+  for ev in evs5 {
+    match ev {
+      SynchEv::SetDomainFailed(seq, ws, persisted) if seq == 15 && ws == "ws_1" && !persisted => saw_origin_mismatch = true
+      _ => ()
+    }
+  }
+  debug_assert(saw_origin_mismatch, "worker rejects SetDomain with mismatched expected_origin and emits SetDomainFailed(15, ws_1, false)")
+  debug_assert(st5.pending_domain_seq == 0 && st5.domain == "", "worker did not enter pending domain or bind stale zone")
+  debug_assert(ls_fs_read_text(flag_file).unwrap_or("") == "key", "synch domain set was never invoked for mismatched expected_origin")
+  px_done(w, dir)
+}
+
+test "synch life: WorkspaceConnectorRuntime::reconfigure_drive_grants strips SYNCH_DATA_DIR from revoked workspace" (w : World) {
+  let dir = px_dir(w, "sl_grants")
+  let data_dir = dir + "/data"
+  let station_dir = dir + "/station"
+  let grants : Mutex[Array[String]] = Mutex::new(["ws_1", "ws_2"])
+  let rt = WorkspaceConnectorRuntime::new(
+    data_dir,
+    station_dir,
+    dir + "/app",
+    dir + "/home",
+    synch_bin="/usr/local/bin/synch",
+    synch_data_dir=data_dir + "/synchronicity",
+    drive_grants=grants,
+  )
+  let _ = rt.admit_workspace("ws_1", 1000L)
+  let _ = rt.admit_workspace("ws_2", 1000L)
+  let tok1 = comma_protocol::ConnectorToken::{
+    token: "tok_1",
+    server: "wss://station.test",
+    connect_url: None,
+    device_id: Some("dev_1"),
+    name: None,
+    alias: None,
+    access_scope: None,
+    expires_at: None,
+    station_device_cutover: false,
+    env: ImmArray::new(),
+  }
+  let tok2 = comma_protocol::ConnectorToken::{
+    token: "tok_2",
+    server: "wss://station.test",
+    connect_url: None,
+    device_id: Some("dev_2"),
+    name: None,
+    alias: None,
+    access_scope: None,
+    expires_at: None,
+    station_device_cutover: false,
+    env: ImmArray::new(),
+  }
+  let _ = rt.apply_token("ws_1", tok1, 1000L)
+  let _ = rt.apply_token("ws_2", tok2, 1000L)
+  // Revoke ws_2's local drive grant (only ws_1 owns the bound domain).
+  publish_drive_grants(grants, ["ws_1"])
+  let rewritten = rt.reconfigure_drive_grants(["ws_2"])
+  debug_assert(rewritten == ["ws_2"], "reconfigured ws_2 slot")
+  let cfg1 = ls_fs_read_text(connector_instance_config_path(station_dir, "ws_1")).unwrap_or("")
+  let cfg2 = ls_fs_read_text(connector_instance_config_path(station_dir, "ws_2")).unwrap_or("")
+  debug_assert(cfg1.contains("SYNCH_DATA_DIR"), "ws_1 keeps SYNCH_DATA_DIR")
+  debug_assert(!cfg2.contains("SYNCH_DATA_DIR"), "ws_2 stripped SYNCH_DATA_DIR after grant revoke")
+  px_done(w, dir)
 }

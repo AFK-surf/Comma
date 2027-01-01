@@ -1,0 +1,89 @@
+// The plan the workspace depends on that its provider signed out, as the window shows it: when it is read
+// (ProviderWarningToast.tsx), and the sign-in asked for elsewhere begun by Settings › Model & API (useModelsCategory.tsx
+// `answerReconnect`). Its notice is the model's (`AppModel::provider_warning`), its dot and row the account menu's.
+
+import "comma_app_state"
+import "signals"
+import "ui"
+import "view"
+
+// (the window focused reads it at most once per this)
+let provider_warning_focus_ms : Int64 = 30000L
+
+// Read as the person is signed in, and as the window is focused again.
+fn provider_warning_watch(root : view::View, m : comma_app_state::AppModel) -> Unit {
+  let read = fn(ms : Int64) { m.act(comma_app_state::AppAction::Rich(comma_app_state::RichCardAct::ReadProviderWarning(ms))) }
+  let own = fn() { m.login.get() == comma_app_state::LoginStage::SignedIn && !m.more.guest_session.get() }
+  let _ = root.reacts(own, fn(on : Bool) -> Unit {
+    if on {
+      read(0L)
+    }
+  })
+  let _ = root.reacts(fn() { ui::this_window_focused() }, fn(front : Bool) -> Unit {
+    if front && signals::untracked(own) {
+      read(provider_warning_focus_ms)
+    }
+  }, at_start=false)
+}
+
+// Each stop `thread`'s chat has on a plan that was signed out, by when its participant came to it ("" none).
+fn plan_sign_out_stops(m : comma_app_state::AppModel, thread : String) -> String {
+  let at : Array[String] = []
+  let add = fn(s : comma_app_state::ParticipantStatusFeed) {
+    if s.state == "error" && s.issue == "subscription_authentication_required" {
+      at.push("\{s.participant_id}:\{s.updated_ms}")
+    }
+  }
+  let people = if thread == "home" { None } else { match task_line_in(m, thread) { Some(l) => l.people; None => None } }
+  match people {
+    Some(all) => { for p in all { add(p.status) } }
+    None => match chat_live_of(m, thread) { Some(l) => match l.status { Some(s) => add(s); None => () }; None => () }
+  }
+  at.join(",")
+}
+
+// A plan signed out under this chat, or signed in again since: the window's own notice of it follows at once
+// (ConversationView.tsx `signedOut`), in a workspace whose plans are the person's.
+fn plan_sign_out_told(c : view::View, m : comma_app_state::AppModel, thread : String) -> Unit {
+  let told = signals::ref_new("")
+  let _ = c.reacts(fn() { if m.plan_sign_in() { Some(plan_sign_out_stops(m, thread)) } else { None } }, fn(now : Option[String]) -> Unit {
+    match now {
+      Some(stops) if stops != told.v => {
+        told.v = stops
+        m.act(comma_app_state::AppAction::Rich(comma_app_state::RichCardAct::ReadProviderWarning(0L)))
+      }
+      _ => ()
+    }
+  })
+}
+
+// The sign-in asked for elsewhere (the notice, the account menu, a stopped chat): the core reads the workspace's profiles
+// again for it, and it begins where the plan reads as signed out now. One that by then is not shows its page; one gone,
+// the rows. Asked for in another workspace, it is let go.
+fn provider_reconnect_answers(c : view::View, m : comma_app_state::AppModel) -> Unit {
+  let _ = c.reacts(fn() {
+    match m.provider_reconnect() {
+      Some(ask) => {
+        let found = match m.settings_feed.get().profile_found { Some((no, id)) if no == ask.no => Some(id); _ => None }
+        Some((ask.workspace == m.ui.workspace_id.get(), found))
+      }
+      None => None
+    }
+  }, fn(now : Option[(Bool, Option[String])]) -> Unit {
+    let id = match now {
+      Some((true, Some(id))) => id
+      Some((true, None)) | None => return
+      Some((false, _)) => ""
+    }
+    m.act(comma_app_state::AppAction::Rich(comma_app_state::RichCardAct::TakeProviderReconnect))
+    match profile_named(m, id) {
+      Some(p) => if lapsed_plan(p) { profile_fix(m, p) } else { models_go(m, comma_app_state::ModelsPage::ModelsProfile(p.id)) }
+      None => ()
+    }
+  })
+}
+
+// (`expiredSignIn`; a Gemini plan signs in on a Station only, which its page says)
+fn lapsed_plan(p : comma_app_state::ProfileRow) -> Bool {
+  p.subscription && p.source != "gemini" && p.status != "checking" && !profile_ok(p)
+}

@@ -236,8 +236,25 @@ defmodule CommaWeb.ProactiveOwnerContractTest do
 
     assert Enum.map(owner_rows, & &1.thread) == ["sf-live2d", "sf-direct", "comma-own"]
 
+    for n <- 1..2 do
+      {:ok, _} =
+        SalixIM.ConversationServer.create_group_conversation(group_id, %{
+          "kind" => "agent_task",
+          "title" => "Owner build #{n}",
+          "owner_user_id" => c.owner["id"],
+          "created_by_agent_id" => c.ctx.agent_id
+        })
+    end
+
     # Assert 2: MemberPortrait consumer sees personal still.fail & Comma rows, zero leaks.
     portrait_tasks = MemberPortrait.recent_tasks(group_id, c.owner["id"], c.workspace)
+
+    assert [
+             %{"source" => "comma_task"},
+             %{"source" => "station_task"},
+             %{"source" => "comma_task"} | _
+           ] = portrait_tasks
+
     portrait_titles = Enum.map(portrait_tasks, & &1["title"])
     assert "V3.1 Live2D Route B Workflow" in portrait_titles
     assert "Direct Email Stillfail Chat" in portrait_titles
@@ -315,7 +332,7 @@ defmodule CommaWeb.ProactiveOwnerContractTest do
     missing_owner_ws =
       c.workspace
       |> Map.put("owner_user_id", "usr_nonexistent_t3")
-      |> Map.put("members", [%{"user_id" => "usr_nonexistent_t3"}])
+      |> Map.put("members", [%{"user_id" => "usr_nonexistent_t3", "role" => "owner"}])
 
     missing_profile = %{c.profile | user_id: "usr_nonexistent_t3"}
 

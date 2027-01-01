@@ -512,7 +512,9 @@ defmodule CommaWeb.ProactiveSubscriptionFallbackTest do
     assert saved.meta["provider_cancel_reason"] == "http_403"
     assert saved.meta["provider_primary_reason"] == "subscription_accounts_unavailable"
     assert saved.meta["provider_cancel_model"] == "catalog:claude-sonnet-5-5"
-    assert saved.meta["provider_failed_fallback_model"] == kimi_model_id
+
+    assert saved.meta["provider_failed_fallback_model"] ==
+             Cooldowns.model_choice_identifier(fallback)
 
     set_router_model!(workspace, primary)
     state = %{job_id: job.id, at: now, meta: saved.meta, errors: []}

@@ -1991,7 +1991,8 @@ defmodule SalixIM.Provider.Slack.API do
   """
   @spec get_file!(credential(), String.t()) :: binary()
   def get_file!(token, url) do
-    unless file_host_allowed?(url), do: raise(Error, message: "slack file download refused: not a Slack file host")
+    unless file_host_allowed?(url),
+      do: raise(Error, message: "slack file download refused: not a Slack file host")
 
     case Req.get(url, headers: auth(token), retry: false, decode_body: false, redirect: false) do
       {:ok, %{status: 200, body: body}} when is_binary(body) ->
@@ -2072,6 +2073,7 @@ defmodule SalixIM.Provider.Slack.API do
       %URI{scheme: scheme, host: host, userinfo: nil}
       when scheme in ["http", "https"] and is_binary(host) and host != "" ->
         normalized = host |> String.trim() |> String.downcase()
+
         files_host != "" and scheme == files_scheme and
           (normalized == files_host or String.ends_with?(normalized, "." <> files_host))
 
@@ -2259,9 +2261,13 @@ defmodule SalixIM.Provider.Slack.API do
     do: request_with_response(verb, credential, method, fields, opts) |> elem(0)
 
   defp request_with_response(verb, credential, method, fields, opts \\ []) do
-    retry_rate_limited_request(fn ->
+    if Keyword.get(opts, :retry_rate_limited, true) == false do
       request_once_with_response(verb, credential, method, fields, opts)
-    end)
+    else
+      retry_rate_limited_request(fn ->
+        request_once_with_response(verb, credential, method, fields, opts)
+      end)
+    end
   end
 
   defp request_once_with_response(verb, credential, method, fields, opts) do

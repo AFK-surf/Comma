@@ -720,6 +720,7 @@ fn WebApp::run(self : WebApp, e : comma_core::Effect) -> Unit {
     comma_core::Effect::ProviderFetch(id, _, _, _, _) => self.inputs.push(comma_core::Input::HttpDone(id, comma_core::HttpResult::Failed("unsupported")))
     // (a page has no Bluetooth setup: the topic says unsupported, so this is never asked)
     comma_core::Effect::DeviceSetup(id, _, _) => self.inputs.push(comma_core::Input::DeviceSetupDone(id, Err("unsupported")))
+    comma_core::Effect::PrewarmHttp => ()
     comma_core::Effect::LoopbackReply(_, _, _) | comma_core::Effect::LoopbackClose(_) | comma_core::Effect::OpenBrowser(_) => ()
   }
 }

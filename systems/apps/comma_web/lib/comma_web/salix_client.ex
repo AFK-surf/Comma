@@ -344,7 +344,7 @@ defmodule CommaWeb.SalixClient do
   defp task_model_choice(workspace, conversation) do
     case SalixIM.TaskCardProjection.task_session_model(conversation) do
       %{} = choice -> {:ok, choice}
-      nil -> agent_model_choice(workspace, conversation["task_worker_agent_id"])
+      nil -> worker_task_model_choice(workspace, conversation["task_worker_agent_id"])
     end
   end
 
@@ -360,6 +360,19 @@ defmodule CommaWeb.SalixClient do
   end
 
   defp agent_model_choice(_workspace, _agent_id), do: {:error, :not_found}
+
+  defp worker_task_model_choice(workspace, agent_id) when is_binary(agent_id) do
+    with {:ok, agent} <- SalixAgent.Control.get(agent_id, workspace["salix_tenant_id"]),
+         true <- agent["group_id"] == workspace["default_group_id"],
+         {:ok, choice, _source} <- AgentModel.worker_session_choice(agent, :selection) do
+      {:ok, choice}
+    else
+      false -> {:error, :not_found}
+      {:error, _reason} = error -> error
+    end
+  end
+
+  defp worker_task_model_choice(_workspace, _agent_id), do: {:error, :not_found}
 
   @impl true
   def get_workspace_agent_models(workspace) when is_map(workspace) do
@@ -2705,6 +2718,23 @@ defmodule CommaWeb.SalixClient do
       else: :ok
   end
 
+  @impl true
+  def home_slack_items(group, user, profile) do
+    with {:ok, record} <- SalixIM.GroupDirectory.get_group(group),
+         {:ok, home} <- SalixIM.ConversationIds.group_router(record),
+         {:ok, conversation} <- SalixIM.Conversations.get_group_conversation_record(group, home) do
+      rules = SalixIM.MailInteraction.active_scope_rules(conversation, user["id"])
+
+      case Comma.MemberSourceItems.current_for_toolkit(profile, "slack") do
+        %{collected?: true, items: items} ->
+          {:ok, CommaWeb.ProactiveNotebook.filter_items(items, rules, 4, MapSet.new())}
+
+        _ ->
+          {:error, :uncollected}
+      end
+    end
+  end
+
   # A Task together's own Worker: its workspace is the Task's folder.
   defp task_worker(workspace, conversation_id) do
     case SalixIM.Conversations.get_group_conversation_record(
@@ -2983,7 +3013,7 @@ defmodule CommaWeb.SalixClient do
     tenant_id = workspace["salix_tenant_id"]
 
     observe_salix(:salix_boundary, fn ->
-      with {:ok, %{"kind" => "agent_task"}} <-
+      with {:ok, %{"kind" => "agent_task"} = conversation} <-
              SalixIM.Conversations.get_group_conversation(group_id, conversation_id),
            {:ok, roster} <-
              SalixIM.ConversationServer.get_group_conversation_task_worker_identities(
@@ -3006,6 +3036,8 @@ defmodule CommaWeb.SalixClient do
             {get_in(row.start || %{}, ["slot"]), row.start || %{}}
           end)
 
+        salix_task? = is_nil(conversation["runs_on"]) and stations == []
+
         workers =
           (roster["workers"] || [])
           |> Enum.take(6)
@@ -3014,7 +3046,9 @@ defmodule CommaWeb.SalixClient do
             slot = worker["session_slot"] || worker["target_key"] || "lead"
             label = worker["session_label"] || worker["name"] || slot
             start = station_by_pid[pid] || station_by_slot[slot] || %{}
-            {model_name, runtime} = worker_session_model_and_runtime(worker, start, tenant_id)
+
+            {model_name, runtime} =
+              worker_session_model_and_runtime(worker, start, tenant_id, workspace, salix_task?)
 
             %{
               "participant_id" => pid,
@@ -3036,8 +3070,21 @@ defmodule CommaWeb.SalixClient do
     end)
   end
 
-  defp worker_session_model_and_runtime(worker, start, tenant_id) do
-    choice = worker["session_model"]
+  defp worker_session_model_and_runtime(worker, start, tenant_id, workspace, salix_task?) do
+    choice =
+      case worker["session_model"] do
+        %{} = explicit ->
+          explicit
+
+        _ when salix_task? and map_size(start) == 0 ->
+          case worker_task_model_choice(workspace, worker["agent_id"]) do
+            {:ok, default_choice} -> default_choice
+            _ -> nil
+          end
+
+        _ ->
+          nil
+      end
 
     cond do
       is_map(choice) ->
@@ -3259,7 +3306,7 @@ defmodule CommaWeb.SalixClient do
 
               :error ->
                 {model, caches} =
-                  case agent_model_choice(workspace, agent_id) do
+                  case worker_task_model_choice(workspace, agent_id) do
                     {:ok, choice} -> cached_public_task_model(choice, tenant_id, caches)
                     {:error, _reason} -> {nil, caches}
                   end
@@ -4268,8 +4315,13 @@ defmodule CommaWeb.SalixClient do
   # what exists, not from what the agent mount may use right now.
   @impl true
   def drive_binding(workspace) when is_map(workspace) do
-    with {:ok, group_id} <- default_group_id(workspace) do
-      Salix.Control.DriveBindings.stored(group_id)
+    with {:ok, group_id} <- default_group_id(workspace),
+         {:ok, rec} <- Salix.Control.DriveBindings.stored(group_id) do
+      case Salix.Control.DriveBindings.effective_base_url(group_id, rec) do
+        {:ok, resolved} -> {:ok, Map.put(rec, "effective_base_url", resolved)}
+        {:error, :not_configured} -> {:ok, Map.put(rec, "effective_base_url", "")}
+        {:error, :unavailable} -> {:error, :unavailable}
+      end
     end
   end
 

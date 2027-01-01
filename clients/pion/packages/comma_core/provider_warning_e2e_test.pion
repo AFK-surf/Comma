@@ -1,0 +1,149 @@
+// The workspace's signed-out plan through `FakeHost` (provider-warning.ts): when it is read and when it is not, its
+// notice closed on the server, and what a read that crosses the close does.
+
+import "comma_protocol"
+
+let PW_PATH : String = "/v1/comma/workspaces/ws_1/provider-warning"
+
+fn pw_body(epoch : String, dismissed : Bool) -> String {
+  "{\"warning\":{\"profile_id\":\"p_1\",\"provider\":\"claude\",\"account_label\":\"lin@example.com\",\"epoch\":\"" + epoch + "\",\"dismissed\":" + (if dismissed { "true" } else { "false" }) + "}}"
+}
+
+fn pw_ask(h : FakeHost, ms : Int64) -> Unit {
+  h.cmd(CoreCmd::Extra(ExtraCmd::ReadProviderWarning(ms)))
+}
+
+test "provider warning: read once the app asks, again only past the interval it gives, and as the profiles are read" {
+  let h = pb_host()
+  debug_assert(!h.has_request("GET", PW_PATH), "nothing before an app that shows it asks")
+  pw_ask(h, 0L)
+  debug_assert(h.respond("GET", PW_PATH, 200, pw_body("e1", false)), "asked")
+  debug_assert(h.core.extra().provider_warning == Some(comma_protocol::ProviderWarning::{ profile_id: "p_1", provider: "claude", account_label: "lin@example.com", epoch: "e1", dismissed: false }), "who was signed out")
+  pw_ask(h, 30000L)
+  debug_assert(!h.has_request("GET", PW_PATH), "within the interval: not again")
+  h.advance(30000L)
+  debug_assert(!h.has_request("GET", PW_PATH), "no timer reads it")
+  pw_ask(h, 30000L)
+  debug_assert(h.respond("GET", PW_PATH, 500, "{}"), "past it: read")
+  debug_assert(h.core.extra().provider_warning is Some(_), "a failed read leaves what is shown")
+  h.cmd(CoreCmd::Extra(ExtraCmd::Open("models")))
+  debug_assert(!h.has_request("GET", PW_PATH), "the profiles are not here yet")
+  debug_assert(h.respond("GET", "/v1/comma/workspaces/ws_1/subscription-accounts", 200, "{\"accounts\":[],\"next\":\"\"}"), "the profiles")
+  debug_assert(h.respond("GET", PW_PATH, 200, "{\"warning\":null}"), "read after them")
+  debug_assert(h.core.extra().provider_warning is None, "signed in again: gone")
+}
+
+test "provider warning: closed at once and on the server; a read begun before the close does not bring it back" {
+  let h = pb_host()
+  pw_ask(h, 0L)
+  let _ = h.respond("GET", PW_PATH, 200, pw_body("e1", false))
+  pw_ask(h, 0L)
+  h.cmd(CoreCmd::Extra(ExtraCmd::DismissProviderWarning("p_1", "e1")))
+  debug_assert(match h.core.extra().provider_warning { Some(w) => w.dismissed; None => false }, "closed here at once, still known")
+  let sent = pb_body(h, "POST", PW_PATH + "/dismiss")
+  debug_assert(sent.contains("\"profile_id\":\"p_1\"") && sent.contains("\"epoch\":\"e1\""), "for this sign-out: \{sent}")
+  debug_assert(h.respond("GET", PW_PATH, 200, pw_body("e1", false)), "the read from before the close")
+  debug_assert(match h.core.extra().provider_warning { Some(w) => w.dismissed; None => false }, "stays closed")
+  debug_assert(h.has_request("GET", PW_PATH), "read once more for what holds now")
+  debug_assert(h.respond("POST", PW_PATH + "/dismiss", 200, pw_body("e1", true)), "the server's answer")
+  let _ = h.respond("GET", PW_PATH, 200, pw_body("e1", true))
+  let _ = h.respond("GET", PW_PATH, 200, pw_body("e1", true))
+  debug_assert(!h.has_request("GET", PW_PATH) && match h.core.extra().provider_warning { Some(w) => w.dismissed; None => false }, "settled, closed")
+  // (closing it again asks nothing; the next sign-out is a new one)
+  h.cmd(CoreCmd::Extra(ExtraCmd::DismissProviderWarning("p_1", "e1")))
+  debug_assert(!h.has_request("POST", PW_PATH + "/dismiss"), "already closed")
+  pw_ask(h, 0L)
+  let _ = h.respond("GET", PW_PATH, 200, pw_body("e2", false))
+  debug_assert(match h.core.extra().provider_warning { Some(w) => w.epoch == "e2" && !w.dismissed; None => false }, "signed out again: shown again")
+}
+
+test "provider warning: each workspace its own, and none asked for a team's or a guest's" {
+  let h = FakeHost::new(test_host_info())
+  h.start()
+  pw_ask(h, 0L)
+  debug_assert(!h.has_request("GET", "/v1/comma/workspaces/"), "no workspace yet")
+  h.cmd(CoreCmd::RequestEmailCode("lin@example.com"))
+  let _ = h.respond("POST", "/v1/comma/auth/email/login", 200, "{\"challenge_id\":\"ch\"}")
+  h.cmd(CoreCmd::VerifyEmailCode("123456"))
+  let _ = h.respond("POST", "/v1/comma/auth/email/verify", 200, "{\"expires_at\":2000000000,\"session_id\":\"s\",\"token\":\"b\",\"user\":{\"id\":\"u_1\",\"email\":\"lin@example.com\",\"name\":\"Lin\"}}")
+  pw_ask(h, 0L)
+  let _ = h.respond("GET", "/v1/comma/workspaces", 200, "{\"data\":[{\"group_id\":\"g_1\",\"id\":\"ws_1\",\"name\":\"Mine\",\"kind\":\"standard\",\"status\":\"ready\"},{\"group_id\":\"g_2\",\"id\":\"ws_2\",\"name\":\"Other\",\"kind\":\"standard\",\"status\":\"ready\"},{\"group_id\":\"g_t\",\"id\":\"ws_t\",\"name\":\"Team\",\"kind\":\"team\",\"status\":\"ready\"},{\"group_id\":\"g_g\",\"id\":\"ws_g\",\"name\":\"Guest\",\"kind\":\"guest\",\"status\":\"ready\"}]}")
+  h.cmd(CoreCmd::SelectWorkspace("ws_1"))
+  debug_assert(h.respond("GET", PW_PATH, 200, pw_body("e1", false)), "the workspaces told: the current one's")
+  h.cmd(CoreCmd::SelectWorkspace("ws_2"))
+  debug_assert(h.core.extra().provider_warning is None, "another workspace: not the first's")
+  debug_assert(h.respond("GET", "/v1/comma/workspaces/ws_2/provider-warning", 200, "{\"warning\":null}"), "its own read")
+  h.cmd(CoreCmd::SelectWorkspace("ws_t"))
+  pw_ask(h, 0L)
+  debug_assert(!h.has_request("GET", "/v1/comma/workspaces/ws_t/provider-warning"), "a team's models are the organization's")
+  h.cmd(CoreCmd::SelectWorkspace("ws_g"))
+  pw_ask(h, 0L)
+  debug_assert(!h.has_request("GET", "/v1/comma/workspaces/ws_g/provider-warning"), "a guest has no plan to sign in")
+}
+
+fn pw_dismiss(h : FakeHost, profile : String, epoch : String) -> Unit {
+  h.cmd(CoreCmd::Extra(ExtraCmd::DismissProviderWarning(profile, epoch)))
+}
+
+// (the sign-out shown now and whether its notice is closed; "" none)
+fn pw_now(h : FakeHost) -> String {
+  match h.core.extra().provider_warning {
+    Some(w) => w.epoch + (if w.dismissed { " closed" } else { " open" })
+    None => ""
+  }
+}
+
+// (e1 shown, then closed: its close is out)
+fn pw_closing() -> FakeHost {
+  let h = pb_host()
+  pw_ask(h, 0L)
+  let _ = h.respond("GET", PW_PATH, 200, pw_body("e1", false))
+  pw_dismiss(h, "p_1", "e1")
+  debug_assert(pw_now(h) == "e1 closed" && h.has_request("POST", PW_PATH + "/dismiss"), "closed here, its close out")
+  h
+}
+
+test "provider warning: a read answered while the close is out, which still says it is open, does not show it again" {
+  let h = pw_closing()
+  pw_ask(h, 0L)
+  debug_assert(h.respond("GET", PW_PATH, 200, pw_body("e1", false)), "a read from after the close")
+  debug_assert(pw_now(h) == "e1 closed", "still closed: " + pw_now(h))
+  debug_assert(h.respond("POST", PW_PATH + "/dismiss", 200, pw_body("e1", true)), "the close answered")
+  debug_assert(pw_now(h) == "e1 closed" && !h.has_request("GET", PW_PATH), "settled")
+}
+
+test "provider warning: a close answered after the next sign-out was read does not take that one's notice away" {
+  let h = pw_closing()
+  pw_ask(h, 0L)
+  let _ = h.respond("GET", PW_PATH, 200, pw_body("e2", false))
+  debug_assert(pw_now(h) == "e2 open", "signed out again meanwhile")
+  debug_assert(h.respond("POST", PW_PATH + "/dismiss", 200, pw_body("e1", true)), "the first's close, late")
+  debug_assert(pw_now(h) == "e2 open", "the newer stays: " + pw_now(h))
+  debug_assert(h.respond("GET", PW_PATH, 200, pw_body("e2", false)), "asked what holds now")
+  debug_assert(pw_now(h) == "e2 open" && !h.has_request("GET", PW_PATH), "settled")
+}
+
+test "provider warning: a close answered after the plan signed in again does not bring its warning back" {
+  let h = pw_closing()
+  pw_ask(h, 0L)
+  let _ = h.respond("GET", PW_PATH, 200, "{\"warning\":null}")
+  debug_assert(pw_now(h) == "", "signed in again")
+  debug_assert(h.respond("POST", PW_PATH + "/dismiss", 200, pw_body("e1", true)), "the close, late")
+  debug_assert(pw_now(h) == "", "stays gone: " + pw_now(h))
+  let _ = h.respond("GET", PW_PATH, 200, "{\"warning\":null}")
+  debug_assert(pw_now(h) == "" && !h.has_request("GET", PW_PATH), "settled")
+}
+
+test "provider warning: only the sign-out shown is closed; a close the server did not take leaves the next read to say" {
+  let h = pb_host()
+  pw_ask(h, 0L)
+  let _ = h.respond("GET", PW_PATH, 200, pw_body("e2", false))
+  pw_dismiss(h, "p_1", "e1")
+  pw_dismiss(h, "p_2", "e2")
+  debug_assert(pw_now(h) == "e2 open" && !h.has_request("POST", PW_PATH + "/dismiss"), "an earlier sign-out's, another profile's: nothing closed")
+  pw_dismiss(h, "p_1", "e2")
+  debug_assert(h.respond("POST", PW_PATH + "/dismiss", 500, "{}"), "refused")
+  pw_ask(h, 0L)
+  let _ = h.respond("GET", PW_PATH, 200, pw_body("e2", false))
+  debug_assert(pw_now(h) == "e2 open", "the server's word: " + pw_now(h))
+}

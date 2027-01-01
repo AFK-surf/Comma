@@ -14,7 +14,6 @@ defmodule Comma.MiniApps.Web do
          :ok <- MiniApps.owner_available(rt.app, "web_search"),
          :ok <- check_provider(provider) do
       case Web.search(query,
-             provider: :exa,
              receive_timeout: 15_000,
              retry: false,
              redirect: false
@@ -26,12 +25,8 @@ defmodule Comma.MiniApps.Web do
     end
   end
 
-  defp check_provider(provider) do
-    if provider in [nil, :exa, "exa"] and
-         SystemsRuntime.get_env(:comma_core, :mini_app_web_search_provider, :exa) == :exa,
-       do: :ok,
-       else: {:error, :unsupported}
-  end
+  defp check_provider(provider) when provider in [nil, :exa, "exa"], do: :ok
+  defp check_provider(_provider), do: {:error, :unsupported}
 
   defp validate_query(query) when is_binary(query) do
     if String.trim(query) != "" and String.length(query) <= 2000,

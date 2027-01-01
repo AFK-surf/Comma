@@ -413,6 +413,7 @@ fn FakeHost::run(self : FakeHost, e : Effect) -> Unit {
     Effect::LoopbackClose(id) => self.loop_closes.push(id)
     Effect::OpenBrowser(url) => self.browsers.push(url)
     Effect::DeviceSetup(id, op, input) => self.ble_calls.push((id, op, input))
+    Effect::PrewarmHttp => ()
     // (a provider's request: asked of its own address with no credential, answered by its address as a request's path)
     Effect::ProviderFetch(id, url, headers, body, _max) => {
       let s = SentRequest::{ id, req: HttpRequest::{ method: "POST", path: url, headers, body: Some(body), lease: None, credential: None }, authorization: None, admitted: true }

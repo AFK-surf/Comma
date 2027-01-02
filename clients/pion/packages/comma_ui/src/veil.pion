@@ -57,8 +57,7 @@ pub fn Veil::node(self : Veil, parent : view::View, open : () -> Bool, tint~ : (
     .over(view::Live::Is(true))
     .scrim_under()
     .ground(view::Live::By(fn() {
-      let t = tint()
-      alpha(t, (t & 0xFFL).to_double() / 255.0 * shown.shown(v))
+      alpha(tint(), shown.shown(v))
     }))
     .glass(view::Live::By(fn() { if blurs() { Some(paint::Glass::frosted(blur=comma_tokens::backdrop_blur_md, tint=0L, solid=0L, strength=shown.shown(v))) } else { None } }))
     match press {

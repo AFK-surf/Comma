@@ -414,9 +414,16 @@ defmodule CommaWeb.IMessagePhotonRuntime do
     message_id = primary_source["message_id"]
 
     transport_source =
-      if nonblank_string(primary_source["message_transport"]),
-        do: primary_source,
-        else: messages |> Enum.reverse() |> Enum.find(&nonblank_string(&1["message_transport"]))
+      Enum.find(messages, fn msg ->
+        case nonblank_string(msg["message_transport"]) do
+          nil -> false
+          "sms" -> false
+          _non_sms -> true
+        end
+      end) ||
+        if nonblank_string(primary_source["message_transport"]),
+          do: primary_source,
+          else: messages |> Enum.reverse() |> Enum.find(&nonblank_string(&1["message_transport"]))
 
     created_at_source =
       if nonblank_string(primary_source["created_at"]),

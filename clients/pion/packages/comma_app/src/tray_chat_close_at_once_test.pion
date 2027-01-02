@@ -1,0 +1,663 @@
+// View-tree tests for `tray_chat_tree`'s `close_at_once` instant-dismiss path (macOS Mission Control):
+// - Settled open -> set close_at_once + open=false -> on_close_finished once synchronously (and on_call_landed once
+//   when call_mini is Some), zero late callbacks or tray updates over +2000ms, next open starts shell scale from 0;
+// - Mid-open, mid-close (via close_at_once reacts), and expanded states all snap cleanly and reset expanded.
+
+import "comma_app_state"
+import "comma_tokens"
+import "comma_ui"
+import "hostapi"
+import "signals"
+import "ui"
+import "view"
+
+struct CloseAtOnceHarness {
+  t : ui::Tester
+  m : comma_app_state::AppModel
+  open_sig : signals::Signal[Bool]
+  close_at_once_sig : signals::Signal[Bool]
+  mini_sig : signals::Signal[Option[(Double, Double, Double)]]
+  finishes : signals::Ref[Int]
+  landed : signals::Ref[Int]
+  tray_updates : Array[hostapi::TrayUpdate]
+  last_hit_rects : signals::Ref[Array[(Double, Double, Double, Double)]]
+}
+
+fn close_at_once_harness(call_active~ : Bool = false) -> CloseAtOnceHarness {
+  let m = tray_call_model()
+  if call_active {
+    m.more.desktop_call.set({
+      ..comma_app_state::desktop_call_idle,
+      phase: comma_app_state::DesktopCallPhase::CallConnected,
+      connected_at_ms: 500L,
+    })
+  }
+  let open_sig = signals::signal(true)
+  open_sig.set_broadcast(true)
+  let rev_sig = signals::signal(1)
+  rev_sig.set_broadcast(true)
+  let place_sig = signals::signal(tray_chat_placement_default)
+  place_sig.set_broadcast(true)
+  let focus_sig = signals::signal(true)
+  focus_sig.set_broadcast(true)
+  let close_at_once_sig = signals::signal(false)
+  close_at_once_sig.set_broadcast(true)
+  let mini_sig : signals::Signal[Option[(Double, Double, Double)]] = signals::signal(None)
+  mini_sig.set_broadcast(true)
+  let finishes = signals::ref_new(0)
+  let landed = signals::ref_new(0)
+  let tray_updates : Array[hostapi::TrayUpdate] = []
+  let last_hit_rects : signals::Ref[Array[(Double, Double, Double, Double)]] = signals::ref_new([])
+  let cbs = TrayChatCallbacks::{
+    ..tray_chat_callbacks_noop,
+    on_tray_update: fn(u : hostapi::TrayUpdate) { tray_updates.push(u) },
+    on_hit_rects: fn(r : Array[(Double, Double, Double, Double)]) { last_hit_rects.v = r.copy() },
+    on_close_finished: fn() { finishes.v += 1 },
+    call_mini: fn() { mini_sig.get() },
+    on_call_landed: fn() { landed.v += 1 },
+  }
+  let w = TRAY_CHAT_WIDTH + TRAY_CHAT_SHADOW_PAD * 2.0
+  let h = TRAY_CHAT_EXPANDED_HEIGHT + tray_chat_placement_default.panel_y + TRAY_CHAT_SHADOW_PAD
+  let t = ui::Tester::tree(
+    fn(root : view::View) {
+      tray_chat_tree(
+        root,
+        m,
+        fn() { open_sig.get() },
+        fn() { rev_sig.get() },
+        fn() { place_sig.get() },
+        fn() { focus_sig.get() },
+        cbs,
+        close_at_once=fn() { close_at_once_sig.get() },
+      )
+    },
+    w=w,
+    h=h,
+    theme=comma_ui::ui_theme,
+    platform=0,
+    fanout_limit=0,
+  )
+  CloseAtOnceHarness::{ t, m, open_sig, close_at_once_sig, mini_sig, finishes, landed, tray_updates, last_hit_rects }
+}
+
+fn cao_max_shell_w(t : ui::Tester) -> Double {
+  let mut best = 0.0
+  for d in t.drawn() {
+    if d.alpha > 0.01 && d.words == "" && d.h >= 30.0 && d.w <= TRAY_CHAT_WIDTH + 1.0 && d.w > best {
+      best = d.w
+    }
+  }
+  best
+}
+
+test "tray_chat_tree close_at_once: settled open snaps synchronously, no late callbacks over 2s, reopen grows from 0" {
+  let h = close_at_once_harness(call_active=true)
+  h.t.run_for(650.0)
+  let upd_before = h.tray_updates.length()
+  comma_ui::cause(fn() {
+    signals::batch(fn() {
+      h.mini_sig.set(Some((200.0, 14.0, 74.0)))
+      h.close_at_once_sig.set(true)
+      h.open_sig.set(false)
+    })
+  })
+  debug_assert(h.finishes.v == 1, "expected on_close_finished exactly once synchronously, got \{h.finishes.v}")
+  debug_assert(h.landed.v == 1, "expected on_call_landed exactly once synchronously, got \{h.landed.v}")
+  debug_assert(h.tray_updates.length() == upd_before, "snap_closed must not emit redundant tray_update")
+
+  // Advance clock by 2000ms -> zero late callbacks or tray updates
+  h.t.run_for(2000.0)
+  debug_assert(h.finishes.v == 1, "no late on_close_finished over 2s, got \{h.finishes.v}")
+  debug_assert(h.landed.v == 1, "no late on_call_landed over 2s, got \{h.landed.v}")
+  debug_assert(h.tray_updates.length() == upd_before, "no late tray_update over 2s")
+
+  // Reopen with close_at_once reset -> first frame starts from scale 0 (not full TRAY_CHAT_WIDTH)
+  comma_ui::cause(fn() {
+    signals::batch(fn() {
+      h.mini_sig.set(None)
+      h.close_at_once_sig.set(false)
+      h.open_sig.set(true)
+    })
+  })
+  h.t.frame(ms=16.0)
+  let first_w = cao_max_shell_w(h.t)
+  debug_assert(first_w < TRAY_CHAT_WIDTH * 0.6, "reopen first frame must grow from 0, got shell width \{first_w}")
+  h.t.run_for(650.0)
+  debug_assert(cao_max_shell_w(h.t) >= TRAY_CHAT_WIDTH - 2.0, "reopen settles to full panel width")
+  h.t.dispose()
+}
+
+test "tray_chat_tree close_at_once: mid-open, mid-close (reacts), and expanded all snap cleanly with no late callbacks" {
+  // 1) Mid-open (at 60ms) -> instant close cancels pending open timers/callbacks
+  let h1 = close_at_once_harness()
+  h1.t.run_for(60.0)
+  let upd1 = h1.tray_updates.length()
+  comma_ui::cause(fn() {
+    signals::batch(fn() {
+      h1.close_at_once_sig.set(true)
+      h1.open_sig.set(false)
+    })
+  })
+  debug_assert(h1.finishes.v == 1, "mid-open: on_close_finished once synchronously, got \{h1.finishes.v}")
+  h1.t.run_for(2000.0)
+  debug_assert(h1.finishes.v == 1 && h1.tray_updates.length() == upd1, "mid-open: zero late callbacks or icon swaps over 2s")
+  h1.t.dispose()
+
+  // 2) Mid-close (normal close started, 80ms in, then close_at_once flips true via reacts while open is already false)
+  let h2 = close_at_once_harness()
+  h2.t.run_for(650.0)
+  comma_ui::cause(fn() { h2.open_sig.set(false) })
+  h2.t.run_for(80.0)
+  debug_assert(h2.finishes.v == 0, "mid-close precondition: normal close still in progress at 80ms")
+  let upd2 = h2.tray_updates.length()
+  comma_ui::cause(fn() { h2.close_at_once_sig.set(true) })
+  debug_assert(h2.finishes.v == 1, "mid-close: reacts on close_at_once must finish synchronously, got \{h2.finishes.v}")
+  h2.t.run_for(2000.0)
+  debug_assert(h2.finishes.v == 1 && h2.tray_updates.length() == upd2, "mid-close: zero late callbacks over 2s")
+  h2.t.dispose()
+
+  // 3) Expanded -> instant close resets expanded so next reopen opens compact
+  let h3 = close_at_once_harness()
+  h3.t.run_for(650.0)
+  h3.t.click(view::Role::Button, label=msg("router_chat_expand"))
+  h3.t.run_for(650.0)
+  comma_ui::cause(fn() {
+    signals::batch(fn() {
+      h3.close_at_once_sig.set(true)
+      h3.open_sig.set(false)
+    })
+  })
+  debug_assert(h3.finishes.v == 1, "expanded: on_close_finished once synchronously")
+  h3.t.run_for(1000.0)
+  debug_assert(h3.finishes.v == 1, "expanded: no late callback")
+  comma_ui::cause(fn() {
+    signals::batch(fn() {
+      h3.close_at_once_sig.set(false)
+      h3.open_sig.set(true)
+    })
+  })
+  h3.t.run_for(650.0)
+  // After reopen, button label must be "Expand" (meaning expanded was reset to false)
+  let _ = h3.t.get(view::Role::Button, label=msg("router_chat_expand"))
+  h3.t.dispose()
+}
+
+fn cao_assert_drawn_equal(da : Array[view::Drawn], db : Array[view::Drawn], tag : String) -> Unit {
+  debug_assert(da.length() == db.length(), "\{tag}: drawn count mismatch normal=\{da.length()} instant=\{db.length()}")
+  for i in 0..<da.length() {
+    let x = da[i]
+    let y = db[i]
+    let ok = (x.x - y.x).abs() <= 0.01 &&
+      (x.y - y.y).abs() <= 0.01 &&
+      (x.w - y.w).abs() <= 0.01 &&
+      (x.h - y.h).abs() <= 0.01 &&
+      (x.alpha - y.alpha).abs() <= 0.01 &&
+      x.words == y.words
+    debug_assert(
+      ok,
+      "\{tag}[i=\{i}]: normal=(\{x.x},\{x.y},\{x.w},\{x.h},a=\{x.alpha},w=\"\{x.words}\") != instant=(\{y.x},\{y.y},\{y.w},\{y.h},a=\{y.alpha},w=\"\{y.words}\")",
+    )
+  }
+}
+
+fn cao_fmt_tray_update(u : hostapi::TrayUpdate) -> String {
+  let icon = match u.icon_png { Some(s) => "Some(\{s.length()}B)"; None => "None" }
+  let tmpl = match u.template { Some(v) => "Some(\{v})"; None => "None" }
+  let len = match u.length { Some(v) => "Some(\{v})"; None => "None" }
+  let pr = match u.pressed { Some(v) => "Some(\{v})"; None => "None" }
+  "(icon=\{icon},tmpl=\{tmpl},len=\{len},pressed=\{pr})"
+}
+
+fn cao_assert_tray_updates_equal(ua : Array[hostapi::TrayUpdate], ub : Array[hostapi::TrayUpdate], tag : String) -> Unit {
+  debug_assert(ua.length() == ub.length(), "\{tag}: tray_updates count mismatch normal=\{ua.length()} instant=\{ub.length()}")
+  for i in 0..<ua.length() {
+    let a = ua[i]
+    let b = ub[i]
+    let ok = a.icon_png == b.icon_png && a.template == b.template && a.length == b.length && a.pressed == b.pressed
+    debug_assert(
+      ok,
+      "\{tag}: tray_updates[\{i}] mismatch normal=\{cao_fmt_tray_update(a)} != instant=\{cao_fmt_tray_update(b)}",
+    )
+  }
+}
+
+fn cao_assert_hit_rects_equal(
+  ra : Array[(Double, Double, Double, Double)],
+  rb : Array[(Double, Double, Double, Double)],
+  tag : String,
+) -> Unit {
+  debug_assert(ra.length() == rb.length(), "\{tag}: hit_rects count mismatch normal=\{ra.length()} instant=\{rb.length()}")
+  for i in 0..<ra.length() {
+    let (ax, ay, aw, ah) = ra[i]
+    let (bx, by, bw, bh) = rb[i]
+    let ok = (ax - bx).abs() <= 0.01 && (ay - by).abs() <= 0.01 && (aw - bw).abs() <= 0.01 && (ah - bh).abs() <= 0.01
+    debug_assert(
+      ok,
+      "\{tag}: hit_rects[\{i}] mismatch normal=(\{ax},\{ay},\{aw},\{ah}) != instant=(\{bx},\{by},\{bw},\{bh})",
+    )
+  }
+}
+
+struct CaoEquivCapture {
+  closed : Array[view::Drawn]
+  reopen_frames : Array[Array[view::Drawn]]
+  reopen_updates : Array[hostapi::TrayUpdate]
+  last_hit_rects : Array[(Double, Double, Double, Double)]
+}
+
+fn cao_capture_run(call_active : Bool, instant : Bool) -> CaoEquivCapture {
+  let h = close_at_once_harness(call_active~)
+  h.t.run_for(650.0)
+  comma_ui::cause(fn() {
+    signals::batch(fn() {
+      if call_active {
+        h.mini_sig.set(Some((200.0, 14.0, 74.0)))
+      }
+      if instant {
+        h.close_at_once_sig.set(true)
+      }
+      h.open_sig.set(false)
+    })
+  })
+  // Both paths run for the same 2000ms duration and clear mini_sig at the same time before taking the closed snapshot.
+  h.t.run_for(2000.0)
+  if call_active {
+    comma_ui::cause(fn() { h.mini_sig.set(None) })
+    h.t.frame(ms=16.0)
+  }
+  let closed = h.t.drawn().copy()
+
+  let upd_start = h.tray_updates.length()
+  comma_ui::cause(fn() {
+    signals::batch(fn() {
+      if instant {
+        h.close_at_once_sig.set(false)
+      }
+      h.open_sig.set(true)
+    })
+  })
+  let reopen_frames : Array[Array[view::Drawn]] = []
+  // 41 frames * 16ms = 656ms, covering reopen frame 0 through +650ms settled.
+  for _step in 0..<41 {
+    h.t.frame(ms=16.0)
+    reopen_frames.push(h.t.drawn().copy())
+  }
+  let reopen_updates : Array[hostapi::TrayUpdate] = []
+  for i in upd_start..<h.tray_updates.length() {
+    reopen_updates.push(h.tray_updates[i])
+  }
+  let last_hit_rects = h.last_hit_rects.v.copy()
+
+  h.t.dispose()
+  CaoEquivCapture::{ closed, reopen_frames, reopen_updates, last_hit_rects }
+}
+
+test "tray_chat_tree close_at_once equivalence: drawn() geometry/alpha/words, tray_updates sequence, and final hit_rects match normal close across closed + 41 reopen frames (+16..+656ms, no-call and call-active)" {
+  for call_active in [false, true] {
+    let mode = if call_active { "call" } else { "no-call" }
+    let a = cao_capture_run(call_active, false)
+    let b = cao_capture_run(call_active, true)
+    cao_assert_drawn_equal(a.closed, b.closed, "\{mode}/closed")
+    debug_assert(a.reopen_frames.length() == 41 && b.reopen_frames.length() == 41, "\{mode}: expected 41 reopen frames")
+    for f in 0..<41 {
+      cao_assert_drawn_equal(a.reopen_frames[f], b.reopen_frames[f], "\{mode}/reopen[f=\{f}]")
+    }
+    cao_assert_tray_updates_equal(a.reopen_updates, b.reopen_updates, "\{mode}/reopen")
+    cao_assert_hit_rects_equal(a.last_hit_rects, b.last_hit_rects, "\{mode}/reopen")
+  }
+}
+
+struct CaoReopenCapture {
+  reopen_frames : Array[Array[view::Drawn]]
+  reopen_updates : Array[hostapi::TrayUpdate]
+  last_hit_rects : Array[(Double, Double, Double, Double)]
+}
+
+fn cao_capture_reopen(h : CloseAtOnceHarness, clear_instant : Bool) -> CaoReopenCapture {
+  let upd_start = h.tray_updates.length()
+  comma_ui::cause(fn() {
+    signals::batch(fn() {
+      if clear_instant {
+        h.close_at_once_sig.set(false)
+      }
+      h.open_sig.set(true)
+    })
+  })
+  let reopen_frames : Array[Array[view::Drawn]] = []
+  for _step in 0..<41 {
+    h.t.frame(ms=16.0)
+    reopen_frames.push(h.t.drawn().copy())
+  }
+  let reopen_updates : Array[hostapi::TrayUpdate] = []
+  for i in upd_start..<h.tray_updates.length() {
+    reopen_updates.push(h.tray_updates[i])
+  }
+  let last_hit_rects = h.last_hit_rects.v.copy()
+  h.t.dispose()
+  CaoReopenCapture::{ reopen_frames, reopen_updates, last_hit_rects }
+}
+
+fn cao_assert_reopen_equal(a : CaoReopenCapture, b : CaoReopenCapture, tag : String) -> Unit {
+  debug_assert(a.reopen_frames.length() == 41 && b.reopen_frames.length() == 41, "\{tag}: expected 41 reopen frames")
+  for f in 0..<41 {
+    cao_assert_drawn_equal(a.reopen_frames[f], b.reopen_frames[f], "\{tag}/reopen[f=\{f}]")
+  }
+  cao_assert_tray_updates_equal(a.reopen_updates, b.reopen_updates, "\{tag}/reopen")
+  cao_assert_hit_rects_equal(a.last_hit_rects, b.last_hit_rects, "\{tag}/reopen")
+}
+
+fn cao_run_mid_close(expanded : Bool, instant : Bool, reopen_delay_ms : Double) -> CaoReopenCapture {
+  let h = close_at_once_harness(call_active=false)
+  h.t.run_for(650.0)
+  if expanded {
+    h.t.click(view::Role::Button, label=msg("router_chat_expand"))
+    h.t.run_for(650.0)
+  }
+  comma_ui::cause(fn() { h.open_sig.set(false) })
+  if instant {
+    h.t.run_for(80.0)
+    comma_ui::cause(fn() { h.close_at_once_sig.set(true) })
+    debug_assert(h.finishes.v == 1, "mid-close snap must finish synchronously")
+    if reopen_delay_ms > 0.0 {
+      h.t.run_for(reopen_delay_ms)
+    }
+  } else {
+    h.t.run_for(2000.0)
+  }
+  cao_capture_reopen(h, instant)
+}
+
+test "tray_chat_tree close_at_once immediate reopen 1: mid-close at 80ms -> instant close -> reopen at 0ms, 16ms, 100ms matches settled normal close" {
+  let base = cao_run_mid_close(false, false, 0.0)
+  for delay_ms in [0.0, 16.0, 100.0] {
+    let inst = cao_run_mid_close(false, true, delay_ms)
+    cao_assert_reopen_equal(base, inst, "mid-close(delay=\{delay_ms})")
+  }
+}
+
+test "tray_chat_tree close_at_once immediate reopen 2: expanded mid-close at 80ms -> instant close -> immediate reopen matches settled normal close" {
+  let base = cao_run_mid_close(true, false, 0.0)
+  let inst = cao_run_mid_close(true, true, 0.0)
+  cao_assert_reopen_equal(base, inst, "expanded-mid-close")
+}
+
+fn cao_run_call_just_started(instant : Bool, cut_ms : Double, hidden_frame~ : Bool = true) -> CaoReopenCapture {
+  let h = close_at_once_harness(call_active=false)
+  h.t.run_for(650.0)
+  // Call becomes connected while panel is open; at 30ms delayed call_e/cap_e (55ms) and cap_words_e (200ms) have not
+  // started yet, at 100ms call_e/cap_e are mid-flight while cap_words_e is still delayed, and at 250ms all are active.
+  comma_ui::cause(fn() {
+    h.m.more.desktop_call.set({
+      ..comma_app_state::desktop_call_idle,
+      phase: comma_app_state::DesktopCallPhase::CallConnected,
+      connected_at_ms: 500L,
+    })
+  })
+  h.t.run_for(cut_ms)
+  comma_ui::cause(fn() {
+    signals::batch(fn() {
+      h.mini_sig.set(Some((200.0, 14.0, 74.0)))
+      if instant {
+        h.close_at_once_sig.set(true)
+      }
+      h.open_sig.set(false)
+    })
+  })
+  if instant {
+    debug_assert(h.finishes.v == 1 && h.landed.v == 1, "call-just-started(\{cut_ms}ms) snap must finish synchronously")
+    if hidden_frame {
+      // One hidden frame (alpha=0) separates pre-close 36x36 avatar from reopen f=0 17.5x17.5 mini-capsule avatar so
+      // `sizes_steady` / `sizes_across` stay fully active across all 41 reopen frames.
+      h.t.frame(ms=16.0)
+    } else {
+      // Zero-frame reopen (matching macOS where the hidden window gets no display-link frames): Tester does not know
+      // the window was hidden between pre-close and reopen f=0; the sibling 1-hidden-frame test keeps the judge active
+      // across the same scenario.
+      h.t.motion_unjudged(true)
+    }
+  } else {
+    h.t.run_for(2000.0)
+  }
+  // Reopen from the existing mini capsule (mini_sig stays Some, matching real macOS click-on-capsule reopen flow).
+  cao_capture_reopen(h, instant)
+}
+
+test "tray_chat_tree close_at_once reopen 3a (1 hidden frame): call just started (30ms, 100ms, 250ms in) -> instant close -> 1 hidden frame -> reopen from mini capsule matches settled normal close" {
+  for cut_ms in [30.0, 100.0, 250.0] {
+    let base = cao_run_call_just_started(false, cut_ms)
+    let inst = cao_run_call_just_started(true, cut_ms, hidden_frame=true)
+    cao_assert_reopen_equal(base, inst, "call-just-started-1hf(cut=\{cut_ms})")
+  }
+}
+
+test "tray_chat_tree close_at_once immediate reopen 3b (0 hidden frames): call just started (30ms, 100ms, 250ms in) -> instant close -> 0-frame reopen from mini capsule matches settled normal close" {
+  for cut_ms in [30.0, 100.0, 250.0] {
+    let base = cao_run_call_just_started(false, cut_ms)
+    let inst = cao_run_call_just_started(true, cut_ms, hidden_frame=false)
+    cao_assert_reopen_equal(base, inst, "call-just-started-0hf(cut=\{cut_ms})")
+  }
+}
+
+fn cao_run_call_mid_flight(instant : Bool, cut_ms : Double) -> CaoReopenCapture {
+  let h = close_at_once_harness(call_active=true)
+  h.t.run_for(650.0)
+  comma_ui::cause(fn() {
+    signals::batch(fn() {
+      h.mini_sig.set(Some((200.0, 14.0, 74.0)))
+      h.open_sig.set(false)
+    })
+  })
+  if instant {
+    h.t.run_for(cut_ms)
+    comma_ui::cause(fn() { h.close_at_once_sig.set(true) })
+    debug_assert(h.finishes.v == 1 && h.landed.v == 1, "call mid-flight snap must finish synchronously")
+    comma_ui::cause(fn() { h.mini_sig.set(None) })
+  } else {
+    h.t.run_for(2000.0)
+    comma_ui::cause(fn() { h.mini_sig.set(None) })
+    h.t.frame(ms=16.0)
+  }
+  cao_capture_reopen(h, instant)
+}
+
+test "tray_chat_tree close_at_once immediate reopen 4: call mid-flight close at 100ms and 300ms -> instant close -> immediate reopen matches settled normal close" {
+  let base = cao_run_call_mid_flight(false, 0.0)
+  for cut_ms in [100.0, 300.0] {
+    let inst = cao_run_call_mid_flight(true, cut_ms)
+    cao_assert_reopen_equal(base, inst, "call-mid-flight(cut=\{cut_ms})")
+  }
+}
+
+test "tray_chat_tree close_at_once backdrop: pending let_go() is repaid on reopen frame 0 in own window before draw (no stale full-size glass flash)" {
+  let m = tray_call_model()
+  let open_sig = signals::signal(false)
+  open_sig.set_broadcast(true)
+  let rev_sig = signals::signal(0)
+  rev_sig.set_broadcast(true)
+  let place_sig = signals::signal(tray_chat_placement_default)
+  place_sig.set_broadcast(true)
+  let focus_sig = signals::signal(true)
+  focus_sig.set_broadcast(true)
+  let close_at_once_sig = signals::signal(false)
+  close_at_once_sig.set_broadcast(true)
+  let cbs = tray_chat_callbacks_noop
+
+  let t = ui::Tester::tree(
+    fn(r : view::View) { r.words("main", look=view::words_plain) },
+    w=400.0,
+    h=300.0,
+    theme=comma_ui::ui_theme,
+    windows_beside=true,
+    platform=0,
+    fanout_limit=0,
+  )
+  let host = TrayChatBackdropHost::install(true)
+  ui::set_window_tree(fn(_wid : Int, _what : String) {
+    fn(root : view::View) {
+      tray_chat_tree(
+        root,
+        m,
+        fn() { open_sig.get() },
+        fn() { rev_sig.get() },
+        fn() { place_sig.get() },
+        fn() { focus_sig.get() },
+        cbs,
+        close_at_once=fn() { close_at_once_sig.get() },
+      )
+    }
+  })
+
+  let wid = ui::window_open_here("tray-chat")
+  t.frame(ms=16.0)
+  ui::as_window(wid, fn() {
+    comma_ui::cause(fn() {
+      rev_sig.set(1)
+      open_sig.set(true)
+    })
+  })
+  t.run_for(700.0)
+  debug_assert(host.rect_calls.length() > 0, "precondition: backdrop rect set while open")
+  let (_, _, pre_rect) = host.rect_calls[host.rect_calls.length() - 1]
+  debug_assert(pre_rect.2 >= TRAY_CHAT_WIDTH - 1.0 && pre_rect.3 >= 100.0, "precondition: open backdrop rect is full panel size, got \{pre_rect.2}x\{pre_rect.3}")
+
+  // Instant close in same turn (window hidden immediately -> NO frame runs while hidden!)
+  let calls_before_close = host.rect_calls.length()
+  comma_ui::cause(fn() {
+    signals::batch(fn() {
+      close_at_once_sig.set(true)
+      open_sig.set(false)
+    })
+  })
+  // Reaction must not call host outside own frame
+  debug_assert(host.rect_calls.length() == calls_before_close, "instant close reaction must not call host outside own frame")
+
+  // Reopen (no hidden frame occurred between close and reopen) -> pump reopen frame 0
+  comma_ui::cause(fn() {
+    signals::batch(fn() {
+      rev_sig.set(2)
+      close_at_once_sig.set(false)
+      open_sig.set(true)
+    })
+  })
+  t.frame(ms=16.0)
+  debug_assert(
+    host.rect_calls.length() > calls_before_close,
+    "reopen frame 0 must repay pending backdrop let_go() before draw (host still holds stale \{pre_rect.2}x\{pre_rect.3} rect)",
+  )
+  let (hc, uc, post_rect) = host.rect_calls[host.rect_calls.length() - 1]
+  debug_assert(hc == wid && uc == wid, "reopen frame 0 backdrop call must run in own window frame (\{wid}), got hc=\{hc} uc=\{uc}")
+  debug_assert(
+    post_rect.2 == 0.0 && post_rect.3 == 0.0 || post_rect.2 < TRAY_CHAT_WIDTH * 0.6,
+    "reopen frame 0 backdrop must be cleared (0x0) or small growing rect, not stale full-size \{post_rect.2}x\{post_rect.3}",
+  )
+
+  // Settled reopen restores full-size backdrop normally
+  t.run_for(700.0)
+  let (_, _, settled_rect) = host.rect_calls[host.rect_calls.length() - 1]
+  debug_assert(settled_rect.2 >= TRAY_CHAT_WIDTH - 1.0 && settled_rect.3 >= 100.0, "reopen settles back to full panel backdrop, got \{settled_rect.2}x\{settled_rect.3}")
+
+  hostapi::set_host(host.before)
+  t.dispose()
+}
+
+test "tray_chat_tree close_at_once backdrop control: normal close ends with 0x0 let_go and reopen emits only non-zero rects in own window" {
+  let m = tray_call_model()
+  let open_sig = signals::signal(false)
+  open_sig.set_broadcast(true)
+  let rev_sig = signals::signal(0)
+  rev_sig.set_broadcast(true)
+  let place_sig = signals::signal(tray_chat_placement_default)
+  place_sig.set_broadcast(true)
+  let focus_sig = signals::signal(true)
+  focus_sig.set_broadcast(true)
+  let close_at_once_sig = signals::signal(false)
+  close_at_once_sig.set_broadcast(true)
+  let t = ui::Tester::tree(
+    fn(r : view::View) { r.words("main", look=view::words_plain) },
+    w=400.0,
+    h=300.0,
+    theme=comma_ui::ui_theme,
+    windows_beside=true,
+    platform=0,
+    fanout_limit=0,
+  )
+  let host = TrayChatBackdropHost::install(true)
+  ui::set_window_tree(fn(_wid : Int, _what : String) {
+    fn(root : view::View) {
+      tray_chat_tree(
+        root,
+        m,
+        fn() { open_sig.get() },
+        fn() { rev_sig.get() },
+        fn() { place_sig.get() },
+        fn() { focus_sig.get() },
+        tray_chat_callbacks_noop,
+        close_at_once=fn() { close_at_once_sig.get() },
+      )
+    }
+  })
+
+  let wid = ui::window_open_here("tray-chat")
+  t.frame(ms=16.0)
+  ui::as_window(wid, fn() {
+    comma_ui::cause(fn() {
+      rev_sig.set(1)
+      open_sig.set(true)
+    })
+  })
+  t.run_for(700.0)
+  let n0 = host.rect_calls.length()
+  comma_ui::cause(fn() { open_sig.set(false) })
+  t.run_for(2000.0)
+  let n1 = host.rect_calls.length()
+  debug_assert(n1 > n0, "normal close must emit shrinking + let_go backdrop calls")
+  let (_, _, end_close) = host.rect_calls[n1 - 1]
+  debug_assert(end_close.2 == 0.0 && end_close.3 == 0.0, "normal close ends with 0x0 let_go")
+
+  comma_ui::cause(fn() {
+    signals::batch(fn() {
+      rev_sig.set(2)
+      open_sig.set(true)
+    })
+  })
+  t.run_for(700.0)
+  let n2 = host.rect_calls.length()
+  debug_assert(n2 > n1, "normal reopen must emit growing backdrop calls")
+  for i in n1..<n2 {
+    let (hc, uc, r) = host.rect_calls[i]
+    debug_assert(hc == wid && uc == wid, "reopen backdrop call must run in own window")
+    debug_assert(r.2 > 0.0 && r.3 > 0.0, "normal reopen must not emit spurious 0x0 let_go, got \{r.2}x\{r.3} at idx \{i - n1}")
+  }
+
+  hostapi::set_host(host.before)
+  t.dispose()
+}
+
+fn cao_run_call_glass_expanded(instant : Bool) -> CaoReopenCapture {
+  let h = close_at_once_harness(call_active=true)
+  h.t.run_for(650.0)
+  // Expand the call glass so call_glass=true and glass_e settles at 1.0.
+  h.t.click(view::Role::Button, label=msg("voice_call_expand"))
+  h.t.run_for(650.0)
+  comma_ui::cause(fn() {
+    signals::batch(fn() {
+      h.mini_sig.set(Some((200.0, 14.0, 74.0)))
+      if instant {
+        h.close_at_once_sig.set(true)
+      }
+      h.open_sig.set(false)
+    })
+  })
+  if instant {
+    debug_assert(h.finishes.v == 1 && h.landed.v == 1, "call-glass-expanded snap must finish synchronously")
+  } else {
+    h.t.run_for(2000.0)
+  }
+  cao_capture_reopen(h, instant)
+}
+
+test "tray_chat_tree close_at_once immediate reopen 5: call glass expanded (glass_e=1) -> instant close -> immediate reopen matches settled normal close" {
+  let base = cao_run_call_glass_expanded(false)
+  let inst = cao_run_call_glass_expanded(true)
+  cao_assert_reopen_equal(base, inst, "call-glass-expanded")
+}

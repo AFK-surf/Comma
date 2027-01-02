@@ -184,3 +184,16 @@ test "Space guards distinguish zero, missing and another writer's base" {
   debug_assert(other.advance_space_edit(zero.expected_revision(), 3L) == other, "leave an independent base intact")
   debug_assert(home_onboarding_space_request("b", [], []).confirmed_space_revision(reply) is None, "another device won first space")
 }
+
+test "home layout: merge_snapshot retains higher view_rev widget at the same revision" {
+  let local_rows = match decode_home_layout(home_json("{\"revision\":2,\"spaces\":[{\"id\":\"a\",\"name\":\"Home\",\"revision\":1}],\"widgets\":[{\"id\":\"w1\",\"space_id\":\"a\",\"kind\":\"custom_ui\",\"title\":\"Fresh v3\",\"revision\":2,\"view_rev\":3}]}")) {
+    Some(x) => x
+    None => abort("decode local")
+  }
+  let stale_incoming = match decode_home_layout(home_json("{\"revision\":2,\"spaces\":[{\"id\":\"a\",\"name\":\"Home\",\"revision\":1}],\"widgets\":[{\"id\":\"w1\",\"space_id\":\"a\",\"kind\":\"custom_ui\",\"title\":\"Stale v1\",\"revision\":2,\"view_rev\":1}]}")) {
+    Some(x) => x
+    None => abort("decode incoming")
+  }
+  let merged = local_rows.merge_snapshot(stale_incoming, 2L)
+  debug_assert(merged.widgets.length() == 1 && merged.widgets[0].view_rev == 3L && merged.widgets[0].title == "Fresh v3", "higher view_rev retained at equal revision")
+}

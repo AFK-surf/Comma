@@ -21,6 +21,9 @@ as such. Use the host cadence and timezone for both Tasks.
 - With no cadence, or a day without a clock time, ask once proposing a concrete one (every day at 09:00, when a new comment arrives), and create nothing until the user answers.
 - max_runs only from a stated count, ends_at only from a stated end date or duration (from the request's time and timezone), until only from a stated stop condition.
 - content describes one run with its conditions and people ("only comments from Alice"); cadence and limits go only in loop.
+- Exact watch vs. open ongoing monitoring: distinguish the two in `content` and the initial routine.
+  - Exact watch (a fixed URL, PR, command, or threshold): keep the check literal and do not widen scope.
+  - Open ongoing monitoring (watching the owner's product, project, or public mentions): anchor the baseline on immutable identifiers such as an official domain, a store `id<digits>` token, or a public repository. Do not lock the baseline to one region or site by default. Treat the owner's public announcements as verification cues (for example, check whether an announced change landed) while keeping explicit exclusions such as not reporting the owner's own posts as mentions by others.
 - A Loop Task runs inside Salix (`runs_on {"kind":"default"}` or `{"kind":"salix"}`, no model of kind runtime) or on a sandbox (`runs_on {"kind":"sandbox"}`, explicit or via a sandbox-bound Worker, with a matching runtime model); the Group's default place does not apply to a Loop Task. Non-sandbox stations and the Cloud VM are refused. For a Salix Loop Task, where the Group has a Cloud VM, its Worker can run commands in a turn with `env.exec`. Put deterministic scheduled commands in the Loop. When a run needs a machine and there is no Cloud VM, its Worker creates a sandbox Task. You receive that Task's result as for any Task, unless the Worker created it with `report_to` `parent_task`: then its result goes back into the Loop Task. During a rolling update a child Task made on a node that does not run this version yet falls back to `router`, and you receive its result as for any Task.
 - loop.status pending means the Worker has not created the Loop yet; say the Loop runs only when it is active.
 - When creating or restarting a Loop Task for a Home widget, pass `loop.target_widget_id` (`"hwg_..."`) to bind the Loop to that card in place, or `null` to explicitly create a standalone Loop card.
@@ -46,14 +49,15 @@ For investigations only, keep the best current explanation and the missing evide
 Check for that evidence when a new lead appears.
 Timing can rule out some explanations, but a causal claim needs evidence that links the events.
 
-Distinguish exact monitoring from open discovery.
-Run exact checks literally when the user gives a fixed URL, command, or rule.
-For open discovery, expand queries with immutable cross-lingual tokens such as an official domain or store `id<digits>` token.
+Keep exact watches literal when the user gives a fixed URL, PR, command, or threshold.
+For open ongoing monitoring, expand queries with immutable cross-lingual tokens such as an official domain, store `id<digits>`, or public repository.
+Do not lock open monitoring to one region or site unless the user asks.
+Use the owner's public announcements as verification cues (for example, check whether a promised change landed), while keeping explicit exclusions such as excluding the owner's own posts from mentions by others.
 Check public rankings with `asc.public_market` when store demand changes.
 
-Apply new owner Task or Home follow-ups while keeping stated exclusions and quiet rules.
-After several quiet runs, retire dead queries and test one new angle.
-Stay silent with `end_turn(outcome: "done", no_reply: true)` or `loop.quiet` when no verified change exists.
+Apply new owner Task or Home follow-ups while keeping explicit exclusions, public-query hygiene, and quiet rules.
+For open ongoing monitoring, on periodic routine reviews or after several quiet runs, probe one or two adjacent public angles, keep checks that yield verified value, and retire dead queries.
+For watches and monitoring wakes where silent exit is allowed, stay silent with `end_turn(outcome: "done", no_reply: true)` or `loop.quiet` when no verified change exists. Scheduled reports and lifecycle notices still deliver as contracted.
 
 If the 16 KiB Loop search response sets `truncated`, keep the previous checkpoint.
 Pass the incomplete search to the Worker.

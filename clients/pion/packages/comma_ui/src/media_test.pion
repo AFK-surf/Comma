@@ -673,3 +673,308 @@ test "media overlay material: VideoOverlay frosted glass hover never drops opaci
   debug_assert(rest_a >= 0.70 && hover_a >= rest_a && hover_a >= 0.80, "VideoOverlay hover opacity strictly >= rest (no 20% white blowout): \{rest_a} -> \{hover_a}")
   debug_assert(press_a >= rest_a, "VideoOverlay pressed opacity >= rest: \{press_a}")
 }
+
+
+test "inline video and image hover controls stay dormant under an open veil or context menu and wake in full window" {
+  ui::set_platform(Some(0))
+  ui::set_pointing(Some(ui::Pointing::Mouse))
+  let m = player::Media::new(key="veil-hover-video")
+  m.pin(media_status_at(0.0, 60000.0, width=960.0, height=540.0))
+  let cm = ContextMenu::new()
+  let veil = Veil::new()
+  let wb_clicks = ui::ref_new(0)
+  let t = layered(fn(p : view::View, layer : Layer) {
+    let _ = p.box(fn(trig : view::View) -> Unit {
+      let _ = trig.width(view::Live::Is(Some(40.0))).height(view::Live::Is(Some(16.0)))
+      context_menu_node(layer, trig, cm, fn() {
+        [ContextEntry::Row(menu_item("Refresh", fn() { () }))]
+      }, label="Widget menu", veil=veil)
+    })
+    let _ = p.box(fn(vrow : view::View) -> Unit {
+      let _ = vrow.width(view::Live::Is(Some(360.0)))
+      let _ = media_player_node(
+        vrow,
+        layer,
+        m,
+        kind=MediaKind::Video,
+        label="cat.mp4",
+        inline=true,
+        whiteboard=fn() { wb_clicks.v += 1 },
+        whiteboard_visible=fn() { true },
+        whiteboard_label=fn() { "Edit" },
+      )
+    })
+    let _ = p.box(fn(irow : view::View) -> Unit {
+      let _ = irow.width(view::Live::Is(Some(180.0))).height(view::Live::Is(Some(130.0)))
+      let _ = image_group_node(
+        irow,
+        [group_image("mem:cat-frame", "Cat frame", width=160.0, height=120.0)],
+        start=true,
+        copy=image_copy(irow, fn(_, done) { done(true) }),
+        layer=layer,
+      )
+    })
+  })
+
+  let button_pressable = fn(label : String) -> Bool {
+    match t.query(view::Role::Button, label=label) {
+      Some(b) => !b.disabled
+      None => false
+    }
+  }
+  let alpha_of_button = fn(label : String) -> Double {
+    let items = t.all(view::Role::Button, label=label)
+    if items.length() == 0 {
+      0.0
+    } else {
+      let r = rect_of(t, view::Role::Button, label)
+      let mut best = 0.0
+      for d in t.drawn() {
+        if d.w <= r.2 + 24.0 && d.h <= r.3 + 24.0 && d.x >= r.0 - 12.0 && d.x + d.w <= r.0 + r.2 + 12.0 && d.y >= r.1 - 12.0 && d.y + d.h <= r.1 + r.3 + 12.0 {
+          if d.alpha > best { best = d.alpha }
+        }
+      }
+      best
+    }
+  }
+
+  let (vx, vy, vw, vh) = rect_of(t, view::Role::Group, "cat.mp4")
+  let (ix, iy, iw, ih) = rect_of(t, view::Role::Button, "Cat frame")
+
+  // 1) Normal un-veiled hover wakes video bar (Play), Edit pill, and lone image Copy toolbar.
+  t.move_to(ix + iw * 0.5, iy + ih * 0.5)
+  t.run_shown(300.0)
+  debug_assert(button_pressable("Copy image"), "unveiled image hover wakes Copy image toolbar")
+  t.move_to(vx + vw * 0.5, vy + 32.0)
+  t.run_shown(300.0)
+  debug_assert(!button_pressable("Copy image"), "Copy image hides on pointer leave")
+  debug_assert(alpha_of_button("Play") >= 0.99 && button_pressable("Play"), "unveiled video hover wakes Play")
+  debug_assert(alpha_of_button("Edit") >= 0.99 && button_pressable("Edit"), "unveiled video hover wakes Edit")
+
+  // 2) Open context menu + Veil WITHOUT moving pointer: stationary hover over video must immediately dismiss Play & Edit.
+  cause(fn() { cm.open_at(10.0, 10.0) })
+  t.run_shown(300.0)
+  debug_assert(veil.up(), "veil is up")
+  debug_assert(alpha_of_button("Play") <= 0.01 && !button_pressable("Play") && alpha_of_button("Edit") <= 0.01 && !button_pressable("Edit"), "stationary video hover hides when veil opens")
+
+  // 3) Moving pointer across veiled image and veiled video keeps Copy image, Play, and Edit dormant.
+  t.move_to(ix + iw * 0.5, iy + ih * 0.5)
+  t.run_shown(300.0)
+  debug_assert(!button_pressable("Copy image"), "veiled image hover must keep Copy image disabled")
+  t.move_to(vx + vw * 0.5, vy + 32.0)
+  t.run_shown(300.0)
+  let veiled_play_a = alpha_of_button("Play")
+  let veiled_edit_a = alpha_of_button("Edit")
+  debug_assert(veiled_play_a <= 0.01 && !button_pressable("Play") && veiled_edit_a <= 0.01 && !button_pressable("Edit"), "veiled video hover must keep Play (\{veiled_play_a}) and Edit (\{veiled_edit_a}) hidden and non-pressable")
+
+  // 4) Closing menu + Veil WITHOUT moving pointer re-wakes Play & Edit once the veil has cleared.
+  cause(fn() { cm.close() })
+  t.run_shown(350.0)
+  debug_assert(!veil.up(), "veil cleared")
+  debug_assert(alpha_of_button("Play") >= 0.99 && button_pressable("Play") && alpha_of_button("Edit") >= 0.99 && button_pressable("Edit"), "stationary video hover re-wakes after veil closes")
+
+  // 5) Open Full window preview (Cmd+Click), verify hover inside full-window dialog wakes bottom bar, and Escape restores focus to Full window.
+  t.hold_mods(ui::mod_cmd)
+  t.tap(vx + vw * 0.5, vy + vh * 0.35)
+  t.hold_mods(0)
+  t.run_shown(400.0)
+  debug_assert(t.all(view::Role::Dialog, label="Video preview").length() == 1, "full window opened")
+  let fvr = rect_of(t, view::Role::Group, "Video")
+  t.move_to(fvr.0 + fvr.2 * 0.5, fvr.1 + 40.0)
+  t.run_shown(300.0)
+  let mut full_bar_shown = false
+  for d in t.drawn() {
+    if d.y >= fvr.1 + fvr.3 - 80.0 && d.y <= fvr.1 + fvr.3 && d.w >= 100.0 && d.h <= 60.0 && d.alpha >= 0.99 {
+      full_bar_shown = true
+    }
+  }
+  debug_assert(full_bar_shown, "full window hover still wakes bottom video bar")
+  t.key(ui::key_escape)
+  t.run_shown(400.0)
+  debug_assert(t.focus_said().contains("Full window"), "Escape restores focus to Full window button: \{t.focus_said()}")
+
+  ui::set_pointing(None)
+  ui::set_platform(None)
+  t.dispose()
+}
+
+
+test "media mounted inside layer.node() (floating router) wakes hover controls and fires clicks while menus in that layer suppress them" {
+  ui::set_platform(Some(0))
+  ui::set_pointing(Some(ui::Pointing::Mouse))
+  let m = player::Media::new(key="floating-router-video")
+  let cm = ContextMenu::new()
+  let wb_clicks = ui::ref_new(0)
+  let copied = ui::ref_new(0)
+  let t = layered(fn(_p : view::View, layer : Layer) {
+    let _ = layer.node().box(fn(router_pane : view::View) -> Unit {
+      let _ = router_pane
+      .over(view::Live::Is(true), edges=(None, Some(24.0), Some(16.0), Some(16.0)))
+      .width(view::Live::Is(Some(380.0)))
+      .points(view::Live::Is(true))
+      .gap(view::Live::Is(12.0))
+      let _ = router_pane.box(fn(trig : view::View) -> Unit {
+        let _ = trig.width(view::Live::Is(Some(40.0))).height(view::Live::Is(Some(16.0)))
+        context_menu_node(layer, trig, cm, fn() {
+          [ContextEntry::Row(menu_item("Quote", fn() { () }))]
+        }, label="Router menu")
+      })
+      let _ = router_pane.box(fn(vrow : view::View) -> Unit {
+        let _ = vrow.width(view::Live::Is(Some(340.0)))
+        let _ = media_player_node(
+          vrow,
+          layer,
+          m,
+          kind=MediaKind::Video,
+          label="router.mp4",
+          inline=true,
+          whiteboard=fn() { wb_clicks.v += 1 },
+          whiteboard_visible=fn() { true },
+          whiteboard_label=fn() { "Edit" },
+        )
+      })
+      let _ = router_pane.box(fn(irow : view::View) -> Unit {
+        let _ = irow.width(view::Live::Is(Some(180.0))).height(view::Live::Is(Some(130.0)))
+        let _ = image_group_node(
+          irow,
+          [group_image("mem:router-img", "Router image", width=160.0, height=120.0)],
+          start=true,
+          copy=image_copy(irow, fn(_, done) { copied.v += 1; done(true) }),
+          layer=layer,
+        )
+      })
+    })
+  })
+  m.open(player::MediaTrack::{ name: "router.mp4", mime: "video/mp4", audio: false, read: fn(_o : Double, _l : Int, _a : (Bytes, Double, Bool) -> Unit) { fn() { () } }, direct: "" }, play=false)
+  let nv = match m.native() { Some(v) => v; None => abort("missing native video view") }
+  t.set_player(nv.id(), duration=60000.0, position=0.0, playing=false, natural=(960.0, 540.0))
+  t.run_shown(150.0)
+
+  let button_pressable = fn(label : String) -> Bool {
+    match t.query(view::Role::Button, label=label) {
+      Some(b) => !b.disabled
+      None => false
+    }
+  }
+
+  let (vx, vy, vw, _vh) = rect_of(t, view::Role::Group, "router.mp4")
+  let (ix, iy, iw, ih) = rect_of(t, view::Role::Button, "Router image")
+
+  // 1) Unobstructed hover inside layer.node() wakes Copy image and actually fires click.
+  t.move_to(ix + iw * 0.5, iy + ih * 0.5)
+  t.run_shown(300.0)
+  debug_assert(button_pressable("Copy image"), "floating router image hover must wake Copy image")
+  let cr = rect_of(t, view::Role::Button, "Copy image")
+  t.tap(cr.0 + cr.2 * 0.5, cr.1 + cr.3 * 0.5)
+  t.run_shown(100.0)
+  debug_assert(copied.v == 1, "clicking Copy image inside floating router fires copy: \{copied.v}")
+
+  // 2) Unobstructed hover on native video inside layer.node() wakes Edit and Play and fires clicks.
+  t.move_to(vx + vw * 0.5, vy + 32.0)
+  t.run_shown(300.0)
+  debug_assert(button_pressable("Edit") && button_pressable("Play"), "floating router video hover must wake Edit and Play")
+  let er = rect_of(t, view::Role::Button, "Edit")
+  t.tap(er.0 + er.2 * 0.5, er.1 + er.3 * 0.5)
+  t.run_shown(100.0)
+  debug_assert(wb_clicks.v == 1, "clicking Edit inside floating router fires whiteboard: \{wb_clicks.v}")
+  let pr = rect_of(t, view::Role::Button, "Play")
+  t.tap(pr.0 + pr.2 * 0.5, pr.1 + pr.3 * 0.5)
+  t.run_shown(100.0)
+  let mut saw_play = false
+  for v in t.views() {
+    if v.starts_with("control") && v.contains(" 1 ") { saw_play = true }
+  }
+  debug_assert(saw_play || m.status().playing, "clicking Play inside floating router starts playback")
+
+  // 3) Opening a context menu in that same layer suppresses Edit, Play/Pause, and Copy image.
+  cause(fn() { cm.open_at(40.0, 40.0) })
+  t.run_shown(300.0)
+  debug_assert(!button_pressable("Edit") && !button_pressable("Play") && !button_pressable("Pause"), "menu open above floating router suppresses video controls")
+  t.move_to(ix + iw * 0.5, iy + ih * 0.5)
+  t.run_shown(300.0)
+  debug_assert(!button_pressable("Copy image"), "menu open above floating router suppresses Copy image")
+
+  cause(fn() { cm.close() })
+  t.run_shown(350.0)
+  debug_assert(button_pressable("Copy image"), "closing menu restores Copy image hover inside floating router")
+
+  ui::set_pointing(None)
+  ui::set_platform(None)
+  t.dispose()
+}
+
+test "local conversation veil suppresses veiled inline media hover while keeping upper picture-in-picture controls interactive" {
+  ui::set_platform(Some(0))
+  ui::set_pointing(Some(ui::Pointing::Mouse))
+  let pip = signals::signal(false)
+  let reply_veil_open = signals::signal(false)
+  let local_veil = Veil::new()
+  let m_pip = player::Media::new(key="local-veil-pip-video")
+  m_pip.pin(media_status_at(12000.0, 60000.0, playing=true, width=960.0, height=540.0))
+  let m_inline = player::Media::new(key="local-veil-inline-video")
+  m_inline.pin(media_status_at(0.0, 60000.0, playing=false, width=960.0, height=540.0))
+  let inline_wb = ui::ref_new(0)
+
+  let t = layered(fn(p : view::View, layer : Layer) {
+    let _ = p.box(fn(chat_pane : view::View) -> Unit {
+      let _ = chat_pane.width(view::Live::Is(Some(640.0))).height(view::Live::Is(Some(540.0))).gap(view::Live::Is(12.0))
+      let _ = chat_pane.box(fn(v1 : view::View) -> Unit {
+        let _ = v1.width(view::Live::Is(Some(360.0)))
+        let _ = media_player_node(v1, layer, m_pip, kind=MediaKind::Video, label="pip-source.mp4", pip~, inline=true)
+      })
+      let _ = chat_pane.box(fn(v2 : view::View) -> Unit {
+        let _ = v2.width(view::Live::Is(Some(360.0)))
+        let _ = media_player_node(
+          v2,
+          layer,
+          m_inline,
+          kind=MediaKind::Video,
+          label="veiled-inline.mp4",
+          inline=true,
+          whiteboard=fn() { inline_wb.v += 1 },
+          whiteboard_visible=fn() { true },
+          whiteboard_label=fn() { "Edit" },
+        )
+      })
+      // Conversation-local Veil mounted inside chat_pane below window Layer (chat.pion:10455 widget Reply topology).
+      local_veil.node(chat_pane, fn() { reply_veil_open.get() }, press=(fn() { "Cancel reply" }, fn() { cause(fn() { reply_veil_open.set(false) }) }))
+    })
+  })
+
+  let button_pressable = fn(label : String) -> Bool {
+    match t.query(view::Role::Button, label=label) {
+      Some(b) => !b.disabled
+      None => false
+    }
+  }
+
+  // Enter Picture-in-Picture and raise the conversation-local Veil underneath it.
+  cause(fn() { pip.set(true) })
+  cause(fn() { reply_veil_open.set(true) })
+  t.run_shown(400.0)
+  debug_assert(local_veil.up(), "conversation-local veil is up")
+  debug_assert(t.query(view::Role::Region, label="Picture in picture") is Some(_), "PiP window is mounted in upper layer")
+
+  // 1) Hovering the veiled inline video (outside PiP rect) keeps inline Play and Edit dormant.
+  let (ivx, ivy, _ivw, _ivh) = rect_of(t, view::Role::Group, "veiled-inline.mp4")
+  t.move_to(ivx + 24.0, ivy + 24.0)
+  t.run_shown(300.0)
+  debug_assert(!button_pressable("Edit") && !button_pressable("Play"), "veiled inline video must stay dormant under local veil")
+
+  // 2) Hovering the floating PiP window ABOVE the local veil must wake Pause, Back to video, and Close.
+  let pip_r = rect_of(t, view::Role::Region, "Picture in picture")
+  t.move_to(pip_r.0 + pip_r.2 * 0.5, pip_r.1 + pip_r.3 * 0.5)
+  t.run_shown(300.0)
+  debug_assert(button_pressable("Pause") && button_pressable("Back to video") && button_pressable("Close"), "upper PiP controls must wake while local conversation veil is open underneath")
+
+  // 3) Clicking Back to video on the PiP window works while local veil remains open.
+  let back_r = rect_of(t, view::Role::Button, "Back to video")
+  t.tap(back_r.0 + back_r.2 * 0.5, back_r.1 + back_r.3 * 0.5)
+  t.run_shown(400.0)
+  debug_assert(!pip.get() && t.query(view::Role::Region, label="Picture in picture") is None, "clicking Back to video on PiP closes PiP back to inline")
+  debug_assert(local_veil.up(), "local veil stayed up until dismissed")
+
+  ui::set_pointing(None)
+  ui::set_platform(None)
+  t.dispose()
+}

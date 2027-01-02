@@ -28,6 +28,13 @@ defmodule CommaWeb.ProactiveUnreadFallback do
   @dedup_redis Comma.MiniApps.RateLimit.Redis
   @page_limit 30
   @max_text_chars 4_000
+  @release_claim_script """
+  if redis.call("GET", KEYS[1]) == ARGV[1] then
+    return redis.call("DEL", KEYS[1])
+  else
+    return 0
+  end
+  """
 
   @doc "The fallback delay in seconds."
   def delay_seconds, do: @delay_seconds
@@ -888,7 +895,7 @@ defmodule CommaWeb.ProactiveUnreadFallback do
         Logger.info("proactive_unread_fallback provider=#{provider} outcome=duplicate_skipped")
         :ok
 
-      :claimed ->
+      {:claimed, claim_token} ->
         params =
           %{"text" => text}
           |> then(fn map ->
@@ -911,22 +918,27 @@ defmodule CommaWeb.ProactiveUnreadFallback do
                 {"sent", sent_log_metadata(connect_id, result)}
 
               {:error, reason} ->
-                release_delivery_claim(workspace_id, home_id, reminder_seq, connect_id)
+                if definite_not_sent_error?(reason) do
+                  release_delivery_claim(
+                    workspace_id,
+                    home_id,
+                    reminder_seq,
+                    connect_id,
+                    claim_token
+                  )
+                end
 
                 {Enum.join(["error" | SalixIM.Provider.failure_log_fields(reason)], " "),
                  [connect_id: connect_id]}
 
               _ ->
-                release_delivery_claim(workspace_id, home_id, reminder_seq, connect_id)
                 {"error", [connect_id: connect_id]}
             end
           rescue
             _ ->
-              release_delivery_claim(workspace_id, home_id, reminder_seq, connect_id)
               {"exception", [connect_id: connect_id]}
           catch
             _, _ ->
-              release_delivery_claim(workspace_id, home_id, reminder_seq, connect_id)
               {"exception", [connect_id: connect_id]}
           end
 
@@ -971,36 +983,44 @@ defmodule CommaWeb.ProactiveUnreadFallback do
   defp space_id_from(%{"spaceId" => id}) when is_binary(id), do: id
   defp space_id_from(_map), do: nil
 
+  defp definite_not_sent_error?(%{"delivery_status" => "not_sent"}), do: true
+  defp definite_not_sent_error?(_reason), do: false
+
   defp claim_delivery(workspace_id, home_id, reminder_seq, connect_id) do
     case dedup_redis() do
       nil ->
-        :claimed
+        {:claimed, nil}
 
       conn ->
+        token = Base.url_encode64(SystemsRuntime.Proc.random_bytes(16), padding: false)
+
         case Redix.command(
                conn,
                [
                  "SET",
                  dedup_key(workspace_id, home_id, reminder_seq, connect_id),
-                 "1",
+                 token,
                  "NX",
                  "EX",
                  Integer.to_string(@dedup_ttl_s)
                ],
                timeout: 1_500
              ) do
-          {:ok, "OK"} -> :claimed
+          {:ok, "OK"} -> {:claimed, token}
           {:ok, nil} -> :duplicate
-          _ -> :claimed
+          _ -> {:claimed, nil}
         end
     end
   rescue
-    _ -> :claimed
+    _ -> {:claimed, nil}
   catch
-    _, _ -> :claimed
+    _, _ -> {:claimed, nil}
   end
 
-  defp release_delivery_claim(workspace_id, home_id, reminder_seq, connect_id) do
+  defp release_delivery_claim(_workspace_id, _home_id, _reminder_seq, _connect_id, nil), do: :ok
+
+  defp release_delivery_claim(workspace_id, home_id, reminder_seq, connect_id, token)
+       when is_binary(token) and token != "" do
     case dedup_redis() do
       nil ->
         :ok
@@ -1009,7 +1029,13 @@ defmodule CommaWeb.ProactiveUnreadFallback do
         _ =
           Redix.command(
             conn,
-            ["DEL", dedup_key(workspace_id, home_id, reminder_seq, connect_id)],
+            [
+              "EVAL",
+              @release_claim_script,
+              "1",
+              dedup_key(workspace_id, home_id, reminder_seq, connect_id),
+              token
+            ],
             timeout: 1_500
           )
 
@@ -1020,6 +1046,9 @@ defmodule CommaWeb.ProactiveUnreadFallback do
   catch
     _, _ -> :ok
   end
+
+  defp release_delivery_claim(_workspace_id, _home_id, _reminder_seq, _connect_id, _token),
+    do: :ok
 
   defp dedup_redis do
     case SystemsRuntime.get_env(:comma_web, :unread_fallback_dedup_redis, @dedup_redis) do

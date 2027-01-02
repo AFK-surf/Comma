@@ -70,10 +70,22 @@ defmodule CommaWeb.IMessagePhotonTest do
     defp respond(conn, "GET", "/messages") do
       notify({:photon_list, conn.query_params})
 
+      if delay_ms = setting(:photon_test_list_delay_ms, nil) do
+        SystemsClock.sleep(delay_ms)
+      end
+
       items =
-        if conn.query_params["direction"] == "sent",
-          do: setting(:photon_test_sent, []),
-          else: setting(:photon_test_received, [])
+        cond do
+          conn.query_params["direction"] == "sent" ->
+            setting(:photon_test_sent, [])
+
+          is_nil(conn.query_params["direction"]) and
+              is_list(setting(:photon_test_space_messages, nil)) ->
+            setting(:photon_test_space_messages, [])
+
+          true ->
+            setting(:photon_test_received, [])
+        end
 
       case setting(:photon_test_list_status, 200) do
         200 -> json(conn, 200, %{"items" => items})
@@ -298,6 +310,9 @@ defmodule CommaWeb.IMessagePhotonTest do
             {:comma_web, :photon_test_pid},
             {:comma_web, :photon_test_received},
             {:comma_web, :photon_test_sent},
+            {:comma_web, :photon_test_space_messages},
+            {:comma_web, :photon_test_list_status},
+            {:comma_web, :photon_test_list_delay_ms},
             {:comma_web, :photon_test_assignments},
             {:comma_web, :photon_test_mode},
             {:comma_web, :photon_test_resources},
@@ -1436,33 +1451,33 @@ defmodule CommaWeb.IMessagePhotonTest do
 
     on_exit(fn -> :logger.remove_handler(handler_id) end)
 
-    delivered =
+    updated =
       Jason.encode!(%{
-        "type" => "message.delivered",
+        "type" => "message.updated",
         "data" => %{
           "object" => %{
-            "id" => "pho_msg_delivered_1",
+            "id" => "pho_msg_updated_1",
             "platform" => "imessage",
             "status" => "delivered",
             "space" => %{"id" => @space},
-            "content" => %{"type" => "text", "text" => "private delivered text"},
+            "content" => %{"type" => "text", "text" => "private updated text"},
             "metadata" => %{"transport" => "imessage"}
           }
         }
       })
 
-    assert :ignore = PhotonIMessage.webhook_event(delivered)
-    assert webhook(delivered, now, sign(delivered, now)).status == 200
+    assert :ignore = PhotonIMessage.webhook_event(updated)
+    assert webhook(updated, now, sign(updated, now)).status == 200
 
-    assert_received {:log_event, :info, "imessage_photon_webhook_ignored", delivered_meta}
-    assert delivered_meta[:event_type] == "message.delivered"
-    assert delivered_meta[:platform] == "imessage"
-    assert delivered_meta[:message_id] == "pho_msg_delivered_1"
-    assert delivered_meta[:space_id] == @space
-    assert delivered_meta[:content_type] == "text"
-    assert delivered_meta[:message_status] == "delivered"
-    assert delivered_meta[:message_transport] == "imessage"
-    refute inspect(delivered_meta) =~ "private delivered text"
+    assert_received {:log_event, :info, "imessage_photon_webhook_ignored", updated_meta}
+    assert updated_meta[:event_type] == "message.updated"
+    assert updated_meta[:platform] == "imessage"
+    assert updated_meta[:message_id] == "pho_msg_updated_1"
+    assert updated_meta[:space_id] == @space
+    assert updated_meta[:content_type] == "text"
+    assert updated_meta[:message_status] == "delivered"
+    assert updated_meta[:message_transport] == "imessage"
+    refute inspect(updated_meta) =~ "private updated text"
     settle_refute_receive({:photon_list, _})
 
     sms_failed =
@@ -1508,7 +1523,7 @@ defmodule CommaWeb.IMessagePhotonTest do
     merged = IMessagePhotonRuntime.merge([{"m-sms-1", at, ev1}, {"m-sms-2", at, ev2}])
     assert merged["message"]["message_transport"] == "sms"
 
-    # Mixed burst: keep the selected trigger/reply message's own transport instead of a trailing message's.
+    # Mixed burst: prefer non-SMS transport if any message in the burst arrived over iMessage.
     sms_reply =
       received(
         "m-sms-reply",
@@ -1533,7 +1548,7 @@ defmodule CommaWeb.IMessagePhotonTest do
       ])
 
     assert mixed["message"]["message_id"] == "m-sms-reply"
-    assert mixed["message"]["message_transport"] == "sms"
+    assert mixed["message"]["message_transport"] == "imessage"
   end
 
   test "a pushed Message is handled before it is listed, and once", %{
@@ -3338,6 +3353,534 @@ defmodule CommaWeb.IMessagePhotonTest do
     })
   end
 
+  test "message.accepted logs SMS downgrade warning only on direct non-auxiliary sends and message.delivered logs info without waking receiver" do
+    now = DateTime.to_unix(SystemsClock.utc_now())
+    test_pid = SystemsRuntime.Proc.self()
+    handler_id = :"photon_acc_del_#{SystemsRuntime.Proc.unique_integer([:positive])}"
+
+    :ok = :logger.add_handler(handler_id, __MODULE__.LogCollector, %{parent: test_pid})
+    on_exit(fn -> :logger.remove_handler(handler_id) end)
+
+    direct_sms =
+      Jason.encode!(%{
+        "type" => "message.accepted",
+        "data" => %{
+          "object" => %{
+            "id" => "pho_msg_acc_sms",
+            "platform" => "imessage",
+            "status" => "accepted",
+            "createdAt" => DateTime.to_iso8601(SystemsClock.utc_now()),
+            "space" => %{"id" => @space, "kind" => "direct"},
+            "content" => %{"type" => "text", "text" => "secret proactive body"},
+            "metadata" => %{"transport" => "sms"},
+            "acceptance" => %{"code" => "SMS_FALLBACK", "message" => "Downgraded to SMS"}
+          }
+        }
+      })
+
+    assert {:accepted, %{message_id: "pho_msg_acc_sms", message_transport: "sms"}} =
+             PhotonIMessage.webhook_event(direct_sms)
+
+    assert webhook(direct_sms, now, sign(direct_sms, now)).status == 200
+    assert_received {:log_event, :warning, "imessage_photon_sms_downgrade", sms_meta}
+    assert sms_meta[:message_id] == "pho_msg_acc_sms"
+    assert sms_meta[:space_id] == @space
+    assert sms_meta[:message_transport] == "sms"
+    assert sms_meta[:acceptance_code] == "SMS_FALLBACK"
+    assert is_nil(sms_meta[:acceptance_message])
+    refute inspect(sms_meta) =~ "Downgraded to SMS"
+    refute inspect(sms_meta) =~ "secret proactive body"
+
+    group_sms =
+      Jason.encode!(%{
+        "type" => "message.accepted",
+        "data" => %{
+          "object" => %{
+            "id" => "pho_msg_acc_grp_sms",
+            "platform" => "imessage",
+            "status" => "accepted",
+            "space" => %{"id" => @space, "kind" => "group"},
+            "content" => %{"type" => "text", "text" => "group body"},
+            "metadata" => %{"transport" => "sms"}
+          }
+        }
+      })
+
+    assert webhook(group_sms, now, sign(group_sms, now)).status == 200
+    assert_received {:log_event, :info, "imessage_photon_message_accepted_outcome", grp_meta}
+    assert grp_meta[:message_id] == "pho_msg_acc_grp_sms"
+    assert grp_meta[:space_kind] == "group"
+    refute_received {:log_event, :warning, "imessage_photon_sms_downgrade", _}
+
+    delivered =
+      Jason.encode!(%{
+        "type" => "message.delivered",
+        "data" => %{
+          "object" => %{
+            "id" => "pho_msg_del_1",
+            "platform" => "imessage",
+            "status" => "delivered",
+            "createdAt" => DateTime.to_iso8601(SystemsClock.utc_now()),
+            "space" => %{"id" => @space, "kind" => "direct"},
+            "content" => %{"type" => "text", "text" => "private delivered body"},
+            "metadata" => %{"transport" => "imessage"}
+          }
+        }
+      })
+
+    assert {:delivered, %{message_id: "pho_msg_del_1", message_transport: "imessage"}} =
+             PhotonIMessage.webhook_event(delivered)
+
+    assert webhook(delivered, now, sign(delivered, now)).status == 200
+    assert_received {:log_event, :info, "imessage_photon_message_delivered", del_meta}
+    assert del_meta[:message_id] == "pho_msg_del_1"
+    assert del_meta[:space_id] == @space
+    assert del_meta[:message_transport] == "imessage"
+    refute inspect(del_meta) =~ "private delivered body"
+    settle_refute_receive({:photon_list, _})
+  end
+
+  test "ProactiveDelivery suppresses non-NANP Photon target after 3 SMS downgrades, probes after 6h, recovers on inbound/delivered, and never blocks interactive reply",
+       %{workspace: workspace, session: session, user: user} do
+    intl_handle = "+8613800138000"
+    path = path(workspace)
+    attempt = api(session, :post, path <> "/connect", %{"handle" => intl_handle}) |> json(201)
+    assert :ok = IMessageIntegration.handle_event(event("m-bind", intl_handle, attempt["code"]))
+    flush_requests()
+
+    test_pid = SystemsRuntime.Proc.self()
+    handler_id = :"photon_proactive_sup_#{SystemsRuntime.Proc.unique_integer([:positive])}"
+    :ok = :logger.add_handler(handler_id, __MODULE__.LogCollector, %{parent: test_pid})
+    on_exit(fn -> :logger.remove_handler(handler_id) end)
+
+    t0 = SystemsClock.utc_now()
+
+    sms_out = fn id, mins_ago ->
+      %{
+        "id" => id,
+        "status" => "accepted",
+        "createdAt" => DateTime.to_iso8601(DateTime.add(t0, -mins_ago * 60, :second)),
+        "sentBy" => %{"id" => @agent_user},
+        "content" => %{"type" => "text", "text" => "reminder"},
+        "metadata" => %{"transport" => "sms"}
+      }
+    end
+
+    # 3 consecutive accepted/sms -> suppressed (ready: false) with safe metadata log
+    SystemsRuntime.put_env(:comma_web, :photon_test_space_messages, [
+      sms_out.("out-3", 5),
+      sms_out.("out-2", 20),
+      sms_out.("out-1", 40)
+    ])
+
+    assert [%{"provider" => "imessage", "ready" => false, "connect_id" => connect_id}] =
+             CommaWeb.ProactiveDelivery.personal_targets(workspace, user["id"])
+
+    assert_received {:log_event, :warning, "imessage_proactive_target_suppressed", sup_meta}
+    assert sup_meta[:connect_id] == connect_id
+    assert sup_meta[:space_id] == @space
+    assert sup_meta[:reason] == :sms_downgrade
+    assert sup_meta[:bad_count] == 3
+    assert sup_meta[:first_bad_message_id] == "out-1"
+    refute inspect(sup_meta) =~ intl_handle
+
+    # Interactive reply is NEVER blocked even while proactive target is ready: false.
+    assert {:ok, %{"message_id" => "pho_msg_sent"}} =
+             SalixIM.Provider.call_api(
+               workspace["router_agent_id"],
+               "imessage",
+               "imessage.send_message",
+               %{"connect_id" => connect_id, "params" => %{"chat_id" => @space, "text" => "Hi"}}
+             )
+
+    # Non-NANP vs +1, interleaved delivered, accepted/imessage, and dispatched do NOT false-positive.
+    assert :ok = PhotonIMessage.delivery_state(@space, @agent_user, "+15550100")
+
+    delivered_imsg = %{
+      "id" => "out-del",
+      "status" => "delivered",
+      "createdAt" => DateTime.to_iso8601(DateTime.add(t0, -10 * 60, :second)),
+      "sentBy" => %{"id" => @agent_user},
+      "content" => %{"type" => "text", "text" => "ok"},
+      "metadata" => %{"transport" => "imessage"}
+    }
+
+    SystemsRuntime.put_env(:comma_web, :photon_test_space_messages, [
+      sms_out.("out-a", 1),
+      sms_out.("out-b", 2),
+      delivered_imsg,
+      sms_out.("out-c", 30)
+    ])
+
+    assert [%{"provider" => "imessage", "ready" => true}] =
+             CommaWeb.ProactiveDelivery.personal_targets(workspace, user["id"])
+
+    SystemsRuntime.put_env(:comma_web, :photon_test_space_messages, [
+      put_in(sms_out.("out-imsg", 1), ["metadata", "transport"], "imessage"),
+      Map.put(sms_out.("out-disp", 2), "status", "dispatched"),
+      put_in(sms_out.("out-imsg-2", 3), ["metadata", "transport"], "imessage")
+    ])
+
+    assert [%{"provider" => "imessage", "ready" => true}] =
+             CommaWeb.ProactiveDelivery.personal_targets(workspace, user["id"])
+
+    # Immediate recovery on non-SMS inbound or delivered(imessage) at top of list.
+    inbound_imsg = %{
+      "id" => "in-1",
+      "status" => "received",
+      "createdAt" => DateTime.to_iso8601(t0),
+      "sentBy" => %{"id" => "pho_usr_other"},
+      "content" => %{"type" => "text", "text" => "back online"},
+      "metadata" => %{"transport" => "imessage"}
+    }
+
+    SystemsRuntime.put_env(:comma_web, :photon_test_space_messages, [
+      inbound_imsg,
+      sms_out.("out-3", 5),
+      sms_out.("out-2", 20),
+      sms_out.("out-1", 40)
+    ])
+
+    assert [%{"provider" => "imessage", "ready" => true}] =
+             CommaWeb.ProactiveDelivery.personal_targets(workspace, user["id"])
+
+    SystemsRuntime.put_env(:comma_web, :photon_test_space_messages, [
+      delivered_imsg,
+      sms_out.("out-3", 5),
+      sms_out.("out-2", 20),
+      sms_out.("out-1", 40)
+    ])
+
+    assert [%{"provider" => "imessage", "ready" => true}] =
+             CommaWeb.ProactiveDelivery.personal_targets(workspace, user["id"])
+
+    SystemsRuntime.put_env(:comma_web, :photon_test_space_messages, [
+      put_in(delivered_imsg, ["metadata", "transport"], "sms"),
+      sms_out.("out-3", 5),
+      sms_out.("out-2", 20),
+      sms_out.("out-1", 40)
+    ])
+
+    assert [%{"provider" => "imessage", "ready" => true}] =
+             CommaWeb.ProactiveDelivery.personal_targets(workspace, user["id"])
+
+    # 3 consecutive 502 MESSAGE_DELIVERY_FAILED suppress both +86 and +1.
+    failed_502 = fn id, mins_ago ->
+      %{
+        "id" => id,
+        "status" => "failed",
+        "createdAt" => DateTime.to_iso8601(DateTime.add(t0, -mins_ago * 60, :second)),
+        "sentBy" => %{"id" => @agent_user},
+        "content" => %{"type" => "text", "text" => "reminder"},
+        "failure" => %{"status" => 502, "code" => "MESSAGE_DELIVERY_FAILED"}
+      }
+    end
+
+    SystemsRuntime.put_env(:comma_web, :photon_test_space_messages, [
+      failed_502.("fail-3", 0),
+      failed_502.("fail-2", 10),
+      failed_502.("fail-1", 20)
+    ])
+
+    assert [%{"provider" => "imessage", "ready" => false}] =
+             CommaWeb.ProactiveDelivery.personal_targets(workspace, user["id"])
+
+    assert {:undelivered, %{reason: :failed, count: 3, first_bad_message_id: "fail-1"}} =
+             PhotonIMessage.delivery_state(@space, @agent_user, "+15550100")
+
+    # Missing or invalid createdAt fails open to :ok.
+    SystemsRuntime.put_env(:comma_web, :photon_test_space_messages, [
+      Map.delete(failed_502.("fail-no-ts-3", 0), "createdAt"),
+      Map.put(failed_502.("fail-bad-ts-2", 10), "createdAt", "not-a-timestamp"),
+      Map.put(failed_502.("fail-nil-ts-1", 20), "createdAt", nil)
+    ])
+
+    assert :ok = PhotonIMessage.delivery_state(@space, @agent_user, intl_handle)
+
+    # Exact 6h boundary: 6h - 1ms is still suppressed; +1ms (6h) opens the probe.
+    SystemsRuntime.put_env(:comma_web, :photon_test_space_messages, [
+      failed_502.("fail-b-3", 0),
+      failed_502.("fail-b-2", 10),
+      failed_502.("fail-b-1", 20)
+    ])
+
+    SystemsClock.advance(6 * 60 * 60 * 1_000 - 1)
+
+    assert {:undelivered, %{reason: :failed, count: 3}} =
+             PhotonIMessage.delivery_state(@space, @agent_user, intl_handle)
+
+    SystemsClock.advance(1)
+    assert :ok = PhotonIMessage.delivery_state(@space, @agent_user, intl_handle)
+
+    # Fail-open on Photon 500 or timeout.
+    t_now = SystemsClock.utc_now()
+
+    sms_now = fn id, mins_ago ->
+      %{
+        "id" => id,
+        "status" => "accepted",
+        "createdAt" => DateTime.to_iso8601(DateTime.add(t_now, -mins_ago * 60, :second)),
+        "sentBy" => %{"id" => @agent_user},
+        "content" => %{"type" => "text", "text" => "reminder"},
+        "metadata" => %{"transport" => "sms"}
+      }
+    end
+
+    SystemsRuntime.put_env(:comma_web, :photon_test_space_messages, [
+      sms_now.("out-3", 5),
+      sms_now.("out-2", 20),
+      sms_now.("out-1", 40)
+    ])
+
+    SystemsRuntime.put_env(:comma_web, :photon_test_list_status, 500)
+
+    assert [%{"provider" => "imessage", "ready" => true}] =
+             CommaWeb.ProactiveDelivery.personal_targets(workspace, user["id"])
+
+    SystemsRuntime.put_env(:comma_web, :photon_test_list_status, 200)
+    SystemsRuntime.put_env(:comma_web, :photon_test_list_delay_ms, 500)
+
+    assert :ok =
+             PhotonIMessage.delivery_state(@space, @agent_user, intl_handle, timeout_ms: 50)
+
+    SystemsRuntime.delete_env(:comma_web, :photon_test_list_delay_ms)
+
+    # Advancing clock by 6 hours allows 1 natural self-healing probe.
+    SystemsClock.advance(6 * 60 * 60 * 1_000)
+
+    assert [%{"provider" => "imessage", "ready" => true}] =
+             CommaWeb.ProactiveDelivery.personal_targets(workspace, user["id"])
+
+    # End-to-end ProactiveUnreadFallback check: suppressed (+86, 3 SMS downgrades) sends 0 POST /messages;
+    # advancing 6 hours allows 1 natural probe POST /messages.
+    {:ok, workspace, _ctx, home} =
+      CommaWeb.HomeMail.context(user, %{}, workspace["default_group_id"])
+
+    group = workspace["default_group_id"]
+    router = workspace["router_agent_id"]
+    key = SalixIM.MailInteraction.key("slack", "imsg-sms-incident-1")
+
+    assert {:ok, presented} =
+             SalixIM.ConversationServer.mail_interaction(group, home, user["id"], router, %{
+               "action" => "present",
+               "automatic" => true,
+               "pool" => "ordinary",
+               "assessment" => %{"role" => "act", "code" => false, "signal" => false},
+               "key" => key,
+               "request_id" => "present-imsg-sms-incident-1",
+               "text" => "Reminder needing review",
+               "subject" => "Reminder",
+               "account_id" => "slack",
+               "thread_id" => "imsg-sms-incident-1",
+               "message_id" => "v1"
+             })
+
+    assert {:ok, _notified} =
+             CommaWeb.HomeMail.action(user, %{}, group, %{
+               "action" => "notify",
+               "key" => key,
+               "generation" => presented["generation"],
+               "request_id" => "notify-imsg-sms-incident-1",
+               "reason" => "Action needed"
+             })
+
+    assert {:ok, _reply} =
+             SalixIM.ConversationServer.append_group_conversation_message(group, home, %{
+               "actor_type" => "agent",
+               "agent_id" => router,
+               "content" => [%{"type" => "text", "text" => "Urgent reminder for you."}],
+               "delivery_filter" => %{"participant_ids" => []}
+             })
+
+    t1 = SystemsClock.utc_now()
+
+    recent_sms = fn id, mins_ago ->
+      %{
+        "id" => id,
+        "status" => "accepted",
+        "createdAt" => DateTime.to_iso8601(DateTime.add(t1, -mins_ago * 60, :second)),
+        "sentBy" => %{"id" => @agent_user},
+        "content" => %{"type" => "text", "text" => "reminder"},
+        "metadata" => %{"transport" => "sms"}
+      }
+    end
+
+    SystemsRuntime.put_env(:comma_web, :photon_test_space_messages, [
+      recent_sms.("out-inc-3", 5),
+      recent_sms.("out-inc-2", 20),
+      recent_sms.("out-inc-1", 40)
+    ])
+
+    fallback_args = %{
+      "workspace_id" => workspace["id"],
+      "group_id" => group,
+      "home_id" => home,
+      "owner_user_id" => user["id"],
+      "key" => key,
+      "generation" => presented["generation"],
+      "notify_request_id" => "notify-imsg-sms-incident-1",
+      "after_seq" => 0
+    }
+
+    flush_requests()
+    assert :ok = CommaWeb.ProactiveUnreadFallback.deliver(fallback_args)
+    assert drain_sends() == []
+
+    SystemsClock.advance(6 * 60 * 60 * 1_000)
+    assert :ok = CommaWeb.ProactiveUnreadFallback.deliver(fallback_args)
+    assert [probe_body] = drain_sends()
+    assert Jason.decode!(probe_body)["content"]["text"] == "Urgent reminder for you."
+  end
+
+  test "SMS inbound does not reset PhotonDeliveryGuard while iMessage inbound does", %{
+    workspace: workspace,
+    session: session
+  } do
+    url =
+      SystemsRuntime.get_env(:comma_core, :task_share_rate_limit_redis_url) ||
+        SystemsRuntime.fetch_env!(:salix_web, :site_rate_limit_redis_url)
+
+    redis = start_supervised!({Redix, {url, [sync_connect: true]}}, id: :imsg_sms_guard_redis)
+    prev_redis = SystemsRuntime.get_env(:salix_im, :photon_delivery_guard_redis)
+    SystemsRuntime.put_env(:salix_im, :photon_delivery_guard_redis, redis)
+
+    on_exit(fn ->
+      PhotonDeliveryGuard.reset(@space, redis: redis)
+
+      if is_nil(prev_redis),
+        do: SystemsRuntime.delete_env(:salix_im, :photon_delivery_guard_redis),
+        else: SystemsRuntime.put_env(:salix_im, :photon_delivery_guard_redis, prev_redis)
+    end)
+
+    path = path(workspace)
+    attempt = api(session, :post, path <> "/connect", %{"handle" => @alice}) |> json(201)
+    assert :ok = IMessageIntegration.handle_event(event("m-bind-guard", @alice, attempt["code"]))
+    PhotonDeliveryGuard.reset(@space)
+
+    # SMS inbound clears unanswered outbound rate limit (so active SMS users are never stuck).
+    SystemsRuntime.put_env(:salix_im, :imessage_photon_guard, unanswered_limit: 3)
+
+    for i <- 1..3 do
+      assert {:ok, {:admitted, _, _}} = PhotonDeliveryGuard.admit_send(@space, "unans-#{i}")
+    end
+
+    assert {:error, %{"code" => "imessage_outbound_rate_limited"}} =
+             PhotonDeliveryGuard.admit_send(@space, "unans-4")
+
+    at_rl = DateTime.to_iso8601(DateTime.add(SystemsClock.utc_now(), 2, :second))
+
+    {:ok, sms_rl_ev} =
+      received(
+        "m-sms-rl",
+        @alice,
+        %{"type" => "text", "format" => "plain", "text" => "reply via sms"},
+        at_rl
+      )
+      |> Map.put("metadata", %{"transport" => "sms"})
+      |> PhotonIMessage.to_event()
+
+    assert :ok = IMessageIntegration.handle_event(sms_rl_ev)
+
+    assert {:ok, {:admitted, "unans-after-sms", _}} =
+             PhotonDeliveryGuard.admit_send(@space, "unans-after-sms")
+
+    now_ms = SystemsClock.system_time(:millisecond)
+
+    for i <- 1..3 do
+      PhotonDeliveryGuard.record_failure(%{
+        space_id: @space,
+        message_id: "fail-#{i}",
+        content_type: "text",
+        failure_status: 502,
+        failure_code: "MESSAGE_DELIVERY_FAILED",
+        created_at_ms: now_ms
+      })
+    end
+
+    assert {:error, %{"code" => "imessage_delivery_paused"}} =
+             PhotonDeliveryGuard.check_send(@space)
+
+    at = DateTime.to_iso8601(DateTime.add(SystemsClock.utc_now(), 5, :second))
+
+    {:ok, sms_ev} =
+      received("m-sms-in", @alice, %{"type" => "text", "format" => "plain", "text" => "sms"}, at)
+      |> Map.put("metadata", %{"transport" => "sms"})
+      |> PhotonIMessage.to_event()
+
+    assert :ok = IMessageIntegration.handle_event(sms_ev)
+
+    assert {:error, %{"code" => "imessage_delivery_paused"}} =
+             PhotonDeliveryGuard.check_send(@space)
+
+    {:ok, imsg_ev} =
+      received(
+        "m-imsg-in",
+        @alice,
+        %{"type" => "text", "format" => "plain", "text" => "imsg"},
+        at
+      )
+      |> Map.put("metadata", %{"transport" => "imessage"})
+      |> PhotonIMessage.to_event()
+
+    assert :ok = IMessageIntegration.handle_event(imsg_ev)
+    assert :ok = PhotonDeliveryGuard.check_send(@space)
+  end
+
+  test "dedicated_line skips unavailable lines, prefers available, and stays compatible without imessageHealth" do
+    SystemsRuntime.put_env(:comma_web, :photon_test_mode, "dedicated")
+
+    SystemsRuntime.put_env(:comma_web, :photon_test_resources, [
+      %{
+        "detail" => %{
+          "phoneNumber" => "+15550001111",
+          "imessageHealth" => %{"overallStatus" => "unavailable"}
+        }
+      },
+      %{
+        "detail" => %{
+          "phoneNumber" => "+15550002222",
+          "imessageHealth" => %{"overallStatus" => "degraded"}
+        }
+      },
+      %{
+        "detail" => %{
+          "phoneNumber" => "+15550003333",
+          "imessageHealth" => %{"overallStatus" => "available"}
+        }
+      }
+    ])
+
+    assert {:ok, %{"line_handle" => "+15550003333"}} =
+             PhotonIMessage.dedicated_line_for("ws-health-1")
+
+    SystemsRuntime.put_env(:comma_web, :photon_test_resources, [
+      %{
+        "detail" => %{
+          "phoneNumber" => "+15550001111",
+          "imessageHealth" => %{"overallStatus" => "unavailable"}
+        }
+      },
+      %{
+        "detail" => %{"phoneNumber" => "+15550004444"}
+      }
+    ])
+
+    assert {:ok, %{"line_handle" => "+15550004444"}} =
+             PhotonIMessage.dedicated_line_for("ws-health-2")
+
+    SystemsRuntime.put_env(:comma_web, :photon_test_resources, [
+      %{
+        "detail" => %{
+          "phoneNumber" => "+15550001111",
+          "imessageHealth" => %{"overallStatus" => "unavailable"}
+        }
+      }
+    ])
+
+    assert {:error, :imessage_capacity_reached} =
+             PhotonIMessage.dedicated_line_for("ws-health-3")
+  end
+
   defp flush_requests do
     receive do
       {:photon, _, _, _, _} -> flush_requests()
@@ -3423,7 +3966,14 @@ defmodule CommaWeb.IMessagePhotonTest do
           {format, args} -> :io_lib.format(format, args) |> IO.iodata_to_binary()
         end
 
-      if text in ["imessage_photon_message_accepted", "imessage_photon_webhook_ignored"] do
+      if text in [
+           "imessage_photon_message_accepted",
+           "imessage_photon_webhook_ignored",
+           "imessage_photon_sms_downgrade",
+           "imessage_photon_message_accepted_outcome",
+           "imessage_photon_message_delivered",
+           "imessage_proactive_target_suppressed"
+         ] do
         SystemsRuntime.Proc.send(parent, {:log_event, level, text, meta})
       end
 

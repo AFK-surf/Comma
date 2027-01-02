@@ -32,6 +32,7 @@
 #define COBJMACROS
 #endif
 #include <windows.h>
+#include <winternl.h>
 #include <wincrypt.h>
 #include <winreg.h>
 #include <sddl.h>
@@ -2430,7 +2431,7 @@ int comma_fs_open_check(const char *path, int *out_kind, int64_t *out_size) {
 
 // A file copied a chunk at a time (snapshot-store.ts `snapshot`): `src` open for reading and its metadata as it was
 // opened, and `dst`, made by this copy (O_EXCL) and private to its owner, open for writing. comma_fs_copy_open gives
-// the copy, or 0 with *out_err 1 (`src` is not a plain file that opens) or 2 (`dst` could not be made); *out_size is
+// the copy, or 0 with *out_err 1 (source refused), 2 (destination creation failed) or 3 (source missing). *out_size is
 // the source's size as opened.
 typedef struct {
 #ifdef _WIN32
@@ -2444,30 +2445,154 @@ typedef struct {
 } comma_fs_copy_t;
 
 #ifdef _WIN32
+static int cd_win_is_ascii_alpha_w(wchar_t c);
+
+// Split off just the drive or UNC share. No part below it may be resolved by a full-path open.
+static wchar_t *comma_copy_relative(wchar_t *path) {
+  for (wchar_t *p = path; *p; p++) if (*p == L'/') *p = L'\\';
+  if (path[0] == L'\\' && path[1] != L'\\') return path + 1; // current drive
+  int extended = wcsncmp(path, L"\\\\?\\", 4) == 0;
+  wchar_t *p = extended ? path + 4 : path;
+  if (cd_win_is_ascii_alpha_w(*p) && p[1] == L':' && p[2] == L'\\') return p + 3;
+  if (extended && _wcsnicmp(p, L"UNC\\", 4) == 0) p += 4;
+  else if (!extended && wcsncmp(p, L"\\\\", 2) == 0 && wcsncmp(p, L"\\\\.\\", 4) != 0) p += 2;
+  else return NULL;
+  for (int i = 0; i < 2; i++) {
+    wchar_t *end = wcschr(p, L'\\');
+    if (!end || end == p) return NULL;
+    p = end + 1;
+  }
+  return p;
+}
+
+// CreateFileW's OPEN_REPARSE_POINT covers the last component only. Open each child relative to
+// the directory handle just checked, never re-resolving a checked prefix. A non-null owner means
+// exclusive creation of the private destination. The desktop and standalone tests link no ntdll.lib.
+static HANDLE comma_copy_open_win(wchar_t *path, PSECURITY_DESCRIPTOR owner, int32_t *err) {
+  HMODULE nt = GetModuleHandleW(L"ntdll.dll");
+  if (!nt) return INVALID_HANDLE_VALUE;
+  __typeof__(&NtCreateFile) open_at = (void *)GetProcAddress(nt, "NtCreateFile");
+  __typeof__(&RtlNtStatusToDosError) dos_error = (void *)GetProcAddress(nt, "RtlNtStatusToDosError");
+  wchar_t *part = comma_copy_relative(path);
+  if (!open_at || !dos_error || !part || !*part) return INVALID_HANDLE_VALUE;
+  const DWORD share = FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE;
+  const DWORD traverse = FILE_TRAVERSE | FILE_READ_ATTRIBUTES;
+  wchar_t first = *part;
+  *part = 0;
+  HANDLE dir = CreateFileW(path, traverse, share, NULL, OPEN_EXISTING,
+                           FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, NULL);
+  *part = first;
+  if (dir == INVALID_HANDLE_VALUE) return INVALID_HANDLE_VALUE;
+  for (;;) {
+    BY_HANDLE_FILE_INFORMATION info;
+    if (GetFileType(dir) != FILE_TYPE_DISK || !GetFileInformationByHandle(dir, &info) ||
+        (info.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) != FILE_ATTRIBUTE_DIRECTORY) break;
+    while (*part == L'\\') part++;
+    wchar_t *end = wcschr(part, L'\\');
+    size_t len = end ? (size_t)(end - part) : wcslen(part);
+    if (!len || len > UINT16_MAX / sizeof(wchar_t) || (len == 2 && part[0] == L'.' && part[1] == L'.')) break;
+    if (end && len == 1 && *part == L'.') { part = end + 1; continue; }
+    if (wmemchr(part, L':', len)) break; // no alternate data streams
+    USHORT bytes = (USHORT)(len * sizeof(wchar_t));
+    UNICODE_STRING name = {bytes, bytes, part};
+    int create = !end && owner;
+    OBJECT_ATTRIBUTES attrs = {.Length = sizeof attrs, .RootDirectory = dir, .ObjectName = &name,
+                               .Attributes = OBJ_CASE_INSENSITIVE | OBJ_DONT_REPARSE,
+                               .SecurityDescriptor = create ? owner : NULL};
+    IO_STATUS_BLOCK io;
+    HANDLE next;
+    DWORD access = end ? traverse : create ? (GENERIC_WRITE | FILE_READ_ATTRIBUTES | DELETE) : GENERIC_READ;
+    DWORD options = FILE_OPEN_REPARSE_POINT | FILE_SYNCHRONOUS_IO_NONALERT |
+                    (end ? FILE_DIRECTORY_FILE : FILE_NON_DIRECTORY_FILE | FILE_SEQUENTIAL_ONLY);
+    NTSTATUS status = open_at(&next, access | SYNCHRONIZE, &attrs, &io, NULL, FILE_ATTRIBUTE_NORMAL,
+                              create ? 0 : share, create ? FILE_CREATE : FILE_OPEN, options, NULL, 0);
+    CloseHandle(dir);
+    if (status < 0) {
+      DWORD e = dos_error(status);
+      if (!owner && (e == ERROR_FILE_NOT_FOUND || e == ERROR_PATH_NOT_FOUND)) *err = 3;
+      return INVALID_HANDLE_VALUE;
+    }
+    if (!end) {
+      if (!create || (GetFileInformationByHandle(next, &info) && !(info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT)))
+        return next;
+      FILE_DISPOSITION_INFO discard = {TRUE};
+      SetFileInformationByHandle(next, FileDispositionInfo, &discard, sizeof discard);
+      CloseHandle(next);
+      return INVALID_HANDLE_VALUE;
+    }
+    dir = next;
+    part = end + 1;
+  }
+  CloseHandle(dir);
+  return INVALID_HANDLE_VALUE;
+}
+
 static int comma_fs_copy_stat(HANDLE h, BY_HANDLE_FILE_INFORMATION *id, FILE_BASIC_INFO *times) {
   // (first: a pipe or a device is no plain file, and may not answer what is asked of one)
   return GetFileType(h) == FILE_TYPE_DISK && GetFileInformationByHandle(h, id) && GetFileInformationByHandleEx(h, FileBasicInfo, times, sizeof *times) &&
-         (id->dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) == 0;
+         (id->dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) == 0;
+}
+#else
+// Anchor both paths at the filesystem root. Each openat sees a single name under an already
+// opened directory, even if that directory gets renamed while the walk is in progress.
+static int comma_copy_open_posix(const char *path, int flags, int32_t *err) {
+  if (*path != '/') return -1;
+  const char *root = "/";
+#ifdef __APPLE__
+  // Electron's throughMacosPrivateAlias: map only these system temporary paths, never realpath a selection.
+  if (!strncmp(path, "/var/", 5) || !strncmp(path, "/tmp/", 5)) root = "/private";
+#endif
+  int dirs = O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC;
+#ifdef O_PATH
+  dirs |= O_PATH; // require search permission, not a directory listing
+#elif defined(O_SEARCH)
+  dirs |= O_SEARCH;
+#else
+  dirs |= O_RDONLY;
+#endif
+  char *parts = strdup(path + 1);
+  if (!parts) return -1;
+  int fd = open(root, dirs);
+  char *part = parts;
+  while (fd >= 0) {
+    while (*part == '/') part++;
+    char *end = strchr(part, '/');
+    if (end) *end = '\0';
+    if (!*part || strcmp(part, "..") == 0) {
+      close(fd);
+      fd = -1;
+      break;
+    }
+    int next = openat(fd, part, end ? dirs : flags | O_NOFOLLOW | O_CLOEXEC, 0600);
+    if (next < 0 && errno == ENOENT && !(flags & O_CREAT)) *err = 3;
+    close(fd);
+    fd = next;
+    if (!end) break;
+    part = end + 1;
+  }
+  free(parts);
+  return fd;
 }
 #endif
 
 int64_t comma_fs_copy_open(const char *src, const char *dst, int64_t *out_size, int32_t *out_err) {
   *out_size = -1;
   *out_err = 1;
-  if (!src || !*src || !dst || !*dst) return 0;
+  if (!src || !*src) return 0;
+  if (!dst || !*dst) { *out_err = 2; return 0; }
   comma_fs_copy_t *c = (comma_fs_copy_t *)calloc(1, sizeof *c);
   if (!c) return 0;
 #ifdef _WIN32
   wchar_t *ws = bi_wide(src);
   wchar_t *wd = bi_wide(dst);
   if (!ws || !wd) {
+    if (ws) *out_err = 2;
     free(ws);
     free(wd);
     free(c);
     return 0;
   }
-  c->src = CreateFileW(ws, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL, OPEN_EXISTING,
-                       FILE_FLAG_SEQUENTIAL_SCAN, NULL);
+  c->src = comma_copy_open_win(ws, NULL, out_err);
   free(ws);
   if (c->src == INVALID_HANDLE_VALUE || !comma_fs_copy_stat(c->src, &c->id, &c->times)) {
     if (c->src != INVALID_HANDLE_VALUE) CloseHandle(c->src);
@@ -2483,12 +2608,7 @@ int64_t comma_fs_copy_open(const char *src, const char *dst, int64_t *out_size, 
     *out_err = 2;
     return 0;
   }
-  SECURITY_ATTRIBUTES sa;
-  sa.nLength = sizeof(sa);
-  sa.lpSecurityDescriptor = sd;
-  sa.bInheritHandle = FALSE;
-  c->dst = CreateFileW(wd, GENERIC_WRITE, 0, &sa, CREATE_NEW,
-                       FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT, NULL);
+  c->dst = comma_copy_open_win(wd, sd, out_err);
   LocalFree(sd);
   free(wd);
   if (c->dst == INVALID_HANDLE_VALUE) {
@@ -2500,13 +2620,13 @@ int64_t comma_fs_copy_open(const char *src, const char *dst, int64_t *out_size, 
   *out_size = ((int64_t)c->id.nFileSizeHigh << 32) | (int64_t)c->id.nFileSizeLow;
 #else
   // (O_NONBLOCK: a pipe at the path is told as not a plain file, never waited on)
-  c->src = open(src, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+  c->src = comma_copy_open_posix(src, O_RDONLY | O_NONBLOCK, out_err);
   if (c->src < 0 || fstat(c->src, &c->st) != 0 || !S_ISREG(c->st.st_mode)) {
     if (c->src >= 0) close(c->src);
     free(c);
     return 0;
   }
-  c->dst = open(dst, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
+  c->dst = comma_copy_open_posix(dst, O_WRONLY | O_CREAT | O_EXCL, out_err);
   if (c->dst < 0) {
     close(c->src);
     free(c);

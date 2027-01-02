@@ -313,8 +313,12 @@ fn Core::on_probe(self : Core, epoch : Int, ref_ : String, r : HttpResult) -> Un
         }
         None =>
         if self.is_web_cookie() {
+          let recovered_outage = self.reprobe_idx > 0
           self.reprobe_idx = 0
           self.publish_signed_in(p)
+          if (recovered_outage || self.home_rows.again is Some(_)) && self.lease().is_some() {
+            self.reopen_home_layout()
+          }
           if !p.guest {
             self.redeem_guest_import()
           }
@@ -498,8 +502,12 @@ fn Core::on_web_reconcile(self : Core, epoch : Int, r : HttpResult) -> Unit {
     Ok(v) =>
       match comma_protocol::decode_session_projection(v, "$") {
         Ok(p) if p.credential is None => {
+          let recovered_outage = self.reprobe_idx > 0
           self.reprobe_idx = 0
           self.publish_signed_in(p)
+          if (recovered_outage || self.home_rows.again is Some(_)) && self.lease().is_some() {
+            self.reopen_home_layout()
+          }
           if !p.guest {
             self.redeem_guest_import()
           }
@@ -1316,13 +1324,24 @@ fn Core::on_vault_changed(self : Core, id : Int, a : VaultAnswer) -> Unit {
       self.peer_probe = -1
       match a {
         VaultAnswer::Vault(v) => {
+          let recovered_outage = self.reprobe_idx > 0
           self.took(v)
           self.reprobe_idx = 0
           self.publish_signed_in(proj)
+          if (recovered_outage || self.home_rows.again is Some(_)) && self.lease().is_some() {
+            self.reopen_home_layout()
+          }
           self.resume_held_after_probe()
           self.start_drain()
         }
-        VaultAnswer::Unchanged => self.resume_held_after_probe()
+        VaultAnswer::Unchanged => {
+          let recovered_outage = self.reprobe_idx > 0
+          self.reprobe_idx = 0
+          if (recovered_outage || self.home_rows.again is Some(_)) && self.lease().is_some() {
+            self.reopen_home_layout()
+          }
+          self.resume_held_after_probe()
+        }
         _ => {
           self.publish_problem(comma_protocol::ProblemCode::CredentialMutationUncertain, comma_protocol::ProblemOperation::Reconcile)
           self.resume_held_after_probe()

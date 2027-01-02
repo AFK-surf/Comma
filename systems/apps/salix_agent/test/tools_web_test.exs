@@ -426,7 +426,7 @@ defmodule SalixAgent.ToolsWebTest do
           send_resp(html, 200, """
           <title>Generic</title><script>#{String.duplicate("x", 832 * 1024)}</script>
           <script>var ytInitialPlayerResponse = #{Jason.encode!(player)}; hidden_js();</script>
-          <p>#{String.duplicate("尾", 11_000)}</p>
+          <p>#{String.duplicate("尾", 30_000)}</p>
           """)
 
         _ ->
@@ -877,7 +877,7 @@ defmodule SalixAgent.ToolsWebTest do
       # request carried the trimmed url list, the text cap, and the api key
       assert %{body: body, api_key: "test-key"} = MockExa.last_request()
       assert body["urls"] == ["http://x/a", "http://x/b"]
-      assert body["text"] == %{"maxCharacters" => 10_000}
+      assert body["text"] == %{"maxCharacters" => 32_000}
     end
 
     test "single url containing commas is sent intact without splitting, and empty urls fall back to url",
@@ -1397,7 +1397,7 @@ defmodule SalixAgent.ToolsWebTest do
                    String.duplicate("景", 4500) <> " https://studio.example/?v=1&lang=zh"
 
         assert String.valid?(text)
-        assert String.length(text) == 10_000
+        assert String.length(text) == 32_000
         refute text =~ "hidden"
       end
     end
@@ -1440,6 +1440,51 @@ defmodule SalixAgent.ToolsWebTest do
                SalixAgent.Tools.HttpRequest.public_get(url, max_bytes: 3 * 1024 * 1024)
 
       assert byte_size(prefix) == 256 * 1024
+    end
+
+    test "WebPage allows +xml and +json structured text types at 128 KiB while rejecting binary, compressed, and invalid UTF-8" do
+      for type <- [
+            "application/atom+xml; charset=utf-8",
+            "application/rss+xml",
+            "application/ld+json"
+          ] do
+        assert SalixAgent.Tools.WebPage.body_limit([{"content-type", type}]) == 128 * 1024
+      end
+
+      assert SalixAgent.Tools.WebPage.body_limit([{"content-type", "application/xhtml+xml"}]) ==
+               2 * 1024 * 1024
+
+      assert SalixAgent.Tools.WebPage.body_limit([
+               {"content-type", "application/atom+xml"},
+               {"content-encoding", "gzip"}
+             ]) == 0
+
+      assert SalixAgent.Tools.WebPage.body_limit([{"content-type", "application/octet-stream"}]) ==
+               0
+
+      assert {:ok, %{"text" => text}} =
+               SalixAgent.Tools.WebPage.extract(
+                 %{
+                   body: "<feed><title>AcmeApp Feed</title></feed>",
+                   headers: [{"content-type", "application/atom+xml"}],
+                   truncated: false
+                 },
+                 500,
+                 2_000
+               )
+
+      assert text =~ "AcmeApp Feed"
+
+      assert {:ok, nil} =
+               SalixAgent.Tools.WebPage.extract(
+                 %{
+                   body: <<0xFF, 0xFE, 0x00>>,
+                   headers: [{"content-type", "application/ld+json"}],
+                   truncated: false
+                 },
+                 500,
+                 2_000
+               )
     end
 
     test "does not GET private, localhost, credentialed or non-HTTP URLs missing from Exa", %{
@@ -1503,6 +1548,274 @@ defmodule SalixAgent.ToolsWebTest do
       assert r["url"] == html_url
       assert r["title"] == "Release & Status"
       assert r["text"] =~ "Service Healthy"
+    end
+
+    test "contents/2 and web.read_pages forward max_characters up to 32,000, preserve 27,507-char sentinel, and cap overflow at 32,000",
+         %{ctx: ctx} do
+      url = "https://apps.apple.com/cn/app/nimbus/id999001"
+
+      long_text =
+        String.duplicate("A", 27_507) <> " SENTINEL_27507_FACT " <> String.duplicate("B", 7_000)
+
+      MockExa.reply_with([%{"url" => url, "title" => "Nimbus", "text" => long_text}])
+
+      assert {:ok, [item]} = Web.contents([url], max_characters: 32_000)
+      assert MockExa.last_request().body["text"]["maxCharacters"] == 32_000
+      assert item["text"] =~ "SENTINEL_27507_FACT"
+      assert String.length(item["text"]) == 32_000
+
+      assert {:ok, [capped]} = Web.contents([url], max_characters: 50_000)
+      assert MockExa.last_request().body["text"]["maxCharacters"] == 32_000
+      assert String.length(capped["text"]) == 32_000
+
+      out = Web.exa_contents(%{"urls" => [url]}, ctx)
+      assert MockExa.last_request().body["text"]["maxCharacters"] == 32_000
+      assert %{"count" => 1, "results" => [r]} = Jason.decode!(out)
+      assert r["text"] =~ "SENTINEL_27507_FACT"
+      assert String.length(r["text"]) == 32_000
+    end
+
+    test "format_contents preserves lossless 32k CJK single page, keeps double-encoded JSON <= 105 KB on multi-page CJK and 32k backslash escape bursts, and stays valid for ProactiveHandoffGuard",
+         %{ctx: ctx} do
+      primary_url = "https://docs.example.com/primary-long"
+      aux1_url = "https://docs.example.com/aux-1"
+      aux2_url = "https://docs.example.com/aux-2"
+
+      cjk_primary =
+        String.duplicate("字", 27_507) <> "深读哨兵事实" <> String.duplicate("文", 4_487)
+
+      assert String.length(cjk_primary) == 32_000
+
+      # 1. Single 32k CJK page (~96 KB) is 100% lossless and under 105 KB double-encoded.
+      MockExa.reply_with([%{"url" => primary_url, "title" => "主文档", "text" => cjk_primary}])
+      single_out = Web.exa_contents(%{"urls" => [primary_url]}, ctx)
+      assert byte_size(Jason.encode!(single_out)) <= 105_000
+
+      assert %{"results" => [%{"url" => ^primary_url, "text" => ^cjk_primary}]} =
+               Jason.decode!(single_out)
+
+      # 2. 3 x 32k CJK pages (~288 KB raw): shrinks auxiliary pages first while keeping primary 32k intact.
+      cjk_aux = String.duplicate("辅", 32_000)
+
+      MockExa.reply_with([
+        %{"url" => primary_url, "title" => "主文档", "text" => cjk_primary},
+        %{"url" => aux1_url, "title" => "佐证1", "text" => cjk_aux},
+        %{"url" => aux2_url, "title" => "佐证2", "text" => cjk_aux}
+      ])
+
+      multi_out = Web.exa_contents(%{"urls" => [primary_url, aux1_url, aux2_url]}, ctx)
+      assert byte_size(Jason.encode!(multi_out)) <= 105_000
+
+      assert byte_size(Jason.encode!(multi_out)) <
+               SalixAgent.ToolResultProjection.model_envelope_max_bytes()
+
+      assert %{"count" => 3, "results" => [p_res, a1_res, a2_res]} = Jason.decode!(multi_out)
+      assert p_res["url"] == primary_url
+      assert p_res["text"] == cjk_primary
+      assert p_res["text"] =~ "深读哨兵事实"
+      assert String.valid?(a1_res["text"] || "")
+      assert String.valid?(a2_res["text"] || "")
+      assert String.length(a1_res["text"] || "") < 32_000
+
+      # Verify ProactiveHandoffGuard extracts the primary URL from the budgeted JSON payload.
+      base_session =
+        SalixAgent.InternalSession.export(SalixAgent.InternalSession.new("agent", "ses-pr4"))
+
+      session =
+        SalixAgent.InternalSession.open(%{
+          base_session
+          | last_ack_message_id: 0,
+            compacted_through: 0,
+            messages: [
+              %{
+                id: 1,
+                role: "assistant",
+                tool_calls: [
+                  %{id: "tc-read-1", name: "web.read_pages", args: %{"urls" => [primary_url]}}
+                ]
+              },
+              %{id: 2, role: "tool", tool_call_id: "tc-read-1", content: multi_out}
+            ]
+        })
+
+      assert primary_url in SalixAgent.ProactiveHandoffGuard.activation_read_page_urls(session)
+
+      # 3. Single 32k backslash page (128 KB after double JSON escaping) shrinks primary safely <= 105 KB.
+      bs_url = "https://docs.example.com/backslashes"
+
+      MockExa.reply_with([
+        %{"url" => bs_url, "title" => "Escapes", "text" => String.duplicate("\\", 32_000)}
+      ])
+
+      bs_out = Web.exa_contents(%{"urls" => [bs_url]}, ctx)
+      assert byte_size(Jason.encode!(bs_out)) <= 105_000
+
+      assert %{"count" => 1, "results" => [%{"url" => ^bs_url, "text" => bs_text}]} =
+               Jason.decode!(bs_out)
+
+      assert String.valid?(bs_text)
+      assert String.length(bs_text) > 20_000
+      assert String.length(bs_text) < 32_000
+
+      # 4. Adversarial metadata (105k title, 121k highlights, empty results + 120k requestId,
+      #    and aux pages loaded with highlights) stay <= 105 KB and keep primary text for Guard.
+      adv_url = "https://docs.example.com/adv-meta"
+      body_fact = "Primary body survives adversarial metadata"
+
+      MockExa.reply_with([
+        %{
+          "url" => adv_url,
+          "title" => String.duplicate("T", 105_000),
+          "text" => body_fact
+        }
+      ])
+
+      adv_title_out = Web.exa_contents(%{"urls" => [adv_url]}, ctx)
+      assert byte_size(Jason.encode!(adv_title_out)) <= 105_000
+
+      assert %{"results" => [%{"url" => ^adv_url, "title" => t_cap, "text" => ^body_fact}]} =
+               Jason.decode!(adv_title_out)
+
+      assert String.length(t_cap) == 256
+
+      MockExa.reply_with([
+        %{
+          "url" => adv_url,
+          "title" => "Highlights Attack",
+          "highlights" => [String.duplicate("H", 121_000)],
+          "text" => body_fact
+        }
+      ])
+
+      adv_hl_out = Web.exa_contents(%{"urls" => [adv_url]}, ctx)
+      assert byte_size(Jason.encode!(adv_hl_out)) <= 105_000
+
+      assert %{"results" => [%{"url" => ^adv_url, "text" => ^body_fact, "highlights" => [h_cap]}]} =
+               Jason.decode!(adv_hl_out)
+
+      assert String.length(h_cap) == 512
+
+      for out_json <- [adv_title_out, adv_hl_out] do
+        adv_session =
+          SalixAgent.InternalSession.open(%{
+            base_session
+            | last_ack_message_id: 0,
+              compacted_through: 0,
+              messages: [
+                %{
+                  id: 1,
+                  role: "assistant",
+                  tool_calls: [
+                    %{id: "tc-adv", name: "web.read_pages", args: %{"urls" => [adv_url]}}
+                  ]
+                },
+                %{id: 2, role: "tool", tool_call_id: "tc-adv", content: out_json}
+              ]
+          })
+
+        assert adv_url in SalixAgent.ProactiveHandoffGuard.activation_read_page_urls(adv_session)
+      end
+
+      # Empty results + 120k requestId + oversized costDollars still <= 105 KB.
+      huge_req_plug = fn conn, _opts ->
+        conn
+        |> Plug.Conn.put_resp_content_type("application/json")
+        |> Plug.Conn.send_resp(
+          200,
+          Jason.encode!(%{
+            "requestId" => String.duplicate("R", 120_000),
+            "costDollars" => %{"blob" => String.duplicate("C", 120_000)},
+            "results" => []
+          })
+        )
+      end
+
+      adv_port =
+        Enum.find_value(1..10, fn _ ->
+          p = 43_000 + :erlang.phash2(SystemsRuntime.Proc.make_ref(), 16_000)
+
+          case start_supervised(
+                 {Bandit,
+                  plug: huge_req_plug, port: p, thousand_island_options: [num_acceptors: 2]},
+                 id: {:adv_bandit, p}
+               ) do
+            {:ok, _} -> p
+            {:error, _} -> nil
+          end
+        end)
+
+      prev_url = SystemsRuntime.get_env(:salix_agent, :exa_base_url)
+      SystemsRuntime.put_env(:salix_agent, :exa_base_url, "http://127.0.0.1:#{adv_port}")
+      on_exit(fn -> restore_env(:exa_base_url, prev_url) end)
+
+      empty_out = Web.exa_contents(%{"urls" => [adv_url]}, ctx)
+      assert byte_size(Jason.encode!(empty_out)) <= 105_000
+      assert %{"count" => 0, "results" => []} = Jason.decode!(empty_out)
+
+      # 5. Combining-mark 1-grapheme title (A + 52k U+0301 = 104 KB) + 32k CJK body:
+      #    drops title so full 32k CJK body survives <= 105 KB and Guard still recognizes primary URL.
+      restore_env(:exa_base_url, prev_url)
+      combining_title = "A" <> String.duplicate(<<0xCC, 0x81>>, 52_000)
+
+      MockExa.reply_with([
+        %{"url" => adv_url, "title" => combining_title, "text" => cjk_primary}
+      ])
+
+      comb_out = Web.exa_contents(%{"urls" => [adv_url]}, ctx)
+      assert byte_size(Jason.encode!(comb_out)) <= 105_000
+      assert %{"count" => 1, "results" => [comb_res]} = Jason.decode!(comb_out)
+      assert comb_res["url"] == adv_url
+      assert comb_res["text"] == cjk_primary
+      refute Map.has_key?(comb_res, "title")
+
+      comb_session =
+        SalixAgent.InternalSession.open(%{
+          base_session
+          | last_ack_message_id: 0,
+            compacted_through: 0,
+            messages: [
+              %{
+                id: 1,
+                role: "assistant",
+                tool_calls: [
+                  %{id: "tc-comb", name: "web.read_pages", args: %{"urls" => [adv_url]}}
+                ]
+              },
+              %{id: 2, role: "tool", tool_call_id: "tc-comb", content: comb_out}
+            ]
+        })
+
+      assert adv_url in SalixAgent.ProactiveHandoffGuard.activation_read_page_urls(comb_session)
+
+      # 6. Non-list results payload (e.g. single map bypassing complete_results) raises unexpected payload.
+      bad_results_plug = fn conn, _opts ->
+        conn
+        |> Plug.Conn.put_resp_content_type("application/json")
+        |> Plug.Conn.send_resp(
+          200,
+          Jason.encode!(%{"results" => %{"url" => adv_url, "text" => "bypass"}})
+        )
+      end
+
+      bad_port =
+        Enum.find_value(1..10, fn _ ->
+          p = 44_000 + :erlang.phash2(SystemsRuntime.Proc.make_ref(), 15_000)
+
+          case start_supervised(
+                 {Bandit,
+                  plug: bad_results_plug, port: p, thousand_island_options: [num_acceptors: 2]},
+                 id: {:bad_res_bandit, p}
+               ) do
+            {:ok, _} -> p
+            {:error, _} -> nil
+          end
+        end)
+
+      SystemsRuntime.put_env(:salix_agent, :exa_base_url, "http://127.0.0.1:#{bad_port}")
+
+      assert_raise RuntimeError, ~r/unexpected payload/, fn ->
+        Web.exa_contents(%{"urls" => [adv_url]}, ctx)
+      end
     end
 
     test "does not fall back on Exa 429 or 500", %{ctx: ctx, port: port} do

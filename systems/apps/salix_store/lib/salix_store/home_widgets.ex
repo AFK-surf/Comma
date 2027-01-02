@@ -273,7 +273,14 @@ defmodule SalixStore.HomeWidgets do
              "source_conversation_id"
            ),
          {:ok, source_message_id} <-
-           validate_optional_id(attr(pin_attrs, "source_message_id"), "source_message_id"),
+           validate_optional_source_message_id(attr(pin_attrs, "source_message_id")),
+         {:ok, content_origin} <-
+           validate_optional_content_origin(attr(pin_attrs, "content_origin")),
+         {:ok, extra_state} <-
+           if(is_nil(attr(pin_attrs, "state_json")),
+             do: {:ok, nil},
+             else: validate_state_json(attr(pin_attrs, "state_json"))
+           ),
          {:ok, base_view_rev} <-
            validate_expected_revision(attr(pin_attrs, "base_view_rev")),
          {:ok, expected_revision} <-
@@ -348,7 +355,33 @@ defmodule SalixStore.HomeWidgets do
                 )
 
               assert_owns? = attr(pin_attrs, "owns_source") == true
-              next_state_json = strip_legacy_owns_source(existing.state_json || %{})
+
+              base_state =
+                if is_map(extra_state) do
+                  case validate_state_json(
+                         Map.merge(
+                           strip_legacy_owns_source(existing.state_json || %{}),
+                           extra_state
+                         )
+                       ) do
+                    {:ok, merged} -> merged
+                    {:error, reason} -> Repo.rollback(reason)
+                  end
+                else
+                  strip_legacy_owns_source(existing.state_json || %{})
+                end
+
+              next_state_json =
+                apply_content_origin_to_state(
+                  existing,
+                  base_state,
+                  content_origin,
+                  existing.phase != "working"
+                )
+
+              write_source_conv? =
+                not is_nil(resolved_source_conversation_id) and
+                  (is_nil(existing.source_conversation_id) or not is_nil(loop_id))
 
               set_fields =
                 [
@@ -364,11 +397,11 @@ defmodule SalixStore.HomeWidgets do
                   if(not is_nil(icon), do: [icon: icon], else: []) ++
                   if(not is_nil(loop_id), do: [loop_id: loop_id], else: []) ++
                   if(not is_nil(schedule_id), do: [schedule_id: schedule_id], else: []) ++
-                  if(not is_nil(resolved_source_conversation_id),
+                  if(write_source_conv?,
                     do: [source_conversation_id: resolved_source_conversation_id],
                     else: []
                   ) ++
-                  if(not is_nil(source_message_id),
+                  if(existing.phase == "working" and not is_nil(source_message_id),
                     do: [source_message_id: source_message_id],
                     else: []
                   )
@@ -472,7 +505,7 @@ defmodule SalixStore.HomeWidgets do
          source_conversation_id <-
            resolve_loop_conversation_id(workspace_id, loop_id, raw_source_conversation_id),
          {:ok, source_message_id} <-
-           validate_optional_id(attr(pin_attrs, "source_message_id"), "source_message_id") do
+           validate_optional_source_message_id(attr(pin_attrs, "source_message_id")) do
       now = now_ms()
       id = new_widget_id()
 
@@ -501,10 +534,27 @@ defmodule SalixStore.HomeWidgets do
               rev = HomeSpaces.bump_workspace_revision!(workspace_id, now)
 
               assert_owns? = attr(pin_attrs, "owns_source") == true
-              next_state = strip_legacy_owns_source(existing.state_json || %{})
+
+              incoming_content_origin =
+                case validate_optional_content_origin(attr(pin_attrs, "content_origin")) do
+                  {:ok, val} -> val
+                  _ -> nil
+                end
+
+              next_state =
+                apply_content_origin_to_state(
+                  existing,
+                  strip_legacy_owns_source(existing.state_json || %{}),
+                  incoming_content_origin,
+                  existing.phase != "working"
+                )
 
               final_schedule_id =
                 if not is_nil(schedule_id), do: schedule_id, else: existing.schedule_id
+
+              write_source_conv? =
+                not is_nil(source_conversation_id) and
+                  (is_nil(existing.source_conversation_id) or not is_nil(loop_id))
 
               set_fields =
                 [
@@ -519,11 +569,11 @@ defmodule SalixStore.HomeWidgets do
                 ] ++
                   if(not is_nil(icon), do: [icon: icon], else: []) ++
                   if(not is_nil(schedule_id), do: [schedule_id: schedule_id], else: []) ++
-                  if(not is_nil(source_conversation_id),
+                  if(write_source_conv?,
                     do: [source_conversation_id: source_conversation_id],
                     else: []
                   ) ++
-                  if(not is_nil(source_message_id),
+                  if(existing.phase == "working" and not is_nil(source_message_id),
                     do: [source_message_id: source_message_id],
                     else: []
                   )
@@ -1225,7 +1275,7 @@ defmodule SalixStore.HomeWidgets do
          {:ok, title} <-
            resolve_title(attr(attrs, "title"), ui_payload, kind, attr(attrs, "builtin_type")),
          {:ok, source_message_id} <-
-           validate_optional_id(attr(attrs, "source_message_id"), "source_message_id"),
+           validate_optional_source_message_id(attr(attrs, "source_message_id")),
          {:ok, builtin_type} <- validate_optional_id(attr(attrs, "builtin_type"), "builtin_type") do
       now = now_ms()
       id = client_id || new_widget_id()
@@ -1613,7 +1663,9 @@ defmodule SalixStore.HomeWidgets do
          {:ok, source_conversation_id} <-
            validate_optional_id(attr(attrs, "source_conversation_id"), "source_conversation_id"),
          {:ok, source_message_id} <-
-           validate_optional_id(attr(attrs, "source_message_id"), "source_message_id"),
+           validate_optional_source_message_id(attr(attrs, "source_message_id")),
+         {:ok, content_origin} <-
+           validate_optional_content_origin(attr(attrs, "content_origin")),
          {:ok, extra_state} <-
            if(is_nil(attr(attrs, "state_json")),
              do: {:ok, nil},
@@ -1677,7 +1729,7 @@ defmodule SalixStore.HomeWidgets do
                     existing.title
                 end
 
-              next_state =
+              base_state =
                 if is_map(extra_state) do
                   case validate_state_json(Map.merge(existing.state_json || %{}, extra_state)) do
                     {:ok, merged} -> merged
@@ -1689,6 +1741,15 @@ defmodule SalixStore.HomeWidgets do
 
               rev = HomeSpaces.bump_workspace_revision!(workspace_id, now)
               bump_view_rev? = not is_nil(ui_ref) or not is_nil(ui_payload)
+
+              next_state =
+                apply_content_origin_to_state(
+                  existing,
+                  base_state,
+                  content_origin,
+                  existing.phase != "working" and bump_view_rev?
+                )
+
               final_loop_id = if not is_nil(loop_id), do: loop_id, else: existing.loop_id
 
               final_schedule_id =
@@ -1712,6 +1773,10 @@ defmodule SalixStore.HomeWidgets do
                   source_conversation_id
                 )
 
+              write_source_conv? =
+                not is_nil(resolved_source_conversation_id) and
+                  (is_nil(existing.source_conversation_id) or not is_nil(loop_id))
+
               set_fields =
                 [
                   phase: target_phase,
@@ -1726,11 +1791,11 @@ defmodule SalixStore.HomeWidgets do
                   if(not is_nil(icon), do: [icon: icon], else: []) ++
                   if(not is_nil(loop_id), do: [loop_id: loop_id], else: []) ++
                   if(not is_nil(schedule_id), do: [schedule_id: schedule_id], else: []) ++
-                  if(not is_nil(resolved_source_conversation_id),
+                  if(write_source_conv?,
                     do: [source_conversation_id: resolved_source_conversation_id],
                     else: []
                   ) ++
-                  if(not is_nil(source_message_id),
+                  if(existing.phase == "working" and not is_nil(source_message_id),
                     do: [source_message_id: source_message_id],
                     else: []
                   )
@@ -1842,6 +1907,8 @@ defmodule SalixStore.HomeWidgets do
       when is_binary(workspace_id) and workspace_id != "" and is_binary(widget_id) and
              widget_id != "" and is_map(attrs) do
     with {:ok, updates, bump_view_rev?} <- validate_widget_patch(workspace_id, attrs),
+         {:ok, content_origin} <-
+           validate_optional_content_origin(attr(attrs, "content_origin")),
          {:ok, expected_revision} <- validate_expected_revision(attr(attrs, "expected_revision")),
          {:ok, base_view_rev} <- validate_expected_revision(attr(attrs, "base_view_rev")) do
       now = now_ms()
@@ -1956,8 +2023,17 @@ defmodule SalixStore.HomeWidgets do
                   updates
                 end
 
+              updates =
+                apply_content_origin_to_updates(
+                  updates,
+                  existing,
+                  content_origin,
+                  existing.phase != "working" and bump_view_rev?
+                )
+
               set_fields =
                 updates
+                |> preserve_existing_provenance_in_patch(existing)
                 |> then(fn kw ->
                   if next_kind != existing.kind, do: Keyword.put(kw, :kind, next_kind), else: kw
                 end)
@@ -5487,6 +5563,13 @@ defmodule SalixStore.HomeWidgets do
              :schedule_id,
              &validate_optional_id(&1, "schedule_id")
            ),
+         {:ok, source_conversation_kv} <-
+           maybe_validate(
+             attrs,
+             "source_conversation_id",
+             :source_conversation_id,
+             &validate_optional_id(&1, "source_conversation_id")
+           ),
          {:ok, state_kv} <-
            maybe_validate(attrs, "state_json", :state_json, &validate_state_json/1) do
       updates =
@@ -5501,6 +5584,7 @@ defmodule SalixStore.HomeWidgets do
           ui_payload_kv ++
           loop_kv ++
           schedule_kv ++
+          source_conversation_kv ++
           state_kv
 
       if updates == [] do
@@ -5727,6 +5811,118 @@ defmodule SalixStore.HomeWidgets do
 
   defp validate_optional_id(_, field),
     do: {:error, {:invalid_field, field, "must be a string up to 128 bytes"}}
+
+  defp validate_optional_source_message_id(nil), do: {:ok, nil}
+
+  defp validate_optional_source_message_id(id) when is_binary(id) do
+    trimmed = String.trim(id)
+
+    cond do
+      trimmed == "" ->
+        {:ok, nil}
+
+      String.length(trimmed) <= 255 ->
+        {:ok, trimmed}
+
+      true ->
+        {:error, {:invalid_field, "source_message_id", "must be a string up to 255 characters"}}
+    end
+  end
+
+  defp validate_optional_source_message_id(_),
+    do: {:error, {:invalid_field, "source_message_id", "must be a string up to 255 characters"}}
+
+  defp validate_optional_content_origin(nil), do: {:ok, nil}
+  defp validate_optional_content_origin(""), do: {:ok, nil}
+  defp validate_optional_content_origin("widget_refresh"), do: {:ok, "widget_refresh"}
+  defp validate_optional_content_origin("user_edit"), do: {:ok, "user_edit"}
+
+  defp validate_optional_content_origin(_),
+    do: {:error, {:invalid_field, "content_origin", "must be widget_refresh or user_edit"}}
+
+  defp apply_content_origin_to_updates(
+         updates,
+         %Row{} = existing,
+         content_origin,
+         allow_new_origin?
+       ) do
+    has_state? = Keyword.has_key?(updates, :state_json)
+    existing_state = strip_legacy_owns_source(existing.state_json || %{})
+    base_state = if has_state?, do: Keyword.get(updates, :state_json) || %{}, else: existing_state
+
+    next_state =
+      apply_content_origin_to_state(existing, base_state, content_origin, allow_new_origin?)
+
+    if has_state? or next_state != (existing.state_json || %{}) do
+      Keyword.put(updates, :state_json, next_state)
+    else
+      updates
+    end
+  end
+
+  defp apply_content_origin_to_state(
+         %Row{} = existing,
+         base_state,
+         incoming_content_origin,
+         allow_new_origin?
+       )
+       when is_map(base_state) do
+    existing_state = strip_legacy_owns_source(existing.state_json || %{})
+    existing_origin = Map.get(existing_state, "_content_origin")
+
+    existing_has_conv? =
+      is_binary(existing.source_conversation_id) and existing.source_conversation_id != ""
+
+    already_user_edited? = existing_origin == "user_edit" or existing_has_conv?
+
+    requested_origin =
+      if allow_new_origin? do
+        incoming_content_origin ||
+          case Map.get(base_state, "_content_origin") do
+            val when val in ["widget_refresh", "user_edit"] -> val
+            _ -> nil
+          end
+      else
+        nil
+      end
+
+    final_origin =
+      cond do
+        already_user_edited? and (existing_origin == "user_edit" or not is_nil(requested_origin)) ->
+          "user_edit"
+
+        requested_origin == "user_edit" ->
+          "user_edit"
+
+        requested_origin == "widget_refresh" ->
+          "widget_refresh"
+
+        existing_origin in ["user_edit", "widget_refresh"] ->
+          existing_origin
+
+        true ->
+          nil
+      end
+
+    base_clean = Map.delete(base_state, "_content_origin")
+
+    if is_binary(final_origin) do
+      Map.put(base_clean, "_content_origin", final_origin)
+    else
+      base_clean
+    end
+  end
+
+  defp preserve_existing_provenance_in_patch(kw, %Row{} = existing) do
+    existing_has_conv? =
+      is_binary(existing.source_conversation_id) and existing.source_conversation_id != ""
+
+    case Keyword.fetch(kw, :source_conversation_id) do
+      {:ok, nil} -> Keyword.delete(kw, :source_conversation_id)
+      {:ok, _} when existing_has_conv? -> Keyword.delete(kw, :source_conversation_id)
+      _ -> kw
+    end
+  end
 
   defp validate_optional_client_id(nil), do: {:ok, nil}
   defp validate_optional_client_id(""), do: {:ok, nil}
@@ -6386,8 +6582,12 @@ defmodule SalixStore.HomeWidgets do
   def system_refreshed_slack?(%Row{} = row), do: system_refreshed_slack?(to_map(row))
 
   def system_refreshed_slack?(%{"seed_key" => "app:slack"} = w) do
+    content_origin = get_in(w, ["state_json", "_content_origin"])
+
     is_nil(w["loop_id"]) and is_nil(w["schedule_id"]) and is_nil(w["source_conversation_id"]) and
-      String.starts_with?(w["source_message_id"] || "", "widget_refresh:#{w["id"]}:")
+      content_origin != "user_edit" and
+      (content_origin == "widget_refresh" or
+         String.starts_with?(w["source_message_id"] || "", "widget_refresh:#{w["id"]}:"))
   end
 
   def system_refreshed_slack?(_), do: false

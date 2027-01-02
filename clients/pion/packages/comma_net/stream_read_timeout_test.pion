@@ -1,0 +1,193 @@
+// Idle read timeout regression tests for SSE streams in `comma_net`.
+// Uses loopback TCP / TLS fixtures and short `read_timeout_ms` budgets with zero `sleep()` calls.
+
+import "comma_tls"
+
+fn sse_chunk(s : String) -> String {
+  let n = s.length()
+  let hex = StringBuilder::new()
+  let digits = "0123456789abcdef"
+  if n == 0 {
+    hex.write_string("0")
+  } else {
+    let rev : Array[Int] = []
+    let mut v = n
+    while v > 0 {
+      rev.push(v % 16)
+      v = v / 16
+    }
+    let mut i = rev.length() - 1
+    while i >= 0 {
+      let d = rev[i]
+      hex.write_string(digits.slice(d, d + 1))
+      i = i - 1
+    }
+  }
+  hex.to_string() + "\r\n" + s + "\r\n"
+}
+
+fn read_http_head_plain(w : World, fd : Int) -> String {
+  let out = StringBuilder::new()
+  while !out.to_string().contains("\r\n\r\n") {
+    let chunk = tcp_read(w, fd, 4096)
+    if chunk.length() == 0 {
+      break
+    }
+    out.write_string(chunk)
+  }
+  out.to_string()
+}
+
+test "stream read timeout: idle plain SSE stream closes and returns Err after read_timeout_ms" (w : World) {
+  let listener = tcp_listen(w, "127.0.0.1", 0)
+  debug_assert(listener >= 0, "listen loopback")
+  let port = tcp_local_port(w, listener)
+  let o = Origin::{ scheme: "http", host: "127.0.0.1", port }
+  let peer_closed : Channel[Bool] = Channel::new(1)
+  let first_chunk = "event: snapshot\ndata: {\"revision\":1}\n\n"
+  let mut saw_head = 0
+  let body = StringBuilder::new()
+  let mut res : Result[Unit, String] = Ok(())
+  scope(w, fn(s : Scope) -> Unit {
+    spawn(s, fn() -> Unit {
+      let peer = tcp_accept(w, listener)
+      if peer >= 0 {
+        comma_tls::sock_set_timeout(peer, 3000)
+        let _ = read_http_head_plain(w, peer)
+        let resp = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n" + sse_chunk(first_chunk)
+        let _ = tcp_write(w, peer, resp)
+        // Hold the socket open silently without sending heartbeats or closing; the client's idle timeout must close it.
+        let tail = tcp_read(w, peer, 16)
+        peer_closed.send(tail.length() == 0)
+        tcp_close(w, peer)
+      } else {
+        peer_closed.send(false)
+      }
+    })
+    let req = "GET /v1/comma/workspaces/ws_1/home/events HTTP/1.1\r\nhost: " + o.host_header() + "\r\nconnection: close\r\n\r\n"
+    let intr = comma_tls::Interrupt::new()
+    res = exchange(w, o, req, intr, fn(ev : ResponseEvent) -> Bool {
+      match ev {
+        ResponseEvent::Head(st, _) => saw_head = st
+        ResponseEvent::Body(b) => body.write_string(b.to_string())
+        ResponseEvent::End => ()
+      }
+      true
+    }, read_timeout_ms=80)
+  })
+  tcp_close(w, listener)
+  debug_assert(saw_head == 200, "received 200 head")
+  debug_assert(body.to_string() == first_chunk, "received first SSE chunk before silence: " + body.to_string())
+  debug_assert(res == Err("stream read timeout"), "expected Err(stream read timeout), got: " + (match res { Ok(_) => "Ok"; Err(e) => e }))
+  debug_assert(peer_closed.recv_timeout(2000L) is Ok(Some(true)), "client closed socket on idle read timeout")
+}
+
+test "stream read timeout: periodic SSE heartbeats keep plain stream alive past read_timeout_ms" (w : World) {
+  let listener = tcp_listen(w, "127.0.0.1", 0)
+  debug_assert(listener >= 0, "listen loopback")
+  let port = tcp_local_port(w, listener)
+  let o = Origin::{ scheme: "http", host: "127.0.0.1", port }
+  let chunk_ack : Channel[Int] = Channel::new(8)
+  let first_chunk = "event: snapshot\ndata: {\"revision\":1}\n\n"
+  let hb = ": heartbeat\n\n"
+  let final_chunk = "event: layout_changed\ndata: {\"type\":\"widget.updated\",\"revision\":2}\n\n"
+  let mut saw_head = 0
+  let mut saw_end = false
+  let body = StringBuilder::new()
+  let mut res : Result[Unit, String] = Err("not run")
+  scope(w, fn(s : Scope) -> Unit {
+    spawn(s, fn() -> Unit {
+      let peer = tcp_accept(w, listener)
+      if peer >= 0 {
+        comma_tls::sock_set_timeout(peer, 3000)
+        let _ = read_http_head_plain(w, peer)
+        let head = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n" + sse_chunk(first_chunk)
+        let _ = tcp_write(w, peer, head)
+        // Send 4 heartbeats spaced by 140ms (560ms total > 400ms read_timeout_ms) so we prove each chunk resets the
+        // idle timer rather than enforcing a total-stream deadline.
+        let pace : Channel[Int] = Channel::new(1)
+        for _ in 0..<4 {
+          let _ = chunk_ack.recv_timeout(2000L)
+          let _ = pace.recv_timeout(140L)
+          let _ = tcp_write(w, peer, sse_chunk(hb))
+        }
+        let _ = chunk_ack.recv_timeout(2000L)
+        let _ = tcp_write(w, peer, sse_chunk(final_chunk) + "0\r\n\r\n")
+        tcp_close(w, peer)
+      }
+    })
+    let req = "GET /v1/comma/workspaces/ws_1/home/events HTTP/1.1\r\nhost: " + o.host_header() + "\r\nconnection: close\r\n\r\n"
+    let intr = comma_tls::Interrupt::new()
+    res = exchange(w, o, req, intr, fn(ev : ResponseEvent) -> Bool {
+      match ev {
+        ResponseEvent::Head(st, _) => saw_head = st
+        ResponseEvent::Body(b) => {
+          body.write_string(b.to_string())
+          chunk_ack.send(1)
+        }
+        ResponseEvent::End => saw_end = true
+      }
+      true
+    }, read_timeout_ms=400)
+  })
+  tcp_close(w, listener)
+  debug_assert(res == Ok(()), "heartbeating stream must succeed, got: " + (match res { Ok(_) => "Ok"; Err(e) => e }))
+  debug_assert(saw_head == 200 && saw_end, "received head and clean end")
+  let full = body.to_string()
+  debug_assert(full.contains(first_chunk) && full.contains(hb) && full.contains(final_chunk), "received snapshot, heartbeats, and update: " + full)
+}
+
+test "stream read timeout: idle TLS SSE stream closes and returns Err after read_timeout_ms" (w : World) {
+  if comma_tls::secure_backend().starts_with("Windows Schannel") {
+    // `std/tls::tls_listen` is not implemented on Windows Schannel; plain loopback SSE timeout tests run on all OSes.
+    return
+  }
+  let dir = scratch_dir("sse_tls_timeout")
+  let cert = dir + "/cert.pem"
+  let key = dir + "/key.pem"
+  let _ = fs_write(w, cert, TEST_WSS_CERT_PEM)
+  let _ = fs_write(w, key, TEST_WSS_KEY_PEM)
+  let listener = match comma_tls::test_tls_listen(w, "127.0.0.1", 0, cert, key) {
+    Ok(l) => l
+    Err(e) => abort("test_tls_listen failed: " + e)
+  }
+  let o = Origin::{ scheme: "https", host: "127.0.0.1", port: listener.port }
+  let first_chunk = "event: snapshot\ndata: {\"revision\":1}\n\n"
+  let done : Channel[Int] = Channel::new(1)
+  let mut saw_head = 0
+  let body = StringBuilder::new()
+  let mut res : Result[Unit, String] = Ok(())
+  scope(w, fn(s : Scope) -> Unit {
+    spawn(s, fn() -> Unit {
+      match comma_tls::test_tls_accept(w, listener) {
+        Ok(peer) => {
+          let _ = comma_tls::test_tls_read(w, peer)
+          let resp = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n" + sse_chunk(first_chunk)
+          let _ = comma_tls::test_tls_write(w, peer, resp.to_bytes())
+          // Hold TLS stream open silently until client closes on idle timeout.
+          let _ = done.recv_timeout(3000L)
+          comma_tls::test_tls_close(w, peer)
+        }
+        Err(_) => ()
+      }
+    })
+    let req = "GET /v1/comma/workspaces/ws_1/home/events HTTP/1.1\r\nhost: " + o.host_header() + "\r\nconnection: close\r\n\r\n"
+    let intr = comma_tls::Interrupt::new()
+    res = exchange_routed(w, o, [ProxyChoice::Direct], req, intr, fn(ev : ResponseEvent) -> Bool {
+      match ev {
+        ResponseEvent::Head(st, _) => saw_head = st
+        ResponseEvent::Body(b) => body.write_string(b.to_string())
+        ResponseEvent::End => ()
+      }
+      true
+    }, false, verify_cert=false, read_timeout_ms=80)
+    done.send(1)
+  })
+  comma_tls::test_tls_listener_close(w, listener)
+  let _ = fs_remove(w, cert)
+  let _ = fs_remove(w, key)
+  debug_assert(remove_scratch_dir(dir), "scratch dir cleaned")
+  debug_assert(saw_head == 200, "received 200 head over TLS")
+  debug_assert(body.to_string() == first_chunk, "received first SSE chunk over TLS: " + body.to_string())
+  debug_assert(res == Err("stream read timeout"), "expected TLS Err(stream read timeout), got: " + (match res { Ok(_) => "Ok"; Err(e) => e }))
+}

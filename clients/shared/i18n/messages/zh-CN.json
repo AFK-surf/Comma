@@ -5568,7 +5568,6 @@
   "admin_models_sale_result_unknown": "结果待核实，请刷新确认状态。",
   "admin_models_sale_retry_or_refresh": "结果待核实。可在当前确认弹窗用原幂等键重试，或刷新确认状态。",
   "admin_models_sale_in_progress": "该价格的上下架操作仍在进行中。请稍后刷新确认状态。",
-  "admin_models_sale_reconciliation_required": "已超过 23 小时的重试窗口。请在 Stripe 中人工核对该价格的状态。",
   "admin_models_offered": "提供 {count} 条路由",
   "admin_models_components": "{count} 个计价项",
   "admin_models_override": "自定义配置：{value}",

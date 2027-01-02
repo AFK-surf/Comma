@@ -91,7 +91,12 @@ defmodule CommaWeb.AdminPackageMultipliers do
 
   defp execute_purchasable(command_id, {{key, purchasable}, effect}) do
     with :ok <-
-           BillingStripe.update_purchasable(effect["provider_price_id"], purchasable, command_id) do
+           BillingStripe.update_purchasable(
+             effect["provider_price_id"],
+             purchasable,
+             command_id,
+             effect["attempt"]
+           ) do
       {:ok, fn -> commit_purchasable(key, purchasable, effect) end}
     end
   end

@@ -1,6 +1,6 @@
 /* Native regression test (Linux and macOS): browser_import_native.c's copy of a file a chunk at a time
  * (comma_fs_copy_*). A copy goes through whole; no copy, no buffer, no room or a length below nothing is refused by
- * each call, never read as the file's end nor as written; a pipe is no plain file, and is not waited on.
+ * each call, never read as the file's end nor as written. Neither path may cross a link. A pipe is not waited on.
  *
  *   cc -std=gnu11 -Wall -Wextra -Werror -pthread fs_copy_test.c -ldl -o <dir>/fs_copy_test && <dir>/fs_copy_test
  * On macOS:
@@ -29,6 +29,21 @@ int main(void) {
   uint8_t buf[16];
   assert(mkfifo(pipe, 0600) == 0);
   assert(comma_fs_copy_open(pipe, dst, &size, &err) == 0 && err == 1 && size == -1 && access(dst, F_OK) != 0);
+  assert(comma_fs_copy_open(dst, src, &size, &err) == 0 && err == 3 && size == -1);
+  assert(comma_fs_copy_open(src, "", &size, &err) == 0 && err == 2 && size == -1);
+
+  char file_link[64], dir_link[64], via_src[64], via_dst[64];
+  snprintf(file_link, sizeof file_link, "%s/link", dir);
+  snprintf(dir_link, sizeof dir_link, "%s/alias", dir);
+  snprintf(via_src, sizeof via_src, "%s/alias/src", dir);
+  snprintf(via_dst, sizeof via_dst, "%s/alias/dst", dir);
+  assert(symlink("src", file_link) == 0 && symlink(".", dir_link) == 0);
+  assert(comma_fs_copy_open(file_link, dst, &size, &err) == 0 && err == 1 && size == -1);
+  assert(comma_fs_copy_open(via_src, dst, &size, &err) == 0 && err == 1 && size == -1);
+  assert(comma_fs_copy_open(src, file_link, &size, &err) == 0 && err == 2 && size == -1);
+  assert(comma_fs_copy_open(src, via_dst, &size, &err) == 0 && err == 2 && size == -1);
+  assert(access(dst, F_OK) != 0 && errno == ENOENT);
+  assert(unlink(dir_link) == 0 && unlink(file_link) == 0);
 
   int64_t h = comma_fs_copy_open(src, dst, &size, &err);
   assert(h && err == 0 && size == 4);

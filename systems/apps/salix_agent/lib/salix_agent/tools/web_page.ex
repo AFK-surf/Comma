@@ -12,10 +12,15 @@ defmodule SalixAgent.Tools.WebPage do
     cond do
       header(headers, "content-encoding") not in ["", "identity"] -> 0
       type in @html -> 2 * 1024 * 1024
-      type in @text or type == "" or String.starts_with?(type, "text/") -> 128 * 1024
+      text_type?(type) -> 128 * 1024
       true -> 0
     end
   end
+
+  defp text_type?(type),
+    do:
+      type in @text or type == "" or String.starts_with?(type, "text/") or
+        String.ends_with?(type, ["+xml", "+json"])
 
   defp content_type(headers) do
     headers |> header("content-type") |> String.split(";", parts: 2) |> hd() |> String.trim()

@@ -436,3 +436,166 @@ test "tray chat pill width P7: long name is laid out on one line narrower than i
   comma_ui::set_dark(prev_dark)
   comma_ui::set_theme(prev_theme)
 }
+
+fn pill_mac_close_harness(name : String) -> (ui::Tester, signals::Signal[Bool]) {
+  let m = tray_call_model()
+  let _ = m.dispatch(comma_app_state::AppAction::RouterNamed(name))
+  let open_sig = signals::signal(true)
+  open_sig.set_broadcast(true)
+  let rev_sig = signals::signal(1)
+  rev_sig.set_broadcast(true)
+  let place_sig = signals::signal(tray_chat_placement_default)
+  place_sig.set_broadcast(true)
+  let focus_sig = signals::signal(true)
+  focus_sig.set_broadcast(true)
+  let w = TRAY_CHAT_WIDTH + TRAY_CHAT_SHADOW_PAD * 2.0
+  let h = TRAY_CHAT_EXPANDED_HEIGHT + tray_chat_placement_default.panel_y + TRAY_CHAT_SHADOW_PAD
+  let t = ui::Tester::tree(
+    fn(root : view::View) {
+      tray_chat_tree(
+        root,
+        m,
+        fn() { open_sig.get() },
+        fn() { rev_sig.get() },
+        fn() { place_sig.get() },
+        fn() { focus_sig.get() },
+        tray_chat_callbacks_noop,
+      )
+    },
+    w=w,
+    h=h,
+    theme=comma_ui::ui_theme,
+    platform=0,
+    fanout_limit=0,
+  )
+  t.run_for(650.0)
+  (t, open_sig)
+}
+
+fn pill_drawn_shell_and_pill(t : ui::Tester, name : String, tag : String) -> ((Double, Double), (Double, Double), (Double, Double)) {
+  let drawn = t.drawn()
+  let mut words_found = false
+  let mut words_l = 0.0
+  let mut words_r = 0.0
+  let mut words_cx = 0.0
+  let mut words_cy = 0.0
+  for d in drawn {
+    if d.alpha > 0.01 && d.words == name && d.w > 0.0 {
+      words_found = true
+      words_l = d.x
+      words_r = d.x + d.w
+      words_cx = d.x + d.w * 0.5
+      words_cy = d.y + d.h * 0.5
+    }
+  }
+  debug_assert(words_found, "\{tag}: expected drawn pill words for \{name}")
+
+  let mut shell_l = 0.0
+  let mut shell_r = 0.0
+  let mut shell_w = 0.0
+  let mut pill_l = 0.0
+  let mut pill_r = 0.0
+  let mut pill_w = 0.0
+  for d in drawn {
+    if d.alpha > 0.01 && d.words == "" && d.h >= 50.0 && d.w <= TRAY_CHAT_WIDTH + 0.5 && d.w > shell_w {
+      shell_w = d.w
+      shell_l = d.x
+      shell_r = d.x + d.w
+    }
+    if d.alpha > 0.01 && d.words == "" && d.h >= 8.0 && d.h <= TRAY_CHAT_PILL_HEIGHT + 2.0 && d.w >= 20.0 && d.w <= TRAY_CHAT_PILL_MAX_WIDTH + 2.0 {
+      if words_cx >= d.x - 1.0 && words_cx <= d.x + d.w + 1.0 && words_cy >= d.y - 1.0 && words_cy <= d.y + d.h + 1.0 {
+        if pill_w == 0.0 || d.w < pill_w {
+          pill_w = d.w
+          pill_l = d.x
+          pill_r = d.x + d.w
+        }
+      }
+    }
+  }
+  debug_assert(shell_w > 0.0, "\{tag}: expected drawn glass shell")
+  debug_assert(pill_w > 0.0, "\{tag}: expected drawn pill capsule enclosing words")
+  ((shell_l, shell_r), (pill_l, pill_r), (words_l, words_r))
+}
+
+test "tray chat pill close scale P8: pure tray_chat_pill_scale truth table, unmeasured fallback, monotonicity, and [0, 1] bounds" {
+  // Unmeasured pill width (laid_size().0 == 0 before first layout) -> fallback 1.0
+  for s in [0.0, 0.30, 0.55, 1.0] {
+    debug_assert((tray_chat_pill_scale(s, 0.0) - 1.0).abs() < 1.0e-9, "unmeasured w=0 at s=\{s} must return 1.0")
+  }
+  // At rest (shell_s = 1.0): every pill width up to cap stays 1.0
+  for w in [0.0, -10.0, 48.0, 78.0, 160.0, TRAY_CHAT_PILL_MAX_WIDTH] {
+    debug_assert((tray_chat_pill_scale(1.0, w) - 1.0).abs() < 1.0e-9, "rest w=\{w} must be 1.0")
+  }
+  // Capped pill (w = 232): k == shell_s
+  for s in [0.0, 0.25, 0.40, 0.55, 0.70, 1.0] {
+    let k = tray_chat_pill_scale(s, TRAY_CHAT_PILL_MAX_WIDTH)
+    debug_assert((k - s).abs() < 1.0e-9, "capped s=\{s} must equal s, got \{k}")
+  }
+  // Short pill (w = 78): k == 1.0 on every frame before fade-out finishes (shell_s >= 0.35)
+  for s in [0.35, 0.40, 0.47, 0.55, 0.80, 1.0] {
+    let k = tray_chat_pill_scale(s, 78.0)
+    debug_assert((k - 1.0).abs() < 1.0e-9, "short w=78 s=\{s} must stay 1.0, got \{k}")
+  }
+  // Exact values for intermediate widths below the 232 pt cap (pinning `shell_s * 232 / pill_w`)
+  debug_assert((tray_chat_pill_scale(0.5, 200.0) - 0.58).abs() < 1.0e-9, "w=200 s=0.5 must be 0.58, got \{tray_chat_pill_scale(0.5, 200.0)}")
+  debug_assert((tray_chat_pill_scale(0.9, 200.0) - 1.0).abs() < 1.0e-9, "w=200 s=0.9 must be 1.0, got \{tray_chat_pill_scale(0.9, 200.0)}")
+  debug_assert((tray_chat_pill_scale(0.40, 100.0) - 0.928).abs() < 1.0e-9, "w=100 s=0.40 must be 0.928, got \{tray_chat_pill_scale(0.40, 100.0)}")
+  debug_assert((tray_chat_pill_scale(0.40, 78.0) - 1.0).abs() < 1.0e-9, "w=78 s=0.40 must be 1.0, got \{tray_chat_pill_scale(0.40, 78.0)}")
+  // Monotonic in shell_s and always clamped to [0, 1]
+  let mut prev = -1.0
+  for i in 0..=20 {
+    let s = -0.2 + i.to_double() * 0.07
+    let k = tray_chat_pill_scale(s, 200.0)
+    debug_assert(k >= 0.0 && k <= 1.0, "k out of [0,1] at s=\{s}: \{k}")
+    debug_assert(k >= prev - 1.0e-12, "k must be monotonic in s at s=\{s}: \{k} < \{prev}")
+    prev = k
+  }
+}
+
+test "tray chat pill close scale P9: long name pill stays inside drawn glass edges at return 0.30, 0.40, 0.50" {
+  let (t, open_sig) = pill_mac_close_harness(PILL_LONG_LATIN)
+  open_sig.set(false)
+  // Return progress r ≈ 0.30 (89 ms), 0.40 (104 ms), 0.50 (119 ms)
+  let steps : Array[(String, Double)] = [("r0.30", 89.0), ("r0.40", 15.0), ("r0.50", 15.0)]
+  for st in steps {
+    t.run_for(st.1)
+    let (sh_box, pl_box, wd_box) = pill_drawn_shell_and_pill(t, PILL_LONG_LATIN, "P9-\{st.0}")
+    let (sl, sr) = sh_box
+    let (pl, pr) = pl_box
+    let (wl, wr) = wd_box
+    debug_assert(
+      pl >= sl - 0.5 && pr <= sr + 0.5,
+      "P9-\{st.0}: pill drawn [\{pl}, \{pr}] protrudes past glass [\{sl}, \{sr}]",
+    )
+    debug_assert(
+      wl >= sl - 0.5 && wr <= sr + 0.5,
+      "P9-\{st.0}: words drawn [\{wl}, \{wr}] protrudes past glass [\{sl}, \{sr}]",
+    )
+  }
+  t.dispose()
+}
+
+test "tray chat pill close scale P10: short name pill keeps unscaled drawn width at return 0.30, 0.40, 0.50" {
+  let short_name = "Comma"
+  let (t, open_sig) = pill_mac_close_harness(short_name)
+  let rest_pill = t.get(view::Role::Button, label=msg("router_chat_expand")).rect
+  let rest_w = rest_pill.2
+  open_sig.set(false)
+  let steps : Array[(String, Double)] = [("r0.30", 89.0), ("r0.40", 15.0), ("r0.50", 15.0)]
+  for st in steps {
+    t.run_for(st.1)
+    let (sh_box, pl_box, _) = pill_drawn_shell_and_pill(t, short_name, "P10-\{st.0}")
+    let (sl, sr) = sh_box
+    let (pl, pr) = pl_box
+    let drawn_w = pr - pl
+    debug_assert(
+      (drawn_w - rest_w).abs() <= 0.5,
+      "P10-\{st.0}: short pill drawn width \{drawn_w} changed from rest \{rest_w}",
+    )
+    debug_assert(
+      pl >= sl - 0.5 && pr <= sr + 0.5,
+      "P10-\{st.0}: short pill [\{pl}, \{pr}] outside glass [\{sl}, \{sr}]",
+    )
+  }
+  t.dispose()
+}

@@ -243,9 +243,10 @@ defmodule SalixAgent.WorkspaceDecisionsContextTest do
     assert :none = ContextProviders.prepare_activation_delta(session, router_config())
   end
 
-  test "CMFT stateless cmft_render/1 returns active decisions every frame, nil when empty, and fails open" do
-    # Empty workspace -> nil (zero noise).
-    assert WorkspaceDecisionsContext.cmft_render(@project_id) == nil
+  test "CMFT stateless cmft_render/1 returns active decisions, explicit cleared notice when raw rows == [], and nil when unavailable or filtered-empty" do
+    # Confirmed empty workspace (raw rows == []) -> non-empty cleared signal.
+    empty_signal = WorkspaceDecisionsContext.cmft_render(@project_id)
+    assert is_binary(empty_signal) and empty_signal != ""
 
     # Non-empty -> rendered on every frame (survives station compaction and multi-pod).
     set_decisions([decision("dec_1", "Tables", "Always use tables", 100)])
@@ -253,6 +254,7 @@ defmodule SalixAgent.WorkspaceDecisionsContextTest do
     assert is_binary(first)
     assert first =~ "- Tables: Always use tables"
     assert WorkspaceDecisionsContext.cmft_render(@project_id) == first
+    assert first != empty_signal
 
     # Updated decision -> immediately reflects new content.
     set_decisions([decision("dec_1", "Tables", "Use tables + summary", 200)])
@@ -260,13 +262,31 @@ defmodule SalixAgent.WorkspaceDecisionsContextTest do
     assert is_binary(updated)
     assert updated =~ "Use tables + summary"
 
-    # Store error -> nil (fail-open).
+    # Store error or exception -> nil (fail-open; never falsely signals cleared).
     SystemsRuntime.put_env(:salix_agent, :decisions_test_store_answer, {:error, :unavailable})
     assert WorkspaceDecisionsContext.cmft_render(@project_id) == nil
 
-    # All decisions resolved -> nil (omitted).
-    set_decisions([])
+    SystemsRuntime.put_env(:salix_agent, :decisions_test_store_answer, :raise)
     assert WorkspaceDecisionsContext.cmft_render(@project_id) == nil
+
+    # Raw rows non-empty but all dropped by credential redaction -> nil (never falsely signals cleared).
+    set_decisions([
+      decision(
+        "dec_secret_only",
+        "API key",
+        "Use sk-ant-api03-secretvalue12345678901234567890",
+        300
+      )
+    ])
+
+    assert WorkspaceDecisionsContext.cmft_render(@project_id) == nil
+
+    # All decisions truly resolved (raw rows == []) -> explicit cleared signal (same as confirmed empty).
+    set_decisions([])
+    cleared = WorkspaceDecisionsContext.cmft_render(@project_id)
+    assert cleared == empty_signal
+    refute cleared =~ "Tables"
+    refute cleared =~ "Use tables"
   end
 
   test "shares budget dynamically with 180B floor so long progress notes do not evict older short team habits" do

@@ -738,7 +738,12 @@ defmodule SalixAgent.ToolDisclosure do
   defp maybe_mark_router_only(disclosure, candidate, role) do
     roles = List.wrap(candidate["roles"])
 
-    if normalize_role(role) == "router" and roles != [] and "worker" not in roles do
+    router_only? =
+      normalize_role(role) == "router" and
+        ((roles != [] and "worker" not in roles) or
+           SalixAgent.Tools.WorkspaceKnowledge.write_tool?(candidate["name"]))
+
+    if router_only? do
       disclosure
       |> Map.put("router_only", true)
       |> Map.update!("manual", &String.trim("#{&1}\n#{@router_only_note}"))
@@ -837,6 +842,7 @@ defmodule SalixAgent.ToolDisclosure do
     |> maybe_reject_family("knowledge.", fn ->
       SalixAgent.Tools.WorkspaceKnowledge.available?(role_ctx)
     end)
+    |> reject_disallowed_workspace_knowledge_writes(role, role_ctx)
     |> maybe_reject_family("swarm.", fn -> Map.get(ctx, :cross_swarm_ask) == true end)
     |> maybe_reject_family("cxo.", fn ->
       SalixAgent.Tools.CxoTaskSearch.enabled?(tenant_id(ctx), group_id(ctx))
@@ -854,6 +860,16 @@ defmodule SalixAgent.ToolDisclosure do
     |> reject_unconfigured_media(ctx)
     |> reject_unconfigured_colab(ctx)
     |> reject_unconfigured_asc(ctx)
+  end
+
+  defp reject_disallowed_workspace_knowledge_writes(candidates, role, role_ctx) do
+    if normalize_role(role) == "worker" and
+         not SalixAgent.Tools.WorkspaceKnowledge.write_available?(role_ctx) do
+      write_tools = SalixAgent.Tools.WorkspaceKnowledge.write_tools()
+      Enum.reject(candidates, &(&1["name"] in write_tools))
+    else
+      candidates
+    end
   end
 
   defp reject_unconfigured_colab(candidates, ctx) do

@@ -1763,7 +1763,11 @@ defmodule CommaWeb.ProactiveCheck.Delivery do
       "toolkit" => record.toolkit,
       "threadId" => record.provider_ids["threadId"],
       "messageId" => record.provider_ids["messageId"],
-      "arrivedAt" => record.first_seen_at
+      "arrivedAt" =>
+        if(record.toolkit == "open_web",
+          do: record.changed_at || record.first_seen_at,
+          else: record.first_seen_at
+        )
     }
     |> then(fn map ->
       case prior_attention_view(record.attention, now_ms) do

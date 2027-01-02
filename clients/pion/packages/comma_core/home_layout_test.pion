@@ -652,3 +652,362 @@ test "onboarding persistence: failure consumes no previous success and never ret
     debug_assert(hl_waiting(h) == "")
   }
 }
+
+test "home layout: NetworkBack and Reprobe reopen /home/events on same lease, preserve pending writes/records, and sign-out clears them" {
+  let h = hl_open()
+  let mut initial_opens = 0
+  for s in h.sent {
+    if s.req.path == hl_events {
+      initial_opens = initial_opens + 1
+    }
+  }
+  debug_assert(initial_opens == 1, "first sign-in opens /home/events exactly once")
+  let snap_v1 = "event: snapshot\ndata: {\"revision\":1,\"spaces\":[{\"id\":\"sp_1\",\"name\":\"Home\",\"is_default\":true,\"revision\":1}],\"widgets\":[{\"id\":\"w1\",\"space_id\":\"sp_1\",\"kind\":\"custom_ui\",\"title\":\"Yesterday\",\"sort_order\":0,\"revision\":1,\"view_rev\":1,\"ui_payload\":{\"version\":5,\"state\":{\"cups\":0,\"goal\":8},\"view\":{\"children\":[{\"type\":\"text\",\"text\":\"Old brief\"}]}}}]}\n\n"
+  let _ = h.stream_push(hl_events, snap_v1)
+  let old_id = h.stream_id(hl_events).unwrap_or(-1)
+  debug_assert(old_id >= 0 && h.core.home_layout().authoritative_snapshot, "initial snapshot authoritative")
+
+  // Queue a pending write and an unflushed widget record before network recovery.
+  h.cmd(CoreCmd::HomeLayout(HomeLayoutCmd::Write(ImmArray::from_array([hl_space("sp_2", "Launch"), hl_space("sp_3", "Trip")]))))
+  hl_did(h, "{\"cups\":5,\"goal\":8}")
+  debug_assert(h.core.home_rows.writes.length() == 2 && h.core.home_rows.records.get("w1") is Some(_), "write and record queued")
+
+  // Same-lease CoreCmd::NetworkBack (real public Core::step input) closes the old /home/events stream and
+  // immediately reopens it without losing queued writes, unflushed records, or revision guards.
+  h.cmd(CoreCmd::NetworkBack)
+  let new_id = h.stream_id(hl_events).unwrap_or(-1)
+  debug_assert(h.closed_streams.contains(old_id), "old /home/events stream closed on NetworkBack")
+  debug_assert(new_id >= 0 && new_id != old_id, "fresh /home/events stream opened on NetworkBack")
+  debug_assert(!h.core.home_layout().authoritative_snapshot, "authority dropped until fresh snapshot arrives")
+  debug_assert(h.core.home_rows.lost == 0, "backoff reset on NetworkBack")
+  debug_assert(h.core.home_rows.writes.length() == 2 && h.core.home_rows.records.get("w1") is Some(_), "same-account writes and records preserved")
+  debug_assert(h.stream_accept(hl_events, 200, ""), "reopened /home/events accepted")
+  let snap_v2 = "event: snapshot\ndata: {\"revision\":2,\"spaces\":[{\"id\":\"sp_1\",\"name\":\"Home\",\"is_default\":true,\"revision\":1}],\"widgets\":[{\"id\":\"w1\",\"space_id\":\"sp_1\",\"kind\":\"custom_ui\",\"title\":\"Today\",\"sort_order\":0,\"revision\":2,\"view_rev\":2,\"ui_payload\":{\"version\":5,\"state\":{\"cups\":0,\"goal\":8},\"view\":{\"children\":[{\"type\":\"text\",\"text\":\"Fresh brief\"}]}}}]}\n\n"
+  let _ = h.stream_push(hl_events, snap_v2)
+  match h.core.home_layout().rows {
+    Some(rows) => {
+      debug_assert(rows.widgets.length() == 1, "one widget after reopen")
+      let w = rows.widgets[0]
+      debug_assert(w.title == "Today" && w.view_rev == 2L && w.ui.contains("Fresh brief"), "widget updated from fresh snapshot")
+    }
+    None => abort("expected rows after reopen snapshot")
+  }
+  debug_assert(h.core.home_layout().authoritative_snapshot, "fresh snapshot restored authority")
+
+  // While waiting on reconnect backoff (`again is Some(_)`), NetworkBack cancels backoff and reopens immediately.
+  debug_assert(h.stream_end(hl_events, None), "drop stream to enter backoff")
+  debug_assert(h.core.home_rows.again is Some(_) && h.core.home_rows.lost > 0, "in reconnect backoff")
+  h.cmd(CoreCmd::NetworkBack)
+  let resumed_id = h.stream_id(hl_events).unwrap_or(-1)
+  debug_assert(resumed_id >= 0 && resumed_id != new_id, "reopened immediately out of backoff on NetworkBack")
+  debug_assert(h.core.home_rows.again is None && h.core.home_rows.lost == 0, "backoff timer cleared")
+  debug_assert(h.stream_accept(hl_events, 200, ""), "resumed /home/events accepted")
+
+  // Snapshot the signed-in account store before sign-out clears it, to drive restored cold-start Reprobe cases below.
+  let saved_store : Map[String, String] = Map::new()
+  for k in h.store.keys() {
+    saved_store.set(k, h.store.get(k).unwrap_or(""))
+  }
+
+  // Sign-out must discard all pending writes and unflushed records so nothing leaks across accounts.
+  h.cmd(CoreCmd::SignOut)
+  debug_assert(h.core.home_rows.writes.length() == 0 && h.core.home_rows.records.length() == 0, "sign-out clears pending writes and records")
+
+  // Cold start from stored credential: healthy initial probe opens /home/events once; temporary outage followed by
+  // background Reprobe recovery reopens the stale /home/events stream on the same lease.
+  let h_ok = FakeHost::new(test_host_info())
+  for k in saved_store.keys() {
+    h_ok.store.set(k, saved_store.get(k).unwrap_or(""))
+  }
+  h_ok.seed_credential("bearer-1", "s_1", "u_1", "lin@example.com")
+  h_ok.start()
+  h_ok.cmd(CoreCmd::HomeLayout(HomeLayoutCmd::Open))
+  let ok_id = h_ok.stream_id(hl_events).unwrap_or(-1)
+  debug_assert(ok_id >= 0 && h_ok.stream_accept(hl_events, 200, ""), "cold start opened /home/events")
+  debug_assert(h_ok.respond("GET", "/v1/comma/auth/session", 200, "{\"expires_at\":2000000000,\"session_id\":\"s_1\",\"user\":{\"id\":\"u_1\",\"email\":\"lin@example.com\"}}"), "healthy initial probe")
+  debug_assert(h_ok.stream_id(hl_events) == Some(ok_id), "healthy cold-start probe keeps the single /home/events stream")
+
+  let h_reprobe = FakeHost::new(test_host_info())
+  for k in saved_store.keys() {
+    h_reprobe.store.set(k, saved_store.get(k).unwrap_or(""))
+  }
+  h_reprobe.seed_credential("bearer-1", "s_1", "u_1", "lin@example.com")
+  h_reprobe.start()
+  h_reprobe.cmd(CoreCmd::HomeLayout(HomeLayoutCmd::Open))
+  let stale_id = h_reprobe.stream_id(hl_events).unwrap_or(-1)
+  debug_assert(stale_id >= 0 && h_reprobe.stream_accept(hl_events, 200, ""), "restored host opened /home/events")
+  debug_assert(h_reprobe.fail("GET", "/v1/comma/auth/session", "offline"), "initial probe failed during outage")
+  h_reprobe.advance(BACKGROUND_RECONCILE_MS[0])
+  debug_assert(h_reprobe.respond("GET", "/v1/comma/auth/session", 200, "{\"expires_at\":2000000000,\"session_id\":\"s_1\",\"user\":{\"id\":\"u_1\",\"email\":\"lin@example.com\"}}"), "reprobe succeeded after outage")
+  let recovered_id = h_reprobe.stream_id(hl_events).unwrap_or(-1)
+  debug_assert(h_reprobe.closed_streams.contains(stale_id), "Reprobe outage recovery closed stale /home/events stream")
+  debug_assert(recovered_id >= 0 && recovered_id != stale_id, "Reprobe outage recovery opened fresh /home/events stream")
+}
+
+test "home layout: staggered refresh timeouts coalesce into one trailing GET /home/layout so later widget converges" {
+  let h = hl_open()
+  let snap_v1 = "event: snapshot\ndata: {\"revision\":1,\"spaces\":[{\"id\":\"sp_1\",\"name\":\"Home\",\"is_default\":true,\"revision\":1}],\"widgets\":[{\"id\":\"w1\",\"space_id\":\"sp_1\",\"kind\":\"custom_ui\",\"title\":\"W1 Old\",\"sort_order\":0,\"revision\":1,\"view_rev\":1,\"ui_payload\":{\"version\":5,\"view\":{\"children\":[{\"type\":\"text\",\"text\":\"W1 Yesterday\"}]}}},{\"id\":\"w2\",\"space_id\":\"sp_1\",\"kind\":\"custom_ui\",\"title\":\"W2 Old\",\"sort_order\":1,\"revision\":1,\"view_rev\":1,\"ui_payload\":{\"version\":5,\"view\":{\"children\":[{\"type\":\"text\",\"text\":\"W2 Yesterday\"}]}}}]}\n\n"
+  let _ = h.stream_push(hl_events, snap_v1)
+
+  // t=0: refresh w1; t=10s: refresh w2.
+  h.cmd(CoreCmd::HomeLayout(HomeLayoutCmd::Refresh("w1")))
+  debug_assert(h.respond("POST", "/v1/comma/workspaces/ws_1/home/widgets/w1/refresh", 202, "{\"status\":\"queued\",\"mode\":\"background\",\"deduped\":false,\"widget_id\":\"w1\"}"), "POST w1 refresh 202")
+  h.advance(10000L)
+  h.cmd(CoreCmd::HomeLayout(HomeLayoutCmd::Refresh("w2")))
+  debug_assert(h.respond("POST", "/v1/comma/workspaces/ws_1/home/widgets/w2/refresh", 202, "{\"status\":\"queued\",\"mode\":\"background\",\"deduped\":false,\"widget_id\":\"w2\"}"), "POST w2 refresh 202")
+  debug_assert(h.core.home_layout().refreshing.length() == 2, "both widgets refreshing")
+
+  // t=48s: w1 times out and issues GET /home/layout #1 (left in flight).
+  h.advance(38000L)
+  debug_assert(h.core.home_layout().refreshing == ["w2"], "w1 cleared at t=48s while w2 still refreshing")
+  let count_layout_gets = fn() -> Int {
+    let mut n = 0
+    for w in h.waiting() {
+      if w.req.method == "GET" && w.req.path == "/v1/comma/workspaces/ws_1/home/layout" {
+        n = n + 1
+      }
+    }
+    n
+  }
+  debug_assert(count_layout_gets() == 1, "GET /home/layout #1 in flight")
+
+  // t=58s: w2 times out while GET #1 is still in flight; single-flight keeps 1 in flight and queues trailing follow-up.
+  h.advance(10000L)
+  debug_assert(h.core.home_layout().refreshing.length() == 0, "w2 cleared at t=58s")
+  debug_assert(count_layout_gets() == 1, "no concurrent second GET while #1 is in flight")
+
+  // GET #1 returns early snapshot where w1 is fresh (view_rev: 2) but w2 is still stale (view_rev: 1).
+  let layout_v2 = "{\"revision\":2,\"spaces\":[{\"id\":\"sp_1\",\"name\":\"Home\",\"is_default\":true,\"revision\":1}],\"widgets\":[{\"id\":\"w1\",\"space_id\":\"sp_1\",\"kind\":\"custom_ui\",\"title\":\"W1 Fresh\",\"sort_order\":0,\"revision\":2,\"view_rev\":2,\"ui_payload\":{\"version\":5,\"view\":{\"children\":[{\"type\":\"text\",\"text\":\"W1 Today\"}]}}},{\"id\":\"w2\",\"space_id\":\"sp_1\",\"kind\":\"custom_ui\",\"title\":\"W2 Old\",\"sort_order\":1,\"revision\":1,\"view_rev\":1,\"ui_payload\":{\"version\":5,\"view\":{\"children\":[{\"type\":\"text\",\"text\":\"W2 Yesterday\"}]}}}]}"
+  debug_assert(h.respond("GET", "/v1/comma/workspaces/ws_1/home/layout", 200, layout_v2), "GET #1 answered")
+  // Trailing follow-up GET #2 must fire automatically.
+  debug_assert(count_layout_gets() == 1, "trailing GET /home/layout #2 issued automatically")
+
+  let layout_v3 = "{\"revision\":3,\"spaces\":[{\"id\":\"sp_1\",\"name\":\"Home\",\"is_default\":true,\"revision\":1}],\"widgets\":[{\"id\":\"w1\",\"space_id\":\"sp_1\",\"kind\":\"custom_ui\",\"title\":\"W1 Fresh\",\"sort_order\":0,\"revision\":2,\"view_rev\":2,\"ui_payload\":{\"version\":5,\"view\":{\"children\":[{\"type\":\"text\",\"text\":\"W1 Today\"}]}}},{\"id\":\"w2\",\"space_id\":\"sp_1\",\"kind\":\"custom_ui\",\"title\":\"W2 Fresh\",\"sort_order\":1,\"revision\":3,\"view_rev\":2,\"ui_payload\":{\"version\":5,\"view\":{\"children\":[{\"type\":\"text\",\"text\":\"W2 Today\"}]}}}]}"
+  debug_assert(h.respond("GET", "/v1/comma/workspaces/ws_1/home/layout", 200, layout_v3), "GET #2 answered")
+  debug_assert(count_layout_gets() == 0, "no extra GET after trailing reconcile settles")
+  match h.core.home_layout().rows {
+    Some(rows) => {
+      debug_assert(rows.revision == 3L, "layout revision reconciled to 3")
+      let mut w1_ok = false
+      let mut w2_ok = false
+      for w in rows.widgets {
+        if w.id == "w1" {
+          w1_ok = w.view_rev == 2L && w.title == "W1 Fresh" && w.ui.contains("W1 Today")
+        } else if w.id == "w2" {
+          w2_ok = w.view_rev == 2L && w.title == "W2 Fresh" && w.ui.contains("W2 Today")
+        }
+      }
+      debug_assert(w1_ok && w2_ok, "both staggered widgets converged")
+    }
+    None => abort("expected rows after trailing reconcile")
+  }
+  debug_assert(h.core.home_layout().settled, "settled after trailing reconcile")
+}
+
+test "home layout: slow non-conflict GET /home/layout never overwrites fresher same-revision SSE widget.ui_refreshed or higher view_rev" {
+  let h = hl_open()
+  let snap_v2 = "event: snapshot\ndata: {\"revision\":2,\"spaces\":[{\"id\":\"sp_1\",\"name\":\"Home\",\"is_default\":true,\"revision\":1}],\"widgets\":[{\"id\":\"w1\",\"space_id\":\"sp_1\",\"kind\":\"custom_ui\",\"title\":\"Slack\",\"sort_order\":0,\"revision\":2,\"view_rev\":1,\"ui_payload\":{\"version\":5,\"view\":{\"children\":[{\"type\":\"text\",\"text\":\"Initial Slack\"}]}}},{\"id\":\"w2\",\"space_id\":\"sp_1\",\"kind\":\"custom_ui\",\"title\":\"Brief\",\"sort_order\":1,\"revision\":2,\"view_rev\":1,\"ui_payload\":{\"version\":5,\"view\":{\"children\":[{\"type\":\"text\",\"text\":\"Initial Brief\"}]}}}]}\n\n"
+  let _ = h.stream_push(hl_events, snap_v2)
+
+  // Trigger a non-conflict refresh-timeout GET /home/layout and keep it in flight.
+  h.cmd(CoreCmd::HomeLayout(HomeLayoutCmd::Refresh("w1")))
+  debug_assert(h.respond("POST", "/v1/comma/workspaces/ws_1/home/widgets/w1/refresh", 202, "{\"status\":\"queued\",\"mode\":\"background\",\"deduped\":false,\"widget_id\":\"w1\"}"), "POST w1 refresh 202")
+  h.advance(WIDGET_REFRESH_TIMEOUT_MS)
+  debug_assert(hl_waiting(h) == "GET layout", "fallback GET /home/layout in flight")
+
+  // While GET /home/layout is in flight, SSE delivers:
+  // 1) a real-time `widget.ui_refreshed` projection for w1 at the SAME revision=2, view_rev=1;
+  // 2) a `widget.updated` for w2 at the SAME revision=2 with higher view_rev=2.
+  let sse_ui_refreshed = "event: layout_changed\ndata: {\"type\":\"widget.ui_refreshed\",\"widget_id\":\"w1\",\"revision\":2,\"widget\":{\"id\":\"w1\",\"space_id\":\"sp_1\",\"kind\":\"custom_ui\",\"title\":\"Slack\",\"sort_order\":0,\"revision\":2,\"view_rev\":1,\"ui_payload\":{\"version\":5,\"view\":{\"children\":[{\"type\":\"text\",\"text\":\"Fresh projected Slack\"}]}}}}\n\n"
+  let _ = h.stream_push(hl_events, sse_ui_refreshed)
+  let sse_higher_view_rev = "event: layout_changed\ndata: {\"type\":\"widget.updated\",\"widget_id\":\"w2\",\"revision\":2,\"widget\":{\"id\":\"w2\",\"space_id\":\"sp_1\",\"kind\":\"custom_ui\",\"title\":\"Brief\",\"sort_order\":1,\"revision\":2,\"view_rev\":2,\"ui_payload\":{\"version\":5,\"view\":{\"children\":[{\"type\":\"text\",\"text\":\"Fresh Brief v2\"}]}}}}\n\n"
+  let _ = h.stream_push(hl_events, sse_higher_view_rev)
+
+  // Now the slower, earlier-sampled GET /home/layout arrives with stale revision=2, view_rev=1 payloads.
+  let stale_layout = "{\"revision\":2,\"spaces\":[{\"id\":\"sp_1\",\"name\":\"Home\",\"is_default\":true,\"revision\":1}],\"widgets\":[{\"id\":\"w1\",\"space_id\":\"sp_1\",\"kind\":\"custom_ui\",\"title\":\"Slack\",\"sort_order\":0,\"revision\":2,\"view_rev\":1,\"ui_payload\":{\"version\":5,\"view\":{\"children\":[{\"type\":\"text\",\"text\":\"Stale projected Slack\"}]}}},{\"id\":\"w2\",\"space_id\":\"sp_1\",\"kind\":\"custom_ui\",\"title\":\"Brief\",\"sort_order\":1,\"revision\":2,\"view_rev\":1,\"ui_payload\":{\"version\":5,\"view\":{\"children\":[{\"type\":\"text\",\"text\":\"Stale Brief v1\"}]}}}]}"
+  debug_assert(h.respond("GET", "/v1/comma/workspaces/ws_1/home/layout", 200, stale_layout), "slow GET /home/layout answered")
+  match h.core.home_layout().rows {
+    Some(rows) => {
+      let mut w1_ui = ""
+      let mut w2_ui = ""
+      let mut w2_vrev = 0L
+      for w in rows.widgets {
+        if w.id == "w1" { w1_ui = w.ui }
+        if w.id == "w2" {
+          w2_ui = w.ui
+          w2_vrev = w.view_rev
+        }
+      }
+      debug_assert(w1_ui.contains("Fresh projected Slack"), "same-revision SSE widget.ui_refreshed must not regress: " + w1_ui)
+      debug_assert(w2_vrev == 2L && w2_ui.contains("Fresh Brief v2"), "same-revision higher view_rev must not regress: " + w2_ui)
+    }
+    None => abort("expected rows")
+  }
+}
+
+test "home layout: reorder 422 and patch 409 roll back layout while preserving in-flight SSE widget.ui_refreshed on w2" {
+  let h = hl_open()
+  let snap_v2 = "event: snapshot\ndata: {\"revision\":2,\"spaces\":[{\"id\":\"sp_1\",\"name\":\"Home\",\"is_default\":true,\"revision\":1}],\"widgets\":[{\"id\":\"w1\",\"space_id\":\"sp_1\",\"kind\":\"custom_ui\",\"size\":\"large\",\"title\":\"W1 Local\",\"sort_order\":0,\"revision\":2,\"view_rev\":1},{\"id\":\"w2\",\"space_id\":\"sp_1\",\"kind\":\"custom_ui\",\"size\":\"large\",\"title\":\"Slack\",\"sort_order\":1,\"revision\":2,\"view_rev\":1,\"ui_payload\":{\"version\":5,\"view\":{\"children\":[{\"type\":\"text\",\"text\":\"Old Slack\"}]}}}]}\n\n"
+  let _ = h.stream_push(hl_events, snap_v2)
+
+  // Case 1: POST widgets/reorder gets 422 -> triggers GET /home/layout reconcile.
+  hl_queue(h, comma_protocol::HomeRequest::{ verb: "POST", tail: "widgets/reorder", body: "{\"items\":[{\"id\":\"w1\",\"space_id\":\"sp_1\",\"size\":\"small\",\"sort_order\":1}]}" })
+  debug_assert(h.respond("POST", "/v1/comma/workspaces/ws_1/home/widgets/reorder", 422, "{\"error\":\"widget_limit_reached\"}"), "reorder 422 refused")
+  debug_assert(hl_waiting(h) == "GET layout", "reorder reconcile GET in flight")
+
+  // While GET is in flight, SSE pushes a fresh same-revision projection for unrelated Slack card w2.
+  let sse_w2 = "event: layout_changed\ndata: {\"type\":\"widget.ui_refreshed\",\"widget_id\":\"w2\",\"revision\":2,\"widget\":{\"id\":\"w2\",\"space_id\":\"sp_1\",\"kind\":\"custom_ui\",\"size\":\"large\",\"title\":\"Slack Live\",\"sort_order\":1,\"revision\":2,\"view_rev\":1,\"ui_ref\":\"ui_slack_live\",\"ui_payload\":{\"version\":5,\"view\":{\"children\":[{\"type\":\"text\",\"text\":\"Fresh Slack SSE\"}]}}}}\n\n"
+  let _ = h.stream_push(hl_events, sse_w2)
+
+  // Server reconcile snapshot carries authoritative layout for w1/w2 and an earlier stale payload for w2.
+  let reorder_snap = "{\"revision\":2,\"spaces\":[{\"id\":\"sp_1\",\"name\":\"Home\",\"is_default\":true,\"revision\":1}],\"widgets\":[{\"id\":\"w1\",\"space_id\":\"sp_1\",\"kind\":\"custom_ui\",\"size\":\"large\",\"title\":\"W1 Server\",\"sort_order\":0,\"revision\":2,\"view_rev\":1},{\"id\":\"w2\",\"space_id\":\"sp_1\",\"kind\":\"custom_ui\",\"size\":\"large\",\"title\":\"Slack\",\"sort_order\":1,\"revision\":2,\"view_rev\":1,\"ui_ref\":\"ui_slack_old\",\"ui_payload\":{\"version\":5,\"view\":{\"children\":[{\"type\":\"text\",\"text\":\"Old Slack\"}]}}}]}"
+  debug_assert(h.respond("GET", "/v1/comma/workspaces/ws_1/home/layout", 200, reorder_snap), "reorder reconcile answered")
+  match h.core.home_layout().rows {
+    Some(rows) => {
+      let mut w1_ok = false
+      let mut w2_ok = false
+      for w in rows.widgets {
+        if w.id == "w1" { w1_ok = w.size == "large" && w.sort_order == 0 && w.title == "W1 Server" }
+        if w.id == "w2" { w2_ok = w.title == "Slack Live" && w.ui_ref == "ui_slack_live" && w.ui.contains("Fresh Slack SSE") }
+      }
+      debug_assert(w1_ok, "reorder 422 rolled w1 back to server snapshot")
+      debug_assert(w2_ok, "reorder 422 preserved in-flight widget.ui_refreshed projection on w2")
+    }
+    None => abort("expected rows after reorder reconcile")
+  }
+
+  // Case 2: Single-widget PATCH 409 conflict on w1 rolls w1 back while preserving w2's fresh widget.ui_refreshed.
+  hl_queue(h, hl_patch("widgets/w1", "{\"title\":\"W1 Bad Local\"}"))
+  debug_assert(h.respond("PATCH", "/v1/comma/workspaces/ws_1/home/widgets/w1", 409, "{\"error\":\"conflict\"}"), "w1 409 conflict")
+  debug_assert(hl_waiting(h) == "GET layout", "conflict reconcile GET in flight")
+
+  let sse_w2_b = "event: layout_changed\ndata: {\"type\":\"widget.ui_refreshed\",\"widget_id\":\"w2\",\"revision\":2,\"widget\":{\"id\":\"w2\",\"space_id\":\"sp_1\",\"kind\":\"custom_ui\",\"size\":\"large\",\"title\":\"Slack Live 2\",\"sort_order\":1,\"revision\":2,\"view_rev\":1,\"ui_ref\":\"ui_slack_live_2\",\"ui_payload\":{\"version\":5,\"view\":{\"children\":[{\"type\":\"text\",\"text\":\"Fresh Slack SSE 2\"}]}}}}\n\n"
+  let _ = h.stream_push(hl_events, sse_w2_b)
+  let sse_w1 = "event: layout_changed\ndata: {\"type\":\"widget.updated\",\"widget_id\":\"w1\",\"revision\":2,\"widget\":{\"id\":\"w1\",\"space_id\":\"sp_1\",\"kind\":\"custom_ui\",\"size\":\"small\",\"title\":\"W1 Stale Local\",\"sort_order\":0,\"revision\":2,\"view_rev\":1}}\n\n"
+  let _ = h.stream_push(hl_events, sse_w1)
+
+  let patch_snap = "{\"revision\":2,\"spaces\":[{\"id\":\"sp_1\",\"name\":\"Home\",\"is_default\":true,\"revision\":1}],\"widgets\":[{\"id\":\"w1\",\"space_id\":\"sp_1\",\"kind\":\"custom_ui\",\"size\":\"large\",\"title\":\"W1 Server 2\",\"sort_order\":0,\"revision\":2,\"view_rev\":1},{\"id\":\"w2\",\"space_id\":\"sp_1\",\"kind\":\"custom_ui\",\"size\":\"large\",\"title\":\"Slack\",\"sort_order\":1,\"revision\":2,\"view_rev\":1,\"ui_ref\":\"ui_slack_old\",\"ui_payload\":{\"version\":5,\"view\":{\"children\":[{\"type\":\"text\",\"text\":\"Old Slack\"}]}}}]}"
+  debug_assert(h.respond("GET", "/v1/comma/workspaces/ws_1/home/layout", 200, patch_snap), "patch conflict reconcile answered")
+  match h.core.home_layout().rows {
+    Some(rows) => {
+      let mut w1_ok = false
+      let mut w2_ok = false
+      for w in rows.widgets {
+        if w.id == "w1" { w1_ok = w.size == "large" && w.title == "W1 Server 2" }
+        if w.id == "w2" { w2_ok = w.title == "Slack Live 2" && w.ui_ref == "ui_slack_live_2" && w.ui.contains("Fresh Slack SSE 2") }
+      }
+      debug_assert(w1_ok, "PATCH 409 rolled w1 back to server snapshot")
+      debug_assert(w2_ok, "PATCH 409 kept fresher SSE projection on w2")
+    }
+    None => abort("expected rows after patch conflict reconcile")
+  }
+}
+
+test "home layout: payloadless SSE widget.refresh_settled during reconcile does not block fresh GET /home/layout projection" {
+  let h = hl_open()
+  let snap_v2 = "event: snapshot\ndata: {\"revision\":2,\"spaces\":[{\"id\":\"sp_1\",\"name\":\"Home\",\"is_default\":true,\"revision\":1}],\"widgets\":[{\"id\":\"w1\",\"space_id\":\"sp_1\",\"kind\":\"custom_ui\",\"title\":\"Slack\",\"sort_order\":0,\"revision\":2,\"view_rev\":1,\"ui_payload\":{\"version\":5,\"view\":{\"children\":[{\"type\":\"text\",\"text\":\"Old Slack\"}]}}}]}\n\n"
+  let _ = h.stream_push(hl_events, snap_v2)
+
+  // Refresh times out -> GET /home/layout in flight.
+  h.cmd(CoreCmd::HomeLayout(HomeLayoutCmd::Refresh("w1")))
+  debug_assert(h.respond("POST", "/v1/comma/workspaces/ws_1/home/widgets/w1/refresh", 202, "{\"status\":\"queued\",\"mode\":\"background\",\"deduped\":false,\"widget_id\":\"w1\"}"), "POST refresh 202")
+  h.advance(WIDGET_REFRESH_TIMEOUT_MS)
+  debug_assert(hl_waiting(h) == "GET layout", "fallback GET in flight")
+
+  // Payloadless widget.refresh_settled arrives while GET is in flight: must NOT mark old local w1 as SSE-fresh.
+  let settled_ev = "event: layout_changed\ndata: {\"type\":\"widget.refresh_settled\",\"workspace_id\":\"ws_1\",\"widget_id\":\"w1\",\"outcome\":\"settled\"}\n\n"
+  let _ = h.stream_push(hl_events, settled_ev)
+
+  // GET /home/layout returns same revision=2, view_rev=1 but with fresh projected ui_payload: must apply cleanly!
+  let fresh_snap = "{\"revision\":2,\"spaces\":[{\"id\":\"sp_1\",\"name\":\"Home\",\"is_default\":true,\"revision\":1}],\"widgets\":[{\"id\":\"w1\",\"space_id\":\"sp_1\",\"kind\":\"custom_ui\",\"title\":\"Slack\",\"sort_order\":0,\"revision\":2,\"view_rev\":1,\"ui_payload\":{\"version\":5,\"view\":{\"children\":[{\"type\":\"text\",\"text\":\"New GET Projected Slack\"}]}}}]}"
+  debug_assert(h.respond("GET", "/v1/comma/workspaces/ws_1/home/layout", 200, fresh_snap), "fallback GET answered")
+  match h.core.home_layout().rows {
+    Some(rows) => debug_assert(rows.widgets[0].ui.contains("New GET Projected Slack"), "fresh GET projection not blocked by widget.refresh_settled: " + rows.widgets[0].ui)
+    None => abort("expected rows")
+  }
+}
+
+test "home layout: /home/* requests carry Accept-Language and stale-locale GET preserves zh-CN trailing reconcile and cache" {
+  let h = FakeHost::new(test_host_info())
+  h.start()
+  h.cmd(CoreCmd::RequestEmailCode("lin@example.com"))
+  debug_assert(h.respond("POST", "/v1/comma/auth/email/login", 200, "{\"challenge_id\":\"ch_1\",\"expires_in\":600}"), "login")
+  h.cmd(CoreCmd::VerifyEmailCode("123456"))
+  debug_assert(h.respond("POST", "/v1/comma/auth/email/verify", 200, session_json("s_1", "bearer-1")), "verify")
+  debug_assert(h.respond("GET", "/v1/comma/me/profile", 200, "{\"id\":\"u_1\",\"email\":\"lin@example.com\",\"name\":\"Lin\"}"), "profile without locale")
+  debug_assert(h.respond("GET", "/v1/comma/workspaces", 200, WORKSPACES), "workspaces")
+  debug_assert(h.respond("POST", "/v1/comma/me/bootstrap", 200, BOOTSTRAP), "bootstrap")
+  h.cmd(CoreCmd::HomeLayout(HomeLayoutCmd::Open))
+  debug_assert(h.stream_accept(hl_events, 200, ""), "one stream")
+  let _ = h.stream_push(hl_events, hl_snapshot)
+  debug_assert(match h.core.profile() { Some(p) => p.locale is None; None => false }, "profile loaded with locale == None")
+  h.cmd(CoreCmd::SetPageLocale("en"))
+  let snap_en = "event: snapshot\ndata: {\"revision\":1,\"spaces\":[{\"id\":\"sp_1\",\"name\":\"Home\",\"is_default\":true,\"revision\":1}],\"widgets\":[{\"id\":\"w1\",\"space_id\":\"sp_1\",\"kind\":\"custom_ui\",\"title\":\"Brief EN\",\"sort_order\":0,\"revision\":1,\"view_rev\":1},{\"id\":\"w2\",\"space_id\":\"sp_1\",\"kind\":\"custom_ui\",\"title\":\"Inbox EN\",\"sort_order\":1,\"revision\":1,\"view_rev\":1}]}\n\n"
+  let _ = h.stream_push(hl_events, snap_en)
+
+  let has_waiting_header = fn(method : String, path : String, lang : String) -> Bool {
+    for w in h.waiting() {
+      if w.req.method == method && w.req.path == path && w.req.headers.contains(("accept-language", lang)) {
+        return true
+      }
+    }
+    false
+  }
+
+  // Under locale "en", w1 times out at t=48s -> GET /home/layout #1 carries Accept-Language: en.
+  h.cmd(CoreCmd::HomeLayout(HomeLayoutCmd::Refresh("w1")))
+  debug_assert(has_waiting_header("POST", "/v1/comma/workspaces/ws_1/home/widgets/w1/refresh", "en"), "w1 refresh sends Accept-Language: en")
+  debug_assert(h.respond("POST", "/v1/comma/workspaces/ws_1/home/widgets/w1/refresh", 202, "{\"status\":\"queued\",\"mode\":\"background\",\"deduped\":false,\"widget_id\":\"w1\"}"), "POST w1 202")
+  h.advance(WIDGET_REFRESH_TIMEOUT_MS)
+  debug_assert(hl_waiting(h) == "GET layout", "en GET #1 in flight")
+  debug_assert(has_waiting_header("GET", "/v1/comma/workspaces/ws_1/home/layout", "en"), "GET #1 carries Accept-Language: en")
+
+  // Switch page locale to "zh-CN" while en GET #1 is still in flight; accept new localized stream.
+  h.cmd(CoreCmd::SetPageLocale("zh-CN"))
+  debug_assert(h.stream_accept(hl_events, 200, ""), "zh-CN stream accepted")
+  let snap_zh = "event: snapshot\ndata: {\"revision\":1,\"spaces\":[{\"id\":\"sp_1\",\"name\":\"首页\",\"is_default\":true,\"revision\":1}],\"widgets\":[{\"id\":\"w1\",\"space_id\":\"sp_1\",\"kind\":\"custom_ui\",\"title\":\"简报\",\"sort_order\":0,\"revision\":1,\"view_rev\":1},{\"id\":\"w2\",\"space_id\":\"sp_1\",\"kind\":\"custom_ui\",\"title\":\"收件箱\",\"sort_order\":1,\"revision\":1,\"view_rev\":1}]}\n\n"
+  let _ = h.stream_push(hl_events, snap_zh)
+
+  // Under the new locale "zh-CN", w2 starts refresh (deduped 2s remaining so it times out while old en GET #1 is still
+  // in flight before its HTTP request timeout) -> queues reconcile_pending under the new locale.
+  h.cmd(CoreCmd::HomeLayout(HomeLayoutCmd::Refresh("w2")))
+  debug_assert(has_waiting_header("POST", "/v1/comma/workspaces/ws_1/home/widgets/w2/refresh", "zh-CN"), "w2 refresh sends Accept-Language: zh-CN")
+  debug_assert(h.respond("POST", "/v1/comma/workspaces/ws_1/home/widgets/w2/refresh", 202, "{\"status\":\"in_progress\",\"mode\":\"background\",\"deduped\":true,\"widget_id\":\"w2\",\"remaining_ms\":2000}"), "POST w2 202")
+  h.advance(2000L)
+  debug_assert(h.core.home_rows.reconcile_pending, "new-locale timeout queued reconcile_pending")
+
+  // Now the old en GET #1 finally responds: its stale-locale body is discarded, AND trailing GET #2 fires with Accept-Language: zh-CN!
+  let stale_en_reply = "{\"revision\":1,\"spaces\":[{\"id\":\"sp_1\",\"name\":\"Home\",\"is_default\":true,\"revision\":1}],\"widgets\":[{\"id\":\"w1\",\"space_id\":\"sp_1\",\"kind\":\"custom_ui\",\"title\":\"Stale EN\",\"sort_order\":0,\"revision\":1,\"view_rev\":1},{\"id\":\"w2\",\"space_id\":\"sp_1\",\"kind\":\"custom_ui\",\"title\":\"Stale Inbox EN\",\"sort_order\":1,\"revision\":1,\"view_rev\":1}]}"
+  debug_assert(h.respond("GET", "/v1/comma/workspaces/ws_1/home/layout", 200, stale_en_reply), "old en GET #1 answered")
+  debug_assert(hl_waiting(h) == "GET layout", "new-locale trailing GET #2 fired after stale-locale reply")
+  debug_assert(has_waiting_header("GET", "/v1/comma/workspaces/ws_1/home/layout", "zh-CN"), "trailing GET #2 carries Accept-Language: zh-CN")
+
+  let fresh_zh_reply = "{\"revision\":2,\"spaces\":[{\"id\":\"sp_1\",\"name\":\"首页\",\"is_default\":true,\"revision\":1}],\"widgets\":[{\"id\":\"w1\",\"space_id\":\"sp_1\",\"kind\":\"custom_ui\",\"title\":\"简报\",\"sort_order\":0,\"revision\":1,\"view_rev\":1},{\"id\":\"w2\",\"space_id\":\"sp_1\",\"kind\":\"custom_ui\",\"title\":\"收件箱新版\",\"sort_order\":1,\"revision\":2,\"view_rev\":2}]}"
+  debug_assert(h.respond("GET", "/v1/comma/workspaces/ws_1/home/layout", 200, fresh_zh_reply), "zh-CN GET #2 answered")
+  match h.core.home_layout().rows {
+    Some(rows) => {
+      let mut w2_title = ""
+      for w in rows.widgets {
+        if w.id == "w2" { w2_title = w.title }
+      }
+      debug_assert(w2_title == "收件箱新版", "zh-CN trailing reconcile updated w2: " + w2_title)
+    }
+    None => abort("expected rows")
+  }
+  match h.core.snapshot(home_layout_key("ws_1", "zh-CN")) {
+    Some(cached) =>
+      match comma_protocol::decode_home_layout(cached) {
+        Some(cached_rows) => {
+          let mut cached_w2 = ""
+          for w in cached_rows.widgets {
+            if w.id == "w2" { cached_w2 = w.title }
+          }
+          debug_assert(cached_w2 == "收件箱新版", "zh-CN snapshot cache stores localized layout: " + cached_w2)
+        }
+        None => abort("expected decodable zh-CN cached layout")
+      }
+    None => abort("expected zh-CN snapshot cache entry")
+  }
+  hl_queue(h, hl_patch("widgets/w2", "{\"title\":\"收件箱已改\"}"))
+  debug_assert(has_waiting_header("PATCH", "/v1/comma/workspaces/ws_1/home/widgets/w2", "zh-CN"), "home write sends Accept-Language: zh-CN")
+}

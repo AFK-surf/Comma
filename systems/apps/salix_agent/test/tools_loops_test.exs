@@ -533,6 +533,7 @@ defmodule SalixAgent.Tools.LoopsTest do
     @wake_a "loop:lop1_t:run-a"
     @wake_b "loop:lop1_t:run-b"
     @human "msg_human_1"
+    @router_msg "msg_router_1"
     @lifecycle "loop:lop1_t:lifecycle:paused"
 
     test "only a Worker sees it, and a Loop program cannot call it" do
@@ -568,6 +569,15 @@ defmodule SalixAgent.Tools.LoopsTest do
       # A retry after a lost response records again.
       assert %{"seq" => 7} = Jason.decode!(LoopTools.quiet(%{}, quiet_ctx))
       assert_received {:loop_quiet, _loop, _agent, _session, [@wake_a]}
+
+      # A signed internal system nudge in the same Task is forwarded to the Task owner.
+      nudge_ctx = cmft(ctx, ["msg_nudge_1"], ["msg_nudge_1"])
+
+      assert %{"status" => "quiet", "conversation_id" => "cnv_task", "seq" => 7} =
+               Jason.decode!(LoopTools.quiet(%{}, nudge_ctx))
+
+      assert_received {:loop_quiet, %{"group_id" => "grp_t", "conversation_id" => "cnv_task"},
+                       ^agent_id, ^session_id, ["msg_nudge_1"]}
     end
 
     test "refuses every call that is not only signed run wakes of one Task", %{ctx: ctx} do
@@ -581,6 +591,9 @@ defmodule SalixAgent.Tools.LoopsTest do
         Map.put(signed, :source_message_ids_truncated, true),
         cmft(ctx, [@human, @wake_b], [@wake_b]),
         cmft(ctx, [@wake_a, @human], [@wake_a]),
+        cmft(ctx, [@router_msg], [@router_msg]),
+        cmft(ctx, [@wake_a, @router_msg], [@wake_a]),
+        cmft(ctx, [@router_msg, @wake_b], [@wake_b]),
         cmft(ctx, [@wake_a, @lifecycle], [@wake_a]),
         cmft(ctx, [@lifecycle], [@lifecycle]),
         # A reminder's token with an old wake in `_meta`.
@@ -619,9 +632,28 @@ defmodule SalixAgent.Tools.LoopsTest do
             "agent_group_id" => "grp_t"
           }
 
+        "msg_nudge" <> _ ->
+          %{
+            "provider" => "internal",
+            "source_actor_type" => "system",
+            "conversation_kind" => "agent_task",
+            "conversation_id" => "cnv_task",
+            "agent_group_id" => "grp_t"
+          }
+
+        "msg_router" <> _ ->
+          %{
+            "provider" => "internal",
+            "source_actor_type" => "agent",
+            "conversation_kind" => "agent_task",
+            "conversation_id" => "cnv_task",
+            "agent_group_id" => "grp_t"
+          }
+
         _person ->
           %{
             "provider" => "internal",
+            "source_actor_type" => "user",
             "conversation_kind" => "agent_task",
             "conversation_id" => "cnv_task",
             "agent_group_id" => "grp_t"

@@ -1420,26 +1420,49 @@ defmodule SalixIM.StationTaskWatch do
         quiet =
           get_in(task, ["metadata", TaskWorkerWatch.quiet_key(), state.worker_participant_id])
 
-        if Conversations.preset_reflection_task?(task) and is_integer(quiet) and quiet >= epoch and
-             quiet_wakes_only?(messages, state), do: :quiet, else: decision
+        if is_integer(quiet) and quiet >= epoch and quiet_wakes_only?(messages, state) and
+             not open_worker_obligation?(messages, state, quiet),
+           do: :quiet,
+           else: decision
 
       decision ->
         decision
     end
   end
 
+  defp open_worker_obligation?(messages, state, quiet) do
+    run_ended_seq = Map.get(state, :run_ended_seq)
+    messages = TaskConversationInput.run_messages(messages, run_ended_seq)
+
+    (Map.get(state, :worker_obligations) || %{})
+    |> TaskConversationInput.run_obligations(run_ended_seq)
+    |> active_worker_obligations(state_worker_pids(state))
+    |> Enum.any?(fn {pid, %{"seq" => ob_seq}} ->
+      is_integer(ob_seq) and ob_seq > 0 and
+        case Enum.find(messages, &(seq(&1) == ob_seq)) do
+          %{} = ob_msg -> not (TaskWorkerWatch.quiet_wake?(ob_msg) and ob_seq <= quiet)
+          nil -> true
+        end and
+        not Enum.any?(messages, fn m ->
+          m["participant_id"] == pid and reply_clears_obligation?(m, ob_seq, state)
+        end)
+    end)
+  end
+
   # A quiet Loop run must never answer an outstanding human or Router request.
   defp quiet_wakes_only?(messages, state) do
-    floor =
-      Enum.reduce(messages, Map.get(state, :run_ended_seq) || 0, fn m, acc ->
-        if worker_reply?(m, state) or
-             TaskWorkerWatch.stopped_for_worker?(m, state.worker_participant_id),
-           do: max(seq(m), acc),
-           else: acc
-      end)
-
+    floor = settled_floor(messages, state)
     open = Enum.filter(messages, &(seq(&1) > floor and delegation?(&1, state)))
     open != [] and Enum.all?(open, &TaskWorkerWatch.quiet_wake?/1)
+  end
+
+  defp settled_floor(messages, state) do
+    Enum.reduce(messages, Map.get(state, :run_ended_seq) || 0, fn m, acc ->
+      if worker_reply?(m, state) or
+           TaskWorkerWatch.stopped_for_worker?(m, state.worker_participant_id),
+         do: max(seq(m), acc),
+         else: acc
+    end)
   end
 
   defp preset_run?(state, messages),
@@ -1630,7 +1653,7 @@ defmodule SalixIM.StationTaskWatch do
         tell(state, :idle_no_reply, "stopped_after_reminder", standing, session, age)
 
       true ->
-        nudge(state, session)
+        nudge(state, session, messages)
     end
   end
 
@@ -1702,8 +1725,15 @@ defmodule SalixIM.StationTaskWatch do
   defp blocking_failure?(text) when is_binary(text), do: Regex.match?(@blocking_failure, text)
   defp blocking_failure?(_text), do: false
 
-  defp nudge(%{pending: pending} = state, session) do
+  defp nudge(%{pending: pending} = state, session, messages) do
     epoch = pending.epoch
+
+    quiet_only? =
+      quiet_wakes_only?(messages, state) and
+        case messages do
+          [first | _] -> seq(first) <= settled_floor(messages, state) + 1
+          [] -> false
+        end
 
     result =
       TaskWorkerWatch.send_watch_message(
@@ -1711,7 +1741,7 @@ defmodule SalixIM.StationTaskWatch do
         state.worker_participant_id,
         "task-worker-watch:nudge:#{epoch}",
         TaskWorkerWatch.nudge_type(),
-        TaskWorkerWatch.nudge_content(nil),
+        TaskWorkerWatch.nudge_content(nil, quiet_wakes_only?: quiet_only?),
         %{"epoch_seq" => epoch, "issue" => nil, "station_state" => Atom.to_string(session.state)},
         reply_to_message_id: Map.get(pending, :message_id)
       )

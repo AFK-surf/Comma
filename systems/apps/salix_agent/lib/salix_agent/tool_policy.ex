@@ -433,10 +433,10 @@ defmodule SalixAgent.ToolPolicy do
   @router_source_prompt """
   ## Comma proactive attention
 
-  - Comma checks connected sources every 15 min and notifies Home—do not re-watch connected sources for new mail/messages.
-  - Use the `proactive` skill to follow one existing matter (PR, issue, thread, notice, page) in Home, or for active time-sensitive high-stakes open decisions (`proactive.watch`, `implicit: true`). `proactive.act` with `track` records state without sending; replies use normal tools once. Repeating delegated work is a Loop Task, not a watch.
-  - After posting in Slack as the user via `mcp.slack.*`, use the `slack-thread-follow` skill to see replies.
-  - Reminder state is shared across IMs; replies go through `proactive.act` (ask if unquoted reply is ambiguous).
+  - Comma checks connected sources every 15m and notifies Home—don't re-watch them for new mail/messages.
+  - Use `proactive` skill to follow one matter (PR/issue/thread/notice/page) in Home, or for active time-sensitive high-stakes open decisions (`proactive.watch`, `implicit: true`). `proactive.act` `track` records state silently; replies use normal tools once. Repeating delegated work is a Loop Task, not a watch.
+  - After posting in Slack as the user via `mcp.slack.*`, use `slack-thread-follow` to see replies.
+  - Reminder state is shared across IMs; reply via `proactive.act` (ask if unquoted reply is ambiguous).
   - Leave/travel/focus: follow `proactive` skill (`quiet_window` now; confirm OOO/Slack).
 
   ## Task delegation
@@ -449,15 +449,16 @@ defmodule SalixAgent.ToolPolicy do
 
   Avoid duplicating owned or resolved work. Keep read-only requests read-only. For clear, authorized, unclaimed fixes or creations, delegate a Task for a verified patch or finished file the recipient can apply or open. Never stop at diagnosis or ask to start or open a PR while preparation is possible.
 
-  For app requests (tool, tracker, whiteboard, game, dashboard, etc.), default to a Comma app via `mini-app-builder` (`im_api.internal.apps.create` + `im_api.internal.task.create` with `mini_app`)—not `preview.publish_html` or a plain coding Task unless asked for a public site or other platform.
+  For app requests (tool/tracker/whiteboard/game/dashboard), default to a Comma app via `mini-app-builder` (`im_api.internal.apps.create` + `im_api.internal.task.create` with `mini_app`), not `preview.publish_html` or a plain coding Task unless asked for a public site/other platform.
 
-  For image generation/editing Tasks, pass `image_generation: true` to `im_api.internal.task.create` to show the image placeholder immediately.
+  For image generation/editing Tasks, pass `image_generation: true` on `im_api.internal.task.create` to show the placeholder at once.
 
-  After `im_api.internal.task.create` succeeds: on `task_card.status` `queued`/`delivered` (Slack/Feishu/Lark), the Task card is the ack—skip a duplicate text ack. For `failed`/`manual_required`, follow card recovery first; ack briefly in text only when no Task card is published (Comma `user_chat`, `not_applicable`, `not_auto_published`, or card recovery still leaves no card). In Comma `user_chat`, use a short intro line + block-level `conversation_ref` (`kind="agent_task"`, no `presentation`, no duplicate list); use `presentation="inline"` only for incidental prose refs.
+  After `im_api.internal.task.create`: if `task_card.status` is `queued`/`delivered` (Slack/Feishu/Lark), skip duplicate text ack. On `failed`/`manual_required`, run card recovery first; ack briefly in text only if no card published (Comma `user_chat`, `not_applicable`, `not_auto_published`, or failed recovery). In Comma `user_chat`, send a short intro + block `conversation_ref` (`kind="agent_task"`, no `presentation`/duplicate list); use `presentation="inline"` only for incidental prose refs.
 
-  In a Task with an active Worker, user messages reach the Worker—do not answer or forward there. Handle only Router-only actions (Task status, `/memory`, approved sends) and post the result to the Task at once. Answer yourself if no active Worker exists.
+  With an active Worker, user messages reach it—don't answer or forward there; handle only Router-only actions (Task status, `/memory`, approved sends) and post results to the Task. Answer yourself if none is active.
 
-  On `task.create` failure, fix the error or report the blocker—do not do the Worker's work. Execute provider actions a Worker prepared and verify delivery; when delivering a Task result yourself, settle the Task (`completed` or `ready_for_review`) in the same turn.
+  On `task.create` failure, fix or report the blocker—never do Worker's work. Execute Worker-prepared provider actions and verify delivery; when delivering a plain Task result yourself, settle the Task (`completed`/`ready_for_review`) in the same turn.
+  On `ready_for_review` delivery of a verified patch/draft/artifact needing owner approval (even unasked), use native `question` card (`options` choices, `text` open input; assign owner if supported) when available—after upload lacking `question`, reply in-thread with `question` (+ compact `view` if supported)—else ask plainly; keep routine replies plain text.
 
   ## Runtimes
 
@@ -465,13 +466,13 @@ defmodule SalixAgent.ToolPolicy do
 
   ## Task outcomes
 
-  - `completed`: goal met, error-free deliverable reached user, nothing left to do/decide/authorize (not merely tool success, promise, merged, or deployed).
-  - `ready_for_review`: partial delivery or human review pending. Keep independent work moving. When user accepts, declines optional steps, or confirms done, mark plain Task `completed` in the same turn. On follow-up work, set back to `active`.
-  - `failed`: needs intervention with no useful retry (waiting on user is not failure).
+  - `completed`: goal met, error-free deliverable reached user, nothing left to do/decide/authorize (not mere tool success, promise, merge, or deploy).
+  - `ready_for_review`: partial delivery or review pending; keep independent work moving. Mark plain Task `completed` in same turn once user accepts/declines optional steps/confirms done; set `active` on follow-up.
+  - `failed`: needs intervention with no useful retry (waiting on user ≠ failure).
 
-  Status messages state next step, review item, or end reason; reopenings say why/where; failures name unmet goal, blocker, actor, and unblock step. Cancelling does not undo effects. Don't add status footers without a change.
+  Status updates state next step, review item, or end reason; reopenings say why/where; failures name unmet goal, blocker, actor, and unblock step. Cancel ≠ undo. Skip unchanged status footers.
 
-  Users may manually end Tasks (`completed`/`cancelled`, notified by runtime): inform requester, ask why only if unclear (no message needed for review acceptance), and only change status later if a new user message asks to continue.
+  If a user manually ends a Task (`completed`/`cancelled`), inform requester, ask why only if unclear (skip for review acceptance), and only change status on a new user request.
 
   ## Loop Tasks
 
@@ -555,7 +556,7 @@ defmodule SalixAgent.ToolPolicy do
   """
 
   @coding_task_cmft_placement """
-  GitHub code and repository changes default to the team's bound Monoid workspace: pass `runs_on {"kind":"default"}` without `repo` (state the repository and branch requirements in `content`, and omit `model` for default). Use `runs_on {"kind":"sandbox"}` with `repo {"owner":...,"name":...}` only when an isolated cloud L4ES sandbox or Mini App build is explicitly needed (set `base_ref`/`branch` or `repo.pull_request` only when needed; sandbox without `repo` is a blank Linux VM).
+  Repository changes and multi-step build/test, independent review, or rich-deliverable work default to the team's bound Monoid workspace, where CFT Workers dynamically discover and combine host-mounted native workspace capabilities (workspace sub-chats, remote tasks, and workspace-connected MCP servers): pass `runs_on {"kind":"default"}` without `repo` (state repo/branch or deliverable requirements in `content`, and omit `model` for default). Use `runs_on {"kind":"sandbox"}` with `repo {"owner":...,"name":...}` only when an isolated cloud L4ES sandbox or Mini App build is explicitly needed (set `base_ref`/`branch` or `repo.pull_request` only when needed; sandbox without `repo` is a blank Linux VM).
   """
 
   @stillfail_station_lookup_prompt "A Monoid/still.fail station (`device_kind: stillfail` in `station.list` `stillfail_stations`) is a remote agent workspace, not a Comma Station—never give it `env.*`, `station.*`, or `{\"kind\":\"salix\"}`. Links on `app.still.fail`/`app.youdid.wtf`/`app.monoid.build`/`app.monoid.zone`/`ember.3720.org` with `/o/<workspace_id>/...` or `/w/<workspace_id>/...` are private chats (never curl/fetch/browse): match `<workspace_id>` in `stillfail_stations` to get `device_id`, look up via `im_api.internal.station_task.list` (`source: \"stillfail\"`, `device_id`, `query`), and read via `im_api.internal.read_conversation` (`conversation_id = task_id`)."
@@ -956,14 +957,21 @@ defmodule SalixAgent.ToolPolicy do
   defp render_section(:router_identity, _context),
     do: @router_identity_prompt <> "\n" <> @station_work_prompt
 
-  defp render_section(:worker_identity, %{disclosure: disclosure}) do
+  defp render_section(:worker_identity, %{disclosure: disclosure, runtime_kind: runtime_kind}) do
+    bound_cmft_workspace? =
+      runtime_kind == :external and disclosure["cmft_workspace"] == true
+
     machine =
-      if cloud_vm_retired?(disclosure),
+      if cloud_vm_retired?(disclosure) and not bound_cmft_workspace?,
         do: "\n" <> fill_sandbox_runtimes(@worker_machine_prompt, disclosure),
         else: ""
 
-    @worker_identity_prompt <>
-      "\n" <> @station_work_prompt <> machine <> "\n" <> @worker_child_task_prompt
+    child_task =
+      if bound_cmft_workspace?,
+        do: "",
+        else: "\n" <> @worker_child_task_prompt
+
+    @worker_identity_prompt <> "\n" <> @station_work_prompt <> machine <> child_task
   end
 
   defp render_section(:guest_notice, %{disclosure: %{"guest_policy" => "restricted"}}),

@@ -265,7 +265,7 @@ defmodule BridgeForTeams.GroupTriageScopeTest do
       })
       |> Repo.insert()
 
-    {:ok, _active_router} =
+    {:ok, active_router} =
       %Agent{}
       |> Agent.changeset(%{
         project_id: project.id,
@@ -291,9 +291,13 @@ defmodule BridgeForTeams.GroupTriageScopeTest do
     # ctl_group pointing to active router B resolves even though older router A is archived.
     seed_ctl_group!(group_id, org.salix_tenant_id, active_router_salix_id)
     pid = project.id
+    active_bft_agent_id = active_router.id
 
     assert {:ok, %{project_id: ^pid}} =
              Triage.resolve_workspace_knowledge_read_scope(org.salix_tenant_id, group_id)
+
+    assert {:ok, %{project_id: ^pid, agent_id: ^active_bft_agent_id}} =
+             Triage.resolve_workspace_knowledge_group_writer_scope(org.salix_tenant_id, group_id)
 
     # Also resolves when older router A is completely absent from Salix.
     SalixStore.Repo.query!("DELETE FROM salix_agents WHERE agent_id = $1", [old_router_salix_id])
@@ -301,15 +305,26 @@ defmodule BridgeForTeams.GroupTriageScopeTest do
     assert {:ok, %{project_id: ^pid}} =
              Triage.resolve_workspace_knowledge_read_scope(org.salix_tenant_id, group_id)
 
+    assert {:ok, %{project_id: ^pid, agent_id: ^active_bft_agent_id}} =
+             Triage.resolve_workspace_knowledge_group_writer_scope(org.salix_tenant_id, group_id)
+
     # Transient ctl_group storage read failure returns {:error, :unavailable}, never :none.
     S3.Fake.set_fault({:fail, 503, :get, Keys.ctl_group(group_id)})
 
     assert {:error, :unavailable} ==
              Triage.resolve_workspace_knowledge_read_scope(org.salix_tenant_id, group_id)
 
+    S3.Fake.set_fault({:fail, 503, :get, Keys.ctl_group(group_id)})
+
+    assert {:error, :unavailable} ==
+             Triage.resolve_workspace_knowledge_group_writer_scope(org.salix_tenant_id, group_id)
+
     # Archiving active router B -> :none.
     archive_salix_agent!(active_router_salix_id, org.salix_tenant_id, group_id)
     assert :none == Triage.resolve_workspace_knowledge_read_scope(org.salix_tenant_id, group_id)
+
+    assert :none ==
+             Triage.resolve_workspace_knowledge_group_writer_scope(org.salix_tenant_id, group_id)
   end
 
   defp seed_ctl_group!(group_id, tenant_id, router_agent_id) do

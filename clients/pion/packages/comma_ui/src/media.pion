@@ -386,7 +386,7 @@ fn image_toolbar(parent : view::View, card_host : view::View, c : ImageCopy, src
     // (`:hover` is the card's or the bar's, which reaches past a card smaller than it: once shown it stays while the
     // pointer is on it; not shown it takes no pointer, so what lies past the card never brings it)
     let up = signals::ref_new(false)
-    bar.reacts(fn() { let mouse = ui::pointing() == ui::Pointing::Mouse; (mouse && card_host.pointer_within(), mouse && bar.pointer_within(), card_host.focus_within()) }, fn(w : (Bool, Bool, Bool)) -> Unit {
+    bar.reacts(fn() { let mouse = ui::pointing() == ui::Pointing::Mouse; (mouse && card_host.pointed_in(), mouse && bar.pointed_in(), card_host.focus_within()) }, fn(w : (Bool, Bool, Bool)) -> Unit {
       let (on_card, on_bar, keys) = w
       let over = on_card || (on_bar && up.v)
       up.v = over || keys
@@ -408,6 +408,7 @@ fn image_toolbar(parent : view::View, card_host : view::View, c : ImageCopy, src
     let _ = bar
     .alpha(view::Live::By(seen))
     .offset(view::Live::By(fn() { (0.0, -comma_tokens::space_xs * (1.0 - seen())) }))
+    .points(view::Live::By(fn() { seen() > 0.5 }))
     .presses(view::Live::By(fn() { seen() > 0.5 }))
     // (`.chat-panel-image-action`: `size-2xl rounded-sm`, `markdown-image-hover` under a mouse, pressed to scale)
     let here = fn() { src }
@@ -618,7 +619,7 @@ fn image_card_top_right_actions(
 ) -> Unit {
   // Right-anchored overlay container (`8pt` top/right inset, `4pt` gap so Copy sits 4pt left of Whiteboard).
   // Container itself is pointer-transparent (`points = false`) so only visible buttons capture clicks.
-  let shown = fn() { !flying() && (ui::pointing() != ui::Pointing::Mouse || card_host.pointer_within() || card_host.focus_within()) }
+  let shown = fn() { !flying() && (ui::pointing() != ui::Pointing::Mouse || card_host.pointed_in() || card_host.focus_within()) }
   let _ = parent.box(fn(tray : view::View) -> Unit {
     let fade = eased_by(tray, shown, comma_tokens::ms_state_change, comma_tokens::ease_smooth_out)
     let _ = tray
@@ -2245,8 +2246,8 @@ pub fn media_player_node(
       let shown = Eased::new(0.0)
       let vol_open = signals::signal(false)
       let rate_open = signals::signal(false)
-      let pinned = fn() { vol_open.get() || rate_open.get() }
-      holder.reacts(fn() { (ui::pointing() == ui::Pointing::Finger || (ui::pointing() == ui::Pointing::Mouse && stage.pointer_within()) || pinned(), stage.focus_within()) }, fn(w : (Bool, Bool)) -> Unit {
+      let pinned = fn() { vol_open.get() || rate_open.get() || media.scrubbing() is Some(_) || (!in_window && full.get()) }
+      holder.reacts(fn() { (ui::pointing() == ui::Pointing::Finger || (ui::pointing() == ui::Pointing::Mouse && stage.pointed_in()) || pinned(), stage.focus_within()) }, fn(w : (Bool, Bool)) -> Unit {
         let (over, keys) = w
         if keys {
           shown.go(holder, 1.0, 1.0, comma_tokens::ease_surface_smooth_out)
@@ -2256,7 +2257,7 @@ pub fn media_player_node(
           shown.go(holder, 0.0, comma_tokens::ms_feedback_in, comma_tokens::ease_surface_smooth_out)
         }
       })
-      let _ = holder.alpha(view::Live::By(fn() { clamp01(shown.shown(holder)) })).offset(view::Live::By(fn() { (0.0, comma_tokens::space_lg * (1.0 - shown.shown(holder))) })).presses(view::Live::By(fn() { shown.shown(holder) > 0.5 }))
+      let _ = holder.alpha(view::Live::By(fn() { clamp01(shown.shown(holder)) })).offset(view::Live::By(fn() { (0.0, comma_tokens::space_lg * (1.0 - shown.shown(holder))) })).points(view::Live::By(fn() { shown.shown(holder) > 0.5 })).presses(view::Live::By(fn() { shown.shown(holder) > 0.5 }))
       let _ = bar(holder, in_window, vol_open, rate_open)
     })
   }
@@ -2448,7 +2449,7 @@ pub fn media_player_node(
             } else {
               let _ = stage.over(view::Live::Is(true))
             }
-            let _ = stage.radius(view::Live::Is(stage_corner)).clips(view::Live::Is(true)).ground(view::Live::By(fn() { colors().markdown_sound_video_bg_preview }))
+            let _ = stage.points(view::Live::Is(true)).radius(view::Live::Is(stage_corner)).clips(view::Live::Is(true)).ground(view::Live::By(fn() { colors().markdown_sound_video_bg_preview }))
             // (P-422: Cmd+Click on macOS / Ctrl+Click elsewhere opens full window without making plain click interactive.
             // Electron ChatPanelMedia.tsx / ChatPanelMediaPlayer.tsx:1182 also keep full window available in error state.)
             let _ = stage.box(fn(surface : view::View) -> Unit {
@@ -2494,7 +2495,7 @@ pub fn media_player_node(
                         None => true
                       }
                     }
-                    let wb_visible = fn() { stage.pointer_within() || stage.focus_within() || (is_touch() && !status().playing) }
+                    let wb_visible = fn() { (ui::pointing() == ui::Pointing::Mouse && stage.pointed_in()) || stage.focus_within() || (is_touch() && !status().playing) }
                     let wb_expanded = fn() { is_touch() || wb_wide_enough() }
                     let _ = wslot.box(fn(wt : view::View) -> Unit {
                       let wb_fade = eased_by(wt, wb_visible, comma_tokens::ms_state_change, comma_tokens::ease_smooth_out)
@@ -2744,7 +2745,7 @@ fn video_pip_inside(
     let _ = acts.over(view::Live::Is(true), edges=(None, Some(comma_tokens::space_lg), Some(comma_tokens::space_lg), None)).row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_xs)).padding(view::Live::Is((comma_tokens::space_xs, comma_tokens::space_xs, comma_tokens::space_xs, comma_tokens::space_xs)))
     apply_media_overlay_surface(acts, MediaOverlayTone::VideoOverlay, comma_tokens::radius_lg)
     let shown = Eased::new(0.0)
-    acts.reacts(fn() { (ui::pointing() == ui::Pointing::Finger || (ui::pointing() == ui::Pointing::Mouse && win.pointer_within()), win.focus_within()) }, fn(w : (Bool, Bool)) -> Unit {
+    acts.reacts(fn() { (ui::pointing() == ui::Pointing::Finger || (ui::pointing() == ui::Pointing::Mouse && win.pointed_in()), win.focus_within()) }, fn(w : (Bool, Bool)) -> Unit {
       let (over, keys) = w
       if keys {
         shown.go(acts, 1.0, 1.0, comma_tokens::ease_surface_smooth_out)
@@ -2754,7 +2755,7 @@ fn video_pip_inside(
         shown.go(acts, 0.0, comma_tokens::ms_feedback_in, comma_tokens::ease_surface_smooth_out)
       }
     })
-    let _ = acts.alpha(view::Live::By(fn() { clamp01(shown.shown(acts)) })).offset(view::Live::By(fn() { (0.0, -comma_tokens::space_lg * (1.0 - shown.shown(acts))) })).presses(view::Live::By(fn() { shown.shown(acts) > 0.5 }))
+    let _ = acts.alpha(view::Live::By(fn() { clamp01(shown.shown(acts)) })).offset(view::Live::By(fn() { (0.0, -comma_tokens::space_lg * (1.0 - shown.shown(acts))) })).points(view::Live::By(fn() { shown.shown(acts) > 0.5 })).presses(view::Live::By(fn() { shown.shown(acts) > 0.5 }))
     let ex = media_control(acts, [comma_icons::outlined_expand_45], fn() { 0 }, fn() { labels().expand }, expand, video=true)
     media_tip(layer, ex, fn() { labels().expand }, side=view::Side::Bottom)
     back_and_close(acts)

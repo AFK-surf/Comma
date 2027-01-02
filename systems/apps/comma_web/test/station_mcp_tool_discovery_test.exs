@@ -273,6 +273,7 @@ defmodule CommaWeb.StationMcpToolDiscoveryTest do
     for base_tool <- ~w(
           mcp__list
           memory__search
+          skill__create
           im_api__internal__update_conversation
           im_api__internal__send_message
           fs__read_file
@@ -288,6 +289,7 @@ defmodule CommaWeb.StationMcpToolDiscoveryTest do
     end
 
     refute "memory__search" in full_evicted
+    refute "skill__create" in full_evicted
 
     # Visible IM read tools for all 3 platforms are promoted into Tier 2.
     for read_tool <- ~w(
@@ -551,6 +553,491 @@ defmodule CommaWeb.StationMcpToolDiscoveryTest do
              "kind" => %{"type" => "string", "enum" => ["sandbox", "salix"]}
            }
   end
+
+  test "every StationMcp tools/list and catalog tool inputSchema defines every required field in properties",
+       %{org: org, project: project, router: router, station: station, token: router_token} do
+    {:ok, %{"agent_id" => worker_agent_id}} =
+      SalixAgent.AgentControl.create(
+        %{"name" => "Schema Worker", "role" => "worker", "group_id" => project.salix_group_id},
+        org.salix_tenant_id
+      )
+
+    {:ok, worker_token, _exp} =
+      CmftMcpToken.sign(%{
+        tenant_id: org.salix_tenant_id,
+        group_id: project.salix_group_id,
+        project_id: project.id,
+        agent_id: worker_agent_id,
+        cft_session_id: SalixStore.Ids.new_session_id(),
+        role: "worker",
+        station_id: station.id,
+        source_message_ids: ["src_schema_worker_1"]
+      })
+
+    SystemsRuntime.delete_env(:comma_web, :station_mcp_tools_fn)
+
+    mcp_schemas =
+      for {role_label, tok} <- [{"router", router_token}, {"worker", worker_token}] do
+        list = mcp_result!(station, tok, "tools/list", %{})
+        tools = list["tools"]
+        names = Enum.map(tools, & &1["name"])
+        assert "im_api__internal__send_message" in names, "#{role_label} missing send_message"
+        Enum.map(tools, fn t -> {"mcp:#{role_label}:#{t["name"]}", t["inputSchema"]} end)
+      end
+      |> List.flatten()
+
+    static_schemas =
+      SalixAgent.Tools.specs()
+      |> Enum.map(fn spec ->
+        name = spec["name"]
+        {"static:#{name}", spec["input_schema"] || SalixAgent.Tools.Schemas.schema(name) || %{}}
+      end)
+
+    ui_schemas = [
+      {"ui:router:false", SalixAgent.Tools.DynamicUI.router_schema(true, false)},
+      {"ui:router:true", SalixAgent.Tools.DynamicUI.router_schema(true, true)},
+      {"ui:worker:false", SalixAgent.Tools.DynamicUI.schema(true, false)},
+      {"ui:worker:true", SalixAgent.Tools.DynamicUI.schema(true, true)}
+    ]
+
+    prev_im_provider_mod = SystemsRuntime.get_env(:salix_agent, :im_provider_mod)
+
+    on_exit(fn ->
+      case prev_im_provider_mod do
+        nil -> SystemsRuntime.delete_env(:salix_agent, :im_provider_mod)
+        mod -> SystemsRuntime.put_env(:salix_agent, :im_provider_mod, mod)
+      end
+    end)
+
+    SystemsRuntime.put_env(:salix_agent, :im_provider_mod, SalixIM.Provider)
+
+    im_entries_for_role = fn role ->
+      for provider <- ["internal" | SalixIM.Provider.Manuals.external_providers()],
+          {:ok, %{} = manual} <- [SalixIM.Provider.Manuals.manual(provider)],
+          api <- List.wrap(manual["apis"]),
+          entry =
+            SalixAgent.Tools.ImRouter.builtin_help_entry(
+              "im_api." <> to_string(api["name"]),
+              %{role: role, runtime_kind: :external}
+            ),
+          not is_nil(entry) do
+        entry
+      end
+    end
+
+    router_im_entries = im_entries_for_role.("router")
+    worker_im_entries = im_entries_for_role.("worker")
+    assert router_im_entries != []
+    assert worker_im_entries != []
+
+    im_schemas =
+      Enum.map(router_im_entries, fn entry ->
+        {"im_router:router:#{entry["name"]}", entry["input_schema"]}
+      end) ++
+        Enum.map(worker_im_entries, fn entry ->
+          {"im_router:worker:#{entry["name"]}", entry["input_schema"]}
+        end)
+
+    im_param_schemas =
+      for provider <- ["internal" | SalixIM.Provider.Manuals.external_providers()],
+          {:ok, %{} = manual} <- [SalixIM.Provider.Manuals.manual(provider)],
+          api <- List.wrap(manual["apis"]),
+          is_map(api["parameters"]) do
+        props =
+          Map.new(api["parameters"], fn {k, v} ->
+            {to_string(k), if(is_map(v), do: v, else: %{})}
+          end)
+
+        {"im_params.#{api["name"]}", %{"type" => "object", "properties" => props}}
+      end
+
+    violations =
+      (mcp_schemas ++ static_schemas ++ ui_schemas ++ im_schemas ++ im_param_schemas)
+      |> Enum.flat_map(fn {tool_name, input_schema} ->
+        find_undefined_required_fields(input_schema, tool_name, [], nil, false)
+      end)
+
+    assert violations == [],
+           "Found JSON Schema nodes with required fields missing from properties:\n" <>
+             Enum.map_join(violations, "\n", fn {tool, path, missing} ->
+               "  - #{tool} at #{inspect(path)} missing required field(s) in properties: #{inspect(missing)}"
+             end)
+
+    router_ctx =
+      SalixAgent.TestSupport.with_plugin_projection(%{
+        runtime_kind: :external,
+        tenant_id: org.salix_tenant_id,
+        group_id: project.salix_group_id,
+        agent_id: router.salix_agent_id
+      })
+
+    worker_ctx =
+      SalixAgent.TestSupport.with_plugin_projection(%{
+        runtime_kind: :external,
+        tenant_id: org.salix_tenant_id,
+        group_id: project.salix_group_id,
+        agent_id: worker_agent_id
+      })
+
+    router_catalog =
+      ToolDisclosure.materialize_prepared("router", :external, router_ctx, router_im_entries, [])
+      |> Map.fetch!("tools")
+      |> Enum.filter(&(&1["callable"] == true))
+
+    worker_catalog =
+      ToolDisclosure.materialize_prepared("worker", :external, worker_ctx, worker_im_entries, [])
+      |> Map.fetch!("tools")
+      |> Enum.filter(&(&1["callable"] == true))
+
+    try do
+      SystemsRuntime.put_env(:comma_web, :station_mcp_tools_fn, fn ctx ->
+        if ctx.role == "worker", do: worker_catalog, else: router_catalog
+      end)
+
+      router_help =
+        call_json!(station, router_token, "cft_tool_help", %{
+          "names" => [
+            "im_api.internal.send_message",
+            "im_api.slack.post_stock_card",
+            "im_api.slack.post_weather_card"
+          ]
+        })
+
+      assert router_help["unavailable"] == []
+      router_by_name = Map.new(router_help["tools"], &{&1["name"], &1})
+
+      for tool <- router_help["tools"] do
+        assert find_undefined_required_fields(
+                 tool["inputSchema"],
+                 "cft_tool_help:router:#{tool["name"]}",
+                 [],
+                 nil,
+                 false
+               ) == []
+      end
+
+      assert %{
+               "type" => "string"
+             } =
+               get_in(router_by_name, [
+                 "im_api.internal.send_message",
+                 "inputSchema",
+                 "properties",
+                 "content",
+                 "items",
+                 "properties",
+                 "type"
+               ])
+
+      assert %{
+               "label" => %{"type" => "string"},
+               "value" => %{"type" => ["number", "string"]}
+             } =
+               get_in(router_by_name, [
+                 "im_api.slack.post_stock_card",
+                 "inputSchema",
+                 "properties",
+                 "price_history",
+                 "items",
+                 "properties"
+               ])
+
+      assert %{
+               "time" => %{"type" => "string"},
+               "temperature" => %{"type" => ["number", "string"]}
+             } =
+               get_in(router_by_name, [
+                 "im_api.slack.post_weather_card",
+                 "inputSchema",
+                 "properties",
+                 "hourly_forecast",
+                 "items",
+                 "properties"
+               ])
+
+      assert %{
+               "day" => %{"type" => "string"},
+               "condition" => %{"type" => "string"},
+               "high" => %{"type" => ["number", "string"]},
+               "low" => %{"type" => ["number", "string"]}
+             } =
+               get_in(router_by_name, [
+                 "im_api.slack.post_weather_card",
+                 "inputSchema",
+                 "properties",
+                 "daily_forecast",
+                 "items",
+                 "properties"
+               ])
+
+      worker_help =
+        call_json!(station, worker_token, "cft_tool_help", %{
+          "names" => ["im_api.internal.send_message"]
+        })
+
+      assert worker_help["unavailable"] == []
+      assert [worker_send] = worker_help["tools"]
+      assert worker_send["name"] == "im_api.internal.send_message"
+
+      assert find_undefined_required_fields(
+               worker_send["inputSchema"],
+               "cft_tool_help:worker:im_api.internal.send_message",
+               [],
+               nil,
+               false
+             ) == []
+
+      assert %{
+               "type" => "string"
+             } =
+               get_in(worker_send, [
+                 "inputSchema",
+                 "properties",
+                 "content",
+                 "items",
+                 "properties",
+                 "type"
+               ])
+    after
+      SystemsRuntime.delete_env(:comma_web, :station_mcp_tools_fn)
+    end
+  end
+
+  test "Worker cft_vfs_write binds internal file attachments via top-level path, image attachments via canonical file_ref, and rejects file_ref-only file blocks",
+       %{org: org, project: project, router: router, station: station} do
+    {:ok, %{"agent_id" => worker_agent_id}} =
+      SalixAgent.AgentControl.create(
+        %{"name" => "VFS Worker", "role" => "worker", "group_id" => project.salix_group_id},
+        org.salix_tenant_id
+      )
+
+    {:ok, worker_token, _exp} =
+      CmftMcpToken.sign(%{
+        tenant_id: org.salix_tenant_id,
+        group_id: project.salix_group_id,
+        project_id: project.id,
+        agent_id: worker_agent_id,
+        cft_session_id: SalixStore.Ids.new_session_id(),
+        role: "worker",
+        station_id: station.id,
+        source_message_ids: ["src_vfs_worker_1"]
+      })
+
+    SystemsRuntime.delete_env(:comma_web, :station_mcp_tools_fn)
+
+    patch_bytes = "diff --git a/x b/x\n"
+
+    assert %{
+             "path" => "/attachments/fix.patch",
+             "file_ref" => %{"environment_id" => "vfs", "path" => "/attachments/fix.patch"},
+             "size" => 19
+           } =
+             call_json!(station, worker_token, "cft_vfs_write", %{
+               "path" => "/attachments/fix.patch",
+               "content" => patch_bytes
+             })
+
+    assert %{
+             "path" => "/attachments/fix.patch",
+             "file_ref" => %{"environment_id" => "vfs", "path" => "/attachments/fix.patch"},
+             "content" => ^patch_bytes
+           } =
+             call_json!(station, worker_token, "cft_vfs_read", %{
+               "path" => "/attachments/fix.patch"
+             })
+
+    assert {:ok,
+            [
+              %{
+                "type" => "file",
+                "path" => "/attachments/fix.patch",
+                "file_name" => "fix.patch",
+                "blob_ref" => %{"uuid" => uuid}
+              } = bound_block
+            ]} =
+             SalixIM.ConversationAttachments.bind_sender_files(worker_agent_id, [
+               %{
+                 "type" => "file",
+                 "path" => "/attachments/fix.patch",
+                 "file_name" => "fix.patch"
+               }
+             ])
+
+    assert is_binary(uuid)
+
+    assert {:ok, [%{"content" => [%{"type" => "file", "path" => router_path}]}]} =
+             SalixIM.ConversationAttachments.materialize_messages(router.salix_agent_id, [
+               %{
+                 "actor_type" => "agent",
+                 "agent_id" => worker_agent_id,
+                 "message_id" => SalixStore.Ids.new_message_id(),
+                 "content" => [bound_block]
+               }
+             ])
+
+    assert {:ok, ^patch_bytes} =
+             SalixAgent.AgentWorkspace.read(router.salix_agent_id, router_path)
+
+    assert {:error, err} =
+             SalixIM.ConversationAttachments.bind_sender_files(worker_agent_id, [
+               %{
+                 "type" => "file",
+                 "file_ref" => %{"environment_id" => "vfs", "path" => "/attachments/fix.patch"},
+                 "file_name" => "fix.patch"
+               }
+             ])
+
+    assert is_binary(err)
+
+    png_bytes = <<137, 80, 78, 71, 13, 10, 26, 10, 0, 255, 254, 1>>
+
+    assert %{
+             "path" => "/attachments/chart.png",
+             "file_ref" => %{"environment_id" => "vfs", "path" => "/attachments/chart.png"},
+             "size" => 12
+           } =
+             img_write =
+             call_json!(station, worker_token, "cft_vfs_write", %{
+               "path" => "/attachments/chart.png",
+               "content" => Base.encode64(png_bytes),
+               "encoding" => "base64"
+             })
+
+    assert %{
+             "path" => "/attachments/chart.png",
+             "encoding" => "base64",
+             "file_ref" => %{"environment_id" => "vfs", "path" => "/attachments/chart.png"}
+           } =
+             img_read =
+             call_json!(station, worker_token, "cft_vfs_read", %{
+               "path" => "/attachments/chart.png"
+             })
+
+    assert Base.decode64!(img_read["content"]) == png_bytes
+
+    assert {:ok,
+            [
+              %{
+                "type" => "image",
+                "file_ref" => %{"environment_id" => "vfs", "path" => "/attachments/chart.png"},
+                "file_name" => "chart.png",
+                "blob_ref" => %{"uuid" => img_uuid}
+              } = bound_img_block
+            ]} =
+             SalixIM.ConversationAttachments.bind_sender_files(worker_agent_id, [
+               %{
+                 "type" => "image",
+                 "file_ref" => img_write["file_ref"],
+                 "file_name" => "chart.png"
+               }
+             ])
+
+    assert is_binary(img_uuid)
+
+    assert {:ok,
+            [
+              %{
+                "content" => [
+                  %{
+                    "type" => "image",
+                    "file_ref" => %{"environment_id" => "vfs", "path" => router_img_path}
+                  }
+                ]
+              }
+            ]} =
+             SalixIM.ConversationAttachments.materialize_messages(router.salix_agent_id, [
+               %{
+                 "actor_type" => "agent",
+                 "agent_id" => worker_agent_id,
+                 "message_id" => SalixStore.Ids.new_message_id(),
+                 "content" => [bound_img_block]
+               }
+             ])
+
+    assert {:ok, ^png_bytes} =
+             SalixAgent.AgentWorkspace.read(router.salix_agent_id, router_img_path)
+  end
+
+  defp find_undefined_required_fields(schema, tool_name, path, parent_props, in_combinator?)
+       when is_map(schema) do
+    own_props =
+      case Map.get(schema, "properties") do
+        %{} = props -> props
+        _ -> nil
+      end
+
+    node_violations =
+      case Map.get(schema, "required") do
+        reqs when is_list(reqs) and reqs != [] ->
+          available_props =
+            if in_combinator?,
+              do: Map.merge(parent_props || %{}, own_props || %{}),
+              else: own_props
+
+          missing =
+            Enum.reject(reqs, fn field ->
+              is_map(available_props) and Map.has_key?(available_props, field)
+            end)
+
+          if missing == [], do: [], else: [{tool_name, Enum.reverse(path), missing}]
+
+        _ ->
+          []
+      end
+
+    effective_props =
+      case {parent_props, own_props} do
+        {%{} = p, %{} = o} -> Map.merge(p, o)
+        {_, %{} = o} -> o
+        {%{} = p, _} -> p
+        _ -> nil
+      end
+
+    child_violations =
+      Enum.flat_map(schema, fn
+        {"properties", %{} = props} ->
+          Enum.flat_map(props, fn {k, v} ->
+            find_undefined_required_fields(v, tool_name, ["properties.#{k}" | path], nil, false)
+          end)
+
+        {"items", item_schema} when is_map(item_schema) ->
+          find_undefined_required_fields(item_schema, tool_name, ["items" | path], nil, false)
+
+        {"additionalProperties", ap_schema} when is_map(ap_schema) ->
+          find_undefined_required_fields(
+            ap_schema,
+            tool_name,
+            ["additionalProperties" | path],
+            nil,
+            false
+          )
+
+        {combinator, branches}
+        when combinator in ["oneOf", "anyOf", "allOf"] and is_list(branches) ->
+          branches
+          |> Enum.with_index()
+          |> Enum.flat_map(fn {branch, idx} ->
+            find_undefined_required_fields(
+              branch,
+              tool_name,
+              ["#{combinator}[#{idx}]" | path],
+              effective_props,
+              true
+            )
+          end)
+
+        {"not", sub} when is_map(sub) ->
+          find_undefined_required_fields(sub, tool_name, ["not" | path], effective_props, true)
+
+        _ ->
+          []
+      end)
+
+    node_violations ++ child_violations
+  end
+
+  defp find_undefined_required_fields(_other, _tool_name, _path, _parent_props, _in_combinator?),
+    do: []
 
   defp mcp_req(station, token, payload) do
     raw = Jason.encode!(payload)

@@ -54,9 +54,9 @@ defmodule SalixAgent.Tools.Loops do
 
   @subscribe_description "Subscribe one of your background loops to a product event, such as meeting.completed when a meeting of this workspace ends with its notes. The program receives each event through sf_event_next with that topic. Omit event to remove the subscription. A loop has one product event, besides any webhook URL or Composio trigger. A product event carries only ids, times and counts, never meeting text: read the meeting with meeting.get."
 
-  @quiet_description "External runtime Worker only: end this turn without a reply after you verified that your Task's background Loop run wakes changed nothing. Call it as the last step of the turn, and only when you verified that this turn holds only unchanged run wakes. A scheduled report, a Loop lifecycle notice, a reminder or a person's message needs a result Message. The server checks the inputs reported on this call and records only signed wakes. Check all earlier run wakes first; recording a later wake can suppress reminders for earlier run wakes."
+  @quiet_description "External runtime Worker only: end this turn without a reply after you verified that your Task's background Loop run wakes changed nothing. Call it as the last step of the turn, and only when this turn holds only unchanged Loop run wakes (or a faultless runtime reminder for unchanged Loop run wakes with no other open delegations). A scheduled report, a Loop lifecycle notice, a fault reminder, a Router message, or a person's message needs a result Message. The server checks the inputs reported on this call and records only signed wakes. Check all earlier run wakes first; recording a later wake can suppress reminders for earlier run wakes."
 
-  @not_quiet "this turn cannot end quietly: it answers more than your Task's background Loop run wakes (a person, a reminder or a Loop lifecycle notice). Send the result Message in the Task"
+  @not_quiet "this turn cannot end quietly: it answers more than your Task's unchanged background Loop run wakes (a person, a Router message, a fault reminder, an open non-Loop delegation, or a Loop lifecycle notice). Send the result Message in the Task"
 
   @doc "Tool defs in stable registration order."
   def defs do
@@ -616,8 +616,10 @@ defmodule SalixAgent.Tools.Loops do
   Round does for `end_turn(outcome: "done", no_reply: true)`. Only a call
   bound to a signed wake runs (`requester_source_message_ids`, which a cloud
   round never sets). Every input of the call must be a run wake of one
-  Task's Loop; only the signed wakes are recorded, so a later wake the
-  token does not sign still owes a result.
+  Task's Loop (or a faultless runtime reminder for unchanged Loop run wakes
+  with no other open delegations); only the signed wakes (or the reminder's
+  original wake `seq`) are recorded, so a later wake the token does not sign
+  still owes a result.
   """
   def quiet(_args, ctx) do
     requester = quiet_ids(ctx[:requester_source_message_ids])
@@ -634,8 +636,13 @@ defmodule SalixAgent.Tools.Loops do
              source_ids -- quiet_ids(ctx[:admitted_source_message_ids]) == [],
          true <- length(origins) == length(source_ids),
          false <- Enum.any?(source_ids, &lifecycle_notice?/1),
+         true <-
+           Enum.all?(origins, fn origin ->
+             origin["provider"] == "loop" or
+               (origin["provider"] == "internal" and origin["source_actor_type"] == "system")
+           end),
          %{"conversation_id" => conversation_id} = task_loop <-
-           TaskOwner.task_loop_from_origins(origins) do
+           TaskOwner.task_from_origins(origins) do
       case TaskOwner.quiet(task_loop, ctx.agent_id, ctx.session_id, requester) do
         {:ok, seq} ->
           Jason.encode!(%{

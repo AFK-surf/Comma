@@ -765,6 +765,9 @@ defmodule SalixIM.Provider.Slack do
           |> then(fn e -> if ch["is_im"] == true, do: Map.put(e, "is_im", true), else: e end)
           |> then(fn e -> if ch["is_mpim"] == true, do: Map.put(e, "is_mpim", true), else: e end)
           |> then(fn e ->
+            if is_boolean(ch["is_member"]), do: Map.put(e, "is_member", ch["is_member"]), else: e
+          end)
+          |> then(fn e ->
             case ch["user"] do
               user when is_binary(user) and user != "" -> Map.put(e, "user", user)
               _ -> e

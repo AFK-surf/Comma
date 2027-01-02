@@ -446,7 +446,7 @@ defmodule SalixLlm.SiteProxy do
           }
         end
     }
-    |> put_usage(normalize_usage(resp["usage"]))
+    |> put_usage(normalize_chat_usage(resp))
   end
 
   defp project_chat_response(resp),
@@ -577,7 +577,7 @@ defmodule SalixLlm.SiteProxy do
         }
       ]
     }
-    |> put_usage(normalize_usage(resp["usage"]))
+    |> put_usage(normalize_chat_usage(resp))
   end
 
   # `status: "incomplete"` ends an answer early; the reason says why.
@@ -593,33 +593,58 @@ defmodule SalixLlm.SiteProxy do
   def normalize_usage(nil), do: nil
 
   def normalize_usage(usage) when is_map(usage) do
-    prompt = usage["prompt_tokens"] || usage["input_tokens"] || 0
-    completion = usage["completion_tokens"] || usage["output_tokens"] || 0
-    total = usage["total_tokens"] || prompt + completion
+    project_normalized_usage(SalixLlm.Usage.openai(usage))
+  end
 
-    cached =
-      get_in(usage, ["prompt_tokens_details", "cached_tokens"]) ||
-        get_in(usage, ["input_tokens_details", "cached_tokens"]) || 0
+  def normalize_usage(_), do: nil
 
+  defp normalize_chat_usage(resp) when is_map(resp) do
+    project_normalized_usage(SalixLlm.Usage.openai_chat(resp))
+  end
+
+  defp normalize_chat_usage(_), do: nil
+
+  defp project_normalized_usage(nil), do: nil
+
+  defp project_normalized_usage(normalized) when is_map(normalized) do
     %{
-      "prompt_tokens" => prompt,
-      "completion_tokens" => completion,
-      "total_tokens" => total
+      "prompt_tokens" => normalized["prompt_tokens"],
+      "completion_tokens" => normalized["completion_tokens"],
+      "total_tokens" => normalized["total_tokens"]
     }
     |> then(fn u ->
-      case usage["cache_creation_input_tokens"] do
+      case normalized["cache_write_input_tokens"] do
         n when is_integer(n) and n > 0 -> Map.put(u, "cache_creation_input_tokens", n)
         _ -> u
       end
     end)
     |> then(fn u ->
-      if cached > 0,
-        do: Map.put(u, "prompt_tokens_details", %{"cached_tokens" => cached}),
-        else: u
+      case normalized["cache_read_input_tokens"] do
+        n when is_integer(n) and n > 0 ->
+          Map.put(u, "prompt_tokens_details", %{"cached_tokens" => n})
+
+        _ ->
+          u
+      end
+    end)
+    |> then(fn u ->
+      case normalized["reasoning_tokens"] do
+        n when is_integer(n) and n > 0 ->
+          Map.put(u, "completion_tokens_details", %{"reasoning_tokens" => n})
+
+        _ ->
+          u
+      end
     end)
   end
 
-  def normalize_usage(_), do: nil
+  defp usage_has_counts?(usage) when is_map(usage) do
+    (usage["prompt_tokens"] || 0) > 0 or
+      (usage["completion_tokens"] || 0) > 0 or
+      (usage["total_tokens"] || 0) > 0
+  end
+
+  defp usage_has_counts?(_), do: false
 
   defp put_usage(resp, nil), do: resp
   defp put_usage(resp, usage), do: Map.put(resp, "usage", usage)
@@ -690,7 +715,14 @@ defmodule SalixLlm.SiteProxy do
   # Chat Completions chunks pass through (projected to willow's StreamChunk
   # fields); usage rides the final chunk when stream_options.include_usage.
   defp decode_chat_event(event, st) do
-    usage = normalize_usage(event["usage"]) || st.usage
+    event_usage = normalize_chat_usage(event)
+
+    usage =
+      cond do
+        is_nil(event_usage) -> st.usage
+        is_nil(st.usage) or usage_has_counts?(event_usage) -> event_usage
+        true -> st.usage
+      end
 
     chunk =
       %{
@@ -715,7 +747,7 @@ defmodule SalixLlm.SiteProxy do
             }
           end
       }
-      |> put_usage(normalize_usage(event["usage"]))
+      |> put_usage(event_usage)
 
     {[chunk], %{st | usage: usage}}
   end

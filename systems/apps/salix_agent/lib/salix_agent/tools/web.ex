@@ -15,7 +15,7 @@ defmodule SalixAgent.Tools.Web do
   ## Tools
 
     * `web.read_pages` — POST
-      `{urls, text: {maxCharacters: 10000}}` to `<base>/contents` with the
+      `{urls, text: {maxCharacters: 32000}}` to `<base>/contents` with the
       `x-api-key` header. Without `:salix_agent, :exa_api_key`, the reader uses direct GET requests.
       Base URL is configurable via `:salix_agent, :exa_base_url` (default
       `https://api.exa.ai`, trailing slashes trimmed) so tests can mock the
@@ -61,11 +61,11 @@ defmodule SalixAgent.Tools.Web do
   @exa_default_base_url "https://api.exa.ai"
   @exa_max_urls_per_request 10
   @exa_max_error_body 2048
-  @exa_text_max_characters 10_000
+  @exa_max_page_chars 32_000
+  @exa_max_output_encoded_bytes 105_000
   @exa_contents_default_max_urls 2
   @exa_contents_hard_max_urls 5
   @exa_contents_default_chars 1_500
-  @exa_contents_hard_max_chars 4_000
   @direct_fetch_per_url_timeout_ms 5_000
   @direct_fetch_total_budget_ms 20_000
   @return_buffer_ms 250
@@ -115,7 +115,7 @@ defmodule SalixAgent.Tools.Web do
     max_chars =
       opts
       |> Keyword.get(:max_characters, @exa_contents_default_chars)
-      |> clamp_int(200, @exa_contents_hard_max_chars)
+      |> clamp_int(200, @exa_max_page_chars)
 
     clean_urls =
       urls
@@ -617,7 +617,7 @@ defmodule SalixAgent.Tools.Web do
         safe = urls |> Enum.filter(&allowed_contents_url?/1) |> Enum.uniq()
         if safe == [], do: raise("web.read_pages: no public URL")
 
-        case direct_fetch_contents(safe, @exa_text_max_characters, opts) do
+        case direct_fetch_contents(safe, @exa_max_page_chars, opts) do
           [] -> raise "web.read_pages: direct_fetch_failed"
           items -> format_contents(%{"results" => items})
         end
@@ -625,7 +625,7 @@ defmodule SalixAgent.Tools.Web do
   end
 
   defp read_with_exa(urls, api_key, opts, ctx) do
-    body = %{urls: urls, text: %{maxCharacters: @exa_text_max_characters}}
+    body = %{urls: urls, text: %{maxCharacters: @exa_max_page_chars}}
 
     case Req.post(exa_base_url() <> "/contents",
            json: body,
@@ -635,7 +635,7 @@ defmodule SalixAgent.Tools.Web do
          ) do
       {:ok, %{status: status, body: %{"results" => results} = resp}}
       when status in 200..299 and is_list(results) ->
-        items = complete_results(results, urls, @exa_text_max_characters, opts)
+        items = complete_results(results, urls, @exa_max_page_chars, opts)
         format_contents(%{resp | "results" => items})
 
       {:ok, %{status: status, body: resp}} when status in 200..299 ->
@@ -646,7 +646,7 @@ defmodule SalixAgent.Tools.Web do
 
         safe_urls = urls |> Enum.filter(&allowed_contents_url?/1) |> Enum.uniq()
 
-        case direct_fetch_contents(safe_urls, @exa_text_max_characters, opts) do
+        case direct_fetch_contents(safe_urls, @exa_max_page_chars, opts) do
           [_ | _] = items -> format_contents(%{"results" => items})
           [] -> raise "web.read_pages: failed: http 402: #{error_body(resp)}"
         end
@@ -707,28 +707,83 @@ defmodule SalixAgent.Tools.Web do
   defp parse_single_url(_other), do: []
 
   # Mirror Go formatExaContentsResults: trimmed fields, omitempty semantics.
-  defp format_contents(resp) when is_map(resp) do
+  defp format_contents(%{"results" => raw_results} = resp) when is_list(raw_results) do
     results =
-      for r <- List.wrap(resp["results"]) do
+      for %{} = r <- raw_results, url = trim(r["url"]), byte_size(url) <= 4_096 do
+        hl =
+          for h <- Enum.take(List.wrap(r["highlights"]), 5),
+              s = h |> trim() |> String.slice(0, 512),
+              s != "",
+              do: s
+
         %{
-          "title" => trim(r["title"]),
-          "url" => trim(r["url"]),
-          "author" => trim(r["author"]),
-          "publishedDate" => trim(r["publishedDate"]),
-          "text" => trim(r["text"]),
-          "highlights" => r["highlights"] || []
+          "title" => r["title"] |> trim() |> String.slice(0, 256),
+          "url" => url,
+          "author" => r["author"] |> trim() |> String.slice(0, 128),
+          "publishedDate" => r["publishedDate"] |> trim() |> String.slice(0, 64),
+          "text" => r["text"] |> trim() |> String.slice(0, @exa_max_page_chars),
+          "highlights" => hl
         }
         |> Map.reject(fn {_k, v} -> v in ["", nil, []] end)
       end
 
     %{"count" => length(results), "results" => results}
-    |> maybe_put("requestId", trim(resp["requestId"]))
+    |> maybe_put("requestId", resp["requestId"] |> trim() |> String.slice(0, 128))
     |> maybe_put("costDollars", resp["costDollars"])
-    |> Jason.encode!()
+    |> fit_output_budget(results)
   end
 
   defp format_contents(other),
     do: raise("web.read_pages: decode response: unexpected payload #{inspect(other)}")
+
+  defp fit_output_budget(payload, results) do
+    fits? = &(byte_size(Jason.encode!(&1)) <= @exa_max_output_encoded_bytes)
+    encoded = Jason.encode!(payload)
+
+    cond do
+      fits?.(encoded) ->
+        encoded
+
+      results == [] ->
+        Jason.encode!(%{"count" => 0, "results" => []})
+
+      true ->
+        [first | rest] = results
+        enc = &Jason.encode!(%{payload | "results" => &1})
+        cap = fn list, n -> Enum.map(list, &cap_text(&1, n)) end
+        r0 = cap.(rest, 0)
+
+        if rest != [] and fits?.(enc.([first | r0])) do
+          hi = Enum.max(for r <- rest, do: String.length(r["text"] || ""))
+          f = &[first | cap.(rest, &1)]
+          enc.(f.(bsearch_max(0, hi, &fits?.(enc.(f.(&1))))))
+        else
+          enc1 = &Jason.encode!(%{"count" => 1, "results" => [&1]})
+          with_t = Map.take(first, ["url", "title", "text"])
+
+          out =
+            if fits?.(enc1.(with_t)) do
+              enc1.(with_t)
+            else
+              core = Map.take(first, ["url", "text"])
+              hi = String.length(core["text"] || "")
+              enc1.(cap_text(core, bsearch_max(0, hi, &fits?.(enc1.(cap_text(core, &1))))))
+            end
+
+          if fits?.(out), do: out, else: Jason.encode!(%{"count" => 0, "results" => []})
+        end
+    end
+  end
+
+  defp cap_text(%{"text" => _} = m, 0), do: Map.delete(m, "text")
+  defp cap_text(%{"text" => t} = m, n), do: Map.put(m, "text", String.slice(t, 0, n))
+  defp cap_text(m, _n), do: m
+  defp bsearch_max(lo, hi, _fits?) when lo >= hi, do: lo
+
+  defp bsearch_max(lo, hi, fits?) do
+    mid = div(lo + hi + 1, 2)
+    if fits?.(mid), do: bsearch_max(mid, hi, fits?), else: bsearch_max(lo, mid - 1, fits?)
+  end
 
   defp maybe_put(map, _key, empty) when empty in ["", nil], do: map
   defp maybe_put(map, key, value), do: Map.put(map, key, value)

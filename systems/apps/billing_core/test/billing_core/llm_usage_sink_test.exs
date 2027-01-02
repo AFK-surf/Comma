@@ -1141,6 +1141,138 @@ defmodule BillingCore.Metering.LLMUsageSinkTest do
     ).rows
   end
 
+  test "Vertex Helium exclusive reasoning tokens settle to 528 micro-USD without async double-counting" do
+    account_id = "ba_helium_reasoning_e2e"
+    source_key = "src_helium_reasoning_e2e"
+    metered_at = ~U[2026-12-29 00:00:00Z]
+
+    unless SystemsRuntime.Proc.whereis(Repo), do: start_supervised!(Repo)
+    owner = Ecto.Adapters.SQL.Sandbox.start_owner!(Repo, shared: true)
+    on_exit(fn -> Ecto.Adapters.SQL.Sandbox.stop_owner(owner) end)
+
+    for {component, unit_price} <- [
+          {"input", "1.50"},
+          {"output", "7.50"},
+          {"cache_read", "0.075"}
+        ] do
+      Repo.query!(
+        """
+        INSERT INTO meter_pricing_catalog (
+          id, resource_kind, provider, sku, component, meter_unit,
+          usd_micros_per_unit, version, effective_at, inserted_at
+        ) VALUES ($1, 'llm', 'catalog', 'gemini-helium', $2, 'token', $3, 1, '2026-12-28T13:00:00Z', now())
+        ON CONFLICT (id) DO NOTHING
+        """,
+        ["helium_test:#{component}", component, Decimal.new(unit_price)]
+      )
+    end
+
+    assert :ok =
+             BillingCore.Accounts.ensure_account(%{
+               repo: Repo,
+               billing_account_id: account_id,
+               surface: "comma",
+               product_owner_type: "workspace",
+               product_owner_id: "ws_helium"
+             })
+
+    assert {:ok, _grant} =
+             BillingCore.Credits.issue_grant(%{
+               repo: Repo,
+               billing_account_id: account_id,
+               credits: 10_000,
+               valid_from: ~U[2026-12-28 00:00:00Z],
+               expires_at: ~U[2027-01-28 00:00:00Z],
+               source_type: "manual_contract",
+               source_id: account_id,
+               source_event_id: account_id,
+               idempotency_key: account_id
+             })
+
+    # Normalized Vertex AI via Cloudflare AI Gateway usage payload
+    # (raw: prompt 97, completion 17, reasoning 34, total 148 -> billable completion 51).
+    usage = %{
+      "prompt_tokens" => 97,
+      "completion_tokens" => 51,
+      "total_tokens" => 148,
+      "cache_read_input_tokens" => 0,
+      "cache_write_input_tokens" => 0,
+      "reasoning_tokens" => 34
+    }
+
+    unless SystemsRuntime.Proc.whereis(:llm_usage_test_owner) do
+      Process.register(self(), :llm_usage_test_owner)
+    end
+
+    previous_charge_sink = SystemsRuntime.get_env(:billing_core, :charge_typed_sink)
+    SystemsRuntime.put_env(:billing_core, :charge_typed_sink, TypedSinkWorker)
+
+    on_exit(fn ->
+      if previous_charge_sink,
+        do: SystemsRuntime.put_env(:billing_core, :charge_typed_sink, previous_charge_sink),
+        else: SystemsRuntime.delete_env(:billing_core, :charge_typed_sink)
+    end)
+
+    stop_supervised!(@worker)
+
+    worker =
+      start_supervised!(
+        {TypedSinkWorker,
+         name: @worker, sink: CaptureSink, sink_name: "llm_usage", max_buffer: 4, flush_ms: 60_000}
+      )
+
+    fact = %{
+      repo: Repo,
+      typed_sink: false,
+      source_key: source_key,
+      provider: "cloudflare-ai-gateway",
+      model: "google-vertex-ai/google/gemini-helium",
+      catalog_id: "gemini-helium",
+      catalog_model: "gemini-helium",
+      settlement: "deduct",
+      billing_account_id: account_id,
+      surface: "comma",
+      product_owner_type: "workspace",
+      product_owner_id: "ws_helium",
+      tenant_id: "tenant_helium",
+      group_id: "group_helium",
+      credential_scope: "platform",
+      metered_at: metered_at,
+      usage: usage
+    }
+
+    assert :ok = LLMMetering.after_llm_call(fact)
+    assert {:ok, 1} = TypedSinkWorker.flush(worker)
+    assert_received {:queued, [entry]}
+    assert entry.row["prompt_tokens"] == 97
+    assert entry.row["completion_tokens"] == 51
+    assert entry.row["reasoning_tokens"] == 34
+    assert entry.fact.usage.completion_tokens == 51
+
+    # Async consumption via LLMUsageSink must charge 97 input + 51 output = 528 micro-USD once.
+    assert {:ok, 1} =
+             LLMUsageSink.insert([
+               %{entry | fact: Map.merge(entry.fact, %{repo: Repo, typed_sink: false})}
+             ])
+
+    [[calculated, charged, components]] =
+      Repo.query!(
+        """
+        SELECT calculated_credits, charged_credits, pricing_components
+        FROM credit_ledger
+        WHERE billing_account_id = $1 AND source_key = $2
+        """,
+        [account_id, source_key]
+      ).rows
+
+    components = if is_binary(components), do: Jason.decode!(components), else: components
+    assert calculated == 528
+    assert charged == 528
+
+    quantities = Map.new(components, &{&1["component"], &1["quantity"]})
+    assert quantities == %{"input" => 97, "output" => 51}
+  end
+
   defp fact(key) do
     %{
       source_key: key,

@@ -216,7 +216,10 @@ defmodule CommaWeb.HomeLayoutEndpoints do
     params = sanitize_http_widget_params(params || %{})
 
     with :ok <- reject_http_ownership_fields(params),
-         patch = Map.take(params, @update_widget_allowed_keys),
+         patch =
+           params
+           |> Map.take(@update_widget_allowed_keys)
+           |> maybe_mark_http_content_patch(),
          {:ok, widget} <- HomeWidgets.update(group_id, widget_id, patch) do
       send_json(conn, 200, %{"widget" => project.(widget)})
     else
@@ -233,16 +236,19 @@ defmodule CommaWeb.HomeLayoutEndpoints do
 
   # Ownership is authoritative on Loop/Schedule rows, never in state_json.
   # Drop any legacy `state_json._owns_source` echoed back by clients on Undo/PATCH,
-  # and strip synthetic client-only `hwg_*` fallback ids accidentally echoed as `ui_ref`.
+  # strip server-managed `state_json._content_origin` so HTTP clients cannot spoof
+  # silent-refresh provenance, and strip synthetic client-only `hwg_*` fallback ids
+  # accidentally echoed as `ui_ref`.
   defp sanitize_http_widget_params(params) when is_map(params) do
     params =
       case Map.get(params, "state_json") do
         %{} = state_json ->
-          if Map.has_key?(state_json, "_owns_source") do
-            Map.put(params, "state_json", Map.delete(state_json, "_owns_source"))
-          else
-            params
-          end
+          cleaned =
+            state_json
+            |> Map.delete("_owns_source")
+            |> Map.delete("_content_origin")
+
+          Map.put(params, "state_json", cleaned)
 
         _ ->
           params
@@ -259,6 +265,14 @@ defmodule CommaWeb.HomeLayoutEndpoints do
       {:error, {:invalid_field, "owns_source", "owns_source cannot be set via HTTP"}}
     else
       :ok
+    end
+  end
+
+  defp maybe_mark_http_content_patch(patch) when is_map(patch) do
+    if Map.has_key?(patch, "ui_ref") or Map.has_key?(patch, "ui_payload") do
+      Map.put(patch, "content_origin", "user_edit")
+    else
+      patch
     end
   end
 

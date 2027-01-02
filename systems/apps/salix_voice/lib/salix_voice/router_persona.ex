@@ -96,7 +96,11 @@ defmodule SalixVoice.RouterPersona do
               @default_context_ms
           end
 
-        {:ok, with_context(identity, context(agent, session_id, group_id, wait_ms))}
+        if wait_ms == 0 do
+          {:ok, identity}
+        else
+          {:ok, with_context(identity, context(agent, session_id, group_id, wait_ms))}
+        end
       end
     end
   rescue

@@ -369,24 +369,33 @@ defmodule CommaWeb.ProactiveModelFallbackTest do
     eve_now = ~U[2026-12-30 11:49:00Z]
     exhibition_url = "https://events.example.com/shanghai/fgo-fes-2027"
     search_counter = :counters.new(1, [])
+    read_counter = :counters.new(1, [])
     llm_calls = new_dispatch_log()
 
-    SystemsRuntime.put_env(:comma_web, :proactive_fallback_llm_fun, fn _messages, opts ->
+    SystemsRuntime.put_env(:comma_web, :proactive_fallback_llm_fun, fn messages, opts ->
       record_dispatch(llm_calls, opts["model"])
+      user_msg = Enum.find(messages, &(&1[:role] == "user" or &1["role"] == "user"))
+      payload = Jason.decode!(user_msg[:content] || user_msg["content"])
 
       if opts["model"] == @free_router_model do
-        {:final,
-         Jason.encode!(%{
-           "candidate" => %{
-             "url" => exhibition_url,
-             "title" => "FGO 2027 上海特展",
-             "interest_term" => "FGO",
-             "moment_key" => "fgo_shanghai_2027",
-             "event_date" => "2026-12-31",
-             "event_end_date" => "2027-01-03",
-             "why_now" => "明起开展"
-           }
-         }), %{"usage" => %{"prompt_tokens" => 12}}}
+        body =
+          if payload["step"] == "plan" do
+            %{"queries" => ["FGO 上海 2027"]}
+          else
+            %{
+              "candidate" => %{
+                "url" => exhibition_url,
+                "title" => "FGO 2027 上海特展",
+                "interest_term" => "FGO",
+                "moment_key" => "fgo_shanghai_2027",
+                "event_date" => "2026-12-31",
+                "event_end_date" => "2027-01-03",
+                "why_now" => "明起开展"
+              }
+            }
+          end
+
+        {:final, Jason.encode!(body), %{"usage" => %{"prompt_tokens" => 12}}}
       else
         {:error,
          %{
@@ -411,28 +420,26 @@ defmodule CommaWeb.ProactiveModelFallbackTest do
        ]}
     end
 
-    # Reactive first-shot 401 -> rescues on C3, Exa search ran ONCE (only for query count, never replayed on retry).
+    read_fn = fn urls, _timeout ->
+      :counters.add(read_counter, 1, 1)
+      {:ok, Enum.map(urls, &%{"url" => &1, "text" => "2026-12-31 上海静安大悦城 免费预约"})}
+    end
+
+    # Reactive first-shot 401 -> rescues on C3, Exa search & page reads ran ONCE (never replayed on fallback retry).
     assert {:ok, {:recorded, _item}} =
              ProactiveDreamer.run(workspace, profile,
                now: eve_now,
                search_fn: search_fn,
+               read_fn: read_fn,
                enqueue_check_fn: fn _ -> :ok end
              )
 
-    first_run_searches = :counters.get(search_counter, 1)
+    assert :counters.get(search_counter, 1) == 1
+    assert :counters.get(read_counter, 1) == 1
 
-    assert first_run_searches ==
-             length(
-               ProactiveDreamer.build_queries(
-                 %{kind: "interest", text: "喜欢 FGO", terms: ["FGO"]},
-                 "上海",
-                 ~D[2026-12-30],
-                 "en"
-               )
-             )
-
-    assert [first_model, @free_router_model] = dispatch_log(llm_calls)
-    assert String.contains?(first_model, "claude")
+    dispatched = dispatch_log(llm_calls)
+    assert Enum.any?(dispatched, &String.contains?(&1, "claude"))
+    assert Enum.count(dispatched, &(&1 == @free_router_model)) == 2
 
     # Preflight unavailable (Claude "login") -> 0 calls to Claude, straight to free C3.
     set_subscription_status!(tenant, claude["id"], "login")
@@ -440,22 +447,30 @@ defmodule CommaWeb.ProactiveModelFallbackTest do
     next_day = DateTime.add(eve_now, 25 * 3600, :second)
     second_url = "https://events.example.com/shanghai/fgo-fes-2027-day2"
 
-    SystemsRuntime.put_env(:comma_web, :proactive_fallback_llm_fun, fn _messages, opts ->
+    SystemsRuntime.put_env(:comma_web, :proactive_fallback_llm_fun, fn messages, opts ->
       record_dispatch(llm_calls, opts["model"])
       assert opts["model"] == @free_router_model
+      user_msg = Enum.find(messages, &(&1[:role] == "user" or &1["role"] == "user"))
+      payload = Jason.decode!(user_msg[:content] || user_msg["content"])
 
-      {:final,
-       Jason.encode!(%{
-         "candidate" => %{
-           "url" => second_url,
-           "title" => "FGO 2027 上海特展 Day 2",
-           "interest_term" => "FGO",
-           "moment_key" => "fgo_shanghai_2027_d2",
-           "event_date" => "2027-01-01",
-           "event_end_date" => "2027-01-03",
-           "why_now" => "今日开展"
-         }
-       }), %{"usage" => %{"prompt_tokens" => 12}}}
+      body =
+        if payload["step"] == "plan" do
+          %{"queries" => ["FGO 上海 Day 2"]}
+        else
+          %{
+            "candidate" => %{
+              "url" => second_url,
+              "title" => "FGO 2027 上海特展 Day 2",
+              "interest_term" => "FGO",
+              "moment_key" => "fgo_shanghai_2027_d2",
+              "event_date" => "2027-01-01",
+              "event_end_date" => "2027-01-03",
+              "why_now" => "今日开展"
+            }
+          }
+        end
+
+      {:final, Jason.encode!(body), %{"usage" => %{"prompt_tokens" => 12}}}
     end)
 
     assert {:ok, {:recorded, _item2}} =
@@ -465,10 +480,11 @@ defmodule CommaWeb.ProactiveModelFallbackTest do
                  {:ok,
                   [%{"url" => second_url, "title" => "FGO Day 2", "text" => "2027-01-01 上海"}]}
                end,
+               read_fn: read_fn,
                enqueue_check_fn: fn _ -> :ok end
              )
 
-    assert dispatch_log(llm_calls) == [@free_router_model]
+    assert dispatch_log(llm_calls) == [@free_router_model, @free_router_model]
     assert {:ok, %{"model" => ^primary}} = AgentControl.get_record(workspace["router_agent_id"])
     delete_dispatch_log(llm_calls)
   end

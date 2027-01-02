@@ -1397,13 +1397,13 @@ fn Core::on_raw(
   }
 }
 
-fn Core::live_request_id(self : Core, method : String, path : String, body : Option[json::Json], req : LiveReq) -> Option[Int] {
+fn Core::live_request_id(self : Core, method : String, path : String, body : Option[json::Json], req : LiveReq, headers~ : Array[(String, String)] = []) -> Option[Int] {
   let gen = self.lease_gen()
-  self.api_request(method, path, body, Pending::Live(gen, req))
+  self.api_request(method, path, body, Pending::Live(gen, req), headers=headers)
 }
 
-fn Core::live_request(self : Core, method : String, path : String, body : Option[json::Json], req : LiveReq) -> Bool {
-  self.live_request_id(method, path, body, req).is_some()
+fn Core::live_request(self : Core, method : String, path : String, body : Option[json::Json], req : LiveReq, headers~ : Array[(String, String)] = []) -> Bool {
+  self.live_request_id(method, path, body, req, headers=headers).is_some()
 }
 
 fn Core::live_request_within(

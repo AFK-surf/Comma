@@ -47,4 +47,16 @@ defmodule SalixIM.Provider.Slack.SearchQueryTest do
     assert {:error, "too many search terms (max 8)"} =
              SearchQuery.parse("t1 t2 t3 t4 t5 t6 t7 t8 t9")
   end
+
+  test "unwraps Slack channel mentions with pipe labels" do
+    assert {:ok, parsed} = SearchQuery.parse("in:<#C12345678|ops> deploy")
+    assert parsed.channel_id == "C12345678"
+    assert parsed.clauses == [["deploy"]]
+
+    assert {:ok, trimmed} = SearchQuery.parse("in:<#c12345678|ops-alerts>")
+    assert trimmed.channel_id == "C12345678"
+
+    assert {:ok, bare} = SearchQuery.parse("in:<#C12345678>")
+    assert bare.channel_id == "C12345678"
+  end
 end

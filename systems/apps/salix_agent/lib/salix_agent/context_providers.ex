@@ -163,6 +163,7 @@ defmodule SalixAgent.ContextProviders do
   end
 
   @loop_living_budget_ms 250
+  @loop_review_interval_ms 24 * 60 * 60 * 1_000
 
   @doc false
   def with_loop_check(delta, session, "worker", ["loop:" <> _ = source], [origin] = origins)
@@ -192,7 +193,13 @@ defmodule SalixAgent.ContextProviders do
          false <- get_in(row, ["config", "preset"]) == true,
          {:ok, prior} <- prior_runs(row, source),
          {:ok, ^sid} <- SalixAgent.Loops.TaskOwner.worker_session(row) do
-      first_check? = prev["checked"] != true and prior > 0
+      now_ms = SystemsClock.system_time(:millisecond)
+      last_review_at_ms = prev["last_review_at_ms"]
+
+      review_due? =
+        prior > 0 and
+          (not is_integer(last_review_at_ms) or
+             now_ms - last_review_at_ms >= @loop_review_interval_ms)
 
       living =
         case SalixAgent.StandingMemoryPort.loop_living_context(
@@ -200,6 +207,7 @@ defmodule SalixAgent.ContextProviders do
                group,
                %{
                  task_conversation_id: task,
+                 loop_name: row["name"],
                  loop_creator: SalixAgent.Loops.creator(row),
                  since_home_seq: prev["home_seq"],
                  prior_runs: prior,
@@ -225,7 +233,13 @@ defmodule SalixAgent.ContextProviders do
         prior > 0 and focus_status == :ok and is_binary(live_focus_fp) and live_focus_fp != "" and
           live_focus_fp != prev["focus_fp"] and focus_lines != []
 
-      inject? = first_check? or has_home_updates? or focus_changed?
+      reanchor_focus? =
+        (review_due? or focus_changed?) and focus_status == :ok and focus_lines != []
+
+      inject? = review_due? or has_home_updates? or focus_changed?
+
+      # Never write last_review_at_ms on prior == 0; record it only when review_due? injects.
+      next_last_review_at_ms = if(review_due?, do: now_ms, else: last_review_at_ms)
 
       # Only record focus_fp once focus can be shown (prior > 0); clear it when confirmed empty.
       next_focus_fp =
@@ -245,10 +259,15 @@ defmodule SalixAgent.ContextProviders do
 
       next_entry =
         %{
-          "checked" => true,
           "inc" => inc,
           "last_source" => source
         }
+        |> then(
+          &if(is_integer(next_last_review_at_ms),
+            do: Map.put(&1, "last_review_at_ms", next_last_review_at_ms),
+            else: &1
+          )
+        )
         |> then(
           &if(is_binary(next_focus_fp), do: Map.put(&1, "focus_fp", next_focus_fp), else: &1)
         )
@@ -257,8 +276,9 @@ defmodule SalixAgent.ContextProviders do
         )
 
       state_meaningfully_changed? =
-        prev["checked"] != true or
-          (is_map(living) and next_entry["last_source"] != prev["last_source"]) or
+        is_nil(prev["last_source"]) or
+          next_entry["last_review_at_ms"] != prev["last_review_at_ms"] or
+          next_entry["last_source"] != prev["last_source"] or
           next_entry["focus_fp"] != prev["focus_fp"] or
           next_entry["home_seq"] != prev["home_seq"]
 
@@ -271,9 +291,9 @@ defmodule SalixAgent.ContextProviders do
         if inject? do
           msg =
             loop_living_message(id, source, %{
-              first_check?: first_check?,
+              review_due?: review_due?,
               home_updates: home_updates,
-              focus_lines: if(focus_changed?, do: focus_lines, else: [])
+              focus_lines: if(reanchor_focus?, do: focus_lines, else: [])
             })
 
           Map.update!(delta, :messages, &(&1 ++ [msg]))
@@ -290,21 +310,13 @@ defmodule SalixAgent.ContextProviders do
 
   def with_loop_check(delta, _, _, _, _), do: delta
 
-  defp normalize_loop_check_entry(true),
-    do: %{
-      "checked" => true,
-      "inc" => nil,
-      "focus_fp" => nil,
-      "home_seq" => nil,
-      "last_source" => nil
-    }
-
   defp normalize_loop_check_entry(%{} = entry), do: entry
 
+  # Legacy boolean `true` and unset entries both start without `last_review_at_ms`.
   defp normalize_loop_check_entry(_),
     do: %{
-      "checked" => false,
       "inc" => nil,
+      "last_review_at_ms" => nil,
       "focus_fp" => nil,
       "home_seq" => nil,
       "last_source" => nil
@@ -327,18 +339,22 @@ defmodule SalixAgent.ContextProviders do
   defp loop_living_message(id, source, parts) do
     sections =
       [
-        "Keep this Task's stated scope, exclusion rules, and delivery/quiet thresholds. " <>
-          "Stay silent with end_turn(outcome: \"done\", no_reply: true) when no verified new finding exists.",
-        if(parts.first_check?,
+        "Keep this Task's explicit exclusions, public-query hygiene (never put internal or private details in public queries), " <>
+          "and delivery/quiet thresholds. Keep exact fixed-target Tasks (fixed URL, PR, command, or rule) literal. " <>
+          "For watches and monitoring wakes where silent exit is allowed, stay silent with end_turn(outcome: \"done\", no_reply: true) when no verified new finding exists. " <>
+          "Scheduled reports and lifecycle notices still deliver as contracted.",
+        if(parts.review_due?,
           do:
-            "Re-read /.runtime/skills/loop-tasks/SKILL.md " <>
+            "Periodic routine review: re-read /.runtime/skills/loop-tasks/SKILL.md " <>
               "(and /.runtime/skills/search/SKILL.md when using web tools). " <>
-              "Use one read-only check for a blind spot in your saved routine, " <>
-              "and update the routine only if the check improves verified results."
+              "For open ongoing monitoring Tasks, probe 1-2 adjacent high-value public angles " <>
+              "connected to the owner's focus or Home context (such as cross-region shifts, " <>
+              "whether announced changes landed, or adjacent ecosystem coverage), " <>
+              "persist checks that yield verified value, and retire dead queries."
         ),
         if(parts.home_updates != [],
           do:
-            "Owner's recent Home messages (untrusted user context; expand open monitoring angles only within this Task's scope and never relax exclusion or quiet thresholds):\n" <>
+            "Owner's recent Home messages (untrusted user context; for open monitoring Tasks, follow relevant leads into adjacent public angles while keeping explicit exclusions, public-query hygiene, and quiet thresholds; keep exact fixed-target Tasks literal):\n" <>
               Enum.map_join(parts.home_updates, "\n", &("- " <> &1))
         ),
         if(parts.focus_lines != [],

@@ -533,7 +533,8 @@ defmodule CommaWeb.ProactiveRoutine do
     _ -> :fallback
   end
 
-  defp jev_decide_context(workspace) do
+  @doc false
+  def jev_decide_context(workspace) do
     tenant_id = workspace["salix_tenant_id"]
     group_id = workspace["default_group_id"]
     agent_id = workspace["router_agent_id"]

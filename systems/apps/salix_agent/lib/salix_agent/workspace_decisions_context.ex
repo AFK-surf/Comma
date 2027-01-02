@@ -26,7 +26,7 @@ defmodule SalixAgent.WorkspaceDecisionsContext do
 
     with true <- val(cfg, :role) in ["router", :router, "worker", :worker],
          {:ok, pid} <- WorkspaceKnowledge.resolve_read_project_id(ctx),
-         {:ok, entries, more?} <- fetch(pid) do
+         {:ok, entries, more?, _status} <- fetch(pid) do
       ct = session_field(session, :compacted_through)
       rendered = render(entries, more?)
       state = %{"digest" => digest(rendered), "count" => length(entries)}
@@ -46,10 +46,11 @@ defmodule SalixAgent.WorkspaceDecisionsContext do
 
   def prepare(_, _, _), do: {[], %{}}
 
-  @doc "Stateless per-frame CMFT renderer: returns active decisions text or `nil` when empty/unavailable."
+  @doc "Stateless per-frame CMFT renderer: returns active decisions text, explicit cleared notice when raw rows == [], or `nil` when unavailable or all rows were filtered."
   def cmft_render(pid) when is_binary(pid) and pid != "" do
     case fetch(pid) do
-      {:ok, [_ | _] = entries, more?} -> render(entries, more?)
+      {:ok, [_ | _] = entries, more?, :active} -> render(entries, more?)
+      {:ok, [], false, :empty} -> @cleared
       _ -> nil
     end
   end
@@ -79,22 +80,29 @@ defmodule SalixAgent.WorkspaceDecisionsContext do
     opts = [limit: @max_listed + 1, kinds: ["decision"], knowledge_scopes: ~w(project)]
 
     with {:ok, rows} when is_list(rows) <- store.list_active_context(pid, opts) do
-      safe =
-        for %{entry_id: _, payload: p} = row <- rows,
-            is_map(p),
-            e <-
-              row
-              |> Map.put_new(:kind, "decision")
-              |> Map.put_new(:updated_at, 0)
-              |> WorkspaceKnowledge.safe_entry(),
-            s = e["subject"] |> String.replace(~r/\s+/u, " ") |> String.trim(),
-            v = e["value"] |> String.replace(~r/\s+/u, " ") |> String.trim(),
-            s != "" or v != "" do
-          %{e | "subject" => s, "value" => v}
-        end
-        |> Enum.sort_by(&{-(&1["updated_at_ms"] || 0), &1["entry_id"]})
+      case rows do
+        [] ->
+          {:ok, [], false, :empty}
 
-      {:ok, Enum.take(safe, @max_listed), length(rows) > @max_listed}
+        _non_empty ->
+          safe =
+            for %{entry_id: _, payload: p} = row <- rows,
+                is_map(p),
+                e <-
+                  row
+                  |> Map.put_new(:kind, "decision")
+                  |> Map.put_new(:updated_at, 0)
+                  |> WorkspaceKnowledge.safe_entry(),
+                s = e["subject"] |> String.replace(~r/\s+/u, " ") |> String.trim(),
+                v = e["value"] |> String.replace(~r/\s+/u, " ") |> String.trim(),
+                s != "" or v != "" do
+              %{e | "subject" => s, "value" => v}
+            end
+            |> Enum.sort_by(&{-(&1["updated_at_ms"] || 0), &1["entry_id"]})
+
+          status = if safe == [], do: :filtered_empty, else: :active
+          {:ok, Enum.take(safe, @max_listed), length(rows) > @max_listed, status}
+      end
     else
       _ -> :unavailable
     end

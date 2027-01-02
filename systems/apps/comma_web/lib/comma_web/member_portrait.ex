@@ -365,13 +365,13 @@ defmodule CommaWeb.MemberPortrait do
               prev_discovery_terms =
                 note
                 |> active_closed_section_statements()
-                |> closed_discovery_interest_terms()
+                |> closed_discovery_anchor_terms()
                 |> MapSet.new(&String.downcase/1)
 
               new_discovery_terms =
                 content
                 |> active_closed_section_statements()
-                |> closed_discovery_interest_terms()
+                |> closed_discovery_anchor_terms()
                 |> MapSet.new(&String.downcase/1)
 
               if MapSet.size(new_discovery_terms) > 0 and
@@ -4053,6 +4053,23 @@ defmodule CommaWeb.MemberPortrait do
         do: term
   end
 
+  @exclusion_outer_punct_re ~r/^[\s。！？.!?，,；;：:]+|[\s。！？.!?，,；;：:]+$/u
+  @exclusion_prefix_re ~r/^(?:(?:不要再推|别再推|不再关注|不再推|不要推|别推|不看|不想看|屏蔽|忽略|不要打扰)\s*|(?:stop recommending|don't recommend|do not recommend|no longer follow|mute|ignore)\s+)/iu
+  @exclusion_suffix_re ~r/(?:\s*(?:的?(?:相关)?(?:消息|动态|资讯|活动|推荐|推送|通知|提醒|内容)|相关)|\s+(?:updates?|news|events?|recommendations?|notifications?|alerts?))$/iu
+
+  defp exclusion_subject_down(text) do
+    raw =
+      text |> to_string() |> String.downcase() |> String.replace(@exclusion_outer_punct_re, "")
+
+    s =
+      raw
+      |> String.replace(@exclusion_prefix_re, "")
+      |> String.replace(@exclusion_suffix_re, "")
+      |> String.replace(@exclusion_outer_punct_re, "")
+
+    if s == "", do: raw, else: s
+  end
+
   defp excluded_by_entries?(%{"kind" => kind} = entry, excluded_terms, exclusions) do
     text = entry["text"] || ""
     down_text = String.downcase(text)
@@ -4075,15 +4092,17 @@ defmodule CommaWeb.MemberPortrait do
 
     text_match? =
       Enum.any?(exclusions, fn exc ->
-        exc_down = exc["text"] |> to_string() |> String.trim() |> String.downcase()
+        exc_down =
+          if(kind == "location",
+            do: exc["text"] |> to_string() |> String.trim() |> String.downcase(),
+            else: exclusion_subject_down(exc["text"])
+          )
 
         exc_down != "" and
           (Comma.ProactiveText.term_in_text?(exc_down, down_text, down_text) or
-             Enum.any?(
-               entry_terms,
-               &(Comma.ProactiveText.term_in_text?(&1, exc_down, exc_down) or
-                   Comma.ProactiveText.term_in_text?(exc_down, &1, &1))
-             ))
+             Enum.any?(entry_terms, &Comma.ProactiveText.term_in_text?(exc_down, &1, &1)) or
+             (kind == "location" and
+                Enum.any?(entry_terms, &Comma.ProactiveText.term_in_text?(&1, exc_down, exc_down))))
       end)
 
     term_match? or text_match?
@@ -4856,7 +4875,8 @@ defmodule CommaWeb.MemberPortrait do
     Regex.match?(@watch_en_address_re, name) or Regex.match?(@watch_zh_address_re, name)
   end
 
-  defp valid_term?(name, down) do
+  @doc false
+  def valid_term?(name, down) do
     len = String.length(name)
     has_han? = Regex.match?(~r/\p{Han}/u, name)
 
@@ -5026,7 +5046,35 @@ defmodule CommaWeb.MemberPortrait do
   unbounded by `targets/1`'s 10-term Gmail cap. Shared by Stage 1 Dreamer and
   Stage 1.5 Pipeline screening so both stages observe the exact same active set.
   """
-  def closed_discovery_interests(statements_or_entries) when is_list(statements_or_entries) do
+  def closed_discovery_interests(s), do: closed_discovery_entries(s, ~w(interest))
+  def closed_discovery_anchors(s), do: closed_discovery_entries(s, ~w(interest ongoing duty))
+
+  def closed_discovery_anchor_terms(s),
+    do: Enum.uniq_by(Enum.flat_map(closed_discovery_anchors(s), & &1.terms), &String.downcase/1)
+
+  @doc false
+  def closed_exclusion_subjects(parsed) do
+    for %{"kind" => "exclusion"} = e <- List.wrap(parsed),
+        t <- [
+          exclusion_subject_down(e["text"])
+          | for(
+              "term:" <> r <- List.wrap(e["watch"]),
+              do: r |> String.trim() |> String.downcase()
+            )
+        ],
+        t != "",
+        uniq: true,
+        do: t
+  end
+
+  @doc false
+  def public_anchor_term?(term, excl) when is_binary(term) do
+    d = String.downcase(term)
+    valid_term?(term, d) and not Enum.any?(excl, &Comma.ProactiveText.term_in_text?(&1, d, d))
+  end
+
+  defp closed_discovery_entries(statements_or_entries, kinds)
+       when is_list(statements_or_entries) do
     parsed =
       case statements_or_entries do
         [%{"kind" => _} | _] -> statements_or_entries
@@ -5035,33 +5083,24 @@ defmodule CommaWeb.MemberPortrait do
 
     exclusions = Enum.filter(parsed, &(&1["kind"] == "exclusion"))
     excluded_terms = exclusion_term_set(exclusions)
+    excl_subjects = closed_exclusion_subjects(parsed)
 
-    for %{"kind" => "interest"} = e <- parsed,
+    for %{"kind" => kind} = e <- parsed,
+        kind in kinds,
         not excluded_by_entries?(e, excluded_terms, exclusions),
         terms =
           for(
             "term:" <> raw <- List.wrap(e["watch"]),
             t = String.trim(raw),
-            t != "",
-            down = String.downcase(t),
-            valid_term?(t, down),
-            not MapSet.member?(excluded_terms, down),
-            not Enum.any?(exclusions, fn exc ->
-              exc_down = exc["text"] |> to_string() |> String.trim() |> String.downcase()
-
-              exc_down != "" and
-                (Comma.ProactiveText.term_in_text?(down, exc_down, exc_down) or
-                   Comma.ProactiveText.term_in_text?(exc_down, down, down))
-            end),
+            t != "" and public_anchor_term?(t, excl_subjects),
             uniq: true,
             do: t
           ),
-        terms != [] do
-      %{text: e["text"] || "", terms: terms, seen: e["seen"]}
-    end
+        terms != [],
+        do: %{kind: kind, text: e["text"] || "", terms: terms, seen: e["seen"]}
   end
 
-  def closed_discovery_interests(_), do: []
+  defp closed_discovery_entries(_, _), do: []
 
   @doc "Unique active discovery interest terms from closed-section portrait statements."
   def closed_discovery_interest_terms(statements) do

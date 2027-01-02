@@ -847,4 +847,85 @@ defmodule CommaWeb.HomeWidgetRefreshTest do
     refute HomeWidgetRefresh.inflight?(group_id, widget["id"], 1_700_003_010_100)
     refute MapSet.member?(state.subscribed_groups, group_id)
   end
+
+  test "background refresh seals source_message_id on trusted_origin and DynamicUI records _content_origin without mutating source_message_id or spawning a schedule",
+       %{
+         group_id: group_id,
+         workspace: workspace,
+         user: user
+       } do
+    router_agent_id = workspace["router_agent_id"]
+    assert {:ok, [gh]} = Comma.HomeOnboarding.seed_for_plugin(workspace, "github")
+    assert is_nil(gh["loop_id"]) and is_nil(gh["schedule_id"])
+
+    parent = SystemsRuntime.Proc.self()
+
+    assert {:ok, :queued, %{"mode" => "background"}} =
+             HomeWidgetRefresh.refresh(workspace, gh["id"],
+               user: user,
+               deliver_fn: fn agent_id, payload, opts ->
+                 SystemsRuntime.Proc.send(parent, {:gh_refresh, agent_id, payload, opts})
+                 {:ok, :queued}
+               end,
+               now_ms: 1_700_004_000_000
+             )
+
+    HomeWidgetRefresh.clear(group_id, gh["id"])
+    assert_received {:gh_refresh, ^router_agent_id, payload, opts}
+    origin = payload[:trusted_origin]
+    src_id = Keyword.fetch!(opts, :source_message_id)
+    assert String.starts_with?(src_id, "widget_refresh:#{gh["id"]}:")
+    assert origin["home_widget_refresh"] == true
+    assert origin["target_widget_id"] == gh["id"]
+    assert origin["source_message_id"] == src_id
+
+    router_ctx = %{
+      group_id: group_id,
+      tenant_id: "ten1_refresh_bind",
+      agent_id: router_agent_id,
+      session_id: SalixStore.Ids.new_session_id(),
+      role: "router",
+      guest_policy: :ordinary,
+      collaboration_policy: :ordinary,
+      home_spaces_enabled: true,
+      acting: {:person, origin, src_id},
+      trusted_origins: [origin],
+      source_message_ids: [src_id]
+    }
+
+    gh_list_view = %{
+      "type" => "surface",
+      "title" => "GitHub PRs & Issues",
+      "children" => [
+        %{
+          "type" => "list",
+          "items" => [
+            %{"title" => "Fix flaky worker timeout", "subtitle" => "#412"},
+            %{"title" => "Add cache warm-up", "subtitle" => "#418"}
+          ]
+        }
+      ]
+    }
+
+    {ui_json, _events} =
+      SalixAgent.Tools.DynamicUI.create(
+        %{
+          "view" => gh_list_view,
+          "summary" => "2 PRs awaiting review",
+          "pin" => %{"widget_id" => gh["id"], "base_view_rev" => gh["view_rev"]}
+        },
+        router_ctx
+      )
+
+    ui_res = Jason.decode!(ui_json)
+    assert ui_res["pinned"] == true
+    assert ui_res["widget_id"] == gh["id"]
+    assert ui_res["widget"]["schedule_id"] == nil
+
+    {:ok, updated_gh} = HomeWidgets.get(group_id, gh["id"])
+    assert updated_gh["view_rev"] == 2
+    assert updated_gh["source_message_id"] == nil
+    assert updated_gh["schedule_id"] == nil
+    assert updated_gh["state_json"]["_content_origin"] == "widget_refresh"
+  end
 end

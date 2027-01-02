@@ -528,18 +528,9 @@ defmodule SalixWeb.StationLLM do
   end
 
   # The Responses API's usage, as the meter counts it.
-  defp normalize_usage(usage) when is_nil(usage) or usage == %{}, do: %{}
-
-  defp normalize_usage(usage) do
-    input = usage["input_tokens"] || 0
-    output = usage["output_tokens"] || 0
-
-    %{
-      "prompt_tokens" => input,
-      "completion_tokens" => output,
-      "total_tokens" => usage["total_tokens"] || input + output,
-      "cache_read_input_tokens" => get_in(usage, ["input_tokens_details", "cached_tokens"]) || 0,
-      "cache_write_input_tokens" => 0
-    }
+  defp normalize_usage(usage) when is_map(usage) and map_size(usage) > 0 do
+    SalixLlm.Usage.openai(usage) || %{}
   end
+
+  defp normalize_usage(_usage), do: %{}
 end

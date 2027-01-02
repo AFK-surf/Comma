@@ -1369,6 +1369,73 @@ defmodule CommaWeb.MonoidLink.MeetingListenerTest do
     assert :ok = MeetingListener.drain_and_stop(listener, 3_000)
   end
 
+  test "queue overflow beyond 16 segments drops oldest, increments dropped_chunks_count, and notifies session",
+       ctx do
+    observer = SystemsRuntime.Proc.self()
+    tiny_sup = start_task_supervisor(1)
+
+    {:ok, blocker} =
+      SystemsRuntime.TaskSupervisor.start_child(tiny_sup, fn ->
+        SystemsRuntime.Proc.receive do
+          :release -> :ok
+        end
+      end)
+
+    # 18 distinct voiced segments while ASR worker pool is saturated -> queue caps at 16, dropping 2 oldest.
+    one_seg = voiced_opus_packets(25, 6_000) ++ silence_opus_packets(45)
+    media = start_media_server(observer, List.flatten(List.duplicate(one_seg, 18)))
+    ws_port = start_ws_server(observer, media.port, media.fingerprint, media.ufrag, media.pwd, [])
+
+    {:ok, listener} =
+      MeetingListener.start_link(%{
+        session_pid: observer,
+        call_id: "call-queue-drop",
+        workspace: ctx.workspace,
+        asr_task_supervisor: tiny_sup,
+        allow_private_endpoints?: true,
+        asr_retry_ms: 5_000,
+        ticket: %{
+          "ticket" => "tkt-queue-drop",
+          "participant_id" => "p-bot",
+          "candidate_pops" => [
+            %{
+              "pop_id" => "pop-local",
+              "public_signaling_url" => "ws://127.0.0.1:#{ws_port}/ws/meeting"
+            }
+          ]
+        },
+        asr_opts: [
+          config_fun: fn -> {:ok, %{"provider" => "gemini", "model" => "gemini-3.8-flash"}} end,
+          transcriber: FakeUploadTranscriber,
+          transcribe_fun: fn _s, _sz, _fn ->
+            {:ok, %{transcript: "after-drop", duration_seconds: 1, chunks: []}}
+          end
+        ]
+      })
+
+    assert :server_audio_sent =
+             wait_for_msg(fn
+               :server_audio_sent -> {:ok, :server_audio_sent}
+               _ -> :skip
+             end)
+
+    assert {:monoid_link_audio_transcript_dropped, "call-queue-drop", 1} =
+             wait_for_msg(fn
+               {:monoid_link_audio_transcript_dropped, cid, n} ->
+                 {:ok, {:monoid_link_audio_transcript_dropped, cid, n}}
+
+               _ ->
+                 :skip
+             end)
+
+    st = SystemsRuntime.Server.get_state(listener)
+    assert st.transcribe_queue_len == 16
+    assert st.dropped_chunks_count >= 1
+
+    SystemsRuntime.Proc.send(blocker, :release)
+    assert :ok = MeetingListener.stop(listener, 3_000)
+  end
+
   # ---- Test helpers: minimal RFC 6455 WS server & ICE-TCP/STUN/DTLS/SRTP peer ----
 
   defp voiced_opus_packets(count, amp) do

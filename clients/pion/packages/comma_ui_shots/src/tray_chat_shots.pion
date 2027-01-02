@@ -354,6 +354,12 @@ fn tray_chat_any_wanted(wanted : (String) -> Bool) -> Bool {
     "tray-chat-pill-long-latin-dark",
     "tray-chat-pill-long-zh-light",
     "tray-chat-pill-expanded-long-latin-light",
+    "tray-chat-pill-close-long-r30-light",
+    "tray-chat-pill-close-long-r40-light",
+    "tray-chat-pill-close-long-r50-light",
+    "tray-chat-pill-close-short-r30-light",
+    "tray-chat-pill-close-short-r40-light",
+    "tray-chat-pill-close-short-r50-light",
   ] {
     if wanted(name) {
       return true
@@ -544,6 +550,27 @@ fn tray_chat_shots(dir : String, wanted : (String) -> Bool) -> Int {
     let ok = film::picture(tray_chat_shot_canvas(false, assistant_name=pill_long_latin), path=path, w=w, h=h_expanded, scale=2.0, dark=false, script=script, at=1200.0, theme=comma_ui::ui_theme)
     film::say("shots: \{path} \{if ok { "ok" } else { "failed" }}")
     if !ok { failed += 1 }
+  }
+  for pair in [("r30", 655.0), ("r40", 672.0), ("r50", 689.0)] {
+    let (tag, at_ms) = pair
+    let name_long = "tray-chat-pill-close-long-\{tag}-light"
+    if wanted(name_long) {
+      comma_ui::set_dark(Some(false))
+      comma_ui::set_theme(Some(comma_tokens::default_theme))
+      let path = "\{dir}/\{name_long}.png"
+      let ok = film::picture(tray_chat_shot_canvas(false, close_at_ms=600.0, assistant_name=pill_long_latin), path=path, w=w, h=h_compact, scale=2.0, dark=false, at=at_ms, theme=comma_ui::ui_theme)
+      film::say("shots: \{path} \{if ok { "ok" } else { "failed" }}")
+      if !ok { failed += 1 }
+    }
+    let name_short = "tray-chat-pill-close-short-\{tag}-light"
+    if wanted(name_short) {
+      comma_ui::set_dark(Some(false))
+      comma_ui::set_theme(Some(comma_tokens::default_theme))
+      let path = "\{dir}/\{name_short}.png"
+      let ok = film::picture(tray_chat_shot_canvas(false, close_at_ms=600.0), path=path, w=w, h=h_compact, scale=2.0, dark=false, at=at_ms, theme=comma_ui::ui_theme)
+      film::say("shots: \{path} \{if ok { "ok" } else { "failed" }}")
+      if !ok { failed += 1 }
+    }
   }
 
   // PR2 M1 voice call shots (fictional data, light & dark) + real-speed film (light).

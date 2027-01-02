@@ -1,5 +1,6 @@
 // Per-file ceilings under packages/. Lower these as occurrences go away, never raise them.
 // Unlike check-i18n-usage's package totals, count individual calls, even on the same line.
+import { execFileSync } from "node:child_process";
 import { readFileSync, readdirSync } from "node:fs";
 import { resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -78,6 +79,59 @@ function* sources(root) {
   }
 }
 
+// Mask non-code without losing line numbers or joining identifiers.
+function mask(source, keepStrings = false) {
+  return source.replace(
+    /\/\/[^\n]*|\/\*[\s\S]*?\*\/|#\|[^\n]*|"(?:\\.|[^"\\\n])*"|'(?:\\.|[^'\\\n])*'/g,
+    (part) => (keepStrings && part[0] !== "/" ? part : part.replace(/[^\n]/g, " "))
+  );
+}
+
+const runtimeFile = "comma_desktop/src/compute_node.pion";
+const manifestFile = ".github/agent-vmm-host.json";
+
+function readHostManifest() {
+  const cwd = fileURLToPath(new URL("../../../", import.meta.url));
+  try {
+    return JSON.parse(readFileSync(resolve(cwd, manifestFile), "utf8"));
+  } catch (error) {
+    // The generated-files job checks out only clients/. Read the index only for a
+    // sparse entry, never as a substitute for a deleted or invalid working copy.
+    if (error.code !== "ENOENT") throw error;
+    const git = (...args) => execFileSync("git", args, { cwd, encoding: "utf8" });
+    if (git("ls-files", "-t", "--", manifestFile).trim() !== "S " + manifestFile)
+      throw error;
+    return JSON.parse(git("show", ":" + manifestFile));
+  }
+}
+
+function checkRuntimePins(source, host, errors) {
+  const code = mask(source, true);
+  const structure = mask(source);
+  // A newline can continue the expression with "is" or "as". Only a declaration or EOF ends it.
+  const literal =
+    /^\s*:\s*String\s*=\s*"([^"\\\r\n]+)"(?:[ \t]*;)?[ \t\r]*(?=$|\n\s*(?:$|#(?:\[|[a-z])|(?:pub|let|const|fn|async|struct|enum|type|trait|impl|import|extern|test)\b))/;
+  // The desktop builds the URL from the feed and path. The archive size is only in the manifest.
+  for (const key of ["release_id", "path", "sha256"]) {
+    const name = "pinned_runtime_" + key;
+    const pattern = new RegExp("^[ \\t]*(?:pub\\s+)?let\\s+" + name + "\\b", "gm");
+    const defs = [...code.matchAll(pattern)];
+    const first = defs[0];
+    // Count shadowing declarations too, but only accept a top-level binding in column zero.
+    const before = structure.slice(0, first?.index ?? 0);
+    let depth = 0;
+    for (const brace of before.match(/[{}]/g) ?? []) depth += brace === "{" ? 1 : -1;
+    const topLevel = first && !/^[ \t]/.test(first[0]) && depth === 0;
+    const body = topLevel ? code.slice(first.index + first[0].length) : "";
+    const value = body.match(literal)?.[1];
+    if (defs.length === 1 && value && value === host?.[key]) continue;
+    const line = before.split("\n").length;
+    errors.push(
+      `packages/${runtimeFile}:${line}: ${name} must be one string literal matching ${manifestFile} (${key})`
+    );
+  }
+}
+
 function locations(file, source) {
   const test = file.endsWith("_test.pion");
   const buttons = /^comma_(app|ui)\/src\//.test(file);
@@ -88,11 +142,7 @@ function locations(file, source) {
   ) {
     return {};
   }
-  // Mask non-code without losing line numbers or joining identifiers.
-  const code = source.replace(
-    /\/\/[^\n]*|\/\*[\s\S]*?\*\/|"(?:\\.|[^"\\\n])*"|'(?:\\.|[^'\\\n])*'/g,
-    (part) => part.replace(/[^\n]/g, " ")
-  );
+  const code = mask(source);
   const found = {};
   for (const [name, rule] of Object.entries(rules)) {
     if (test !== (name === "ignored_result") || (name === "tooltip" && !buttons))
@@ -107,11 +157,13 @@ function locations(file, source) {
   return found;
 }
 
-export function check(files) {
+export function check(files, host) {
   const errors = [];
   const notes = [];
   const counts = {};
+  let runtime = "";
   for (const [file, source] of files) {
+    if (file === runtimeFile) runtime = source;
     counts[file] = locations(file, source);
     for (const [name, lines] of Object.entries(counts[file])) {
       const { caps, hint } = rules[name];
@@ -129,6 +181,7 @@ export function check(files) {
   if (Object.keys(counts).length === 0) {
     return { errors: ["No .pion files scanned under packages/"], notes };
   }
+  if (host !== undefined) checkRuntimePins(runtime, host, errors);
   for (const [name, { caps }] of Object.entries(rules)) {
     for (const [file, cap] of Object.entries(caps)) {
       const count = counts[file]?.[name]?.length ?? 0;
@@ -140,7 +193,8 @@ export function check(files) {
 
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
   const { errors, notes } = check(
-    sources(fileURLToPath(new URL("../packages", import.meta.url)))
+    sources(fileURLToPath(new URL("../packages", import.meta.url))),
+    readHostManifest()
   );
   for (const note of notes) console.warn(note);
   for (const error of errors) console.error(error);

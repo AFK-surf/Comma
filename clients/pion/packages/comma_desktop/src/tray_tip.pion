@@ -158,9 +158,10 @@ pub fn TrayTipState::on_hover(self : TrayTipState, ev : hostapi::TrayHover, cond
 ///|
 /// Invalidates the current hover cycle: cancels any pending dwell, hides immediately without exit animation
 /// if visible, and suppresses re-showing until the pointer leaves and re-enters.
-/// Two sources call this:
+/// Three sources call this:
 /// 1. Primary or secondary press on the status item (`Shell::tray_activate`);
-/// 2. Display configuration change (`display_changed`) invalidating the cached icon anchor.
+/// 2. Display configuration change (`display_changed`) invalidating the cached icon anchor;
+/// 3. macOS Mission Control opening (`Shell::on_mission_control`).
 pub fn TrayTipState::dismiss(self : TrayTipState) -> TrayTipAction {
   self.pending_at_ms = -1L
   if self.hovered {
@@ -568,7 +569,8 @@ pub fn TrayTipHost::on_hover(self : TrayTipHost, ev : hostapi::TrayHover, cond :
 
 ///|
 /// Dismisses the current hover cycle immediately and suppresses re-show until leave + re-enter.
-/// Called on status item press (`Shell::tray_activate`) and on display configuration change (`display_changed`).
+/// Called on status item press (`Shell::tray_activate`), display configuration change (`display_changed`),
+/// and macOS Mission Control opening (`Shell::on_mission_control`).
 pub fn TrayTipHost::dismiss(self : TrayTipHost, now_ms : Int64) -> Unit {
   let act = self.state.dismiss()
   if act is TrayTipAction::Noop && self.exiting_until_ms >= 0L {

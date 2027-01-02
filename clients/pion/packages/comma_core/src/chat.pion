@@ -3048,6 +3048,7 @@ fn Core::on_stream_ended(self : Core, id : Int, reason : Option[String]) -> Unit
 
 fn Core::reopen_streams(self : Core) -> Unit {
   self.reopen_live()
+  self.reopen_home_layout()
   if self.current_workspace.is_some() {
     self.refresh_tasks()
   }

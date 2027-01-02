@@ -701,6 +701,236 @@ defmodule CommaWeb.ProactiveUnreadFallbackTest do
     refute inspect(meta) =~ "Private reminder body"
   end
 
+  test "proactive_unread_fallback retains dedup claim on unknown/exception and releases only on definite not_sent with token ownership",
+       c do
+    url =
+      SystemsRuntime.get_env(:comma_core, :task_share_rate_limit_redis_url) ||
+        SystemsRuntime.fetch_env!(:salix_web, :site_rate_limit_redis_url)
+
+    redis = start_supervised!({Redix, {url, [sync_connect: true]}}, id: :fallback_dedup_redis)
+    prev_redis = SystemsRuntime.get_env(:comma_web, :unread_fallback_dedup_redis)
+    SystemsRuntime.put_env(:comma_web, :unread_fallback_dedup_redis, redis)
+
+    {_key, _req, _notified} = present_and_notify!(c, "dedup-unknown")
+    [job_unknown] = fallback_jobs()
+    rem_unknown = append_router_reply!(c, "Unknown delivery reminder.")
+
+    dedup_key_for = fn seq ->
+      "comma:unread_fallback:sent:#{c.workspace["id"]}:#{c.home}:#{seq}:#{c.connect_id}"
+    end
+
+    on_exit(fn ->
+      if is_nil(prev_redis),
+        do: SystemsRuntime.delete_env(:comma_web, :unread_fallback_dedup_redis),
+        else: SystemsRuntime.put_env(:comma_web, :unread_fallback_dedup_redis, prev_redis)
+
+      case Redix.start_link(url, sync_connect: true) do
+        {:ok, cleanup} ->
+          try do
+            Redix.command(cleanup, ["DEL", dedup_key_for.(rem_unknown["seq"])])
+          after
+            Redix.stop(cleanup)
+          end
+
+        _ ->
+          :ok
+      end
+    end)
+
+    parent = SystemsRuntime.Proc.self()
+
+    # 1. imessage_delivery_unknown keeps dedup claim: second deliver is skipped as duplicate.
+    assert :ok =
+             ProactiveUnreadFallback.deliver(job_unknown.args,
+               dispatch: fn _router, _provider, _api, _args ->
+                 SystemsRuntime.Proc.send(parent, {:dispatch_call, :unknown})
+
+                 {:error,
+                  %{
+                    "code" => "imessage_delivery_unknown",
+                    "delivery_status" => "unknown",
+                    "retryable" => false
+                  }}
+               end
+             )
+
+    assert_received {:dispatch_call, :unknown}
+
+    assert :ok =
+             ProactiveUnreadFallback.deliver(job_unknown.args,
+               dispatch: fn _router, _provider, _api, _args ->
+                 SystemsRuntime.Proc.send(parent, {:dispatch_call, :should_not_run})
+                 {:ok, %{}}
+               end
+             )
+
+    refute_received {:dispatch_call, :should_not_run}
+
+    # 2. Exception during dispatch also retains dedup claim.
+    Repo.delete_all(from(j in Oban.Job, where: j.queue == "comma_external"))
+    {_k2, _r2, _n2} = present_and_notify!(c, "dedup-exc")
+    [job_exc] = fallback_jobs()
+    rem_exc = append_router_reply!(c, "Exception delivery reminder.")
+
+    on_exit(fn ->
+      case Redix.start_link(url, sync_connect: true) do
+        {:ok, cleanup} ->
+          try do
+            Redix.command(cleanup, ["DEL", dedup_key_for.(rem_exc["seq"])])
+          after
+            Redix.stop(cleanup)
+          end
+
+        _ ->
+          :ok
+      end
+    end)
+
+    assert :ok =
+             ProactiveUnreadFallback.deliver(job_exc.args,
+               dispatch: fn _router, _provider, _api, _args ->
+                 SystemsRuntime.Proc.send(parent, {:dispatch_call, :exc})
+                 raise "boom"
+               end
+             )
+
+    assert_received {:dispatch_call, :exc}
+
+    assert :ok =
+             ProactiveUnreadFallback.deliver(job_exc.args,
+               dispatch: fn _router, _provider, _api, _args ->
+                 SystemsRuntime.Proc.send(parent, {:dispatch_call, :exc_retry})
+                 {:ok, %{}}
+               end
+             )
+
+    refute_received {:dispatch_call, :exc_retry}
+
+    # 3. Definite not_sent releases claim when token still matches, allowing retry.
+    Repo.delete_all(from(j in Oban.Job, where: j.queue == "comma_external"))
+    {_k3, _r3, _n3} = present_and_notify!(c, "dedup-notsent")
+    [job_notsent] = fallback_jobs()
+    rem_notsent = append_router_reply!(c, "Not-sent delivery reminder.")
+
+    on_exit(fn ->
+      case Redix.start_link(url, sync_connect: true) do
+        {:ok, cleanup} ->
+          try do
+            Redix.command(cleanup, ["DEL", dedup_key_for.(rem_notsent["seq"])])
+          after
+            Redix.stop(cleanup)
+          end
+
+        _ ->
+          :ok
+      end
+    end)
+
+    assert :ok =
+             ProactiveUnreadFallback.deliver(job_notsent.args,
+               dispatch: fn _router, _provider, _api, _args ->
+                 SystemsRuntime.Proc.send(parent, {:dispatch_call, :notsent_1})
+                 {:error, %{"code" => "imessage_send_rejected", "delivery_status" => "not_sent"}}
+               end
+             )
+
+    assert_received {:dispatch_call, :notsent_1}
+
+    assert :ok =
+             ProactiveUnreadFallback.deliver(job_notsent.args,
+               dispatch: fn _router, _provider, _api, _args ->
+                 SystemsRuntime.Proc.send(parent, {:dispatch_call, :notsent_2})
+                 {:ok, %{"message_id" => "ok-2"}}
+               end
+             )
+
+    assert_received {:dispatch_call, :notsent_2}
+
+    # 4. Token ownership check: if another owner overwrote the key, release must not delete it.
+    Repo.delete_all(from(j in Oban.Job, where: j.queue == "comma_external"))
+    {_k4, _r4, _n4} = present_and_notify!(c, "dedup-token")
+    [job_token] = fallback_jobs()
+    rem_token = append_router_reply!(c, "Token ownership reminder.")
+    token_key = dedup_key_for.(rem_token["seq"])
+
+    on_exit(fn ->
+      case Redix.start_link(url, sync_connect: true) do
+        {:ok, cleanup} ->
+          try do
+            Redix.command(cleanup, ["DEL", token_key])
+          after
+            Redix.stop(cleanup)
+          end
+
+        _ ->
+          :ok
+      end
+    end)
+
+    assert :ok =
+             ProactiveUnreadFallback.deliver(job_token.args,
+               dispatch: fn _router, _provider, _api, _args ->
+                 assert {:ok, "OK"} = Redix.command(redis, ["SET", token_key, "newer-owner"])
+                 {:error, %{"code" => "imessage_send_rejected", "delivery_status" => "not_sent"}}
+               end
+             )
+
+    assert {:ok, "newer-owner"} = Redix.command(redis, ["GET", token_key])
+
+    # 5. Strict whitelist: ambiguous cross-channel errors (WeChat/LINE/Telegram strings, Req.TransportError)
+    #    must NOT release the dedup claim.
+    for {ambiguous_error, idx} <-
+          Enum.with_index(
+            [
+              "WeChat is temporarily unreachable. Try again later.",
+              "LINE API HTTP 500: upstream",
+              "provider HTTP 502: bad gateway",
+              %Req.TransportError{reason: :closed}
+            ],
+            1
+          ) do
+      Repo.delete_all(from(j in Oban.Job, where: j.queue == "comma_external"))
+      {_ka, _ra, _na} = present_and_notify!(c, "dedup-ambig-#{idx}")
+      [job_ambig] = fallback_jobs()
+      rem_ambig = append_router_reply!(c, "Ambiguous error reminder #{idx}.")
+      ambig_key = dedup_key_for.(rem_ambig["seq"])
+
+      on_exit(fn ->
+        case Redix.start_link(url, sync_connect: true) do
+          {:ok, cleanup} ->
+            try do
+              Redix.command(cleanup, ["DEL", ambig_key])
+            after
+              Redix.stop(cleanup)
+            end
+
+          _ ->
+            :ok
+        end
+      end)
+
+      assert :ok =
+               ProactiveUnreadFallback.deliver(job_ambig.args,
+                 dispatch: fn _router, _provider, _api, _args ->
+                   SystemsRuntime.Proc.send(parent, {:ambig_call, idx, :first})
+                   {:error, ambiguous_error}
+                 end
+               )
+
+      assert_received {:ambig_call, ^idx, :first}
+
+      assert :ok =
+               ProactiveUnreadFallback.deliver(job_ambig.args,
+                 dispatch: fn _router, _provider, _api, _args ->
+                   SystemsRuntime.Proc.send(parent, {:ambig_call, idx, :second})
+                   {:ok, %{}}
+                 end
+               )
+
+      refute_received {:ambig_call, ^idx, :second}
+    end
+  end
+
   test "multi-handoff batch delivers combined Router reply exactly once across sibling jobs", c do
     # Reproduces a 3-matter ProactiveCheck batch where all mail.present events land
     # before the Router decides on them and emits one combined Home reminder.

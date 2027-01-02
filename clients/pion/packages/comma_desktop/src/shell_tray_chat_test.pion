@@ -182,6 +182,7 @@ fn stc_make_shell(
   signed_in : Bool,
   mono : signals::Ref[Int64],
   tray_chat? : TrayChatPorts,
+  mac~ : Bool = desktop_os() == DesktopOs::MacOS,
 ) -> (comma_core::FakeHost, comma_core::CoreSignals, comma_bridge::Bridge, Shell) {
   let channel = comma_protocol::CommaChannel::Staging
   let host = comma_core::FakeHost::new(host_info(channel, 11L))
@@ -209,7 +210,7 @@ fn stc_make_shell(
   }
   let (updates, _update_ctx) : (ui::Worker[UpdateCmd, UpdateEv], ui::WorkerCtx[UpdateCmd, UpdateEv]) = ui::Worker::pair()
   let mini = comma_host::install_mini_app_host(b, windows=false)
-  let shell = install_shell(b, channel, "", updates, mini, mono_ms=fn() { mono.v }, tray_chat?=tray_chat)
+  let shell = install_shell(b, channel, "", updates, mini, mono_ms=fn() { mono.v }, tray_chat?=tray_chat, mac=mac)
   let _ = sigs.apply(host.core)
   b.sync()
   (host, sigs, b, shell)

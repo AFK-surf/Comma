@@ -124,6 +124,7 @@ defmodule CommaWeb.StationMcp do
     web.http_request
     knowledge.search
     memory.search
+    skill.create
     knowledge.record
     knowledge.defer
     knowledge.resolve
@@ -1017,7 +1018,7 @@ defmodule CommaWeb.StationMcp do
           %{
             "name" => "cft_vfs_write",
             "description" =>
-              "Write a text or base64 file into your CFT workspace. Returns its path and file_ref, which im_api.* file sends and ui.create take.",
+              "Write a text or base64 file into your CFT workspace. Returns its path (for im_api.* file/media tools and internal file blocks) and file_ref (for internal image blocks).",
             "inputSchema" => %{
               "type" => "object",
               "properties" => %{
@@ -1122,7 +1123,7 @@ defmodule CommaWeb.StationMcp do
          "size" => byte_size(body),
          "encoding" => if(text?, do: "text", else: "base64"),
          "content" => if(text?, do: body, else: Base.encode64(body)),
-         "file_ref" => %{"path" => path}
+         "file_ref" => %{"environment_id" => "vfs", "path" => path}
        }}
     else
       {:error, :not_allowed} -> {:error, {:bad_request, "cft_vfs_read is not allowed for you"}}
@@ -1151,7 +1152,7 @@ defmodule CommaWeb.StationMcp do
          "path" => path,
          "size" => byte_size(content),
          "mime" => MIME.from_path(path),
-         "file_ref" => %{"path" => path}
+         "file_ref" => %{"environment_id" => "vfs", "path" => path}
        }}
     else
       {:error, :not_allowed} -> {:error, {:bad_request, "cft_vfs_write is not allowed for you"}}

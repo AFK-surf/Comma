@@ -702,6 +702,19 @@ defmodule CommaWeb.AdminHostedModelsTest do
              extra: %{http_status: 400}
            }}
 
+        "sk_test_sale_cached_500" ->
+          if String.ends_with?(opts[:headers]["Idempotency-Key"], ":2") do
+            {:ok, %{id: id}}
+          else
+            {:error,
+             %Stripe.Error{
+               source: :stripe,
+               code: :api_error,
+               message: "Internal error",
+               extra: %{http_status: 500}
+             }}
+          end
+
         "sk_test_sale_timeout" ->
           {:error, :timeout}
 
@@ -871,12 +884,17 @@ defmodule CommaWeb.AdminHostedModelsTest do
       end
 
     assert %{"error" => "admin_command_in_progress"} = put!(admin, path, disable, 409)
+
+    assert %AuditEvent{outcome: "failed", error_code: "admin_command_in_progress"} =
+             sale_event!(disable)
+
     refute_received {:stripe_price_update, _, _, _}
     send(remote, :finish_sale)
     assert %{"purchasable" => true} = SystemsRuntime.Task.await(enabling, :infinity)
 
     SystemsRuntime.put_env(:billing_stripe, :secret_key, "sk_test_sale")
-    assert %{"purchasable" => false} = put!(admin, path, disable, 200)
+    assert %{"error" => "admin_command_already_failed"} = put!(admin, path, disable, 409)
+    assert %{"purchasable" => false} = put!(admin, path, sale_attrs(version, false), 200)
 
     assert_received {:stripe_price_update, ^price_id,
                      %{metadata: %{"comma_purchasable" => "false"}}, _}
@@ -886,42 +904,33 @@ defmodule CommaWeb.AdminHostedModelsTest do
   end
 
   @tag epoch: ~U[2027-01-11 00:00:00Z]
-  test "Stripe timeout preserves the reservation and the original idempotency key", %{
-    admin: admin
-  } do
+  test "a cached Stripe 500 is retried with a new attempt key", %{admin: admin} do
     pricing = Comma.Billing.PricingV1
     assert {:ok, _} = BillingCommerce.sync_local_pricing_catalog(pricing.catalog())
     version = pricing.version_for_key(hd(pricing.purchasable_keys()))
     price_id = seed_sale_price(version)
     path = "/v1/comma/admin/billing/package-multipliers/purchasable"
     enable = sale_attrs(version, true)
-    disable = sale_attrs(version, false)
-    configure_sale_stripe("sk_test_sale_timeout")
+    configure_sale_stripe("sk_test_sale_cached_500")
 
-    assert %{"error" => "stripe_price_update_timed_out"} = put!(admin, path, enable, 504)
+    assert %{"error" => "stripe_price_update_uncertain"} = put!(admin, path, enable, 503)
     assert_received {:stripe_price_update, ^price_id, patch, opts}
+    command_id = sale_event!(enable).id
+    assert opts[:headers]["Idempotency-Key"] == "comma:price:#{command_id}:1"
 
-    assert %{"error" => "admin_command_in_progress"} = put!(admin, path, disable, 409)
-    refute_received {:stripe_price_update, _, _, _}
-
-    assert [%{metadata: %{"comma_purchasable" => false}}] =
-             BillingCommerce.ProviderPrices.list_stripe_prices([version.provider_lookup_key])
-
-    SystemsRuntime.put_env(:billing_stripe, :secret_key, "sk_test_sale")
     assert %{"purchasable" => true} = put!(admin, path, enable, 200)
     assert_received {:stripe_price_update, ^price_id, ^patch, retry}
-    assert retry[:headers] == opts[:headers]
+    assert retry[:headers]["Idempotency-Key"] == "comma:price:#{command_id}:2"
+
+    assert %AuditEvent{outcome: "succeeded", evidence: %{"package_sale" => %{"attempt" => 2}}} =
+             sale_event!(enable)
 
     assert %{"purchasable" => true} = put!(admin, path, enable, 200)
     refute_received {:stripe_price_update, _, _, _}
-
-    assert %{"purchasable" => false} = put!(admin, path, disable, 200)
   end
 
   @tag epoch: ~U[2027-01-11 00:00:00Z]
-  test "an aged unknown sale requires reconciliation without sending another update", %{
-    admin: admin
-  } do
+  test "a new key takes over a timed-out sale at the cooldown boundary", %{admin: admin} do
     pricing = Comma.Billing.PricingV1
     assert {:ok, _} = BillingCommerce.sync_local_pricing_catalog(pricing.catalog())
     version = pricing.version_for_key(hd(pricing.purchasable_keys()))
@@ -933,14 +942,66 @@ defmodule CommaWeb.AdminHostedModelsTest do
     assert %{"error" => "stripe_price_update_timed_out"} = put!(admin, path, enable, 504)
     assert_received {:stripe_price_update, ^price_id, _, _}
 
-    SystemsClock.advance(23 * 60 * 60 * 1_000)
+    SystemsClock.advance(119_999)
+    blocked = sale_attrs(version, false)
+    assert %{"error" => "admin_command_in_progress"} = put!(admin, path, blocked, 409)
 
-    assert %{"error" => "stripe_price_reconciliation_required"} = put!(admin, path, enable, 503)
-
-    assert %{"error" => "admin_command_in_progress"} =
-             put!(admin, path, sale_attrs(version, false), 409)
+    assert %AuditEvent{outcome: "failed", error_code: "admin_command_in_progress"} =
+             sale_event!(blocked)
 
     refute_received {:stripe_price_update, _, _, _}
+
+    SystemsClock.advance(1)
+    SystemsRuntime.put_env(:billing_stripe, :secret_key, "sk_test_sale")
+    assert %{"purchasable" => false} = put!(admin, path, sale_attrs(version, false), 200)
+
+    assert_received {:stripe_price_update, ^price_id,
+                     %{metadata: %{"comma_purchasable" => "false"}}, _}
+
+    assert %AuditEvent{outcome: "failed", error_code: "stripe_price_update_timed_out"} =
+             sale_event!(enable)
+
+    assert %{"error" => "admin_command_already_failed"} = put!(admin, path, enable, 409)
+  end
+
+  @tag epoch: ~U[2027-01-11 00:00:00Z]
+  test "takeover fences a worker that did not settle before its lease expired", %{admin: admin} do
+    pricing = Comma.Billing.PricingV1
+    assert {:ok, _} = BillingCommerce.sync_local_pricing_catalog(pricing.catalog())
+    version = pricing.version_for_key(hd(pricing.purchasable_keys()))
+    price_id = seed_sale_price(version)
+    path = "/v1/comma/admin/billing/package-multipliers/purchasable"
+    enable = sale_attrs(version, true)
+    configure_sale_stripe("sk_test_sale_blocked")
+    SystemsRuntime.put_env(:billing_stripe, :sale_test_owner, self())
+
+    enabling = SystemsRuntime.Task.async(fn -> put!(admin, path, enable, 409) end)
+
+    remote =
+      receive do
+        {:sale_started, pid, ^price_id, %{metadata: %{"comma_purchasable" => "true"}}} -> pid
+      end
+
+    assert %AuditEvent{outcome: "started", lease_expires_at: expiry} = sale_event!(enable)
+    SystemsClock.advance(DateTime.diff(expiry, SystemsClock.utc_now(), :millisecond))
+
+    SystemsRuntime.put_env(:billing_stripe, :secret_key, "sk_test_sale")
+    assert %{"purchasable" => false} = put!(admin, path, sale_attrs(version, false), 200)
+
+    assert %AuditEvent{outcome: "failed", error_code: "admin_command_superseded"} =
+             sale_event!(enable)
+
+    send(remote, :finish_sale)
+
+    assert %{"error" => "admin_command_in_progress"} =
+             SystemsRuntime.Task.await(enabling, :infinity)
+
+    assert [%{metadata: %{"comma_purchasable" => false}}] =
+             BillingCommerce.ProviderPrices.list_stripe_prices([version.provider_lookup_key])
+  end
+
+  defp sale_event!(%{"idempotency_key" => key}) do
+    Comma.Repo.one!(from(event in AuditEvent, where: event.idempotency_key == ^key))
   end
 
   defp configure_sale_stripe(key) do

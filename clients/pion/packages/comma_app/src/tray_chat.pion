@@ -492,6 +492,21 @@ pub fn tray_chat_pill_alpha_held(p : Double, opening : Bool, hold : Double) -> D
 }
 
 ///|
+/// Uniform scale factor `k` in `[0, 1]` for the floating header name pill while the panel glass scales by `shell_s`:
+/// `k = 1.0` when `shell_s >= pill_w / TRAY_CHAT_PILL_MAX_WIDTH` (or `pill_w <= 0`), and
+/// `k = shell_s * TRAY_CHAT_PILL_MAX_WIDTH / pill_w` below that threshold (clamped to `[0, 1]`).
+/// This compares `pill_w` against the scaled pill cap (`232 * shell_s`), not the glass width (`340 * shell_s`):
+/// e.g. a 232 pt capped pill scales 1:1 with `shell_s`; a 200 pt pill starts shrinking below `s = 0.862`,
+/// a 100 pt pill below `s = 0.431`, and a 78 pt pill below `s = 0.336`.
+pub fn tray_chat_pill_scale(shell_s : Double, pill_w : Double) -> Double {
+  if pill_w <= 0.0 {
+    return 1.0
+  }
+  let s = tray_clamp01(shell_s)
+  tray_clamp01(s * TRAY_CHAT_PILL_MAX_WIDTH / pill_w)
+}
+
+///|
 /// How far under the shell's top the composer's own top stands with the shell at rest: the panel's height, folded
 /// (`compact_h`) to unfolded (`expanded_h`) by `ep` (what springs back under 0 is 0, as the shell lays it out), less
 /// the composer's (`composer_h`) and the gap under it.
@@ -793,7 +808,6 @@ fn tray_chat_backdrop(
       }
       return
     }
-    pending_release.v = false
     let op = if mac_controls { opacity() } else { 1.0 }
     let rect = (x, y, w, h, radius(), op)
     if !again.v && asked.v == Some(rect) {
@@ -803,6 +817,7 @@ fn tray_chat_backdrop(
     again.v = false
     asked.v = Some(rect)
     let took = hostapi::set_window_backdrop_rect(x, y, w, h, rect.4)
+    pending_release.v = false
     if !took {
       // (refused, the host keeps the rect it had)
       last_appearance.v = None
@@ -829,7 +844,6 @@ fn tray_chat_backdrop(
     fn() { (visible(), open_rev(), ui::system_dark(), if mac_controls { dark() } else { false }) },
     fn(now : (Bool, Int, Bool, Bool)) -> Unit {
       if now.0 {
-        pending_release.v = false
         ask_again()
       } else if asked.v is Some(_) {
         asked.v = None
@@ -844,8 +858,11 @@ fn tray_chat_backdrop(
     if !in_own_frame() {
       return
     }
-    if visible() {
+    if pending_release.v {
       pending_release.v = false
+      let_go()
+    }
+    if visible() {
       let has = hostapi::window_backdrop_supported()
       if has != had.v {
         had.v = has
@@ -853,9 +870,6 @@ fn tray_chat_backdrop(
       } else if owed.v {
         let _ = card.after_layout(ask)
       }
-    } else if pending_release.v {
-      pending_release.v = false
-      let_go()
     }
   })
   let _ = card.owns(fn() { ui::remove_before_frame(hook) })
@@ -986,6 +1000,7 @@ pub fn tray_chat_tree(
   placement : () -> TrayChatPlacement,
   focused : () -> Bool,
   callbacks : TrayChatCallbacks,
+  close_at_once~ : () -> Bool = fn() { false },
 ) -> Unit {
   let init_t0 = hostapi::now()
   m.tray_chat_mounted(true)
@@ -2252,6 +2267,10 @@ pub fn tray_chat_tree(
             .padding(view::Live::Is((comma_tokens::space_lg, 0.0, comma_tokens::space_lg, 0.0)))
             .lines_up(view::Live::Is(Some(view::Along::Middle)))
             .lies_along(view::Live::Is(view::Lies::Middle))
+            .scale(
+              view::Live::By(fn() { tray_chat_pill_scale(shell_s(), pill.laid_size().0) }),
+              about=view::Pivot::At(0.5, 0.5),
+            )
             .points(view::Live::By(fn() { open() && pill_a() > 0.5 }))
             .presses(view::Live::By(open))
           // (on the system's glass: a system glass piece whenever on the backdrop — system pieces may overlap — or
@@ -2363,8 +2382,53 @@ pub fn tray_chat_tree(
   }
 
   // Drive open/close springs (or T9 call capsule flight), delayed status-item icon swap, highlight hold, and completion.
+  let snapped_closed = signals::ref_new(false)
+  let snap_closed = fn() -> Unit {
+    guard shell_ref.v is Some(_) && flight_ref.v is Some(_) else { return }
+    if snapped_closed.v {
+      return
+    }
+    snapped_closed.v = true
+    open_gen.v += 1
+    cancel_timers()
+    close_seq.v += 1
+    if signals::untracked(callbacks.call_mini) is Some(_) {
+      (callbacks.on_call_landed)()
+    }
+    let cur_call = signals::untracked(fn() { call_on.get() })
+    fallback_handed.v = false
+    fly_mode.set(false)
+    icon_swapped.v = false
+    col_on.set(false)
+    pill_hold.set(0.0)
+    expanded.set(false)
+    call_glass.set(false)
+    opening_dir.set(false)
+    open_settled.set(false)
+    emit_hit_rects([(0.0, 0.0, 0.0, 0.0)])
+    shell_e.put(0.0)
+    flight_e.put(0.0)
+    chevron_e.put(0.0)
+    handoff_e.put(0.0)
+    expand_e.put(0.0)
+    peek_e.put(0.0)
+    glass_e.put(0.0)
+    comp_e.put(if cur_call { 0.0 } else { 1.0 })
+    call_e.put(if cur_call { 1.0 } else { 0.0 })
+    cap_e.put(if cur_call { 1.0 } else { 0.0 })
+    cap_words_e.put(if cur_call { 1.0 } else { 0.0 })
+    sz_e.put(0.0)
+    vy_e.put(0.0)
+    (callbacks.on_close_finished)()
+  }
   let run_transition = fn(now_open : Bool) -> Unit {
     guard shell_ref.v is Some(shell) && flight_ref.v is Some(flight) else { return }
+    if now_open {
+      snapped_closed.v = false
+    } else if signals::untracked(close_at_once) {
+      snap_closed()
+      return
+    }
     cancel_timers()
     close_seq.v += 1
     let seq = close_seq.v
@@ -2686,6 +2750,7 @@ pub fn tray_chat_tree(
 
   root.reacts(open, fn(now_open : Bool) -> Unit {
     if now_open {
+      snapped_closed.v = false
       handed_to_main.v = false
       if signals::untracked(fn() { call_on.get() }) {
         open_gen.v += 1
@@ -2713,6 +2778,11 @@ pub fn tray_chat_tree(
     } else {
       open_gen.v += 1
       run_transition(false)
+    }
+  }, at_start=false)
+  root.reacts(close_at_once, fn(instant : Bool) -> Unit {
+    if instant && !signals::untracked(open) {
+      snap_closed()
     }
   }, at_start=false)
   if init_open {

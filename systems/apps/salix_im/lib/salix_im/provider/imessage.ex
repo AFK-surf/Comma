@@ -310,7 +310,8 @@ defmodule SalixIM.Provider.IMessage do
         PhotonDeliveryGuard.record_inbound(
           message["chat_guid"],
           inbound_ids: inbound_guard_ids(event, message),
-          created_at_ms: parse_created_at_ms(message)
+          created_at_ms: parse_created_at_ms(message),
+          unanswered_only: message["message_transport"] == "sms"
         )
       end
 

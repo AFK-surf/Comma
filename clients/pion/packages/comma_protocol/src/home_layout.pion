@@ -677,7 +677,7 @@ pub fn HomeLayoutRows::merge_snapshot(self : HomeLayoutRows, incoming : HomeLayo
   }
   for w in self.widgets {
     let keep = match widget_exists(widgets, w.id) {
-      Some(inc) => w.revision > inc.revision
+      Some(inc) => w.revision > inc.revision || (w.revision == inc.revision && w.view_rev > inc.view_rev)
       None => w.revision > snap_rev
     }
     if keep {

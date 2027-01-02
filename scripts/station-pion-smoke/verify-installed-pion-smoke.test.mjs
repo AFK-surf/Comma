@@ -33,6 +33,7 @@ import {
   locateInstalledPackageLayout,
   parseCliArgs,
   parseFeedAsset,
+  prepareWindowsCoreUpgrade,
   runPhaseAPureStartup,
   sha256File,
   validateLiveStationJson,
@@ -1368,6 +1369,7 @@ test("run-core-pion-e2e: buildHostMainEnv strips all 5 override env vars case-in
     Comma_Station_Engine: "node",
     Comma_Station_Pion: "0",
     comma_station_engine_strict: "1",
+    Comma_Station_Engine_Override: "node",
   };
   const cleanWin = buildHostMainEnv({
     baseEnv: dirtyWinMixed,
@@ -1375,6 +1377,7 @@ test("run-core-pion-e2e: buildHostMainEnv strips all 5 override env vars case-in
     homeDir: "C:\\tmp\\home",
     platform: "win32",
   });
+  assert.equal("Comma_Station_Engine_Override" in cleanWin, false);
   for (const k of Object.keys(cleanWin)) {
     assert.equal(requiredFive.includes(k.toUpperCase()), false, `mixed-case ${k} must be stripped`);
   }
@@ -1929,11 +1932,48 @@ test("run-core-pion-e2e: Stage E async probe fails closed on deterministic mid-p
   assert.equal(fullWin.alive, true);
 });
 
+function makeCoreUpgradeZip(dir, changes = {}) {
+  const path = join(dir, "staging.zip");
+  makeZip(path, {
+    "resources/build.json": JSON.stringify({ buildSha: "a".repeat(40) }),
+    "resources/mesh/target/release/comma-station.exe": "launcher",
+    "resources/station/comma-station-pion.exe": "host",
+    "resources/node/node.exe": "node",
+    "resources/station/main.js": "main",
+    "resources/station/mesh.node": "mesh",
+    "resources/station/read/worker.js": "worker",
+    "resources/station/package.json": "{}",
+    ...changes,
+  });
+  return path;
+}
+
+test("Windows upgrade rejects a package from a different commit", (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "core-upgrade-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  assert.throws(() => prepareWindowsCoreUpgrade(makeCoreUpgradeZip(dir), dir, "b".repeat(40)), /commit mismatch/);
+});
+
+test("Windows upgrade rejects missing inputs and unexpected Node copies", (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "core-upgrade-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const incomplete = makeCoreUpgradeZip(dir, { "resources/station/read/worker.js": undefined });
+  assert.throws(() => prepareWindowsCoreUpgrade(incomplete, dir), /Missing legacy file: station\/read\/worker.js/);
+  const extra = makeCoreUpgradeZip(dir, { "other/NODE.EXE": "node" });
+  assert.throws(() => prepareWindowsCoreUpgrade(extra, mkdtempSync(join(dir, "extra-"))), /Unexpected bundled node.exe/);
+});
+
+test("run-core-pion-e2e: reject malformed --phase2-host options", async () => {
+  for (const args of [["--phase2-host"], ["--phase2-host", ""], ["--wrong", "path"], ["--phase2-host", "a", "b"]]) {
+    await assert.rejects(runCorePionE2e(["host", "client", "logs", "120", ...args]), /usage:.*--phase2-host/);
+  }
+});
+
 test("run-core-pion-e2e: runCorePionE2e orchestration entrypoint enforces positive/restart/negative gates and exact renewal event ordering", async () => {
   const dir = mkdtempSync(join(tmpdir(), "core-pion-orch-"));
   const ep = "a".repeat(64);
   const udpPort = 42000 + 77;
-  const makeOverrides = ({ reg1, reg2, negReg, emitPhase1Lines = null }) => {
+  const makeOverrides = ({ reg1, reg2, negReg, emitPhase1Lines = null, launches = [] }) => {
     const regs = [reg1, reg2, negReg];
     let issuedCreds = [];
     let spawnCount = 0;
@@ -1963,7 +2003,8 @@ test("run-core-pion-e2e: runCorePionE2e orchestration entrypoint enforces positi
           async close() {},
         };
       },
-      spawnHostMain: () => {
+      spawnHostMain: (options) => {
+        launches.push(options);
         spawnCount += 1;
         const pid = 7000 + spawnCount;
         const child = { pid, exitCode: null, signalCode: null, once() {}, off() {} };
@@ -2016,6 +2057,42 @@ test("run-core-pion-e2e: runCorePionE2e orchestration entrypoint enforces positi
     );
     assert.equal(okReport.ok, true);
     assert.equal(okReport.negative_control.ok, true);
+    assert.equal(okReport.upgrade_drill, null);
+
+    const { legacy, pure } = prepareWindowsCoreUpgrade(makeCoreUpgradeZip(dir), dir, "aaaaaaa");
+    for (const rel of LEGACY_NODE_ARTIFACT_PATHS_WIN32) {
+      assert.equal(existsSync(join(legacy.station_app_dir, rel)), true);
+      assert.equal(existsSync(join(pure.station_app_dir, rel)), false);
+    }
+    const logs = join(dir, "logs-upgrade");
+    const args = [legacy.pion_binary_path, "/fake/client", logs, "120", "--phase2-host", pure.pion_binary_path];
+    const launches = [];
+    const regs = { reg1: goodReg1, reg2: goodReg2, negReg: goodNeg };
+    const readDrill = () => JSON.parse(readFileSync(join(logs, "core-pion-e2e-report.json"), "utf8")).upgrade_drill;
+    await runCorePionE2e(args, makeOverrides({ ...regs, launches }));
+    assert.deepEqual(launches.map((l) => l.hostBin), [legacy.pion_binary_path, pure.pion_binary_path, pure.pion_binary_path]);
+    assert.deepEqual(launches.map((l) => l.appDir), [legacy.station_app_dir, pure.station_app_dir, pure.station_app_dir]);
+    assert.equal(launches[0].dataDir, launches[1].dataDir);
+    assert.notEqual(launches[1].dataDir, launches[2].dataDir);
+    assert.deepEqual(launches.map((l) => l.extraEnv), [undefined, undefined, { COMMA_STATION_MESH_EXPERIMENTAL: "0" }]);
+    assert.deepEqual(readDrill(), {
+      entrypoint: "direct host_main (same build, shared --data)",
+      phase1_host_path: legacy.pion_binary_path,
+      phase2_host_path: pure.pion_binary_path,
+      legacy_5_present_phase1: true,
+      legacy_5_stripped_phase2: true,
+      handover_ok: true,
+    });
+
+    const changed = { ...goodReg2, endpointId: "b".repeat(64) };
+    await assert.rejects(runCorePionE2e(args, makeOverrides({ ...regs, reg2: changed })), /endpoint_id changed/);
+    assert.equal(readDrill().handover_ok, false);
+    writeFileSync(join(pure.station_app_dir, "station", "main.js"), "unexpected");
+    await assert.rejects(runCorePionE2e(args, makeOverrides(regs)), /Phase 2 contains legacy files/);
+    assert.equal(readDrill().legacy_5_stripped_phase2, false);
+    assert.equal(readDrill().handover_ok, false);
+    writeFileSync(pure.pion_binary_path, "different host");
+    await assert.rejects(runCorePionE2e(args, makeOverrides(regs)), /host binaries differ/);
 
     // Bad positive registration (phase 1 mesh !== true) must fail in Stage A.
     await assert.rejects(

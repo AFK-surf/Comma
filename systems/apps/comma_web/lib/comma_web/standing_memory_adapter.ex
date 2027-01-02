@@ -24,11 +24,28 @@ defmodule CommaWeb.StandingMemoryAdapter do
   alias SystemsRuntime.Proc
   require SystemsClock
 
+  @loop_focus_max_bytes 1_200
+  @loop_focus_line_bytes 260
+  @loop_focus_max_items 8
   @loop_home_updates_max_bytes 900
   @loop_home_update_item_bytes 240
   @loop_home_legacy_window_ms 48 * 60 * 60 * 1000
   @loop_home_page_limit 20
   @loop_home_max_pages 3
+  @en_topic_stopwords MapSet.new(~w(
+    a an and app are as at alert alerts about bot by check checker checking
+    daily digest feed follow following for from get hourly in into is it loop
+    loops mention mentions monitor monitoring new news notification
+    notifications notify of on or over poll polling redacted remind reminder
+    reminders report reports run status store summary sync task tasks that
+    the this to track tracker tracking update updates via watch watcher
+    watching weekly with
+  ))
+  @zh_topic_noise_re ~r/(?:提及|监控|监测|监听|提醒|追踪|跟踪|巡检|检查|关注|动态|更新|推送|通知|播报|汇总|摘要|日报|周报|月报|任务|状态|消息|告警|相关|反馈|评论|讨论|帖子|视频|新闻|情报|订阅|轮询|每日|每周|定时|自动|最新|进展|情况|变化)/u
+  @http_url_re ~r{https?://[^\s"'<>|]+}iu
+  @strip_ref_re ~r{https?://[^\s"'<>|]+|repo:\S+}iu
+  @private_token_re ~r/\S+@\S+|file:\/\/\S+|~\/[^\s"'<>|]+|[A-Za-z]:\\[^\s"'<>|]+/iu
+  @local_abs_path_re ~r/(?<![\/A-Za-z0-9])\/(?:[^\s\/"'<>|]+\/)+[^\s\/"'<>|]+/u
 
   @impl true
   def eligibility(tenant_id, group_id)
@@ -127,10 +144,12 @@ defmodule CommaWeb.StandingMemoryAdapter do
       when is_binary(tenant_id) and tenant_id != "" and is_binary(group_id) and group_id != "" and
              is_map(opts) and is_integer(budget_ms) and budget_ms > 0 do
     task_id = opts[:task_conversation_id] || opts["task_conversation_id"]
+    loop_name = opts[:loop_name] || opts["loop_name"]
     loop_creator = opts[:loop_creator] || opts["loop_creator"]
     since_seq = opts[:since_home_seq] || opts["since_home_seq"]
     prior_runs = opts[:prior_runs] || opts["prior_runs"] || 0
     loop_created_at = opts[:loop_created_at] || opts["loop_created_at"]
+    terms = topic_terms(loop_name)
 
     with true <- is_binary(task_id) and task_id != "",
          true <- SystemsRuntime.get_env(:salix_agent, :standing_memory_enabled, true) == true,
@@ -145,14 +164,7 @@ defmodule CommaWeb.StandingMemoryAdapter do
       {focus_status, focus_lines} =
         case read_portrait_entries(router_agent_id, budget_ms) do
           {:ok, entries} ->
-            lines =
-              entries
-              |> Enum.sort_by(&(&1["watch"] == []))
-              |> Stream.map(&focus_line/1)
-              |> Stream.reject(&is_nil/1)
-              |> Enum.take(6)
-
-            {:ok, lines}
+            {:ok, select_focus_lines(entries, terms)}
 
           _ ->
             {:unavailable, []}
@@ -204,6 +216,102 @@ defmodule CommaWeb.StandingMemoryAdapter do
     do: MemberPortrait.active_closed_section_statements(note)
 
   def closed_portrait_statements(_source), do: []
+
+  def discovery_anchors(ws) when is_map(ws) do
+    tid = ws["salix_tenant_id"]
+    gid = ws["default_group_id"] || ws["salix_group_id"]
+
+    with true <- ws["kind"] in [nil, "standard"] and is_binary(tid) and is_binary(gid),
+         true <- SystemsRuntime.get_env(:salix_agent, :standing_memory_enabled, true) == true,
+         {:ok, owner, %Workspace{kind: "standard"} = rec} <- resolve_focus_workspace(tid, gid),
+         {:ok, {true, false}} <- StandingMemory.effective_toggle_checked(rec) do
+      parsed = ws |> closed_portrait_statements() |> MemberPortrait.entries()
+      exp = Principal.encode!({:comma_user, owner})
+      excl = MemberPortrait.closed_exclusion_subjects(parsed)
+      p_anchors = MemberPortrait.closed_discovery_anchors(parsed)
+
+      for(
+        a <- p_anchors,
+        terms = Enum.reject(a.terms, &contains_private_path_or_email?/1),
+        terms != [],
+        do: Map.merge(a, %{terms: terms, context: anchor_context(a.text)})
+      ) ++ active_loop_anchors(gid, exp, excl)
+    else
+      _ -> []
+    end
+  rescue
+    _ -> []
+  end
+
+  def discovery_anchors(_), do: []
+  def has_discovery_anchors?(ws), do: discovery_anchors(ws) != []
+
+  @doc false
+  def decode_percent(s, n \\ 2)
+
+  def decode_percent(s, n) when is_binary(s) and n > 0 do
+    d =
+      Regex.replace(
+        ~r/(?:%[0-9A-Fa-f]{2})+/,
+        s,
+        &if(String.valid?(u = URI.decode(&1)), do: u, else: &1)
+      )
+
+    if d == s, do: s, else: decode_percent(d, n - 1)
+  end
+
+  def decode_percent(s, _), do: s
+
+  @doc false
+  def contains_private_path_or_email?(text) when is_binary(text),
+    do: private_text?(text) or private_text?(decode_percent(text))
+
+  defp private_text?(s),
+    do:
+      Regex.match?(@private_token_re, s) or
+        Regex.match?(@local_abs_path_re, String.replace(s, @http_url_re, " "))
+
+  defp active_loop_anchors(gid, exp, excl) do
+    with {:ok, loops} <- SalixStore.Loops.list_for_owners([], gid, live_only: true, limit: 32) do
+      for %{"status" => "active", "creator" => ^exp, "name" => name} = l <- loops,
+          l["proactive"] != true and loop_owner_ok?(l, gid, exp),
+          is_binary(name) and not contains_private_path_or_email?(name),
+          clean when is_binary(clean) <- [
+            name |> decode_percent() |> String.replace(@strip_ref_re, " ") |> context_line(160)
+          ],
+          terms = balance_terms(topic_terms(clean), excl),
+          terms != [],
+          do: %{kind: "loop", terms: terms, context: anchor_context(clean)}
+    else
+      _ -> []
+    end
+  end
+
+  defp balance_terms(terms, excl) do
+    valid = Enum.filter(terms, &MemberPortrait.public_anchor_term?(&1, excl))
+    {c, l} = Enum.split_with(valid, &Regex.match?(~r/\p{Han}/u, &1))
+    (Enum.take(c, 2) ++ Enum.take(l, 2) ++ Enum.drop(c, 2) ++ Enum.drop(l, 2)) |> Enum.take(4)
+  end
+
+  defp anchor_context(text) do
+    text
+    |> to_string()
+    |> decode_percent()
+    |> String.replace(@strip_ref_re, " ")
+    |> String.replace(@private_token_re, " ")
+    |> String.replace(@local_abs_path_re, " ")
+    |> context_line(140)
+  end
+
+  defp loop_owner_ok?(%{"task_conversation_id" => tid, "creator" => c}, gid, exp)
+       when is_binary(tid) and tid != "" do
+    case Conversations.get_group_conversation_record(gid, tid) do
+      {:ok, conv} -> loop_task_owner_authorized?(conv, gid, exp, c)
+      _ -> false
+    end
+  end
+
+  defp loop_owner_ok?(_, _, _), do: true
 
   defp loop_task_owner_authorized?(task_conv, group_id, expected, loop_creator)
        when is_map(task_conv) and is_binary(loop_creator) and loop_creator != "" do
@@ -419,15 +527,86 @@ defmodule CommaWeb.StandingMemoryAdapter do
     _, _ -> :unavailable
   end
 
-  # Eight lines of 111 bytes plus seven line breaks fit the 900-byte budget.
+  defp select_focus_lines(entries, terms) do
+    entries
+    |> Enum.sort_by(fn entry ->
+      exclusion_rank = if(entry["kind"] == "exclusion", do: 1, else: 0)
+      topic_rank = if(entry_matches_topic?(entry, terms), do: 0, else: 1)
+      watch_rank = if(List.wrap(entry["watch"]) != [], do: 0, else: 1)
+      {exclusion_rank, topic_rank, watch_rank}
+    end)
+    |> Stream.map(&focus_line/1)
+    |> Stream.reject(&is_nil/1)
+    |> Enum.reduce_while({[], @loop_focus_max_bytes, 0}, fn line, {acc, budget, count} ->
+      size = byte_size(line) + if(acc == [], do: 2, else: 3)
+
+      if size > budget do
+        {:cont, {acc, budget, count}}
+      else
+        next_count = count + 1
+        next_acc = [line | acc]
+        next_budget = budget - size
+
+        if next_count >= @loop_focus_max_items,
+          do: {:halt, {next_acc, next_budget, next_count}},
+          else: {:cont, {next_acc, next_budget, next_count}}
+      end
+    end)
+    |> elem(0)
+    |> Enum.reverse()
+  end
+
   defp focus_line(%{"kind" => kind, "text" => text, "watch" => watch, "seen" => %Date{}}) do
     line = Enum.join([kind <> ":" | watch] ++ [text], " ")
 
     if MemberPortrait.safe_reflection_label?(line),
-      do: context_line(line, 111)
+      do: context_line(line, @loop_focus_line_bytes)
   end
 
   defp focus_line(_), do: nil
+
+  defp topic_terms(loop_name) when is_binary(loop_name) do
+    normalized = String.trim(loop_name)
+
+    latin =
+      Regex.scan(~r/[A-Za-z0-9]+(?:[-_][A-Za-z0-9]+)*/u, normalized)
+      |> List.flatten()
+      |> Enum.filter(&meaningful_latin_topic_token?(String.downcase(&1)))
+
+    cjk =
+      Regex.scan(~r/\p{Han}+/u, normalized)
+      |> List.flatten()
+      |> Enum.flat_map(&String.split(&1, @zh_topic_noise_re, trim: true))
+      |> Enum.map(fn seg ->
+        if String.length(seg) > 2, do: String.trim_trailing(seg, "的"), else: seg
+      end)
+      |> Enum.filter(&(String.length(&1) >= 2))
+
+    (cjk ++ latin) |> Enum.uniq_by(&String.downcase/1)
+  end
+
+  defp topic_terms(_), do: []
+
+  defp meaningful_latin_topic_token?(tok) do
+    parts = String.split(tok, ~r/[-_]+/, trim: true)
+
+    String.length(tok) >= 2 and
+      not Regex.match?(~r/^\d+(?:[-_]\d+)*$/, tok) and
+      not MapSet.member?(@en_topic_stopwords, tok) and
+      Enum.any?(parts, fn part ->
+        String.length(part) >= 2 and
+          not Regex.match?(~r/^\d+$/, part) and
+          not MapSet.member?(@en_topic_stopwords, part)
+      end)
+  end
+
+  defp entry_matches_topic?(_entry, []), do: false
+
+  defp entry_matches_topic?(entry, terms) when is_map(entry) do
+    haystack = ([entry["text"] || ""] ++ List.wrap(entry["watch"])) |> Enum.join(" ")
+    down = String.downcase(haystack)
+    Enum.any?(terms, &ProactiveText.term_in_text?(&1, haystack, down))
+  end
 
   defp context_line(text, limit) when is_binary(text) do
     line = text |> String.replace(~r/[\s\p{Cc}\p{Cf}]+/u, " ") |> String.trim()

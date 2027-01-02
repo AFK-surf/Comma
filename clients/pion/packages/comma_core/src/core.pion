@@ -1304,7 +1304,12 @@ fn Core::on_cmd(self : Core, cmd : CoreCmd) -> Unit {
     }
     CoreCmd::RetrySession => self.retry_session()
     CoreCmd::ReconcileSession => self.reconcile_web_session()
-    CoreCmd::NetworkBack => if self.recovery_exhausted { self.retry_session() }
+    CoreCmd::NetworkBack =>
+      if self.recovery_exhausted {
+        self.retry_session()
+      } else if self.lease().is_some() {
+        self.reopen_home_layout()
+      }
     CoreCmd::RenameRouter(req_id, name) => self.rename_router(req_id, name)
     CoreCmd::CheckGuestAvailability => self.check_guest_availability()
     CoreCmd::StartGuestSession => self.start_guest_session()

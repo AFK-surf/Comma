@@ -825,7 +825,8 @@ defmodule SalixStore.TriageProductRuntime do
 
         cond do
           exact != nil and
-              (is_nil(target) or target.entry_id == exact.entry_id or exact.state != "active") ->
+              (exact.state != "active" or
+                 (kind != "follow_up" and (is_nil(target) or target.entry_id == exact.entry_id))) ->
             if exact.state == "active",
               do: %{
                 "entry_id" => exact.entry_id,
@@ -864,10 +865,29 @@ defmodule SalixStore.TriageProductRuntime do
             |> retry_or.()
 
           is_binary(supersedes_entry_id) and target == nil ->
-            stale_ignored(if(active != nil, do: active.entry_id, else: supersedes_entry_id))
+            case find_follow_up_supersede_replay_target(
+                   project_id,
+                   item,
+                   evidence_ts,
+                   active
+                 ) do
+              {:ok, old_target} ->
+                check_provenance_conflicts!(item, [active, old_target])
+
+                %{
+                  "entry_id" => active.entry_id,
+                  "state" => "active",
+                  "disposition" => "duplicate"
+                }
+
+              :no_match ->
+                stale_ignored(if(active != nil, do: active.entry_id, else: supersedes_entry_id))
+            end
 
           active != nil and active.value_key == value_key ->
-            reinforce_context(active, source_refs, obligation_id, candidate, evidence_ts)
+            if kind == "follow_up", do: check_provenance_conflicts!(item, [active])
+
+            reinforce_context(active, item, obligation_id, evidence_ts)
             |> retry_or.()
 
           active != nil ->
@@ -1288,28 +1308,23 @@ defmodule SalixStore.TriageProductRuntime do
 
               same_val? ->
                 disp =
-                  case compute_reinforce_payload(
-                         fresh_active,
-                         item.source_refs,
-                         obligation_id,
-                         item.candidate,
-                         evidence_ts
-                       ) do
-                    :noop ->
-                      "duplicate"
-
-                    {:update, payload} ->
-                      Repo.query!(
-                        "UPDATE triage_context_entries SET payload = $2 WHERE entry_id = $1 AND state = 'active'",
-                        [fresh_active.entry_id, payload]
-                      )
-
-                      "reinforced"
+                  if fresh_active.kind == "follow_up" do
+                    reinforce_follow_up_from_supersede!(
+                      fresh_active,
+                      fresh_target,
+                      item,
+                      obligation_id,
+                      evidence_ts
+                    )
+                  else
+                    apply_reinforce_update!(fresh_active, item, obligation_id, evidence_ts)
                   end
 
+                sup_ek = if fresh_active.kind == "follow_up", do: item.evidence_key, else: nil
+
                 Repo.query!(
-                  "UPDATE triage_context_entries SET state = 'superseded', superseded_by = $2, updated_at = statement_timestamp() WHERE entry_id = $1 AND state = 'active'",
-                  [fresh_target.entry_id, fresh_active.entry_id]
+                  "UPDATE triage_context_entries SET state = 'superseded', superseded_by = $2, payload = CASE WHEN $3::text IS NULL THEN payload ELSE jsonb_set(payload, '{superseded_by_evidence_key}', to_jsonb($3::text), true) END, updated_at = statement_timestamp() WHERE entry_id = $1 AND state = 'active'",
+                  [fresh_target.entry_id, fresh_active.entry_id, sup_ek]
                 )
 
                 %{
@@ -1345,17 +1360,165 @@ defmodule SalixStore.TriageProductRuntime do
          item,
          evidence_ts
        ) do
-    payload =
-      build_entry_payload(
-        item.entry_id,
-        obligation_id,
-        item.kind,
-        item.candidate,
-        item.source_refs,
-        evidence_ts
+    list = List.wrap(targets)
+
+    targets_to_carry =
+      if item.kind == "follow_up",
+        do: Enum.filter(list, &(&1.kind == "follow_up")),
+        else: []
+
+    if item.kind == "follow_up" and length(targets_to_carry) < length(list) do
+      check_provenance_conflicts!(item, list)
+    end
+
+    if targets_to_carry == [] do
+      payload =
+        build_entry_payload(
+          item.entry_id,
+          obligation_id,
+          item.kind,
+          item.candidate,
+          item.source_refs,
+          evidence_ts
+        )
+
+      source_evidence_key = if item.kind == "follow_up", do: item.evidence_key, else: nil
+      replace_context_entries(targets, project_id, agent_id, item, payload, source_evidence_key)
+    else
+      merged_item =
+        TriageContextMerge.carry_follow_up_provenance!(
+          project_id,
+          item,
+          targets_to_carry,
+          &sanitize_attribution_item/1
+        )
+
+      exact =
+        lock_exact_context!(
+          project_id,
+          merged_item.kind,
+          merged_item.subject_key,
+          merged_item.value_key,
+          merged_item.evidence_key
+        )
+
+      cond do
+        exact != nil and exact.state != "active" ->
+          stale_ignored(exact.entry_id)
+
+        exact != nil ->
+          :retry
+
+        true ->
+          payload =
+            build_entry_payload(
+              merged_item.entry_id,
+              obligation_id,
+              merged_item.kind,
+              merged_item.candidate,
+              merged_item.source_refs,
+              evidence_ts
+            )
+
+          replace_context_entries(
+            targets,
+            project_id,
+            agent_id,
+            merged_item,
+            payload,
+            item.evidence_key
+          )
+      end
+    end
+  end
+
+  defp reinforce_follow_up_from_supersede!(
+         fresh_active,
+         fresh_target,
+         item,
+         obligation_id,
+         evidence_ts
+       ) do
+    carry_targets =
+      if fresh_target.kind == "follow_up" do
+        [fresh_target, fresh_active]
+      else
+        check_provenance_conflicts!(item, [fresh_target, fresh_active])
+        [fresh_active]
+      end
+
+    {merged_refs, merged_attribution} =
+      TriageContextMerge.merge_follow_up_provenance!(
+        item,
+        carry_targets,
+        &sanitize_attribution_item/1
       )
 
-    replace_context_entries(targets, project_id, agent_id, item, payload)
+    next_payload =
+      fresh_active.payload
+      |> Map.put("source_refs", merged_refs)
+      |> Map.put("source_attribution", merged_attribution)
+      |> maybe_advance_evidence_ts(fresh_active, evidence_ts)
+
+    changed? =
+      next_payload["source_refs"] != fresh_active.payload["source_refs"] or
+        next_payload["source_attribution"] != fresh_active.payload["source_attribution"] or
+        next_payload["evidence_at_ms"] != fresh_active.payload["evidence_at_ms"] or
+        next_payload["evidence_ts_explicit"] != fresh_active.payload["evidence_ts_explicit"]
+
+    if changed? do
+      Repo.query!(
+        "UPDATE triage_context_entries SET payload = $2 WHERE entry_id = $1 AND state = 'active'",
+        [fresh_active.entry_id, Map.put(next_payload, "last_obligation_id", obligation_id)]
+      )
+
+      "reinforced"
+    else
+      "duplicate"
+    end
+  end
+
+  defp find_follow_up_supersede_replay_target(
+         project_id,
+         %{
+           kind: "follow_up",
+           value_key: value_key,
+           evidence_key: evidence_key,
+           source_refs: source_refs,
+           supersedes_entry_id: supersedes_entry_id
+         },
+         {:ok, _} = evidence_ts,
+         %{entry_id: active_id, value_key: value_key, payload: payload}
+       ) do
+    case find_superseded_by_entry_payload!(project_id, supersedes_entry_id, active_id) do
+      {:ok, old_payload} ->
+        old_target = %{entry_id: supersedes_entry_id, payload: old_payload}
+        active_refs = List.wrap(payload["source_refs"])
+
+        if old_payload["superseded_by_evidence_key"] == evidence_key and
+             Enum.all?(source_refs, &(&1 in active_refs)) and
+             can_supersede?(old_target, evidence_ts, supersedes_entry_id) do
+          {:ok, old_target}
+        else
+          :no_match
+        end
+
+      :not_found ->
+        :no_match
+    end
+  end
+
+  defp find_follow_up_supersede_replay_target(_, _, _, _), do: :no_match
+
+  defp find_superseded_by_entry_payload!(project_id, old_entry_id, active_entry_id) do
+    sql =
+      "SELECT payload FROM triage_context_entries WHERE project_id = $1 AND entry_id = $2 AND state = 'superseded' AND superseded_by = $3 AND payload->>'knowledge_scope' = 'project' LIMIT 1"
+
+    case Repo.query(sql, [project_id, old_entry_id, active_entry_id]) do
+      {:ok, %{rows: [[old_payload]]}} when is_map(old_payload) -> {:ok, old_payload}
+      {:ok, %{rows: _}} -> :not_found
+      {:error, _} -> Repo.rollback(:unavailable)
+    end
   end
 
   defp handle_merge_entries(project_id, agent_id, obligation_id, item, locked_subjects) do
@@ -1371,7 +1534,14 @@ defmodule SalixStore.TriageProductRuntime do
     })
   end
 
-  defp replace_context_entries(targets, project_id, agent_id, item, payload) do
+  defp replace_context_entries(
+         targets,
+         project_id,
+         agent_id,
+         item,
+         payload,
+         source_evidence_key \\ nil
+       ) do
     [primary | _] = list = List.wrap(targets)
 
     row =
@@ -1380,9 +1550,11 @@ defmodule SalixStore.TriageProductRuntime do
 
     case insert_row(row, "proposed", payload, item.next_check_at, "entry_id") do
       {:ok, %{rows: [[new_id]]}} ->
+        target_ids = list |> Enum.map(& &1.entry_id) |> Enum.sort()
+
         Repo.query!(
-          "UPDATE triage_context_entries SET state = 'superseded', superseded_by = $2, updated_at = statement_timestamp() WHERE entry_id = ANY($1::text[]) AND state = 'active'",
-          [list |> Enum.map(& &1.entry_id) |> Enum.sort(), new_id]
+          "UPDATE triage_context_entries SET state = 'superseded', superseded_by = $2, payload = CASE WHEN $3::text IS NULL THEN payload ELSE jsonb_set(payload, '{superseded_by_evidence_key}', to_jsonb($3::text), true) END, updated_at = statement_timestamp() WHERE entry_id = ANY($1::text[]) AND state = 'active'",
+          [target_ids, new_id, source_evidence_key]
         )
 
         Repo.query!(
@@ -1591,21 +1763,47 @@ defmodule SalixStore.TriageProductRuntime do
     end
   end
 
-  defp compute_reinforce_payload(active, source_refs, obligation_id, candidate, evidence_ts) do
+  defp check_provenance_conflicts!(item, targets),
+    do:
+      TriageContextMerge.check_overlapping_provenance_conflicts!(
+        item,
+        targets,
+        &sanitize_attribution_item/1
+      )
+
+  defp sort_attrs(attrs), do: Enum.sort_by(attrs || [], & &1["source_ref"])
+
+  defp compute_reinforce_payload(active, item, obligation_id, evidence_ts) do
     old_refs = active.payload["source_refs"] || []
-    new_refs = source_refs |> Enum.uniq() |> Enum.reject(&(&1 in old_refs)) |> Enum.sort()
+    new_refs = item.source_refs |> Enum.uniq() |> Enum.reject(&(&1 in old_refs)) |> Enum.sort()
     refs = Enum.take(old_refs ++ new_refs, 20)
 
     next_payload =
       active.payload
       |> Map.put("source_refs", refs)
-      |> merge_context_attribution(candidate)
+      |> then(fn payload ->
+        if item.kind == "follow_up" and is_list(item.candidate["source_attribution"]) do
+          merged_attrs =
+            TriageContextMerge.merge_attribution!(
+              item,
+              [active],
+              refs,
+              &sanitize_attribution_item/1
+            )
+
+          Map.put(payload, "source_attribution", merged_attrs)
+        else
+          merge_context_attribution(payload, item.candidate)
+        end
+      end)
       |> maybe_advance_evidence_ts(active, evidence_ts)
 
     changed? =
       next_payload["source_refs"] != old_refs or
-        next_payload["source_attribution"] != active.payload["source_attribution"] or
-        next_payload["evidence_at_ms"] != active.payload["evidence_at_ms"]
+        sort_attrs(next_payload["source_attribution"]) !=
+          sort_attrs(active.payload["source_attribution"]) or
+        next_payload["evidence_at_ms"] != active.payload["evidence_at_ms"] or
+        next_payload["evidence_ts_explicit"] != active.payload["evidence_ts_explicit"]
 
     if changed? do
       {:update, Map.put(next_payload, "last_obligation_id", obligation_id)}
@@ -1614,8 +1812,23 @@ defmodule SalixStore.TriageProductRuntime do
     end
   end
 
-  defp reinforce_context(active, source_refs, obligation_id, candidate, evidence_ts) do
-    case compute_reinforce_payload(active, source_refs, obligation_id, candidate, evidence_ts) do
+  defp apply_reinforce_update!(fresh, item, obligation_id, evidence_ts) do
+    case compute_reinforce_payload(fresh, item, obligation_id, evidence_ts) do
+      :noop ->
+        "duplicate"
+
+      {:update, payload} ->
+        Repo.query!(
+          "UPDATE triage_context_entries SET payload = $2 WHERE entry_id = $1 AND state = 'active'",
+          [fresh.entry_id, payload]
+        )
+
+        "reinforced"
+    end
+  end
+
+  defp reinforce_context(active, item, obligation_id, evidence_ts) do
+    case compute_reinforce_payload(active, item, obligation_id, evidence_ts) do
       :noop ->
         %{"entry_id" => active.entry_id, "state" => "active", "disposition" => "duplicate"}
 
@@ -1625,32 +1838,9 @@ defmodule SalixStore.TriageProductRuntime do
             :retry
 
           fresh ->
-            case compute_reinforce_payload(
-                   fresh,
-                   source_refs,
-                   obligation_id,
-                   candidate,
-                   evidence_ts
-                 ) do
-              :noop ->
-                %{
-                  "entry_id" => fresh.entry_id,
-                  "state" => "active",
-                  "disposition" => "duplicate"
-                }
-
-              {:update, payload} ->
-                Repo.query!(
-                  "UPDATE triage_context_entries SET payload = $2 WHERE entry_id = $1 AND state = 'active'",
-                  [fresh.entry_id, payload]
-                )
-
-                %{
-                  "entry_id" => fresh.entry_id,
-                  "state" => "active",
-                  "disposition" => "reinforced"
-                }
-            end
+            if fresh.kind == "follow_up", do: check_provenance_conflicts!(item, [fresh])
+            disp = apply_reinforce_update!(fresh, item, obligation_id, evidence_ts)
+            %{"entry_id" => fresh.entry_id, "state" => "active", "disposition" => disp}
         end
     end
   end

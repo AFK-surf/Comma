@@ -1259,6 +1259,14 @@ defmodule SalixIM.Provider.Manuals do
                 "type" => "object",
                 "description" =>
                   "One ordered canonical Comma content block. Block types remain extensible. The provider validates conversation_ref + agent_task blocks both for inline mentions (presentation=inline) and block-level card/list presentation (presentation omitted).",
+                "properties" => %{
+                  "type" => %{
+                    "type" => "string",
+                    "minLength" => 1,
+                    "description" =>
+                      "Content block type (for example text, file, image, dynamic_ui, conversation_ref, milestone, or question)."
+                  }
+                },
                 "required" => ["type"]
               },
               "example" => [
@@ -1291,7 +1299,18 @@ defmodule SalixIM.Provider.Manuals do
               "conversation_id" => %{"type" => "string", "minLength" => 1},
               "content" => %{
                 "type" => "array",
-                "items" => %{"type" => "object", "required" => ["type"]}
+                "items" => %{
+                  "type" => "object",
+                  "properties" => %{
+                    "type" => %{
+                      "type" => "string",
+                      "minLength" => 1,
+                      "description" =>
+                        "Content block type (for example text, file, image, dynamic_ui, conversation_ref, milestone, or question)."
+                    }
+                  },
+                  "required" => ["type"]
+                }
               },
               "reply_to_message_id" => %{"type" => ["string", "null"], "minLength" => 1},
               "request_id" => %{"type" => "string"},

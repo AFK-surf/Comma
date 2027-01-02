@@ -33,6 +33,19 @@ defmodule SalixAgent.WorkspaceKnowledgeToolsTest do
         _ -> :none
       end
     end
+
+    @impl true
+    def resolve_workspace_knowledge_group_writer_scope(tenant_id, group_id) do
+      if pid = SystemsRuntime.get_env(:salix_agent, :wk_test_notify_pid) do
+        send(pid, {:group_writer_scope_lookup, tenant_id, group_id})
+      end
+
+      case SystemsRuntime.get_env(:salix_agent, :wk_test_group_writer_scopes, %{}) do
+        %{{^tenant_id, ^group_id} => :raise} -> raise "transient db fault"
+        %{{^tenant_id, ^group_id} => result} -> result
+        _ -> :none
+      end
+    end
   end
 
   defmodule StubGroupContext do
@@ -48,6 +61,7 @@ defmodule SalixAgent.WorkspaceKnowledgeToolsTest do
     :workspace_knowledge_scope,
     :wk_test_scopes,
     :wk_test_read_scopes,
+    :wk_test_group_writer_scopes,
     :wk_test_groups,
     :wk_test_notify_pid,
     :group_context_mod
@@ -75,6 +89,10 @@ defmodule SalixAgent.WorkspaceKnowledgeToolsTest do
 
     SystemsRuntime.put_env(:salix_agent, :wk_test_read_scopes, %{
       {tenant_id, group_id} => {:ok, %{project_id: project_id}}
+    })
+
+    SystemsRuntime.put_env(:salix_agent, :wk_test_group_writer_scopes, %{
+      {tenant_id, group_id} => {:ok, %{project_id: project_id, agent_id: bft_agent_uuid}}
     })
 
     SystemsRuntime.put_env(:salix_agent, :wk_test_groups, %{
@@ -2066,6 +2084,392 @@ defmodule SalixAgent.WorkspaceKnowledgeToolsTest do
       |> Enum.concat()
 
     assert extreme_ids == [quote_id, ctrl_id, space_id, "after-extremes"]
+  end
+
+  test "follow_up supersede preserves verified anchors across 3 rounds, due_only wakeup, watermark enforcement, and cross-batch replay",
+       %{ctx: ctx, project_id: project_id, bft_agent_uuid: bft_agent_uuid} do
+    :ok = SystemsClock.manual(epoch: ~U[2027-01-01 18:00:00Z])
+    on_exit(&SystemsClock.reset/0)
+
+    t0_ms = SystemsClock.system_time(:millisecond) - 300_000
+    t0_us = t0_ms * 1_000
+
+    slack_permalink =
+      "https://acme.slack.com/archives/C01ENG001/p#{t0_us}?thread_ts=#{div(t0_ms, 1_000)}.000000"
+
+    internal_patch = "internal:cnv1_1/msg1_patch"
+    ci_run_1 = "https://ci.example.test/runs/101"
+    ci_run_2 = "https://ci.example.test/runs/102"
+
+    # T0: Create follow_up with Slack thread permalink + internal patch delivery ref
+    t0 =
+      record!(
+        %{
+          "kind" => "follow_up",
+          "subject" => "PR #42 CI checks",
+          "value" => "Waiting on first CI run",
+          "next_check_at" => SystemsClock.system_time(:millisecond) + 3_600_000,
+          "sources" => [
+            %{"ref" => slack_permalink},
+            %{"ref" => internal_patch, "timestamp" => t0_ms + 1_000}
+          ]
+        },
+        ctx
+      )
+
+    assert t0["disposition"] == "created"
+    t0_id = t0["entry_id"]
+
+    # T1: Supersede follow_up with CI run 1 and updated next_check_at
+    t1_ms = t0_ms + 60_000
+
+    t1 =
+      record!(
+        %{
+          "kind" => "follow_up",
+          "subject" => "PR #42 CI checks",
+          "value" => "CI run 101 in progress",
+          "next_check_at" => SystemsClock.system_time(:millisecond) + 7_200_000,
+          "supersedes_entry_id" => t0_id,
+          "sources" => [%{"ref" => ci_run_1, "timestamp" => t1_ms}]
+        },
+        ctx
+      )
+
+    assert t1["disposition"] == "superseded"
+    assert t1["superseded_entry_id"] == t0_id
+    t1_id = t1["entry_id"]
+
+    # T2: Supersede again while adjusting subject, adding CI run 2
+    t2_ms = t0_ms + 120_000
+    t2_next_ms = SystemsClock.system_time(:millisecond) + 10_800_000
+
+    t2_args = %{
+      "kind" => "follow_up",
+      "subject" => "PR #42 CI checks (retry)",
+      "value" => "CI run 102 queued",
+      "next_check_at" => t2_next_ms,
+      "supersedes_entry_id" => t1_id,
+      "sources" => [%{"ref" => ci_run_2, "timestamp" => t2_ms}]
+    }
+
+    t2 = record!(t2_args, ctx)
+    assert t2["disposition"] == "superseded"
+    assert t2["superseded_entry_id"] == t1_id
+    t2_id = t2["entry_id"]
+
+    # Advance clock past T2 next_check_at and wake up via due_only search
+    SystemsClock.advance(10_805_000)
+
+    due = WorkspaceKnowledge.search(%{"due_only" => true}, ctx) |> Jason.decode!()
+
+    assert [
+             %{
+               "entry_id" => ^t2_id,
+               "kind" => "follow_up",
+               "subject" => "PR #42 CI checks (retry)",
+               "source_refs" => due_refs
+             }
+           ] = due["entries"]
+
+    assert Enum.sort(due_refs) ==
+             Enum.sort([slack_permalink, internal_patch, ci_run_1, ci_run_2])
+
+    # Monotonic watermark is at T2: same-ms and older supersedes are rejected as stale_ignored
+    for stale_ts <- [t2_ms, t2_ms - 1_000] do
+      stale =
+        record!(
+          %{
+            "kind" => "follow_up",
+            "subject" => "PR #42 CI checks (retry)",
+            "value" => "Stale retry #{stale_ts}",
+            "next_check_at" => SystemsClock.system_time(:millisecond) + 3_600_000,
+            "supersedes_entry_id" => t2_id,
+            "sources" => [
+              %{
+                "ref" => "https://ci.example.test/runs/stale-#{stale_ts}",
+                "timestamp" => stale_ts
+              }
+            ]
+          },
+          ctx
+        )
+
+      assert stale["disposition"] == "stale_ignored"
+      assert stale["state"] == "ignored"
+    end
+
+    # Exact replay of T2 across a different batch_id stays idempotent duplicate
+    t2_iso =
+      t2_next_ms
+      |> div(1_000)
+      |> Kernel.*(1_000)
+      |> DateTime.from_unix!(:millisecond)
+      |> DateTime.truncate(:second)
+      |> DateTime.to_iso8601()
+
+    assert {:ok,
+            %{
+              "entries" => [
+                %{"entry_id" => ^t2_id, "state" => "active", "disposition" => "duplicate"}
+              ]
+            }} =
+             TriageProductRuntime.record_group_triage_context(
+               project_id,
+               bft_agent_uuid,
+               "replay-other-batch-id",
+               [
+                 %{
+                   "kind" => "follow_up",
+                   "subject" => "PR #42 CI checks (retry)",
+                   "value" => "CI run 102 queued",
+                   "confidence" => "explicit",
+                   "next_check_at" => t2_iso,
+                   "follow_up_basis" => "agent_owned",
+                   "supersedes_entry_id" => t1_id,
+                   "source_refs" => [ci_run_2],
+                   "source_attribution" => [
+                     %{
+                       "source_ref" => ci_run_2,
+                       "actor_id" => "router:" <> ctx.agent_id,
+                       "message_ts" =>
+                         t2_ms |> DateTime.from_unix!(:millisecond) |> DateTime.to_iso8601(),
+                       "ts_verified" => true
+                     }
+                   ]
+                 }
+               ]
+             )
+  end
+
+  test "follow_up long-horizon supersede caps source_refs at 20 while preserving Tier 0/1 anchors and newest CI URLs",
+       %{ctx: ctx} do
+    :ok = SystemsClock.manual(epoch: ~U[2027-01-01 18:00:00Z])
+    on_exit(&SystemsClock.reset/0)
+
+    t0_ms = SystemsClock.system_time(:millisecond) - 600_000
+    t0_us = t0_ms * 1_000
+    slack_permalink = "https://acme.slack.com/archives/C01ENG001/p#{t0_us}"
+    internal_patch = "internal:cnv1_1/msg1_patch"
+
+    initial =
+      record!(
+        %{
+          "kind" => "follow_up",
+          "subject" => "Long-running CI rollout",
+          "value" => "Round 0",
+          "next_check_at" => SystemsClock.system_time(:millisecond) + 3_600_000,
+          "sources" => [
+            %{"ref" => slack_permalink},
+            %{"ref" => internal_patch, "timestamp" => t0_ms + 1_000}
+          ]
+        },
+        ctx
+      )
+
+    assert initial["disposition"] == "created"
+
+    final_id =
+      Enum.reduce(1..22, initial["entry_id"], fn round, prev_id ->
+        res =
+          record!(
+            %{
+              "kind" => "follow_up",
+              "subject" => "Long-running CI rollout",
+              "value" => "Round #{round}",
+              "next_check_at" => SystemsClock.system_time(:millisecond) + (round + 1) * 3_600_000,
+              "supersedes_entry_id" => prev_id,
+              "sources" => [
+                %{
+                  "ref" => "https://ci.example.test/runs/#{round}",
+                  "timestamp" => t0_ms + (round + 1) * 1_000
+                }
+              ]
+            },
+            ctx
+          )
+
+        assert res["disposition"] == "superseded"
+        assert res["superseded_entry_id"] == prev_id
+        res["entry_id"]
+      end)
+
+    found =
+      WorkspaceKnowledge.search(%{"kinds" => ["follow_up"]}, ctx) |> Jason.decode!()
+
+    assert [%{"entry_id" => ^final_id, "source_refs" => final_refs}] = found["entries"]
+    assert length(final_refs) == 20
+    assert slack_permalink in final_refs
+    assert internal_patch in final_refs
+
+    for kept_round <- 5..22 do
+      assert "https://ci.example.test/runs/#{kept_round}" in final_refs
+    end
+
+    for evicted_round <- 1..4 do
+      refute "https://ci.example.test/runs/#{evicted_round}" in final_refs
+    end
+
+    stored = payload(final_id)
+    assert length(stored["source_attribution"]) == 20
+  end
+
+  test "B1: sealed preset_reflection loop worker discloses and executes knowledge writes while rejecting ordinary, mixed, truncated, and restricted contexts",
+       %{
+         tenant_id: tenant_id,
+         group_id: group_id,
+         worker_id: worker_id,
+         worker_ctx: worker_ctx,
+         bft_agent_uuid: bft_agent_uuid
+       } do
+    sealed_origin = %{
+      "provider" => "loop",
+      "preset_reflection" => true,
+      "loop_id" => "lop_b1_1"
+    }
+
+    sealed_ctx =
+      worker_ctx
+      |> Map.put(:trusted_origins, [sealed_origin])
+      |> SalixAgent.PolicyDecoder.with_ordinary_defaults()
+
+    # 1. Sealed preset_reflection + provider: "loop" worker discloses all 4 knowledge tools at manual.
+    sealed_disc = ToolDisclosure.materialize_static("worker", :internal, sealed_ctx)
+
+    sealed_knowledge =
+      sealed_disc["tools"]
+      |> Enum.filter(&String.starts_with?(&1["name"], "knowledge."))
+      |> Map.new(&{&1["name"], &1["prompt_visibility"]})
+
+    assert sealed_knowledge == %{
+             "knowledge.defer" => "manual",
+             "knowledge.record" => "manual",
+             "knowledge.resolve" => "manual",
+             "knowledge.search" => "manual"
+           }
+
+    # 2. Sealed reflection worker can record, defer, and resolve; attribution stamps reflection:<worker_id>
+    # and persists under the group's bft router agent UUID.
+    now_ms = SystemsClock.system_time(:millisecond)
+    src = source("b1_sealed", 60_000)
+
+    recorded =
+      record!(
+        %{
+          "kind" => "follow_up",
+          "subject" => "PR #42 merge readiness",
+          "value" => "Waiting for final CI pass",
+          "next_check_at" => now_ms - 10_000,
+          "sources" => [src]
+        },
+        sealed_ctx
+      )
+
+    assert recorded["disposition"] == "created"
+    entry_id = recorded["entry_id"]
+
+    %{rows: [[stored_agent_id, stored_payload]]} =
+      Repo.query!(
+        "SELECT agent_id, payload FROM triage_context_entries WHERE entry_id = $1",
+        [entry_id]
+      )
+
+    assert stored_agent_id == bft_agent_uuid
+
+    assert Enum.any?(
+             stored_payload["source_attribution"],
+             &(&1["actor_id"] == "reflection:" <> worker_id)
+           )
+
+    deferred =
+      WorkspaceKnowledge.defer(
+        %{
+          "entry_id" => entry_id,
+          "next_check_at" => now_ms + 7_200_000,
+          "note" => "No CI update yet"
+        },
+        sealed_ctx
+      )
+      |> Jason.decode!()
+
+    assert deferred["disposition"] == "deferred"
+    assert deferred["superseded_entry_id"] == entry_id
+    deferred_id = deferred["entry_id"]
+
+    resolved =
+      WorkspaceKnowledge.resolve(
+        %{"entry_id" => deferred_id, "reason" => "evidenced_completion", "note" => "Merged"},
+        sealed_ctx
+      )
+      |> Jason.decode!()
+
+    assert resolved["entry_id"] == deferred_id
+    assert resolved["state"] == "resolved"
+
+    # 3. Negative contexts: ordinary worker, missing provider=="loop", mixed internal origin,
+    # truncated source batch, and restricted policy must all hide write tools and reject writes.
+    bad_contexts = [
+      SalixAgent.PolicyDecoder.with_ordinary_defaults(worker_ctx),
+      Map.put(sealed_ctx, :trusted_origins, [%{"preset_reflection" => true}]),
+      Map.put(sealed_ctx, :trusted_origins, [
+        sealed_origin,
+        %{"provider" => "internal", "conversation_id" => "cnv1_other"}
+      ]),
+      Map.put(sealed_ctx, :source_message_ids_truncated, true),
+      Map.put(sealed_ctx, :guest_policy, :restricted)
+    ]
+
+    for bad_ctx <- bad_contexts do
+      bad_disc = ToolDisclosure.materialize_static("worker", :internal, bad_ctx)
+      bad_names = Enum.map(bad_disc["tools"], & &1["name"])
+      refute "knowledge.record" in bad_names
+      refute "knowledge.defer" in bad_names
+      refute "knowledge.resolve" in bad_names
+
+      assert_raise RuntimeError, ~r/not available/, fn ->
+        WorkspaceKnowledge.record(
+          %{
+            "kind" => "project_fact",
+            "subject" => "Blocked fact",
+            "value" => "Should not persist",
+            "sources" => [source("b1_blocked", 30_000)]
+          },
+          bad_ctx
+        )
+      end
+
+      assert_raise RuntimeError, ~r/not available/, fn ->
+        WorkspaceKnowledge.defer(
+          %{"entry_id" => entry_id, "next_check_at" => now_ms + 3_600_000},
+          bad_ctx
+        )
+      end
+
+      assert_raise RuntimeError, ~r/not available/, fn ->
+        WorkspaceKnowledge.resolve(%{"entry_id" => entry_id}, bad_ctx)
+      end
+    end
+
+    # 4. Restricted memory_writers group fails closed even for a sealed preset_reflection worker.
+    SystemsRuntime.put_env(:salix_agent, :wk_test_groups, %{
+      {tenant_id, group_id} => %{
+        "group_id" => group_id,
+        "tenant_id" => tenant_id,
+        "memory_writers" => %{"restricted" => true, "writers" => ["user:usr_admin_only"]}
+      }
+    })
+
+    assert_raise RuntimeError, ~r/Memory in this workspace can be changed only/, fn ->
+      WorkspaceKnowledge.record(
+        %{
+          "kind" => "project_fact",
+          "subject" => "Restricted memory group",
+          "value" => "Blocked by memory_writers",
+          "sources" => [source("b1_mem_restricted", 30_000)]
+        },
+        sealed_ctx
+      )
+    end
   end
 
   defp record!(args, ctx), do: args |> WorkspaceKnowledge.record(ctx) |> Jason.decode!()

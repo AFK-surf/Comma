@@ -42,6 +42,7 @@ import "comma_tls"
 import "comma_tokens"
 import "comma_ui"
 import "hostapi"
+import "json"
 import "signals"
 import "ui"
 import "updater"
@@ -951,6 +952,10 @@ pub fn install_shell(bridge : comma_bridge::Bridge, channel : comma_protocol::Co
     if sh.tray_tip is Some(tt) && json.contains("\"display_changed\"") && hostapi::system_display_changed(json) {
       tt.dismiss((sh.tray_mono_ms)())
     }
+    match parse_system_mission_control(json) {
+      Some(active) => sh.on_mission_control(active)
+      None => ()
+    }
     match hostapi::system_window_blur(json) {
       Some(wid) => {
         sh.tray_blur(wid)
@@ -971,7 +976,12 @@ pub fn install_shell(bridge : comma_bridge::Bridge, channel : comma_protocol::Co
           None => hostapi::log("shell: a link not Comma's, left: " + url.slice(0, if url.length() < 24 { url.length() } else { 24 }))
         }
         hostapi::SystemSaid::Menu(action) => sh.menu(action)
-        hostapi::SystemSaid::Shown(_) | hostapi::SystemSaid::Network => compute_node_network_recovered()
+        // `SystemSaid::Shown(away_ms)` is emitted only when the window returns from tray/closed or the machine wakes
+        // from sleep (never on hide or initial start); `SystemSaid::Network` is emitted when the default network changes.
+        hostapi::SystemSaid::Shown(_) | hostapi::SystemSaid::Network => {
+          compute_node_network_recovered()
+          (bridge.ports.dispatch)(comma_core::CoreCmd::NetworkBack)
+        }
         _ => ()
       }
     }
@@ -1386,6 +1396,7 @@ fn Shell::tray_chat_window_tree(self : Shell, root : view::View) -> Unit {
       fn() { tc.placement_sig.get() },
       fn() { tc.focused() },
       self.tray_chat_callbacks(tc),
+      close_at_once=fn() { tc.close_at_once_sig.get() },
     )
   }
   // (built while its close waits: a cold panel closed again before its first frame. The tree is made closed, no edge
@@ -1489,6 +1500,38 @@ fn Shell::tray_hover(self : Shell, ev : hostapi::TrayHover) -> Unit {
 fn Shell::tray_tip_tick(self : Shell) -> Unit {
   match self.tray_tip {
     Some(tt) => tt.on_tick(self.tray_tip_cond(), (self.tray_mono_ms)())
+    None => ()
+  }
+}
+
+///|
+/// Decodes macOS Mission Control state notifications (`{"mission_control":{"active":true|false}}`)
+/// emitted on `hostapi::system_channel` (Invar #3282). Decoded directly from JSON so older host pins
+/// without a dedicated helper still compile and simply stay inert.
+fn parse_system_mission_control(raw : String) -> Option[Bool] {
+  if !raw.contains("\"mission_control\"") {
+    return None
+  }
+  let v = match json::parse(raw) {
+    Ok(x) => x
+    Err(_) => return None
+  }
+  match v.get("mission_control") {
+    Some(mc) => mc.get_bool("active")
+    None => None
+  }
+}
+
+fn Shell::on_mission_control(self : Shell, active : Bool) -> Unit {
+  if !self.is_mac || !active {
+    return
+  }
+  match self.tray_chat {
+    Some(tc) => if tc.open || tc.closing { tc.close_at_once(reason="mission_control") }
+    None => ()
+  }
+  match self.tray_tip {
+    Some(tt) => tt.dismiss((self.tray_mono_ms)())
     None => ()
   }
 }

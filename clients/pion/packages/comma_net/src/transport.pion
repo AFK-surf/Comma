@@ -88,10 +88,48 @@ fn conn_write(w : World, c : Conn, data : String) -> Result[Unit, String] {
   }
 }
 
+enum ConnReadStep {
+  Data(Bytes)
+  Timeout
+  Eof
+}
+
 fn conn_read(w : World, c : Conn) -> Bytes {
   match c {
     Conn::Plain(fd, _) => tcp_read(w, fd, 65536).to_bytes()
     Conn::Secure(t) => comma_tls::secure_read(w, t)
+  }
+}
+
+// Reads one chunk from `c`, bounding idle silence to `read_timeout_ms` when > 0.
+// On timeout, the caller closes `c` immediately (never reusing a timed-out TLS session) and reports an error so
+// upper-layer SSE reconnect backoff re-establishes the stream with zero extra polling.
+fn conn_read_step(w : World, c : Conn, read_timeout_ms : Int) -> ConnReadStep {
+  if read_timeout_ms <= 0 {
+    let b = conn_read(w, c)
+    return if b.length() == 0 { ConnReadStep::Eof } else { ConnReadStep::Data(b) }
+  }
+  match c {
+    Conn::Plain(fd, _) => {
+      // Arm a per-read socket deadline watchdog so idle loopback streams time out and `Interrupt::fire()`
+      // still unblocks `tcp_read` immediately across POSIX (`shutdown`) and Windows (`CancelIoEx`).
+      let dl = comma_tls::SockDeadline::arm(fd, read_timeout_ms)
+      let b = tcp_read(w, fd, 65536).to_bytes()
+      let timed_out = dl.disarm()
+      if b.length() > 0 && !timed_out {
+        ConnReadStep::Data(b)
+      } else if timed_out {
+        ConnReadStep::Timeout
+      } else {
+        ConnReadStep::Eof
+      }
+    }
+    Conn::Secure(t) =>
+    match comma_tls::secure_read_timeout(w, t, read_timeout_ms) {
+      comma_tls::TlsReadStep::Data(b) => ConnReadStep::Data(b)
+      comma_tls::TlsReadStep::Timeout => ConnReadStep::Timeout
+      comma_tls::TlsReadStep::Eof => ConnReadStep::Eof
+    }
   }
 }
 
@@ -327,7 +365,8 @@ pub fn prewarm_origin(w : World, o : Origin) -> Unit {
 // Sends `request` (its encoded bytes) and reads the answer, telling `on_event` each part as it arrives; `on_event`
 // answers false to stop (the core closed the stream or gave the request up). Firing `intr` from another thread ends a
 // connect, write or read under way at once (the socket is shut down), so a cancelled stream stops now rather than at
-// the server's next byte.
+// the server's next byte. When `read_timeout_ms > 0`, each chunk read is bounded by that idle timeout (used for SSE
+// streams to detect half-open connections after sleep or network changes; 0 keeps the unbounded read behavior).
 pub fn exchange(
   w : World,
   o : Origin,
@@ -335,8 +374,9 @@ pub fn exchange(
   intr : comma_tls::Interrupt,
   on_event : (ResponseEvent) -> Bool,
   connect_timeout_ms~ : Int = 0,
+  read_timeout_ms~ : Int = 0,
 ) -> Result[Unit, String] {
-  exchange_by_route(w, o, request, intr, on_event, false, connect_timeout_ms)
+  exchange_by_route(w, o, request, intr, on_event, false, connect_timeout_ms, read_timeout_ms)
 }
 
 // The exchange by the ways proxy.pion names now, `connect_timeout_ms` (0: none) bounding all it takes to be connected.
@@ -348,18 +388,19 @@ fn exchange_by_route(
   on_event : (ResponseEvent) -> Bool,
   pool : Bool,
   connect_timeout_ms : Int,
+  read_timeout_ms : Int,
 ) -> Result[Unit, String] {
   // (finding the way, a proxy script's answer included, is part of the connect's budget)
   let started = clock_monotonic_us()
   let route = proxy_route(w, o, connect_timeout_ms)
   if connect_timeout_ms <= 0 {
-    return exchange_routed(w, o, route, request, intr, on_event, pool)
+    return exchange_routed(w, o, route, request, intr, on_event, pool, read_timeout_ms~)
   }
   let left = connect_timeout_ms - ((clock_monotonic_us() - started) / 1000L).to_int()
   if left <= 0 {
     return Err("connect timed out")
   }
-  exchange_routed(w, o, route, request, intr, on_event, pool, connect_timeout_ms=left)
+  exchange_routed(w, o, route, request, intr, on_event, pool, connect_timeout_ms=left, read_timeout_ms~)
 }
 
 ///|
@@ -374,7 +415,7 @@ pub fn exchange_pooled(
   on_event : (ResponseEvent) -> Bool,
   connect_timeout_ms~ : Int = 0,
 ) -> Result[Unit, String] {
-  exchange_by_route(w, o, request, intr, on_event, true, connect_timeout_ms)
+  exchange_by_route(w, o, request, intr, on_event, true, connect_timeout_ms, 0)
 }
 
 // `exchange` through `proxy` (None: direct).
@@ -386,12 +427,13 @@ pub fn exchange_via(
   intr : comma_tls::Interrupt,
   on_event : (ResponseEvent) -> Bool,
   connect_timeout_ms~ : Int = 0,
+  read_timeout_ms~ : Int = 0,
 ) -> Result[Unit, String] {
   let route : ImmArray[ProxyChoice] = match proxy {
     Some(p) => [ProxyChoice::Via(p)]
     None => [ProxyChoice::Direct]
   }
-  exchange_routed(w, o, route, request, intr, on_event, false, connect_timeout_ms~)
+  exchange_routed(w, o, route, request, intr, on_event, false, connect_timeout_ms~, read_timeout_ms~)
 }
 
 ///|
@@ -420,6 +462,7 @@ fn exchange_routed(
   pool : Bool,
   verify_cert~ : Bool = true,
   connect_timeout_ms~ : Int = 0,
+  read_timeout_ms~ : Int = 0,
 ) -> Result[Unit, String] {
   let key = if pool { pool_key(o, route) + (if verify_cert { "" } else { "|insecure_test" }) } else { "" }
   let mut attempt = 0
@@ -485,7 +528,17 @@ fn exchange_routed(
     let mut head_sent = false
     let mut retry_stale = false
     while !intr.fired() {
-      let data = conn_read(w, c)
+      let data = match conn_read_step(w, c, read_timeout_ms) {
+        ConnReadStep::Data(b) => b
+        ConnReadStep::Eof => Bytes::new(0)
+        ConnReadStep::Timeout => {
+          if intr.fired() {
+            break
+          }
+          conn_close(w, c)
+          return Err("stream read timeout")
+        }
+      }
       if data.length() == 0 && !head_sent && from_pool && !intr.fired() {
         retry_stale = true
         break

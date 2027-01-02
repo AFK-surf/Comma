@@ -62,7 +62,14 @@ defmodule SalixIM.PhotonDeliveryGuard do
                             "MESSAGE_DELIVERY_TIMEOUT",
                             "RECIPIENT_UNREACHABLE",
                             "RATE_LIMITED",
-                            "TOO_MANY_REQUESTS"
+                            "TOO_MANY_REQUESTS",
+                            "MESSAGE_RATE_LIMITED",
+                            "MESSAGE_BLOCKED",
+                            "MESSAGE_BLOCKED_BY_CARRIER",
+                            "RECIPIENT_OPTED_OUT",
+                            "MESSAGE_EXPIRED",
+                            "MESSAGING_UNAVAILABLE",
+                            "SENDER_UNAVAILABLE"
                           ])
 
   @known_failure_codes MapSet.union(
@@ -500,6 +507,12 @@ defmodule SalixIM.PhotonDeliveryGuard do
   return 0
   """
 
+  @doc "True when `code` is a known Photon delivery, throttling, or blocking failure code."
+  def delivery_failure_code?(code) when is_binary(code),
+    do: MapSet.member?(@delivery_failure_codes, String.trim(code))
+
+  def delivery_failure_code?(_code), do: false
+
   @doc "True when a parsed Photon `message.failed` summary represents an eligible delivery or throttling failure."
   def delivery_failure?(info) when is_map(info) do
     type = info[:content_type]
@@ -514,7 +527,7 @@ defmodule SalixIM.PhotonDeliveryGuard do
       is_integer(created_at_ms) and created_at_ms > 0 and
       not (is_binary(type) and MapSet.member?(@auxiliary_content_types, type)) and
       ((is_integer(status) and (status in 500..599 or status == 429)) or
-         (is_binary(code) and MapSet.member?(@delivery_failure_codes, code)))
+         delivery_failure_code?(code))
   end
 
   def delivery_failure?(_info), do: false
@@ -616,6 +629,9 @@ defmodule SalixIM.PhotonDeliveryGuard do
     deduplication across single messages and merged bursts.
   - `:inbound_id` — single message ID shorthand (merged with `:inbound_ids`).
   - `:created_at_ms` — Photon creation timestamp in Unix milliseconds.
+  - `:unanswered_only` — when `true` (e.g. SMS inbound), clears only the
+    unanswered outbound rate-limit window without resetting the delivery
+    failure circuit breaker or inbound watermark.
   - `:redis` — optional Redix connection override (primarily for tests).
   """
   def record_inbound(space_id, opts \\ [])
@@ -625,41 +641,54 @@ defmodule SalixIM.PhotonDeliveryGuard do
     with conn when not is_nil(conn) <- redis_conn(opts),
          {:ok, keys} <- space_keys(space_id) do
       cfg = policy()
-      now_ms = SystemsClock.system_time(:millisecond)
-      inbound_keys = normalize_inbound_keys(opts)
 
-      inbound_at_ms =
-        case Keyword.get(opts, :created_at_ms) do
-          ms when is_integer(ms) and ms > 0 -> ms
-          _ -> 0
-        end
-
-      command =
-        [
-          "EVAL",
-          @record_inbound_script,
-          "5",
-          keys.cb,
-          keys.fails,
-          keys.out,
-          keys.out_meta,
-          keys.in_wm,
-          Integer.to_string(now_ms),
-          Integer.to_string(inbound_at_ms),
-          Integer.to_string(cfg.gc_ttl_ms),
-          Integer.to_string(@max_watermark_ids)
-        ] ++ inbound_keys
-
-      case run_redis(conn, command, cfg.redis_timeout_ms, "record_inbound") do
-        {:ok, [1, prev_tier, "reset"]} ->
-          Logger.info("imessage_photon_delivery_guard_reset",
-            previous_tier: prev_tier
+      if Keyword.get(opts, :unanswered_only, false) == true do
+        _ =
+          run_redis(
+            conn,
+            ["DEL", keys.out, keys.out_meta],
+            cfg.redis_timeout_ms,
+            "record_inbound_unanswered_only"
           )
 
-          :ok
+        :ok
+      else
+        now_ms = SystemsClock.system_time(:millisecond)
+        inbound_keys = normalize_inbound_keys(opts)
 
-        _ ->
-          :ok
+        inbound_at_ms =
+          case Keyword.get(opts, :created_at_ms) do
+            ms when is_integer(ms) and ms > 0 -> ms
+            _ -> 0
+          end
+
+        command =
+          [
+            "EVAL",
+            @record_inbound_script,
+            "5",
+            keys.cb,
+            keys.fails,
+            keys.out,
+            keys.out_meta,
+            keys.in_wm,
+            Integer.to_string(now_ms),
+            Integer.to_string(inbound_at_ms),
+            Integer.to_string(cfg.gc_ttl_ms),
+            Integer.to_string(@max_watermark_ids)
+          ] ++ inbound_keys
+
+        case run_redis(conn, command, cfg.redis_timeout_ms, "record_inbound") do
+          {:ok, [1, prev_tier, "reset"]} ->
+            Logger.info("imessage_photon_delivery_guard_reset",
+              previous_tier: prev_tier
+            )
+
+            :ok
+
+          _ ->
+            :ok
+        end
       end
     else
       _ -> :ok

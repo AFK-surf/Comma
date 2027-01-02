@@ -1,0 +1,304 @@
+// Tests for closing macOS menu bar popovers (tray chat panel, hover tooltip) immediately when
+// Mission Control opens (`{"mission_control":{"active":true}}` on `hostapi::system_channel`),
+// while leaving an open right-click tray menu as it is.
+
+import "comma_app"
+import "comma_app_state"
+import "comma_host"
+import "comma_i18n"
+import "comma_protocol"
+import "comma_ui"
+import "hostapi"
+import "signals"
+import "ui"
+import "view"
+
+test "mission_control parser: recognizes bool active including mixed keys, ignores missing/non-bool/malformed" {
+  debug_assert(parse_system_mission_control("{\"mission_control\":{\"active\":true}}") == Some(true), "active=true")
+  debug_assert(parse_system_mission_control("{\"mission_control\":{\"active\":false}}") == Some(false), "active=false")
+  debug_assert(parse_system_mission_control("{\"mission_control\":{\"active\":true,\"extra\":1},\"other\":\"x\"}") == Some(true), "mixed keys")
+  debug_assert(parse_system_mission_control("{\"mission_control\":{}}") is None, "missing active")
+  debug_assert(parse_system_mission_control("{\"mission_control\":{\"active\":\"true\"}}") is None, "string active")
+  debug_assert(parse_system_mission_control("{\"mission_control\":{\"active\":1}}") is None, "int active")
+  debug_assert(parse_system_mission_control("{\"mission_control\":true}") is None, "non-object mission_control")
+  debug_assert(parse_system_mission_control("{not json") is None, "malformed json")
+  debug_assert(parse_system_mission_control("{\"mission_control\":{\"active\":tr") is None, "truncated json with mission_control key")
+  debug_assert(parse_system_mission_control("{\"tray_hover\":{\"entered\":true}}") is None, "unrelated message")
+}
+
+test "mission_control real entry: closes open/closing tray chat at once (with or without call) and hover tooltip, leaves right-click menu open, without sticky instant close, adds no chat reclick debounce" {
+  let saved = stc_save_look()
+  comma_app::set_locale(comma_i18n::Locale::En)
+  let now = signals::ref_new(1000L)
+  let chat_fp = StcFakePorts::new()
+  let tip_fp = TipFakePorts::new()
+  let bridge = tip_signed_in_bridge()
+  let (updates, _uctx) : (ui::Worker[UpdateCmd, UpdateEv], ui::WorkerCtx[UpdateCmd, UpdateEv]) = ui::Worker::pair()
+  let mini = comma_host::install_mini_app_host(bridge, windows=false)
+  let sh_slot : signals::Ref[Option[Shell]] = signals::ref_new(None)
+  let t = ui::Tester::tree(fn(root : view::View) {
+    let sh = install_shell(bridge, comma_protocol::CommaChannel::Staging, "", updates, mini, mono_ms=fn() { now.v }, tray_chat=chat_fp.ports(), tray_tip=tip_fp.ports(), mac=true)
+    sh.follow(root)
+    sh_slot.v = Some(sh)
+  }, w=320.0, h=200.0, theme=comma_ui::ui_theme, windows_beside=true)
+  let sh = match sh_slot.v {
+    Some(x) => x
+    None => { debug_assert(false, "shell installed"); t.dispose(); stc_restore_look(saved); return }
+  }
+  let tc = match sh.tray_chat {
+    Some(x) => x
+    None => { debug_assert(false, "tray_chat installed"); t.dispose(); stc_restore_look(saved); return }
+  }
+  let tt = match sh.tray_tip {
+    Some(x) => x
+    None => { debug_assert(false, "tray_tip installed"); t.dispose(); stc_restore_look(saved); return }
+  }
+  let left_click = "{\"tray_activate\":{\"kind\":\"primary\",\"x\":1200,\"y\":0,\"w\":24,\"h\":24,\"work_x\":0,\"work_y\":25,\"work_w\":1440,\"work_h\":875,\"scale\":2}}"
+  let right_click = "{\"tray_activate\":{\"kind\":\"secondary\",\"x\":1200,\"y\":0,\"w\":24,\"h\":24,\"work_x\":0,\"work_y\":25,\"work_w\":1440,\"work_h\":875,\"scale\":2}}"
+  let hover_in = "{\"tray_hover\":{\"entered\":true,\"x\":1200,\"y\":0,\"w\":24,\"h\":24,\"work_x\":0,\"work_y\":25,\"work_w\":1440,\"work_h\":875,\"scale\":2}}"
+  let mc_on = "{\"mission_control\":{\"active\":true}}"
+  let mc_off = "{\"mission_control\":{\"active\":false}}"
+
+  // 1) Closed panel receiving active=true -> no-op (no opens, visibility changes, or tray updates)
+  let opens_0 = chat_fp.opens.length()
+  let vis_0 = chat_fp.vis.length()
+  let upd_0 = chat_fp.tray_updates.length()
+  ui::hand_on_message(hostapi::system_channel, mc_on)
+  debug_assert(!tc.open && !tc.closing && chat_fp.opens.length() == opens_0 && chat_fp.vis.length() == vis_0 && chat_fp.tray_updates.length() == upd_0, "1: closed panel must ignore mission_control active=true")
+
+  // 2) Open tray chat (no call, no frame pumped!) -> active=false is a no-op; active=true closes AT ONCE:
+  //    open=false, closing=false, set_visible(wid, false), last tray update restores icon + pressed=false, no blur debounce.
+  ui::hand_on_message(hostapi::system_channel, left_click)
+  debug_assert(tc.open && !tc.closing, "2: tray chat must open on left click")
+  let opens_open = chat_fp.opens.length()
+  let vis_open = chat_fp.vis.length()
+  let upd_open = chat_fp.tray_updates.length()
+  ui::hand_on_message(hostapi::system_channel, mc_off)
+  debug_assert(tc.open && !tc.closing && chat_fp.opens.length() == opens_open && chat_fp.vis.length() == vis_open && chat_fp.tray_updates.length() == upd_open, "2: open panel must ignore mission_control active=false")
+  let wid_open = tc.wid
+  now.v = 1100L
+  ui::hand_on_message(hostapi::system_channel, mc_on)
+  debug_assert(!tc.open && !tc.closing, "2: mission_control active=true must finish closing open tray chat in same turn")
+  debug_assert(tc.blur_closed_at_ms == -1L, "2: mission_control close must not set blur_closed_at_ms debounce")
+  debug_assert(chat_fp.vis.length() > 0 && chat_fp.vis[chat_fp.vis.length() - 1] == (wid_open, false), "2: must hide window via set_visible(wid, false)")
+  let last_u = chat_fp.tray_updates[chat_fp.tray_updates.length() - 1]
+  debug_assert(last_u.icon_png == Some("") && last_u.template == Some(true) && last_u.pressed == Some(false), "2: last tray update must restore icon + pressed=false")
+  // active=false must not reopen
+  let opens_after_close = chat_fp.opens.length()
+  let vis_after_close = chat_fp.vis.length()
+  ui::hand_on_message(hostapi::system_channel, mc_off)
+  debug_assert(!tc.open && !tc.closing && chat_fp.opens.length() == opens_after_close && chat_fp.vis.length() == vis_after_close, "2: mission_control active=false must not reopen")
+
+  // 3) Immediate re-click (+10ms) reopens; then a NORMAL close must stay animated (closing == true, instant flag was reset!)
+  now.v = 1110L
+  ui::hand_on_message(hostapi::system_channel, left_click)
+  debug_assert(tc.open && !tc.closing, "3: immediate re-click after mission_control must reopen tray chat")
+  debug_assert(!signals::untracked(fn() { tc.close_at_once_sig.get() }), "3: reopen must reset close_at_once_sig to false")
+  tc.begin_close()
+  debug_assert(!tc.open && tc.closing, "3: normal close after reopen must remain animated (closing == true)")
+
+  // 4) Already-closing panel receiving active=true -> finishes closing AT ONCE in the same turn (no frame pumped!)
+  let vis_before_4 = chat_fp.vis.length()
+  now.v = 1150L
+  ui::hand_on_message(hostapi::system_channel, mc_on)
+  debug_assert(!tc.open && !tc.closing, "4: mission_control active=true while closing must finish closing immediately")
+  debug_assert(chat_fp.vis.length() == vis_before_4 + 1 && !chat_fp.vis[vis_before_4].1, "4: must hide window immediately")
+
+  // 5) Malformed / missing / non-bool messages while open -> no-op; mixed-key active=true closes at once
+  now.v = 1200L
+  ui::hand_on_message(hostapi::system_channel, left_click)
+  debug_assert(tc.open, "5: reopen")
+  ui::hand_on_message(hostapi::system_channel, "{\"mission_control\":{}}")
+  ui::hand_on_message(hostapi::system_channel, "{\"mission_control\":{\"active\":\"true\"}}")
+  ui::hand_on_message(hostapi::system_channel, "{broken json")
+  debug_assert(tc.open && !tc.closing, "5: malformed/missing/non-bool mission_control must leave panel open")
+  ui::hand_on_message(hostapi::system_channel, "{\"other\":1,\"mission_control\":{\"active\":true}}")
+  debug_assert(!tc.open && !tc.closing, "5: mixed-key mission_control active=true must close at once")
+
+  // 6) Active call while panel open -> active=true lands call mini capsule directly in menu bar (no flight, no frame pumped!)
+  bridge.model.more.desktop_call.set({
+    ..comma_app_state::desktop_call_idle,
+    phase: comma_app_state::DesktopCallPhase::CallConnected,
+    connected_at_ms: 500L,
+  })
+  now.v = 2000L
+  ui::hand_on_message(hostapi::system_channel, left_click)
+  debug_assert(tc.open, "6: panel open during call")
+  let upd_before_call_mc = chat_fp.tray_updates.length()
+  now.v = 2100L
+  ui::hand_on_message(hostapi::system_channel, mc_on)
+  debug_assert(!tc.open && !tc.closing, "6: call panel must finish closing in same turn")
+  debug_assert(tc.fly is None, "6: tc.fly must be None after instant close")
+  debug_assert(tc.call_shown is Some(_), "6: call_shown must be Some(label) directly in menu bar")
+  debug_assert(signals::untracked(fn() { tc.call_mini_sig.get() }) is None, "6: call_mini_sig must be cleared back to None")
+  let mut saw_mini_png = false
+  for i in upd_before_call_mc..<chat_fp.tray_updates.length() {
+    let u = chat_fp.tray_updates[i]
+    if u.icon_png is Some(p) && p != "" && p != comma_app::TRAY_CHAT_TRANSPARENT_ICON_PNG_B64 && u.length is Some(len) && len > 0.0 {
+      saw_mini_png = true
+    }
+  }
+  debug_assert(saw_mini_png, "6: tray_updates must include rendered mini capsule PNG with positive length")
+  bridge.model.more.desktop_call.set(comma_app_state::desktop_call_idle)
+  tc.call_sync(None, 0L, 2200L)
+
+  // 7) Right-click TrayMenuHost open with a non-negative prior closed_at_ms -> active=true leaves it
+  //    open and untouched (closed_at_ms stays at the exact prior non-negative timestamp); then close it
+  //    via the normal right-click toggle.
+  now.v = 3000L
+  ui::hand_on_message(hostapi::system_channel, right_click)
+  debug_assert(sh.tray.open, "7: right click opens TrayMenuHost")
+  now.v = 3050L
+  ui::hand_on_message(hostapi::system_channel, right_click)
+  debug_assert(!sh.tray.open, "7: normal right-click toggle closes TrayMenuHost to seed closed_at_ms")
+  debug_assert(sh.tray.closed_at_ms >= 0L, "7: normal right-click close must record non-negative closed_at_ms")
+  let menu_closed_before = sh.tray.closed_at_ms
+  now.v = 3050L + TRAY_RECLICK_DEBOUNCE_MS + 100L
+  ui::hand_on_message(hostapi::system_channel, right_click)
+  debug_assert(sh.tray.open, "7: right click after debounce reopens TrayMenuHost")
+  now.v = now.v + 50L
+  ui::hand_on_message(hostapi::system_channel, mc_on)
+  debug_assert(sh.tray.open, "7: mission_control active=true must leave TrayMenuHost open")
+  debug_assert(sh.tray.closed_at_ms == menu_closed_before, "7: mission_control active=true must preserve non-negative TrayMenuHost closed_at_ms")
+  now.v = now.v + 50L
+  ui::hand_on_message(hostapi::system_channel, right_click)
+  debug_assert(!sh.tray.open, "7: normal right-click toggle closes TrayMenuHost")
+
+  // 7b) Right-click menu open while tray chat panel is still closing -> active=true finishes closing
+  //     the panel at once (one hide call) while leaving the right-click menu open and closed_at_ms unchanged.
+  now.v = now.v + TRAY_RECLICK_DEBOUNCE_MS + 100L
+  ui::hand_on_message(hostapi::system_channel, left_click)
+  debug_assert(tc.open, "7b: left click opens tray chat")
+  now.v = now.v + 20L
+  ui::hand_on_message(hostapi::system_channel, right_click)
+  debug_assert(!tc.open && tc.closing, "7b: right click starts closing tray chat")
+  debug_assert(sh.tray.open, "7b: right click opens TrayMenuHost")
+  let vis_before_7b = chat_fp.vis.length()
+  let menu_closed_7b = sh.tray.closed_at_ms
+  now.v = now.v + 20L
+  ui::hand_on_message(hostapi::system_channel, mc_on)
+  debug_assert(!tc.open && !tc.closing, "7b: mission_control active=true must finish closing tray chat in same turn")
+  debug_assert(chat_fp.vis.length() == vis_before_7b + 1 && !chat_fp.vis[vis_before_7b].1, "7b: must hide tray chat window once")
+  debug_assert(sh.tray.open, "7b: mission_control active=true must leave TrayMenuHost open")
+  debug_assert(sh.tray.closed_at_ms == menu_closed_7b, "7b: mission_control active=true must not touch TrayMenuHost closed_at_ms")
+  now.v = now.v + 20L
+  ui::hand_on_message(hostapi::system_channel, right_click)
+  debug_assert(!sh.tray.open, "7b: normal right-click toggle closes TrayMenuHost before section 8")
+
+  // 8) Hover tooltip visible -> active=true dismisses it immediately
+  now.v = 4000L
+  ui::hand_on_message(hostapi::system_channel, hover_in)
+  now.v = 4500L
+  t.frame(ms=16.0)
+  debug_assert(tt.state.visible, "8: hover tooltip visible after 500ms")
+  let tip_vis_before = tip_fp.vis.length()
+  now.v = 4600L
+  ui::hand_on_message(hostapi::system_channel, mc_on)
+  debug_assert(!tt.state.visible && tip_fp.vis.length() == tip_vis_before + 1 && !tip_fp.vis[tip_vis_before].1, "8: mission_control active=true must dismiss visible tooltip immediately")
+
+  t.dispose()
+
+  // 9) Non-macOS shell ignores mission_control
+  let chat_fp_win = StcFakePorts::new()
+  let sh_win_slot : signals::Ref[Option[Shell]] = signals::ref_new(None)
+  let t2 = ui::Tester::tree(fn(root : view::View) {
+    let sh2 = install_shell(bridge, comma_protocol::CommaChannel::Staging, "", updates, mini, mono_ms=fn() { now.v }, tray_chat=chat_fp_win.ports(), mac=false, windows=true)
+    sh2.follow(root)
+    sh_win_slot.v = Some(sh2)
+  }, w=320.0, h=200.0, theme=comma_ui::ui_theme, windows_beside=true)
+  let sh2 = match sh_win_slot.v {
+    Some(x) => x
+    None => { debug_assert(false, "win shell installed"); t2.dispose(); stc_restore_look(saved); return }
+  }
+  let tc2 = match sh2.tray_chat {
+    Some(x) => x
+    None => { debug_assert(false, "win tray_chat installed"); t2.dispose(); stc_restore_look(saved); return }
+  }
+  ui::hand_on_message(hostapi::system_channel, left_click)
+  debug_assert(tc2.open, "9: windows tray chat opens")
+  ui::hand_on_message(hostapi::system_channel, mc_on)
+  debug_assert(tc2.open && !tc2.closing, "9: non-mac shell must ignore mission_control")
+
+  t2.dispose()
+  stc_restore_look(saved)
+}
+
+test "mission_control real tree + message batch: Shell::on_mission_control(true) hides host and snaps tree at once (no-call & call), zero late updates over 2s, reopen normal" {
+  let saved = stc_save_look()
+  let prev_host = hostapi::host()
+  let t = ui::Tester::tree(fn(r : view::View) { let _ = r.fill() }, w=400.0, h=300.0, theme=comma_ui::ui_theme, windows_beside=true, platform=0, fanout_limit=0)
+  let mono = signals::ref_new(1000L)
+  let fp = StcFakePorts::new(use_real_windows=true)
+  let (_h, _s, b, sh) = stc_make_shell(true, mono, tray_chat=fp.ports(), mac=true)
+  comma_app::set_locale(comma_i18n::Locale::En)
+  comma_ui::set_dark(Some(false))
+  let tc = stc_unwrap_tc(sh)
+
+  // A) No-call: open settled -> mission_control active=true -> host hidden immediately, tree snapped cleanly,
+  //    zero late tray_updates or hides over +2000ms (catches missing `close_at_once` wiring in shell.pion), reopen grows from 0.
+  sh.tray_activate(stc_ev("primary"), mac=true)
+  debug_assert(tc.open && tc.wid > 0, "real-tree A: panel window opened")
+  let wid = tc.wid
+  t.frame(ms=16.0)
+  t.run_for(650.0)
+  let vis_a = fp.vis.length()
+  mono.v = 1800L
+  ui::hand_on_message(hostapi::system_channel, "{\"mission_control\":{\"active\":true}}")
+  debug_assert(!tc.open && !tc.closing, "real-tree A: host closed immediately upon return")
+  debug_assert(fp.vis.length() == vis_a + 1 && !fp.vis[vis_a].1, "real-tree A: window hidden immediately once")
+  let upd_after_a = fp.tray_updates.length()
+  // Advance 2000ms: if shell.pion omitted `close_at_once=...`, the tree would run normal close and emit late tray_updates here.
+  t.run_for(2000.0)
+  debug_assert(fp.vis.length() == vis_a + 1, "real-tree A: zero late hides over 2s")
+  debug_assert(fp.tray_updates.length() == upd_after_a, "real-tree A: zero late tray_updates over 2s (got delta=\{fp.tray_updates.length() - upd_after_a})")
+  // Reopen: first frame shell width starts from 0 (< 60% of TRAY_CHAT_WIDTH), then settles to full width
+  let max_shell_w = fn() -> Double {
+    let mut best = 0.0
+    ui::as_window(wid, fn() {
+      for d in t.drawn() {
+        if d.alpha > 0.01 && d.words == "" && d.h >= 30.0 && d.w <= comma_app::TRAY_CHAT_WIDTH + 1.0 && d.w > best {
+          best = d.w
+        }
+      }
+    })
+    best
+  }
+  mono.v = 4000L
+  sh.tray_activate(stc_ev("primary"), mac=true)
+  debug_assert(tc.open && signals::untracked(fn() { !tc.close_at_once_sig.get() }), "real-tree A: reopen resets close_at_once_sig")
+  t.frame(ms=16.0)
+  let first_w = max_shell_w()
+  debug_assert(first_w < comma_app::TRAY_CHAT_WIDTH * 0.6, "real-tree A: reopen first frame must grow from 0, got \{first_w}")
+  t.run_for(650.0)
+  let settled_w = max_shell_w()
+  debug_assert(settled_w >= comma_app::TRAY_CHAT_WIDTH - 2.0, "real-tree A: reopen must settle to full panel width, got \{settled_w}")
+
+  // B) Call active: mission_control active=true hides host and lands call mini capsule directly, duplicate callbacks are no-ops
+  stc_feed_call(b.model, comma_app_state::DesktopCallPhase::CallConnected, 500L)
+  t.run_for(400.0)
+  let vis_before = fp.vis.length()
+  let updates_before = fp.tray_updates.length()
+  mono.v = 5200L
+  ui::hand_on_message(hostapi::system_channel, "{\"mission_control\":{\"active\":true}}")
+  debug_assert(!tc.open && !tc.closing, "real-tree B: host open=false & closing=false immediately upon return")
+  debug_assert(fp.vis.length() == vis_before + 1 && !fp.vis[vis_before].1, "real-tree B: window hidden immediately once")
+  debug_assert(tc.call_shown is Some(_) && tc.fly is None, "real-tree B: call mini capsule landed directly")
+  debug_assert(signals::untracked(fn() { !tc.open_sig.get() && tc.close_at_once_sig.get() }), "real-tree B: tree signals set to closed + close_at_once")
+  let updates_after_mc = fp.tray_updates.length()
+  debug_assert(updates_after_mc > updates_before, "real-tree B: call mini capsule update emitted")
+
+  // Second on_close_finished and on_call_landed are idempotent no-ops (no extra hide or tray updates)
+  tc.on_close_finished()
+  tc.on_call_landed()
+  debug_assert(fp.vis.length() == vis_before + 1, "real-tree B: second on_close_finished is a no-op (no duplicate hide)")
+  debug_assert(fp.tray_updates.length() == updates_after_mc, "real-tree B: second on_call_landed is a no-op (no duplicate tray_update)")
+
+  // Next 2s: tree stays snapped with zero late callbacks/hides/updates
+  t.run_for(2000.0)
+  debug_assert(fp.vis.length() == vis_before + 1 && fp.tray_updates.length() == updates_after_mc, "real-tree B: zero late hides or tray updates over 2s")
+
+  t.dispose()
+  hostapi::set_host(prev_host)
+  ui::set_pointing(None)
+  stc_restore_look(saved)
+}

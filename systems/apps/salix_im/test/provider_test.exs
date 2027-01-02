@@ -5651,6 +5651,31 @@ defmodule SalixIM.ProviderTest do
       assert MockSlack.last_request("conversations.list").params["types"] == "im,mpim"
     end
 
+    test "slack.list_channels passes through boolean is_member and omits when absent", %{
+      agent_id: agent_id,
+      slack_connect_id: connect_id
+    } do
+      MockSlack.respond("conversations.list", %{
+        "ok" => true,
+        "channels" => [
+          %{"id" => "C1", "name" => "ops", "is_member" => true},
+          %{"id" => "C2", "name" => "unjoined", "is_member" => false},
+          %{"id" => "C3", "name" => "unknown"},
+          %{"id" => "C4", "name" => "nonbool", "is_member" => "true"}
+        ]
+      })
+
+      assert {:ok, %{"channels" => channels}} =
+               call(agent_id, "slack", "slack.list_channels", connect_id, %{})
+
+      assert channels == [
+               %{"id" => "C1", "name" => "ops", "is_member" => true},
+               %{"id" => "C2", "name" => "unjoined", "is_member" => false},
+               %{"id" => "C3", "name" => "unknown"},
+               %{"id" => "C4", "name" => "nonbool"}
+             ]
+    end
+
     test "slack.list_users defaults, filters deleted users, and returns pagination", %{
       agent_id: agent_id,
       slack_connect_id: connect_id

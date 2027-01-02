@@ -80,6 +80,8 @@ impl BreakerRecord {
 #[derive(Default)]
 pub struct Engines {
     probes: HashMap<PathBuf, (String, String, String)>,
+    #[cfg(test)]
+    version_probe: Option<fn(&Path) -> io::Result<(String, Vec<String>)>>,
     running: HashMap<u32, Started>,
     crashes: Vec<(Instant, Value)>,
     crash_identity: String,
@@ -166,8 +168,43 @@ fn version(line: &str) -> Option<String> {
     commands.iter().any(|x| x == "run").then_some(version)
 }
 
+// Defender can scan a new executable for more than 10 seconds on its first start.
+fn version_probe_timeout(windows: bool) -> Duration {
+    Duration::from_secs(if windows { 30 } else { 10 })
+}
+
 fn probe_version(path: &Path) -> io::Result<(String, Vec<String>)> {
-    let mut child = Command::new(path).arg("--version").stdin(Stdio::null()).stderr(Stdio::null()).stdout(Stdio::piped()).spawn()?;
+    probe_version_with_timeout(path, version_probe_timeout(cfg!(windows)))
+}
+
+fn probe_timeout_error(timeout: Duration) -> io::Error {
+    io::Error::new(io::ErrorKind::TimedOut, format!("Pion --version timed out after {}s", timeout.as_secs()))
+}
+
+fn probe_output(
+    rx: &std::sync::mpsc::Receiver<Option<(String, Vec<String>)>>,
+    deadline: Instant,
+    timeout: Duration,
+) -> io::Result<(String, Vec<String>)> {
+    use std::sync::mpsc::RecvTimeoutError;
+    // After a successful exit, give the reader time to drain stdout even at the deadline.
+    let wait = if timeout.is_zero() {
+        Duration::ZERO
+    } else {
+        deadline.saturating_duration_since(Instant::now()).max(Duration::from_millis(50))
+    };
+    match rx.recv_timeout(wait) {
+        Ok(Some(parsed)) => Ok(parsed),
+        Ok(None) | Err(RecvTimeoutError::Disconnected) => Err(io::Error::other("invalid Pion --version")),
+        Err(RecvTimeoutError::Timeout) => Err(probe_timeout_error(timeout)),
+    }
+}
+
+fn probe_version_with_timeout(path: &Path, timeout: Duration) -> io::Result<(String, Vec<String>)> {
+    // Only the probe deadline can authorize a saved slot. A system call can itself time out.
+    let process_error = |e: io::Error| if e.kind() == io::ErrorKind::TimedOut { io::Error::other(e) } else { e };
+    let mut child = Command::new(path).arg("--version").stdin(Stdio::null()).stderr(Stdio::null()).stdout(Stdio::piped())
+        .spawn().map_err(process_error)?;
     let mut output = child.stdout.take().unwrap().take(4097);
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
@@ -175,26 +212,26 @@ fn probe_version(path: &Path) -> io::Result<(String, Vec<String>)> {
         let result = output.read_to_string(&mut line).ok().filter(|&n| n <= 4096).and_then(|_| parse_version(&line));
         let _ = tx.send(result);
     });
-    // At most one probe per spawn (up to 10 s for cold start / AV scan). Never block on inherited stdout.
-    let deadline = Instant::now() + Duration::from_secs(10);
+    // Never block on inherited stdout.
+    let deadline = Instant::now() + timeout;
     loop {
-        if let Some(status) = child.try_wait()? {
-            if status.success() && let Ok(Some(parsed)) = rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
-                return Ok(parsed);
+        if let Some(status) = child.try_wait().map_err(process_error)? {
+            if status.success() {
+                return probe_output(&rx, deadline, timeout);
             }
             return Err(io::Error::other("invalid Pion --version"));
         }
         if Instant::now() >= deadline {
             let _ = child.kill();
             let _ = child.wait();
-            return Err(io::Error::other("Pion --version timed out"));
+            return Err(probe_timeout_error(timeout));
         }
         std::thread::sleep(Duration::from_millis(10));
     }
 }
 
-fn probe(path: &Path) -> io::Result<String> {
-    let (version, commands) = probe_version(path).map_err(|e| {
+fn run_version(result: io::Result<(String, Vec<String>)>) -> io::Result<String> {
+    let (version, commands) = result.map_err(|e| {
         if e.to_string() == "invalid Pion --version" {
             io::Error::other("invalid Pion --version or missing run capability")
         } else {
@@ -576,10 +613,12 @@ impl Engines {
     }
 
     fn probe_cached(&mut self, path: &Path, stamp: &str, sha256: &str, reset_crashes: bool) -> io::Result<String> {
+        // Cache only successful probes. A saved slot must retry after a timeout or other failure.
         let cache_stamp = probe_cache_stamp(path, stamp);
         if let Some((cached_stamp, cached_sha256, cached_version)) = self.probes.get(path)
             && *cached_stamp == cache_stamp
             && cached_sha256 == sha256
+            && !cached_version.is_empty()
         {
             return Ok(cached_version.clone());
         }
@@ -587,7 +626,9 @@ impl Engines {
             self.crashes.clear();
             self.crash_identity.clear();
         }
-        let version = probe(path)?;
+        #[cfg(test)]
+        let probe_version = self.version_probe.unwrap_or(probe_version);
+        let version = run_version(probe_version(path))?;
         self.probes.insert(path.to_path_buf(), (cache_stamp, sha256.to_owned(), version.clone()));
         Ok(version)
     }
@@ -642,6 +683,9 @@ impl Engines {
     }
 
     fn previous_in(&mut self, slot: &Path, failed_sha256: &str, want_ver: &str, want_sha256: &str) -> Option<Started> {
+        let bin = kept_binary(slot);
+        let bin_stamp = file_stamp(&bin).ok()?;
+        let bin_cache_stamp = probe_cache_stamp(&bin, &bin_stamp);
         let meta = verify_slot(slot)?;
         if !failed_sha256.is_empty() && meta.bin_sha256 == failed_sha256 {
             return None;
@@ -652,11 +696,17 @@ impl Engines {
         if !want_sha256.is_empty() && meta.bin_sha256 != want_sha256 {
             return None;
         }
-        let bin = kept_binary(slot);
-        let bin_stamp = file_stamp(&bin).ok()?;
-        let probed = self.probe_cached(&bin, &bin_stamp, &meta.bin_sha256, false).ok()?;
-        if probed != meta.version {
+        let result = self.probe_cached(&bin, &bin_stamp, &meta.bin_sha256, false);
+        let post_stamp = file_stamp(&bin).ok()?;
+        if probe_cache_stamp(&bin, &post_stamp) != bin_cache_stamp {
             return None;
+        }
+        match result {
+            Ok(version) if version == meta.version => {}
+            Err(e) if e.kind() == io::ErrorKind::TimedOut => {
+                log::warn(&format!("{e}, using verified pion-prev {}", meta.version));
+            }
+            _ => return None,
         }
         Some(Started { kind: EngineKind::PionPrev, path: bin, version: meta.version, stamp: meta.stamp, sha256: meta.bin_sha256 })
     }
@@ -1175,6 +1225,132 @@ mod tests {
         let _ = std::fs::remove_dir_all(&app);
         std::fs::create_dir_all(app.join("station")).unwrap();
         app
+    }
+
+    #[test]
+    fn only_windows_extends_the_version_probe_deadline() {
+        assert_eq!(version_probe_timeout(true), Duration::from_secs(30));
+        assert_eq!(version_probe_timeout(false), Duration::from_secs(10));
+    }
+
+    #[test]
+    fn after_successful_exit_only_pending_output_is_a_timeout() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let read = || probe_output(&rx, Instant::now(), Duration::ZERO);
+        assert_eq!(read().unwrap_err().kind(), io::ErrorKind::TimedOut);
+        tx.send(None).unwrap();
+        assert_eq!(read().unwrap_err().kind(), io::ErrorKind::Other);
+        drop(tx);
+        assert_eq!(read().unwrap_err().kind(), io::ErrorKind::Other);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn probe_deadline_is_distinct_from_spawn_and_output_errors() {
+        use std::os::unix::fs::PermissionsExt;
+        let app = release("probe-deadline");
+        let bin = pion_in(&app);
+        assert_eq!(probe_version(&bin).unwrap_err().kind(), io::ErrorKind::NotFound);
+        std::fs::write(&bin, "#!/bin/sh\nexec tail -f /dev/null\n").unwrap();
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(probe_version_with_timeout(&bin, Duration::ZERO).unwrap_err().kind(), io::ErrorKind::TimedOut);
+        std::fs::write(&bin, "#!/bin/sh\necho invalid\n").unwrap();
+        assert_eq!(probe_version(&bin).unwrap_err().kind(), io::ErrorKind::Other);
+        std::fs::remove_dir_all(app).unwrap();
+    }
+
+    fn saved_release(name: &str) -> (Engines, PathBuf) {
+        let app = release(name);
+        let path = pion_in(&app);
+        std::fs::write(&path, "saved binary").unwrap();
+        std::fs::write(app.join("BUILD"), "1").unwrap();
+        let engines = Engines { data: app.clone(), ..Default::default() };
+        assert!(engines.save_good(&Started {
+            kind: EngineKind::Pion,
+            version: "0.1.1".into(),
+            stamp: file_stamp(&path).unwrap(),
+            sha256: sha256_file(&path).unwrap(),
+            path,
+        }));
+        (engines, app.join("run").join(LAST_GOOD_DIR))
+    }
+
+    #[test]
+    fn previous_retries_after_timeout_and_ignores_negative_cache() {
+        let (mut engines, slot) = saved_release("prev-timeout");
+        let bin = kept_binary(&slot);
+        engines.version_probe = Some(|_| Err(io::ErrorKind::TimedOut.into()));
+        let saved = engines.previous("", "", "").unwrap();
+        assert_eq!(saved.kind, EngineKind::PionPrev);
+        assert_eq!(saved.path, bin);
+        assert_eq!(saved.version, "0.1.1");
+        assert_eq!(saved.sha256, sha256_bytes(b"saved binary"));
+        assert!(engines.probes.is_empty());
+
+        seed_probe(&mut engines, &bin, "");
+        engines.version_probe = Some(|_| Ok(("0.1.1".into(), vec!["run".into()])));
+        assert!(engines.previous("", "", "").is_some());
+        engines.version_probe = Some(|_| panic!("reuse the successful probe"));
+        assert!(engines.previous("", "", "").is_some());
+        std::fs::remove_dir_all(engines.data).unwrap();
+    }
+
+    #[test]
+    fn previous_rejects_probe_errors_missing_run_and_wrong_version() {
+        let (mut engines, _) = saved_release("prev-rejected");
+        engines.version_probe = Some(|_| Err(io::ErrorKind::PermissionDenied.into()));
+        assert!(engines.previous("", "", "").is_none());
+        engines.version_probe = Some(|_| Ok(("0.1.1".into(), vec!["status".into()])));
+        assert!(engines.previous("", "", "").is_none());
+        assert!(engines.probes.is_empty());
+        engines.version_probe = Some(|_| Ok(("0.1.2".into(), vec!["run".into()])));
+        assert!(engines.previous("", "", "").is_none());
+        std::fs::remove_dir_all(engines.data).unwrap();
+    }
+
+    #[test]
+    fn previous_requires_a_verified_slot_and_unchanged_binary_on_timeout() {
+        let (mut engines, slot) = saved_release("prev-verified");
+        let bin = kept_binary(&slot);
+        engines.version_probe = Some(|_| panic!("reject before probing"));
+        assert!(engines.previous(&sha256_file(&bin).unwrap(), "", "").is_none());
+        assert!(engines.previous("", "0.1.2", "").is_none());
+        assert!(engines.previous("", "", "wrong-hash").is_none());
+        std::fs::write(slot.join("BUILD"), "2").unwrap();
+        assert!(engines.previous("", "", "").is_none());
+        std::fs::write(slot.join("BUILD"), "1").unwrap();
+        let meta = slot.join("meta.json");
+        let raw = std::fs::read(&meta).unwrap();
+        std::fs::write(&meta, "{").unwrap();
+        assert!(engines.previous("", "", "").is_none());
+        std::fs::write(meta, raw).unwrap();
+        std::fs::write(&bin, "tampered").unwrap();
+        assert!(engines.previous("", "", "").is_none());
+
+        std::fs::write(&bin, "saved binary").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            engines.version_probe = Some(|path| {
+                std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).unwrap();
+                Err(io::ErrorKind::TimedOut.into())
+            });
+            assert!(engines.previous("", "", "").is_none());
+        }
+        engines.version_probe = Some(|path| {
+            std::fs::write(path, "changed").unwrap();
+            Err(io::ErrorKind::TimedOut.into())
+        });
+        assert!(engines.previous("", "", "").is_none());
+        assert_eq!(std::fs::read(&bin).unwrap(), b"changed");
+        std::fs::write(&bin, "saved binary").unwrap();
+        engines.version_probe = Some(|path| {
+            std::fs::remove_file(path).unwrap();
+            Err(io::ErrorKind::TimedOut.into())
+        });
+        assert!(engines.previous("", "", "").is_none());
+        assert!(!bin.exists());
+        std::fs::remove_dir_all(engines.data).unwrap();
     }
 
     #[test]

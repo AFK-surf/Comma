@@ -23,6 +23,7 @@ defmodule Comma.Admin do
   @default_audit_page 50
   @max_audit_page 100
   @default_audit_lease_seconds 2 * 60
+  @package_sale_takeover_seconds 120
   @comma_transaction_actions ~w(
     update_desktop_flags
     update_free_router_models
@@ -1721,10 +1722,9 @@ defmodule Comma.Admin do
     execute_audited(event, fn command_id -> execute.(command_id, command) end)
   end
 
-  # The reservation lives in the audit row until settlement. Its lifetime is
-  # independent of the attempt lease, which can expire after a process dies.
+  # The audit row reserves the target across attempts. The lease fences each attempt.
   defp execute_receipted(event, command, execute, {:package_sale, reserve}) do
-    with {:ok, effect, replay?} <-
+    with {:ok, event, effect, replay?} <-
            observe_package_sale(:admin_package_sale_claim, fn ->
              in_owned_transaction(event, &reserve_package_sale(&1, command, reserve))
            end) do
@@ -1760,46 +1760,102 @@ defmodule Comma.Admin do
         [event.target_id]
       )
 
+    effect = event.evidence["package_sale"]
+
     cond do
-      not locked? ->
+      not locked? and effect ->
+        # Keep the existing reservation if a retry collides with a new command.
         retry_package_sale(event, :admin_command_in_progress)
 
-      effect = event.evidence["package_sale"] ->
-        # Stripe can prune keys after 24 hours. Leave the reservation in place
-        # for reconciliation rather than sending a potentially new mutation.
-        {:ok, reserved_at, 0} = DateTime.from_iso8601(effect["reserved_at"])
+      not locked? ->
+        fail_package_sale(event, :admin_command_in_progress)
 
-        if DateTime.diff(SystemsClock.utc_now(), reserved_at, :hour) < 23 do
-          {:ok, effect, true}
-        else
-          retry_package_sale(event, :stripe_price_reconciliation_required)
-        end
+      effect ->
+        start_package_sale_attempt(event, effect, true, SystemsClock.utc_now())
 
-      Repo.exists?(
+      true ->
+        reserve_new_package_sale(event, command, reserve)
+    end
+  end
+
+  defp reserve_new_package_sale(event, command, reserve) do
+    other =
+      Repo.one(
         from(other in AuditEvent,
           where:
             other.target_type == ^event.target_type and other.target_id == ^event.target_id and
               other.action == ^event.action and other.outcome == "started" and
-                fragment("jsonb_exists(?, 'package_sale')", other.evidence)
+              fragment("jsonb_exists(?, 'package_sale')", other.evidence),
+          lock: "FOR UPDATE",
+          limit: 1
         )
-      ) ->
-        retry_package_sale(event, :admin_command_in_progress)
+      )
 
-      true ->
-        case reserve.(command) do
-          {:ok, effect} ->
-            effect = Map.put(effect, "reserved_at", DateTime.to_iso8601(SystemsClock.utc_now()))
+    now = SystemsClock.utc_now()
 
-            event
-            |> Ecto.Changeset.change(evidence: %{"package_sale" => effect})
-            |> Repo.update!()
+    if other && not package_sale_takeover_ready?(other, now) do
+      fail_package_sale(event, :admin_command_in_progress)
+    else
+      case reserve.(command) do
+        {:ok, effect} ->
+          if other do
+            case finish_audit_event(
+                   other,
+                   "failed",
+                   other.error_code || "admin_command_superseded"
+                 ) do
+              :ok -> :ok
+              {:error, reason} -> Repo.rollback(reason)
+            end
+          end
 
-            {:ok, effect, false}
+          start_package_sale_attempt(event, effect, false, SystemsClock.utc_now())
 
-          {:error, reason} = error ->
-            with :ok <- finish_audit_event(event, "failed", public_error_code(reason)), do: error
-        end
+        {:error, reason} ->
+          fail_package_sale(event, reason)
+      end
     end
+  end
+
+  defp package_sale_takeover_ready?(event, now) do
+    effect = event.evidence["package_sale"]
+
+    last_attempt_at =
+      case effect["last_attempt_at"] do
+        nil ->
+          event.updated_at
+
+        timestamp ->
+          {:ok, attempted_at, 0} = DateTime.from_iso8601(timestamp)
+          attempted_at
+      end
+
+    DateTime.compare(event.lease_expires_at, now) != :gt and
+      DateTime.diff(now, last_attempt_at, :second) >= @package_sale_takeover_seconds
+  end
+
+  defp start_package_sale_attempt(event, effect, replay?, now) do
+    # Older reservations used a key without an attempt suffix.
+    effect =
+      effect
+      |> Map.delete("reserved_at")
+      |> Map.update("attempt", 1, &(&1 + 1))
+      |> Map.put("last_attempt_at", DateTime.to_iso8601(now))
+
+    event =
+      event
+      |> Ecto.Changeset.change(
+        evidence: Map.put(event.evidence, "package_sale", effect),
+        lease_expires_at: DateTime.add(now, max(60, audit_lease_seconds()), :second)
+      )
+      |> Repo.update!()
+
+    {:ok, event, effect, replay?}
+  end
+
+  defp fail_package_sale(event, reason) do
+    with :ok <- finish_audit_event(event, "failed", public_error_code(reason)),
+         do: {:error, reason}
   end
 
   defp settle_package_sale(event, {:ok, commit}, _replay?) do
@@ -1833,7 +1889,11 @@ defmodule Comma.Admin do
     event
     |> Ecto.Changeset.change(
       lease_expires_at: SystemsClock.utc_now(),
-      error_code: public_error_code(reason)
+      error_code:
+        if(reason == :admin_command_in_progress,
+          do: event.error_code,
+          else: public_error_code(reason)
+        )
     )
     |> Repo.update!()
 

@@ -1,6 +1,7 @@
 import "comma_app"
 import "comma_app_state"
 import "comma_bridge"
+import "comma_core"
 import "comma_host"
 import "comma_protocol"
 import "hostapi"
@@ -621,5 +622,98 @@ test "desktop shell: Settings › Voice's Preview is offered where this computer
   debug_assert(offered[0].1 && !offered[0].2, "macOS: offered, played by afplay: \{offered[0].0}")
   debug_assert(offered[1].1 && offered[1].2, "Windows: offered, played by the system's player: \{offered[1].0}")
   debug_assert(!offered[2].1, "Linux: not offered: \{offered[2].0}")
+  tester.dispose()
+}
+
+test "desktop shell: SystemSaid::Network and SystemSaid::Shown dispatch NetworkBack and reopen /home/events" {
+  let channel = comma_protocol::CommaChannel::Staging
+  let host = comma_core::FakeHost::new(host_info(channel, 7L))
+  let sig = comma_core::CoreSignals::new(host.core)
+  let dispatched : Array[String] = []
+  let ports = comma_bridge::BridgePorts::{
+    core: host.core,
+    signals: sig,
+    dispatch: fn(c : comma_core::CoreCmd) {
+      match c {
+        comma_core::CoreCmd::NetworkBack => dispatched.push("network_back")
+        _ => ()
+      }
+      host.cmd(c)
+      let _ = sig.apply(host.core)
+    },
+    open_url: fn(_u : String) { () },
+    platform: comma_app_state::Platform::MacOS,
+    traffic_lights: false,
+  }
+  let bridge = comma_bridge::Bridge::new(ports)
+  let settle = fn() {
+    let _ = sig.apply(host.core)
+    bridge.sync()
+  }
+  host.start()
+  settle()
+  bridge.act(comma_app_state::AppAction::TypeEmail("lin@example.com"))
+  bridge.act(comma_app_state::AppAction::SubmitEmail)
+  debug_assert(host.respond("POST", "/v1/comma/auth/email/login", 200, "{\"challenge_id\":\"ch_1\",\"expires_in\":600}"), "login")
+  settle()
+  bridge.act(comma_app_state::AppAction::TypeCode("123456"))
+  debug_assert(host.respond("POST", "/v1/comma/auth/email/verify", 200, "{\"expires_at\":2000000000,\"session_id\":\"s_1\",\"token\":\"tok_1\",\"user\":{\"id\":\"u_1\",\"email\":\"lin@example.com\",\"name\":\"Lin\"}}"), "verify")
+  settle()
+  debug_assert(host.respond("GET", "/v1/comma/me/profile", 200, "{\"id\":\"u_1\",\"email\":\"lin@example.com\",\"name\":\"Lin\"}"), "profile")
+  debug_assert(host.respond("GET", "/v1/comma/workspaces", 200, "{\"data\":[{\"id\":\"ws_1\",\"group_id\":\"g_1\",\"name\":\"Mine\",\"kind\":\"standard\",\"status\":\"ready\"}]}"), "workspaces")
+  debug_assert(host.respond("POST", "/v1/comma/me/bootstrap", 200, "{\"status\":\"ready\",\"workspace\":{\"id\":\"ws_1\",\"group_id\":\"g_1\",\"name\":\"Mine\"}}"), "bootstrap")
+  settle()
+  host.cmd(comma_core::CoreCmd::HomeLayout(comma_core::HomeLayoutCmd::Open))
+  let events_path = "/v1/comma/workspaces/ws_1/home/events"
+  let latest_stream_id = fn() -> Int {
+    let mut id = -1
+    for s in host.sent {
+      if s.req.path == events_path { id = s.id }
+    }
+    id
+  }
+  let id1 = latest_stream_id()
+  debug_assert(id1 >= 0 && host.stream_accept(events_path, 200, ""), "initial /home/events opened")
+  let _ = host.stream_push(events_path, "event: snapshot\ndata: {\"revision\":1,\"spaces\":[{\"id\":\"sp_1\",\"name\":\"Home\",\"is_default\":true,\"revision\":1}],\"widgets\":[{\"id\":\"w1\",\"space_id\":\"sp_1\",\"kind\":\"custom_ui\",\"title\":\"Yesterday\",\"sort_order\":0,\"revision\":1,\"view_rev\":1}]}\n\n")
+
+  let (updates, _update_ctx) : (ui::Worker[UpdateCmd, UpdateEv], ui::WorkerCtx[UpdateCmd, UpdateEv]) = ui::Worker::pair()
+  let tester = ui::Tester::tree(fn(root : view::View) {
+    let mini = comma_host::install_mini_app_host(bridge, windows=false)
+    let sh = install_shell(bridge, channel, "", updates, mini)
+    sh.follow(root)
+  })
+  tester.frame(ms=16.0)
+
+  // 1) Network change notification dispatches NetworkBack and reopens /home/events.
+  tester.post(hostapi::system_channel, "{\"network\":true}")
+  tester.frame(ms=16.0)
+  let id2 = latest_stream_id()
+  debug_assert(dispatched.length() == 1, "Network dispatched NetworkBack")
+  debug_assert(host.closed_streams.contains(id1) && id2 >= 0 && id2 != id1, "Network closed old /home/events and opened fresh one")
+  debug_assert(host.stream_accept(events_path, 200, ""), "reopened stream 2 accepted")
+  let _ = host.stream_push(events_path, "event: snapshot\ndata: {\"revision\":2,\"spaces\":[{\"id\":\"sp_1\",\"name\":\"Home\",\"is_default\":true,\"revision\":1}],\"widgets\":[{\"id\":\"w1\",\"space_id\":\"sp_1\",\"kind\":\"custom_ui\",\"title\":\"Today\",\"sort_order\":0,\"revision\":2,\"view_rev\":2}]}\n\n")
+  match host.core.home_layout().rows {
+    Some(rows) => debug_assert(rows.widgets.length() == 1 && rows.widgets[0].title == "Today" && rows.widgets[0].view_rev == 2L, "widget refreshed after Network")
+    None => abort("expected rows after Network")
+  }
+
+  // 2) Wake from sleep / return from tray (`{"shown":{"away":60000}}`) also dispatches NetworkBack and reopens /home/events.
+  tester.post(hostapi::system_channel, "{\"shown\":{\"away\":60000}}")
+  tester.frame(ms=16.0)
+  let id3 = latest_stream_id()
+  debug_assert(dispatched.length() == 2, "Shown dispatched NetworkBack")
+  debug_assert(host.closed_streams.contains(id2) && id3 >= 0 && id3 != id2, "Shown closed old /home/events and opened fresh one")
+  debug_assert(host.stream_accept(events_path, 200, ""), "reopened stream 3 accepted")
+
+  // 3) Non-matching system notifications (`network: false`, `over: true`) do not dispatch NetworkBack or churn the stream.
+  tester.post(hostapi::system_channel, "{\"network\":false}")
+  tester.post(hostapi::system_channel, "{\"over\":true}")
+  tester.frame(ms=16.0)
+  debug_assert(dispatched.length() == 2, "unrelated system messages did not dispatch NetworkBack")
+  debug_assert(latest_stream_id() == id3 && !host.closed_streams.contains(id3), "stream stayed open on unrelated messages")
+
+  comma_app::set_web_views(None)
+  comma_app::set_browser_view(None)
+  updates.close()
   tester.dispose()
 }

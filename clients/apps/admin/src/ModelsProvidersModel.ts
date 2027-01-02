@@ -1,6 +1,11 @@
 import { messages } from "@comma/i18n";
 import { Effect, FiberHandle, SubscriptionRef } from "effect";
-import { AdminApi, AdminApiError, type ModelControlCommand } from "./adminApi";
+import {
+  AdminApi,
+  AdminApiError,
+  createIdempotencyKey,
+  type ModelControlCommand,
+} from "./adminApi";
 import { AdminBrowser } from "./adminBrowser";
 import { makeConfirmation, makeFailures, type ConfirmationChange } from "./adminModel";
 import { makeFreeRouterEditor } from "./FreeRouterModelsModel";
@@ -201,7 +206,10 @@ export const makeModelsProvidersModel = Effect.gen(function* () {
                 return Effect.fail(messages.admin_models_stripe_unsynced());
               }
               if (error.status === 409 && error.code === "admin_command_in_progress") {
-                return Effect.fail(messages.admin_models_sale_in_progress());
+                return Effect.sync(() => createIdempotencyKey(code)).pipe(
+                  Effect.flatMap(confirmation.rekey),
+                  Effect.andThen(Effect.fail(messages.admin_models_sale_in_progress()))
+                );
               }
               if (
                 (error.status === 504 &&
@@ -209,14 +217,6 @@ export const makeModelsProvidersModel = Effect.gen(function* () {
                 (error.status === 503 && error.code === "stripe_price_update_uncertain")
               ) {
                 return Effect.fail(messages.admin_models_sale_retry_or_refresh());
-              }
-              if (
-                error.status === 503 &&
-                error.code === "stripe_price_reconciliation_required"
-              ) {
-                return Effect.fail(
-                  messages.admin_models_sale_reconciliation_required()
-                );
               }
               if (
                 error.status === 503 &&

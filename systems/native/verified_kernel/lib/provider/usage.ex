@@ -31,19 +31,51 @@ defmodule SalixVerifiedKernel.Provider.Usage do
   defp count(v, k), do: to_int(get(v, k))
   defp detail(v, k, sub), do: get(get(v, k), sub)
 
+  defp optional_count(nil), do: nil
+  defp optional_count(n) when is_integer(n) and n >= 0, do: n
+  defp optional_count(f) when is_float(f) and f >= 0, do: trunc(f)
+
+  defp optional_count(raw) when is_binary(raw) do
+    rest =
+      case raw do
+        <<"+", tail::binary>> -> tail
+        _ -> raw
+      end
+
+    case take_digits(rest, []) do
+      "" -> nil
+      digits -> String.to_integer(digits)
+    end
+  end
+
+  defp optional_count(_), do: nil
+
+  defp billable_completion(prompt, raw_completion, reasoning, reported_total) do
+    r = reasoning || 0
+    t = to_int(reported_total)
+
+    if r > 0 and (raw_completion < r or (t > 0 and t == prompt + raw_completion + r)) do
+      raw_completion + r
+    else
+      raw_completion
+    end
+  end
+
   defp total(v, prompt, completion) do
     n = to_int(v)
     if n == 0, do: prompt + completion, else: n
   end
 
-  defp summary(prompt, completion, read, write, reported_total \\ nil) do
-    %{
+  defp summary(prompt, completion, read, write, reported_total \\ nil, reasoning \\ nil) do
+    base = %{
       "prompt_tokens" => prompt,
       "completion_tokens" => completion,
       "total_tokens" => total(reported_total, prompt, completion),
       "cache_read_input_tokens" => read,
       "cache_write_input_tokens" => write
     }
+
+    if reasoning != nil, do: Map.put(base, "reasoning_tokens", reasoning), else: base
   end
 
   def anthropic(v) when is_map(v) do
@@ -87,7 +119,8 @@ defmodule SalixVerifiedKernel.Provider.Usage do
         count(v, "prompt_tokens") > 0 ->
           count(v, "prompt_tokens")
 
-        count(v, "input_tokens") > 0 or count(v, "uncached_input_tokens") > 0 ->
+        count(v, "input_tokens") > 0 or count(v, "uncached_input_tokens") > 0 or
+          top_read > 0 or write > 0 ->
           to_int(coalesce([get(v, "input_tokens"), get(v, "uncached_input_tokens")])) +
             top_read + write
 
@@ -119,12 +152,27 @@ defmodule SalixVerifiedKernel.Provider.Usage do
         write
       end
 
+    raw_completion = to_int(coalesce([get(v, "completion_tokens"), get(v, "output_tokens")]))
+
+    reasoning =
+      optional_count(
+        coalesce([
+          detail(v, "completion_tokens_details", "reasoning_tokens"),
+          detail(v, "output_tokens_details", "reasoning_tokens"),
+          get(v, "reasoning_tokens")
+        ])
+      )
+
+    reported_total = get(v, "total_tokens")
+    completion = billable_completion(prompt, raw_completion, reasoning, reported_total)
+
     summary(
       prompt,
-      to_int(coalesce([get(v, "completion_tokens"), get(v, "output_tokens")])),
+      completion,
       read,
       write,
-      get(v, "total_tokens")
+      reported_total,
+      reasoning
     )
   end
 
@@ -133,8 +181,13 @@ defmodule SalixVerifiedKernel.Provider.Usage do
   defp gemini(v) when is_map(v) do
     prompt = to_int(coalesce([get(v, "promptTokenCount"), get(v, "prompt_token_count")]))
 
-    completion =
+    candidates =
       to_int(coalesce([get(v, "candidatesTokenCount"), get(v, "candidates_token_count")]))
+
+    reasoning =
+      optional_count(coalesce([get(v, "thoughtsTokenCount"), get(v, "thoughts_token_count")]))
+
+    completion = candidates + (reasoning || 0)
 
     tot =
       total(
@@ -146,10 +199,10 @@ defmodule SalixVerifiedKernel.Provider.Usage do
     read =
       to_int(coalesce([get(v, "cachedContentTokenCount"), get(v, "cached_content_token_count")]))
 
-    if prompt == 0 and completion == 0 and tot == 0 and read == 0 do
+    if prompt == 0 and completion == 0 and tot == 0 and read == 0 and reasoning == nil do
       nil
     else
-      summary(prompt, completion, read, 0, tot)
+      summary(prompt, completion, read, 0, tot, reasoning)
     end
   end
 
@@ -159,9 +212,36 @@ defmodule SalixVerifiedKernel.Provider.Usage do
   defp merge_missing(x, nil), do: x
 
   defp merge_missing(x, y) when is_map(y) do
-    Enum.reduce(y, x, fn {k, v}, acc ->
-      if to_int(Map.get(acc, k)) == 0, do: Map.put(acc, k, v), else: acc
-    end)
+    had_completion? = to_int(Map.get(x, "completion_tokens")) > 0
+    had_reasoning? = Map.get(x, "reasoning_tokens") != nil
+
+    merged =
+      Enum.reduce(y, x, fn {k, v}, acc ->
+        cond do
+          k == "reasoning_tokens" ->
+            if Map.get(acc, k) == nil, do: Map.put(acc, k, v), else: acc
+
+          to_int(Map.get(acc, k)) == 0 ->
+            Map.put(acc, k, v)
+
+          true ->
+            acc
+        end
+      end)
+
+    if had_completion? and not had_reasoning? and is_integer(Map.get(merged, "reasoning_tokens")) do
+      prompt = to_int(Map.get(merged, "prompt_tokens"))
+      raw_completion = to_int(Map.get(merged, "completion_tokens"))
+      reasoning = Map.get(merged, "reasoning_tokens")
+      reported_total = Map.get(merged, "total_tokens")
+      completion = billable_completion(prompt, raw_completion, reasoning, reported_total)
+
+      merged
+      |> Map.put("completion_tokens", completion)
+      |> Map.put("total_tokens", total(reported_total, prompt, completion))
+    else
+      merged
+    end
   end
 
   def chat(resp) do
@@ -196,14 +276,12 @@ defmodule SalixVerifiedKernel.Provider.Usage do
         count(v, "cache_creation_input_tokens")
       end
 
-    reasoning =
-      case detail(v, "output_tokens_details", "reasoning_tokens") do
-        n when is_integer(n) and n >= 0 -> n
-        _ -> nil
-      end
+    reasoning = optional_count(detail(v, "output_tokens_details", "reasoning_tokens"))
+    reported_total = get(v, "total_tokens")
+    completion = billable_completion(prompt, count(v, "output_tokens"), reasoning, reported_total)
 
     merge_maps(
-      summary(prompt, count(v, "output_tokens"), read, write, get(v, "total_tokens")),
+      summary(prompt, completion, read, write, reported_total),
       %{
         "usage_reported" => true,
         "prompt_tokens_reported" => is_number(get(v, "input_tokens")),

@@ -797,21 +797,26 @@ defmodule CommaWeb.ProactiveCheck.Pipeline do
     interest_term = String.trim(to_string(facts["interestTerm"] || ""))
     moment_key = String.trim(to_string(facts["momentKey"] || ""))
     event_date = facts["eventDate"]
-
+    event_end_date = facts["eventEndDate"]
     closed_statements = context[:closed_statements] || []
 
-    active_interest_terms =
-      CommaWeb.MemberPortrait.closed_discovery_interest_terms(closed_statements)
+    active_terms =
+      if is_list(context[:discovery_anchors]),
+        do: Enum.flat_map(context[:discovery_anchors], &List.wrap(&1[:terms] || &1["terms"])),
+        else: CommaWeb.MemberPortrait.closed_discovery_anchor_terms(closed_statements)
 
     term_active? =
       interest_term != "" and
-        Enum.any?(active_interest_terms, &(String.downcase(&1) == String.downcase(interest_term)))
+        Enum.any?(active_terms, &(String.downcase(&1) == String.downcase(interest_term)))
 
     location_ok? =
       CommaWeb.MemberPortrait.discovery_location_matches?(facts["location"], closed_statements)
 
     date_valid? =
-      is_binary(event_date) and match?({:ok, _}, Date.from_iso8601(String.trim(event_date)))
+      match?(
+        {:ok, _, _},
+        CommaWeb.ProactiveDreamer.parse_discovery_dates(event_date, event_end_date, nil)
+      )
 
     if not term_active? or not location_ok? or moment_key == "" or not date_valid? do
       assessment = %{

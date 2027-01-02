@@ -163,6 +163,7 @@ defmodule CommaWeb.CmftSessionContextTest do
 
   test "cmft_contract/3 differentiates workspace vs station targets and workspace modes" do
     station_worker = CommaWeb.CmftContextBundle.cmft_contract("worker", %{}, :station)
+    station_router = CommaWeb.CmftContextBundle.cmft_contract("router", %{}, :station)
 
     ws_worker_only =
       CommaWeb.CmftContextBundle.cmft_contract(
@@ -178,6 +179,13 @@ defmodule CommaWeb.CmftSessionContextTest do
         :workspace
       )
 
+    ws_router_only =
+      CommaWeb.CmftContextBundle.cmft_contract(
+        "router",
+        %{cmft_workspace_mode: "workers_only"},
+        :workspace
+      )
+
     ws_router_full =
       CommaWeb.CmftContextBundle.cmft_contract(
         "router",
@@ -186,19 +194,49 @@ defmodule CommaWeb.CmftSessionContextTest do
       )
 
     assert byte_size(ws_worker_only) > byte_size(station_worker)
+    assert byte_size(ws_worker_full) > byte_size(station_worker)
+    assert byte_size(ws_worker_only) > byte_size(ws_worker_full)
+    assert byte_size(ws_router_only) > byte_size(station_router)
+    assert byte_size(ws_router_full) > byte_size(station_router)
+    assert byte_size(ws_router_only) > byte_size(ws_router_full)
+    assert ws_worker_only != station_worker
+    assert ws_worker_full != station_worker
     assert ws_worker_only != ws_worker_full
     assert ws_worker_full != ws_router_full
+    assert ws_router_only != station_router
+    assert ws_router_only != ws_router_full
+    assert ws_router_full != station_router
+  end
 
-    for contract <- [ws_worker_only, ws_worker_full] do
-      assert contract =~ "chat_create"
-      assert contract =~ "station_task"
-      assert contract =~ "im_api.internal.task.create"
+  test "bound workspace Worker omits cloud_vm_retired section while station Worker includes it",
+       %{agent_id: agent_id} do
+    previous = SystemsRuntime.get_env(:comma_web, :cmft_session_config_fn)
+    on_exit(fn -> restore(:comma_web, :cmft_session_config_fn, previous) end)
+
+    build_worker = fn target_kind, retired? ->
+      SystemsRuntime.put_env(:comma_web, :cmft_session_config_fn, fn _, _, _ ->
+        {:ok, %{tool_disclosure: %{"tools" => [], "cloud_vm_retired" => retired?}}}
+      end)
+
+      CommaWeb.CmftContextBundle.build(agent_id, "worker", %{}, target_kind)
     end
 
-    assert ws_router_full =~ "im_api.internal.task.create"
-    refute ws_router_full =~ "chat_create"
-    refute ws_router_full =~ "station_task"
-    refute station_worker =~ "chat_create"
+    workspace_retired = build_worker.(:workspace, true)
+    workspace_not_retired = build_worker.(:workspace, false)
+    station_retired = build_worker.(:station, true)
+    station_not_retired = build_worker.(:station, false)
+
+    assert workspace_retired["context_rev"] == workspace_not_retired["context_rev"]
+
+    assert workspace_retired["system_instructions"] ==
+             workspace_not_retired["system_instructions"]
+
+    assert station_retired["context_rev"] != station_not_retired["context_rev"]
+
+    assert byte_size(station_retired["system_instructions"]) >
+             byte_size(station_not_retired["system_instructions"])
+
+    assert workspace_retired["context_rev"] != station_retired["context_rev"]
   end
 
   defp restore(app, key, nil), do: SystemsRuntime.delete_env(app, key)

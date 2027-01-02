@@ -1171,8 +1171,7 @@ defmodule CommaWeb.ProactiveCheck do
                 matters =
                   (fresh
                    |> Closure.settle_suppressed(conversation, profile, now)
-                   |> CommaWeb.ProactiveMatters.group()
-                   |> SalixStore.ProactiveKernel.coalesce_bursts()) ++ prep_items
+                   |> group_fresh_matters()) ++ prep_items
 
                 {remaining, fast_outcomes, conversation, otp_routed} =
                   route_otp_fast_pass(
@@ -1483,6 +1482,7 @@ defmodule CommaWeb.ProactiveCheck do
           :scope_rules,
           MailInteraction.active_scope_rules(conversation, profile.user_id, now)
         )
+        |> maybe_put_discovery_anchors(matters, workspace)
         |> CommaWeb.ProactiveCheck.Pipeline.enrich_batch_context(matters)
 
       due? = match?([%{"due_thread" => _} | _], matters)
@@ -1637,6 +1637,12 @@ defmodule CommaWeb.ProactiveCheck do
            }}
       end
     end
+  end
+
+  defp maybe_put_discovery_anchors(pctx, matters, ws) do
+    if Enum.any?(matters, &(&1["toolkit"] == "open_web")),
+      do: Map.put(pctx, :discovery_anchors, CommaWeb.StandingMemoryAdapter.discovery_anchors(ws)),
+      else: pctx
   end
 
   defp screen_batch_with_meta(matters, context, ports) do
@@ -1921,6 +1927,15 @@ defmodule CommaWeb.ProactiveCheck do
     do: lookup.()
 
   defp next_batch_fallback(_lookup, _attempted_models, _reason), do: :none
+
+  @doc false
+  def group_fresh_matters(items) when is_list(items) do
+    {open_web, normal} =
+      Enum.split_with(items, &(&1["sourceId"] == MemberSourceItems.discovery_source_id()))
+
+    (normal |> CommaWeb.ProactiveMatters.group() |> SalixStore.ProactiveKernel.coalesce_bursts()) ++
+      open_web
+  end
 
   defp all_aborted?(pairs), do: Enum.all?(pairs, &match?({_matter, {:error, :batch_aborted}}, &1))
 

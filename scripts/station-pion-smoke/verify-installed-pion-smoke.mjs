@@ -696,6 +696,38 @@ export function assertPurePionPackageLayout(stationAppDir, { platform = process.
   };
 }
 
+export function assertLegacyWindowsStation(stationAppDir) {
+  for (const rel of LEGACY_NODE_ARTIFACT_PATHS_WIN32) {
+    if (!statSync(join(stationAppDir, rel), { throwIfNoEntry: false })?.isFile()) {
+      throw new Error(`Missing legacy file: ${rel}`);
+    }
+  }
+}
+
+// Use fresh directories so a previous extraction cannot supply missing files.
+export function prepareWindowsCoreUpgrade(archivePath, tempDir, expectedCommit) {
+  const unpack = (name) => {
+    const dir = join(tempDir, name);
+    mkdirSync(dir);
+    extractArchiveSafely(archivePath, dir);
+    const layout = locateInstalledPackageLayout(dir, { platform: "win32" });
+    assertExpectedCommit(layout.build.commit, expectedCommit);
+    assertLegacyWindowsStation(layout.station_app_dir);
+    return layout;
+  };
+  const legacy = unpack("core-e2e-legacy");
+  const pure = unpack("core-e2e-pure");
+  for (const rel of LEGACY_NODE_ARTIFACT_PATHS_WIN32) {
+    rmSync(join(pure.station_app_dir, rel));
+  }
+  const check = assertPurePionPackageLayout(pure.station_app_dir, { platform: "win32" });
+  if (!check.ok) throw new Error(`Legacy files remain: ${check.present_legacy_files.join(", ")}`);
+  // Keep the package-wide node.exe check, including paths outside the station.
+  const node = walkFiles(pure.unpacked_dir).find((path) => basename(path).toLowerCase() === "node.exe");
+  if (node) throw new Error(`Unexpected bundled node.exe at ${node}`);
+  return { legacy, pure };
+}
+
 const MANAGED_SMOKE_ENV_KEYS = new Set([
   "comma_station_engine",
   "comma_station_engine_strict",

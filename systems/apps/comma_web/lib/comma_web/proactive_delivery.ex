@@ -1,5 +1,7 @@
 defmodule CommaWeb.ProactiveDelivery do
   @moduledoc "Personal binding lookup for owner authority and Task status cards."
+  require Logger
+
   alias SalixIM.Provider.OperationRegistry
   alias SalixIM.ProviderConnects
 
@@ -88,7 +90,32 @@ defmodule CommaWeb.ProactiveDelivery do
              connect["managed_peer_id"] == link.sender_handle and
              connect["managed_chat_id"] == link.chat_guid and
              is_binary(link.chat_guid) and link.chat_guid != "" do
-      %{"connect_id" => link.connect_id, "chat_id" => link.chat_guid, "ready" => true}
+      ready =
+        if link.transport == "photon" do
+          case SalixIM.PhotonIMessage.delivery_state(
+                 link.chat_guid,
+                 connect["bot_user_id"],
+                 link.sender_handle
+               ) do
+            :ok ->
+              true
+
+            {:undelivered, info} ->
+              Logger.warning("imessage_proactive_target_suppressed",
+                connect_id: link.connect_id,
+                space_id: link.chat_guid,
+                reason: info.reason,
+                bad_count: info.count,
+                first_bad_message_id: info.first_bad_message_id
+              )
+
+              false
+          end
+        else
+          true
+        end
+
+      %{"connect_id" => link.connect_id, "chat_id" => link.chat_guid, "ready" => ready}
     else
       _ -> nil
     end

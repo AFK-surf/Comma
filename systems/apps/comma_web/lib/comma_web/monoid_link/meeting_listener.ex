@@ -614,6 +614,7 @@ defmodule CommaWeb.MonoidLink.MeetingListener do
       # Bounded billing transcription queue
       transcribe_queue: :queue.new(),
       transcribe_queue_len: 0,
+      dropped_chunks_count: 0,
       in_flight_tasks: %{},
       asr_retry_timer: nil,
       # Lifecycle / circuit breaker
@@ -2002,16 +2003,27 @@ defmodule CommaWeb.MonoidLink.MeetingListener do
   # ---- Bounded billed transcription queue (listener-owned MediaBilling holds) ----
 
   defp enqueue_transcription(state, item) do
-    {queue, len} =
+    {queue, len, dropped?} =
       if state.transcribe_queue_len >= @max_transcribe_queue do
         Logger.warning("monoid_link_listener_asr_queue_full dropped_oldest=true")
         {{:value, _dropped}, trimmed} = :queue.out(state.transcribe_queue)
-        {:queue.in(item, trimmed), state.transcribe_queue_len}
+        {:queue.in(item, trimmed), state.transcribe_queue_len, true}
       else
-        {:queue.in(item, state.transcribe_queue), state.transcribe_queue_len + 1}
+        {:queue.in(item, state.transcribe_queue), state.transcribe_queue_len + 1, false}
       end
 
-    %{state | transcribe_queue: queue, transcribe_queue_len: len}
+    state = %{state | transcribe_queue: queue, transcribe_queue_len: len}
+
+    if dropped? do
+      SystemsRuntime.Proc.send(
+        state.session_pid,
+        {:monoid_link_audio_transcript_dropped, state.call_id, 1}
+      )
+
+      %{state | dropped_chunks_count: state.dropped_chunks_count + 1}
+    else
+      state
+    end
   end
 
   defp maybe_dispatch_transcriptions(%{billing_exhausted?: true} = state), do: state

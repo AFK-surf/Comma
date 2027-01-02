@@ -525,6 +525,8 @@ defmodule SalixAgent.WorkspaceKnowledgeSupersedeToolTest do
   test "record/2 reclassifies decision -> project_fact without newer sources, removes it from WorkspaceDecisionsContext.cmft_render/1, and enforces negative gates",
        %{ctx_a: ctx_a, proj_a: proj_a} do
     base_ms = SystemsClock.system_time(:millisecond) - 120_000
+    empty_render = SalixAgent.WorkspaceDecisionsContext.cmft_render(proj_a)
+    assert is_binary(empty_render) and empty_render != ""
 
     dec =
       WorkspaceKnowledge.record(
@@ -596,7 +598,10 @@ defmodule SalixAgent.WorkspaceKnowledgeSupersedeToolTest do
     assert demoted["disposition"] == "superseded"
     assert demoted["state"] == "active"
     assert demoted["superseded_entry_id"] == dec["entry_id"]
-    assert SalixAgent.WorkspaceDecisionsContext.cmft_render(proj_a) == nil
+    cleared_render = SalixAgent.WorkspaceDecisionsContext.cmft_render(proj_a)
+    assert cleared_render == empty_render
+    refute cleared_render =~ "HarmonyOS build target"
+    refute cleared_render =~ "Target API 12"
 
     found =
       WorkspaceKnowledge.search(%{"query" => "HarmonyOS", "kinds" => ["project_fact"]}, ctx_a)

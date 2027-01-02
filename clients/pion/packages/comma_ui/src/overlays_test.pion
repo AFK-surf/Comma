@@ -800,3 +800,31 @@ test "veil: over what is there while it is asked for, a press on it told, and go
   debug_assert(!veil.up() && t.drawn_glass().length() == none, "gone")
   t.dispose()
 }
+
+test "veil: window_veil_tint preserves full 14% light and 42% dark alpha without squaring" {
+  for dark in [false, true] {
+    let veil = Veil::new()
+    let open = signals::signal(false)
+    let t = layered(fn(p : view::View, _layer : Layer) {
+      let _ = p.box(fn(room : view::View) -> Unit {
+        let _ = room.width(view::Live::Is(Some(400.0))).height(view::Live::Is(Some(300.0)))
+        veil.node(room, fn() { open.get() })
+      })
+    })
+    set_dark(Some(dark))
+    let expected_tint = window_veil_tint()
+    let expected_a = expected_tint & 0xFFL
+    debug_assert(expected_a == (if dark { 107L } else { 36L }), "expected raw tint alpha: got \{expected_a}")
+    cause(fn() { open.set(true) })
+    t.run_shown(400.0)
+    let mut found_a = -1L
+    for d in t.drawn() {
+      if d.w >= 399.0 && d.h >= 299.0 && (d.ground & 0xFFL) > 0L {
+        found_a = d.ground & 0xFFL
+      }
+    }
+    debug_assert(found_a == expected_a, "veil ground alpha must match window_veil_tint (dark=\{dark}): expected \{expected_a}, got \{found_a}")
+    t.dispose()
+  }
+  set_dark(None)
+}

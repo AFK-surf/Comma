@@ -100,16 +100,16 @@ defmodule SalixWeb.ExternalAPI.Upstream do
       {:ok, %{status: 200, body: answer}} ->
         case SalixLlm.Http.normalize(answer) do
           %{"error" => %{} = error} = answer ->
-            failed_answer(opts, request, error, usage(request.protocol, answer["usage"]))
+            failed_answer(opts, request, error, answer_usage(request.protocol, answer))
 
           %{"status" => "failed"} = answer ->
-            failed_answer(opts, request, "failed", usage(request.protocol, answer["usage"]))
+            failed_answer(opts, request, "failed", answer_usage(request.protocol, answer))
 
           %{} = answer ->
             {:ok,
              %{
                body: public(answer, request.model),
-               usage: usage(request.protocol, answer["usage"]),
+               usage: answer_usage(request.protocol, answer),
                outcome: ok()
              }}
 
@@ -437,8 +437,24 @@ defmodule SalixWeb.ExternalAPI.Upstream do
   defp event_usage(%{protocol: "responses"}, %{"response" => %{"usage" => %{} = usage}}),
     do: usage
 
-  defp event_usage(%{protocol: "chat_completions"}, %{"usage" => %{} = usage}), do: usage
+  defp event_usage(%{protocol: "chat_completions"} = relay, event) when is_map(event) do
+    case Usage.openai_chat(event) do
+      nil ->
+        relay.usage
+
+      parsed ->
+        if is_nil(relay.usage) or chat_usage_has_counts?(parsed), do: event, else: relay.usage
+    end
+  end
+
   defp event_usage(relay, _event), do: relay.usage
+
+  defp chat_usage_has_counts?(usage) when is_map(usage) do
+    (usage["prompt_tokens"] || 0) > 0 or
+      (usage["completion_tokens"] || 0) > 0 or
+      (usage["total_tokens"] || 0) > 0 or
+      (usage["cache_read_input_tokens"] || 0) > 0
+  end
 
   defp merge_usage(usage, later),
     do: Map.merge(usage || %{}, Map.reject(later, fn {_key, value} -> is_nil(value) end))
@@ -515,9 +531,12 @@ defmodule SalixWeb.ExternalAPI.Upstream do
   end
 
   # A protocol's usage, as the meter counts it.
+  defp answer_usage("chat_completions", answer), do: Usage.openai_chat(answer)
+  defp answer_usage(protocol, answer), do: usage(protocol, answer["usage"])
+
   defp usage("anthropic", usage), do: Usage.anthropic(usage)
   defp usage("responses", usage), do: Usage.responses(usage)
-  defp usage("chat_completions", usage), do: Usage.openai(usage)
+  defp usage("chat_completions", usage), do: Usage.openai_chat(usage)
 
   # A provider's words may name its account or its route, so none of them is
   # told: only which field of the request it refused, or that the input is too

@@ -5568,7 +5568,6 @@
   "admin_models_sale_result_unknown": "The result is unknown. Refresh to check the sale status.",
   "admin_models_sale_retry_or_refresh": "The result is unknown. Retry in this dialog with the same request key, or refresh to check the sale status.",
   "admin_models_sale_in_progress": "A sale change for this price is still in progress. Refresh later to check the sale status.",
-  "admin_models_sale_reconciliation_required": "The 23-hour retry window has ended. Check the price status in Stripe manually.",
   "admin_models_offered": "{count} offered routes",
   "admin_models_components": "{count} price components",
   "admin_models_override": "Override: {value}",

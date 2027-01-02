@@ -373,16 +373,8 @@ defmodule SalixWeb.LLMProxy do
     |> Map.new()
   end
 
-  defp normalize_usage(nil), do: %{}
-
-  defp normalize_usage(usage) when is_map(usage) do
-    %{
-      "prompt_tokens" => usage["prompt_tokens"] || 0,
-      "completion_tokens" => usage["completion_tokens"] || 0,
-      "total_tokens" => usage["total_tokens"] || 0,
-      "cache_read_input_tokens" => get_in(usage, ["prompt_tokens_details", "cached_tokens"]) || 0,
-      "cache_write_input_tokens" => usage["cache_creation_input_tokens"] || 0
-    }
+  defp normalize_usage(usage) when is_map(usage) and map_size(usage) > 0 do
+    SalixLlm.Usage.openai(usage) || %{}
   end
 
   defp normalize_usage(_usage), do: %{}

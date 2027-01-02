@@ -184,10 +184,17 @@ pub fn LocalFileSnapshotStore::new(data_dir : String) -> LocalFileSnapshotStore 
 }
 
 fn LocalFileSnapshotStore::ensure_dirs(self : LocalFileSnapshotStore) -> Bool {
-  fs_mkdir_private(self.root) &&
-  fs_mkdir_private(self.root + "/entries") &&
-  fs_mkdir_private(self.root + "/objects") &&
-  fs_mkdir_private(self.root + "/tmp")
+  if self.root.contains("\u{0}") {
+    return false
+  }
+  // Check the root first, then each child before fs_mkdir_private can chmod an existing link's target.
+  for dir in [self.root, self.root + "/entries", self.root + "/objects", self.root + "/tmp"] {
+    let kind = ls_fs_kind(dir)
+    if (kind != "none" && kind != "dir") || !fs_mkdir_private(dir) || ls_fs_kind(dir) != "dir" {
+      return false
+    }
+  }
+  true
 }
 
 fn bytes_to_hex(b : Bytes) -> String {
@@ -276,6 +283,14 @@ let LFS_CHUNK_BYTES : Int = 262144
 // SHA-256. Past `max_bytes`, or not as it was opened once its end is read (snapshot-store.ts `sameSourceSnapshot`):
 // refused. Whatever fails, nothing is left at `dst`)
 fn lfs_copy(src : String, dst : String, max_bytes : Int64, copied : (Int64) -> Unit) -> Result[(Int64, String), String] {
+  // Validate before converting to C strings. The native walk requires an absolute path and
+  // reports absence itself: a separate existence probe would already follow links.
+  if src.length() > 32768 || src.contains("\u{0}") || src.contains("\r") || src.contains("\n") {
+    return Err("source_read_failed")
+  }
+  if dst.contains("\u{0}") {
+    return Err("object_write_failed")
+  }
   // Safety: `out` is this function's own 16 bytes: the size at 0, the reason at 8, both written by the call however it ends
   let out = unsafe { ptr_alloc(16L) }
   // Safety: both strings are held past the call by the lengths read under it
@@ -286,7 +301,11 @@ fn lfs_copy(src : String, dst : String, max_bytes : Int64, copied : (Int64) -> U
   // Safety: freed once, and not read after
   unsafe { ptr_free(out) }
   if h == 0L {
-    return Err(if why == 2 { "object_write_failed" } else { "source_read_failed" })
+    return Err(match why {
+      2 => "object_write_failed"
+      3 => "source_not_found"
+      _ => "source_read_failed"
+    })
   }
   let hash = crypto::Sha256::new()
   let buf = Bytes::new(LFS_CHUNK_BYTES)
@@ -342,7 +361,7 @@ pub fn LocalFileSnapshotStore::snapshot_file(
   max_bytes~ : Int64 = LOCAL_FILE_SNAPSHOT_MAX_BYTES,
   copied~ : (Int64) -> Unit = fn(_n : Int64) { () },
 ) -> Result[LocalFileSnapshotEntry, String] {
-  if source_path == "" || !ls_fs_exists(source_path) {
+  if source_path == "" {
     return Err("source_not_found")
   }
   if owner_user_id == "" {
@@ -362,7 +381,11 @@ pub fn LocalFileSnapshotStore::snapshot_file(
     Ok(r) => r
     Err(e) => return Err(e)
   }
-  if !ls_fs_rename(tmp_path, obj_path) {
+  // The copy can take time. Don't publish through a link put in place while it ran.
+  if !(self.managed_dir("tmp") is LfsDir::Managed(_)) {
+    return Err("object_commit_failed")
+  }
+  if !(self.managed_dir("objects") is LfsDir::Managed(_)) || !ls_fs_rename(tmp_path, obj_path) {
     let _ = ls_fs_remove(tmp_path)
     return Err("object_commit_failed")
   }
@@ -379,7 +402,7 @@ pub fn LocalFileSnapshotStore::snapshot_file(
     created_at_ms: now_ms,
   }
   let entry_path = self.root + "/entries/" + object_id + ".json"
-  if !fs_write_atomic(entry_path, encode_snapshot_entry(entry), mode_0600=true) {
+  if !(self.managed_dir("entries") is LfsDir::Managed(_)) || !fs_write_atomic(entry_path, encode_snapshot_entry(entry), mode_0600=true) {
     // (an object without its record is read by nothing: gone with the attempt that made it)
     let _ = ls_fs_remove(obj_path)
     return Err("entry_write_failed")

@@ -1395,7 +1395,7 @@ defmodule SalixAgent.Tools.DynamicUI do
          do: {:ok, :none}
   end
 
-  defp persist_home_registration_and_pin(ctx, origin, ui_ref, payload, true, pin_spec) do
+  defp persist_home_registration_and_pin(ctx, _origin, ui_ref, payload, true, pin_spec) do
     group_id = Map.get(ctx, :group_id) || Map.get(ctx, "group_id")
 
     cond do
@@ -1454,6 +1454,9 @@ defmodule SalixAgent.Tools.DynamicUI do
                 ui_payload: payload,
                 require_known_ui_ref: true
               )
+              |> Map.merge(
+                SalixAgent.Tools.HomeWidgets.content_provenance_attrs(ctx, resolved_widget_id)
+              )
 
             with {:ok, patch} <-
                    SalixAgent.Tools.HomeWidgets.fence_authorized_revision(
@@ -1484,10 +1487,9 @@ defmodule SalixAgent.Tools.DynamicUI do
                   do: Map.put(map, "widget_id", resolved_widget_id),
                   else: map
               end)
-              |> Map.merge(%{
-                "source_conversation_id" => origin["conversation_id"],
-                "source_message_id" => SalixStore.ActingPerson.source_message_id(ctx)
-              })
+              |> Map.merge(
+                SalixAgent.Tools.HomeWidgets.content_provenance_attrs(ctx, resolved_widget_id)
+              )
 
             fenced_result =
               if is_binary(resolved_widget_id) do

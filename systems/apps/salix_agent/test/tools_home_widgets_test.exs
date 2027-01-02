@@ -2682,4 +2682,191 @@ defmodule SalixAgent.ToolsHomeWidgetsTest do
     {:ok, widgets_after_update} = HomeWidgets.list(ws)
     assert Enum.sort(Enum.map(widgets_after_update, & &1["id"])) == ids_before
   end
+
+  test "home.widget.update records widget_refresh or user_chat provenance when updating ui_ref" do
+    ws = unique_group()
+    {:ok, [def_sp]} = HomeSpaces.list(ws)
+
+    {:ok, w1} =
+      HomeWidgets.create(ws, %{
+        "space_id" => def_sp["id"],
+        "kind" => "custom_ui",
+        "title" => "Slack Refresh Card"
+      })
+
+    {:ok, w2} =
+      HomeWidgets.create(ws, %{
+        "space_id" => def_sp["id"],
+        "kind" => "custom_ui",
+        "title" => "Slack Chat Card"
+      })
+
+    ref1 = "99999999-9999-4999-8999-999999999991"
+    ref2 = "99999999-9999-4999-8999-999999999992"
+
+    payload = %{
+      "version" => 4,
+      "summary" => "Updated Slack card",
+      "view" => %{"type" => "surface", "title" => "Slack", "children" => []}
+    }
+
+    assert :ok = HomeWidgets.register_ui_view(ws, ref1, payload)
+    assert :ok = HomeWidgets.register_ui_view(ws, ref2, payload)
+
+    brief_origin = %{
+      "provider" => "schedule",
+      "proactive_handoff" => true,
+      "source_actor_type" => "system",
+      "source_message_id" => "proactive-morning-brief-ctx:2027-01-01"
+    }
+
+    refresh_msg_id = "widget_refresh:#{w1["id"]}:rev1:42"
+
+    refresh_origin = %{
+      "provider" => "schedule",
+      "home_widget_refresh" => true,
+      "target_widget_id" => w1["id"],
+      "source_message_id" => refresh_msg_id
+    }
+
+    refresh_ctx =
+      ctx_for(ws, "router")
+      |> Map.merge(%{
+        acting: {:source, brief_origin, "proactive-morning-brief-ctx:2027-01-01"},
+        trusted_origins: [brief_origin, refresh_origin],
+        trusted_origin_source_message_ids: [
+          "proactive-morning-brief-ctx:2027-01-01",
+          refresh_msg_id
+        ]
+      })
+
+    # Title-only update does not stamp provenance
+    %{"widget" => renamed} =
+      Jason.decode!(
+        Tool.widget_update(%{"widget_id" => w1["id"], "title" => "Renamed"}, refresh_ctx)
+      )
+
+    assert renamed["source_message_id"] == nil
+    assert renamed["source_conversation_id"] == nil
+    assert renamed["state_json"]["_content_origin"] == nil
+
+    # ui_ref update stamps widget_refresh _content_origin without mutating source_message_id
+    %{"widget" => refreshed} =
+      Jason.decode!(Tool.widget_update(%{"widget_id" => w1["id"], "ui_ref" => ref1}, refresh_ctx))
+
+    assert refreshed["source_conversation_id"] == nil
+    assert refreshed["source_message_id"] == nil
+    assert refreshed["state_json"]["_content_origin"] == "widget_refresh"
+
+    # user_chat ui_ref update stamps _content_origin="user_edit" and conversation_id without overwriting source_message_id
+    chat_origin = %{
+      "provider" => "internal",
+      "source_actor_type" => "user",
+      "conversation_kind" => "user_chat",
+      "conversation_id" => "cnv1_slack_custom_edit"
+    }
+
+    chat_ctx =
+      ctx_for(ws, "router")
+      |> Map.merge(%{
+        acting: {:person, chat_origin, "msg_user_update_1"},
+        trusted_origins: [chat_origin]
+      })
+
+    %{"widget" => user_updated} =
+      Jason.decode!(Tool.widget_update(%{"widget_id" => w2["id"], "ui_ref" => ref2}, chat_ctx))
+
+    assert user_updated["source_conversation_id"] == "cnv1_slack_custom_edit"
+    assert user_updated["source_message_id"] == nil
+    assert user_updated["state_json"]["_content_origin"] == "user_edit"
+  end
+
+  test "updating 3 existing pinned cards then creating 1 new card in the same user_chat turn does not hit per_turn_widget_limit_reached" do
+    ws = unique_group()
+    {:ok, [def_sp]} = HomeSpaces.list(ws)
+
+    existing_widgets =
+      for idx <- 1..3 do
+        orig_msg = "msg_create_existing_#{idx}"
+
+        {:ok, w} =
+          HomeWidgets.create(ws, %{
+            "space_id" => def_sp["id"],
+            "kind" => "custom_ui",
+            "phase" => "pinned",
+            "title" => "Existing Card #{idx}",
+            "placement_owner" => "agent",
+            "source_message_id" => orig_msg
+          })
+
+        {w, orig_msg}
+      end
+
+    turn_msg_id = "msg_same_turn_edit_and_create"
+
+    chat_origin = %{
+      "provider" => "internal",
+      "source_actor_type" => "user",
+      "conversation_kind" => "user_chat",
+      "conversation_id" => "cnv1_turn_quota_check"
+    }
+
+    chat_ctx =
+      ctx_for(ws, "router")
+      |> Map.merge(%{
+        acting: {:person, chat_origin, turn_msg_id},
+        trusted_origins: [chat_origin]
+      })
+
+    for {{w, orig_msg}, idx} <- Enum.with_index(existing_widgets, 1) do
+      view = %{
+        "type" => "surface",
+        "title" => "Updated Card #{idx}",
+        "children" => [%{"type" => "text", "text" => "Edited in turn"}]
+      }
+
+      {json, _events} =
+        SalixAgent.Tools.DynamicUI.create(
+          %{
+            "view" => view,
+            "summary" => "Updated Card #{idx}",
+            "pin" => %{"widget_id" => w["id"], "base_view_rev" => w["view_rev"]}
+          },
+          chat_ctx
+        )
+
+      res = Jason.decode!(json)
+      assert res["pinned"] == true
+      assert res["widget_id"] == w["id"]
+
+      {:ok, refreshed} = HomeWidgets.get(ws, w["id"])
+      assert refreshed["source_message_id"] == orig_msg
+      assert refreshed["state_json"]["_content_origin"] == "user_edit"
+    end
+
+    # Creating the 1st brand-new widget in the same turn must succeed (quota count is 0, not 3).
+    new_view = %{
+      "type" => "surface",
+      "title" => "Brand New Card",
+      "children" => [%{"type" => "text", "text" => "Created in same turn"}]
+    }
+
+    {new_json, _events} =
+      SalixAgent.Tools.DynamicUI.create(
+        %{
+          "view" => new_view,
+          "summary" => "Brand New Card",
+          "pin" => %{}
+        },
+        chat_ctx
+      )
+
+    new_res = Jason.decode!(new_json)
+    assert new_res["pinned"] == true
+    refute new_res["pin_error"]
+
+    {:ok, created} = HomeWidgets.get(ws, new_res["widget_id"])
+    assert created["source_message_id"] == turn_msg_id
+    assert created["source_conversation_id"] == "cnv1_turn_quota_check"
+  end
 end

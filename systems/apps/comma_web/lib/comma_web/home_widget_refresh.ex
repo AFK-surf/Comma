@@ -517,6 +517,10 @@ defmodule CommaWeb.HomeWidgetRefresh do
       intelligent_ui? = SalixStore.IntelligentUI.enabled?(opts)
       prompt = build_silent_refresh_prompt(widget, locale, intelligent_ui?)
 
+      rev = widget["revision"] || 0
+      bucket = div(now_ms, 15_000)
+      source_msg_id = "widget_refresh:#{widget_id}:rev#{rev}:#{bucket}"
+
       inbox_payload =
         %{
           content: prompt,
@@ -524,14 +528,11 @@ defmodule CommaWeb.HomeWidgetRefresh do
           role: "user",
           source_sent_at_ms: now_ms
         }
-        |> maybe_put_trusted_origin(widget_id, opts)
-
-      rev = widget["revision"] || 0
-      bucket = div(now_ms, 15_000)
+        |> maybe_put_trusted_origin(widget_id, source_msg_id, opts)
 
       delivery_opts =
         [
-          source_message_id: "widget_refresh:#{widget_id}:rev#{rev}:#{bucket}",
+          source_message_id: source_msg_id,
           session_check: :staging,
           create: false,
           surface: "comma"
@@ -655,7 +656,7 @@ defmodule CommaWeb.HomeWidgetRefresh do
     |> String.trim()
   end
 
-  defp maybe_put_trusted_origin(payload, widget_id, opts) do
+  defp maybe_put_trusted_origin(payload, widget_id, source_msg_id, opts) do
     base_origin =
       case resolve_creator_principal(opts) do
         nil ->
@@ -669,7 +670,8 @@ defmodule CommaWeb.HomeWidgetRefresh do
     origin =
       Map.merge(base_origin, %{
         "home_widget_refresh" => true,
-        "target_widget_id" => widget_id
+        "target_widget_id" => widget_id,
+        "source_message_id" => source_msg_id
       })
 
     Map.put(payload, :trusted_origin, origin)

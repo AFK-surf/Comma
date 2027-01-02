@@ -870,7 +870,7 @@ defmodule CommaWeb.MemberSourceIngest do
               bypass_billing_cooldown: bypass_billing?
             )
 
-            if has_confirmed_portrait_interests?(workspace) do
+            if CommaWeb.StandingMemoryAdapter.has_discovery_anchors?(workspace) do
               CommaWeb.ProactiveDreamer.enqueue(profile, bypass_billing_cooldown: bypass_billing?)
             end
           end
@@ -926,7 +926,7 @@ defmodule CommaWeb.MemberSourceIngest do
                 do:
                   CommaWeb.OpenThreads.enqueue(profile, bypass_billing_cooldown: bypass_billing?)
 
-              if has_confirmed_portrait_interests?(workspace) do
+              if CommaWeb.StandingMemoryAdapter.has_discovery_anchors?(workspace) do
                 CommaWeb.ProactiveDreamer.enqueue(profile,
                   bypass_billing_cooldown: bypass_billing?
                 )
@@ -984,16 +984,6 @@ defmodule CommaWeb.MemberSourceIngest do
     cutoff_ms = DateTime.to_unix(cutoff, :millisecond)
 
     recent_auth_session?(owner, cutoff) or recent_home_activity?(workspace, cutoff_ms)
-  end
-
-  defp has_confirmed_portrait_interests?(workspace) when is_map(workspace) do
-    workspace
-    |> CommaWeb.StandingMemoryAdapter.closed_portrait_statements()
-    |> CommaWeb.MemberPortrait.closed_discovery_interests() != []
-  rescue
-    _ -> false
-  catch
-    :exit, _ -> false
   end
 
   defp recent_auth_session?(owner, cutoff) when is_binary(owner) do

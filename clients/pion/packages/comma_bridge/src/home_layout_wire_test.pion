@@ -543,3 +543,43 @@ test "Space edits preserve the shown revision, undo clears it and metadata alone
   let restored = deleted.after(comma_app_state::HomeEdit::SpaceRestore(original, 1, []))
   debug_assert(restored.spaces[1].expected_revision is None, "undo must wait for the new server version")
 }
+
+test "home layout: refused reorder 422 rolls back w1 layout in AppModel while keeping in-flight widget.ui_refreshed on w2" {
+  let sent : Array[comma_core::CoreCmd] = []
+  let (h, sigs, b) = ntd_rig(sent)
+  h.seed_credential("tok_1", "s_1", "u_1", "lin@example.com")
+  h.start()
+  debug_assert(h.respond("GET", "/v1/comma/auth/session", 200, "{\"expires_at\":2000000000,\"session_id\":\"s_1\",\"user\":{\"id\":\"u_1\",\"email\":\"lin@example.com\"}}"), "session")
+  debug_assert(h.respond("GET", "/v1/comma/workspaces", 200, "{\"data\":[{\"id\":\"ws_1\",\"name\":\"Lin\",\"group_id\":\"g_1\",\"kind\":\"personal\"}],\"home_spaces_enabled\":true}"), "workspaces")
+  ntd_sync(h, sigs, b)
+  let events = "/v1/comma/workspaces/ws_1/home/events"
+  debug_assert(h.stream_accept(events, 200, ""), "followed")
+  let initial_layout = "{\"revision\":2,\"spaces\":[{\"id\":\"a\",\"name\":\"Home\",\"is_default\":true,\"sort_order\":0,\"revision\":1},{\"id\":\"b\",\"name\":\"Launch\",\"icon\":\"globe\",\"sort_order\":1,\"revision\":1}],\"widgets\":[{\"id\":\"w1\",\"space_id\":\"b\",\"kind\":\"custom_ui\",\"size\":\"large\",\"sort_order\":0,\"title\":\"Prices\",\"phase\":\"pinned\",\"ui_ref\":\"ui_1\",\"ui_payload\":{\"version\":1},\"source_message_id\":\"m_1\",\"revision\":2,\"view_rev\":1,\"updated_at\":5},{\"id\":\"w2\",\"space_id\":\"b\",\"kind\":\"custom_ui\",\"size\":\"large\",\"sort_order\":1,\"title\":\"Slack\",\"phase\":\"pinned\",\"ui_ref\":\"ui_slack_old\",\"ui_payload\":{\"version\":5,\"view\":{\"children\":[{\"type\":\"text\",\"text\":\"Yesterday Slack\"}]}},\"source_message_id\":\"m_2\",\"revision\":2,\"view_rev\":1,\"updated_at\":5}]}"
+  let _ = h.stream_push(events, "event: snapshot\ndata: " + initial_layout + "\n\n")
+  ntd_sync(h, sigs, b)
+  let m = b.model
+  debug_assert(m.home_widgets("b").length() == 2 && m.home_widgets("b")[0].size == comma_app_state::WidgetSize::Large, "initial two widgets in space b")
+
+  // Optimistically resize w1 in AppModel -> emits POST widgets/reorder -> server refuses with 422 -> GET /home/layout in flight.
+  b.act(comma_app_state::AppAction::Spaces(comma_app_state::SpacesAct::SpacesResize("w1", comma_app_state::WidgetSize::Small)))
+  debug_assert(m.home_widgets("b")[0].size == comma_app_state::WidgetSize::Small, "optimistic resize shown")
+  debug_assert(h.respond("POST", "/v1/comma/workspaces/ws_1/home/widgets/reorder", 422, "{\"error\":\"widget_limit_reached\"}"), "reorder 422 refused")
+  debug_assert(h.stream_open(events), "SSE stays open on 422")
+
+  // While GET /home/layout is in flight, SSE delivers a real-time widget.ui_refreshed projection for w2 at same (revision=2, view_rev=1).
+  let fresh_w2_sse = "event: layout_changed\ndata: {\"type\":\"widget.ui_refreshed\",\"widget_id\":\"w2\",\"revision\":2,\"widget\":{\"id\":\"w2\",\"space_id\":\"b\",\"kind\":\"custom_ui\",\"size\":\"large\",\"sort_order\":1,\"title\":\"Slack Live\",\"phase\":\"pinned\",\"ui_ref\":\"ui_slack_live\",\"ui_payload\":{\"version\":5,\"view\":{\"children\":[{\"type\":\"text\",\"text\":\"Today Slack Live\"}]}},\"source_message_id\":\"m_2\",\"revision\":2,\"view_rev\":1,\"updated_at\":5}}\n\n"
+  let _ = h.stream_push(events, fresh_w2_sse)
+
+  // Now the earlier-sampled GET /home/layout arrives carrying authoritative w1 layout (size=large) and stale w2 content.
+  debug_assert(h.respond("GET", "/v1/comma/workspaces/ws_1/home/layout", 200, initial_layout), "reconcile GET answered")
+  ntd_sync(h, sigs, b)
+
+  let widgets_b = m.home_widgets("b")
+  debug_assert(widgets_b.length() == 2, "two widgets remain in space b")
+  debug_assert(widgets_b[0].id == "w1" && widgets_b[0].size == comma_app_state::WidgetSize::Large && m.ui.notice.get() is Some(_), "w1 layout rolled back to server snapshot")
+  debug_assert(widgets_b[1].id == "w2" && widgets_b[1].title == "Slack Live", "w2 kept fresh widget.ui_refreshed title: " + widgets_b[1].title)
+  match widgets_b[1].page {
+    Some(p) => debug_assert(p.content_id == "ui_slack_live" && p.payload_json.contains("Today Slack Live"), "w2 page kept fresh widget.ui_refreshed projection: " + p.payload_json)
+    None => abort("expected page for w2")
+  }
+}

@@ -77,6 +77,17 @@ defmodule SalixIM.PhotonIMessage do
   # Photon limits a project to 50 dedicated lines of each type.
   @line_page_size 100
   @max_xml_tag_bytes 2_048
+  @auxiliary_content_types MapSet.new([
+                             "typing",
+                             "profile",
+                             "space.typing.update",
+                             "space.profile.share"
+                           ])
+  @sms_downgrade_transports MapSet.new(["sms", "rcs", "relay_unknown"])
+  @delivery_state_page_size 25
+  @delivery_state_timeout_ms 2_000
+  @delivery_state_threshold 3
+  @delivery_state_probe_interval_ms 6 * 60 * 60 * 1_000
 
   def config, do: SystemsRuntime.get_env(:salix_im, :imessage_photon, [])
 
@@ -176,7 +187,8 @@ defmodule SalixIM.PhotonIMessage do
 
   @doc """
   Parses a verified Photon webhook body into `{:received, message}`,
-  `{:failed, summary}`, or `:ignore`.
+  `{:failed, summary}`, `{:accepted, summary}`, `{:delivered, summary}`,
+  or `:ignore`.
   """
   def webhook_event(raw_body) when is_binary(raw_body) do
     case Jason.decode(raw_body) do
@@ -209,6 +221,41 @@ defmodule SalixIM.PhotonIMessage do
            failure_detail: failure_detail,
            failure_message:
              failure_detail || failure_title || bounded_failure_text(failure["message"]),
+           message_transport: message_transport(message),
+           created_at_ms: parse_iso8601_ms(message["createdAt"])
+         }}
+
+      {:ok,
+       %{
+         "type" => "message.accepted",
+         "data" => %{"object" => %{"platform" => "imessage", "id" => id} = message}
+       }}
+      when is_binary(id) and id != "" ->
+        {:accepted,
+         %{
+           message_id: id,
+           space_id: space_id_from(message),
+           space_kind: bounded_field_text(nested_field(message, "space", "kind"), 32),
+           content_type: content_type_from(message),
+           message_transport: message_transport(message),
+           acceptance_code: bounded_field_text(nested_field(message, "acceptance", "code"), 64),
+           acceptance_message:
+             bounded_failure_text(nested_field(message, "acceptance", "message")),
+           created_at_ms: parse_iso8601_ms(message["createdAt"])
+         }}
+
+      {:ok,
+       %{
+         "type" => "message.delivered",
+         "data" => %{"object" => %{"platform" => "imessage", "id" => id} = message}
+       }}
+      when is_binary(id) and id != "" ->
+        {:delivered,
+         %{
+           message_id: id,
+           space_id: space_id_from(message),
+           space_kind: bounded_field_text(nested_field(message, "space", "kind"), 32),
+           content_type: content_type_from(message),
            message_transport: message_transport(message),
            created_at_ms: parse_iso8601_ms(message["createdAt"])
          }}
@@ -281,6 +328,15 @@ defmodule SalixIM.PhotonIMessage do
   defp content_type_from(%{"content" => %{"type" => type}}) when is_binary(type), do: type
   defp content_type_from(_map), do: nil
 
+  defp nested_field(map, key1, key2) when is_map(map) do
+    case Map.get(map, key1) do
+      %{} = inner -> Map.get(inner, key2)
+      _ -> nil
+    end
+  end
+
+  defp nested_field(_map, _key1, _key2), do: nil
+
   @doc "The received Message a verified webhook body carries, or nil."
   def webhook_message(raw_body) when is_binary(raw_body) do
     case webhook_event(raw_body) do
@@ -329,17 +385,31 @@ defmodule SalixIM.PhotonIMessage do
     end
   end
 
-  # A handle keeps its line while the project's set of lines stays the same.
+  # A handle keeps its line while the project's set of healthy lines stays the same.
   # A binding keeps its Space when lines change, so this affects new attempts only.
   defp dedicated_line(handle) do
     params = [ability: "imessage", state: "active", pageSize: @line_page_size]
 
     case request(:get, "/platforms/resources", params: params) do
       {:ok, %{"resources" => resources}} when is_list(resources) ->
+        candidates =
+          Enum.flat_map(resources, fn
+            %{"detail" => %{"phoneNumber" => line} = detail}
+            when is_binary(line) and line != "" ->
+              case imessage_health_status(detail) do
+                "unavailable" -> []
+                status -> [{line, status}]
+              end
+
+            _ ->
+              []
+          end)
+
         lines =
-          for %{"detail" => %{"phoneNumber" => line}} <- resources,
-              is_binary(line) and line != "",
-              do: line
+          case for({line, "available"} <- candidates, do: line) do
+            [_ | _] = available -> available
+            [] -> Enum.map(candidates, &elem(&1, 0))
+          end
 
         case Enum.sort(lines) do
           [] ->
@@ -357,6 +427,16 @@ defmodule SalixIM.PhotonIMessage do
         error
     end
   end
+
+  defp imessage_health_status(%{"imessageHealth" => %{"overallStatus" => status}})
+       when is_binary(status) do
+    case status |> String.trim() |> String.downcase() do
+      "" -> nil
+      normalized -> normalized
+    end
+  end
+
+  defp imessage_health_status(_detail), do: nil
 
   @doc "Registers the handle as a project User. Shared lines message only project Users."
   def register_user(handle) do
@@ -505,12 +585,12 @@ defmodule SalixIM.PhotonIMessage do
   @doc """
   Lists the newest Messages of one Space in both directions, newest first, one page.
   """
-  def list_space_messages(space_id, perspective_user_id, page_size \\ 25)
+  def list_space_messages(space_id, perspective_user_id, page_size \\ 25, opts \\ [])
 
-  def list_space_messages(space_id, perspective_user_id, page_size)
+  def list_space_messages(space_id, perspective_user_id, page_size, opts)
       when is_binary(space_id) and space_id != "" and
              is_binary(perspective_user_id) and perspective_user_id != "" and
-             is_integer(page_size) and page_size > 0 do
+             is_integer(page_size) and page_size > 0 and is_list(opts) do
     params = [
       spaceId: space_id,
       perspectiveUserId: perspective_user_id,
@@ -519,15 +599,149 @@ defmodule SalixIM.PhotonIMessage do
       includeDeleted: false
     ]
 
-    case request(:get, "/messages", params: params) do
+    req_opts =
+      case Keyword.get(opts, :timeout_ms) do
+        ms when is_integer(ms) and ms > 0 -> [params: params, timeout_ms: ms]
+        _ -> [params: params]
+      end
+
+    case request(:get, "/messages", req_opts) do
       {:ok, %{"items" => items}} when is_list(items) -> {:ok, Enum.filter(items, &is_map/1)}
       {:ok, _body} -> {:error, :imessage_unavailable}
       error -> error
     end
   end
 
-  def list_space_messages(_space_id, _perspective_user_id, _page_size),
+  def list_space_messages(_space_id, _perspective_user_id, _page_size, _opts),
     do: {:error, :imessage_unavailable}
+
+  @doc """
+  Stateless authoritative delivery-health check for a Photon direct Space,
+  derived from the newest messages returned by `list_space_messages/4`.
+
+  Returns `:ok` on healthy Spaces, after the self-healing probe interval
+  (default 6 hours), or fail-open on any Photon API error, timeout, or missing
+  configuration. Returns `{:undelivered, info}` when at least `threshold`
+  (default 3) consecutive qualifying outbound failures or non-NANP SMS
+  downgrades precede any non-SMS inbound or non-SMS `delivered` boundary.
+  """
+  def delivery_state(space_id, agent_user_id, recipient_handle, opts \\ [])
+
+  def delivery_state(space_id, agent_user_id, recipient_handle, opts)
+      when is_binary(space_id) and space_id != "" and
+             is_binary(agent_user_id) and agent_user_id != "" and is_list(opts) do
+    page_size = Keyword.get(opts, :page_size, @delivery_state_page_size)
+    timeout_ms = Keyword.get(opts, :timeout_ms, @delivery_state_timeout_ms)
+    threshold = Keyword.get(opts, :threshold, @delivery_state_threshold)
+    probe_interval_ms = Keyword.get(opts, :probe_interval_ms, @delivery_state_probe_interval_ms)
+
+    case list_space_messages(space_id, agent_user_id, page_size, timeout_ms: timeout_ms) do
+      {:ok, items} ->
+        non_nanp? = non_nanp_phone_handle?(recipient_handle)
+
+        acc =
+          Enum.reduce_while(
+            items,
+            %{
+              bad_count: 0,
+              latest_bad_reason: nil,
+              oldest_bad_id: nil,
+              latest_outbound_at_ms: nil
+            },
+            fn msg, acc ->
+              classify_delivery_state_message(msg, agent_user_id, non_nanp?, acc)
+            end
+          )
+
+        if acc.bad_count >= threshold and is_integer(acc.latest_outbound_at_ms) and
+             SystemsClock.system_time(:millisecond) - acc.latest_outbound_at_ms <
+               probe_interval_ms do
+          {:undelivered,
+           %{
+             reason: acc.latest_bad_reason,
+             count: acc.bad_count,
+             first_bad_message_id: acc.oldest_bad_id,
+             latest_outbound_at_ms: acc.latest_outbound_at_ms
+           }}
+        else
+          :ok
+        end
+
+      _error ->
+        :ok
+    end
+  end
+
+  def delivery_state(_space_id, _agent_user_id, _recipient_handle, _opts), do: :ok
+
+  defp classify_delivery_state_message(msg, agent_user_id, non_nanp?, acc) do
+    content_type = content_type_from(msg)
+
+    if is_binary(content_type) and MapSet.member?(@auxiliary_content_types, content_type) do
+      {:cont, acc}
+    else
+      transport = message_transport(msg)
+      sent_by_id = nested_field(msg, "sentBy", "id")
+      inbound? = msg["status"] == "received" or sent_by_id != agent_user_id
+
+      cond do
+        inbound? and transport != "sms" ->
+          {:halt, acc}
+
+        inbound? ->
+          {:cont, acc}
+
+        true ->
+          acc =
+            if is_nil(acc.latest_outbound_at_ms) do
+              %{acc | latest_outbound_at_ms: parse_iso8601_ms(msg["createdAt"])}
+            else
+              acc
+            end
+
+          cond do
+            msg["status"] == "delivered" ->
+              {:halt, acc}
+
+            delivery_state_failed?(msg) ->
+              {:cont, record_bad_message(acc, :failed, msg["id"])}
+
+            msg["status"] == "accepted" and non_nanp? and
+              is_binary(transport) and MapSet.member?(@sms_downgrade_transports, transport) ->
+              {:cont, record_bad_message(acc, :sms_downgrade, msg["id"])}
+
+            true ->
+              {:cont, acc}
+          end
+      end
+    end
+  end
+
+  defp record_bad_message(acc, reason, msg_id) do
+    %{
+      acc
+      | bad_count: acc.bad_count + 1,
+        latest_bad_reason: acc.latest_bad_reason || reason,
+        oldest_bad_id: if(is_binary(msg_id) and msg_id != "", do: msg_id, else: acc.oldest_bad_id)
+    }
+  end
+
+  defp delivery_state_failed?(%{"status" => "failed", "failure" => %{} = failure}) do
+    status = failure["status"]
+    code = failure["code"]
+
+    (is_integer(status) and (status in 500..599 or status == 429)) or
+      PhotonDeliveryGuard.delivery_failure_code?(code)
+  end
+
+  defp delivery_state_failed?(_msg), do: false
+
+  defp non_nanp_phone_handle?(handle) when is_binary(handle) do
+    normalized = normalize_handle(handle) || String.trim(handle)
+    String.starts_with?(normalized, "+") and not String.starts_with?(normalized, "+1")
+  end
+
+  defp non_nanp_phone_handle?(_handle), do: false
 
   @doc """
   Maps one received Photon Message to the transport-neutral iMessage event

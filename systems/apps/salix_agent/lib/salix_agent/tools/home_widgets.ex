@@ -390,11 +390,20 @@ defmodule SalixAgent.Tools.HomeWidgets do
                      allow_sealed_content_only?: content_only_widget_mutation?(args)
                    ) do
               if auth_mode == :content_only do
+                has_content_update? =
+                  Map.has_key?(args, "ui_ref") or Map.has_key?(args, "ui_payload") or
+                    is_map(vfs_payload)
+
                 raw_patch =
                   build_content_only_update_patch(args, authorized_widget,
                     workspace_id: workspace_id,
                     ui_payload: vfs_payload
                   )
+                  |> then(fn patch ->
+                    if has_content_update?,
+                      do: Map.merge(patch, content_provenance_attrs(ctx, widget_id)),
+                      else: patch
+                  end)
 
                 with {:ok, patch} <- fence_authorized_revision(raw_patch, authorized_widget),
                      {:ok, widget} <- HomeWidgets.update(workspace_id, widget_id, patch) do
@@ -408,11 +417,8 @@ defmodule SalixAgent.Tools.HomeWidgets do
                   |> Map.take(
                     ~w(title icon phase ui_ref loop_id schedule_id owns_source state_json base_view_rev expected_revision)
                   )
-                  |> Map.merge(%{
-                    "require_known_ui_ref" => true,
-                    "source_conversation_id" => source_conversation_id,
-                    "source_message_id" => source_message_id
-                  })
+                  |> Map.put("require_known_ui_ref", true)
+                  |> Map.merge(content_provenance_attrs(ctx, widget_id))
                   |> maybe_put_ui_payload(effective_payload)
 
                 with {:ok, fill_attrs} <-
@@ -733,6 +739,108 @@ defmodule SalixAgent.Tools.HomeWidgets do
     |> Enum.filter(&is_map/1)
   end
 
+  @doc false
+  @spec sealed_home_widget_refresh_origin(map() | nil, String.t() | nil) :: map() | nil
+  def sealed_home_widget_refresh_origin(ctx, target_widget_id)
+      when is_map(ctx) and is_binary(target_widget_id) and target_widget_id != "" do
+    acting_origin = ActingPerson.origin(ctx) || %{}
+    acting_conv_id = present_string(acting_origin["conversation_id"])
+
+    human_chat_override? =
+      internal_human_widget_origin?(acting_origin) and is_binary(acting_conv_id)
+
+    if human_chat_override? do
+      nil
+    else
+      ctx
+      |> all_ctx_origins()
+      |> Enum.find(&home_widget_refresh_origin_for_widget?(&1, target_widget_id))
+    end
+  end
+
+  def sealed_home_widget_refresh_origin(_ctx, _target_widget_id), do: nil
+
+  @doc false
+  @spec content_provenance_attrs(map() | nil, String.t() | nil) :: map()
+  def content_provenance_attrs(ctx, target_widget_id) when is_map(ctx) do
+    acting_origin = ActingPerson.origin(ctx) || %{}
+    acting_conv_id = present_string(acting_origin["conversation_id"])
+
+    if is_binary(target_widget_id) and target_widget_id != "" do
+      sealed_refresh_origin = sealed_home_widget_refresh_origin(ctx, target_widget_id)
+      matched_refresh_msg_id = matched_widget_refresh_source_message_id(ctx, target_widget_id)
+
+      human_chat_override? =
+        internal_human_widget_origin?(acting_origin) and is_binary(acting_conv_id)
+
+      if not human_chat_override? and
+           (is_map(sealed_refresh_origin) or is_binary(matched_refresh_msg_id)) do
+        %{
+          "content_origin" => "widget_refresh",
+          "source_conversation_id" => nil,
+          "source_message_id" =>
+            matched_refresh_msg_id || "widget_refresh:#{target_widget_id}:refresh"
+        }
+      else
+        %{
+          "content_origin" => "user_edit",
+          "source_conversation_id" => acting_conv_id,
+          "source_message_id" => ActingPerson.source_message_id(ctx)
+        }
+      end
+    else
+      %{
+        "source_conversation_id" => acting_conv_id,
+        "source_message_id" => ActingPerson.source_message_id(ctx)
+      }
+    end
+  end
+
+  def content_provenance_attrs(_ctx, _target_widget_id),
+    do: %{"source_conversation_id" => nil, "source_message_id" => nil}
+
+  defp home_widget_refresh_origin_for_widget?(origin, target_widget_id)
+       when is_map(origin) and is_binary(target_widget_id) and target_widget_id != "" do
+    provider = origin["provider"]
+    origin_target = present_string(origin["target_widget_id"] || origin["home_widget_id"])
+
+    origin["home_widget_refresh"] == true and
+      (is_nil(provider) or provider in ["internal", "schedule"]) and
+      (is_nil(origin_target) or origin_target == target_widget_id)
+  end
+
+  defp home_widget_refresh_origin_for_widget?(_, _), do: false
+
+  defp matched_widget_refresh_source_message_id(ctx, target_widget_id)
+       when is_map(ctx) and is_binary(target_widget_id) and target_widget_id != "" do
+    prefix = "widget_refresh:#{target_widget_id}:"
+
+    origin_source_ids =
+      ctx
+      |> all_ctx_origins()
+      |> Enum.map(& &1["source_message_id"])
+
+    candidates =
+      [ActingPerson.source_message_id(ctx)] ++
+        List.wrap(
+          Map.get(ctx, :trusted_origin_source_message_ids) ||
+            Map.get(ctx, "trusted_origin_source_message_ids")
+        ) ++
+        List.wrap(Map.get(ctx, :source_message_ids) || Map.get(ctx, "source_message_ids")) ++
+        List.wrap(
+          Map.get(ctx, :activation_source_message_ids) ||
+            Map.get(ctx, "activation_source_message_ids")
+        ) ++
+        origin_source_ids
+
+    Enum.find(candidates, fn
+      id when is_binary(id) -> String.starts_with?(id, prefix)
+      _ -> false
+    end)
+  end
+
+  defp matched_widget_refresh_source_message_id(_, _), do: nil
+
   defp sealed_worker_target_widget_ids(ctx, task_conv_id) when is_map(ctx) do
     ctx
     |> all_ctx_origins()
@@ -964,7 +1072,14 @@ defmodule SalixAgent.Tools.HomeWidgets do
              ~w(title icon phase size space_id sort_order col ui_ref loop_id schedule_id owns_source state_json base_view_rev expected_revision)
            )
            |> Map.put("require_known_ui_ref", true)
-           |> maybe_put_ui_payload(vfs_payload),
+           |> maybe_put_ui_payload(vfs_payload)
+           |> then(fn patch ->
+             if Map.has_key?(args, "ui_ref") or Map.has_key?(args, "ui_payload") do
+               Map.merge(patch, content_provenance_attrs(ctx, widget_id))
+             else
+               patch
+             end
+           end),
          {:ok, patch} <- fence_authorized_revision(raw_patch, authorized_widget),
          {:ok, updated} <- HomeWidgets.update(workspace_id, widget_id, patch) do
       Jason.encode!(%{"widget" => Map.delete(updated, "ui_payload")})

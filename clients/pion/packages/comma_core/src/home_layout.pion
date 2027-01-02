@@ -8,8 +8,10 @@
 // there comes back the same way: a record that is new in the rows goes into what this device keeps, unless the reader
 // changed it here since.
 //
-// Bounds: one stream and one write at a time, one timer of each kind; none for a guest, with no workspace open, or where
-// Home's Spaces are off (`Core::home_spaces_enabled`): nothing under `home/` is asked for then, and what goes on is let go.
+// Bounds: at most one `/home/events` stream per open workspace, one write at a time, one timer of each kind, and at
+// most one in-flight `GET /home/layout` (plus at most one coalesced trailing `reconcile_pending` follow-up when a new
+// trigger arrives while in flight; zero background polling); none for a guest, with no workspace open, or where Home's
+// Spaces are off (`Core::home_spaces_enabled`): nothing under `home/` is asked for then, and what goes on is let go.
 
 import "comma_protocol"
 import "json"
@@ -46,8 +48,14 @@ struct HomeLayoutState {
   mut writing : Bool
   // Layout revision when the current in-flight write started (gates synthetic 404 DELETE).
   mut writing_base_rev : Int64
-  // True while an authoritative `GET /layout` reconciliation snapshot is in flight after a write refusal.
+  // True while an authoritative `GET /layout` reconciliation snapshot is in flight after a write refusal or refresh timeout.
   mut reconciling : Bool
+  // True when another reconcile trigger arrives while `reconciling` is in flight (coalesces into at most one trailing GET).
+  mut reconcile_pending : Bool
+  // Widget IDs (or "*" for a full SSE snapshot) that received a read-time `widget.ui_refreshed` (or sync refresh)
+  // projection while the in-flight `GET /home/layout` is running, so a slower `GET /home/layout` never regresses
+  // same-(revision, view_rev) projection fields (`title`, `ui_ref`, `ui`, `state`) while layout fields stay authoritative.
+  mut sse_ui_refreshed : Array[String]
   // What was done in the pages (widget -> name -> value as JSON text) and is not in `writes` yet, and its timer.
   mut records : Map[String, Map[String, String]]
   mut records_due : Option[Int]
@@ -63,7 +71,7 @@ struct HomeLayoutState {
 }
 
 fn new_home_layout_state() -> HomeLayoutState {
-  HomeLayoutState::{ open: false, authoritative_snapshot: false, onboarding_result: None, ws: "", locale: "", locale_dirty: false, awaiting_locale_snapshot: false, lease: 0, rows: None, max_seen_revision: 0L, dismissed_revisions: Map::new(), dismissed_loop_revisions: Map::new(), reader: comma_protocol::SseReader::new(), stream: None, again: None, lost: 0, absent: false, writes: [], space_edits: Map::new(), writing_spaces: [], writing: false, writing_base_rev: 0L, reconciling: false, records: Map::new(), records_due: None, epoch: 0, tries: 0, failures: 0, refreshing: [], refresh_seq: 0, refresh_seqs: Map::new(), refresh_failures: 0, ver: 0 }
+  HomeLayoutState::{ open: false, authoritative_snapshot: false, onboarding_result: None, ws: "", locale: "", locale_dirty: false, awaiting_locale_snapshot: false, lease: 0, rows: None, max_seen_revision: 0L, dismissed_revisions: Map::new(), dismissed_loop_revisions: Map::new(), reader: comma_protocol::SseReader::new(), stream: None, again: None, lost: 0, absent: false, writes: [], space_edits: Map::new(), writing_spaces: [], writing: false, writing_base_rev: 0L, reconciling: false, reconcile_pending: false, sse_ui_refreshed: [], records: Map::new(), records_due: None, epoch: 0, tries: 0, failures: 0, refreshing: [], refresh_seq: 0, refresh_seqs: Map::new(), refresh_failures: 0, ver: 0 }
 }
 
 ///|
@@ -385,6 +393,8 @@ fn Core::observe_home_layout(self : Core) -> Unit {
     h.locale_dirty = false
     h.awaiting_locale_snapshot = true
     h.invalidate_snapshot()
+    h.reconcile_pending = false
+    h.sse_ui_refreshed = []
     h.lost = 0
     h.absent = false
   }
@@ -406,6 +416,18 @@ fn Core::close_home_reader(self : Core) -> Unit {
   }
   h.stream = None
   h.again = None
+}
+
+// Re-establish an active or retrying `/home/events` reader when streams reopen (e.g., lease or network probe
+// recovery), while keeping queued writes, pending records, and revision guards intact. A no-op on first sign-in
+// before any reader or retry timer exists so startup opens `/home/events` exactly once.
+fn Core::reopen_home_layout(self : Core) -> Unit {
+  let h = self.home_rows
+  if h.ws != "" && !h.absent && (h.stream is Some(_) || h.again is Some(_)) {
+    self.close_home_reader()
+    h.invalidate_snapshot()
+    h.lost = 0
+  }
 }
 
 fn Core::let_home_layout_go(self : Core) -> Unit {
@@ -437,6 +459,8 @@ fn Core::let_home_layout_go(self : Core) -> Unit {
   }
   h.writing_base_rev = 0L
   h.reconciling = false
+  h.reconcile_pending = false
+  h.sse_ui_refreshed = []
   h.tries = 0
   h.epoch += 1
 }
@@ -472,6 +496,120 @@ fn Core::on_home_layout_opened(self : Core, id : Int, status : Int, body : Bytes
   }
 }
 
+fn find_home_widget(rows : comma_protocol::HomeLayoutRows, id : String) -> Option[comma_protocol::HomeWidgetRow] {
+  for w in rows.widgets {
+    if w.id == id {
+      return Some(w)
+    }
+  }
+  None
+}
+
+// Records only widgets whose `widget.ui_refreshed` projection was present and accepted into `next` while a
+// `GET /home/layout` reconcile is in flight. DB mutations (`widget.updated`, `widgets.reordered`, etc.) bump
+// `revision`/`view_rev` and are protected by `merge_snapshot`; payloadless signals (`widget.refresh_settled`) are ignored.
+fn Core::note_sse_ui_refreshed(
+  self : Core,
+  v : json::Json,
+  prev : comma_protocol::HomeLayoutRows,
+  next : comma_protocol::HomeLayoutRows,
+) -> Unit {
+  let h = self.home_rows
+  let is_ui_refreshed = match v.get("type") {
+    Some(json::Json::Str(s)) => s == "widget.ui_refreshed"
+    _ => false
+  }
+  if !h.reconciling || !is_ui_refreshed {
+    return
+  }
+  let objs : Array[json::Json] = []
+  match v.get("widget") {
+    Some(w) => objs.push(w)
+    None => ()
+  }
+  match v.get("widgets") {
+    Some(json::Json::Array(arr)) => {
+      for w in arr {
+        objs.push(w)
+      }
+    }
+    _ => ()
+  }
+  for obj in objs {
+    let id = match obj.get("id") {
+      Some(json::Json::Str(s)) => s
+      _ => ""
+    }
+    if id == "" || h.sse_ui_refreshed.contains(id) {
+      continue
+    }
+    match find_home_widget(next, id) {
+      Some(_) => {
+        let obj_rev = match obj.get("revision") {
+          Some(json::Json::Int(n)) => n
+          Some(json::Json::Float(f)) => f.to_int64()
+          _ => 0L
+        }
+        let obj_vrev = match obj.get("view_rev") {
+          Some(json::Json::Int(n)) => n
+          Some(json::Json::Float(f)) => f.to_int64()
+          _ => 0L
+        }
+        let accepted = match find_home_widget(prev, id) {
+          None => true
+          Some(pw) => obj_rev >= pw.revision && obj_vrev >= pw.view_rev
+        }
+        if accepted {
+          h.sse_ui_refreshed.push(id)
+        }
+      }
+      None => ()
+    }
+  }
+}
+
+// Layout/structural fields (`space_id`, `kind`, `size`, `sort_order`, `col`, `phase`, `records`, etc.) always take the
+// authoritative `GET /home/layout` snapshot. Only the four read-time UI projection fields (`title`, `ui_ref`, `ui`,
+// `state`) are preserved from local rows that received an in-flight `widget.ui_refreshed` (or sync refresh) at the exact
+// same `(revision, view_rev)`.
+fn preserve_in_flight_ui_projections(
+  local_rows : Option[comma_protocol::HomeLayoutRows],
+  incoming : comma_protocol::HomeLayoutRows,
+  refreshed_ids : Array[String],
+) -> comma_protocol::HomeLayoutRows {
+  let prev = match local_rows {
+    Some(p) => p
+    None => return incoming
+  }
+  let all_refreshed = refreshed_ids.contains("*")
+  let widgets : Array[comma_protocol::HomeWidgetRow] = []
+  let mut changed = false
+  for inc_w in incoming.widgets {
+    let mut kept = inc_w
+    if all_refreshed || refreshed_ids.contains(inc_w.id) {
+      match find_home_widget(prev, inc_w.id) {
+        Some(local_w) if local_w.revision == inc_w.revision && local_w.view_rev == inc_w.view_rev => {
+          kept = comma_protocol::HomeWidgetRow::{
+            ..inc_w,
+            title: local_w.title,
+            ui_ref: local_w.ui_ref,
+            ui: local_w.ui,
+            state: local_w.state,
+          }
+          changed = true
+        }
+        _ => ()
+      }
+    }
+    widgets.push(kept)
+  }
+  if changed {
+    comma_protocol::HomeLayoutRows::{ ..incoming, widgets }
+  } else {
+    incoming
+  }
+}
+
 fn Core::on_home_layout_chunk(self : Core, bytes : Bytes) -> Unit {
   let h = self.home_rows
   let r = h.reader.feed(bytes, fn(e : comma_protocol::SseEvent) {
@@ -479,13 +617,24 @@ fn Core::on_home_layout_chunk(self : Core, bytes : Bytes) -> Unit {
     match e.event {
       Some("snapshot") =>
       match comma_protocol::decode_home_layout(e.value) {
-        Some(rows) => self.keep_home_snapshot(e.value, rows, stream=true)
+        Some(rows) => {
+          if h.reconciling && !h.sse_ui_refreshed.contains("*") {
+            h.sse_ui_refreshed.push("*")
+          }
+          self.keep_home_snapshot(e.value, rows, stream=true)
+        }
         None => ()
       }
       Some("layout_changed") => {
         self.clear_refreshing_from_event(e.value)
         match h.rows {
-          Some(rows) => self.keep_home_layout(rows.after(e.value))
+          Some(rows) => {
+            let next = rows.after(e.value)
+            if h.reconciling {
+              self.note_sse_ui_refreshed(e.value, rows, next)
+            }
+            self.keep_home_layout(next)
+          }
           None => ()
         }
       }
@@ -624,6 +773,11 @@ fn Core::keep_home_layout(self : Core, rows : comma_protocol::HomeLayoutRows, re
   }
 }
 
+fn Core::home_layout_headers(self : Core) -> Array[(String, String)] {
+  let lang = self.home_rows.locale
+  if lang != "" { [("accept-language", lang)] } else { [] }
+}
+
 fn Core::send_home_write(self : Core) -> Unit {
   let h = self.home_rows
   if h.writing || h.reconciling || h.writes.length() == 0 {
@@ -633,10 +787,40 @@ fn Core::send_home_write(self : Core) -> Unit {
   let body = if w.body == "" { None } else { Some(comma_protocol::kept_json(w.body)) }
   h.writing_spaces = match h.rows { Some(rows) => w.reorder_snapshot(rows); None => [] }
   h.writing_base_rev = match h.rows { Some(rows) => rows.revision; None => h.max_seen_revision }
-  if self.live_request(w.verb, comma_protocol::home_layout_path(h.ws, w.tail), body, LiveReq::HomeLayoutWrite(h.epoch)) {
+  if self.live_request(w.verb, comma_protocol::home_layout_path(h.ws, w.tail), body, LiveReq::HomeLayoutWrite(h.epoch), headers=self.home_layout_headers()) {
     h.writing = true
   } else {
     self.home_write_refused()
+  }
+}
+
+// Single-flight `GET /home/layout` reconcile: at most one request in flight per workspace, with concurrent triggers
+// coalesced into at most one trailing follow-up request once the in-flight response settles (zero periodic polling).
+fn Core::request_home_layout_reconcile(self : Core) -> Unit {
+  let h = self.home_rows
+  if h.ws == "" || h.absent {
+    return
+  }
+  if h.reconciling {
+    h.reconcile_pending = true
+    return
+  }
+  h.sse_ui_refreshed = []
+  if self.live_request("GET", comma_protocol::home_layout_path(h.ws, "layout"), None, LiveReq::HomeLayoutSnapshot(h.epoch, h.locale), headers=self.home_layout_headers()) {
+    h.reconciling = true
+    h.reconcile_pending = false
+  }
+}
+
+fn Core::finish_home_layout_reconcile(self : Core) -> Unit {
+  let h = self.home_rows
+  if h.reconcile_pending && h.ws != "" && !h.absent {
+    h.reconcile_pending = false
+    self.request_home_layout_reconcile()
+  }
+  h.ver += 1
+  if !h.reconciling {
+    self.send_home_write()
   }
 }
 
@@ -657,10 +841,8 @@ fn Core::home_write_refused(self : Core, reconcile~ : Bool = true, conflict~ : B
   if remaining.length() == 0 { h.space_edits = Map::new() }
   h.tries = 0
   h.failures += 1
-  if reconcile && h.ws != "" && !h.absent && !h.reconciling {
-    if self.live_request("GET", comma_protocol::home_layout_path(h.ws, "layout"), None, LiveReq::HomeLayoutSnapshot(h.epoch, h.locale)) {
-      h.reconciling = true
-    }
+  if reconcile {
+    self.request_home_layout_reconcile()
   }
   h.ver += 1
   if !h.reconciling && h.writes.length() > 0 { self.send_home_write() }
@@ -671,22 +853,29 @@ fn Core::on_home_layout_snapshot(self : Core, gen : Int, epoch : Int, locale : S
   if epoch != h.epoch {
     return
   }
+  let refreshed_ids = h.sse_ui_refreshed
   h.reconciling = false
+  h.sse_ui_refreshed = []
   if locale != h.locale {
-    h.ver += 1
-    self.send_home_write()
+    // Discard the stale-locale response body, but preserve any `reconcile_pending` queued after switching to `h.locale`.
+    self.finish_home_layout_reconcile()
     return
   }
   self.on_product(gen, r, timed_out, fn(v : json::Json) {
     match comma_protocol::decode_home_layout(v) {
-      Some(rows) => self.keep_home_snapshot(v, rows)
+      Some(rows) => {
+        let next_rows = if refreshed_ids.length() > 0 {
+          preserve_in_flight_ui_projections(h.rows, rows, refreshed_ids)
+        } else {
+          rows
+        }
+        self.keep_home_snapshot(v, next_rows)
+      }
       None => ()
     }
-    h.ver += 1
-    self.send_home_write()
+    self.finish_home_layout_reconcile()
   }, fn(_e : comma_protocol::ApiError) {
-    h.ver += 1
-    self.send_home_write()
+    self.finish_home_layout_reconcile()
   })
 }
 
@@ -860,7 +1049,7 @@ fn Core::request_home_widget_refresh(self : Core, widget_id : String) -> Unit {
   h.refresh_seqs.set(widget_id, seq)
   h.ver += 1
   let tail = "widgets/" + comma_protocol::enc(widget_id) + "/refresh"
-  if !self.live_request("POST", comma_protocol::home_layout_path(h.ws, tail), Some(comma_protocol::jobj([])), LiveReq::HomeWidgetRefresh(h.epoch, seq, widget_id)) {
+  if !self.live_request("POST", comma_protocol::home_layout_path(h.ws, tail), Some(comma_protocol::jobj([])), LiveReq::HomeWidgetRefresh(h.epoch, seq, widget_id), headers=self.home_layout_headers()) {
     let _ = h.clear_refreshing(widget_id)
     h.refresh_failures += 1
     h.ver += 1
@@ -880,6 +1069,9 @@ fn Core::on_home_widget_refresh(self : Core, gen : Int, epoch : Int, seq : Int, 
         (Some(rows), Some(w)) => {
           let ev = comma_protocol::jobj([("type", json::Json::Str("widget.updated")), ("widget", w)])
           self.keep_home_layout(rows.after(ev))
+          if h.reconciling && !h.sse_ui_refreshed.contains(widget_id) {
+            h.sse_ui_refreshed.push(widget_id)
+          }
         }
         _ => ()
       }
@@ -947,6 +1139,9 @@ fn Core::reconcile_refreshing_on_snapshot(self : Core, prev : Option[comma_proto
 fn Core::on_home_widget_refresh_timeout(self : Core, epoch : Int, seq : Int, widget_id : String) -> Unit {
   let h = self.home_rows
   if epoch == h.epoch && h.refresh_seqs.get(widget_id) == Some(seq) && h.clear_refreshing(widget_id) {
+    // Bounded fallback reconcile: single-flight `GET /home/layout` (at most one coalesced trailing follow-up if
+    // another timeout fires while in flight; zero periodic polling) so missed SSE `widget.updated` still converges.
+    self.request_home_layout_reconcile()
     h.ver += 1
   }
 }

@@ -1,5 +1,5 @@
 defmodule SalixAgent.Tools.WorkspaceKnowledge do
-  @moduledoc "Unified workspace knowledge tools (`knowledge.search` read-only for Router and standard CFT Workers; `knowledge.record`, `knowledge.defer`, and `knowledge.resolve` Router-only)."
+  @moduledoc "Unified workspace knowledge tools (`knowledge.search` read-only for Router and standard CFT Workers; `knowledge.record`, `knowledge.defer`, and `knowledge.resolve` for Router and sealed `preset_reflection` Loop Workers)."
 
   alias SalixAgent.Ports.WorkspaceKnowledgeScope
   alias SalixAgent.Tools.{AsyncPolicy, Memory}
@@ -14,6 +14,7 @@ defmodule SalixAgent.Tools.WorkspaceKnowledge do
   @kinds ~w(project_fact decision follow_up)
   @resolve_reasons ~w(evidenced_completion obsolete cancelled follow_up_expired)
   @follow_up_bases ~w(unconfirmed reminder_confirmed agent_owned)
+  @write_tools ~w(knowledge.record knowledge.defer knowledge.resolve)
   @slack_permalink ~r/\/archives\/[A-Za-z0-9]+\/p(\d{16})(?:\/|\z)/
   @slack_ts ~r/\A(\d{10})\.(\d{1,9})\z/
 
@@ -64,7 +65,7 @@ defmodule SalixAgent.Tools.WorkspaceKnowledge do
            "follow_up_basis" => %{"type" => "string", "enum" => @follow_up_bases}
          },
          ~w(kind subject value)
-       ), &__MODULE__.record/2, @auto_wait, [roles: ["router"], safety: "write"]},
+       ), &__MODULE__.record/2, @auto_wait, [roles: ["router", "worker"], safety: "write"]},
       {"knowledge.defer",
        "After checking the original source, defer a due follow_up only if there is no new progress. Set next_check_at in UTC (ISO8601 or epoch ms, truncated to seconds) after now and within 90 days. An optional note records the check. Use knowledge.record for new evidence or knowledge.resolve for completed items.",
        obj.(
@@ -74,7 +75,7 @@ defmodule SalixAgent.Tools.WorkspaceKnowledge do
            "note" => str.(500)
          },
          ~w(entry_id next_check_at)
-       ), &__MODULE__.defer/2, @auto_wait, [roles: ["router"], safety: "write"]},
+       ), &__MODULE__.defer/2, @auto_wait, [roles: ["router", "worker"], safety: "write"]},
       {"knowledge.resolve",
        "Mark an active workspace knowledge entry resolved when a project_fact or follow_up is completed/expired or a decision is obsolete or cancelled. Call knowledge.search first to confirm entry_id.",
        obj.(
@@ -84,7 +85,7 @@ defmodule SalixAgent.Tools.WorkspaceKnowledge do
            "note" => str.(500)
          },
          ["entry_id"]
-       ), &__MODULE__.resolve/2, @auto_wait, [roles: ["router"], safety: "write"]}
+       ), &__MODULE__.resolve/2, @auto_wait, [roles: ["router", "worker"], safety: "write"]}
     ]
   end
 
@@ -105,6 +106,59 @@ defmodule SalixAgent.Tools.WorkspaceKnowledge do
   end
 
   def disclosure_fingerprint(_, _, _, _), do: :none
+
+  @doc false
+  def write_tools, do: @write_tools
+
+  @doc false
+  def write_tool?(name) when is_binary(name), do: name in @write_tools
+  def write_tool?(_), do: false
+
+  @doc false
+  def preset_reflection_writer?(ctx) when is_map(ctx) do
+    origins = List.wrap(Map.get(ctx, :trusted_origins, Map.get(ctx, "trusted_origins")))
+
+    ctx_role(ctx) == "worker" and
+      not restricted_policy?(ctx) and
+      fetch_key(ctx, :source_message_ids_truncated) != true and
+      origins != [] and
+      Enum.all?(origins, fn origin ->
+        is_map(origin) and origin["preset_reflection"] == true and origin["provider"] == "loop"
+      end)
+  end
+
+  def preset_reflection_writer?(_), do: false
+
+  @doc false
+  def write_available?(ctx) when is_map(ctx) do
+    cond do
+      restricted_policy?(ctx) ->
+        false
+
+      ctx_role(ctx) in ["", "router"] ->
+        case resolve_scope(ctx) do
+          {:ok, _} -> true
+          {:error, :unavailable} -> true
+          :none -> false
+        end
+
+      preset_reflection_writer?(ctx) ->
+        with {:ok, {tid, gid, _aid}} <- resolve_identity(ctx) do
+          case WorkspaceKnowledgeScope.resolve_group_writer(tid, gid) do
+            {:ok, _} -> true
+            {:error, :unavailable} -> true
+            :none -> false
+          end
+        else
+          _ -> false
+        end
+
+      true ->
+        false
+    end
+  end
+
+  def write_available?(_), do: false
 
   def available?(ctx) when is_map(ctx) do
     if restricted_policy?(ctx) do
@@ -181,7 +235,7 @@ defmodule SalixAgent.Tools.WorkspaceKnowledge do
 
   @doc false
   def record(args, ctx) when is_map(args) and is_map(ctx) do
-    {aid, %{project_id: pid, agent_id: bft_aid}} = authorize_writer_scope!(ctx)
+    {actor_prefix, aid, %{project_id: pid, agent_id: bft_aid}} = authorize_writer_scope!(ctx)
 
     kind =
       if args["kind"] in @kinds,
@@ -217,7 +271,7 @@ defmodule SalixAgent.Tools.WorkspaceKnowledge do
       Enum.map(verified, fn {r, ms} ->
         %{
           "source_ref" => r,
-          "actor_id" => "router:" <> aid,
+          "actor_id" => actor_prefix <> ":" <> aid,
           "message_ts" => ms |> DateTime.from_unix!(:millisecond) |> DateTime.to_iso8601(),
           "ts_verified" => true
         }
@@ -242,7 +296,7 @@ defmodule SalixAgent.Tools.WorkspaceKnowledge do
 
     {batch_prefix, batch_parts} =
       if is_list(merge_ids) do
-        {"router:merge:",
+        {actor_prefix <> ":merge:",
          [
            aid,
            <<0>>,
@@ -263,7 +317,7 @@ defmodule SalixAgent.Tools.WorkspaceKnowledge do
       else
         sup_part = if is_binary(sup), do: [<<0>>, sup], else: []
 
-        {"router:",
+        {actor_prefix <> ":",
          [
            aid,
            <<0>>,
@@ -356,7 +410,7 @@ defmodule SalixAgent.Tools.WorkspaceKnowledge do
 
   @doc false
   def defer(args, ctx) when is_map(args) and is_map(ctx) do
-    {_aid, %{project_id: pid, agent_id: bft_aid}} = authorize_writer_scope!(ctx)
+    {_prefix, _aid, %{project_id: pid, agent_id: bft_aid}} = authorize_writer_scope!(ctx)
     eid = opt_str!(args["entry_id"], "entry_id", 256, false) || raise("'entry_id' is required")
     next = parse_next_check_at_ms!(args["next_check_at"])
     note = parse_resolve_note!(args["note"])
@@ -371,7 +425,7 @@ defmodule SalixAgent.Tools.WorkspaceKnowledge do
 
   @doc false
   def resolve(args, ctx) when is_map(args) and is_map(ctx) do
-    {_aid, %{project_id: pid, agent_id: bft_aid}} = authorize_writer_scope!(ctx)
+    {_prefix, _aid, %{project_id: pid, agent_id: bft_aid}} = authorize_writer_scope!(ctx)
     eid = opt_str!(args["entry_id"], "entry_id", 256, false) || raise("'entry_id' is required")
     reason = args["reason"] || "evidenced_completion"
 
@@ -398,12 +452,29 @@ defmodule SalixAgent.Tools.WorkspaceKnowledge do
   end
 
   defp authorize_writer_scope!(ctx) do
-    if restricted_policy?(ctx) or ctx_role(ctx) not in ["", "router"],
-      do: raise("Workspace knowledge is not available in this workspace.")
+    cond do
+      restricted_policy?(ctx) ->
+        raise("Workspace knowledge is not available in this workspace.")
 
-    {tid, gid, aid} = req!(resolve_identity(ctx))
-    :ok = ctx |> Map.put(:tenant_id, tid) |> Map.put(:group_id, gid) |> Memory.authorize_writer!()
-    {aid, req!(WorkspaceKnowledgeScope.resolve(tid, gid, aid))}
+      ctx_role(ctx) in ["", "router"] ->
+        {tid, gid, aid} = req!(resolve_identity(ctx))
+
+        :ok =
+          ctx |> Map.put(:tenant_id, tid) |> Map.put(:group_id, gid) |> Memory.authorize_writer!()
+
+        {"router", aid, req!(WorkspaceKnowledgeScope.resolve(tid, gid, aid))}
+
+      preset_reflection_writer?(ctx) ->
+        {tid, gid, aid} = req!(resolve_identity(ctx))
+
+        :ok =
+          ctx |> Map.put(:tenant_id, tid) |> Map.put(:group_id, gid) |> Memory.authorize_writer!()
+
+        {"reflection", aid, req!(WorkspaceKnowledgeScope.resolve_group_writer(tid, gid))}
+
+      true ->
+        raise("Workspace knowledge is not available in this workspace.")
+    end
   end
 
   defp encode_search(entries, complete?, next_cursor) do

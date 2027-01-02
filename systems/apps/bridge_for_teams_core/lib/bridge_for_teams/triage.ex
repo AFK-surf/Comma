@@ -109,29 +109,24 @@ defmodule BridgeForTeams.Triage do
   def resolve_workspace_knowledge_scope(_tenant_id, _group_id, _router_agent_id), do: :none
 
   @doc """
-  Resolves read-only standard CFT workspace knowledge scope `%{project_id}` for
-  Workers in `(tenant_id, group_id)`. Reads the authoritative Salix Group
-  record (`ctl_group`) to locate the active configured Router agent, then
-  delegates to `resolve_workspace_knowledge_scope/3`. Returns `:none` when not
-  eligible and `{:error, :unavailable}` on storage failure.
+  Resolves standard CFT workspace knowledge writer scope `%{project_id, agent_id}`
+  for a Group in `(tenant_id, group_id)` via its active configured Router agent
+  in `ctl_group`. Used for sealed `preset_reflection` Loop workers so writes
+  satisfy `triage_context_entries` foreign keys without touching `triage_product_runtime.ex`.
+  Returns `:none` when not eligible and `{:error, :unavailable}` on storage failure.
   """
-  @spec resolve_workspace_knowledge_read_scope(String.t(), String.t()) ::
-          {:ok, %{project_id: String.t()}} | :none | {:error, :unavailable}
-  def resolve_workspace_knowledge_read_scope(tenant_id, group_id)
+  @spec resolve_workspace_knowledge_group_writer_scope(String.t(), String.t()) ::
+          {:ok, %{project_id: String.t(), agent_id: String.t()}}
+          | :none
+          | {:error, :unavailable}
+  def resolve_workspace_knowledge_group_writer_scope(tenant_id, group_id)
       when is_binary(tenant_id) and tenant_id != "" and is_binary(group_id) and group_id != "" do
     case CasRecord.get(Keys.ctl_group(group_id)) do
       {:ok, %{"tenant_id" => ^tenant_id, "router_agent_id" => router_agent_id}}
       when is_binary(router_agent_id) ->
         case String.trim(router_agent_id) do
-          "" ->
-            :none
-
-          trimmed ->
-            case resolve_workspace_knowledge_scope(tenant_id, group_id, trimmed) do
-              {:ok, %{project_id: project_id}} -> {:ok, %{project_id: project_id}}
-              :none -> :none
-              {:error, :unavailable} -> {:error, :unavailable}
-            end
+          "" -> :none
+          trimmed -> resolve_workspace_knowledge_scope(tenant_id, group_id, trimmed)
         end
 
       {:ok, _other} ->
@@ -147,6 +142,26 @@ defmodule BridgeForTeams.Triage do
     _exception -> {:error, :unavailable}
   catch
     _kind, _reason -> {:error, :unavailable}
+  end
+
+  def resolve_workspace_knowledge_group_writer_scope(_tenant_id, _group_id), do: :none
+
+  @doc """
+  Resolves read-only standard CFT workspace knowledge scope `%{project_id}` for
+  Workers in `(tenant_id, group_id)`. Reads the authoritative Salix Group
+  record (`ctl_group`) to locate the active configured Router agent, then
+  delegates to `resolve_workspace_knowledge_scope/3`. Returns `:none` when not
+  eligible and `{:error, :unavailable}` on storage failure.
+  """
+  @spec resolve_workspace_knowledge_read_scope(String.t(), String.t()) ::
+          {:ok, %{project_id: String.t()}} | :none | {:error, :unavailable}
+  def resolve_workspace_knowledge_read_scope(tenant_id, group_id)
+      when is_binary(tenant_id) and tenant_id != "" and is_binary(group_id) and group_id != "" do
+    case resolve_workspace_knowledge_group_writer_scope(tenant_id, group_id) do
+      {:ok, %{project_id: project_id}} -> {:ok, %{project_id: project_id}}
+      :none -> :none
+      {:error, :unavailable} -> {:error, :unavailable}
+    end
   end
 
   def resolve_workspace_knowledge_read_scope(_tenant_id, _group_id), do: :none

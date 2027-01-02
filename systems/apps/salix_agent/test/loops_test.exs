@@ -550,27 +550,41 @@ defmodule SalixAgent.LoopsTest do
       ContextProviders.with_loop_check(nil, session, "worker", sources, origins)
     end
 
-    test "a new Loop marks its first wake silently on either side of the run commit", %{row: row} do
+    test "a new Loop leaves last_review_at_ms unset on prior == 0, reviews on run 2, and stays silent within 24h",
+         %{row: row} do
       first = wake(row, 1)
       {:ok, initial} = Store.get(row["id"])
       assert (initial["run_count"] || 0) == 0
       assert is_nil(initial["last_run_source"])
       assert %{messages: [], provider_state: states} = check(first)
-      assert %{"checked" => true, "inc" => 1} = get_in(states, ["loop_check", row["id"]])
+      entry0 = get_in(states, ["loop_check", row["id"]])
+      assert %{"inc" => 1} = entry0
+      assert entry0["last_source"] == source(row, 1)
+      refute Map.has_key?(entry0, "last_review_at_ms")
       record(row, 1)
       assert %{messages: [], provider_state: ^states} = check(first)
+
+      t1 = SystemsClock.system_time(:millisecond)
       second = wake(row, 2, states)
-      refute check(second)
+
+      assert %{messages: [%{"runtime_message_type" => "runtime_guidance"}], provider_state: s2} =
+               check(second)
+
+      assert %{"inc" => 1, "last_review_at_ms" => ^t1} = get_in(s2, ["loop_check", row["id"]])
       record(row, 2)
-      refute check(second)
+      refute check(wake(row, 2, s2))
+      assert %{messages: [], provider_state: s3} = check(wake(row, 3, s2))
+      assert get_in(s3, ["loop_check", row["id"], "last_source"]) == source(row, 3)
+      assert get_in(s3, ["loop_check", row["id"], "last_review_at_ms"]) == t1
     end
 
-    test "an existing Loop gets one check before or after the run commit", %{row: row} do
+    test "an existing Loop gets a 24h periodic review before or after the run commit", %{row: row} do
       for n <- 1..6, do: record(row, n)
       {:ok, previous} = Store.get(row["id"])
       assert previous["run_count"] == 6
       assert previous["last_run_source"] == source(row, 6)
 
+      t0 = SystemsClock.system_time(:millisecond)
       seventh = wake(row, 7)
       delta = check(seventh)
 
@@ -580,7 +594,7 @@ defmodule SalixAgent.LoopsTest do
       assert content =~ ~r/[A-Za-z]/
       refute content =~ ~r/\p{Han}/u
 
-      assert %{"checked" => true, "inc" => 1} =
+      assert %{"inc" => 1, "last_review_at_ms" => ^t0} =
                get_in(delta.provider_state, ["loop_check", row["id"]])
 
       record(row, 7)
@@ -588,7 +602,23 @@ defmodule SalixAgent.LoopsTest do
       refute check(wake(row, 7, delta.provider_state))
       refute check(wake(row, 5))
       record(row, 8)
-      refute check(wake(row, 8, delta.provider_state))
+      assert %{messages: [], provider_state: s8} = check(wake(row, 8, delta.provider_state))
+      assert get_in(s8, ["loop_check", row["id"], "last_source"]) == source(row, 8)
+      assert get_in(s8, ["loop_check", row["id"], "last_review_at_ms"]) == t0
+
+      SystemsClock.advance(24 * 60 * 60 * 1_000 - 1)
+      assert %{messages: [], provider_state: s9} = check(wake(row, 9, s8))
+      assert get_in(s9, ["loop_check", row["id"], "last_source"]) == source(row, 9)
+      assert get_in(s9, ["loop_check", row["id"], "last_review_at_ms"]) == t0
+
+      SystemsClock.advance(1)
+      refute check(wake(row, 9, s9))
+      record(row, 9)
+      t1 = SystemsClock.system_time(:millisecond)
+
+      assert %{messages: [_], provider_state: next_states} = check(wake(row, 10, s9))
+
+      assert get_in(next_states, ["loop_check", row["id"], "last_review_at_ms"]) == t1
     end
 
     test "only the final recorded source qualifies after the run limit", %{row: row} do
@@ -657,14 +687,16 @@ defmodule SalixAgent.LoopsTest do
       record(row, 1)
       record(row, 2)
 
-      # Legacy `loop_check: %{id => true}` must not re-fire first check, yet still bridges Home follow-up and focus delta.
+      # Legacy `loop_check: %{id => true}` unlocks one review on prior > 0, migrates to
+      # `last_review_at_ms`, and bridges Home follow-up and focus delta.
+      t0 = SystemsClock.system_time(:millisecond)
       legacy = wake(row, 3, %{"loop_check" => %{row["id"] => true}})
       delta = check(legacy)
       assert [%{"content" => content}] = delta.messages
       assert content =~ "mainland China orders spiked"
       assert content =~ "Maintains Hanmo iPad app"
 
-      assert %{"checked" => true, "home_seq" => 12, "focus_fp" => "fp_hanmo_v1"} =
+      assert %{"last_review_at_ms" => ^t0, "home_seq" => 12, "focus_fp" => "fp_hanmo_v1"} =
                get_in(delta.provider_state, ["loop_check", row["id"]])
 
       # Next wake with unchanged focus and no new Home messages still persists last_source without injecting a message.
@@ -705,6 +737,67 @@ defmodule SalixAgent.LoopsTest do
         ContextProviders.with_loop_check(nil, quiet_sess, "worker", quiet_sources, quiet_origins)
 
       assert %{messages: []} = delta_still_quiet
+    end
+
+    test "forwards persisted non-empty loop_name to living context so topic-prioritized long Chinese focus lines remain intact",
+         %{row: row} do
+      expected_name = "青瓷画板提及监控"
+
+      {:ok, named_row} =
+        Store.update(row["id"], fn r -> {:ok, Map.put(r, "name", expected_name)} end)
+
+      assert named_row["name"] == expected_name
+      test_pid = self()
+
+      defmodule LivingLoopFocusNamePortMock do
+        def loop_living_context(_tenant, _group, opts, _budget) do
+          send(Process.get(:living_loop_focus_test_pid), {:living_opts, opts})
+
+          if opts[:loop_name] == "青瓷画板提及监控" do
+            {:ok,
+             %{
+               focus_status: :ok,
+               focus_lines: [
+                 "ongoing: term:青瓷画板 正在推进青瓷画板的跨端画布移植，已完成安全区适配、笔压采样与离线导出脚本，并进入首轮性能基线回归。"
+               ],
+               focus_fp: "fp_kestrel_v1",
+               home_updates: [],
+               home_seq: 18
+             }}
+          else
+            {:ok,
+             %{focus_status: :ok, focus_lines: [], focus_fp: nil, home_updates: [], home_seq: 18}}
+          end
+        end
+      end
+
+      Process.put(:living_loop_focus_test_pid, test_pid)
+      prev_port = SystemsRuntime.fetch_env(:salix_agent, :standing_memory_port_mod)
+
+      SystemsRuntime.put_env(
+        :salix_agent,
+        :standing_memory_port_mod,
+        LivingLoopFocusNamePortMock
+      )
+
+      on_exit(fn ->
+        case prev_port do
+          {:ok, mod} -> SystemsRuntime.put_env(:salix_agent, :standing_memory_port_mod, mod)
+          :error -> SystemsRuntime.delete_env(:salix_agent, :standing_memory_port_mod)
+        end
+      end)
+
+      record(named_row, 1)
+      delta = check(wake(named_row, 2, %{"loop_check" => %{named_row["id"] => true}}))
+
+      assert_received {:living_opts, opts}
+      assert opts[:loop_name] == expected_name
+
+      assert [%{"content" => content}] = delta.messages
+      assert content =~ "并进入首轮性能基线回归。"
+
+      assert get_in(delta.provider_state, ["loop_check", named_row["id"], "focus_fp"]) ==
+               "fp_kestrel_v1"
     end
 
     test "prior == 0 does not consume focus_fp before it is shown, and empty focus resets fp", %{
@@ -797,6 +890,164 @@ defmodule SalixAgent.LoopsTest do
       {:ok, _} = Store.update(row["id"], fn r -> {:ok, put_in(r, ["config", "preset"], true)} end)
       {preset, ids, refs} = wake(row, "preset")
       refute ContextProviders.with_loop_check(nil, preset, "worker", ids, refs)
+    end
+
+    test "24h periodic review unlocks legacy checked maps, re-anchors unchanged focus_lines, and keeps Home-only updates from resetting the review timer",
+         %{row: row} do
+      defmodule PeriodicReviewPortMock do
+        def loop_living_context(_tenant, _group, opts, _budget) do
+          home_updates =
+            case Process.get(:periodic_review_home_update) do
+              nil -> []
+              msg -> [msg]
+            end
+
+          next_seq =
+            if home_updates == [],
+              do: opts[:since_home_seq] || 20,
+              else: (opts[:since_home_seq] || 20) + 1
+
+          {:ok,
+           %{
+             focus_status: :ok,
+             focus_lines: [
+               "duty: term:KestrelStudio Maintains KestrelStudio vector canvas app"
+             ],
+             focus_fp: "fp_kestrel_stable",
+             home_updates: home_updates,
+             home_seq: next_seq
+           }}
+        end
+      end
+
+      prev_port = SystemsRuntime.fetch_env(:salix_agent, :standing_memory_port_mod)
+      SystemsRuntime.put_env(:salix_agent, :standing_memory_port_mod, PeriodicReviewPortMock)
+
+      on_exit(fn ->
+        Process.delete(:periodic_review_home_update)
+
+        case prev_port do
+          {:ok, mod} -> SystemsRuntime.put_env(:salix_agent, :standing_memory_port_mod, mod)
+          :error -> SystemsRuntime.delete_env(:salix_agent, :standing_memory_port_mod)
+        end
+      end)
+
+      record(row, 1)
+      record(row, 2)
+
+      # Legacy `%{"checked" => true}` row without `last_review_at_ms` unlocks on next effective wake,
+      # re-anchors focus_lines even when focus_fp already matches, and migrates to `last_review_at_ms`.
+      t0 = SystemsClock.system_time(:millisecond)
+
+      legacy_map_state = %{
+        "loop_check" => %{
+          row["id"] => %{
+            "checked" => true,
+            "inc" => 1,
+            "last_source" => source(row, 2),
+            "focus_fp" => "fp_kestrel_stable",
+            "home_seq" => 20
+          }
+        }
+      }
+
+      d1 = check(wake(row, 3, legacy_map_state))
+      assert [%{"content" => c1}] = d1.messages
+      assert c1 =~ "Maintains KestrelStudio vector canvas app"
+
+      entry1 = get_in(d1.provider_state, ["loop_check", row["id"]])
+      assert entry1["last_review_at_ms"] == t0
+      assert entry1["focus_fp"] == "fp_kestrel_stable"
+      refute Map.has_key?(entry1, "checked")
+
+      # Same-source replay stays deduplicated.
+      record(row, 3)
+      refute check(wake(row, 3, d1.provider_state))
+
+      # Subsequent wake within 24h without Home or focus changes injects zero messages.
+      SystemsClock.advance(6 * 60 * 60 * 1_000)
+      d2 = check(wake(row, 4, d1.provider_state))
+      assert %{messages: [], provider_state: s2} = d2
+      assert get_in(s2, ["loop_check", row["id"], "last_review_at_ms"]) == t0
+      record(row, 4)
+
+      # Home-only update at +12h injects the Home lead without refreshing `last_review_at_ms`
+      # or redundantly re-attaching unchanged focus_lines.
+      SystemsClock.advance(6 * 60 * 60 * 1_000)
+      Process.put(:periodic_review_home_update, "Check whether regional pricing update landed")
+      d3 = check(wake(row, 5, s2))
+      assert [%{"content" => c3}] = d3.messages
+      assert c3 =~ "Check whether regional pricing update landed"
+      refute c3 =~ "Maintains KestrelStudio vector canvas app"
+      assert get_in(d3.provider_state, ["loop_check", row["id"], "last_review_at_ms"]) == t0
+      assert get_in(d3.provider_state, ["loop_check", row["id"], "home_seq"]) == 21
+      Process.delete(:periodic_review_home_update)
+      record(row, 5)
+
+      # Advancing another 12h (24h total since t0) triggers periodic review and re-anchors focus_lines
+      # even though focus_fp is unchanged.
+      SystemsClock.advance(12 * 60 * 60 * 1_000)
+      t24 = SystemsClock.system_time(:millisecond)
+      d4 = check(wake(row, 6, d3.provider_state))
+      assert [%{"content" => c4}] = d4.messages
+      assert c4 =~ "Maintains KestrelStudio vector canvas app"
+      assert get_in(d4.provider_state, ["loop_check", row["id"], "last_review_at_ms"]) == t24
+      record(row, 6)
+
+      # Next wake shortly after the 24h review is silent again.
+      SystemsClock.advance(60 * 60 * 1_000)
+      d5 = check(wake(row, 7, d4.provider_state))
+      assert %{messages: []} = d5
+    end
+
+    test "persists last_source on silent wakes when standing memory returns nil or unavailable so cross-24h replay does not consume the review window",
+         %{row: row} do
+      defmodule EmptyLivingPortMock do
+        def loop_living_context(_tenant, _group, _opts, _budget) do
+          Process.get(:empty_living_port_result, {:ok, nil})
+        end
+      end
+
+      prev_port = SystemsRuntime.fetch_env(:salix_agent, :standing_memory_port_mod)
+      SystemsRuntime.put_env(:salix_agent, :standing_memory_port_mod, EmptyLivingPortMock)
+
+      on_exit(fn ->
+        Process.delete(:empty_living_port_result)
+
+        case prev_port do
+          {:ok, mod} -> SystemsRuntime.put_env(:salix_agent, :standing_memory_port_mod, mod)
+          :error -> SystemsRuntime.delete_env(:salix_agent, :standing_memory_port_mod)
+        end
+      end)
+
+      for {port_result, base_idx} <- [{{:ok, nil}, 1}, {:unavailable, 10}] do
+        Process.put(:empty_living_port_result, port_result)
+        record(row, base_idx)
+
+        # Run 2 (prior > 0): review injects and records last_review_at_ms.
+        t0 = SystemsClock.system_time(:millisecond)
+        assert %{messages: [_], provider_state: s2} = check(wake(row, base_idx + 1))
+        assert get_in(s2, ["loop_check", row["id"], "last_review_at_ms"]) == t0
+        record(row, base_idx + 1)
+
+        # At 24h - 1ms: Run 3 is silent (0 messages) and persists last_source without changing last_review_at_ms.
+        SystemsClock.advance(24 * 60 * 60 * 1_000 - 1)
+        assert %{messages: [], provider_state: s3} = check(wake(row, base_idx + 2, s2))
+        assert get_in(s3, ["loop_check", row["id"], "last_source"]) == source(row, base_idx + 2)
+        assert get_in(s3, ["loop_check", row["id"], "last_review_at_ms"]) == t0
+
+        # Crossing 24h: replaying the unsettled Run 3 source returns nil (0 injection, review timer untouched).
+        SystemsClock.advance(1)
+        refute check(wake(row, base_idx + 2, s3))
+        record(row, base_idx + 2)
+
+        # Run 4 (new source after 24h): triggers the periodic review and updates last_review_at_ms.
+        t24 = SystemsClock.system_time(:millisecond)
+        assert %{messages: [_], provider_state: s4} = check(wake(row, base_idx + 3, s3))
+        assert get_in(s4, ["loop_check", row["id"], "last_review_at_ms"]) == t24
+        assert get_in(s4, ["loop_check", row["id"], "last_source"]) == source(row, base_idx + 3)
+        record(row, base_idx + 3)
+      end
     end
   end
 

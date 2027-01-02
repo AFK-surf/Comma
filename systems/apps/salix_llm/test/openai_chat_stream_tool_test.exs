@@ -304,4 +304,40 @@ defmodule SalixLlm.OpenAIChatStreamToolTest do
              "reasoning" => "think about this."
            }
   end
+
+  test "chat stream keeps final usage chunk and counts exclusive reasoning tokens", %{
+    llm_opts: llm_opts
+  } do
+    MockSSEServer.set_chunks([
+      "data: " <>
+        Jason.encode!(%{
+          "choices" => [%{"delta" => %{"role" => "assistant", "content" => "Hi"}}],
+          "usage" => %{"prompt_tokens" => 42, "completion_tokens" => 2, "total_tokens" => 44}
+        }) <> "\n\n",
+      "data: " <>
+        Jason.encode!(%{
+          "choices" => [%{"delta" => %{}, "finish_reason" => "stop"}],
+          "usage" => %{
+            "prompt_tokens" => 42,
+            "completion_tokens" => 6,
+            "completion_tokens_details" => %{"reasoning_tokens" => 30},
+            "total_tokens" => 78
+          }
+        }) <> "\n\n",
+      "data: [DONE]\n\n"
+    ])
+
+    assert {:final, "Hi", trace} =
+             OpenAIChat.complete_stream(
+               [%{role: "user", content: "hi"}],
+               [],
+               fn _ -> :ok end,
+               llm_opts
+             )
+
+    assert trace["usage"]["prompt_tokens"] == 42
+    assert trace["usage"]["completion_tokens"] == 36
+    assert trace["usage"]["reasoning_tokens"] == 30
+    assert trace["usage"]["total_tokens"] == 78
+  end
 end

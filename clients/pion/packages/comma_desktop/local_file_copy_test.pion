@@ -139,6 +139,57 @@ test "local files P-530: a copy is its owner's alone from its first byte on, and
   debug_assert(match lfs_copy(src, dst, 100L, fn(_n : Int64) { () }) { Err("object_write_failed") => true; _ => false }, "refused over it")
 }
 
+test "local files P-530: a link in a selected path is refused before copying or publishing" (w : World) {
+  let dir = px_dir(w, "snapshot-links")
+  let store = LocalFileSnapshotStore::new(dir)
+  let folder = dir + "/folder"
+  let src = folder + "/plan.txt"
+  debug_assert(fs_mkdir_private(folder) && native_write_private(src, "plan".to_bytes()), "source")
+  debug_assert(px_link(w, src, dir + "/file-link") && px_link(w, folder, dir + "/dir-link"), "links")
+  let copied : Array[Int64] = []
+  for path in [dir + "/file-link", dir + "/dir-link/plan.txt", src + "\u{0}.txt", "plan.txt", src + "\n", src + "\r"] {
+    let result = store.snapshot_file(path, "plan.txt", "", "u_1", 1000L, copied=fn(n : Int64) { copied.push(n) })
+    debug_assert(result is Err("source_read_failed"), "invalid source refused")
+    debug_assert(copied.length() == 0 && lfp_left(store) == (0, 0, 0), "nothing copied or published")
+  }
+  debug_assert(store.snapshot_file(dir + "/missing", "missing", "", "u_1", 1000L) is Err("source_not_found"), "missing source")
+  debug_assert(lfs_copy(src, dir + "/dir-link/out", 100L, fn(_n : Int64) { () }) is Err("object_write_failed"), "destination link")
+  debug_assert(!ls_fs_exists(folder + "/out"), "no file in linked directory")
+  debug_assert(store.snapshot_file(src, "plan.txt", "", "u_1", 1000L) is Ok(_), "plain source")
+  px_done(w, dir)
+}
+
+test "local files P-530: the store does not stage or publish through a linked directory" (w : World) {
+  for sub in ["", "/entries", "/objects", "/tmp"] {
+    let dir = px_dir(w, "snapshot-store-links")
+    let store = LocalFileSnapshotStore::new(dir)
+    let outside = dir + "/outside"
+    let src = dir + "/plan.txt"
+    debug_assert(fs_mkdir_private(outside) && native_write_private(src, "plan".to_bytes()), "fixture")
+    debug_assert((sub == "" || fs_mkdir_private(store.root)) && px_link(w, outside, store.root + sub), "linked store")
+    debug_assert(store.snapshot_file(src, "plan.txt", "", "u_1", 1000L) is Err("store_dir_failed"), "refused " + sub)
+    debug_assert(ls_fs_list_dir_whole(outside) == Some([]), "nothing written outside")
+    px_done(w, dir)
+  }
+}
+
+test "local files P-530: a directory linked during the copy gets no object or record" (w : World) {
+  for sub in ["objects", "entries"] {
+    let dir = px_dir(w, "snapshot-link-swap")
+    let store = LocalFileSnapshotStore::new(dir)
+    let path = store.root + "/" + sub
+    let outside = dir + "/outside"
+    let src = dir + "/plan.txt"
+    debug_assert(fs_mkdir_private(outside) && native_write_private(src, "plan".to_bytes()), "fixture")
+    let result = store.snapshot_file(src, "plan.txt", "", "u_1", 1000L, copied=fn(_n : Int64) {
+      debug_assert(ls_fs_rename(path, dir + "/aside") && px_link(w, outside, path), "linked " + sub)
+    })
+    debug_assert(result.is_err() && ls_fs_list_dir_whole(outside) == Some([]), "not published through " + sub)
+    debug_assert(lfp_left(store) == (0, 0, 0), "nothing left")
+    px_done(w, dir)
+  }
+}
+
 test "local files P-530: what is not a plain file is refused, and nothing of it is kept" {
   let dir = lfc_dir()
   let store = LocalFileSnapshotStore::new(dir)

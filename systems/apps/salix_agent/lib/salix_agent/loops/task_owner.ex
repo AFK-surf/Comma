@@ -14,10 +14,13 @@ defmodule SalixAgent.Loops.TaskOwner do
   A Worker that settles an activation of only one Task's Messages with
   `end_turn(outcome: "done", no_reply: true)` reports it through `quiet/4`.
   The Task owner records it only when every source is a run wake of the
-  Task's Loop or a follow-up of the Task's Router, so
-  `SalixIM.TaskWorkerWatch` does not remind the Worker of it. A Worker on
-  an external runtime (CMFT) reports only run wakes, with the `loop.quiet`
-  tool (`SalixAgent.Tools.Loops.quiet/2`).
+  Task's Loop, a follow-up of the Task's Router, or a faultless
+  `task_worker_nudge` whose open delegations are only unchanged Loop run
+  wakes (recording the original wake's `seq`), so `SalixIM.TaskWorkerWatch`
+  does not remind the Worker of it. A Worker on an external runtime (CMFT)
+  reports only run wakes or that faultless system reminder (never ordinary
+  Router follow-ups), with the `loop.quiet` tool
+  (`SalixAgent.Tools.Loops.quiet/2`).
 
   No caller holds a Loop row lock while it calls this port.
   """

@@ -2718,4 +2718,442 @@ defmodule SalixIM.TaskLoopTest do
     assert get_in(edit_task, ["source_refs", "home_widget_id"]) == w_content_only["id"]
     assert get_in(edit_task, ["source_refs", "home_widget_write_mode"]) == "content_only"
   end
+
+  test "loop.quiet after task_worker_nudge records original wake seq, unlocks ordinary Loop Task decide_check, and rejects unsafe mixes",
+       ctx do
+    # Ordinary (non-preset) Loop Task
+    id = create_task(ctx, "ordinary-loop", %{"cadence" => %{"every_minutes" => 30}}, false)
+
+    {:ok, %{"participants" => participants}} =
+      Conversations.list_group_conversation_participants(ctx.group_id, id)
+
+    worker_pid = Enum.find(participants, &(&1["agent_id"] == ctx.worker))["participant_id"]
+    worker_sess = worker_session(ctx, id)
+    {:ok, owner_pid} = SalixIM.ConversationPlacement.ensure_started(ctx.group_id, id)
+
+    append_nudge = fn key, content, epoch_seq, issue ->
+      caller = self()
+      prev_watch = :sys.get_state(owner_pid).worker_watch_pid
+      :sys.replace_state(owner_pid, &%{&1 | worker_watch_pid: caller})
+
+      try do
+        SalixIM.ConversationActor.send_system_message(owner_pid, worker_pid, %{
+          "idempotency_key" => key,
+          "role_label" => "runtime",
+          "content" => content,
+          "metadata" => %{
+            "message_type" => SalixIM.TaskWorkerWatch.nudge_type(),
+            "task_worker_watch" => %{
+              "epoch_seq" => epoch_seq,
+              "issue" => issue,
+              "target_participant_id" => worker_pid
+            }
+          }
+        })
+      after
+        :sys.replace_state(owner_pid, &%{&1 | worker_watch_pid: prev_watch})
+      end
+    end
+
+    # First settle the initial task_command with a worker reply so the only open delegation is a Loop wake.
+    assert {:ok, _reply} =
+             ConversationServer.append_group_conversation_message(ctx.group_id, id, %{
+               "actor_type" => "agent",
+               "agent_id" => ctx.worker,
+               "content" => "Loop installed and running.",
+               "client_request_id" => "a4-initial-reply"
+             })
+
+    assert {:ok, :created} = wake(ctx, id, "loop:lop_a4:run-1", "poll check")
+
+    {:ok, msgs_after_wake} =
+      Conversations.list_group_conversation_messages(ctx.group_id, id, limit: 50)
+
+    wake_msg = Enum.find(msgs_after_wake, &(&1["source_message_id"] == "loop:lop_a4:run-1"))
+    wake_seq = wake_msg["seq"]
+
+    # Append a normal (issue: nil) task_worker_nudge targeting epoch_seq == wake_seq.
+    assert {:ok, nudge_msg} =
+             append_nudge.(
+               "task-worker-watch:nudge:#{wake_seq}",
+               SalixIM.TaskWorkerWatch.nudge_content(nil, quiet_wakes_only?: true),
+               wake_seq,
+               nil
+             )
+
+    assert nudge_msg["seq"] > wake_seq
+
+    {:ok, nudge_source} =
+      SalixIM.ConversationSourceIdentity.encode(id, nudge_msg["message_id"], worker_pid)
+
+    # Calling task_loop_quiet with the nudge source records wake_seq (NOT nudge_msg["seq"]).
+    assert {:ok, ^wake_seq} =
+             ConversationServer.task_loop_quiet(ctx.group_id, id, ctx.worker, worker_sess, [
+               nudge_source
+             ])
+
+    record = task(ctx, id)
+    assert get_in(record, ["metadata", "task_loop_quiet", worker_pid]) == wake_seq
+
+    # Replay is idempotent and monotonic.
+    assert {:ok, ^wake_seq} =
+             ConversationServer.task_loop_quiet(ctx.group_id, id, ctx.worker, worker_sess, [
+               nudge_source
+             ])
+
+    assert get_in(task(ctx, id), ["metadata", "task_loop_quiet", worker_pid]) == wake_seq
+
+    # StationTaskWatch.decide_check returns :quiet for this ordinary (non-preset) Loop Task.
+    {:ok, all_msgs} =
+      Conversations.list_group_conversation_messages(ctx.group_id, id, limit: 50)
+
+    watch_state = %{
+      worker_agent_id: ctx.worker,
+      worker_participant_id: worker_pid,
+      loop_router_agent_id: ctx.router,
+      router_agent_id: ctx.router,
+      preset_reflection?: false,
+      pending: %{epoch: wake_seq}
+    }
+
+    assert :quiet = SalixIM.StationTaskWatch.decide_check(all_msgs, watch_state, record)
+
+    # If an open worker_obligation exists after quiet, decide_check must NOT return :quiet.
+    ob_state =
+      Map.put(watch_state, :worker_obligations, %{
+        worker_pid => %{
+          "seq" => nudge_msg["seq"] + 5,
+          "at" => SystemsClock.system_time(:millisecond),
+          "message_id" => "msg_ob_after"
+        }
+      })
+
+    assert {:unanswered, _, _, _} =
+             SalixIM.StationTaskWatch.decide_check(all_msgs, ob_state, record)
+
+    # An older persisted non-quiet / out-of-window obligation (ob_seq < wake_seq) must also block :quiet.
+    tail_without_old_ob = Enum.filter(all_msgs, &(&1["seq"] >= wake_seq))
+
+    assert :quiet =
+             SalixIM.StationTaskWatch.decide_check(tail_without_old_ob, watch_state, record)
+
+    old_ob_state =
+      Map.put(watch_state, :worker_obligations, %{
+        worker_pid => %{
+          "seq" => max(wake_seq - 1, 1),
+          "at" => SystemsClock.system_time(:millisecond),
+          "message_id" => "msg_ob_before_window"
+        }
+      })
+
+    assert {:unanswered, _, _, _} =
+             SalixIM.StationTaskWatch.decide_check(tail_without_old_ob, old_ob_state, record)
+
+    # Negative 1: nudge with non-nil issue ("input_round_budget_parked") must be rejected.
+    assert {:ok, parked_nudge} =
+             append_nudge.(
+               "task-worker-watch:nudge:parked:#{wake_seq}",
+               SalixIM.TaskWorkerWatch.nudge_content("input_round_budget_parked"),
+               wake_seq,
+               "input_round_budget_parked"
+             )
+
+    {:ok, parked_source} =
+      SalixIM.ConversationSourceIdentity.encode(id, parked_nudge["message_id"], worker_pid)
+
+    assert {:error, :not_quiet} =
+             ConversationServer.task_loop_quiet(ctx.group_id, id, ctx.worker, worker_sess, [
+               parked_source
+             ])
+
+    # Negative 2: nudge pointing to a lifecycle notice must be rejected.
+    assert {:ok, :created} = wake(ctx, id, "loop:lop_a4:lifecycle:paused", "loop paused")
+
+    {:ok, msgs_lifecycle} =
+      Conversations.list_group_conversation_messages(ctx.group_id, id, limit: 50)
+
+    lifecycle_msg =
+      Enum.find(msgs_lifecycle, &(&1["source_message_id"] == "loop:lop_a4:lifecycle:paused"))
+
+    assert {:ok, lifecycle_nudge} =
+             append_nudge.(
+               "task-worker-watch:nudge:lifecycle:#{lifecycle_msg["seq"]}",
+               SalixIM.TaskWorkerWatch.nudge_content(nil),
+               lifecycle_msg["seq"],
+               nil
+             )
+
+    {:ok, lifecycle_source} =
+      SalixIM.ConversationSourceIdentity.encode(id, lifecycle_nudge["message_id"], worker_pid)
+
+    assert {:error, :not_quiet} =
+             ConversationServer.task_loop_quiet(ctx.group_id, id, ctx.worker, worker_sess, [
+               lifecycle_source
+             ])
+
+    # Negative 3: nudge for a quiet_wake when a human follow-up is also open must be rejected.
+    assert {:ok, _reply2} =
+             ConversationServer.append_group_conversation_message(ctx.group_id, id, %{
+               "actor_type" => "agent",
+               "agent_id" => ctx.worker,
+               "content" => "Acknowledged pause.",
+               "client_request_id" => "a4-reply-2"
+             })
+
+    assert {:ok, :created} = wake(ctx, id, "loop:lop_a4:run-2", "poll check 2")
+
+    assert {:ok, _user_part} =
+             ConversationServer.ensure_group_conversation_user_participant(ctx.group_id, id, %{
+               "user_id" => "usr_human_a4",
+               "display_name" => "Human"
+             })
+
+    assert {:ok, _human_msg} =
+             ConversationServer.append_group_conversation_message(ctx.group_id, id, %{
+               "actor_type" => "user",
+               "user_id" => "usr_human_a4",
+               "content" => "Please also check staging",
+               "delivery_filter" => %{"participant_ids" => [worker_pid]},
+               "client_request_id" => "a4-human-followup"
+             })
+
+    {:ok, msgs_mixed} =
+      Conversations.list_group_conversation_messages(ctx.group_id, id, limit: 50)
+
+    wake2_msg = Enum.find(msgs_mixed, &(&1["source_message_id"] == "loop:lop_a4:run-2"))
+
+    assert {:ok, mixed_nudge} =
+             append_nudge.(
+               "task-worker-watch:nudge:mixed:#{wake2_msg["seq"]}",
+               SalixIM.TaskWorkerWatch.nudge_content(nil),
+               wake2_msg["seq"],
+               nil
+             )
+
+    {:ok, mixed_source} =
+      SalixIM.ConversationSourceIdentity.encode(id, mixed_nudge["message_id"], worker_pid)
+
+    assert {:error, :not_quiet} =
+             ConversationServer.task_loop_quiet(ctx.group_id, id, ctx.worker, worker_sess, [
+               mixed_source
+             ])
+
+    # Negative 4: persisted open human/Router obligation outside the recent message window must still reject loop.quiet.
+    assert {:ok, _reply3} =
+             ConversationServer.append_group_conversation_message(ctx.group_id, id, %{
+               "actor_type" => "agent",
+               "agent_id" => ctx.worker,
+               "content" => "Settled previous follow-up.",
+               "client_request_id" => "a4-reply-3"
+             })
+
+    assert {:ok, :created} = wake(ctx, id, "loop:lop_a4:run-3", "poll check 3")
+
+    {:ok, msgs_ob} =
+      Conversations.list_group_conversation_messages(ctx.group_id, id, limit: 50)
+
+    wake3_msg = Enum.find(msgs_ob, &(&1["source_message_id"] == "loop:lop_a4:run-3"))
+
+    assert {:ok, ob_nudge} =
+             append_nudge.(
+               "task-worker-watch:nudge:persisted-ob:#{wake3_msg["seq"]}",
+               SalixIM.TaskWorkerWatch.nudge_content(nil, quiet_wakes_only?: true),
+               wake3_msg["seq"],
+               nil
+             )
+
+    {:ok, ob_nudge_source} =
+      SalixIM.ConversationSourceIdentity.encode(id, ob_nudge["message_id"], worker_pid)
+
+    # Persist an unanswered obligation whose seq is > settled floor and absent from the 200-message hot window.
+    store_pid = :sys.get_state(owner_pid).store_pid
+
+    update_store_rec = fn fun ->
+      caller = self()
+      prev_owner = :sys.get_state(store_pid).owner
+      :sys.replace_state(store_pid, &%{&1 | owner: caller})
+
+      try do
+        SalixIM.ConversationStore.update_with_previous(store_pid, fun)
+      after
+        :sys.replace_state(store_pid, &%{&1 | owner: prev_owner})
+      end
+    end
+
+    assert {:ok, _prev, _updated} =
+             update_store_rec.(fn rec ->
+               meta = Map.get(rec, "metadata") || %{}
+
+               obs = %{
+                 worker_pid => %{
+                   "seq" => wake3_msg["seq"] + 500,
+                   "at" => SystemsClock.system_time(:millisecond),
+                   "message_id" => "msg_outside_200_window"
+                 }
+               }
+
+               Map.put(rec, "metadata", Map.put(meta, "worker_obligations", obs))
+             end)
+
+    assert {:error, :not_quiet} =
+             ConversationServer.task_loop_quiet(ctx.group_id, id, ctx.worker, worker_sess, [
+               ob_nudge_source
+             ])
+
+    # Once the persisted obligation is cleared, the same quiet-wake nudge settles wake3_msg["seq"].
+    assert {:ok, _prev, _updated} =
+             update_store_rec.(fn rec ->
+               meta = Map.get(rec, "metadata") || %{}
+               Map.put(rec, "metadata", Map.delete(meta, "worker_obligations"))
+             end)
+
+    wake3_seq = wake3_msg["seq"]
+
+    assert {:ok, ^wake3_seq} =
+             ConversationServer.task_loop_quiet(ctx.group_id, id, ctx.worker, worker_sess, [
+               ob_nudge_source
+             ])
+
+    # Positive (active Loop + Router ordinary note): when TaskLoop.loop_runs? is true, a non-command
+    # Router note alongside a Loop wake does not block loop.quiet after task_worker_nudge.
+    assert {:ok, _reply4} =
+             ConversationServer.append_group_conversation_message(ctx.group_id, id, %{
+               "actor_type" => "agent",
+               "agent_id" => ctx.worker,
+               "content" => "Ready for next cycle.",
+               "client_request_id" => "a4-reply-4"
+             })
+
+    TaskLoops.put_views(%{
+      id => %{"status" => "active", "trigger" => %{"every_minutes" => 30}}
+    })
+
+    assert {:ok, _router_note} =
+             ConversationServer.append_group_conversation_message(ctx.group_id, id, %{
+               "actor_type" => "agent",
+               "agent_id" => ctx.router,
+               "content" => "FYI noting context for the active watch.",
+               "client_request_id" => "a4-router-note"
+             })
+
+    assert {:ok, :created} = wake(ctx, id, "loop:lop_a4:run-4", "poll check 4")
+
+    {:ok, msgs_note} =
+      Conversations.list_group_conversation_messages(ctx.group_id, id, tail: 20)
+
+    wake4_msg = Enum.find(msgs_note, &(&1["source_message_id"] == "loop:lop_a4:run-4"))
+    wake4_seq = wake4_msg["seq"]
+
+    assert {:ok, note_nudge} =
+             append_nudge.(
+               "task-worker-watch:nudge:router-note:#{wake4_seq}",
+               SalixIM.TaskWorkerWatch.nudge_content(nil, quiet_wakes_only?: true),
+               wake4_seq,
+               nil
+             )
+
+    {:ok, note_nudge_source} =
+      SalixIM.ConversationSourceIdentity.encode(id, note_nudge["message_id"], worker_pid)
+
+    assert {:ok, ^wake4_seq} =
+             ConversationServer.task_loop_quiet(ctx.group_id, id, ctx.worker, worker_sess, [
+               note_nudge_source
+             ])
+
+    assert get_in(task(ctx, id), ["metadata", "task_loop_quiet", worker_pid]) == wake4_seq
+
+    # Negative 5 (real 200-message hot window overflow): an unanswered human message pushed beyond
+    # the 200-message hot window by 205 Loop wakes must still reject loop.quiet (fail-closed floor).
+    overflow_id =
+      create_task(ctx, "ordinary-loop-overflow", %{"cadence" => %{"every_minutes" => 30}}, false)
+
+    {:ok, %{"participants" => overflow_parts}} =
+      Conversations.list_group_conversation_participants(ctx.group_id, overflow_id)
+
+    overflow_worker_pid =
+      Enum.find(overflow_parts, &(&1["agent_id"] == ctx.worker))["participant_id"]
+
+    overflow_worker_sess = worker_session(ctx, overflow_id)
+
+    {:ok, overflow_owner_pid} =
+      SalixIM.ConversationPlacement.ensure_started(ctx.group_id, overflow_id)
+
+    assert {:ok, _overflow_user_part} =
+             ConversationServer.ensure_group_conversation_user_participant(
+               ctx.group_id,
+               overflow_id,
+               %{
+                 "user_id" => "usr_human_overflow",
+                 "display_name" => "Overflow Human"
+               }
+             )
+
+    assert {:ok, _unanswered_human} =
+             ConversationServer.append_group_conversation_message(ctx.group_id, overflow_id, %{
+               "actor_type" => "user",
+               "user_id" => "usr_human_overflow",
+               "content" => "Unanswered human request before 205 wakes",
+               "delivery_filter" => %{"participant_ids" => [overflow_worker_pid]},
+               "client_request_id" => "a4-overflow-human"
+             })
+
+    for i <- 1..205 do
+      assert {:ok, :created} =
+               wake(ctx, overflow_id, "loop:lop_a4:overflow-#{i}", "overflow poll #{i}")
+    end
+
+    {:ok, overflow_tail} =
+      Conversations.list_group_conversation_messages(ctx.group_id, overflow_id, tail: 5)
+
+    wake205_msg =
+      Enum.find(overflow_tail, &(&1["source_message_id"] == "loop:lop_a4:overflow-205"))
+
+    wake205_seq = wake205_msg["seq"]
+
+    caller = self()
+    prev_overflow_watch = :sys.get_state(overflow_owner_pid).worker_watch_pid
+    :sys.replace_state(overflow_owner_pid, &%{&1 | worker_watch_pid: caller})
+
+    overflow_nudge =
+      try do
+        {:ok, msg} =
+          SalixIM.ConversationActor.send_system_message(
+            overflow_owner_pid,
+            overflow_worker_pid,
+            %{
+              "idempotency_key" => "task-worker-watch:nudge:overflow:#{wake205_seq}",
+              "role_label" => "runtime",
+              "content" => SalixIM.TaskWorkerWatch.nudge_content(nil, quiet_wakes_only?: true),
+              "metadata" => %{
+                "message_type" => SalixIM.TaskWorkerWatch.nudge_type(),
+                "task_worker_watch" => %{
+                  "epoch_seq" => wake205_seq,
+                  "issue" => nil,
+                  "target_participant_id" => overflow_worker_pid
+                }
+              }
+            }
+          )
+
+        msg
+      after
+        :sys.replace_state(overflow_owner_pid, &%{&1 | worker_watch_pid: prev_overflow_watch})
+      end
+
+    {:ok, overflow_nudge_source} =
+      SalixIM.ConversationSourceIdentity.encode(
+        overflow_id,
+        overflow_nudge["message_id"],
+        overflow_worker_pid
+      )
+
+    assert {:error, :not_quiet} =
+             ConversationServer.task_loop_quiet(
+               ctx.group_id,
+               overflow_id,
+               ctx.worker,
+               overflow_worker_sess,
+               [overflow_nudge_source]
+             )
+  end
 end

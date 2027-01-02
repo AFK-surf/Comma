@@ -6,8 +6,10 @@
  *   REAL pure-Pion `host_main` (`comma-station-pion`) with ZERO env overrides and ZERO Node/V8.
  *
  * Usage:
- *   node scripts/station-pion-smoke/run-core-pion-e2e.mjs <host_main_bin> <client_driver_bin> <logs_dir> [<timeout_sec>]
+ *   node scripts/station-pion-smoke/run-core-pion-e2e.mjs <host_main_bin> <client_driver_bin> <logs_dir> [<timeout_sec>] [--phase2-host <candidate_bin>]
  *
+ * --phase2-host checks the same Windows build in two package layouts. It starts
+ * host_main directly in both phases and bypasses the outer Rust launcher.
  * Zero external npm dependencies (pure Node.js stdlib).
  * Runs:
  *   Stage A/B: Phase 1 (zero env overrides, relay_register mesh=true, continuous zero-Node monitor,
@@ -38,6 +40,7 @@ import http from "node:http";
 import { isIPv6 } from "node:net";
 import { basename, dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { assertLegacyWindowsStation, assertPurePionPackageLayout, sha256File } from "./verify-installed-pion-smoke.mjs";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const BEARER = "bearer-core-pion-e2e";
@@ -98,6 +101,11 @@ function signMemberJwt(privateKey, kid, claims) {
   return `${head}.${body}.${sig}`;
 }
 
+function isHostOverride(key) {
+  const upper = key.toUpperCase();
+  return STRIPPED_HOST_ENV_UPPER.has(upper) || upper.startsWith("COMMA_STATION_ENGINE");
+}
+
 export function buildHostMainEnv({
   baseEnv = process.env,
   fakeClaudeBin,
@@ -109,7 +117,7 @@ export function buildHostMainEnv({
   const env = { ...baseEnv };
   // Case-insensitive scrub across all platforms (critical on Windows where env keys can be mixed-case).
   for (const existingKey of Object.keys(env)) {
-    if (STRIPPED_HOST_ENV_UPPER.has(existingKey.toUpperCase())) {
+    if (isHostOverride(existingKey)) {
       delete env[existingKey];
     }
   }
@@ -153,7 +161,7 @@ export function buildHostMainEnv({
     }
   } else {
     for (const existingKey of Object.keys(env)) {
-      if (STRIPPED_HOST_ENV_UPPER.has(existingKey.toUpperCase())) {
+      if (isHostOverride(existingKey)) {
         throw new Error(`assertion failed: ${existingKey} must be unset for default zero-override launch`);
       }
     }
@@ -1542,11 +1550,15 @@ export async function runCorePionE2e(argv = process.argv.slice(2), overrides = {
     sleepFn: sleep,
     ...overrides,
   };
-  const [hostBinArg, clientBinArg, logsDirArg, timeoutSecArg = "240"] = argv;
-  if (!hostBinArg || !clientBinArg || !logsDirArg) {
-    throw new Error("usage: node run-core-pion-e2e.mjs <host_main_bin> <client_driver_bin> <logs_dir> [<timeout_sec>]");
+  const [hostBinArg, clientBinArg, logsDirArg, ...args] = argv;
+  const timeoutSecArg = args[0]?.startsWith("--") ? undefined : args.shift();
+  const upgrade = args.length !== 0;
+  const validPair = args.length === 2 && args[0] === "--phase2-host" && args[1]?.trim() && !args[1].startsWith("--");
+  if (!hostBinArg || !clientBinArg || !logsDirArg || (upgrade && !validPair)) {
+    throw new Error("usage: node run-core-pion-e2e.mjs <host_main_bin> <client_driver_bin> <logs_dir> [<timeout_sec>] [--phase2-host <candidate_bin>]");
   }
   const hostBin = resolve(hostBinArg);
+  const phase2Host = upgrade ? resolve(args[1]) : hostBin;
   const clientBin = resolve(clientBinArg);
   const logsDir = resolve(logsDirArg);
   const totalTimeoutSec = Math.max(120, Number(timeoutSecArg) || 240);
@@ -1559,9 +1571,12 @@ export async function runCorePionE2e(argv = process.argv.slice(2), overrides = {
   rmSync(runDir, { recursive: true, force: true });
   const dataDir = join(runDir, "data");
   const appDir = join(runDir, "app");
+  // Both packaged executables are station/comma-station-pion.exe under their own --app.
+  const phase1App = upgrade ? dirname(dirname(hostBin)) : appDir;
+  const phase2App = upgrade ? dirname(dirname(phase2Host)) : appDir;
   const binDir = join(runDir, "bin");
   const homeDir = join(runDir, "home");
-  mkdirSync(appDir, { recursive: true });
+  if (!upgrade) mkdirSync(appDir, { recursive: true });
   mkdirSync(binDir, { recursive: true });
   mkdirSync(homeDir, { recursive: true });
 
@@ -1571,6 +1586,14 @@ export async function runCorePionE2e(argv = process.argv.slice(2), overrides = {
     platform: process.platform,
     arch: process.arch,
     host_bin: hostBin,
+    upgrade_drill: upgrade ? {
+      entrypoint: "direct host_main (same build, shared --data)",
+      phase1_host_path: hostBin,
+      phase2_host_path: phase2Host,
+      legacy_5_present_phase1: false,
+      legacy_5_stripped_phase2: false,
+      handover_ok: false,
+    } : null,
     stripped_env_vars: [...STRIPPED_HOST_ENV_VARS],
     host_version: "",
     positive: {
@@ -1654,11 +1677,17 @@ export async function runCorePionE2e(argv = process.argv.slice(2), overrides = {
   if (typeof globalDeadlineTimer.unref === "function") globalDeadlineTimer.unref();
 
   try {
+    const drill = report.upgrade_drill;
+    if (drill) {
+      assertLegacyWindowsStation(phase1App);
+      drill.legacy_5_present_phase1 = true;
+      if (sha256File(hostBin) !== sha256File(phase2Host)) throw new Error("Packaged host binaries differ");
+    }
     // ================= PHASE 1 =================
     log("=== STAGE A: Starting real pure-Pion host_main (zero env overrides) ===");
     hostProc = deps.spawnHostMain({
       hostBin,
-      appDir,
+      appDir: phase1App,
       dataDir,
       homeDir,
       fakeClaudeBin,
@@ -1771,9 +1800,14 @@ export async function runCorePionE2e(argv = process.argv.slice(2), overrides = {
     report.positive.phase1_registrations = regCountBeforeRestart;
     await deps.sleepFn(500);
 
+    if (drill) {
+      const check = assertPurePionPackageLayout(phase2App, { platform: "win32" });
+      if (!check.ok) throw new Error(`Phase 2 contains legacy files: ${check.present_legacy_files.join(", ")}`);
+      drill.legacy_5_stripped_phase2 = true;
+    }
     hostProc = deps.spawnHostMain({
-      hostBin,
-      appDir,
+      hostBin: phase2Host,
+      appDir: phase2App,
       dataDir,
       homeDir,
       fakeClaudeBin,
@@ -1840,6 +1874,7 @@ export async function runCorePionE2e(argv = process.argv.slice(2), overrides = {
 
     const phase2CredsIssued = api.issued.length - phase1CredsIssued;
     const phase2Registrations = salix.registrations.length - regCountBeforeRestart;
+    if (drill) drill.handover_ok = true;
     report.positive.ok = true;
     report.positive.endpoint_id = reg1.endpointId;
     report.positive.endpoint_id_persisted = reg2.endpointId === reg1.endpointId;
@@ -1855,14 +1890,14 @@ export async function runCorePionE2e(argv = process.argv.slice(2), overrides = {
     const negDataDir = join(negDir, "data");
     const negAppDir = join(negDir, "app");
     const negHomeDir = join(negDir, "home");
-    mkdirSync(negAppDir, { recursive: true });
+    if (!upgrade) mkdirSync(negAppDir, { recursive: true });
     mkdirSync(negHomeDir, { recursive: true });
     deps.writeStationFixtures(negDataDir, salix.url);
 
     const regIndexBeforeNeg = salix.registrations.length;
     hostProc = deps.spawnHostMain({
-      hostBin,
-      appDir: negAppDir,
+      hostBin: phase2Host,
+      appDir: upgrade ? phase2App : negAppDir,
       dataDir: negDataDir,
       homeDir: negHomeDir,
       fakeClaudeBin,

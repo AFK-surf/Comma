@@ -14,14 +14,14 @@ Admission, grant issuance, refunds, and selection paths are covered by `billing_
 ## Admin package sale status
 
 The sale command reserves the package version in its audit event before it calls Stripe.
-The reservation blocks other Admin sale commands for that version with `409 admin_command_in_progress`.
+An active lease blocks other Admin sale commands for that version with `409 admin_command_in_progress`.
 On success, the command updates the local price and records a receipt.
 
 If Stripe times out, the command returns `504 stripe_price_update_timed_out`.
 Other unknown results return `503 stripe_price_update_uncertain`.
-Submit the same request with its original idempotency key to recover the result.
-After 23 hours from reservation, the command returns `503 stripe_price_reconciliation_required`.
-The reservation stays in place. Billing operations must reconcile the Stripe price and local mapping before they clear it.
+Retry the same request with its original Admin idempotency key. Each attempt uses a new Stripe idempotency key.
+A new Admin command can take over after the lease expires and 120 seconds have passed since the last attempt started.
+The cooldown gives an earlier Stripe request time to complete. Takeover closes the old audit event and rejects its late local write.
 
 ## Credit multipliers
 

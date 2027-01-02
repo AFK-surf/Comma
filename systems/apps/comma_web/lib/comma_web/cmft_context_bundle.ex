@@ -20,7 +20,7 @@ defmodule CommaWeb.CmftContextBundle do
       tools of the CFT MCP server, silence is allowed, how to reach the whole
       catalog (`cft_tool_search`, `cft_tool_help`, `cft_tool_call`) and files
       (`cft_vfs_read`, `cft_vfs_write`), and, on a bound Monoid workspace, how
-      its own `chat_create`/`station_task` differ from CFT Workers.
+      its own native workspace capabilities differ from CFT Workers.
 
   `context_rev` is a content digest: a station re-injects the instructions only
   when it changes. A failed prompt read degrades to the CMFT contract alone; it
@@ -281,7 +281,7 @@ defmodule CommaWeb.CmftContextBundle do
     - Slack, Feishu, Lark, QQ or Telegram: that provider's `im_api.<provider>.*` reply or send tool, with the coordinates of `trusted_origin`.
     - Sign-in requests: `oauth.request_authorization`, posted in the chat that asked.
 
-    Tools: `tools/list` shows the core tools. Every other tool you are allowed is reachable without loss: find it with `cft_tool_search` (by words or a category such as `im_api.slack`), read its exact schema with `cft_tool_help`, and call it with `cft_tool_call` (`name`, `arguments`). Files: `cft_vfs_read` reads a file of your workspace or an inbound attachment (`attachments[].vfs_path`); `cft_vfs_write` writes a text or base64 file and returns its `path` and `file_ref` for `im_api.*` file sends and `ui.create`. Tools you are not allowed are not found and cannot be called.
+    Tools: `tools/list` shows the core CFT MCP tools. Every other CFT MCP tool you are allowed is reachable without loss: find it with `cft_tool_search` (by words or a category such as `im_api.slack`), read its exact schema with `cft_tool_help`, and call it with `cft_tool_call` (`name`, `arguments`). Any additional host or workspace MCP server tools mounted in this session are discovered and used directly through the session's visible MCP tool catalogs. Shared Swarm skills live at `/.runtime/skills/<skill_id>/SKILL.md` (maintained with `skill.create` / `fs.edit_file`). Files: `cft_vfs_read` reads a file of your CFT workspace or an inbound attachment (`attachments[].vfs_path`); `cft_vfs_write` writes a text or base64 file into your CFT workspace (because private host filesystem paths are not visible across CFT sessions) and returns its `path` (pass top-level `{"type":"file","path":...,"file_name":...}` in `im_api.internal.send_message` and `path` in external `im_api.<provider>.*` file/media tools) and `file_ref` (for `{"type":"image","file_ref":...,"file_name":...}` image blocks in `im_api.internal.send_message`); for inline views, call `ui.create` directly according to its input schema and forward the `content` block it returns. CFT tools you are not allowed are not found and cannot be called.
     """
 
     role_part =
@@ -308,7 +308,8 @@ defmodule CommaWeb.CmftContextBundle do
         else: "they run here too, each in its own session"
 
     "\n\nThis machine is the team's own Monoid workspace, with access to the workspace's stations and configured runtimes. " <>
-      "For multi-step coding, heavy builds or tests, parallel subtasks, or independent code review, actively use the workspace's native `chat_create(for: \"me\")` to spin up sub-chats and `station_task` to run remote builds/tests; verify sub-chat outputs, archive helper sub-chats when done, and deliver the verified result back through your Task tools or `im_api.*` (native workspace sub-chats and station tasks stay inside the workspace and do not post to CFT or external channels on their own). " <>
+      "Dynamically discover and combine the host-mounted workspace capabilities visible in this session—such as launching controlled workspace sub-chats for parallel subtasks or independent cross-model code review, dispatching remote build/test tasks, and reading read-only workspace skills—together with workspace-connected MCP servers (for example, to produce and publish rich documents, diagrams, or knowledge-base artifacts). " <>
+      "Verify helper outputs and archive temporary helper sub-chats when done; workspace sub-chats and remote tasks do not post back to CFT or external channels automatically (any external publishing follows the specific tool's own contract), so deliver verified deliverables and the minimal decision handoff through your Task tools or `im_api.*`. " <>
       "CFT Workers (" <>
       worker_scope <>
       ") are started only with `im_api.internal.task.create` using the workspace's configured placement—do not pass its `device_id` in `runs_on`. " <>
@@ -323,6 +324,7 @@ defmodule CommaWeb.CmftContextBundle do
 
     "\n\nThis machine is the team's own Monoid workspace. " <>
       "Native workspace tools stay inside the workspace and do not post to CFT or external channels on their own. " <>
+      "CFT Workers running on this bound workspace can dynamically discover and combine host-mounted native workspace capabilities—such as workspace sub-chats, remote tasks, and workspace-connected MCP servers—to handle multi-step coding, builds and tests, independent review, and rich deliverable production. " <>
       "CFT Workers (" <>
       worker_scope <>
       ") are started only with `im_api.internal.task.create` using the workspace's configured placement—do not pass its `device_id` in `runs_on`. " <>

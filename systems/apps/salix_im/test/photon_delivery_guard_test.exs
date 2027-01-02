@@ -594,6 +594,57 @@ defmodule SalixIM.PhotonDeliveryGuardTest do
     assert {:ok, :bypassed} = PhotonDeliveryGuard.admit_send(space_a, "timeout-send")
   end
 
+  test "recognizes OpenAPI 2026-07-01 delivery/throttling/blocking failure codes on 422", %{
+    space_a: space_a
+  } do
+    now_ms = SystemsClock.system_time(:millisecond)
+
+    for code <- [
+          "MESSAGE_RATE_LIMITED",
+          "MESSAGE_BLOCKED",
+          "MESSAGE_BLOCKED_BY_CARRIER",
+          "RECIPIENT_OPTED_OUT",
+          "MESSAGE_EXPIRED",
+          "MESSAGING_UNAVAILABLE",
+          "SENDER_UNAVAILABLE"
+        ] do
+      assert PhotonDeliveryGuard.delivery_failure_code?(code)
+    end
+
+    refute PhotonDeliveryGuard.delivery_failure_code?("MESSAGE_TYPE_UNSUPPORTED")
+    refute PhotonDeliveryGuard.delivery_failure_code?(nil)
+
+    assert {:recorded, 1} =
+             PhotonDeliveryGuard.record_failure(
+               failed_info(space_a, "carrier-1",
+                 failure_status: 422,
+                 failure_code: "MESSAGE_BLOCKED_BY_CARRIER",
+                 created_at_ms: now_ms
+               )
+             )
+
+    assert {:recorded, 2} =
+             PhotonDeliveryGuard.record_failure(
+               failed_info(space_a, "rate-2",
+                 failure_status: 422,
+                 failure_code: "MESSAGE_RATE_LIMITED",
+                 created_at_ms: now_ms
+               )
+             )
+
+    assert {:opened, 1, 1800} =
+             PhotonDeliveryGuard.record_failure(
+               failed_info(space_a, "optout-3",
+                 failure_status: 422,
+                 failure_code: "RECIPIENT_OPTED_OUT",
+                 created_at_ms: now_ms
+               )
+             )
+
+    assert {:error, %{"code" => "imessage_delivery_paused", "cooldown_tier" => 1}} =
+             PhotonDeliveryGuard.check_send(space_a)
+  end
+
   defp failed_info(space_id, message_id, opts \\ []) do
     %{
       message_id: message_id,

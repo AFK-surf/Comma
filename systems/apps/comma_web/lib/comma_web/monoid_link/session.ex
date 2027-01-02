@@ -73,6 +73,7 @@ defmodule CommaWeb.MonoidLink.Session do
   @listener_stop_timeout_ms 500
   @empty_transcript_reply "目前还没有收到会议语音转写内容"
   @billing_unavailable_notice "Comma billing is unavailable for this workspace, so meeting transcription paused. Check Comma Settings → Usage & billing to continue."
+  @billing_transient_notice "Comma billing is temporarily unavailable, so voice transcription has stopped listening to this call. Text chat is not affected."
   @fatal_billing_reasons [
     :insufficient_credits,
     :missing_account,
@@ -460,6 +461,8 @@ defmodule CommaWeb.MonoidLink.Session do
           meeting_transcript: :queue.new(),
           meeting_transcript_count: 0,
           meeting_transcript_bytes: 0,
+          meeting_dropped_chunks_count: 0,
+          meeting_trimmed_segments_count: 0,
           meeting_transcript_seen: MapSet.new(),
           meeting_transcript_seen_order: :queue.new(),
           meeting_finalized_call_ids: MapSet.new(),
@@ -1253,6 +1256,35 @@ defmodule CommaWeb.MonoidLink.Session do
 
   def handle_info({:monoid_link_audio_transcript, _call_id, _entry}, state), do: {:noreply, state}
 
+  def handle_info(
+        {:monoid_link_audio_transcript_dropped, call_id, count},
+        %{stopping?: false} = state
+      )
+      when is_binary(call_id) and is_integer(count) and count > 0 do
+    allowed? =
+      call_id == state.meeting_drain_call_id or
+        not call_blocked_for_live_events?(state, call_id)
+
+    if allowed? do
+      next_state =
+        if call_id == state.meeting_drain_call_id do
+          Map.update!(state, :meeting_dropped_chunks_count, &(&1 + count))
+        else
+          state
+          |> maybe_close_replaced_call(call_id)
+          |> switch_meeting_call(call_id)
+          |> Map.update!(:meeting_dropped_chunks_count, &(&1 + count))
+        end
+
+      {:noreply, next_state}
+    else
+      {:noreply, state}
+    end
+  end
+
+  def handle_info({:monoid_link_audio_transcript_dropped, _call_id, _count}, state),
+    do: {:noreply, state}
+
   def handle_info({:monoid_link_billing_exhausted, call_id, reason}, %{stopping?: false} = state) do
     handle_meeting_billing_halted(state, call_id, reason)
   end
@@ -1609,11 +1641,15 @@ defmodule CommaWeb.MonoidLink.Session do
       state = record_minutes_seen_seq(state, channel_seq)
 
       if state.meeting_call_id == call_id and state.meeting_transcript_count > 0 do
+        snapshot = capture_meeting_snapshot(state)
+
         {_status, next_state} =
           enqueue_meeting_turn(state, %{
             mode: :interim_minutes,
             call_id: call_id,
-            transcript: meeting_transcript_snapshot(state)
+            transcript: snapshot.transcript,
+            dropped_chunks_count: snapshot.dropped_chunks_count,
+            trimmed_segments_count: snapshot.trimmed_segments_count
           })
 
         next_state
@@ -1622,7 +1658,9 @@ defmodule CommaWeb.MonoidLink.Session do
           enqueue_meeting_turn(state, %{
             mode: :empty_minutes_notice,
             call_id: call_id,
-            transcript: []
+            transcript: [],
+            dropped_chunks_count: 0,
+            trimmed_segments_count: 0
           })
 
         next_state
@@ -1755,12 +1793,14 @@ defmodule CommaWeb.MonoidLink.Session do
       reopenable? ->
         state =
           if has_live? do
-            snapshot = meeting_transcript_snapshot(state)
+            snapshot = capture_meeting_snapshot(state)
 
             case enqueue_meeting_turn(state, %{
                    mode: :final_minutes,
                    call_id: call_id,
-                   transcript: snapshot,
+                   transcript: snapshot.transcript,
+                   dropped_chunks_count: snapshot.dropped_chunks_count,
+                   trimmed_segments_count: snapshot.trimmed_segments_count,
                    reopenable?: true
                  }) do
               {:enqueued, next_state} ->
@@ -1779,13 +1819,15 @@ defmodule CommaWeb.MonoidLink.Session do
 
       has_failed? and has_live? ->
         failed_snapshot = Map.fetch!(state.meeting_failed_final_snapshots, call_id)
-        live_snapshot = meeting_transcript_snapshot(state)
+        live_snapshot = capture_meeting_snapshot(state)
 
         state =
           case enqueue_meeting_turn(state, %{
                  mode: :final_minutes,
                  call_id: call_id,
-                 transcript: failed_snapshot,
+                 transcript: failed_snapshot.transcript,
+                 dropped_chunks_count: failed_snapshot.dropped_chunks_count,
+                 trimmed_segments_count: failed_snapshot.trimmed_segments_count,
                  reopenable?: true
                }) do
             {:enqueued, next_state} -> drop_failed_final_snapshot(next_state, call_id)
@@ -1796,7 +1838,9 @@ defmodule CommaWeb.MonoidLink.Session do
           case enqueue_meeting_turn(state, %{
                  mode: :final_minutes,
                  call_id: call_id,
-                 transcript: live_snapshot,
+                 transcript: live_snapshot.transcript,
+                 dropped_chunks_count: live_snapshot.dropped_chunks_count,
+                 trimmed_segments_count: live_snapshot.trimmed_segments_count,
                  reopenable?: false
                }) do
             {:enqueued, enqueued_state} ->
@@ -1814,7 +1858,9 @@ defmodule CommaWeb.MonoidLink.Session do
         case enqueue_meeting_turn(state, %{
                mode: :final_minutes,
                call_id: call_id,
-               transcript: snapshot,
+               transcript: snapshot.transcript,
+               dropped_chunks_count: snapshot.dropped_chunks_count,
+               trimmed_segments_count: snapshot.trimmed_segments_count,
                reopenable?: false
              }) do
           {:enqueued, next_state} ->
@@ -1825,13 +1871,15 @@ defmodule CommaWeb.MonoidLink.Session do
         end
 
       has_live? ->
-        snapshot = meeting_transcript_snapshot(state)
+        snapshot = capture_meeting_snapshot(state)
 
         next_state =
           case enqueue_meeting_turn(state, %{
                  mode: :final_minutes,
                  call_id: call_id,
-                 transcript: snapshot,
+                 transcript: snapshot.transcript,
+                 dropped_chunks_count: snapshot.dropped_chunks_count,
+                 trimmed_segments_count: snapshot.trimmed_segments_count,
                  reopenable?: false
                }) do
             {:enqueued, enqueued_state} ->
@@ -1932,6 +1980,8 @@ defmodule CommaWeb.MonoidLink.Session do
   end
 
   defp handle_meeting_billing_halted(state, call_id, reason) do
+    already_stopped? = call_billing_stopped?(state, call_id)
+
     state =
       state
       |> clear_idle_reopen(call_id)
@@ -1947,7 +1997,15 @@ defmodule CommaWeb.MonoidLink.Session do
             "monoid_link_meeting_billing_transient_halt reason=#{safe_reason(reason)}"
           )
 
-          state
+          if is_binary(call_id) and call_id != "" and not already_stopped? do
+            send_credits_notice_async(
+              state,
+              @billing_transient_notice,
+              "billing_transient_notice"
+            )
+          else
+            state
+          end
 
         state.billing_notice_sent? ->
           state
@@ -2116,7 +2174,7 @@ defmodule CommaWeb.MonoidLink.Session do
     %{state | meeting_ticket_task: nil}
   end
 
-  defp send_credits_notice_async(state, notice) do
+  defp send_credits_notice_async(state, notice, kind \\ "credits_notice") do
     turn_id = "mlk_credits_#{SystemsRuntime.Proc.unique_integer([:positive])}"
     archive_session_id = "monoid_link:" <> state.session_id
 
@@ -2160,7 +2218,7 @@ defmodule CommaWeb.MonoidLink.Session do
                 archive_session_id,
                 %{
                   "provider" => "monoid_link",
-                  "kind" => "credits_notice",
+                  "kind" => kind,
                   "room_number" => room_number,
                   "bytes" => byte_size(notice),
                   "ok" => true
@@ -2175,7 +2233,7 @@ defmodule CommaWeb.MonoidLink.Session do
                 archive_session_id,
                 %{
                   "provider" => "monoid_link",
-                  "kind" => "credits_notice",
+                  "kind" => kind,
                   "room_number" => room_number,
                   "ok" => false,
                   "error" => safe_reason(reason)
@@ -2399,8 +2457,8 @@ defmodule CommaWeb.MonoidLink.Session do
 
   defp mark_call_closed(state, _call_id), do: state
 
-  defp put_failed_final_snapshot(state, call_id, snapshot)
-       when is_binary(call_id) and call_id != "" and is_list(snapshot) and snapshot != [] do
+  defp put_failed_final_snapshot(state, call_id, %{transcript: transcript} = snapshot)
+       when is_binary(call_id) and call_id != "" and is_list(transcript) and transcript != [] do
     if Map.has_key?(state.meeting_failed_final_snapshots, call_id) do
       %{
         state
@@ -2471,6 +2529,14 @@ defmodule CommaWeb.MonoidLink.Session do
     |> Enum.map(fn {{entry, _bytes}, _idx} -> entry end)
   end
 
+  defp capture_meeting_snapshot(state) do
+    %{
+      transcript: meeting_transcript_snapshot(state),
+      dropped_chunks_count: state.meeting_dropped_chunks_count,
+      trimmed_segments_count: state.meeting_trimmed_segments_count
+    }
+  end
+
   defp clear_meeting_call_buffer(state) do
     %{
       state
@@ -2480,6 +2546,8 @@ defmodule CommaWeb.MonoidLink.Session do
         meeting_transcript: :queue.new(),
         meeting_transcript_count: 0,
         meeting_transcript_bytes: 0,
+        meeting_dropped_chunks_count: 0,
+        meeting_trimmed_segments_count: 0,
         meeting_transcript_seen: MapSet.new(),
         meeting_transcript_seen_order: :queue.new()
     }
@@ -2571,7 +2639,8 @@ defmodule CommaWeb.MonoidLink.Session do
             state
             | meeting_transcript: rest,
               meeting_transcript_count: state.meeting_transcript_count - 1,
-              meeting_transcript_bytes: max(state.meeting_transcript_bytes - entry_bytes, 0)
+              meeting_transcript_bytes: max(state.meeting_transcript_bytes - entry_bytes, 0),
+              meeting_trimmed_segments_count: state.meeting_trimmed_segments_count + 1
           }
           |> trim_meeting_transcript()
 
@@ -2655,7 +2724,9 @@ defmodule CommaWeb.MonoidLink.Session do
     call_id = if state.meeting_transcript_count > 0, do: state.meeting_call_id, else: nil
 
     snapshot =
-      if state.meeting_transcript_count > 0, do: meeting_transcript_snapshot(state), else: []
+      if state.meeting_transcript_count > 0,
+        do: capture_meeting_snapshot(state),
+        else: %{transcript: [], dropped_chunks_count: 0, trimmed_segments_count: 0}
 
     updated =
       case List.last(state.pending_messages) do
@@ -3252,6 +3323,8 @@ defmodule CommaWeb.MonoidLink.Session do
         meeting_mode: req.mode,
         meeting_call_id: req.call_id,
         meeting_transcript: req.transcript,
+        dropped_chunks_count: req[:dropped_chunks_count] || 0,
+        trimmed_segments_count: req[:trimmed_segments_count] || 0,
         minutes_sent_flag: sent_flag
       })
 
@@ -3264,7 +3337,13 @@ defmodule CommaWeb.MonoidLink.Session do
       {:ok, task} ->
         {in_flight_final, in_flight_snap, in_flight_reopenable?} =
           if req.mode == :final_minutes,
-            do: {req.call_id, req.transcript, req[:reopenable?] == true},
+            do:
+              {req.call_id,
+               %{
+                 transcript: req.transcript,
+                 dropped_chunks_count: req[:dropped_chunks_count] || 0,
+                 trimmed_segments_count: req[:trimmed_segments_count] || 0
+               }, req[:reopenable?] == true},
             else: {nil, nil, false}
 
         task_entry =
@@ -3295,7 +3374,12 @@ defmodule CommaWeb.MonoidLink.Session do
 
         next_state =
           if req.mode == :final_minutes,
-            do: put_failed_final_snapshot(state, req.call_id, req.transcript),
+            do:
+              put_failed_final_snapshot(state, req.call_id, %{
+                transcript: req.transcript,
+                dropped_chunks_count: req[:dropped_chunks_count] || 0,
+                trimmed_segments_count: req[:trimmed_segments_count] || 0
+              }),
             else: state
 
         maybe_start_next_turn(%{next_state | pending_messages: rest})
@@ -3306,17 +3390,17 @@ defmodule CommaWeb.MonoidLink.Session do
     session_pid = SystemsRuntime.Proc.self()
     task_ref = SystemsRuntime.Proc.make_ref()
 
-    transcript =
+    snapshot =
       cond do
         is_binary(call_id) and state.meeting_call_id == call_id and
             state.meeting_transcript_count > 0 ->
-          meeting_transcript_snapshot(state)
+          capture_meeting_snapshot(state)
 
-        saved_snapshot != [] ->
+        saved_snapshot.transcript != [] ->
           saved_snapshot
 
         true ->
-          []
+          %{transcript: [], dropped_chunks_count: 0, trimmed_segments_count: 0}
       end
 
     ctx =
@@ -3324,8 +3408,10 @@ defmodule CommaWeb.MonoidLink.Session do
       |> base_turn_ctx(session_pid)
       |> Map.merge(%{
         meeting_mode: nil,
-        meeting_call_id: if(transcript != [], do: call_id, else: nil),
-        meeting_transcript: transcript
+        meeting_call_id: if(snapshot.transcript != [], do: call_id, else: nil),
+        meeting_transcript: snapshot.transcript,
+        dropped_chunks_count: snapshot.dropped_chunks_count,
+        trimmed_segments_count: snapshot.trimmed_segments_count
       })
 
     agent_opts = Keyword.put_new(state.agent_opts, :cli_opts, state.cli_opts)
@@ -3685,6 +3771,8 @@ defmodule CommaWeb.MonoidLink.Session do
         meeting_transcript: :queue.new(),
         meeting_transcript_count: 0,
         meeting_transcript_bytes: 0,
+        meeting_dropped_chunks_count: 0,
+        meeting_trimmed_segments_count: 0,
         meeting_transcript_seen: MapSet.new(),
         meeting_transcript_seen_order: :queue.new(),
         meeting_finalized_call_ids: MapSet.new(),

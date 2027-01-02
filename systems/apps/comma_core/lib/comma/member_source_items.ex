@@ -244,6 +244,7 @@ defmodule Comma.MemberSourceItems do
               where:
                 i.profile_id == ^profile_id and i.source_id == ^@discovery_source_id and
                   i.item_key in ^new_keys,
+              lock: "FOR UPDATE",
               select: {i.item_key, i}
             )
             |> Repo.all()
@@ -266,6 +267,27 @@ defmodule Comma.MemberSourceItems do
 
         if fresh_rows != [], do: Repo.insert_all(MemberSourceItem, fresh_rows)
 
+        changed_count =
+          Enum.reduce(normalized, 0, fn item, acc ->
+            case existing[item.item_key] do
+              %MemberSourceItem{fingerprint: fp} = old when fp != item.fingerprint ->
+                attrs =
+                  item
+                  |> Map.take([:title, :excerpt, :facts, :fingerprint])
+                  |> Map.merge(%{changed_at: now, last_seen_at: now})
+
+                old
+                |> Ecto.Changeset.change(attrs)
+                |> Ecto.Changeset.force_change(:attention, nil)
+                |> Repo.update!()
+
+                acc + 1
+
+              _ ->
+                acc
+            end
+          end)
+
         prev_keys = (state && state.current_keys) || []
 
         merged_keys =
@@ -287,7 +309,7 @@ defmodule Comma.MemberSourceItems do
           baseline_at: (state && state.baseline_at) || now
         })
 
-        %{new: length(fresh_rows), changed: 0}
+        %{new: length(fresh_rows), changed: changed_count}
       end
     end)
   end
@@ -2758,7 +2780,7 @@ defmodule Comma.MemberSourceItems do
     kind trust sender occurredAt messageTimestamp ts updated_at updatedAt
     modifiedTime start end channelName status isCancelled responseStatus
     identifier number dueDate priority groupDm attendeeCount allDay isAllDay
-    eventType birthdayProperties eventDate eventEndDate momentKey interestTerm location
+    eventType birthdayProperties eventDate eventEndDate momentKey interestTerm location supportingUrls
   )
   @droppable_fact_keys ~w(userNames channelNames botUserIds attendees attendeesSummary whyNow)
 

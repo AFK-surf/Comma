@@ -3,6 +3,8 @@ defmodule SalixStore.TriageContextMerge do
 
   alias SalixStore.{CredentialRedaction, Repo, TriageContextCandidate}
 
+  @external_chat_prefixes Enum.map(~w(slack feishu lark telegram qq weixin), &(&1 <> "://"))
+
   def valid_merge_entry_ids?(nil, _sup), do: true
 
   def valid_merge_entry_ids?(ids, nil) when is_list(ids) do
@@ -87,6 +89,119 @@ defmodule SalixStore.TriageContextMerge do
 
     check_source_timestamp_conflicts!(item, filtered_targets)
     merge_targets_attribution(item, filtered_targets, item.source_refs, sanitize_attr)
+  end
+
+  def carry_follow_up_provenance!(project_id, item, targets_to_carry, sanitize_attr)
+      when is_binary(project_id) and is_map(item) and is_list(targets_to_carry) and
+             is_function(sanitize_attr, 1) do
+    {merged_refs, merged_attribution} =
+      merge_follow_up_provenance!(item, targets_to_carry, sanitize_attr)
+
+    TriageContextCandidate.rebuild_merged_identity(
+      project_id,
+      item,
+      merged_refs,
+      merged_attribution
+    )
+  end
+
+  def merge_follow_up_provenance!(item, targets_to_carry, sanitize_attr)
+      when is_map(item) and is_list(targets_to_carry) and is_function(sanitize_attr, 1) do
+    incoming_refs = item.source_refs |> Enum.uniq()
+    incoming_set = MapSet.new(incoming_refs)
+
+    incoming_attribution =
+      check_overlapping_provenance_conflicts!(item, targets_to_carry, sanitize_attr)
+
+    carried_candidates =
+      extract_verified_carried_candidates!(targets_to_carry, incoming_set, sanitize_attr)
+
+    budget = max(20 - length(incoming_refs), 0)
+
+    selected_carried =
+      carried_candidates
+      |> Enum.sort_by(fn {ref, _attr, ts_ms} -> follow_up_source_priority(ref, ts_ms) end)
+      |> Enum.take(budget)
+
+    carried_refs = Enum.map(selected_carried, &elem(&1, 0))
+    merged_refs = (incoming_refs ++ carried_refs) |> Enum.uniq() |> Enum.sort()
+
+    attr_by_ref =
+      Map.merge(
+        Map.new(selected_carried, fn {ref, attr, _ts} -> {ref, attr} end),
+        Map.new(incoming_attribution, &{&1["source_ref"], &1})
+      )
+
+    merged_attribution =
+      Enum.flat_map(merged_refs, fn ref ->
+        case Map.fetch(attr_by_ref, ref) do
+          {:ok, attr} -> [attr]
+          :error -> []
+        end
+      end)
+
+    {merged_refs, merged_attribution}
+  end
+
+  defp extract_verified_carried_candidates!(targets, excluded_ref_set, sanitize_attr) do
+    targets
+    |> Enum.flat_map(fn target ->
+      eligible_refs =
+        target.payload["source_refs"]
+        |> List.wrap()
+        |> Enum.filter(
+          &(is_binary(&1) and String.trim(&1) != "" and
+              not MapSet.member?(excluded_ref_set, &1) and
+              not CredentialRedaction.contains_credential?(&1))
+        )
+        |> MapSet.new()
+
+      target.payload["source_attribution"]
+      |> List.wrap()
+      |> Enum.filter(&(is_map(&1) and MapSet.member?(eligible_refs, &1["source_ref"])))
+      |> Enum.map(sanitize_attr)
+      |> Enum.filter(&verified_attr_item?/1)
+    end)
+    |> Enum.group_by(& &1["source_ref"])
+    |> Enum.map(fn {ref, attrs} ->
+      ms_list =
+        Enum.map(attrs, fn attr ->
+          {:ok, ^ref, ms} = verified_attr_ts_ms(attr)
+          ms
+        end)
+
+      if length(Enum.uniq(ms_list)) > 1 do
+        Repo.rollback(:source_timestamp_conflict)
+      end
+
+      {ref, pick_canonical_attribution!(attrs), hd(ms_list)}
+    end)
+  end
+
+  defp follow_up_source_priority(ref, ts_ms) do
+    cond do
+      external_chat_anchor_ref?(ref) -> {0, ts_ms, ref}
+      String.starts_with?(ref, "internal:") -> {1, ts_ms, ref}
+      true -> {2, -ts_ms, ref}
+    end
+  end
+
+  defp external_chat_anchor_ref?(ref) when is_binary(ref) do
+    lower = String.downcase(ref)
+
+    if String.starts_with?(lower, @external_chat_prefixes) do
+      true
+    else
+      case URI.parse(ref) do
+        %{scheme: scheme, path: path} when is_binary(scheme) and is_binary(path) ->
+          String.downcase(scheme) in ["http", "https"] and String.contains?(path, "/archives/")
+
+        _ ->
+          false
+      end
+    end
+  rescue
+    ArgumentError -> false
   end
 
   defp finalize_merge_entries(
@@ -222,7 +337,7 @@ defmodule SalixStore.TriageContextMerge do
 
   defp direct_speaker_attr?(%{"actor_id" => actor})
        when is_binary(actor) and actor != "" do
-    not String.starts_with?(actor, "router:")
+    not (String.starts_with?(actor, "router:") or String.starts_with?(actor, "reflection:"))
   end
 
   defp direct_speaker_attr?(_), do: false

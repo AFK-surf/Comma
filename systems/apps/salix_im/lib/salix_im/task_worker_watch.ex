@@ -88,6 +88,11 @@ defmodule SalixIM.TaskWorkerWatch do
       Router was already told about does not block later quiet runs. The
       record is Conversation state, so a restarted actor decides the same; it
       is metadata, not a Message, so it is delivered to and shown to no one.
+      The same quiet exit also settles a faultless (`issue == nil`)
+      `task_worker_nudge` when every open delegation after the last settled
+      floor (covered by the 200-message hot window with no open
+      `worker_obligations`) is an unchanged Loop run wake, recording the
+      original wake's `seq`.
     * A follow-up of the Task's Router (a Message the Router wrote itself,
       with no `message_type`) that the Worker settled the same way, after it
       published a result, owes no new result. The Round reports it through the same port
@@ -949,6 +954,17 @@ defmodule SalixIM.TaskWorkerWatch do
                   decision
               end
 
+            nudge_opts =
+              if match?({:nudge, _, _}, decision),
+                do: [
+                  quiet_wakes_only?:
+                    quiet_wakes_only?(
+                      messages,
+                      Map.put(ids, :run_ended_seq, conversation["run_ended_seq"])
+                    )
+                ],
+                else: []
+
             case act(
                    state,
                    ref,
@@ -957,7 +973,8 @@ defmodule SalixIM.TaskWorkerWatch do
                    version,
                    effective_issue,
                    activity,
-                   loop_result
+                   loop_result,
+                   nudge_opts
                  ) do
               :stale ->
                 clear_stop_and_reconcile(state, ref)
@@ -2091,7 +2108,8 @@ defmodule SalixIM.TaskWorkerWatch do
   end
 
   # `:ok`, `:none` or `:error`; only `:error` leaves the stage open.
-  defp act(_state, _ref, _worker, :none, _version, _issue, _activity, _loop_result), do: :none
+  defp act(_state, _ref, _worker, :none, _version, _issue, _activity, _loop_result, _opts),
+    do: :none
 
   defp act(
          state,
@@ -2101,7 +2119,8 @@ defmodule SalixIM.TaskWorkerWatch do
          _version,
          _issue,
          _activity,
-         _loop_result
+         _loop_result,
+         _opts
        ) do
     case ConversationActor.proactive_reflection_worker_stopped(state.owner, tail_seq, status) do
       {:ok, ^status} ->
@@ -2132,7 +2151,8 @@ defmodule SalixIM.TaskWorkerWatch do
          version,
          issue,
          _activity,
-         _loop_result
+         _loop_result,
+         opts
        ) do
     key =
       if worker.primary?,
@@ -2144,7 +2164,7 @@ defmodule SalixIM.TaskWorkerWatch do
       worker.participant_id,
       key,
       @nudge_type,
-      nudge_content(issue),
+      nudge_content(issue, opts),
       %{
         "epoch_seq" => epoch,
         "activity_version" => version,
@@ -2167,7 +2187,8 @@ defmodule SalixIM.TaskWorkerWatch do
          version,
          issue,
          activity,
-         loop_result
+         loop_result,
+         opts
        ),
        do:
          act(
@@ -2178,7 +2199,8 @@ defmodule SalixIM.TaskWorkerWatch do
            version,
            issue,
            activity,
-           loop_result
+           loop_result,
+           opts
          )
 
   defp act(
@@ -2189,7 +2211,8 @@ defmodule SalixIM.TaskWorkerWatch do
          _version,
          _issue,
          _activity,
-         _loop_result
+         _loop_result,
+         _opts
        ) do
     opts = if is_integer(interruption_seq), do: [interruption_seq: interruption_seq], else: []
 
@@ -2208,7 +2231,17 @@ defmodule SalixIM.TaskWorkerWatch do
     end
   end
 
-  defp act(state, ref, worker, {:notify, epoch, reason}, version, issue, activity, loop_result) do
+  defp act(
+         state,
+         ref,
+         worker,
+         {:notify, epoch, reason},
+         version,
+         issue,
+         activity,
+         loop_result,
+         _opts
+       ) do
     {reason, guard} = unwrap_reason(reason)
 
     with delegator when is_binary(delegator) and delegator != "" <- state.delegator_agent_id,
@@ -2382,18 +2415,116 @@ defmodule SalixIM.TaskWorkerWatch do
   end
 
   @doc false
-  def nudge_content("input_round_budget_parked") do
+  def nudge_content(issue, opts \\ [])
+
+  def nudge_content("input_round_budget_parked", _opts) do
     "The runtime stopped your session: it used its whole round budget on the last input " <>
       "without publishing a result Message, and the Task is still active. Do not resume " <>
       "searching or checking. Publish exactly one result Message now: the result you have, or " <>
       "a failure Message that says what blocked you."
   end
 
-  def nudge_content(_issue) do
+  def nudge_content(nil, opts) when is_list(opts) do
+    if Keyword.get(opts, :quiet_wakes_only?, false) do
+      "Your session stopped without publishing a result Message in this Task, and the Task is " <>
+        "still active. If you have a finding or scheduled report to deliver, publish exactly " <>
+        "one result Message; if you verified nothing changed and no reply is needed, end this " <>
+        "run quietly (with loop.quiet on an external runtime, or " <>
+        "end_turn(outcome: \"done\", no_reply: true) on Salix); if blocked, publish a failure " <>
+        "Message explaining what blocked you."
+    else
+      default_nudge_content()
+    end
+  end
+
+  def nudge_content(_issue, _opts), do: default_nudge_content()
+
+  defp default_nudge_content do
     "Your session stopped without publishing a result Message in this Task, and the Task is " <>
       "still active. Continue the work and publish exactly one result Message: the result, or " <>
       "a failure Message that says what blocked you. Do not stay silent."
   end
+
+  defp quiet_wakes_only?(messages, ids) when is_list(messages) and is_map(ids) do
+    worker_pid = Map.get(ids, :worker_participant_id)
+    worker_agent = Map.get(ids, :worker_agent_id)
+    primary? = Map.get(ids, :primary?, true)
+    loop_router = Map.get(ids, :loop_router_agent_id)
+
+    seq = fn m -> m["seq"] || 0 end
+    watch_type = fn m -> get_in(m, ["metadata", "message_type"]) end
+    watch? = fn m -> watch_type.(m) in [@nudge_type, @notify_type, @status_type] end
+
+    by_worker? = fn m ->
+      cond do
+        is_binary(worker_pid) and worker_pid != "" and is_binary(m["participant_id"]) ->
+          m["participant_id"] == worker_pid
+
+        is_binary(worker_agent) and worker_agent != "" ->
+          m["agent_id"] == worker_agent
+
+        true ->
+          false
+      end
+    end
+
+    replied? = fn m ->
+      by_worker?.(m) and not SalixIM.ConversationMilestone.only_milestones?(m["content"])
+    end
+
+    given? = fn m ->
+      cond do
+        is_nil(worker_pid) ->
+          true
+
+        get_in(m, ["metadata", "wake_reason"]) == "all_sessions" ->
+          primary? and ConversationMessage.addressed_to?(worker_pid, m)
+
+        is_list(get_in(m, ["metadata", "wake_targets"])) ->
+          worker_pid in get_in(m, ["metadata", "wake_targets"])
+
+        true ->
+          ConversationMessage.addressed_to?(worker_pid, m)
+      end
+    end
+
+    loop_router_note? = fn m ->
+      loop_router != nil and m["agent_id"] == loop_router and watch_type.(m) != "task_command" and
+        is_nil(m["task_loop_request"])
+    end
+
+    context_only? = fn m -> get_in(m, ["metadata", "context_only"]) == true end
+
+    non_obligated_all_sessions? = fn m ->
+      not primary? and get_in(m, ["metadata", "wake_reason"]) == "all_sessions"
+    end
+
+    delegations =
+      Enum.filter(
+        messages,
+        &(given?.(&1) and
+            not (by_worker?.(&1) or watch?.(&1) or loop_router_note?.(&1) or
+                   context_only?.(&1) or non_obligated_all_sessions?.(&1)))
+      )
+
+    run_floor = Map.get(ids, :run_ended_seq) || 0
+
+    settled_floor =
+      messages
+      |> Enum.filter(&(replied?.(&1) or stopped_for_worker?(&1, worker_pid)))
+      |> Enum.map(seq)
+      |> Enum.max(fn -> run_floor end)
+      |> max(run_floor)
+
+    open = Enum.filter(delegations, &(seq.(&1) > settled_floor))
+
+    case messages do
+      [%{"seq" => first_seq} | _] when is_integer(first_seq) -> first_seq <= settled_floor + 1
+      _ -> false
+    end and open != [] and Enum.all?(open, &quiet_wake?/1)
+  end
+
+  defp quiet_wakes_only?(_messages, _ids), do: false
 
   @doc false
   def notify_content(reason, activity, opts \\ [])

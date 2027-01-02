@@ -878,6 +878,15 @@ fn end_google_listener(w : World, port : Int, cancelled : AtomicInt) -> Unit {
   }
 }
 
+// Idle read timeout for SSE streams (`stream == true`). Every server SSE endpoint sends periodic heartbeats or
+// checkpoints at <= 25s (`conversation_sse` / `participant_history_stream`: 5s; `browser_endpoints`: 10s;
+// `home_layout_endpoints` / task+group+meeting+feed / `sse` / `activity_sse` / `capability_request_sse` /
+// `collaboration_guest_endpoints`: 15s; `agent_request_endpoints` / `station_endpoints` / `proactive_tr_endpoints`: 25s).
+// 90s gives > 3.5x headroom above the slowest heartbeat while breaking half-open connections after sleep/network
+// switches so upper-layer backoff reconnects cleanly (bounds: at most 1 `/home/events` stream per open workspace,
+// zero extra polling).
+let STREAM_IDLE_READ_TIMEOUT_MS : Int = 90000
+
 // `slice`: the request's body is that part of a file on this device (path, offset, length, the file's size), read on
 // the request's own thread just before it is sent (a file whose size changed, or a link, is refused `local_read`).
 fn NetHost::start_exchange(self : NetHost, w : World, s : Scope, id : Int, wr : WireRequest, stream : Bool, slice~ : Option[(String, Int64, Int, Int64)] = None) -> Unit {
@@ -981,7 +990,7 @@ fn NetHost::start_exchange(self : NetHost, w : World, s : Scope, id : Int, wr : 
     let r = if keep_alive {
       exchange_pooled(w, origin, encoded, intr, on_ev)
     } else {
-      exchange(w, origin, encoded, intr, on_ev)
+      exchange(w, origin, encoded, intr, on_ev, read_timeout_ms=STREAM_IDLE_READ_TIMEOUT_MS)
     }
     // Given up by the core: it expects nothing more of this request.
     if intr.fired() {

@@ -560,6 +560,15 @@ default_comma_allowed_origins =
       SystemsRuntime.get_env(:comma_web, :allowed_origins, [])
   end
 
+default_comma_monoid_link_origins =
+  case comma_environment do
+    environment when environment in ["production", "prod"] ->
+      ["https://monoid.link"]
+
+    _other ->
+      []
+  end
+
 default_comma_web_cookie_origin =
   case comma_environment do
     environment when environment in ["production", "prod"] ->
@@ -709,7 +718,7 @@ comma_monoid_link_origins =
     nil ->
       case System.get_env("COMMA_MONOID_LINK_ORIGINS") do
         nil ->
-          []
+          default_comma_monoid_link_origins
 
         raw ->
           raw
@@ -1431,21 +1440,50 @@ if is_binary(comma_google_web_client_secret) and comma_google_web_client_secret 
   config :comma_core, :google_auth, web_client_secret: comma_google_web_client_secret
 end
 
+default_comma_afk_id_issuer =
+  case comma_environment do
+    environment when environment in ["production", "prod"] ->
+      "https://auth.afk.surf"
+
+    _other ->
+      nil
+  end
+
 comma_afk_id_issuer =
-  SalixStore.ConfigJson.string(salix_config, ~w(comma afk_id_auth issuer)) ||
-    System.get_env("COMMA_AFK_ID_ISSUER")
+  case SalixStore.ConfigJson.get(salix_config, ~w(comma afk_id_auth issuer)) do
+    nil ->
+      case System.get_env("COMMA_AFK_ID_ISSUER") do
+        nil -> default_comma_afk_id_issuer
+        raw -> raw
+      end
+
+    issuer when is_binary(issuer) ->
+      issuer
+
+    value ->
+      raise "comma.afk_id_auth.issuer must be a string, got: #{inspect(value)}"
+  end
 
 if is_binary(comma_afk_id_issuer) and String.trim(comma_afk_id_issuer) != "" do
   config :comma_core, :afk_id_auth,
     issuer: comma_afk_id_issuer |> String.trim() |> String.trim_trailing("/")
 end
 
+default_comma_afk_id_client_ids =
+  case comma_environment do
+    environment when environment in ["production", "prod"] ->
+      ["comma-monoid-link"]
+
+    _other ->
+      []
+  end
+
 comma_afk_id_client_ids =
   case SalixStore.ConfigJson.get(salix_config, ~w(comma afk_id_auth client_ids)) do
     nil ->
       case System.get_env("COMMA_AFK_ID_CLIENT_IDS") do
         nil ->
-          []
+          default_comma_afk_id_client_ids
 
         raw ->
           raw

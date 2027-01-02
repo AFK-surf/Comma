@@ -61,6 +61,37 @@ defmodule Comma.Accounts.RuntimeConfigTest do
   @idp_issuers_expression @read_config <>
                             ~S|; IO.puts("IDP_ADDITIONAL_ISSUERS=" <> Jason.encode!(get_in(config, [:comma_web, :oauth_idp_additional_issuers])))|
 
+  @monoid_link_afk_id_expression @read_config <>
+                                   ~S'''
+                                   ; afk_id = get_in(config, [:comma_core, :afk_id_auth]) || []
+                                   IO.puts("MONOID_LINK_ORIGINS=" <> Jason.encode!(get_in(config, [:comma_web, :monoid_link_origins])))
+                                   IO.puts("AFK_ID_AUTH=" <> Jason.encode!(%{issuer: afk_id[:issuer], client_ids: afk_id[:client_ids]}))
+                                   '''
+
+  @nonprod_monoid_link_afk_id_expression ~S'''
+  defaults = [
+    allowed_origins: ["https://selfhost.example.com", "https://admin.example.com"],
+    web_cookie_origin: "https://selfhost.example.com",
+    admin_cookie_origin: "https://admin.example.com",
+    app_url_scheme: "comma-test"
+  ]
+
+  previous = Map.new(defaults, fn {key, _} -> {key, Application.fetch_env(:comma_web, key)} end)
+  Enum.each(defaults, fn {key, value} -> Application.put_env(:comma_web, key, value) end)
+
+  try do
+    config = Config.Reader.read!("config/runtime.exs", env: :prod, target: :host)
+    afk_id = get_in(config, [:comma_core, :afk_id_auth]) || []
+    IO.puts("MONOID_LINK_ORIGINS=" <> Jason.encode!(get_in(config, [:comma_web, :monoid_link_origins])))
+    IO.puts("AFK_ID_AUTH=" <> Jason.encode!(%{issuer: afk_id[:issuer], client_ids: afk_id[:client_ids]}))
+  after
+    Enum.each(previous, fn
+      {key, {:ok, value}} -> Application.put_env(:comma_web, key, value)
+      {key, :error} -> Application.delete_env(:comma_web, key)
+    end)
+  end
+  '''
+
   @telegram_env [
     {"COMMA_TELEGRAM_ENABLED", "true"},
     {"COMMA_TELEGRAM_BOT_TOKEN", "bot-token"},
@@ -238,6 +269,49 @@ defmodule Comma.Accounts.RuntimeConfigTest do
     assert output =~ "Use HTTPS for remote access"
   end
 
+  test "monoid.link origins and AFK ID auth default only in production and prod", %{
+    results: results
+  } do
+    for name <- [:monoid_afk_production, :monoid_afk_prod] do
+      assert {output, 0} = Map.fetch!(results, name)
+      assert output =~ ~S|MONOID_LINK_ORIGINS=["https://monoid.link"]|
+      assert output =~ ~S|"issuer":"https://auth.afk.surf"|
+      assert output =~ ~S|"client_ids":["comma-monoid-link"]|
+    end
+
+    for name <- [:monoid_afk_staging, :monoid_afk_selfhost, :monoid_afk_test, :monoid_afk_dev] do
+      assert {output, 0} = Map.fetch!(results, name)
+      assert output =~ ~S|MONOID_LINK_ORIGINS=[]|
+      assert output =~ ~S|"issuer":null|
+      assert output =~ ~S|"client_ids":null|
+    end
+  end
+
+  test "monoid.link origins and AFK ID auth honor explicit env and JSON overrides", %{
+    results: results
+  } do
+    for name <- [:monoid_afk_json_disable, :monoid_afk_env_disable] do
+      assert {output, 0} = Map.fetch!(results, name)
+      assert output =~ ~S|MONOID_LINK_ORIGINS=[]|
+      assert output =~ ~S|"issuer":null|
+      assert output =~ ~S|"client_ids":null|
+    end
+
+    assert {env_output, 0} = results.monoid_afk_env_override
+    assert env_output =~ ~S|MONOID_LINK_ORIGINS=["https://custom.link"]|
+    assert env_output =~ ~S|"issuer":"https://custom-auth.example"|
+    assert env_output =~ ~S|"client_ids":["client-a","client-b"]|
+
+    assert {json_output, 0} = results.monoid_afk_json_override
+    assert json_output =~ ~S|MONOID_LINK_ORIGINS=["https://json.link"]|
+    assert json_output =~ ~S|"issuer":"https://json-auth.example"|
+    assert json_output =~ ~S|"client_ids":["json-client"]|
+
+    {invalid_output, invalid_status} = results.monoid_afk_invalid_issuer
+    refute invalid_status == 0
+    assert invalid_output =~ "comma.afk_id_auth.issuer must be a string"
+  end
+
   defp cases(dir) do
     base = write_runtime_config!(dir)
 
@@ -274,6 +348,19 @@ defmodule Comma.Accounts.RuntimeConfigTest do
          {"COMMA_OAUTH_IDP_ISSUER", "https://idp.example.com"},
          {"COMMA_OAUTH_IDP_ADDITIONAL_ISSUERS", issuers}
        ]}
+    end
+
+    monoid_afk = fn config_path, environment, extra_env, expression ->
+      default_env = [
+        {"COMMA_MONOID_LINK_ORIGINS", nil},
+        {"COMMA_AFK_ID_ISSUER", nil},
+        {"COMMA_AFK_ID_CLIENT_IDS", nil}
+      ]
+
+      {config_path,
+       comma_environment: environment,
+       expression: expression,
+       extra_env: Enum.uniq_by(extra_env ++ default_env, &elem(&1, 0))}
     end
 
     fixed = %{
@@ -404,7 +491,80 @@ defmodule Comma.Accounts.RuntimeConfigTest do
         {base,
          comma_environment: "selfhost",
          session_cookie_secure: "false",
-         extra_env: [{"COMMA_PUBLIC_URL", "http://public.example.com"}]}
+         extra_env: [{"COMMA_PUBLIC_URL", "http://public.example.com"}]},
+      monoid_afk_production: monoid_afk.(base, "production", [], @monoid_link_afk_id_expression),
+      monoid_afk_prod: monoid_afk.(base, "prod", [], @monoid_link_afk_id_expression),
+      monoid_afk_staging: monoid_afk.(base, "staging", [], @monoid_link_afk_id_expression),
+      monoid_afk_selfhost:
+        monoid_afk.(base, "selfhost", [], @nonprod_monoid_link_afk_id_expression),
+      monoid_afk_test: monoid_afk.(base, "test", [], @nonprod_monoid_link_afk_id_expression),
+      monoid_afk_dev: monoid_afk.(base, "dev", [], @nonprod_monoid_link_afk_id_expression),
+      monoid_afk_json_disable:
+        monoid_afk.(
+          write_runtime_config!(dir, %{
+            comma: %{
+              web: %{monoid_link_origins: []},
+              afk_id_auth: %{issuer: "", client_ids: []}
+            }
+          }),
+          "production",
+          [
+            {"COMMA_MONOID_LINK_ORIGINS", "https://env.link"},
+            {"COMMA_AFK_ID_ISSUER", "https://env-auth.example"},
+            {"COMMA_AFK_ID_CLIENT_IDS", "env-client"}
+          ],
+          @monoid_link_afk_id_expression
+        ),
+      monoid_afk_env_disable:
+        monoid_afk.(
+          base,
+          "production",
+          [
+            {"COMMA_MONOID_LINK_ORIGINS", ""},
+            {"COMMA_AFK_ID_ISSUER", ""},
+            {"COMMA_AFK_ID_CLIENT_IDS", ""}
+          ],
+          @monoid_link_afk_id_expression
+        ),
+      monoid_afk_env_override:
+        monoid_afk.(
+          base,
+          "production",
+          [
+            {"COMMA_MONOID_LINK_ORIGINS", " https://custom.link , https://custom.link "},
+            {"COMMA_AFK_ID_ISSUER", " https://custom-auth.example/ "},
+            {"COMMA_AFK_ID_CLIENT_IDS", " client-a , client-b "}
+          ],
+          @monoid_link_afk_id_expression
+        ),
+      monoid_afk_json_override:
+        monoid_afk.(
+          write_runtime_config!(dir, %{
+            comma: %{
+              web: %{monoid_link_origins: [" https://json.link "]},
+              afk_id_auth: %{
+                issuer: " https://json-auth.example/ ",
+                client_ids: [" json-client "]
+              }
+            }
+          }),
+          "production",
+          [
+            {"COMMA_MONOID_LINK_ORIGINS", "https://env.link"},
+            {"COMMA_AFK_ID_ISSUER", "https://env-auth.example"},
+            {"COMMA_AFK_ID_CLIENT_IDS", "env-client"}
+          ],
+          @monoid_link_afk_id_expression
+        ),
+      monoid_afk_invalid_issuer:
+        monoid_afk.(
+          write_runtime_config!(dir, %{
+            comma: %{afk_id_auth: %{issuer: 123}}
+          }),
+          "production",
+          [],
+          @monoid_link_afk_id_expression
+        )
     }
 
     [

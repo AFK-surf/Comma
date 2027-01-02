@@ -173,9 +173,10 @@ defmodule CommaWeb.ChannelBridgeWorkspaceDecisionsTest do
       }
     }
 
-    # 1. Empty workspace -> no project_knowledge, record baseline dedupe_id.
+    # 1. Confirmed empty workspace (raw rows == []) -> explicit cleared notice, record baseline dedupe_id.
     frame0 = dispatch_frame(router_id, entry)
-    refute Map.has_key?(frame0["metadata"], "project_knowledge")
+    empty_signal = frame0["metadata"]["project_knowledge"]
+    assert is_binary(empty_signal) and empty_signal != ""
     baseline_dedupe_id = frame0["id"]
 
     # 2. Active decision added -> injected into metadata["project_knowledge"], same dedupe_id.
@@ -203,11 +204,12 @@ defmodule CommaWeb.ChannelBridgeWorkspaceDecisionsTest do
     assert frame2["id"] == baseline_dedupe_id
     assert frame2["metadata"]["project_knowledge"] == frame1["metadata"]["project_knowledge"]
 
-    # 4. All decisions resolved -> omitted again, still same dedupe_id.
+    # 4. All decisions resolved (raw rows == []) -> explicit cleared signal again, still same dedupe_id.
     set_decisions([])
     frame3 = dispatch_frame(router_id, entry)
     assert frame3["id"] == baseline_dedupe_id
-    refute Map.has_key?(frame3["metadata"], "project_knowledge")
+    assert frame3["metadata"]["project_knowledge"] == empty_signal
+    refute frame3["metadata"]["project_knowledge"] =~ "Comparison format"
   end
 
   test "ordinary worker receives project_knowledge; restricted/inspector workers, out-of-scope, and store errors omit it",

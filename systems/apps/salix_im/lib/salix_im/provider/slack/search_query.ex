@@ -239,7 +239,11 @@ defmodule SalixIM.Provider.Slack.SearchQuery do
   defp unwrap_user(value), do: String.trim(value)
 
   defp unwrap_channel("<#" <> rest) do
-    rest |> String.trim_trailing(">") |> String.trim()
+    rest
+    |> String.trim_trailing(">")
+    |> String.split("|", parts: 2)
+    |> hd()
+    |> String.trim()
   end
 
   defp unwrap_channel(<<"#", rest::binary>>), do: String.trim(rest)

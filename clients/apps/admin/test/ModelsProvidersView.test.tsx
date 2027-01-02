@@ -867,25 +867,29 @@ it.each([
   expect(saleWrites()).toEqual([first, first]);
 });
 
-it.each([
-  {
-    status: 409,
-    code: "admin_command_in_progress",
-    message:
-      "A sale change for this price is still in progress. Refresh later to check the sale status.",
-  },
-  {
-    status: 503,
-    code: "stripe_price_reconciliation_required",
-    message:
-      "The 23-hour retry window has ended. Check the price status in Stripe manually.",
-  },
-])("explains what to do after $code", async ({ status, code, message }) => {
-  const { user } = await saleApp("en", { failure: { status, code } });
+it("uses a new idempotency key after a sale command conflict", async () => {
+  const { user, calls } = await saleApp("en", {
+    failure: { status: 409, code: "admin_command_in_progress" },
+  });
   await user.click(screen.getByRole("button", { name: "Put comma_plus v2 on sale" }));
   const dialog = screen.getByRole("dialog", { name: "Put package on sale" });
   await submitSale(user, dialog, false, "comma_plus");
-  expect(within(dialog).getByText(message)).toBeVisible();
+  const form = within(dialog);
+  expect(
+    form.getByText(
+      "A sale change for this price is still in progress. Refresh later to check the sale status."
+    )
+  ).toBeVisible();
+
+  await user.click(form.getByRole("button", { name: "Confirm" }));
+  await settle();
+  const writes = calls.filter(({ method }) => method === "PUT");
+  expect(writes).toHaveLength(2);
+  const [first, second] = writes.map(({ body }) => body as { idempotency_key: string });
+  expect(first?.idempotency_key).toEqual(expect.any(String));
+  expect(second?.idempotency_key).toEqual(expect.any(String));
+  expect(second).toEqual({ ...first, idempotency_key: second?.idempotency_key });
+  expect(second?.idempotency_key).not.toBe(first?.idempotency_key);
 });
 
 it.each(["en", "zh-CN"] as const)(

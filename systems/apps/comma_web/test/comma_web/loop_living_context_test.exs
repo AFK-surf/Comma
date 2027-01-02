@@ -375,6 +375,347 @@ defmodule CommaWeb.LoopLivingContextTest do
     end
   end
 
+  test "focus_lines ranks positive topic entries ahead of exclusions, preserves long Chinese sentences, and keeps exclusions when budget allows",
+       c do
+    entries = [
+      %{
+        "kind" => "exclusion",
+        "text" => "LanternBuild 相关流水线通知不归本人负责，不要提醒。",
+        "watch" => ["repo:acme-labs/lantern-build", "term:LanternBuild"],
+        "seen" => ~D[2027-01-01]
+      },
+      %{
+        "kind" => "exclusion",
+        "text" => "CobaltVault 令牌续期审批与本人无关，不要列为待办。",
+        "watch" => ["term:CobaltVault"],
+        "seen" => ~D[2027-01-01]
+      },
+      %{
+        "kind" => "duty",
+        "text" => "维护北极星笔记的桌面端同步模块与离线索引。",
+        "watch" => ["repo:acme-labs/polaris-notes", "term:PolarisNotes"],
+        "seen" => ~D[2027-01-01]
+      },
+      %{
+        "kind" => "preference",
+        "text" => "查询青瓷画板商店下载指标时优先使用本机导出脚本。",
+        "watch" => [],
+        "seen" => ~D[2027-01-01]
+      },
+      %{
+        "kind" => "ongoing",
+        "text" => "正在推进青瓷画板的跨端画布移植，在 acme-labs/kestrel-pad 搭建安全区适配、笔压采样与离线导出脚本，并已完成首轮性能基线测试。",
+        "watch" => ["repo:acme-labs/kestrel-pad", "term:青瓷画板"],
+        "seen" => ~D[2027-01-01]
+      },
+      %{
+        "kind" => "ongoing",
+        "text" => "正在排查青瓷画板海外下载波动的来源，怀疑有教程帖带动。",
+        "watch" => ["term:青瓷画板", "term:KestrelStudio"],
+        "seen" => ~D[2027-01-01]
+      },
+      %{
+        "kind" => "ongoing",
+        "text" => "包含敏感凭据 api_key=sk_test_fakesecret99 必须被过滤。",
+        "watch" => ["term:青瓷画板"],
+        "seen" => ~D[2027-01-01]
+      }
+    ]
+
+    write_note(c, MemberPortrait.render_note("", entries, "zh-CN"))
+
+    owner_principal = SalixAgent.Principal.encode!({:comma_user, c.user["id"]})
+    task_id = create_task!(c, "青瓷画板提及监控", owner_principal)
+
+    opts = %{
+      task_conversation_id: task_id,
+      loop_name: "青瓷画板提及监控",
+      loop_creator: owner_principal,
+      since_home_seq: 0,
+      prior_runs: 2
+    }
+
+    assert {:ok, payload} =
+             StandingMemoryAdapter.loop_living_context(
+               c.ws["salix_tenant_id"],
+               c.group,
+               opts,
+               500
+             )
+
+    lines = payload.focus_lines
+    assert length(lines) == 6
+    assert Enum.all?(lines, &(byte_size(&1) <= 260))
+    assert byte_size(Enum.map_join(lines, "\n", &("- " <> &1))) <= 1_200
+
+    # Long Chinese entry (>111 bytes) stays intact through its closing clause.
+    assert Enum.any?(lines, &(&1 =~ "并已完成首轮性能基线测试。"))
+    refute Enum.any?(lines, &(&1 =~ "sk_test_fakesecret99"))
+
+    # Both exclusions must remain present (not silently dropped) and strictly follow all positive entries.
+    assert Enum.count(lines, &String.starts_with?(&1, "exclusion:")) == 2
+
+    topic_watch_idx = Enum.find_index(lines, &(&1 =~ "正在排查青瓷画板海外下载波动的来源"))
+    topic_nowatch_idx = Enum.find_index(lines, &(&1 =~ "优先使用本机导出脚本"))
+    unrelated_pos_idx = Enum.find_index(lines, &(&1 =~ "维护北极星笔记"))
+    first_exclusion_idx = Enum.find_index(lines, &String.starts_with?(&1, "exclusion:"))
+
+    assert topic_watch_idx < topic_nowatch_idx
+    assert topic_nowatch_idx < unrelated_pos_idx
+    assert unrelated_pos_idx < first_exclusion_idx
+
+    # Fingerprint remains stable across repeated calls.
+    assert {:ok, again} =
+             StandingMemoryAdapter.loop_living_context(
+               c.ws["salix_tenant_id"],
+               c.group,
+               opts,
+               500
+             )
+
+    assert again.focus_fp == payload.focus_fp
+    assert again.focus_lines == payload.focus_lines
+  end
+
+  test "focus_lines enforces exact 1,200-byte rendered list budget including newlines, skips oversized entries, and caps at 8 items",
+       c do
+    # Each entry formats as "ongoing: <text>" (9-byte prefix).
+    # Four 250-byte lines render as: (250 + 2) + 3 * (250 + 3) = 1,011 bytes (189 bytes left).
+    # Entry 5 is 187 bytes (+3 = 190 -> 1,201 bytes, exceeds budget by 1 byte -> skipped).
+    # Entry 6 is 186 bytes (+3 = 189 -> exactly 1,200 bytes -> included).
+    # Entry 7 is short (0 bytes left -> excluded).
+    make_entry = fn tag, total_line_bytes ->
+      prefix = "ongoing: "
+      pad_len = total_line_bytes - byte_size(prefix) - byte_size(tag) - 1
+      text = tag <> " " <> String.duplicate("a", pad_len)
+
+      %{
+        "kind" => "ongoing",
+        "text" => text,
+        "watch" => [],
+        "seen" => ~D[2027-01-01]
+      }
+    end
+
+    entries = [
+      make_entry.("L1", 250),
+      make_entry.("L2", 250),
+      make_entry.("L3", 250),
+      make_entry.("L4", 250),
+      make_entry.("OVERSIZED_1201", 187),
+      make_entry.("EXACT_1200", 186),
+      make_entry.("AFTER_FULL", 30)
+    ]
+
+    write_note(c, MemberPortrait.render_note("", entries, "en"))
+    owner_principal = SalixAgent.Principal.encode!({:comma_user, c.user["id"]})
+    task_id = create_task!(c, "KestrelStudio monitor", owner_principal)
+
+    assert {:ok, payload} =
+             StandingMemoryAdapter.loop_living_context(
+               c.ws["salix_tenant_id"],
+               c.group,
+               %{
+                 task_conversation_id: task_id,
+                 loop_name: "KestrelStudio monitor",
+                 loop_creator: owner_principal,
+                 since_home_seq: 0,
+                 prior_runs: 2
+               },
+               500
+             )
+
+    lines = payload.focus_lines
+    assert length(lines) == 5
+    assert byte_size(Enum.map_join(lines, "\n", &("- " <> &1))) == 1_200
+    refute Enum.any?(lines, &(&1 =~ "OVERSIZED_1201"))
+    assert Enum.any?(lines, &(&1 =~ "EXACT_1200"))
+    refute Enum.any?(lines, &(&1 =~ "AFTER_FULL"))
+
+    # 8-item hard cap even when total bytes are well under 1,200.
+    short_entries =
+      for i <- 1..10 do
+        %{
+          "kind" => "ongoing",
+          "text" => "Short item #{i}",
+          "watch" => [],
+          "seen" => ~D[2027-01-01]
+        }
+      end
+
+    write_note(c, MemberPortrait.render_note("", short_entries, "en"))
+
+    assert {:ok, capped} =
+             StandingMemoryAdapter.loop_living_context(
+               c.ws["salix_tenant_id"],
+               c.group,
+               %{
+                 task_conversation_id: task_id,
+                 loop_name: "KestrelStudio monitor",
+                 loop_creator: owner_principal,
+                 since_home_seq: 0,
+                 prior_runs: 2
+               },
+               500
+             )
+
+    assert length(capped.focus_lines) == 8
+  end
+
+  test "topic_terms ignores redacted placeholder, numeric hyphenated tokens, and stopword-only compounds",
+       c do
+    entries = [
+      %{
+        "kind" => "ongoing",
+        "text" => "北极星笔记常规维护与文档发布。",
+        "watch" => ["term:PolarisNotes"],
+        "seen" => ~D[2027-01-01]
+      },
+      %{
+        "kind" => "ongoing",
+        "text" => "整理 redacted 占位符以及 2026-12 与 daily-monitor 说明。",
+        "watch" => ["term:redacted"],
+        "seen" => ~D[2027-01-01]
+      },
+      %{
+        "kind" => "ongoing",
+        "text" => "青瓷画板矢量笔刷渲染管线升级。",
+        "watch" => ["term:KestrelStudio"],
+        "seen" => ~D[2027-01-01]
+      }
+    ]
+
+    write_note(c, MemberPortrait.render_note("", entries, "zh-CN"))
+    owner_principal = SalixAgent.Principal.encode!({:comma_user, c.user["id"]})
+    task_id = create_task!(c, "daily-monitor 2026-12 redacted", owner_principal)
+
+    assert {:ok, noise_only} =
+             StandingMemoryAdapter.loop_living_context(
+               c.ws["salix_tenant_id"],
+               c.group,
+               %{
+                 task_conversation_id: task_id,
+                 loop_name: "daily-monitor 2026-12 redacted",
+                 loop_creator: owner_principal,
+                 since_home_seq: 0,
+                 prior_runs: 2
+               },
+               500
+             )
+
+    assert hd(noise_only.focus_lines) =~ "北极星笔记"
+
+    assert {:ok, matched} =
+             StandingMemoryAdapter.loop_living_context(
+               c.ws["salix_tenant_id"],
+               c.group,
+               %{
+                 task_conversation_id: task_id,
+                 loop_name: "青瓷画板提及监控",
+                 loop_creator: owner_principal,
+                 since_home_seq: 0,
+                 prior_runs: 2
+               },
+               500
+             )
+
+    assert hd(matched.focus_lines) =~ "青瓷画板"
+  end
+
+  test "focus_lines caps single entries at 260 UTF-8 bytes on a valid Chinese grapheme boundary",
+       c do
+    # "ongoing: " (9 B) + 83 * "中" (249 B) + "ab" (2 B) == exactly 260 B.
+    exact_260_text = String.duplicate("中", 83) <> "ab"
+    # "ongoing: " (9 B) + "x" (1 B) + 83 * "青" (249 B) == 259 B;
+    # next 3-byte char "瓷" straddles byte 260 and must be dropped cleanly with the tail.
+    over_260_text = "x" <> String.duplicate("青", 83) <> "瓷TAIL_OVER_260"
+
+    entries = [
+      %{"kind" => "ongoing", "text" => exact_260_text, "watch" => [], "seen" => ~D[2027-01-01]},
+      %{"kind" => "ongoing", "text" => over_260_text, "watch" => [], "seen" => ~D[2027-01-01]}
+    ]
+
+    write_note(c, MemberPortrait.render_note("", entries, "zh-CN"))
+    owner_principal = SalixAgent.Principal.encode!({:comma_user, c.user["id"]})
+    task_id = create_task!(c, "青瓷画板提及监控", owner_principal)
+
+    assert {:ok, payload} =
+             StandingMemoryAdapter.loop_living_context(
+               c.ws["salix_tenant_id"],
+               c.group,
+               %{
+                 task_conversation_id: task_id,
+                 loop_name: "青瓷画板提及监控",
+                 loop_creator: owner_principal,
+                 since_home_seq: 0,
+                 prior_runs: 2
+               },
+               500
+             )
+
+    exact_line = Enum.find(payload.focus_lines, &String.contains?(&1, "中"))
+    over_line = Enum.find(payload.focus_lines, &String.contains?(&1, "青"))
+
+    assert is_binary(exact_line)
+    assert byte_size(exact_line) == 260
+    assert String.valid?(exact_line)
+    assert String.ends_with?(exact_line, "ab")
+
+    assert is_binary(over_line)
+    assert byte_size(over_line) == 259
+    assert String.valid?(over_line)
+    assert String.ends_with?(over_line, "青")
+    refute String.contains?(over_line, "瓷")
+    refute String.contains?(over_line, "TAIL_OVER_260")
+  end
+
+  defp create_task!(c, title, requester) do
+    now = SystemsClock.system_time(:millisecond)
+    worker_id = c.ws["worker_agent_id"] || SalixStore.Ids.new_agent_id(c.group)
+    task_id = SalixStore.Ids.new_conversation_id()
+
+    {:ok, _} =
+      ConversationServer.create_task(c.group, task_id, %{
+        "conversation" => %{
+          "conversation_id" => task_id,
+          "group_id" => c.group,
+          "kind" => "agent_task",
+          "title" => title,
+          "status" => "active",
+          "task_worker_agent_id" => worker_id,
+          "created_by_agent_id" => c.agent,
+          "source_refs" => %{"ifc_requester" => requester},
+          "created_at" => now,
+          "updated_at" => now,
+          "participants" => [
+            %{
+              "actor_type" => "agent",
+              "agent_id" => c.agent,
+              "role_label" => "router",
+              "state" => "active",
+              "payload" => %{"session_id" => SalixStore.Ids.new_session_id()},
+              "notification_filter" => %{"messages" => "all", "statuses" => "all"},
+              "joined_at" => now,
+              "updated_at" => now
+            },
+            %{
+              "actor_type" => "agent",
+              "agent_id" => worker_id,
+              "role_label" => "worker",
+              "state" => "active",
+              "payload" => %{"session_id" => SalixStore.Ids.new_session_id()},
+              "notification_filter" => %{"messages" => "none", "statuses" => "none"},
+              "joined_at" => now,
+              "updated_at" => now
+            }
+          ]
+        },
+        "worker_agent_id" => worker_id
+      })
+
+    task_id
+  end
+
   defp user! do
     {:ok, user} =
       Accounts.create_user(%{

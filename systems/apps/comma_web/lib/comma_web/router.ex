@@ -8675,7 +8675,6 @@ defmodule CommaWeb.Router do
        when reason in [
               :stripe_not_configured,
               :stripe_price_update_uncertain,
-              :stripe_price_reconciliation_required,
               :stripe_price_update_failed,
               :hosted_model_policy_unavailable,
               :billing_policy_unavailable,

@@ -296,7 +296,14 @@ defmodule SalixIM.Provider.OperationRegistry do
           "type" => "array",
           "description" =>
             "Optional 1-20 point price trend. Each object requires a short label and numeric value.",
-          "items" => %{"type" => "object", "required" => ["label", "value"]}
+          "items" => %{
+            "type" => "object",
+            "properties" => %{
+              "label" => %{"type" => "string"},
+              "value" => %{"type" => ["number", "string"]}
+            },
+            "required" => ["label", "value"]
+          }
         },
         "market_status" => "Optional market status such as Open or Closed.",
         "as_of" => "Optional human-readable quote timestamp.",
@@ -346,13 +353,29 @@ defmodule SalixIM.Provider.OperationRegistry do
           "type" => "array",
           "description" =>
             "Optional 1-20 point hourly trend. Each object requires time and numeric temperature.",
-          "items" => %{"type" => "object", "required" => ["time", "temperature"]}
+          "items" => %{
+            "type" => "object",
+            "properties" => %{
+              "time" => %{"type" => "string"},
+              "temperature" => %{"type" => ["number", "string"]}
+            },
+            "required" => ["time", "temperature"]
+          }
         },
         "daily_forecast" => %{
           "type" => "array",
           "description" =>
             "Optional 1-10 day forecast. Each object requires day, condition, numeric high, and numeric low.",
-          "items" => %{"type" => "object", "required" => ["day", "condition", "high", "low"]}
+          "items" => %{
+            "type" => "object",
+            "properties" => %{
+              "day" => %{"type" => "string"},
+              "condition" => %{"type" => "string"},
+              "high" => %{"type" => ["number", "string"]},
+              "low" => %{"type" => ["number", "string"]}
+            },
+            "required" => ["day", "condition", "high", "low"]
+          }
         },
         "wind" => "Optional display wind, for example NE 12 km/h.",
         "as_of" => "Optional human-readable observation timestamp.",
@@ -439,7 +462,7 @@ defmodule SalixIM.Provider.OperationRegistry do
       "method" => "conversations.list",
       "safety" => "read",
       "description" =>
-        "List one bounded page of channels visible to the connected Slack bot. For named-channel discovery, pass every non-empty next_cursor back as cursor with the same limit, types, and exclude_archived values until the target is found or next_cursor is absent or empty. A short or empty channels page is not exhaustion while next_cursor is non-empty; never infer completion from the row count.",
+        "List one bounded page of channels visible to the connected Slack bot. For named-channel discovery, pass every non-empty next_cursor back as cursor with the same limit, types, and exclude_archived values until the target is found or next_cursor is absent or empty. A short or empty channels page is not exhaustion while next_cursor is non-empty; never infer completion from the row count. Channel rows include boolean is_member when Slack provides it; background Loops can only read non-archived channels where is_member is true.",
       "required_params" => [],
       "parameters" => %{
         "limit" =>

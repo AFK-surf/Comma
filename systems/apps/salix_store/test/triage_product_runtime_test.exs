@@ -4510,6 +4510,2462 @@ defmodule SalixStore.TriageProductRuntimeTest do
              )
   end
 
+  test "follow_up supersede isolates cross-kind transitions" do
+    base_ms = 1_760_000_000_000
+    next_1 = "2027-01-02T01:00:00Z"
+    next_2 = "2027-01-02T02:00:00Z"
+
+    fu_src = "https://acme.slack.com/archives/C01ENG001/p1760000000000000"
+    dec_src = "https://ci.example.test/runs/dec-1"
+    fu2_src = "https://ci.example.test/runs/fu-2"
+    pf_src = "https://ci.example.test/runs/pf-1"
+    fu3_src = "https://ci.example.test/runs/fu-3"
+
+    {:ok, %{"entries" => [%{"entry_id" => fu_iso_id, "disposition" => "created"}]}} =
+      TriageProductRuntime.record_group_triage_context("project-1", "agent-1", "iso-1", [
+        %{
+          "kind" => "follow_up",
+          "subject" => "Isolation topic",
+          "value" => "Wait on review",
+          "confidence" => "explicit",
+          "next_check_at" => next_1,
+          "source_refs" => [fu_src],
+          "source_attribution" => [make_verified_attr(fu_src, base_ms, "router:a")]
+        }
+      ])
+
+    {:ok, %{"entries" => [%{"entry_id" => dec_iso_id, "disposition" => "superseded"}]}} =
+      TriageProductRuntime.record_group_triage_context("project-1", "agent-1", "iso-2", [
+        %{
+          "kind" => "decision",
+          "subject" => "Isolation topic",
+          "value" => "Decided to ship",
+          "confidence" => "explicit",
+          "supersedes_entry_id" => fu_iso_id,
+          "source_refs" => [dec_src],
+          "source_attribution" => [make_verified_attr(dec_src, base_ms + 1_000, "router:a")]
+        }
+      ])
+
+    assert {:ok, [%{entry_id: ^dec_iso_id, payload: dec_payload}]} =
+             TriageProductRuntime.list_context("project-1", entry_id: dec_iso_id)
+
+    assert dec_payload["source_refs"] == [dec_src]
+
+    {:ok, %{"entries" => [%{"entry_id" => fu2_iso_id, "disposition" => "superseded"}]}} =
+      TriageProductRuntime.record_group_triage_context("project-1", "agent-1", "iso-3", [
+        %{
+          "kind" => "follow_up",
+          "subject" => "Isolation topic",
+          "value" => "Post-ship verify",
+          "confidence" => "explicit",
+          "next_check_at" => next_2,
+          "supersedes_entry_id" => dec_iso_id,
+          "source_refs" => [fu2_src],
+          "source_attribution" => [make_verified_attr(fu2_src, base_ms + 2_000, "router:a")]
+        }
+      ])
+
+    assert {:ok, [%{entry_id: ^fu2_iso_id, payload: fu2_payload}]} =
+             TriageProductRuntime.list_context("project-1", entry_id: fu2_iso_id)
+
+    assert fu2_payload["source_refs"] == [fu2_src]
+
+    {:ok, %{"entries" => [%{"entry_id" => pf_iso_id, "disposition" => "created"}]}} =
+      TriageProductRuntime.record_group_triage_context("project-1", "agent-1", "iso-4", [
+        %{
+          "kind" => "project_fact",
+          "subject" => "Fact to follow_up",
+          "value" => "Known fact",
+          "confidence" => "explicit",
+          "source_refs" => [pf_src],
+          "source_attribution" => [make_verified_attr(pf_src, base_ms, "router:a")]
+        }
+      ])
+
+    {:ok, %{"entries" => [%{"entry_id" => fu3_iso_id, "disposition" => "superseded"}]}} =
+      TriageProductRuntime.record_group_triage_context("project-1", "agent-1", "iso-5", [
+        %{
+          "kind" => "follow_up",
+          "subject" => "Fact to follow_up",
+          "value" => "Track fact",
+          "confidence" => "explicit",
+          "next_check_at" => next_1,
+          "supersedes_entry_id" => pf_iso_id,
+          "source_refs" => [fu3_src],
+          "source_attribution" => [make_verified_attr(fu3_src, base_ms + 3_000, "router:a")]
+        }
+      ])
+
+    assert {:ok, [%{entry_id: ^fu3_iso_id, payload: fu3_payload}]} =
+             TriageProductRuntime.list_context("project-1", entry_id: fu3_iso_id)
+
+    assert fu3_payload["source_refs"] == [fu3_src]
+  end
+
+  test "follow_up supersede filters legacy unverified and credential refs, enforces watermark, and rejects overlapping provenance conflicts" do
+    base_ms = 1_760_000_000_000
+    next_2 = "2027-01-02T02:00:00Z"
+    next_3 = "2027-01-02T03:00:00Z"
+
+    verified_legacy_ref = "slack://imc1/C01ENG001/1760000001.000000"
+    unverified_legacy_ref = "feishu://imc1/oc_1/om_unverified_legacy"
+    cred_legacy_ref = "https://example.test/doc?X-Amz-Signature=secret123"
+
+    legacy_payload = %{
+      "subject" => "Legacy follow_up",
+      "value" => "Old state",
+      "confidence" => "explicit",
+      "knowledge_scope" => "project",
+      "follow_up_basis" => "agent_owned",
+      "source_refs" => [verified_legacy_ref, unverified_legacy_ref, cred_legacy_ref],
+      "source_attribution" => [
+        make_verified_attr(verified_legacy_ref, base_ms + 1_000, "U_ALICE"),
+        make_verified_attr(cred_legacy_ref, base_ms + 1_500, "router:a")
+      ]
+    }
+
+    Repo.query!(
+      """
+      INSERT INTO triage_context_entries
+        (entry_id, project_id, agent_id, kind, subject_key, value_key, evidence_key,
+         state, payload, next_check_at, inserted_at, updated_at)
+      VALUES ($1, 'project-1', 'agent-1', 'follow_up', $2, $3, $4, 'active', $5, $6,
+              '2027-01-01T18:00:00Z'::timestamptz, '2027-01-01T18:00:00Z'::timestamptz)
+      """,
+      [
+        "legacy-fu-mixed",
+        Crypto.hex("legacy-fu-mixed-sub"),
+        Crypto.hex("legacy-fu-mixed-val"),
+        Crypto.hex("legacy-fu-mixed-ev"),
+        legacy_payload,
+        ~U[2027-01-02 01:00:00Z]
+      ]
+    )
+
+    new_ci_ref = "https://ci.example.test/runs/after-legacy"
+
+    {:ok, %{"entries" => [%{"entry_id" => clean_fu_id, "disposition" => "superseded"}]}} =
+      TriageProductRuntime.record_group_triage_context("project-1", "agent-1", "leg-1", [
+        %{
+          "kind" => "follow_up",
+          "subject" => "Legacy follow_up",
+          "value" => "Clean state",
+          "confidence" => "explicit",
+          "next_check_at" => next_2,
+          "supersedes_entry_id" => "legacy-fu-mixed",
+          "source_refs" => [new_ci_ref],
+          "source_attribution" => [make_verified_attr(new_ci_ref, base_ms + 5_000, "router:a")]
+        }
+      ])
+
+    assert {:ok, [%{entry_id: ^clean_fu_id, payload: clean_payload}]} =
+             TriageProductRuntime.list_context("project-1", entry_id: clean_fu_id)
+
+    assert Enum.sort(clean_payload["source_refs"]) ==
+             Enum.sort([verified_legacy_ref, new_ci_ref])
+
+    refute unverified_legacy_ref in clean_payload["source_refs"]
+    refute cred_legacy_ref in clean_payload["source_refs"]
+
+    # Watermark on clean_fu_id is complete and valid (rejects same-ms supersede as stale_ignored)
+    assert {:ok, %{"entries" => [%{"disposition" => "stale_ignored"}]}} =
+             TriageProductRuntime.record_group_triage_context(
+               "project-1",
+               "agent-1",
+               "leg-stale",
+               [
+                 %{
+                   "kind" => "follow_up",
+                   "subject" => "Legacy follow_up",
+                   "value" => "Stale overwrite",
+                   "confidence" => "explicit",
+                   "next_check_at" => next_3,
+                   "supersedes_entry_id" => clean_fu_id,
+                   "source_refs" => ["https://ci.example.test/runs/stale-leg"],
+                   "source_attribution" => [
+                     make_verified_attr(
+                       "https://ci.example.test/runs/stale-leg",
+                       base_ms + 5_000,
+                       "router:a"
+                     )
+                   ]
+                 }
+               ]
+             )
+
+    # Overlapping provenance conflicts on follow_up supersede fail closed
+    assert {:error, :source_timestamp_conflict} =
+             TriageProductRuntime.record_group_triage_context(
+               "project-1",
+               "agent-1",
+               "leg-ts-conflict",
+               [
+                 %{
+                   "kind" => "follow_up",
+                   "subject" => "Legacy follow_up",
+                   "value" => "Conflict ts",
+                   "confidence" => "explicit",
+                   "next_check_at" => next_3,
+                   "supersedes_entry_id" => clean_fu_id,
+                   "source_refs" => [
+                     verified_legacy_ref,
+                     "https://ci.example.test/runs/conflict-1"
+                   ],
+                   "source_attribution" => [
+                     make_verified_attr(verified_legacy_ref, base_ms + 9_999, "U_ALICE"),
+                     make_verified_attr(
+                       "https://ci.example.test/runs/conflict-1",
+                       base_ms + 10_000,
+                       "router:a"
+                     )
+                   ]
+                 }
+               ]
+             )
+
+    assert {:error, :source_attribution_conflict} =
+             TriageProductRuntime.record_group_triage_context(
+               "project-1",
+               "agent-1",
+               "leg-actor-conflict",
+               [
+                 %{
+                   "kind" => "follow_up",
+                   "subject" => "Legacy follow_up",
+                   "value" => "Conflict actor",
+                   "confidence" => "explicit",
+                   "next_check_at" => next_3,
+                   "supersedes_entry_id" => clean_fu_id,
+                   "source_refs" => [
+                     verified_legacy_ref,
+                     "https://ci.example.test/runs/conflict-2"
+                   ],
+                   "source_attribution" => [
+                     make_verified_attr(verified_legacy_ref, base_ms + 1_000, "U_BOB"),
+                     make_verified_attr(
+                       "https://ci.example.test/runs/conflict-2",
+                       base_ms + 10_000,
+                       "router:a"
+                     )
+                   ]
+                 }
+               ]
+             )
+  end
+
+  test "follow_up cross-subject occupied same_val merge carries anchors, replays idempotently, and resolved recreate stays clean" do
+    base_ms = 1_760_000_000_000
+    next_1 = "2027-01-02T01:00:00Z"
+    next_2 = "2027-01-02T02:00:00Z"
+    next_3 = "2027-01-02T03:00:00Z"
+
+    target_anchor = "feishu://imc1/oc_1/om_orig"
+    active_anchor = "internal:cnv1_9/msg1_delivery"
+    merge_ci = "https://ci.example.test/runs/same-val-merge"
+
+    {:ok, %{"entries" => [%{"entry_id" => occ_target_id}]}} =
+      TriageProductRuntime.record_group_triage_context("project-1", "agent-1", "occ-1", [
+        %{
+          "kind" => "follow_up",
+          "subject" => "Occupied old subject",
+          "value" => "Old pending",
+          "confidence" => "explicit",
+          "next_check_at" => next_1,
+          "source_refs" => [target_anchor],
+          "source_attribution" => [make_verified_attr(target_anchor, base_ms, "router:a")]
+        }
+      ])
+
+    {:ok, %{"entries" => [%{"entry_id" => occ_active_id}]}} =
+      TriageProductRuntime.record_group_triage_context("project-1", "agent-1", "occ-2", [
+        %{
+          "kind" => "follow_up",
+          "subject" => "Occupied dest subject",
+          "value" => "Shared follow-up state",
+          "confidence" => "explicit",
+          "next_check_at" => next_2,
+          "source_refs" => [active_anchor],
+          "source_attribution" => [make_verified_attr(active_anchor, base_ms + 2_000, "router:a")]
+        }
+      ])
+
+    {:ok,
+     %{
+       "entries" => [
+         %{
+           "entry_id" => ^occ_active_id,
+           "disposition" => "reinforced",
+           "superseded_entry_id" => ^occ_target_id
+         }
+       ]
+     }} =
+      TriageProductRuntime.record_group_triage_context("project-1", "agent-1", "occ-3", [
+        %{
+          "kind" => "follow_up",
+          "subject" => "Occupied dest subject",
+          "value" => "Shared follow-up state",
+          "confidence" => "explicit",
+          "next_check_at" => next_2,
+          "supersedes_entry_id" => occ_target_id,
+          "source_refs" => [merge_ci],
+          "source_attribution" => [make_verified_attr(merge_ci, base_ms + 4_000, "router:a")]
+        }
+      ])
+
+    assert {:ok, [%{entry_id: ^occ_active_id, payload: occ_payload}]} =
+             TriageProductRuntime.list_context("project-1", entry_id: occ_active_id)
+
+    assert Enum.sort(occ_payload["source_refs"]) ==
+             Enum.sort([target_anchor, active_anchor, merge_ci])
+
+    assert length(occ_payload["source_attribution"]) == 3
+
+    # Replay across a new batch_id stays idempotent duplicate
+    assert {:ok,
+            %{
+              "entries" => [
+                %{"entry_id" => ^occ_active_id, "state" => "active", "disposition" => "duplicate"}
+              ]
+            }} =
+             TriageProductRuntime.record_group_triage_context(
+               "project-1",
+               "agent-1",
+               "occ-replay",
+               [
+                 %{
+                   "kind" => "follow_up",
+                   "subject" => "Occupied dest subject",
+                   "value" => "Shared follow-up state",
+                   "confidence" => "explicit",
+                   "next_check_at" => next_2,
+                   "supersedes_entry_id" => occ_target_id,
+                   "source_refs" => [merge_ci],
+                   "source_attribution" => [
+                     make_verified_attr(merge_ci, base_ms + 4_000, "router:a")
+                   ]
+                 }
+               ]
+             )
+
+    # Resolved follow_up followed by fresh create does NOT inherit old source_refs
+    assert {:ok, %{"disposition" => "resolved"}} =
+             TriageProductRuntime.resolve_project_context("project-1", "agent-1", occ_active_id)
+
+    recreated_ref = "https://ci.example.test/runs/fresh-after-resolve"
+
+    {:ok, %{"entries" => [%{"entry_id" => recreated_id, "disposition" => "created"}]}} =
+      TriageProductRuntime.record_group_triage_context("project-1", "agent-1", "occ-recreate", [
+        %{
+          "kind" => "follow_up",
+          "subject" => "Occupied dest subject",
+          "value" => "Brand new cycle",
+          "confidence" => "explicit",
+          "next_check_at" => next_3,
+          "source_refs" => [recreated_ref],
+          "source_attribution" => [
+            make_verified_attr(recreated_ref, base_ms + 10_000, "router:a")
+          ]
+        }
+      ])
+
+    assert {:ok, [%{entry_id: ^recreated_id, payload: recreated_payload}]} =
+             TriageProductRuntime.list_context("project-1", entry_id: recreated_id)
+
+    assert recreated_payload["source_refs"] == [recreated_ref]
+  end
+
+  test "follow_up cross-subject same_val merge into occupied slot with legacy unverified refs restores complete watermark for implicit supersede" do
+    base_ms = 1_760_000_000_000
+    next_1 = "2027-01-02T01:00:00Z"
+    next_2 = "2027-01-02T02:00:00Z"
+    next_3 = "2027-01-02T03:00:00Z"
+
+    target_anchor = "feishu://imc1/oc_1/om_legacy_occ_src"
+    active_verified = "slack://imc1/C01ENG005/1760000002.000000"
+    active_unverified = "feishu://imc1/oc_5/om_unverified_legacy_slot"
+    merge_ci = "https://ci.example.test/runs/legacy-occ-merge"
+    after_ci = "https://ci.example.test/runs/legacy-occ-after"
+
+    {:ok, %{"entries" => [%{"entry_id" => target_id}]}} =
+      TriageProductRuntime.record_group_triage_context("project-1", "agent-1", "locc-1", [
+        %{
+          "kind" => "follow_up",
+          "subject" => "Legacy occupied source",
+          "value" => "Old pending",
+          "confidence" => "explicit",
+          "next_check_at" => next_1,
+          "source_refs" => [target_anchor],
+          "source_attribution" => [make_verified_attr(target_anchor, base_ms + 1_000, "router:a")]
+        }
+      ])
+
+    {:ok, %{"entries" => [%{"entry_id" => dest_id}]}} =
+      TriageProductRuntime.record_group_triage_context("project-1", "agent-1", "locc-2", [
+        %{
+          "kind" => "follow_up",
+          "subject" => "Legacy occupied dest",
+          "value" => "Shared tracking state",
+          "confidence" => "explicit",
+          "next_check_at" => next_2,
+          "source_refs" => [active_verified],
+          "source_attribution" => [
+            make_verified_attr(active_verified, base_ms + 2_000, "U_ALICE")
+          ]
+        }
+      ])
+
+    # Inject a legacy unverified ref without attribution into the active destination slot
+    %{rows: [[dest_payload]]} =
+      Repo.query!("SELECT payload FROM triage_context_entries WHERE entry_id = $1", [dest_id])
+
+    corrupted_payload =
+      Map.put(dest_payload, "source_refs", [active_verified, active_unverified])
+
+    Repo.query!(
+      "UPDATE triage_context_entries SET payload = $2, updated_at = '2027-01-01T18:00:00Z'::timestamptz WHERE entry_id = $1",
+      [dest_id, corrupted_payload]
+    )
+
+    # Confirm implicit supersede is blocked while the unverified ref keeps watermark incomplete
+    assert {:ok, %{"entries" => [%{"disposition" => "stale_ignored"}]}} =
+             TriageProductRuntime.record_group_triage_context(
+               "project-1",
+               "agent-1",
+               "locc-blocked",
+               [
+                 %{
+                   "kind" => "follow_up",
+                   "subject" => "Legacy occupied dest",
+                   "value" => "Blocked before repair",
+                   "confidence" => "explicit",
+                   "next_check_at" => next_3,
+                   "source_refs" => ["https://ci.example.test/runs/blocked"],
+                   "source_attribution" => [
+                     make_verified_attr(
+                       "https://ci.example.test/runs/blocked",
+                       base_ms + 3_000,
+                       "router:a"
+                     )
+                   ]
+                 }
+               ]
+             )
+
+    # Cross-subject same_val merge strips the legacy unverified ref and restores 1:1 alignment
+    assert {:ok,
+            %{
+              "entries" => [
+                %{
+                  "entry_id" => ^dest_id,
+                  "disposition" => "reinforced",
+                  "superseded_entry_id" => ^target_id
+                }
+              ]
+            }} =
+             TriageProductRuntime.record_group_triage_context(
+               "project-1",
+               "agent-1",
+               "locc-merge",
+               [
+                 %{
+                   "kind" => "follow_up",
+                   "subject" => "Legacy occupied dest",
+                   "value" => "Shared tracking state",
+                   "confidence" => "explicit",
+                   "next_check_at" => next_2,
+                   "supersedes_entry_id" => target_id,
+                   "source_refs" => [merge_ci],
+                   "source_attribution" => [
+                     make_verified_attr(merge_ci, base_ms + 5_000, "router:a")
+                   ]
+                 }
+               ]
+             )
+
+    assert {:ok, [%{entry_id: ^dest_id, payload: repaired_payload}]} =
+             TriageProductRuntime.list_context("project-1", entry_id: dest_id)
+
+    assert Enum.sort(repaired_payload["source_refs"]) ==
+             Enum.sort([target_anchor, active_verified, merge_ci])
+
+    refute active_unverified in repaired_payload["source_refs"]
+    assert length(repaired_payload["source_attribution"]) == 3
+
+    assert Enum.sort(Enum.map(repaired_payload["source_attribution"], & &1["source_ref"])) ==
+             Enum.sort(repaired_payload["source_refs"])
+
+    # Subsequent implicit same-subject supersede (without supersedes_entry_id) now succeeds
+    assert {:ok,
+            %{
+              "entries" => [
+                %{
+                  "entry_id" => next_id,
+                  "state" => "active",
+                  "disposition" => "superseded",
+                  "superseded_entry_id" => ^dest_id
+                }
+              ]
+            }} =
+             TriageProductRuntime.record_group_triage_context(
+               "project-1",
+               "agent-1",
+               "locc-after",
+               [
+                 %{
+                   "kind" => "follow_up",
+                   "subject" => "Legacy occupied dest",
+                   "value" => "Advanced after repair",
+                   "confidence" => "explicit",
+                   "next_check_at" => next_3,
+                   "source_refs" => [after_ci],
+                   "source_attribution" => [
+                     make_verified_attr(after_ci, base_ms + 8_000, "router:a")
+                   ]
+                 }
+               ]
+             )
+
+    assert {:ok, [%{entry_id: ^next_id, payload: next_payload}]} =
+             TriageProductRuntime.list_context("project-1", entry_id: next_id)
+
+    assert Enum.sort(next_payload["source_refs"]) ==
+             Enum.sort([target_anchor, active_verified, merge_ci, after_ci])
+  end
+
+  test "follow_up implicit supersede preserves anchors and blocks conflicting reinforce or exact-hit replays from bumping watermark" do
+    base_ms = 1_760_000_000_000
+    next_1 = "2027-01-02T01:00:00Z"
+    next_2 = "2027-01-02T02:00:00Z"
+    next_3 = "2027-01-02T03:00:00Z"
+
+    ref_a = "https://acme.slack.com/archives/C01ENG002/p1760000010000000"
+    ref_b = "https://ci.example.test/runs/imp-b"
+    ref_c = "https://ci.example.test/runs/imp-c"
+    ts_10 = base_ms + 10_000
+    ts_20 = base_ms + 20_000
+    ts_30 = base_ms + 30_000
+    ts_40 = base_ms + 40_000
+
+    # A@10 creates follow_up
+    {:ok, %{"entries" => [%{"entry_id" => e0_id, "disposition" => "created"}]}} =
+      TriageProductRuntime.record_group_triage_context("project-1", "agent-1", "imp-0", [
+        %{
+          "kind" => "follow_up",
+          "subject" => "Implicit follow_up",
+          "value" => "Wait round 1",
+          "confidence" => "explicit",
+          "next_check_at" => next_1,
+          "source_refs" => [ref_a],
+          "source_attribution" => [make_verified_attr(ref_a, ts_10, "U_ALICE")]
+        }
+      ])
+
+    # B@20 implicitly supersedes to [A@10, B@20] with watermark 20
+    imp_t1_cand = %{
+      "kind" => "follow_up",
+      "subject" => "Implicit follow_up",
+      "value" => "Wait round 2",
+      "confidence" => "explicit",
+      "next_check_at" => next_2,
+      "source_refs" => [ref_b],
+      "source_attribution" => [make_verified_attr(ref_b, ts_20, "U_ALICE")]
+    }
+
+    {:ok,
+     %{
+       "entries" => [
+         %{
+           "entry_id" => e1_id,
+           "disposition" => "superseded",
+           "superseded_entry_id" => ^e0_id
+         }
+       ]
+     }} =
+      TriageProductRuntime.record_group_triage_context("project-1", "agent-1", "imp-1", [
+        imp_t1_cand
+      ])
+
+    assert {:ok, [%{entry_id: ^e1_id, payload: e1_payload}]} =
+             TriageProductRuntime.list_context("project-1", entry_id: e1_id)
+
+    assert Enum.sort(e1_payload["source_refs"]) == Enum.sort([ref_a, ref_b])
+    assert e1_payload["evidence_at_ms"] == ts_20
+
+    # Consistent replay of B@20 stays noop duplicate
+    assert {:ok,
+            %{
+              "entries" => [
+                %{"entry_id" => ^e1_id, "state" => "active", "disposition" => "duplicate"}
+              ]
+            }} =
+             TriageProductRuntime.record_group_triage_context(
+               "project-1",
+               "agent-1",
+               "imp-1-dup",
+               [imp_t1_cand]
+             )
+
+    # Same-value reinforce with conflicting timestamp B@40 rolls back and never bumps watermark
+    assert {:error, :source_timestamp_conflict} =
+             TriageProductRuntime.record_group_triage_context(
+               "project-1",
+               "agent-1",
+               "imp-1-ts-conflict",
+               [
+                 %{
+                   "kind" => "follow_up",
+                   "subject" => "Implicit follow_up",
+                   "value" => "Wait round 2",
+                   "confidence" => "explicit",
+                   "next_check_at" => next_2,
+                   "source_refs" => [ref_b],
+                   "source_attribution" => [make_verified_attr(ref_b, ts_40, "U_ALICE")]
+                 }
+               ]
+             )
+
+    # Same-value reinforce with conflicting direct speaker also rolls back
+    assert {:error, :source_attribution_conflict} =
+             TriageProductRuntime.record_group_triage_context(
+               "project-1",
+               "agent-1",
+               "imp-1-actor-conflict",
+               [
+                 %{
+                   "kind" => "follow_up",
+                   "subject" => "Implicit follow_up",
+                   "value" => "Wait round 2",
+                   "confidence" => "explicit",
+                   "next_check_at" => next_2,
+                   "source_refs" => [ref_b],
+                   "source_attribution" => [make_verified_attr(ref_b, ts_20, "U_BOB")]
+                 }
+               ]
+             )
+
+    # Exact-hit [A@10, B@40] and [A@10, B@20 (U_BOB)] also roll back
+    assert {:error, :source_timestamp_conflict} =
+             TriageProductRuntime.record_group_triage_context(
+               "project-1",
+               "agent-1",
+               "imp-1-exact-ts-conflict",
+               [
+                 %{
+                   "kind" => "follow_up",
+                   "subject" => "Implicit follow_up",
+                   "value" => "Wait round 2",
+                   "confidence" => "explicit",
+                   "next_check_at" => next_2,
+                   "source_refs" => [ref_a, ref_b],
+                   "source_attribution" => [
+                     make_verified_attr(ref_a, ts_10, "U_ALICE"),
+                     make_verified_attr(ref_b, ts_40, "U_ALICE")
+                   ]
+                 }
+               ]
+             )
+
+    assert {:error, :source_attribution_conflict} =
+             TriageProductRuntime.record_group_triage_context(
+               "project-1",
+               "agent-1",
+               "imp-1-exact-actor-conflict",
+               [
+                 %{
+                   "kind" => "follow_up",
+                   "subject" => "Implicit follow_up",
+                   "value" => "Wait round 2",
+                   "confidence" => "explicit",
+                   "next_check_at" => next_2,
+                   "source_refs" => [ref_a, ref_b],
+                   "source_attribution" => [
+                     make_verified_attr(ref_a, ts_10, "U_ALICE"),
+                     make_verified_attr(ref_b, ts_20, "U_BOB")
+                   ]
+                 }
+               ]
+             )
+
+    # Persisted watermark is still ts_20, so legitimate C@30 implicit supersede succeeds
+    assert {:ok, [%{entry_id: ^e1_id, payload: persisted_payload}]} =
+             TriageProductRuntime.list_context("project-1", entry_id: e1_id)
+
+    assert persisted_payload["evidence_at_ms"] == ts_20
+
+    assert {:ok,
+            %{
+              "entries" => [
+                %{
+                  "entry_id" => e2_id,
+                  "state" => "active",
+                  "disposition" => "superseded",
+                  "superseded_entry_id" => ^e1_id
+                }
+              ]
+            }} =
+             TriageProductRuntime.record_group_triage_context("project-1", "agent-1", "imp-2", [
+               %{
+                 "kind" => "follow_up",
+                 "subject" => "Implicit follow_up",
+                 "value" => "Wait round 3",
+                 "confidence" => "explicit",
+                 "next_check_at" => next_3,
+                 "source_refs" => [ref_c],
+                 "source_attribution" => [make_verified_attr(ref_c, ts_30, "U_ALICE")]
+               }
+             ])
+
+    assert {:ok, [%{entry_id: ^e2_id, payload: e2_payload}]} =
+             TriageProductRuntime.list_context("project-1", entry_id: e2_id)
+
+    assert Enum.sort(e2_payload["source_refs"]) == Enum.sort([ref_a, ref_b, ref_c])
+    assert e2_payload["evidence_at_ms"] == ts_30
+  end
+
+  test "follow_up cross-batch supersede replay rejects inherited old refs and unverified timestamps while allowing exact replay" do
+    base_ms = 1_760_000_000_000
+    next_1 = "2027-01-02T01:00:00Z"
+    next_2 = "2027-01-02T02:00:00Z"
+
+    ref_a = "https://acme.slack.com/archives/C01ENG003/p1760000010000000"
+    ref_b = "https://ci.example.test/runs/replay-b"
+    ts_10 = base_ms + 10_000
+    ts_20 = base_ms + 20_000
+    ts_40 = base_ms + 40_000
+
+    {:ok, %{"entries" => [%{"entry_id" => e0_id, "disposition" => "created"}]}} =
+      TriageProductRuntime.record_group_triage_context("project-1", "agent-1", "rep-0", [
+        %{
+          "kind" => "follow_up",
+          "subject" => "Replay gate topic",
+          "value" => "Round 1",
+          "confidence" => "explicit",
+          "next_check_at" => next_1,
+          "source_refs" => [ref_a],
+          "source_attribution" => [make_verified_attr(ref_a, ts_10, "U_ALICE")]
+        }
+      ])
+
+    {:ok,
+     %{
+       "entries" => [
+         %{
+           "entry_id" => e1_id,
+           "state" => "active",
+           "disposition" => "superseded",
+           "superseded_entry_id" => ^e0_id
+         }
+       ]
+     }} =
+      TriageProductRuntime.record_group_triage_context("project-1", "agent-1", "rep-1", [
+        %{
+          "kind" => "follow_up",
+          "subject" => "Replay gate topic",
+          "value" => "Round 2",
+          "confidence" => "explicit",
+          "next_check_at" => next_2,
+          "supersedes_entry_id" => e0_id,
+          "source_refs" => [ref_b],
+          "source_attribution" => [make_verified_attr(ref_b, ts_20, "U_ALICE")]
+        }
+      ])
+
+    # Stale subset with only inherited old ref [A@10] must return stale_ignored, never duplicate
+    assert {:ok,
+            %{
+              "entries" => [
+                %{
+                  "entry_id" => ^e1_id,
+                  "state" => "ignored",
+                  "disposition" => "stale_ignored"
+                }
+              ]
+            }} =
+             TriageProductRuntime.record_group_triage_context(
+               "project-1",
+               "agent-1",
+               "rep-stale-old-ref",
+               [
+                 %{
+                   "kind" => "follow_up",
+                   "subject" => "Replay gate topic",
+                   "value" => "Round 2",
+                   "confidence" => "explicit",
+                   "next_check_at" => next_2,
+                   "supersedes_entry_id" => e0_id,
+                   "source_refs" => [ref_a],
+                   "source_attribution" => [make_verified_attr(ref_a, ts_10, "U_ALICE")]
+                 }
+               ]
+             )
+
+    # Unverified timestamp on [B] must also return stale_ignored
+    assert {:ok,
+            %{
+              "entries" => [
+                %{
+                  "entry_id" => ^e1_id,
+                  "state" => "ignored",
+                  "disposition" => "stale_ignored"
+                }
+              ]
+            }} =
+             TriageProductRuntime.record_group_triage_context(
+               "project-1",
+               "agent-1",
+               "rep-unverified",
+               [
+                 %{
+                   "kind" => "follow_up",
+                   "subject" => "Replay gate topic",
+                   "value" => "Round 2",
+                   "confidence" => "explicit",
+                   "next_check_at" => next_2,
+                   "supersedes_entry_id" => e0_id,
+                   "source_refs" => [ref_b]
+                 }
+               ]
+             )
+
+    # Full merged ref set [A, B] matching e1_id's stored evidence_key without verified timestamps
+    # must also go through replay gating and return stale_ignored (never exact-hit duplicate)
+    assert {:ok,
+            %{
+              "entries" => [
+                %{
+                  "entry_id" => ^e1_id,
+                  "state" => "ignored",
+                  "disposition" => "stale_ignored"
+                }
+              ]
+            }} =
+             TriageProductRuntime.record_group_triage_context(
+               "project-1",
+               "agent-1",
+               "rep-full-exact-unverified",
+               [
+                 %{
+                   "kind" => "follow_up",
+                   "subject" => "Replay gate topic",
+                   "value" => "Round 2",
+                   "confidence" => "explicit",
+                   "next_check_at" => next_2,
+                   "supersedes_entry_id" => e0_id,
+                   "source_refs" => [ref_a, ref_b]
+                 }
+               ]
+             )
+
+    # Exact replay [B@20] stays idempotent duplicate
+    assert {:ok,
+            %{
+              "entries" => [
+                %{"entry_id" => ^e1_id, "state" => "active", "disposition" => "duplicate"}
+              ]
+            }} =
+             TriageProductRuntime.record_group_triage_context(
+               "project-1",
+               "agent-1",
+               "rep-exact",
+               [
+                 %{
+                   "kind" => "follow_up",
+                   "subject" => "Replay gate topic",
+                   "value" => "Round 2",
+                   "confidence" => "explicit",
+                   "next_check_at" => next_2,
+                   "supersedes_entry_id" => e0_id,
+                   "source_refs" => [ref_b],
+                   "source_attribution" => [make_verified_attr(ref_b, ts_20, "U_ALICE")]
+                 }
+               ]
+             )
+
+    # Replay with conflicting timestamp [B@40] rolls back :source_timestamp_conflict
+    assert {:error, :source_timestamp_conflict} =
+             TriageProductRuntime.record_group_triage_context(
+               "project-1",
+               "agent-1",
+               "rep-conflict",
+               [
+                 %{
+                   "kind" => "follow_up",
+                   "subject" => "Replay gate topic",
+                   "value" => "Round 2",
+                   "confidence" => "explicit",
+                   "next_check_at" => next_2,
+                   "supersedes_entry_id" => e0_id,
+                   "source_refs" => [ref_b],
+                   "source_attribution" => [make_verified_attr(ref_b, ts_40, "U_ALICE")]
+                 }
+               ]
+             )
+  end
+
+  test "follow_up dual supersede into occupied follow_up slot does not leak decision refs while preserving active follow_up refs" do
+    base_ms = 1_760_000_000_000
+    next_1 = "2027-01-02T01:00:00Z"
+    next_2 = "2027-01-02T02:00:00Z"
+
+    dec_dual_ref = "https://ci.example.test/runs/dec-dual-no-leak"
+    fu_dual_active_ref = "telegram://con_tg/-1001/99"
+    dual_new_ref = "https://ci.example.test/runs/dual-new"
+
+    {:ok, %{"entries" => [%{"entry_id" => dec_dual_id}]}} =
+      TriageProductRuntime.record_group_triage_context("project-1", "agent-1", "dual-1", [
+        %{
+          "kind" => "decision",
+          "subject" => "Old decision dual",
+          "value" => "Old rule",
+          "confidence" => "explicit",
+          "source_refs" => [dec_dual_ref],
+          "source_attribution" => [
+            make_verified_attr(dec_dual_ref, base_ms + 200_000, "router:a")
+          ]
+        }
+      ])
+
+    {:ok, %{"entries" => [%{"entry_id" => fu_dual_active_id}]}} =
+      TriageProductRuntime.record_group_triage_context("project-1", "agent-1", "dual-2", [
+        %{
+          "kind" => "follow_up",
+          "subject" => "Dual dest follow_up",
+          "value" => "Tracking v1",
+          "confidence" => "explicit",
+          "next_check_at" => next_1,
+          "source_refs" => [fu_dual_active_ref],
+          "source_attribution" => [
+            make_verified_attr(fu_dual_active_ref, base_ms + 201_000, "router:a")
+          ]
+        }
+      ])
+
+    {:ok,
+     %{
+       "entries" => [
+         %{
+           "entry_id" => dual_res_id,
+           "disposition" => "superseded",
+           "superseded_entry_ids" => [^dec_dual_id, ^fu_dual_active_id]
+         }
+       ]
+     }} =
+      TriageProductRuntime.record_group_triage_context("project-1", "agent-1", "dual-3", [
+        %{
+          "kind" => "follow_up",
+          "subject" => "Dual dest follow_up",
+          "value" => "Tracking v2",
+          "confidence" => "explicit",
+          "next_check_at" => next_2,
+          "supersedes_entry_id" => dec_dual_id,
+          "source_refs" => [dual_new_ref],
+          "source_attribution" => [
+            make_verified_attr(dual_new_ref, base_ms + 205_000, "router:a")
+          ]
+        }
+      ])
+
+    assert {:ok, [%{entry_id: ^dual_res_id, payload: dual_payload}]} =
+             TriageProductRuntime.list_context("project-1", entry_id: dual_res_id)
+
+    assert Enum.sort(dual_payload["source_refs"]) ==
+             Enum.sort([fu_dual_active_ref, dual_new_ref])
+
+    refute dec_dual_ref in dual_payload["source_refs"]
+  end
+
+  test "follow_up supersede 3-tier priority eviction keeps Tier 0 and Tier 1 anchors plus newest Tier 2 refs up to 20" do
+    base_ms = 1_760_000_000_000
+    next_1 = "2027-01-02T01:00:00Z"
+    next_2 = "2027-01-02T02:00:00Z"
+    next_3 = "2027-01-02T03:00:00Z"
+
+    tier0_refs = [
+      {"slack://imc1/C1/1760000300.000000", base_ms + 300_000},
+      {"feishu://imc1/oc_1/om_t0", base_ms + 301_000},
+      {"lark://imc1/oc_1/om_t0", base_ms + 302_000},
+      {"telegram://con_tg/-1001/303", base_ms + 303_000},
+      {"qq://imc1/g1/m304", base_ms + 304_000},
+      {"weixin://imc1/g1/m305", base_ms + 305_000},
+      {"https://acme.slack.com/archives/C01ENG009/p1760000306000000", base_ms + 306_000}
+    ]
+
+    tier1_refs = [
+      {"internal:cnv1_t1/msg1_a", base_ms + 307_000},
+      {"internal:cnv1_t1/msg1_b", base_ms + 308_000}
+    ]
+
+    query_only_archives_ref = "https://ci.example.test/runs/0?redirect=/archives/C01/p1"
+
+    {:ok, %{"entries" => [%{"entry_id" => tier_id}]}} =
+      TriageProductRuntime.record_group_triage_context("project-1", "agent-1", "tier-0", [
+        %{
+          "kind" => "follow_up",
+          "subject" => "Tier eviction test",
+          "value" => "Seed anchors",
+          "confidence" => "explicit",
+          "next_check_at" => next_1,
+          "source_refs" =>
+            Enum.map(tier0_refs ++ tier1_refs, &elem(&1, 0)) ++ [query_only_archives_ref],
+          "source_attribution" =>
+            Enum.map(tier0_refs ++ tier1_refs, fn {r, ts} ->
+              make_verified_attr(r, ts, "router:a")
+            end) ++
+              [make_verified_attr(query_only_archives_ref, base_ms + 309_000, "router:a")]
+        }
+      ])
+
+    # Add 12 CI refs across 2 rounds (total 22 > 20): 7 Tier 0 + 2 Tier 1 + 11 newest Tier 2 kept;
+    # query_only_archives_ref (oldest Tier 2) and ci-tier-1 (2nd oldest Tier 2) must be evicted.
+    round1_cis =
+      for i <- 1..6,
+          do: {"https://ci.example.test/runs/tier-#{i}", base_ms + 310_000 + i * 1_000}
+
+    round2_cis =
+      for i <- 7..12,
+          do: {"https://ci.example.test/runs/tier-#{i}", base_ms + 320_000 + i * 1_000}
+
+    {:ok, %{"entries" => [%{"entry_id" => tier_id_1, "disposition" => "superseded"}]}} =
+      TriageProductRuntime.record_group_triage_context("project-1", "agent-1", "tier-1", [
+        %{
+          "kind" => "follow_up",
+          "subject" => "Tier eviction test",
+          "value" => "Round 1",
+          "confidence" => "explicit",
+          "next_check_at" => next_2,
+          "supersedes_entry_id" => tier_id,
+          "source_refs" => Enum.map(round1_cis, &elem(&1, 0)),
+          "source_attribution" =>
+            Enum.map(round1_cis, fn {r, ts} -> make_verified_attr(r, ts, "router:a") end)
+        }
+      ])
+
+    {:ok, %{"entries" => [%{"entry_id" => tier_id_2, "disposition" => "superseded"}]}} =
+      TriageProductRuntime.record_group_triage_context("project-1", "agent-1", "tier-2", [
+        %{
+          "kind" => "follow_up",
+          "subject" => "Tier eviction test",
+          "value" => "Round 2",
+          "confidence" => "explicit",
+          "next_check_at" => next_3,
+          "supersedes_entry_id" => tier_id_1,
+          "source_refs" => Enum.map(round2_cis, &elem(&1, 0)),
+          "source_attribution" =>
+            Enum.map(round2_cis, fn {r, ts} -> make_verified_attr(r, ts, "router:a") end)
+        }
+      ])
+
+    assert {:ok, [%{entry_id: ^tier_id_2, payload: tier_payload}]} =
+             TriageProductRuntime.list_context("project-1", entry_id: tier_id_2)
+
+    assert length(tier_payload["source_refs"]) == 20
+    assert length(tier_payload["source_attribution"]) == 20
+
+    for {ref, _} <- tier0_refs ++ tier1_refs do
+      assert ref in tier_payload["source_refs"]
+    end
+
+    refute query_only_archives_ref in tier_payload["source_refs"]
+    refute "https://ci.example.test/runs/tier-1" in tier_payload["source_refs"]
+
+    for i <- 2..12 do
+      assert "https://ci.example.test/runs/tier-#{i}" in tier_payload["source_refs"]
+    end
+  end
+
+  test "follow_up multi-merge into same occupied slot tracks per-superseded-row evidence_key and gates retired-target exact hits" do
+    base_ms = 1_760_000_000_000
+    next_1 = "2027-01-02T01:00:00Z"
+    next_2 = "2027-01-02T02:00:00Z"
+
+    anchor_a = "feishu://imc1/oc_1/om_multi_a"
+    anchor_b = "feishu://imc1/oc_1/om_multi_b"
+    anchor_d = "slack://imc1/C01ENG010/1760000012.000000"
+    ref_x = "https://ci.example.test/runs/multi-x"
+    ref_y = "https://ci.example.test/runs/multi-y"
+
+    ts_10 = base_ms + 10_000
+    ts_12 = base_ms + 12_000
+    ts_15 = base_ms + 15_000
+    ts_20 = base_ms + 20_000
+    ts_30 = base_ms + 30_000
+
+    {:ok, %{"entries" => [%{"entry_id" => id_a}, %{"entry_id" => id_b}, %{"entry_id" => id_d}]}} =
+      TriageProductRuntime.record_group_triage_context("project-1", "agent-1", "multi-seed", [
+        %{
+          "kind" => "follow_up",
+          "subject" => "Multi merge source A",
+          "value" => "Old pending A",
+          "confidence" => "explicit",
+          "next_check_at" => next_1,
+          "source_refs" => [anchor_a],
+          "source_attribution" => [make_verified_attr(anchor_a, ts_10, "router:a")]
+        },
+        %{
+          "kind" => "follow_up",
+          "subject" => "Multi merge source B",
+          "value" => "Old pending B",
+          "confidence" => "explicit",
+          "next_check_at" => next_1,
+          "source_refs" => [anchor_b],
+          "source_attribution" => [make_verified_attr(anchor_b, ts_15, "router:a")]
+        },
+        %{
+          "kind" => "follow_up",
+          "subject" => "Multi merge dest D",
+          "value" => "Shared dest follow-up",
+          "confidence" => "explicit",
+          "next_check_at" => next_2,
+          "source_refs" => [anchor_d],
+          "source_attribution" => [make_verified_attr(anchor_d, ts_12, "U_ALICE")]
+        }
+      ])
+
+    # Merge 1: A + X@20 -> D
+    assert {:ok,
+            %{
+              "entries" => [
+                %{
+                  "entry_id" => ^id_d,
+                  "state" => "active",
+                  "disposition" => "reinforced",
+                  "superseded_entry_id" => ^id_a
+                }
+              ]
+            }} =
+             TriageProductRuntime.record_group_triage_context(
+               "project-1",
+               "agent-1",
+               "multi-merge-a",
+               [
+                 %{
+                   "kind" => "follow_up",
+                   "subject" => "Multi merge dest D",
+                   "value" => "Shared dest follow-up",
+                   "confidence" => "explicit",
+                   "next_check_at" => next_2,
+                   "supersedes_entry_id" => id_a,
+                   "source_refs" => [ref_x],
+                   "source_attribution" => [make_verified_attr(ref_x, ts_20, "router:a")]
+                 }
+               ]
+             )
+
+    # Merge 2: B + Y@30 -> D
+    assert {:ok,
+            %{
+              "entries" => [
+                %{
+                  "entry_id" => ^id_d,
+                  "state" => "active",
+                  "disposition" => "reinforced",
+                  "superseded_entry_id" => ^id_b
+                }
+              ]
+            }} =
+             TriageProductRuntime.record_group_triage_context(
+               "project-1",
+               "agent-1",
+               "multi-merge-b",
+               [
+                 %{
+                   "kind" => "follow_up",
+                   "subject" => "Multi merge dest D",
+                   "value" => "Shared dest follow-up",
+                   "confidence" => "explicit",
+                   "next_check_at" => next_2,
+                   "supersedes_entry_id" => id_b,
+                   "source_refs" => [ref_y],
+                   "source_attribution" => [make_verified_attr(ref_y, ts_30, "router:a")]
+                 }
+               ]
+             )
+
+    assert {:ok, [%{entry_id: ^id_d, payload: d_payload}]} =
+             TriageProductRuntime.list_context("project-1", entry_id: id_d)
+
+    full_d_refs = d_payload["source_refs"]
+    assert Enum.sort(full_d_refs) == Enum.sort([anchor_a, anchor_b, anchor_d, ref_x, ref_y])
+
+    # Cross-batch replay of (A, [X@20]) returns duplicate
+    assert {:ok,
+            %{
+              "entries" => [
+                %{"entry_id" => ^id_d, "state" => "active", "disposition" => "duplicate"}
+              ]
+            }} =
+             TriageProductRuntime.record_group_triage_context(
+               "project-1",
+               "agent-1",
+               "multi-replay-a",
+               [
+                 %{
+                   "kind" => "follow_up",
+                   "subject" => "Multi merge dest D",
+                   "value" => "Shared dest follow-up",
+                   "confidence" => "explicit",
+                   "next_check_at" => next_2,
+                   "supersedes_entry_id" => id_a,
+                   "source_refs" => [ref_x],
+                   "source_attribution" => [make_verified_attr(ref_x, ts_20, "router:a")]
+                 }
+               ]
+             )
+
+    # Cross-batch replay of (B, [Y@30]) returns duplicate
+    assert {:ok,
+            %{
+              "entries" => [
+                %{"entry_id" => ^id_d, "state" => "active", "disposition" => "duplicate"}
+              ]
+            }} =
+             TriageProductRuntime.record_group_triage_context(
+               "project-1",
+               "agent-1",
+               "multi-replay-b",
+               [
+                 %{
+                   "kind" => "follow_up",
+                   "subject" => "Multi merge dest D",
+                   "value" => "Shared dest follow-up",
+                   "confidence" => "explicit",
+                   "next_check_at" => next_2,
+                   "supersedes_entry_id" => id_b,
+                   "source_refs" => [ref_y],
+                   "source_attribution" => [make_verified_attr(ref_y, ts_30, "router:a")]
+                 }
+               ]
+             )
+
+    # Mismatched (A, [Y@30]) returns stale_ignored
+    assert {:ok,
+            %{
+              "entries" => [
+                %{"entry_id" => ^id_d, "state" => "ignored", "disposition" => "stale_ignored"}
+              ]
+            }} =
+             TriageProductRuntime.record_group_triage_context(
+               "project-1",
+               "agent-1",
+               "multi-mismatch-a-y",
+               [
+                 %{
+                   "kind" => "follow_up",
+                   "subject" => "Multi merge dest D",
+                   "value" => "Shared dest follow-up",
+                   "confidence" => "explicit",
+                   "next_check_at" => next_2,
+                   "supersedes_entry_id" => id_a,
+                   "source_refs" => [ref_y],
+                   "source_attribution" => [make_verified_attr(ref_y, ts_30, "router:a")]
+                 }
+               ]
+             )
+
+    # Retired target A + full D source_refs without verified timestamps returns stale_ignored
+    assert {:ok,
+            %{
+              "entries" => [
+                %{"entry_id" => ^id_d, "state" => "ignored", "disposition" => "stale_ignored"}
+              ]
+            }} =
+             TriageProductRuntime.record_group_triage_context(
+               "project-1",
+               "agent-1",
+               "multi-full-unverified",
+               [
+                 %{
+                   "kind" => "follow_up",
+                   "subject" => "Multi merge dest D",
+                   "value" => "Shared dest follow-up",
+                   "confidence" => "explicit",
+                   "next_check_at" => next_2,
+                   "supersedes_entry_id" => id_a,
+                   "source_refs" => full_d_refs
+                 }
+               ]
+             )
+
+    # Retired target A + exact stored evidence_key refs ([anchor_d]) without verified timestamps
+    # must NOT bypass replay gating via exact-hit branch
+    assert {:ok,
+            %{
+              "entries" => [
+                %{"entry_id" => ^id_d, "state" => "ignored", "disposition" => "stale_ignored"}
+              ]
+            }} =
+             TriageProductRuntime.record_group_triage_context(
+               "project-1",
+               "agent-1",
+               "multi-exact-unverified",
+               [
+                 %{
+                   "kind" => "follow_up",
+                   "subject" => "Multi merge dest D",
+                   "value" => "Shared dest follow-up",
+                   "confidence" => "explicit",
+                   "next_check_at" => next_2,
+                   "supersedes_entry_id" => id_a,
+                   "source_refs" => [anchor_d]
+                 }
+               ]
+             )
+  end
+
+  test "follow_up same-subject same-value reinforce upgrades synthetic attribution to verified and unblocks implicit supersede" do
+    base_ms = 1_760_000_000_000
+    next_1 = "2027-01-02T01:00:00Z"
+    next_2 = "2027-01-02T02:00:00Z"
+
+    ref_v = "slack://imc1/C01ENG011/1760000010.000000"
+    ref_u = "https://ci.example.test/runs/synth-u"
+    ref_w = "https://ci.example.test/runs/after-upgrade-w"
+    ts_10 = base_ms + 10_000
+    ts_20 = base_ms + 20_000
+    ts_30 = base_ms + 30_000
+
+    synthetic_u_attr = %{
+      "source_ref" => ref_u,
+      "actor_id" => "router:a",
+      "message_ts" => ts_10 |> DateTime.from_unix!(:millisecond) |> DateTime.to_iso8601(),
+      "sent_at_synthetic" => true
+    }
+
+    {:ok, %{"entries" => [%{"entry_id" => e0_id, "disposition" => "created"}]}} =
+      TriageProductRuntime.record_group_triage_context("project-1", "agent-1", "upg-0", [
+        %{
+          "kind" => "follow_up",
+          "subject" => "Synthetic attribution follow_up",
+          "value" => "Waiting on check",
+          "confidence" => "explicit",
+          "next_check_at" => next_1,
+          "follow_up_basis" => "agent_owned",
+          "source_refs" => [ref_v, ref_u],
+          "source_attribution" => [make_verified_attr(ref_v, ts_10, "U_ALICE"), synthetic_u_attr]
+        }
+      ])
+
+    # Implicit supersede is initially blocked because ref_u has sent_at_synthetic: true
+    assert {:ok,
+            %{
+              "entries" => [
+                %{"entry_id" => ^e0_id, "state" => "ignored", "disposition" => "stale_ignored"}
+              ]
+            }} =
+             TriageProductRuntime.record_group_triage_context(
+               "project-1",
+               "agent-1",
+               "upg-blocked",
+               [
+                 %{
+                   "kind" => "follow_up",
+                   "subject" => "Synthetic attribution follow_up",
+                   "value" => "Blocked before upgrade",
+                   "confidence" => "explicit",
+                   "next_check_at" => next_2,
+                   "follow_up_basis" => "agent_owned",
+                   "source_refs" => [ref_w],
+                   "source_attribution" => [make_verified_attr(ref_w, ts_30, "U_ALICE")]
+                 }
+               ]
+             )
+
+    # Same-subject same-value with supersedes_entry_id: e0_id upgrades ref_u to verified U@20
+    upgrade_cand = %{
+      "kind" => "follow_up",
+      "subject" => "Synthetic attribution follow_up",
+      "value" => "Waiting on check",
+      "confidence" => "explicit",
+      "next_check_at" => next_1,
+      "follow_up_basis" => "agent_owned",
+      "supersedes_entry_id" => e0_id,
+      "source_refs" => [ref_u],
+      "source_attribution" => [make_verified_attr(ref_u, ts_20, "U_ALICE")]
+    }
+
+    assert {:ok,
+            %{
+              "entries" => [
+                %{"entry_id" => ^e0_id, "state" => "active", "disposition" => "reinforced"}
+              ]
+            }} =
+             TriageProductRuntime.record_group_triage_context(
+               "project-1",
+               "agent-1",
+               "upg-reinforce",
+               [upgrade_cand]
+             )
+
+    assert {:ok, [%{entry_id: ^e0_id, payload: upgraded_payload}]} =
+             TriageProductRuntime.list_context("project-1", entry_id: e0_id)
+
+    assert upgraded_payload["evidence_at_ms"] == ts_20
+    assert upgraded_payload["evidence_ts_explicit"] == true
+    assert upgraded_payload["last_obligation_id"] == "group-triage:upg-reinforce"
+
+    u_attr = Enum.find(upgraded_payload["source_attribution"], &(&1["source_ref"] == ref_u))
+    assert u_attr["ts_verified"] == true
+    assert u_attr["sent_at_synthetic"] == nil
+    assert u_attr["actor_id"] == "U_ALICE"
+
+    # Replaying the exact same request returns duplicate with no DB write
+    assert {:ok,
+            %{
+              "entries" => [
+                %{"entry_id" => ^e0_id, "state" => "active", "disposition" => "duplicate"}
+              ]
+            }} =
+             TriageProductRuntime.record_group_triage_context(
+               "project-1",
+               "agent-1",
+               "upg-replay",
+               [upgrade_cand]
+             )
+
+    assert {:ok, [%{entry_id: ^e0_id, payload: after_replay_payload}]} =
+             TriageProductRuntime.list_context("project-1", entry_id: e0_id)
+
+    assert after_replay_payload["last_obligation_id"] == "group-triage:upg-reinforce"
+
+    # Subsequent implicit supersede without supersedes_entry_id now succeeds with [W@30]
+    assert {:ok,
+            %{
+              "entries" => [
+                %{
+                  "entry_id" => e1_id,
+                  "state" => "active",
+                  "disposition" => "superseded",
+                  "superseded_entry_id" => ^e0_id
+                }
+              ]
+            }} =
+             TriageProductRuntime.record_group_triage_context(
+               "project-1",
+               "agent-1",
+               "upg-implicit-ok",
+               [
+                 %{
+                   "kind" => "follow_up",
+                   "subject" => "Synthetic attribution follow_up",
+                   "value" => "Advanced after attribution repair",
+                   "confidence" => "explicit",
+                   "next_check_at" => next_2,
+                   "follow_up_basis" => "agent_owned",
+                   "source_refs" => [ref_w],
+                   "source_attribution" => [make_verified_attr(ref_w, ts_30, "U_ALICE")]
+                 }
+               ]
+             )
+
+    assert {:ok, [%{entry_id: ^e1_id, payload: e1_payload}]} =
+             TriageProductRuntime.list_context("project-1", entry_id: e1_id)
+
+    assert Enum.sort(e1_payload["source_refs"]) == Enum.sort([ref_v, ref_u, ref_w])
+    assert e1_payload["evidence_at_ms"] == ts_30
+  end
+
+  test "cross-kind decision supersede into occupied same-value follow_up enforces conflict checks and does not carry decision refs" do
+    base_ms = 1_760_000_000_000
+    next_1 = "2027-01-02T01:00:00Z"
+    next_2 = "2027-01-02T02:00:00Z"
+
+    dec_ref = "https://ci.example.test/runs/xkind-dec-ref"
+    ref_x = "slack://imc1/C01ENG012/1760000020.000000"
+    ref_y = "https://ci.example.test/runs/xkind-y"
+    ref_c = "https://ci.example.test/runs/xkind-c"
+
+    ts_10 = base_ms + 10_000
+    ts_20 = base_ms + 20_000
+    ts_25 = base_ms + 25_000
+    ts_30 = base_ms + 30_000
+    ts_40 = base_ms + 40_000
+
+    {:ok, %{"entries" => [%{"entry_id" => dec_id}, %{"entry_id" => fu_id}]}} =
+      TriageProductRuntime.record_group_triage_context("project-1", "agent-1", "xkind-seed", [
+        %{
+          "kind" => "decision",
+          "subject" => "Old cross-kind decision",
+          "value" => "Old decision value",
+          "confidence" => "explicit",
+          "source_refs" => [dec_ref],
+          "source_attribution" => [make_verified_attr(dec_ref, ts_10, "U_ALICE")]
+        },
+        %{
+          "kind" => "follow_up",
+          "subject" => "Occupied same-value follow_up",
+          "value" => "Shared tracking state",
+          "confidence" => "explicit",
+          "next_check_at" => next_1,
+          "source_refs" => [ref_x],
+          "source_attribution" => [make_verified_attr(ref_x, ts_20, "U_ALICE")]
+        }
+      ])
+
+    # Conflicting timestamp [X@40] against occupied follow_up [X@20] rolls back atomically
+    assert {:error, :source_timestamp_conflict} =
+             TriageProductRuntime.record_group_triage_context(
+               "project-1",
+               "agent-1",
+               "xkind-conflict",
+               [
+                 %{
+                   "kind" => "follow_up",
+                   "subject" => "Occupied same-value follow_up",
+                   "value" => "Shared tracking state",
+                   "confidence" => "explicit",
+                   "next_check_at" => next_1,
+                   "supersedes_entry_id" => dec_id,
+                   "source_refs" => [ref_x],
+                   "source_attribution" => [make_verified_attr(ref_x, ts_40, "U_ALICE")]
+                 }
+               ]
+             )
+
+    # Both decision and follow_up remain intact; follow_up watermark stays 20
+    assert {:ok, active_after_conflict} =
+             TriageProductRuntime.list_active_context("project-1", entry_ids: [dec_id, fu_id])
+
+    assert Enum.sort(Enum.map(active_after_conflict, & &1.entry_id)) ==
+             Enum.sort([dec_id, fu_id])
+
+    fu_after_conflict = Enum.find(active_after_conflict, &(&1.entry_id == fu_id))
+    assert fu_after_conflict.payload["evidence_at_ms"] == ts_20
+    assert fu_after_conflict.payload["source_refs"] == [ref_x]
+
+    # Non-conflicting cross-kind same-value supersede keeps follow_up refs without leaking decision ref
+    assert {:ok,
+            %{
+              "entries" => [
+                %{
+                  "entry_id" => ^fu_id,
+                  "state" => "active",
+                  "disposition" => "reinforced",
+                  "superseded_entry_id" => ^dec_id
+                }
+              ]
+            }} =
+             TriageProductRuntime.record_group_triage_context(
+               "project-1",
+               "agent-1",
+               "xkind-ok",
+               [
+                 %{
+                   "kind" => "follow_up",
+                   "subject" => "Occupied same-value follow_up",
+                   "value" => "Shared tracking state",
+                   "confidence" => "explicit",
+                   "next_check_at" => next_1,
+                   "supersedes_entry_id" => dec_id,
+                   "source_refs" => [ref_y],
+                   "source_attribution" => [make_verified_attr(ref_y, ts_25, "U_ALICE")]
+                 }
+               ]
+             )
+
+    assert {:ok, [%{entry_id: ^fu_id, payload: fu_after_merge}]} =
+             TriageProductRuntime.list_context("project-1", entry_id: fu_id)
+
+    assert Enum.sort(fu_after_merge["source_refs"]) == Enum.sort([ref_x, ref_y])
+    refute dec_ref in fu_after_merge["source_refs"]
+    assert fu_after_merge["evidence_at_ms"] == ts_25
+
+    # Replaying the cross-kind supersede stays idempotent duplicate
+    assert {:ok,
+            %{
+              "entries" => [
+                %{"entry_id" => ^fu_id, "state" => "active", "disposition" => "duplicate"}
+              ]
+            }} =
+             TriageProductRuntime.record_group_triage_context(
+               "project-1",
+               "agent-1",
+               "xkind-replay",
+               [
+                 %{
+                   "kind" => "follow_up",
+                   "subject" => "Occupied same-value follow_up",
+                   "value" => "Shared tracking state",
+                   "confidence" => "explicit",
+                   "next_check_at" => next_1,
+                   "supersedes_entry_id" => dec_id,
+                   "source_refs" => [ref_y],
+                   "source_attribution" => [make_verified_attr(ref_y, ts_25, "U_ALICE")]
+                 }
+               ]
+             )
+
+    # Subsequent implicit supersede with [C@30] succeeds (confirming X@40 never poisoned watermark)
+    assert {:ok,
+            %{
+              "entries" => [
+                %{
+                  "entry_id" => fu_next_id,
+                  "state" => "active",
+                  "disposition" => "superseded",
+                  "superseded_entry_id" => ^fu_id
+                }
+              ]
+            }} =
+             TriageProductRuntime.record_group_triage_context(
+               "project-1",
+               "agent-1",
+               "xkind-after-c",
+               [
+                 %{
+                   "kind" => "follow_up",
+                   "subject" => "Occupied same-value follow_up",
+                   "value" => "Next stage",
+                   "confidence" => "explicit",
+                   "next_check_at" => next_2,
+                   "source_refs" => [ref_c],
+                   "source_attribution" => [make_verified_attr(ref_c, ts_30, "U_ALICE")]
+                 }
+               ]
+             )
+
+    assert {:ok, [%{entry_id: ^fu_next_id, payload: fu_next_payload}]} =
+             TriageProductRuntime.list_context("project-1", entry_id: fu_next_id)
+
+    assert Enum.sort(fu_next_payload["source_refs"]) == Enum.sort([ref_x, ref_y, ref_c])
+    assert fu_next_payload["evidence_at_ms"] == ts_30
+  end
+
+  test "follow_up full-ref and single-ref synthetic upgrades reinforce cleanly and unsorted verified multi-ref replay is zero-write duplicate" do
+    base_ms = 1_760_000_000_000
+    next_1 = "2027-01-02T01:00:00Z"
+    next_2 = "2027-01-02T02:00:00Z"
+
+    ts_10 = base_ms + 10_000
+    ts_20 = base_ms + 20_000
+    ts_30 = base_ms + 30_000
+
+    synthetic_attr = fn ref ->
+      %{
+        "source_ref" => ref,
+        "actor_id" => "router:a",
+        "message_ts" => ts_10 |> DateTime.from_unix!(:millisecond) |> DateTime.to_iso8601(),
+        "sent_at_synthetic" => true
+      }
+    end
+
+    # 1. Full ref-set [V@10, U(synthetic)] upgraded via full [V@10, U@20] without and with supersedes_entry_id
+    for {tag, with_sup?} <- [{"nosup", false}, {"withsup", true}] do
+      ref_v = "slack://imc1/C01ENG020/1760000010.00000#{if with_sup?, do: "2", else: "1"}"
+      ref_u = "https://ci.example.test/runs/full-upg-u-#{tag}"
+      ref_w = "https://ci.example.test/runs/full-upg-w-#{tag}"
+      subject = "Full ref synthetic upgrade #{tag}"
+
+      {:ok, %{"entries" => [%{"entry_id" => e0_id, "disposition" => "created"}]}} =
+        TriageProductRuntime.record_group_triage_context(
+          "project-1",
+          "agent-1",
+          "full-upg-seed-#{tag}",
+          [
+            %{
+              "kind" => "follow_up",
+              "subject" => subject,
+              "value" => "Pending full ref repair",
+              "confidence" => "explicit",
+              "next_check_at" => next_1,
+              "follow_up_basis" => "agent_owned",
+              "source_refs" => [ref_v, ref_u],
+              "source_attribution" => [
+                make_verified_attr(ref_v, ts_10, "U_ALICE"),
+                synthetic_attr.(ref_u)
+              ]
+            }
+          ]
+        )
+
+      full_upgrade_cand =
+        %{
+          "kind" => "follow_up",
+          "subject" => subject,
+          "value" => "Pending full ref repair",
+          "confidence" => "explicit",
+          "next_check_at" => next_1,
+          "follow_up_basis" => "agent_owned",
+          "source_refs" => [ref_v, ref_u],
+          "source_attribution" => [
+            make_verified_attr(ref_v, ts_10, "U_ALICE"),
+            make_verified_attr(ref_u, ts_20, "U_ALICE")
+          ]
+        }
+        |> then(&if(with_sup?, do: Map.put(&1, "supersedes_entry_id", e0_id), else: &1))
+
+      assert {:ok,
+              %{
+                "entries" => [
+                  %{"entry_id" => ^e0_id, "state" => "active", "disposition" => "reinforced"}
+                ]
+              }} =
+               TriageProductRuntime.record_group_triage_context(
+                 "project-1",
+                 "agent-1",
+                 "full-upg-apply-#{tag}",
+                 [full_upgrade_cand]
+               )
+
+      assert {:ok, [%{entry_id: ^e0_id, payload: upgraded}]} =
+               TriageProductRuntime.list_context("project-1", entry_id: e0_id)
+
+      assert upgraded["evidence_at_ms"] == ts_20
+      assert upgraded["evidence_ts_explicit"] == true
+      assert upgraded["last_obligation_id"] == "group-triage:full-upg-apply-#{tag}"
+      u_attr = Enum.find(upgraded["source_attribution"], &(&1["source_ref"] == ref_u))
+      assert u_attr["ts_verified"] == true
+      assert u_attr["sent_at_synthetic"] == nil
+
+      # Replay of the full verified set is a zero-write duplicate
+      assert {:ok,
+              %{
+                "entries" => [
+                  %{"entry_id" => ^e0_id, "state" => "active", "disposition" => "duplicate"}
+                ]
+              }} =
+               TriageProductRuntime.record_group_triage_context(
+                 "project-1",
+                 "agent-1",
+                 "full-upg-replay-#{tag}",
+                 [full_upgrade_cand]
+               )
+
+      assert {:ok, [%{entry_id: ^e0_id, payload: after_replay}]} =
+               TriageProductRuntime.list_context("project-1", entry_id: e0_id)
+
+      assert after_replay["last_obligation_id"] == "group-triage:full-upg-apply-#{tag}"
+
+      # Subsequent implicit supersede with [W@30] succeeds
+      assert {:ok,
+              %{
+                "entries" => [
+                  %{
+                    "entry_id" => e1_id,
+                    "state" => "active",
+                    "disposition" => "superseded",
+                    "superseded_entry_id" => ^e0_id
+                  }
+                ]
+              }} =
+               TriageProductRuntime.record_group_triage_context(
+                 "project-1",
+                 "agent-1",
+                 "full-upg-next-#{tag}",
+                 [
+                   %{
+                     "kind" => "follow_up",
+                     "subject" => subject,
+                     "value" => "Advanced after full repair",
+                     "confidence" => "explicit",
+                     "next_check_at" => next_2,
+                     "follow_up_basis" => "agent_owned",
+                     "source_refs" => [ref_w],
+                     "source_attribution" => [make_verified_attr(ref_w, ts_30, "U_ALICE")]
+                   }
+                 ]
+               )
+
+      assert {:ok, [%{entry_id: ^e1_id, payload: e1_payload}]} =
+               TriageProductRuntime.list_context("project-1", entry_id: e1_id)
+
+      assert Enum.sort(e1_payload["source_refs"]) == Enum.sort([ref_v, ref_u, ref_w])
+      assert e1_payload["evidence_at_ms"] == ts_30
+    end
+
+    # 2. Single-ref [U(synthetic)] upgraded via [U@20(verified)]
+    single_u = "https://ci.example.test/runs/single-synth-u"
+    single_w = "https://ci.example.test/runs/single-after-w"
+
+    {:ok, %{"entries" => [%{"entry_id" => single_id, "disposition" => "created"}]}} =
+      TriageProductRuntime.record_group_triage_context(
+        "project-1",
+        "agent-1",
+        "single-upg-seed",
+        [
+          %{
+            "kind" => "follow_up",
+            "subject" => "Single ref synthetic upgrade",
+            "value" => "Waiting on single check",
+            "confidence" => "explicit",
+            "next_check_at" => next_1,
+            "follow_up_basis" => "agent_owned",
+            "source_refs" => [single_u],
+            "source_attribution" => [synthetic_attr.(single_u)]
+          }
+        ]
+      )
+
+    single_upgrade_cand = %{
+      "kind" => "follow_up",
+      "subject" => "Single ref synthetic upgrade",
+      "value" => "Waiting on single check",
+      "confidence" => "explicit",
+      "next_check_at" => next_1,
+      "follow_up_basis" => "agent_owned",
+      "source_refs" => [single_u],
+      "source_attribution" => [make_verified_attr(single_u, ts_20, "U_ALICE")]
+    }
+
+    assert {:ok,
+            %{
+              "entries" => [
+                %{"entry_id" => ^single_id, "state" => "active", "disposition" => "reinforced"}
+              ]
+            }} =
+             TriageProductRuntime.record_group_triage_context(
+               "project-1",
+               "agent-1",
+               "single-upg-apply",
+               [single_upgrade_cand]
+             )
+
+    assert {:ok, [%{entry_id: ^single_id, payload: single_upgraded}]} =
+             TriageProductRuntime.list_context("project-1", entry_id: single_id)
+
+    assert single_upgraded["evidence_at_ms"] == ts_20
+    assert single_upgraded["evidence_ts_explicit"] == true
+    assert single_upgraded["last_obligation_id"] == "group-triage:single-upg-apply"
+    assert hd(single_upgraded["source_attribution"])["ts_verified"] == true
+
+    assert {:ok,
+            %{
+              "entries" => [
+                %{"entry_id" => ^single_id, "state" => "active", "disposition" => "duplicate"}
+              ]
+            }} =
+             TriageProductRuntime.record_group_triage_context(
+               "project-1",
+               "agent-1",
+               "single-upg-replay",
+               [single_upgrade_cand]
+             )
+
+    assert {:ok, [%{entry_id: ^single_id, payload: single_after_replay}]} =
+             TriageProductRuntime.list_context("project-1", entry_id: single_id)
+
+    assert single_after_replay["last_obligation_id"] == "group-triage:single-upg-apply"
+
+    assert {:ok,
+            %{
+              "entries" => [
+                %{
+                  "entry_id" => single_next_id,
+                  "state" => "active",
+                  "disposition" => "superseded",
+                  "superseded_entry_id" => ^single_id
+                }
+              ]
+            }} =
+             TriageProductRuntime.record_group_triage_context(
+               "project-1",
+               "agent-1",
+               "single-upg-next",
+               [
+                 %{
+                   "kind" => "follow_up",
+                   "subject" => "Single ref synthetic upgrade",
+                   "value" => "Advanced after single repair",
+                   "confidence" => "explicit",
+                   "next_check_at" => next_2,
+                   "follow_up_basis" => "agent_owned",
+                   "source_refs" => [single_w],
+                   "source_attribution" => [make_verified_attr(single_w, ts_30, "U_ALICE")]
+                 }
+               ]
+             )
+
+    assert {:ok, [%{entry_id: ^single_next_id, payload: single_next_payload}]} =
+             TriageProductRuntime.list_context("project-1", entry_id: single_next_id)
+
+    assert Enum.sort(single_next_payload["source_refs"]) == Enum.sort([single_u, single_w])
+
+    # 3. Initial creation with unsorted verified multi-refs [V@10, U@20] (V > U) replays as zero-write duplicate
+    ref_high = "https://ci.example.test/runs/z-unsorted-v"
+    ref_low = "https://ci.example.test/runs/a-unsorted-u"
+    assert ref_high > ref_low
+
+    unsorted_cand = %{
+      "kind" => "follow_up",
+      "subject" => "Unsorted verified multi-ref follow_up",
+      "value" => "Track unsorted verified refs",
+      "confidence" => "explicit",
+      "next_check_at" => next_1,
+      "follow_up_basis" => "agent_owned",
+      "source_refs" => [ref_high, ref_low],
+      "source_attribution" => [
+        make_verified_attr(ref_high, ts_10, "U_ALICE"),
+        make_verified_attr(ref_low, ts_20, "U_ALICE")
+      ]
+    }
+
+    assert {:ok, %{"entries" => [%{"entry_id" => unsorted_id, "disposition" => "created"}]}} =
+             TriageProductRuntime.record_group_triage_context(
+               "project-1",
+               "agent-1",
+               "unsorted-seed",
+               [unsorted_cand]
+             )
+
+    assert {:ok,
+            %{
+              "entries" => [
+                %{"entry_id" => ^unsorted_id, "state" => "active", "disposition" => "duplicate"}
+              ]
+            }} =
+             TriageProductRuntime.record_group_triage_context(
+               "project-1",
+               "agent-1",
+               "unsorted-replay",
+               [unsorted_cand]
+             )
+
+    assert {:ok, [%{entry_id: ^unsorted_id, payload: unsorted_payload}]} =
+             TriageProductRuntime.list_context("project-1", entry_id: unsorted_id)
+
+    assert unsorted_payload["last_obligation_id"] == "group-triage:unsorted-seed"
+  end
+
+  test "cross-kind decision supersede into occupied and empty follow_up slots enforces symmetric first-write and replay conflict checks" do
+    base_ms = 1_760_000_000_000
+    next_1 = "2027-01-02T01:00:00Z"
+    next_2 = "2027-01-02T02:00:00Z"
+
+    ts_5 = base_ms + 5_000
+    ts_10 = base_ms + 10_000
+    ts_12 = base_ms + 12_000
+    ts_15 = base_ms + 15_000
+    ts_20 = base_ms + 20_000
+
+    # 1. Occupied same-value follow_up D(Y@15) + decision(X@10, U_ALICE)
+    ref_x_occ = "https://ci.example.test/runs/sym-occ-x"
+    ref_y_occ = "https://ci.example.test/runs/sym-occ-y"
+    ref_z_occ = "https://ci.example.test/runs/sym-occ-z"
+
+    {:ok, %{"entries" => [%{"entry_id" => dec_occ_id}, %{"entry_id" => d_occ_id}]}} =
+      TriageProductRuntime.record_group_triage_context("project-1", "agent-1", "sym-occ-seed", [
+        %{
+          "kind" => "decision",
+          "subject" => "Symmetric occupied decision",
+          "value" => "Old decision",
+          "confidence" => "explicit",
+          "source_refs" => [ref_x_occ],
+          "source_attribution" => [make_verified_attr(ref_x_occ, ts_10, "U_ALICE")]
+        },
+        %{
+          "kind" => "follow_up",
+          "subject" => "Symmetric occupied follow_up",
+          "value" => "Shared value",
+          "confidence" => "explicit",
+          "next_check_at" => next_1,
+          "source_refs" => [ref_y_occ],
+          "source_attribution" => [make_verified_attr(ref_y_occ, ts_15, "U_ALICE")]
+        }
+      ])
+
+    # Timestamp conflict on X@20 rolls back on FIRST write; both decision and D stay untouched
+    assert {:error, :source_timestamp_conflict} =
+             TriageProductRuntime.record_group_triage_context(
+               "project-1",
+               "agent-1",
+               "sym-occ-ts-conflict",
+               [
+                 %{
+                   "kind" => "follow_up",
+                   "subject" => "Symmetric occupied follow_up",
+                   "value" => "Shared value",
+                   "confidence" => "explicit",
+                   "next_check_at" => next_1,
+                   "supersedes_entry_id" => dec_occ_id,
+                   "source_refs" => [ref_x_occ],
+                   "source_attribution" => [make_verified_attr(ref_x_occ, ts_20, "U_ALICE")]
+                 }
+               ]
+             )
+
+    # Direct speaker conflict on X@10 (U_BOB vs U_ALICE) rolls back on FIRST write
+    assert {:error, :source_attribution_conflict} =
+             TriageProductRuntime.record_group_triage_context(
+               "project-1",
+               "agent-1",
+               "sym-occ-actor-conflict",
+               [
+                 %{
+                   "kind" => "follow_up",
+                   "subject" => "Symmetric occupied follow_up",
+                   "value" => "Shared value",
+                   "confidence" => "explicit",
+                   "next_check_at" => next_1,
+                   "supersedes_entry_id" => dec_occ_id,
+                   "source_refs" => [ref_x_occ, ref_z_occ],
+                   "source_attribution" => [
+                     make_verified_attr(ref_x_occ, ts_10, "U_BOB"),
+                     make_verified_attr(ref_z_occ, ts_20, "U_ALICE")
+                   ]
+                 }
+               ]
+             )
+
+    assert {:ok, active_occ} =
+             TriageProductRuntime.list_active_context("project-1",
+               entry_ids: [dec_occ_id, d_occ_id]
+             )
+
+    assert Enum.sort(Enum.map(active_occ, & &1.entry_id)) == Enum.sort([dec_occ_id, d_occ_id])
+    d_occ_row = Enum.find(active_occ, &(&1.entry_id == d_occ_id))
+    assert d_occ_row.payload["source_refs"] == [ref_y_occ]
+    assert d_occ_row.payload["evidence_at_ms"] == ts_15
+
+    # Matching X@10 + newer Z@20 succeeds on first write and replays as duplicate across batch_id
+    occ_ok_cand = %{
+      "kind" => "follow_up",
+      "subject" => "Symmetric occupied follow_up",
+      "value" => "Shared value",
+      "confidence" => "explicit",
+      "next_check_at" => next_1,
+      "supersedes_entry_id" => dec_occ_id,
+      "source_refs" => [ref_x_occ, ref_z_occ],
+      "source_attribution" => [
+        make_verified_attr(ref_x_occ, ts_10, "U_ALICE"),
+        make_verified_attr(ref_z_occ, ts_20, "U_ALICE")
+      ]
+    }
+
+    assert {:ok,
+            %{
+              "entries" => [
+                %{
+                  "entry_id" => ^d_occ_id,
+                  "state" => "active",
+                  "disposition" => "reinforced",
+                  "superseded_entry_id" => ^dec_occ_id
+                }
+              ]
+            }} =
+             TriageProductRuntime.record_group_triage_context(
+               "project-1",
+               "agent-1",
+               "sym-occ-ok",
+               [occ_ok_cand]
+             )
+
+    assert {:ok,
+            %{
+              "entries" => [
+                %{"entry_id" => ^d_occ_id, "state" => "active", "disposition" => "duplicate"}
+              ]
+            }} =
+             TriageProductRuntime.record_group_triage_context(
+               "project-1",
+               "agent-1",
+               "sym-occ-replay",
+               [occ_ok_cand]
+             )
+
+    # 2. Empty follow_up slot + decision(X@10, U_ALICE)
+    ref_x_empty = "https://ci.example.test/runs/sym-empty-x"
+    ref_z_empty = "https://ci.example.test/runs/sym-empty-z"
+
+    {:ok, %{"entries" => [%{"entry_id" => dec_empty_id}]}} =
+      TriageProductRuntime.record_group_triage_context("project-1", "agent-1", "sym-empty-seed", [
+        %{
+          "kind" => "decision",
+          "subject" => "Symmetric empty decision",
+          "value" => "Old empty decision",
+          "confidence" => "explicit",
+          "source_refs" => [ref_x_empty],
+          "source_attribution" => [make_verified_attr(ref_x_empty, ts_10, "U_ALICE")]
+        }
+      ])
+
+    # Timestamp conflict on X@20 rolls back on FIRST write; decision stays active and no follow_up created
+    assert {:error, :source_timestamp_conflict} =
+             TriageProductRuntime.record_group_triage_context(
+               "project-1",
+               "agent-1",
+               "sym-empty-ts-conflict",
+               [
+                 %{
+                   "kind" => "follow_up",
+                   "subject" => "Symmetric empty follow_up",
+                   "value" => "Migrated to follow_up",
+                   "confidence" => "explicit",
+                   "next_check_at" => next_1,
+                   "supersedes_entry_id" => dec_empty_id,
+                   "source_refs" => [ref_x_empty],
+                   "source_attribution" => [make_verified_attr(ref_x_empty, ts_20, "U_ALICE")]
+                 }
+               ]
+             )
+
+    # Direct speaker conflict on X@10 (U_BOB vs U_ALICE) rolls back on FIRST write
+    assert {:error, :source_attribution_conflict} =
+             TriageProductRuntime.record_group_triage_context(
+               "project-1",
+               "agent-1",
+               "sym-empty-actor-conflict",
+               [
+                 %{
+                   "kind" => "follow_up",
+                   "subject" => "Symmetric empty follow_up",
+                   "value" => "Migrated to follow_up",
+                   "confidence" => "explicit",
+                   "next_check_at" => next_1,
+                   "supersedes_entry_id" => dec_empty_id,
+                   "source_refs" => [ref_x_empty, ref_z_empty],
+                   "source_attribution" => [
+                     make_verified_attr(ref_x_empty, ts_10, "U_BOB"),
+                     make_verified_attr(ref_z_empty, ts_20, "U_ALICE")
+                   ]
+                 }
+               ]
+             )
+
+    assert {:ok, [%{entry_id: ^dec_empty_id, state: :active}]} =
+             TriageProductRuntime.list_context("project-1", entry_id: dec_empty_id)
+
+    assert {:ok, active_follow_ups} =
+             TriageProductRuntime.list_active_context("project-1", kinds: ["follow_up"])
+
+    refute Enum.any?(active_follow_ups, &(&1.payload["subject"] == "Symmetric empty follow_up"))
+
+    # New link Z@20 succeeds on first write (without carrying decision's X) and replays as duplicate
+    empty_ok_cand = %{
+      "kind" => "follow_up",
+      "subject" => "Symmetric empty follow_up",
+      "value" => "Migrated to follow_up",
+      "confidence" => "explicit",
+      "next_check_at" => next_1,
+      "supersedes_entry_id" => dec_empty_id,
+      "source_refs" => [ref_z_empty],
+      "source_attribution" => [make_verified_attr(ref_z_empty, ts_20, "U_ALICE")]
+    }
+
+    assert {:ok,
+            %{
+              "entries" => [
+                %{
+                  "entry_id" => empty_fu_id,
+                  "state" => "active",
+                  "disposition" => "superseded",
+                  "superseded_entry_id" => ^dec_empty_id
+                }
+              ]
+            }} =
+             TriageProductRuntime.record_group_triage_context(
+               "project-1",
+               "agent-1",
+               "sym-empty-ok",
+               [empty_ok_cand]
+             )
+
+    assert {:ok, [%{entry_id: ^empty_fu_id, payload: empty_fu_payload}]} =
+             TriageProductRuntime.list_context("project-1", entry_id: empty_fu_id)
+
+    assert empty_fu_payload["source_refs"] == [ref_z_empty]
+    refute ref_x_empty in empty_fu_payload["source_refs"]
+
+    assert {:ok,
+            %{
+              "entries" => [
+                %{"entry_id" => ^empty_fu_id, "state" => "active", "disposition" => "duplicate"}
+              ]
+            }} =
+             TriageProductRuntime.record_group_triage_context(
+               "project-1",
+               "agent-1",
+               "sym-empty-replay",
+               [empty_ok_cand]
+             )
+
+    # 3. Occupied different-value follow_up D(Y@12) + decision(X@10, U_ALICE) dual-supersede conflict symmetry
+    ref_x_dual = "https://ci.example.test/runs/sym-dual-x"
+    ref_y_dual = "https://ci.example.test/runs/sym-dual-y"
+    ref_z_dual = "https://ci.example.test/runs/sym-dual-z"
+
+    {:ok, %{"entries" => [%{"entry_id" => dec_dual_id}, %{"entry_id" => fu_dual_id}]}} =
+      TriageProductRuntime.record_group_triage_context("project-1", "agent-1", "sym-dual-seed", [
+        %{
+          "kind" => "decision",
+          "subject" => "Symmetric dual decision",
+          "value" => "Old dual decision",
+          "confidence" => "explicit",
+          "source_refs" => [ref_x_dual],
+          "source_attribution" => [make_verified_attr(ref_x_dual, ts_10, "U_ALICE")]
+        },
+        %{
+          "kind" => "follow_up",
+          "subject" => "Symmetric dual follow_up",
+          "value" => "Old dual follow_up",
+          "confidence" => "explicit",
+          "next_check_at" => next_1,
+          "source_refs" => [ref_y_dual],
+          "source_attribution" => [make_verified_attr(ref_y_dual, ts_12, "U_ALICE")]
+        }
+      ])
+
+    assert {:error, :source_timestamp_conflict} =
+             TriageProductRuntime.record_group_triage_context(
+               "project-1",
+               "agent-1",
+               "sym-dual-ts-conflict",
+               [
+                 %{
+                   "kind" => "follow_up",
+                   "subject" => "Symmetric dual follow_up",
+                   "value" => "Replaced dual follow_up",
+                   "confidence" => "explicit",
+                   "next_check_at" => next_2,
+                   "supersedes_entry_id" => dec_dual_id,
+                   "source_refs" => [ref_x_dual],
+                   "source_attribution" => [make_verified_attr(ref_x_dual, ts_20, "U_ALICE")]
+                 }
+               ]
+             )
+
+    assert {:ok, [%{entry_id: ^dec_dual_id, state: :active}]} =
+             TriageProductRuntime.list_context("project-1", entry_id: dec_dual_id)
+
+    assert {:ok, [%{entry_id: ^fu_dual_id, state: :active, payload: fu_dual_after_conflict}]} =
+             TriageProductRuntime.list_context("project-1", entry_id: fu_dual_id)
+
+    assert fu_dual_after_conflict["source_refs"] == [ref_y_dual]
+    assert fu_dual_after_conflict["evidence_at_ms"] == ts_12
+
+    dual_ok_cand = %{
+      "kind" => "follow_up",
+      "subject" => "Symmetric dual follow_up",
+      "value" => "Replaced dual follow_up",
+      "confidence" => "explicit",
+      "next_check_at" => next_2,
+      "supersedes_entry_id" => dec_dual_id,
+      "source_refs" => [ref_z_dual],
+      "source_attribution" => [make_verified_attr(ref_z_dual, ts_20, "U_ALICE")]
+    }
+
+    assert {:ok,
+            %{
+              "entries" => [
+                %{
+                  "entry_id" => dual_next_id,
+                  "state" => "active",
+                  "disposition" => "superseded",
+                  "superseded_entry_ids" => superseded_dual_ids
+                }
+              ]
+            }} =
+             TriageProductRuntime.record_group_triage_context(
+               "project-1",
+               "agent-1",
+               "sym-dual-ok",
+               [dual_ok_cand]
+             )
+
+    assert Enum.sort(superseded_dual_ids) == Enum.sort([dec_dual_id, fu_dual_id])
+
+    assert {:ok, [%{entry_id: ^dual_next_id, payload: dual_next_payload}]} =
+             TriageProductRuntime.list_context("project-1", entry_id: dual_next_id)
+
+    assert Enum.sort(dual_next_payload["source_refs"]) == Enum.sort([ref_y_dual, ref_z_dual])
+    refute ref_x_dual in dual_next_payload["source_refs"]
+
+    assert {:ok,
+            %{
+              "entries" => [
+                %{"entry_id" => ^dual_next_id, "state" => "active", "disposition" => "duplicate"}
+              ]
+            }} =
+             TriageProductRuntime.record_group_triage_context(
+               "project-1",
+               "agent-1",
+               "sym-dual-replay",
+               [dual_ok_cand]
+             )
+
+    # 4. Occupied same-value D(Y@5) + decision(X@10) with matching X@10 + Z@20 vs strict watermark [X@10] alone
+    ref_x_low = "https://ci.example.test/runs/sym-low-x"
+    ref_y_low = "https://ci.example.test/runs/sym-low-y"
+    ref_z_low = "https://ci.example.test/runs/sym-low-z"
+
+    {:ok, %{"entries" => [%{"entry_id" => dec_low_id}, %{"entry_id" => d_low_id}]}} =
+      TriageProductRuntime.record_group_triage_context("project-1", "agent-1", "sym-low-seed", [
+        %{
+          "kind" => "decision",
+          "subject" => "Symmetric low decision",
+          "value" => "Old low decision",
+          "confidence" => "explicit",
+          "source_refs" => [ref_x_low],
+          "source_attribution" => [make_verified_attr(ref_x_low, ts_10, "U_ALICE")]
+        },
+        %{
+          "kind" => "follow_up",
+          "subject" => "Symmetric low follow_up",
+          "value" => "Shared low value",
+          "confidence" => "explicit",
+          "next_check_at" => next_1,
+          "source_refs" => [ref_y_low],
+          "source_attribution" => [make_verified_attr(ref_y_low, ts_5, "U_ALICE")]
+        }
+      ])
+
+    # [X@10] alone stays stale_ignored against decision(X@10) due to strict monotonic watermark
+    assert {:ok,
+            %{
+              "entries" => [
+                %{
+                  "entry_id" => ^dec_low_id,
+                  "state" => "ignored",
+                  "disposition" => "stale_ignored"
+                }
+              ]
+            }} =
+             TriageProductRuntime.record_group_triage_context(
+               "project-1",
+               "agent-1",
+               "sym-low-same-ts",
+               [
+                 %{
+                   "kind" => "follow_up",
+                   "subject" => "Symmetric low follow_up",
+                   "value" => "Shared low value",
+                   "confidence" => "explicit",
+                   "next_check_at" => next_1,
+                   "supersedes_entry_id" => dec_low_id,
+                   "source_refs" => [ref_x_low],
+                   "source_attribution" => [make_verified_attr(ref_x_low, ts_10, "U_ALICE")]
+                 }
+               ]
+             )
+
+    # New link Z@20 supersedes decision(X@10) into D(Y@5) and replays as duplicate
+    low_ok_cand = %{
+      "kind" => "follow_up",
+      "subject" => "Symmetric low follow_up",
+      "value" => "Shared low value",
+      "confidence" => "explicit",
+      "next_check_at" => next_1,
+      "supersedes_entry_id" => dec_low_id,
+      "source_refs" => [ref_z_low],
+      "source_attribution" => [make_verified_attr(ref_z_low, ts_20, "U_ALICE")]
+    }
+
+    assert {:ok,
+            %{
+              "entries" => [
+                %{
+                  "entry_id" => ^d_low_id,
+                  "state" => "active",
+                  "disposition" => "reinforced",
+                  "superseded_entry_id" => ^dec_low_id
+                }
+              ]
+            }} =
+             TriageProductRuntime.record_group_triage_context(
+               "project-1",
+               "agent-1",
+               "sym-low-ok",
+               [low_ok_cand]
+             )
+
+    assert {:ok,
+            %{
+              "entries" => [
+                %{"entry_id" => ^d_low_id, "state" => "active", "disposition" => "duplicate"}
+              ]
+            }} =
+             TriageProductRuntime.record_group_triage_context(
+               "project-1",
+               "agent-1",
+               "sym-low-replay",
+               [low_ok_cand]
+             )
+  end
+
+  defp make_verified_attr(ref, ts_ms, actor) do
+    %{
+      "source_ref" => ref,
+      "actor_id" => actor,
+      "message_ts" => ts_ms |> DateTime.from_unix!(:millisecond) |> DateTime.to_iso8601(),
+      "ts_verified" => true
+    }
+  end
+
+  test "B1: reflection: actor attribution merges cleanly with direct human speaker on the same source_ref" do
+    t0 = 1_760_000_100_000
+    t1 = t0 + 60_000
+    shared_ref = "https://acme.slack.com/archives/C01B1TEST/p#{t0 * 1_000}"
+
+    assert {:ok, %{"entries" => [%{"entry_id" => id_a}, %{"entry_id" => id_b}]}} =
+             TriageProductRuntime.record_group_triage_context(
+               "project-1",
+               "agent-1",
+               "b1-refl-merge-seed",
+               [
+                 %{
+                   "kind" => "project_fact",
+                   "subject" => "Staging deploy window",
+                   "value" => "Deploys run every hour",
+                   "confidence" => "explicit",
+                   "source_refs" => [shared_ref],
+                   "source_attribution" => [make_verified_attr(shared_ref, t0, "slack:U_ALICE")]
+                 },
+                 %{
+                   "kind" => "project_fact",
+                   "subject" => "Staging deploy cadence",
+                   "value" => "Deploys run hourly on the hour",
+                   "confidence" => "explicit",
+                   "source_refs" => [shared_ref],
+                   "source_attribution" => [
+                     make_verified_attr(shared_ref, t0, "reflection:agt_worker_1")
+                   ]
+                 }
+               ]
+             )
+
+    assert {:ok,
+            %{
+              "entries" => [
+                %{
+                  "entry_id" => merged_id,
+                  "disposition" => "superseded",
+                  "superseded_entry_ids" => superseded_ids
+                }
+              ]
+            }} =
+             TriageProductRuntime.record_group_triage_context(
+               "project-1",
+               "agent-1",
+               "b1-refl-merge-exec",
+               [
+                 %{
+                   "kind" => "project_fact",
+                   "subject" => "Staging deploy window",
+                   "value" => "Deploys run hourly on the hour",
+                   "confidence" => "explicit",
+                   "merge_entry_ids" => [id_a, id_b],
+                   "source_refs" => ["https://ci.example.test/runs/b1-merge"],
+                   "source_attribution" => [
+                     make_verified_attr(
+                       "https://ci.example.test/runs/b1-merge",
+                       t1,
+                       "reflection:agt_worker_1"
+                     )
+                   ]
+                 }
+               ]
+             )
+
+    assert Enum.sort(superseded_ids) == Enum.sort([id_a, id_b])
+
+    assert {:ok, [%{entry_id: ^merged_id, payload: merged_payload}]} =
+             TriageProductRuntime.list_context("project-1", entry_id: merged_id)
+
+    shared_attr =
+      Enum.find(merged_payload["source_attribution"], &(&1["source_ref"] == shared_ref))
+
+    assert shared_attr["actor_id"] == "slack:U_ALICE"
+  end
+
   defp insert_active_context!(entry_id, subject, value, opts \\ []) do
     kind = Keyword.get(opts, :kind, "project_fact")
     knowledge_scope = Keyword.get(opts, :knowledge_scope, "project")

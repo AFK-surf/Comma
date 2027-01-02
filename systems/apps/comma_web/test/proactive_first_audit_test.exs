@@ -245,6 +245,529 @@ defmodule CommaWeb.ProactiveFirstAuditTest do
     refute state["recent_pool"] || state["focus"]
   end
 
+  test "batched home_widget_refresh via DynamicUI :content_only and :full preserves widget_refresh provenance for Slack pool takeover" do
+    {owner, ws, p, ctx, _home} = setup_owner_with_source("slack", "work")
+    group = ctx.group_id
+    {:ok, [widget]} = HomeOnboarding.seed_for_plugin(ws, "slack", nil, locale: "en")
+    id = widget["id"]
+
+    now = SystemsClock.utc_now()
+    {:ok, _} = MemberSourceItems.record(p.id, slack_collection(), ["work"], now)
+
+    # Temporarily unbind Slack so HomeWidgetRefresh issues its real sealed background payload.
+    enabled_sources = p.sources
+    p = Repo.update!(Ecto.Changeset.change(p, sources: []))
+    parent = SystemsRuntime.Proc.self()
+
+    assert {:ok, :queued, %{"mode" => "background"}} =
+             HomeWidgetRefresh.refresh(ws, id,
+               user: owner,
+               locale: "en",
+               now_ms: 1_700_005_000_000,
+               deliver_fn: fn _agent_id, payload, opts ->
+                 SystemsRuntime.Proc.send(parent, {:captured_refresh, payload, opts})
+                 {:ok, :queued}
+               end
+             )
+
+    HomeWidgetRefresh.clear(group, id)
+    assert_received {:captured_refresh, refresh_payload, refresh_opts}
+    refresh_origin = refresh_payload[:trusted_origin]
+    refresh_msg_id = Keyword.fetch!(refresh_opts, :source_message_id)
+    assert String.starts_with?(refresh_msg_id, "widget_refresh:#{id}:")
+    assert refresh_origin["source_message_id"] == refresh_msg_id
+
+    morning_brief_id = "proactive-morning-brief-ctx:2027-01-01"
+
+    morning_brief_origin = %{
+      "provider" => "schedule",
+      "proactive_handoff" => true,
+      "source_actor_type" => "system",
+      "source_message_id" => morning_brief_id
+    }
+
+    worker_origin = Map.put(refresh_origin, "home_widget_write_mode", "content_only")
+
+    worker_ctx = %{
+      agent_id: ws["router_agent_id"],
+      session_id: SalixStore.Ids.new_session_id(),
+      group_id: group,
+      tenant_id: ws["salix_tenant_id"],
+      role: "worker",
+      guest_policy: :ordinary,
+      collaboration_policy: :ordinary,
+      home_spaces_enabled: true,
+      acting: {:source, morning_brief_origin, morning_brief_id},
+      trusted_origins: [morning_brief_origin, worker_origin],
+      trusted_origin_source_message_ids: [morning_brief_id, refresh_msg_id]
+    }
+
+    view_v2 = %{
+      "type" => "surface",
+      "title" => "Slack Snapshot v2",
+      "children" => [%{"type" => "text", "text" => "Worker refreshed"}]
+    }
+
+    {res_v2, _events} =
+      SalixAgent.Tools.DynamicUI.create(
+        %{
+          "view" => view_v2,
+          "summary" => "Worker refreshed",
+          "pin" => %{"widget_id" => id, "base_view_rev" => 1}
+        },
+        worker_ctx
+      )
+
+    decoded_v2 = Jason.decode!(res_v2)
+    assert decoded_v2["pinned"] == true
+    {:ok, after_content_only} = HomeWidgets.get(group, id)
+    assert after_content_only["view_rev"] == 2
+    assert after_content_only["source_conversation_id"] == nil
+    assert after_content_only["source_message_id"] == nil
+    assert after_content_only["state_json"]["_content_origin"] == "widget_refresh"
+    assert HomeWidgets.system_refreshed_slack?(after_content_only)
+
+    # Re-enable Routine Slack source -> live pool immediately takes over and refresh routes synchronously.
+    _p = Repo.update!(Ecto.Changeset.change(p, sources: enabled_sources))
+
+    projected_v2 =
+      HomeOnboarding.project_widget(after_content_only, nil,
+        user: owner,
+        group_id: group,
+        locale: "en"
+      )
+
+    [list_v2 | _] = projected_v2["ui_payload"]["view"]["children"]
+    assert Enum.map(list_v2["items"], & &1["title"]) == ["Post 1", "Post 2", "Post 3", "Post 4"]
+
+    assert {:ok, :refreshed, %{"mode" => "onboarding"}} =
+             HomeWidgetRefresh.refresh(ws, id, user: owner, locale: "en")
+
+    HomeWidgetRefresh.clear(group, id)
+
+    # Router :full path batched with proactive-morning-brief-ctx also preserves widget_refresh provenance.
+    router_ctx = %{
+      agent_id: ws["router_agent_id"],
+      session_id: SalixStore.Ids.new_session_id(),
+      group_id: group,
+      tenant_id: ws["salix_tenant_id"],
+      role: "router",
+      guest_policy: :ordinary,
+      collaboration_policy: :ordinary,
+      home_spaces_enabled: true,
+      acting: {:source, morning_brief_origin, morning_brief_id},
+      trusted_origins: [morning_brief_origin, refresh_origin],
+      trusted_origin_source_message_ids: [morning_brief_id, refresh_msg_id]
+    }
+
+    view_v3 = %{
+      "type" => "surface",
+      "title" => "Slack Snapshot v3",
+      "children" => [%{"type" => "text", "text" => "Router refreshed"}]
+    }
+
+    {res_v3, _events} =
+      SalixAgent.Tools.DynamicUI.create(
+        %{
+          "view" => view_v3,
+          "summary" => "Router refreshed",
+          "pin" => %{"widget_id" => id, "base_view_rev" => 2}
+        },
+        router_ctx
+      )
+
+    decoded_v3 = Jason.decode!(res_v3)
+    assert decoded_v3["pinned"] == true
+    {:ok, after_full} = HomeWidgets.get(group, id)
+    assert after_full["view_rev"] == 3
+    assert after_full["source_conversation_id"] == nil
+    assert after_full["source_message_id"] == nil
+    assert after_full["state_json"]["_content_origin"] == "widget_refresh"
+    assert HomeWidgets.system_refreshed_slack?(after_full)
+  end
+
+  test "legacy customized app:slack row with nil provenance is never hijacked until an explicit sealed refresh stamps _content_origin" do
+    {owner, ws, p, ctx, _home} = setup_owner_with_source("slack", "work")
+    group = ctx.group_id
+    {:ok, [widget]} = HomeOnboarding.seed_for_plugin(ws, "slack", nil, locale: "en")
+    id = widget["id"]
+
+    # Untouched starter card stays false for system_refreshed_slack?
+    refute HomeWidgets.system_refreshed_slack?(widget)
+
+    now = SystemsClock.utc_now()
+    {:ok, _} = MemberSourceItems.record(p.id, slack_collection(), ["work"], now)
+
+    custom_ref = "88888888-8888-4888-8888-888888888889"
+
+    custom_payload = %{
+      "version" => 5,
+      "summary" => "Legacy customized Slack view",
+      "view" => %{
+        "type" => "surface",
+        "title" => "Legacy Custom #ops Slack",
+        "subtitle" => "Legacy custom snapshot",
+        "children" => [%{"type" => "text", "text" => "Pinned legacy custom view"}]
+      },
+      "state" => %{}
+    }
+
+    # Simulate pre-upgrade row edited via legacy HTTP PATCH or :content_only with nil provenance.
+    {1, _} =
+      SalixStore.Repo.update_all(
+        from(w in SalixStore.HomeWidgets.Row,
+          where: w.workspace_id == ^group and w.id == ^id
+        ),
+        set: [
+          view_rev: 2,
+          ui_ref: custom_ref,
+          ui_payload: custom_payload,
+          source_message_id: nil,
+          source_conversation_id: nil,
+          placement_owner: "agent",
+          state_json: %{"seedKey" => "app:slack", "status" => "ready"}
+        ]
+      )
+
+    {:ok, legacy} = HomeWidgets.get(group, id)
+    refute HomeWidgets.system_refreshed_slack?(legacy)
+    refute HomeOnboarding.slack_starter?(legacy)
+
+    # Sole-owner space with Routine Slack enabled MUST preserve custom_payload.
+    sole_before =
+      HomeOnboarding.project_widget(legacy, nil, user: owner, group_id: group, locale: "en")
+
+    assert sole_before["ui_ref"] == custom_ref
+    assert sole_before["ui_payload"]["view"]["title"] == "Legacy Custom #ops Slack"
+    assert sole_before["ui_payload"]["view"]["subtitle"] == "Legacy custom snapshot"
+
+    # Once the card runs through HomeWidgetRefresh + DynamicUI.create (stamping _content_origin: "widget_refresh"),
+    # Routine Slack immediately takes over projection in sole-owner space.
+    parent = SystemsRuntime.Proc.self()
+
+    assert {:ok, :queued, %{"mode" => "background"}} =
+             HomeWidgetRefresh.refresh(ws, id,
+               user: owner,
+               locale: "en",
+               now_ms: 1_700_005_100_000,
+               deliver_fn: fn _agent_id, payload, opts ->
+                 SystemsRuntime.Proc.send(parent, {:legacy_refresh, payload, opts})
+                 {:ok, :queued}
+               end
+             )
+
+    HomeWidgetRefresh.clear(group, id)
+    assert_received {:legacy_refresh, refresh_payload, refresh_opts}
+    refresh_origin = refresh_payload[:trusted_origin]
+    refresh_msg_id = Keyword.fetch!(refresh_opts, :source_message_id)
+    assert refresh_origin["source_message_id"] == refresh_msg_id
+
+    router_ctx = %{
+      agent_id: ws["router_agent_id"],
+      session_id: SalixStore.Ids.new_session_id(),
+      group_id: group,
+      tenant_id: ws["salix_tenant_id"],
+      role: "router",
+      guest_policy: :ordinary,
+      collaboration_policy: :ordinary,
+      home_spaces_enabled: true,
+      acting: {:person, refresh_origin, refresh_msg_id},
+      trusted_origins: [refresh_origin]
+    }
+
+    {res_json, _events} =
+      SalixAgent.Tools.DynamicUI.create(
+        %{
+          "view" => %{
+            "type" => "surface",
+            "title" => "Refreshed Slack",
+            "children" => [%{"type" => "text", "text" => "Fresh snapshot"}]
+          },
+          "summary" => "Fresh snapshot",
+          "pin" => %{"widget_id" => id, "base_view_rev" => 2}
+        },
+        router_ctx
+      )
+
+    assert Jason.decode!(res_json)["pinned"] == true
+    {:ok, refreshed} = HomeWidgets.get(group, id)
+    assert refreshed["state_json"]["_content_origin"] == "widget_refresh"
+    assert HomeWidgets.system_refreshed_slack?(refreshed)
+    assert HomeOnboarding.slack_starter?(refreshed)
+
+    sole_after =
+      HomeOnboarding.project_widget(refreshed, nil, user: owner, group_id: group, locale: "en")
+
+    [list | _] = sole_after["ui_payload"]["view"]["children"]
+    assert Enum.map(list["items"], & &1["title"]) == ["Post 1", "Post 2", "Post 3", "Post 4"]
+
+    assert {:ok, :refreshed, %{"mode" => "onboarding"}} =
+             HomeWidgetRefresh.refresh(ws, id, user: owner, locale: "en")
+
+    HomeWidgetRefresh.clear(group, id)
+
+    # Adding a second member turns the workspace shared -> keep stored ui_ref, never leak owner pool.
+    {:ok, other} = Accounts.create_user(%{"email" => "lin@example.com"})
+
+    Repo.insert!(%Comma.Data.WorkspaceMembership{
+      workspace_id: ws["id"],
+      user_id: other["id"],
+      role: "member",
+      status: "active"
+    })
+
+    for viewer <- [owner, other] do
+      shared_projected =
+        HomeOnboarding.project_widget(refreshed, nil, user: viewer, group_id: group, locale: "en")
+
+      assert shared_projected["ui_ref"] == refreshed["ui_ref"]
+      assert shared_projected["ui_payload"]["view"]["title"] == "Refreshed Slack"
+    end
+  end
+
+  test "user_chat DynamicUI edit and HTTP PATCH content edit opt app:slack out of starter takeover" do
+    {owner, ws, p, ctx, home} = setup_owner_with_source("slack", "work")
+    group = ctx.group_id
+    now = SystemsClock.utc_now()
+    {:ok, _} = MemberSourceItems.record(p.id, slack_collection(), ["work"], now)
+
+    # 1. User customizes app:slack from user_chat (via :content_only worker path) -> _content_origin="user_edit" + source_conversation_id saved.
+    {:ok, [chat_widget]} = HomeOnboarding.seed_for_plugin(ws, "slack", nil, locale: "en")
+    chat_wid = chat_widget["id"]
+
+    user_origin = %{
+      "provider" => "internal",
+      "source_actor_type" => "user",
+      "conversation_kind" => "user_chat",
+      "conversation_id" => home,
+      "principal_ref" => %{"kind" => "comma_user", "subject_id" => owner["id"]}
+    }
+
+    worker_task_origin = %{
+      "provider" => "internal",
+      "conversation_kind" => "agent_task",
+      "conversation_id" => home,
+      "target_widget_id" => chat_wid,
+      "home_widget_write_mode" => "content_only"
+    }
+
+    user_worker_ctx = %{
+      agent_id: ws["router_agent_id"],
+      session_id: SalixStore.Ids.new_session_id(),
+      group_id: group,
+      tenant_id: ws["salix_tenant_id"],
+      role: "worker",
+      guest_policy: :ordinary,
+      collaboration_policy: :ordinary,
+      home_spaces_enabled: true,
+      acting: {:person, user_origin, "msg_user_edit_1"},
+      trusted_origins: [user_origin, worker_task_origin]
+    }
+
+    custom_view = %{
+      "type" => "surface",
+      "title" => "Only #infra Slack",
+      "children" => [%{"type" => "text", "text" => "Pinned custom Slack view"}]
+    }
+
+    {res_json, _events} =
+      SalixAgent.Tools.DynamicUI.create(
+        %{
+          "view" => custom_view,
+          "summary" => "Pinned custom Slack view",
+          "pin" => %{"widget_id" => chat_wid, "base_view_rev" => 1}
+        },
+        user_worker_ctx
+      )
+
+    decoded = Jason.decode!(res_json)
+    assert decoded["pinned"] == true
+    {:ok, customized} = HomeWidgets.get(group, chat_wid)
+    assert customized["source_conversation_id"] == home
+    assert customized["state_json"]["_content_origin"] == "user_edit"
+    refute HomeWidgets.system_refreshed_slack?(customized)
+    refute HomeOnboarding.slack_starter?(customized)
+
+    projected_custom =
+      HomeOnboarding.project_widget(customized, nil, user: owner, group_id: group, locale: "en")
+
+    assert projected_custom["ui_ref"] == customized["ui_ref"]
+    assert projected_custom["ui_payload"]["view"]["title"] == "Only #infra Slack"
+
+    # Subsequent silent refresh on a user-customized card must NOT downgrade _content_origin or wipe source_conversation_id.
+    refresh_origin = %{
+      "provider" => "schedule",
+      "home_widget_refresh" => true,
+      "target_widget_id" => chat_wid
+    }
+
+    refresh_ctx = %{
+      agent_id: ws["router_agent_id"],
+      session_id: SalixStore.Ids.new_session_id(),
+      group_id: group,
+      tenant_id: ws["salix_tenant_id"],
+      role: "router",
+      guest_policy: :ordinary,
+      collaboration_policy: :ordinary,
+      home_spaces_enabled: true,
+      acting: {:source, refresh_origin, "widget_refresh:#{chat_wid}:rev2:1"},
+      trusted_origins: [refresh_origin]
+    }
+
+    {res_after_refresh, _} =
+      SalixAgent.Tools.DynamicUI.create(
+        %{
+          "view" => put_in(custom_view, ["title"], "Only #infra Slack (Refreshed)"),
+          "summary" => "Refreshed custom Slack view",
+          "pin" => %{"widget_id" => chat_wid, "base_view_rev" => customized["view_rev"]}
+        },
+        refresh_ctx
+      )
+
+    assert Jason.decode!(res_after_refresh)["pinned"] == true
+    {:ok, still_custom} = HomeWidgets.get(group, chat_wid)
+    assert still_custom["source_conversation_id"] == home
+    assert still_custom["state_json"]["_content_origin"] == "user_edit"
+    refute HomeOnboarding.slack_starter?(still_custom)
+
+    # 2. HTTP PATCH modifying ui_payload marks _content_origin="user_edit", preserves seedKey, and rejects client spoofing.
+    {owner2, ws2, p2, ctx2, _home2} = setup_owner_with_source("slack", "work")
+    group2 = ctx2.group_id
+    {:ok, _} = MemberSourceItems.record(p2.id, slack_collection(), ["work"], now)
+    {:ok, [http_widget]} = HomeOnboarding.seed_for_plugin(ws2, "slack", nil, locale: "en")
+    http_wid = http_widget["id"]
+
+    patched_payload = %{
+      "version" => 5,
+      "summary" => "HTTP edited Slack card",
+      "view" => %{
+        "type" => "surface",
+        "title" => "Manual HTTP Slack",
+        "children" => [%{"type" => "text", "text" => "Edited via HTTP PATCH"}]
+      },
+      "state" => %{}
+    }
+
+    conn =
+      Plug.Test.conn(:patch, "/v1/comma/workspaces/#{ws2["id"]}/home/widgets/#{http_wid}")
+      |> CommaWeb.HomeLayoutEndpoints.update_widget(
+        ws2,
+        http_wid,
+        %{
+          "ui_payload" => patched_payload,
+          "state_json" => %{"seedKey" => "app:slack", "_content_origin" => "widget_refresh"},
+          "source_message_id" => "widget_refresh:#{http_wid}:spoofed"
+        },
+        owner2
+      )
+
+    assert conn.status == 200
+    {:ok, http_patched} = HomeWidgets.get(group2, http_wid)
+    assert http_patched["source_message_id"] == nil
+    assert http_patched["state_json"]["seedKey"] == "app:slack"
+    assert http_patched["state_json"]["_content_origin"] == "user_edit"
+    refute HomeWidgets.system_refreshed_slack?(http_patched)
+    refute HomeOnboarding.slack_starter?(http_patched)
+
+    # Subsequent client state_json echo without _content_origin preserves "_content_origin" => "user_edit".
+    conn_echo =
+      Plug.Test.conn(:patch, "/v1/comma/workspaces/#{ws2["id"]}/home/widgets/#{http_wid}")
+      |> CommaWeb.HomeLayoutEndpoints.update_widget(
+        ws2,
+        http_wid,
+        %{"state_json" => %{"seedKey" => "app:slack", "collapsed" => true}},
+        owner2
+      )
+
+    assert conn_echo.status == 200
+    {:ok, after_echo} = HomeWidgets.get(group2, http_wid)
+    assert after_echo["state_json"]["collapsed"] == true
+    assert after_echo["state_json"]["_content_origin"] == "user_edit"
+    refute HomeOnboarding.slack_starter?(after_echo)
+
+    projected_http =
+      HomeOnboarding.project_widget(after_echo, nil,
+        user: owner2,
+        group_id: group2,
+        locale: "en"
+      )
+
+    assert projected_http["ui_payload"]["view"]["title"] == "Manual HTTP Slack"
+  end
+
+  test "unbound app:slack stays manual on sealed refresh and stamps _content_origin without creating a schedule" do
+    {owner, ws, p, ctx, _home} = setup_owner_with_source("slack", "work")
+    group = ctx.group_id
+    router_agent_id = ws["router_agent_id"]
+
+    # Disable Routine Slack source (:unbound).
+    _p = Repo.update!(Ecto.Changeset.change(p, sources: []))
+    {:ok, [slack_widget]} = HomeOnboarding.seed_for_plugin(ws, "slack", nil, locale: "en")
+    wid = slack_widget["id"]
+
+    parent = SystemsRuntime.Proc.self()
+
+    assert {:ok, :queued, %{"mode" => "background"}} =
+             HomeWidgetRefresh.refresh(ws, wid,
+               user: owner,
+               locale: "en",
+               now_ms: 1_700_005_200_000,
+               deliver_fn: fn _agent_id, payload, opts ->
+                 SystemsRuntime.Proc.send(parent, {:unbound_slack_refresh, payload, opts})
+                 {:ok, :queued}
+               end
+             )
+
+    HomeWidgetRefresh.clear(group, wid)
+    assert_received {:unbound_slack_refresh, refresh_payload, refresh_opts}
+    refresh_origin = refresh_payload[:trusted_origin]
+    refresh_msg_id = Keyword.fetch!(refresh_opts, :source_message_id)
+    assert refresh_origin["source_message_id"] == refresh_msg_id
+
+    router_ctx = %{
+      agent_id: router_agent_id,
+      session_id: SalixStore.Ids.new_session_id(),
+      group_id: group,
+      tenant_id: ws["salix_tenant_id"],
+      role: "router",
+      guest_policy: :ordinary,
+      collaboration_policy: :ordinary,
+      home_spaces_enabled: true,
+      acting: {:person, refresh_origin, refresh_msg_id},
+      trusted_origins: [refresh_origin]
+    }
+
+    list_view = %{
+      "type" => "surface",
+      "title" => "Slack",
+      "children" => [
+        %{
+          "type" => "list",
+          "items" => [%{"title" => "Manual Slack message", "subtitle" => "#general"}]
+        }
+      ]
+    }
+
+    {ui_json, _events} =
+      SalixAgent.Tools.DynamicUI.create(
+        %{
+          "view" => list_view,
+          "summary" => "Manual Slack snapshot",
+          "pin" => %{"widget_id" => wid, "base_view_rev" => slack_widget["view_rev"]}
+        },
+        router_ctx
+      )
+
+    res = Jason.decode!(ui_json)
+    assert res["pinned"] == true
+    assert res["widget"]["schedule_id"] == nil
+
+    {:ok, updated} = HomeWidgets.get(group, wid)
+    assert updated["schedule_id"] == nil
+    assert updated["source_message_id"] == nil
+    assert updated["state_json"]["_content_origin"] == "widget_refresh"
+  end
+
   describe "ProactiveFirstAudit" do
     test "delivers one concise Home-only Day-1 audit (max 3 verified items, no junk/OTP, idempotent once per source)" do
       {_owner, workspace, profile, _ctx, home} = setup_owner_with_source("gmail", "src_gmail_1")

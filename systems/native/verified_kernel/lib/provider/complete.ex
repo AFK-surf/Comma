@@ -177,8 +177,11 @@ defmodule SalixVerifiedKernel.Provider.Complete do
 
       {projected_calls, extras} ->
         usage =
-          Enum.find(events, nil, fn v ->
-            Enum.any?(["usage", "usageMetadata", "usage_metadata"], &is_map(get(v, &1)))
+          events
+          |> Enum.map(&Usage.chat/1)
+          |> Enum.reject(&is_nil/1)
+          |> Enum.reduce(nil, fn parsed, acc ->
+            if acc == nil or usage_has_counts?(parsed), do: parsed, else: acc
           end)
 
         metadata =
@@ -189,10 +192,17 @@ defmodule SalixVerifiedKernel.Provider.Complete do
 
         Usage.attach(
           result(text, Enum.reverse(projected_calls), metadata),
-          Usage.chat(usage),
+          usage,
           model
         )
     end
+  end
+
+  defp usage_has_counts?(usage) when is_map(usage) do
+    Usage.to_int(Map.get(usage, "prompt_tokens")) > 0 or
+      Usage.to_int(Map.get(usage, "completion_tokens")) > 0 or
+      Usage.to_int(Map.get(usage, "total_tokens")) > 0 or
+      Usage.to_int(Map.get(usage, "cache_read_input_tokens")) > 0
   end
 
   defp anthropic_stream(events, model) do

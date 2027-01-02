@@ -311,6 +311,7 @@ pub struct TrayChatHost {
   pub placement_sig : signals::Signal[comma_app::TrayChatPlacement]
   pub win_placement_sig : signals::Signal[comma_app::TrayChatWinPlacement]
   pub call_mini_sig : signals::Signal[Option[(Double, Double, Double)]]
+  pub close_at_once_sig : signals::Signal[Bool]
   ports : TrayChatPorts
 }
 
@@ -325,6 +326,8 @@ pub fn TrayChatHost::new(ports~ : TrayChatPorts = tray_chat_ports(), windows~ : 
   win_placement_sig.set_broadcast(true)
   let call_mini_sig : signals::Signal[Option[(Double, Double, Double)]] = signals::signal(None)
   call_mini_sig.set_broadcast(true)
+  let close_at_once_sig = signals::signal(false)
+  close_at_once_sig.set_broadcast(true)
   TrayChatHost::{
     wid: 0,
     open: false,
@@ -366,6 +369,7 @@ pub fn TrayChatHost::new(ports~ : TrayChatPorts = tray_chat_ports(), windows~ : 
     placement_sig,
     win_placement_sig,
     call_mini_sig,
+    close_at_once_sig,
     ports,
   }
 }
@@ -792,6 +796,34 @@ pub fn TrayChatHost::close_watch(self : TrayChatHost, mono_ms : Int64) -> Bool {
 }
 
 ///|
+/// Immediately dismisses an open or already-closing tray chat panel in this turn (e.g. macOS Mission Control):
+/// hides the window in this turn (when pixels leave the screen is up to the system compositor), restores the status
+/// item (or lands the call mini capsule directly), and snaps the view tree back to its closed state.
+fn TrayChatHost::close_at_once(self : TrayChatHost, reason~ : String = "mission_control") -> Unit {
+  if self.windows {
+    self.close_instant(reason~)
+    return
+  }
+  if !self.open && !self.closing {
+    return
+  }
+  self.last_activate_reason = reason
+  if self.open {
+    self.close_at_once_sig.set(true)
+    self.begin_close()
+  } else {
+    comma_ui::cause(fn() {
+      if !signals::untracked(fn() { self.close_at_once_sig.get() }) {
+        self.close_at_once_sig.set(true)
+      }
+    })
+  }
+  if self.closing {
+    self.on_close_finished()
+  }
+}
+
+///|
 /// Begins the animated close transition; the window stays visible (but click-through) until `on_close_finished()`.
 /// During an active call (asked at this moment: `said_by`), widens the status item with a transparent slot and
 /// hands the target rect to the tree so the call capsule flies directly into the menu bar.
@@ -921,7 +953,8 @@ pub fn TrayChatHost::on_call_landed(self : TrayChatHost) -> Unit {
 
 ///|
 /// Invoked by `tray_chat_tree` once the shell scale, return flight, and 550 ms highlight hold (or T9 landing + 1 frame)
-/// have all finished: restores the status item (or only releases `pressed` if the mini call capsule is shown) and hides the warm window.
+/// have all finished (and also called directly by the host during `close_at_once` if the tree did not already fire it):
+/// restores the status item (or only releases `pressed` if the mini call capsule is shown) and hides the warm window.
 pub fn TrayChatHost::on_close_finished(self : TrayChatHost) -> Unit {
   if self.open || !self.closing {
     return
@@ -979,6 +1012,9 @@ pub fn TrayChatHost::close_panel(self : TrayChatHost) -> Unit {
   if signals::untracked(fn() { self.open_sig.get() }) {
     self.open_sig.set(false)
   }
+  if signals::untracked(fn() { self.close_at_once_sig.get() }) {
+    self.close_at_once_sig.set(false)
+  }
   if !self.windows && signals::untracked(fn() { self.call_mini_sig.get() }) is Some(_) {
     self.call_mini_sig.set(None)
   }
@@ -1026,6 +1062,9 @@ pub fn TrayChatHost::host_closed(self : TrayChatHost, wid : Int) -> Unit {
   self.report_open_changed(false)
   if signals::untracked(fn() { self.open_sig.get() }) {
     self.open_sig.set(false)
+  }
+  if signals::untracked(fn() { self.close_at_once_sig.get() }) {
+    self.close_at_once_sig.set(false)
   }
   if !self.windows && signals::untracked(fn() { self.call_mini_sig.get() }) is Some(_) {
     self.call_mini_sig.set(None)
@@ -1189,6 +1228,9 @@ pub fn TrayChatHost::on_activate(self : TrayChatHost, ev : hostapi::TrayActivate
           self.win_placement_sig.set(p)
         }
         self.open_rev_sig.set(signals::untracked(fn() { self.open_rev_sig.get() }) + 1)
+        if signals::untracked(fn() { self.close_at_once_sig.get() }) {
+          self.close_at_once_sig.set(false)
+        }
         if !signals::untracked(fn() { self.open_sig.get() }) {
           self.open_sig.set(true)
         }
@@ -1280,6 +1322,9 @@ pub fn TrayChatHost::on_activate(self : TrayChatHost, ev : hostapi::TrayActivate
         self.placement_sig.set(p)
       }
       self.open_rev_sig.set(signals::untracked(fn() { self.open_rev_sig.get() }) + 1)
+      if signals::untracked(fn() { self.close_at_once_sig.get() }) {
+        self.close_at_once_sig.set(false)
+      }
       if !signals::untracked(fn() { self.open_sig.get() }) {
         self.open_sig.set(true)
       }

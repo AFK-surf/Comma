@@ -48,11 +48,21 @@ defmodule CommaWeb.ProactiveCheck.Closure do
       when is_binary(url) and url != "" do
     canonical = SalixAgent.ProactiveHandoffGuard.normalize_open_web_url(url) || String.trim(url)
 
+    supporting =
+      for raw <- List.wrap(get_in(item, ["facts", "supportingUrls"])),
+          {:ok, clean} <- [CommaWeb.ProactiveEvidence.sanitize_public_fetch_url(raw)],
+          norm = SalixAgent.ProactiveHandoffGuard.normalize_open_web_url(clean) || clean,
+          norm != canonical,
+          uniq: true,
+          do: norm
+
+    read_urls = [canonical | Enum.take(supporting, 2)]
+
     %{
       "source_ref" => Base.encode16(:crypto.hash(:sha256, canonical), case: :lower),
       "observation_id" => item["sourceVersion"] || "open_web",
-      "live_read" => %{"tool" => "web.read_pages", "arguments" => %{"urls" => [canonical]}},
-      "read" => %{"tool" => "web.read_pages", "arguments" => %{"urls" => [canonical]}}
+      "live_read" => %{"tool" => "web.read_pages", "arguments" => %{"urls" => read_urls}},
+      "read" => %{"tool" => "web.read_pages", "arguments" => %{"urls" => read_urls}}
     }
   end
 

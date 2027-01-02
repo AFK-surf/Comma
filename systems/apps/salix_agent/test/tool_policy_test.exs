@@ -448,6 +448,75 @@ defmodule SalixAgent.ToolPolicyTest do
     refute String.contains?(external_prompt, "end_turn")
   end
 
+  test "bound cmft_workspace external Worker omits cloud_vm_retired and child-task sections without affecting internal Workers" do
+    base_disclosure = %{
+      "tools" => [],
+      "cloud_vm_retired" => true
+    }
+
+    cloud_or_station_worker =
+      ToolPolicy.compose_session_prompt("worker", %{}, nil, :external, base_disclosure, nil)
+
+    explicit_false_worker =
+      ToolPolicy.compose_session_prompt(
+        "worker",
+        %{},
+        nil,
+        :external,
+        Map.put(base_disclosure, "cmft_workspace", false),
+        nil
+      )
+
+    bound_workspace_worker =
+      ToolPolicy.compose_session_prompt(
+        "worker",
+        %{},
+        nil,
+        :external,
+        Map.put(base_disclosure, "cmft_workspace", true),
+        nil
+      )
+
+    bound_workspace_non_retired_worker =
+      ToolPolicy.compose_session_prompt(
+        "worker",
+        %{},
+        nil,
+        :external,
+        %{"tools" => [], "cloud_vm_retired" => false, "cmft_workspace" => true},
+        nil
+      )
+
+    non_retired_worker =
+      ToolPolicy.compose_session_prompt(
+        "worker",
+        %{},
+        nil,
+        :external,
+        %{"tools" => [], "cloud_vm_retired" => false},
+        nil
+      )
+
+    internal_default_worker =
+      ToolPolicy.compose_session_prompt("worker", %{}, nil, :internal, base_disclosure, nil)
+
+    internal_cmft_flag_worker =
+      ToolPolicy.compose_session_prompt(
+        "worker",
+        %{},
+        nil,
+        :internal,
+        Map.put(base_disclosure, "cmft_workspace", true),
+        nil
+      )
+
+    assert cloud_or_station_worker == explicit_false_worker
+    assert bound_workspace_worker == bound_workspace_non_retired_worker
+    assert byte_size(bound_workspace_worker) < byte_size(non_retired_worker)
+    assert byte_size(non_retired_worker) < byte_size(cloud_or_station_worker)
+    assert internal_cmft_flag_worker == internal_default_worker
+  end
+
   test "ToolDisclosure propagates intelligent_ui_enabled and aligns ui.create schema with Router Home Spaces prompt" do
     base_ctx =
       %{

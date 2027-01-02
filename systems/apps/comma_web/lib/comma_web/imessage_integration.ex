@@ -169,6 +169,14 @@ defmodule CommaWeb.IMessageIntegration do
           PhotonDeliveryGuard.record_failure(info)
           :ok
 
+        {:accepted, info} ->
+          log_photon_message_accepted(info)
+          :ok
+
+        {:delivered, info} ->
+          log_photon_message_delivered(info)
+          :ok
+
         :ignore ->
           raw_body
           |> PhotonIMessage.ignored_webhook_summary()
@@ -200,6 +208,44 @@ defmodule CommaWeb.IMessageIntegration do
       failure_title: info[:failure_title],
       failure_detail: info[:failure_detail],
       failure_message: info.failure_message,
+      message_transport: info.message_transport
+    )
+  end
+
+  defp log_photon_message_accepted(info) do
+    if info.space_kind != "group" and
+         info.content_type not in [
+           "typing",
+           "profile",
+           "space.typing.update",
+           "space.profile.share"
+         ] and
+         info.message_transport in ["sms", "rcs", "relay_unknown"] do
+      Logger.warning("imessage_photon_sms_downgrade",
+        message_id: info.message_id,
+        space_id: info.space_id,
+        content_type: info.content_type,
+        message_transport: info.message_transport,
+        acceptance_code: info.acceptance_code
+      )
+    else
+      Logger.info("imessage_photon_message_accepted_outcome",
+        message_id: info.message_id,
+        space_id: info.space_id,
+        space_kind: info.space_kind,
+        content_type: info.content_type,
+        message_transport: info.message_transport,
+        acceptance_code: info.acceptance_code
+      )
+    end
+  end
+
+  defp log_photon_message_delivered(info) do
+    Logger.info("imessage_photon_message_delivered",
+      message_id: info.message_id,
+      space_id: info.space_id,
+      space_kind: info.space_kind,
+      content_type: info.content_type,
       message_transport: info.message_transport
     )
   end
@@ -267,7 +313,10 @@ defmodule CommaWeb.IMessageIntegration do
             )
 
           :message ->
-            deliver(event, message)
+            inbound_opts =
+              if transport == "photon", do: [skip_delivery_guard_reset: true], else: []
+
+            deliver(event, message, inbound_opts)
         end
       else
         {:error, :ignored} -> :ok
@@ -581,16 +630,16 @@ defmodule CommaWeb.IMessageIntegration do
     end
   end
 
-  defp deliver(event, message, inbound_opts \\ []) do
+  defp deliver(event, message, inbound_opts) do
     case IMessageLinks.resolve_sender(message["sender_handle"]) do
       {:ok, %{user: %{"kind" => "guest"}, workspace: workspace, link: link}} ->
-        deliver_guest(event, message, workspace, link)
+        deliver_guest(event, message, workspace, link, inbound_opts)
 
       {:ok, %{workspace: workspace, link: link}} ->
         deliver_bound(event, message, workspace, link, inbound_opts)
 
       {:error, :imessage_not_linked} ->
-        admit_or_guide_unbound(event, message)
+        admit_or_guide_unbound(event, message, inbound_opts)
     end
   end
 
@@ -598,7 +647,8 @@ defmodule CommaWeb.IMessageIntegration do
     PhotonDeliveryGuard.record_inbound(
       message["chat_guid"],
       inbound_ids: photon_inbound_guard_ids(event, message),
-      created_at_ms: parse_inbound_created_at_ms(message)
+      created_at_ms: parse_inbound_created_at_ms(message),
+      unanswered_only: message["message_transport"] == "sms"
     )
   end
 
@@ -666,7 +716,7 @@ defmodule CommaWeb.IMessageIntegration do
     end
   end
 
-  defp deliver_guest(event, message, workspace, link) do
+  defp deliver_guest(event, message, workspace, link, inbound_opts) do
     sender = message["sender_handle"]
     text = message["text"] || ""
     explicit_lang = IMGuestIntegration.detect_language_from_text(text)
@@ -689,10 +739,16 @@ defmodule CommaWeb.IMessageIntegration do
                   result =
                     case IMGuestIntegration.issue_claim_url("imessage", sender) do
                       {:ok, url} ->
-                        deliver_bound(event, message, workspace, link, guest_signup_url: url)
+                        deliver_bound(
+                          event,
+                          message,
+                          workspace,
+                          link,
+                          Keyword.put(inbound_opts, :guest_signup_url, url)
+                        )
 
                       {:error, _} ->
-                        deliver_bound(event, message, workspace, link, [])
+                        deliver_bound(event, message, workspace, link, inbound_opts)
                     end
 
                   CommaProduct.Telemetry.emit_im_guest_inbound(
@@ -731,13 +787,13 @@ defmodule CommaWeb.IMessageIntegration do
     end
   end
 
-  defp admit_or_guide_unbound(event, %{"transport" => "photon"} = message) do
+  defp admit_or_guide_unbound(event, %{"transport" => "photon"} = message, inbound_opts) do
     lang = IMGuestIntegration.resolve_language(message["text"], nil, "en")
 
     if IMGuest.enabled?("imessage") and PhotonIMessage.dedicated_mode?() do
       case ensure_imessage_guest_link(message, lang) do
         {:ok, %{workspace: workspace, link: link}} ->
-          deliver_guest(event, message, workspace, link)
+          deliver_guest(event, message, workspace, link, inbound_opts)
 
         {:error, reason}
         when reason in [
@@ -778,7 +834,7 @@ defmodule CommaWeb.IMessageIntegration do
     end
   end
 
-  defp admit_or_guide_unbound(_event, message) do
+  defp admit_or_guide_unbound(_event, message, _inbound_opts) do
     guide(message, "Connect iMessage in Comma Settings → Channels to chat with Comma here.")
   end
 

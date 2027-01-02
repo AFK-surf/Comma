@@ -988,13 +988,14 @@ defmodule BridgeForTeams.ProactiveReflectionTest do
     assert exact_boundary_digest =~ "cnv1_boundary_moved"
   end
 
-  test "old overdue entries stay quiet alone and precede upcoming entries on an activity wake" do
+  test "B2: old overdue entries stay quiet alone, due entries appear on activity wake, and upcoming future follow-ups never enter digest" do
     project = insert_project!(insert_org!())
     group = project.salix_group_id
     now = ~U[2026-12-25 09:26:00Z]
     wake = %{last_wake_at_ms: DateTime.to_unix(~U[2026-12-25 07:26:00Z], :millisecond)}
     old = %{entry_id: "fu_overdue", next_check_at: ~U[2026-12-25 06:00:00Z]}
     window = %{entry_id: "fu_window", next_check_at: now}
+    upcoming_91s = %{entry_id: "fu_upcoming_91s", next_check_at: DateTime.add(now, 91, :second)}
     upcoming = %{entry_id: "fu_next", next_check_at: DateTime.add(now, 86_400, :second)}
     later = %{entry_id: "fu_later", next_check_at: DateTime.add(now, 86_401, :second)}
 
@@ -1003,25 +1004,49 @@ defmodule BridgeForTeams.ProactiveReflectionTest do
     )
 
     for fresh <- [[], [window]] do
-      with_fakes(%{}, %{}, %{project.id => {:ok, [old, upcoming, later] ++ fresh}}, fn ->
-        if fresh == [] do
-          assert {:skip, :idle} = ProactiveReflection.preset_prompt(group, "2h", now, wake)
+      with_fakes(
+        %{},
+        %{},
+        %{project.id => {:ok, [old, upcoming_91s, upcoming, later] ++ fresh}},
+        fn ->
+          if fresh == [] do
+            assert {:skip, :idle} = ProactiveReflection.preset_prompt(group, "2h", now, wake)
+          end
+
+          FakeSalixClient.put_conversations(group, [
+            %{
+              "conversation_id" => "cnv1_active",
+              "kind" => "user_chat",
+              "status" => "active",
+              "updated_at" => DateTime.to_unix(now, :millisecond)
+            }
+          ])
+
+          assert {:deliver, prompt} = ProactiveReflection.preset_prompt(group, "2h", now, wake)
+          expected = Enum.map(fresh ++ [old], & &1.entry_id)
+          assert List.flatten(Regex.scan(~r/fu_[a-z0-9_]+/, prompt)) == expected
+          refute "fu_upcoming_91s" in List.flatten(Regex.scan(~r/fu_[a-z0-9_]+/, prompt))
+          refute "fu_next" in List.flatten(Regex.scan(~r/fu_[a-z0-9_]+/, prompt))
+
+          # Context store queries never request future upcoming windows (due_after > now).
+          assert Enum.all?(FakeContextStore.calls(), fn {_pid, opts} ->
+                   due_after = Keyword.get(opts, :due_after)
+                   is_nil(due_after) or DateTime.compare(due_after, now) != :gt
+                 end)
         end
-
-        FakeSalixClient.put_conversations(group, [
-          %{
-            "conversation_id" => "cnv1_active",
-            "kind" => "user_chat",
-            "status" => "active",
-            "updated_at" => DateTime.to_unix(now, :millisecond)
-          }
-        ])
-
-        assert {:deliver, prompt} = ProactiveReflection.preset_prompt(group, "2h", now, wake)
-        expected = Enum.map(fresh ++ [old, upcoming], & &1.entry_id)
-        assert List.flatten(Regex.scan(~r/fu_[a-z0-9_]+/, prompt)) == expected
-      end)
+      )
     end
+
+    # Direct render_wake_digest also excludes any future (not-yet-due) follow-up IDs.
+    digest =
+      ProactiveReflection.render_wake_digest(
+        [],
+        [window, upcoming_91s],
+        %{},
+        %{now: now, now_ms: DateTime.to_unix(now, :millisecond), since_ms: wake.last_wake_at_ms}
+      )
+
+    assert List.flatten(Regex.scan(~r/fu_[a-z0-9_]+/, digest)) == ["fu_window"]
   end
 
   test "non-first-of-day wake queries [since, now] so newly due follow-up behind >12 older overdue items wakes and appears first" do

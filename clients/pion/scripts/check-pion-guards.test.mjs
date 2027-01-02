@@ -93,6 +93,40 @@ test("scanning no files fails instead of suggesting removal of every cap", () =>
   assert.deepEqual(notes, []);
 });
 
+test("desktop runtime pins must each match one manifest value", () => {
+  const file = "comma_desktop/src/compute_node.pion";
+  const host = { release_id: "r1", path: "host.zip", sha256: "abc", size: 9 };
+  const sha = 'let pinned_runtime_sha256 : String = "abc"';
+  const source = [
+    'let pinned_runtime_release_id : String = "r1"',
+    'let pinned_runtime_path : String = "host.zip"',
+    sha + " // archive",
+  ].join("\n");
+  const errors = (text, changes = {}) =>
+    check([[file, text]], { ...host, ...changes }).errors;
+  assert.deepEqual(errors(source), []);
+  for (const key of ["release_id", "path", "sha256"]) {
+    const drift = errors(source, { [key]: "different" });
+    assert.equal(drift.length, 1);
+    assert.ok(drift[0].includes("pinned_runtime_" + key));
+  }
+  assert.equal(errors("/*\n" + source + "\n*/").length, 3);
+  assert.equal(errors(source + "\n" + source).length, 3);
+  assert.equal(errors(source.replace('"abc"', '"abc" + suffix')).length, 1);
+  for (const next of ["  + suffix", "is _ |> tamper", "as String", "letdown"]) {
+    assert.match(errors(source + "\n" + next)[0], /pinned_runtime_sha256/, next);
+  }
+
+  const local = "fn local() -> String {\n  " + sha + "\n  let copy = pinned_runtime_sha256\n  copy\n}";
+  for (const binding of ["  " + sha, local, local.replace("  let", "let")]) {
+    assert.match(errors(source.replace(sha, binding))[0], /pinned_runtime_sha256/, binding);
+  }
+  assert.match(errors(source + "\n" + local)[0], /pinned_runtime_sha256/);
+  assert.deepEqual(errors('let brace = "{" // {\nlet raw : String =\n#|{\n' + source), []);
+  assert.deepEqual(errors(source.replace(sha, sha + ";")), []);
+  assert.deepEqual(errors(source + "\n#[no_io]\nfn next() -> Unit { () }"), []);
+});
+
 test("the CLI scans the real packages from outside the workspace root", () => {
   const script = fileURLToPath(new URL("./check-pion-guards.mjs", import.meta.url));
   const result = spawnSync(process.execPath, [script], { cwd: new URL(".", import.meta.url), encoding: "utf8" });
